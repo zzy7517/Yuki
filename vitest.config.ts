@@ -11,5 +11,8 @@ export default defineConfig({
       "packages/*/test/**/*.test.ts",
     ],
     exclude: ["**/node_modules/**", "**/apps/client/**"],
+    // Local runs may refresh snapshots. CI must not rewrite them.
+    // There are no snapshot tests today; this still holds if one is added.
+    update: process.env.CI === undefined ? "all" : "none",
   },
 });

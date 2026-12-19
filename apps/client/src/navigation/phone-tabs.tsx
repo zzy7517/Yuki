@@ -72,14 +72,14 @@ export function PhoneTabItem(props: {
         fadeDuration={0}
         style={{ width: icon.lg, height: icon.lg, flexShrink: 0 }}
       />
-        <Label
-          variant="caption"
-          weight={props.selected ? weight.strong : weight.regular}
-          tone={props.selected ? "ink" : "muted"}
-          style={chosenFade(props.selected)}
-        >
-          {text(props.tab[1])}
-        </Label>
+      <Label
+        variant="caption"
+        weight={props.selected ? weight.strong : weight.regular}
+        tone={props.selected ? "ink" : "muted"}
+        style={chosenFade(props.selected)}
+      >
+        {text(props.tab[1])}
+      </Label>
       <If when={props.count > 0}>
         <UnreadPill
           count={props.count}

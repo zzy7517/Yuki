@@ -8,50 +8,50 @@
 
 ### 已用到的业务组件
 
-| Tone 参考 | 在 Yuki 中的落点 | 可观察的行为 |
-| --- | --- | --- |
-| [Descriptions](https://tonenote.chendahuang.com/r/tone/api/descriptions.md) | [只读详情](../apps/client/src/ui/descriptions.tsx) 用于 SSH 主机、任务草稿、审批参数 | 宽屏左侧标签对齐，手机给长路径整行空间。内容可选中 |
-| [Approval Card](https://tonenote.chendahuang.com/r/tone/api/approval-card.md) | [提议卡和审批页](../apps/client/src/pages/chat/approvals.tsx) | 卡片与手机页展示相同参数，提交时锁住另一个动作。沿用主机提供的审批状态，未引入额外授权方式 |
-| [Tool Trace](https://tonenote.chendahuang.com/r/tone/api/tool-trace.md) | [工具步骤](../apps/client/src/pages/chat/run/tool-trace-step.tsx) | 同一工具在实时过程和执行记录里使用同一名称。实时步骤有输出才可展开，记录还能查看输入和图片 |
-| [Code Block](https://tonenote.chendahuang.com/r/tone/api/code-block.md) | [只读片段](../apps/client/src/ui/code-block.tsx) 用于主机日志和命令说明 | 日志先显示最后八行，展开可读全文。折叠时复制也保留全部原文和行尾 |
-| [KPI Card](https://tonenote.chendahuang.com/r/tone/api/kpi-card.md) | [指标卡](../apps/client/src/ui/kpi-card.tsx) 用于用量页四个指标 | 比较值保留参照区间，窄屏可以换行。缺失值与零值由业务层区分 |
-| [Meter](https://tonenote.chendahuang.com/r/tone/api/meter.md) | [比例条](../apps/client/src/ui/meter.tsx) 用于按智能体、服务商比较用量 | 同组共用最大值，零保持空白，正值保留可见宽度。精确数值写在旁边 |
+| Tone 参考                                                                     | 在 Yuki 中的落点                                                                     | 可观察的行为                                                                               |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| [Descriptions](https://tonenote.chendahuang.com/r/tone/api/descriptions.md)   | [只读详情](../apps/client/src/ui/descriptions.tsx) 用于 SSH 主机、任务草稿、审批参数 | 宽屏左侧标签对齐，手机给长路径整行空间。内容可选中                                         |
+| [Approval Card](https://tonenote.chendahuang.com/r/tone/api/approval-card.md) | [提议卡和审批页](../apps/client/src/pages/chat/approvals.tsx)                        | 卡片与手机页展示相同参数，提交时锁住另一个动作。沿用主机提供的审批状态，未引入额外授权方式 |
+| [Tool Trace](https://tonenote.chendahuang.com/r/tone/api/tool-trace.md)       | [工具步骤](../apps/client/src/pages/chat/run/tool-trace-step.tsx)                    | 同一工具在实时过程和执行记录里使用同一名称。实时步骤有输出才可展开，记录还能查看输入和图片 |
+| [Code Block](https://tonenote.chendahuang.com/r/tone/api/code-block.md)       | [只读片段](../apps/client/src/ui/code-block.tsx) 用于主机日志和命令说明              | 日志先显示最后八行，展开可读全文。折叠时复制也保留全部原文和行尾                           |
+| [KPI Card](https://tonenote.chendahuang.com/r/tone/api/kpi-card.md)           | [指标卡](../apps/client/src/ui/kpi-card.tsx) 用于用量页四个指标                      | 比较值保留参照区间，窄屏可以换行。缺失值与零值由业务层区分                                 |
+| [Meter](https://tonenote.chendahuang.com/r/tone/api/meter.md)                 | [比例条](../apps/client/src/ui/meter.tsx) 用于按智能体、服务商比较用量               | 同组共用最大值，零保持空白，正值保留可见宽度。精确数值写在旁边                             |
 
 ### 本轮接入的七组组件
 
 沿用 nsh 的编辑器、列表、拖动与数据订阅。下表中的组件名对应 Tone 的交互规范，链接指向实现和回归用例。
 
-| Tone 参考 | 在 Yuki 中的落点 | 行为和边界 |
-| --- | --- | --- |
-| [Filter Bar](https://tonenote.chendahuang.com/r/tone/api/filter-bar.md) | [筛选条](../apps/client/src/ui/filter-bar.tsx) 用于[任务](../apps/client/test/tasks-project-filter.test.tsx)和[用量](../apps/client/test/usage-settings.test.tsx) | 条件可以逐项移除，多项可一起清除。任务保留搜索词，用量保留统计区间 |
-| [Prompt Composer](https://tonenote.chendahuang.com/r/tone/api/prompt-composer.md) | [输入操作和附件摘要](../apps/client/src/pages/chat/prompt-composer.tsx) · [输入用例](../apps/client/test/composer.test.tsx) | 群聊可用 @ 唤起提及。显示附件数、上传和失败状态，沿用编辑器的重试、移除与输入法保护 |
-| [Reasoning Panel](https://tonenote.chendahuang.com/r/tone/api/reasoning-panel.md) | [过程面板](../apps/client/src/pages/chat/reasoning-panel.tsx)和[运行详情](../apps/client/src/pages/chat/run/member-run.tsx) · [计时用例](../apps/client/test/run-timing.test.ts) | 面板显示步骤与失败数，保留停止和立即发送。详情按主机提供的起止时间显示经过时长，并行调用不重复计时 |
-| [Data Table](https://tonenote.chendahuang.com/r/tone/api/data-table.md) | [数据筛选、排序、工具栏](../apps/client/src/ui/data-table.tsx) 用于[主机](../apps/client/test/ssh-hosts.test.tsx)和[项目](../apps/client/test/projects-list.test.tsx) | 多个词可分别命中不同字段。主机可恢复原顺序。项目保留已有排序、批量操作和多种视图 |
-| [Master Detail](https://tonenote.chendahuang.com/r/tone/api/master-detail.md) | [详情导航](../apps/client/src/ui/master-detail.tsx)用于[工作区清理记录](../apps/client/src/pages/settings/workspace-history.tsx)，[项目页](../apps/client/src/pages/projects/projects.tsx)保留列表状态 | 清理记录按时间顺序切换相邻项。项目详情返回时恢复搜索、筛选、分组、排序与视图，清空批量勾选 |
-| [Kanban Board](https://tonenote.chendahuang.com/r/tone/api/kanban-board.md) | [任务看板](../apps/client/src/pages/tasks/workspace-board.tsx) · [看板用例](../apps/client/test/tasks-project-filter.test.tsx) | 一次分列，列头带数量并可独立折叠。切换视图保留折叠状态，拖入时展开目标列。移动仍受任务规则约束 |
-| [Timeline](https://tonenote.chendahuang.com/r/tone/api/timeline.md) | [时间线条目](../apps/client/src/ui/timeline.tsx)用于[工作区清理记录](../apps/client/src/pages/settings/workspace-history.tsx) · [历史用例](../apps/client/test/workspaces.test.tsx) | 按时间查看清理耗时、删除数、保留数和失败数。详情保留每项结果与失败原因，浏览不会触发清理 |
+| Tone 参考                                                                         | 在 Yuki 中的落点                                                                                                                                                                                       | 行为和边界                                                                                         |
+| --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- |
+| [Filter Bar](https://tonenote.chendahuang.com/r/tone/api/filter-bar.md)           | [筛选条](../apps/client/src/ui/filter-bar.tsx) 用于[任务](../apps/client/test/tasks-project-filter.test.tsx)和[用量](../apps/client/test/usage-settings.test.tsx)                                      | 条件可以逐项移除，多项可一起清除。任务保留搜索词，用量保留统计区间                                 |
+| [Prompt Composer](https://tonenote.chendahuang.com/r/tone/api/prompt-composer.md) | [输入操作和附件摘要](../apps/client/src/pages/chat/prompt-composer.tsx) · [输入用例](../apps/client/test/composer.test.tsx)                                                                            | 群聊可用 @ 唤起提及。显示附件数、上传和失败状态，沿用编辑器的重试、移除与输入法保护                |
+| [Reasoning Panel](https://tonenote.chendahuang.com/r/tone/api/reasoning-panel.md) | [过程面板](../apps/client/src/pages/chat/reasoning-panel.tsx)和[运行详情](../apps/client/src/pages/chat/run/member-run.tsx) · [计时用例](../apps/client/test/run-timing.test.ts)                       | 面板显示步骤与失败数，保留停止和立即发送。详情按主机提供的起止时间显示经过时长，并行调用不重复计时 |
+| [Data Table](https://tonenote.chendahuang.com/r/tone/api/data-table.md)           | [数据筛选、排序、工具栏](../apps/client/src/ui/data-table.tsx) 用于[主机](../apps/client/test/ssh-hosts.test.tsx)和[项目](../apps/client/test/projects-list.test.tsx)                                  | 多个词可分别命中不同字段。主机可恢复原顺序。项目保留已有排序、批量操作和多种视图                   |
+| [Master Detail](https://tonenote.chendahuang.com/r/tone/api/master-detail.md)     | [详情导航](../apps/client/src/ui/master-detail.tsx)用于[工作区清理记录](../apps/client/src/pages/settings/workspace-history.tsx)，[项目页](../apps/client/src/pages/projects/projects.tsx)保留列表状态 | 清理记录按时间顺序切换相邻项。项目详情返回时恢复搜索、筛选、分组、排序与视图，清空批量勾选         |
+| [Kanban Board](https://tonenote.chendahuang.com/r/tone/api/kanban-board.md)       | [任务看板](../apps/client/src/pages/tasks/workspace-board.tsx) · [看板用例](../apps/client/test/tasks-project-filter.test.tsx)                                                                         | 一次分列，列头带数量并可独立折叠。切换视图保留折叠状态，拖入时展开目标列。移动仍受任务规则约束     |
+| [Timeline](https://tonenote.chendahuang.com/r/tone/api/timeline.md)               | [时间线条目](../apps/client/src/ui/timeline.tsx)用于[工作区清理记录](../apps/client/src/pages/settings/workspace-history.tsx) · [历史用例](../apps/client/test/workspaces.test.tsx)                    | 按时间查看清理耗时、删除数、保留数和失败数。详情保留每项结果与失败原因，浏览不会触发清理           |
 
 ### 基础原语与视觉层对齐（Tone Sand · 90/9/1 · 去糖果盒）
 
-| Tone 参考 | 在 Yuki 中的落点 | 行为和边界 |
-| --- | --- | --- |
-| 暖中性色阶 & 暖墨影 | [主题色阶](../apps/client/src/components/theme.ts)、[阴影与 Token](../apps/client/src/components/tokens.ts) | 默认亮/暗模式改为低饱和暖中性 Tone Sand，WCAG 对比度全部由 [palettes.test.tsx](../apps/client/test/palettes.test.tsx) 锁定；经典 XP/Win98 保持独立 |
-| Callout / Alert（TONE-024） | [提示块](../apps/client/src/ui/callout.tsx)、[失败提示](../apps/client/src/pages/chat/message.tsx) | 去掉糖果色状态盒，统一为中性 `surface` + 发丝线 + 默认语义线性图标；移除聊天失败态的手写 `⚠` 字符改用 `WarningLine` |
-| Chip / Tag | [标签芯片](../apps/client/src/ui/chip.tsx) | 统一为中性表面 + `radius.md` 圆角 + 语义文字/图标，区分选中态与悬停态 |
-| Button / ConfirmDialog / ListRow / Card | [按钮](../apps/client/src/ui/button.tsx)、[确认框](../apps/client/src/ui/dialogs.tsx)、[列表行](../apps/client/src/ui/list-row.tsx)、[卡片](../apps/client/src/ui/surface.tsx) | 可点行与卡片悬停统一使用更轻的 `selectedSoft`，普通按钮静息边框收敛为 `border`，确认框取消按钮补齐 `exit` |
-| Toast / Tabs / 侧栏与聊天窗 | [提示条](../apps/client/src/components/toast.tsx)、[页签](../apps/client/src/ui/tabs.tsx)、[侧栏](../apps/client/src/navigation/sidebar.tsx)、[输入框](../apps/client/src/pages/chat/composer.tsx)、[推理面板](../apps/client/src/pages/chat/reasoning-panel.tsx) | 补齐圆角与三档灰度层次；现代侧栏改为内缩圆角行并保留 16px 左右参考线；聊天窗去顶栏/推理面板冗余边框并升级浮岛圆角 |
+| Tone 参考                               | 在 Yuki 中的落点                                                                                                                                                                                                                                                  | 行为和边界                                                                                                                                         |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 暖中性色阶 & 暖墨影                     | [主题色阶](../apps/client/src/components/theme.ts)、[阴影与 Token](../apps/client/src/components/tokens.ts)                                                                                                                                                       | 默认亮/暗模式改为低饱和暖中性 Tone Sand，WCAG 对比度全部由 [palettes.test.tsx](../apps/client/test/palettes.test.tsx) 锁定；经典 XP/Win98 保持独立 |
+| Callout / Alert（TONE-024）             | [提示块](../apps/client/src/ui/callout.tsx)、[失败提示](../apps/client/src/pages/chat/message.tsx)                                                                                                                                                                | 去掉糖果色状态盒，统一为中性 `surface` + 发丝线 + 默认语义线性图标；移除聊天失败态的手写 `⚠` 字符改用 `WarningLine`                                |
+| Chip / Tag                              | [标签芯片](../apps/client/src/ui/chip.tsx)                                                                                                                                                                                                                        | 统一为中性表面 + `radius.md` 圆角 + 语义文字/图标，区分选中态与悬停态                                                                              |
+| Button / ConfirmDialog / ListRow / Card | [按钮](../apps/client/src/ui/button.tsx)、[确认框](../apps/client/src/ui/dialogs.tsx)、[列表行](../apps/client/src/ui/list-row.tsx)、[卡片](../apps/client/src/ui/surface.tsx)                                                                                    | 可点行与卡片悬停统一使用更轻的 `selectedSoft`，普通按钮静息边框收敛为 `border`，确认框取消按钮补齐 `exit`                                          |
+| Toast / Tabs / 侧栏与聊天窗             | [提示条](../apps/client/src/components/toast.tsx)、[页签](../apps/client/src/ui/tabs.tsx)、[侧栏](../apps/client/src/navigation/sidebar.tsx)、[输入框](../apps/client/src/pages/chat/composer.tsx)、[推理面板](../apps/client/src/pages/chat/reasoning-panel.tsx) | 补齐圆角与三档灰度层次；现代侧栏改为内缩圆角行并保留 16px 左右参考线；聊天窗去顶栏/推理面板冗余边框并升级浮岛圆角                                  |
 
 ## 已在 nsh 里落地的规则
 
 这次覆盖客户端的共享组件和使用它们的页面。保留 Yuki 的主题和字体，视觉细节沿用 [客户端设计文档](DESIGN.md)。下表列出直接可复查的行为，后文保留调研时的问题和备选方案。
 
-| 操作 | 预期结果 | 回归用例 |
-| --- | --- | --- |
+| 操作                                            | 预期结果                                 | 回归用例                                                                                                  |
+| ----------------------------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | 修改 SSH 主机和端口，或提交空的仓库地址、项目名 | 首次失焦或提交才显示错误，修正后立即清除 | [SSH](../apps/client/test/ssh-hosts.test.tsx)、[添加项目](../apps/client/test/add-project-steps.test.tsx) |
-| 在命令面板里用中文输入法选字 | 方向键和回车留给输入法 | [命令面板](../apps/client/test/command-palette.test.tsx) |
-| 回复持续输出时向上滚动一小段 | 停止跟随，主动回到底部后恢复 | [聊天时间线](../apps/client/test/timeline-follow.test.tsx) |
-| 保存过程中重复按按钮 | 只提交一次，加载时按钮保持原宽 | [忙碌状态](../apps/client/test/button-busy-and-copy.test.tsx) |
-| 用触屏按紧凑按钮 | 使用控件高度确定额外热区，保留布局尺寸 | [触屏和菜单](../apps/client/test/menu-presentation.test.tsx) |
+| 在命令面板里用中文输入法选字                    | 方向键和回车留给输入法                   | [命令面板](../apps/client/test/command-palette.test.tsx)                                                  |
+| 回复持续输出时向上滚动一小段                    | 停止跟随，主动回到底部后恢复             | [聊天时间线](../apps/client/test/timeline-follow.test.tsx)                                                |
+| 保存过程中重复按按钮                            | 只提交一次，加载时按钮保持原宽           | [忙碌状态](../apps/client/test/button-busy-and-copy.test.tsx)                                             |
+| 用触屏按紧凑按钮                                | 使用控件高度确定额外热区，保留布局尺寸   | [触屏和菜单](../apps/client/test/menu-presentation.test.tsx)                                              |
 
 在仓库根目录运行 `pnpm check` 检查类型和样式规范，运行 `node scripts/nsh.mjs test` 检查交互。新增的 [样式规则](../apps/client/lint/ast-grep/rules/interaction-style.yml) 检查强制全大写、全属性过渡和额外背景滤镜。
 
@@ -83,12 +83,12 @@ Yuki 的 [SSH 主机表单](../apps/client/src/pages/settings/ssh/ssh-host-form.
 
 建议继续用实时有效性决定能否保存，另用“该字段已失焦或尝试过提交”决定是否展示错误。[Field 和 FormField](../apps/client/src/ui/input.tsx#L80-L194)已经有失焦回调和错误展示能力。控件保留原实例，避免切换错误提示时打断输入。
 
-| 用户正在做什么 | 预期反馈 |
-| --- | --- |
-| 清空端口准备输入新值 | 暂不显示错误，保存暂不可用 |
-| 留空离开端口 | 在字段旁说明有效范围 |
-| 改成 2222 | 立即清除提示，保留光标 |
-| 保存失败 | 保留已填内容，在相应字段或表单内解释原因 |
+| 用户正在做什么       | 预期反馈                                 |
+| -------------------- | ---------------------------------------- |
+| 清空端口准备输入新值 | 暂不显示错误，保存暂不可用               |
+| 留空离开端口         | 在字段旁说明有效范围                     |
+| 改成 2222            | 立即清除提示，保留光标                   |
+| 保存失败             | 保留已填内容，在相应字段或表单内解释原因 |
 
 验收时还应覆盖中英文输入法，以及直接按回车。若保存按钮不可点，失焦仍应告诉用户原因。上游还有[错误切换时保持焦点和已输入内容的测试](https://github.com/realchendahuang/tonenote/blob/ab53e32b0b7f7c818d05b0ff52fe83e9e0833479/apps/web/src/__tests__/tone-interactions.test.tsx#L83-L137)。
 
@@ -102,24 +102,24 @@ Yuki 的 [SSH 主机表单](../apps/client/src/pages/settings/ssh/ssh-host-form.
 
 [Tone UI §3](https://github.com/realchendahuang/tonenote/blob/ab53e32b0b7f7c818d05b0ff52fe83e9e0833479/registry/systems/brands/tone/DESIGN.md#L144-L145)明确了禁用、加载、错误、按下、键盘焦点、选中、悬停、默认这八种状态的优先级。对 Yuki 更实用的是按控件列出冲突场景，不要求每个控件都实现八种状态。
 
-| 状态组合 | 建议验收结果 | 现有依据 |
-| --- | --- | --- |
-| 保存中又点击 | 不重复提交，按钮宽度不变，键盘仍能定位 | [已有按钮测试](../apps/client/test/button-busy-and-copy.test.tsx#L5-L32) |
-| 保存中鼠标经过 | 不给出仍可点击的反馈，保留必要的焦点提示 | [createPressable](../apps/client/src/ui/behaviors/pressable.ts) 的点击检查了忙碌状态，悬停逻辑只检查禁用，值得核对 |
-| 菜单选中 A，鼠标移到 B | A 保留勾选，B 显示悬停，两种含义同时可读 | [Yuki 交互约定](DESIGN.md#L325-L334) |
-| 输入法选字，同时打开提及菜单 | 回车先完成选字，不发消息也不误选成员 | [已有输入法测试](../apps/client/test/composer.test.tsx#L34-L48) |
+| 状态组合                     | 建议验收结果                             | 现有依据                                                                                                           |
+| ---------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| 保存中又点击                 | 不重复提交，按钮宽度不变，键盘仍能定位   | [已有按钮测试](../apps/client/test/button-busy-and-copy.test.tsx#L5-L32)                                           |
+| 保存中鼠标经过               | 不给出仍可点击的反馈，保留必要的焦点提示 | [createPressable](../apps/client/src/ui/behaviors/pressable.ts) 的点击检查了忙碌状态，悬停逻辑只检查禁用，值得核对 |
+| 菜单选中 A，鼠标移到 B       | A 保留勾选，B 显示悬停，两种含义同时可读 | [Yuki 交互约定](DESIGN.md#L325-L334)                                                                               |
+| 输入法选字，同时打开提及菜单 | 回车先完成选字，不发消息也不误选成员     | [已有输入法测试](../apps/client/test/composer.test.tsx#L34-L48)                                                    |
 
 ## 可直接沿用的设计和需要调整的部分
 
-| 主题 | Tone UI 的做法 | 在 Yuki 中的取舍 |
-| --- | --- | --- |
-| 页面切换 | [导航固定，同级切换不平移，进入下级才表达方向，高频筛选即时完成](https://github.com/realchendahuang/tonenote/blob/ab53e32b0b7f7c818d05b0ff52fe83e9e0833479/registry/systems/brands/tone/DESIGN.md#L143) | [工作区](../apps/client/src/app/workspace.tsx#L186-L209)已经区分桌面内容切换和手机推进。建议检查切聊天、改筛选时侧栏位置和输入焦点是否稳定，沿用现有时长。 |
-| 信息密度 | [紧凑、默认、宽松按页面选择](https://github.com/realchendahuang/tonenote/blob/ab53e32b0b7f7c818d05b0ff52fe83e9e0833479/registry/systems/brands/tone/DESIGN.md#L123-L127) | Yuki 的 [compact 和 regular](../apps/client/src/components/tokens.ts#L199-L245) 按区域选择，适合同屏有侧栏、正文和面板的工作台。保留[紧凑区打开的弹窗恢复常规密度](../apps/client/test/density.test.tsx#L40-L49)，触屏热区独立处理。 |
-| 加载反馈 | [短操作保持按钮宽度，首次加载用匹配内容的骨架，可量化进度给进度条](https://github.com/realchendahuang/tonenote/blob/ab53e32b0b7f7c818d05b0ff52fe83e9e0833479/registry/systems/brands/tone/DESIGN.md#L155-L157) | 沿用 [shownWhile](../apps/client/src/components/pending.ts) 和 [Yuki 的等待分档](DESIGN.md#L345-L355)。任务还在执行时只展示已知阶段，无法测量就不展示百分比。 |
-| 通知分级 | [专题按影响范围区分行内、页顶、短提示与收件箱](https://github.com/realchendahuang/tonenote/blob/ab53e32b0b7f7c818d05b0ff52fe83e9e0833479/apps/web/src/components/system/group-patterns-core.tsx#L1048-L1075) | 地址格式错误留在字段旁，单台主机离线留在相关页面，复制完成短暂提示，等待用户决定的问题保留在收件箱。 |
-| 撤销与确认 | [可恢复操作提供撤销，单项不可逆操作默认聚焦取消，影响整个工作区时加强确认](https://github.com/realchendahuang/tonenote/blob/ab53e32b0b7f7c818d05b0ff52fe83e9e0833479/registry/systems/brands/tone/DESIGN.md#L155-L158) | 保留 Yuki 的归档撤销。[ConfirmDialog](../apps/client/src/ui/dialogs.tsx#L70-L128) 已把取消放在手机控件树前面，同时反向排列。再用外接键盘验证刚打开就按回车不会误确认，关闭后焦点回到触发处。 |
-| 工具过程与审阅 | [工具调用可以展开核对，重要改动先给范围和差异](https://github.com/realchendahuang/tonenote/blob/ab53e32b0b7f7c818d05b0ff52fe83e9e0833479/registry/systems/brands/tone/DESIGN.md#L148) | 复用[工具步骤](../apps/client/src/pages/chat/process-step.tsx)和[已有差异视图](../apps/client/src/pages/chat/workspace-diff.tsx)。收起时保留动作、对象和结果。失败原因应能直接找到，展开长输出时保持读者位置。 |
-| 组件复用 | [行为、控件、业务组合、页面四层，限制同类控件的变体](https://github.com/realchendahuang/tonenote/blob/ab53e32b0b7f7c818d05b0ff52fe83e9e0833479/registry/systems/brands/tone/DESIGN.md#L200-L211) | 现有 [behaviors](../apps/client/src/ui/behaviors/index.ts)、[ui](../apps/client/src/ui/index.ts)、业务页面和工作区已有相近分工。优先补已有组件的默认行为，避免每个设置页各写一套字段校验和弹窗。 |
+| 主题           | Tone UI 的做法                                                                                                                                                                                                         | 在 Yuki 中的取舍                                                                                                                                                                                                                     |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 页面切换       | [导航固定，同级切换不平移，进入下级才表达方向，高频筛选即时完成](https://github.com/realchendahuang/tonenote/blob/ab53e32b0b7f7c818d05b0ff52fe83e9e0833479/registry/systems/brands/tone/DESIGN.md#L143)                | [工作区](../apps/client/src/app/workspace.tsx#L186-L209)已经区分桌面内容切换和手机推进。建议检查切聊天、改筛选时侧栏位置和输入焦点是否稳定，沿用现有时长。                                                                           |
+| 信息密度       | [紧凑、默认、宽松按页面选择](https://github.com/realchendahuang/tonenote/blob/ab53e32b0b7f7c818d05b0ff52fe83e9e0833479/registry/systems/brands/tone/DESIGN.md#L123-L127)                                               | Yuki 的 [compact 和 regular](../apps/client/src/components/tokens.ts#L199-L245) 按区域选择，适合同屏有侧栏、正文和面板的工作台。保留[紧凑区打开的弹窗恢复常规密度](../apps/client/test/density.test.tsx#L40-L49)，触屏热区独立处理。 |
+| 加载反馈       | [短操作保持按钮宽度，首次加载用匹配内容的骨架，可量化进度给进度条](https://github.com/realchendahuang/tonenote/blob/ab53e32b0b7f7c818d05b0ff52fe83e9e0833479/registry/systems/brands/tone/DESIGN.md#L155-L157)         | 沿用 [shownWhile](../apps/client/src/components/pending.ts) 和 [Yuki 的等待分档](DESIGN.md#L345-L355)。任务还在执行时只展示已知阶段，无法测量就不展示百分比。                                                                        |
+| 通知分级       | [专题按影响范围区分行内、页顶、短提示与收件箱](https://github.com/realchendahuang/tonenote/blob/ab53e32b0b7f7c818d05b0ff52fe83e9e0833479/apps/web/src/components/system/group-patterns-core.tsx#L1048-L1075)           | 地址格式错误留在字段旁，单台主机离线留在相关页面，复制完成短暂提示，等待用户决定的问题保留在收件箱。                                                                                                                                 |
+| 撤销与确认     | [可恢复操作提供撤销，单项不可逆操作默认聚焦取消，影响整个工作区时加强确认](https://github.com/realchendahuang/tonenote/blob/ab53e32b0b7f7c818d05b0ff52fe83e9e0833479/registry/systems/brands/tone/DESIGN.md#L155-L158) | 保留 Yuki 的归档撤销。[ConfirmDialog](../apps/client/src/ui/dialogs.tsx#L70-L128) 已把取消放在手机控件树前面，同时反向排列。再用外接键盘验证刚打开就按回车不会误确认，关闭后焦点回到触发处。                                         |
+| 工具过程与审阅 | [工具调用可以展开核对，重要改动先给范围和差异](https://github.com/realchendahuang/tonenote/blob/ab53e32b0b7f7c818d05b0ff52fe83e9e0833479/registry/systems/brands/tone/DESIGN.md#L148)                                  | 复用[工具步骤](../apps/client/src/pages/chat/process-step.tsx)和[已有差异视图](../apps/client/src/pages/chat/workspace-diff.tsx)。收起时保留动作、对象和结果。失败原因应能直接找到，展开长输出时保持读者位置。                       |
+| 组件复用       | [行为、控件、业务组合、页面四层，限制同类控件的变体](https://github.com/realchendahuang/tonenote/blob/ab53e32b0b7f7c818d05b0ff52fe83e9e0833479/registry/systems/brands/tone/DESIGN.md#L200-L211)                       | 现有 [behaviors](../apps/client/src/ui/behaviors/index.ts)、[ui](../apps/client/src/ui/index.ts)、业务页面和工作区已有相近分工。优先补已有组件的默认行为，避免每个设置页各写一套字段校验和弹窗。                                     |
 
 ## 对 nsh 的适配边界
 

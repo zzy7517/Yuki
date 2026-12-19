@@ -78,7 +78,11 @@ function colors(
 function modeExtras(t: ThemeColors, mode: "light" | "dark") {
   return mode === "light"
     ? { scrim: "#0000001e", sheetScrim: `${t.text}29`, chrome: t.mantle }
-    : { scrim: "#00000048", sheetScrim: `${t.base}99`, chrome: `${t.mantle}a8` };
+    : {
+        scrim: "#00000048",
+        sheetScrim: `${t.base}99`,
+        chrome: `${t.mantle}a8`,
+      };
 }
 
 /** A `ThemeColors` set drawn as the palette of `mode`: what a theme of the user's own is. */
