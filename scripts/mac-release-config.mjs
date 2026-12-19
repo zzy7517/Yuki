@@ -1,3 +1,5 @@
+export const stableVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
+
 // Packaging and upload share one flat directory and the same immutable URLs.
 export function releaseTarget({ version, commit, repository }) {
   if (
@@ -5,10 +7,7 @@ export function releaseTarget({ version, commit, repository }) {
   ) {
     throw new Error("Expected a GitHub owner/repository");
   }
-  if (
-    !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(version) ||
-    !/^[0-9a-f]{40}$/u.test(commit)
-  ) {
+  if (!stableVersion.test(version) || !/^[0-9a-f]{40}$/u.test(commit)) {
     throw new Error("Expected a stable version and Git commit");
   }
   const tag = `v${version}-${commit}`;

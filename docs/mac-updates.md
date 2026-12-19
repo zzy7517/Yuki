@@ -4,10 +4,22 @@
 
 ## 用 GitHub Actions 制作发行包
 
-维护者在源码仓库进入 **Actions → Mac release → Run workflow**，选择 `main`，填写三段式正式版本号和递增的正整数构建号。每个正式版都要提高版本号。只改构建号不会触发更新。打包、签名和公证所需的 Apple 工具运行在 GitHub 的 macOS 构建机上，安装应用的人不用装 Xcode。
+完成首次配置后，向**源码仓库**推送一个新的正式版本标签，[工作流](../.github/workflows/mac-release.yml)就会在 GitHub 的 macOS 构建机上打包、签名、公证，自动发布到独立的下载仓库。用户无需安装 Xcode。
 
-- **默认试打包**。不勾选 `publish`，用临时密钥验证通用包、两种架构和清单。不会提交 Apple 公证，产物随任务清除。
-- **正式发布**。完成下方配置、确认允许公开分发后才勾选 `publish`。[工作流](../.github/workflows/mac-release.yml)仅支持手动触发，在 `main` 上构建所选运行对应的提交。合入 PR 不会自动发布。确认主机的上游也会指向这个提交。若构建期间上游已移动，双端更新会拒绝不同提交，需从匹配的版本重新发布或使用稳定分支。
+### 发布新版
+
+每次选用比已发布版本更高的 `v主版本.次版本.修订号`，一次只推送一个标签。以下以 `v1.2.0` 为例，最后一条命令会触发公开发布。先核对目标提交和主机的上游分支。
+
+```sh
+git fetch origin main
+git log -1 --oneline origin/main
+git tag -a v1.2.0 origin/main -m "Yuki 1.2.0"
+git push origin refs/tags/v1.2.0
+```
+
+- 应用版本自动取标签中的 `1.2.0`，构建号取 [GitHub Actions 运行序号](https://docs.github.com/en/actions/reference/workflows-and-actions/variables)。重跑同一次工作流保留构建号。多个发布按[工作流队列](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#example-queueing-multiple-pending-runs)串行处理，发布时仍拒绝重发或降级。
+- [标签检查](../scripts/mac-release-source.mjs)支持轻量标签和附注标签，只接受已进入 `main` 历史的提交。普通分支推送、合入 PR、预发布标签、移动或删除标签都不会发布。构建固定在推送时的提交。主机仍从自己的上游取代码，若上游已前进到其他提交，双端更新会拒绝不匹配的版本。可让主机跟踪与发行版同步的稳定分支。
+- 只想试打包时，在 **Actions → Mac release → Run workflow** 选择 `main`。手动运行固定使用 `0.0.0` 和临时密钥，验证通用包与清单后清除产物，不提交 Apple 公证，也不发布。
 
 ### 首次配置
 
@@ -21,7 +33,9 @@ mkdir -p "$HOME/.keys"
 pnpm exec node scripts/nsh.mjs keygen "$HOME/.keys/yuki"
 ```
 
-在源码仓库创建 `mac-release` 环境，限制到受保护的 `main` 分支，按仓库可用的保护规则配置发布审批。只在该环境保存下列设置。证书准备可参照 [GitHub 的 macOS 签名说明](https://docs.github.com/en/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications)。
+在源码仓库保护 `main` 和 `v*` 标签，仅允许可信维护者创建版本标签，禁止改写或删除。标签触发的工作流来自被标记的提交，必须同时保护标签创建权限。
+
+在 `mac-release` 环境的[部署分支和标签规则](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags)里分别允许分支 `main`（手动试打包）和标签 `v*.*.*`（自动发布）。原先只允许 `main` 的配置会拦住标签。启用了人工审批的环境仍会等待审批。只在该环境保存下列设置。证书准备可参照 [GitHub 的 macOS 签名说明](https://docs.github.com/en/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications)。
 
 | 类型     | 名称                                                     | 内容                                                                                                                                                  |
 | -------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -37,7 +51,7 @@ pnpm exec node scripts/nsh.mjs keygen "$HOME/.keys/yuki"
 
 [构建脚本](../scripts/mac-release.mjs) 从 Git 导出客户端，写入版本、构建号、源码提交、下载仓库和公钥。脚本[校验两个架构的 nsh 运行时](../scripts/nsh.mjs)，打通用包，签名、公证并装订票据，再生成两份更新归档和签名清单。
 
-[发布脚本](../scripts/mac-publish.mjs)检查下载仓库和已有版本。新建草稿的标签为 `v<版本>-<完整源码提交>`，标签在公开仓库的默认分支上创建，不推送源码。只上传以下五个文件，逐一核对 [GitHub 返回的 SHA-256](https://docs.github.com/en/rest/releases/assets)，全部通过才发布并核对 Latest。
+[发布脚本](../scripts/mac-publish.mjs)检查下载仓库和已有版本。下载仓库的草稿使用带提交号的标签 `v<版本>-<完整源码提交>`，标签在公开仓库的默认分支上创建，不推送源码。只上传以下五个文件，逐一核对 [GitHub 返回的 SHA-256](https://docs.github.com/en/rest/releases/assets)，全部通过才发布并核对 Latest。
 
 - **首次安装**用 `Yuki-<版本>-universal.zip`。在下载仓库的 Releases → Latest 取包，核对来源、版本和签名。保存工作，退出旧应用，解压并将 Yuki.app 放到有写权限的应用目录，打开后核对「设置 → 更新」。不要从旧的 Dock 快捷方式误开另一份应用。
 - **后续升级**由应用读取 `https://github.com/<所有者>/<下载仓库>/releases/latest/download/latest.json` 和同目录的 `latest.json.sig`。清单指向固定标签下的两个 `Yuki-<版本>-macos-{aarch64,x86_64}.tar.gz`。应用按芯片选包。只在维护者发布新版后才会有应用更新。
