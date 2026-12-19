@@ -4,12 +4,12 @@
  *
  * Design rules:
  * - Single Y-scale, recessive grid/baseline, text in text tokens (never series colors).
- * - 2px surface gap between stacked segments; top data-end rounded via `corner(skin(), "sm")` and
+ * - Proportional stacked segments with a rounded top and the bottom
  *   anchored flat to the baseline.
  * - Hover tooltip on every day slot; click a day to drill down (click again to clear).
  */
 import { View } from "nsh";
-import { colors, Label, row } from "../../components";
+import { colors, focusRing, Label, row } from "../../components";
 import { hoverFade } from "../../components/motion";
 import { border, opacity, space, weight } from "../../components/tokens";
 import { corner, Skin } from "../../components/window-style";
@@ -27,11 +27,10 @@ import {
 import { HintBox } from "../../ui/hint-box";
 
 /** Chart geometry constants, all on the 4px design grid. */
-const chartPlotHeight = 144;
-const chartMinSegment = 4;
+const chartPlotHeight = 128;
+const axisWidth = 68;
 const chartMaxBarWidth = 28;
 const legendSwatchSize = 8;
-const unpricedPipSize = 4;
 
 interface StackSegment {
   readonly key: string;
@@ -137,12 +136,23 @@ function tooltipLinesOf(
   const lines = [
     title,
     `${uiText("usageExact", { count: exactTokens(totalTok, locale) })} · ${costText}`,
-    uiText("usageBreakdown", {
+    uiText("usageExactSplit", {
       input: exactTokens(point.input, locale),
       output: exactTokens(point.output, locale),
-      cache: exactTokens(point.cacheRead + point.cacheWrite, locale),
+      read: exactTokens(point.cacheRead, locale),
+      write: exactTokens(point.cacheWrite, locale),
     }),
   ];
+  if (point.providerCost > 0) {
+    lines.push(
+      [
+        uiText("usageCatalogCostLabel"),
+        formatUsd(point.catalogCost, { locale }),
+        uiText("usageProviderCostLabel"),
+        formatUsd(point.providerCost, { locale }),
+      ].join(" "),
+    );
+  }
   if (point.hitRate !== null) {
     lines.push(
       `${uiText("usageCacheHitRate")}: ${formatHitRateValue(point.hitRate)}`,
@@ -191,9 +201,15 @@ export function UsageDailyChart(props: {
         : []),
     ];
   };
-  const maxLabel = () => {
-    const m = maxVal();
-    if (m <= 0) return "—";
+  const fractions = () =>
+    maxVal() > 0
+      ? (props.metric === "tokens" && maxVal() < 2) ||
+        (props.metric === "cost" && maxVal() < 0.02)
+        ? [0, 1]
+        : [0, 0.5, 1]
+      : [0];
+  const tickLabel = (m: number) => {
+    if (m <= 0) return "0";
     return props.metric === "cost"
       ? formatUsd(m, { locale: formatLocale() })
       : tokens(m);
@@ -204,14 +220,9 @@ export function UsageDailyChart(props: {
     <View
       style={{
         gap: space[8],
-        padding: space[12],
-        borderWidth: 1,
-        borderColor: c().border,
-        borderRadius: corner(skin(), "lg"),
-        backgroundColor: c().canvas,
       }}
     >
-      {/* Header + scale ceiling + legend */}
+      {/* Series in stack order, from the baseline up */}
       <View
         style={{
           ...row,
@@ -228,8 +239,8 @@ export function UsageDailyChart(props: {
                 <View
                   style={{
                     width: legendSwatchSize,
-                    height: legendSwatchSize,
-                    borderRadius: corner(skin(), "sm"),
+                    height: space[4],
+                    borderRadius: space[1],
                     backgroundColor: item().color,
                   }}
                 />
@@ -240,161 +251,173 @@ export function UsageDailyChart(props: {
             )}
           </Each>
         </View>
-        <Label variant="caption" tone="faint" mono>
-          {maxLabel()}
-        </Label>
+        <If
+          when={
+            props.metric === "cost" && props.series.some((p) => p.unpriced > 0)
+          }
+        >
+          <Label variant="caption" tone="warningInk">
+            {"+ " + uiText("usageUnpricedShort")}
+          </Label>
+        </If>
       </View>
 
-      {/* Stacked bars plot anchored to baseline */}
-      <View
-        style={{
-          ...row,
-          height: chartPlotHeight,
-          alignItems: "flex-end",
-          gap: barGap(),
-          borderBottomWidth: 1,
-          borderColor: c().border,
-          paddingTop: space[8],
-        }}
-      >
-        <Each of={[...props.series]} key={(p) => p.day}>
-          {(point) => {
-            const segs = () =>
-              segmentsOf(point(), props.metric, props.includeCacheReads);
-            const total = () => metricValueOf(point(), props.metric);
-            const ceil = () => Math.max(maxVal(), 1e-9);
-            const dimmed = () =>
-              props.selectedDay !== null && props.selectedDay !== point().day;
-            const totalPx = () => {
-              const v = total();
-              if (v <= 0) return 0;
-              const usable = chartPlotHeight - space[16];
-              return Math.max(
-                chartMinSegment,
-                Math.round((v / ceil()) * usable),
-              );
-            };
-            // Render stacked segments from top to bottom inside a flex-end column so the
-            // bottommost segment sits flat on the baseline and the topmost gets top rounding.
-            const stacked = () => {
-              const list = segs();
-              const sum = list.reduce((acc, s) => acc + s.value, 0);
-              if (sum <= 0 || totalPx() <= 0) return [];
-              const gapTotal = Math.max(0, list.length - 1) * space[2];
-              const avail = Math.max(chartMinSegment, totalPx() - gapTotal);
-              const heights = list.map((s) =>
-                Math.max(space[2], Math.round((s.value / sum) * avail)),
-              );
-              // Reverse so index 0 renders at the top of the bar and last sits on baseline.
-              return list
-                .map((s, idx) => ({
-                  ...s,
-                  height: heights[idx]!,
-                  isTop: idx === list.length - 1,
-                }))
-                .reverse();
-            };
-            const showUnpricedPip = () =>
-              props.metric === "cost" && point().unpriced > 0;
-            return (
+      <View style={{ ...row, marginTop: space[8], height: chartPlotHeight }}>
+        <View style={{ width: axisWidth, height: "100%" }}>
+          <Each of={fractions()} key={String}>
+            {(fraction) => (
               <View
-                role="button"
-                accessibilityLabel={point().day}
-                accessibilityState={{ selected: point().selected }}
-                tooltip={
-                  <HintBox
-                    lines={tooltipLinesOf(point(), props.includeCacheReads)}
-                  />
-                }
-                onPress={() =>
-                  props.onSelectDay(point().selected ? null : point().day)
-                }
-                hoverStyle={{ backgroundColor: c().selectedSoft }}
                 style={{
-                  flex: 1,
-                  height: "100%",
-                  justifyContent: "flex-end",
-                  alignItems: "center",
-                  paddingHorizontal: space[1],
-                  backgroundColor: point().selected
-                    ? c().selected
-                    : "transparent",
-                  borderBottomWidth: point().selected ? border.thick : 0,
-                  borderBottomColor: point().selected ? c().ink : "transparent",
-                  opacity: dimmed() ? opacity.muted : 1,
-                  cursor: "pointer",
-                  ...hoverFade(),
+                  position: "absolute",
+                  bottom: fraction() * chartPlotHeight - space[8],
+                  right: space[8],
                 }}
               >
-                <If when={showUnpricedPip()}>
+                <Label variant="caption" tone="muted">
+                  {tickLabel(fraction() * maxVal())}
+                </Label>
+              </View>
+            )}
+          </Each>
+        </View>
+        <View style={{ flex: 1, height: "100%" }}>
+          <Each of={fractions()} key={String}>
+            {(fraction) => (
+              <View
+                style={{
+                  position: "absolute",
+                  bottom: fraction() * chartPlotHeight,
+                  width: "100%",
+                  height: border.hair,
+                  backgroundColor: c().border,
+                }}
+              />
+            )}
+          </Each>
+          <View style={{ ...row, height: "100%", gap: barGap() }}>
+            <Each of={[...props.series]} key={(p) => p.day}>
+              {(point, index) => {
+                const segs = () =>
+                  segmentsOf(point(), props.metric, props.includeCacheReads);
+                const total = () => metricValueOf(point(), props.metric);
+                const ceil = () => Math.max(maxVal(), 1e-9);
+                const dimmed = () =>
+                  props.selectedDay !== null &&
+                  props.selectedDay !== point().day;
+                const stacked = () => {
+                  const list = segs();
+                  const sum = list.reduce((acc, s) => acc + s.value, 0);
+                  if (sum <= 0 || total() <= 0) return [];
+                  const height = (total() / ceil()) * chartPlotHeight;
+                  return list
+                    .map((s) => ({ ...s, height: (s.value / sum) * height }))
+                    .reverse();
+                };
+                const note = () =>
+                  point().noData
+                    ? "—"
+                    : props.metric === "cost" && point().unpriced > 0
+                      ? point().cost === null
+                        ? "—"
+                        : "+"
+                      : "";
+                const first = () => props.series.length > 7 && index() === 0;
+                const last = () =>
+                  props.series.length > 7 &&
+                  index() === props.series.length - 1;
+                return (
                   <View
+                    role="button"
+                    accessibilityLabel={point().day}
+                    accessibilityDescription={tooltipLinesOf(
+                      point(),
+                      props.includeCacheReads,
+                    ).join(" · ")}
+                    focusVisibleStyle={focusRing(c(), "inset")}
+                    accessibilityState={{ selected: point().selected }}
+                    tooltip={
+                      <HintBox
+                        lines={tooltipLinesOf(point(), props.includeCacheReads)}
+                      />
+                    }
+                    onPress={() =>
+                      props.onSelectDay(point().selected ? null : point().day)
+                    }
+                    hoverStyle={{ backgroundColor: c().selectedSoft }}
                     style={{
-                      width: unpricedPipSize,
-                      height: unpricedPipSize,
-                      borderRadius: corner(skin(), "pill"),
-                      backgroundColor: c().warning,
-                      marginBottom: space[2],
+                      flex: 1,
+                      height: "100%",
+                      justifyContent: "flex-end",
+                      alignItems: "center",
+                      backgroundColor: point().selected
+                        ? c().selected
+                        : "transparent",
+                      opacity: dimmed() ? opacity.muted : 1,
+                      cursor: "pointer",
+                      ...hoverFade(),
                     }}
-                  />
-                </If>
-                <View
-                  style={{
-                    width: "100%",
-                    maxWidth: chartMaxBarWidth,
-                    gap: space[2],
-                    alignItems: "stretch",
-                  }}
-                >
-                  <Each of={stacked()} key={(s) => s.key}>
-                    {(seg) => (
+                  >
+                    <If when={note()}>
+                      <Label variant="caption" tone="mutedInk">
+                        {note()}
+                      </Label>
+                    </If>
+                    <View
+                      style={{
+                        width: "100%",
+                        maxWidth: chartMaxBarWidth,
+                        overflow: "hidden",
+                        borderTopLeftRadius: corner(skin(), "sm"),
+                        borderTopRightRadius: corner(skin(), "sm"),
+                      }}
+                    >
+                      <Each of={stacked()} key={(s) => s.key}>
+                        {(seg) => (
+                          <View
+                            style={{
+                              height: seg().height,
+                              backgroundColor: c()[seg().colorKey],
+                            }}
+                          />
+                        )}
+                      </Each>
+                    </View>
+                    <If when={ticks().has(index())}>
                       <View
                         style={{
-                          height: seg().height,
-                          backgroundColor: c()[seg().colorKey],
-                          borderTopLeftRadius: seg().isTop
-                            ? corner(skin(), "sm")
-                            : 0,
-                          borderTopRightRadius: seg().isTop
-                            ? corner(skin(), "sm")
-                            : 0,
+                          position: "absolute",
+                          top: chartPlotHeight + space[8],
+                          width: space[48],
+                          left: first() ? 0 : undefined,
+                          right: last() ? 0 : undefined,
                         }}
-                      />
-                    )}
-                  </Each>
-                </View>
-              </View>
-            );
-          }}
-        </Each>
+                      >
+                        <Label
+                          variant="caption"
+                          tone={point().selected ? "ink" : "muted"}
+                          weight={
+                            point().selected ? weight.strong : weight.regular
+                          }
+                          style={{
+                            textAlign: first()
+                              ? "left"
+                              : last()
+                                ? "right"
+                                : "center",
+                          }}
+                        >
+                          {shortDayLabel(point().day)}
+                        </Label>
+                      </View>
+                    </If>
+                  </View>
+                );
+              }}
+            </Each>
+          </View>
+        </View>
       </View>
-
-      {/* Sparse X-axis tick row */}
-      <View
-        style={{
-          ...row,
-          justifyContent: "space-between",
-          alignItems: "center",
-          gap: space[4],
-        }}
-      >
-        <Each
-          of={props.series
-            .map((p, index) => ({ day: p.day, index, selected: p.selected }))
-            .filter((entry) => ticks().has(entry.index))}
-          key={(entry) => entry.day}
-        >
-          {(entry) => (
-            <Label
-              variant="caption"
-              tone={entry().selected ? "ink" : "faint"}
-              weight={entry().selected ? weight.strong : weight.regular}
-              mono
-            >
-              {shortDayLabel(entry().day)}
-            </Label>
-          )}
-        </Each>
-      </View>
+      <View style={{ height: space[20] }} />
     </View>
   );
 }

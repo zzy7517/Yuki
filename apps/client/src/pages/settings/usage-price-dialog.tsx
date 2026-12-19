@@ -3,7 +3,7 @@
  */
 import type { CustomModelPrice } from "@eta/client-contracts";
 import { effect, signal, View } from "nsh";
-import { Button, Field, Modal, row } from "../../components";
+import { Button, Field, Modal, row, SmoothScroll } from "../../components";
 import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
@@ -134,10 +134,15 @@ export function UsagePriceDialog(props: {
           width={dialogWidth.md}
           phone={props.phone}
           sheet={props.phone}
+          modalFocus
+          overPhoneNavigation
           dismissible={!busy()}
           onClose={props.onClose}
         >
-          <View style={{ padding: space[16], gap: space[12] }}>
+          <SmoothScroll
+            style={{ flexShrink: 1 }}
+            contentStyle={{ padding: space[16], gap: space[12] }}
+          >
             <If when={error()}>
               {(msg) => <Callout tone="danger" title={msg()} />}
             </If>
@@ -281,7 +286,7 @@ export function UsagePriceDialog(props: {
                 />
               </View>
             </View>
-          </View>
+          </SmoothScroll>
         </Modal>
       )}
     </If>

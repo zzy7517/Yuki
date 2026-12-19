@@ -20,7 +20,7 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { colors, grow, row, SmoothScroll } from "../components";
+import { colors, focusRing, grow, row, SmoothScroll } from "../components";
 import { touchSlop } from "../components/menu";
 import { logoSource } from "../components/model-logos";
 import { runtimeLogo } from "../components/runtime-logos";
@@ -50,8 +50,9 @@ const names = {
 };
 const hour = 3600000;
 const timeoutMs = 40000;
-const fullWidth = 1100;
-const detailsHeight = 388;
+const fullWidth = 880;
+const valueWidth = 56;
+const resetWidth = 104;
 const unknown = "--";
 
 function duration(w: SubscriptionWindow) {
@@ -104,29 +105,31 @@ function problem(reading: SubscriptionReading) {
       return uiText(reading.status === "error" ? "subFailed" : "subNoData");
   }
 }
+function windowName(
+  source: SubscriptionSource,
+  pool: SubscriptionPool,
+  w: SubscriptionWindow,
+) {
+  if (source === "cursor") return uiText("subBilling");
+  return pool.scope === "unknown" ? w.label : duration(w);
+}
+
 function summary(reading: SubscriptionReading, now: number) {
-  // The compact meter shows the most consumed window, never a sum across pools.
   let peak: number | undefined;
-  const groups = reading.pools.map((pool) => {
-    const windows = pool.windows.map((w) => {
+  let label = "";
+  for (const pool of reading.pools) {
+    for (const w of pool.windows) {
       const used = value(w, now);
-      if (used !== undefined && (peak === undefined || used > peak))
-        peak = used;
-      return [
-        percentage(used),
-        reading.source === "cursor"
-          ? ""
-          : pool.scope === "unknown"
-            ? w.label
-            : duration(w),
-      ]
+      if (used === undefined || (peak !== undefined && used <= peak)) continue;
+      peak = used;
+      label = [poolName(pool), windowName(reading.source, pool, w)]
         .filter(Boolean)
         .join(" ");
-    });
-    return [poolName(pool), windows.join(" · ")].filter(Boolean).join(" ");
-  });
-  return { peak, text: groups.join("  |  ") || unknown };
+    }
+  }
+  return { peak, label };
 }
+
 function Mark(props: { source: SubscriptionSource }) {
   const c = colors();
   return (
@@ -142,6 +145,7 @@ function Segment(props: {
   reading: SubscriptionReading;
   now: number;
   compact: boolean;
+  phone: boolean;
   open: () => void;
 }) {
   const c = colors();
@@ -149,7 +153,12 @@ function Segment(props: {
   const title = () =>
     [
       names[props.reading.source],
-      data().text,
+      data().label,
+      percentage(data().peak),
+      props.reading.pools.length > 0 &&
+      subscriptionIsStale(props.reading, props.now)
+        ? uiText("subStale")
+        : "",
       props.reading.status === "ok" ? "" : problem(props.reading),
     ]
       .filter(Boolean)
@@ -174,21 +183,48 @@ function Segment(props: {
       style={{
         ...row,
         flexShrink: 0,
-        height: control.md,
+        height: props.phone ? control.touch : control.md,
         gap: space[4],
-        paddingHorizontal: props.compact ? space[4] : space[8],
+        paddingHorizontal: props.compact ? space[4] : space[12],
         cursor: "pointer",
       }}
     >
       <Mark source={props.reading.source} />
-      <If when={!props.compact && data().peak !== undefined}>
-        <View style={{ width: space[48], marginHorizontal: space[4] }}>
-          <Meter value={data().peak ?? 0} max={1} tone="muted" />
-        </View>
-      </If>
-      <Label variant="small" lines={1} tone="mutedInk">
-        {props.compact ? percentage(data().peak) : data().text}
-      </Label>
+      <View
+        style={{
+          flexDirection: props.phone ? "column" : "row",
+          alignItems: "center",
+          gap: props.phone ? 0 : space[8],
+        }}
+      >
+        <If when={data().label}>
+          <Label
+            variant="caption"
+            lines={1}
+            tone="mutedInk"
+            style={{ maxWidth: props.phone ? resetWidth : resetWidth * 2 }}
+          >
+            {data().label}
+          </Label>
+        </If>
+        <If when={!props.compact && data().peak !== undefined}>
+          <View style={{ width: space[40] }}>
+            <Meter
+              linear
+              value={data().peak ?? 0}
+              max={1}
+              tone={data().peak === 1 ? "warningInk" : "mutedInk"}
+            />
+          </View>
+        </If>
+        <Label
+          variant="small"
+          weight={weight.medium}
+          tone={data().peak === undefined ? "muted" : "ink"}
+        >
+          {percentage(data().peak)}
+        </Label>
+      </View>
       <If
         when={
           props.reading.status === "error" ||
@@ -201,6 +237,98 @@ function Segment(props: {
   );
 }
 
+function shortReset(at: number, now: number) {
+  const date = new Date(at);
+  const day =
+    date.toDateString() === new Date(now).toDateString()
+      ? uiText("usageToday")
+      : [date.getMonth() + 1, date.getDate()].join("/");
+  return (
+    day +
+    " " +
+    [date.getHours(), date.getMinutes()]
+      .map((n) => String(n).padStart(2, "0"))
+      .join(":")
+  );
+}
+
+function WindowRow(props: {
+  label: string;
+  window: SubscriptionWindow;
+  now: number;
+}) {
+  const c = colors();
+  const expanded = signal(false);
+  const used = () => value(props.window, props.now);
+  const at = () => props.window.resetsAt;
+  const reset = () => {
+    const time = at();
+    if (time === undefined) return unknown;
+    return time <= props.now
+      ? uiText("subExpired")
+      : shortReset(time, props.now);
+  };
+  const full = () =>
+    at() === undefined
+      ? ""
+      : uiText("subReset", { time: localTime(new Date(at()!).toISOString()) });
+  return (
+    <View
+      role={at() === undefined ? undefined : "button"}
+      accessibilityLabel={[props.label, percentage(used()), reset(), full()]
+        .filter(Boolean)
+        .join(" · ")}
+      accessibilityState={{ expanded: expanded() }}
+      tooltip={hint(full(), c)}
+      onPress={at() === undefined ? undefined : () => expanded.set(!expanded())}
+      focusVisibleStyle={focusRing(c(), "inset")}
+      hoverStyle={
+        at() === undefined ? undefined : { backgroundColor: c().selectedSoft }
+      }
+      style={{ cursor: at() === undefined ? "default" : "pointer" }}
+    >
+      <View style={{ ...row, gap: space[4], minHeight: control.lg }}>
+        <Label variant="caption" tone="mutedInk" style={{ width: space[64] }}>
+          {props.label}
+        </Label>
+        <View style={grow}>
+          <If when={used() !== undefined}>
+            <Meter
+              linear
+              value={used() ?? 0}
+              max={1}
+              tone={used() === 1 ? "warningInk" : "chartInput"}
+            />
+          </If>
+        </View>
+        <Label
+          variant="small"
+          weight={weight.medium}
+          style={{ width: valueWidth, textAlign: "right" }}
+        >
+          {percentage(used())}
+        </Label>
+        <Label
+          variant="caption"
+          tone="mutedInk"
+          style={{ width: resetWidth, textAlign: "right" }}
+        >
+          {reset()}
+        </Label>
+      </View>
+      <If when={expanded() && full()}>
+        <Label
+          variant="caption"
+          tone="mutedInk"
+          style={{ textAlign: "right", paddingBottom: space[4] }}
+        >
+          {full()}
+        </Label>
+      </If>
+    </View>
+  );
+}
+
 function Details(props: { reading: SubscriptionReading; now: number }) {
   const c = colors();
   const reading = () => props.reading;
@@ -208,7 +336,9 @@ function Details(props: { reading: SubscriptionReading; now: number }) {
   const stamp = () =>
     [
       reading().viaMagpie ? "Magpie" : "",
-      subscriptionIsStale(reading(), props.now) || reading().status === "error"
+      reading().pools.length > 0 &&
+      (subscriptionIsStale(reading(), props.now) ||
+        reading().status === "error")
         ? uiText("subStale")
         : "",
       sample()
@@ -224,65 +354,71 @@ function Details(props: { reading: SubscriptionReading; now: number }) {
       style={{
         padding: space[16],
         gap: space[8],
-        borderBottomWidth: border.hair,
-        borderColor: c().border,
       }}
     >
       <View style={{ ...row, gap: space[8] }}>
         <Mark source={reading().source} />
-        <Label weight={weight.strong}>{names[reading().source]}</Label>
-      </View>
-      <If when={stamp()}>
-        <Label variant="caption" tone="muted">
-          {stamp()}
+        <Label weight={weight.strong} style={grow}>
+          {names[reading().source]}
         </Label>
-      </If>
-      <If when={reading().status !== "ok"}>
-        <Label variant="small" tone="muted">
+        <If when={reading().pools.length > 0}>
+          <Label
+            variant="caption"
+            tone="muted"
+            style={{ width: valueWidth, textAlign: "right" }}
+          >
+            {uiText("subUsed")}
+          </Label>
+          <Label
+            variant="caption"
+            tone="muted"
+            style={{ width: resetWidth, textAlign: "right" }}
+          >
+            {uiText("subResets")}
+          </Label>
+        </If>
+      </View>
+      <If when={reading().status !== "ok" || !reading().pools.length}>
+        <Label variant="small" tone="mutedInk">
           {problem(reading())}
         </Label>
       </If>
       <Each of={reading().pools} key={(pool) => pool.id}>
         {(pool) => (
-          <View style={{ gap: space[8] }}>
+          <View
+            style={{
+              borderTopWidth: border.hair,
+              borderColor: c().border,
+              paddingTop: space[8],
+            }}
+          >
+            <If when={poolName(pool())}>
+              <Label variant="small" weight={weight.medium}>
+                {poolName(pool())}
+              </Label>
+            </If>
+            <If when={!pool().windows.length}>
+              <Label variant="small" tone="muted">
+                {uiText("subNoData")}
+              </Label>
+            </If>
             <Each of={pool().windows} key={(w) => w.id}>
               {(w) => (
-                <View style={{ gap: space[4] }}>
-                  <View style={{ ...row, gap: space[8] }}>
-                    <Label variant="small" style={grow}>
-                      {[
-                        poolName(pool()),
-                        reading().source === "cursor"
-                          ? uiText("subBilling")
-                          : pool().scope === "unknown"
-                            ? w().label
-                            : duration(w()),
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </Label>
-                    <Label variant="small" weight={weight.medium}>
-                      {percentage(value(w(), props.now))}
-                    </Label>
-                  </View>
-                  <If when={value(w(), props.now) !== undefined}>
-                    <Meter value={w().usedRatio} max={1} tone="muted" />
-                    <If when={w().resetsAt}>
-                      {(at) => (
-                        <Label variant="caption" tone="muted">
-                          {uiText("subReset", {
-                            time: localTime(new Date(at()).toISOString()),
-                          })}
-                        </Label>
-                      )}
-                    </If>
-                  </If>
-                </View>
+                <WindowRow
+                  window={w()}
+                  now={props.now}
+                  label={windowName(reading().source, pool(), w())}
+                />
               )}
             </Each>
           </View>
         )}
       </Each>
+      <If when={stamp()}>
+        <Label variant="caption" tone="muted">
+          {stamp()}
+        </Label>
+      </If>
     </View>
   );
 }
@@ -358,6 +494,9 @@ export function SubscriptionBar(props: {
     }
   }
   const active = computed(() => (online() ? machine()?.id : undefined));
+  cleanup(() => {
+    generation++;
+  });
   effect(() => {
     const id = active();
     generation++;
@@ -373,11 +512,28 @@ export function SubscriptionBar(props: {
   });
   // A completed login discards the previous account's sample on the host.
   // Request the newly idle source even if the machine itself didn't change.
-  const idle = computed(
-    () => current()?.readings.some((r) => r.status === "idle") ?? false,
-  );
+  let previous: SubscriptionMachine | undefined;
   effect(() => {
-    if (idle()) untracked(() => void refresh(false));
+    const next = current();
+    const old = previous;
+    previous = next;
+    if (!old || old.machineId !== next?.machineId || !active()) return;
+    if (
+      next.readings.some(
+        (r) =>
+          r.status === "idle" &&
+          old.readings.some(
+            (prev) => prev.source === r.source && prev.status !== "idle",
+          ),
+      )
+    ) {
+      // Invalidate the old account's in-flight UI state too. Only the host
+      // subscription publishes readings, never a late RPC return value.
+      generation++;
+      busy.set(false);
+      failed.set(false);
+      untracked(() => void refresh(false));
+    }
   });
   const status = () =>
     !online()
@@ -385,6 +541,21 @@ export function SubscriptionBar(props: {
       : failed()
         ? uiText("subFailed")
         : uiText("subUsed");
+  const refreshButton = () => (
+    <Button
+      label={uiText("subRefresh")}
+      tooltip={uiText("subRefresh")}
+      iconOnly
+      icon="refresh"
+      tone="ghost"
+      labelTone="muted"
+      size={control.md}
+      busy={busy()}
+      spinIcon
+      disabled={!online()}
+      onPress={() => void refresh(true)}
+    />
+  );
   return (
     <>
       <If when={!props.hidden}>
@@ -402,7 +573,7 @@ export function SubscriptionBar(props: {
           }}
         >
           <Label variant="small" tone="muted" lines={1}>
-            {status()}
+            {online() && !failed() && !compact() ? uiText("subPeak") : status()}
           </Label>
           <If when={machine()?.kind === "ssh"}>
             <Label
@@ -417,7 +588,11 @@ export function SubscriptionBar(props: {
           <Scroll
             horizontal
             scrollbar={false}
-            style={{ flexShrink: 1, minWidth: 0, height: control.md }}
+            style={{
+              flexShrink: 1,
+              minWidth: 0,
+              height: props.phone ? control.touch : control.md,
+            }}
           >
             <View style={row}>
               <Each of={readings()} key={(r) => r.source}>
@@ -425,6 +600,7 @@ export function SubscriptionBar(props: {
                   <Segment
                     reading={r()}
                     compact={compact()}
+                    phone={props.phone}
                     now={now()}
                     open={() => selected.set(r().source)}
                   />
@@ -432,19 +608,7 @@ export function SubscriptionBar(props: {
               </Each>
             </View>
           </Scroll>
-          <Button
-            label={uiText("subRefresh")}
-            tooltip={uiText("subRefresh")}
-            iconOnly
-            icon="refresh"
-            tone="ghost"
-            labelTone="muted"
-            size={control.md}
-            busy={busy()}
-            spinIcon
-            disabled={!online()}
-            onPress={() => void refresh(true)}
-          />
+          {refreshButton()}
         </View>
       </If>
       <If when={selected()}>
@@ -453,10 +617,13 @@ export function SubscriptionBar(props: {
             phone={props.phone}
             title={uiText("subTitle")}
             subtitle={[machine()?.name, status()].join(" · ")}
-            height={detailsHeight}
+            headerActions={refreshButton()}
+            modalFocus
             onClose={() => selected.set(null)}
           >
-            <SmoothScroll style={grow}>
+            <SmoothScroll
+              style={{ flexShrink: 1, maxHeight: windowSize().height * 0.72 }}
+            >
               <Each
                 of={readings().filter((r) => r.source === source())}
                 key={(r) => r.source}

@@ -23,17 +23,16 @@ import type {
 import { computed, effect, signal, View } from "nsh";
 import {
   Button,
-  focusRing,
   colors,
   grow,
   Label,
   row,
   SmoothScroll,
 } from "../../components";
-import { hoverFade } from "../../components/motion";
+import { UsageRanking } from "./usage-ranking";
 import { ToggleSwitch } from "../../components/toggle-switch";
 import { control, space, weight } from "../../components/tokens";
-import { corner, Skin } from "../../components/window-style";
+
 import { formatLocale, uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import {
@@ -56,15 +55,18 @@ import {
   type UsageMetricKey,
   type UsageRangeKey,
 } from "../../usage";
-import { KpiCard, Meter } from "../../ui";
+import { KpiCard } from "../../ui";
 import { MagpieSetting } from "../../app/subscription-bar";
 import { UsageDailyChart } from "./usage-chart";
 import { type CustomPriceDraft, UsagePriceDialog } from "./usage-price-dialog";
 
+const dashboardWidth = 1000;
+
 export function UsageSettings(props: { phone?: boolean } = {}) {
   const host = useHost();
   const c = colors();
-  const skin = Skin();
+  const room = signal(0);
+  const narrow = () => room() < 680;
   const phone = () => props.phone === true;
 
   const range = signal<UsageRangeKey>("7d");
@@ -109,6 +111,13 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
       now: Date.now(),
     }),
   );
+
+  const emptyMessage = () => {
+    const state = host.state();
+    if (state.status !== "open") return uiText("problemOffline");
+    if (state.missing.usage) return uiText("usageUnavailable");
+    return uiText(state.targets.usage ? "usageEmptyAll" : "usageLoading");
+  };
 
   const agentName = (agentId: string | null): string => {
     if (agentId === null) return uiText("usageNoAgent");
@@ -238,23 +247,6 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
     return `${formatDelta(change)} ${suffix}`;
   };
 
-  const maxAgentValue = computed(() =>
-    Math.max(
-      0,
-      ...dashboard().agents.map((a) =>
-        metric() === "cost" ? (a.cost ?? 0) : a.displayTokens,
-      ),
-    ),
-  );
-  const maxProviderValue = computed(() =>
-    Math.max(
-      0,
-      ...dashboard().providers.map((p) =>
-        metric() === "cost" ? (p.cost ?? 0) : p.displayTokens,
-      ),
-    ),
-  );
-
   const activeModelLabel = (): string => {
     const key = filter().modelKey;
     if (key === undefined) return "";
@@ -284,647 +276,450 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
       : dashboard().allUnpricedModels;
 
   return (
-    <SmoothScroll style={grow}>
-      <If when={host.can("subscription.setMagpie")}>
-        <MagpieSetting />
-      </If>
-      <View style={{ padding: space[16], gap: space[16] }}>
-        {/* Header + catalog actions */}
+    <>
+      <SmoothScroll style={grow}>
         <View
+          onLayout={({ bounds }) => room.set(bounds.size.width)}
           style={{
-            ...row,
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: space[8],
-            flexWrap: "wrap",
+            width: "100%",
+            maxWidth: dashboardWidth,
+            alignSelf: "center",
+            padding: space[16],
+            gap: space[20],
           }}
         >
-          <View style={{ gap: space[2], flex: 1, minWidth: 0 }}>
-            <Label variant="subtitle" weight={weight.strong}>
-              {uiText("usageTitle")}
+          <View style={{ ...row, gap: space[12], flexWrap: "wrap" }}>
+            <Label variant="title" weight={weight.strong}>
+              {uiText("usageOverview")}
             </Label>
-            <If when={catalogCaption() !== ""}>
-              <Label variant="caption" tone="muted">
-                {catalogCaption()}
-              </Label>
-            </If>
-          </View>
-          <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
-            <Button
-              label={uiText("usageAddCustomPrice")}
-              tone="ghost"
-              size={control.md}
-              onPress={() => priceDraft.set({ provider: "", model: "" })}
-            />
-            <Button
-              label={
-                refreshing()
-                  ? uiText("usageRefreshingPricing")
-                  : uiText("usageRefreshPricing")
-              }
-              tone="plain"
-              size={control.md}
-              busy={refreshing()}
-              onPress={() => void onRefreshPricing()}
-            />
-          </View>
-        </View>
-
-        {/* Unified filter/view control bar: range + metric + cache-reads toggle */}
-        <View
-          style={{
-            ...row,
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: space[8],
-            rowGap: space[8],
-            flexWrap: "wrap",
-          }}
-        >
-          <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
-            <Segmented
-              options={rangeOptions()}
-              value={range()}
-              height={control.md}
-              onChange={(next) => {
-                range.set(next);
-                selectedDay.set(null);
-              }}
-            />
-            <Segmented
-              options={metricOptions()}
-              value={metric()}
-              height={control.md}
-              onChange={metric.set}
-            />
-          </View>
-          <View style={{ ...row, gap: space[8] }}>
             <Label variant="small" tone="mutedInk">
-              {uiText("usageIncludeCacheReads")}
+              {[dashboard().rangeDays[0], dashboard().rangeDays.at(-1)]
+                .filter((d, i, a) => d && a.indexOf(d) === i)
+                .join(" – ")}
             </Label>
-            <ToggleSwitch
-              compact
-              label={uiText("usageIncludeCacheReads")}
-              checked={includeCacheReads()}
-              onChange={includeCacheReads.set}
-            />
           </View>
-        </View>
-
-        <FilterBar
-          items={activeFilters()}
-          clear={clearAllFilters}
-          clearLabel={uiText("usageClearFilters")}
-        />
-
-        {/* Empty state when the host has recorded nothing yet */}
-        <If
-          when={dashboard().hasAnyData}
-          else={
-            <View style={{ paddingVertical: space[32] }}>
-              <Empty title={uiText("usageEmptyAll")} width="narrow" />
-            </View>
-          }
-        >
-          <>
-            {/* KPI 2x2 grid: Tokens, Cost, Cache Hit Rate, Cache Saved */}
-            <View style={{ gap: space[8] }}>
-              <View style={{ ...row, gap: space[8], alignItems: "stretch" }}>
-                <KpiCard
-                  label={uiText("usageTokensMetric")}
-                  value={
-                    dashboard().summary.noData
-                      ? "—"
-                      : tokens(dashboard().summary.displayTokens)
-                  }
-                  sub={
-                    dashboard().summary.noData
-                      ? uiText("usageEmpty")
-                      : uiText("usageRequests", {
-                          count: String(dashboard().summary.requests),
-                        })
-                  }
-                  delta={deltaLabel(dashboard().comparison.tokenChange)}
-                  hint={
-                    dashboard().summary.requests > 0
-                      ? [
-                          uiText("usageExact", {
-                            count: exactTokens(
-                              dashboard().summary.displayTokens,
-                              locale(),
-                            ),
-                          }),
-                          uiText("usageBreakdown", {
-                            input: exactTokens(
-                              dashboard().summary.input,
-                              locale(),
-                            ),
-                            output: exactTokens(
-                              dashboard().summary.output,
-                              locale(),
-                            ),
-                            cache: exactTokens(
-                              dashboard().summary.cacheRead +
-                                dashboard().summary.cacheWrite,
-                              locale(),
-                            ),
-                          }),
-                        ]
-                      : undefined
-                  }
-                />
-                <KpiCard
-                  label={uiText("usageCost")}
-                  value={
-                    dashboard().summary.noData
-                      ? "—"
-                      : formatCost(
-                          dashboard().summary.cost,
-                          dashboard().summary.unpriced,
-                          locale(),
-                        )
-                  }
-                  sub={
-                    dashboard().summary.unpriced > 0
-                      ? uiText("usageUnpricedCount", {
-                          count: String(dashboard().summary.unpriced),
-                        })
-                      : dashboard().summary.providerCost > 0
-                        ? `${uiText("usageProviderCostLabel")} ${formatUsd(dashboard().summary.providerCost, { locale: locale() })}`
-                        : uiText("usageRequests", {
-                            count: String(dashboard().summary.requests),
-                          })
-                  }
-                  delta={deltaLabel(dashboard().comparison.costChange)}
-                  hint={
-                    dashboard().summary.unpriced > 0
-                      ? [
-                          uiText("usagePartialCostNote", {
-                            count: String(dashboard().summary.unpriced),
-                            tokens: tokens(dashboard().summary.unpricedTokens),
-                          }),
-                        ]
-                      : undefined
-                  }
-                />
-              </View>
-              <View style={{ ...row, gap: space[8], alignItems: "stretch" }}>
-                <KpiCard
-                  label={uiText("usageCacheHitRate")}
-                  value={formatHitRateValue(dashboard().summary.hitRate)}
-                  sub={
-                    dashboard().summary.cacheReportedPrompt > 0
-                      ? `${tokens(dashboard().summary.cacheReportedRead)} / ${tokens(dashboard().summary.cacheReportedPrompt)}`
-                      : uiText("usageNoDataShort")
-                  }
-                />
-                <KpiCard
-                  label={uiText("usageCacheSavings")}
-                  value={formatUsd(dashboard().summary.cacheSavings, {
-                    locale: locale(),
-                  })}
-                  sub={
-                    dashboard().summary.cacheRead > 0
-                      ? `${uiText("usageCacheRead")} ${tokens(dashboard().summary.cacheRead)}`
-                      : uiText("usageNoDataShort")
-                  }
-                  hint={[uiText("usageCacheSavingsHint")]}
-                />
-              </View>
-            </View>
-
-            {/* Unpriced models warning + quick custom price entry */}
-            <If when={unpricedBannerRows().length > 0}>
-              <View
-                style={{
-                  gap: space[8],
-                  padding: space[12],
-                  borderWidth: 1,
-                  borderColor: c().warningLine,
-                  borderRadius: corner(skin(), "lg"),
-                  backgroundColor: c().warningFill,
+          <View
+            style={{
+              ...row,
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: space[8],
+              rowGap: space[8],
+              flexWrap: "wrap",
+            }}
+          >
+            <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
+              <Segmented
+                options={rangeOptions()}
+                value={range()}
+                height={control.lg}
+                boldActive
+                onChange={(next) => {
+                  range.set(next);
+                  selectedDay.set(null);
                 }}
-              >
-                <Callout
-                  tone="warning"
-                  icon="warningFill"
-                  inline
-                  title={uiText("usageUnpricedBannerTitle", {
-                    count: String(unpricedBannerRows().length),
-                  })}
-                  description={uiText("usageUnpricedBannerBody")}
-                  style={{ paddingHorizontal: 0, paddingVertical: 0 }}
-                />
-                <View style={{ gap: space[4] }}>
-                  <Each of={[...unpricedBannerRows()]} key={(m) => m.key}>
-                    {(item) => (
-                      <View
-                        style={{
-                          ...row,
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          gap: space[8],
-                        }}
-                      >
-                        <View style={{ flex: 1, minWidth: 0 }}>
-                          <Label variant="small" mono lines={1}>
-                            {item().model}
-                          </Label>
-                          <Label variant="caption" tone="muted" lines={1}>
-                            {`${item().provider} · ${tokens(item().tokens)} · ${uiText("usageUnpricedCount", { count: String(item().unpriced) })}`}
-                          </Label>
-                        </View>
-                        <Button
-                          label={uiText("usageSetPrice")}
-                          tone="plain"
-                          size={control.sm}
-                          onPress={() =>
-                            priceDraft.set({
-                              provider: item().provider,
-                              model: item().model,
-                              existing: findCustomPrice(
-                                item().provider,
-                                item().model,
-                              ),
-                            })
-                          }
-                        />
-                      </View>
-                    )}
-                  </Each>
-                </View>
-              </View>
-            </If>
-
-            {/* Daily stacked trend chart */}
-            <View style={{ gap: space[8] }}>
-              <View
-                style={{
-                  ...row,
-                  justifyContent: "space-between",
-                  alignItems: "baseline",
-                  gap: space[8],
-                }}
-              >
-                <Label variant="small" weight={weight.strong} tone="mutedInk">
-                  {uiText("usageDaily")}
-                </Label>
-                <Label variant="caption" tone="muted">
-                  {uiText("usageDailyHint")}
-                </Label>
-              </View>
-              <UsageDailyChart
-                series={dashboard().dailySeries}
-                metric={metric()}
-                includeCacheReads={includeCacheReads()}
-                selectedDay={dashboard().activeDay}
-                phone={phone()}
-                onSelectDay={selectedDay.set}
+              />
+              <Segmented
+                options={metricOptions()}
+                value={metric()}
+                height={control.lg}
+                boldActive
+                onChange={metric.set}
               />
             </View>
-
-            {/* Linked By agent */}
-            <If when={dashboard().agents.length > 0}>
-              <View style={{ gap: space[8] }}>
-                <Label variant="small" weight={weight.strong} tone="mutedInk">
-                  {uiText("usageByAgent")}
-                </Label>
-                <View style={{ gap: space[4] }}>
-                  <Each
-                    of={[...dashboard().agents]}
-                    key={(a) => a.agentId ?? "__none__"}
-                  >
-                    {(a) => {
-                      const active = () => filter().agentId === a().agentId;
-                      const val = () =>
-                        metric() === "cost"
-                          ? (a().cost ?? 0)
-                          : a().displayTokens;
-
-                      const detail = () => {
-                        const parts = [
-                          tokens(a().displayTokens),
-                          formatCost(a().cost, a().unpriced, locale()),
-                        ];
-                        if (a().hitRate !== null) {
-                          parts.push(
-                            uiText("usageCacheHitShort", {
-                              rate: formatHitRateValue(a().hitRate),
-                            }),
-                          );
-                        }
-                        return parts.join(" · ");
-                      };
-                      return (
-                        <View
-                          role="button"
-                          focusVisibleStyle={focusRing(c(), "inset")}
-                          accessibilityLabel={agentName(a().agentId)}
-                          accessibilityDescription={detail()}
-                          accessibilityState={{ selected: active() }}
-                          onPress={() => toggleAgentFilter(a().agentId)}
-                          hoverStyle={{ backgroundColor: c().selectedSoft }}
-                          style={{
-                            gap: space[4],
-                            paddingHorizontal: space[8],
-                            paddingVertical: space[8],
-                            backgroundColor: active()
-                              ? c().selected
-                              : "transparent",
-                            borderBottomWidth: 1,
-                            borderColor: c().border,
-                            cursor: "pointer",
-                            ...hoverFade(),
-                          }}
-                        >
-                          <View
-                            style={{
-                              ...row,
-                              justifyContent: "space-between",
-                              gap: space[8],
-                            }}
-                          >
-                            <Label
-                              variant="small"
-                              weight={active() ? weight.strong : weight.medium}
-                              lines={1}
-                              style={{ flex: 1, minWidth: 0 }}
-                            >
-                              {agentName(a().agentId)}
-                            </Label>
-                            <Label variant="caption" tone="muted" mono>
-                              {detail()}
-                            </Label>
-                          </View>
-                          <Meter
-                            value={val()}
-                            max={maxAgentValue()}
-                            tone="chartInput"
-                          />
-                        </View>
-                      );
-                    }}
-                  </Each>
-                </View>
-              </View>
-            </If>
-
-            {/* Linked By model */}
-            <If when={dashboard().models.length > 0}>
-              <View style={{ gap: space[8] }}>
-                <Label variant="small" weight={weight.strong} tone="mutedInk">
-                  {uiText("usageByModel")}
-                </Label>
-                <View>
-                  <Each of={[...dashboard().models]} key={(m) => m.key}>
-                    {(m) => {
-                      const active = () => filter().modelKey === m().key;
-                      const custom = () =>
-                        findCustomPrice(m().provider, m().model);
-                      const subLine = () => {
-                        const parts = [
-                          m().provider,
-                          uiText("usageRequests", {
-                            count: String(m().requests),
-                          }),
-                        ];
-                        if (m().hitRate !== null) {
-                          parts.push(
-                            uiText("usageCacheHitShort", {
-                              rate: formatHitRateValue(m().hitRate),
-                            }),
-                          );
-                        }
-                        if (m().unpriced > 0) {
-                          parts.push(
-                            uiText("usageUnpricedCount", {
-                              count: String(m().unpriced),
-                            }),
-                          );
-                        }
-                        return parts.join(" · ");
-                      };
-                      return (
-                        <View
-                          style={{
-                            ...row,
-                            justifyContent: "space-between",
-                            alignItems: "center",
-                            gap: space[8],
-                            paddingHorizontal: space[8],
-                            paddingVertical: space[8],
-                            backgroundColor: active()
-                              ? c().selected
-                              : "transparent",
-                            borderBottomWidth: 1,
-                            borderColor: c().border,
-                          }}
-                        >
-                          <View
-                            role="button"
-                            focusVisibleStyle={focusRing(c(), "inset")}
-                            accessibilityLabel={m().model}
-                            accessibilityState={{ selected: active() }}
-                            onPress={() =>
-                              toggleModelFilter(m().provider, m().model)
-                            }
-                            style={{
-                              flex: 1,
-                              minWidth: 0,
-                              gap: space[2],
-                              cursor: "pointer",
-                            }}
-                          >
-                            <Label
-                              variant="small"
-                              weight={active() ? weight.strong : weight.medium}
-                              mono
-                              lines={1}
-                            >
-                              {m().model}
-                            </Label>
-                            <Label variant="caption" tone="muted" lines={1}>
-                              {subLine()}
-                            </Label>
-                          </View>
-                          <View
-                            style={{
-                              ...row,
-                              gap: space[8],
-                              alignItems: "center",
-                              flexShrink: 0,
-                            }}
-                          >
-                            <Label variant="caption" tone="mutedInk" mono>
-                              {`${tokens(m().displayTokens)} · ${formatCost(m().cost, m().unpriced, locale())}`}
-                            </Label>
-                            <Button
-                              label={
-                                custom() !== undefined
-                                  ? uiText("usageEditPrice")
-                                  : uiText("usageSetPrice")
-                              }
-                              tone="ghost"
-                              size={control.sm}
-                              onPress={() =>
-                                priceDraft.set({
-                                  provider: m().provider,
-                                  model: m().model,
-                                  existing: custom(),
-                                })
-                              }
-                            />
-                          </View>
-                        </View>
-                      );
-                    }}
-                  </Each>
-                </View>
-              </View>
-            </If>
-
-            {/* Linked By provider */}
-            <If when={dashboard().providers.length > 0}>
-              <View style={{ gap: space[8] }}>
-                <Label variant="small" weight={weight.strong} tone="mutedInk">
-                  {uiText("usageByProvider")}
-                </Label>
-                <View style={{ gap: space[4] }}>
-                  <Each of={[...dashboard().providers]} key={(p) => p.provider}>
-                    {(p) => {
-                      const active = () => filter().provider === p().provider;
-                      const detail = () =>
-                        `${tokens(p().displayTokens)} · ${formatCost(p().cost, p().unpriced, locale())}`;
-                      const val = () =>
-                        metric() === "cost"
-                          ? (p().cost ?? 0)
-                          : p().displayTokens;
-
-                      return (
-                        <View
-                          role="button"
-                          focusVisibleStyle={focusRing(c(), "inset")}
-                          accessibilityLabel={p().provider}
-                          accessibilityDescription={detail()}
-                          accessibilityState={{ selected: active() }}
-                          onPress={() => toggleProviderFilter(p().provider)}
-                          hoverStyle={{ backgroundColor: c().selectedSoft }}
-                          style={{
-                            gap: space[4],
-                            paddingHorizontal: space[8],
-                            paddingVertical: space[8],
-                            backgroundColor: active()
-                              ? c().selected
-                              : "transparent",
-                            borderBottomWidth: 1,
-                            borderColor: c().border,
-                            cursor: "pointer",
-                            ...hoverFade(),
-                          }}
-                        >
-                          <View
-                            style={{
-                              ...row,
-                              justifyContent: "space-between",
-                              gap: space[8],
-                            }}
-                          >
-                            <View
-                              style={{
-                                ...row,
-                                gap: space[8],
-                                flex: 1,
-                                minWidth: 0,
-                              }}
-                            >
-                              <Label
-                                variant="small"
-                                weight={
-                                  active() ? weight.strong : weight.medium
-                                }
-                                lines={1}
-                              >
-                                {p().provider}
-                              </Label>
-                              <If when={p().failed > 0}>
-                                <Label variant="caption" tone="warningInk">
-                                  {uiText("usageFailedCount", {
-                                    count: String(p().failed),
-                                  })}
-                                </Label>
-                              </If>
-                            </View>
-                            <Label variant="caption" tone="muted" mono>
-                              {detail()}
-                            </Label>
-                          </View>
-                          <Meter
-                            value={val()}
-                            max={maxProviderValue()}
-                            tone="chartCacheWrite"
-                          />
-                        </View>
-                      );
-                    }}
-                  </Each>
-                </View>
-              </View>
-            </If>
-          </>
-        </If>
-
-        {/* Host-persisted custom model prices */}
-        <If when={customPrices().length > 0}>
-          <View style={{ gap: space[8] }}>
-            <Label variant="small" weight={weight.strong} tone="mutedInk">
-              {uiText("usageCustomPrices")}
-            </Label>
-            <View>
-              <Each
-                of={customPrices()}
-                key={(cp) => `${cp.provider}/${cp.model}`}
-              >
-                {(cp) => (
-                  <View
-                    style={{
-                      ...row,
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: space[8],
-                      paddingHorizontal: space[8],
-                      paddingVertical: space[8],
-                      borderBottomWidth: 1,
-                      borderColor: c().border,
-                    }}
-                  >
-                    <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-                      <Label variant="small" mono lines={1}>
-                        {cp().model}
-                      </Label>
-                      <Label variant="caption" tone="muted" lines={1}>
-                        {`${cp().provider || uiText("usageAnyProvider")} · in $${cp().input} · out $${cp().output}${cp().cacheRead > 0 ? ` · read $${cp().cacheRead}` : ""}${cp().cacheWrite > 0 ? ` · write $${cp().cacheWrite}` : ""}`}
-                      </Label>
-                    </View>
-                    <Button
-                      label={uiText("usageEditPrice")}
-                      tone="ghost"
-                      size={control.sm}
-                      onPress={() =>
-                        priceDraft.set({
-                          provider: cp().provider,
-                          model: cp().model,
-                          existing: cp(),
-                        })
-                      }
-                    />
-                  </View>
-                )}
-              </Each>
+            <View style={{ ...row, gap: space[8] }}>
+              <Label variant="small" tone="mutedInk">
+                {uiText("usageIncludeCacheReads")}
+              </Label>
+              <ToggleSwitch
+                compact
+                label={uiText("usageIncludeCacheReads")}
+                checked={includeCacheReads()}
+                onChange={includeCacheReads.set}
+              />
             </View>
           </View>
-        </If>
-      </View>
 
+          <FilterBar
+            items={activeFilters()}
+            clear={clearAllFilters}
+            clearLabel={uiText("usageClearFilters")}
+          />
+
+          {/* Empty state when the host has recorded nothing yet */}
+          <If
+            when={dashboard().hasAnyData}
+            else={
+              <View style={{ paddingVertical: space[32] }}>
+                <Empty title={emptyMessage()} width="narrow" />
+              </View>
+            }
+          >
+            <>
+              <View
+                style={{
+                  flexDirection: narrow() ? "column" : "row",
+                  gap: space[16],
+                  paddingVertical: space[12],
+                  borderTopWidth: 1,
+                  borderBottomWidth: 1,
+                  borderColor: c().border,
+                }}
+              >
+                <View
+                  style={{
+                    ...row,
+                    gap: space[16],
+                    flex: narrow() ? undefined : 1,
+                    alignItems: "stretch",
+                  }}
+                >
+                  <KpiCard
+                    label={uiText("usageTokensMetric")}
+                    value={
+                      dashboard().summary.noData
+                        ? "—"
+                        : tokens(dashboard().summary.displayTokens)
+                    }
+                    sub={
+                      dashboard().summary.noData
+                        ? uiText("usageEmpty")
+                        : [
+                            uiText("usageRequests", {
+                              count: dashboard().summary.requests,
+                            }),
+                            uiText("usageFailedCount", {
+                              count: dashboard().summary.failed,
+                            }),
+                          ].join(" · ")
+                    }
+                    delta={deltaLabel(dashboard().comparison.tokenChange)}
+                    hint={
+                      dashboard().summary.requests > 0
+                        ? [
+                            uiText("usageExact", {
+                              count: exactTokens(
+                                dashboard().summary.displayTokens,
+                                locale(),
+                              ),
+                            }),
+                            uiText("usageBreakdown", {
+                              input: exactTokens(
+                                dashboard().summary.input,
+                                locale(),
+                              ),
+                              output: exactTokens(
+                                dashboard().summary.output,
+                                locale(),
+                              ),
+                              cache: exactTokens(
+                                dashboard().summary.cacheRead +
+                                  dashboard().summary.cacheWrite,
+                                locale(),
+                              ),
+                            }),
+                          ]
+                        : undefined
+                    }
+                  />
+                  <KpiCard
+                    label={uiText("usageCost")}
+                    value={
+                      dashboard().summary.noData
+                        ? "—"
+                        : formatCost(
+                            dashboard().summary.cost,
+                            dashboard().summary.unpriced,
+                            locale(),
+                          )
+                    }
+                    sub={
+                      dashboard().summary.unpriced > 0
+                        ? uiText("usageUnpricedCount", {
+                            count: String(dashboard().summary.unpriced),
+                          })
+                        : dashboard().summary.providerCost > 0
+                          ? `${uiText("usageProviderCostLabel")} ${formatUsd(dashboard().summary.providerCost, { locale: locale() })}`
+                          : dashboard().summary.cost === null
+                            ? uiText("usageNoDataShort")
+                            : uiText("usageCatalogCostLabel")
+                    }
+                    delta={deltaLabel(dashboard().comparison.costChange)}
+                    hint={
+                      dashboard().summary.unpriced > 0
+                        ? [
+                            uiText("usagePartialCostNote", {
+                              count: String(dashboard().summary.unpriced),
+                              tokens: tokens(
+                                dashboard().summary.unpricedTokens,
+                              ),
+                            }),
+                          ]
+                        : undefined
+                    }
+                  />
+                </View>
+                <View
+                  style={{
+                    ...row,
+                    gap: space[16],
+                    flex: narrow() ? undefined : 1,
+                    alignItems: "stretch",
+                  }}
+                >
+                  <KpiCard
+                    label={uiText("usageCacheHitRate")}
+                    value={formatHitRateValue(dashboard().summary.hitRate)}
+                    sub={
+                      dashboard().summary.cacheReportedPrompt > 0
+                        ? `${tokens(dashboard().summary.cacheReportedRead)} / ${tokens(dashboard().summary.cacheReportedPrompt)}`
+                        : uiText("usageNoDataShort")
+                    }
+                  />
+                  <KpiCard
+                    label={uiText("usageCacheSavings")}
+                    value={formatUsd(dashboard().summary.cacheSavings, {
+                      locale: locale(),
+                    })}
+                    sub={
+                      dashboard().summary.cacheRead > 0
+                        ? `${uiText("usageCacheRead")} ${tokens(dashboard().summary.cacheRead)}`
+                        : uiText("usageNoDataShort")
+                    }
+                    hint={[uiText("usageCacheSavingsHint")]}
+                  />
+                </View>
+              </View>
+
+              <If
+                when={dashboard().activeDay && dashboard().summary.requests > 0}
+              >
+                <Label variant="caption" tone="mutedInk">
+                  {uiText("usageExactSplit", {
+                    input: exactTokens(dashboard().summary.input, locale()),
+                    output: exactTokens(dashboard().summary.output, locale()),
+                    read: exactTokens(dashboard().summary.cacheRead, locale()),
+                    write: exactTokens(
+                      dashboard().summary.cacheWrite,
+                      locale(),
+                    ),
+                  })}
+                </Label>
+              </If>
+              {/* Daily stacked trend chart */}
+              <View style={{ gap: space[8] }}>
+                <View
+                  style={{
+                    ...row,
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: space[8],
+                  }}
+                >
+                  <Label variant="small" weight={weight.strong} tone="mutedInk">
+                    {[
+                      uiText("usageDaily"),
+                      metric() === "tokens"
+                        ? uiText("usageTokensMetric")
+                        : uiText("usageCostMetric"),
+                    ].join(" · ")}
+                  </Label>
+                  <Label variant="caption" tone="muted">
+                    {uiText("usageDailyHint")}
+                  </Label>
+                </View>
+                <UsageDailyChart
+                  series={dashboard().dailySeries}
+                  metric={metric()}
+                  includeCacheReads={includeCacheReads()}
+                  selectedDay={dashboard().activeDay}
+                  phone={narrow()}
+                  onSelectDay={selectedDay.set}
+                />
+              </View>
+
+              <UsageRanking
+                dashboard={dashboard()}
+                filter={filter()}
+                metric={metric()}
+                width={room()}
+                agentName={agentName}
+                onAgent={toggleAgentFilter}
+                onProvider={toggleProviderFilter}
+                onModel={toggleModelFilter}
+                priceLabel={(m) =>
+                  findCustomPrice(m.provider, m.model)
+                    ? uiText("usageEditPrice")
+                    : uiText("usageSetPrice")
+                }
+                onPrice={(m) =>
+                  priceDraft.set({
+                    provider: m.provider,
+                    model: m.model,
+                    existing: findCustomPrice(m.provider, m.model),
+                  })
+                }
+              />
+            </>
+          </If>
+
+          {/* Unpriced models warning + quick custom price entry */}
+          <If when={unpricedBannerRows().length > 0}>
+            <View
+              style={{
+                gap: space[8],
+              }}
+            >
+              <Callout
+                tone="warning"
+                icon="warningFill"
+                inline
+                title={uiText("usageUnpricedBannerTitle", {
+                  count: String(unpricedBannerRows().length),
+                })}
+                description={uiText("usageUnpricedBannerBody")}
+                style={{ paddingHorizontal: 0, paddingVertical: 0 }}
+              />
+              <View style={{ gap: space[4] }}>
+                <Each of={[...unpricedBannerRows()]} key={(m) => m.key}>
+                  {(item) => (
+                    <View
+                      style={{
+                        ...row,
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: space[8],
+                      }}
+                    >
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Label variant="small" mono lines={1}>
+                          {item().model}
+                        </Label>
+                        <Label variant="caption" tone="muted" lines={1}>
+                          {`${item().provider} · ${tokens(item().tokens)} · ${uiText("usageUnpricedCount", { count: String(item().unpriced) })}`}
+                        </Label>
+                      </View>
+                      <Button
+                        label={uiText("usageSetPrice")}
+                        tone="plain"
+                        size={control.sm}
+                        onPress={() =>
+                          priceDraft.set({
+                            provider: item().provider,
+                            model: item().model,
+                            existing: findCustomPrice(
+                              item().provider,
+                              item().model,
+                            ),
+                          })
+                        }
+                      />
+                    </View>
+                  )}
+                </Each>
+              </View>
+            </View>
+          </If>
+
+          {/* Header + catalog actions */}
+          <View
+            style={{
+              ...row,
+              paddingTop: space[16],
+              borderTopWidth: 1,
+              borderColor: c().border,
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: space[8],
+              flexWrap: "wrap",
+            }}
+          >
+            <View style={{ gap: space[2], flex: 1, minWidth: space[64] * 2 }}>
+              <Label variant="subtitle" weight={weight.strong}>
+                {uiText("usagePricingTitle")}
+              </Label>
+              <If when={catalogCaption() !== ""}>
+                <Label variant="caption" tone="muted">
+                  {catalogCaption()}
+                </Label>
+              </If>
+            </View>
+            <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
+              <Button
+                label={uiText("usageAddCustomPrice")}
+                tone="ghost"
+                size={control.md}
+                onPress={() => priceDraft.set({ provider: "", model: "" })}
+              />
+              <Button
+                label={
+                  refreshing()
+                    ? uiText("usageRefreshingPricing")
+                    : uiText("usageRefreshPricing")
+                }
+                tone="plain"
+                size={control.md}
+                busy={refreshing()}
+                onPress={() => void onRefreshPricing()}
+              />
+            </View>
+          </View>
+
+          {/* Host-persisted custom model prices */}
+          <If when={customPrices().length > 0}>
+            <View style={{ gap: space[8] }}>
+              <Label variant="small" weight={weight.strong} tone="mutedInk">
+                {uiText("usageCustomPrices")}
+              </Label>
+              <View>
+                <Each
+                  of={customPrices()}
+                  key={(cp) => `${cp.provider}/${cp.model}`}
+                >
+                  {(cp) => (
+                    <View
+                      style={{
+                        ...row,
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: space[8],
+                        paddingHorizontal: space[8],
+                        paddingVertical: space[8],
+                        borderBottomWidth: 1,
+                        borderColor: c().border,
+                      }}
+                    >
+                      <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+                        <Label variant="small" mono lines={1}>
+                          {cp().model}
+                        </Label>
+                        <Label variant="caption" tone="muted" lines={1}>
+                          {`${cp().provider || uiText("usageAnyProvider")} · in $${cp().input} · out $${cp().output}${cp().cacheRead > 0 ? ` · read $${cp().cacheRead}` : ""}${cp().cacheWrite > 0 ? ` · write $${cp().cacheWrite}` : ""}`}
+                        </Label>
+                      </View>
+                      <Button
+                        label={uiText("usageEditPrice")}
+                        tone="ghost"
+                        size={control.sm}
+                        onPress={() =>
+                          priceDraft.set({
+                            provider: cp().provider,
+                            model: cp().model,
+                            existing: cp(),
+                          })
+                        }
+                      />
+                    </View>
+                  )}
+                </Each>
+              </View>
+            </View>
+          </If>
+          <If when={host.can("subscription.setMagpie")}>
+            <MagpieSetting />
+          </If>
+        </View>
+      </SmoothScroll>
       <UsagePriceDialog
         draft={priceDraft()}
         phone={phone()}
@@ -932,6 +727,6 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
         onSaved={() => statusNote.set(uiText("usagePriceSaved"))}
         onRemoved={() => statusNote.set(uiText("usagePriceRemoved"))}
       />
-    </SmoothScroll>
+    </>
   );
 }

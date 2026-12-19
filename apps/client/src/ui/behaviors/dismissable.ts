@@ -15,6 +15,9 @@ let bound = false;
 function ensureBound() {
   if (bound) return;
   bound = true;
+  cleanup(() => {
+    bound = false;
+  });
   keymap.bind(
     "escape",
     () => {

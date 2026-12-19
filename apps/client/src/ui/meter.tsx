@@ -20,6 +20,8 @@ export function Meter(props: {
   value: number;
   max: number;
   tone: keyof typeof light;
+  /** Use the exact fraction on a shared quantitative scale. */
+  linear?: boolean;
 }) {
   const c = colors();
   const skin = Skin();
@@ -29,14 +31,14 @@ export function Meter(props: {
       style={{
         height: space[4],
         borderRadius: corner(skin(), "sm"),
-        backgroundColor: c().surface,
+        backgroundColor: props.linear ? c().border : c().surface,
         overflow: "hidden",
       }}
     >
       <View
         style={{
           height: space[4],
-          width: `${meterPercent(props.value, props.max)}%`,
+          width: `${props.linear && props.max > 0 ? Math.min(1, Math.max(0, props.value / props.max)) * 100 : meterPercent(props.value, props.max)}%`,
           backgroundColor: c()[props.tone],
         }}
       />

@@ -113,6 +113,7 @@ import { problemText } from "../services/problem-text";
 import { rememberLeader } from "../services/leader";
 import { follow, useHost } from "../services/host";
 import { dismissTop, topDismissable } from "../ui/behaviors";
+import { bindEscapeStack } from "../ui/behaviors/dismissable";
 import { backAction } from "./back";
 
 /** The conversation list on a narrow tablet. */
@@ -172,8 +173,7 @@ export function Workspace(props: {
         : "Agents"
       : undefined,
   );
-  // swapIn reads the layout while mounting the workspace. Only a breakpoint
-  // change should remount it and reset the current settings section.
+  // Only a breakpoint change should remount the workspace and reset the settings section.
   const layout = computed(() => props.layout);
   const desktopSettings = () => layout() === "desktop" && !!settings();
   // Classic chat uses one sidebar instead of a rail plus a separate chat
@@ -630,6 +630,8 @@ export function Workspace(props: {
   const palette = signal(false);
   /** The areas F6 moves between (DESIGN §12): registered by the sidebar, timeline, composer and panel. */
   const areas = createFocusAreas();
+  // Bind in the workspace scope so closing the first modal keeps Escape available.
+  bindEscapeStack();
   keymap.bind("mod+k", () => palette.set(true), { when: "always" });
   // Plain F6 for the app, with `mod` for a browser whose toolbar takes the plain one.
   keymap.bind({
@@ -1152,8 +1154,10 @@ export function Workspace(props: {
       onOpenInbox={() => navigate("pending")}
     />
   );
+  // Keep navigation reactive without re-creating the whole workspace and its subscriptions.
+  effect(() => swapIn(`${page()}|${conversation()}|${task()}`));
   const workspace = () => {
-    swapIn(`${page()}|${conversation()}|${task()}`);
+    layout();
     return (
       <FocusAreas.Provider value={areas}>
         <WindowChrome.Provider value={chrome}>
