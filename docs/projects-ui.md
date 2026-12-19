@@ -33,6 +33,8 @@
 
 ## 项目页（`pages/projects/project-detail.tsx`）
 
+含 Git 目录的未归档项目在右栏或手机概述中显示[LayerFS 工作空间](layerfs-install.md)。用户可以展开同一台机器的安装引导，设置会影响该机所有项目。这里只说明新隔离任务的默认方式。入口由[主机能力](subsystems/client-capabilities.md)控制，见[项目页测试](../apps/client/test/project-detail.test.tsx)。
+
 - **标题即菜单**：项目名 + 计数不再是标题文字，而是打开 重命名 / 移除（或恢复）的菜单；顶栏
   只剩它和返回。
 - **宽屏是「任务 + 右栏」**（`railWidth = 320`）：页签只剩 任务 / 群组，右栏自上下是

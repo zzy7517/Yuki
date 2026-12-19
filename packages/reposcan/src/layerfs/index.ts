@@ -6,6 +6,7 @@ export {
   takeLayer,
 } from "./workspace";
 export {
+  layerGuide,
   layerPackageDir,
   layerPackages,
   manageLayer,

@@ -376,6 +376,11 @@ function Fixture(props: {
     ]);
   /** What the host lists now: a change is kept for the next one, as a host would. */
   let current = props.runs === "yes" ? [...projects, labProject] : projects;
+  const guide = UrlScheme.url()?.includes("layer-guide");
+  if (guide)
+    current = current.map((item) =>
+      item.id === "p-lab" ? { ...item, git: true } : item,
+    );
   const directories = UrlScheme.url()?.includes("multi-dir");
   if (directories)
     current = current.map((p) => ({
@@ -407,6 +412,14 @@ function Fixture(props: {
     ...state,
     status: "open",
     ops: [
+      ...(guide
+        ? [
+            "layerfs.status",
+            "layerfs.guide",
+            "layerfs.install",
+            "layerfs.disable",
+          ]
+        : []),
       ...(directories ? ["projects.addDirectory", "projects.createEmpty"] : []),
       "projects.add",
       "projects.update",
@@ -505,6 +518,17 @@ function Fixture(props: {
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
     log(target, action, args);
     const input = (args ?? {}) as Record<string, unknown>;
+    if (target === "layerfs" && action === "guide")
+      return {
+        status: "needsFuse",
+        checks: {
+          system: "Rocky Linux 9.7",
+          manager: "dnf",
+          helper: "missing",
+          device: true,
+          installed: false,
+        },
+      } as T;
     if (target === "projects" && action === "createEmpty") {
       const created = project("empty", String(input.name), "", {
         directories: [],

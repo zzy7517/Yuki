@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
-import { access, readFile, realpath, stat, statfs } from "node:fs/promises";
+import { access, readFile, realpath, stat } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
+import { layerChecks, layerIssue } from "./checks";
 import { gitEnv } from "../git";
 
 const run = promisify(execFile);
@@ -61,24 +62,7 @@ export function packageFolder(root: string, id: string): string {
 export async function layerRequirements(
   root: string,
 ): Promise<"unsupported" | "needsFuse" | undefined> {
-  if (
-    process.getuid?.() === 0 ||
-    !["x64", "arm64"].includes(process.arch) ||
-    !["linux", "darwin"].includes(process.platform)
-  )
-    return "unsupported";
-  if (process.platform === "darwin") return undefined;
-  const volume = await statfs(root).catch(() => undefined);
-  if (!volume || ![0xef53, 0x58465342, 0x9123683e].includes(volume.type >>> 0))
-    return "unsupported";
-  const helper = await find("fusermount3");
-  const permissions = helper && (await stat(helper));
-  if (!permissions || permissions.uid !== 0 || !(permissions.mode & 0o4000))
-    return "needsFuse";
-  return access("/dev/fuse", constants.R_OK | constants.W_OK).then(
-    () => undefined,
-    () => "needsFuse",
-  );
+  return layerIssue(await layerChecks(root));
 }
 
 export async function completeLayerBinary(cli: string): Promise<boolean> {

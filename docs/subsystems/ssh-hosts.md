@@ -24,6 +24,8 @@
 
 远端的 `worktree.create`、`worktree.checkpoint`、`worktree.inspect` 和 `worktree.remove` 由 daemon 在执行机本地处理。[任务工作空间](tasks.md#layerfs-工作空间)的 LayerFS 探测、挂载和保存都在远端进行。主机不传项目文件或本机工具路径，部署远端程序也不安装 LayerFS。
 
+主机收到 `layerfs.guide` 时向支持 `worktree.layerGuide` 的远端程序查询执行机检查结果。旧程序仅返回原有状态，无法查询时保留离线或升级提示。主机不会将本机的系统和安装建议套用到远端。
+
 用户在 SSH 主机详情点击安装时，[主机](../../apps/host/src/product.ts) 核对远端程序声明的 `worktree.layerfs` 和平台，只发送该平台的包信息。离线包由 [sendLayerPackage](../../apps/host/src/ssh/deploy.ts) 通过 SSH 传到远端用户目录。在线包由[远端服务](../../apps/remote/src/daemon/services.ts)下载。两者都会在远端校验 SHA-256 并试挂载。旧程序提示重连，离线时不能安装。[SSH 测试](../../apps/host/test/layerfs.test.ts)覆盖传输和两端设置隔离。
 
 主机重启接回会话或同一会话 ID 重新开流时，[RemoteRuntimes](../../apps/host/src/ssh/runtimes.ts) 从守护进程保留的第一条记录回放，保留远端序号与转录进度对齐。回放过程中出现断号、提前关闭或等不到目标记录时，主机会报告恢复失败。

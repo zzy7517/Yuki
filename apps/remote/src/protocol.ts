@@ -50,6 +50,7 @@ import type {
   MachinePlaceOp,
   MachinePlaceReply,
   NestedScan,
+  LayerGuide,
   LayerAction,
   LayerStatus,
   RustHostProbe,
@@ -334,6 +335,11 @@ export interface Methods {
       readonly result: WorktreeRemoval;
       readonly branch?: "deleted" | "kept";
     },
+    typeof ErrorCode.runtime_error
+  >;
+  readonly "worktree.layerGuide": Method<
+    { readonly packages: import("@yuki/reposcan").LayerPackages },
+    LayerGuide,
     typeof ErrorCode.runtime_error
   >;
   readonly "worktree.layerfs": Method<

@@ -37,3 +37,32 @@ test("shows Chinese controls on a phone", async () => {
   await app.press("label:安装并启用");
   await app.waitFor("label:停用 LayerFS");
 });
+
+test("guides a phone through a missing helper, device access and package setup before install", async () => {
+  const app = await open(fixture, {
+    platform: "ios",
+    width: 390,
+    height: 890,
+    locale: "zh-CN",
+    urlScheme: "eta://fixture/guide",
+  });
+  await app.waitFor("text:Ubuntu 24.04");
+  await app.waitFor("text:sudo apt install fuse3");
+  await app.press("label:复制命令");
+  await app.waitFor("label:已复制");
+  await app.press("label:重新检查");
+  await app.waitFor("text:请管理员允许当前账号读写 /dev/fuse");
+  expect(app.shows("label:复制命令")).toBe(false);
+  await app.press("label:重新检查");
+  await app.waitFor(
+    "text:请 Yuki 主机管理员按安装说明配置这台机器的安装包，再点「重新检查」",
+  );
+  await app.waitFor("label:查看安装说明");
+  expect(app.shows("label:安装并启用")).toBe(false);
+  await app.press("label:重新检查");
+  await app.waitFor("label:安装并启用");
+  expect(app.texts().join(" ")).not.toContain("layerfs.install ");
+  await app.press("label:安装并启用");
+  await app.waitFor("label:停用 LayerFS");
+  expect(app.texts().join(" ")).toContain("layerfs.install dev");
+});

@@ -1,4 +1,51 @@
 export const machinesMessages = {
+  layerConfigure: ["Configure LayerFS", "配置 LayerFS"],
+  layerTarget: [
+    "{{machine}} · New isolated tasks use {{engine}}",
+    "{{machine}} · 新隔离任务使用 {{engine}}",
+  ],
+  layerMachineScope: [
+    "Changes apply to all projects on {{machine}}",
+    "设置会影响「{{machine}}」上的所有项目",
+  ],
+  layerDevice: ["FUSE device", "FUSE 设备"],
+  layerHelper: ["FUSE 3 helper", "FUSE 3 工具"],
+  layerProgram: ["LayerFS", "LayerFS"],
+  layerReady: ["Ready", "可用"],
+  layerUnavailable: ["Unavailable", "不可用"],
+  layerDetected: ["Detected", "已检测到"],
+  layerMissing: ["Not detected", "未检测到"],
+  layerPermission: ["Check permissions", "需检查权限"],
+  layerUser: [
+    "Run Yuki as a regular user on this machine",
+    "请用普通用户在这台机器上运行 Yuki",
+  ],
+  layerDisk: [
+    "Use a local ext4, XFS or Btrfs disk for task workspaces",
+    "请将任务目录放在本地 ext4、XFS 或 Btrfs 磁盘上",
+  ],
+  layerPlatform: [
+    "Use a Linux or macOS machine with x64 or arm64",
+    "请选择 x64 或 arm64 的 Linux 或 macOS 机器",
+  ],
+  layerRunCommand: [
+    "Have an administrator run this on the selected machine, then check again",
+    "请管理员在所选机器上运行以下命令，再点「重新检查」",
+  ],
+  layerAdminFuse: [
+    "Ask an administrator to install FUSE 3 on this machine, then check again",
+    "请管理员在这台机器上安装 FUSE 3，再点「重新检查」",
+  ],
+  layerHelperAccess: [
+    "Ask an administrator to check that fusermount3 is executable, owned by root and setuid",
+    "请管理员检查 fusermount3 的执行权限、root 所有权和 setuid 设置",
+  ],
+  layerDeviceAccess: [
+    "Ask an administrator to allow this account to read and write /dev/fuse",
+    "请管理员允许当前账号读写 /dev/fuse",
+  ],
+  layerCopyCommand: ["Copy command", "复制命令"],
+  layerReadGuide: ["View setup guide", "查看安装说明"],
   layerTitle: ["LayerFS workspaces", "LayerFS 工作空间"],
   layerAutomatic: [
     "New tasks use the LayerFS installation on this machine",
@@ -29,8 +76,8 @@ export const machinesMessages = {
     "请管理员安装 FUSE 3，并允许访问 /dev/fuse",
   ],
   layerNoPackage: [
-    "No LayerFS package is configured for this machine",
-    "尚未为这台机器配置 LayerFS 安装包",
+    "Ask the Yuki host administrator to add a LayerFS package for this machine, then check again",
+    "请 Yuki 主机管理员按安装说明配置这台机器的安装包，再点「重新检查」",
   ],
   layerLocked: [
     "LayerFS is disabled by the machine configuration",

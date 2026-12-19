@@ -1,9 +1,14 @@
-import type { LayerAction, LayerStatus } from "@eta/client-contracts";
+import type {
+  LayerAction,
+  LayerGuide,
+  LayerStatus,
+} from "@eta/client-contracts";
 import { cleanup, effect, signal, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
 import { control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
+import { LayerChecklist, LayerHelp, nextStep } from "./layerfs-guide";
 
 const descriptions = {
   automatic: "layerAutomatic",
@@ -27,11 +32,15 @@ const descriptions = {
 export function LayerPanel(props: {
   machineId: string;
   online: boolean;
-  phone: boolean;
+  machineName?: string;
+  project?: boolean;
 }) {
   const host = useHost();
   const c = colors();
   const status = signal<LayerStatus>();
+  const checks = signal<LayerGuide["checks"]>();
+  const expanded = signal(false);
+  const showOptions = () => !props.project || expanded();
   const busy = signal<LayerAction>();
   let generation = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -51,18 +60,33 @@ export function LayerPanel(props: {
     const current = ++generation;
     busy.set(action);
     try {
-      const result = await host.call<LayerStatus>(
-        "layerfs",
-        action,
-        { machineId },
-        { timeoutMs: action === "install" ? 31 * 60_000 : 20_000 },
-      );
+      const response: LayerGuide =
+        action === "status" && host.can("layerfs.guide")
+          ? await host.call<LayerGuide>(
+              "layerfs",
+              "guide",
+              { machineId },
+              { timeoutMs: 20_000 },
+            )
+          : {
+              status: await host.call<LayerStatus>(
+                "layerfs",
+                action,
+                { machineId },
+                { timeoutMs: action === "install" ? 31 * 60_000 : 20_000 },
+              ),
+            };
       if (current !== generation) return;
+      checks.set(response.checks);
+      const result = response.status;
       status.set(result);
       if (result === "installing")
         timer = setTimeout(() => void request("status", machineId), 2000);
     } catch {
-      if (current === generation) status.set("failed");
+      if (current === generation) {
+        checks.set(undefined);
+        status.set("failed");
+      }
     } finally {
       if (current === generation) busy.set(undefined);
     }
@@ -70,6 +94,8 @@ export function LayerPanel(props: {
   effect(() => {
     const machineId = props.machineId;
     const online = props.online;
+    checks.set(undefined);
+    expanded.set(false);
     status.set(online ? undefined : "offline");
     busy.set(undefined);
     if (shown() && online) void request("status", machineId);
@@ -83,35 +109,81 @@ export function LayerPanel(props: {
       void request(action, props.machineId);
   };
   const description = () => {
+    if (busy() === "status") return uiText("layerChecking");
     if (busy() === "install") return uiText("layerInstalling");
     if (busy() === "disable") return uiText("layerDisabling");
     const value = status();
-    return value ? uiText(descriptions[value]) : uiText("layerChecking");
+    return value
+      ? (nextStep(value, checks()) ?? uiText(descriptions[value]))
+      : uiText("layerChecking");
+  };
+  const summary = () => {
+    if (
+      working() ||
+      !status() ||
+      [
+        "offline",
+        "upgrade",
+        "failed",
+        "installing",
+        "downloadFailed",
+        "checksumFailed",
+        "verifyFailed",
+      ].includes(status() ?? "")
+    )
+      return description();
+    return uiText("layerTarget", {
+      machine: props.machineName ?? uiText("machinePrimary"),
+      engine: active() ? "LayerFS" : "Git worktree",
+    });
   };
   return (
     <If when={shown()}>
       <View
         testID={`layerfs-${props.machineId}`}
         style={{
-          padding: space[16],
+          padding: props.project ? 0 : space[16],
           gap: space[8],
-          borderTopWidth: 1,
+          borderTopWidth: props.project ? 0 : 1,
           borderColor: c().border,
         }}
       >
-        <View style={{ ...(props.phone ? {} : row), gap: space[8] }}>
-          <View
-            style={{
-              gap: space[4],
-              flex: props.phone ? undefined : 1,
-              minWidth: 0,
-            }}
-          >
-            <Label weight={weight.strong}>{uiText("layerTitle")}</Label>
-            <Label variant="small" tone={error() ? "red" : "mutedInk"}>
-              {description()}
-            </Label>
+        <If
+          when={props.project}
+          else={<Label weight={weight.strong}>{uiText("layerTitle")}</Label>}
+        >
+          <Label variant="small" tone="mutedInk">
+            {summary()}
+          </Label>
+          <View style={{ alignItems: "flex-start" }}>
+            <Button
+              label={uiText(expanded() ? "hideDetails" : "layerConfigure")}
+              tone="plain"
+              size={control.md}
+              onPress={() => {
+                expanded.set(!expanded());
+                if (expanded()) run("status");
+              }}
+            />
           </View>
+        </If>
+        <If when={showOptions()}>
+          <If when={props.machineName}>
+            {(name) => (
+              <Label variant="small" tone="muted">
+                {uiText("layerMachineScope", { machine: name() })}
+              </Label>
+            )}
+          </If>
+          <If when={checks() && !busy() && !active() ? checks() : undefined}>
+            {(info) => <LayerChecklist checks={info()} />}
+          </If>
+          <Label variant="small" tone={error() ? "red" : "mutedInk"}>
+            {description()}
+          </Label>
+          <If when={!working()}>
+            <LayerHelp status={status()} checks={checks()} />
+          </If>
           <If when={props.online}>
             <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
               <If when={enable() && host.can("layerfs.install")}>
@@ -149,11 +221,11 @@ export function LayerPanel(props: {
               </If>
             </View>
           </If>
-        </View>
-        <If when={active() || enable()}>
-          <Label variant="small" tone="muted">
-            {uiText("layerScope")}
-          </Label>
+          <If when={active() || enable()}>
+            <Label variant="small" tone="muted">
+              {uiText("layerScope")}
+            </Label>
+          </If>
         </If>
       </View>
     </If>

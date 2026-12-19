@@ -511,3 +511,25 @@ test("while the link to the project's host is down, its page says what is there 
     true,
   );
 });
+
+test("a Git project offers LayerFS guidance on its SSH machine, plain folders do not", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 980,
+    locale: "en-US",
+    storage: { runs: "yes" },
+    urlScheme: "eta://fixture/layer-guide",
+  });
+  await opened(app, "Lab site");
+  await app.waitFor("text:lab · New isolated tasks use Git worktree");
+  expect(app.shows("label:Copy command")).toBe(false);
+  await app.press("label:Configure LayerFS");
+  await app.waitFor("text:Rocky Linux 9.7");
+  await app.waitFor("text:sudo dnf install fuse3");
+  await app.waitFor("label:Copy command");
+  expect(hasCall(app, 'layerfs.guide {"machineId":"m-lab"}')).toBe(true);
+  expect(app.texts().join(" ")).not.toContain("layerfs.install ");
+  await app.press("label:Back");
+  await opened(app, "Site");
+  expect(app.shows("label:Configure LayerFS")).toBe(false);
+});
