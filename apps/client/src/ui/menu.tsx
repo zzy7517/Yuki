@@ -41,7 +41,6 @@ const menuSheetMinHeight = "50%";
  * anchored popup, with keyboard focus ring on its trigger.
  */
 export function ActionMenu(props: {
-  onOpenChange?: (open: boolean) => void;
   label: string;
   value?: string | (() => string);
   /** Drawn before the value, such as a status glyph. */
@@ -87,10 +86,7 @@ export function ActionMenu(props: {
       disabled={props.disabled}
       empty={props.empty}
       open={titled() ? open() : undefined}
-      onOpenChange={(next) => {
-        open.set(next);
-        props.onOpenChange?.(next);
-      }}
+      onOpenChange={(next) => open.set(next)}
       sheetStyle={{ minHeight: menuSheetMinHeight }}
       popupStyle={{
         width: props.popupWidth ?? menuWidth,

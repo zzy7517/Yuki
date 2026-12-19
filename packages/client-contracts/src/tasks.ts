@@ -384,8 +384,6 @@ export interface TaskRunView {
 
 /** A task with what only its own page needs. */
 export interface BoardTaskDetail extends BoardTaskView {
-  /** Absent when following the executor's runtime and model. */
-  runtimeOverride?: string;
   /** Private execution chat, separate from the conversation that requested the work. */
   executionConversationId?: string;
   description: string;
@@ -1062,7 +1060,6 @@ export interface TaskResults {
   discardDraft: { message: MessageView };
   interrupt: { task: BoardTaskDetail };
   rerun: { task: BoardTaskDetail; run: TaskRunView };
-  setRuntime: { task: BoardTaskDetail };
   addDependency: { task: BoardTaskDetail };
   removeDependency: { task: BoardTaskDetail };
   setParent: { task: BoardTaskDetail };

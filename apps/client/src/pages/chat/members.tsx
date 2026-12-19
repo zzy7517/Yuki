@@ -74,6 +74,7 @@ export function StewardMenu(props: {
   phone?: boolean;
   leader?: boolean;
   projectChat?: boolean;
+  taskProject?: ProjectView | undefined;
   pendingProject?: ProjectView | undefined;
   disabled?: boolean;
   onSwitching?: (busy: boolean) => void;
@@ -93,11 +94,13 @@ export function StewardMenu(props: {
       return;
     }
     const previousAgentId = props.current;
-    const switchOp = props.projectChat
-      ? "switchProjectAgent"
-      : props.leader
-        ? "switchGlobalLeader"
-        : undefined;
+    const switchOp = props.taskProject
+      ? "switchTaskAgent"
+      : props.projectChat
+        ? "switchProjectAgent"
+        : props.leader
+          ? "switchGlobalLeader"
+          : undefined;
     if (switchOp && (previousAgentId == null || agentId == null)) return;
     const currentTurn = ++turn;
     pending.set(agentId);
@@ -152,6 +155,7 @@ export function StewardMenu(props: {
       .conversations()
       .find((entry) => entry.id === props.conversationId);
     const project =
+      props.taskProject ??
       props.pendingProject ??
       (conversation
         ? host.projects().find((entry) => entry.id === conversation.projectId)
@@ -204,6 +208,8 @@ export function StewardMenu(props: {
   };
   const location = (id: string) => {
     const target = machine(id);
+    const runtime = host.agent(id)?.runtime;
+    if (props.taskProject && runtime) return runtimeName(runtime);
     if (!inComposer() || !target || machines().length < 2) return "";
     const name =
       target.kind === "primary" ? uiText("sshHostThisComputer") : target.name;

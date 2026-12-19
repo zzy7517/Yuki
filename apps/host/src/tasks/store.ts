@@ -43,7 +43,6 @@ interface TaskWorkspaceRecord {
 
 /** A task as stored: the view, and the description only its own page shows. */
 export interface TaskRecord extends BoardTaskView {
-  runtimeOverride?: string;
   description: string;
   /** The files its description carries, in the order they were named. */
   descriptionAttachments: AttachmentView[];
@@ -142,7 +141,6 @@ interface TaskRow extends Row {
   base_branch: string | null;
   parent_id: string | null;
   runs_with_children: number;
-  runtime_override: string | null;
   assignee_agent: string | null;
   worktree_path: string | null;
   worktree_branch: string | null;
@@ -202,7 +200,6 @@ const recordOf = (
   number: row.number,
   title: row.title,
   description: row.description,
-  ...(row.runtime_override ? { runtimeOverride: row.runtime_override } : {}),
   descriptionAttachments: attachmentsOf(row.description_attachments),
   status: row.status as BoardTaskStatus,
   projectId: row.project_id,

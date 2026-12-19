@@ -97,7 +97,8 @@ import { addressedIn, type Addressing } from "./addressing";
 
 interface ComposerProps {
   autoFocus?: boolean;
-  agentPicker?: "leader" | "project" | "chat" | undefined;
+  agentPicker?: "leader" | "project" | "task" | "chat" | undefined;
+  taskProject?: ProjectView | undefined;
   pendingProject?: ProjectView;
   draft?: ReturnType<typeof openComposerDraft>;
   id: string;
@@ -791,7 +792,9 @@ function ComposerBody(
           {
             id: crypto.randomUUID(),
             text: sent.text,
-            ...(props.agentPicker === "project" && props.leader
+            ...((props.agentPicker === "project" ||
+              props.agentPicker === "task") &&
+            props.leader
               ? { expectedAgentId: props.leader }
               : {}),
             ...(entry && (singleLeader(host) || props.agentPicker === "project")
@@ -1324,6 +1327,7 @@ function ComposerBody(
                 current={props.leader}
                 leader={props.agentPicker === "leader"}
                 projectChat={props.agentPicker === "project"}
+                taskProject={props.taskProject}
                 pendingProject={props.pendingProject}
                 disabled={
                   blocked() ||

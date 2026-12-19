@@ -1073,16 +1073,7 @@ export class TaskRunner implements TaskRuns {
     // The executor, or the agent this lane is: a reviewer answers, it does not execute.
     const reviewing = run.agentId !== null;
     const agentId = run.agentId ?? executorOf(task);
-    const assigned = agentId === null ? undefined : agents.get(agentId);
-    const agent =
-      assigned && !reviewing && task.runtimeOverride
-        ? {
-            ...assigned,
-            runtime: task.runtimeOverride,
-            model: null,
-            thinkingLevel: null,
-          }
-        : assigned;
+    const agent = agentId === null ? undefined : agents.get(agentId);
     if (agent === undefined)
       return {
         ended: {

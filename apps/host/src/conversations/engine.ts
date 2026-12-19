@@ -990,10 +990,11 @@ export class Engine {
       .participants(conversation.id)
       .map((one) => one.agentId);
     if (
-      inProject &&
       input.expectedAgentId !== undefined &&
-      (conversation.directAgentId || making) &&
-      input.expectedAgentId !== directRecipient(conversation)
+      ((inProject &&
+        (conversation.directAgentId || making) &&
+        input.expectedAgentId !== directRecipient(conversation)) ||
+        (scheduler && input.expectedAgentId !== conversation.stewardId))
     )
       throw new Refusal(
         "leader_changed",
@@ -1655,7 +1656,11 @@ export class Engine {
         this.#projects.get(conversation.projectId),
         this.#conversations.participants(conversation.id).length,
       ) ||
-      !this.#conversations.participant(conversationId, failed.agentId)
+      // A task retry belongs to its current executor, even after reassignment.
+      !this.#conversations.participant(
+        conversationId,
+        scheduler ? (conversation.stewardId ?? "") : failed.agentId,
+      )
     )
       throw new Refusal("unknown_message", "This reply cannot be retried.");
     if (
@@ -3220,6 +3225,15 @@ export class Engine {
     return handed;
   }
 
+  handoffBefore(id: string, before: number): string {
+    const { messages, hasMore } = this.#timeline.page(
+      id,
+      before,
+      SWITCH_HISTORY_ROWS,
+    );
+    return projectHandoff(messages, hasMore, (row) => this.#nameOf(row));
+  }
+
   /**
    * Every message, for a direct chat whose session is new and the conversation is not. Undefined
    * when there is nothing before the message that woke it.
@@ -3230,14 +3244,7 @@ export class Engine {
     me: AgentSnapshot,
   ): Promise<(Briefing & { images: readonly InputImage[] }) | undefined> {
     if (conversation.directAgentId && conversation.ownContext) {
-      const { messages, hasMore } = this.#timeline.page(
-        conversation.id,
-        trigger.seq,
-        SWITCH_HISTORY_ROWS,
-      );
-      const background = projectHandoff(messages, hasMore, (row) =>
-        this.#nameOf(row),
-      );
+      const background = this.handoffBefore(conversation.id, trigger.seq);
       if (!background) return undefined;
       const files = (await this.#filesFor(conversation, [trigger], me)).get(
         trigger.id,

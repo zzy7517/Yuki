@@ -1568,9 +1568,6 @@ export class TaskBoard {
     const executionConversationId = this.#deps.chats.id(task.id);
     return {
       ...viewOf(task, graph),
-      ...(task.runtimeOverride
-        ? { runtimeOverride: task.runtimeOverride }
-        : {}),
       ...(executionConversationId ? { executionConversationId } : {}),
       description,
       ...(descriptionAttachments.length === 0

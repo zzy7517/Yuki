@@ -1644,6 +1644,7 @@ export interface ConversationArgs {
     expectedAgentId: string;
     clientId: string;
   };
+  switchTaskAgent: ConversationArgs["switchProjectAgent"];
   /** Switch a direct chat without changing the project Leader or contact entry. */
   switchProjectAgent: {
     conversationId: string;
@@ -1789,6 +1790,7 @@ export interface ConversationResults {
   retract: { retracted: boolean; message?: MessageView };
   resetContext: { cleared: number; conversations: string[] };
   ensureGlobalLeader: { globalLeader: GlobalLeaderView };
+  switchTaskAgent: { taskId: string };
   switchProjectAgent: { conversation: ConversationSummary };
   switchGlobalLeader: { globalLeader: GlobalLeaderView };
   setGlobalLeader: { globalLeader: GlobalLeaderView | null };

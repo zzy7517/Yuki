@@ -706,14 +706,15 @@ test("a closed workspace with an unsaved draft prevents app restart until saved"
   expect(app.texts()).toContain("Ready");
 });
 
-test("a task selects a runtime on its executor's machine without sending a message", async () => {
-  for (const width of [1440, 390]) {
-    const app = await openAt("runtime", width);
-    await app.waitFor("label:Task runtime");
-    await app.press("label:Task runtime");
-    await app.waitFor("label:Codex");
-    await app.press("label:Codex");
-    await app.waitUntil(() => sent(app).includes("t2=codex"));
+test("the task agent picker hands off to a same-machine agent without starting a run", async () => {
+  for (const scenario of ["handoff", "cancelled"]) {
+    const app = await openAt(scenario, scenario === "handoff" ? 1440 : 390);
+    await app.waitFor("id:composer-agent-picker");
+    await app.press("id:composer-agent-picker");
+    await app.waitFor("label:Ben");
+    expect(app.shows("label:Other machine")).toBe(false);
+    await app.press("label:Ben");
+    await app.waitUntil(() => sent(app).includes("execution/ada/ben"));
     expect(sent(app)).not.toContain("rerun");
     expect(sent(app)).not.toContain("conversations.send");
   }
