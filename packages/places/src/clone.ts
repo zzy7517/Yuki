@@ -121,10 +121,12 @@ export async function clone(input: {
       input.onProgress?.({ phase: stage, percent: progress });
     },
   }).env(cloneEnv());
+  // Reserve the destination exclusively, after all asynchronous capability checks.
+  await input.fs.mkdir(input.target);
   try {
     await git.clone(url, input.target);
   } catch (error) {
-    // What git left behind is ours: the target was not there before it started.
+    // Git cleans its own checkout. Keep anything another writer put here.
     await input.fs.remove(input.target).catch(() => undefined);
     throw failureOf(error, input.signal);
   }

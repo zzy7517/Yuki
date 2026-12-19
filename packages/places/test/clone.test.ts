@@ -20,7 +20,7 @@ import { join } from "node:path";
 import process from "node:process";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
-import { classifyCloneFailure, Places } from "../src";
+import { classifyCloneFailure, nodeFs, Places } from "../src";
 import { fakeFs } from "./fake-fs";
 
 const exec = promisify(execFile);
@@ -243,6 +243,36 @@ describe("a clone that does not finish", () => {
     expect(existsSync(join(at, "b"))).toBe(false);
   });
 
+  it("keeps files written between a failed clone and its cleanup", async () => {
+    const at = await home();
+    const { binary } = await fakeGit(at);
+    process.env.FAKE_GIT_MODE = "auth";
+    const places = new Places({
+      home: at,
+      os: "linux",
+      run: gh(),
+      git: binary,
+      fs: {
+        ...nodeFs,
+        async remove(path) {
+          await writeFile(join(path, "independent.txt"), "keep me");
+          await nodeFs.remove(path);
+        },
+      },
+    });
+    await expect(
+      places.clone({
+        op: "clone",
+        url: "a/b",
+        protocol: "https",
+        target: "~/b",
+      }),
+    ).rejects.toMatchObject({ failure: { code: "auth" } });
+    expect(await readFile(join(at, "b", "independent.txt"), "utf8")).toBe(
+      "keep me",
+    );
+  });
+
   it("says which trouble it was", async () => {
     const cases: [string, string][] = [
       [
@@ -358,4 +388,31 @@ describe("a real git", () => {
     });
     expect(existsSync(join(at, "Developer/nope"))).toBe(false);
   });
+});
+
+it("leaves a concurrent writer’s clone destination alone", async () => {
+  const root = await home();
+  const origin = join(root, "source");
+  await exec("git", ["init", "-q", "-b", "main", origin]);
+  const target = join(root, "checkout");
+  const marker = join(target, "work.txt");
+  const places = new Places({
+    home: root,
+    os: "linux",
+    run: async (program) => {
+      if (program === "git") {
+        await mkdir(target);
+        await writeFile(marker, "independent file");
+        return { code: 0, stdout: "git version 2", stderr: "" };
+      }
+      return { code: 127, stdout: "", stderr: "", missing: true };
+    },
+  });
+  const result = await places.serve({
+    op: "clone",
+    url: "file://" + origin,
+    target,
+  });
+  expect(result).toMatchObject({ ok: false, failure: { code: "exists" } });
+  expect(existsSync(marker), JSON.stringify(result)).toBe(true);
 });

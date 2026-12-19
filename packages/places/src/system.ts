@@ -5,7 +5,7 @@
 import type { PlaceFailure } from "@eta/client-contracts";
 import type { Dirent } from "node:fs";
 import * as nodeFsModule from "node:fs";
-import { mkdir, readdir, rm, stat } from "node:fs/promises";
+import { mkdir, readdir, rmdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { execa } from "execa";
 
@@ -23,7 +23,7 @@ export interface PlaceFs {
   stat: (path: string) => Promise<{ directory: boolean } | undefined>;
   /** Make one directory, its parent already there. */
   mkdir: (path: string) => Promise<void>;
-  /** Remove a directory and what is in it, as a clone that stopped halfway leaves it. */
+  /** Remove a reserved clone destination only if it is empty. */
   remove: (path: string) => Promise<void>;
   /** What `fdir` walks a home with for a search: `node:fs`, or a stand-in in a test. */
   walker: FSLike;
@@ -118,7 +118,7 @@ export const nodeFs: PlaceFs = {
     }
   },
   async remove(path) {
-    await rm(path, { recursive: true, force: true });
+    await rmdir(path);
   },
   walker: nodeFsModule,
 };
