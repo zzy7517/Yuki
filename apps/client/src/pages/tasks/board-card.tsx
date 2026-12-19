@@ -5,7 +5,7 @@ import { cleanup, createMotion, effect, reduceMotion, View } from "nsh";
 import { colors, focusRing, Compact, Icon, Label, row } from "../../components";
 import { curve, hoverFade, motion, pressFade } from "../../components/motion";
 import { justCompleted } from "../../services/completed";
-import { dotSize, StatusDot } from "../../components/status-dot";
+import { dotSize } from "../../components/status-dot";
 import {
   icon,
   opacity,
@@ -17,16 +17,14 @@ import {
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { ownerLine } from "./creator";
+import { dependentsOf, isWaiting, stepOf, taskDay, taskTime } from "./facts";
 import {
-  dependentsOf,
-  isWaiting,
-  runLine,
-  runUnderWay,
-  stepOf,
-  taskDay,
-  taskTime,
-} from "./facts";
-import { progressColor, SubtreeGlyph, TaskGlyph, tones } from "./status";
+  progressColor,
+  SubtreeGlyph,
+  TaskGlyph,
+  TaskRunLine,
+  tones,
+} from "./status";
 import { UsageLine } from "./usage";
 
 export function BoardCard(props: {
@@ -209,7 +207,12 @@ export function BoardCard(props: {
           <If when={parent()}>
             {(entry) => (
               <View style={{ ...row, gap: space[4] }}>
-                <Label variant="small" tone="muted" lines={1}>
+                <Label
+                  variant="small"
+                  tone="muted"
+                  lines={1}
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
                   {entry().title}
                 </Label>
                 <Label variant="small" tone="muted">
@@ -288,23 +291,8 @@ export function BoardCard(props: {
                   </Label>
                 </If>
               </If>
-              {/* Its run while under way, in blue, with a dot before it; once it ended, the name of
-                  that, quietly, without one. */}
               <If when={props.task.status === "in_progress"}>
-                <View style={{ ...row, gap: space[4] }}>
-                  <If when={runUnderWay(props.task)}>
-                    <StatusDot
-                      testID={`run-dot:${props.task.id}`}
-                      color={c().blue}
-                    />
-                  </If>
-                  <Label
-                    variant="small"
-                    tone={runUnderWay(props.task) ? "blue" : "muted"}
-                  >
-                    {runLine(props.task, host)}
-                  </Label>
-                </View>
+                <TaskRunLine task={props.task} variant="small" />
               </If>
               <If when={isWaiting(props.task)}>
                 <Icon

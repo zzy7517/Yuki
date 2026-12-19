@@ -54,8 +54,6 @@ export function PromptComposerActions(props: {
   phone: boolean;
   height: number;
   blocked: boolean;
-  /** Still allow @ and editing while the project or addressee prevents sending. */
-  routingBlocked: boolean;
   composing: boolean;
   writing: boolean;
   blank: boolean;
@@ -63,8 +61,6 @@ export function PromptComposerActions(props: {
   canAttach: boolean;
   onMention: () => void;
   onAttach: () => void;
-  uploading: number;
-  failed: number;
   disabled: boolean;
   onSend: () => void;
   onStop?: () => void;
@@ -163,12 +159,6 @@ export function PromptComposerActions(props: {
               labelWeight={weight.regular}
               style={{ borderRadius: radius.pill }}
               tone="primary"
-              dimDisabled={
-                props.routingBlocked ||
-                props.uploading > 0 ||
-                props.failed > 0 ||
-                !!props.blocked
-              }
               disabled={props.disabled || props.composing}
               onPress={props.onSend}
             />

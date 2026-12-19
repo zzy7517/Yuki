@@ -239,7 +239,11 @@ export function Island(props: {
                   style={{
                     ...row,
                     gap: space[8],
-                    maxWidth: props.phone ? width() : undefined,
+                    maxWidth: props.phone
+                      ? width()
+                      : props.inline
+                        ? "100%"
+                        : undefined,
                     height: floatHeight(),
                     paddingVertical: space[4],
                     paddingHorizontal: space[12],

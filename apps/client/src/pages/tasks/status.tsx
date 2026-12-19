@@ -6,7 +6,41 @@ import { motion, passing } from "../../components/motion";
 import { icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { Badge, Card, Disclosure, Icon } from "../../ui";
+import { StatusDot } from "../../components/status-dot";
+import { useHost } from "../../services/host";
+import { runLine, runTone, runUnderWay } from "./facts";
 import { UsageLine } from "./usage";
+
+/** A task can stay in the in-progress column after its run ends. */
+export function TaskRunLine(props: {
+  task: BoardTaskView;
+  variant: "small" | "caption";
+}) {
+  const host = useHost();
+  const c = colors();
+  return (
+    <View style={{ ...row, gap: space[4], flexShrink: 1, minWidth: 0 }}>
+      <If when={runUnderWay(props.task)}>
+        <StatusDot
+          testID={`run-dot:${props.task.id}`}
+          color={c().blue}
+          running
+        />
+      </If>
+      <If when={props.task.runStatus === "failed"}>
+        <StatusDot color={c().red} failed />
+      </If>
+      <Label
+        variant={props.variant}
+        tone={runTone(props.task)}
+        lines={1}
+        style={{ flexShrink: 1, minWidth: 0 }}
+      >
+        {runLine(props.task, host)}
+      </Label>
+    </View>
+  );
+}
 
 export const statusKeys = {
   backlog: "backlog",

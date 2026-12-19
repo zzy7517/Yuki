@@ -975,7 +975,10 @@ export function Workspace(props: {
     !settings() &&
     !mobileOpen() &&
     hasProjectChats(host);
+  // Task controls and the first list heading both sit directly below the title.
+  const taskStatus = () => page() === "tasks" && !settings();
   const inlineStatus = () =>
+    taskStatus() ||
     listStatus() ||
     (phone() && viewingChat() && Boolean(pendingPage() || conversation()));
   const chat = () => (
@@ -1244,6 +1247,7 @@ export function Workspace(props: {
                 </If>
                 <If when={page() === "tasks"}>
                   <TaskWorkspace
+                    unread={() => <If when={taskStatus()}>{status()}</If>}
                     layout={props.layout}
                     taskId={task()}
                     onOpen={openTask}

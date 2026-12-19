@@ -265,6 +265,12 @@ export function standaloneDependencyChains(
   return { active, completed };
 }
 
+/** The board column is not evidence that a run is still active. */
+export function runTone(task: BoardTaskView) {
+  if (task.runStatus === "failed") return "red";
+  return runUnderWay(task) ? "blue" : "muted";
+}
+
 /** What a list row or a plan card says of a task after its number. */
 export function taskHint(task: BoardTaskView, tasks: BoardTaskView[]) {
   const cancelled = task.waitingOn?.find((edge) => edge.state === "cancelled");
@@ -279,11 +285,6 @@ export function taskHint(task: BoardTaskView, tasks: BoardTaskView[]) {
       ? `${uiText("forYouToCheck2")} · ${uiText("taskLetGo", { count: dependents })}`
       : uiText("forYouToCheck2");
   }
-  if (
-    task.status === "in_progress" &&
-    (!task.subtasks?.total || task.runsWithChildren)
-  )
-    return runningFor(task);
   if (task.status === "cancelled") return uiText("taskDropped");
   return undefined;
 }

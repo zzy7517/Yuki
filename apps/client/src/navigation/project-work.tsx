@@ -70,10 +70,7 @@ export function ProjectWorkSummary(props: {
             marginRight: problems() ? space[8] : 0,
           }}
         >
-          <StatusDot
-            color={active() ? c().green : c().blue}
-            running={!active()}
-          />
+          <StatusDot color={active() ? c().green : c().blue} running />
           <Label tone="muted" variant="small">
             {active() || props.runningChats}
           </Label>
@@ -131,10 +128,18 @@ function ProjectTask(props: {
     >
       <View style={{ width: icon.sm, alignItems: "center", flexShrink: 0 }}>
         <If
-          when={running(props.task) || problem(props.task)}
+          when={
+            running(props.task) ||
+            (props.task.status === "in_progress" && problem(props.task))
+          }
           else={<TaskGlyph status={props.task.status} size={icon.sm} />}
         >
-          <StatusDot color={problem(props.task) ? c().red : c().green} />
+          <StatusDot
+            size={icon.sm}
+            color={problem(props.task) ? c().red : c().blue}
+            running={running(props.task)}
+            failed={problem(props.task)}
+          />
         </If>
       </View>
       <Label
@@ -146,8 +151,20 @@ function ProjectTask(props: {
       >
         {props.task.title}
       </Label>
-      <If when={problem(props.task)}>
-        <AlertMark label={state()} testID={`task-alert-${props.task.id}`} />
+      <If when={problem(props.task) || props.task.status === "in_review"}>
+        <View
+          testID={
+            problem(props.task) ? `task-alert-${props.task.id}` : undefined
+          }
+          style={{ flexShrink: 0 }}
+        >
+          <Label
+            variant="caption"
+            tone={problem(props.task) ? "red" : "warning"}
+          >
+            {state()}
+          </Label>
+        </View>
       </If>
     </View>
   );

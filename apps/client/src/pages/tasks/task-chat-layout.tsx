@@ -83,57 +83,80 @@ export function TaskChatLayout(props: {
   // A rerun starts unnamed. Never borrow a previous run's or a reviewer's title.
   const sessionTitle = () =>
     state.task()?.runs.findLast((run) => run.agentId === null)?.sessionTitle;
+  const actionSize = () => (state.phone() ? control.touch : control.md);
   const header = () => (
     <View
       testID="task-chat-context"
       style={{
         ...row,
-        gap: props.layout === "phone" ? space[4] : space[8],
+        gap: state.phone() ? space[4] : space[8],
         paddingHorizontal: space[16],
-        paddingVertical: space[8],
+        paddingVertical: state.phone() ? space[4] : space[8],
         borderBottomWidth: 1,
         borderColor: c().border,
       }}
     >
-      <If
-        when={cancelledProject()}
-        else={
-          <>
-            <If when={state.executor()}>
-              {(agent) => <AgentFace id={agent().id} size={icon.md} />}
-            </If>
-            <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
-              {state.executor()?.name}
-              <If when={sessionTitle()}>{(title) => ` · ${title()}`}</If>
-            </Label>
-          </>
-        }
+      <View
+        style={{
+          flex: 1,
+          minWidth: 0,
+          ...(state.phone() ? {} : { ...row, gap: space[8] }),
+        }}
       >
-        {(project) => (
-          <StewardMenu
-            appearance="composer"
-            phone={state.phone()}
-            conversationId={state.task()?.executionConversationId ?? ""}
-            current={state.executor()?.id}
-            members={[]}
-            taskProject={project()}
-          />
-        )}
-      </If>
-      <Label
-        variant="caption"
-        mono={workspace().mono}
-        tone="muted"
-        lines={1}
-        style={{ flex: 1, minWidth: 0 }}
-      >
-        {workspace().label}
-      </Label>
-      <If when={!workspaceToRead()}>
-        <Label variant="caption" tone="muted" style={{ flexShrink: 1 }}>
-          {uiText("workspaceUnmade")}
+        <View
+          style={{
+            ...row,
+            gap: state.phone() ? space[4] : space[8],
+            flexShrink: 1,
+            minWidth: 0,
+          }}
+        >
+          <If
+            when={cancelledProject()}
+            else={
+              <>
+                <If when={state.executor()}>
+                  {(agent) => <AgentFace id={agent().id} size={icon.md} />}
+                </If>
+                <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
+                  {state.executor()?.name}
+                  <If when={sessionTitle()}>{(title) => ` · ${title()}`}</If>
+                </Label>
+              </>
+            }
+          >
+            {(project) => (
+              <StewardMenu
+                appearance="composer"
+                phone={state.phone()}
+                conversationId={state.task()?.executionConversationId ?? ""}
+                current={state.executor()?.id}
+                members={[]}
+                taskProject={project()}
+              />
+            )}
+          </If>
+        </View>
+        <Label
+          variant="caption"
+          mono={workspace().mono}
+          tone="muted"
+          lines={1}
+          style={state.phone() ? undefined : { flex: 1, minWidth: 0 }}
+        >
+          {workspace().label}
         </Label>
-      </If>
+        <If when={!workspaceToRead()}>
+          <Label
+            variant="caption"
+            tone="muted"
+            lines={1}
+            style={{ flexShrink: 1 }}
+          >
+            {uiText("workspaceUnmade")}
+          </Label>
+        </If>
+      </View>
       <If when={state.task()}>
         {(item) => (
           <If
@@ -146,7 +169,7 @@ export function TaskChatLayout(props: {
                     icon="sidebar"
                     iconOnly
                     tone="ghost"
-                    size={control.md}
+                    size={actionSize()}
                     iconSize={icon.md}
                     iconTestID="task-workspace-toggle"
                     expanded={workspaceOpen()}
@@ -159,7 +182,7 @@ export function TaskChatLayout(props: {
                   icon="archive"
                   iconOnly
                   tone="ghost"
-                  size={control.md}
+                  size={actionSize()}
                   onPress={() => state.archive.set(true)}
                 />
               </>
@@ -167,7 +190,7 @@ export function TaskChatLayout(props: {
           >
             <Button
               label={uiText("unarchive")}
-              size={control.md}
+              size={actionSize()}
               onPress={() =>
                 void host.action(() =>
                   host.call("tasks", "unarchive", { taskId: props.id }),

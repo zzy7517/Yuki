@@ -2,23 +2,31 @@ import type { BoardTaskView } from "@eta/client-contracts";
 import type { Layout } from "../../components";
 import { signal, View } from "nsh";
 import { Disclosure } from "../../ui";
-import { colors, grow, Icon, Label, row, SmoothScroll } from "../../components";
+import {
+  colors,
+  focusRing,
+  grow,
+  Icon,
+  Label,
+  row,
+  SmoothScroll,
+} from "../../components";
 import { hoverFade, pressFade } from "../../components/motion";
 import { justCompleted } from "../../services/completed";
-import { dotSize } from "../../components/status-dot";
-import { control, icon, radius, space, weight } from "../../components/tokens";
+import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { relativeTime, useHost } from "../../services/host";
 import { ownerLine } from "./creator";
 import {
   isWaiting,
   runLine,
+  runTone,
   stepOf,
   taskDay,
   taskHint,
   taskTime,
 } from "./facts";
-import { statusName, TaskGlyph } from "./status";
+import { statusName, TaskGlyph, TaskRunLine } from "./status";
 import {
   cardUsage,
   tokens,
@@ -30,6 +38,7 @@ import {
 
 /** A task's row in the phone's list and in the tablet's. */
 const phoneRowHeight = 56;
+const phoneStateMaxWidth = "75%";
 const tabletRowHeight = 52;
 
 /** The task table's columns, on the desktop and (…Tablet) on the tablet and phone. */
@@ -149,10 +158,9 @@ export function PhoneTaskList(props: {
                     if (task.status === "in_review") return "warning";
                     if (
                       task.status === "in_progress" &&
-                      task.runStatus !== "queued" &&
                       !task.waitingOn?.length
                     )
-                      return "blue";
+                      return runTone(task);
                     return undefined;
                   };
                   const lead = () =>
@@ -169,7 +177,9 @@ export function PhoneTaskList(props: {
                       role="button"
                       accessibilityLabel={entry().title}
                       onPress={() => props.onOpen(entry().id)}
-                      activeStyle={{ backgroundColor: c().selectedSoft }}
+                      focusVisibleStyle={focusRing(c(), "inset")}
+                      hoverStyle={{ backgroundColor: c().selectedSoft }}
+                      activeStyle={{ backgroundColor: c().selected }}
                       style={{
                         ...row,
                         height: phoneRowHeight,
@@ -221,7 +231,10 @@ export function PhoneTaskList(props: {
                                 ? "mutedInk"
                                 : "muted")
                             }
-                            style={{ flexShrink: 0 }}
+                            style={{
+                              flexShrink: 0,
+                              maxWidth: phoneStateMaxWidth,
+                            }}
                           >
                             {state()}
                           </Label>
@@ -386,7 +399,7 @@ export function TabletTaskList(props: {
       : task.status === "in_review"
         ? "warning"
         : task.status === "in_progress"
-          ? "blue"
+          ? runTone(task)
           : task.status === "blocked"
             ? "mutedInk"
             : "muted";
@@ -405,6 +418,7 @@ export function TabletTaskList(props: {
             accessibilityLabel={task().title}
             accessibilityState={{ selected: task().id === props.selected }}
             onPress={() => props.onOpen(task().id)}
+            focusVisibleStyle={focusRing(c(), "inset")}
             hoverStyle={{
               backgroundColor:
                 task().id === props.selected ? c().selected : c().selectedSoft,
@@ -470,7 +484,6 @@ export function TaskTableRow(props: {
   const hintTone = () => {
     const status = props.item.status;
     if (status === "in_review") return "warning";
-    if (status === "in_progress" && !props.item.subtasks?.total) return "blue";
     if (status === "todo" && !props.item.waitingOn?.length) return "ink";
     return status === "blocked" && !props.item.waitingOn?.length
       ? "red"
@@ -482,7 +495,7 @@ export function TaskTableRow(props: {
       accessibilityLabel={props.item.title}
       onPress={props.onOpen}
       hoverStyle={{ backgroundColor: c().selectedSoft }}
-      focusVisibleStyle={{ backgroundColor: c().selectedSoft }}
+      focusVisibleStyle={focusRing(c(), "inset")}
       style={{
         ...row,
         height: space[32],
@@ -542,6 +555,7 @@ export function TaskTableRow(props: {
         style={{
           ...row,
           gap: space[4],
+          paddingRight: desktop() ? space[12] : 0,
           width: phone()
             ? columnWidth.hintPhone
             : desktop()
@@ -555,29 +569,27 @@ export function TaskTableRow(props: {
       >
         <If
           when={
-            props.item.status === "in_progress" && !props.item.subtasks?.total
+            props.item.status === "in_progress" &&
+            (!props.item.subtasks?.total || props.item.runsWithChildren)
+          }
+          else={
+            <>
+              <If when={isWaiting(props.item)}>
+                <Icon name="lock" size={icon.sm} tone="mutedInk" />
+              </If>
+              <Label
+                variant="caption"
+                lines={1}
+                tone={hintTone()}
+                style={{ flexShrink: 1, minWidth: 0 }}
+              >
+                {hint()}
+              </Label>
+            </>
           }
         >
-          <View
-            style={{
-              width: dotSize,
-              height: dotSize,
-              borderRadius: radius.pill,
-              backgroundColor: c().blue,
-            }}
-          />
+          <TaskRunLine task={props.item} variant="caption" />
         </If>
-        <If when={isWaiting(props.item)}>
-          <Icon name="lock" size={icon.sm} tone="mutedInk" />
-        </If>
-        <Label
-          variant="caption"
-          lines={1}
-          tone={hintTone()}
-          style={{ flexShrink: 1, minWidth: 0 }}
-        >
-          {hint()}
-        </Label>
       </View>
       <If when={!phone()}>
         <Label
