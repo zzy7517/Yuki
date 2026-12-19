@@ -1,40 +1,48 @@
 name: Mac release
 
 on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
-    inputs:
-      version:
-        description: App version (e.g. 1.2.0)
-        required: true
-        type: string
-      build:
-        description: Increasing build number
-        required: true
-        type: string
-      publish:
-        description: Sign, notarize and publish publicly to GitHub Releases
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: mac-release
-  cancel-in-progress: false
+  queue: max
 
 jobs:
+  source:
+    if: >-
+      (github.event_name == 'push' && github.event.created && !github.event.deleted && !github.event.forced) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - id: source
+        name: Check the release tag against main
+        run: node scripts/mac-release-source.mjs >> "$GITHUB_OUTPUT"
+
   mac:
-    if: github.ref == 'refs/heads/main'
+    needs: source
     environment: mac-release
     runs-on: macos-15
     timeout-minutes: 60
     env:
-      VERSION: ${{ inputs.version }}
-      BUILD: ${{ inputs.build }}
+      VERSION: ${{ needs.source.outputs.version }}
+      BUILD: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.source.outputs.commit }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -47,7 +55,7 @@ jobs:
           node --test scripts/mac-*.test.mjs
 
       - name: Test universal packaging with a disposable key
-        if: ${{ !inputs.publish }}
+        if: github.event_name == 'workflow_dispatch'
         env:
           YUKI_MAC_RELEASE_REPO: example/yuki-downloads
         run: |
@@ -55,7 +63,7 @@ jobs:
           node scripts/mac-release.mjs --smoke
 
       - name: Prepare a temporary signing keychain
-        if: inputs.publish
+        if: github.event_name == 'push'
         env:
           CERTIFICATE: ${{ secrets.MAC_CERTIFICATE_P12_BASE64 }}
           CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
@@ -81,7 +89,7 @@ jobs:
           printf '%s\n' "$UPDATE_PUBLIC" > "$RUNNER_TEMP/yuki.pub"
 
       - name: Build, sign and notarize
-        if: inputs.publish
+        if: github.event_name == 'push'
         env:
           YUKI_MAC_IDENTITY: ${{ vars.YUKI_MAC_IDENTITY }}
           YUKI_MAC_RELEASE_REPO: ${{ vars.YUKI_MAC_RELEASE_REPO }}
@@ -96,8 +104,9 @@ jobs:
           fi
 
       - name: Publish verified assets to the public downloads repository
-        if: success() && inputs.publish
+        if: success() && github.event_name == 'push'
         env:
           YUKI_MAC_RELEASE_REPO: ${{ vars.YUKI_MAC_RELEASE_REPO }}
+          RELEASE_COMMIT: ${{ needs.source.outputs.commit }}
           YUKI_MAC_RELEASE_TOKEN: ${{ secrets.YUKI_MAC_RELEASE_TOKEN }}
         run: node scripts/mac-publish.mjs

@@ -19,7 +19,7 @@ function older(tag, version) {
 export async function publish(env, output, request = fetch) {
   const {
     GITHUB_REPOSITORY: source,
-    GITHUB_SHA: commit,
+    RELEASE_COMMIT: commit,
     YUKI_MAC_RELEASE_REPO: repository,
     YUKI_MAC_RELEASE_TOKEN: token,
     VERSION: version,

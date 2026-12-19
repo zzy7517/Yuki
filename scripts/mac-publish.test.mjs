@@ -9,12 +9,13 @@ import { publish } from "./mac-publish.mjs";
 const repository = "example/downloads";
 const env = {
   GITHUB_REPOSITORY: "example/source",
-  GITHUB_SHA: "a".repeat(40),
+  RELEASE_COMMIT: "a".repeat(40),
+  GITHUB_SHA: "b".repeat(40),
   YUKI_MAC_RELEASE_REPO: repository,
   YUKI_MAC_RELEASE_TOKEN: "test-token",
   VERSION: "1.10.0",
 };
-const tag = `v1.10.0-${env.GITHUB_SHA}`;
+const tag = `v1.10.0-${env.RELEASE_COMMIT}`;
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 function fixture(
