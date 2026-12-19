@@ -21,6 +21,7 @@ import {
 } from "@botiverse/oar";
 import { createVibeRuntime } from "@botiverse/oar/community";
 import { AGENT_RUNTIMES, type AgentRuntimeInfo } from "@eta/client-contracts";
+import { vibeUsageReader } from "./vibe-account-usage";
 import { cursorRuntime } from "./cursor-cli";
 
 /** What a registry has to answer, as oar's own does: a test's scripted one, or a build's. */
@@ -109,7 +110,7 @@ export function offered(options: OfferOptions = {}): Offering {
     createRuntimeRegistry([
       ...own,
       cursorRuntime,
-      createVibeRuntime(),
+      { ...createVibeRuntime(), accountUsage: vibeUsageReader() },
       ...extra,
     ]);
   const runtimes =

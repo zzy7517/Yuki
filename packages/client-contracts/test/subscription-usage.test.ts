@@ -88,11 +88,12 @@ describe("a reading's age", () => {
 });
 
 describe("the words a reading uses", () => {
-  it("names the four sources and nothing else", () => {
+  it("names the five sources and nothing else", () => {
     expect(isSubscriptionSource("antigravity")).toBe(true);
     expect(isSubscriptionSource("cursor")).toBe(true);
     expect(isSubscriptionSource("codex")).toBe(true);
     expect(isSubscriptionSource("claude")).toBe(true);
+    expect(isSubscriptionSource("vibe")).toBe(true);
     expect(isSubscriptionSource("gemini")).toBe(false);
     expect(isSubscriptionSource(undefined)).toBe(false);
   });
