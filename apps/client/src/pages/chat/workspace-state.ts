@@ -385,7 +385,7 @@ export function createWorkspaceState(
 
   async function read(
     request?:
-      | { target: WorkspaceTarget; fetch: true }
+      | { target: WorkspaceTarget; fetch?: true }
       | { target: WorkspaceTarget; branch: string },
   ) {
     const mine = ++turn;
@@ -407,7 +407,7 @@ export function createWorkspaceState(
                   })
                 : await host.call("taskWorkspace", "status", {
                     ...repo.target,
-                    ...(request ? { refreshRemote: true } : {}),
+                    ...(request?.fetch ? { refreshRemote: true } : {}),
                   });
             if (!Array.isArray(answer?.changes))
               throw new Error(uiText("workspaceFailed"));
@@ -987,6 +987,8 @@ export function createWorkspaceState(
       return;
     const sentText = annotationPreview();
     if (sentText.trim() === "") return;
+    const at = opened();
+    if (!at) return;
     const attempt =
       current.attempt?.text === sentText &&
       current.attempt.conversationId === access.conversationId
@@ -996,19 +998,56 @@ export function createWorkspaceState(
             conversationId: access.conversationId,
             id: crypto.randomUUID(),
           };
-    saveAnnotationDraft(key, { ...current, attempt });
     sendingAnnotation.set(true);
     annotationError.set("");
     try {
+      // Re-read this checkout only. A cached preview can outlive the diff,
+      // and another client can change the task while the host is reading.
+      const openedAt = openedTurn;
+      const checking = read({ target: asked() });
+      const statusRequest = turn;
+      await checking;
+      if (!alive || openedTurn !== openedAt || statusRequest !== turn) return;
+      const fresh = activeStatus();
+      if (!fresh) {
+        annotationError.set(uiText("workspaceFailed"));
+        return;
+      }
+      const committed = at.committed
+        ? (fresh.comparison?.committed?.snapshot ?? at.committed)
+        : undefined;
+      const loading = showDiff(at.path, at.from, committed, review());
+      const diffRequest = openedTurn;
+      await loading;
+      if (
+        !alive ||
+        diffRequest !== openedTurn ||
+        statusRequest !== turn ||
+        annotationKey() !== key ||
+        annotationStore.get(key) !== current ||
+        annotationStale()
+      )
+        return;
+      const recipient = annotationAccess();
+      if (
+        !recipient.writable ||
+        recipient.conversationId !== access.conversationId ||
+        recipient.executorId !== access.executorId
+      )
+        return;
+      const sent = { ...current, attempt };
+      saveAnnotationDraft(key, sent);
       await host.call<ConversationResults["send"]>("conversations", "send", {
-        conversationId: access.conversationId,
+        conversationId: recipient.conversationId,
+        expectedAgentId: recipient.executorId,
         clientId: attempt.id,
         text: sentText,
         mode:
-          access.workerBusy && annotationDelivery() === "queue"
+          recipient.workerBusy && annotationDelivery() === "queue"
             ? "queue"
             : "steer",
       });
+      if (annotationStore.get(key) !== sent) return;
       annotationStore.delete(key);
       annotationVersion.update((n) => n + 1);
       if (!alive) return;

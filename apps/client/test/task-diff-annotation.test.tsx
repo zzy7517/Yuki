@@ -347,3 +347,49 @@ test("archived tasks, missing workers, busy queue mode, and failed-send retries 
     deliveriesLine(busyApp).startsWith("Deliveries:1:exec-1:queue:"),
   );
 });
+
+test("a deleted diff cannot be sent without a manual refresh", async () => {
+  const app = await openFixture();
+  try {
+    await app.waitFor("label:src/login.ts");
+    await app.press("label:src/login.ts");
+    await app.waitFor("id:workspace-annotate-2");
+    await app.press("id:workspace-annotate-2");
+    await app.waitFor("id:workspace-annotation-box");
+    await app.type("label:Feedback", "Keep this feedback");
+    await app.press("label:Drop diff");
+    await app.press("id:workspace-annotation-send");
+    await app.waitUntil(
+      () =>
+        deliveriesLine(app) !== "Deliveries:0:" ||
+        app.shows(
+          "text:The diff changed since these lines were selected. Reselect lines before sending",
+        ),
+    );
+    expect(deliveriesLine(app)).toBe("Deliveries:0:");
+    expect(app.value("label:Feedback")).toBe("Keep this feedback");
+  } finally {
+    app.dispose();
+  }
+});
+
+test("archiving while the host validates a diff keeps the feedback unsent", async () => {
+  const app = await openFixture();
+  try {
+    await app.waitFor("label:src/login.ts");
+    await app.press("label:src/login.ts");
+    await app.waitFor("id:workspace-annotate-2");
+    await app.press("id:workspace-annotate-2");
+    await app.waitFor("id:workspace-annotation-box");
+    await app.type("label:Feedback", "Keep this feedback");
+    await app.press("label:Archive on next diff");
+    await app.press("id:workspace-annotation-send");
+    await app.waitFor(
+      "text:This task is archived. Unarchive it before sending feedback",
+    );
+    expect(deliveriesLine(app)).toBe("Deliveries:0:");
+    expect(app.value("label:Feedback")).toBe("Keep this feedback");
+  } finally {
+    app.dispose();
+  }
+});
