@@ -15,7 +15,7 @@ import {
   ComposerStatusBar,
 } from "./prompt-composer";
 import { ComposerSessionTray } from "./composer-session-details";
-import { useSessionDetails, type SessionDetailKind } from "./session-details";
+import { useSessionDetails, type SessionPillKind } from "./session-details";
 import type {
   BusyView,
   ConversationResults,
@@ -184,7 +184,7 @@ const editorPad = { top: space[12], bottom: space[8], left: space[12] };
 /** The foot under the editor: modern floating card vs classic separate bar. */
 const footHeight = space[40];
 const classicFootHeight = space[32];
-/** Width below which the secondary status row folds cost & cache details into tooltips. */
+/** Width below which the secondary status row folds cost & cache details into the usage tray. */
 const narrowStatusAt = 520;
 
 /** The box while the saved draft loads: its outline at the empty box's height, so the layout
@@ -960,13 +960,13 @@ function ComposerBody(
     activeAgentId,
     contextSessionId,
   );
-  const expandedDetail = signal<SessionDetailKind | null>(null);
+  const expandedDetail = signal<SessionPillKind | null>(null);
   effect(() => {
     activeAgentId();
     contextSessionId();
     expandedDetail.set(null);
   });
-  const toggleDetail = (kind: SessionDetailKind) =>
+  const toggleDetail = (kind: SessionPillKind) =>
     expandedDetail.set(expandedDetail() === kind ? null : kind);
   return (
     <View
@@ -1375,6 +1375,7 @@ function ComposerBody(
         </View>
       </View>
       <ComposerStatusBar
+        editor={editor}
         details={details}
         rateSessionId={rateSessionId()}
         narrow={narrow()}

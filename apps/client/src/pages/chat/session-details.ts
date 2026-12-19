@@ -9,7 +9,8 @@ import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import type { Goal } from "./native-goal";
 
-export type SessionDetailKind = "usage" | "steps" | "subagents" | "goal";
+export type SessionPillKind = "steps" | "subagents" | "goal";
+export type SessionDetailKind = "usage" | SessionPillKind;
 export type SessionDetails = ReturnType<typeof useSessionDetails>;
 
 /** The strip and its open tray read the same snapshot and share one session subscription. */
@@ -90,6 +91,7 @@ export function useSessionDetails(
     }
   };
   return {
+    agentId,
     session,
     context,
     usage,

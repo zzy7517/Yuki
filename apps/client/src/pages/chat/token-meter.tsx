@@ -4,8 +4,8 @@ import type {
 } from "@eta/client-contracts";
 import { View } from "nsh";
 import { colors, Icon, Label, row } from "../../components";
-import { hint } from "../../components/controls";
-import { touchSlop } from "../../components/menu";
+import type { EtaEditorHandle } from "../../components/eta-editor/editor";
+import { canHover, touchSlop } from "../../components/menu";
 import { control, icon, space, weight } from "../../components/tokens";
 import { corner, Skin } from "../../components/window-style";
 import { formatLocale, uiText } from "../../i18n";
@@ -48,18 +48,6 @@ function usageFacts(u: ScopedUsage) {
   return lines;
 }
 
-function usageBreakdownTooltip(u: ScopedUsage) {
-  const locale = formatLocale();
-  return [
-    uiText("usageBreakdown", {
-      input: exactTokens(u.input, locale),
-      output: exactTokens(u.output, locale),
-      cache: exactTokens(u.cacheRead + u.cacheWrite, locale),
-    }),
-    ...usageFacts(u),
-  ].join("\n");
-}
-
 function contextMetricTone(fraction: number): "muted" | "warning" | "red" {
   if (fraction >= 0.9) return "red";
   if (fraction >= 0.7) return "warning";
@@ -68,6 +56,7 @@ function contextMetricTone(fraction: number): "muted" | "warning" | "red" {
 
 export function TokenMeter(props: {
   details: SessionDetails;
+  editor?: EtaEditorHandle;
   active: boolean;
   narrow: boolean;
   onToggle: () => void;
@@ -99,12 +88,7 @@ export function TokenMeter(props: {
     const reading = context();
     return reading ? uiText("contextRing", { detail: reading.detail }) : "";
   };
-  const tooltip = () => {
-    const u = usage();
-    return [contextLabel(), u ? usageBreakdownTooltip(u) : ""]
-      .filter(Boolean)
-      .join("\n");
-  };
+  let restoreFocus = false;
   const press = createPressable({
     expanded: () => props.active,
     onPress: props.onToggle,
@@ -116,10 +100,16 @@ export function TokenMeter(props: {
       accessibilityState={press.accessibilityState()}
       focusVisibleStyle={press.focusVisibleStyle()}
       hoverStyle={press.hoverStyle()}
-      onPress={press.press}
+      onPressDown={() => {
+        restoreFocus = props.editor?.focused() ?? false;
+      }}
+      onPress={(event) => {
+        // Keyboard and assistive activations have no pointer clicks.
+        if (!canHover || event.clickCount === 0) press.press();
+        else if (restoreFocus) props.editor?.focus();
+      }}
       testID="composer-token-meter"
       hitSlop={touchSlop(control.sm)}
-      tooltip={hint(tooltip(), c)}
       style={{
         ...row,
         minWidth: 0,
