@@ -1178,6 +1178,8 @@ export class TaskRunner implements TaskRuns {
       // it by the same rules (`machine-work.ts`). Nothing here asks which kind it is.
       const machine = this.#deps.machineOf(machineId);
       for (const [at, one] of where.entries()) {
+        if (live.stopped !== undefined)
+          return { ended: { status: "interrupted" } };
         const directory = paths.get(one.directoryId)!;
         const before = task.workspaces[at];
         // The base is worked out now: one the task depends on may be done, and its branch gone.
@@ -1220,7 +1222,7 @@ export class TaskRunner implements TaskRuns {
         }
         one.cwd = made.cwd;
         one.branch = made.branch;
-        if (before?.path !== made.path)
+        if (before?.path !== made.path || before.branch !== made.branch)
           board.setWorktree(task.id, one.directoryId, made.path, made.branch);
       }
       if (live.stopped !== undefined)

@@ -1,0 +1,51 @@
+import type { LeaderMemory } from "./memory";
+import type { Wire } from "./pipe/wire-service";
+import type { Projects } from "./projects";
+import type { Settings } from "./settings";
+import { op } from "./wire";
+
+/** A project's visibility, pending memory and report cutoff change in one write. */
+export function registerProjectUpdate({
+  wire,
+  projects,
+  settings,
+  memory,
+  projectMoved,
+  now,
+}: {
+  wire: Wire;
+  projects: Pick<Projects, "require" | "update" | "view">;
+  settings: Pick<Settings, "set" | "transaction">;
+  memory: Pick<LeaderMemory, "discardProject">;
+  projectMoved: () => void;
+  now: () => number;
+}): () => void {
+  return op(wire, "projects", "update", (args) => {
+    const id = args.string("projectId");
+
+    const name = args.optionalString("name");
+    const description = args.optionalString("description");
+    const archived = args.optionalBoolean("archived");
+    const shareReports = args.optionalBoolean("shareReports");
+    const rustAcceleration = args.optionalString("rustAcceleration");
+    const project = settings.transaction(() => {
+      const before = projects.require(id);
+      const updated = projects.update(id, {
+        ...(name !== undefined ? { name } : {}),
+        ...(description !== undefined ? { description } : {}),
+        ...(archived !== undefined ? { archived } : {}),
+        ...(shareReports !== undefined ? { shareReports } : {}),
+        ...(rustAcceleration !== undefined ? { rustAcceleration } : {}),
+      });
+      // Turned on: what was reported before is not news. Turned off, nothing more is told, and
+      // what agents were already told is not taken back (`tasks/shared-reports.ts`).
+      if (!before.shareReports && updated.shareReports)
+        settings.set(`reports.since.${updated.id}`, now());
+      if (!before.archived && updated.archived)
+        memory.discardProject(updated.id);
+      return updated;
+    });
+    projectMoved();
+    return { project: projects.view(project) };
+  });
+}

@@ -46,6 +46,7 @@ import {
   type HeldInput,
   type SessionKernel,
 } from "@botiverse/oar/kernel";
+import { stopProcessGroup } from "./process";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import {
@@ -1097,16 +1098,11 @@ function executable(found: AvailableInstallation): string {
 }
 
 function kill(child: ChildProcess | undefined): void {
-  if (child?.pid === undefined) return;
+  if (!child) return;
   try {
-    if (process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
-    else child.kill("SIGKILL");
+    stopProcessGroup(child);
   } catch {
-    try {
-      child.kill("SIGKILL");
-    } catch {
-      // already gone
-    }
+    // Cursor may have exited while the linger timer was firing.
   }
 }
 

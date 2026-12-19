@@ -249,6 +249,7 @@ export interface Methods {
   readonly "session.start": Method<
     SessionOpening,
     Started,
+    | typeof ErrorCode.gap
     | typeof ErrorCode.already_exists
     | typeof ErrorCode.unknown_runtime
     | typeof ErrorCode.runtime_error
@@ -263,7 +264,9 @@ export interface Methods {
   readonly "session.control": Method<
     Control,
     ControlAnswers[ControlOp],
-    typeof ErrorCode.runtime_error | typeof ErrorCode.unknown_session
+    | typeof ErrorCode.gap
+    | typeof ErrorCode.runtime_error
+    | typeof ErrorCode.unknown_session
   >;
   /** The execution machine extracts accounting fields. No paths or raw logs cross SSH. */
   readonly "session.nativeUsage": Method<

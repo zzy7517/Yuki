@@ -1,22 +1,13 @@
 import type { AttachmentView } from "@eta/client-contracts";
 import type { EtaEditorHandle } from "../../components/eta-editor/editor";
 import type { TextPlugin, Uploads } from "../../components/eta-editor";
-import {
-  attachmentPicturePath,
-  MAX_ATTACHMENT_BYTES,
-  MAX_ATTACHMENTS,
-} from "@eta/client-contracts";
+import { attachmentPicturePath, MAX_ATTACHMENTS } from "@eta/client-contracts";
 import { docText } from "@eta/client-contracts/composer-doc";
 import { setMeta } from "nsh/base";
-import { Picker } from "nsh";
 import { uiText } from "../../i18n";
-import { isBmp, pastedFile } from "../../components/eta-editor/bmp-to-png";
-import {
-  refusedFile,
-  tooLarge,
-} from "../../components/eta-editor/plugins/attachment";
+import { fileInput, refusal } from "../../components/eta-editor/file-input";
 import { showToast } from "../../components/toast";
-import { problemText } from "../../services/problem-text";
+import { attachmentIdOfSrc } from "../../services/pictures";
 
 /**
  * Attachment ids named in a description's Markdown as Multica-style inline images:
@@ -26,25 +17,14 @@ export function attachmentIdsInMarkdown(text: string): string[] {
   const ids: string[] = [];
   const seen = new Set<string>();
   for (const match of text.matchAll(
-    /!\[[^\]]*\]\(\/attachments\/([^)\s]+)\)/g,
+    /!\[[^\]]*\]\((\/attachments\/[^)\s]+)\)/g,
   )) {
-    const id = decodeURIComponent(match[1] ?? "");
+    const id = attachmentIdOfSrc(match[1] ?? "");
     if (!id || seen.has(id)) continue;
     seen.add(id);
     ids.push(id);
   }
   return ids;
-}
-
-/** Whether `src` is a host attachment picture path (`/attachments/<id>`). */
-export function attachmentIdOfSrc(src: string): string | undefined {
-  try {
-    const path = src.includes("://") ? new URL(src).pathname : src;
-    const match = /^\/attachments\/([^/]+)$/.exec(path);
-    return match ? decodeURIComponent(match[1]!) : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 const isImage = (type: string) => type.startsWith("image/");
@@ -82,28 +62,16 @@ export function descriptionImages(options: {
       return kept ? [kept] : [];
     });
   }
-  function insert(files: File[], editor: EtaEditorHandle) {
-    if (options.blocked?.()) return true;
-    if (files.some(isBmp)) {
-      void Promise.all(
-        files.map((file) =>
-          pastedFile(file).catch((error: unknown) =>
-            refusedFile(file.name, problemText(error)),
-          ),
-        ),
-      ).then((converted) => place(converted, editor));
-      return true;
-    }
-    return place(files, editor);
-  }
+  const { insert, pick } = fileInput(place, options.blocked);
   function place(files: File[], editor: EtaEditorHandle) {
     let room = MAX_ATTACHMENTS - options.used();
     const parts: string[] = [];
     for (const file of files) {
-      if (!isImage(file.type)) {
+      const error = refusal(file, 0, room);
+      if (room > 0 && (error || !isImage(file.type))) {
         showToast({
           title: uiText("attachRefused", { name: file.name }),
-          body: uiText("descriptionMarkdownHint"),
+          body: error ?? uiText("descriptionMarkdownHint"),
           tone: "red",
         });
         continue;
@@ -116,16 +84,6 @@ export function descriptionImages(options: {
           tone: "red",
         });
         break;
-      }
-      const error =
-        file.size > MAX_ATTACHMENT_BYTES ? tooLarge(file.name) : undefined;
-      if (error) {
-        showToast({
-          title: uiText("attachRefused", { name: file.name }),
-          body: error,
-          tone: "red",
-        });
-        continue;
       }
       const id = crypto.randomUUID();
       uploads.start(id, file);
@@ -151,20 +109,6 @@ export function descriptionImages(options: {
     editor: {
       files: insert,
     },
-    async pick(editor) {
-      if (options.blocked?.()) return;
-      const chosen = await Picker.pickFiles({
-        multiple: true,
-        maxSize: MAX_ATTACHMENT_BYTES,
-      });
-      // Non-images are refused in `place`: a description only keeps pictures inline.
-      insert(
-        chosen.map(
-          (item) => item.file ?? refusedFile(item.name, tooLarge(item.name)),
-        ),
-        editor,
-      );
-      editor.focus();
-    },
+    pick,
   };
 }

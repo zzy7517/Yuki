@@ -22,7 +22,7 @@ import { colors, densityDefaults } from "../theme";
 import { nameOfUri, readUri } from "./local-file";
 import { baseText, editorLook, useTextTheme } from "./look";
 import { asRich, markdownToDoc } from "./markdown";
-import { refusedFile, tooLarge } from "./plugins/attachment";
+import { refusedFile, tooLarge } from "./file-input";
 import { LineRoom } from "./room";
 import { selectionMade, shownSelection } from "./shown-selection";
 

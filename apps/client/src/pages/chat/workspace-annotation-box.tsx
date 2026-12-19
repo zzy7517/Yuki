@@ -23,11 +23,33 @@ import type {
   WorkspaceState,
 } from "./workspace-state";
 
+export type AnnotationState = Pick<
+  WorkspaceState,
+  | "annotation"
+  | "annotationAccess"
+  | "annotationDelivery"
+  | "annotationError"
+  | "annotationFocus"
+  | "annotationFormatted"
+  | "annotationPreview"
+  | "annotationStale"
+  | "annotationTooLong"
+  | "canSendAnnotation"
+  | "cancelAnnotation"
+  | "diff"
+  | "extendingRange"
+  | "resetAnnotationPreview"
+  | "sendAnnotation"
+  | "sendingAnnotation"
+  | "setAnnotationFeedback"
+  | "setAnnotationPreview"
+>;
+
 const previewHeight = { phone: 76, regular: 88 } as const;
 
 function AnnotationLayer(props: {
   draft: () => WorkspaceAnnotationDraft;
-  state: WorkspaceState;
+  state: AnnotationState;
 }): JSX.Element {
   const { state } = props;
   const c = colors();
@@ -264,7 +286,7 @@ function AnnotationLayer(props: {
 
 /** Inline composer shown under a task's diff when lines are selected for Worker feedback. */
 export function WorkspaceAnnotationBox(props: {
-  state: WorkspaceState;
+  state: AnnotationState;
 }): JSX.Element {
   return (
     <If when={props.state.annotation()}>

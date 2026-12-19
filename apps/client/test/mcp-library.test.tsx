@@ -712,6 +712,30 @@ test("Select picks several to bring in together, each as the host would have it;
   expect(all.texts()).toContain("7");
 });
 
+test("Select all tracks only Bob's visible rows and preserves hidden selections", async () => {
+  const app = await page();
+  await app.waitFor("label:Bring in");
+  await app.press("label:Select");
+  await app.press("label:browser");
+  await app.press("label:Filter by agent");
+  await app.waitFor("role:menu");
+  await app.press("role:menu >> label:Bob");
+  await app.waitUntil(() => !app.shows("role:menu"));
+  expect(app.shows("label:browser")).toBe(false);
+  expect(ticked(app, "label:Select all")).toBe(false);
+  await app.press("label:Select all");
+  await app.waitFor("text:2 picked");
+  expect(ticked(app, "label:linear")).toBe(true);
+  await app.press("label:Select all");
+  await app.waitFor("text:1 picked");
+  await app.press("label:Filter by agent");
+  await app.waitFor("role:menu");
+  await app.press("role:menu >> label:All agents");
+  await app.waitUntil(() => !app.shows("role:menu"));
+  expect(ticked(app, "label:browser")).toBe(true);
+  expect(ticked(app, "label:linear")).toBe(false);
+});
+
 test("the page can show one agent's rows: the servers ticked for it and the ones it already has, each choice saying how many", async () => {
   const app = await page();
   await app.waitFor("label:Bring in");

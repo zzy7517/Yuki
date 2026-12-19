@@ -537,8 +537,13 @@ export interface SessionLedger {
   canWithdraw: boolean;
 }
 
+/** The enqueueing caller keeps the outcome even if the session closes before delivery is read. */
+export interface HeldTurn {
+  readonly done: Promise<RunOutcome>;
+}
+
 /** One input held for a later turn (`Session.queue`), and the turn that delivers it. */
-interface Hold {
+interface Hold extends HeldTurn {
   id: string;
   text: string;
   images: readonly InputImage[];
@@ -547,7 +552,6 @@ interface Hold {
   onAsk?: (ask: ChatAsk | null) => void;
   turn?: Turn;
   settle: (outcome: RunOutcome) => void;
-  done: Promise<RunOutcome>;
 }
 
 /** A runtime task as the member's step list draws it. */
@@ -600,6 +604,53 @@ export interface TurnOptions extends Omit<TurnOpen, "onAsk"> {
    * it, and only a turn that answers one has `answer_request`.
    */
   request?: string;
+}
+
+interface LiveStart {
+  session: Session;
+  resumed: boolean;
+  leader?: boolean;
+  instructed: boolean;
+  tools?: TaskToolServer | undefined;
+  /** The machine's record the transcript stood at, for a session of an SSH machine taken up again. */
+  skipBefore?: number | undefined;
+  /** A turn is under way on the machine there: it is this host's from the first record replayed. */
+  underWay?: boolean | undefined;
+  /** The task run owning the rejoined turn, when a task run is taken up again. */
+  taskRunId?: string | null | undefined;
+  /** The runtime takes images (`capabilities.images`). Anything else is not handed one. */
+  images?: boolean | undefined;
+  /** A question the runtime asks the person during a turn (`TurnOpen.onAsk`). */
+  onAsk?: ((ask: ChatAsk | null) => void) | undefined;
+  /** The directories besides `cwd` the runtime opened with (`additionalDirectories`). */
+  directories?: readonly string[] | undefined;
+  rustSignature?: string | undefined;
+  rustActivation?: RustSessionActivation | undefined;
+}
+
+interface LiveOptions extends LiveStart {
+  record: SessionRecord;
+  warn: (message: string) => void;
+  onCommit: (
+    live: Live,
+    rows: AgentMessage[],
+    fold: Fold,
+    remoteSeq: number | null,
+    requests: readonly UsageDelta[],
+    taskRunId: string | null,
+  ) => void;
+  onChange: (live: Live) => void;
+  onEnd?: (live: Live, turn: Turn, end: RunEnd) => Promise<void>;
+  onSpan?: (thread: string, span: string, run: string) => void;
+  onIdle: (live: Live) => void;
+  onContext: (live: Live, saved: ContextSaved) => void;
+  onTitle?: ((record: SessionRecord, title: string) => void) | undefined;
+  /** The session is on an SSH machine; `closed` is told when the machine says it is over there. */
+  remote?: boolean | undefined;
+  /** Told of every session of the machine that is over there, by the machine's id of it and the reason (`ssh/runtimes.ts`, `onClosed`). */
+  closed?:
+    | ((handler: (sessionId: string, reason: string) => void) => () => void)
+    | undefined;
 }
 
 /**
@@ -708,8 +759,6 @@ export class Live {
    * (`Engine.recover`), instead of a turn begun on a host that is going away and lost.
    */
   #releasing = false;
-  /** Held turns, including ones that already finished, so the caller can still wait. */
-  readonly #heldDone = new Map<string, Promise<RunOutcome>>();
   /** The turn that is delivering a held input, while one is. */
   #holdTurn: Turn | undefined;
   /** The runtime's native goal, when it has reported one. */
@@ -721,49 +770,7 @@ export class Live {
   /** Native tasks the runtime is tracking beside the turn. */
   readonly #tasks = new Map<string, ShownTask>();
 
-  constructor(options: {
-    record: SessionRecord;
-    session: Session;
-    resumed: boolean;
-    leader?: boolean;
-    instructed: boolean;
-    warn: (message: string) => void;
-    onCommit: (
-      live: Live,
-      rows: AgentMessage[],
-      fold: Fold,
-      remoteSeq: number | null,
-      requests: readonly UsageDelta[],
-      taskRunId: string | null,
-    ) => void;
-    onChange: (live: Live) => void;
-    onEnd?: (live: Live, turn: Turn, end: RunEnd) => Promise<void>;
-    onSpan?: (thread: string, span: string, run: string) => void;
-    onIdle: (live: Live) => void;
-    onContext: (live: Live, saved: ContextSaved) => void;
-    onTitle?: ((record: SessionRecord, title: string) => void) | undefined;
-    tools?: TaskToolServer | undefined;
-    /** The machine's record the transcript stood at, for a session of an SSH machine taken up again. */
-    skipBefore?: number | undefined;
-    /** The session is on an SSH machine; `closed` is told when the machine says it is over there. */
-    remote?: boolean | undefined;
-    /** Told of every session of the machine that is over there, by the machine's id of it and the reason (`ssh/runtimes.ts`, `onClosed`). */
-    closed?:
-      | ((handler: (sessionId: string, reason: string) => void) => () => void)
-      | undefined;
-    /** A turn is under way on the machine there: it is this host's from the first record replayed. */
-    underWay?: boolean | undefined;
-    /** The task run owning the rejoined turn, when a task run is taken up again. */
-    taskRunId?: string | null | undefined;
-    /** The runtime takes images (`capabilities.images`). Anything else is not handed one. */
-    images?: boolean | undefined;
-    /** A question the runtime asks the person during a turn (`TurnOpen.onAsk`). */
-    onAsk?: ((ask: ChatAsk | null) => void) | undefined;
-    /** The directories besides `cwd` the runtime opened with (`additionalDirectories`). */
-    directories?: readonly string[] | undefined;
-    rustSignature?: string | undefined;
-    rustActivation?: RustSessionActivation | undefined;
-  }) {
+  constructor(options: LiveOptions) {
     this.record = options.record;
     this.directories = [...(options.directories ?? [])];
     this.rustSignature = options.rustSignature ?? "off";
@@ -983,10 +990,7 @@ export class Live {
     }
   }
 
-  /**
-   * Hold this text for the turn after the one under way (`Session.queue`). The promise is the
-   * turn that delivers it. False when this session cannot hold input.
-   */
+  /** A runtime that cannot queue the input leaves it with the caller. */
   async enqueue(
     text: string,
     holdId: string,
@@ -996,11 +1000,12 @@ export class Live {
       origin?: InputOrigin;
     } = {},
     images: readonly InputImage[] = [],
-  ): Promise<boolean> {
-    if (this.#gone || this.session.queue === undefined) return false;
-    if (this.#holds.some((hold) => hold.id === holdId)) return true;
-    let settle!: (outcome: RunOutcome) => void;
-    const done = new Promise<RunOutcome>((resolve) => (settle = resolve));
+  ): Promise<HeldTurn | undefined> {
+    if (this.#gone || this.session.queue === undefined) return;
+    const existing = this.#holds.find((hold) => hold.id === holdId);
+    if (existing) return { done: existing.done };
+    const { promise: done, resolve: settle } =
+      Promise.withResolvers<RunOutcome>();
     this.#holds.push({
       id: holdId,
       text,
@@ -1011,7 +1016,6 @@ export class Live {
       settle,
       done,
     });
-    this.#heldDone.set(holdId, done);
     let taken: ControlOutcome;
     try {
       taken = await this.session.queue(text, {
@@ -1019,23 +1023,14 @@ export class Live {
         ...inputExtras(this.#images ? images : [], hooks.origin),
       });
     } catch {
-      this.#heldDone.delete(holdId);
       this.#dropHold(holdId, { end: { status: "aborted" }, rows: [] });
-      return false;
+      return;
     }
     if (taken.kind === "rejected") {
-      this.#heldDone.delete(holdId);
       this.#dropHold(holdId, { end: { status: "aborted" }, rows: [] });
-      return false;
+      return;
     }
-    return true;
-  }
-
-  /** The single consumer claims the outcome, even if the turn has already ended. */
-  waitHold(holdId: string): Promise<RunOutcome> | undefined {
-    const done = this.#heldDone.get(holdId);
-    this.#heldDone.delete(holdId);
-    return done;
+    return { done };
   }
 
   /** Take a held input back before its turn starts. False when it is already running or gone. */
@@ -2948,30 +2943,20 @@ export class Sessions {
     if (!ended && !taken.underWay)
       await this.reconcile(record, taskRunId ?? null, remote, taken.session);
     if (taken.dead && !ended) return { gone: true, why: over };
-    const live = new Live({
-      record,
+    const live = this.#makeLive(record, remote, {
       session: taken.session,
       resumed: true,
       instructed: true,
-      warn: this.#warn,
-      ...this.#accounting(record, remote),
-      onChange: (open) => this.#changed(open.record.id),
-      onIdle: (open) => void this.#letGo(open),
-      onContext: (open, saved) => this.#saveContext(open.record, saved),
-      onTitle: this.#onTitle,
       skipBefore: record.remoteSeq ?? -1,
       // The turn is begun before the replay, as one still going there is, so that what it said
       // from where the transcript stood is folded into it and not passed over.
       underWay: taken.underWay || ended,
       taskRunId: taskRunId ?? null,
-      remote: true,
-      closed: (handler) => remote.onClosed(handler),
       tools,
       // No installation in hand: the machine's runtime answers without reading one.
       images: declaredImages(runtime),
     });
-    this.#live.set(record.id, live);
-    this.#changed(record.id);
+    this.#registerLive(live);
     // The replay was at the taking up: what the turn said is in the transcript. The session is
     // over there, and says so here as one ended under a host does.
     if (taken.dead) live.closed(over);
@@ -3013,7 +2998,7 @@ export class Sessions {
   }
 
   /**
-   * Hold text for the next turn of a session that is open (`Session.queue`). False when it is not
+   * Hold text for the next turn of a session that is open (`Session.queue`). Undefined when it is not
    * open or the runtime would not take it: the caller still owns the text.
    */
   async enqueue(
@@ -3028,9 +3013,9 @@ export class Sessions {
       chat?: string;
     } = {},
     images: readonly InputImage[] = [],
-  ): Promise<boolean> {
+  ): Promise<HeldTurn | undefined> {
     const live = this.#live.get(recordId);
-    if (!live || live.leader !== this.isLeader(live.record)) return false;
+    if (!live || live.leader !== this.isLeader(live.record)) return;
     if (hooks.chat !== undefined) {
       live.chat = hooks.chat;
       live.record.spokeIn = hooks.chat;
@@ -3049,11 +3034,6 @@ export class Sessions {
     const live = this.#live.get(recordId);
     if (!live || live.leader !== this.isLeader(live.record)) return "rejected";
     return await live.sendHeld(holdId);
-  }
-
-  /** The turn that delivers a held input. Undefined when nothing was held under this id. */
-  waitHold(recordId: string, holdId: string): Promise<RunOutcome> | undefined {
-    return this.#live.get(recordId)?.waitHold(holdId);
   }
 
   /** Take a held input back before its turn starts. */
@@ -3805,28 +3785,17 @@ export class Sessions {
     }
     record.usageSeq = null;
     if (record.runtime === "codex") record.chargedUsage = null;
-    const live = new Live({
-      record,
+    const live = this.#makeLive(record, remote, {
       session,
       resumed: record.nativeId !== null,
       leader,
       instructed: started.instructed,
-      warn: this.#warn,
-      ...this.#accounting(record, remote),
-      onChange: (open) => this.#changed(open.record.id),
-      onIdle: (open) => void this.#letGo(open),
-      onContext: (open, saved) => this.#saveContext(open.record, saved),
-      onTitle: this.#onTitle,
       tools,
-      remote: remote !== null,
       images: options.images,
       directories,
       rustSignature: rust.signature,
       rustActivation: started.rustActivation,
       ...(onAsk === undefined ? {} : { onAsk }),
-      ...(remote === null
-        ? {}
-        : { closed: (handler) => remote.onClosed(handler) }),
     });
     // What the runtime calls it is how the conversation is continued next time.
     record.nativeId = session.id;
@@ -3837,9 +3806,8 @@ export class Sessions {
       record.updatedAt,
       record.id,
     );
-    this.#live.set(record.id, live);
     this.#rustActivations.set(record.id, started.rustActivation);
-    this.#changed(record.id);
+    this.#registerLive(live);
     if (live.resumed) await this.reconcile(record, null, remote, session);
     // A resumed session may already have a goal. The report arrives as `goal_changed`.
     if (session.goal !== undefined)
@@ -4319,6 +4287,33 @@ export class Sessions {
       record.remoteSeq,
       record.chargedUsage == null ? null : JSON.stringify(record.chargedUsage),
     );
+  }
+
+  #makeLive(
+    record: SessionRecord,
+    remote: RemoteRuntimes | null,
+    options: LiveStart,
+  ): Live {
+    return new Live({
+      ...options,
+      record,
+      remote: remote !== null,
+      warn: this.#warn,
+      ...this.#accounting(record, remote),
+      onChange: (open) => this.#changed(open.record.id),
+      onIdle: (open) => void this.#letGo(open),
+      onContext: (open, saved) => this.#saveContext(open.record, saved),
+      onTitle: this.#onTitle,
+      ...(remote === null
+        ? {}
+        : { closed: (handler) => remote.onClosed(handler) }),
+    });
+  }
+
+  // A fresh session persists its native id before listeners can read it.
+  #registerLive(live: Live): void {
+    this.#live.set(live.record.id, live);
+    this.#changed(live.record.id);
   }
 
   #accounting(record: SessionRecord, remote: RemoteRuntimes | null) {

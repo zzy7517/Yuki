@@ -8,24 +8,16 @@ import { computed, signal, View } from "nsh";
 import { uiText } from "../../../i18n";
 import { Host } from "../../../services/host";
 import { PictureModes } from "../../../services/picture-mode";
-import { useAttachmentPictures } from "../../../services/pictures";
+import {
+  attachmentIdOfSrc,
+  useAttachmentPictures,
+} from "../../../services/pictures";
 import { PictureCards, PictureChip } from "../../picture-cards";
 import { Lightbox } from "../../picture-viewer";
 import { row } from "../../theme";
 import { space } from "../../tokens";
 import { SavedFileChip } from "./attachment";
 import { someInline, swapInline } from "../view-source";
-
-/** A Markdown image whose `src` is a host attachment (`/attachments/<id>`). */
-function attachmentIdOfSrc(src: string): string | undefined {
-  try {
-    const path = src.includes("://") ? new URL(src).pathname : src;
-    const match = /^\/attachments\/([^/]+)$/.exec(path);
-    return match ? decodeURIComponent(match[1]!) : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 /** A file standing in the shown text, picture or not. */
 function attachmentOf(

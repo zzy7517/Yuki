@@ -40,6 +40,7 @@ import {
   RUNS_KEPT,
 } from "@eta/client-contracts";
 import {
+  branchNames,
   keptForIgnoredFiles,
   type Leftover,
   type WorktreeFacts,
@@ -294,7 +295,18 @@ interface Claimed {
   directoryId: string;
   path: string;
   branch: string | null;
+  branchChanged: boolean;
   base: string | null;
+}
+
+/** A name recorded on a run is not proof that a branch still belongs to the task. */
+function ownsBranch(one: Claimed, facts: WorkspaceFactsView): boolean {
+  return (
+    !one.branchChanged &&
+    one.branch !== null &&
+    one.branch === facts.branch &&
+    branchNames(one.task.number, one.directoryId).includes(one.branch)
+  );
 }
 
 /** What a worktree no task claims is, as a scan found it. */
@@ -480,6 +492,7 @@ export class WorkspaceCleanup {
           directoryId: workspace.directoryId,
           path: workspace.path,
           branch: workspace.branch,
+          branchChanged: workspace.branchChanged === true,
           base: task.baseBranch,
         });
       }
@@ -822,7 +835,7 @@ export class WorkspaceCleanup {
                 one,
                 machine,
                 looked.verdict.rule,
-                settings.deleteMergedBranch,
+                settings.deleteMergedBranch && ownsBranch(one, looked.facts),
                 false,
               ),
             );
@@ -1090,7 +1103,7 @@ export class WorkspaceCleanup {
       one,
       machine,
       undefined,
-      options.deleteBranches === true,
+      options.deleteBranches === true && ownsBranch(one, facts),
       discard,
     );
   }

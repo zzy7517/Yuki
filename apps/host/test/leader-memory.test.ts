@@ -577,3 +577,66 @@ it("does not export old queued text with a new key after SQLite aborts the chang
     mock.mockRestore();
   }
 });
+
+it.each(["archived", "restored", "archived during provider setup"])(
+  "does not upload a queued message when the project is %s",
+  async (state) => {
+    const w = await World.start({
+      runtimes: registryOf(
+        runtimeOf("codex", (turn) => {
+          turn.say("done");
+        }),
+      ),
+    });
+    const requests: string[] = [];
+    const mock = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (url, init) => {
+        if (String(url).endsWith("/add")) requests.push(String(init?.body));
+        return Response.json({ data: { episodes: [] } });
+      });
+    try {
+      const agent = await w.agent("Leader", "codex");
+      const { project } = await w.call<ProjectResults["create"]>(
+        "projects",
+        "create",
+        { path: w.dataDir, leaderAgentId: agent.id },
+      );
+      const m = w.host.product.memory;
+      m.configure({ enabled: true, provider: "everos", apiKey: "demo" });
+      await w.send({
+        projectId: project.id,
+        main: true,
+        text: "project-archive-marker",
+      });
+      expect(m.view().pending).toBe(1);
+      if (state === "archived during provider setup") {
+        const writing = m.flush();
+        // Simulate a project changed outside this host's update handler.
+        w.host.store.run(
+          "UPDATE project SET archived = 1 WHERE id = ?",
+          project.id,
+        );
+        await writing;
+      } else {
+        const archived = await w.call<ProjectResults["update"]>(
+          "projects",
+          "update",
+          { projectId: project.id, archived: true },
+        );
+        expect(archived.project.archived).toBe(true);
+        if (state === "restored")
+          await w.call("projects", "update", {
+            projectId: project.id,
+            archived: false,
+          });
+        await m.flush();
+      }
+      expect(requests).toEqual([]);
+      expect(m.view().pending).toBe(0);
+    } finally {
+      await w.stop();
+      mock.mockRestore();
+    }
+  },
+);

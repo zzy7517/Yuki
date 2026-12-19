@@ -394,7 +394,7 @@ export function BringInMenu(props: {
  */
 export function PickBar(props: {
   picked: number;
-  shown: number;
+  allShownPicked: boolean;
   label: string;
   busy?: boolean;
   disabled?: boolean;
@@ -402,7 +402,6 @@ export function PickBar(props: {
   onBring: () => void;
 }) {
   const c = colors();
-  const every = () => props.picked > 0 && props.picked >= props.shown;
   const all = uiText("libraryPickAll");
   return (
     <View
@@ -419,11 +418,14 @@ export function PickBar(props: {
     >
       <CheckControl
         label={all}
-        checked={every()}
+        checked={props.allShownPicked}
         size={control.md}
         onChange={props.onAll}
       />
-      <Label variant="small" weight={every() ? weight.strong : weight.regular}>
+      <Label
+        variant="small"
+        weight={props.allShownPicked ? weight.strong : weight.regular}
+      >
         {all}
       </Label>
       <Label variant="small" tone="muted" style={grow} lines={1}>

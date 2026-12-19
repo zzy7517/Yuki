@@ -1,3 +1,4 @@
+import { createFoundSelection } from "../library/found-selection";
 import type {
   MachineView,
   SkillFoundView,
@@ -279,48 +280,16 @@ export function SkillSettings(props: {
       showToast({ title: uiText("libraryBroughtSome", { count }) });
   };
 
-  // Some of the found rows picked, to be brought in together.
-  const picking = signal(false);
-  const picked = signal(new Set<string>());
-  const bringing = signal(false);
-  const toggle = (key: string): void =>
-    picked.update((now) => {
-      const next = new Set(now);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  /** Every row shown picked, or none of them; what is not shown keeps what it had. */
-  const pickAll = (on: boolean): void => {
-    const shownKeys = foundShown().map((one) => one.key);
-    const rest = [...picked()].filter((key) => !shownKeys.includes(key));
-    picked.set(on ? new Set([...rest, ...shownKeys]) : new Set(rest));
-  };
-  const endPicking = (): void => {
-    picking.set(false);
-    picked.set(new Set());
-  };
-  const bringPicked = async (): Promise<void> => {
-    bringing.set(true);
-    try {
-      await bringMany(found().filter((one) => picked().has(one.key)));
-    } finally {
-      bringing.set(false);
-      picked.set(new Set());
-    }
-  };
-  // What is no longer found is no longer picked. With no row left to pick in (none found, or
-  // the agent whose rows are shown has none), picking is over and nothing stays picked.
-  effect(() => {
-    const keys = new Set(found().map((one) => one.key));
-    const now = picked();
-    const left = [...now].filter((key) => keys.has(key));
-    if (left.length !== now.size) untracked(() => picked.set(new Set(left)));
-    if (picking() && foundShown().length === 0) {
-      untracked(() => picking.set(false));
-      untracked(() => picked.set(new Set()));
-    }
-  });
+  const {
+    picking,
+    picked,
+    bringing,
+    toggle,
+    pickAll,
+    endPicking,
+    bringPicked,
+    allShownPicked,
+  } = createFoundSelection(found, foundShown, bringMany);
 
   // Discover: what skills.sh lists for a search, and its most installed before any.
   const featured = signal<readonly MarketCard[]>([]);
@@ -614,7 +583,7 @@ export function SkillSettings(props: {
                   <If when={picking()}>
                     <PickBar
                       picked={picked().size}
-                      shown={foundShown().length}
+                      allShownPicked={allShownPicked()}
                       label={uiText("libraryBringIn")}
                       busy={bringing()}
                       disabled={!host.can("skills.importSkill")}

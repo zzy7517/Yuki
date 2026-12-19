@@ -6,6 +6,17 @@ import { attachmentPicturePath, isPictureType } from "@eta/client-contracts";
 import { platform, signal } from "nsh";
 import { useHost } from "./host";
 
+/** A Markdown image whose `src` is a host attachment (`/attachments/<id>`). */
+export function attachmentIdOfSrc(src: string): string | undefined {
+  try {
+    const path = src.includes("://") ? new URL(src).pathname : src;
+    const match = /^\/attachments\/([^/]+)$/.exec(path);
+    return match?.[1] ? decodeURIComponent(match[1]) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // The pictures among the attachments, as something `<Image>` shows, by host and attachment id (an
 // upload's id is the id of the attachment it becomes): the bytes the composer uploaded while this
 // app has them, else the host's copy (`GET /attachments/<id>`), fetched once and kept. A chip, its

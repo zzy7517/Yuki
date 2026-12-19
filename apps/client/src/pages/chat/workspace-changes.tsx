@@ -28,6 +28,18 @@ import {
   countsOf,
 } from "./workspace-tree";
 
+export type ChangesState = Pick<
+  WorkspaceState,
+  | "expanded"
+  | "gitless"
+  | "many"
+  | "openChange"
+  | "read"
+  | "reading"
+  | "sections"
+  | "toggle"
+>;
+
 /** One changed file: its name, the path behind it, and the lines it gained and lost. */
 function ChangeRow(props: {
   change: ListedChange;
@@ -156,7 +168,7 @@ type Section = ReturnType<WorkspaceState["sections"]>[number];
 function Baseline(props: {
   section: Section;
   comparison: WorkspaceComparison;
-  state: WorkspaceState;
+  state: ChangesState;
 }) {
   const { section, comparison: info, state } = props;
   const target = section.repo.target;
@@ -241,7 +253,7 @@ function Baseline(props: {
 }
 
 function Group(props: {
-  state: WorkspaceState;
+  state: ChangesState;
   section: Section;
   committed: boolean;
 }) {
@@ -312,7 +324,7 @@ function Group(props: {
   );
 }
 
-function Repository(props: { state: WorkspaceState; section: Section }) {
+function Repository(props: { state: ChangesState; section: Section }) {
   const { section, state } = props;
   const c = colors();
   const info = section.answer?.comparison;
@@ -362,7 +374,7 @@ function Repository(props: { state: WorkspaceState; section: Section }) {
   );
 }
 
-export function ChangesPane(props: { state: WorkspaceState }) {
+export function ChangesPane(props: { state: ChangesState }) {
   const state = props.state;
   return (
     <If

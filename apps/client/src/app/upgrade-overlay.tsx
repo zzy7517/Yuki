@@ -123,7 +123,7 @@ function HostUpgradeOverlay(props: { layout: Layout }) {
       platform.os === "web" && result !== undefined && verifiedUpdate(result)
     );
   };
-  // Leave the workspace accessible until the last unsaved file has been saved or discarded.
+  // Leave the workspace accessible while files or draft annotations need attention.
   const deferred = () => needsReload() && hasWorkspaceDrafts(host);
   const shown = () => about() !== undefined && (running() || !deferred());
   const clock = signal(Date.now());

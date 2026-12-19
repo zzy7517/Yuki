@@ -70,7 +70,8 @@ import {
 } from "../sessions";
 import { offline } from "../ssh/runtimes";
 import { explain } from "../sessions/failure";
-import type { RunOutcome, TurnOptions } from "../sessions";
+import { HeldRecalls } from "./recall";
+import type { HeldTurn, RunOutcome, TurnOptions } from "../sessions";
 import { laneKey, messageOf, newId, type Store } from "../store";
 import { Refusal } from "../wire";
 import { briefing, type Briefing, filesOfRow } from "./briefing";
@@ -169,12 +170,6 @@ function names(text: string, name: string): boolean {
   if (!text.toLowerCase().startsWith(name.toLowerCase())) return false;
   const after = text.charAt(name.length);
   return after === "" || !/[\p{L}\p{N}_]/u.test(after);
-}
-
-interface PendingRecall {
-  id: string;
-  /** True only when this input was withdrawn but its entire message could not be recalled. */
-  retry: Promise<boolean>;
 }
 
 interface SendInput {
@@ -1194,7 +1189,7 @@ export class Engine {
       const held =
         input.mode === "queue" &&
         (await this.#enqueueReply(conversation, reply, queueText));
-      if (held) this.#scheduleHeld(conversation.id, agentId, reply.id);
+      if (held) this.#scheduleHeld(conversation.id, agentId, reply.id, held);
       else this.#schedule(conversation.id, agentId, reply.id);
     }
     this.#changed([conversation.id]);
@@ -1906,33 +1901,33 @@ export class Engine {
 
   /**
    * Hold the user's words in the open session (`Session.queue`) so the runtime delivers them as
-   * the next turn, instead of this host prompting again. False when the session is not open or
+   * the next turn, instead of this host prompting again. Undefined when the session is not open or
    * will not hold them: the reply is prompted when the lane is free, as before.
    */
   async #enqueueReply(
     conversation: ConversationRecord,
     reply: MessageRecord,
     text: string,
-  ): Promise<boolean> {
-    if (reply.agentId === null) return false;
+  ): Promise<HeldTurn | undefined> {
+    if (reply.agentId === null) return;
     const participant = this.#conversations.participant(
       conversation.id,
       reply.agentId,
     );
-    if (participant?.sessionId == null) return false;
+    if (participant?.sessionId == null) return;
     const agentId = reply.agentId;
     const agent = this.#agents.get(agentId);
     const trigger = this.#timeline.get(reply.replyToId ?? "");
-    if (!agent || !trigger) return false;
+    if (!agent || !trigger) return;
     // A withdrawal may need to deliver its turn here. Native queueing would
     // let this newer input bypass that turn as soon as the runtime is idle.
-    if (this.#recalls.has(laneKey(conversation.id, agentId))) return false;
+    if (this.#recalls.pending(laneKey(conversation.id, agentId))) return;
     const files = (await this.#filesFor(conversation, [trigger], agent)).get(
       trigger.id,
     );
     const input = [text, ...(files?.lines ?? [])].join("\n");
     const images = files?.images ?? [];
-    if (input.trim() === "" && images.length === 0) return false;
+    if (input.trim() === "" && images.length === 0) return;
     const direct = isSoloChat(
       conversation,
       this.#projects.get(conversation.projectId),
@@ -1966,31 +1961,23 @@ export class Engine {
     );
   }
 
-  // Withdrawal can finish before the other recipients have answered. Keep each
-  // lane in place until the whole recall commits or needs normal delivery.
-  readonly #recalls = new Map<string, PendingRecall>();
+  readonly #recalls = new HeldRecalls();
 
   /** Wait for a held input's turn, and write it on the reply. */
   #scheduleHeld(
     conversationId: string,
     agentId: string,
     replyId: string,
+    held: HeldTurn,
   ): void {
     const key = laneKey(conversationId, agentId);
     void this.inSequence(conversationId, agentId, async () => {
       try {
-        const sessionId = this.#conversations.participant(
-          conversationId,
-          agentId,
-        )?.sessionId;
-        if (sessionId == null) return;
-        const outcome = await this.#sessions.waitHold(sessionId, replyId);
-        const recall = this.#recalls.get(key);
-        if (recall?.id === replyId && (await recall.retry))
-          return await this.#execute(replyId);
+        const outcome = await held.done;
+        const retry = this.#recalls.retry(key, replyId);
+        if (retry && (await retry)) return await this.#execute(replyId);
         const row = this.#timeline.get(replyId);
-        if (row === undefined || ENDED.has(row.status) || outcome === undefined)
-          return;
+        if (row === undefined || ENDED.has(row.status)) return;
         if (this.#closing && this.queue.pending(replyId)) return;
         if (outcome.end.status === "aborted" && outcome.rows.length === 0) {
           this.#timeline.transition(replyId, ["queued", "working"], "stopped");
@@ -2005,7 +1992,7 @@ export class Engine {
           `[conversations] a queued turn could not be kept: ${messageOf(error)}`,
         );
       } finally {
-        if (this.#recalls.get(key)?.id === replyId) this.#recalls.delete(key);
+        this.#recalls.finish(key, replyId);
         const running = this.#running.get(key);
         if (running?.replyId === replyId) {
           this.#running.delete(key);
@@ -2030,7 +2017,6 @@ export class Engine {
       return false;
     if (!this.#timeline.coversTail(messageId)) return false;
     const replies = this.#timeline.repliesTo(messageId);
-    if (!replies.length) return false;
     const withdrawals = [];
     for (const reply of replies) {
       if (reply.status !== "queued" || !reply.agentId) return false;
@@ -2039,39 +2025,16 @@ export class Engine {
         conversationId,
         reply.agentId,
       )?.sessionId;
-      if (!sessionId || this.#recalls.has(lane)) return false;
-      withdrawals.push({
-        lane,
-        sessionId,
-        id: reply.id,
-        withdrawn: false,
-        decision: Promise.withResolvers<boolean>(),
-      });
+      if (!sessionId) return false;
+      withdrawals.push({ lane, sessionId, id: reply.id });
     }
-    for (const item of withdrawals)
-      this.#recalls.set(item.lane, {
-        id: item.id,
-        retry: item.decision.promise,
-      });
-    let recalled = false;
-    try {
-      for (const item of withdrawals) {
-        item.withdrawn = await this.#sessions.withdrawHold(
-          item.sessionId,
-          item.id,
-        );
-        if (!item.withdrawn) return false;
-      }
-      // A later message may have arrived while the runtime was withdrawing.
-      recalled = this.#timeline.dropTail(messageId);
-      if (recalled) this.#changed([conversationId]);
-      return recalled;
-    } finally {
-      for (const item of withdrawals) {
-        item.decision.resolve(item.withdrawn && !recalled);
-        if (!item.withdrawn || recalled) this.#recalls.delete(item.lane);
-      }
-    }
+    const recalled = await this.#recalls.recall(
+      withdrawals,
+      (sessionId, id) => this.#sessions.withdrawHold(sessionId, id),
+      () => this.#timeline.dropTail(messageId),
+    );
+    if (recalled) this.#changed([conversationId]);
+    return recalled;
   }
 
   /**
