@@ -16,10 +16,14 @@ test("the bottom strip separates both pools from independent accounts and refres
   expect(app.texts()).not.toContain("Claude/GPT");
   expect(app.texts()).toContain("Cursor Models Billing cycle");
   expect(app.texts()).toContain("17%");
-  expect(app.texts()).toContain("--");
+  expect(app.texts()).not.toContain("--");
+  expect(app.shows("label:Refresh subscription usage")).toBe(false);
   expect(app.texts()).toContain("28%");
+  await app.press("text:42%");
   await app.press("label:Refresh subscription usage");
   await app.waitFor("text:45%");
+  await app.press("label:Close");
+  await app.waitUntil(() => !app.shows("text:Subscription usage"));
   await app.press("text:17%");
   await app.waitFor("text:Other Models");
   expect(app.texts()).toContain("3%");
@@ -46,6 +50,7 @@ test("switching chats and tasks on one machine keeps the same subscription", asy
     expect(app.texts()).toContain("42%");
     expect(app.texts()).toContain("refreshes:1");
   }
+  await app.press("text:42%");
   await app.press("label:Refresh subscription usage");
   await app.waitFor("text:45%");
   expect(app.texts()).toContain("refreshes:2");
@@ -97,7 +102,9 @@ test("a delayed refresh stays with its machine and login, including expired and 
     height: 820,
   });
   await app.waitFor("text:42%");
+  await app.press("text:42%");
   await app.press("label:Refresh subscription usage");
+  await app.press("label:Close");
   await app.press("label:Switch machine");
   await app.waitFor("text:100%");
   expect(app.texts()).not.toContain("42%");
@@ -107,9 +114,9 @@ test("a delayed refresh stays with its machine and login, including expired and 
   expect(app.texts().some((t) => t.includes("Last reading"))).toBe(true);
   expect(app.texts()).toContain("0%");
   expect(app.texts()).not.toContain("45%");
+  await app.press("label:Refresh subscription usage");
   await app.press("label:Close");
   await app.waitUntil(() => !app.shows("text:Expired"));
-  await app.press("label:Refresh subscription usage");
   await app.press("label:Switch login");
   await app.press("label:Reject old");
   await app.waitFor("text:requests:5");
@@ -117,8 +124,54 @@ test("a delayed refresh stays with its machine and login, including expired and 
   expect(app.texts()).not.toContain("Could not refresh usage");
   await app.press("label:Switch machine");
   await app.waitFor("text:42%");
+  await app.press("text:42%");
   await app.press("label:Refresh subscription usage");
+  await app.press("label:Close");
   await app.press("label:Reject old");
-  await app.waitFor("text:Could not refresh usage");
+  await app.press("text:42%");
+  await app.waitUntil(() =>
+    app.texts().some((t) => t.includes("Could not refresh usage")),
+  );
   expect(app.texts()).toContain("42%");
+});
+
+test("empty and failed strips keep polling on the ten-minute clock and preserve the sample time", async () => {
+  const app = await open("./fixtures/subscription-switch.tsx", {
+    platform: "web",
+    locale: "en-US",
+    width: 1200,
+    height: 820,
+    urlScheme: "eta://fixture/polling",
+    clock: {},
+  });
+  const clock = app.clock;
+  if (!clock) {
+    throw new Error("Expected a manual clock");
+  }
+  const step = (minutes: number) => clock.fastForward(minutes * 60_000);
+  await app.waitFor("text:requests:1");
+  expect(app.shows("id:subscription-bar")).toBe(false);
+  await step(5);
+  expect(app.texts()).toContain("requests:1");
+  await step(5);
+  expect(app.texts()).toContain("requests:2");
+  await app.press("text:0%");
+  const stamp = app.texts().find((t) => t.startsWith("Read "));
+  expect(stamp).toBeTruthy();
+  await step(10);
+  expect(app.texts()).toContain("Request timed out");
+  expect(app.texts()).toContain(`Last reading · ${stamp}`);
+  await step(5);
+  expect(app.texts()).toContain("requests:3");
+  await step(5);
+  expect(app.texts()).toContain("requests:4");
+  expect(app.texts()).toContain(`Last reading · ${stamp}`);
+  expect(app.texts()).toContain("0%");
+  await step(10);
+  expect(app.texts()).toContain("45%");
+  expect(app.texts()).not.toContain("Request timed out");
+  await step(10);
+  expect(app.texts()).toContain("requests:6");
+  expect(app.shows("id:subscription-bar")).toBe(false);
+  expect(app.shows("text:Subscription usage")).toBe(false);
 });

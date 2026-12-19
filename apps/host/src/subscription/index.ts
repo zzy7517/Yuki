@@ -88,6 +88,8 @@ export class SubscriptionUsage {
       readings: Partial<Record<SubscriptionSource, SubscriptionReading>>;
     }
   >();
+  // Reading the shared file for one source must not publish changes to the others.
+  readonly #shownCards = new Map<string, SubscriptionReading>();
   readonly #accountChangedAt = new Map<string, number>();
   readonly #loading = new Map<string, Promise<MagpieCards | null>>();
   readonly #kept = new Map<string, Kept>();
@@ -113,7 +115,7 @@ export class SubscriptionUsage {
       useMagpie: this.#route.magpie?.enabled(machineId) ?? false,
       readings: SUBSCRIPTION_SOURCES.map(
         (source) =>
-          this.#cards.get(machineId)?.readings[source] ??
+          this.#shownCards.get(key(machineId, source)) ??
           this.#kept.get(key(machineId, source))?.reading ??
           idle(source),
       ),
@@ -137,11 +139,14 @@ export class SubscriptionUsage {
     const sources =
       args.source === undefined ? SUBSCRIPTION_SOURCES : [args.source];
     await Promise.all(
-      sources.map(
-        (source) =>
-          this.#cards.get(machineId)?.readings[source] ??
-          this.#ask(machineId, source, args.force === true),
-      ),
+      sources.map((source) => {
+        const card = this.#cards.get(machineId)?.readings[source];
+        if (card) {
+          this.#shownCards.set(key(machineId, source), card);
+          return card;
+        }
+        return this.#ask(machineId, source, args.force === true);
+      }),
     );
     const view = this.machines().find((one) => one.machineId === machineId);
     return view ?? { machineId, readings: sources.map(idle) };
@@ -222,6 +227,9 @@ export class SubscriptionUsage {
             magpie.set(id, enabled);
             this.#loading.delete(id);
             this.#cards.delete(id);
+            for (const source of SUBSCRIPTION_SOURCES) {
+              this.#shownCards.delete(key(id, source));
+            }
           }
           const result = await this.refresh({ machineId: id });
           wire.pushNow("subscription");
@@ -259,12 +267,22 @@ export class SubscriptionUsage {
 
   invalidate(machineId: string, source: SubscriptionSource) {
     const id = key(machineId, source);
-    this.#accountChangedAt.set(id, this.#now());
     this.#loading.delete(machineId);
-    const cards = this.#cards.get(machineId);
-    if (cards) delete cards.readings[source];
+    this.#forgetCard(machineId, source);
     this.#kept.delete(id);
     this.#flights.delete(id);
+  }
+
+  // A saved file can reappear after a failed read. Never restore a card
+  // sampled before a known account change or a native sign-out.
+  #forgetCard(machineId: string, source: SubscriptionSource): void {
+    const id = key(machineId, source);
+    this.#accountChangedAt.set(id, this.#now());
+    const cards = this.#cards.get(machineId);
+    if (cards) {
+      delete cards.readings[source];
+    }
+    this.#shownCards.delete(id);
   }
 
   async #ask(
@@ -284,12 +302,35 @@ export class SubscriptionUsage {
     ) {
       return kept.reading;
     }
+    const card = this.#shownCards.get(id);
     const run = this.#take(machineId, source, kept?.reading);
     this.#flights.set(id, run);
     try {
       const reading = await run;
-      if (this.#flights.get(id) === run)
+      if (this.#flights.get(id) === run) {
         this.#kept.set(id, { reading, askedAt });
+        if (
+          reading.reason === "not_signed_in" ||
+          reading.reason === "credentials_rejected" ||
+          reading.reason === "credentials_expired"
+        ) {
+          this.#forgetCard(machineId, source);
+        }
+        // An expired/missing card falls back to native. Keep its original
+        // sample on transient failure only, never in the native cache.
+        if (card && this.#shownCards.get(id) === card) {
+          if (reading.status === "error") {
+            this.#shownCards.set(id, {
+              ...card,
+              status: "error",
+              reason: reading.reason ?? "unknown",
+              readAt: reading.readAt ?? askedAt,
+            });
+          } else {
+            this.#shownCards.delete(id);
+          }
+        }
+      }
       return reading;
     } finally {
       if (this.#flights.get(id) === run) this.#flights.delete(id);
@@ -301,20 +342,28 @@ export class SubscriptionUsage {
     source: SubscriptionSource,
     previous: SubscriptionReading | undefined,
   ): Promise<SubscriptionReading> {
-    let reading: SubscriptionReading;
     try {
       const read = await within(
         this.#route.read(machineId, source, this.#timeoutMs),
         this.#timeoutMs + graceOf(this.#timeoutMs),
       );
-      reading =
-        read.kind === "failed"
-          ? failed(source, read.reason, this.#now(), previous)
-          : subscriptionReadingOf(source, read, this.#now());
+      const at = this.#now();
+      if (read.kind === "failed") {
+        return failed(source, read.reason, at, previous);
+      }
+      const reading = subscriptionReadingOf(source, read, at);
+      // An empty response from an available reader isn't a sign-out.
+      if (
+        read.kind === "snapshot" &&
+        read.snapshot.kind === "available" &&
+        reading.pools.length === 0
+      ) {
+        return failed(source, "unreadable", at, previous);
+      }
+      return reading;
     } catch (error) {
-      reading = failed(source, reasonOf(error), this.#now(), previous);
+      return failed(source, reasonOf(error), this.#now(), previous);
     }
-    return reading;
   }
 }
 

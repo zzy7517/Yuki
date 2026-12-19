@@ -729,7 +729,10 @@ function Fixture(props: { skin: PaletteId }) {
     ]);
     const args = (payload ?? {}) as Record<string, unknown>;
     if (target === "subscription" && quota) {
-      if (args.force || action === "setMagpie") {
+      if (
+        (args.force && args.source === "antigravity") ||
+        action === "setMagpie"
+      ) {
         quota = allowances(
           primary,
           action === "setMagpie"

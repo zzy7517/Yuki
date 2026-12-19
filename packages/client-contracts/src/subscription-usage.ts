@@ -41,7 +41,7 @@ export function isSubscriptionSource(
 }
 
 /** How long a reading stands before an unforced refresh asks the runtime again. */
-export const SUBSCRIPTION_STANDS_MS = 5 * 60_000;
+export const SUBSCRIPTION_STANDS_MS = 10 * 60_000;
 /** The least time between two asks of one source on one machine, a forced refresh included. */
 export const SUBSCRIPTION_FLOOR_MS = 30_000;
 

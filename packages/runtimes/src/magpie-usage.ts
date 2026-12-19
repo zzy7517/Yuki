@@ -7,7 +7,6 @@ import { delimiter, isAbsolute, join } from "node:path";
 import { utcInstantFromDate, type AccountUsageWindow } from "@botiverse/oar";
 import {
   SUBSCRIPTION_SOURCES,
-  SUBSCRIPTION_STANDS_MS,
   usedRatioFromPercent,
   type SubscriptionSource,
 } from "@eta/client-contracts";
@@ -32,6 +31,8 @@ function instant(value: unknown) {
   return typeof value === "string" ? Date.parse(value) : NaN;
 }
 
+// Keep the saved-file freshness check independent of the bar's polling interval.
+const cardMaxAgeMs = 5 * 60_000;
 const hour = 3600000;
 function quotaWindow(
   source: SubscriptionSource,
@@ -115,7 +116,7 @@ export function projectMagpie(cache: unknown, now: number): MagpieCards {
     const q = fields(entry.quota);
     const sampledAt = instant(q.readAt ?? entry.at);
     if (
-      !(sampledAt <= now && now - sampledAt < SUBSCRIPTION_STANDS_MS) ||
+      !(sampledAt <= now && now - sampledAt < cardMaxAgeMs) ||
       q.error ||
       q.readError ||
       !Array.isArray(q.windows)
