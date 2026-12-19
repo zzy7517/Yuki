@@ -37,7 +37,8 @@
  * (`markerRoot`, `markedRepository`), for a walk that asks of many directories whether each is a
  * repository and would have a git process for each (`@yuki/reposcan`'s `scanNested`).
  */
-import { spawn, type ChildProcess } from "node:child_process";
+import { stopProcessGroup } from "@yuki/runtimes/process";
+import { spawn } from "node:child_process";
 import { stat } from "node:fs/promises";
 import {
   compareKey,
@@ -63,23 +64,6 @@ const gitEnvironment = (): NodeJS.ProcessEnv => gitEnv(process.env);
 interface GitError extends Error {
   code: number | string;
   stderr: string;
-}
-
-/**
- * Git and whatever it started, stopped: the whole process group on POSIX, where it was started
- * on its own for this; git alone on Windows.
- */
-function stop(child: ChildProcess): void {
-  if (child.pid === undefined) return;
-  if (process.platform !== "win32") {
-    try {
-      process.kill(-child.pid, "SIGKILL");
-      return;
-    } catch {
-      // The group is gone already.
-    }
-  }
-  child.kill("SIGKILL");
 }
 
 /**
@@ -118,7 +102,7 @@ export function runGit(
       reject(error);
     };
     const timer = setTimeout(() => {
-      stop(child);
+      stopProcessGroup(child);
       fail("ETIMEDOUT", `git ${args[0] ?? ""} did not answer in ${limit} ms`);
     }, limit);
     child.on("error", (error: NodeJS.ErrnoException) =>

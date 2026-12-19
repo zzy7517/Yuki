@@ -5,6 +5,7 @@
  * with what it may say bounded. (The host runs `ssh` and `git` the same way: `ssh/run.ts`,
  * `git.ts`.)
  */
+import { stopProcessGroup } from "@yuki/runtimes/process";
 import { spawn, type ChildProcess } from "node:child_process";
 
 export interface RunOptions {
@@ -63,18 +64,6 @@ export function runProgram(
         ms: Date.now() - startedAt,
       });
     };
-    const stop = (): void => {
-      if (child.pid === undefined) return;
-      if (process.platform !== "win32") {
-        try {
-          process.kill(-child.pid, "SIGKILL");
-          return;
-        } catch {
-          // The group is gone already.
-        }
-      }
-      child.kill("SIGKILL");
-    };
     try {
       child = spawn(program, [...args], {
         ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
@@ -100,7 +89,7 @@ export function runProgram(
       if (outSize <= maxStdout) out.push(chunk);
       else if (!tooMuch) {
         tooMuch = true;
-        stop();
+        stopProcessGroup(child);
       }
     });
     child.stderr?.on("data", (chunk: Buffer) => {
@@ -108,7 +97,7 @@ export function runProgram(
       if (errSize <= maxStderr) err.push(chunk);
       else if (!tooMuch) {
         tooMuch = true;
-        stop();
+        stopProcessGroup(child);
       }
     });
     const timer =
@@ -116,7 +105,7 @@ export function runProgram(
         ? undefined
         : setTimeout(() => {
             timedOut = true;
-            stop();
+            stopProcessGroup(child);
           }, options.limitMs);
     // A program that is not there is said by an error and no code; the run ends as it is.
     child.on("error", () => {

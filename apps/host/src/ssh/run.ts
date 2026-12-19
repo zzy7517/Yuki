@@ -28,6 +28,7 @@
  * When nothing is told, ssh is in batch mode (`BatchMode=yes`), as it was when nothing could be
  * asked.
  */
+import { stopProcessGroup } from "@yuki/runtimes/process";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { SshFailure } from "@eta/client-contracts";
@@ -445,7 +446,7 @@ function start(
     done,
     ended: () => code !== undefined,
     missing: () => notThere,
-    kill: () => stop(child),
+    kill: () => stopProcessGroup(child),
   };
 }
 
@@ -562,20 +563,6 @@ export function runSsh(
       else resolve(run);
     });
   });
-}
-
-/** ssh and whatever it started, stopped: the whole process group on POSIX, ssh alone on Windows (as `git.ts`). */
-function stop(child: ChildProcess): void {
-  if (child.pid === undefined) return;
-  if (process.platform !== "win32") {
-    try {
-      process.kill(-child.pid, "SIGKILL");
-      return;
-    } catch {
-      // The group is gone already.
-    }
-  }
-  child.kill("SIGKILL");
 }
 
 /** ssh's words in English, whatever the machine's language, and where it is to ask, when it may. */

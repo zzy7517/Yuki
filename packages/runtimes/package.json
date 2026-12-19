@@ -6,7 +6,8 @@
   "description": "The runtimes a process offers: oar's, less the ones this build cannot run, plus Cursor CLI and oar's community Mistral Vibe.",
   "license": "Apache-2.0",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./process": "./src/process.ts"
   },
   "main": "./src/index.ts",
   "types": "./src/index.ts",
