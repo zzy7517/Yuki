@@ -204,3 +204,31 @@ test("refresh keeps a reference in edit mode even before typing", async () => {
   );
   expect(app.shows("label:File contents")).toBe(true);
 });
+
+test("a custom header alone keeps the chat workspace", async () => {
+  const app = await chat(
+    "group-header",
+    "[Server source](/server/src/login.ts#L2)",
+  );
+  await app.waitFor("text:Custom header");
+  await app.press("text:Server source");
+  await app.waitFor("id:workspace-file");
+  expect(app.texts()).toContain("Server file");
+});
+
+test("a parent workspace receives links without a custom header", async () => {
+  const app = await chat("group-external", "`src/login.ts:42`");
+  await app.waitFor("text:src/login.ts:42");
+  await app.press("text:src/login.ts:42");
+  await app.waitFor("text:Sent: src/login.ts#42");
+  expect(app.shows("id:workspace-panel")).toBe(false);
+});
+
+test("an unavailable parent workspace cannot open links in the chat checkout", async () => {
+  const app = await chat("group-disabled", "`src/login.ts:42`");
+  await app.waitFor("text:src/login.ts:42");
+  expect(app.shows("id:chat-workspace-toggle")).toBe(false);
+  expect(app.spanStyle("text:src/login.ts:42").underline).toBe(false);
+  expect(app.shows("id:workspace-panel")).toBe(false);
+  expect(app.openedUrls()).toEqual([]);
+});

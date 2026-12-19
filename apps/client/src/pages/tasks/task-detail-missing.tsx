@@ -12,7 +12,6 @@ export function TaskDetailMissing(props: {
   state: TaskDetailState;
   skeleton: JSX.Element;
   onBack?: () => void;
-  fromChat?: boolean;
 }) {
   const load = props.state.load;
   // Not gone and nothing failed: the task is here or on its way, and the skeleton holds its
@@ -35,9 +34,7 @@ export function TaskDetailMissing(props: {
               actions: props.onBack
                 ? [
                     {
-                      label: uiText(
-                        props.fromChat ? "backToChat" : "backToTasks",
-                      ),
+                      label: uiText("backToTasks"),
                       icon: "arrowLeft",
                       onPress: props.onBack,
                     },

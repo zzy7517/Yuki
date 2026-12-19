@@ -11,7 +11,6 @@ interface TaskDetailProps {
   id: string;
   layout: Layout;
   onClose: () => void;
-  fromChat?: boolean;
   /** Opens a task related to this one: over it, with a way back to it. */
   onTask: (id: string) => void;
   /** In the chat's side panel: under its tabs, its own top bar, a way back to the tabs. */
@@ -34,7 +33,6 @@ export function TaskDetail(props: TaskDetailProps) {
           state={state}
           skeleton={<TaskDetailSkeleton label={uiText("loadingTask")} />}
           onBack={props.onClose}
-          fromChat={props.fromChat}
         />
       }
     >
@@ -60,7 +58,7 @@ export function TaskDetail(props: TaskDetailProps) {
                     onCloseTask={props.onClose}
                     contextTitle={`#${state.task()?.number} ${state.task()?.title}`}
                     contextHeader={header}
-                    onOpenFile={open()}
+                    fileOpener={open}
                     access={state.access()}
                     focusComposer={props.layout === "desktop" && !props.docked}
                     questionRuns={state.task()?.runs ?? []}

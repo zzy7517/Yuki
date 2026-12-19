@@ -176,7 +176,8 @@ export function Conversation(props: {
   focusComposer?: boolean;
   contextTitle?: string;
   contextHeader?: () => JSX.Element;
-  onOpenFile?: OpenReference;
+  /** A parent-owned workspace can disable links without falling back to the chat dock. */
+  fileOpener?: () => OpenReference | undefined;
   questionRuns?: readonly { sessionId: string | null }[];
   captain?: boolean;
   phoneStatus?: (() => JSX.Element) | undefined;
@@ -210,7 +211,7 @@ export function Conversation(props: {
   const drawer = signal(false);
   const workspace = signal(false);
   const canBrowse = () =>
-    !props.contextHeader && !props.captain && host.can("taskWorkspace.save");
+    !props.fileOpener && !props.captain && host.can("taskWorkspace.save");
   const browsing = () => canBrowse() && workspace();
   const links = createWorkspaceLinks(canBrowse, () => workspace.set(true));
   const invite = signal(false);
@@ -972,9 +973,7 @@ export function Conversation(props: {
             <View testID="conversation-messages" style={grow}>
               <ConversationTimeline
                 globalLeader={globalHome()}
-                onOpenFile={
-                  props.contextHeader ? props.onOpenFile : links.open()
-                }
+                onOpenFile={(props.fileOpener ?? links.open)()}
                 directory={
                   directAgent() && !coordinationMachines(host, project())
                     ? projectChatLocation(project())

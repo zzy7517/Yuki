@@ -326,7 +326,7 @@ function Fixture(props: {
   const task = taskOf(scenario);
   const switchable = scenario === "handoff" || scenario === "cancelled";
   if (scenario === "cancelled") task.status = "cancelled";
-  const group = scenario === "group";
+  const group = scenario.startsWith("group");
   const chat = group || scenario === "home" || scenario === "old";
   const modern =
     chat ||
@@ -869,6 +869,18 @@ function Fixture(props: {
               }
             >
               <Conversation
+                contextHeader={
+                  scenario === "group-header"
+                    ? () => <Text>Custom header</Text>
+                    : undefined
+                }
+                fileOpener={
+                  scenario === "group-external"
+                    ? () => (file) => sent.set([file.path + "#" + file.line])
+                    : scenario === "group-disabled"
+                      ? () => undefined
+                      : undefined
+                }
                 id="execution"
                 layout={layout()}
                 onTask={noop}

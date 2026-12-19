@@ -9,6 +9,7 @@ import type { ViewRef } from "nsh";
 import type { PaletteCommand } from "../components/command-palette";
 import type { Layout } from "../components";
 import type { PaletteId } from "../components/palettes";
+import { ownsTasks, taskRoute, type TaskAction } from "./task-navigation";
 import type { Page } from "../navigation/routes";
 import type { ChatWidth, Theme } from "../pages/settings/appearance";
 import type { SettingsSection } from "../pages/settings/overview";
@@ -129,6 +130,7 @@ export function Workspace(props: {
   onConnect: () => void;
 }) {
   const host = useHost();
+  const features = useFeatures();
   const c = colors();
   const windowTitle = signal<string>(PRODUCT);
   const win = useDesktopFrame();
@@ -210,7 +212,8 @@ export function Workspace(props: {
     desktopSidebarCollapsed.set(props.layout === "desktop" && desktopRail());
   });
   const conversationWidth = () => chatColumnCap(props.chatWidth, narrowChat());
-  const task = signal("");
+  const taskStack = signal<readonly string[]>([]);
+  const task = computed(() => taskStack().at(-1) ?? "");
   const phone = () => layout() === "phone";
   const pane = passing();
   /**
@@ -230,113 +233,58 @@ export function Workspace(props: {
   const settingsPush = pushed();
   /** The task going back off the page it opened from, drawn while it goes. */
   let leavingTask = "";
-  /** The pages that draw a task beside its own list (`TaskWorkspace`): a task opened there stays in
-   * it, and the page does the moving itself. */
-  const ownTasks = () => page() === "tasks" || page() === "projects";
-  /** A task changed in the layer it opened in: it comes in over the page under it, or another
-   * takes its place. On a page that owns its tasks the page itself does the same. */
-  const taskLayer = () => phone() && !ownTasks();
-  const taskBackStack: string[] = [];
-  /** The chat to return to after the task and any related tasks are closed. */
-  const taskChat = signal("");
-  /** Whether the inbox's own list is on the page: every layout but a desktop sidebar that is
-   * expanded, whose section keeps the rows in view wherever the page has gone. A tablet keeps
-   * that list beside the open task, so it counts too. */
-  const inboxOnPage = () => props.layout !== "desktop" || collapsed();
-  /** The tasks page in place of the page that is up. The page is set here rather than by
-   * `navigate`, which closes the open task and clears the inbox trail first. */
-  function showTasksPage() {
-    settings.set(undefined);
-    settingsPush.settle();
-    chatPush.settle();
-    page.set("tasks");
-    mobileOpen.set(false);
-    link("tasks");
+  function changeTask(action: TaskAction) {
+    const was = task();
+    const route = taskRoute(
+      {
+        stack: taskStack(),
+        trail: inboxTrail(),
+        page: page(),
+        layout: props.layout,
+        collapsed: collapsed(),
+        tasksAvailable: features.tasks(),
+      },
+      action,
+    );
+    if (route.show) showPage(route.show);
+    inboxTrail.set(route.trail);
+    taskStack.set(route.stack);
+
+    // Tasks and projects animate their own detail pane.
+    const next = task();
+    if (!phone() || ownsTasks(page()) || action.type === "clear" || route.show)
+      taskPush.settle();
+    else if (action.type === "back" && !next && was) {
+      leavingTask = was;
+      void taskPush.leave();
+    } else if (next && was !== next) {
+      if (action.type === "back") taskPush.swap("start");
+      else if (was || action.type === "related") taskPush.swap("end");
+      else void taskPush.enter();
+    }
   }
-  /** A row of the inbox opens the task page the task list already uses. On a tablet the inbox
-   * list stays beside that page, with the row marked. Elsewhere the tasks page replaces the one
-   * that was up: covering it with another copy read as a separate page. */
   function openOnTaskPage(id: string) {
-    if (!id) return;
-    if (features.tasks() && props.layout === "tablet") {
-      settings.set(undefined);
-      settingsPush.settle();
-      chatPush.settle();
-      page.set("pending");
-      mobileOpen.set(false);
-      link("pending");
-    } else if (features.tasks()) showTasksPage();
-    openTask(id);
+    if (id) changeTask({ type: "inbox", id });
   }
-  /** A transcript link uses the task list's page on every layout, including tablet. */
   function openChatTask(id: string) {
     if (!features.tasks() || host.state().missing[`tasks.${id}`]) {
       showToast({ title: uiText("taskUnavailable"), tone: "red" });
       return;
     }
-    showTasksPage();
-    openTask(id);
+    changeTask({ type: "transcript", id });
   }
   function openTask(id: string) {
-    taskChat.set("");
-    // A task opened while the inbox page is up goes to the task page, whatever opened it (one of
-    // its rows, the palette, a banner): the page the task list uses, not a layer over the inbox.
-    // A tablet is the exception: the list stays beside the task.
-    if (
-      id &&
-      page() === "pending" &&
-      features.tasks() &&
-      props.layout !== "tablet"
-    )
-      showTasksPage();
-    if (!id || !(inboxTrail() ?? []).includes(id)) inboxTrail.set(null);
-    taskBackStack.length = 0;
-    const was = task();
-    task.set(id);
-    if (!id || !taskLayer()) taskPush.settle();
-    else if (!was) void taskPush.enter();
-    else if (was !== id) taskPush.swap("end");
+    if (id) changeTask({ type: "current", id });
+    else leaveTasks();
   }
   function openRelatedTask(id: string) {
-    if (!(inboxTrail() ?? []).includes(id)) inboxTrail.set(null);
-    if (id === task()) return;
-    if (task()) taskBackStack.push(task());
-    task.set(id);
-    if (taskLayer()) taskPush.swap("end");
+    changeTask({ type: "related", id });
   }
   function closeTask() {
-    const was = task();
-    const next = taskBackStack.pop() ?? "";
-    if (!next && taskChat()) {
-      if (isPendingMainChat(taskChat()))
-        openProject(pendingProjectId(taskChat()));
-      else open(taskChat());
-      return;
-    }
-    // A task opened from the inbox, closed on the page that keeps its own tasks, goes back to the
-    // inbox when the inbox's list is the page's, as closing one did when it opened over the list.
-    // A tablet never left that list: closing just clears the task beside it.
-    const toInbox =
-      !next &&
-      ownTasks() &&
-      (inboxTrail() ?? []).includes(was) &&
-      inboxOnPage();
-    task.set(next);
-    if (toInbox) {
-      navigate("pending");
-      return;
-    }
-    if (!taskLayer()) return;
-    if (next) taskPush.swap("start");
-    else if (was) {
-      leavingTask = was;
-      void taskPush.leave();
-    }
+    changeTask({ type: "back" });
   }
-  /** The page that owned the open task is left (a project's page): no task stays open after it,
-   * and none of the related ones under it is gone back to. */
   function leaveTasks() {
-    openTask("");
+    changeTask({ type: "clear" });
   }
   /** On a phone, the conversation comes in over the chat list or goes back off it. */
   let leavingChat = "";
@@ -573,7 +521,7 @@ export function Workspace(props: {
       open(main);
       return;
     }
-    openTask("");
+    leaveTasks();
     page.set("chat");
     projectChat.set(projectId);
     conversation.set("");
@@ -583,7 +531,7 @@ export function Workspace(props: {
   /** A project's page, opened from wherever its settings are asked for. */
   const managed = signal<{ id: string; n: number } | undefined>(undefined);
   function manage(request: { id: string; n: number }) {
-    openTask("");
+    leaveTasks();
     settings.set(undefined);
     settingsPush.settle();
     chatPush.settle();
@@ -682,7 +630,6 @@ export function Workspace(props: {
     !host.people().length &&
     !host.conversations().some((item) => item.kind === "group");
   // Only what the host has is followed (`services/features`): a target it lacks is not asked for.
-  const features = useFeatures();
   const text = useText();
   follow(() => "agents");
   follow(() => "conversations");
@@ -697,7 +644,6 @@ export function Workspace(props: {
     cleanup(
       UrlScheme.on("change", () => {
         const next = workspaceLocation();
-        if (taskChat() && next.page !== "tasks") openTask("");
         page.set(
           next.page === "settings" || next.page === "onboard"
             ? "chat"
@@ -776,7 +722,7 @@ export function Workspace(props: {
   }
   function open(id: string) {
     openingContact++;
-    openTask("");
+    leaveTasks();
     settings.set(undefined);
     settingsPush.settle();
     page.set("chat");
@@ -815,11 +761,14 @@ export function Workspace(props: {
   }
   function navigate(next: Page) {
     // Desktop settings cover the task. Back should return to it.
-    if (next !== "settings" || props.layout !== "desktop") openTask("");
+    if (next !== "settings" || props.layout !== "desktop") leaveTasks();
     if (next === "settings") {
       showSettings();
       return;
     }
+    showPage(next);
+  }
+  function showPage(next: Page) {
     settings.set(undefined);
     settingsPush.settle();
     chatPush.settle();
@@ -1296,7 +1245,6 @@ export function Workspace(props: {
                 <If when={page() === "tasks"}>
                   <TaskWorkspace
                     layout={props.layout}
-                    fromChat={!!taskChat()}
                     taskId={task()}
                     onOpen={openTask}
                     onRelatedTask={openRelatedTask}
@@ -1544,7 +1492,7 @@ export function Workspace(props: {
             <If
               when={
                 (task() || taskPush.leaving()) &&
-                !ownTasks() &&
+                !ownsTasks(page()) &&
                 // A tablet draws the task beside the inbox list. A phone, and a
                 // desktop still on the inbox, draws it over the page under it.
                 (phone() || page() === "pending") &&
