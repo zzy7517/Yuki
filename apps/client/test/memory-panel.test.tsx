@@ -140,13 +140,11 @@ test("the real desktop workspace reaches both Leader scopes and leaves the uncre
   await app.press("label:Personal memory");
   await app.waitFor("text:Memory of free-ada");
   await app.press("id:desktop-sidebar >> label:site");
-  await app.press("id:project-chat-site");
   await app.waitFor("label:Project memory");
   expect(app.shows("text:Memory of free-ada")).toBe(false);
   await app.press("label:Project memory");
   await app.waitFor("text:Memory of main-site");
   await app.press("id:desktop-sidebar >> label:api");
-  await app.press("id:project-chat-api");
   await app.waitFor("text:Chat with Ada");
   expect(app.shows("label:Project memory")).toBe(false);
   expect(app.shows("text:Memory of main-site")).toBe(false);

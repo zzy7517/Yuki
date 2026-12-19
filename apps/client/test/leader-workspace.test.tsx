@@ -1300,14 +1300,13 @@ test("pending project picker keeps the draft and can return to the default Leade
   await app.waitFor("id:composer-agent-picker >> text:Ada");
 });
 
-test("pending project picker sends directly from LEAD and switches normally once the chat exists", async () => {
+test("pending project picker sends directly from a project and switches normally once the chat exists", async () => {
   const app = await workspace({
     address: pendingPicker,
     conversation: "main-site",
   });
   await app.waitFor("text:Looking at it now.");
   await app.press(side + "label:api");
-  await app.press("id:project-chat-api");
   await app.waitFor("text:Chat with Ada");
   await chooseFirst(app, "Ben");
   await app.type(input, "Start with Ben");
@@ -1593,7 +1592,7 @@ test("single Leader on desktop lists tasks and old chats directly under the proj
   expect(app.shows(side + "label:Pricing page")).toBe(false);
 });
 
-test("desktop project name and arrow only fold, even with two running tasks and a draft", async () => {
+test("desktop project arrows preserve the draft and the name opens the Leader chat while folded", async () => {
   const app = await workspace({
     address:
       "direct-project-single-leader-global-home-bound-sidebar-two-running",
@@ -1601,41 +1600,34 @@ test("desktop project name and arrow only fold, even with two running tasks and 
   await app.waitFor("text:Hi.");
   const project = side + "label:site";
   const running = "id:project-running-site";
-  const lead = "id:project-lead-site";
-  const location = () => app.texts().find((text) => text.startsWith("at:"));
-  const before = location();
   await app.type(input, "Keep this draft");
   expect(app.shows(running + " >> text:2")).toBe(true);
-  await app.press(project);
-  expect(app.shows(lead + " >> text:2")).toBe(true);
-  expect(app.accessibility(project)?.expanded).toBe(true);
+  await app.press(side + "label:Expand site");
+  expect(app.shows(side + "label:Fold tasks in site >> text:2")).toBe(true);
   expect(app.shows(running)).toBe(false);
   expect(app.shows("id:project-task-task-main")).toBe(true);
   expect(app.shows("id:project-task-task-topic")).toBe(true);
   await app.press(side + "label:Fold site");
-  expect(app.shows(lead)).toBe(false);
+  expect(app.shows("id:project-task-task-main")).toBe(false);
   expect(app.shows(running + " >> text:2")).toBe(true);
-  await app.press(side + "label:Expand site");
-  expect(app.shows(lead)).toBe(true);
-  await app.press(project);
-  expect(app.accessibility(project)?.expanded).toBe(false);
-  expect(app.shows(lead)).toBe(false);
   expect(selected(app, side + "label:Leader")).toBe(true);
   expect(app.value(input)).toBe("Keep this draft");
-  expect(location()).toBe(before);
   expect(
     called(app, 'call:conversations.read {"conversationId":"main-site"'),
   ).toBe(false);
+  await app.press(project);
+  await app.waitFor("text:Looking at it now.");
+  expect(selected(app, project)).toBe(true);
+  expect(app.shows(side + "text:LEAD")).toBe(false);
   expect(called(app, "call:conversations.create")).toBe(false);
 });
 
-test("desktop separates project, Leader and task levels while preserving the pinned global chat", async () => {
+test("desktop combines project and Leader above the tasks while preserving the pinned global chat", async () => {
   const app = await workspace({
     address: "direct-project-single-leader-global-home-bound-sidebar-work-tree",
   });
   await app.waitFor("text:Hi.");
   const home = side + "label:Leader";
-  const lead = "id:project-lead-site";
   const task = side + "label:#480 Ship the header";
   const before = app.layout(home)!;
   expect(before.height).toBe(76);
@@ -1646,14 +1638,11 @@ test("desktop separates project, Leader and task levels while preserving the pin
   expect(app.shows("id:project-running-site")).toBe(false);
   expect(app.shows("id:project-alert-site")).toBe(true);
   expect(app.shows(side + "label:site >> text:3")).toBe(true);
-  expect(app.shows(lead + " >> text:LEAD")).toBe(true);
-  expect(app.shows(lead + " >> text:Ada")).toBe(true);
-  expect(app.shows(lead + " >> text:5")).toBe(true);
+  expect(app.shows(side + "text:LEAD")).toBe(false);
+  expect(app.shows(side + "label:Fold tasks in site >> text:5")).toBe(true);
   const projectName = app.layout(side + "text:site")!;
-  const role = app.layout(lead + " >> text:LEAD")!;
   const title = app.layout(task + " >> text:Ship the header")!;
-  expect(role.x).toBeGreaterThan(projectName.x);
-  expect(title.x).toBeGreaterThan(role.x);
+  expect(title.x).toBeGreaterThan(projectName.x);
   expect(app.shows("id:task-alert-board")).toBe(true);
   expect(app.shows("id:task-alert-task-topic")).toBe(true);
   expect(app.shows("id:task-alert-task-main")).toBe(false);
@@ -1674,15 +1663,15 @@ test("desktop separates project, Leader and task levels while preserving the pin
   expect(app.layout(home)!.y).toBe(before.y);
   await app.press(task);
   await app.waitUntil(() => selected(app, task) === true);
-  await app.press(side + "label:site");
+  await app.press(side + "label:Fold site");
   expect(app.shows(task)).toBe(false);
   await app.press(side + "label:Expand site");
   expect(selected(app, task)).toBe(true);
-  await app.press(lead + " >> text:LEAD");
+  await app.press(side + "label:site");
   await app.waitFor("text:Looking at it now.");
   expect(selected(app, task)).toBe(false);
   expect(selected(app, "id:project-chat-site")).toBe(true);
-  expect(selected(app, side + "label:site")).not.toBe(true);
+  expect(selected(app, side + "label:site")).toBe(true);
   expect(app.shows(task)).toBe(true);
   expect(called(app, "call:conversations.openProjectChat")).toBe(false);
   expect(called(app, "call:conversations.create")).toBe(false);
@@ -1695,20 +1684,21 @@ test("a project without a Leader or active tasks has no empty task toggle", asyn
   const app = await workspace({
     address: "direct-project-single-leader-global-home-bound",
   });
-  await app.press(side + "label:Expand bare");
-  await app.waitFor("id:project-lead-bare >> text:No Leader yet");
+  await app.waitFor(side + "label:bare");
+  expect(app.shows(side + "label:Expand bare")).toBe(false);
+  expect(app.shows("id:project-lead-bare")).toBe(false);
+  expect(app.shows(side + "text:No Leader yet")).toBe(true);
   expect(app.shows(side + "label:Fold tasks in bare")).toBe(false);
   expect(app.shows("id:project-alert-bare")).toBe(false);
   expect(app.shows("id:project-running-bare")).toBe(false);
 });
 
-test("desktop LEAD opens a project without tasks and reuses its main chat after the first send", async () => {
+test("desktop project name opens a project without tasks and reuses its main chat after the first send", async () => {
   const app = await workspace({
     address: "direct-project-single-leader-global-home-bound-two-empty",
   });
-  await app.press(side + "label:Expand bare");
-  const chat = "id:project-chat-bare";
-  await app.press(chat + " >> text:Ada");
+  const chat = side + "label:bare";
+  await app.press(chat);
   await app.waitFor("text:Chat with Ada");
   expect(selected(app, chat)).toBe(true);
   expect(app.shows(side + "label:Fold tasks in bare")).toBe(false);
@@ -1777,7 +1767,6 @@ test("single Leader only attaches expectedLeaderId on pending main sends, not ex
   expect(existingSend).not.toContain('"expectedLeaderId"');
 
   await app.press(side + "label:api");
-  await app.press("id:project-chat-api");
   await app.waitFor("text:Chat with Ada");
   await app.type(input, "Pending main message");
   await app.press("label:Send");
@@ -1863,7 +1852,6 @@ test("single Leader desktop creates independent free chats without overwriting L
   await app.waitFor("text:Hi.");
   expect(selected(app, side + "label:Leader")).toBe(true);
   await app.press(side + "label:site");
-  await app.press("id:project-chat-site");
   await app.waitFor("text:Looking at it now.");
   expect(selected(app, "id:project-chat-site")).toBe(true);
   await app.press(side + "label:Brainstorm release notes");

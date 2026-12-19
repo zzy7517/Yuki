@@ -64,6 +64,58 @@ async function menu(app: App, name: string) {
   await app.waitFor("label:Edit…");
 }
 
+for (const width of [1440, 834, 390]) {
+  test(`Machines lists the primary and each SSH host once at ${width}`, async () => {
+    const app = await pane({
+      width,
+      urlScheme: "eta://fixture/combined-single",
+      ready: "text:studio",
+    });
+    if (width === 390) {
+      await app.press("label:Back");
+      await app.waitFor("label:Machines");
+      expect(app.texts()).toContain("2 online");
+    }
+    expect(app.shows("label:SSH hosts")).toBe(false);
+    await app.press("label:Machines");
+    expect(
+      app.texts().filter((name) => name === "studio" || name === "lab"),
+    ).toEqual(["studio", "lab"]);
+    expect(app.shows("label:Actions for studio")).toBe(false);
+    expect(app.layout("label:Add host")?.clipped).toBe(false);
+    expect(count(app, "layerfs.status")).toBe(0);
+    await app.press("label:studio");
+    await app.waitFor("id:layerfs-m-studio");
+    expect(args(app, "layerfs.status")).toEqual({ machineId: "m-studio" });
+    await app.press(
+      width === 390 ? "label:studio >> label:Back" : "label:Close",
+    );
+    await app.waitUntil(() => !app.shows("id:layerfs-m-studio"));
+    await app.press("label:lab");
+    await app.waitFor("id:layerfs-m-lab");
+    expect(args(app, "sshHosts.details")).toEqual({ hostId: "s-lab" });
+    expect(args(app, "layerfs.status")).toEqual({ machineId: "m-lab" });
+    app.dispose();
+  });
+}
+
+test("the settings picker shows SSH status and allows offline selection without connecting", async () => {
+  const app = await pane({
+    width: 1440,
+    urlScheme: "eta://fixture/combined",
+    ready: "text:studio",
+  });
+  await app.press("label:Agents");
+  await app.press("label:Host");
+  expect(app.texts()).toContain("SSH · Connected · lab@lab");
+  await app.press("label:box");
+  expect(app.texts()).toContain("box");
+  expect(count(app, "sshHosts.connect")).toBe(0);
+  await app.press("label:Host");
+  await app.press("label:Add host");
+  await app.waitFor("label:Host or alias");
+});
+
 test("each host is listed in its group with how it is reached, its key, and how its connection stands", async () => {
   const app = await pane();
   await app.waitFor("text:From ~/.ssh/config");
@@ -811,7 +863,7 @@ test("the config's aliases are a page of their own: one fills the form in, or al
 
   await app.press("label:Fill from ~/.ssh/config…");
   await app.waitFor("text:Choose from ~/.ssh/config");
-  await app.waitFor("label:edge");
+  await app.waitFor("label:Choose from ~/.ssh/config >> label:edge");
   const shown = app.texts();
   expect(shown).toContain("root@edge.example:22");
   expect(shown).toContain("/home/dev/.ssh/id_edge");
@@ -823,9 +875,9 @@ test("the config's aliases are a page of their own: one fills the form in, or al
   await app.type("label:Filter hosts", "nothing");
   await app.waitFor("text:No matching hosts");
   await app.clear("label:Filter hosts");
-  await app.waitFor("label:edge");
+  await app.waitFor("label:Choose from ~/.ssh/config >> label:edge");
 
-  await app.press("label:edge");
+  await app.press("label:Choose from ~/.ssh/config >> label:edge");
   await app.waitUntil(() =>
     calls(app).some((line) => line.startsWith("sshHosts.resolveConfigHost")),
   );

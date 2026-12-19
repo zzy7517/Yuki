@@ -17,7 +17,6 @@ import type {
   DayUsage,
   ModelUsage,
   ProviderUsage,
-  UsageHourBucket,
   UsagePricingStatus,
 } from "@eta/client-contracts";
 import { computed, effect, signal, View } from "nsh";
@@ -29,6 +28,7 @@ import {
   row,
   SmoothScroll,
 } from "../../components";
+import { useMachineUsage } from "./machine-usage";
 import { UsageRanking } from "./usage-ranking";
 import { ToggleSwitch } from "../../components/toggle-switch";
 import { control, space, weight } from "../../components/tokens";
@@ -62,7 +62,9 @@ import { type CustomPriceDraft, UsagePriceDialog } from "./usage-price-dialog";
 
 const dashboardWidth = 1000;
 
-export function UsageSettings(props: { phone?: boolean } = {}) {
+export function UsageSettings(
+  props: { phone?: boolean; machineId?: string } = {},
+) {
   const host = useHost();
   const c = colors();
   const room = signal(0);
@@ -78,9 +80,16 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
   const statusNote = signal<string | undefined>(undefined);
   const priceDraft = signal<CustomPriceDraft | null>(null);
 
-  effect(() => follow(() => "usage"));
+  follow(() => "usage");
+  let previous = props.machineId;
+  effect(() => {
+    if (previous === props.machineId) return;
+    previous = props.machineId;
+    selectedDay.set(null);
+    filter.set({});
+  });
 
-  const hourly = () => host.section<UsageHourBucket[]>("usage", "hourly");
+  const hourly = useMachineUsage(() => props.machineId);
   const since = () => host.section<number | null>("usage", "since");
   const customPrices = () =>
     host.section<CustomModelPrice[]>("usage", "customPrices") ?? [];
@@ -96,18 +105,20 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
   const dashboard = computed(() =>
     buildUsageDashboard({
       hourly: hourly(),
-      legacy: {
-        days: legacyDays(),
-        agents: legacyAgents(),
-        models: legacyModels(),
-        providers: legacyProviders(),
-      },
+      legacy: props.machineId
+        ? undefined
+        : {
+            days: legacyDays(),
+            agents: legacyAgents(),
+            models: legacyModels(),
+            providers: legacyProviders(),
+          },
       range: range(),
       metric: metric(),
       includeCacheReads: includeCacheReads(),
       selectedDay: selectedDay(),
       filter: filter(),
-      since: since(),
+      since: props.machineId ? undefined : since(),
       now: Date.now(),
     }),
   );
@@ -116,7 +127,9 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
     const state = host.state();
     if (state.status !== "open") return uiText("problemOffline");
     if (state.missing.usage) return uiText("usageUnavailable");
-    return uiText(state.targets.usage ? "usageEmptyAll" : "usageLoading");
+    if (!state.targets.usage) return uiText("usageLoading");
+    if (props.machineId && !hourly()) return uiText("usageNoMachineData");
+    return uiText(props.machineId ? "usageNoMachineRecords" : "usageEmptyAll");
   };
 
   const agentName = (agentId: string | null): string => {
@@ -638,6 +651,11 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
               <Label variant="subtitle" weight={weight.strong}>
                 {uiText("usagePricingTitle")}
               </Label>
+              <If when={props.machineId}>
+                <Label variant="caption" tone="muted">
+                  {uiText("usageSharedPricing")}
+                </Label>
+              </If>
               <If when={catalogCaption() !== ""}>
                 <Label variant="caption" tone="muted">
                   {catalogCaption()}
@@ -716,7 +734,7 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
             </View>
           </If>
           <If when={host.can("subscription.setMagpie")}>
-            <MagpieSetting />
+            <MagpieSetting machineId={props.machineId} />
           </If>
         </View>
       </SmoothScroll>

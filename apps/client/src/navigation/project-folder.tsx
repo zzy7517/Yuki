@@ -1,5 +1,5 @@
 import type { BoardTaskView } from "@eta/client-contracts";
-import { ProjectWorkSummary } from "./project-work";
+import { ProjectTaskToggle, ProjectWorkSummary } from "./project-work";
 import { projectChatLocation } from "../services/project-chats";
 import type { ChatFolder } from "./project-tree";
 import type { groupRowsDrag } from "./group-drag";
@@ -89,15 +89,16 @@ function FoldArrow(props: {
   );
 }
 
-/** With a LEAD row, the project name only folds the tree. Other main chats keep their entry here. */
+/** The name opens the main chat. The arrows control the project and its tasks. */
 export function ProjectHeading(props: {
   folder: ChatFolder;
   open: boolean;
   selected: boolean;
   asChat: boolean;
   hasTopics: boolean;
-  /** Modern desktop projects with a dedicated LEAD row. */
   work?: BoardTaskView[];
+  tasksFolded: boolean;
+  onToggleTasks: () => void;
   direct?: boolean;
   phone?: boolean;
   /** How many of the folder's chats have someone at work. */
@@ -115,7 +116,6 @@ export function ProjectHeading(props: {
   const id = () => props.folder.id;
   const free = () => id() === freeChats;
   const live = () => !free() && props.asChat;
-  const opensChat = () => live() && !props.work;
   const draggable = () => canHover && !free();
   const held = props.drag.gesture(id());
   const topicLabel = () =>
@@ -128,15 +128,10 @@ export function ProjectHeading(props: {
       ref={(node) => props.drag.register(id(), node)}
       role="button"
       accessibilityLabel={props.folder.name}
-      accessibilityHint={
-        props.work
-          ? uiText(props.open ? "chatFoldProject" : "chatExpandProject", {
-              project: props.folder.name,
-            })
-          : undefined
-      }
+      testID={live() ? `project-chat-${id()}` : undefined}
+      accessibilityHint={live() ? uiText("openMainChat") : undefined}
       accessibilityState={
-        opensChat()
+        live()
           ? { selected: props.selected }
           : { expanded: props.open, selected: props.selected }
       }
@@ -146,7 +141,7 @@ export function ProjectHeading(props: {
           : props.folder.project?.display,
         c,
       )}
-      onPress={opensChat() ? () => props.onOpenProject?.(id()) : fold}
+      onPress={live() ? () => props.onOpenProject?.(id()) : fold}
       onPressDown={held.onPressDown}
       onPanStart={draggable() ? held.onPanStart : undefined}
       onPanEnd={draggable() ? held.onPanEnd : undefined}
@@ -188,8 +183,12 @@ export function ProjectHeading(props: {
       >
         {props.folder.name}
       </Label>
-      {/* In the desktop work tree the LEAD row shows main-chat activity. */}
-      <If when={!props.work && live() && props.open && props.mainRunning}>
+      <If when={props.work && !props.folder.project?.leaderAgentId}>
+        <Label variant="caption" tone="muted" lines={1}>
+          {uiText("leaderUnset")}
+        </Label>
+      </If>
+      <If when={live() && props.open && props.mainRunning}>
         <RunningChats />
       </If>
       <If when={(!live() || !props.open) && props.running > 0 && !props.work}>
@@ -310,6 +309,14 @@ export function ProjectHeading(props: {
             onSelect={() => props.onManageProject?.(id())}
           />
         </ActionMenu>
+      </If>
+      <If when={props.open && props.work?.length}>
+        <ProjectTaskToggle
+          project={props.folder.name}
+          count={props.work?.length ?? 0}
+          folded={props.tasksFolded}
+          onToggle={props.onToggleTasks}
+        />
       </If>
       <If when={props.work}>
         {(tasks) => (

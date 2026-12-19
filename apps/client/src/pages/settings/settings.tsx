@@ -31,6 +31,7 @@ import { Machines } from "./machines/machines";
 import { McpSettings } from "./mcp/server-list";
 import { MemoryPage } from "./memory";
 import { ChatSettings } from "./chats";
+import { SettingsHostPicker } from "./host-picker";
 import {
   settingsGroup,
   SettingsNavigation,
@@ -39,7 +40,6 @@ import {
 import { NotificationSettings } from "./notifications";
 import { useSettingsOverview } from "./overview";
 import { RuntimeList } from "./runtimes/runtime-list";
-import { SshHostsPane } from "./ssh/ssh-hosts";
 import { ChannelsSettings } from "./channels/channels";
 import { emptyStyle, SectionHeader } from "./section";
 import { AgentSetting } from "./setting-row";
@@ -75,20 +75,19 @@ export function Settings(
   );
   const agent = signal<string | undefined>(undefined);
   const phone = () => props.layout === "phone";
-  const { machines, runtimes, summary } = useSettingsOverview(
+  const { machines, runtimes, summary, scope, people } = useSettingsOverview(
     () => onlyMode(props.paletteId) ?? props.theme,
   );
   const agentsLoad = useLoadState({ targets: () => ["agents"] });
   const sectionCount = (name: SettingsSection) =>
     (name === "Agents" && !host.can("agents.resolveRuntime")
-      ? host.people().length
+      ? people().length
       : undefined) || undefined;
   const sectionHint = (name: SettingsSection) =>
     name === "Runtimes" ? uiText("runtimesHint") : undefined;
   /** Panes that draw their own header instead of the section header. */
   const ownHeader = (name: SettingsSection) =>
     name === "Machines" ||
-    name === "SSH hosts" ||
     name === "Messaging" ||
     name === "MCP servers" ||
     name === "Skills";
@@ -134,6 +133,7 @@ export function Settings(
             current={section()}
             phone={phone()}
             summary={summary}
+            scope={scope}
             onSelect={(next) => section.set(next)}
           />
         </If>
@@ -146,7 +146,11 @@ export function Settings(
                   layout={props.layout}
                   onBack={() => section.set(undefined)}
                   backIconSize={icon.md}
-                />
+                >
+                  <If when={scope.includes(current())}>
+                    <SettingsHostPicker scope={scope} phone inline />
+                  </If>
+                </Header>
               </If>
               <If when={!ownHeader(current()) && current() !== "Archived"}>
                 <SectionHeader
@@ -171,7 +175,7 @@ export function Settings(
                 }
               >
                 <If
-                  when={host.people().length}
+                  when={people().length}
                   else={
                     <EmptyState
                       size="page"
@@ -200,7 +204,7 @@ export function Settings(
                   }
                 >
                   <SmoothScroll style={grow} scrollbar={false}>
-                    <Each of={host.people()} key={(item) => item.id}>
+                    <Each of={people()} key={(item) => item.id}>
                       {(item) => (
                         <AgentSetting
                           agent={item()}
@@ -216,7 +220,7 @@ export function Settings(
               </If>
               <If when={current() === "Machines"}>
                 <Machines
-                  machines={machines().filter((item) => item.kind !== "ssh")}
+                  machines={machines()}
                   layout={props.layout}
                   onTask={props.onTask}
                   onBack={() => section.set(undefined)}
@@ -226,12 +230,6 @@ export function Settings(
                 <ChannelsSettings
                   onAgent={(id) => agent.set(id)}
                   onConversation={props.onConversation}
-                  phone={phone()}
-                  onBack={() => section.set(undefined)}
-                />
-              </If>
-              <If when={current() === "SSH hosts"}>
-                <SshHostsPane
                   phone={phone()}
                   onBack={() => section.set(undefined)}
                 />
@@ -250,7 +248,11 @@ export function Settings(
               </If>
               <If when={current() === "Runtimes"}>
                 <SmoothScroll style={grow} scrollbar={false}>
-                  <RuntimeList listing={runtimes} phone={phone()} />
+                  <RuntimeList
+                    machineId={scope.selected()?.id}
+                    listing={runtimes}
+                    phone={phone()}
+                  />
                 </SmoothScroll>
               </If>
               <If when={current() === "Tasks"}>
@@ -263,13 +265,19 @@ export function Settings(
                 <ChatSettings />
               </If>
               <If when={current() === "Workspaces"}>
-                <WorkspaceSettings phone={phone()} />
+                <WorkspaceSettings
+                  machineId={scope.selected()?.id}
+                  phone={phone()}
+                />
               </If>
               <If when={current() === "Archived"}>
                 <ArchiveSettings phone={phone()} />
               </If>
               <If when={current() === "Usage"}>
-                <UsageSettings phone={phone()} />
+                <UsageSettings
+                  machineId={scope.selected()?.id}
+                  phone={phone()}
+                />
               </If>
               <If when={current() === "Notifications"}>
                 <NotificationSettings />
@@ -299,6 +307,11 @@ export function Settings(
         {(value) => (
           <AgentEditor
             id={value() === "new" ? undefined : value()}
+            machineId={value() === "new" ? scope.selected()?.id : undefined}
+            onCreated={(made) => {
+              if (scope.selected())
+                scope.select(made.machineId ?? host.primaryId());
+            }}
             phone={phone()}
             tablet={props.layout === "tablet"}
             onClose={() => agent.set(undefined)}
@@ -340,7 +353,7 @@ export function Settings(
                     <>
                       <Icon name="right" size={icon.sm} tone="faint" />
                       <Label variant="small" tone="muted">
-                        {settingsGroup(current())}
+                        {settingsGroup(current(), scope)}
                       </Label>
                       <Icon name="right" size={icon.sm} tone="faint" />
                       <Label

@@ -3,7 +3,6 @@ import type {
   ChannelView,
   MachineView,
   McpServerView,
-  SshHostView,
   SkillView,
   UpgradeCheckView,
   UpgradeStatusView,
@@ -13,6 +12,8 @@ import type { IconName } from "../../components/icons";
 import type { Message } from "../../i18n";
 import type { Features } from "../../services/features";
 import type { AppearanceProps } from "./appearance";
+import { computed, effect, signal } from "nsh";
+import { agentsOnMachine } from "../../services/agent-machine";
 import { uiText, useText } from "../../i18n";
 import { useFeatures } from "../../services/features";
 import { standingOf } from "./updates/view-model";
@@ -23,7 +24,6 @@ import { type Given, inConflict } from "./skills/library";
 export const sections = [
   ["Agents", "robot", "agents"],
   ["Machines", "monitor", "machines"],
-  ["SSH hosts", "hardDrives", "sshHosts"],
   ["Messaging", "chat", "channels"],
   ["Chats", "chat", "chats"],
   ["Memory", "book", "memoryTitle"],
@@ -55,7 +55,6 @@ export const settingSectionsOf = (
     | "skills"
     | "tasks"
     | "workspaces"
-    | "sshHosts"
     | "channels"
     | "upgrade"
   >,
@@ -73,8 +72,6 @@ export const settingSectionsOf = (
       // The worktrees' cleanup is tasks' own doing: a host without the board has none to tidy.
       case "Workspaces":
         return features.workspaces();
-      case "SSH hosts":
-        return features.sshHosts();
       case "Messaging":
         return features.channels();
       case "Update":
@@ -125,6 +122,37 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   // Eager in hello, but pushes (a scan, a new worktree, a run) only reach subscribers.
   follow(() => (features.workspaces() ? "workspaces" : undefined));
   const runtimes = createRuntimeListing();
+  const chosen = signal<string>();
+  const choices = computed(() =>
+    runtimes.machines().filter((machine) => machine.status !== "pending"),
+  );
+  const enabled = () => choices().length > 1 || features.sshHosts();
+  const selected = computed(() =>
+    enabled()
+      ? choices().find((machine) => machine.id === chosen())
+      : undefined,
+  );
+  effect(() => {
+    if (chosen() && !selected()) chosen.set(undefined);
+  });
+  const scope = {
+    choices,
+    selected,
+    includes: (name: SettingsSection) =>
+      enabled() &&
+      ((name === "Agents" && !host.can("agents.resolveRuntime")) ||
+        name === "Runtimes" ||
+        name === "Usage" ||
+        name === "Workspaces"),
+    select: chosen.set,
+    enabled,
+  };
+  const people = computed(() => {
+    const machine = selected();
+    return machine
+      ? agentsOnMachine(host.people(), machine.id, host.primaryId())
+      : host.people();
+  });
   const summary = (
     name: SettingsSection,
   ): { text: string; tone?: "warning" | "red" } => {
@@ -133,12 +161,16 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
         return {
           text: host.can("agents.resolveRuntime")
             ? ""
-            : String(host.people().length),
+            : String(people().length),
         };
       case "Machines":
         return {
           text: uiText("machinesOnlineCount", {
-            count: machines().filter((item) => item.status === "online").length,
+            count: machines().filter(
+              (item) =>
+                item.status === "online" &&
+                (item.kind !== "ssh" || features.sshHosts()),
+            ).length,
           }),
         };
       case "Messaging":
@@ -146,18 +178,6 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
           text: String(
             host.list<ChannelView>("channels").filter((item) => item.enabled)
               .length,
-          ),
-        };
-      case "SSH hosts":
-        // How many are up, on a host that keeps connections; else how many there are.
-        return {
-          text: String(
-            host.can("sshHosts.connect")
-              ? host
-                  .list<SshHostView>("sshHosts")
-                  .filter((item) => item.connection?.status === "connected")
-                  .length
-              : host.list<SshHostView>("sshHosts").length,
           ),
         };
       case "MCP servers": {
@@ -193,15 +213,19 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
       case "Usage":
         return { text: "" };
       case "Workspaces": {
-        // How many worktrees there are, and how many the rules would take away now.
+        const id = selected()?.id;
         const list =
           host.section<WorkspaceSections["list"]>("workspaces", "list") ?? [];
-        return { text: String(list.length) };
+        return {
+          text: String(
+            list.filter((entry) => !id || entry.machineId === id).length,
+          ),
+        };
       }
       case "Runtimes":
         return {
           text: uiText("runtimesAvailableCount", {
-            count: runtimes.available(),
+            count: runtimes.available(selected()),
           }),
         };
       case "Archived": {
@@ -226,5 +250,5 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
     }
   };
 
-  return { machines, runtimes, summary };
+  return { machines, runtimes, summary, people, scope };
 }

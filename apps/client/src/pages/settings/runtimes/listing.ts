@@ -130,9 +130,10 @@ export function createRuntimeListing() {
   }
 
   /** How many runtimes the machines asked so far can run an agent on. */
-  const available = () =>
-    Object.values(lists())
-      .flatMap((list) => list ?? [])
+  const available = (selected?: MachineView) =>
+    (selected ? [selected] : machines())
+      .filter(reachable)
+      .flatMap((machine) => lists()[machine.id] ?? [])
       .filter((item) => item.status === "available").length;
 
   /**

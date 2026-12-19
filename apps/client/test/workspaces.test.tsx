@@ -214,3 +214,17 @@ test("cleanup history moves between recorded runs without requesting a cleanup",
   await app.press("label:Close");
   await app.waitFor("text:Calls: 0");
 });
+
+test("a single host keeps per-worktree actions and hides shared cleanup controls", async () => {
+  const app = await open(fixture, {
+    width: 1024,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "eta://fixture/remote",
+  });
+  await app.waitFor("label:Remove #15 Remote fix");
+  expect(app.texts()).not.toContain("Fix the leak");
+  expect(app.texts()).not.toContain("When a worktree goes");
+  expect(app.texts()).not.toContain("View history");
+  expect(shows(app, "Select All hosts")).toBe(true);
+});

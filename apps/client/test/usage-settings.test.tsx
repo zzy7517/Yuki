@@ -84,3 +84,73 @@ test("Settings › Usage renders cleanly on phone and saves custom model price",
   expect(app.texts()).not.toContain("1 unpriced model(s)");
   expect(app.texts()).toContain("Custom prices");
 });
+
+for (const width of [1440, 834, 390]) {
+  test(`Host selection filters usage and agents together at ${width}`, async () => {
+    const app = await open(fixture, {
+      width,
+      height: 900,
+      locale: "en-US",
+      urlScheme: "eta://fixture/machines",
+    });
+    await app.waitFor("text:220.0k");
+    expect(app.shows("label:Host")).toBe(true);
+    await app.press("label:Ada");
+    await app.waitFor("text:Agent: Ada");
+    await app.press("label:Host");
+    await app.press("label:devbox");
+    await app.waitFor("text:$0.1200+");
+    expect(app.texts()).not.toContain("Agent: Ada");
+    expect(app.texts()).not.toContain("Ada");
+    expect(app.texts()).toContain("Bo");
+    expect(app.texts()).toContain("local-ft-model");
+    if (width === 390) await app.press("label:Back");
+    await app.press("label:Agents");
+    await app.waitFor("label:Bo");
+    expect(app.shows("label:Ada")).toBe(false);
+    await app.press("label:Host");
+    await app.press("label:studio");
+    await app.waitFor("label:Ada");
+    expect(app.shows("label:Bo")).toBe(false);
+    if (width === 390) await app.press("label:Back");
+    await app.press("label:Usage");
+    await app.waitFor("text:$0.3500");
+    expect(app.texts()).not.toContain("local-ft-model");
+    await app.press("label:Host");
+    await app.press("label:All hosts");
+    await app.waitFor("text:220.0k");
+    app.dispose();
+  });
+}
+
+test("a legacy usage total is never attributed to a single host", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "eta://fixture/machines-legacy",
+  });
+  await app.waitFor("text:110.0k");
+  await app.press("label:Host");
+  await app.press("label:devbox");
+  await app.waitFor("text:Select All hosts to view usage on this version");
+  expect(app.texts()).not.toContain("110.0k");
+});
+
+test("Leader settings stay global when usage is filtered by host", async () => {
+  const app = await open(fixture, {
+    width: 390,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "eta://fixture/machines-runtime-mode",
+  });
+  await app.press("label:Host");
+  await app.press("label:devbox");
+  await app.press("label:Back");
+  await app.press("label:Leader");
+  await app.waitFor("text:Default runtime");
+  expect(app.shows("label:Host")).toBe(false);
+  await app.press("label:Back");
+  await app.press("label:Usage");
+  await app.waitFor("text:$0.1200+");
+});

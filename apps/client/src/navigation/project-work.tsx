@@ -1,6 +1,6 @@
-import type { BoardTaskView, ProjectView } from "@eta/client-contracts";
+import type { BoardTaskView } from "@eta/client-contracts";
 import { isExecutingRunStatus } from "@eta/client-contracts";
-import { computed, signal, View } from "nsh";
+import { computed, View } from "nsh";
 import { colors, focusRing, Icon, Label, row } from "../components";
 import { hoverFade } from "../components/motion";
 import { StatusDot } from "../components/status-dot";
@@ -8,7 +8,6 @@ import { icon, radius, space, weight } from "../components/tokens";
 import { uiText } from "../i18n";
 import { runStateText } from "../pages/tasks/run-state";
 import { statusName, TaskGlyph } from "../pages/tasks/status";
-import { useHost } from "../services/host";
 import { hint } from "../ui";
 
 /** An in-progress task may have stopped, failed or still be queued. */
@@ -119,7 +118,7 @@ function ProjectTask(props: {
       style={{
         ...row,
         ...hoverFade(),
-        marginLeft: space[40],
+        marginLeft: space[24],
         marginRight: space[8],
         paddingHorizontal: space[8],
         gap: space[8],
@@ -154,137 +153,64 @@ function ProjectTask(props: {
   );
 }
 
-/** The chat and the task disclosure are independent keyboard and pointer targets. */
+export function ProjectTaskToggle(props: {
+  project: string;
+  count: number;
+  folded: boolean;
+  onToggle: () => void;
+}) {
+  const c = colors();
+  const toggle = () =>
+    uiText(props.folded ? "expandProjectTasks" : "foldProjectTasks", {
+      project: props.project,
+    });
+  return (
+    <View
+      role="button"
+      accessibilityLabel={toggle()}
+      accessibilityHint={uiText("projectTaskCount", { count: props.count })}
+      accessibilityState={{ expanded: !props.folded }}
+      tooltip={hint(toggle(), c)}
+      onPress={props.onToggle}
+      focusVisibleStyle={focusRing(c(), "inset")}
+      hoverStyle={{ backgroundColor: c().selectedSoft }}
+      style={{
+        ...row,
+        ...hoverFade(),
+        height: space[32],
+        flexShrink: 0,
+        paddingHorizontal: space[8],
+        gap: space[8],
+        borderRadius: radius.md,
+        cursor: "pointer",
+      }}
+    >
+      <Label variant="small" tone="muted">
+        {props.count}
+      </Label>
+      <Icon
+        name={props.folded ? "right" : "down"}
+        size={icon.sm}
+        tone="muted"
+      />
+    </View>
+  );
+}
+
 export function ProjectWork(props: {
-  project: ProjectView;
   tasks: BoardTaskView[];
-  mainRunning: boolean;
-  selected: boolean;
-  onOpenChat: () => void;
   selectedTask?: string;
   onOpenTask: (id: string) => void;
 }) {
-  const c = colors();
-  const host = useHost();
-  const folded = signal(false);
-  const count = () => props.tasks.length;
-  const name = () => {
-    const id = props.project.leaderAgentId;
-    return id ? (host.agent(id)?.name ?? id) : undefined;
-  };
-  const toggle = () =>
-    uiText(folded() ? "expandProjectTasks" : "foldProjectTasks", {
-      project: props.project.name,
-    });
-  const description = () =>
-    [
-      props.project.name,
-      name() ? `${uiText("leader")} · ${name()}` : uiText("leaderUnset"),
-      props.mainRunning ? uiText("running") : undefined,
-    ]
-      .filter(Boolean)
-      .join(" · ");
   return (
-    <>
-      <View
-        testID={`project-lead-${props.project.id}`}
-        style={{
-          ...row,
-          height: space[32],
-          flexShrink: 0,
-          marginLeft: space[24],
-          marginRight: space[8],
-        }}
-      >
-        <View
-          testID={`project-chat-${props.project.id}`}
-          role="button"
-          accessibilityLabel={description()}
-          accessibilityHint={uiText("openMainChat")}
-          accessibilityState={{ selected: props.selected }}
-          tooltip={hint(`${uiText("openMainChat")} · ${description()}`, c)}
-          onPress={props.onOpenChat}
-          focusVisibleStyle={focusRing(c(), "inset")}
-          hoverStyle={{
-            backgroundColor: props.selected ? c().selected : c().selectedSoft,
-          }}
-          style={{
-            ...row,
-            ...hoverFade(),
-            flex: 1,
-            minWidth: 0,
-            height: "100%",
-            paddingHorizontal: space[8],
-            gap: space[8],
-            borderRadius: radius.md,
-            cursor: "pointer",
-            backgroundColor: props.selected ? c().selected : "transparent",
-          }}
-        >
-          <View style={{ width: icon.sm, alignItems: "center", flexShrink: 0 }}>
-            <StatusDot
-              color={props.mainRunning ? c().green : c().muted}
-              running={!props.mainRunning}
-            />
-          </View>
-          <If when={name()}>
-            <Label variant="caption" weight={weight.strong} tone="mutedInk">
-              {uiText("projectLeadShort")}
-            </Label>
-          </If>
-          <Label
-            lines={1}
-            variant="small"
-            tone={props.selected ? "ink" : "muted"}
-            weight={props.selected ? weight.medium : weight.regular}
-            style={{ flex: 1, minWidth: 0 }}
-          >
-            {name() ?? uiText("leaderUnset")}
-          </Label>
-        </View>
-        <If when={count()}>
-          <View
-            role="button"
-            accessibilityLabel={toggle()}
-            accessibilityHint={uiText("projectTaskCount", { count: count() })}
-            accessibilityState={{ expanded: !folded() }}
-            tooltip={hint(toggle(), c)}
-            onPress={() => folded.set(!folded())}
-            focusVisibleStyle={focusRing(c(), "inset")}
-            hoverStyle={{ backgroundColor: c().selectedSoft }}
-            style={{
-              ...row,
-              ...hoverFade(),
-              height: "100%",
-              flexShrink: 0,
-              paddingHorizontal: space[8],
-              gap: space[8],
-              borderRadius: radius.md,
-              cursor: "pointer",
-            }}
-          >
-            <Label variant="small" tone="muted">
-              {count()}
-            </Label>
-            <Icon
-              name={folded() ? "right" : "down"}
-              size={icon.sm}
-              tone="muted"
-            />
-          </View>
-        </If>
-      </View>
-      <If when={!folded()}>
-        <Each of={props.tasks} key={(item) => item.id}>
-          {(task) => (
-            <ProjectTask
-              task={task()}
-              selected={props.selectedTask === task().id}
-              onPress={() => props.onOpenTask(task().id)}
-            />
-          )}
-        </Each>
-      </If>
-    </>
+    <Each of={props.tasks} key={(item) => item.id}>
+      {(task) => (
+        <ProjectTask
+          task={task()}
+          selected={props.selectedTask === task().id}
+          onPress={() => props.onOpenTask(task().id)}
+        />
+      )}
+    </Each>
   );
 }

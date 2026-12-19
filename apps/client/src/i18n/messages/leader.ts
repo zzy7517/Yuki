@@ -177,7 +177,6 @@ export const leaderMessages = {
     "还没有智能体在这里回复过",
   ],
   leaderChangeInSettings: ["Change Leader…", "更换 Leader…"],
-  projectLeadShort: ["LEAD", "LEAD"],
   foldProjectTasks: ["Fold tasks in {{project}}", "收起「{{project}}」的任务"],
   expandProjectTasks: [
     "Expand tasks in {{project}}",

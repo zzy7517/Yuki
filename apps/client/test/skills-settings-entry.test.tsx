@@ -15,7 +15,6 @@ const sectionNames = new Set([
   "Agents",
   "Model services",
   "Machines",
-  "SSH hosts",
   "Messaging",
   "Chats",
   "MCP servers",

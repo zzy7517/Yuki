@@ -127,6 +127,17 @@ function Fixture() {
     dirtyRow,
     secretRow,
     deadRow,
+    ...(UrlScheme.url()?.endsWith("/remote")
+      ? [
+          task({
+            taskId: "t4",
+            number: 15,
+            title: "Remote fix",
+            machineId: "remote",
+            machineName: "devbox",
+          }),
+        ]
+      : []),
   ]);
   // A stand-in for the live wire: follow() asks it to watch `workspaces`, or the page keeps the
   // hello snapshot and never sees a scan or a new worktree.
@@ -227,7 +238,11 @@ function Fixture() {
         <Text>{`Calls: ${sent().length}`}</Text>
         <Text>{`Sent: ${sent().at(-1) ?? "none"}`}</Text>
         <Text>{`Watching: ${watching().join(",") || "none"}`}</Text>
-        <WorkspaceSettings />
+        <WorkspaceSettings
+          machineId={
+            UrlScheme.url()?.endsWith("/remote") ? "remote" : undefined
+          }
+        />
       </View>
     </Host.Provider>
   );

@@ -160,6 +160,15 @@ export const usageMessages = {
     "Usage unavailable on this host",
     "当前主机无法提供用量数据",
   ],
+  usageNoMachineData: [
+    "Select All hosts to view usage on this version",
+    "当前版本仅支持查看全部主机的用量",
+  ],
+  usageNoMachineRecords: [
+    "No usage for agents on this host",
+    "这台主机上的智能体还没有用量记录",
+  ],
+  usageSharedPricing: ["Prices apply to all hosts", "价格对全部主机生效"],
   usageEmptyAll: [
     "No usage recorded yet. Usage appears after an agent completes a turn",
     "还没有用量记录。智能体完成一轮回复后会显示在这里",
@@ -205,8 +214,8 @@ export const usageMessages = {
   usageAddCustomPrice: ["Add custom price", "添加自定义单价"],
   usagePriceDialogTitle: ["Custom model price", "自定义模型单价"],
   usagePriceDialogHint: [
-    "USD per 1,000,000 tokens. Historical rows update immediately",
-    "单位为每百万 token 美元，保存后历史用量立即重算",
+    "USD per 1,000,000 tokens. Saving recalculates usage across all hosts",
+    "单位为每百万 token 美元，保存后重算全部主机的历史用量",
   ],
   usagePriceModelLabel: ["Model ID", "模型 ID"],
   usagePriceModelPlaceholder: ["e.g. glm-5.4", "例如 glm-5.4"],

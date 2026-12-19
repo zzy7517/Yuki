@@ -4,6 +4,7 @@ import type {
   SshHostView,
 } from "@eta/client-contracts";
 import type { JSX } from "nsh";
+import type { Layout } from "../../../components";
 import { signal, View } from "nsh";
 import {
   ActionItem,
@@ -11,11 +12,10 @@ import {
   Button,
   colors,
   Field,
-  grow,
-  Header,
+  focusRing,
+  Icon,
   Label,
   row,
-  SmoothScroll,
 } from "../../../components";
 import { EmptyState } from "../../../components/empty-state";
 import { MenuRule, canHover } from "../../../components/menu";
@@ -34,7 +34,6 @@ import {
   sshVerbLabel,
   type SshTone,
   useSshConnections,
-  useSshHosts,
   useSshSaid,
 } from "../../../services/ssh-hosts";
 import { ConfirmDialog } from "../../../ui";
@@ -221,6 +220,7 @@ function SshHostRow(props: {
   };
   const menuLabel = () => uiText("sshHostActions", { name: item().name });
   const notes = () => sshConnectionNotes(said.host());
+  const canOpen = () => host.can("sshHosts.details");
 
   /** The status and the button, together at the end of the row's first line, so what is said under it has the whole width; on a phone, on a line of their own under it. */
   const trailing = () => (
@@ -289,15 +289,33 @@ function SshHostRow(props: {
             gap: space[2],
           }}
         >
-          <View style={{ ...row, gap: space[8], alignItems: "center" }}>
-            <Label weight={weight.strong} lines={1} style={{ flexShrink: 1 }}>
-              {item().name}
-            </Label>
-            <If when={!props.phone}>{meta()}</If>
+          <View style={{ ...row, gap: space[8] }}>
+            <View
+              role={canOpen() ? "button" : undefined}
+              accessibilityLabel={canOpen() ? item().name : undefined}
+              onPress={canOpen() ? () => dialog.set("details") : undefined}
+              focusVisibleStyle={focusRing(c(), "inset")}
+              hoverStyle={
+                canOpen() ? { backgroundColor: c().selected } : undefined
+              }
+              style={{
+                ...row,
+                flex: 1,
+                minWidth: 0,
+                gap: space[8],
+                cursor: canOpen() ? "pointer" : undefined,
+              }}
+            >
+              <View style={{ width: space[24], alignItems: "center" }}>
+                <Icon name="hardDrives" size={icon.md} tone="muted" />
+              </View>
+              <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+                <Label lines={1}>{item().name}</Label>
+                {meta()}
+              </View>
+            </View>
             <If when={!props.phone}>{trailing()}</If>
           </View>
-          {/* A phone has not the width for the address beside the name: it goes under it. */}
-          <If when={props.phone}>{meta()}</If>
           <If when={failure()}>
             {(why) => (
               <>
@@ -531,22 +549,20 @@ function SshGroup(props: {
   );
 }
 
-/**
- * Settings › SSH hosts (after orca's `SshPane`): every computer reached with `ssh`, in two
- * groups, those from `~/.ssh/config` and those added by hand, with the actions that sync the
- * config and add one. Shown for a host that has `sshHosts.add`; what runs on a machine of the
- * host's own is the Machines section.
- */
-export function SshHostsPane(props: { phone: boolean; onBack: () => void }) {
+/** The SSH part of Machines shares the page's scroll and filters only its own rows. */
+export function SshHostsSection(props: {
+  hosts: SshHostView[];
+  layout: Layout;
+}) {
   const host = useHost();
   const text = useText();
   const c = colors();
-  const hosts = useSshHosts();
+  const hosts = () => props.hosts;
   const keeps = useSshConnections();
   const adding = signal(false);
   const syncing = signal(false);
   const filter = signal("");
-  const phone = () => props.phone;
+  const phone = () => props.layout === "phone";
   /** What the filter leaves, by name or address. */
   const table = createDataTable({
     source: hosts,
@@ -585,7 +601,7 @@ export function SshHostsPane(props: { phone: boolean; onBack: () => void }) {
         tone: "green",
       });
   }
-  const tall = () => phone();
+  const tall = () => props.layout !== "desktop";
   const actionSize = () => (tall() ? control.md : undefined);
   const actionStyle = () =>
     tall() ? { paddingHorizontal: space[12], gap: space[4] } : undefined;
@@ -620,14 +636,6 @@ export function SshHostsPane(props: { phone: boolean; onBack: () => void }) {
   );
   return (
     <>
-      <If when={phone()}>
-        <Header
-          title={text("settings")}
-          layout="phone"
-          onBack={props.onBack}
-          backIconSize={icon.md}
-        />
-      </If>
       <SectionHeader
         title={text("sshHosts")}
         count={
@@ -638,7 +646,6 @@ export function SshHostsPane(props: { phone: boolean; onBack: () => void }) {
               )
             : undefined
         }
-        description={uiText("sshHostsHint")}
         phone={tall()}
       >
         <If when={hosts().length >= filterFrom || !!filter()}>
@@ -654,16 +661,17 @@ export function SshHostsPane(props: { phone: boolean; onBack: () => void }) {
             }}
           />
         </If>
-        <If when={!phone()}>{actions()}</If>
+        <If when={!tall()}>{actions()}</If>
       </SectionHeader>
-      <If when={phone()}>
+      <If when={tall()}>
         <View
           style={{
             ...row,
             justifyContent: "flex-end",
             gap: space[8],
             paddingHorizontal: space[16],
-            paddingTop: space[8],
+            paddingVertical: space[8],
+            flexWrap: "wrap",
           }}
         >
           {actions()}
@@ -679,57 +687,45 @@ export function SshHostsPane(props: { phone: boolean; onBack: () => void }) {
           onSort={table.cycleOrder}
         />
       </If>
-      <SmoothScroll style={grow} scrollbar={false}>
-        <If
-          when={hosts().length}
-          else={
-            <EmptyState
-              size="row"
-              status="empty"
-              loading={null}
-              error={null}
-              empty={{
-                title: uiText("sshNoHostsYet"),
-                // The section's own way in, where there is nothing else to press.
-                actions: host.can("sshHosts.add")
-                  ? [
-                      {
-                        label: uiText("sshHostAddSsh"),
-                        icon: "plus",
-                        onPress: () => adding.set(true),
-                      },
-                    ]
-                  : undefined,
-              }}
-              style={emptyStyle}
-            />
-          }
-        >
-          <If when={shown().length === 0}>
-            <EmptyState
-              size="row"
-              status="empty"
-              loading={null}
-              error={null}
-              empty={{ title: uiText("sshNoHostsMatch") }}
-              announce
-              style={emptyStyle}
-            />
-          </If>
-          <SshGroup
-            title={uiText("sshFromConfigGroup")}
-            hosts={shown().filter((one) => one.source === "ssh-config")}
-            keeps={keeps()}
-            phone={phone()}
+      <If
+        when={hosts().length}
+        else={
+          <EmptyState
+            size="row"
+            status="empty"
+            loading={null}
+            error={null}
+            empty={{
+              title: uiText("sshNoHostsYet"),
+            }}
+            style={emptyStyle}
           />
-          <SshGroup
-            title={uiText("sshManualGroup")}
-            hosts={shown().filter((one) => one.source === "manual")}
-            keeps={keeps()}
-            phone={phone()}
+        }
+      >
+        <If when={shown().length === 0}>
+          <EmptyState
+            size="row"
+            status="empty"
+            loading={null}
+            error={null}
+            empty={{ title: uiText("sshNoHostsMatch") }}
+            announce
+            style={emptyStyle}
           />
         </If>
-      </SmoothScroll>
+        <SshGroup
+          title={uiText("sshFromConfigGroup")}
+          hosts={shown().filter((one) => one.source === "ssh-config")}
+          keeps={keeps()}
+          phone={phone()}
+        />
+        <SshGroup
+          title={uiText("sshManualGroup")}
+          hosts={shown().filter((one) => one.source === "manual")}
+          keeps={keeps()}
+          phone={phone()}
+        />
+      </If>
       <If when={adding()}>
         <SshHostForm phone={phone()} onClose={() => adding.set(false)} />
       </If>

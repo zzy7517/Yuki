@@ -11,7 +11,7 @@ export interface Features {
   memory: () => boolean;
   /** Projects as a page of their own: the host adds them (`projects.add`). */
   projects: () => boolean;
-  /** SSH hosts, as a page of Settings' own: the host adds them (`sshHosts.add`). */
+  /** SSH management in Settings › Machines requires `sshHosts.add`. */
   sshHosts: () => boolean;
   /** Chat-platform accounts whose direct messages land in a group (`channels.add`). */
   channels: () => boolean;
@@ -53,7 +53,7 @@ export function useFeatures(): Features {
       host.can("conversations.setMemory") &&
       host.can("conversations.testMemory"),
     projects: () => !host.everConnected() || host.can("projects.add"),
-    sshHosts: () => !host.everConnected() || host.can("sshHosts.add"),
+    sshHosts: () => host.can("sshHosts.add"),
     channels: () => !host.everConnected() || host.can("channels.add"),
     tasks: served("tasks"),
     workspaces: served("workspaces"),
