@@ -92,10 +92,7 @@ export function useLoadState(options: {
     timer = undefined;
     untracked(() => late.set(false));
     if (waiting) {
-      timer = setTimeout(
-        () => untracked(() => late.set(true)),
-        LOAD_PATIENCE_MS,
-      );
+      timer = setTimeout(() => untracked(() => late.set(true)), LOAD_PATIENCE_MS);
     }
   });
   // A retry is over when it landed or failed again.

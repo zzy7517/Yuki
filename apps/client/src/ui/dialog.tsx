@@ -189,124 +189,116 @@ export function Modal(props: {
   const panel = () => (
     <WindowChrome.Provider value={() => noWindowChrome}>
       <Regular>
-        <View
-          style={{
-            ...fill,
-            backgroundColor: backdropColor(),
-            ...shade.style(),
-            pointerEvents: leaving() ? "none" : "auto",
-          }}
-          onPress={props.dismissible === false ? undefined : close}
-        />
-        <View
-          role="dialog"
-          accessibilityLabel={props.title}
-          style={popupStyle()}
-        >
-          <If when={props.sheet}>
+      <View
+        style={{
+          ...fill,
+          backgroundColor: backdropColor(),
+          ...shade.style(),
+          pointerEvents: leaving() ? "none" : "auto",
+        }}
+        onPress={props.dismissible === false ? undefined : close}
+      />
+      <View role="dialog" accessibilityLabel={props.title} style={popupStyle()}>
+        <If when={props.sheet}>
+          <View
+            style={{
+              height: props.plainSheetHeader ? space[16] : space[20],
+              paddingTop: props.plainSheetHeader ? space[8] : 0,
+              alignItems: "center",
+              justifyContent: props.plainSheetHeader ? "flex-start" : "center",
+              flexShrink: 0,
+            }}
+          >
             <View
               style={{
-                height: props.plainSheetHeader ? space[16] : space[20],
-                paddingTop: props.plainSheetHeader ? space[8] : 0,
-                alignItems: "center",
-                justifyContent: props.plainSheetHeader
-                  ? "flex-start"
-                  : "center",
-                flexShrink: 0,
+                width: grabberWidth,
+                height: space[4],
+                backgroundColor: color().strong,
               }}
-            >
-              <View
-                style={{
-                  width: grabberWidth,
-                  height: space[4],
-                  backgroundColor: color().strong,
-                }}
-              />
-            </View>
-          </If>
-          <If when={!props.hideHeader && props.compact}>
-            <View style={{ ...row, gap: space[12], flexShrink: 0 }}>
-              <Label
-                weight={props.titleWeight ?? weight.strong}
-                style={{ flex: 1 }}
-              >
-                {props.title}
-              </Label>
-              {props.headerActions}
-              <If when={props.dismissible !== false}>
-                <CloseButton
-                  onPress={close}
-                  iconSize={icon.md}
-                  style={{ marginVertical: -space[4], marginRight: -space[4] }}
-                />
-              </If>
-            </View>
-          </If>
-          <If when={caption()}>
-            <WindowCaption
-              title={props.title}
-              onClose={props.dismissible === false ? undefined : close}
             />
-          </If>
-          <If when={!props.hideHeader && !props.compact && !caption()}>
-            <Header
-              title={props.title}
-              subtitle={props.subtitle}
-              subtitleTone={props.subtitleTone}
-              layout={props.phone ? "phone" : "desktop"}
-              inset={
-                sheetChrome()
-                  ? space[16]
-                  : sideDrawer()
-                    ? space[12]
-                    : stepHeader()
-                      ? space[20]
-                      : space[16]
-              }
-              end={
-                sheetChrome() || sideDrawer() || props.phonePage
-                  ? space[8]
-                  : stepHeader()
-                    ? space[16]
-                    : space[8]
-              }
-              height={
-                sheetChrome()
-                  ? props.plainSheetHeader
-                    ? headerHeight.plainSheet
-                    : headerHeight.sheet
-                  : stepHeader()
-                    ? headerHeight.step
-                    : undefined
-              }
-              divider={!(sheetChrome() && props.plainSheetHeader)}
-              background={sideDrawer() ? "surface" : undefined}
-              titleVariant={
-                sheetChrome() || sideDrawer() || stepHeader()
-                  ? "body"
-                  : undefined
-              }
-              titleWeight={
-                sheetChrome() || sideDrawer() || stepHeader()
-                  ? weight.strong
-                  : undefined
-              }
-              dialog={!props.phonePage}
-              onBack={props.phonePage ? close : undefined}
+          </View>
+        </If>
+        <If when={!props.hideHeader && props.compact}>
+          <View style={{ ...row, gap: space[12], flexShrink: 0 }}>
+            <Label
+              weight={props.titleWeight ?? weight.strong}
+              style={{ flex: 1 }}
             >
-              <View style={{ flex: 1 }} />
-              {props.headerActions}
-              <If when={props.dismissible !== false && !props.phonePage}>
-                <CloseButton
-                  onPress={close}
-                  size={sheetChrome() ? control.lg : undefined}
-                  iconSize={icon.md}
-                />
-              </If>
-            </Header>
-          </If>
-          {props.children}
-        </View>
+              {props.title}
+            </Label>
+            {props.headerActions}
+            <If when={props.dismissible !== false}>
+              <CloseButton
+                onPress={close}
+                iconSize={icon.md}
+                style={{ marginVertical: -space[4], marginRight: -space[4] }}
+              />
+            </If>
+          </View>
+        </If>
+        <If when={caption()}>
+          <WindowCaption
+            title={props.title}
+            onClose={props.dismissible === false ? undefined : close}
+          />
+        </If>
+        <If when={!props.hideHeader && !props.compact && !caption()}>
+          <Header
+            title={props.title}
+            subtitle={props.subtitle}
+            subtitleTone={props.subtitleTone}
+            layout={props.phone ? "phone" : "desktop"}
+            inset={
+              sheetChrome()
+                ? space[16]
+                : sideDrawer()
+                  ? space[12]
+                  : stepHeader()
+                    ? space[20]
+                    : space[16]
+            }
+            end={
+              sheetChrome() || sideDrawer() || props.phonePage
+                ? space[8]
+                : stepHeader()
+                  ? space[16]
+                  : space[8]
+            }
+            height={
+              sheetChrome()
+                ? props.plainSheetHeader
+                  ? headerHeight.plainSheet
+                  : headerHeight.sheet
+                : stepHeader()
+                  ? headerHeight.step
+                  : undefined
+            }
+            divider={!(sheetChrome() && props.plainSheetHeader)}
+            background={sideDrawer() ? "surface" : undefined}
+            titleVariant={
+              sheetChrome() || sideDrawer() || stepHeader() ? "body" : undefined
+            }
+            titleWeight={
+              sheetChrome() || sideDrawer() || stepHeader()
+                ? weight.strong
+                : undefined
+            }
+            dialog={!props.phonePage}
+            onBack={props.phonePage ? close : undefined}
+          >
+            <View style={{ flex: 1 }} />
+            {props.headerActions}
+            <If when={props.dismissible !== false && !props.phonePage}>
+              <CloseButton
+                onPress={close}
+                size={sheetChrome() ? control.lg : undefined}
+                iconSize={icon.md}
+              />
+            </If>
+          </Header>
+        </If>
+        {props.children}
+      </View>
       </Regular>
     </WindowChrome.Provider>
   );

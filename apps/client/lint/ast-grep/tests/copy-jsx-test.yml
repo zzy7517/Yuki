@@ -2,12 +2,12 @@ id: copy-jsx
 valid:
   - '<Button label={uiText("save")} />'
   - '<Label>{text("captain")}</Label>'
-  - "<Label>{props.name}</Label>"
-  - "<Label>·</Label>"
+  - '<Label>{props.name}</Label>'
+  - '<Label>·</Label>'
   - '<Icon name="folder" />'
   - '<Field placeholder="https://example.com" label={name} />'
 invalid:
-  - "<Label>Save changes</Label>"
+  - '<Label>Save changes</Label>'
   - '<Label>{"保存"}</Label>'
   - '<Button label="Save" />'
   - '<View accessibilityLabel={"删除"} />'

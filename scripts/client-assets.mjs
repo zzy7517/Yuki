@@ -42,7 +42,8 @@ async function writeIcons(client) {
   // A logo that changed after the icons were written has to be drawn again. The
   // files being present is not enough: the Dock icon is this PNG, not the SVG.
   const older = (file, than) =>
-    !existsSync(file) || statSync(file).mtimeMs < statSync(than).mtimeMs;
+    !existsSync(file) ||
+    statSync(file).mtimeMs < statSync(than).mtimeMs;
   if (
     existsSync(square) &&
     existsSync(macos) &&

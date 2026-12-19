@@ -28,9 +28,9 @@ function attachmentIdOfSrc(src: string): string | undefined {
 }
 
 /** A file standing in the shown text, picture or not. */
-function attachmentOf(
-  node: TextViewInline,
-): { id: string; name: string; contentType: string; size: number } | undefined {
+function attachmentOf(node: TextViewInline):
+  | { id: string; name: string; contentType: string; size: number }
+  | undefined {
   if (node.type !== "custom" || node.name !== DOC_NODES.file) return undefined;
   const file = node.attributes ?? {};
   return {

@@ -22,4 +22,4 @@ allowBuilds:
   esbuild: false
   protobufjs: false
 patchedDependencies:
-  "@botiverse/oar@0.155.0": patches/@botiverse__oar@0.155.0.patch
+  '@botiverse/oar@0.155.0': patches/@botiverse__oar@0.155.0.patch
