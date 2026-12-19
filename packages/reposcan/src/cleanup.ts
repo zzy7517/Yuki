@@ -13,9 +13,8 @@
  *
  * - **Whether its work has landed.** `ahead` is the commits on its HEAD that its base has not: the
  *   base a task named, else the project checkout's HEAD. When `rev-list` still counts commits, a
- *   rebase or squash merge is checked too (`git cherry`, `git merge-tree --write-tree`, and a
- *   synthetic squash patch-id check via `commit-tree` + `cherry`), so a squash-merged PR reads as
- *   `0` even after later commits on the base touch the same files. When `deleteBranch` is asked,
+ *   merge that leaves the base tree unchanged or a matching tree in recent base history
+ *   also proves the work landed. When requested by `deleteBranch`,
  *   git's safe delete (`-d`) runs for ancestry merges, and a branch proved landed via squash/rebase
  *   goes with `-D` only after confirming no other worktree has it checked out.
  * - **What is not committed**, by kind: staged, unstaged and untracked. The worktree of a task
@@ -305,7 +304,7 @@ async function aheadOf(
 
 /**
  * Prove that `headRef`'s changes have already landed in `baseCommit` via rebase or squash merge.
- * Conservative: returns `true` only on an exact patch-id or 3-way merge-tree proof, and `false` on
+ * Conservative: returns `true` only on an exact tree or 3-way merge-tree proof, and `false` on
  * any error, doubt, or empty-only branch.
  */
 async function landedInBase(
@@ -314,23 +313,7 @@ async function landedInBase(
   baseCommit: string,
   headRef: string,
 ): Promise<boolean> {
-  const cherryAllLanded = (stdout: string): boolean => {
-    const lines = stdout
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line !== "");
-    return lines.length > 0 && lines.every((line) => line.startsWith("-"));
-  };
-
-  // 1. Rebased commits and single-commit squash merges: read-only patch-id comparison.
-  const cherry = await runner.ask(
-    ["cherry", baseCommit, headRef],
-    cwd,
-    "could not check rebased commits (cherry)",
-  );
-  if (cherry.ok && cherryAllLanded(cherry.stdout)) return true;
-
-  // 2. Common ancestor and trees for multi-commit squash proofs.
+  // git cherry ignores whitespace even in string literals. Compare actual trees.
   const mb = await runner.ask(
     ["merge-base", baseCommit, headRef],
     cwd,
@@ -368,7 +351,7 @@ async function landedInBase(
   // Empty-only branch (no net tree change from merge-base): leave it to ancestry, not a squash proof.
   if (headTree.stdout.trim() === mergeBaseTree.stdout.trim()) return false;
 
-  // 3. 3-way merge-tree proof: catches multi-commit squash merges (including with conflict tweaks)
+  // 3-way merge-tree proof: catches multi-commit squash merges (including with conflict tweaks)
   //    when merging `headRef` into `baseCommit` produces `baseCommit`'s exact tree.
   const merged = await runner.ask(
     ["merge-tree", "--write-tree", "--no-messages", baseCommit, headRef],
@@ -380,31 +363,16 @@ async function landedInBase(
     if (first === baseTree.stdout.trim()) return true;
   }
 
-  // 4. Synthetic squash commit + `git cherry`: catches multi-commit squash merges even after
-  //    subsequent commits on `baseCommit` edited the exact same lines.
-  const synthetic = await runner.ask(
-    [
-      "-c",
-      "user.name=yuki",
-      "-c",
-      "user.email=yuki@invalid",
-      "commit-tree",
-      headTree.stdout.trim(),
-      "-p",
-      mergeBase,
-      "-m",
-      "_",
-    ],
+  // A later edit can conflict with a previously landed squash. Accept an exact
+  // tree in recent base history, keeping the branch if the check is inconclusive.
+  const history = await runner.ask(
+    ["log", "--max-count=256", "--format=%T", `${mergeBase}..${baseCommit}`],
     cwd,
-    "could not build squash tree for check (commit-tree)",
+    "could not read previous base trees",
   );
-  if (!synthetic.ok || synthetic.stdout.trim() === "") return false;
-  const squashed = await runner.ask(
-    ["cherry", baseCommit, synthetic.stdout.trim()],
-    cwd,
-    "could not check squash patch-id (cherry)",
+  return (
+    history.ok && history.stdout.split("\n").includes(headTree.stdout.trim())
   );
-  return squashed.ok && cherryAllLanded(squashed.stdout);
 }
 
 /** Whether any live worktree currently has `branch` checked out. Conservative: true on git failure. */

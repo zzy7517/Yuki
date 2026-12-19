@@ -287,7 +287,7 @@ describe("what a worktree holds", () => {
       await inspectWorktree(runner, { path: work, projectPath: project }),
     ).toMatchObject({ ahead: 0 });
 
-    // A later commit on main edits the exact same file: still proved landed via squash patch-id.
+    // A later commit on main edits the exact same file: still proved landed via its exact tree.
     writeFileSync(join(project, "feature.txt"), "part 1\npart 2\npolish\n");
     git(project, "commit", "--quiet", "-am", "Polish on main");
     expect(
@@ -667,6 +667,32 @@ describe("the worktrees no task claims", () => {
   });
 });
 
+it("preserves a branch with distinct whitespace inside a string", async () => {
+  const { project, work } = projectWithWorktree(scratch());
+  for (const [where, value] of [
+    [project, "ab"],
+    [work, "a b"],
+  ] as const) {
+    writeFileSync(join(where, "data.json"), JSON.stringify({ value }) + "\n");
+    git(where, "add", "data.json");
+    git(where, "commit", "-qm", "use " + value);
+  }
+  const input = {
+    path: work,
+    projectPath: project,
+    branch: "yuki/task-1",
+    deleteBranch: true,
+  };
+  const facts = await inspectWorktree(runnerOf("host"), input);
+  const result = await takeAwayWorktree(runnerOf("host"), input);
+  expect({ ahead: facts.ahead, result, branches: branchesOf(project) }).toEqual(
+    {
+      ahead: 1,
+      result: { result: "removed", branch: "kept" },
+      branches: ["yuki/task-1"],
+    },
+  );
+});
 it("does not replace the dependency with HEAD after a lookup timeout", async () => {
   const dir = scratch();
   const { project, work } = projectWithWorktree(dir);
