@@ -19,6 +19,7 @@
  */
 import type {
   AgentFields,
+  ConversationArgs,
   GlobalLeaderView,
   MachineView,
   PlaceListing,
@@ -1643,6 +1644,58 @@ export function registerProduct(deps: ProductDeps): Product {
     );
   };
 
+  // A separate operation keeps a queued choice safe on older hosts that ignore extra send fields.
+  const send = async (
+    args: Args<ConversationArgs["send"]>,
+    chosen: boolean,
+  ) => {
+    const mode = args.optionalString("mode");
+    if (mode !== undefined && mode !== "queue" && mode !== "steer")
+      throw new Refusal("unknown_mode", `${mode} is not a way to send`, {
+        mode,
+      });
+    const blocks = args.raw("blocks");
+    const projectId = args.optionalString("projectId");
+    const main = args.optionalBoolean("main") === true;
+    if (projectId !== undefined && !main)
+      throw new Refusal("bad_args", "projectId is for the main chat: say main");
+    // Check the project entry here and the actual chat recipient at send time.
+    if (chosen && !main)
+      throw new Refusal("bad_args", "Choose a recipient for a main chat.");
+    const expected = chosen
+      ? args.string("expectedLeaderId")
+      : args.optionalString("expectedLeaderId");
+    if (
+      main &&
+      expected !== undefined &&
+      projects.require(args.string("projectId")).leaderAgentId !== expected
+    )
+      throw new Refusal(
+        "leader_changed",
+        "Open the project to speak to its current Leader.",
+      );
+    return await engine.send({
+      expectedAgentId: chosen
+        ? args.string("expectedAgentId")
+        : main
+          ? expected
+          : args.optionalString("expectedAgentId"),
+      ...(main
+        ? { projectId: args.string("projectId"), main: true }
+        : { conversationId: args.string("conversationId") }),
+      text: (args.optionalString("text") ?? "").trim(),
+      mentions: args.strings("mentions"),
+      ...(mode === undefined ? {} : { mode }),
+      clientId: chosen
+        ? args.string("clientId")
+        : args.optionalString("clientId"),
+      blocks: Array.isArray(blocks)
+        ? (blocks as [number, number][])
+        : undefined,
+      attachments: args.strings("attachments"),
+    });
+  };
+
   offs.push(
     op(wire, "conversations", "openProjectChat", (args) => {
       const projectId = args.string("projectId");
@@ -2031,48 +2084,8 @@ export function registerProduct(deps: ProductDeps): Product {
       pushChats();
       return { globalLeader: globalLeader() };
     }),
-    op(wire, "conversations", "send", async (args) => {
-      const mode = args.optionalString("mode");
-      if (mode !== undefined && mode !== "queue" && mode !== "steer")
-        throw new Refusal("unknown_mode", `${mode} is not a way to send`, {
-          mode,
-        });
-      const blocks = args.raw("blocks");
-      const projectId = args.optionalString("projectId");
-      const main = args.optionalBoolean("main") === true;
-      if (projectId !== undefined && !main)
-        throw new Refusal(
-          "bad_args",
-          "projectId is for the main chat: say main",
-        );
-      // Check the project entry here and the actual chat recipient at send time.
-      const expected = args.optionalString("expectedLeaderId");
-      if (
-        main &&
-        expected !== undefined &&
-        projects.require(args.string("projectId")).leaderAgentId !== expected
-      )
-        throw new Refusal(
-          "leader_changed",
-          "Open the project to speak to its current Leader.",
-        );
-      return await engine.send({
-        expectedAgentId: main
-          ? expected
-          : args.optionalString("expectedAgentId"),
-        ...(main
-          ? { projectId: args.string("projectId"), main: true }
-          : { conversationId: args.string("conversationId") }),
-        text: (args.optionalString("text") ?? "").trim(),
-        mentions: args.strings("mentions"),
-        ...(mode === undefined ? {} : { mode }),
-        clientId: args.optionalString("clientId"),
-        blocks: Array.isArray(blocks)
-          ? (blocks as [number, number][])
-          : undefined,
-        attachments: args.strings("attachments"),
-      });
-    }),
+    op(wire, "conversations", "send", (args) => send(args, false)),
+    op(wire, "conversations", "sendProjectMain", (args) => send(args, true)),
     // A message the runtime is still holding for a later turn (`Session.queue`) can be taken
     // back until that turn starts. Anything else has already been said.
     op(wire, "conversations", "recall", async (args) => ({

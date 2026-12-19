@@ -1635,6 +1635,15 @@ export interface ConversationArgs {
    * (`global_leader_required`). A remote agent always requires an explicit choice.
    */
   ensureGlobalLeader: { agentId?: string };
+  /** Create the Leader's main chat with a chosen recipient, or require that
+   * the existing main chat already has that recipient. Never switch it. */
+  sendProjectMain: ConversationArgs["send"] & {
+    projectId: string;
+    main: true;
+    expectedLeaderId: string;
+    expectedAgentId: string;
+    clientId: string;
+  };
   /** Switch a direct chat without changing the project Leader or contact entry. */
   switchProjectAgent: {
     conversationId: string;
@@ -1774,6 +1783,7 @@ export interface ConversationResults {
   remove: { conversation: ConversationSummary };
   setSteward: { conversation: ConversationSummary };
   send: SendResult;
+  sendProjectMain: SendResult;
   rewind: SendResult;
   retry: SendResult;
   retract: { retracted: boolean; message?: MessageView };

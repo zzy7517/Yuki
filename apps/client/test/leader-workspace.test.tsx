@@ -1238,6 +1238,173 @@ test("tablet home stays reachable after switching to a project", async () => {
   await app.waitFor("text:Hi.");
 });
 
+const pendingPicker =
+  "direct-project-switchable-single-leader-global-home-bound-first-picker";
+
+async function chooseFirst(app: App, name: string) {
+  await app.press("id:composer-agent-picker");
+  await app.waitFor("label:" + name);
+  expect(app.shows("label:Zed")).toBe(false);
+  expect(app.shows("label:Captain")).toBe(false);
+  await app.press("label:" + name);
+  await app.waitFor("text:Chat with " + name);
+  await app.waitFor("id:composer-agent-picker >> text:" + name);
+}
+
+test("pending project picker sends to the Leader by default", async () => {
+  const app = await workspace({
+    address: pendingPicker,
+    conversation: "project:api",
+  });
+  await app.waitFor("id:composer-agent-picker >> text:Ada");
+  await app.type(input, "For the Leader");
+  await app.press("label:Send");
+  await app.waitUntil(() => !app.shows("id:project-main-outgoing"));
+  await app.waitFor("id:composer-agent-picker >> text:Ada");
+  const sent = calls(app).filter((line) =>
+    line.startsWith("call:conversations.send"),
+  );
+  expect(sent.length).toBe(1);
+  expect(sent[0]).toContain(
+    'conversations.send {"projectId":"api","main":true,',
+  );
+  expect(sent[0]).toContain('"expectedLeaderId":"ada"');
+});
+
+test("pending project picker keeps the draft and can return to the default Leader without creating a chat", async () => {
+  const app = await workspace({
+    address: pendingPicker,
+    conversation: "project:api",
+  });
+  await app.waitFor("text:Chat with Ada");
+  expect(app.shows("id:composer-agent-picker >> text:Ada")).toBe(true);
+  await app.type(input, "Only once");
+  await chooseFirst(app, "Ben");
+  await chooseFirst(app, "Ada");
+  expect(app.value(input)).toBe("Only once");
+  for (const op of [
+    "conversations.create",
+    "conversations.openProjectChat",
+    "conversations.switchProjectAgent",
+    "conversations.send",
+    "projects.setLeader",
+  ])
+    expect(called(app, "call:" + op)).toBe(false);
+  await app.press("label:Send");
+  await app.waitUntil(() =>
+    called(app, 'call:conversations.send {"projectId":"api","main":true,'),
+  );
+  expect(
+    calls(app).find((line) => line.startsWith("call:conversations.send ")),
+  ).toContain('"expectedLeaderId":"ada"');
+  await app.waitFor("id:composer-agent-picker >> text:Ada");
+});
+
+test("pending project picker sends directly from LEAD and switches normally once the chat exists", async () => {
+  const app = await workspace({
+    address: pendingPicker,
+    conversation: "main-site",
+  });
+  await app.waitFor("text:Looking at it now.");
+  await app.press(side + "label:api");
+  await app.press("id:project-chat-api");
+  await app.waitFor("text:Chat with Ada");
+  await chooseFirst(app, "Ben");
+  await app.type(input, "Start with Ben");
+  await app.press("label:Send");
+  await app.waitUntil(() => !app.shows("id:project-main-outgoing"));
+  await app.waitFor("id:composer-agent-picker >> text:Ben");
+  expect(
+    calls(app).filter((line) => line.startsWith("call:conversations.send"))
+      .length,
+  ).toBe(1);
+  expect(called(app, "call:conversations.switchProjectAgent")).toBe(false);
+  await app.press("id:composer-agent-picker");
+  await app.press("label:Ada");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'call:conversations.switchProjectAgent {"conversationId":"new-main","previousAgentId":"ben","agentId":"ada"}',
+    ),
+  );
+});
+
+test("pending project picker retries the same first message with a separate entry and recipient", async () => {
+  const app = await workspace({
+    address: pendingPicker + "-fail-first",
+    conversation: "project:api",
+  });
+  await app.waitFor("text:Chat with Ada");
+  await chooseFirst(app, "Ben");
+  await app.type(input, "Ben only");
+  await app.press("label:Send");
+  await app.waitFor("label:Retry");
+  expect(app.texts()).toContain("Ben only");
+  expect(app.enabled("id:composer-agent-picker")).toBe(false);
+  await app.press("label:Retry");
+  await app.waitUntil(() => !app.shows("id:project-main-outgoing"));
+  await app.waitFor("id:composer-agent-picker >> text:Ben");
+  const sent = calls(app).filter((line) =>
+    line.startsWith("call:conversations.send"),
+  );
+  expect(sent.length).toBe(2);
+  expect(sent[0]).toBe(sent[1]);
+  expect(sent[0]).toContain(
+    'conversations.sendProjectMain {"projectId":"api","main":true,',
+  );
+  expect(sent[0]).toContain('"expectedLeaderId":"ada"');
+  expect(sent[0]).toContain('"expectedAgentId":"ben"');
+  expect(sent[0]).toContain('"clientId":"');
+  expect(called(app, "call:projects.setLeader")).toBe(false);
+});
+
+test("pending project picker keeps the original recipient when a different main chat wins the race", async () => {
+  const app = await workspace({
+    address: pendingPicker + "-slow-first-late-failure",
+    conversation: "project:api",
+  });
+  await app.waitFor("text:Chat with Ada");
+  await chooseFirst(app, "Ben");
+  await app.type(input, "Private draft for Ben");
+  await app.press("label:Send");
+  await app.waitUntil(() => called(app, "call:conversations.sendProjectMain"));
+  await app.press("label:Elsewhere: api main");
+  await app.waitFor("id:composer-agent-picker >> text:Ada");
+  await app.press("label:Finish first message");
+  await app.waitFor("label:Retry");
+  await app.press("label:Retry");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'call:conversations.send {"conversationId":"new-main","expectedAgentId":"ben"',
+    ),
+  );
+  await app.waitFor("label:Edit");
+  expect(
+    app.texts().some((line) => line.includes("check who will reply")),
+  ).toBe(true);
+  await app.press("label:Edit");
+  await app.waitUntil(() => app.value(input) === "Private draft for Ben");
+  expect(called(app, "call:conversations.switchProjectAgent")).toBe(false);
+});
+
+test("pending project picker stays hidden on hosts that can only switch existing chats", async () => {
+  const app = await workspace({
+    address: "direct-project-switchable-single-leader-global-home-bound",
+    conversation: "project:api",
+  });
+  await app.waitFor("text:Chat with Ada");
+  expect(app.shows("id:composer-agent-picker")).toBe(false);
+  await app.type(input, "For Ada");
+  await app.press("label:Send");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'call:conversations.send {"projectId":"api","main":true,"expectedLeaderId":"ada"',
+    ),
+  );
+});
+
 test("project agent switch keeps the draft, history and chat address", async () => {
   const app = await workspace({
     address: "direct-project-switchable",

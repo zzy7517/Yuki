@@ -1,4 +1,8 @@
-import type { MachineView, MemberView } from "@eta/client-contracts";
+import type {
+  MachineView,
+  MemberView,
+  ProjectView,
+} from "@eta/client-contracts";
 import type { Layout } from "../../components";
 import { signal, View, windowSize } from "nsh";
 import {
@@ -70,6 +74,7 @@ export function StewardMenu(props: {
   phone?: boolean;
   leader?: boolean;
   projectChat?: boolean;
+  pendingProject?: ProjectView | undefined;
   disabled?: boolean;
   onSwitching?: (busy: boolean) => void;
   onChosen?: (agentId: string) => void;
@@ -83,6 +88,10 @@ export function StewardMenu(props: {
   function choose(agentId: string | null) {
     if (props.disabled) return;
     if (agentId === activeSteward()) return;
+    if (props.pendingProject) {
+      if (agentId) props.onChosen?.(agentId);
+      return;
+    }
     const previousAgentId = props.current;
     const switchOp = props.projectChat
       ? "switchProjectAgent"
@@ -142,9 +151,11 @@ export function StewardMenu(props: {
     const conversation = host
       .conversations()
       .find((entry) => entry.id === props.conversationId);
-    const project = conversation
-      ? host.projects().find((entry) => entry.id === conversation.projectId)
-      : undefined;
+    const project =
+      props.pendingProject ??
+      (conversation
+        ? host.projects().find((entry) => entry.id === conversation.projectId)
+        : undefined);
     const machineId =
       project && project.kind !== "agent_home" ? project.machineId : undefined;
     const seen = new Set<string>();
@@ -154,6 +165,9 @@ export function StewardMenu(props: {
       seen.add(id);
       ids.push(id);
     };
+    // A cross-machine home Leader can always be reselected before sending.
+    if (props.pendingProject?.leaderAgentId)
+      add(props.pendingProject.leaderAgentId);
     for (const member of props.members) add(member.agentId);
     for (const agent of host.people()) {
       // In a general (`agent_home`) chat, switching steward migrates the conversation to the

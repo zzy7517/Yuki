@@ -61,6 +61,8 @@ export interface Landed {
 }
 /** What a chat keeps between visits: the editor's document, its finished uploads, the outbox. */
 interface Draft {
+  /** Local choice for a main chat that does not yet exist. */
+  pendingAgentId?: string;
   doc: DocNode | null;
   /** Uploaded attachments by block id (the document's attachment blocks name them). */
   uploads: Record<string, AttachmentView>;
@@ -162,6 +164,7 @@ function createDraft(key: string, legacyKey: string) {
       if (raw) {
         const saved = JSON.parse(raw) as Partial<Draft>;
         adopt({
+          pendingAgentId: saved.pendingAgentId,
           doc: saved.doc ?? null,
           uploads: saved.uploads ?? {},
           sticky: saved.sticky,
@@ -298,6 +301,7 @@ function createDraft(key: string, legacyKey: string) {
           // Nothing was kept there: no write is made for either.
           if (!words && !failed.length && theirs.sticky === undefined) return;
           other.edit({
+            pendingAgentId: undefined,
             doc: null,
             outgoing: theirs.outgoing.filter((item) => !item.failure),
             sticky: undefined,
@@ -415,11 +419,18 @@ export async function drainOutbox(
     for (let attempt = 1; ; attempt++) {
       if (host.address()?.origin !== origin) return;
       try {
+        const address = sendAddressOf(conversationId);
+        // Never downgrade a chosen first recipient to a send an old host
+        // would silently deliver to the Leader. Retries keep both IDs.
+        const chosen =
+          "projectId" in address &&
+          message.expectedAgentId &&
+          message.expectedAgentId !== message.expectedLeaderId;
         const sent = await host.call<ConversationResults["send"]>(
           "conversations",
-          "send",
+          chosen ? "sendProjectMain" : "send",
           {
-            ...sendAddressOf(conversationId),
+            ...address,
             ...(message.expectedAgentId
               ? { expectedAgentId: message.expectedAgentId }
               : {}),
@@ -463,7 +474,11 @@ export async function drainOutbox(
           );
           continue;
         }
-        const failure = problemText(cause);
+        const failure =
+          message.expectedAgentId &&
+          leaderRefusal(cause)?.code === "leader_changed"
+            ? uiText("projectRecipientChanged")
+            : problemText(cause);
         edit({
           outgoing: outgoing().map((item) =>
             item.id === message.id ? { ...item, failure } : item,

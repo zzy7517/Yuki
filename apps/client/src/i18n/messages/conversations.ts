@@ -87,6 +87,10 @@ export const conversationsMessages = {
     "The Leader has changed. Choose an agent again.",
     "Leader 已更换，请重新选择智能体。",
   ],
+  projectRecipientChanged: [
+    "The chat changed. Edit the message and check who will reply.",
+    "聊天已变更，请编辑消息并确认回复的智能体。",
+  ],
   switchAgent: ["Switch", "换一位"],
   slashHint: [
     "/clear and /new start a new session here. Other commands depend on the agent’s runtime.",

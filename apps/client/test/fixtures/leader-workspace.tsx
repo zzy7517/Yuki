@@ -469,6 +469,9 @@ const ops = [
   "conversations.commands",
   "conversations.setGlobalLeader",
   ...(direct ? ["conversations.openProjectChat"] : []),
+  ...(address.includes("first-picker")
+    ? ["conversations.sendProjectMain"]
+    : []),
   ...(address.includes("switchable")
     ? ["conversations.switchProjectAgent"]
     : []),
@@ -701,12 +704,20 @@ function Fixture(props: { skin: PaletteId }) {
     name: string,
     isMain: boolean,
     directoryIds?: string[],
+    recipient = "ada",
   ) {
     const of = info(id, projectId, name, projectAbilities, "project", {
       isMain,
       directoryIds,
+      ...(direct && isMain
+        ? {
+            leaderId: recipient,
+            directAgentId: recipient,
+            stewardId: recipient,
+          }
+        : {}),
     });
-    const members = isMain ? [member("ada")] : [];
+    const members = isMain ? [member(recipient)] : [];
     chats.update((all) => [
       ...all,
       summary(of, members, { lastSeq: 0, directoryIds }),
@@ -879,7 +890,11 @@ function Fixture(props: { skin: PaletteId }) {
       sync();
       return { conversation: next } as T;
     }
-    if (target === "conversations" && action === "send" && args.main === true) {
+    if (
+      target === "conversations" &&
+      (action === "send" || action === "sendProjectMain") &&
+      args.main === true
+    ) {
       if (address.includes("fail-first") && !failed) {
         failed = true;
         throw new WireError("server", "the host went away");
@@ -898,6 +913,8 @@ function Fixture(props: { skin: PaletteId }) {
         String(args.projectId),
         String(args.projectId) + " main",
         true,
+        undefined,
+        action === "sendProjectMain" ? String(args.expectedAgentId) : "ada",
       );
       return {
         message: { id: args.clientId, conversationId: "new-main", data: {} },
@@ -906,6 +923,15 @@ function Fixture(props: { skin: PaletteId }) {
     if (target === "conversations" && action === "send") {
       const id = String(args.conversationId);
       const current = made()[id];
+      if (
+        current?.info.directAgentId &&
+        args.expectedAgentId &&
+        current.info.directAgentId !== args.expectedAgentId
+      )
+        throw new WireError("server", "recipient changed", {
+          code: "leader_changed",
+          params: {},
+        });
       if (current && current.info.type === "free") {
         const sentText = String(args.text ?? "").trim();
         const existing = current.timeline.messages;

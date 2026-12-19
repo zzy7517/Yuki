@@ -4,7 +4,9 @@
 
 主机支持 `conversations.openProjectChat` 时按 [ADR-0005](adr/0005-project-agent-chats.md) 实现。下文关于创建话题、点名路由、分叉和聊天独立选目录的规则只适用于旧版或历史记录。
 
-- 客户端通过项目的主聊天入口打开当前 Leader 的单聊。没有记录时先展示输入框，首条消息通过 `conversations.send({projectId, main: true, ...})` 创建。
+- 客户端通过项目的主聊天入口打开当前 Leader 的单聊。没有记录时，[ProjectMainChat](../apps/client/src/pages/chat/project-main.tsx) 默认选中 Leader。主机同时提供 `conversations.switchProjectAgent` 和 `conversations.sendProjectMain` 时，输入框沿用项目单聊的 [StewardMenu](../apps/client/src/pages/chat/members.tsx)。可以选择项目所在机器的普通智能体，也可以选回 Leader。选择随草稿保存在客户端，问候同步更新，打开页面和换人都不创建聊天。
+- 默认、切回 Leader 或连接旧主机时，首发仍用 `conversations.send({projectId, main: true, ...})`。改选后用 [`conversations.sendProjectMain`](../packages/client-contracts/src/product.ts)，另传 `expectedLeaderId` 指定项目入口、`expectedAgentId` 指定回复者和 `clientId` 标识这条消息。[主机](../apps/host/src/conversations/store.ts) 将主聊天和首条消息一起写入，直接使用回复者的配置和独立上下文，保留其原有单聊。项目 Leader 和权限不变。
+- 另一端已创建主聊天时，[Engine.send](../apps/host/src/conversations/engine.ts) 只在入口和回复者一致时接受新消息，不替另一端切换。目标失效或发生冲突时保留失败消息。[发件箱](../apps/client/src/pages/chat/composer-draft.ts) 重试沿用原消息 ID 和目标，即使草稿已转给真实聊天也会核对回复者。验证见 [客户端](../apps/client/test/leader-workspace.test.tsx) 和 [主机](../apps/host/test/project-leader.test.ts)。
 - 选择 Worker 时调用 `conversations.openProjectChat({projectId, agentId})`，返回 `{conversation}`。同一个项目与智能体只对应一个聊天 ID。归档后再打开可恢复。
 - 在已有项目单聊的输入框下选择智能体，调用 `conversations.switchProjectAgent({conversationId, previousAgentId, agentId})`。主机在会话空闲时先启动目标智能体，启动失败保留原会话。聊天记录、项目目录和项目 Leader 保持不变。旧话题和任务执行聊天不提供切换。
 - `directAgentId` 和 `leaderId` 表示当前回复者。切换后如与原入口不同，`projectEntryAgentId` 标识原入口。项目权限仍取决于 `leaderAgentId`。已有单聊发送时传入 `expectedAgentId` 可防止另一台设备切换后误发。旧客户端的 `setSteward` 仍会被拒绝。
@@ -552,7 +554,7 @@ These are counts. An open task is not one that needs the person: the inbox's row
 
 - **打开项目的 Leader 主聊天**（`app/workspace.tsx` 的 `openProject`）。主聊天不存在时不建空记录、不启模型：页面是
   `pages/chat/project-main.tsx` 的「首条消息之前」那一页，地址是 `?conversation=project%3A<项目 id>`（id 形如 `project:<项目 id>`），
-  直接显示 Leader 和输入框；第一条消息发 `conversations.send({ projectId, main: true })`，主机在同一个事务里建聊天（§3.2）。
+  默认显示 Leader 和输入框。首发选人和发送规则见[项目单聊](#项目单聊迁移-0039)。
   项目没有目录时这一页里给「关联目录」，不在别处执行。主聊天在别处被建出来时，只有正好停在这一页才跟过去，别的页面、打开的任务都不动
   （`mainChatMade`）。首条消息还在路上时又打的字、发不出去的那条、chip 的选择，聊天建出来后交给它自己的草稿（`composer-draft.ts`）。
   首发页按项目 ID 独立挂载。切换项目会保留各自的草稿，迟到的发送结果仍归原项目。另一窗口先建好主聊天时，原请求只发送一次，失败后在主聊天提供重试、编辑和丢弃。

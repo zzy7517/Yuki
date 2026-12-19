@@ -34,12 +34,13 @@ import {
  */
 function PendingOutgoing(props: {
   id: string;
+  store: ReturnType<typeof openComposerDraft>;
   phone: boolean;
   onSent: (conversationId: string) => void;
 }) {
   const host = useHost();
   const origin = host.address()!.origin;
-  const store = openComposerDraft(origin, props.id);
+  const store = props.store;
   const rows = computed(() =>
     deliveries({
       outgoing: store.value().outgoing,
@@ -84,14 +85,8 @@ function PendingOutgoing(props: {
   );
 }
 
-/**
- * A project's main chat before its first message: the Leader's face, the composer, and what the
- * project lacks to send (its Leader, a folder). Nothing is made by opening it: the first message
- * that goes through is addressed to the project (`conversations.send` with `projectId` and
- * `main`), and the host makes the chat with it; the page then gives way to that chat
- * (`onCreated`). Another window's first message makes the chat too, and the page gives way the
- * moment the project names one.
- */
+/** The Leader owns the project entry. Choosing who answers edits only the
+ * draft until the host accepts a first message and publishes the real chat. */
 export function ProjectMainChat(props: {
   project: ProjectView;
   layout: Layout;
@@ -114,6 +109,16 @@ export function ProjectMainChat(props: {
   const phone = () => props.layout === "phone";
   const project = () => props.project;
   const leader = () => project().leaderAgentId ?? null;
+  const id = pendingMainChat(project().id);
+  const store = openComposerDraft(host.address()!.origin, id);
+  const canChoose = () =>
+    !!leader() &&
+    !project().archived &&
+    hasProjectChats(host) &&
+    host.can("conversations.switchProjectAgent") &&
+    host.can("conversations.sendProjectMain");
+  const recipient = () =>
+    canChoose() ? (store.value().pendingAgentId ?? leader()) : leader();
   const addressable = computed(() =>
     hasProjectChats(host) ? undefined : projectRecipients(host, project()),
   );
@@ -159,6 +164,7 @@ export function ProjectMainChat(props: {
         <ProjectNotices
           project={project()}
           layout={props.layout}
+          worker={recipient() !== leader()}
           onManageProject={props.onManageProject}
           onGlobalLeader={props.onGlobalLeader}
           onCreateAgent={props.onCreateAgent}
@@ -174,11 +180,12 @@ export function ProjectMainChat(props: {
             backgroundColor: c().canvas,
           }}
         >
-          <If when={leader()}>
+          <If when={recipient()}>
             {(id) => (
               <ChatGreeting
                 agentId={id()}
                 directory={
+                  recipient() === leader() &&
                   coordinationMachines(host, project())
                     ? undefined
                     : hasProjectChats(host)
@@ -192,15 +199,19 @@ export function ProjectMainChat(props: {
           </If>
         </View>
         <PendingOutgoing
-          id={pendingMainChat(project().id)}
+          id={id}
+          store={store}
           phone={phone()}
           onSent={props.onCreated}
         />
         <Composer
-          id={pendingMainChat(project().id)}
+          id={id}
+          draft={store}
+          agentPicker={canChoose() ? "project" : undefined}
+          pendingProject={project()}
           name={project().name}
           members={[]}
-          leader={leader()}
+          leader={recipient()}
           group={!hasProjectChats(host)}
           type="project"
           projectId={project().id}
