@@ -59,3 +59,41 @@ it("includes text file details in queued input, just like regular messages", asy
     expect(inputs[1]).toContain("note.txt");
   });
 });
+it("does not include queued text in a steer before its turn", async () => {
+  const gate = Promise.withResolvers<void>();
+  let steered: readonly string[] = [];
+  const inputs: string[] = [];
+  const runtime = runtimeOf("claude", async (turn) => {
+    inputs.push(turn.input);
+    turn.say("working");
+    await gate.promise;
+    if (turn.steered.length) steered = [...turn.steered];
+    turn.say("done");
+  });
+  const w = await World.start({ runtimes: registryOf(runtime) });
+  try {
+    const {
+      conversation: { id },
+    } = await w.chat();
+    const first = await w.send({ conversationId: id, text: "start" });
+    await w.settled(id, replyId(first), "working");
+    const a = await w.send({
+      conversationId: id,
+      text: "deferred-marker",
+      mode: "queue",
+    });
+    await w.send({
+      conversationId: id,
+      text: "immediate-marker",
+      mode: "steer",
+    });
+    gate.resolve();
+    await w.settled(id, replyId(a), "done");
+    expect(inputs.slice(1)).toEqual(["deferred-marker"]);
+    expect(steered.join("")).toContain("immediate-marker");
+    expect(steered.join("")).not.toContain("deferred-marker");
+  } finally {
+    gate.resolve();
+    await w.stop();
+  }
+});

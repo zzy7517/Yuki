@@ -3320,9 +3320,22 @@ export class Engine {
   ): Promise<Briefing & { images: readonly InputImage[] }> {
     // The task scheduler delivers each pending message explicitly. Replaying
     // unseen rows here would leak queued messages into an earlier steer.
-    const rows = this.#scheduleFor(conversation)
+    const unseen = this.#scheduleFor(conversation)
       ? [trigger]
       : this.#timeline.after(conversation.id, participant.lastSeq);
+    // A queued trigger is already on the timeline, but its own turn will
+    // deliver it. Exclude its attachments as well as its text from history.
+    const deferred = new Set(
+      unseen
+        .filter(
+          (row) =>
+            row.status === "queued" &&
+            row.agentId === me.id &&
+            row.replyToId !== trigger.id,
+        )
+        .map((row) => row.replyToId),
+    );
+    const rows = unseen.filter((row) => !deferred.has(row.id));
     const shown = rows.some((row) => row.id === trigger.id)
       ? rows
       : [...rows, trigger];
