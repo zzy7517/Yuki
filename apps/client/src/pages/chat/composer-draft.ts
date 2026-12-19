@@ -80,6 +80,15 @@ interface DraftSource {
 }
 
 const opened = new Map<string, ReturnType<typeof createDraft>>();
+// Switching pages can release the composer before its last write settles.
+export async function composerReadyToRestart(): Promise<boolean> {
+  const writes = new Set([...opened.values()].map((draft) => draft.flushed()));
+  await Promise.all(writes);
+  return [...opened.values()].every(
+    (draft) => writes.has(draft.flushed()) && draft.safeToRestart(),
+  );
+}
+
 function createDraft(key: string, legacyKey: string) {
   const value = signal<Draft>(empty());
   const ready = signal(false);
@@ -113,8 +122,10 @@ function createDraft(key: string, legacyKey: string) {
   const { states, uploading } = queue;
   let users = 0;
   let writes = Promise.resolve();
+  let failedWrite = false;
   const unused = () =>
     !users &&
+    !failedWrite &&
     !busy() &&
     !uploading() &&
     // A failed upload keeps its bytes here for a retry, in this chat, while the app runs.
@@ -207,8 +218,11 @@ function createDraft(key: string, legacyKey: string) {
         )
           await Storage.setItem(key, JSON.stringify(next));
         else await Storage.removeItem(key);
+        failedWrite = false;
       })
-      .catch(() => {});
+      .catch(() => {
+        failedWrite = true;
+      });
     return writes;
   }
   /** The attachment plugin's view of this draft's uploads, for one host and chat. */
@@ -231,6 +245,15 @@ function createDraft(key: string, legacyKey: string) {
     uploads,
     release,
     flushed: () => writes,
+    safeToRestart: () =>
+      !failedWrite &&
+      ready() &&
+      !busy() &&
+      !uploading() &&
+      !queue.failed() &&
+      !editing() &&
+      !retracting() &&
+      !rewinding(),
     forwardFailures: undefined as (() => Promise<void>) | undefined,
     retain() {
       users++;

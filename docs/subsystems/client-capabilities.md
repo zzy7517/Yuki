@@ -26,7 +26,15 @@
 
 [createUpgradeWatch](../../apps/client/src/services/upgrade-watch.ts) 跟踪看到正在运行的更新，也跟踪 `upgrade.start` 返回的 ID，以免漏掉第一次轮询前已结束的更新。跟踪到终态时，[createHost](../../apps/client/src/services/host.ts) 作废旧检查，连接已恢复就重新检查，否则等到下一次有能力的 hello。首次读到的历史结果只供设置显示。两次轮询之间若出现新的终态，也会补查一次，不弹窗或发起更新。
 
-[UpgradeOverlay](../../apps/client/src/app/upgrade-overlay.tsx) 和设置共用[结果判定](../../apps/client/src/pages/settings/updates/view-model.ts)。提交相同表示没有新提交。只有主机在验证阶段报告完成且提交确实变化时，网页才请求自动刷新。原生应用不重载。
+[UpgradeOverlay](../../apps/client/src/app/upgrade-overlay.tsx) 和设置共用[结果判定](../../apps/client/src/pages/settings/updates/view-model.ts)。提交相同表示没有新提交。只有主机在验证阶段报告完成且提交确实变化时，网页才请求自动刷新。单独更新主机时，原生应用不重载。
+
+## Mac 双端更新
+
+[发行包](../mac-updates.md)内置更新地址、公钥和源码提交。应用还需从 hello 获得 `upgrade.check`、`upgrade.start`，且检查结果的 `releasePin` 为真才提供一起更新。旧主机会忽略额外参数，因此只给它显示原来的主机更新入口。[Upgrader.start](../../apps/host/src/upgrade/index.ts) 将可选的 `release` 与主机自己拉取的上游最新提交比较，等待结束再次拉取后还要一致。调用方不能指定任意历史版本。未传时沿用原流程。
+
+[createMacUpdate](../../apps/client/src/services/mac-update.ts) 只接受本机用户确认。先让 nsh 验证更新清单和归档，再读取主机状态。主机已在目标提交时跳过主机更新，否则等待本次 ID 的已验证终态和重连后的检查。主机错误保留完整结果界面。应用已经是发布版时用它内置的提交核对主机。切换主机、取消本机安装或等待超时都会解除自动重开的请求。
+
+[App](../../apps/client/App.tsx) 在更新和重开前检查内存中的[工作区草稿](../workspace/README.md)和[输入框写入及上传](../../apps/client/src/pages/chat/composer-draft.ts)。安装前只在本机记录主机来源、预期版本和提交。新进程连接后只核对一次，不重放安装或重启。安装失败允许单独补装应用，已验证的主机继续运行。
 
 ## 约束
 
@@ -39,4 +47,5 @@
 - `pnpm test` 中的 `apps/host/test/architecture-boundaries.test.ts`（客户端源码不得出现自己写的 `ops` 数组）。
 - `pnpm test:client`（nsh）和 `pnpm lint:client`。
 - 更新：`apps/host/test/upgrade-check.test.ts`、`apps/client/test/update-settings.test.tsx`、`apps/client/test/upgrade-overlay.test.tsx`。
+- 双端更新走 `apps/client/test/mac-update.test.tsx`、`apps/client/test/task-workspace.test.tsx` 和 `apps/host/test/upgrade-run.test.ts`。发布脚本用 `pnpm exec node --test scripts/mac-release.test.mjs` 验证。
 - 契约：`packages/client-contracts/test/wire.test.ts`。

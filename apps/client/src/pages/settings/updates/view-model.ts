@@ -5,6 +5,7 @@ import type {
   UpgradePhase,
   UpgradeStatusView,
 } from "@eta/client-contracts";
+import { verifiedUpdate } from "../../../services/upgrade-watch";
 import { appInfo } from "nsh";
 import { formatLocale, uiText } from "../../../i18n";
 
@@ -168,19 +169,6 @@ export function appVersion(): string {
 
 export function nativeUpdateNote(): string {
   return uiText(appInfo().development ? "updateDevelopment" : "updateNative");
-}
-
-/** The host also finishes with done when a second fetch found nothing to install. */
-export function verifiedUpdate(status: UpgradeStatusView): boolean {
-  return (
-    status.state === "done" &&
-    status.phase === "verifying" &&
-    !status.failedPhase &&
-    !status.error &&
-    !!status.from.trim() &&
-    !!status.to?.trim() &&
-    status.to !== status.from
-  );
 }
 
 export function completionText(status: UpgradeStatusView): string {

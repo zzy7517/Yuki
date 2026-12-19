@@ -681,3 +681,27 @@ test("folded diff jumps to the same change in each view and can reveal the skipp
   await app.press("label:Show 174 hidden lines");
   expect(app.shows("label:Show 174 hidden lines")).toBe(false);
 });
+
+test("a closed workspace with an unsaved draft prevents app restart until saved", async () => {
+  const app = await openAt("home");
+  await app.waitFor("id:chat-workspace-toggle");
+  await app.press("id:chat-workspace-toggle");
+  await app.waitFor("label:src/login.ts");
+  await app.press("label:src/login.ts");
+  await app.waitFor("id:workspace-edit");
+  await app.press("id:workspace-edit");
+  await app.waitFor("label:File contents");
+  await app.type("label:File contents", "keep me");
+  await app.waitFor("text:Unsaved");
+  await app.press("id:chat-workspace-toggle");
+  await app.press("label:Check restart");
+  expect(app.texts()).toContain("Blocked");
+  await app.press("id:chat-workspace-toggle");
+  await app.waitFor("label:Unsaved · src/login.ts");
+  await app.press("label:Unsaved · src/login.ts");
+  await app.waitFor("text:Unsaved");
+  await app.keyboard.press("mod+s");
+  await app.waitFor("id:workspace-diff");
+  await app.press("label:Check restart");
+  expect(app.texts()).toContain("Ready");
+});

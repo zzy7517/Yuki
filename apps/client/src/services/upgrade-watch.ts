@@ -2,6 +2,19 @@ import type { UpgradeStatusView } from "@eta/client-contracts";
 import type { HostAddress } from "./host";
 import { signal, Storage, untracked } from "nsh";
 
+/** The host also finishes with done when a second fetch found nothing to install. */
+export function verifiedUpdate(status: UpgradeStatusView): boolean {
+  return (
+    status.state === "done" &&
+    status.phase === "verifying" &&
+    !status.failedPhase &&
+    !status.error &&
+    !!status.from.trim() &&
+    !!status.to?.trim() &&
+    status.to !== status.from
+  );
+}
+
 const activeInterval = 600;
 const idleInterval = 20_000;
 // The supervisor can wait two minutes for the new host, then two more for the way back, so a

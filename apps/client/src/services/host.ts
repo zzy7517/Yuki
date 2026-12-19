@@ -48,6 +48,7 @@ import {
   problemHasDetail,
   problemText,
 } from "./problem-text";
+import { createMacUpdate, type MacInstaller } from "./mac-update";
 import { createUpgradeWatch } from "./upgrade-watch";
 
 export interface HostAddress {
@@ -188,7 +189,11 @@ const RECONNECT_GRACE_MS = 2_000;
  */
 const GIVEN_UP_RETRY_MS = 60_000;
 
+// upgrade.check and upgrade.start each include a Git fetch of up to 60 s.
+export const upgradeTimeout = { timeoutMs: 120_000 };
+
 export interface HostOptions {
+  macInstaller?: MacInstaller;
   /** How a socket to `address` is opened; a test supplies its own. */
   openSocket?: (address: HostAddress, events: WireSocketEvents) => WireSocket;
 }
@@ -217,6 +222,29 @@ export function createHost(options: HostOptions = {}) {
   let checkGeneration = 0;
   let recheckPending = false;
   const upgradeCheck = signal<UpgradeCheckView>();
+  const mac = createMacUpdate(
+    {
+      origin: () => untracked(address)?.origin,
+      online: () => untracked(state).status === "open",
+      status: () => untracked(upgrades.status),
+      check: () =>
+        call<UpgradeCheckView>("upgrade", "check", {}, upgradeTimeout),
+      start: (release) =>
+        call<{ id: string }>(
+          "upgrade",
+          "start",
+          { release, force: false },
+          upgradeTimeout,
+        ),
+      follow: (id) => {
+        upgrades.follow(id);
+        const status = untracked(upgrades.status);
+        if (status?.id === id && status.state !== "running") recheckUpgrade();
+      },
+    },
+    options.macInstaller,
+  );
+  cleanup(mac.reset);
   let wire: Wire | undefined;
   const subscriptionWire = signal<Wire | undefined>(undefined);
 
@@ -292,8 +320,10 @@ export function createHost(options: HostOptions = {}) {
       !next ||
       previous?.origin !== next.origin ||
       previous.token !== next.token
-    )
+    ) {
       recheckPending = false;
+      mac.reset();
+    }
     address.set(next);
     state.set(initialWireState());
     error.set("");
@@ -347,6 +377,7 @@ export function createHost(options: HostOptions = {}) {
           everConnected.set(true);
           failures.set(0);
           if (untracked(state).ops.includes("upgrade.check")) {
+            void mac.restore();
             upgrades.refresh();
             if (recheckPending) recheckUpgrade();
           }
@@ -538,9 +569,13 @@ export function createHost(options: HostOptions = {}) {
   function recheckUpgrade() {
     resetUpgradeCheck();
     const connection = untracked(state);
+    const status = untracked(upgrades.status);
+    // A failed rollback may prevent any future hello. Show its recovery
+    // instructions as soon as the supervisor reports the failure.
+    if (status && status.state !== "running" && status.state !== "done")
+      mac.checked(undefined);
     recheckPending =
-      connection.status !== "open" ||
-      untracked(upgrades.status)?.state === "running";
+      connection.status !== "open" || status?.state === "running";
     if (wire && !recheckPending && connection.ops.includes("upgrade.check"))
       void action(checkUpgrade);
   }
@@ -554,10 +589,21 @@ export function createHost(options: HostOptions = {}) {
     const generation = checkGeneration;
     upgradeChecking.set(true);
     try {
-      const result = await call<UpgradeCheckView>("upgrade", "check", {});
-      if (generation === checkGeneration) upgradeCheck.set(result);
+      const result = await call<UpgradeCheckView>(
+        "upgrade",
+        "check",
+        {},
+        upgradeTimeout,
+      );
+      if (generation === checkGeneration) {
+        upgradeCheck.set(result);
+        mac.checked(result);
+      }
     } catch (problem) {
-      if (generation === checkGeneration) throw problem;
+      if (generation === checkGeneration) {
+        mac.checked(undefined);
+        throw problem;
+      }
     } finally {
       if (generation === checkGeneration) upgradeChecking.set(false);
     }
@@ -604,6 +650,7 @@ export function createHost(options: HostOptions = {}) {
       wire?.onEvent(target, listener) ?? (() => {}),
     action,
     optimistic,
+    mac,
     upgrade: upgrades.status,
     upgradeUnreachable: upgrades.unreachable,
     upgradeOutcome: upgrades.outcome,

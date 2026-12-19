@@ -186,11 +186,15 @@ export function UpdateSettings(props: { layout: Layout }) {
   const c = colors();
   const phone = () => props.layout === "phone";
   const confirming = signal(false);
+  const together = signal(false);
   const view = (): UpgradeCheckView | undefined => host.upgradeCheck();
   const status = () => host.upgrade();
   // A reconnect invalidates the checkout the user was asked about.
   effect(() => {
-    if (!view()) confirming.set(false);
+    if (!view()) {
+      confirming.set(false);
+      together.set(false);
+    }
   });
   const standing = () => standingOf(view(), host.upgradeChecking(), status());
   const commits = () => shownCommits(view());
@@ -212,7 +216,38 @@ export function UpdateSettings(props: { layout: Layout }) {
       <SmoothScroll style={grow} scrollbar={false} testID="update-settings">
         <If when={platform.os !== "web"}>
           <SettingGroup title={appVersion()}>
-            <Note text={nativeUpdateNote()} />
+            <Note
+              text={
+                host.mac.enabled
+                  ? uiText(view()?.releasePin ? "macHostOnly" : "macLegacy")
+                  : nativeUpdateNote()
+              }
+            />
+            <If
+              when={
+                host.mac.enabled &&
+                host.can("upgrade.start") &&
+                view()?.releasePin
+              }
+            >
+              <SettingCell
+                style={{
+                  paddingHorizontal: space[16],
+                  paddingVertical: space[12],
+                  alignItems: "flex-end",
+                }}
+              >
+                <Button
+                  label={uiText("macTitle")}
+                  tone="primary"
+                  busy={host.mac.busy()}
+                  onPress={() => {
+                    together.set(true);
+                    confirming.set(true);
+                  }}
+                />
+              </SettingCell>
+            </If>
           </SettingGroup>
         </If>
         <SettingGroup title={host.address()?.origin}>
@@ -247,9 +282,12 @@ export function UpdateSettings(props: { layout: Layout }) {
             >
               <Button
                 label={uiText("updateAndRestart")}
-                tone="primary"
+                tone={host.mac.enabled ? "plain" : "primary"}
                 size={phone() ? control.touch : control.md}
-                onPress={() => confirming.set(true)}
+                onPress={() => {
+                  together.set(false);
+                  confirming.set(true);
+                }}
               />
             </SettingCell>
           </If>
@@ -364,6 +402,7 @@ export function UpdateSettings(props: { layout: Layout }) {
       <If when={confirming() ? view() : undefined}>
         {(current) => (
           <UpdateConfirm
+            together={together()}
             view={current()}
             phone={phone()}
             onClose={() => confirming.set(false)}

@@ -4,6 +4,8 @@ import type {
   WorkspaceStatusView,
 } from "@eta/client-contracts";
 import { WireError } from "@eta/client-contracts/wire";
+import { hasWorkspaceDrafts } from "../../src/pages/chat/workspace-state";
+import { Button } from "../../src/ui";
 import { Conversation } from "../../src/pages/chat/conversation";
 import { Skin } from "../../src/components/window-style";
 import type { PaletteId } from "../../src/components/palettes";
@@ -300,6 +302,7 @@ function Fixture(props: {
   capture: boolean;
 }) {
   const host = createHost();
+  const canRestart = signal("");
   host.address.set({ origin: "http://example.invalid" });
   const scenario = props.scenario || "changes";
   const task = taskOf(scenario);
@@ -746,6 +749,17 @@ function Fixture(props: {
                   <Text
                     style={{ flex: 1 }}
                   >{`Sent: ${sent().join(", ")}`}</Text>
+                  <If when={scenario === "home"}>
+                    <Button
+                      label="Check restart"
+                      onPress={() =>
+                        canRestart.set(
+                          hasWorkspaceDrafts(host) ? "Blocked" : "Ready",
+                        )
+                      }
+                    />
+                    <Text>{canRestart()}</Text>
+                  </If>
                 </View>
               </If>
               <If

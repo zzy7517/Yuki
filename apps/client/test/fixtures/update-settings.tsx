@@ -22,7 +22,7 @@ import { createHost, Host } from "../../src/services/host";
 // that was followed ended), `unreachable` (`1`: the host is away), and `error` (any word).
 
 const first = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4";
-const second = "b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e";
+const second = "b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4ef";
 
 const busy = [
   { kind: "task" as const, number: 7, name: "Tidy the inbox" },
@@ -120,8 +120,17 @@ const views: Record<string, UpgradeCheckView> = {
 };
 
 void Promise.all(
-  ["page", "layout", "standing", "phase", "state", "unreachable", "error"].map(
-    (key) => Storage.getItem(key).then((value) => [key, value ?? ""] as const),
+  [
+    "mac",
+    "page",
+    "layout",
+    "standing",
+    "phase",
+    "state",
+    "unreachable",
+    "error",
+  ].map((key) =>
+    Storage.getItem(key).then((value) => [key, value ?? ""] as const),
   ),
 ).then((entries) => {
   const props: Record<string, string> = Object.fromEntries(entries);
@@ -142,15 +151,58 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
   const page = stored.page || "settings";
   const sent = signal<string[]>([]);
   const sockets: WireSocketEvents[] = [];
+  const mac = stored.mac;
+  let started = false;
+  const record = (event: string) => sent.update((all) => [...all, event]);
   const host = createHost({
+    ...(mac
+      ? {
+          macInstaller: {
+            version: mac === "reopened" ? "1.2.0" : "1.1.0",
+            commit: mac === "reopened" ? second : first,
+            async check() {
+              record("manifest");
+              if (mac === "slow")
+                await new Promise((resolve) => setTimeout(resolve, 4000));
+              if (mac === "signature") throw new Error("Invalid signature");
+              if (mac === "current") return null;
+              return {
+                version: "1.2.0",
+                url: `https://fixture.invalid/v1.2.0-${mac === "bad-tag" ? "dev" : second}/Yuki-1.2.0-macos-aarch64.tar.gz`,
+                canInstall: mac !== "readonly",
+                shell: false,
+              };
+            },
+            async download() {
+              record("download");
+              if (mac === "corrupt") throw new Error("Wrong hash");
+            },
+            async install() {
+              record("restart");
+              if (mac === "install") throw new Error("Install refused");
+              await new Promise<void>(() => {});
+            },
+          },
+        }
+      : {}),
     openSocket: (_address, events) => {
       sockets.push(events);
+      if (mac === "both" && sockets.length > 1) setTimeout(greet, 2000);
       return {
         close: () => {},
         send: (raw) => {
-          const { target, action, requestId } = JSON.parse(raw);
+          const { target, action, requestId, args } = JSON.parse(raw);
           if (target !== "upgrade") return;
-          sent.update((all) => [...all, action]);
+          record(
+            mac && action === "start"
+              ? `start ${args.release} ${args.force}`
+              : action,
+          );
+          if (action === "start") started = true;
+          const old =
+            mac &&
+            !started &&
+            !["app-only", "install", "reopened", "modified"].includes(mac);
           if (stored.standing === "current") {
             events.message(
               JSON.stringify({
@@ -179,9 +231,14 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
                   ? { id: "u1" }
                   : {
                       ...upToDate,
-                      commit: second,
+                      ...(old ? views.behind : {}),
+                      releasePin: true,
+                      ...(mac === "modified"
+                        ? { blocked: "dirty", dirty: ["README.md"] }
+                        : {}),
+                      commit: old ? first : second,
                       target: second,
-                      runningCommit: second,
+                      runningCommit: old || mac === "wrong" ? first : second,
                     },
             }),
           );
@@ -189,6 +246,9 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
       };
     },
   });
+  host.mac.setGuard(
+    async () => mac !== "dirty" && !(mac === "late-draft" && started),
+  );
   const greet = () =>
     sockets.at(-1)?.message(
       JSON.stringify({
@@ -218,7 +278,9 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
   if (page === "connected") {
     host.start({ origin: "http://fixture.invalid", token: "private-token" });
     greet();
-    host.upgradeCheck.set(views.behind);
+    host.upgradeCheck.set(
+      mac ? { ...views.behind!, releasePin: true } : views.behind,
+    );
   } else if (page === "watch") {
     host.watchUpgrade({ origin: "http://example.invalid" });
   } else if (page === "settings") {

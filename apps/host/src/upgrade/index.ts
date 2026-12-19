@@ -438,7 +438,7 @@ export class Upgrader {
    * Starts an update: refused while one is under way, when the checkout cannot be updated from
    * here, or when there is nothing to bring. Resolves as soon as the status file says `running`.
    */
-  async start(force: boolean): Promise<{ id: string }> {
+  async start(force: boolean, release?: string): Promise<{ id: string }> {
     if (this.#run !== undefined || upgradeUnderWay(this.#options.dataDir))
       throw new Refusal("upgrade_running", "an update is already under way");
     const view = await this.check();
@@ -457,6 +457,15 @@ export class Upgrader {
         "upgrade_up_to_date",
         `${view.branch ?? "the checkout"} is already at its upstream (${short(view.commit ?? "")})`,
       );
+    // The client can constrain the host's choice, never select a different
+    // revision for the host to build, including an intermediate commit.
+    if (release !== undefined && release !== view.target)
+      throw new Refusal(
+        "upgrade_blocked",
+        "The release does not match the upstream tip.",
+      );
+    if (this.#run !== undefined || upgradeUnderWay(this.#options.dataDir))
+      throw new Refusal("upgrade_running", "an update is already under way");
     const run: Run = {
       id: randomUUID(),
       from: view.commit,
@@ -465,10 +474,12 @@ export class Upgrader {
       handedOff: false,
     };
     this.#run = run;
-    run.done = this.#execute(run, force, view).catch((error: unknown) => {
-      // What went wrong outside the steps themselves: said, and the status says it.
-      this.#options.warn(`[upgrade] ${saidOf(error)}`);
-    });
+    run.done = this.#execute(run, force, view, release).catch(
+      (error: unknown) => {
+        // What went wrong outside the steps themselves: said, and the status says it.
+        this.#options.warn(`[upgrade] ${saidOf(error)}`);
+      },
+    );
     return { id: run.id };
   }
 
@@ -504,6 +515,7 @@ export class Upgrader {
     run: Run,
     force: boolean,
     view: UpgradeCheckView,
+    release?: string,
   ): Promise<void> {
     const options = this.#options;
     const timings = this.#timings;
@@ -565,6 +577,10 @@ export class Upgrader {
       if (target === null)
         throw new UpgradeFailure(
           `nothing named ${branch.upstream} was found after the fetch`,
+        );
+      if (release !== undefined && release !== target)
+        throw new UpgradeFailure(
+          "The upstream changed after the release check. Check again.",
         );
       const both = await counts(this.#git(), branch.commit, target);
       if (both.ahead > 0)
@@ -857,9 +873,13 @@ export function registerUpgrade(
     op(wire, "upgrade", "check", async () => ({
       ...(await upgrader.check()),
       runningCommit,
+      releasePin: true,
     })),
     op(wire, "upgrade", "start", async (args) =>
-      upgrader.start(args.optionalBoolean("force") === true),
+      upgrader.start(
+        args.optionalBoolean("force") === true,
+        args.optionalString("release"),
+      ),
     ),
     op(wire, "upgrade", "cancel", async () => upgrader.cancel()),
   ];
