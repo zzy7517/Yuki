@@ -171,6 +171,12 @@ function names(text: string, name: string): boolean {
   return after === "" || !/[\p{L}\p{N}_]/u.test(after);
 }
 
+interface PendingRecall {
+  id: string;
+  /** True only when this input was withdrawn but its entire message could not be recalled. */
+  retry: Promise<boolean>;
+}
+
 interface SendInput {
   /**
    * The chat this is said in; or `projectId` with `main`, for the project's main chat — the one a
@@ -1918,6 +1924,9 @@ export class Engine {
     const agent = this.#agents.get(agentId);
     const trigger = this.#timeline.get(reply.replyToId ?? "");
     if (!agent || !trigger) return false;
+    // A withdrawal may need to deliver its turn here. Native queueing would
+    // let this newer input bypass that turn as soon as the runtime is idle.
+    if (this.#recalls.has(laneKey(conversation.id, agentId))) return false;
     const files = (await this.#filesFor(conversation, [trigger], agent)).get(
       trigger.id,
     );
@@ -1957,6 +1966,10 @@ export class Engine {
     );
   }
 
+  // Withdrawal can finish before the other recipients have answered. Keep each
+  // lane in place until the whole recall commits or needs normal delivery.
+  readonly #recalls = new Map<string, PendingRecall>();
+
   /** Wait for a held input's turn, and write it on the reply. */
   #scheduleHeld(
     conversationId: string,
@@ -1972,6 +1985,9 @@ export class Engine {
         )?.sessionId;
         if (sessionId == null) return;
         const outcome = await this.#sessions.waitHold(sessionId, replyId);
+        const recall = this.#recalls.get(key);
+        if (recall?.id === replyId && (await recall.retry))
+          return await this.#execute(replyId);
         const row = this.#timeline.get(replyId);
         if (row === undefined || ENDED.has(row.status) || outcome === undefined)
           return;
@@ -1989,6 +2005,7 @@ export class Engine {
           `[conversations] a queued turn could not be kept: ${messageOf(error)}`,
         );
       } finally {
+        if (this.#recalls.get(key)?.id === replyId) this.#recalls.delete(key);
         const running = this.#running.get(key);
         if (running?.replyId === replyId) {
           this.#running.delete(key);
@@ -2011,26 +2028,50 @@ export class Engine {
       message.author !== "user"
     )
       return false;
+    if (!this.#timeline.coversTail(messageId)) return false;
     const replies = this.#timeline.repliesTo(messageId);
-    if (
-      replies.length === 0 ||
-      replies.some(
-        (reply) => reply.status !== "queued" || reply.agentId === null,
-      )
-    )
-      return false;
+    if (!replies.length) return false;
+    const withdrawals = [];
     for (const reply of replies) {
+      if (reply.status !== "queued" || !reply.agentId) return false;
+      const lane = laneKey(conversationId, reply.agentId);
       const sessionId = this.#conversations.participant(
         conversationId,
-        reply.agentId ?? "",
+        reply.agentId,
       )?.sessionId;
-      if (sessionId == null) return false;
-      if (!(await this.#sessions.withdrawHold(sessionId, reply.id)))
-        return false;
+      if (!sessionId || this.#recalls.has(lane)) return false;
+      withdrawals.push({
+        lane,
+        sessionId,
+        id: reply.id,
+        withdrawn: false,
+        decision: Promise.withResolvers<boolean>(),
+      });
     }
-    if (!this.#timeline.dropTail(messageId)) return false;
-    this.#changed([conversationId]);
-    return true;
+    for (const item of withdrawals)
+      this.#recalls.set(item.lane, {
+        id: item.id,
+        retry: item.decision.promise,
+      });
+    let recalled = false;
+    try {
+      for (const item of withdrawals) {
+        item.withdrawn = await this.#sessions.withdrawHold(
+          item.sessionId,
+          item.id,
+        );
+        if (!item.withdrawn) return false;
+      }
+      // A later message may have arrived while the runtime was withdrawing.
+      recalled = this.#timeline.dropTail(messageId);
+      if (recalled) this.#changed([conversationId]);
+      return recalled;
+    } finally {
+      for (const item of withdrawals) {
+        item.decision.resolve(item.withdrawn && !recalled);
+        if (!item.withdrawn || recalled) this.#recalls.delete(item.lane);
+      }
+    }
   }
 
   /**

@@ -42,9 +42,8 @@ const reason = (error: unknown) => problemText(error);
  * it into the conversation and it leaves this lane. Two things can be done with one, and each waits
  * for the host to say it happened:
  *
- * - pull it back into the box, or drop it (`recall`). A lane that picked it up first makes `recall`
- *   answer false: the words are already in the conversation, and putting them back in the box would
- *   say them twice.
+ * - pull it back into the box, or drop it (`recall`). A refusal can mean another message
+ *   followed it or a lane picked it up first. Only a confirmed recall puts it back in the box.
  *
  * With a block focused, E pulls back and Delete drops.
  */
@@ -97,7 +96,7 @@ export function HeldMessages(props: {
       );
       if (!answer.recalled) {
         notice.set(
-          uiText("queueTaken", { names: waitingNames(message, nameOf) }),
+          uiText(kind === "pull" ? "queueCannotRecall" : "queueCannotDelete"),
         );
         props.onSettled();
       } else if (kind === "pull") props.onPullBack(message.text);

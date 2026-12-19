@@ -276,7 +276,7 @@ test("a queued message the host had already handed on stays out of the box", asy
   await app.press("label:Queue one");
   await app.press("label:Hand it on");
   await app.press("label:Pull back into the box: earlier");
-  await app.waitFor("text:Ada already read this one");
+  await app.waitFor("text:Could not recall this message");
   // Nothing came back, and the box still has the keyboard: ⏎ sends what is in it.
   await app.keyboard.press("enter");
   await app.waitFor(sent(["alpha", "current", "steer", []]));
