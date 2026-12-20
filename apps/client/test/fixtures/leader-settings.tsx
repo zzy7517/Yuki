@@ -9,12 +9,11 @@ import { NotificationHost } from "../../src/components/notifications";
 import { ProjectDetail } from "../../src/pages/projects/project-detail";
 import { createHost, Host } from "../../src/services/host";
 
-// A project's settings on the Leader version's host. With `solo` in the address the project is
-// on this computer, where two agents are named Sam: the Leader field has to tell them apart. Else
-// the project is on the machine `lab`, which has no agent, so the Leader field says so and offers
-// the agent creator. The creator is stood in for: `creator:<machine>` says which machine it was
-// opened for, and the button "Made agent" stands for the agent it made (Nova, on `lab`). Every
-// call is written out as `call:<target>.<action> <args>`.
+// A project's settings on the new version's host. With `solo` in the address the project is on
+// this computer, where two agents are named Sam: the runtime picker offers them both. Else the
+// project is on the machine `lab`, which has no agent, so the runtime picker offers the agent
+// creator there, and the agent it makes (Nova, on `lab`) is made the project's runtime at once.
+// Every call is written out as `call:<target>.<action> <args>`.
 
 const now = Date.now();
 const solo = (UrlScheme.url() ?? "").includes("solo");
@@ -95,16 +94,16 @@ function Fixture() {
       ? [agent("sam-01", "Sam", "m-home"), agent("sam-02", "Sam", "m-home")]
       : []),
   ]);
-  /** What the creator was opened with: the machine, and how it hands back the agent it made. */
-  const creator = signal<
-    | { machineId: string | undefined; made?: (agent: AgentView) => void }
-    | undefined
-  >(undefined);
   const sync = () =>
     host.state.update((state) => ({
       ...state,
       status: "open",
-      ops: ["projects.setLeader", "projects.update"],
+      ops: [
+        "projects.setRuntime",
+        "projects.update",
+        "agents.create",
+        "conversations.setModelOverride",
+      ],
       targets: {
         ...state.targets,
         agents: section(agents()),
@@ -124,10 +123,23 @@ function Fixture() {
       ...all,
       `call:${name}.${action} ${JSON.stringify(args)}`,
     ]);
-    if (name === "projects" && action === "setLeader") {
-      row.set({ ...row(), leaderAgentId: String(args.agentId) });
+    if (name === "agents" && action === "create") {
+      const made = agent(
+        "nova",
+        String(args.name ?? "Nova"),
+        row().machineId === "m-lab" ? "m-lab" : "m-home",
+      );
+      agents.update((all) => [...all, made]);
       sync();
-      return row();
+      return { agent: made };
+    }
+    if (name === "projects" && action === "setRuntime") {
+      row.set({
+        ...row(),
+        leaderAgentId: args.agentId == null ? null : String(args.agentId),
+      });
+      sync();
+      return { project: row() };
     }
     return {};
   }) as typeof host.call;
@@ -147,18 +159,7 @@ function Fixture() {
           onCreateTask={noop}
           onOpenConversation={noop}
           onNewTopic={noop}
-          onCreateAgent={(machineId, made) => creator.set({ machineId, made })}
         />
-        <Button
-          label="Made agent"
-          onPress={() => {
-            const nova = agent("nova", "Nova", "m-lab");
-            agents.update((all) => [...all, nova]);
-            sync();
-            creator()?.made?.(nova);
-          }}
-        />
-        <Text>{`creator:${creator()?.machineId ?? ""}`}</Text>
         <Text>{calls().join("\n")}</Text>
       </View>
       <NotificationHost />

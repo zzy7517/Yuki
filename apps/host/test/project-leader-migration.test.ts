@@ -242,6 +242,7 @@ describe("the migration that gives a project one Leader and an agent one context
         "0044-task-branch-changes",
         "0045-model-overrides",
         "0046-layerfs-task",
+        "0047-frozen-main-chat",
       ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);
@@ -523,6 +524,8 @@ describe("project direct conversations", () => {
         { id: "d1", direct_agent_id: "ada", main: 0 },
         { id: "d2", direct_agent_id: "bob", main: 0 },
       ]);
+      // The main marker is history: `0047` dropped the trigger that moved it to the
+      // configured agent's chat, so a change of configuration leaves it where it was.
       db.exec("UPDATE project SET leader_agent_id='bob' WHERE id='p_two'");
       expect(
         db
@@ -530,7 +533,7 @@ describe("project direct conversations", () => {
             "SELECT id FROM conversation WHERE project_id='p_two' AND main=1",
           )
           .get(),
-      ).toEqual({ id: "d2" });
+      ).toBeUndefined();
       expect(() =>
         db.exec("UPDATE conversation SET direct_agent_id='ada' WHERE id='c2'"),
       ).toThrow(/unique/i);

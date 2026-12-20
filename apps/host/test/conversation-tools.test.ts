@@ -531,7 +531,7 @@ describe("the tools of a chat session", () => {
     }
   });
 
-  it("tags comment_task with taskRole: leader when called by the project Leader or global Leader, even with same agent id as executor", async () => {
+  it("tags comment_task with taskRole: leader only for the global Leader in its door, never in a project's chat", async () => {
     const tasks = [
       taskOf({
         number: 105,
@@ -541,24 +541,25 @@ describe("the tools of a chat session", () => {
         conversationId: null,
       }),
     ];
-    // 1. Project Leader commenting on a task whose executor is the same agent ("ada").
-    const projectLeaderDeps = depsOf({
+    // 1. The agent a project's configuration names, in a chat of that project: no Leader's tag.
+    //    A project has no Leader of its own, so nobody holds that standing in its chats.
+    const configuredDeps = depsOf({
       tasks,
       projects: [{ ...project, leaderAgentId: "ada" } as ProjectRecord],
     });
-    const projectLeaderTools = conversationTools(projectLeaderDeps, {
+    const configuredTools = conversationTools(configuredDeps, {
       agentId: "ada",
       conversationId: "chat",
     });
-    const r1 = await call(projectLeaderTools, "comment_task", {
+    const r1 = await call(configuredTools, "comment_task", {
       task: "#105",
       body: "Expand scope to worktree.",
     });
     expect(r1.refused).toBe(false);
-    expect(projectLeaderDeps.comments[0]?.options).toMatchObject({
-      delivery: "steer",
-      data: { taskRole: "leader" },
-    });
+    expect(
+      (configuredDeps.comments[0]?.options as { data?: unknown } | undefined)
+        ?.data,
+    ).toBeUndefined();
 
     // 2. Global Leader in its door chat commenting on a task in another project (same agent id).
     const homeProject = {
@@ -578,7 +579,7 @@ describe("the tools of a chat session", () => {
       ...depsOf({
         tasks,
         projects: [
-          { ...project, leaderAgentId: "other" } as ProjectRecord,
+          { ...project, leaderAgentId: "ada" } as ProjectRecord,
           homeProject,
         ],
         conversation: doorConversation,
@@ -598,25 +599,6 @@ describe("the tools of a chat session", () => {
       delivery: "steer",
       data: { taskRole: "leader" },
     });
-
-    // 3. Non-Leader agent does not receive taskRole: leader.
-    const nonLeaderDeps = depsOf({
-      tasks,
-      projects: [{ ...project, leaderAgentId: "other" } as ProjectRecord],
-    });
-    const nonLeaderTools = conversationTools(nonLeaderDeps, {
-      agentId: "ada",
-      conversationId: "chat",
-    });
-    const r3 = await call(nonLeaderTools, "comment_task", {
-      task: "#105",
-      body: "Regular peer note.",
-    });
-    expect(r3.refused).toBe(false);
-    expect(
-      (nonLeaderDeps.comments[0]?.options as { data?: unknown } | undefined)
-        ?.data,
-    ).toBeUndefined();
   });
 
   it("say nothing may be proposed in a conversation that is archived", async () => {

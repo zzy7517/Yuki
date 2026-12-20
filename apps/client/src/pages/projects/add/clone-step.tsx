@@ -78,9 +78,7 @@ export function CloneStep(props: {
   onPicking?: (picking: boolean) => void;
   onCloned: (folder: PlaceRef) => void;
   /** Drawn above the form: what the project is made with (its Leader). */
-  leading?: JSX.Element;
   /** False while the form may be filled but not started (the project's Leader is not picked). */
-  ready?: boolean;
 }) {
   const host = useHost();
   const c = colors();
@@ -181,8 +179,7 @@ export function CloneStep(props: {
   const valid = () =>
     urlField.valid() &&
     parent().trim() !== "" &&
-    (!nameNeeded() || name().trim() !== "") &&
-    props.ready !== false;
+    (!nameNeeded() || name().trim() !== "");
 
   /** A name not taken in the folder, after the repository's own (which is): `name-2`, `name-3`… */
   async function freeName(base: string) {
@@ -305,7 +302,6 @@ export function CloneStep(props: {
             gap: space[16],
           }}
         >
-          {props.leading}
           <Label variant="small" tone="muted">
             {props.hostName
               ? uiText("apCloneHintHost", { name: props.hostName })

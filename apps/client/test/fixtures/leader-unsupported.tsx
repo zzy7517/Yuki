@@ -9,7 +9,6 @@ import type {
 import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { NotificationHost } from "../../src/components/notifications";
 import { SetLeaderButton } from "../../src/pages/chat/global-leader-home";
-import { LeaderField } from "../../src/pages/projects/add/leader-field";
 import { AgentEditor } from "../../src/pages/settings/agents/editor";
 import {
   ProjectRuntime,
@@ -17,19 +16,17 @@ import {
 } from "../../src/pages/settings/agents/runtime";
 import { LeaderSettings } from "../../src/pages/settings/leader-settings";
 import { HomeLeaderUnsupported } from "../../src/pages/chat/leader-unsupported";
-import { ProjectNotices } from "../../src/pages/chat/project-notices";
 import { createHost, Host } from "../../src/services/host";
-import { useProjectLeader } from "../../src/services/leader";
 
 // A Leader the host says cannot be one (`canLead: false`: a Leader session cannot be opened on
 // its runtime confined to the host's tools, as with Mistral Vibe). Ada (Claude Code) and Ivy
 // (Codex) can be Leaders; Vibe Worker (Mistral Vibe) and Pi cannot. The address says what is
-// shown: `project` a project's chat and settings whose Leader is Vibe Worker, `home` the home
-// chat and the Leader settings with the same Leader, `picker` the Leader's and a Worker's
-// pickers, `form` a Leader's runtime configuration opened on Mistral Vibe, `field` a new
-// project's Leader field, `door` two free chats that may be made the Leader's chat, one with Vibe
-// Worker and one with Ada. With `-all` every agent is one that cannot be a Leader. Every call is
-// written out as `call:<target>.<action> <args>`.
+// shown: `project` a project's settings whose configured runtime is Vibe Worker, `home` the
+// home chat and the Leader settings with the same Leader, `picker` the Leader's and a Worker's
+// pickers, `form` a Leader's runtime configuration opened on Mistral Vibe, `door` two free
+// chats that may be made the Leader's chat, one with Vibe Worker and one with Ada. With `-all`
+// every agent is one that cannot be a Leader. Every call is written out as
+// `call:<target>.<action> <args>`.
 
 const page = () => (UrlScheme.url() ?? "").split("/").at(-1) ?? "";
 const all = () => page().endsWith("-all");
@@ -118,6 +115,7 @@ const project = (leaderAgentId: string | null): ProjectView =>
       },
     ],
     leaderAgentId,
+    ...(leaderAgentId === null ? { followsHome: true } : {}),
     shareReports: false,
     mainConversationId: null,
     createdAt: 0,
@@ -174,7 +172,7 @@ function Fixture() {
       ops: [
         "agents.runtimes",
         "agents.resolveRuntime",
-        "projects.setLeader",
+        "agents.create",
         "projects.setRuntime",
         "conversations.ensureGlobalLeader",
         "conversations.switchGlobalLeader",
@@ -233,11 +231,6 @@ function Fixture() {
           runtimeOnly: true,
         },
       };
-    if (name === "projects" && action === "setLeader") {
-      solo.set(project(String(args.agentId)));
-      sync();
-      return solo();
-    }
     if (name === "projects" && action === "setRuntime") {
       solo.set(project(args.agentId === null ? null : String(args.agentId)));
       sync();
@@ -263,11 +256,6 @@ function Fixture() {
       <View style={{ flex: 1 }}>
         <Text>{calls().join("\n")}</Text>
         <If when={shown === "project"}>
-          <ProjectNotices
-            project={solo()}
-            layout="desktop"
-            onCreateAgent={noop}
-          />
           <ProjectRuntime project={solo()} phone={false} />
         </If>
         <If when={shown === "home"}>
@@ -292,9 +280,6 @@ function Fixture() {
             onClose={noop}
           />
         </If>
-        <If when={shown === "field"}>
-          <Field />
-        </If>
         <If when={shown === "door"}>
           {/* The one with Vibe Worker first, the one with Ada after it. */}
           <SetLeaderButton info={doors[0]} />
@@ -304,12 +289,6 @@ function Fixture() {
       <NotificationHost />
     </Host.Provider>
   );
-}
-
-/** A new project's Leader field, as every way of adding a project carries it. */
-function Field() {
-  const leader = useProjectLeader(() => undefined);
-  return <LeaderField leader={leader} machineId="m-home" phone={false} />;
 }
 
 mount(Fixture);

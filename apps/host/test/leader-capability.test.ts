@@ -97,7 +97,7 @@ describe("an agent says whether it can be a Leader", () => {
     expect(rows.get("pi")).toBe(false);
   });
 
-  it("is a Worker as any other, and is refused as a Leader before its model sees a word", async () => {
+  it("is a Worker as any other, and is refused as the global Leader before its model sees a word", async () => {
     const vibe = speaker("vibe");
     world = await World.start({ runtimes: registryOf(vibe.runtime) });
     const { agent } = await world.call<{ agent: AgentView }>(
@@ -133,26 +133,20 @@ describe("an agent says whether it can be a Leader", () => {
     );
     expect(vibe.prompts).toHaveLength(1);
 
-    // A project's Leader too: the project's main chat is refused the same way.
-    await world.call("projects", "setLeader", {
-      projectId: project.id,
-      agentId: agent.id,
+    // A project's chat is never a Leader's: configuring the project to this agent changes
+    // nothing about its chat, and the model is asked as any Worker's.
+    await world.setRuntime(project.id, agent.id);
+    const inProject = await world.send({
+      conversationId: chat.id,
+      text: "and in the project?",
     });
-    const main = await world.send({
-      projectId: project.id,
-      main: true,
-      text: "hello",
-    });
-    await world.follow("conversations." + main.message.conversationId);
-    const mainReply = await world.settled(
-      main.message.conversationId,
-      main.replies[0]!.id,
-      "failed",
+    const projectReply = await world.settled(
+      chat.id,
+      inProject.replies[0]!.id,
+      "done",
     );
-    expect(mainReply.text).toContain(
-      "Leader restrictions unavailable on vibe: vibe-acp takes no launch arguments",
-    );
-    expect(vibe.prompts).toHaveLength(1);
+    expect(projectReply.text).toBe("vibe answers");
+    expect(vibe.prompts).toHaveLength(2);
   });
 
   it("is not seated as the first Leader unasked: the home is left for the person to choose, and it says of whom", async () => {

@@ -21,7 +21,6 @@ import {
   mainChatOf,
   pendingMainChat,
   pendingProjectId,
-  sendAddressOf,
 } from "../src/services/conversation-kind";
 import {
   busyAgents,
@@ -558,20 +557,15 @@ test("a project's page lists the requests it asked or was asked, the newest firs
 
 /* ------------------------------------------------------- the main chat's address */
 
-test("a draft of a project's main chat, before the chat is, is addressed to the project", () => {
+test("an old entry address still names the project whose main chat it stood for", () => {
   expect(pendingMainChat("site")).toBe("project:site");
   expect(isPendingMainChat("project:site")).toBe(true);
   expect(isPendingMainChat("conv_123")).toBe(false);
   expect(pendingProjectId("project:site")).toBe("site");
-  expect(sendAddressOf("project:site")).toEqual({
-    projectId: "site",
-    main: true,
-  });
-  expect(sendAddressOf("conv_123")).toEqual({ conversationId: "conv_123" });
-  // Only that prefix means it.
-  expect(sendAddressOf("projects:site")).toEqual({
-    conversationId: "projects:site",
-  });
+  // Only that prefix means it: no page opens on it any more, but the drafts it kept and the
+  // addresses that still say it are read through it.
+  expect(isPendingMainChat("projects:site")).toBe(false);
+  expect(pendingProjectId("project:site")).not.toBe("projects:site");
 });
 
 /* ------------------------------------------------------------------ the refusals */
@@ -666,7 +660,7 @@ test("each is said in the person's words, with the names the lists have", () => 
   };
   expect(
     leaderRefusalText(refused("leader_required", { projectId: "site" }), names),
-  ).toBe("This project has no Leader yet");
+  ).toBe("This project has no configured agent yet");
   expect(
     leaderRefusalText(
       refused("agent_busy", {
@@ -691,7 +685,7 @@ test("each is said in the person's words, with the names the lists have", () => 
     "This project has no folder yet",
   );
   expect(leaderRefusalText(refused("leader_is_project_wide"), names)).toBe(
-    "The project's chats share one Leader. Change it in the project's settings.",
+    "A project's chat is the agent it is with. Open that agent's own chat instead.",
   );
   expect(leaderRefusalText(refused("global_leader_chat"), names)).toBe(
     "Change the Leader in Settings first.",
@@ -706,10 +700,10 @@ test("each is said in the person's words, with the names the lists have", () => 
       names,
     ),
   ).toBe(
-    "This agent is still the Leader of site, nowhere. Give those projects another Leader first.",
+    "This agent is still the runtime of site, nowhere. Choose another one for them first.",
   );
   expect(leaderRefusalText(refused("agent_is_leader"), names)).toBe(
-    "This agent is still the Leader of its projects. Give those projects another Leader first.",
+    "This agent is still the runtime of its projects. Choose another one for them first.",
   );
   expect(leaderRefusalText(refused("shared_context"), names)).toBe(
     "Topics of a project share this agent's context, so a message cannot be edited and run again from there. Send a new message saying what to change.",
@@ -737,7 +731,7 @@ test("a failure is read by its refusal before the host's raw words, and keeps th
   ).toBe("Ada is working in another topic");
   expect(problemHasDetail(busy)).toBe(true);
   expect(problemText(refused("leader_is_project_wide"))).toBe(
-    "The project's chats share one Leader. Change it in the project's settings.",
+    "A project's chat is the agent it is with. Open that agent's own chat instead.",
   );
   // Another machine's refusals keep their own words, before these.
   expect(

@@ -93,13 +93,9 @@ interface Speaker {
 type Door = { conversationId: string; agentId: string } | null;
 
 // Only for non-execution turns. A project can have a shared context with
-// no chat at all. Global authority always requires the exact door.
-export function leaderRole(
-  who: Speaker,
-  door: Door,
-): "project" | "global" | undefined {
-  if (who.project?.kind === "project")
-    return who.project.leaderAgentId === who.agentId ? "project" : undefined;
+// no chat at all. Global authority always requires the exact door: a project
+// has no Leader of its own, and nobody holds authority in its chats.
+export function leaderRole(who: Speaker, door: Door): "global" | undefined {
   if (
     door &&
     door.agentId === who.agentId &&
@@ -110,21 +106,16 @@ export function leaderRole(
 }
 
 /**
- * The projects a turn's agent is the Leader for, by the role it has in that turn and no other:
- * the project of the chat it speaks in, or of a turn that speaks as none; or every active code
- * project for the global Leader in the chat that is its door. Undefined where it is nobody's
- * Leader there: an agent that leads another project, or leads this one in another chat, leads
- * none in this turn.
+ * The projects a turn's agent manages, by the role it has in that turn and no other: every
+ * active code project for the global Leader in the chat that is its door. Undefined where it
+ * is nobody's Leader there: an agent working in a project's chat manages none in that turn.
  */
 export function projectsLedBy(
   who: Speaker,
   door: Door,
   projects: readonly ProjectRecord[],
 ): ProjectRecord[] | undefined {
-  const role = leaderRole(who, door);
-  if (role === "project" && who.project && !who.project.archived)
-    return [who.project];
-  if (role === "global")
+  if (leaderRole(who, door) === "global")
     return projects.filter((one) => one.kind === "project" && !one.archived);
   return undefined;
 }

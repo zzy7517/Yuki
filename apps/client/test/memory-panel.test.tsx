@@ -141,18 +141,24 @@ const workspace = (width: number) =>
       "eta://fixture/direct-project-single-leader-global-home-bound-memory/",
   });
 
-test("the real desktop workspace reaches both Leader scopes and leaves the uncreated project alone", async () => {
+test("the real desktop workspace reaches both Leader scopes, and a chat made from an empty project's row is a chat like any other", async () => {
   const app = await workspace(1440);
   await app.waitFor("text:Hi.");
   await app.press("label:Personal memory");
   await app.waitFor("text:Memory of free-ada");
-  await app.press("id:desktop-sidebar >> label:site");
+  // The project's historical main chat is a row under the project, named by who answers it.
+  await app.press("id:desktop-sidebar >> label:Expand site");
+  await app.waitFor("id:desktop-sidebar >> label:Ada");
+  await app.press("id:desktop-sidebar >> label:Ada");
   await app.waitFor("label:Project memory");
   expect(app.shows("text:Memory of free-ada")).toBe(false);
   await app.press("label:Project memory");
   await app.waitFor("text:Memory of main-site");
-  await app.press("id:desktop-sidebar >> label:api");
-  await app.waitFor("text:Chat with Ada");
+  // An empty project is a row of its own: its "+" opens a chat with its default agent. The
+  // chat it makes is a chat like any other — not the project's historical main chat, so the
+  // project's memory stays where it was, on the main chat alone: this page offers none.
+  await app.press("id:desktop-sidebar >> label:New topic in api");
+  await app.waitFor("text:Private chat with ada");
   expect(app.shows("label:Project memory")).toBe(false);
   expect(app.shows("text:Memory of main-site")).toBe(false);
 });

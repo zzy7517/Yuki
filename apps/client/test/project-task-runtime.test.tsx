@@ -14,8 +14,8 @@ async function sidebar(
     locale: "en-US",
     colorScheme: options.scheme ?? "light",
   });
+  // The open chat is the project's historical main chat: its folder is revealed by that alone.
   await app.waitFor(`${side}label:Setsuna`);
-  await app.press(`${side}label:Expand Setsuna`);
   await app.waitFor(`${side}label:#150 Codex row`);
   return app;
 }
@@ -32,8 +32,10 @@ test("project task rows show each executor runtime beside the title", async () =
   expect(app.shows(mark("task-prefix", "cursor"))).toBe(true);
   // The Leader is Ada on Codex; Mira's row must still be Claude.
   expect(app.shows(mark("task-claude", "codex"))).toBe(false);
-  // Ada's custom fox avatar must not replace the Codex mark.
-  expect(app.texts()).not.toContain("🦊");
+  // Ada's custom fox avatar is on her chat's row under the project; it must not replace the
+  // Codex mark on her task's row.
+  expect(app.shows(`${side}label:Ada >> text:🦊`)).toBe(true);
+  expect(app.shows("id:project-task-task-codex >> text:🦊")).toBe(false);
   const status = app.layout("id:project-task-task-codex")!;
   const rail = app.layout("id:desktop-sidebar")!;
   expect(status.x - rail.x).toBe(space[40]);

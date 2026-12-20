@@ -51,7 +51,7 @@ export interface ConversationRecord {
   decided: string;
   /** The active recipient in a free chat or a project direct chat after a handoff. */
   stewardId: string | null;
-  /** This chat is its project's main chat: the one a click on the project opens. */
+  /** This chat is its project's historical main chat, kept from the Leader version: no new one is made. */
   main: boolean;
   /** Stable project entry. The current recipient is resolved by directRecipient(). */
   directAgentId?: string;
@@ -166,7 +166,7 @@ interface NewConversation {
   directoryIds: readonly string[];
   /** The agents the chat opens with a record of. Nobody has to be named. */
   agentIds: readonly string[];
-  /** This chat is its project's main chat. */
+  /** This chat is its project's historical main chat, kept from the Leader version. */
   main?: boolean | undefined;
   directAgentId?: string | undefined;
   /** This chat's agent keeps a context of its own here (a chat forked from a reply). */
@@ -245,7 +245,7 @@ export class Conversations {
     return chat?.ownContext ? undefined : chat;
   }
 
-  /** The project's main chat, when it has one. */
+  /** The project's historical main chat, when it has one: no new one is made. */
   mainOf(projectId: string): ConversationRecord | undefined {
     const id = this.#store.value<string>(
       "SELECT id FROM conversation WHERE project_id = ? AND main = 1 AND task_id IS NULL",
@@ -301,71 +301,6 @@ export class Conversations {
       else known.push(directoryId);
     }
     return out;
-  }
-
-  /**
-   * The chat a message to a project's main chat is written in. The one there is, when there is
-   * one; else one that is not written yet, in the directories the project starts chats in. What
-   * is written is for `write` to do, in the transaction the first message is written in: the chat
-   * and the message are made together, nothing is made when the message is refused, and a concurrent
-   * creation invalidates the draft and its routing plan. `write` names the chat's id, and
-   * says with `made` whether this call is the one that made the chat.
-   */
-  mainChat(
-    projectId: string,
-    deps: {
-      recipient: string | undefined;
-      project: ProjectRecord;
-      /** The directories the chat works in, the first one first; at least one. */
-      directories: readonly DirectoryRecord[];
-      agentOf: (agentId: string) => AgentSnapshot | undefined;
-    },
-  ): {
-    record: ConversationRecord;
-    write: () => { id: string; made: boolean };
-  } {
-    const existing = this.mainOf(projectId);
-    if (existing !== undefined)
-      return {
-        record: existing,
-        write: () => ({ id: existing.id, made: false }),
-      };
-    const leader = deps.project.leaderAgentId;
-    if (leader === null)
-      throw new Refusal(
-        "leader_required",
-        "Choose a Leader before opening the main chat.",
-        { projectId },
-      );
-    // Keep the project entry on the Leader. A different first recipient has
-    // the same private context as a handoff, without a preceding Leader turn.
-    const agentIds =
-      deps.recipient !== undefined && deps.recipient !== leader
-        ? [deps.recipient]
-        : [];
-    const draft = this.#draft(
-      {
-        directoryIds: deps.directories.map((one) => one.id),
-        agentIds,
-        ownContext: agentIds.length > 0,
-        directAgentId: leader,
-        main: true,
-      },
-      deps,
-    );
-    return {
-      record: draft,
-      write: () => {
-        const again = this.mainOf(projectId);
-        if (again !== undefined)
-          throw new Refusal(
-            "leader_changed",
-            "The chat changed. Check the agent and send again.",
-          );
-        this.#insert(draft, deps, agentIds);
-        return { id: draft.id, made: true };
-      },
-    };
   }
 
   /**
@@ -433,8 +368,7 @@ export class Conversations {
       if (deps.agentOf(id) === undefined)
         throw new Refusal("unknown_agent", `no agent is ${id}`, { id });
     // A conversation nobody is in would be an empty room. A project's chats have no members to
-    // need: whoever is addressed is recorded when the message is, and the project's main chat is
-    // made before anyone is.
+    // need: whoever is addressed is recorded when the message is.
     if (known.length === 0 && !deps.taskId && project.kind !== "project")
       throw new Refusal(
         "no_members",
@@ -734,22 +668,6 @@ export class Conversations {
    */
   directChat(conversationId: string): boolean {
     return this.participants(conversationId).length === 1;
-  }
-
-  /** Preserve the project timeline when a configuration replaces its recipient.
-   * The old uniqueness key may already belong to a historical direct chat. */
-  keepMain(chat: ConversationRecord, agentId: string, replacing: boolean) {
-    this.#store.run(
-      "UPDATE conversation SET main = 0 WHERE project_id = ? AND main = 1",
-      chat.projectId,
-    );
-    const existing = this.directOf(chat.projectId, agentId);
-    this.#store.run(
-      "UPDATE conversation SET main = 1, direct_agent_id = ? WHERE id = ?",
-      existing && existing.id !== chat.id ? chat.directAgentId! : agentId,
-      chat.id,
-    );
-    if (replacing) this.switchProjectAgent(chat.id, agentId);
   }
 
   /** Keep the unique project contact and main marker. From here on the

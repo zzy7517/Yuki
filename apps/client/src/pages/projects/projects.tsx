@@ -38,7 +38,6 @@ import { uiText, useText } from "../../i18n";
 import { follow, relativeTime, useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
 import { sshHostOf, useSshHosts } from "../../services/ssh-hosts";
-import { hasLeader } from "../../services/conversation-kind";
 import { AddProjectDialog } from "./add/add-project-dialog";
 import { projectFailure } from "./project-failure";
 import { AddProjectMenu } from "./add/add-project-menu";
@@ -124,8 +123,6 @@ export function Projects(props: {
   /** A new topic of a project, made from its page. */
   onNewTopic: (projectId: string) => void;
   onOpenContact?: (projectId: string, agentId: string) => void;
-  /** A project's main chat opened: a row pressed, or a project just made (the Leader version). */
-  onOpenProject?: (projectId: string) => void;
   /** The project whose page is to open (its settings), and when that was asked. */
   openProject?: { id: string; n: number } | undefined;
   /**
@@ -140,14 +137,8 @@ export function Projects(props: {
   const host = useHost();
   /** The project whose page is open, by id. */
   const open = signal("");
-  /**
-   * A project entered: its main chat on this host's version, its page on an older one. The
-   * page (the project's settings) is reached from a row's menu either way.
-   */
-  const enter = (id: string) => {
-    if (props.onOpenProject && hasLeader(host)) props.onOpenProject(id);
-    else open.set(id);
-  };
+  /** A project entered: the project's own page. */
+  const enter = (id: string) => open.set(id);
   const settings = (id: string) => open.set(id);
   effect(() => {
     const asked = props.openProject;
@@ -198,7 +189,6 @@ export function Projects(props: {
             onOpenConversation={props.onOpenConversation}
             onOpenContact={props.onOpenContact}
             onNewTopic={() => props.onNewTopic(project().id)}
-            onOpenMainChat={() => props.onOpenProject?.(project().id)}
             onCreateAgent={props.onCreateAgent}
           />
         )}

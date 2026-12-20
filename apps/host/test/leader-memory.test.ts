@@ -90,21 +90,27 @@ it.each(["claude", "codex"])(
       const { project } = await world.call<ProjectResults["create"]>(
         "projects",
         "create",
-        { path: world.dataDir, leaderAgentId: agent.id },
+        { path: world.dataDir },
+      );
+      await world.setRuntime(project.id, agent.id);
+      const projectChat = (await world.workerChat(project.id, agent.id)).id;
+      // Personal memory meets the project's own in a project's historical main chat alone:
+      // this chat is one, as the original API still could make (`conversations.create` with
+      // `main`); no new one is made now, so the row is set where the old host kept the marker.
+      world.host.store.run(
+        "UPDATE conversation SET main = 1 WHERE id = ?",
+        projectChat,
       );
       const first = await world.send({
-        projectId: project.id,
-        main: true,
+        conversationId: projectChat,
         text: "project-marker: squash here",
       });
       const [reply] = first.replies;
       assert.isDefined(reply);
-      await world.follow(`conversations.${reply.conversationId}`);
       await world.settled(reply.conversationId, reply.id, "done");
       expect(calls.at(-1)).toContain("user prefers Chinese");
       await memory.flush();
       expect(memory.view().pending).toBe(0);
-      const projectChat = reply.conversationId;
       await ask(projectChat, "What are the project rules?");
       expect(calls.at(-1)).toContain("A prefers squash");
       expect(calls.at(-1)).toContain("user prefers Chinese");
@@ -715,15 +721,16 @@ it.each(["archived", "restored", "archived during provider setup"])(
       const { project } = await w.call<ProjectResults["create"]>(
         "projects",
         "create",
-        { path: w.dataDir, leaderAgentId: agent.id },
+        { path: w.dataDir },
       );
+      await w.setRuntime(project.id, agent.id);
+      const chat = (await w.workerChat(project.id, agent.id)).id;
+      // A project keeps a queued message only from its historical main chat: mark this chat
+      // one, as the original send to the main chat would have left the row.
+      w.host.store.run("UPDATE conversation SET main = 1 WHERE id = ?", chat);
       const m = w.host.product.memory;
       m.configure({ enabled: true, provider: "everos", apiKey: "demo" });
-      await w.send({
-        projectId: project.id,
-        main: true,
-        text: "project-archive-marker",
-      });
+      await w.send({ conversationId: chat, text: "project-archive-marker" });
       expect(m.view().pending).toBe(1);
       if (state === "archived during provider setup") {
         const writing = m.flush();

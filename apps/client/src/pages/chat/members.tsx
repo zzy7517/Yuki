@@ -76,11 +76,9 @@ export function StewardMenu(props: {
   leader?: boolean;
   projectChat?: boolean;
   taskProject?: ProjectView | undefined;
-  pendingProject?: ProjectView | undefined;
   disabled?: boolean;
   onSwitching?: (busy: boolean) => void;
   onChosen?: (agentId: string) => void;
-  modelOverride?: string | undefined;
 }) {
   const host = useHost();
   const c = colors();
@@ -89,7 +87,6 @@ export function StewardMenu(props: {
   const activeSteward = () =>
     pending() !== undefined ? pending() : (props.current ?? null);
   const project = () =>
-    props.pendingProject ??
     props.taskProject ??
     host
       .projects()
@@ -102,36 +99,13 @@ export function StewardMenu(props: {
   const runtime = () =>
     host.can("agents.resolveRuntime") && props.appearance === "composer";
   /**
-   * The project whose Leader configuration a choice here changes: its main chat, while its
-   * Leader still answers there. Only such a main chat configures that role.
-   */
-  const ledProject = () => {
-    const currentProject = project();
-    return runtime() &&
-      props.projectChat &&
-      host.can("projects.setRuntime") &&
-      currentProject?.mainConversationId === props.conversationId &&
-      currentProject.leaderAgentId === props.current
-      ? currentProject
-      : undefined;
-  };
-  /**
-   * Whether the choice is a Leader's: the global Leader's own, or a project's configuration.
-   * A Worker's, or whoever is to answer a chat not made yet, is chosen as any agent.
+   * Whether the choice is the global Leader's own: the chat that is its door. Any other
+   * agent is chosen as any agent.
    */
   const choosesLeader = () =>
-    (!props.pendingProject &&
-      !props.taskProject &&
-      !props.projectChat &&
-      props.leader) ||
-    ledProject() !== undefined;
+    !props.taskProject && !props.projectChat && !!props.leader;
   function choose(agentId: string | null) {
     if (props.disabled || agentId === activeSteward()) return;
-    if (props.pendingProject) {
-      if (agentId) props.onChosen?.(agentId);
-      return;
-    }
-    const target = ledProject();
     const previousAgentId = props.current;
     const switchOp = props.taskProject
       ? "switchTaskAgent"
@@ -140,18 +114,12 @@ export function StewardMenu(props: {
         : props.leader
           ? "switchGlobalLeader"
           : undefined;
-    if (!target && switchOp && (previousAgentId == null || agentId == null))
-      return;
+    if (switchOp && (previousAgentId == null || agentId == null)) return;
     const currentTurn = ++turn;
     pending.set(agentId);
     props.onSwitching?.(true);
-    const request = target
-      ? host.call("projects", "setRuntime", {
-          projectId: target.id,
-          previousAgentId: target.leaderAgentId ?? null,
-          agentId,
-        })
-      : switchOp && previousAgentId != null && agentId != null
+    const request =
+      switchOp && previousAgentId != null && agentId != null
         ? host.call("conversations", switchOp, {
             conversationId: props.conversationId,
             previousAgentId,
@@ -167,7 +135,7 @@ export function StewardMenu(props: {
       .then(() => {
         if (turn !== currentTurn) return;
         if (agentId) props.onChosen?.(agentId);
-        if (target || switchOp) pending.set(undefined);
+        if (switchOp) pending.set(undefined);
         else
           setTimeout(() => {
             if (turn === currentTurn) pending.set(undefined);
@@ -201,7 +169,6 @@ export function StewardMenu(props: {
       .find((entry) => entry.id === props.conversationId);
     const project =
       props.taskProject ??
-      props.pendingProject ??
       (conversation
         ? host.projects().find((entry) => entry.id === conversation.projectId)
         : undefined);
@@ -214,9 +181,6 @@ export function StewardMenu(props: {
       seen.add(id);
       ids.push(id);
     };
-    // A cross-machine home Leader can always be reselected before sending.
-    if (props.pendingProject?.leaderAgentId)
-      add(props.pendingProject.leaderAgentId);
     for (const member of props.members) add(member.agentId);
     for (const agent of host.people()) {
       // In a general (`agent_home`) chat, switching steward migrates the conversation to the
@@ -267,7 +231,7 @@ export function StewardMenu(props: {
   if (runtime())
     return (
       <If
-        when={props.pendingProject || host.agent(answering())?.runtimeOnly}
+        when={host.agent(answering())?.runtimeOnly}
         else={
           <View
             testID="composer-agent-name"
@@ -292,26 +256,16 @@ export function StewardMenu(props: {
         }
       >
         <RuntimeButton
-          purpose={props.pendingProject ? "chat" : undefined}
           leader={choosesLeader()}
           markRuntime
-          modelOverride={props.modelOverride}
           phone={props.phone}
           current={answering()}
           disabled={props.disabled}
           machineId={
             props.taskProject?.machineId ??
-            (props.projectChat || props.pendingProject
-              ? project()?.machineId
-              : undefined)
+            (props.projectChat ? project()?.machineId : undefined)
           }
           onSelect={choose}
-          onFollow={
-            props.pendingProject?.leaderAgentId &&
-            props.current !== props.pendingProject.leaderAgentId
-              ? () => choose(props.pendingProject?.leaderAgentId ?? null)
-              : undefined
-          }
         />
       </If>
     );

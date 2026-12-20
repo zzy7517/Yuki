@@ -1,16 +1,18 @@
 /*
- * Agents asking other agents (`ADR-0004`, `docs/project-leader.md`): a project's Leader consulting
- * another project's Leader, a Leader handing work to an agent of its project, an agent asking its
- * Leader — through the tools a real session is served, with nobody carrying the words.
+ * Agents asking other agents (`ADR-0004`, `docs/project-leader.md`): the global Leader, from the
+ * chat that is its door, consulting or handing work to an agent of any project it names — through
+ * the tools a real session is served, with nobody carrying the words.
  *
  * - the answer comes back to the chat it was asked from, as a turn of the asker's own;
- * - no chat is made for it, and the project asked gets one folded line, when it has a main chat;
- * - who may ask whom is the host's to say, never the model's;
+ * - no chat is made for it, and the agent asked gets one folded line in its own chat of the
+ *   project, when it has one;
+ * - who may ask whom is the host's to say, never the model's: nobody asks but the global Leader,
+ *   and only from its door — not from a project's chat, not from any other free chat, and no
+ *   turn that answers a request asks anyone at all;
  * - an agent working elsewhere is not queued behind: the request fails at once, and says why;
  * - the agent asked is at work while its turn answers, as in any turn: nothing else is taken for
  *   it in the project, and what is said in the chat it answers as waits behind it;
- * - a chain of answers asking again is cut, and one turn asks so often and no more (a turn
- *   that answers included);
+ * - one turn asks so often and no more;
  * - what a restart and a cancel leave is a finished request, and the asker is told; so does a
  *   turn that could not be started at all;
  *
@@ -19,7 +21,7 @@
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type {
   CollaborationResults,
-  ConversationSummary,
+  ConversationResults,
   OccupancyView,
   ProjectView,
 } from "@eta/client-contracts";
@@ -44,8 +46,9 @@ interface Said {
  * A model that does what its last line says.
  *
  * - `ASK <agent> <consult|delegate> [<project>] : <text>` asks another agent.
- * - `CHAIN` asks the next of `order`, and passes the request on the same way.
- * - `ASK6 <agent>` asks that agent six times in one reply.
+ * - `ASK6 <agent> [<project>]` asks that agent six times in one reply.
+ * - `CHAIN` asks the next of `order` the same way; in a turn woken for a request, a request
+ *   text that says `chain <agent>` asks that agent on.
  * - `ANSWER THEN WAIT`, in a turn woken for a request: it answers, then goes on for a while
  *   instead of ending the turn.
  * - `HOLD` waits to be stopped.
@@ -147,6 +150,11 @@ function brain() {
       );
       return;
     }
+    if (last.startsWith("CHAIN")) {
+      const reply = await chainOn(said, order[1]!);
+      said.say(reply.text);
+      return;
+    }
     const asking = /ASK (\S+) (consult|delegate)(?: (\S+))? : (.+)$/.exec(last);
     if (asking !== null) {
       const reply = await ask(said, {
@@ -158,17 +166,14 @@ function brain() {
       said.say(reply.text);
       return;
     }
-    if (last.startsWith("CHAIN")) {
-      const reply = await chainOn(said, order[1]!);
-      said.say(reply.text);
-      return;
-    }
     if (last.startsWith("ASK6")) {
+      const [agent, project] = last.slice(5).split(" ");
       for (let index = 0; index < 6; index++)
         await ask(said, {
-          agent: last.slice(5),
+          agent,
           kind: "consult",
           text: `again ${index}`,
+          ...(project === undefined ? {} : { project }),
         });
       said.say("asked six times");
       return;
@@ -213,22 +218,6 @@ const folded = (world: World, conversationId: string, event: string) =>
 const occupied = (world: World) =>
   section<OccupancyView[]>(world.client, "conversations", "occupied") ?? [];
 
-/** Wait until no reply is under way or accepted in a chat: the next message starts its own turn. */
-async function idle(world: World, conversationId: string): Promise<void> {
-  await until(
-    () =>
-      world
-        .timeline(conversationId)
-        .every(
-          (row) =>
-            !["queued", "working", "waiting_for_input", "stopping"].includes(
-              row.status,
-            ),
-        ),
-    `nothing under way in ${conversationId}`,
-  );
-}
-
 /** Wait until the nth request is in a status, and give its id. */
 async function requestIs(
   world: World,
@@ -242,43 +231,43 @@ async function requestIs(
   return kept(world)[index]!.id;
 }
 
-async function ledProject(world: World, leader: string) {
+/** A project whose runtime configuration is the named agent, in a directory of its own. */
+async function configuredProject(world: World, agentId: string) {
   const { project } = await world.call<{ project: ProjectView }>(
     "projects",
     "create",
-    { path: folder(), leaderAgentId: leader },
+    { path: folder() },
   );
-  return project;
+  return (await world.setRuntime(project.id, agentId)).project;
 }
 
-/** Say something to a project's main chat, making it, and wait for the reply. */
-async function toMain(world: World, projectId: string, text: string) {
-  const sent = await world.send({ projectId, main: true, text });
-  const chatId = sent.message.conversationId;
-  world.client.wire.subscribe(`conversations.${chatId}`);
-  await world.settled(chatId, sent.replies.at(-1)!.id, "done");
-  return chatId;
+/** The global Leader's door: the one chat its asks are asked from. */
+async function doorOf(world: World, agentId: string) {
+  const { globalLeader } = await world.call<
+    ConversationResults["ensureGlobalLeader"]
+  >("conversations", "ensureGlobalLeader", { agentId });
+  world.client.wire.subscribe(`conversations.${globalLeader.conversationId}`);
+  return globalLeader.conversationId;
+}
+
+/** The named agent's chat in the project, and a greeting said in it. */
+async function chatIn(
+  world: World,
+  projectId: string,
+  agentId: string,
+  hello = "hello",
+) {
+  const chat = await world.workerChat(projectId, agentId);
+  const sent = await world.send({ conversationId: chat.id, text: hello });
+  await world.settled(chat.id, sent.replies[0]!.id, "done");
+  return chat.id;
 }
 
 async function topic(world: World, projectId: string, name: string) {
   return world.legacyTopic(projectId, name);
 }
 
-/** A project led by `ada`, one led by `bob`, and the first one's main chat said hello to. */
-async function twoProjects(
-  world: World,
-  ada: string,
-  bob: string,
-  withQ = false,
-) {
-  const p = await ledProject(world, ada);
-  const q = await ledProject(world, bob);
-  const main = await toMain(world, p.id, "hello P");
-  const qMain = withQ ? await toMain(world, q.id, "hello Q") : undefined;
-  return { p, q, main, qMain: qMain as string };
-}
-
-describe("agents asking other agents", () => {
+describe("the global Leader asking agents of its projects", () => {
   let world: World;
   const model = brain();
   afterEach(async () => {
@@ -287,60 +276,57 @@ describe("agents asking other agents", () => {
     model.restrictedAnswers.length = 0;
   });
 
-  it("carries a question from one project's Leader to another's and the answer back, with no person and no new chat", async () => {
+  it("carries a question from the door to an agent of a project and the answer back, with no person and no new chat", async () => {
     world = await World.start({ runtimes: registryOf(model.runtime) });
     model.attach(world);
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const { p, q, main, qMain } = await twoProjects(
-      world,
-      ada.id,
-      bob.id,
-      true,
-    );
+    const door = await doorOf(world, ada.id);
+    const q = await configuredProject(world, bob.id);
+    const qChat = await chatIn(world, q.id, bob.id, "hello Q");
     // The list is followed as a project's page follows it.
     world.client.wire.subscribe("collaboration");
     const chats = world.conversations().length;
-    const qUnread = summaryOf(world, qMain)?.unread;
+    const qUnread = summaryOf(world, qChat)?.unread;
 
-    // Ada, in P's main chat, asks Bob, who leads Q.
+    // Ada, from the door, asks Bob, who works in Q.
     const asking = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : what is the convention? TOKEN T1`,
     });
-    await world.settled(main, asking.replies[0]!.id, "done");
+    await world.settled(door, asking.replies[0]!.id, "done");
     expect(model.calls[0]).toMatchObject({ refused: false });
     expect(model.calls[0]?.text).toContain(
-      `Asked Bob (Leader of "${q.name}", another project's)`,
+      `Asked Bob (working in "${q.name}", another project's)`,
     );
     // Nothing waited on the answer: Ada's reply ended at once, before Bob answered.
-    expect(saidIn(world, main).at(-1)).toContain("Nothing waits on it");
+    expect(saidIn(world, door).at(-1)).toContain("Nothing waits on it");
 
     // The answer comes back to the chat it was asked from, as a turn of Ada's own, told who
     // answered and what they said.
     await until(
-      () => saidIn(world, main).includes("GOT"),
+      () => saidIn(world, door).includes("GOT"),
       "Ada to be given the answer",
     );
-    expect(folded(world, main, "agent_request_result")).toHaveLength(1);
-    expect(folded(world, main, "agent_request_result")[0]?.text).toContain(
+    expect(folded(world, door, "agent_request_result")).toHaveLength(1);
+    expect(folded(world, door, "agent_request_result")[0]?.text).toContain(
       "ANSWERED T1",
     );
-    expect(folded(world, main, "agent_request")).toHaveLength(0);
-    // Q got one folded line where its main chat is, and Bob's answering turn wrote no row there.
-    expect(folded(world, qMain, "agent_request")).toHaveLength(1);
-    expect(folded(world, qMain, "agent_request")[0]?.text).toContain(
-      `Ada of "${p.name}"`,
+    expect(folded(world, door, "agent_request")).toHaveLength(0);
+    // Q got one folded line where Bob's chat is, and Bob's answering turn wrote no row there.
+    expect(folded(world, qChat, "agent_request")).toHaveLength(1);
+    expect(folded(world, qChat, "agent_request")[0]?.text).toContain(
+      "Ada asked Bob (consult)",
     );
-    expect(saidIn(world, qMain)).toEqual(["ok: hello Q"]);
-    expect(summaryOf(world, qMain)?.unread).toBe(qUnread);
+    expect(saidIn(world, qChat)).toEqual(["ok: hello Q"]);
+    expect(summaryOf(world, qChat)?.unread).toBe(qUnread);
     // No chat was made for any of it.
     expect(world.conversations()).toHaveLength(chats);
 
     const { requests } = await world.call<CollaborationResults["list"]>(
       "collaboration",
       "list",
-      { projectId: p.id },
+      { projectId: q.id },
     );
     expect(requests).toHaveLength(1);
     expect(requests[0]).toMatchObject({
@@ -348,8 +334,8 @@ describe("agents asking other agents", () => {
       status: "answered",
       text: "what is the convention? TOKEN T1",
       result: "ANSWERED T1",
-      from: { agentId: ada.id, projectId: p.id, conversationId: main },
-      to: { agentId: bob.id, projectId: q.id, conversationId: qMain },
+      from: { agentId: ada.id, projectId: null, conversationId: door },
+      to: { agentId: bob.id, projectId: q.id, conversationId: qChat },
       task: null,
     });
     // A page that follows the list sees the request as it ended.
@@ -378,7 +364,7 @@ describe("agents asking other agents", () => {
     ).toBeGreaterThan(0);
   });
 
-  it("lets a Leader hand work to an agent of the project and an agent ask the Leader, and not one worker ask another", async () => {
+  it("hands work from the door to an agent of the project, and lets nobody but the global Leader ask anyone", async () => {
     world = await World.start({
       runtimes: registryOf(model.runtime),
       taskRuns: false,
@@ -387,22 +373,22 @@ describe("agents asking other agents", () => {
     const ada = await world.agent("Ada");
     const cal = await world.agent("Cal");
     await world.agent("Dee");
-    const p = await ledProject(world, ada.id);
-    const main = await toMain(world, p.id, "hello");
+    const door = await doorOf(world, ada.id);
+    const p = await configuredProject(world, ada.id);
+    const calChat = await chatIn(world, p.id, cal.id, "hello");
 
-    const calTopic = await world.conversation(p.id, [cal.id]);
-    // The Leader puts work to Cal, who takes it on.
+    // The global Leader puts work to Cal, who takes it on.
     const handing = await world.send({
-      conversationId: main,
-      text: "ASK Cal delegate : add the tests TOKEN D1",
+      conversationId: door,
+      text: `ASK Cal delegate ${p.name} : add the tests TOKEN D1`,
     });
-    await world.settled(main, handing.replies[0]!.id, "done");
+    await world.settled(door, handing.replies[0]!.id, "done");
     expect(model.calls.at(-1)).toMatchObject({ refused: false });
     await until(
-      () => saidIn(world, main).includes("GOT"),
+      () => saidIn(world, door).includes("GOT"),
       "Ada to be given Cal's answer",
     );
-    expect(folded(world, main, "agent_request_result")[0]?.text).toContain(
+    expect(folded(world, door, "agent_request_result")[0]?.text).toContain(
       "ANSWERED D1",
     );
     expect(
@@ -417,70 +403,87 @@ describe("agents asking other agents", () => {
       kind: "delegate",
       status: "answered",
       result: "ANSWERED D1",
-      to: { agentId: cal.id, projectId: p.id },
+      to: { agentId: cal.id, projectId: p.id, conversationId: calChat },
     });
 
-    // Only the worker's direct chat receives the incoming request.
-    expect(folded(world, calTopic.id, "agent_request")).toHaveLength(1);
-    expect(folded(world, main, "agent_request")).toHaveLength(0);
-    expect(world.members(main).map((member) => member.agentId)).toEqual([
+    // Only the worker's own chat received the incoming request.
+    expect(folded(world, calChat, "agent_request")).toHaveLength(1);
+    expect(folded(world, door, "agent_request")).toHaveLength(0);
+    expect(world.members(door).map((member) => member.agentId)).toEqual([
       ada.id,
     ]);
 
-    // Cal asks the Leader. The answer reaches Cal's own direct chat.
-    const asking = await world.send({
-      conversationId: calTopic.id,
-      text: "ASK Ada consult : which branch? TOKEN W1",
+    // A worker in a project's chat asks nobody, whatever it names: naming a project is still
+    // not its place to ask from.
+    const worker = await world.send({
+      conversationId: calChat,
+      text: `ASK Dee consult ${p.name} : help me? TOKEN X1`,
     });
-    await world.settled(calTopic.id, asking.replies[0]!.id, "done");
-    expect(model.calls.at(-1)).toMatchObject({ refused: false });
-    await until(
-      () => saidIn(world, calTopic.id).includes("GOT"),
-      "Cal to be given the answer",
-    );
-    expect(
-      folded(world, calTopic.id, "agent_request_result")[0]?.text,
-    ).toContain("ANSWERED W1");
-    // It was Cal's turn that was given the answer, not the Leader's.
-    expect(
-      world.timeline(calTopic.id).find((row) => row.text === "GOT")?.agentId,
-    ).toBe(cal.id);
-
-    // One worker does not ask another: that is what the Leader is for.
-    const between = await world.send({
-      conversationId: calTopic.id,
-      text: "ASK Dee consult : help me? TOKEN X1",
-    });
-    await world.settled(calTopic.id, between.replies.at(-1)!.id, "done");
+    await world.settled(calChat, worker.replies.at(-1)!.id, "done");
     expect(model.calls.at(-1)).toMatchObject({ refused: true });
     expect(model.calls.at(-1)?.text).toContain(
-      "one worker does not ask another",
+      "only the global Leader asks, and you are not it in this chat",
     );
-    // Nothing was kept of it.
-    expect(kept(world)).toHaveLength(2);
+    // Without a project named, the same chat says so another way.
+    const bare = await world.send({
+      conversationId: calChat,
+      text: "ASK Dee consult : help me? TOKEN X2",
+    });
+    await world.settled(calChat, bare.replies.at(-1)!.id, "done");
+    expect(model.calls.at(-1)).toMatchObject({ refused: true });
+    expect(model.calls.at(-1)?.text).toContain(
+      "nothing is asked from a project's chat",
+    );
+
+    // An agent in a free chat that is not the door: name the project first, and then it is
+    // still not its place to ask.
+    const free = await world.freeChat("Grace");
+    const noProject = await world.send({
+      conversationId: free.conversation.id,
+      text: "ASK Dee consult : from a free chat?",
+    });
+    await world.settled(free.conversation.id, noProject.replies[0]!.id, "done");
+    expect(model.calls.at(-1)).toMatchObject({ refused: true });
+    expect(model.calls.at(-1)?.text).toContain(
+      "name the project whose agent to ask",
+    );
+    const withProject = await world.send({
+      conversationId: free.conversation.id,
+      text: `ASK Dee consult ${p.name} : from a free chat, project named?`,
+    });
+    await world.settled(
+      free.conversation.id,
+      withProject.replies[0]!.id,
+      "done",
+    );
+    expect(model.calls.at(-1)).toMatchObject({ refused: true });
+    expect(model.calls.at(-1)?.text).toContain("only the global Leader asks");
+    // Nothing was kept of any of the refusals.
+    expect(kept(world)).toHaveLength(1);
   });
 
-  it("asks the Leader of a project that has no chat yet, and makes none for it", async () => {
+  it("asks an agent of a project that has no chat yet, and makes none for it", async () => {
     world = await World.start({ runtimes: registryOf(model.runtime) });
     model.attach(world);
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const { q, main } = await twoProjects(world, ada.id, bob.id);
+    const door = await doorOf(world, ada.id);
+    const q = await configuredProject(world, bob.id);
 
     const asking = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : anything there? TOKEN N1`,
     });
-    await world.settled(main, asking.replies[0]!.id, "done");
+    await world.settled(door, asking.replies[0]!.id, "done");
     expect(model.calls[0]).toMatchObject({ refused: false });
     await until(
-      () => saidIn(world, main).includes("GOT"),
+      () => saidIn(world, door).includes("GOT"),
       "Ada to be given the answer",
     );
-    expect(folded(world, main, "agent_request_result")[0]?.text).toContain(
+    expect(folded(world, door, "agent_request_result")[0]?.text).toContain(
       "ANSWERED N1",
     );
-    // Q has the Leader's context now, and still no chat.
+    // Q has the agent's context now, and still no chat: none was made for the request.
     expect(world.host.product.sessions.instancesOf(q.id, bob.id)).toHaveLength(
       1,
     );
@@ -505,17 +508,19 @@ describe("agents asking other agents", () => {
     model.attach(world);
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const { q, main, qMain } = await twoProjects(world, ada.id, bob.id, true);
+    const door = await doorOf(world, ada.id);
+    const q = await configuredProject(world, bob.id);
+    const qChat = await chatIn(world, q.id, bob.id, "hello Q");
 
-    // Bob is held in Q's main chat by a message of the user's.
-    const holding = await world.send({ conversationId: qMain, text: "HOLD" });
-    await world.settled(qMain, holding.replies[0]!.id, "working");
-    const said = saidIn(world, main).length;
+    // Bob is held in his chat in Q by a message of the user's.
+    const holding = await world.send({ conversationId: qChat, text: "HOLD" });
+    await world.settled(qChat, holding.replies[0]!.id, "working");
+    const said = saidIn(world, door).length;
     const busy = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : busy? TOKEN B1`,
     });
-    await world.settled(main, busy.replies[0]!.id, "done");
+    await world.settled(door, busy.replies[0]!.id, "done");
     expect(model.calls.at(-1)).toMatchObject({ refused: true });
     expect(model.calls.at(-1)?.text).toContain("is working in");
     expect(model.calls.at(-1)?.text).toContain("Nothing was queued");
@@ -532,26 +537,26 @@ describe("agents asking other agents", () => {
       to: { agentId: bob.id, projectId: q.id },
     });
     // The asker is not woken for a refusal, and nobody else was told.
-    await world.call("conversations", "stop", { conversationId: qMain });
-    await world.settled(qMain, holding.replies[0]!.id, "stopped");
+    await world.call("conversations", "stop", { conversationId: qChat });
+    await world.settled(qChat, holding.replies[0]!.id, "stopped");
     await new Promise((resolve) => setTimeout(resolve, 80));
     // …beyond the reply that asked.
-    expect(saidIn(world, main)).toHaveLength(said + 1);
-    expect(folded(world, main, "agent_request_result")).toHaveLength(0);
-    expect(folded(world, qMain, "agent_request")).toHaveLength(0);
+    expect(saidIn(world, door)).toHaveLength(said + 1);
+    expect(folded(world, door, "agent_request_result")).toHaveLength(0);
+    expect(folded(world, qChat, "agent_request")).toHaveLength(0);
 
     // Free again, Bob is asked and answers.
     const again = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : and now? TOKEN B2`,
     });
-    await world.settled(main, again.replies[0]!.id, "done");
+    await world.settled(door, again.replies[0]!.id, "done");
     expect(model.calls.at(-1)).toMatchObject({ refused: false });
     await until(
-      () => folded(world, main, "agent_request_result").length === 1,
+      () => folded(world, door, "agent_request_result").length === 1,
       "the answer",
     );
-    expect(folded(world, main, "agent_request_result")[0]?.text).toContain(
+    expect(folded(world, door, "agent_request_result")[0]?.text).toContain(
       "ANSWERED B2",
     );
   });
@@ -561,28 +566,30 @@ describe("agents asking other agents", () => {
     model.attach(world);
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const { q, main, qMain } = await twoProjects(world, ada.id, bob.id, true);
+    const door = await doorOf(world, ada.id);
+    const q = await configuredProject(world, bob.id);
+    const qChat = await chatIn(world, q.id, bob.id, "hello Q");
     const qSide = await topic(world, q.id, "By the way");
 
     const asking = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : take your time SLOW`,
     });
-    await world.settled(main, asking.replies[0]!.id, "done");
+    await world.settled(door, asking.replies[0]!.id, "done");
     await requestIs(world, 0, "working");
-    // Bob's turn answers as Q's main chat and writes no reply row; it holds him there all the
-    // same, and the list says so.
+    // Bob's turn answers as his own chat in Q and writes no reply row there; it holds him in
+    // the project all the same, and the list says so.
     await until(
       () => occupied(world).some((one) => one.agentId === bob.id),
       "Bob to be shown at work",
     );
     expect(occupied(world).find((one) => one.agentId === bob.id)).toMatchObject(
-      { projectId: q.id, conversationId: qMain, status: "working" },
+      { projectId: q.id, conversationId: qChat, status: "working" },
     );
 
-    // The other chat of the project says where its Leader is, and is not written to.
+    // The other chat of the project says where Bob is, and is not written to.
     expect(summaryOf(world, qSide.id)?.busy).toMatchObject({
-      conversationId: qMain,
+      conversationId: qChat,
     });
     const refusing = world.send({ conversationId: qSide.id, text: "a word?" });
     await refused(refusing, "agent_busy");
@@ -591,24 +598,24 @@ describe("agents asking other agents", () => {
         "Bob is answering a request from another agent",
       ),
       problem: {
-        params: { agentId: bob.id, conversationId: qMain, busy: bob.id },
+        params: { agentId: bob.id, conversationId: qChat, busy: bob.id },
       },
     });
     expect(world.timeline(qSide.id)).toEqual([]);
 
-    // Nor is another agent's request queued behind it.
+    // Nor is another ask of the door queued behind it.
     const again = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : still there? TOKEN B8`,
     });
-    await world.settled(main, again.replies[0]!.id, "done");
+    await world.settled(door, again.replies[0]!.id, "done");
     expect(model.calls.at(-1)).toMatchObject({ refused: true });
     expect(model.calls.at(-1)?.text).toContain("is answering another request");
     expect(kept(world)[1]).toMatchObject({ status: "failed" });
 
     // The chat the turn answers as takes its words: they wait behind it.
     const waiting = await world.send({
-      conversationId: qMain,
+      conversationId: qChat,
       text: "and when you are free?",
     });
     expect(waiting.replies[0]).toMatchObject({
@@ -620,8 +627,8 @@ describe("agents asking other agents", () => {
     await world.call("collaboration", "cancel", {
       requestId: kept(world)[0]!.id,
     });
-    await world.settled(qMain, waiting.replies[0]!.id, "done");
-    expect(saidIn(world, qMain)).toEqual([
+    await world.settled(qChat, waiting.replies[0]!.id, "done");
+    expect(saidIn(world, qChat)).toEqual([
       "ok: hello Q",
       "ok: and when you are free?",
     ]);
@@ -632,44 +639,53 @@ describe("agents asking other agents", () => {
     expect(summaryOf(world, qSide.id)?.busy).toBeNull();
   }, 20000);
 
-  it("holds the agent asked where the project has no chat to answer as, so that none is made for it meanwhile", async () => {
+  it("holds the agent asked where it answers as no chat, and refuses a message to it meanwhile without making one", async () => {
     world = await World.start({ runtimes: registryOf(model.runtime) });
     model.attach(world);
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const { q, main } = await twoProjects(world, ada.id, bob.id);
+    const door = await doorOf(world, ada.id);
+    const q = await configuredProject(world, bob.id);
     const asking = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : take your time SLOW`,
     });
-    await world.settled(main, asking.replies[0]!.id, "done");
+    await world.settled(door, asking.replies[0]!.id, "done");
     await requestIs(world, 0, "working");
-
-    // A message that would make Q's main chat is refused before any chat is made for it.
-    const refusing = world.send({
-      projectId: q.id,
-      main: true,
-      text: "hello Q",
-    });
-    await refused(refusing, "agent_busy");
+    // The request placed no chat in Q, and none is made to hold a message for Bob meanwhile.
     expect(
       world.conversations().filter((one) => one.projectId === q.id),
     ).toHaveLength(0);
 
-    // The turn ended, the same message makes the chat and is taken.
+    // A topic made meanwhile: a message naming Bob there is refused while he answers, and
+    // nothing is written to it.
+    const qSide = await topic(world, q.id, "By the way");
+    const refusing = world.send({
+      conversationId: qSide.id,
+      text: "Bob?",
+      mentions: [bob.id],
+    });
+    await refused(refusing, "agent_busy");
+    await expect(refusing).rejects.toMatchObject({
+      message: expect.stringContaining(
+        "Bob is answering a request from another agent",
+      ),
+      problem: { params: { agentId: bob.id, busy: bob.id } },
+    });
+    expect(world.timeline(qSide.id)).toEqual([]);
+
+    // The turn ended, the same message is taken.
     await world.call("collaboration", "cancel", {
       requestId: kept(world)[0]!.id,
     });
-    await until(() => saidIn(world, main).includes("GOT"), "Ada to be told");
+    await until(() => saidIn(world, door).includes("GOT"), "Ada to be told");
     const taken = await world.send({
-      projectId: q.id,
-      main: true,
+      conversationId: qSide.id,
       text: "hello Q",
+      mentions: [bob.id],
     });
-    const made = taken.message.conversationId;
-    world.client.wire.subscribe(`conversations.${made}`);
-    await world.settled(made, taken.replies[0]!.id, "done");
-    expect(saidIn(world, made)).toEqual(["ok: hello Q"]);
+    await world.settled(qSide.id, taken.replies[0]!.id, "done");
+    expect(saidIn(world, qSide.id)).toEqual(["ok: hello Q"]);
   }, 20000);
 
   it("keeps the agent asked held until its turn has ended, though it has answered, and the answer comes when it ends", async () => {
@@ -677,22 +693,24 @@ describe("agents asking other agents", () => {
     model.attach(world);
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const { q, main, qMain } = await twoProjects(world, ada.id, bob.id, true);
+    const door = await doorOf(world, ada.id);
+    const q = await configuredProject(world, bob.id);
+    const qChat = await chatIn(world, q.id, bob.id, "hello Q");
     const qSide = await topic(world, q.id, "By the way");
     const asking = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : answer, then go on ANSWER THEN WAIT TOKEN T1`,
     });
-    await world.settled(main, asking.replies[0]!.id, "done");
+    await world.settled(door, asking.replies[0]!.id, "done");
     const answered = await requestIs(world, 0, "answered");
     // Answered, but not told: that is when the turn ends.
-    expect(folded(world, main, "agent_request_result")).toHaveLength(0);
+    expect(folded(world, door, "agent_request_result")).toHaveLength(0);
     expect(occupied(world).map((one) => one.agentId)).toEqual([bob.id]);
     const again = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : once more? TOKEN T2`,
     });
-    await world.settled(main, again.replies[0]!.id, "done");
+    await world.settled(door, again.replies[0]!.id, "done");
     expect(model.calls.at(-1)).toMatchObject({ refused: true });
     expect(model.calls.at(-1)?.text).toContain("is answering another request");
     await refused(
@@ -708,15 +726,15 @@ describe("agents asking other agents", () => {
 
     // The turn ends by itself: the answer reaches the one who asked, and Bob is free.
     await until(
-      () => folded(world, main, "agent_request_result").length === 1,
+      () => folded(world, door, "agent_request_result").length === 1,
       "the answer",
     );
-    expect(folded(world, main, "agent_request_result")[0]?.text).toContain(
+    expect(folded(world, door, "agent_request_result")[0]?.text).toContain(
       "ANSWERED T1",
     );
     await until(() => occupied(world).length === 0, "Bob to be shown free");
-    const after = await world.send({ conversationId: qMain, text: "and now?" });
-    await world.settled(qMain, after.replies[0]!.id, "done");
+    const after = await world.send({ conversationId: qChat, text: "and now?" });
+    await world.settled(qChat, after.replies[0]!.id, "done");
   }, 20000);
 
   it("brings the answer to the one who asked when the host stopped after it was given and before it was brought", async () => {
@@ -724,12 +742,14 @@ describe("agents asking other agents", () => {
     model.attach(world);
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const { q, main } = await twoProjects(world, ada.id, bob.id, true);
+    const door = await doorOf(world, ada.id);
+    const q = await configuredProject(world, bob.id);
+    await chatIn(world, q.id, bob.id, "hello Q");
     const asking = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : answer, then go on ANSWER THEN WAIT TOKEN H1`,
     });
-    await world.settled(main, asking.replies[0]!.id, "done");
+    await world.settled(door, asking.replies[0]!.id, "done");
     await requestIs(world, 0, "answered");
 
     // The host goes away under the turn that answered, before what came of it was brought.
@@ -741,15 +761,15 @@ describe("agents asking other agents", () => {
     });
     world = again;
     model.attach(again);
-    again.client.wire.subscribe(`conversations.${main}`);
+    again.client.wire.subscribe(`conversations.${door}`);
     // It is brought when the host starts: once, in the chat Ada asked from.
-    await until(() => saidIn(again, main).includes("GOT"), "Ada to be told");
+    await until(() => saidIn(again, door).includes("GOT"), "Ada to be told");
     await new Promise((resolve) => setTimeout(resolve, 80));
-    expect(saidIn(again, main).filter((text) => text === "GOT")).toHaveLength(
+    expect(saidIn(again, door).filter((text) => text === "GOT")).toHaveLength(
       1,
     );
-    expect(folded(again, main, "agent_request_result")).toHaveLength(1);
-    expect(folded(again, main, "agent_request_result")[0]?.text).toContain(
+    expect(folded(again, door, "agent_request_result")).toHaveLength(1);
+    expect(folded(again, door, "agent_request_result")[0]?.text).toContain(
       "ANSWERED H1",
     );
     expect(kept(again)).toEqual([
@@ -758,7 +778,7 @@ describe("agents asking other agents", () => {
   }, 20000);
 
   it.each(["consult", "delegate"])(
-    "returns a global %s directly from the selected project's Worker",
+    "returns a global %s directly from the door to an agent of the named project",
     async (kind) => {
       world = await World.start({ runtimes: registryOf(model.runtime) });
       model.attach(world);
@@ -768,12 +788,8 @@ describe("agents asking other agents", () => {
       });
       const bob = await world.agent("Bob");
       const cal = await world.agent("Cal");
-      const q = await ledProject(world, bob.id);
-      await world.call("projects", "setLeader", {
-        projectId: q.id,
-        agentId: bob.id,
-      });
-      const main = await toMain(world, q.id, "hello");
+      const q = await configuredProject(world, bob.id);
+      const qChat = await chatIn(world, q.id, bob.id, "hello");
       const id = door.conversation.id;
       const sent = await world.send({
         conversationId: id,
@@ -801,51 +817,45 @@ describe("agents asking other agents", () => {
       const replies = folded(world, id, "agent_request_result");
       expect(replies).toHaveLength(1);
       expect(replies[0]?.data.requestId).toBe(requests[0]?.id);
-      expect(saidIn(world, main)).toEqual(["ok: hello"]);
+      expect(saidIn(world, qChat)).toEqual(["ok: hello"]);
     },
   );
 
-  it("lets a project Leader ask another project's Leader but not its Worker", async () => {
+  it("lets only the global Leader ask, and only from the chat that is its door", async () => {
     world = await World.start({ runtimes: registryOf(model.runtime) });
     model.attach(world);
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
     const cal = await world.agent("Cal");
-    const { p, q, main } = await twoProjects(world, ada.id, bob.id);
-    const { conversation: workers } = await world.call<{
-      conversation: ConversationSummary;
-    }>("conversations", "openProjectChat", {
-      projectId: p.id,
-      agentId: cal.id,
-    });
-    world.client.wire.subscribe(`conversations.${workers.id}`);
+    const door = await doorOf(world, ada.id);
+    const p = await configuredProject(world, ada.id);
+    const q = await configuredProject(world, bob.id);
+    const workers = await chatIn(world, p.id, cal.id, "hello");
 
-    // A worker of P does not ask Q's Leader.
+    // A worker of P, in a chat of the project, asks nobody — with a project named or without one.
     const worker = await world.send({
-      conversationId: workers.id,
+      conversationId: workers,
       text: `ASK Bob consult ${q.name} : over there?`,
     });
-    await world.settled(workers.id, worker.replies[0]!.id, "done");
+    await world.settled(workers, worker.replies[0]!.id, "done");
+    expect(model.calls.at(-1)).toMatchObject({ refused: true });
+    expect(model.calls.at(-1)?.text).toContain("only the global Leader asks");
+    const workerToo = await world.send({
+      conversationId: workers,
+      text: "ASK Bob consult : over there, unnamed project?",
+    });
+    await world.settled(workers, workerToo.replies[0]!.id, "done");
     expect(model.calls.at(-1)).toMatchObject({ refused: true });
     expect(model.calls.at(-1)?.text).toContain(
-      "only a project's Leader asks another project's Leader",
+      "nothing is asked from a project's chat",
     );
-
-    // Across projects, only the Leader of that project is asked.
-    const notLeader = await world.send({
-      conversationId: main,
-      text: `ASK Cal consult ${q.name} : you there?`,
-    });
-    await world.settled(main, notLeader.replies[0]!.id, "done");
-    expect(model.calls.at(-1)).toMatchObject({ refused: true });
-    expect(model.calls.at(-1)?.text).toContain("is not the Leader of");
 
     // There is nobody by a name nobody has.
     const nobody = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Nobody consult ${q.name} : hello?`,
     });
-    await world.settled(main, nobody.replies[0]!.id, "done");
+    await world.settled(door, nobody.replies[0]!.id, "done");
     expect(model.calls.at(-1)).toMatchObject({ refused: true });
     expect(model.calls.at(-1)?.text).toContain("no agent is named Nobody");
 
@@ -853,56 +863,27 @@ describe("agents asking other agents", () => {
     const free = await world.freeChat("Grace");
     const doorless = await world.send({
       conversationId: free.conversation.id,
-      text: `ASK Bob consult ${q.name} : from a free chat?`,
+      text: `ASK Bob consult : from a free chat?`,
     });
     await world.settled(free.conversation.id, doorless.replies[0]!.id, "done");
     expect(model.calls.at(-1)).toMatchObject({ refused: true });
-    expect(model.calls.at(-1)?.text).toContain("this is not a project's chat");
+    expect(model.calls.at(-1)?.text).toContain(
+      "name the project whose agent to ask",
+    );
     expect(kept(world)).toHaveLength(0);
 
     // The global Leader asks from the chat that is its door.
-    await world.call("conversations", "setGlobalLeader", {
-      conversationId: free.conversation.id,
-    });
     const global = await world.send({
-      conversationId: free.conversation.id,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : from the door? TOKEN G1`,
     });
-    await world.settled(free.conversation.id, global.replies[0]!.id, "done");
+    await world.settled(door, global.replies[0]!.id, "done");
     expect(model.calls.at(-1)).toMatchObject({ refused: false });
     await until(
-      () => saidIn(world, free.conversation.id).includes("GOT"),
+      () => saidIn(world, door).includes("GOT"),
       "the global Leader to be given the answer",
     );
-
-    // Q's Leader changed meanwhile: what comes next is the new Leader's, and the old one is no
-    // longer asked for Q.
-    await world.call("projects", "setLeader", {
-      projectId: q.id,
-      agentId: cal.id,
-    });
-    const next = await world.send({
-      conversationId: main,
-      text: `ASK Cal consult ${q.name} : who leads now? TOKEN L2`,
-    });
-    await world.settled(main, next.replies[0]!.id, "done");
-    // (Cal's answering turn has its own tool call after this one.)
-    expect(
-      model.calls.filter((one) => one.text.includes("Asked")).at(-1)?.text,
-    ).toContain(`Asked Cal (Leader of "${q.name}"`);
-    // Cal's answer is given to Ada as a turn of hers here first; it is over before what follows.
-    await until(
-      () => folded(world, main, "agent_request_result").length === 1,
-      "Cal's answer to be given",
-    );
-    await idle(world, main);
-    const toBob = await world.send({
-      conversationId: main,
-      text: `ASK Bob consult ${q.name} : still you?`,
-    });
-    await world.settled(main, toBob.replies.at(-1)!.id, "done");
-    expect(model.calls.at(-1)).toMatchObject({ refused: true });
-  }, 20000);
+  });
 
   it("lets no turn that speaks as no chat ask: an answer to it would have nowhere to go", async () => {
     world = await World.start({ runtimes: registryOf(model.runtime) });
@@ -910,17 +891,18 @@ describe("agents asking other agents", () => {
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
     await world.agent("Cal");
-    // Q has no main chat: its Leader's turn that answers Ada speaks as no chat and writes nowhere,
+    const door = await doorOf(world, ada.id);
+    // Q has no chat of Bob's: his turn that answers Ada speaks as no chat and writes nowhere,
     // so nothing asked from it could be brought back to it.
-    const { q, main } = await twoProjects(world, ada.id, bob.id);
+    const q = await configuredProject(world, bob.id);
 
     const asked = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : ASK6 Cal TOKEN N1`,
     });
-    await world.settled(main, asked.replies[0]!.id, "done");
+    await world.settled(door, asked.replies[0]!.id, "done");
     const first = await requestIs(world, 0, "answered");
-    expect(model.restrictedAnswers).toEqual([true]);
+    expect(model.restrictedAnswers).toEqual([false]);
     // Bob's turn tried six times to ask Cal, and was refused every time before anything was kept.
     const tries = model.calls.filter((one) =>
       one.text.includes("nowhere to go"),
@@ -936,64 +918,16 @@ describe("agents asking other agents", () => {
     ).toEqual([]);
     // Ada is given Bob's answer, and Q still has no chat.
     await until(
-      () => saidIn(world, main).includes("GOT"),
+      () => saidIn(world, door).includes("GOT"),
       "Ada to be given the answer",
     );
-    expect(saidIn(world, main).at(-1)).toBe("GOT");
+    expect(saidIn(world, door).at(-1)).toBe("GOT");
     expect(
-      world.host.product.engine.conversations.mainOf(q.id),
-    ).toBeUndefined();
+      world.conversations().filter((one) => one.projectId === q.id),
+    ).toHaveLength(0);
   });
 
-  it("counts what a turn that answers asks against that turn, as any other: five times, and no more", async () => {
-    world = await World.start({ runtimes: registryOf(model.runtime) });
-    model.attach(world);
-    const ada = await world.agent("Ada");
-    const bob = await world.agent("Bob");
-    const cal = await world.agent("Cal");
-    // Q has its main chat, so Bob's turn that answers Ada speaks as a chat, and may ask Cal.
-    const { main, q } = await twoProjects(world, ada.id, bob.id, true);
-    const r = await ledProject(world, cal.id);
-    await toMain(world, r.id, "hello R");
-
-    const asked = await world.send({
-      conversationId: main,
-      text: `ASK Bob consult ${q.name} : ASK6 Cal TOKEN N1`,
-    });
-    await world.settled(main, asked.replies[0]!.id, "done");
-    // Bob's turn, answering, asked Cal six times. It writes no reply of its own, and is counted
-    // anyway: five are kept, whatever came of each, and the sixth is refused before anything is
-    // kept.
-    const callsOfTheTurn = () =>
-      model.calls.filter(
-        (one) => one.tool === "request_agent" && one.text.includes("again"),
-      );
-    await until(() => callsOfTheTurn().length === 6, "six calls of Bob's turn");
-    const tries = callsOfTheTurn();
-    expect(tries).toHaveLength(6);
-    expect(
-      tries.slice(0, 5).some((one) => one.text.includes("already asked")),
-    ).toBe(false);
-    expect(tries[5]).toMatchObject({ refused: true });
-    expect(tries[5]?.text).toContain("already asked other agents 5 times");
-    // Ada's request of Bob, and five of Bob's answering turn.
-    expect(kept(world)).toHaveLength(6);
-    const byTheTurn = world.host.store.all<{ from_reply_id: string }>(
-      "SELECT from_reply_id FROM agent_request WHERE from_agent_id = ? ORDER BY created_at, id",
-      bob.id,
-    );
-    // Counted by the request Bob's turn answers, not by a reply: it writes none.
-    expect(byTheTurn).toHaveLength(5);
-    expect(new Set(byTheTurn.map((one) => one.from_reply_id)).size).toBe(1);
-    expect(byTheTurn[0]?.from_reply_id).toBe(kept(world)[0]?.id);
-    // Ada has Bob's answer, in the chat she asked from.
-    await until(
-      () => saidIn(world, main).includes("GOT"),
-      "Ada to be given the answer",
-    );
-  });
-
-  it("cuts a chain of answers asking again at the third, and one reply asks five times and no more", async () => {
+  it("cuts every chain of answers at its first ask, and counts a turn's asks: five, and no more", async () => {
     const chain = brain();
     world = await World.start({ runtimes: registryOf(chain.runtime) });
     chain.attach(world);
@@ -1001,62 +935,51 @@ describe("agents asking other agents", () => {
     for (const name of ["Ada", "Bob", "Cal", "Dee", "Eve"])
       agents.push(await world.agent(name));
     chain.order.push(...agents.map((one) => one.id));
-    // Every project has its main chat said hello to: an answering turn that has a chat to speak
-    // in may ask on (one that speaks as no chat may not).
-    const projects = [];
-    for (const agent of agents) {
-      const project = await ledProject(world, agent.id);
-      projects.push(project);
-      await toMain(world, project.id, "hello");
-    }
-    const main = (
-      await world.call<{ conversation: { id: string } }>(
-        "conversations",
-        "create",
-        {
-          projectId: projects[0]!.id,
-          main: true,
-        },
-      )
-    ).conversation.id;
-    world.client.wire.subscribe(`conversations.${main}`);
+    const door = await doorOf(world, agents[0]!.id);
+    // Each agent after Ada works in a project of its own, with its chat there to answer in.
+    for (const agent of agents.slice(1))
+      await chatIn(
+        world,
+        (await configuredProject(world, agent.id)).id,
+        agent.id,
+        "hello",
+      );
 
-    // Ada asks Bob; Bob's answering turn asks Cal, Cal's asks Dee, and Dee's may not ask Eve: the
-    // answer to each wakes the one who asked, whose turn is told the chain so far.
-    const first = await world.send({ conversationId: main, text: "CHAIN" });
-    await world.settled(main, first.replies[0]!.id, "done");
+    // Ada asks Bob from the door; Bob's answering turn asks on — and no answering turn asks
+    // anyone: only the global Leader asks, and it is not it in any answer's turn.
+    const first = await world.send({ conversationId: door, text: "CHAIN" });
+    await world.settled(door, first.replies[0]!.id, "done");
     await until(
       () =>
         chain.calls.some(
-          (one) => one.refused && one.text.includes("chain is cut"),
+          (one) =>
+            one.refused && one.text.includes("only the global Leader asks"),
         ),
-      "the fourth link to be refused",
+      "the answering turn's ask to be refused",
     );
     await until(
-      () => saidIn(world, main).includes("GOT"),
+      () => saidIn(world, door).includes("GOT"),
       "Ada to be given the answer",
     );
-    // The rest of the chain ends after the first link's answer reached Ada: Dee says it was cut.
-    await requestIs(world, 2, "answered");
+    await requestIs(world, 0, "answered");
     expect(
       chain.calls.filter((one) => !one.refused && one.text.includes("Asked")),
-    ).toHaveLength(3);
-    expect(kept(world).map((one) => one.status)).toEqual([
-      "answered",
-      "answered",
-      "answered",
-    ]);
+    ).toHaveLength(1);
+    expect(kept(world).map((one) => one.status)).toEqual(["answered"]);
 
-    // One reply asks at most five times, whatever comes of each (answered, or failed at once
-    // because Bob was still on an earlier one): the sixth is refused before anything is kept.
+    // One reply of the door asks at most five times, whatever comes of each: the sixth is
+    // refused before anything is kept.
     const before = kept(world).length;
     const start = chain.calls.length;
+    const bobsProject = world
+      .projects()
+      .find((one) => one.leaderAgentId === agents[1]!.id)!.name;
     const six = await world.send({
-      conversationId: main,
-      text: `ASK6 ${agents[1]!.name}`,
+      conversationId: door,
+      text: `ASK6 ${agents[1]!.name} ${bobsProject}`,
     });
-    await world.settled(main, six.replies[0]!.id, "done");
-    // (Bob's own turn answering the first is in `calls` too: only what request_agent said counts.)
+    await world.settled(door, six.replies[0]!.id, "done");
+    // (Bob's answering turn's calls are in `calls` too: only what request_agent said counts.)
     const asked = chain.calls
       .slice(start)
       .filter((one) => one.tool === "request_agent");
@@ -1071,12 +994,13 @@ describe("agents asking other agents", () => {
     model.attach(world);
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const { p, q, main } = await twoProjects(world, ada.id, bob.id);
+    const door = await doorOf(world, ada.id);
+    const q = await configuredProject(world, bob.id);
     const asking = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : take your time SLOW`,
     });
-    await world.settled(main, asking.replies[0]!.id, "done");
+    await world.settled(door, asking.replies[0]!.id, "done");
     await requestIs(world, 0, "working");
 
     // The host goes away under Bob's turn.
@@ -1088,9 +1012,9 @@ describe("agents asking other agents", () => {
     });
     world = again;
     model.attach(again);
-    again.client.wire.subscribe(`conversations.${main}`);
+    again.client.wire.subscribe(`conversations.${door}`);
     // It is ended, not begun again, and Ada is told in the chat she asked from.
-    await until(() => saidIn(again, main).includes("GOT"), "Ada to be told");
+    await until(() => saidIn(again, door).includes("GOT"), "Ada to be told");
     const [request] = (
       await again.call<CollaborationResults["list"]>(
         "collaboration",
@@ -1100,11 +1024,11 @@ describe("agents asking other agents", () => {
     ).requests;
     expect(request).toMatchObject({
       status: "failed",
-      from: { agentId: ada.id, projectId: p.id, conversationId: main },
+      from: { agentId: ada.id, projectId: null, conversationId: door },
       to: { agentId: bob.id, projectId: q.id },
     });
     expect(request?.detail).toContain("the host restarted before Bob answered");
-    expect(folded(again, main, "agent_request_result")[0]?.text).toContain(
+    expect(folded(again, door, "agent_request_result")[0]?.text).toContain(
       "[no answer from Bob",
     );
     // Nobody asked Bob again.
@@ -1116,7 +1040,9 @@ describe("agents asking other agents", () => {
     model.attach(world);
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const { q, main, qMain } = await twoProjects(world, ada.id, bob.id, true);
+    const door = await doorOf(world, ada.id);
+    const q = await configuredProject(world, bob.id);
+    const qChat = await chatIn(world, q.id, bob.id, "hello Q");
     // What is done before the answering turn begins fails: the line that says a request arrived
     // cannot be written. Nothing of it is left to reject with nobody to catch it.
     const engine = world.host.product.engine;
@@ -1135,10 +1061,10 @@ describe("agents asking other agents", () => {
     }) as typeof engine.note;
     try {
       const asking = await world.send({
-        conversationId: main,
+        conversationId: door,
         text: `ASK Bob consult ${q.name} : TOKEN N1`,
       });
-      await world.settled(main, asking.replies[0]!.id, "done");
+      await world.settled(door, asking.replies[0]!.id, "done");
       await requestIs(world, 0, "failed");
     } finally {
       engine.note = note;
@@ -1156,14 +1082,13 @@ describe("agents asking other agents", () => {
       status: "failed",
       detail: "the project's chat could not be written to",
     });
-    await until(() => saidIn(world, main).includes("GOT"), "Ada to be told");
-    expect(folded(world, main, "agent_request_result")[0]?.text).toContain(
+    await until(() => saidIn(world, door).includes("GOT"), "Ada to be told");
+    expect(folded(world, door, "agent_request_result")[0]?.text).toContain(
       "[no answer from Bob to your request",
     );
     expect(kept(world)).toHaveLength(1);
     // Nothing was started in Q, and nothing was written in its chat.
-    expect(qMain).not.toBe("");
-    expect(folded(world, qMain, "agent_request")).toEqual([]);
+    expect(folded(world, qChat, "agent_request")).toEqual([]);
   });
 
   it("is taken back before it is answered, and cannot be twice", async () => {
@@ -1171,12 +1096,14 @@ describe("agents asking other agents", () => {
     model.attach(world);
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const { q, main, qMain } = await twoProjects(world, ada.id, bob.id, true);
+    const door = await doorOf(world, ada.id);
+    const q = await configuredProject(world, bob.id);
+    const qChat = await chatIn(world, q.id, bob.id, "hello Q");
     const asking = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : wait SLOW`,
     });
-    await world.settled(main, asking.replies[0]!.id, "done");
+    await world.settled(door, asking.replies[0]!.id, "done");
     const open = await requestIs(world, 0, "working");
 
     const cancelled = await world.call<CollaborationResults["cancel"]>(
@@ -1189,26 +1116,26 @@ describe("agents asking other agents", () => {
       result: null,
     });
     // Bob's turn is stopped, and Ada is told once, in the chat she asked from.
-    await until(() => saidIn(world, main).includes("GOT"), "Ada to be told");
+    await until(() => saidIn(world, door).includes("GOT"), "Ada to be told");
     await new Promise((resolve) => setTimeout(resolve, 80));
-    expect(saidIn(world, main).filter((text) => text === "GOT")).toHaveLength(
+    expect(saidIn(world, door).filter((text) => text === "GOT")).toHaveLength(
       1,
     );
-    expect(folded(world, main, "agent_request_result")[0]?.text).toContain(
+    expect(folded(world, door, "agent_request_result")[0]?.text).toContain(
       "cancelled from the project's page",
     );
     await refused(
       world.call("collaboration", "cancel", { requestId: open }),
       "request_finished",
     );
-    // Q's main chat has the line saying it arrived, and the one saying it was taken back.
-    expect(folded(world, qMain, "agent_request")).toHaveLength(2);
-    expect(folded(world, qMain, "agent_request").at(-1)?.text).toContain(
+    // Bob's chat in Q has the line saying it arrived, and the one saying it was taken back.
+    expect(folded(world, qChat, "agent_request")).toHaveLength(2);
+    expect(folded(world, qChat, "agent_request").at(-1)?.text).toContain(
       "taken back",
     );
-    expect(saidIn(world, qMain)).toEqual(["ok: hello Q"]);
+    expect(saidIn(world, qChat)).toEqual(["ok: hello Q"]);
     // Bob is free in Q again: a message of the user's is taken there.
-    const after = await world.send({ conversationId: qMain, text: "and now?" });
-    await world.settled(qMain, after.replies[0]!.id, "done");
+    const after = await world.send({ conversationId: qChat, text: "and now?" });
+    await world.settled(qChat, after.replies[0]!.id, "done");
   });
 });

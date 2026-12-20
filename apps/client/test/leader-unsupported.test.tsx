@@ -2,11 +2,12 @@ import { expect, open, test } from "nsh/test";
 
 // A Leader the host says cannot be one (`AgentView.canLead` false: no Leader session can be
 // opened on its runtime confined to the host's tools, as with Mistral Vibe) over the scripted
-// host of fixtures/leader-unsupported.tsx. Where a Leader is chosen such an agent or runtime is
-// left out, saying why; one already chosen is said not to work, where it was chosen and in the
-// chat it would answer, and another is chosen from there. Nothing is switched for the person,
-// and a Worker's choice is as it was. A free chat is not offered as the Leader's chat while its
-// own agent cannot be a Leader.
+// host of fixtures/leader-unsupported.tsx. Where the global Leader is chosen such an agent or
+// runtime is left out, saying why; one already chosen is said not to work, where it was chosen
+// and in the chat it would answer, and another is chosen from there. Nothing is switched for
+// the person, and a Worker's choice is as it was. A free chat is not offered as the Leader's
+// chat while its own agent cannot be a Leader. A project's runtime is not a Leader: everyone is
+// offered for it.
 
 const fixture = "./fixtures/leader-unsupported.tsx";
 type App = Awaited<ReturnType<typeof open>>;
@@ -117,34 +118,36 @@ test("a Leader's runtime form does not apply a runtime that cannot be a Leader, 
   await app.dispose();
 });
 
-test("a project whose Leader cannot be one says so above its chat and in its settings, and another is chosen there", async () => {
+test("a project's runtime is not a Leader: those that cannot be one are offered and chosen as any other", async () => {
   const app = await page("project");
-  await app.waitFor("id:project-notice-leader-runtime");
-  const words = app.texts().join("\n");
-  expect(words).toContain("Vibe Worker cannot be a Leader");
-  expect(words).toContain("Mistral Vibe cannot be limited to them");
-  // Said in the project's settings too.
-  expect(words).toContain("Vibe Worker cannot be a Leader. Choose another");
-  // Nothing is switched on the person's behalf: the Leader is still Vibe Worker until chosen.
-  expect(calls(app).some((call) => call.startsWith("call:projects."))).toBe(
-    false,
-  );
-  // The list offers those that can be a Leader; the one chosen cannot be picked again.
-  await app.press("role:combobox[Choose Leader]");
-  await app.waitFor("role:option[Ada]");
-  expect(app.shows("role:option[Vibe Worker]")).toBe(true);
-  expect(app.enabled("role:option[Vibe Worker]")).toBe(false);
-  await app.press("role:option[Ada]");
+  // The project's configured runtime is a default executor and recipient, not a Leader: the
+  // one that cannot be a Leader is no problem, and the picker leaves nothing out.
+  await app.press("id:runtime-picker");
+  await app.waitFor("role:radio[Vibe Worker]");
+  expect(app.texts().join("\n")).not.toContain(REASON);
+  expect(app.enabled("role:radio[Vibe Worker]")).toBe(true);
+  expect(app.enabled("role:radio[Pi]")).toBe(true);
+  expect(app.enabled("role:radio[Ada]")).toBe(true);
+  await app.press("role:radio[Ada]");
   await app.waitUntil(() =>
     calls(app).includes(
-      'call:projects.setLeader {"projectId":"solo","agentId":"ada"}',
+      'call:projects.setRuntime {"projectId":"solo","previousAgentId":"vibe","agentId":"ada"}',
     ),
   );
-  await app.waitUntil(() => !app.shows("id:project-notice-leader-runtime"));
-  await app.waitFor("text:Ada is the Leader now");
+  await app.dispose();
+});
+
+test("a project's runtime can follow the home Leader again", async () => {
+  const app = await page("project");
+  await app.press("id:runtime-picker");
+  await app.waitFor("label:Follow Leader");
+  await app.press("label:Follow Leader");
   await app.waitUntil(() =>
-    app.texts().every((text) => !text.includes("cannot be a Leader")),
+    calls(app).includes(
+      'call:projects.setRuntime {"projectId":"solo","previousAgentId":"vibe","agentId":null}',
+    ),
   );
+  await app.waitFor("text:Following Leader");
   await app.dispose();
 });
 
@@ -205,55 +208,13 @@ test("a free chat is not offered as the Leader's chat while its agent cannot be 
   await app.dispose();
 });
 
-test("where the machine's agents cannot be Leaders, choosing one says so and offers the creator", async () => {
+test("a machine whose agents cannot be Leaders still offers them all as a project's runtime", async () => {
   const app = await page("project-all");
-  await app.waitFor("id:project-notice-leader-runtime");
-  expect(app.texts().join("\n")).toContain("Pi cannot be a Leader");
-  await app.press("role:combobox[Choose Leader]");
-  await app.waitFor("text:No agent on This computer can be a Leader yet");
-  expect(app.shows("role:button[New agent…]")).toBe(true);
-  expect(app.shows("role:option[Vibe Worker]")).toBe(false);
-  await app.dispose();
-});
-
-test("a new project's Leader is not picked among those that cannot be one", async () => {
-  // The device remembers Vibe Worker as the last Leader: the field opens on the first that can
-  // be one, and the list says why the others cannot.
-  const app = await open(fixture, {
-    width: 1440,
-    height: 900,
-    locale: "en-US",
-    urlScheme: "eta://fixture/field",
-    storage: { "yuki.last-leader.v1": "vibe" },
-  });
-  await app.waitFor("id:leader-field >> text:Ada");
-  await app.wait(500);
-  expect(app.shows("id:leader-field >> text:Ada")).toBe(true);
-  await app.press("label:Leader");
-  await app.waitFor("role:option[Ada]");
-  // Those that can be a Leader come first, by name; the others follow, each saying why.
-  const texts = app.texts();
-  expect(texts.indexOf("Ada")).toBeLessThan(texts.indexOf("Ivy"));
-  expect(rowSaying(app, "Ivy", SAID)).toBe(-1);
-  expect(rowSaying(app, "Pi", SAID)).toBeGreaterThan(texts.indexOf("Ivy"));
-  expect(rowSaying(app, "Vibe Worker", SAID)).toBeGreaterThan(
-    texts.indexOf("Ivy"),
-  );
-  expect(app.enabled("role:option[Vibe Worker]")).toBe(false);
-  expect(app.enabled("role:option[Pi]")).toBe(false);
-  expect(app.enabled("role:option[Ivy]")).toBe(true);
-  await app.dispose();
-});
-
-test("a new project gets no Leader where the machine's agents cannot be one", async () => {
-  const app = await page("field-all");
-  await app.waitFor("id:leader-field >> text:No Leader yet");
-  await app.wait(500);
-  expect(app.shows("id:leader-field >> text:No Leader yet")).toBe(true);
-  await app.press("label:Leader");
-  await app.waitFor("text:No agent on This computer can be a Leader yet");
-  // No creator was given to this field: there is nothing else to do here.
-  expect(app.shows("role:button[New agent…]")).toBe(false);
+  await app.press("id:runtime-picker");
+  await app.waitFor("role:radio[Vibe Worker]");
+  expect(app.texts().join("\n")).not.toContain("No agent on This computer");
+  expect(app.enabled("role:radio[Vibe Worker]")).toBe(true);
+  expect(app.enabled("role:radio[Pi]")).toBe(true);
   await app.dispose();
 });
 
@@ -261,11 +222,13 @@ for (const [width, height] of [
   [1024, 768],
   [390, 844],
 ] as const) {
-  test(`the project's notice that its Leader cannot be one is read at ${width}`, async () => {
+  test(`the project's runtime is chosen at ${width}`, async () => {
     const app = await page("project", width, height);
-    await app.waitFor("id:project-notice-leader-runtime");
-    expect(app.texts().join("\n")).toContain("Vibe Worker cannot be a Leader");
-    expect(app.shows("role:combobox[Choose Leader]")).toBe(true);
+    await app.waitFor("id:runtime-picker");
+    await app.press("id:runtime-picker");
+    await app.waitFor("role:radio[Vibe Worker]");
+    expect(app.enabled("role:radio[Vibe Worker]")).toBe(true);
+    expect(app.shows("role:radio[Ada]")).toBe(true);
     await app.dispose();
   });
 }

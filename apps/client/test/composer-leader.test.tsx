@@ -1,12 +1,11 @@
 import { expect, open, test } from "nsh/test";
 
-// The composer of a project's chat on the Leader version's host (`?leader` of the fixture): the
-// Leader is who a message that names nobody goes to, shown as the chip first chosen; `@` offers
-// every agent that runs on the project's machine, whether or not it took part yet, and says of
-// one that works in another topic just now. Two agents of one name are told apart. The Leader
-// working elsewhere is said in the bar, and a send the host refuses for it is kept, with the way
-// to that topic. A project's main chat before its first message sends to the project, and is
-// told of the chat the host made with it.
+// The composer of a project's chat on the new version's host (`?leader` of the fixture): the
+// project's configured agent is who a message that names nobody goes to, shown as the chip first
+// chosen; `@` offers every agent that runs on the project's machine, whether or not it took part
+// yet, and says of one that works in another topic just now. Two agents of one name are told
+// apart. The agent working elsewhere is said in the bar, and a send the host refuses for it is
+// kept, with the way to that topic.
 
 const input = "id:eta-editor";
 const fixture = (variant: string, width = 1440) =>
@@ -140,22 +139,6 @@ test("a race with a new occupation keeps the refused send with an action to open
   expect(app.shows("label:Retry")).toBe(false);
 });
 
-test("the first message of a project's main chat goes to the project, and the page is told of the chat it made", async () => {
-  const app = await fixture("pending");
-  await app.waitFor(input);
-  // Nobody took part yet: the Leader is the one addressed, and no file can go along (there is
-  // no chat to attach to until the host makes one).
-  expect(app.accessibility("label:Ada")?.selected).toBe(true);
-  expect(app.texts()).not.toContain("Ada replies now");
-  expect(app.shows("label:Attach files")).toBe(false);
-  await app.type(input, "first words");
-  await app.press("label:Send");
-  await app.waitFor("text:made new-main");
-  expect(sentLine(app)).toBe(
-    'sent ["main of site true","first words","steer",[]] mentions []',
-  );
-});
-
 test("on a phone the chips read the same, without the Leader's caption", async () => {
   const app = await fixture("leader-bo-busy", 390);
   await app.waitFor(input);
@@ -287,24 +270,6 @@ test("what the chips keep is the next message's; an `@` is one message's and lea
   expect(sentLine(app)).toBe(
     'sent ["alpha","and the rest","steer",[]] mentions ["Bo"]',
   );
-});
-
-test("/clear and /new before a main chat's first message clear nothing and go nowhere: there is no chat yet", async () => {
-  const app = await fixture("pending");
-  await app.waitFor(input);
-  await app.type(input, "/clear");
-  await app.press("label:Send");
-  await app.waitFor(
-    "text:Nothing to clear yet: the chat begins with its first message.",
-  );
-  expect(sentLine(app)).toBe("");
-  expect(app.texts().some((text) => text?.startsWith("reset "))).toBe(false);
-  expect(app.value(input)).toBe("");
-  await app.type(input, "/new");
-  await app.press("label:Send");
-  await app.waitUntil(() => app.value(input) === "");
-  expect(sentLine(app)).toBe("");
-  expect(app.texts().some((text) => text?.startsWith("reset "))).toBe(false);
 });
 
 test("one busy recipient blocks the whole selection until it is removed", async () => {

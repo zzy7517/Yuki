@@ -168,7 +168,6 @@ function Fixture() {
       status: "open",
       ops: [
         "projects.add",
-        "projects.setLeader",
         "conversations.openProjectChat",
         "agents.resolveRuntime",
       ],

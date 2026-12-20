@@ -17,7 +17,6 @@ import { cleanup, computed, effect, signal, Storage } from "nsh";
 import { showToast } from "../../components/toast";
 import { localizedText, uiText } from "../../i18n";
 import { openChat } from "../../services/chat-opener";
-import { sendAddressOf } from "../../services/conversation-kind";
 import { busyTitle, leaderRefusal } from "../../services/leader-refusal";
 import { waitsForOf } from "./outbox";
 import { forgetPicture } from "../../services/pictures";
@@ -31,9 +30,7 @@ export interface Outgoing {
   /** The `clientId` it is sent with, which the host makes the row's id. */
   id: string;
   text: string;
-  expectedLeaderId?: string;
   expectedAgentId?: string;
-  modelOverride?: string;
   mentions?: string[];
   attachments: AttachmentView[];
   blocks?: PasteRange[];
@@ -432,36 +429,13 @@ export async function drainOutbox(
     for (let attempt = 1; ; attempt++) {
       if (host.address()?.origin !== origin) return;
       try {
-        const address = sendAddressOf(conversationId);
-        // Never downgrade a chosen first recipient to a send an old host
-        // would silently deliver to the Leader. Retries keep both IDs.
-        const chosen =
-          "projectId" in address &&
-          message.expectedAgentId &&
-          message.expectedAgentId !== message.expectedLeaderId;
-        if (
-          message.modelOverride &&
-          !host.can("conversations.setModelOverride")
-        )
-          throw new Error(
-            localizedText(
-              "This host cannot apply the temporary model.",
-              "此主机不支持临时模型。",
-            ),
-          );
         const sent = await host.call<ConversationResults["send"]>(
           "conversations",
-          chosen ? "sendProjectMain" : "send",
+          "send",
           {
-            ...address,
-            ...(message.modelOverride
-              ? { modelOverride: message.modelOverride }
-              : {}),
+            conversationId,
             ...(message.expectedAgentId
               ? { expectedAgentId: message.expectedAgentId }
-              : {}),
-            ...(message.expectedLeaderId
-              ? { expectedLeaderId: message.expectedLeaderId }
               : {}),
             clientId: message.id,
             text: message.text,

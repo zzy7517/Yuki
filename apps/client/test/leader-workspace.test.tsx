@@ -2,13 +2,13 @@ import type { App } from "nsh/test";
 import { expect, open, test } from "nsh/test";
 import { sizes } from "../src/components/tokens";
 
-// The workspace on the Leader version's host (`fixtures/leader-workspace.tsx`): a project's row
-// in the sidebar is its main chat, with the other topics of the project under it; a project with
-// no chat yet opens on its Leader and makes the chat with its first message; a project's chat
-// names the Leader and keeps who took part as history, with no one to invite or remove; the main
-// chat's panel lists the project's tasks; clearing its context asks first, naming every topic it
-// reaches; a request between agents is a folded card; a free chat keeps its agent switch and says
-// whether it is the global Leader's door; and the project's page shows and changes the Leader.
+// The workspace on the new version's host (`fixtures/leader-workspace.tsx`): a project's name in
+// the sidebar is a title (the arrow folds it, "+" makes a chat of it, "…" its settings), and its
+// chats are rows under it — the historical main chat among them, named by the agent that answered
+// it; a chat with an agent of a project is one per project and agent, reused (`directOf`); a
+// project's settings change its runtime, which touches no chat. The layout is the one the
+// window's width picks, as the app does. Opened on `?conversation=<id>` (or `project:<id>`, an
+// old entry address that resolves to the project's historical main chat).
 
 const fixture = "./fixtures/leader-workspace.tsx";
 /** The sidebar's own rows, apart from whatever the chat beside it names the same. */
@@ -59,43 +59,83 @@ function spoken(app: App): string[] {
   }
   return out;
 }
-/** The project's chat open, with its page read. */
+/** The project's historical main chat: the row under the project named by who answered it. */
 async function mainChat(app: App) {
-  await app.press(`${side}label:site`);
+  await app.press(`${side}label:Ada`);
   await app.waitFor("text:Looking at it now.");
 }
 const selected = (app: App, selector: string) =>
   app.accessibility(selector)?.selected;
 
-test("a project's row is its main chat: selected and counted unread while that chat is open, with the other topics under it", async () => {
+test("a project's heading is a title: its chats are rows under it, the historical main chat among them named by who answered it", async () => {
   const app = await workspace({ conversation: "main-site" });
   await app.waitFor("text:Looking at it now.");
-  expect(selected(app, `${side}label:site`)).toBe(true);
-  // The main chat's unread is the row's pill; it is not a row of its own under the project.
+  // The open chat's own row is selected, and the heading over it is not a chat of its own.
+  expect(selected(app, `${side}label:Ada`)).toBe(true);
+  expect(app.shows("id:project-chat-site")).toBe(false);
+  // The folder's unread is the heading's pill; the main chat is not a row of its own under the
+  // project, and no dedicated entry names it.
   expect(app.shows(`${side}label:site >> text:3`)).toBe(true);
   expect(app.shows(`${side}label:site main`)).toBe(false);
-  expect(app.count("text:site main")).toBeGreaterThan(0);
+  expect(app.shows("id:project-chat-site")).toBe(false);
   // Keep the sidebar badge, but never cover this chat with its own notification.
   expect(app.shows("id:island-capsule")).toBe(false);
-  // The topic is the row under it.
+  // The topic is a row under it.
   expect(app.shows(`${side}label:Pricing page`)).toBe(true);
   expect(app.accessibility(`${side}label:Fold site`)?.expanded).toBe(true);
 
-  // A topic open: its own row is selected, and the project's is not.
+  // A topic open: its own row is selected, and the main chat's is not.
   await app.press(`${side}label:Pricing page`);
   await app.waitFor("text:Working on it.");
   expect(selected(app, `${side}label:Pricing page`)).toBe(true);
-  expect(selected(app, `${side}label:site`)).toBe(false);
+  expect(selected(app, `${side}label:Ada`)).toBe(false);
 
   expect(app.shows("id:island-capsule >> text:site main")).toBe(true);
-  // The project's name is the way back to its main chat.
-  await app.press(`${side}label:site`);
+  // The main chat is a row to open like any other, pressed for nothing else.
+  await app.press(`${side}label:Ada`);
   await app.waitFor("text:Looking at it now.");
-  expect(selected(app, `${side}label:site`)).toBe(true);
+  expect(selected(app, `${side}label:Ada`)).toBe(true);
   expect(selected(app, `${side}label:Pricing page`)).toBe(false);
 });
 
-test("the fold's arrow, the name, '+' and '…' are each their own target on a project's row", async () => {
+test("the project's name is a title, pressed and keyed for nothing: no navigation, no fold, no chat made", async () => {
+  const app = await workspace({ conversation: "main-site" });
+  await app.waitFor("text:Looking at it now.");
+  const before = app.texts().find((text) => text?.startsWith("at:"));
+  const hadCalls = calls(app).length;
+  // The name is not a control any more: no role to press, no expanded state of its own.
+  expect(app.accessibility(`${side}label:site`)?.role).not.toBe("button");
+  expect(app.accessibility(`${side}label:site`)?.expanded).toBeUndefined();
+  expect(app.shows(`${side}label:Fold site`)).toBe(true);
+  expect(app.shows("id:project-chat-site")).toBe(false);
+  // A mouse click on it cannot even land: the name hears no press, so nothing opens, folds or is
+  // asked of the host. (The arrow beside it is the fold's only way.)
+  await app.press(`${side}label:site`).then(
+    () => {
+      throw new Error("the project's name is pressable");
+    },
+    (error) => {
+      expect(String((error as Error)?.message ?? error)).toContain(
+        "no pressable view",
+      );
+    },
+  );
+  expect(app.shows(`${side}label:Fold site`)).toBe(true);
+  expect(selected(app, `${side}label:Ada`)).toBe(true);
+  expect(app.texts().find((text) => text?.startsWith("at:"))).toBe(before);
+  expect(calls(app).length).toBe(hadCalls);
+  // The keys are the same on it: Enter and Space open nothing either.
+  await app.keyboard.press("enter");
+  await app.keyboard.press("space");
+  expect(app.shows("text:Looking at it now.")).toBe(true);
+  expect(app.shows(`${side}label:Fold site`)).toBe(true);
+  expect(app.texts().find((text) => text?.startsWith("at:"))).toBe(before);
+  expect(calls(app).length).toBe(hadCalls);
+  expect(called(app, "call:conversations.create")).toBe(false);
+  expect(called(app, "call:conversations.openProjectChat")).toBe(false);
+});
+
+test("the fold's arrow, '+' and '…' are each their own target on a project's row", async () => {
   const app = await workspace({ conversation: "topic-site" });
   await app.waitFor("text:Working on it.");
   // The arrow folds the topics and leaves the open chat alone.
@@ -120,14 +160,15 @@ test("the fold's arrow, the name, '+' and '…' are each their own target on a p
   expect(selected(app, `${side}label:New topic`)).toBe(true);
   expect(app.accessibility(`${side}label:Fold site`)?.expanded).toBe(true);
 
-  // "…" is the project's: a new topic, or its settings.
+  // "…" is the project's: a new chat, or its settings.
   await app.press(`${side}label:Project actions >> nth=0`);
   await app.waitFor("label:Project settings…");
   expect(app.shows("label:New topic in site")).toBe(true);
   expect(app.shows("label:Archive")).toBe(false);
   await app.press("label:Project settings…");
-  await app.waitFor("label:Open main chat");
-  expect(app.texts()).toContain("~/workspace/site");
+  await app.waitFor("text:~/workspace/site");
+  // No way back to a main chat from the settings any more: none is kept.
+  expect(app.shows("label:Open main chat")).toBe(false);
 });
 
 test("a request being answered is taken back from the project's page, and one that has ended is not offered", async () => {
@@ -136,7 +177,9 @@ test("a request being answered is taken back from the project's page, and one th
   await app.press(`${side}label:Project actions >> nth=0`);
   await app.waitFor("label:Project settings…");
   await app.press("label:Project settings…");
-  await app.waitFor("label:Open main chat");
+  await app.waitFor("text:~/workspace/site");
+  // No way back to a main chat from the settings any more: none is kept.
+  expect(app.shows("label:Open main chat")).toBe(false);
   // The one under way, then the one answered. A request waits for nobody, so a turn is what
   // there is to take back; the answered one has nothing to undo. Each is opened to be read.
   await app.press("label:Ada asked Ben · site");
@@ -160,136 +203,85 @@ test("a request being answered is taken back from the project's page, and one th
   ).toBe(1);
 });
 
-test("a project with no chat yet keeps a row; the name opens the chat on its Leader, and nothing is made until the first message", async () => {
+test("the address project:<id> resolves to the project's historical main chat when it has one, and to nothing when it has none", async () => {
+  // The project's old main chat is there to open; nothing is made for the address.
+  const open = await workspace({ conversation: "project:site" });
+  await open.waitFor("text:Looking at it now.");
+  expect(selected(open, `${side}label:Ada`)).toBe(true);
+  expect(
+    calls(open).some((call) => call.startsWith("call:conversations.send")),
+  ).toBe(false);
+  expect(
+    calls(open).some((call) => call.startsWith("call:conversations.create")),
+  ).toBe(false);
+  open.dispose();
+
+  // A project that never had a main chat leaves the chat column empty: no page waits for it.
+  const empty = await workspace({ conversation: "project:api" });
+  await empty.waitFor(`${side}label:site`);
+  await empty.wait(500);
+  expect(empty.shows("text:Looking at it now.")).toBe(false);
+  expect(empty.shows("text:Working on it.")).toBe(false);
+  expect(called(empty, "call:conversations.send")).toBe(false);
+  expect(called(empty, "call:conversations.create")).toBe(false);
+  expect(called(empty, "call:conversations.openProjectChat")).toBe(false);
+  empty.dispose();
+
+  // A plain chat's address is what it always was.
+  const topic = await workspace({ conversation: "topic-site" });
+  await topic.waitFor("text:Working on it.");
+  expect(selected(topic, `${side}label:Pricing page`)).toBe(true);
+});
+
+test("a topic nobody answers is read-only, and a chat in a project with no folder says so, where the folder is linked", async () => {
   const app = await workspace();
   await app.waitFor("text:Looking at it now.");
-  expect(app.shows(`${side}label:Fold api`)).toBe(false);
-  expect(app.shows(`${side}label:Expand api`)).toBe(false);
-  // The projects without a chat are rows too, after the ones that have one.
-  expect(app.texts().indexOf("site")).toBeLessThan(app.texts().indexOf("api"));
-  expect(app.texts().indexOf("api")).toBeLessThan(app.texts().indexOf("bare"));
-  expect(called(app, "call:conversations.create")).toBe(false);
-  expect(called(app, "call:conversations.send")).toBe(false);
-
-  await app.press(`${side}label:api`);
-  await app.waitFor("text:Chat with Ada");
-  expect(app.texts()).toContain("~/workspace/api");
-  expect(selected(app, `${side}label:api`)).toBe(true);
-  expect(selected(app, `${side}label:site`)).toBe(false);
-  expect(app.shows(input)).toBe(true);
+  // The old topic without its agent: history, read as history, with no way to write in it.
+  await app.press(`${side}label:Expand legacy`);
+  await app.press(`${side}label:Legacy topic`);
+  await app.waitFor("text:Who answers here?");
+  expect(app.shows(input)).toBe(false);
   expect(
-    app.accessibility("id:conversation-composer >> label:Ada")?.selected,
-  ).toBe(true);
-  // No chat was made by opening it.
-  expect(app.texts()).not.toContain("Project tasks 1");
-  expect(called(app, "call:conversations.create")).toBe(false);
-  expect(called(app, "call:conversations.send")).toBe(false);
-
-  // The first message goes to the project, and the chat it makes opens.
-  await app.type(input, "first words");
-  await app.press("label:Send");
-  await app.waitFor("text:api main");
-  expect(
-    calls(app).some((call) =>
-      call.startsWith(
-        'call:conversations.send {"projectId":"api","main":true,',
-      ),
+    app.shows(
+      "text:This conversation is read-only. Open the project or choose an agent to continue.",
     ),
   ).toBe(true);
-  // It is the chat's page now: its title, its panel, the project's row still selected.
-  expect(app.accessibility("role:region[api main]")?.role).toBe("region");
-  expect(app.texts()).not.toContain("Project tasks 1");
-  expect(selected(app, `${side}label:api`)).toBe(true);
-  expect(called(app, "call:conversations.create")).toBe(false);
-});
-
-test("a first message the host would not take stays above the box with Retry, and the retry opens the chat it makes", async () => {
-  const app = await workspace({ address: "fail-first" });
-  await app.waitFor("text:Looking at it now.");
-  await app.press(`${side}label:api`);
-  await app.waitFor("text:Chat with Ada");
-  await app.type(input, "first words");
-  await app.press("label:Send");
-  await app.waitFor("label:Retry");
-  expect(app.shows("id:project-main-outgoing")).toBe(true);
-  expect(app.texts()).toContain("first words");
-  expect(app.shows("text:Chat with Ada")).toBe(true);
-  expect(app.shows("label:Edit")).toBe(true);
-  expect(app.shows("label:Discard")).toBe(true);
-  await app.press("label:Retry");
-  await app.waitFor("text:api main");
-  expect(
-    calls(app).filter((call) => call.startsWith("call:conversations.send"))
-      .length,
-  ).toBe(2);
-  expect(app.shows("id:project-main-outgoing")).toBe(false);
-});
-
-test("the address names a main chat before it has a chat, and a chat once it has one", async () => {
-  const pending = await workspace({ conversation: "project:api" });
-  await pending.waitFor("text:Chat with Ada");
-  expect(selected(pending, `${side}label:api`)).toBe(true);
-  expect(called(pending, "call:conversations.send")).toBe(false);
-  pending.dispose();
-  const open = await workspace({ conversation: "topic-site" });
-  await open.waitFor("text:Working on it.");
-  expect(selected(open, `${side}label:Pricing page`)).toBe(true);
-});
-
-test("a project with no Leader says so in its chat, where one is chosen; one with no folder offers to link it", async () => {
-  const app = await workspace();
-  await app.waitFor("text:Looking at it now.");
-  await app.press(`${side}label:bare`);
-  await app.waitFor("text:This project has no Leader yet");
-  expect(app.shows("id:project-notice-leader")).toBe(true);
-  expect(app.accessibility("label:Choose Leader")).not.toBeNull();
-  await app.type(input, "a draft");
-  expect(app.enabled("label:Send")).toBe(false);
-  await app.keyboard.press("enter");
   expect(called(app, "call:conversations.send")).toBe(false);
-  await app.clear(input);
-  await app.type(input, "@Ben review");
-  expect(app.enabled("label:Send")).toBe(true);
-  await app.clear(input);
-  await app.press("label:Choose Leader");
-  await app.waitFor("label:Ada");
-  // The agents that run on the project's machine, and not Captain.
-  expect(app.shows("label:Ben")).toBe(true);
-  expect(app.shows("label:Zed")).toBe(false);
-  expect(app.shows("label:Captain")).toBe(false);
-  await app.press("role:option[Ben]");
-  await app.waitFor("text:Chat with Ben");
-  expect(
-    called(app, 'call:projects.setLeader {"projectId":"bare","agentId":"ben"}'),
-  ).toBe(true);
-  expect(app.shows("id:project-notice-leader")).toBe(false);
-  expect(selected(app, `${side}label:bare`)).toBe(true);
 
-  await app.press(`${side}label:loose`);
-  await app.waitFor("text:This project has no folder yet");
+  // A chat of a project that works in no folder: it says so, and the folder is linked there.
+  await app.press(`${side}label:Expand loose`);
+  await app.press(`${side}label:Zed`);
+  await app.waitFor("text:Nothing to file it under.");
+  expect(app.shows("text:This project has no folder yet")).toBe(true);
   expect(app.shows("id:project-notice-folder")).toBe(true);
   await app.type(input, "draft without a directory");
   expect(app.enabled("label:Send")).toBe(false);
   await app.keyboard.press("enter");
   expect(called(app, "call:conversations.send")).toBe(false);
   await app.press("label:Link folder…");
-  await app.waitFor("label:Open main chat");
-  expect(app.accessibility("role:combobox")?.role).toBe("combobox");
-  // A project with no folder is on no machine: nobody can be its Leader until one is linked.
-  await app.press("role:combobox");
-  await app.waitFor("text:This project has no folder yet");
-  expect(app.shows("role:option[Ada]")).toBe(false);
+  await app.waitFor("text:Properties");
+  expect(app.shows("id:project-notice-folder")).toBe(false);
 });
 
-test("a project's chat names its Leader in the header: no steward to pick, nobody to invite or remove, and the header opens project settings", async () => {
+test("a chat of a project names its agent at its head: no steward to pick, nobody to invite or remove, and the seat opens project settings", async () => {
   const app = await workspace();
   await mainChat(app);
-  expect(app.texts()).toContain("Leader");
+  // The historical main chat is a chat with its agent: no seat of a default recipient, no
+  // steward to pick, no switch.
+  expect(app.texts()).not.toContain("Agent");
+  expect(app.shows("label:Steward")).toBe(false);
+  expect(app.shows("label:Switch")).toBe(false);
+  expect(app.shows("id:global-leader-row")).toBe(false);
+  // A chat of a project that names its agent and offers no switch says who answers at its head.
+  await app.press(`${side}label:Expand loose`);
+  await app.press(`${side}label:Zed`);
+  await app.waitFor("text:Nothing to file it under.");
+  expect(app.texts()).toContain("Agent");
   expect(app.shows("label:Steward")).toBe(false);
   expect(app.shows("label:Switch")).toBe(false);
   // The seat is a button (it opens the project's settings), and the free chats' rows are not
   // shown here, not even for a moment before the chat's own facts arrive.
-  expect(app.accessibility("role:button[Leader: Ada]")?.role).toBe("button");
+  expect(app.accessibility("role:button[Agent: Zed]")?.role).toBe("button");
   expect(app.shows("id:global-leader-row")).toBe(false);
   // No edit-and-rerun: what is shared across the topics cannot be rewritten from here.
   expect(app.shows("label:Edit")).toBe(false);
@@ -301,9 +293,9 @@ test("a project's chat names its Leader in the header: no steward to pick, nobod
         /invite|remove|steward|make leader|member/i.test(label),
     ),
   ).toEqual([]);
-  await app.press("role:button[Leader: Ada]");
-  await app.waitFor("label:Open main chat");
-  expect(app.texts()).toContain("~/workspace/site");
+  await app.press("role:button[Agent: Zed]");
+  await app.waitFor("text:Description");
+  expect(app.shows("label:Open main chat")).toBe(false);
 });
 
 test("the chat panel does not list tasks; those stay on the task list", async () => {
@@ -333,17 +325,17 @@ test("a request between agents is a folded card in the timeline, opened in place
   expect(called(app, "call:collaboration")).toBe(false);
 });
 
-test("clearing a main chat's context asks first, naming every topic it reaches, and goes out for the project", async () => {
+test("clearing a chat's context asks first, naming every topic it reaches, and goes out for the project", async () => {
   const app = await workspace();
   await mainChat(app);
   await app.press("label:New session");
-  await app.waitFor("text:Clear the context of every topic of Ada and Ben?");
-  // Every agent that took part is named: the host clears each of theirs across the project.
+  await app.waitFor("role:dialog");
+  // The agent whose context is cleared is the chat's own, and every topic it reaches is named.
   expect(app.accessibility("role:dialog")?.label).toBe(
-    "Clear the context of every topic of Ada and Ben?",
+    "Clear Ada’s project context?",
   );
   expect(app.texts()).toContain(
-    "Ada and Ben share what they learn across the topics of this project. Clearing their context here clears it in each of these too; the messages stay, and each topic gets a divider.",
+    "This clears the agent’s context for the conversations below. Messages stay in place.",
   );
   expect(app.texts()).toContain("· site main");
   expect(app.texts()).toContain("· Pricing page");
@@ -402,7 +394,7 @@ test("/clear in a main chat asks the same question: cancelled the command stays 
 test("a free chat keeps its agent switch, offers nobody to `@`, and says whether it is the global Leader's door", async () => {
   const app = await workspace();
   await app.waitFor("text:Looking at it now.");
-  await app.press(`${side}label:Ada`);
+  await app.press(`${side}label:Ada free`);
   await app.waitFor("text:Hi.");
   expect(app.shows("label:Switch")).toBe(true);
   // Its message can be edited and run again.
@@ -428,18 +420,24 @@ test("a free chat keeps its agent switch, offers nobody to `@`, and says whether
   expect(app.shows("text:Hi.")).toBe(true);
 });
 
-test("the projects page opens a project on its main chat; its row's menu opens the settings, which show and change the Leader", async () => {
+test("the projects page opens a project's settings; its row's menu the same, and the reports switch works there", async () => {
   const app = await workspace();
   await app.waitFor("text:Looking at it now.");
   await app.press(`${side}label:Projects`);
   await app.waitFor("text:~/workspace/site");
-  // A project's row opens its main chat (a project with none, the chat on its Leader).
+  // A project's row is its settings now; no main chat opens from it.
   await app.press("label:site >> nth=1");
-  await app.waitFor("text:Looking at it now.");
-  expect(selected(app, `${side}label:site`)).toBe(true);
+  await app.waitFor("text:~/workspace/site");
+  expect(app.shows("text:Looking at it now.")).toBe(false);
+  expect(app.shows("label:Open main chat")).toBe(false);
+  // No Leader to change here: no picker, no per-project Leader at all.
+  expect(app.shows("role:combobox")).toBe(false);
+  expect(app.texts()).not.toContain("Choose an agent on this machine");
 
   // The page's own row menu (the sidebar's project rows have theirs before it; the page's
-  // first row is site): site's settings.
+  // first row is site): site's settings. The page is left first, so the list is what opens.
+  await app.press(`${side}label:Ada`);
+  await app.waitFor("text:Looking at it now.");
   await app.press(`${side}label:Projects`);
   await app.waitFor("text:~/workspace/site");
   const before = app.count(`${side}label:Project actions`);
@@ -447,25 +445,6 @@ test("the projects page opens a project on its main chat; its row's menu opens t
   await app.waitFor("label:Project settings…");
   await app.press("label:Project settings…");
   await app.waitFor("text:~/workspace/site");
-  await app.waitFor("role:combobox");
-  expect(
-    app
-      .texts()
-      .some((text) =>
-        text?.startsWith(
-          "Choose an agent on this machine to receive messages by default.",
-        ),
-      ),
-  ).toBe(true);
-  // The Leader, changed here: the agents of the project's machine alone.
-  await app.press("role:combobox");
-  await app.waitFor("role:option[Ben]");
-  expect(app.shows("role:option[Zed]")).toBe(false);
-  expect(app.shows("role:option[Captain]")).toBe(false);
-  await app.press("role:option[Ben]");
-  await app.waitUntil(() =>
-    called(app, 'call:projects.setLeader {"projectId":"site","agentId":"ben"}'),
-  );
   // Reports are shared with the project's agents by a switch.
   expect(app.accessibility("label:Share recent task reports")?.checked).toBe(
     "false",
@@ -480,69 +459,75 @@ test("the projects page opens a project on its main chat; its row's menu opens t
   expect(app.accessibility("label:Share recent task reports")?.checked).toBe(
     "true",
   );
-  // The requests between agents of the project, and the way to the main chat.
+  // The requests between agents of the project.
   expect(app.shows("label:Ben asked Ada · site")).toBe(true);
-  await app.press("label:Open main chat");
-  await app.waitFor("text:Looking at it now.");
-  expect(selected(app, `${side}label:site`)).toBe(true);
 });
 
-test("on a phone the list is one run of rows: a project's main chat under the project's name, and a project with no chat yet as a row of its own", async () => {
+test("on a phone the projects are folders with their chats under them; a chat made from a project's row is sent to by its id", async () => {
   const app = await open(fixture, {
     platform: "web",
     width: 390,
     height: 844,
     locale: "en-US",
+    urlScheme: "eta://fixture/leadersingle-leader-runtime-mode/",
   });
   await app.waitFor("label:site");
-  // The project's main chat is the project's row: there is no folder to fold on a phone.
-  expect(app.shows("label:Pricing page")).toBe(true);
-  expect(app.shows("label:Fold site")).toBe(false);
-  expect(app.shows("label:New topic in site")).toBe(false);
+  // The project is a folder on a phone too, folded by the arrow beside its name.
+  expect(app.shows("label:Pricing page")).toBe(false);
+  expect(app.accessibility("label:Expand site")?.expanded).toBe(false);
+  await app.press("label:Expand site");
+  await app.waitFor("label:Pricing page");
+  // The historical main chat is a row like any other, titled by who answered it.
+  expect(app.shows("label:Ada")).toBe(true);
+  expect(app.shows("label:New topic in site")).toBe(true);
+  // No Leader caption under the project's name; a project with no chat (or only one put away)
+  // is a row of its own in the tree, on a phone as on the desktop.
+  expect(app.shows("label:site >> text:model")).toBe(false);
+  expect(app.shows("id:project-leader-runtime-site")).toBe(false);
+  expect(app.shows("label:site >> text:Leader · Ada")).toBe(false);
+  expect(app.shows("label:Pricing page >> text:site")).toBe(false);
   expect(app.shows("label:api")).toBe(true);
-  // No Leader caption under the project's name.
-  expect(app.shows("label:api >> text:model")).toBe(false);
-  expect(app.shows("id:project-leader-runtime-api")).toBe(false);
-  expect(app.shows("label:api >> text:Leader · Ada")).toBe(false);
-  expect(app.shows("label:Pricing page >> text:site")).toBe(true);
-  // A project whose main chat is put away is not a page before the first message: its first
-  // message would go into the chat that is put away. The chat comes back from Archived.
-  expect(app.shows("label:gone")).toBe(false);
+  expect(app.shows("label:bare")).toBe(true);
+  expect(app.shows("label:gone")).toBe(true);
   expect(called(app, "call:conversations.send")).toBe(false);
-  await app.press("label:api");
-  await app.waitFor("text:Chat with Ada");
-  expect(app.shows("label:Attach files")).toBe(false);
+  // The project's "+" names who answers; the chat made opens, and a message in it goes to the
+  // chat by its id.
+  await app.press("label:New topic in site");
+  await app.waitFor("label:Choose runtime and model");
+  await app.press("role:radio[Ben]");
+  await app.waitFor("text:Private chat with ben");
   await app.type(input, "from the phone");
   await app.press("label:Send");
-  await app.waitFor("text:api main");
   await app.waitUntil(() =>
-    called(app, 'call:conversations.send {"projectId":"api","main":true,'),
+    calls(app).some((call) => call.startsWith("call:conversations.send")),
   );
+  expect(
+    calls(app).find((call) => call.startsWith("call:conversations.send")),
+  ).toContain('"conversationId":"worker-site-ben"');
+  expect(
+    calls(app).find((call) => call.startsWith("call:conversations.send")),
+  ).not.toContain('"main"');
 });
 
-test("Reset context from a topic's row asks with the real scope, who and every topic, and only the agreed form goes out for the project", async () => {
-  const app = await workspace({ conversation: "topic-legacy" });
-  await app.waitFor("text:Who answers here?");
-  await app.rightClick(`${side}label:Legacy topic`);
+test("Reset context from a chat's row asks with the real scope, who and every topic, and only the agreed form goes out for the project", async () => {
+  const app = await workspace();
+  await app.waitFor("text:Looking at it now.");
+  await app.rightClick(`${side}label:Ada`);
   await app.press("label:Clear context…");
-  await app.waitFor(
-    "text:What Ben learns here is one context with the project's other topics: clearing it here clears it there too. Every topic it reaches is shown before it is done.",
+  // The first question: this chat's context alone.
+  await app.waitFor("role:dialog");
+  expect(app.accessibility("role:dialog")?.label).toBe(
+    "Clear the context of “site main”?",
   );
   await app.press("label:Clear context");
   // The host names what the clearing reaches; nothing is cleared yet, and the refusal that asks
   // for agreement is a question in the dialog, not a failure in the error bar.
-  await app.waitFor("text:Clear the context of every topic of Ben?");
+  await app.waitFor("role:dialog");
   expect(app.accessibility("role:dialog")?.label).toBe(
-    "Clear the context of every topic of Ben?",
+    "Clear Ada’s project context?",
   );
-  expect(app.texts()).toContain("· Legacy topic");
-  expect(
-    calls(app).some((call) =>
-      call.startsWith(
-        'call:conversations.resetContext {"conversationId":"topic-legacy"}',
-      ),
-    ),
-  ).toBe(true);
+  expect(app.texts()).toContain("· site main");
+  expect(app.texts()).toContain("· Pricing page");
   expect(
     app.texts().some((text) => text?.includes("every topic of the agent?")),
   ).toBe(false);
@@ -552,7 +537,7 @@ test("Reset context from a topic's row asks with the real scope, who and every t
   await app.waitUntil(() =>
     calls(app).some((call) =>
       call.startsWith(
-        'call:conversations.resetContext {"conversationId":"topic-legacy","scope":"project"}',
+        'call:conversations.resetContext {"conversationId":"main-site","scope":"project"}',
       ),
     ),
   );
@@ -562,7 +547,7 @@ test("Reset context from a topic's row asks with the real scope, who and every t
 test("a clearing refused once its scope is shown is said in the dialog, which stays open", async () => {
   const app = await workspace({ address: "reset-busy" });
   await app.waitFor("text:Looking at it now.");
-  await app.rightClick(`${side}label:Legacy topic`);
+  await app.rightClick(`${side}label:Ada`);
   await app.press("label:Clear context…");
   await app.press("label:Clear context");
   await app.waitFor("label:Clear all");
@@ -577,152 +562,38 @@ test("a clearing refused once its scope is shown is said in the dialog, which st
   expect(
     calls(app).some((call) =>
       call.startsWith(
-        'call:conversations.resetContext {"conversationId":"topic-legacy","scope":"project"}',
+        'call:conversations.resetContext {"conversationId":"main-site","scope":"project"}',
       ),
     ),
   ).toBe(true);
 });
 
-test("a Leader chosen in the banner of an existing topic reaches that open chat at once: the seat, the recipients and the panel", async () => {
-  const app = await workspace();
-  await app.waitFor("text:Looking at it now.");
-  await app.press(`${side}label:Legacy topic`);
-  await app.waitFor("text:Who answers here?");
-  expect(app.accessibility("role:button[Leader: No Leader yet]")?.role).toBe(
-    "button",
-  );
-  expect(app.texts()).toContain("Choose who should reply");
-  await app.press("label:Choose Leader");
-  await app.waitFor("role:option[Ben]");
-  await app.press("role:option[Ben]");
-  await app.waitUntil(() =>
-    called(
-      app,
-      'call:projects.setLeader {"projectId":"legacy","agentId":"ben"}',
-    ),
-  );
-  // Only the project's row moved (the chat's own facts still say no Leader): the open chat
-  // reads the Leader off the project's row.
-  await app.waitUntil(
-    () => app.accessibility("role:button[Leader: Ben]") !== null,
-  );
-  expect(app.texts()).not.toContain("Ben replies now");
-  expect(app.accessibility("label:Ben")?.selected).toBe(true);
-  expect(app.shows("id:project-notice-leader")).toBe(false);
-  expect(app.shows("id:leader-row")).toBe(false);
-});
-
-test("with the sidebar folded to its rail a project is a row still: its main chat under the project's name, or the page before the first message, with the project's menu", async () => {
+test("with the sidebar folded to its rail a project's chats are rows of their own, named by who answers them", async () => {
   const app = await workspace({ conversation: "main-site" });
   await app.waitFor("text:Looking at it now.");
   await app.press(`${side}label:Collapse sidebar`);
-  await app.waitUntil(
-    () => app.accessibility(`${side}label:site`)?.selected === true,
-  );
-  // The project's row is its main chat, selected while that chat is open; it is not listed
-  // again under the chat's own title; the topics are rows under it; a project with no chat yet
-  // is a row too.
+  const siteMain = `${side}label:Ada >> nth=0`;
+  await app.waitUntil(() => app.accessibility(siteMain)?.selected === true);
+  // The chats of the projects, each a row of its own; the historical main chat among them,
+  // titled by its agent; a project with no chat is no row (its chats are what list it).
   expect(app.shows(`${side}label:site main`)).toBe(false);
   expect(app.shows(`${side}label:Pricing page`)).toBe(true);
   expect(app.shows(`${side}label:On B only`)).toBe(true);
+  expect(app.shows(`${side}label:Ada free`)).toBe(true);
+  // A project with no chat keeps a row of its own in the rail: its name, which makes a chat.
   expect(app.shows(`${side}label:api`)).toBe(true);
   expect(app.shows(`${side}label:bare`)).toBe(true);
-  // The project's own choices are first in its row's menu, then the chat's.
-  await app.rightClick(`${side}label:site`);
-  await app.waitFor("label:Project settings…");
-  expect(app.shows("label:New topic in site")).toBe(true);
-  expect(app.shows("label:Working directories…")).toBe(true);
-  expect(app.shows("label:Clear context…")).toBe(true);
-  expect(app.shows("label:Archive")).toBe(true);
+  // A chat's row's menu is the chat's own: the project's settings are not offered from it.
+  await app.rightClick(siteMain);
+  await app.waitFor("label:Clear context…");
+  expect(app.shows("label:Project settings…")).toBe(false);
+  expect(app.shows("label:New topic in site")).toBe(false);
   await app.keyboard.press("escape");
-  await app.waitUntil(() => !app.shows("label:Project settings…"));
-  // A project with no chat yet opens its page from the rail, and is selected while it is open.
-  await app.press(`${side}label:api`);
-  await app.waitFor("text:Chat with Ada");
-  expect(app.texts()).toContain("~/workspace/api");
-  expect(selected(app, `${side}label:api`)).toBe(true);
-  expect(selected(app, `${side}label:site`)).toBe(false);
-  // A topic of a project is made from the rail too, from the project's row.
-  await app.rightClick(`${side}label:site`);
-  await app.press("label:New topic in site");
-  await app.waitFor("text:New topic");
-  expect(
-    calls(app).some((call) =>
-      call.startsWith(
-        'call:conversations.create {"projectId":"site","directoryIds":["dir-site"]}',
-      ),
-    ),
-  ).toBe(true);
-});
-
-test("a main chat made elsewhere moves nothing that is on screen: another page stays, and the chat is there when the person comes back", async () => {
-  const app = await workspace();
-  await app.waitFor("text:Looking at it now.");
-  await app.press(`${side}label:api`);
-  await app.waitFor("text:Chat with Ada");
-  // The tasks page meanwhile. The desktop sidebar has no Tasks row; the palette does.
-  await app.keyboard.press("mod+k");
-  await app.waitFor("id:command-palette");
-  await app.press("id:command-palette >> text:Tasks");
-  await app.waitFor("label:Ship the header");
-  const before = app.texts().find((text) => text?.startsWith("at:"));
-  // Another window sends the project's first message.
-  await app.press("label:Elsewhere: api main");
-  await app.wait(400);
-  expect(app.shows("label:Ship the header")).toBe(true);
-  expect(app.shows("text:api main")).toBe(false);
-  expect(app.shows("text:Chat with Ada")).toBe(false);
-  expect(app.texts().find((text) => text?.startsWith("at:"))).toBe(before);
-  // Back to the chat column via the command palette: it is the project's main chat now, not the page that waited for it.
-  await app.keyboard.press("mod+k");
-  await app.waitFor("id:command-palette");
-  await app.press("id:command-palette >> text:Chat");
-  await app.waitFor("text:api main");
-  expect(selected(app, `${side}label:api`)).toBe(true);
-});
-
-test("a first message still on its way does not pull the person back once they opened another chat", async () => {
-  const app = await workspace({ address: "slow-first" });
-  await app.waitFor("text:Looking at it now.");
-  await app.press(`${side}label:api`);
-  await app.waitFor("text:Chat with Ada");
-  await app.type(input, "first words");
-  await app.press("label:Send");
-  // Another chat meanwhile.
-  await app.press(`${side}label:site`);
-  await app.waitFor("text:Looking at it now.");
-  await app.press("label:Finish first message");
-  await app.waitUntil(() =>
-    calls(app).some((call) =>
-      call.startsWith(
-        'call:conversations.send {"projectId":"api","main":true,',
-      ),
-    ),
-  );
-  await app.wait(400);
-  expect(app.shows("text:Looking at it now.")).toBe(true);
-  expect(app.shows("text:api main")).toBe(false);
-  // The chat was made all the same, and is a row to open.
-  expect(selected(app, `${side}label:site`)).toBe(true);
-});
-
-test("words typed while the first message is on its way are in the chat's own box once the chat is made", async () => {
-  const app = await workspace({ address: "slow-first" });
-  await app.waitFor("text:Looking at it now.");
-  await app.press(`${side}label:api`);
-  await app.waitFor("text:Chat with Ada");
-  await app.type(input, "first words");
-  await app.press("label:Send");
-  await app.type(input, "and more");
-  expect(app.value(input)).toBe("and more");
-  await app.press("label:Finish first message");
-  await app.waitFor("text:api main");
-  // It is the chat's own box now: the words typed while the first message was on its way.
-  await app.waitUntil(() => app.value(input) === "and more");
+  await app.waitUntil(() => !app.shows("label:Clear context…"));
 });
 
 test("a topic of a project with several folders is asked which it works in, the primary first; the order ticked is the order kept", async () => {
-  const app = await workspace();
+  const app = await workspace({ address: "legacy-host" });
   await app.waitFor("text:Looking at it now.");
   // The primary folder alone is the default: created as it is.
   await app.press(`${side}label:New topic in duo`);
@@ -782,7 +653,7 @@ test("a topic of a project with several folders is asked which it works in, the 
 });
 
 test("an existing topic's folders are changed from its row's menu, in their order", async () => {
-  const app = await workspace();
+  const app = await workspace({ address: "legacy-host" });
   await app.waitFor("text:Looking at it now.");
   await app.rightClick(`${side}label:On B only`);
   await app.press("label:Working directories…");
@@ -801,13 +672,13 @@ test("an existing topic's folders are changed from its row's menu, in their orde
   );
   await app.waitUntil(() => !app.shows("label:Save"));
   // A free chat's menu has no such row.
-  await app.rightClick(`${side}label:Ada`);
+  await app.rightClick(`${side}label:Ada free`);
   await app.waitFor("label:Clear context…");
   expect(app.shows("label:Working directories…")).toBe(false);
 });
 
 test("a host that does not take a topic's folders says so in the dialog, which stays open, rather than the change shown as done", async () => {
-  const app = await workspace({ address: "keep-folders" });
+  const app = await workspace({ address: "legacy-host-keep-folders" });
   await app.waitFor("text:Looking at it now.");
   await app.rightClick(`${side}label:On B only`);
   await app.press("label:Working directories…");
@@ -833,7 +704,10 @@ test("a topic the host would not make, for one of its folders, says why in the d
     ],
     ["zh-CN", "工作目录已变更，请重新选择", "在「duo」新建话题", "新建话题"],
   ] as const) {
-    const app = await workspace({ address: "refuse-topic", locale });
+    const app = await workspace({
+      address: "legacy-host-refuse-topic",
+      locale,
+    });
     await app.waitFor("text:Looking at it now.");
     await app.press(`${side}label:${add}`);
     await app.waitFor(`label:${create}`);
@@ -854,24 +728,25 @@ test("a topic the host would not make, for one of its folders, says why in the d
 test("the global Leader's door is marked in the list, and opens from the command palette", async () => {
   const app = await workspace();
   await app.waitFor("text:Looking at it now.");
-  expect(app.shows(`${side}label:Ada >> text:Leader`)).toBe(false);
-  await app.press(`${side}label:Ada`);
+  expect(app.shows(`${side}label:Ada free >> text:Leader`)).toBe(false);
+  await app.press(`${side}label:Ada free`);
   await app.waitFor("text:Hi.");
   await app.press("label:Use this chat for Leader");
-  await app.waitUntil(() => app.shows(`${side}label:Ada >> text:Leader`));
+  await app.waitUntil(() => app.shows(`${side}label:Ada free >> text:Leader`));
   // The way to it from anywhere.
-  await app.press(`${side}label:site`);
-  await app.waitFor("text:Looking at it now.");
+  await app.press(`${side}label:Pricing page`);
+  await app.waitFor("text:Working on it.");
   await app.keyboard.press("mod+k");
   await app.waitFor("id:command-palette");
   await app.type("label:Search or run a command", "leader");
-  await app.press("text:Leader chat · Ada");
+  await app.press("text:Leader chat · Ada free");
   await app.waitFor("text:Hi.");
 });
 
 test("a topic nobody answered in shows the quiet panel empty state and hides empty composer metrics", async () => {
   const app = await workspace();
   await app.waitFor("text:Looking at it now.");
+  await app.press(`${side}label:Expand duo`);
   await app.press(`${side}label:On B only`);
   await app.waitFor("text:Only B here.");
   expect(app.texts()).toContain("Nothing is waiting for you");
@@ -885,36 +760,7 @@ test("an address that names a main chat of a project the host has not is nothing
   expect(app.shows("text:Chat with Ada")).toBe(false);
 });
 
-test("an unread chat leaves the Leader picker and its instructions visible on a small phone", async () => {
-  const app = await open(fixture, {
-    platform: "web",
-    width: 360,
-    height: 760,
-    locale: "en-US",
-  });
-  await app.waitFor("label:bare");
-  await app.press("label:bare");
-  await app.waitFor("id:project-notice-leader");
-  const island = app.layout("id:island-capsule")!;
-  const notice = app.layout("id:project-notice-leader")!;
-  expect(island.y + island.height).toBeLessThanOrEqual(notice.y);
-  await app.press("id:island-capsule");
-  await app.waitFor("id:island-card");
-});
-
-test("on a phone the main chat includes project work from other topics and the first-send page already offers tasks", async () => {
-  const app = await open(fixture, {
-    platform: "web",
-    width: 390,
-    height: 844,
-    locale: "en-US",
-  });
-  await app.waitFor("label:api");
-  await app.press("label:api");
-  await app.waitFor("text:Chat with Ada");
-  expect(app.shows("label:Project tasks")).toBe(false);
-  expect(called(app, "call:conversations.send")).toBe(false);
-
+test("on a phone the main chat is a chat's row of its own: its info panel has no Leader row and lists no tasks", async () => {
   const chat = await open(fixture, {
     platform: "web",
     width: 390,
@@ -922,8 +768,9 @@ test("on a phone the main chat includes project work from other topics and the f
     locale: "en-US",
   });
   await chat.waitFor("label:site");
-  await chat.press("label:site");
-  await chat.waitFor("label:Conversation info");
+  await chat.press("label:Expand site");
+  await chat.press("label:Ada");
+  await chat.waitFor("text:Looking at it now.");
   expect(chat.shows("id:island-capsule")).toBe(false);
   await chat.press("label:Conversation info");
   await chat.waitFor("text:Nothing is waiting for you");
@@ -937,84 +784,35 @@ test("a main chat opens its archived history even before the archive list is sub
     address: "cold-archive",
     conversation: "project:gone",
   });
-  await app.waitFor("text:gone main");
   await app.waitFor("label:Unarchive");
+  expect(app.shows("text:This conversation is archived")).toBe(true);
+  // The historical main chat's page is titled as any chat with its agent is: project · agent.
+  expect(app.shows("text:gone · Ada")).toBe(true);
   expect(app.shows("id:project-main-outgoing")).toBe(false);
   expect(called(app, "call:conversations.send")).toBe(false);
 });
 
-test("two projects without a main chat keep separate drafts and send to the visible project", async () => {
-  const app = await workspace({ address: "two-empty" });
-  await app.press(`${side}label:api`);
-  await app.waitFor(input);
-  await app.type(input, "for api");
-  await app.press(`${side}label:bare`);
-  await app.waitFor(input);
-  expect(app.value(input)).toBe("");
-  await app.type(input, "for bare");
-  await app.press("label:Send");
-  await app.waitUntil(() => called(app, "call:conversations.send"));
-  expect(
-    called(app, 'call:conversations.send {"projectId":"bare","main":true,'),
-  ).toBe(true);
-  await app.waitFor("text:bare main");
-  await app.press(`${side}label:api`);
-  await app.waitUntil(() => app.value(input) === "for api");
-});
-
-test("a first send completing after switching pending projects leaves the new draft in place", async () => {
-  const app = await workspace({ address: "two-empty-slow-first" });
-  await app.press(`${side}label:api`);
-  await app.waitFor(input);
-  await app.type(input, "first");
-  await app.press("label:Send");
-  await app.waitUntil(() => called(app, "call:conversations.send"));
-  await app.press(`${side}label:bare`);
-  await app.waitFor(input);
-  await app.type(input, "still for bare");
-  await app.press("label:Finish first message");
-  await app.waitFor("text:created:api");
-  expect(app.value(input)).toBe("still for bare");
-  expect(selected(app, `${side}label:bare`)).toBe(true);
-});
-
-test("a late first send failure can be recovered in the main chat another window created", async () => {
-  const app = await workspace({ address: "slow-first-late-failure" });
-  await app.press(`${side}label:api`);
-  await app.waitFor(input);
-  await app.type(input, "not delivered");
-  await app.press("label:Send");
-  await app.waitUntil(() => called(app, "call:conversations.send"));
-  await app.press("label:Elsewhere: api main");
-  await app.waitFor("text:api main");
-  await app.press("label:Finish first message");
-  await app.waitFor("label:Retry");
-  expect(app.texts()).toContain("not delivered");
-  expect(
-    calls(app).filter((line) => line.startsWith("call:conversations.send"))
-      .length,
-  ).toBe(1);
-  await app.press("label:Edit");
-  await app.waitUntil(() => app.value(input) === "not delivered");
-});
-
 test("blocked sends link to the occupied topic and leave the draft in the original chat", async () => {
   const app = await workspace({ address: "busy-ben" });
-  await app.waitFor("text:Looking at it now.");
+  // The chat with Ben (his row, named for him) is not the topic he is at work in.
+  await app.press(`${side}label:Ben >> nth=0`);
+  await app.waitFor("text:Quiet in here.");
   await app.type(input, "@Ben check");
   expect(app.enabled("label:Send")).toBe(false);
   await app.press("label:Open topic");
   await app.waitUntil(
     () => selected(app, `${side}label:Pricing page`) === true,
   );
-  await app.press(`${side}label:site`);
+  await app.press(`${side}label:Ben >> nth=0`);
   await app.waitUntil(() => app.value(input) === "@Ben check");
   expect(called(app, "call:conversations.send")).toBe(false);
 });
 
-test("a Leader with no session cannot clear an earlier participant's goal", async () => {
+test("a chat whose agent has no session cannot clear an earlier participant's goal", async () => {
   const app = await workspace({ address: "new-leader" });
-  await app.waitFor("text:Looking at it now.");
+  await app.press(`${side}label:Expand loose`);
+  await app.press(`${side}label:Zed`);
+  await app.waitFor("text:Nothing to file it under.");
   await app.type(input, "/goal clear");
   expect(app.enabled("label:Send")).toBe(false);
   await app.keyboard.press("enter");
@@ -1070,7 +868,9 @@ test("desktop keeps the double-height Leader above the scrolling projects on sho
     const tools = app.layout("id:chat-list-head")!;
     expect(row.y - tools.y - tools.height).toBeLessThanOrEqual(12);
     if (height === 600) {
-      await app.scroll(side + "label:site", 500);
+      for (const name of ["site", "duo", "legacy", "loose"])
+        await app.press(side + "label:Expand " + name);
+      await app.scroll(side + "label:Pricing page", 500);
       expect(app.layout(entry)!.y).toBe(row.y);
       expect(app.layout(side + "label:Settings")!.clipped).toBe(false);
     }
@@ -1131,7 +931,7 @@ test("switching the Leader from the composer preserves the draft and history acr
 test("a new Leader keeps the agent's other chats separate and reopens without creating another", async () => {
   const app = await workspace({ address: "global-home" });
   await app.waitFor("text:Across all projects.");
-  await app.press(side + "label:Ada");
+  await app.press(side + "label:Ada free");
   await app.waitFor("text:Hi.");
   await app.press(side + "label:Leader");
   await app.waitFor("text:Across all projects.");
@@ -1154,7 +954,7 @@ test("home asks who should coordinate across projects when the host cannot decid
   ).toBe(true);
 });
 
-test("opening a topic link skips setup, and a late home response leaves the project the user opened in place", async () => {
+test("opening a topic link skips setup, and a late home response leaves the chat the user opened in place", async () => {
   const app = await workspace({
     address: "global-home-wait",
     conversation: "topic-site",
@@ -1164,11 +964,12 @@ test("opening a topic link skips setup, and a late home response leaves the proj
   expect(app.layout("id:global-leader-row")!.height).toBe(76);
   await app.press(side + "label:Leader");
   await app.waitFor("text:Opening Leader…");
-  await app.press(side + "label:api");
-  await app.waitFor("text:Chat with Ada");
+  await app.press(side + "label:Ada free");
+  await app.waitFor("text:Hello.");
   await app.press("label:Finish global chat");
   await app.waitFor(side + "label:Leader >> text:Ada");
-  expect(app.shows("text:Chat with Ada")).toBe(true);
+  expect(app.shows("text:Hello.")).toBe(true);
+  expect(app.shows("text:Across all projects.")).toBe(false);
 });
 
 test("on a phone home opens once, then Back reveals the pinned chat and the project list", async () => {
@@ -1201,13 +1002,16 @@ test("an empty Leader chat explains its scope without sending a prompt", async (
   );
   expect(app.shows(input)).toBe(true);
   expect(called(app, "call:conversations.send")).toBe(false);
-  await app.press(side + "label:site");
+  await app.press(side + "label:Expand site");
+  await app.press(side + "label:Ada");
   await app.waitFor("text:Looking at it now.");
   await app.keyboard.press("mod+k");
   await app.waitFor("id:command-palette");
   await app.type("label:Search or run a command", "leader");
   await app.press("id:command-palette >> text:Leader");
-  await app.waitFor("text:Chat with Ada");
+  await app.waitFor(
+    "text:Ask about progress across projects or what needs your attention.",
+  );
 });
 
 test("Leader opens on empty tasks and keeps its chat without an unset action", async () => {
@@ -1235,7 +1039,8 @@ test("tablet home stays reachable after switching to a project", async () => {
     urlScheme: "eta://fixture/global-home-bound/",
   });
   await app.waitFor("text:Hi.");
-  await app.press("label:site");
+  await app.press("label:Expand site");
+  await app.press("label:Ada");
   await app.waitFor("text:Looking at it now.");
   await app.press("label:Leader");
   await app.waitFor("text:Hi.");
@@ -1243,169 +1048,6 @@ test("tablet home stays reachable after switching to a project", async () => {
 
 const pendingPicker =
   "direct-project-switchable-single-leader-global-home-bound-first-picker";
-
-async function chooseFirst(app: App, name: string) {
-  await app.press("id:composer-agent-picker");
-  await app.waitFor("label:" + name);
-  expect(app.shows("label:Zed")).toBe(false);
-  expect(app.shows("label:Captain")).toBe(false);
-  await app.press("label:" + name);
-  await app.waitFor("text:Chat with " + name);
-  await app.waitFor("id:composer-agent-picker >> text:" + name);
-}
-
-test("pending project picker sends to the Leader by default", async () => {
-  const app = await workspace({
-    address: pendingPicker,
-    conversation: "project:api",
-  });
-  await app.waitFor("id:composer-agent-picker >> text:Ada");
-  await app.type(input, "For the Leader");
-  await app.press("label:Send");
-  await app.waitUntil(() => !app.shows("id:project-main-outgoing"));
-  await app.waitFor("id:composer-agent-picker >> text:Ada");
-  const sent = calls(app).filter((line) =>
-    line.startsWith("call:conversations.send"),
-  );
-  expect(sent.length).toBe(1);
-  expect(sent[0]).toContain(
-    'conversations.send {"projectId":"api","main":true,',
-  );
-  expect(sent[0]).toContain('"expectedLeaderId":"ada"');
-});
-
-test("pending project picker keeps the draft and can return to the default Leader without creating a chat", async () => {
-  const app = await workspace({
-    address: pendingPicker,
-    conversation: "project:api",
-  });
-  await app.waitFor("text:Chat with Ada");
-  expect(app.shows("id:composer-agent-picker >> text:Ada")).toBe(true);
-  await app.type(input, "Only once");
-  await chooseFirst(app, "Ben");
-  await chooseFirst(app, "Ada");
-  expect(app.value(input)).toBe("Only once");
-  for (const op of [
-    "conversations.create",
-    "conversations.openProjectChat",
-    "conversations.switchProjectAgent",
-    "conversations.send",
-    "projects.setLeader",
-  ])
-    expect(called(app, "call:" + op)).toBe(false);
-  await app.press("label:Send");
-  await app.waitUntil(() =>
-    called(app, 'call:conversations.send {"projectId":"api","main":true,'),
-  );
-  expect(
-    calls(app).find((line) => line.startsWith("call:conversations.send ")),
-  ).toContain('"expectedLeaderId":"ada"');
-  await app.waitFor("id:composer-agent-picker >> text:Ada");
-});
-
-test("pending project picker sends directly from a project and switches normally once the chat exists", async () => {
-  const app = await workspace({
-    address: pendingPicker,
-    conversation: "main-site",
-  });
-  await app.waitFor("text:Looking at it now.");
-  await app.press(side + "label:api");
-  await app.waitFor("text:Chat with Ada");
-  await chooseFirst(app, "Ben");
-  await app.type(input, "Start with Ben");
-  await app.press("label:Send");
-  await app.waitUntil(() => !app.shows("id:project-main-outgoing"));
-  await app.waitFor("id:composer-agent-picker >> text:Ben");
-  expect(
-    calls(app).filter((line) => line.startsWith("call:conversations.send"))
-      .length,
-  ).toBe(1);
-  expect(called(app, "call:conversations.switchProjectAgent")).toBe(false);
-  await app.press("id:composer-agent-picker");
-  await app.press("label:Ada");
-  await app.waitUntil(() =>
-    called(
-      app,
-      'call:conversations.switchProjectAgent {"conversationId":"new-main","previousAgentId":"ben","agentId":"ada"}',
-    ),
-  );
-});
-
-test("pending project picker retries the same first message with a separate entry and recipient", async () => {
-  const app = await workspace({
-    address: pendingPicker + "-fail-first",
-    conversation: "project:api",
-  });
-  await app.waitFor("text:Chat with Ada");
-  await chooseFirst(app, "Ben");
-  await app.type(input, "Ben only");
-  await app.press("label:Send");
-  await app.waitFor("label:Retry");
-  expect(app.texts()).toContain("Ben only");
-  expect(app.enabled("id:composer-agent-picker")).toBe(false);
-  await app.press("label:Retry");
-  await app.waitUntil(() => !app.shows("id:project-main-outgoing"));
-  await app.waitFor("id:composer-agent-picker >> text:Ben");
-  const sent = calls(app).filter((line) =>
-    line.startsWith("call:conversations.send"),
-  );
-  expect(sent.length).toBe(2);
-  expect(sent[0]).toBe(sent[1]);
-  expect(sent[0]).toContain(
-    'conversations.sendProjectMain {"projectId":"api","main":true,',
-  );
-  expect(sent[0]).toContain('"expectedLeaderId":"ada"');
-  expect(sent[0]).toContain('"expectedAgentId":"ben"');
-  expect(sent[0]).toContain('"clientId":"');
-  expect(called(app, "call:projects.setLeader")).toBe(false);
-});
-
-test("pending project picker keeps the original recipient when a different main chat wins the race", async () => {
-  const app = await workspace({
-    address: pendingPicker + "-slow-first-late-failure",
-    conversation: "project:api",
-  });
-  await app.waitFor("text:Chat with Ada");
-  await chooseFirst(app, "Ben");
-  await app.type(input, "Private draft for Ben");
-  await app.press("label:Send");
-  await app.waitUntil(() => called(app, "call:conversations.sendProjectMain"));
-  await app.press("label:Elsewhere: api main");
-  await app.waitFor("id:composer-agent-picker >> text:Ada");
-  await app.press("label:Finish first message");
-  await app.waitFor("label:Retry");
-  await app.press("label:Retry");
-  await app.waitUntil(() =>
-    called(
-      app,
-      'call:conversations.send {"conversationId":"new-main","expectedAgentId":"ben"',
-    ),
-  );
-  await app.waitFor("label:Edit");
-  expect(
-    app.texts().some((line) => line.includes("check who will reply")),
-  ).toBe(true);
-  await app.press("label:Edit");
-  await app.waitUntil(() => app.value(input) === "Private draft for Ben");
-  expect(called(app, "call:conversations.switchProjectAgent")).toBe(false);
-});
-
-test("pending project picker stays hidden on hosts that can only switch existing chats", async () => {
-  const app = await workspace({
-    address: "direct-project-switchable-single-leader-global-home-bound",
-    conversation: "project:api",
-  });
-  await app.waitFor("text:Chat with Ada");
-  expect(app.shows("id:composer-agent-picker")).toBe(false);
-  await app.type(input, "For Ada");
-  await app.press("label:Send");
-  await app.waitUntil(() =>
-    called(
-      app,
-      'call:conversations.send {"projectId":"api","main":true,"expectedLeaderId":"ada"',
-    ),
-  );
-});
 
 test("project agent switch keeps the draft, history and chat address", async () => {
   const app = await workspace({
@@ -1416,7 +1058,7 @@ test("project agent switch keeps the draft, history and chat address", async () 
   await app.type(input, "Continue this work");
   await app.press("id:conversation-composer >> label:Switch");
   await app.waitFor("label:Ben");
-  await app.press("label:Ben");
+  await app.press("label:Ben >> nth=1");
   await app.waitFor("id:composer-agent-picker >> text:Ben");
   expect(
     called(
@@ -1436,37 +1078,44 @@ test("project agent switch keeps the draft, history and chat address", async () 
   expect(called(app, "call:projects.setLeader")).toBe(false);
 });
 
-test("direct projects open the Leader without a recipient picker; the row offers its own new chat", async () => {
+test("a project with no conversations is a row of its own, and its settings offer a chat with an agent of it, which openProjectChat makes", async () => {
   const app = await workspace({
     address: "direct-project",
     conversation: "main-site",
   });
   await app.waitFor("text:Looking at it now.");
-  // The project row offers a new chat of its own (the + and the menu item).
-  expect(app.shows(side + "label:New topic in site")).toBe(true);
-  expect(app.shows(side + "label:Pricing page")).toBe(false);
-  expect(app.shows(side + "label:Zed")).toBe(false);
-  expect(app.shows(side + "label:Captain")).toBe(false);
-  expect(app.shows("id:conversation-composer >> label:Ada")).toBe(false);
-  expect(app.shows("id:shared-context-note")).toBe(false);
-  await app.press(side + "label:Project actions >> nth=0");
-  await app.waitFor("label:Project settings…");
-  expect(app.shows("label:New topic in site")).toBe(true);
-  await app.keyboard.press("escape");
-  await app.press(side + "label:api");
-  await app.waitFor("text:Chat with Ada");
-  expect(app.shows("text:Project workspace · 2 directories")).toBe(true);
-  expect(app.shows("id:conversation-composer >> label:Ben")).toBe(false);
-  expect(called(app, "call:conversations.openProjectChat")).toBe(false);
-  await app.type(input, "@Ben is just text");
-  await app.press("label:Send");
+  // "bare" has no chat: it is a row of its own. Its agents can still be written to, so the
+  // folder folds: the arrow unfolds its two contacts, and pressing one opens their chat.
+  expect(app.shows(side + "label:bare")).toBe(true);
+  expect(app.shows(side + "label:Expand bare")).toBe(true);
+  await app.press(side + "label:Expand bare");
+  await app.waitUntil(() => app.count(side + "label:Ada") === 2);
+  expect(app.count(side + "label:Ben")).toBe(2);
+  await app.press(side + "label:Ada >> nth=1");
   await app.waitUntil(() =>
-    called(app, 'call:conversations.send {"projectId":"api","main":true'),
+    called(
+      app,
+      'call:conversations.openProjectChat {"projectId":"bare","agentId":"ada"}',
+    ),
   );
+  await app.press(`${side}label:Projects`);
+  await app.waitFor("text:~/workspace/bare");
+  await app.press("label:bare");
+  await app.waitFor("label:Chats");
+  await app.press("label:Chats");
+  await app.waitFor("label:Chat with Ben");
+  await app.press("label:Chat with Ben");
+  await app.waitFor("text:Private chat with ben");
   expect(
-    calls(app).find((c) => c.startsWith("call:conversations.send")),
-  ).not.toContain('"mentions":["ben"]');
+    called(
+      app,
+      'call:conversations.openProjectChat {"projectId":"bare","agentId":"ben"}',
+    ),
+  ).toBe(true);
   expect(called(app, "call:conversations.create")).toBe(false);
+  // The chat made is the project's row now, named by who answers it.
+  expect(app.shows(`${side}label:bare`)).toBe(true);
+  expect(app.shows(`${side}label:Ben >> nth=0`)).toBe(true);
 });
 
 test("a direct project's chat does not list tasks in the side panel", async () => {
@@ -1479,12 +1128,9 @@ test("a direct project's chat does not list tasks in the side panel", async () =
   expect(app.shows("label:Ship the header")).toBe(false);
   expect(app.shows("label:Price the page")).toBe(false);
   expect(app.shows("label:Write the API")).toBe(false);
-  await app.press(side + "label:Expand site");
   await app.press(side + "label:Ben >> nth=0");
   await app.waitFor("text:Private chat with ben");
   expect(app.shows("label:Check the release")).toBe(false);
-  await app.press(side + "label:api");
-  await app.waitFor("text:Chat with Ada");
   expect(app.shows("label:Write the API")).toBe(false);
   expect(app.shows("label:Price the page")).toBe(false);
   expect(called(app, "call:conversations.send")).toBe(false);
@@ -1496,8 +1142,7 @@ test("direct projects reuse one Worker chat, keep it separate from Leader and do
     conversation: "main-site",
   });
   await app.waitFor("text:Looking at it now.");
-  expect(app.shows(side + "label:Ben")).toBe(false);
-  await app.press(side + "label:Expand site");
+  // The contacts are rows under the project: Ada's row is her historical main chat; Ben's makes his.
   const ben = side + "label:Ben >> nth=0";
   await app.press(ben);
   await app.waitFor("text:Private chat with ben");
@@ -1505,8 +1150,9 @@ test("direct projects reuse one Worker chat, keep it separate from Leader and do
   expect(app.shows("label:Leader: Ben")).toBe(false);
   expect(app.shows("label:Leader: Ada")).toBe(false);
   expect(app.shows("id:conversation-composer >> label:Ada")).toBe(false);
-  await app.press(side + "label:site");
+  await app.press(side + "label:Ada");
   await app.waitFor("text:Looking at it now.");
+  // The same project and agent is the same chat: the second press opens it, and nothing new is made.
   await app.press(ben);
   await app.waitFor("text:Private chat with ben");
   expect(
@@ -1519,13 +1165,12 @@ test("direct projects reuse one Worker chat, keep it separate from Leader and do
   expect(called(app, "call:conversations.create")).toBe(false);
 });
 
-test("direct projects keep old transcripts readable without sending, and projects without Leaders require a choice", async () => {
+test("direct projects keep old transcripts readable without sending", async () => {
   const app = await workspace({
     address: "direct-project",
     conversation: "main-site",
   });
   await app.waitFor("text:Looking at it now.");
-  await app.press(side + "label:Expand site");
   expect(app.shows(side + "label:Chat history")).toBe(false);
   await app.press(side + "label:Pricing page");
   await app.waitFor("text:Working on it.");
@@ -1536,10 +1181,6 @@ test("direct projects keep old transcripts readable without sending, and project
       "text:This conversation is read-only. Open the project or choose an agent to continue.",
     ),
   ).toBe(true);
-  await app.press(side + "label:bare");
-  await app.waitFor("label:Choose Leader");
-  await app.type(input, "@Ben please help");
-  expect(app.enabled("label:Send")).toBe(false);
   expect(called(app, "call:conversations.send")).toBe(false);
 });
 
@@ -1557,7 +1198,7 @@ test("direct projects on a phone expose Workers under each project and retain Ba
   await app.waitFor("text:Private chat with ben");
   await app.press("label:Back");
   await app.waitFor("label:site");
-  await app.press("label:site");
+  await app.press("label:Ada");
   await app.waitFor("text:Looking at it now.");
 });
 
@@ -1582,11 +1223,12 @@ test("single Leader on desktop lists tasks and old chats directly under the proj
     conversation: "main-site",
   });
   await app.waitFor("text:Looking at it now.");
-  expect(app.shows("id:project-running-site >> text:1")).toBe(true);
-  await app.press(side + "label:Expand site");
-  await app.waitFor(side + "label:#480 Ship the header");
+  // The open chat's folder is unfolded on its own; its chats are rows, the main chat among them,
+  // and what needs the person is marked on the heading (a blocked task), not counted as running.
+  expect(app.shows("id:project-alert-site")).toBe(true);
   expect(app.shows("id:project-running-site")).toBe(false);
-  expect(selected(app, "id:project-chat-site")).toBe(true);
+  await app.waitFor(side + "label:#480 Ship the header");
+  expect(selected(app, side + "label:Ada")).toBe(true);
   expect(app.shows(side + "label:Ben")).toBe(false);
   expect(app.shows(side + "label:Chat history")).toBe(false);
   expect(app.shows(side + "label:Pricing page")).toBe(true);
@@ -1596,13 +1238,12 @@ test("single Leader on desktop lists tasks and old chats directly under the proj
   expect(app.shows(side + "label:Pricing page")).toBe(false);
 });
 
-test("desktop project arrows preserve the draft and the name opens the Leader chat while folded", async () => {
+test("desktop project arrows preserve the draft; the name opens nothing, the chat's row does", async () => {
   const app = await workspace({
     address:
       "direct-project-single-leader-global-home-bound-sidebar-two-running",
   });
   await app.waitFor("text:Hi.");
-  const project = side + "label:site";
   const running = "id:project-running-site";
   await app.type(input, "Keep this draft");
   expect(app.shows(running + " >> text:2")).toBe(true);
@@ -1620,9 +1261,25 @@ test("desktop project arrows preserve the draft and the name opens the Leader ch
   expect(
     called(app, 'call:conversations.read {"conversationId":"main-site"'),
   ).toBe(false);
-  await app.press(project);
+  // The name is a title: it hears no press, so nothing opens or folds from it.
+  await app.press(side + "label:site").then(
+    () => {
+      throw new Error("the project's name is pressable");
+    },
+    (error) => {
+      expect(String((error as Error)?.message ?? error)).toContain(
+        "no pressable view",
+      );
+    },
+  );
+  expect(app.shows("text:Hi.")).toBe(true);
+  expect(selected(app, side + "label:Leader")).toBe(true);
+  expect(app.value(input)).toBe("Keep this draft");
+  // The chat's own row opens the project's historical main chat.
+  await app.press(side + "label:Expand site");
+  await app.press(side + "label:Ada");
   await app.waitFor("text:Looking at it now.");
-  expect(selected(app, project)).toBe(true);
+  expect(selected(app, side + "label:Ada")).toBe(true);
   expect(app.shows(side + "text:LEAD")).toBe(false);
   expect(called(app, "call:conversations.create")).toBe(false);
 });
@@ -1673,11 +1330,10 @@ test("desktop combines project and Leader above the tasks while preserving the p
   expect(app.shows(task)).toBe(false);
   await app.press(side + "label:Expand site");
   expect(selected(app, task)).toBe(true);
-  await app.press(side + "label:site");
+  await app.press(side + "label:Ada");
   await app.waitFor("text:Looking at it now.");
   expect(selected(app, task)).toBe(false);
-  expect(selected(app, "id:project-chat-site")).toBe(true);
-  expect(selected(app, side + "label:site")).toBe(true);
+  expect(selected(app, side + "label:Ada")).toBe(true);
   expect(app.shows(task)).toBe(true);
   expect(called(app, "call:conversations.openProjectChat")).toBe(false);
   expect(called(app, "call:conversations.create")).toBe(false);
@@ -1686,11 +1342,13 @@ test("desktop combines project and Leader above the tasks while preserving the p
   expect(app.count(home)).toBe(1);
 });
 
-test("a project without a Leader or active tasks has no empty task toggle", async () => {
+test("a project without a chat or active tasks is a row with no arrow and no empty task toggle", async () => {
   const app = await workspace({
     address: "direct-project-single-leader-global-home-bound",
   });
-  await app.waitFor(side + "label:bare");
+  await app.waitFor(side + "label:site");
+  // "bare" has no chat of its own: it is a row of its own, with nothing to fold or count.
+  expect(app.shows(side + "label:bare")).toBe(true);
   expect(app.shows(side + "label:Expand bare")).toBe(false);
   expect(app.shows("id:project-lead-bare")).toBe(false);
   // No Leader caption under the project's name anymore.
@@ -1700,41 +1358,55 @@ test("a project without a Leader or active tasks has no empty task toggle", asyn
   expect(app.shows("id:project-running-bare")).toBe(false);
 });
 
-test("desktop project name opens a project without tasks and reuses its main chat after the first send", async () => {
-  const app = await workspace({
-    address: "direct-project-single-leader-global-home-bound-two-empty",
-  });
-  const chat = side + "label:bare";
-  await app.press(chat);
-  await app.waitFor("text:Chat with Ada");
-  expect(selected(app, chat)).toBe(true);
-  expect(app.shows(side + "label:Fold tasks in bare")).toBe(false);
-  await app.type(input, "Only once");
-  await app.press(side + "label:bare");
-  await app.press(side + "label:bare");
-  expect(app.value(input)).toBe("Only once");
-  expect(called(app, "call:conversations.send")).toBe(false);
-  await app.press("label:Send");
-  await app.waitFor("text:created:bare");
-  await app.press(side + "label:Leader");
-  await app.waitFor("text:Hi.");
-  await app.press(chat);
-  await app.waitFor("text:~/workspace/bare");
-  expect(selected(app, chat)).toBe(true);
-  await app.type(input, "Follow up");
-  await app.press("label:Send");
-  await app.waitUntil(() =>
-    called(app, 'call:conversations.send {"conversationId":"new-main"'),
-  );
+test("the '+' on a project's folder names an agent for its chat: openProjectChat makes it, and the same agent is the same chat", async () => {
+  const app = await workspace({ address: "single-leader-runtime-mode" });
+  await app.press(`${side}label:New topic in site`);
+  await app.waitFor("label:Choose runtime and model");
+  await app.press("role:radio[Ben]");
+  await app.waitFor("text:Private chat with ben");
+  expect(
+    called(
+      app,
+      'call:conversations.openProjectChat {"projectId":"site","agentId":"ben"}',
+    ),
+  ).toBe(true);
+  expect(called(app, "call:conversations.create")).toBe(false);
+  expect(app.shows(`${side}label:Ben`)).toBe(true);
+  // Away and back: the same project and agent is the same chat, as the host's `directOf` keeps it.
+  await app.press(`${side}label:Ada`);
+  await app.waitFor("text:Looking at it now.");
+  await app.press(`${side}label:New topic in site`);
+  await app.waitFor("label:Choose runtime and model");
+  await app.press("role:radio[Ben]");
+  await app.waitFor("text:Private chat with ben");
   expect(
     calls(app).filter((call) =>
-      call.startsWith(
-        'call:conversations.send {"projectId":"bare","main":true',
-      ),
+      call.startsWith("call:conversations.openProjectChat"),
     ),
-  ).toHaveLength(1);
+  ).toEqual([
+    'call:conversations.openProjectChat {"projectId":"site","agentId":"ben"}',
+    'call:conversations.openProjectChat {"projectId":"site","agentId":"ben"}',
+  ]);
+  expect(app.count(`${side}label:Ben`)).toBe(1);
   expect(called(app, "call:conversations.create")).toBe(false);
-  expect(called(app, "call:conversations.openProjectChat")).toBe(false);
+});
+
+test("a project with no conversations makes its first chat from its own row: the '+' names an agent, and openProjectChat makes their chat", async () => {
+  const app = await workspace({ address: "single-leader-runtime-mode" });
+  // The empty project is a row of its own: a static name, no arrow, and a "+" of its own.
+  expect(app.shows(`${side}label:bare`)).toBe(true);
+  expect(app.shows(`${side}label:Expand bare`)).toBe(false);
+  await app.press(`${side}label:New topic in bare`);
+  await app.waitFor("label:Choose runtime and model");
+  await app.press("role:radio[Ben]");
+  await app.waitFor("text:Private chat with ben");
+  expect(
+    called(
+      app,
+      'call:conversations.openProjectChat {"projectId":"bare","agentId":"ben"}',
+    ),
+  ).toBe(true);
+  expect(called(app, "call:conversations.create")).toBe(false);
 });
 
 test("single Leader on a phone opens the project chat and exposes active tasks", async () => {
@@ -1751,11 +1423,11 @@ test("single Leader on a phone opens the project chat and exposes active tasks",
   expect(app.shows("label:Ben")).toBe(false);
   expect(app.shows("label:Chat history")).toBe(false);
   expect(app.shows("label:Pricing page")).toBe(true);
-  await app.press("label:site");
+  await app.press("label:Ada");
   await app.waitFor("text:Looking at it now.");
 });
 
-test("single Leader only attaches expectedLeaderId on pending main sends, not existing chats", async () => {
+test("a send carries the chat's id alone: no project, no main flag, no expected Leader, no model override", async () => {
   const app = await workspace({
     address: "direct-project-single-leader-global-home-bound",
     conversation: "main-site",
@@ -1768,24 +1440,15 @@ test("single Leader only attaches expectedLeaderId on pending main sends, not ex
       call.startsWith('call:conversations.send {"conversationId":"main-site"'),
     ),
   );
-  const existingSend = calls(app).find((call) =>
-    call.startsWith('call:conversations.send {"conversationId":"main-site"'),
-  );
-  expect(existingSend).not.toContain('"expectedLeaderId"');
-
-  await app.press(side + "label:api");
-  await app.waitFor("text:Chat with Ada");
-  await app.type(input, "Pending main message");
-  await app.press("label:Send");
-  await app.waitUntil(() =>
-    calls(app).some((call) =>
-      call.startsWith('call:conversations.send {"projectId":"api","main":true'),
-    ),
-  );
-  const pendingSend = calls(app).find((call) =>
-    call.startsWith('call:conversations.send {"projectId":"api","main":true'),
-  );
-  expect(pendingSend).toContain('"expectedLeaderId":"ada"');
+  const sent = calls(app).find((call) =>
+    call.startsWith("call:conversations.send"),
+  )!;
+  expect(sent).toContain('"conversationId":"main-site"');
+  expect(sent).toContain('"text":"Existing chat message"');
+  expect(sent).not.toContain('"projectId"');
+  expect(sent).not.toContain('"main"');
+  expect(sent).not.toContain('"expectedLeaderId"');
+  expect(sent).not.toContain('"modelOverride"');
 });
 
 test("direct chat follows host isMain even when directAgentId matches project leaderAgentId", async () => {
@@ -1803,6 +1466,8 @@ test("recent projects put a new task from the global Leader above an old project
   const app = await workspace({
     address: "direct-project-single-leader-global-home-bound-recent-projects",
   });
+  // Every project is a folder; "api" has no chat, but the global Leader's new task in it
+  // keeps it first, and "bare" (nothing at all) sorts with the untouched by name.
   const order = () =>
     app.texts().filter((name) => ["api", "site", "duo", "bare"].includes(name));
   expect(order()).toEqual(["api", "site", "duo", "bare"]);
@@ -1858,9 +1523,10 @@ test("single Leader desktop creates independent free chats without overwriting L
   await app.press(side + "label:Leader");
   await app.waitFor("text:Hi.");
   expect(selected(app, side + "label:Leader")).toBe(true);
-  await app.press(side + "label:site");
+  await app.press(side + "label:Expand site");
+  await app.press(side + "label:Ada");
   await app.waitFor("text:Looking at it now.");
-  expect(selected(app, "id:project-chat-site")).toBe(true);
+  expect(selected(app, side + "label:Ada")).toBe(true);
   await app.press(side + "label:Brainstorm release notes");
   await app.waitFor("text:Reply: Brainstorm release notes");
   expect(selected(app, side + "label:Brainstorm release notes")).toBe(true);
@@ -2095,7 +1761,7 @@ test("a free chat started without an agent keeps direct runtime selection", asyn
   expect(called(app, "call:conversations.switchGlobalLeader ")).toBe(false);
 });
 
-test("project runtime selection updates an ordinary main Leader and retains history", async () => {
+test("the runtime picker on a historical main chat that can switch changes its agent, and touches no runtime", async () => {
   const app = await workspace({
     address: pendingPicker + "-runtime-mode-runtime-ada",
     conversation: "main-site",
@@ -2110,10 +1776,11 @@ test("project runtime selection updates an ordinary main Leader and retains hist
   await app.waitUntil(() =>
     called(
       app,
-      'call:projects.setRuntime {"projectId":"site","previousAgentId":"ada","agentId":"fast"}',
+      'call:conversations.switchProjectAgent {"conversationId":"main-site","previousAgentId":"ada","agentId":"fast"}',
     ),
   );
-  expect(called(app, "call:conversations.switchProjectAgent ")).toBe(false);
+  // The chat's agent changed; the project's configured runtime did not.
+  expect(called(app, "call:projects.setRuntime ")).toBe(false);
   expect(app.value(input)).toBe("Continue the review");
   expect(app.shows("text:Looking at it now.")).toBe(true);
 });
@@ -2144,30 +1811,6 @@ test("project runtime selection in settings can choose a named Leader and restor
     ),
   );
   await app.waitFor("text:Following Leader");
-});
-
-test("a project draft can start with a runtime without replacing its Leader", async () => {
-  const app = await workspace({
-    address: pendingPicker + "-runtime-mode",
-    conversation: "project:api",
-  });
-  await app.type(input, "Keep this draft");
-  await app.press("id:runtime-picker");
-  expect(app.shows("label:Switch responder only")).toBe(false);
-  await app.press("label:Choose runtime and model");
-  await app.waitFor("label:Apply");
-  expect(app.shows("text:This computer")).toBe(true);
-  await app.press("label:Apply");
-  expect(calls(app).find((one) => one.includes("resolveRuntime "))).toContain(
-    '"machineId":"m-local"',
-  );
-  expect(app.value(input)).toBe("Keep this draft");
-  await app.press("label:Send");
-  await app.waitUntil(() => called(app, "call:conversations.sendProjectMain "));
-  expect(calls(app).find((one) => one.includes("sendProjectMain "))).toContain(
-    '"expectedAgentId":"internal"',
-  );
-  expect(called(app, "call:projects.setRuntime ")).toBe(false);
 });
 
 test("Leader settings offer a runtime and instructions in place of the roster", async () => {
@@ -2223,37 +1866,23 @@ test("deleting a custom agent requires confirmation", async () => {
   );
 });
 
-test("custom agents can be made in a project draft without changing its Leader", async () => {
-  const app = await workspace({
-    address: pendingPicker + "-runtime-mode",
-    conversation: "project:api",
-  });
-  await app.type(input, "Keep my words");
-  await app.press("id:runtime-picker");
-  expect(app.shows("label:Switch responder only")).toBe(false);
-  expect(app.shows("label:Zed")).toBe(false);
-  expect(app.shows("label:Auto only")).toBe(false);
-  await app.type("label:Search agents and runtimes", "Ben");
-  expect(app.shows("label:Ben")).toBe(true);
+test("a new agent made in a project's chat picker opens its own chat; the project's runtime is untouched", async () => {
+  const app = await workspace({ address: "single-leader-runtime-mode" });
+  await app.press(`${side}label:New topic in site`);
+  await app.waitFor("label:Choose runtime and model");
   await app.press("label:New agent");
   await app.type("label:Name", "Tester");
   await app.press("label:Next");
   await app.type("label:Instructions", "Run all tests");
   await app.press("label:Create");
-  await app.waitFor("text:Chat with Tester");
-  expect(app.value(input)).toBe("Keep my words");
-  await app.press("id:runtime-picker");
-  expect(app.shows("label:Model for this chat")).toBe(false);
-  await app.keyboard.press("Escape");
-  await app.press("label:Send");
-  await app.waitUntil(() => called(app, "call:conversations.sendProjectMain "));
-  const sent = calls(app).find((line) =>
-    line.startsWith("call:conversations.sendProjectMain "),
-  );
-  expect(sent).toContain('"expectedAgentId":"new-agent"');
-  expect(sent).not.toContain("modelOverride");
-  await app.waitFor("id:composer-agent-name >> text:Tester");
-  expect(app.shows("id:runtime-picker")).toBe(false);
+  await app.waitFor("text:Private chat with new-agent");
+  expect(
+    called(
+      app,
+      'call:conversations.openProjectChat {"projectId":"site","agentId":"new-agent"}',
+    ),
+  ).toBe(true);
   expect(called(app, "call:projects.setRuntime ")).toBe(false);
   expect(called(app, "call:agents.update ")).toBe(false);
+  expect(called(app, "call:conversations.create ")).toBe(false);
 });

@@ -28,7 +28,6 @@ import {
   mentionLabel,
 } from "@eta/client-contracts/composer-target";
 import { routeMessage } from "@eta/client-contracts/routing";
-import { singleLeader } from "../../services/project-chats";
 import { isPendingMainChat } from "../../services/conversation-kind";
 import {
   computed,
@@ -99,8 +98,6 @@ interface ComposerProps {
   autoFocus?: boolean;
   agentPicker?: "leader" | "project" | "task" | "chat" | undefined;
   taskProject?: ProjectView | undefined;
-  modelOverride?: string | undefined;
-  pendingProject?: ProjectView;
   draft?: ReturnType<typeof openComposerDraft>;
   id: string;
   name: string;
@@ -694,12 +691,6 @@ function ComposerBody(
     !blocked() &&
     !routingBlocked() &&
     state().files <= MAX_ATTACHMENTS;
-  const pendingModel = () => {
-    const picked = store.value().pendingModel;
-    return props.pendingProject && picked && picked.agentId === props.leader
-      ? picked.model
-      : undefined;
-  };
   const outgoing = () => store.value().outgoing;
   /**
    * Messages on their way that wait in the queue (every agent they go to was answering as they
@@ -790,7 +781,6 @@ function ComposerBody(
       sent.attachments.map((file) => file.id),
     );
     const mentions = props.group ? targetAtSend.mentions : undefined;
-    const entry = props.pendingProject?.leaderAgentId;
     edit({
       sticky: props.group ? targetAtSend.sticky : undefined,
       outgoing: [
@@ -799,14 +789,10 @@ function ComposerBody(
           {
             id: crypto.randomUUID(),
             text: sent.text,
-            ...(pendingModel() ? { modelOverride: pendingModel() } : {}),
             ...((props.agentPicker === "project" ||
               props.agentPicker === "task") &&
             props.leader
               ? { expectedAgentId: props.leader }
-              : {}),
-            ...(entry && (singleLeader(host) || props.agentPicker === "project")
-              ? { expectedLeaderId: entry }
               : {}),
             blocks: sent.blocks,
             mentions,
@@ -1340,8 +1326,6 @@ function ComposerBody(
                 leader={props.agentPicker === "leader"}
                 projectChat={props.agentPicker === "project"}
                 taskProject={props.taskProject}
-                pendingProject={props.pendingProject}
-                modelOverride={pendingModel() ?? props.modelOverride}
                 disabled={
                   blocked() ||
                   switching() ||
@@ -1350,14 +1334,6 @@ function ComposerBody(
                 }
                 onSwitching={switching.set}
                 onChosen={(id) => {
-                  if (props.pendingProject)
-                    void edit({
-                      pendingModel: undefined,
-                      pendingAgentId:
-                        !id || id === props.pendingProject.leaderAgentId
-                          ? undefined
-                          : id,
-                    });
                   if (props.agentPicker === "chat") rememberChatAgent(id);
                   editor.focus();
                 }}

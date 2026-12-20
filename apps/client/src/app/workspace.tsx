@@ -57,7 +57,6 @@ import {
 import { ChatList } from "../navigation/chat-list";
 import { setChatOpener } from "../services/chat-opener";
 import {
-  hasLeader,
   isPendingMainChat,
   mainChatIdOf,
   pendingMainChat,
@@ -85,7 +84,6 @@ import {
 } from "../pages/chat/last-chat-agent";
 import { directChatArgs, planDirectChat } from "../pages/chat/start-chat";
 import { handDraft } from "../pages/chat/composer-draft";
-import { ProjectMainChat } from "../pages/chat/project-main";
 import { TopicDirectoriesDialog } from "../pages/chat/topic-directories";
 import { Onboard } from "../pages/onboarding";
 import { PhoneHostSetup } from "../pages/onboarding/phone-host-setup";
@@ -106,7 +104,6 @@ import { uiText, useText } from "../i18n";
 import { useFeatures } from "../services/features";
 import { machineRefusalText } from "../services/machine-refusal";
 import { problemText } from "../services/problem-text";
-import { rememberLeader } from "../services/leader";
 import { follow, useHost } from "../services/host";
 import { dismissTop, topDismissable } from "../ui/behaviors";
 import { bindEscapeStack } from "../ui/behaviors/dismissable";
@@ -142,8 +139,9 @@ export function Workspace(props: {
     start.page === "settings" || start.page === "onboard" ? "chat" : start.page,
   );
   /**
-   * A project's main chat that is open before it has a chat (the Leader version): the project's
-   * id, and `conversation` is empty meanwhile. The address says it as `project:<id>`.
+   * A project whose old entry address (`project:<id>`, the page before the first message of the
+   * Leader version) is still open: it resolves to that chat once the host lists it, and to
+   * nothing where the project never had one.
    */
   const projectChat = signal(
     isPendingMainChat(start.conversation)
@@ -503,7 +501,6 @@ export function Workspace(props: {
     }
   }
   async function newTopic(projectId: string) {
-    if (hasProjectChats(host)) return openProject(projectId);
     const project = host.projects().find((entry) => entry.id === projectId);
     if (!project || startingTopic()) return;
     if (host.state().ops.length > 0 && !host.can("conversations.create")) {
@@ -540,9 +537,9 @@ export function Workspace(props: {
     }
   }
   /**
-   * A free chat picks its executor before creation. A project opens its main chat. On an
-   * older host a project's "+" makes a chat with the default agent in it, as it did: a chat
-   * there needs a steward to answer.
+   * A free chat picks its executor before creation. A project's own new chat picks who answers,
+   * then opens (or makes) that agent's chat. On an older host a project's "+" makes a chat with
+   * the default agent in it, as it did: a chat there needs a steward to answer.
    */
   function createChat(projectId?: string) {
     if (singleLeader(host)) {
@@ -556,14 +553,8 @@ export function Workspace(props: {
           return;
         }
         const plan = directInput(projectId);
-        if (plan.kind === "create") {
-          const project = host
-            .projects()
-            .find((entry) => entry.id === projectId);
-          if (project?.leaderAgentId === plan.agentId)
-            return openProject(projectId);
+        if (plan.kind === "create")
           return void openContact(projectId, plan.agentId);
-        }
         if (plan.kind === "need-agent") {
           return createAgent(plan.machineId, (agent) =>
             openContact(projectId, agent.id),
@@ -574,33 +565,8 @@ export function Workspace(props: {
       openDirectChat();
       return;
     }
-    if (projectId && hasLeader(host)) void newTopic(projectId);
-    else openDirectChat(projectId);
-  }
-  /**
-   * A project's name pressed: its main chat opens. Where the project has none yet (this host's
-   * version), the chat page opens on the Leader with the composer, and nothing is made until the
-   * first message; on an older host the project's page opens.
-   */
-  function openProject(projectId: string) {
-    openingContact++;
-    if (!hasLeader(host)) {
-      manage({ id: projectId, n: Date.now() });
-      return;
-    }
-    const project = host.projects().find((entry) => entry.id === projectId);
-    if (!project) return;
-    const main = mainChatIdOf(project, host.conversations());
-    if (main) {
-      open(main);
-      return;
-    }
-    leaveTasks();
-    page.set("chat");
-    projectChat.set(projectId);
-    conversation.set("");
-    showConversation(true);
-    link("chat", `project:${projectId}`);
+    if (projectId) void newTopic(projectId);
+    else openDirectChat();
   }
   /** A project's page, opened from wherever its settings are asked for. */
   const managed = signal<{ id: string; n: number } | undefined>(undefined);
@@ -780,20 +746,6 @@ export function Workspace(props: {
   const previous: string[] = [];
   /** The main chats whose page-draft was handed over in this run: asked of the storage once each. */
   const handed = new Set<string>();
-  /**
-   * The main chat a project's page waited for exists, made here or from another window: that page
-   * gives way to the chat. Only the page moves: where it is what is shown the chat takes its
-   * place (the address with it); on another page, under the settings, or over the list on a
-   * phone, the chat is only the one the chat column shows when the person comes back to it. A
-   * task, another page and another chat stay as they are (§4: explicit navigation is not
-   * swallowed by the main chat).
-   */
-  function mainChatMade(projectId: string, made: string) {
-    if (projectChat() !== projectId) return;
-    projectChat.set("");
-    conversation.set(made);
-    if (page() === "chat" && (!phone() || mobileOpen())) link("chat", made);
-  }
   function open(id: string) {
     openingContact++;
     leaveTasks();
@@ -853,43 +805,14 @@ export function Workspace(props: {
   setChatOpener(open);
   const activeId = () => conversation();
   /**
-   * An agent made from a project's chat (where there was nobody to choose a Leader from): it
-   * becomes that project's Leader, and the one the next project opens with.
-   */
-  const makeLeader = (projectId: string | undefined, agent: AgentView) => {
-    if (!projectId) return;
-    void host
-      .call("projects", "setLeader", { projectId, agentId: agent.id })
-      .then(() => rememberLeader(host, agent))
-      .catch((problem: unknown) => {
-        showToast({
-          title: uiText("leaderChangeFailed"),
-          body: problemText(problem, host.names),
-          tone: "red",
-        });
-      });
-  };
-  /**
-   * The agent creator, opened for a Leader: from the home, a project's settings, a new project's
-   * form, or a project's chat where there was nobody to choose one from. The agent it makes is
-   * seated as the Leader, or offered as one, so its form is a Leader's (what cannot be one is
-   * left out, saying why).
+   * The agent creator, opened for the global Leader: the home's own chat, where there is nobody
+   * to choose one from. The agent it makes is seated as the global Leader, so its form is a
+   * Leader's (what cannot be one is left out, saying why).
    */
   const createLeaderAgent = (
     machineId: string | undefined,
     onCreated: (agent: AgentView) => void,
   ) => createAgent(machineId, onCreated, true);
-  /**
-   * An agent made from a project's chat (where there was nobody to choose a Leader from): it
-   * becomes that project's Leader, and the one the next project opens with.
-   */
-  const leaderFromChat = (machineId: string | undefined) =>
-    createLeaderAgent(machineId, (agent) =>
-      makeLeader(
-        projectChat() || host.conversation(conversation())?.projectId,
-        agent,
-      ),
-    );
   const toProjectSettings = (id: string) => manage({ id, n: Date.now() });
   function leaveUnavailableChat() {
     const next = host
@@ -984,21 +907,16 @@ export function Workspace(props: {
         void handDraft(from, pendingMainChat(project.id), made);
       }
     }
-    if (
-      pending &&
-      host.state().ops.length > 0 &&
-      host.state().targets.projects &&
-      !hasLeader(host)
-    ) {
-      // An older host has no main chat before a chat is: the address that asks for one opens the
-      // project's page instead, and says what is missing.
-      showToast({ title: uiText("upgradeForLeader"), tone: "warning" });
-      manage({ id: pending, n: Date.now() });
-    } else if (pending && host.state().targets.projects) {
+    if (pending && host.state().targets.projects) {
+      // An old entry address resolves to the chat it stood for; a project that has none, or is
+      // gone or put away, leaves the chat column empty instead.
       const project = host.projects().find((entry) => entry.id === pending);
-      const made = project && mainChatIdOf(project, all);
-      if (made) mainChatMade(pending, made);
-      else if (!project || project.archived) {
+      const made = project && !project.archived && mainChatIdOf(project, all);
+      if (made) {
+        projectChat.set("");
+        conversation.set(made);
+        if (page() === "chat" && (!phone() || mobileOpen())) link("chat", made);
+      } else if (!project || project.archived) {
         projectChat.set("");
         if (phone()) showConversation(false);
         else if (!conversation()) link("chat");
@@ -1050,12 +968,9 @@ export function Workspace(props: {
       : undefined;
   };
   // In a phone chat, give the unread line space under the header so it never covers a
-  // project notice, the first message, or the button for choosing a Leader.
+  // notice, the first message, or a button of the chat that is open.
   const viewingChat = () =>
-    hasLeader(host) &&
-    page() === "chat" &&
-    !settings() &&
-    (!phone() || mobileOpen());
+    page() === "chat" && !settings() && (!phone() || mobileOpen());
   const listStatus = () =>
     phone() &&
     page() === "chat" &&
@@ -1070,94 +985,61 @@ export function Workspace(props: {
     (phone() && viewingChat() && Boolean(pendingPage() || conversation()));
   const chat = () => (
     <If
-      when={pendingPage()}
+      when={conversationVisible()}
       else={
         <If
-          when={conversationVisible()}
+          when={
+            hasGlobalHome() &&
+            globalLeader() === null &&
+            !setup() &&
+            !settings()
+          }
           else={
-            <If
-              when={
-                hasGlobalHome() &&
-                globalLeader() === null &&
-                !setup() &&
-                !settings()
-              }
-              else={
-                <ConversationEmpty
-                  captain={false}
-                  onCreate={() => createChat()}
-                  onExpandList={listHidden() ? toggleList : undefined}
-                  attachExpandList={attachListToggle}
-                />
-              }
-            >
-              <GlobalLeaderHome
-                layout={props.layout}
-                onBack={phone() ? back : undefined}
-                onExpandList={listHidden() ? toggleList : undefined}
-                attachExpandList={attachListToggle}
-                onCreateAgent={(choose) =>
-                  createLeaderAgent(primaryMachineId(), (agent) =>
-                    choose(agent.id),
-                  )
-                }
-              />
-            </If>
+            <ConversationEmpty
+              captain={false}
+              onCreate={() => createChat()}
+              onExpandList={listHidden() ? toggleList : undefined}
+              attachExpandList={attachListToggle}
+            />
           }
         >
-          <Each of={[shownChat()]}>
-            {(id) => (
-              <Conversation
-                id={id()}
-                onReadDraft={() => mobileOpen.set(true)}
-                captain={false}
-                layout={props.layout}
-                onExpandList={listHidden() ? toggleList : undefined}
-                attachExpandList={attachListToggle}
-                onPending={() => navigate("pending")}
-                onTask={openTask}
-                onTaskPage={page() === "chat" ? openChatTask : undefined}
-                onAccessLost={leaveUnavailableChat}
-                onRelatedTask={openRelatedTask}
-                contentWidth={conversationWidth()}
-                alignComposer={narrowChat()}
-                rail={props.chatRail}
-                taskId={task()}
-                onCloseTask={closeTask}
-                phoneStatus={inlineStatus() ? status : undefined}
-                onBack={phone() && page() === "chat" ? back : undefined}
-                onManageProject={toProjectSettings}
-                onCreateAgent={leaderFromChat}
-              />
-            )}
-          </Each>
+          <GlobalLeaderHome
+            layout={props.layout}
+            onBack={phone() ? back : undefined}
+            onExpandList={listHidden() ? toggleList : undefined}
+            attachExpandList={attachListToggle}
+            onCreateAgent={(choose) =>
+              createLeaderAgent(primaryMachineId(), (agent) => choose(agent.id))
+            }
+          />
         </If>
       }
     >
-      {(project) => (
-        <Each of={[project()]} key={(item) => item.id}>
-          {(current) => {
-            const projectId = current().id;
-            return (
-              <ProjectMainChat
-                project={current()}
-                layout={props.layout}
-                onGlobalLeader={openGlobalLeader}
-                onCreated={(made) => mainChatMade(projectId, made)}
-                onTask={openChatTask}
-                onManageProject={toProjectSettings}
-                onCreateAgent={leaderFromChat}
-                phoneStatus={inlineStatus() ? status : undefined}
-                onBack={phone() && page() === "chat" ? back : undefined}
-                onExpandList={listHidden() ? toggleList : undefined}
-                attachExpandList={attachListToggle}
-                contentWidth={conversationWidth()}
-                alignComposer={narrowChat()}
-              />
-            );
-          }}
-        </Each>
-      )}
+      <Each of={[shownChat()]}>
+        {(id) => (
+          <Conversation
+            id={id()}
+            onReadDraft={() => mobileOpen.set(true)}
+            captain={false}
+            layout={props.layout}
+            onExpandList={listHidden() ? toggleList : undefined}
+            attachExpandList={attachListToggle}
+            onPending={() => navigate("pending")}
+            onTask={openTask}
+            onTaskPage={page() === "chat" ? openChatTask : undefined}
+            onAccessLost={leaveUnavailableChat}
+            onRelatedTask={openRelatedTask}
+            contentWidth={conversationWidth()}
+            alignComposer={narrowChat()}
+            rail={props.chatRail}
+            taskId={task()}
+            onCloseTask={closeTask}
+            phoneStatus={inlineStatus() ? status : undefined}
+            onBack={phone() && page() === "chat" ? back : undefined}
+            onManageProject={toProjectSettings}
+          />
+        )}
+      </Each>
     </If>
   );
   const status = () => (
@@ -1234,10 +1116,6 @@ export function Workspace(props: {
                   onCreate={createChat}
                   onArchived={leaveArchived}
                   onPalette={() => palette.set(true)}
-                  project={
-                    page() === "chat" && !settings() ? projectChat() : ""
-                  }
-                  onOpenProject={openProject}
                   onManageProject={(id) => manage({ id, n: Date.now() })}
                   onTopicDirectories={(id) => topicFolders.set({ topic: id })}
                   collapsed={desktopRail()}
@@ -1299,8 +1177,6 @@ export function Workspace(props: {
                     onCreate={createChat}
                     onArchived={leaveArchived}
                     onPalette={() => palette.set(true)}
-                    project={page() === "chat" ? projectChat() : ""}
-                    onOpenProject={openProject}
                     onManageProject={(id) => manage({ id, n: Date.now() })}
                     onTopicDirectories={(id) => topicFolders.set({ topic: id })}
                     onFold={props.layout === "tablet" ? toggleList : undefined}
@@ -1354,17 +1230,10 @@ export function Workspace(props: {
                     }}
                     openProject={managed()}
                     onOpenConversation={open}
-                    onOpenProject={openProject}
                     onOpenContact={openContact}
                     onNewTopic={newTopic}
                     onCreateAgent={(machineId, made) =>
-                      createLeaderAgent(machineId, (agent) => {
-                        // An agent made where a new project had nobody to be its Leader: the
-                        // form's picker lists it as soon as it exists, and remembers it. One made
-                        // from a project's own settings is that project's Leader (`made`).
-                        rememberLeader(host, agent);
-                        made?.(agent);
-                      })
+                      createAgent(machineId, (agent) => made?.(agent))
                     }
                     onOpenTask={(id) => {
                       if (!settings()) openTask(id);
@@ -1554,11 +1423,9 @@ export function Workspace(props: {
                       const pid = projectId();
                       choosingProjectChat.set(undefined);
                       if (!pid) return;
-                      // The project's Leader goes through the main chat's own door (the page
-                      // before the first message makes nothing until the first word); any
-                      // other agent opens (or makes) its direct chat in the project.
-                      if (project?.leaderAgentId === id) openProject(pid);
-                      else void openContact(pid, id);
+                      // The chosen agent opens (or makes) its own chat in the project: the
+                      // project's configured runtime is not an entry of its own any more.
+                      void openContact(pid, id);
                     }}
                     onClose={() => choosingProjectChat.set(undefined)}
                   />

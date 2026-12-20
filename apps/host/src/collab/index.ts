@@ -1,6 +1,6 @@
 /*
- * Agents asking other agents: a Leader consulting another project's Leader, a Leader handing work
- * to an agent of its project, an agent asking its Leader (`ADR-0004`, `docs/project-leader.md`).
+ * Agents asking other agents: the global Leader, from the chat that is its door, consulting or
+ * handing work to an agent of any project it names (`ADR-0004`, `docs/project-leader.md`).
  *
  * What one turn asks is a row (`AgentRequests`) before any turn is started, and the answer is a
  * row before the one who asked is woken. Between them the one asked has a turn of its own in the
@@ -221,7 +221,6 @@ export class AgentCollaboration {
   /** What the one asked is told: who asks, from where, what, and how to answer. */
   #prompt(request: AgentRequest): string {
     const asker = this.deps.agents.get(request.fromAgentId);
-    const target = this.deps.agents.require(request.toAgentId);
     const project = this.deps.projects.require(request.toProjectId!);
     const fromProject =
       request.fromProjectId === null
@@ -235,7 +234,7 @@ export class AgentCollaboration {
       `[request from another agent — ${request.kind}]`,
       `${asker?.name ?? "An agent"}${fromProject === undefined ? "" : ` (in the project "${fromProject.name}")`}${
         fromChat === undefined ? "" : `, from the chat "${fromChat.name}"`
-      } asks you, as ${project.leaderAgentId === target.id ? `the Leader of "${project.name}"` : `an agent working in "${project.name}"`}:`,
+      } asks you, as an agent working in "${project.name}":`,
       "",
       request.text,
       "",

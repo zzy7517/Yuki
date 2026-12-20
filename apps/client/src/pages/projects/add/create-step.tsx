@@ -22,7 +22,6 @@ import { shownWhile } from "../../../components/pending";
 import { control, space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { follow, useHost } from "../../../services/host";
-import { rememberLeader } from "../../../services/leader";
 import {
   Callout,
   createFieldValidation,
@@ -68,7 +67,6 @@ export function CreateStep(props: {
   /** False while the form may be filled but not made (the project's Leader is not picked). */
   ready?: boolean;
   /** The project's Leader, as the dialog chose it. */
-  leaderAgentId?: string | undefined;
 }) {
   const host = useHost();
   const c = colors();
@@ -213,12 +211,8 @@ export function CreateStep(props: {
           parent: parent().trim(),
           name: name().trim(),
           machineId: props.machineId,
-          ...(props.leaderAgentId
-            ? { leaderAgentId: props.leaderAgentId }
-            : {}),
         },
       );
-      if (props.leaderAgentId) rememberLeader(host, props.leaderAgentId);
       toastAdded(result.project, result.existed, props.hostName !== undefined);
       props.onCreated(result.project.id);
     } catch (problem) {

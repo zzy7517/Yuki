@@ -112,9 +112,7 @@ export function FolderBrowser(props: {
   /** A phone's rows and buttons are taller, for a finger. */
   phone?: boolean;
   /** Drawn above the listing: what the chooser needs beside the folder (a new project's Leader). */
-  leading?: JSX.Element;
   /** False while the folder may be looked at but not chosen (the project's Leader is not picked). */
-  ready?: boolean;
 }) {
   const touch = () => (props.phone ? control.touch : control.lg);
   /** The footer's buttons' size: a finger's on a phone. */
@@ -166,7 +164,6 @@ export function FolderBrowser(props: {
     ask.set({ target: "", filter: "", byPath: false });
   }
   function choose(folder: PlaceRef) {
-    if (props.ready === false) return;
     props.onPick(folder);
   }
   function typed(text: string) {
@@ -389,7 +386,6 @@ export function FolderBrowser(props: {
   };
   return (
     <>
-      {props.leading}
       <View
         style={{
           paddingHorizontal: space[16],
@@ -603,7 +599,7 @@ export function FolderBrowser(props: {
           label={props.confirmLabel ?? uiText("apSelectFolder")}
           tone="primary"
           size={finger()}
-          disabled={!canChoose() || props.ready === false}
+          disabled={!canChoose()}
           onPress={() => shown() && choose(shown()!)}
         />
       </View>

@@ -17,7 +17,7 @@ import { uiText } from "../i18n";
 import { useHost } from "../services/host";
 import { NotificationPreferences } from "../services/notification-preferences";
 import { logProblem, problemText } from "../services/problem-text";
-import { hasLeader, leaderOf } from "../services/conversation-kind";
+import { leaderOf } from "../services/conversation-kind";
 import { leaderRefusal } from "../services/leader-refusal";
 import {
   namedList,
@@ -392,8 +392,8 @@ export function ResetGroupContext(props: {
    * them to be agreed to first: named in the dialog, and the clear goes out again for the project.
    */
   const shared = signal<string[] | undefined>(undefined);
-  /** A project's chat on this host: what its agents learned is one context across the topics. */
-  const projectChat = () => hasLeader(host) && props.group.type === "project";
+  /** A project's chat: what its agents learned is one context across the chats. */
+  const projectChat = () => props.group.type === "project";
   /** Every agent whose context the clearing reaches: each that took part in the chat. */
   const agents = () => {
     if (props.group.directAgentId) return [props.group.directAgentId];

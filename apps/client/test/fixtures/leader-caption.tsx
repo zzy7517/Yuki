@@ -176,7 +176,6 @@ function Fixture() {
       ...state,
       status: "open",
       ops: [
-        "projects.setLeader",
         "conversations.openProjectChat",
         "conversations.ensureGlobalLeader",
         "agents.resolveRuntime",
@@ -266,9 +265,8 @@ function Fixture() {
               onCreate={() => {}}
               onArchived={() => {}}
               onPalette={() => {}}
-              onOpenProject={(id) => {
-                opened.set(id);
-                selected.set("main-" + id);
+              onOpenContact={(projectId, agentId) => {
+                opened.set(`${projectId}:${agentId}`);
               }}
               onOpenTask={() => {}}
             />

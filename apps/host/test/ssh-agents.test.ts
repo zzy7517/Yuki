@@ -302,7 +302,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
   });
   it("sends Leader restrictions through SSH and refuses a Codex sandbox mismatch before prompting", async () => {
     const lab = await yard({}, usual);
-    const { world, addProject, close } = lab;
+    const { world, close } = lab;
     try {
       const bin = join(lab.dir, "bin");
       mkdirSync(bin);
@@ -319,21 +319,29 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       const { host } = await lab.lab();
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
-      const { project } = await addProject(host.machineId, "~/repo");
       const { agent } = await world.call<AgentResults["create"]>(
         "agents",
         "create",
         { name: "Remote", runtime: "codex", machineId: host.machineId },
       );
-      const chat = await world.conversation(project.id, [agent.id]);
+      // The global Leader over SSH: the restrictions of its door are sent there, and the
+      // runtime that cannot take them is refused before the model sees a word.
+      const { globalLeader } = await world.call<
+        ConversationResults["ensureGlobalLeader"]
+      >("conversations", "ensureGlobalLeader", { agentId: agent.id });
+      await world.follow(`conversations.${globalLeader.conversationId}`);
       const sent = await world.send({
-        conversationId: chat.id,
+        conversationId: globalLeader.conversationId,
         text: "edit it",
       });
-      const reply = await world.settled(chat.id, sent.replies[0]!.id, "failed");
+      const reply = await world.settled(
+        globalLeader.conversationId,
+        sent.replies[0]!.id,
+        "failed",
+      );
       expect(reply.text).toContain("Leader read-only sandbox");
       const launch = JSON.parse(
-        readFileSync(join(project.path, "codex-open.jsonl"), "utf8"),
+        readFileSync(join(agent.home, "codex-open.jsonl"), "utf8"),
       );
       expect(launch.method).toBe("thread/start");
       expect(launch.args).toEqual(
@@ -409,7 +417,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
     }
   });
 
-  it("coordinates a project on another machine only from the Leader's own home", async () => {
+  it("coordinates a project on another machine only from a historical main chat of the Leader's own", async () => {
     const lab = await yard({}, usual);
     const { world, close, addProject } = lab;
     try {
@@ -424,15 +432,21 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       expect(project.leaderAgentId).toBe(local.id);
       await lab.disconnect(host.id);
       await lab.standing(host.id, "disconnected");
+      // A main chat of the Leader version, kept as it was: with the home Leader as its recipient
+      // and the project following home, it still crosses to the machine the project is on, and
+      // the turn runs from the Leader's own home.
+      const chat = await world.legacyTopic(project.id, "The main chat");
+      world.host.store.run(
+        "UPDATE conversation SET main = 1, direct_agent_id = ? WHERE id = ?",
+        local.id,
+        chat.id,
+      );
       const sent = await world.send({
-        projectId: project.id,
-        main: true,
+        conversationId: chat.id,
         text: "Plan this remotely",
       });
-      const id = sent.message.conversationId;
-      await world.follow("conversations." + id);
-      await world.settled(id, sent.replies[0]!.id, "done");
-      const session = await world.session(id, local.id);
+      await world.settled(chat.id, sent.replies[0]!.id, "done");
+      const session = await world.session(chat.id, local.id);
       expect(world.core(session)?.cwd).toBe(local.home);
       expect(world.core(session)?.cwd).not.toBe(project.path);
     } finally {
@@ -1622,10 +1636,12 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         .split("\n")
         .filter((line) => line.includes("start {") && line.includes('"-p"'));
       expect(launches.length).toBeGreaterThanOrEqual(2);
+      // A chat of a project is never a Leader's: its turns run with the ordinary run of the
+      // tools, not the read-only restrictions of the door.
       for (const line of launches) {
-        expect(line).toContain("--restricted");
-        expect(line).toContain("--strict-mcp-config");
-        expect(line).not.toContain("--dangerously-skip-permissions");
+        expect(line).toContain("--dangerously-skip-permissions");
+        expect(line).not.toContain("--restricted");
+        expect(line).not.toContain("--strict-mcp-config");
       }
     } finally {
       await close();

@@ -1,17 +1,19 @@
 /*
- * What an independent review of the Leader version found (`ADR-0004`, `docs/project-leader.md`):
- * each is a case the other suites did not reach, and the behaviour the design promises in it.
+ * What an independent review of the Leader version found (`ADR-0004`, `docs/project-leader.md`),
+ * carried to the version after it: each is a case the other suites did not reach, and the
+ * behaviour the design promises in it.
  *
- * - An agent answers a request in its context in the project, where the project has a main chat
- *   too; the chat it answers as is not told again afterwards, and a title its runtime gives
- *   while it answers is not that chat's name to take.
+ * - An agent answers a request in its context in the project, where the project has a chat of
+ *   its own too; the chat it answers as is not told again afterwards, and a title its runtime
+ *   gives while it answers is not that chat's name to take.
  * - A turn speaks for its own chat and its own request, never for the last turn's: where the
- *   project has no main chat, and after the runtime lost a session and the instance was replaced.
+ *   project has no chat of the agent's, and after the runtime lost a session and the instance
+ *   was replaced.
  * - A request is answered with a task of the project answered for, and the one who asked is not
  *   held to a chain of answers that ended.
  * - A topic forked from a reply: the agent is one in the project there too (a rewind is refused
- *   while it works in another chat, and what is brought to the topic waits for it), and its words
- *   are not carried into the context the project shares.
+ *   while it works in another chat), and its words are not carried into the context the project
+ *   shares.
  * - Of two instances a migration leaves in one directory, a chat goes on in the one that knows it.
  * - What the entry points refuse, when the global Leader's door ends, and that an agent answering
  *   a request is not changed or deleted under it.
@@ -290,22 +292,40 @@ async function say(world: World, conversationId: string, text: string) {
   };
 }
 
-async function ledProject(world: World, leader: string, path = world.dataDir) {
-  return (
-    await world.call<ProjectResults["create"]>("projects", "create", {
-      path,
-      leaderAgentId: leader,
-    })
-  ).project;
+/** A project whose runtime configuration is the named agent, working in a directory. */
+async function configuredProject(
+  world: World,
+  agentId: string,
+  path = world.dataDir,
+) {
+  const { project } = await world.call<ProjectResults["create"]>(
+    "projects",
+    "create",
+    { path },
+  );
+  return (await world.setRuntime(project.id, agentId)).project;
 }
 
-/** A project's main chat, made with a message and answered. */
-async function toMain(world: World, projectId: string, text: string) {
-  const sent = await world.send({ projectId, main: true, text });
-  const chatId = sent.message.conversationId;
-  world.client.wire.subscribe(`conversations.${chatId}`);
-  await world.settled(chatId, sent.replies.at(-1)!.id, "done");
-  return chatId;
+/** The global Leader's door: the one chat its asks are asked from. */
+async function doorOf(world: World, agentId: string) {
+  const { globalLeader } = await world.call<{
+    globalLeader: { conversationId: string };
+  }>("conversations", "ensureGlobalLeader", { agentId });
+  world.client.wire.subscribe(`conversations.${globalLeader.conversationId}`);
+  return globalLeader.conversationId;
+}
+
+/** The named agent's chat in the project, said something to and answered. */
+async function chatOf(
+  world: World,
+  projectId: string,
+  agentId: string,
+  text: string,
+) {
+  const chat = await world.workerChat(projectId, agentId);
+  const sent = await world.send({ conversationId: chat.id, text });
+  await world.settled(chat.id, sent.replies.at(-1)!.id, "done");
+  return chat.id;
 }
 
 async function topic(
@@ -317,14 +337,15 @@ async function topic(
   return world.legacyTopic(projectId, name, directoryIds);
 }
 
-/** One project led by Ada with its main chat said hello to, and the agents asked in the tests. */
+/** One project configured to Ada — its chat with her, the door she asks from — and the agents. */
 async function stage(world: World) {
   const ada = await world.agent("Ada");
   const bob = await world.agent("Bob");
   const cal = await world.agent("Cal");
-  const p = await ledProject(world, ada.id);
-  const main = await toMain(world, p.id, "hello P");
-  return { ada, bob, cal, p, main };
+  const p = await configuredProject(world, ada.id);
+  const main = await chatOf(world, p.id, ada.id, "hello P");
+  const door = await doorOf(world, ada.id);
+  return { ada, bob, cal, p, main, door };
 }
 
 const WHO = ["-c", "user.name=Tests", "-c", "user.email=tests@example.invalid"];
@@ -360,55 +381,55 @@ describe("what an agent's turn speaks for", () => {
     await world?.stop();
   });
 
-  it("answers a request in its context in the project, main chat or none, and the chat is not told again afterwards", async () => {
+  it("answers a request in its context in the project, its own chat or none, and the chat is not told again afterwards", async () => {
     const model = brain();
     world = await World.start({ runtimes: registryOf(model.runtime) });
-    const { bob, main } = await stage(world);
-    const q = await ledProject(world, bob.id, folder());
-    const qMain = await toMain(world, q.id, "first words of Q");
+    const { bob, door } = await stage(world);
+    const q = await configuredProject(world, bob.id, folder());
+    const qChat = await chatOf(world, q.id, bob.id, "first words of Q");
     const side = await topic(world, q.id, "In Q");
     await say(world, side.id, "hello from the side");
     const sessions = world.host.product.sessions;
     const instance = sessions.contextOf(q.id, bob.id)!;
-    // What the main chat's member row said before anything was asked.
-    const before = mark(world, qMain, bob.id);
+    // What the chat's member row said before anything was asked.
+    const before = mark(world, qChat, bob.id);
     const told = model.heard.prompts.length;
 
     const asking = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : what do you know of Q? TOKEN R1`,
     });
-    await world.settled(main, asking.replies[0]!.id, "done");
+    await world.settled(door, asking.replies[0]!.id, "done");
     await until(
-      () => saidOf(world, main).includes("GOT"),
+      () => saidOf(world, door).includes("GOT"),
       "Ada to be given the answer",
     );
 
-    // The turn that answered was the instance's: no other session of Bob's is in Q, and the main
+    // The turn that answered was the instance's: no other session of Bob's is in Q, and the
     // chat's row still points at it with the mark it had.
     expect(sessions.instancesOf(q.id, bob.id).map((one) => one.id)).toEqual([
       instance.id,
     ]);
-    expect(mark(world, qMain, bob.id)).toEqual(before);
+    expect(mark(world, qChat, bob.id)).toEqual(before);
     expect(
       model.heard.prompts
         .slice(told)
         .filter((one) => one.includes("[request from another agent")).length,
     ).toBe(1);
 
-    // What it learned answering is in the context: the next turn in the main chat is told only
+    // What it learned answering is in the context: the next turn in the chat is told only
     // what was said there since, not the chat again.
     const since = model.heard.prompts.length;
-    await say(world, qMain, "third words of Q");
+    await say(world, qChat, "third words of Q");
     const prompt = model.heard.prompts
       .slice(since)
       .find((one) => one.includes("third words of Q"));
     expect(prompt).toBeDefined();
     expect(prompt).not.toContain("Every message of this conversation is below");
     expect(prompt).not.toContain("hello from the side");
-    // …and p's own chat was never touched: Ada asked, and was answered where she asked.
-    expect(saidOf(world, qMain).at(-1)).toBe("ok: third words of Q");
-    expect(saidOf(world, main).filter((one) => one === "GOT")).toHaveLength(1);
+    // …and the chat was never touched beyond that: Ada asked from the door, and was answered there.
+    expect(saidOf(world, qChat).at(-1)).toBe("ok: third words of Q");
+    expect(saidOf(world, door).filter((one) => one === "GOT")).toHaveLength(1);
   }, 20000);
 
   it("does not let a title reported while it answers rename the chat it answers as", async () => {
@@ -416,29 +437,32 @@ describe("what an agent's turn speaks for", () => {
     const titles = titled(model.runtime);
     model.hooks.title = () => titles.title("TITLE FROM ANOTHER AGENTS REQUEST");
     world = await World.start({ runtimes: registryOf(titles.runtime) });
-    const { bob, main } = await stage(world);
-    const q = await ledProject(world, bob.id, folder());
-    const qMain = await toMain(world, q.id, "first words of Q");
-    const before = summaryOf(world, qMain)?.name;
+    const { bob, door } = await stage(world);
+    // The door's session opens now, before Q's chat does: `titled` gives its frame to the
+    // session opened last, which the turns below are Bob's.
+    await say(world, door, "hello from the door");
+    const q = await configuredProject(world, bob.id, folder());
+    const qChat = await chatOf(world, q.id, bob.id, "first words of Q");
+    const before = summaryOf(world, qChat)?.name;
 
     const asking = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : what is the convention? TITLE TOKEN T1`,
     });
-    await world.settled(main, asking.replies[0]!.id, "done");
+    await world.settled(door, asking.replies[0]!.id, "done");
     await until(
-      () => saidOf(world, main).includes("GOT"),
+      () => saidOf(world, door).includes("GOT"),
       "Ada to be given the answer",
     );
-    expect(summaryOf(world, qMain)?.name).toBe(before);
+    expect(summaryOf(world, qChat)?.name).toBe(before);
 
     // In a turn of the chat's own, the same runtime's title is that chat's name.
-    await say(world, qMain, "TITLE and now?");
+    await say(world, qChat, "TITLE and now?");
     await until(
-      () => summaryOf(world, qMain)?.name !== before,
+      () => summaryOf(world, qChat)?.name !== before,
       "the chat to take its session's title",
     );
-    expect(summaryOf(world, qMain)?.name).toBe(
+    expect(summaryOf(world, qChat)?.name).toBe(
       "TITLE FROM ANOTHER AGENTS REQUEST",
     );
   }, 20000);
@@ -446,8 +470,8 @@ describe("what an agent's turn speaks for", () => {
   it("speaks for no chat in a project that has none, whatever chat the agent last worked in", async () => {
     const model = brain();
     world = await World.start({ runtimes: registryOf(model.runtime) });
-    const { bob, main } = await stage(world);
-    const q = await ledProject(world, bob.id, folder());
+    const { bob, door } = await stage(world);
+    const q = await configuredProject(world, bob.id, folder());
     const first = await topic(world, q.id, "An old topic");
     await say(world, first.id, "warm up");
     const second = await topic(world, q.id, "Another topic");
@@ -458,10 +482,10 @@ describe("what an agent's turn speaks for", () => {
     });
 
     const asking = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : what is open? TOOLS TOKEN S1`,
     });
-    await world.settled(main, asking.replies[0]!.id, "done");
+    await world.settled(door, asking.replies[0]!.id, "done");
     await until(
       () => model.heard.tools.some((one) => one.name === "answer_request"),
       "Bob's answering turn to have asked its tools",
@@ -479,7 +503,7 @@ describe("what an agent's turn speaks for", () => {
     expect(drafted?.refused).toBe(true);
     expect(drafted?.text).toContain("this project has no chat yet");
     await until(
-      () => saidOf(world, main).includes("GOT"),
+      () => saidOf(world, door).includes("GOT"),
       "Ada to be given the answer",
     );
     // Nothing was made for it in a topic that never asked for it.
@@ -496,7 +520,7 @@ describe("what an agent's turn speaks for", () => {
     world = await World.start({ runtimes: registryOf(flaky.runtime) });
     await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const p = await ledProject(world, bob.id, folder());
+    const p = await configuredProject(world, bob.id, folder());
     const a = await topic(world, p.id, "Topic A");
     const b = await topic(world, p.id, "Topic B");
     await say(world, a.id, "hello A");
@@ -543,20 +567,20 @@ describe("what an agent's turn speaks for", () => {
   it("answers a request with a task of the project answered for, and with no other", async () => {
     const model = brain();
     world = await World.start({ runtimes: registryOf(model.runtime) });
-    const { ada, bob, main } = await stage(world);
-    const q = await ledProject(world, bob.id, folder());
-    const qMain = await toMain(world, q.id, "first words of Q");
+    const { ada, bob, p, door } = await stage(world);
+    const q = await configuredProject(world, bob.id, folder());
+    const qChat = await chatOf(world, q.id, bob.id, "first words of Q");
     // Task #1 is Ada's, of another project.
     await world.call("tasks", "create", {
-      conversationId: main,
+      projectId: p.id,
       tasks: [{ title: "a task of P", assignee: ada.id }],
     });
 
     const asking = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob delegate ${q.name} : do this one TASK 1 TOKEN K1`,
     });
-    await world.settled(main, asking.replies[0]!.id, "done");
+    await world.settled(door, asking.replies[0]!.id, "done");
     await until(
       () => requests(world)[0]?.status === "failed",
       "the request to have ended",
@@ -568,51 +592,51 @@ describe("what an agent's turn speaks for", () => {
     expect(answer?.text).toContain("not a task of the project you answer for");
     // Nothing was made for it, and the one who asked is told that nothing came of it.
     expect(requests(world)[0]?.status).toBe("failed");
-    await until(() => saidOf(world, main).includes("GOT"), "Ada to be told");
+    await until(() => saidOf(world, door).includes("GOT"), "Ada to be told");
     expect(
-      world.timeline(qMain).filter((row) => row.kind === "task_draft"),
+      world.timeline(qChat).filter((row) => row.kind === "task_draft"),
     ).toHaveLength(0);
   }, 20000);
 
   it("does not hold the one who asked to a chain of answers that ended", async () => {
     const model = brain();
     world = await World.start({ runtimes: registryOf(model.runtime) });
-    const { bob, main } = await stage(world);
-    const q = await ledProject(world, bob.id, folder());
-    await toMain(world, q.id, "first words of Q");
+    const { bob, door } = await stage(world);
+    const q = await configuredProject(world, bob.id, folder());
+    await chatOf(world, q.id, bob.id, "first words of Q");
     // The answer's words say CHAINON: the turn that handles it asks once more (a link of depth 1).
     model.chain.agent = bob.name;
     model.chain.project = q.name;
 
     const first = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : start CHAINON TOKEN C1`,
     });
-    await world.settled(main, first.replies[0]!.id, "done");
+    await world.settled(door, first.replies[0]!.id, "done");
     // Both answers came back, each as a turn of Ada's own in the chat she asked from.
     const told = () =>
-      saidOf(world, main).filter((one) => one === "GOT").length;
+      saidOf(world, door).filter((one) => one === "GOT").length;
     await until(() => told() === 2, "both answers to be brought back");
-    await idle(world, main);
-    await say(world, main, "hello there");
-    await say(world, main, "and again");
+    await idle(world, door);
+    await say(world, door, "hello there");
+    await say(world, door, "and again");
 
     const fresh = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : a fresh question TOKEN C3`,
     });
-    await world.settled(main, fresh.replies[0]!.id, "done");
+    await world.settled(door, fresh.replies[0]!.id, "done");
     expect(
       model.heard.tools.filter((one) => one.name === "request_agent").at(-1),
     ).toMatchObject({ refused: false });
     expect(requests(world).at(-1)?.depth).toBe(0);
     await until(() => told() === 3, "the fresh answer to be brought back");
-    await idle(world, main);
+    await idle(world, door);
     const more = await world.send({
-      conversationId: main,
+      conversationId: door,
       text: `ASK Bob consult ${q.name} : one more ordinary question TOKEN C4`,
     });
-    await world.settled(main, more.replies[0]!.id, "done");
+    await world.settled(door, more.replies[0]!.id, "done");
     expect(
       model.heard.tools.filter((one) => one.name === "request_agent").at(-1),
     ).toMatchObject({ refused: false });
@@ -622,12 +646,12 @@ describe("what an agent's turn speaks for", () => {
   it("is not changed or deleted while it answers a request", async () => {
     const model = brain();
     world = await World.start({ runtimes: registryOf(model.runtime) });
-    const { ada, cal, main } = await stage(world);
+    const { ada, cal, p, door } = await stage(world);
     const asking = await world.send({
-      conversationId: main,
-      text: "ASK Cal consult : take your time SLOW",
+      conversationId: door,
+      text: `ASK Cal consult ${p.name} : take your time SLOW`,
     });
-    await world.settled(main, asking.replies[0]!.id, "done");
+    await world.settled(door, asking.replies[0]!.id, "done");
     await until(
       () => requests(world)[0]?.status === "working",
       "the request to be under way",
@@ -665,8 +689,8 @@ describe("a topic forked from a reply", () => {
       runtimes: registryOf(forkable(model.runtime)),
     });
     const bob = await world.agent("Bob");
-    const p = await ledProject(world, bob.id);
-    const main = await toMain(world, p.id, "hello P");
+    const p = await configuredProject(world, bob.id);
+    const main = await chatOf(world, p.id, bob.id, "hello P");
     const instance = world.host.product.sessions.contextOf(p.id, bob.id)!;
     await refused(
       world.call("sessions", "fork", { session: instance.id, name: "New" }),
@@ -712,54 +736,6 @@ describe("a topic forked from a reply", () => {
     );
   }, 20000);
 
-  it("has what is brought to it wait for the agent's turn elsewhere in the project", async () => {
-    const model = brain();
-    world = await World.start({
-      runtimes: registryOf(forkable(model.runtime)),
-    });
-    const bob = await world.agent("Bob");
-    const cal = await world.agent("Cal");
-    const p = await ledProject(world, bob.id, folder());
-    const main = await toMain(world, p.id, "hello P");
-    const r = await ledProject(world, cal.id, folder());
-    await toMain(world, r.id, "hello R");
-    const branch = (
-      await world.legacyTopic(p.id, "Branch", undefined, [bob.id], true)
-    ).id;
-
-    // From the branch, Bob asks Cal, whose answer takes its time.
-    const asking = await world.send({
-      conversationId: branch,
-      text: `ASK Cal consult ${r.name} : take your time SLOW`,
-    });
-    await world.settled(branch, asking.replies[0]!.id, "done");
-    await until(
-      () => requests(world)[0]?.status === "working",
-      "the request to be under way",
-    );
-    // Then Bob works in the project's main chat, and the answer comes while he does.
-    const holding = await world.send({ conversationId: main, text: "HOLD" });
-    await world.settled(main, holding.replies[0]!.id, "working");
-    await world.call("collaboration", "cancel", {
-      requestId: requests(world)[0]!.id,
-    });
-    await until(
-      () => world.timeline(branch).some((row) => row.status === "queued"),
-      "the answer to be waiting in the branch",
-    );
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    // It waits there, as a message in any chat of the project would: the agent is one.
-    expect(
-      model.heard.prompts.filter((one) => one.includes("[no answer from")),
-    ).toHaveLength(0);
-    await world.call("conversations", "stop", { conversationId: main });
-    await world.settled(main, holding.replies[0]!.id, "stopped");
-    await until(
-      () => saidOf(world, branch).includes("GOT"),
-      "the branch to be told",
-    );
-  }, 20000);
-
   it("has its words kept out of the context the project shares", async () => {
     const model = brain();
     world = await World.start({
@@ -773,23 +749,24 @@ describe("a topic forked from a reply", () => {
     const project = (
       await world.call<ProjectResults["create"]>("projects", "create", {
         path: a,
-        leaderAgentId: bob.id,
       })
     ).project;
+    await world.setRuntime(project.id, bob.id);
     await world.call("projects", "addDirectory", {
       projectId: project.id,
       path: b,
     });
     const p = world.projects().find((one) => one.id === project.id)!;
     const [, dirB] = (p.directories ?? []).map((one) => one.id);
-    await toMain(world, p.id, "ALPHA is the convention");
+    await chatOf(world, p.id, bob.id, "ALPHA is the convention");
     const branch = (
       await world.legacyTopic(p.id, "Branch", undefined, [bob.id], true)
     ).id;
     await say(world, branch, "FORKONLY words of the branch");
 
     // A topic that starts in the other directory gets another instance of the context, told what
-    // the context got to in the project's chats: the main chat's words, and not the branch's.
+    // the context got to in the project's chats: the agent's own chat's words, and not the
+    // branch's.
     const narrow = await topic(world, p.id, "Narrow", [dirB!]);
     await say(world, narrow.id, "BRAVO then");
     const prompt = model.heard.prompts.find((one) =>
@@ -849,7 +826,7 @@ describe("what the entry points refuse", () => {
     expect(door()).toBeNull();
   });
 
-  it("makes no main chat for a project with no Leader, and takes no message for a project put away", async () => {
+  it("refuses a chat that names no agent, and makes none for a project put away", async () => {
     world = await World.start({
       runtimes: registryOf(brain().runtime),
     });
@@ -858,34 +835,35 @@ describe("what the entry points refuse", () => {
       "create",
       { path: folder() },
     );
+    // The `main` field an older client named is not read: a chat of a project names an agent or
+    // is refused, and no chat is a project's entry anymore.
     await refused(
       world.call("conversations", "create", {
         projectId: project.id,
         main: true,
       }),
-      "leader_required",
+      "agent_required",
     );
     expect(
-      world
-        .conversations()
-        .filter((one) => one.projectId === project.id && one.isMain),
+      world.conversations().filter((one) => one.projectId === project.id),
     ).toHaveLength(0);
 
-    // A project with a Leader, put away: its main chat is not made for a message from the entry.
+    // A project with an agent, put away: no chat is opened for it.
     const ada = await world.agent("Ada");
-    const led = await ledProject(world, ada.id, folder());
+    const led = await configuredProject(world, ada.id, folder());
     await world.call("projects", "update", {
       projectId: led.id,
       archived: true,
     });
     await refused(
-      world.send({ projectId: led.id, main: true, text: "hello archived" }),
+      world.call("conversations", "openProjectChat", {
+        projectId: led.id,
+        agentId: ada.id,
+      }),
       "project_archived",
     );
     expect(
-      world
-        .conversations()
-        .filter((one) => one.projectId === led.id && one.isMain),
+      world.conversations().filter((one) => one.projectId === led.id),
     ).toHaveLength(0);
   });
 });

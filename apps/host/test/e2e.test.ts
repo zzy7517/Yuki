@@ -1219,10 +1219,7 @@ describe("a conversation", () => {
       const first = await world.agent("Ada");
       const second = await world.agent("Bob");
       const { project } = await world.project();
-      await world.call("projects", "setLeader", {
-        projectId: project.id,
-        agentId: first.id,
-      });
+      await world.setRuntime(project.id, first.id);
       const conversation = await world.legacyTopic(
         project.id,
         undefined,
@@ -1287,10 +1284,7 @@ describe("a conversation", () => {
       const ada = await world.agent("Ada");
       const bob = await world.agent("Bob");
       const { project } = await world.project();
-      await world.call("projects", "setLeader", {
-        projectId: project.id,
-        agentId: ada.id,
-      });
+      await world.setRuntime(project.id, ada.id);
       const conversation = await world.legacyTopic(
         project.id,
         undefined,
@@ -1369,11 +1363,16 @@ describe("a conversation", () => {
         data: { wokeBy: "mention" },
       });
 
-      // With no Leader at all, a message that names nobody is refused, and nothing is written or
-      // woken; one that names an agent still goes to that agent.
-      await world.call("projects", "setLeader", {
-        projectId: project.id,
-        agentId: null,
+      // With no configuration at all, a message that names nobody is refused, and nothing is
+      // written or woken; one that names an agent still goes to that agent. (Clearing it takes
+      // a global Leader: nulling the configuration follows the home Leader, and clearing the
+      // Leader leaves the following projects with none.)
+      await world.call("conversations", "ensureGlobalLeader", {
+        agentId: ada.id,
+      });
+      await world.setRuntime(project.id, null);
+      await world.call("conversations", "setGlobalLeader", {
+        conversationId: null,
       });
       expect(leaderOf()).toBeNull();
       const rows = world.timeline(conversation.id).length;
@@ -1410,10 +1409,7 @@ describe("a conversation", () => {
       const ada = await world.agent("Ada");
       const bob = await world.agent("Bob");
       const { project } = await world.project();
-      await world.call("projects", "setLeader", {
-        projectId: project.id,
-        agentId: ada.id,
-      });
+      await world.setRuntime(project.id, ada.id);
       const conversation = await world.legacyTopic(
         project.id,
         undefined,

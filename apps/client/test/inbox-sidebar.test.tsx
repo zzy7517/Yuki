@@ -49,7 +49,8 @@ test("with the rows in the sidebar the page asks which one to open, and a row op
 
 test("opening a task from the inbox reveals its chat under a collapsed project", async () => {
   const app = await window();
-  await app.press("label:site");
+  // The arrow alone folds a project; its name is a title, pressed for nothing.
+  await app.press("label:Fold site");
   expect(app.shows("text:Design review")).toBe(false);
   // There is one list: no chat-or-group tab is left to be switched for the chat's sake.
   expect(app.shows("label:Chats")).toBe(false);
@@ -59,7 +60,7 @@ test("opening a task from the inbox reveals its chat under a collapsed project",
   await app.waitFor("text:Design review");
   expect(app.shows("label:site")).toBe(true);
   expect(app.accessibility("label:Core team")?.selected).toBe(true);
-  await app.press("label:site");
+  await app.press("label:Fold site");
   expect(app.shows("label:Core team")).toBe(false);
   await app.press("label:#481 Row 2");
   await app.waitFor("label:Core team");

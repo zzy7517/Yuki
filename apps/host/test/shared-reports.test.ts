@@ -131,7 +131,7 @@ async function reported(world: World, id: string): Promise<void> {
   );
 }
 
-/** A project led by Ada on a repository of its own; Cal and Dee workers; Bob leads a second project on it. */
+/** A project configured to Ada on a repository of its own; Cal and Dee workers; Bob works in a second project on it. */
 async function stage(world: World, dataDir: string): Promise<Staged> {
   const ada = (await world.agent("Ada")).id;
   const bob = (await world.agent("Bob")).id;
@@ -142,17 +142,12 @@ async function stage(world: World, dataDir: string): Promise<Staged> {
   const { project } = await world.call<{ project: ProjectView }>(
     "projects",
     "create",
-    {
-      path: repo,
-      leaderAgentId: ada,
-    },
+    { path: repo },
   );
-  const sent = await world.send({
-    projectId: project.id,
-    main: true,
-    text: "hello",
-  });
-  const main = sent.message.conversationId;
+  await world.setRuntime(project.id, ada);
+  const main = (await world.workerChat(project.id, ada)).id;
+  const sent = await world.send({ conversationId: main, text: "hello" });
+  await world.settled(main, sent.replies.at(-1)!.id, "done");
   const work = await topic(world, project.id, "Work");
   const free = (await world.freeChat("Grace")).conversation.id;
   for (const id of [main, work])
@@ -237,12 +232,13 @@ describe("what a project shares of its agents' task reports", () => {
     await sharing(world, project.id, true);
     expect(await askIn(world, main, "RAW")).not.toContain(HEADER);
 
-    // A report after: told to Ada, in front of her words, as reference.
+    // A report after: told to Ada, in front of her words, as reference. (In a direct chat the
+    // digest is the very front of the turn: no carried context or location comes before it.)
     const second = await make(cal, "R2 fixed the flaky test");
     await done(second.id);
     const told = await askIn(world, main, "RAW");
     const at = told.indexOf(HEADER);
-    expect(at).toBeGreaterThan(0);
+    expect(at).toBeGreaterThanOrEqual(0);
     expect(at).toBeLessThan(told.lastIndexOf("RAW"));
     const digest = told.slice(at);
     expect(digest).toContain(
@@ -459,11 +455,9 @@ describe("what a project shares of its agents' task reports", () => {
     const { project: other } = await world.call<{ project: ProjectView }>(
       "projects",
       "createEmpty",
-      {
-        name: "Q",
-        leaderAgentId: bob,
-      },
+      { name: "Q" },
     );
+    await world.setRuntime(other.id, bob);
     await world.call("projects", "addDirectory", {
       projectId: other.id,
       path: join(dataDir, "repo"),

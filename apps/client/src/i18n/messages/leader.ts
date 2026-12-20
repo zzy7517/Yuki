@@ -27,29 +27,10 @@ export const leaderMessages = {
     "这条历史对话仅供查阅。打开项目或选择智能体即可继续交流。",
   ],
   projectAgent: ["Agent", "智能体"],
-  leaderCoordinates: [
-    "Leader coordinates on {{leader}}. Select a Worker on {{project}} for project files.",
-    "Leader 在 {{leader}} 上协调，请选用 {{project}} 上的 Worker 操作项目文件。",
-  ],
-  homeLeaderNeeded: [
-    "Choose the Leader on the home page to start a project chat.",
-    "在首页选择 Leader 后，即可在项目内对话。",
-  ],
-  projectLeaderNeeded: [
-    "Choose a Leader to start this chat.",
-    "选择一位 Leader 后即可开始对话。",
-  ],
   projectChatWith: ["{{project}} · {{name}}", "{{project}} · {{name}}"],
   projectNoChats: ["No conversations yet", "还没有对话"],
   leaderUnset: ["No Leader yet", "待指定 Leader"],
   leaderPick: ["Leader", "Leader"],
-  leaderPickHint: [
-    "Choose an agent on this machine to receive messages by default.",
-    "从项目所在机器上选择智能体。未指定收件人时，消息默认发给 Leader。",
-  ],
-  leaderChange: ["Change Leader…", "更换 Leader…"],
-  leaderChanged: ["{{name}} is the Leader now", "Leader 现在是 {{name}}"],
-  leaderChangeFailed: ["The Leader was not changed", "Leader 没有改成"],
   leaderNoneOnMachine: [
     "No agent on {{machine}} yet",
     "{{machine}} 上还没有智能体",
@@ -89,26 +70,21 @@ export const leaderMessages = {
   leaderPickSearch: ["Search agents", "搜索智能体"],
   leaderNewAgent: ["New agent…", "新建智能体…"],
   leaderRequiredTitle: [
-    "This project has no Leader yet",
-    "这个项目还没有 Leader",
-  ],
-  leaderRequiredBody: [
-    "Choose a default recipient here or @mention an agent in your message.",
-    "请选择默认收件人，或在消息中用 @ 指定智能体。",
-  ],
-  leaderChoose: ["Choose Leader", "选择 Leader"],
-  leaderProjectWide: [
-    "The project's chats share one Leader. Change it in the project's settings.",
-    "这个项目的聊天共用一个 Leader，在项目设置里更换。",
-  ],
-  upgradeForLeader: [
-    "Update the host to choose a Leader and open the project's main chat.",
-    "更新主机后才能指定 Leader、进项目的主聊天。",
+    "This project has no configured agent yet",
+    "这个项目还没有配置智能体",
   ],
 
   /* ------------------------------------------------------------ the main chat */
   mainChat: ["Main chat", "主聊天"],
-  openMainChat: ["Open main chat", "打开主聊天"],
+  leaderProjectWide: [
+    "A project's chat is the agent it is with. Open that agent's own chat instead.",
+    "项目聊天属于它在的那位智能体。请打开那位智能体自己的聊天。",
+  ],
+  projectRuntime: ["Runtime", "运行配置"],
+  projectAgentInSettings: [
+    "Changed in the project's settings",
+    "在项目设置里更换",
+  ],
   manageProject: ["Project settings…", "项目设置…"],
   chatFoldProject: ["Fold {{project}}", "收起「{{project}}」"],
   chatExpandProject: ["Expand {{project}}", "展开「{{project}}」"],
@@ -190,8 +166,8 @@ export const leaderMessages = {
     "「{{name}}」在这个项目里不能再被点名了。用 @ 重新选一个。",
   ],
   agentIsLeader: [
-    "This agent is still the Leader of {{projects}}. Give those projects another Leader first.",
-    "这个智能体还是 {{projects}} 的 Leader。先给这些项目改派 Leader。",
+    "This agent is still the runtime of {{projects}}. Choose another one for them first.",
+    "这个智能体还是 {{projects}} 的运行配置。先给这些项目换一个。",
   ],
 
   /* ------------------------------------------------------- the context's scope */

@@ -431,14 +431,21 @@ describe("a direct chat", () => {
     const world = await World.start({ runtimes: registryOf(runtime) });
     try {
       await world.follow("inbox");
-      const { conversation } = await world.chat();
+      // The door is the one restricted seat now: its session keeps the question tool, and
+      // asks the person through the host with it.
+      const ada = await world.agent("Ada");
+      const { globalLeader } = await world.call<
+        ConversationResults["ensureGlobalLeader"]
+      >("conversations", "ensureGlobalLeader", { agentId: ada.id });
+      const conversationId = globalLeader.conversationId;
+      world.client.wire.subscribe(`conversations.${conversationId}`);
       const sent = await world.send({
-        conversationId: conversation.id,
+        conversationId,
         text: "look at this",
       });
       const reply = sent.replies[0]!;
       const waiting = await world.settled(
-        conversation.id,
+        conversationId,
         reply.id,
         "waiting_for_input",
       );
@@ -454,7 +461,7 @@ describe("a direct chat", () => {
       expect(listed.some((item) => item.replyId === reply.id)).toBe(true);
 
       await world.call("conversations", "answerAsk", {
-        conversationId: conversation.id,
+        conversationId,
         messageId: reply.id,
         requestId: "q-1",
         answer: {
@@ -462,7 +469,7 @@ describe("a direct chat", () => {
           answers: { "Ship it?": { selected: ["Yes"] } },
         },
       });
-      const done = await world.settled(conversation.id, reply.id, "done");
+      const done = await world.settled(conversationId, reply.id, "done");
       expect(done.text).toContain("heard");
       expect(done.data.ask).toBeUndefined();
       expect(heard).toEqual({
@@ -854,8 +861,9 @@ describe("a direct chat", () => {
         undefined,
         [agent.id, bob.id],
       );
-      // Bob took part in this chat too, and a slash command still goes to the project's Leader:
-      // it is Ada's commands, not nobody's.
+      // Bob took part in this chat too, and a slash command in a historical topic goes to the
+      // project's configured agent: it is Ada's commands, not nobody's.
+      await world.setRuntime(project.project.id, agent.id);
       const shared = await world.call<{ commands: { name: string }[] }>(
         "conversations",
         "commands",

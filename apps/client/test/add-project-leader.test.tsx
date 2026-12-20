@@ -1,12 +1,10 @@
 import { expect, open, test } from "nsh/test";
 
-// Every way of making a project picks its Leader on the Leader version's host ("leader" in the
-// fixture's address): the quick add, a folder browsed to, several repositories imported at once,
-// a clone, a new repository, an empty project, and each of these on an SSH host. The field opens
-// on the last Leader chosen on this device, else the first agent on the project's machine by
-// name; where the machine has none it says so and offers the agent creator, and nothing can be
-// made until a Leader is picked. On an older host there is no such field, and nothing extra is
-// sent.
+// Every way of making a project makes it with no Leader of its own (the product keeps only the
+// global one): no field or form offers one, nothing of one is sent with the call, and a machine
+// with no agent on it is no obstacle. The quick add, a folder browsed to, several repositories
+// imported at once, a clone, a new repository, an empty project, and each of these on an SSH
+// host. On an older host the same: no field, and nothing extra sent.
 
 const fixture = "./fixtures/add-project.tsx";
 
@@ -18,10 +16,6 @@ const calls = (app: App, name: string) =>
     .filter((line) => line.startsWith(`${name} `))
     .map((line) => JSON.parse(line.slice(name.length + 1)));
 const args = (app: App, name: string) => calls(app, name).at(-1);
-/** Whether the Leader field reads `name`. */
-const leaderIs = (app: App, name: string) =>
-  app.shows(`id:leader-field >> text:${name}`);
-
 async function page(address = "leader-opie") {
   const app = await open(fixture, {
     width: 1440,
@@ -60,22 +54,14 @@ async function startOnLab(address?: string) {
   return app;
 }
 
-test("a folder added as it is names its Leader: the field opens on the first agent of the project's machine, and the call carries it", async () => {
+test("a folder added as it is: no Leader is picked or sent", async () => {
   const app = await browse();
-  // Two agents run on this computer, Ada and Opie: Ada is first by name.
-  expect(app.shows("id:leader-field")).toBe(true);
-  expect(leaderIs(app, "Ada")).toBe(true);
-  expect(app.texts()).toContain(
+  // No field, no form, nothing of a Leader anywhere in the dialog.
+  expect(app.shows("id:leader-field")).toBe(false);
+  expect(app.shows("label:Leader")).toBe(false);
+  expect(app.texts()).not.toContain(
     "Choose an agent on this machine to receive messages by default.",
   );
-  // The picker offers the agents of this computer alone.
-  await app.press("label:Leader");
-  await app.waitFor("role:option[Ada]");
-  expect(app.shows("role:option[Opie]")).toBe(true);
-  expect(app.shows("role:option[LabClaude]")).toBe(false);
-  expect(app.shows("role:option[NasCodex]")).toBe(false);
-  await app.keyboard.press("escape");
-
   await enter(app, "work");
   await enter(app, "monorepo");
   await app.press("label:Select folder");
@@ -83,73 +69,20 @@ test("a folder added as it is names its Leader: the field opens on the first age
   await app.press("label:Import separately");
   await app.waitUntil(() => calls(app, "projects.add").length === 3);
   for (const call of calls(app, "projects.add"))
-    expect(call.leaderAgentId).toBe("a-ada");
+    expect("leaderAgentId" in call).toBe(false);
 });
 
-test("the Leader this device remembers is the one a form opens with, even when the device says so after the form opened", async () => {
-  // Opie was chosen last on this device. The device's memory answers in its own time: the form
-  // may well have opened on the first agent by name (Ada) before it does, and then changes.
-  const app = await open(fixture, {
-    width: 1440,
-    height: 1000,
-    locale: "en-US",
-    urlScheme: "eta://fixture/leader-opie",
-    storage: { "yuki.last-leader.v1": "a-op" },
-  });
-  await app.press("label:Add a project");
-  await app.press("label:Browse folder…");
-  await app.waitFor("label:projects");
-  await app.waitUntil(() => leaderIs(app, "Opie"));
-  expect(app.shows("id:leader-field")).toBe(true);
-  // And it stays: the automatic pick does not take its place back.
-  await app.wait(600);
-  expect(leaderIs(app, "Opie")).toBe(true);
-  await enter(app, "work");
-  await enter(app, "monorepo");
-  await app.press("label:Select folder");
-  await app.waitFor("text:Import repositories from folder");
-  await app.press("label:Import separately");
-  await app.waitUntil(() => calls(app, "projects.add").length === 3);
-  for (const call of calls(app, "projects.add"))
-    expect(call.leaderAgentId).toBe("a-op");
-});
-
-test("a Leader chosen for one project is the one the next opens with", async () => {
-  const app = await browse();
-  await app.press("label:Leader");
-  await app.waitFor("role:option[Opie]");
-  await app.press("role:option[Opie]");
-  expect(leaderIs(app, "Opie")).toBe(true);
-  await enter(app, "work");
-  await enter(app, "monorepo");
-  await app.press("label:Select folder");
-  await app.waitFor("text:Import repositories from folder");
-  await app.press("label:Import separately");
-  await app.waitUntil(() => calls(app, "projects.add").length === 3);
-  for (const call of calls(app, "projects.add"))
-    expect(call.leaderAgentId).toBe("a-op");
-  await app.waitUntil(
-    () => !app.shows("label:Import repositories from folder"),
-  );
-  // The next project, made another way, opens on Opie.
-  await app.press("label:Add project");
-  await app.press("label:Clone from URL…");
-  await app.waitFor("label:Git URL");
-  expect(leaderIs(app, "Opie")).toBe(true);
-});
-
-test("a clone and a new repository are made with the Leader the start shows", async () => {
+test("a clone and a new repository are made with no Leader in the call", async () => {
   const clone = await page();
   await clone.press("label:Add project");
   await clone.press("label:Clone from URL…");
   await clone.waitFor("label:Git URL");
-  expect(leaderIs(clone, "Ada")).toBe(true);
+  expect(clone.shows("id:leader-field")).toBe(false);
   await clone.type("label:Git URL", "https://example.com/user/repo.git");
   await clone.press("label:Clone repository");
   await clone.waitUntil(() => calls(clone, "projects.add").length === 1);
   expect(calls(clone, "projects.add")[0]).toEqual({
     path: "/home/dev/clones/repo",
-    leaderAgentId: "a-ada",
   });
 
   const create = await page();
@@ -157,6 +90,7 @@ test("a clone and a new repository are made with the Leader the start shows", as
   await create.waitFor("text:Add a project");
   await create.press("label:Create new project…");
   await create.waitFor("label:Name");
+  expect(create.shows("id:leader-field")).toBe(false);
   await create.type("label:Name", "my-app");
   await create.waitUntil(() =>
     create.texts().includes("Git repository in ~/clones/my-app"),
@@ -169,35 +103,24 @@ test("a clone and a new repository are made with the Leader the start shows", as
   expect(calls(create, "projects.createFresh")[0]).toEqual({
     parent: "/home/dev/clones",
     name: "my-app",
-    leaderAgentId: "a-ada",
   });
 });
 
-test("an empty project has a Leader to pick too, in its own small dialog", async () => {
+test("an empty project is made with no Leader to pick", async () => {
   const app = await page();
   await app.press("label:Add project");
   await app.press("label:Create empty project");
   await app.waitFor("label:Name");
-  expect(app.shows("id:leader-field")).toBe(true);
-  await app.press("label:Leader");
-  await app.waitFor("role:option[Opie]");
-  await app.press("role:option[Opie]");
+  expect(app.shows("id:leader-field")).toBe(false);
   await app.type("label:Name", "notes");
   await app.press("label:Create");
   await app.waitUntil(() => calls(app, "projects.createEmpty").length === 1);
-  expect(calls(app, "projects.createEmpty")[0]).toMatchObject({
-    name: "notes",
-    leaderAgentId: "a-op",
-  });
+  expect(calls(app, "projects.createEmpty")[0]).toEqual({ name: "notes" });
 });
 
-test("on an SSH host the Leader is one of that machine's agents", async () => {
+test("on an SSH host the project is made with no Leader in the call", async () => {
   const app = await startOnLab();
-  expect(leaderIs(app, "LabClaude")).toBe(true);
-  await app.press("label:Leader");
-  await app.waitFor("role:option[LabClaude]");
-  expect(app.shows("role:option[Ada]")).toBe(false);
-  await app.keyboard.press("escape");
+  expect(app.shows("id:leader-field")).toBe(false);
   await app.press("label:Browse folder…");
   await app.waitFor("label:proj");
   await enter(app, "proj");
@@ -207,21 +130,26 @@ test("on an SSH host the Leader is one of that machine's agents", async () => {
   expect(calls(app, "projects.add")[0]).toEqual({
     path: "/home/lab/proj/x",
     machineId: "m-lab",
-    leaderAgentId: "a-lab",
   });
 });
 
-test("where the machine has no agent, the field says so and offers the agent creator, and no way goes on", async () => {
+test("where the machine has no agent, the ways are open and the project is made the same", async () => {
   const app = await startOnLab("leader-lab-bare");
-  expect(leaderIs(app, "No Leader yet")).toBe(true);
-  await app.press("label:Leader");
-  await app.waitFor("text:No agent on lab yet");
-  await app.press("label:New agent…");
-  await app.waitFor("text:creator:m-lab");
-  // Nothing can be made until a Leader is picked.
-  expect(app.enabled("label:Browse folder…")).toBe(false);
-  expect(app.enabled("label:Clone from URL…")).toBe(false);
-  expect(app.enabled("label:Create new project…")).toBe(false);
+  expect(app.shows("id:leader-field")).toBe(false);
+  // Nothing waits for an agent: every way is open.
+  expect(app.enabled("label:Browse folder…")).toBe(true);
+  expect(app.enabled("label:Clone from URL…")).toBe(true);
+  expect(app.enabled("label:Create new project…")).toBe(true);
+  await app.press("label:Browse folder…");
+  await app.waitFor("label:proj");
+  await enter(app, "proj");
+  await enter(app, "x");
+  await app.press("label:Select folder");
+  await app.waitUntil(() => calls(app, "projects.add").length === 1);
+  expect(calls(app, "projects.add")[0]).toEqual({
+    path: "/home/lab/proj/x",
+    machineId: "m-lab",
+  });
 });
 
 test("on an older host there is no Leader to pick, and nothing of one is sent", async () => {

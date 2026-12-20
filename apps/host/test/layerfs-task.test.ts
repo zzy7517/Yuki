@@ -63,8 +63,9 @@ it.each(["settings", "project"])(
     const { project } = await world.call<ProjectResults["create"]>(
       "projects",
       "create",
-      { path, leaderAgentId: agent.id },
+      { path },
     );
+    await world.setRuntime(project.id, agent.id);
     const machine = project.machineId;
     if (entry === "settings") {
       const { globalLeader } = await world.call<

@@ -261,12 +261,9 @@ describe("a reply that could not run", () => {
       expect(
         invited.conversation.participants.map((member) => member.agentId),
       ).toEqual([ada.id, bob.id]);
-      // The Leadership changes hands, and nobody is stopped or rebuilt for it: what was accepted
-      // stays with who it was given to.
-      await world.call("projects", "setLeader", {
-        projectId: project.id,
-        agentId: bob.id,
-      });
+      // The configuration changes hands, and nobody is stopped or rebuilt for it: what was
+      // accepted stays with who it was given to.
+      await world.setRuntime(project.id, bob.id);
       expect(
         world.conversations().find((one) => one.id === conversation.id)
           ?.stewardId,
@@ -300,11 +297,16 @@ describe("a reply that could not run", () => {
         conversationId: conversation.id,
       });
       await world.settled(conversation.id, toBob.replies[0]!.id, "stopped");
-      // No Leader at all: a message that names nobody wakes nobody — refused whole, nothing
-      // written — and says why.
-      await world.call("projects", "setLeader", {
-        projectId: project.id,
-        agentId: null,
+      // No configuration at all: a message that names nobody wakes nobody — refused whole,
+      // nothing written — and says why. (Clearing it takes a global Leader: nulling the
+      // configuration follows the home Leader again, and clearing the Leader leaves the
+      // following projects with none.)
+      await world.call("conversations", "ensureGlobalLeader", {
+        agentId: ada.id,
+      });
+      await world.setRuntime(project.id, null);
+      await world.call("conversations", "setGlobalLeader", {
+        conversationId: null,
       });
       const rows = world.timeline(conversation.id).length;
       await refused(
@@ -631,12 +633,9 @@ describe("the runtime's side of a conversation", () => {
       const after = await world.session(conversation.id, agent.id);
       expect(after).toBe(before);
 
-      // A former Leader still owns its history and sessions.
+      // An agent keeps its history and sessions: it is in use while any of it stands, whatever
+      // the project is configured to.
       const solo = await world.conversation(agent.homeProjectId, [agent.id]);
-      await world.call("projects", "setLeader", {
-        projectId: conversation.projectId,
-        agentId: null,
-      });
       await refused(
         world.call("agents", "delete", { agentId: agent.id }),
         "agent_in_use",
