@@ -2,10 +2,12 @@
  * The inbox: one row per task (a draft is a row of its own), kept on the host.
  *
  * A person's own actions never open a row. Several things happening to one task fold into the
- * row, which shows the latest. Snooze hides it and holds the count; a failed run or a new
- * question brings it back early. Accepting, cancelling, or archiving the task archives the row,
- * and so does a failed run once the task is in review or done. A later event opens a new unread
- * row. Nothing is deleted.
+ * row, which shows the latest event. The row's title, number and status follow the task as it
+ * is now, even when that change is not a new event: starting a run, renaming, or continuing
+ * after review. That refresh does not mark the row unread, move it, or wake a snooze. Snooze
+ * hides it and holds the count; a failed run or a new question brings it back early. Accepting,
+ * cancelling, or archiving the task archives the row, and so does a failed run once the task is
+ * in review or done. A later event opens a new unread row. Nothing is deleted.
  */
 import type { InboxItemKind, InboxItemView } from "@eta/client-contracts";
 import { statusEntry } from "@eta/client-contracts";
@@ -302,12 +304,17 @@ export class TaskInbox {
   }
 
   /**
-   * Fold one event into the task's row. The same event twice changes nothing. While the row is
-   * snoozed, a failure or a new question brings it back; anything else only adds to the count.
+   * Fold one event into the task's row. The same event twice is not a new notification: the
+   * row keeps its unread mark, place and snooze, and only the task's current title, number and
+   * status are brought up to date. While the row is snoozed, a failure or a new question brings
+   * it back; anything else only adds to the count.
    */
   note(note: InboxNote, now = this.#now()): void {
     const current = this.#row(note.id);
-    if (current && current.source_id === note.sourceId) return;
+    if (current && current.source_id === note.sourceId) {
+      this.#refreshFacts(note);
+      return;
+    }
     if (
       current &&
       current.archived === 0 &&
@@ -357,6 +364,14 @@ export class TaskInbox {
       return;
     }
     const row = this.#row(task.id);
+    if (row)
+      this.#refreshFacts({
+        id: task.id,
+        title: task.title,
+        number: task.number,
+        status: task.status,
+        conversationId: task.conversationId,
+      });
     if (
       row &&
       row.archived === 0 &&
@@ -558,6 +573,39 @@ export class TaskInbox {
       "SELECT * FROM inbox_item WHERE id = ?",
       id,
     );
+  }
+
+  /**
+   * Write the task's current title, number and status onto an existing row. The event, unread
+   * mark, sort time and snooze stay as they are.
+   */
+  #refreshFacts(facts: {
+    id: string;
+    title: string;
+    number: number | null;
+    status: string | null;
+    conversationId: string | null;
+  }): void {
+    const row = this.#row(facts.id);
+    if (!row) return;
+    if (
+      row.title === facts.title &&
+      row.number === facts.number &&
+      row.status === facts.status &&
+      row.conversation_id === facts.conversationId
+    )
+      return;
+    this.#store.run(
+      `UPDATE inbox_item
+          SET title = ?, number = ?, status = ?, conversation_id = ?
+        WHERE id = ?`,
+      facts.title,
+      facts.number,
+      facts.status,
+      facts.conversationId,
+      facts.id,
+    );
+    this.#changed();
   }
 
   #write(

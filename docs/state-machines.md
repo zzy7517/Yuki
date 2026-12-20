@@ -231,28 +231,29 @@ type RunEnd = {status:"completed"} | {status:"aborted"} | {status:"failed"; …}
 
 | 状态       | 条件                                | 位置               |
 | ---------- | ----------------------------------- | ------------------ |
-| `open`     | `archived=0`，没有未来时间的 snooze | tasks/inbox.ts:604 |
-| `snoozed`  | `archived=0`，`snooze_until > now`  | inbox.ts:529       |
-| `archived` | `archived=1`，snooze 被清           | inbox.ts:478       |
+| `open`     | `archived=0`，没有未来时间的 snooze | tasks/inbox.ts:611 |
+| `snoozed`  | `archived=0`，`snooze_until > now`  | inbox.ts:520       |
+| `archived` | `archived=1`，snooze 被清           | inbox.ts:464       |
 
 旁路字段：`unread`、`held`（睡着期间折进来的事件数）、`woke`、问题状态 `pending|answered|canceled`（`packages/client-contracts/src/inbox.ts:19`）。
 
 ### 事件与转移（摘要）
 
-| 从           | 事件                       | 守卫            | 到                    | 代码                     |
-| ------------ | -------------------------- | --------------- | --------------------- | ------------------------ |
-| 任意非归档   | 新事件                     | 事件 id 变了    | open/unread           | inbox.ts:329-361         |
-| 归档         | 新事件                     | —               | **回到** open/unread  | inbox.ts:361             |
-| snoozed      | `failed`/`question` 类事件 | —               | 立刻浮出，snooze 清空 | inbox.ts:339             |
-| snoozed      | 其它事件                   | —               | 仍 snoozed，`held+1`  | inbox.ts:351             |
-| snoozed      | 30 s 时钟                  | 到点            | 浮出，`woke='due'`    | inbox.ts:265-277         |
-| open         | `markRead`                 | 未归档未 snooze | open/read             | inbox.ts:435             |
-| open         | `snooze`                   | 未来时间        | snoozed               | inbox.ts:529             |
-| 任意         | `archive*`                 | 未归档          | archived，snooze 清空 | inbox.ts:474-523         |
-| archived     | `unarchive`                | —               | open（读标记保留）    | inbox.ts:490             |
-| pending 问题 | `answer`                   | 仍 pending      | answered / canceled   | questions.ts:328/383/419 |
+| 从           | 事件                       | 守卫            | 到                                                       | 代码                          |
+| ------------ | -------------------------- | --------------- | -------------------------------------------------------- | ----------------------------- |
+| 任意非归档   | 新事件                     | 事件 id 变了    | open/unread                                              | inbox.ts:312-353              |
+| 任意         | 任务改名或改状态，事件未变 | 同一 source     | 原状态；只更新 title/number/status，不改未读、排序、延后 | `inbox.ts` 的 `#refreshFacts` |
+| 归档         | 新事件                     | —               | **回到** open/unread                                     | inbox.ts:345                  |
+| snoozed      | `failed`/`question` 类事件 | —               | 立刻浮出，snooze 清空                                    | inbox.ts:323                  |
+| snoozed      | 其它事件                   | —               | 仍 snoozed，`held+1`                                     | inbox.ts:335                  |
+| snoozed      | 30 s 时钟                  | 到点            | 浮出，`woke='due'`                                       | inbox.ts:240-255              |
+| open         | `markRead`                 | 未归档未 snooze | open/read                                                | inbox.ts:419                  |
+| open         | `snooze`                   | 未来时间        | snoozed                                                  | inbox.ts:520                  |
+| 任意         | `archive*`                 | 未归档          | archived，snooze 清空                                    | inbox.ts:464-518              |
+| archived     | `unarchive`                | —               | open（读标记保留）                                       | inbox.ts:480                  |
+| pending 问题 | `answer`                   | 仍 pending      | answered / canceled                                      | questions.ts:328/383/419      |
 
-**未读数**两处各算一次，规则相同：`archived=0 ∧ unread=1 ∧ (snooze_until IS NULL OR ≤ now)`（主机 inbox.ts:277；客户端 `inbox-trail.ts:56`、`inbox/order.ts:36`）。
+**未读数**两处各算一次，规则相同：`archived=0 ∧ unread=1 ∧ (snooze_until IS NULL OR ≤ now)`（主机 inbox.ts:258；客户端 `inbox-trail.ts:56`、`inbox/order.ts:36`）。
 
 ### 门
 
@@ -518,11 +519,11 @@ disabled | connecting | connected | needs_reauth | error | target_unavailable
 
 | TLA+ 动作                                          | 代码                                   |
 | -------------------------------------------------- | -------------------------------------- |
-| `FreshNote` / `FreshNoteOnArchived`                | `note` 329-361、`sync` 370-381         |
-| `NoteUrgentWhileSnoozed` / `NoteQuietWhileSnoozed` | 339 / 351                              |
-| `MarkRead` / `MarkAllRead`                         | 435-437 / 458                          |
-| `Snooze` / `Wake` / `WakeDueClock`                 | 529 / 553 / 265-277                    |
-| `Archive` / `Unarchive`                            | 474-523 / 490                          |
+| `FreshNote` / `FreshNoteOnArchived`                | `note` 312-353、`sync` 356-382         |
+| `NoteUrgentWhileSnoozed` / `NoteQuietWhileSnoozed` | 323 / 335                              |
+| `MarkRead` / `MarkAllRead`                         | 419-431 / 443                          |
+| `Snooze` / `Wake` / `WakeDueClock`                 | 520 / 542 / 240-255                    |
+| `Archive` / `Unarchive`                            | 464-518 / 480                          |
 | `Asked` / `Answered` / `CancelQuestion`            | `questions.ts:277` / `328,383` / `419` |
 
 ### `WorktreeCleanup.tla` → `tasks/cleanup.ts` + `packages/reposcan/src/cleanup.ts`

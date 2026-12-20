@@ -87,9 +87,12 @@ export interface InboxItemView {
   held: number;
   /** `due` once a snooze has run out, so the row can say so. */
   woke: "due" | null;
+  /** The task's current title, or the draft's. */
   title: string;
+  /** The task's current number; null on a draft. */
   number: number | null;
   detail: string;
+  /** The task's current status; null on a draft. Not the status at the last event. */
   status: string | null;
   /** The agent whose action the row is about (it may have been deleted since); null when the
    * action was not an agent's, and on a host from before it was sent. */
