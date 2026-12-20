@@ -3,7 +3,7 @@
 取材自 multica（`packages/views/projects/*`、`packages/views/layout/collection-*`、
 `packages/core/projects/config.ts`、`packages/ui/styles/tokens.css` 与 `docs/theming.md`）的
 **设计**，不是代码：它是 Multica License，一行都没取。这里记的是 Yuki 自己的实现落在哪里，
-以及哪些地方故意和它不一样。许可与「借了什么」的正式记录在 [VENDORED.md](../VENDORED.md)。
+以及哪些地方故意和它不一样。项目致谢见 [README 的「许可与致谢」](../README.md#许可与致谢)。
 
 ## 视觉层（`components/tokens.ts`、`components/theme.ts`）
 
