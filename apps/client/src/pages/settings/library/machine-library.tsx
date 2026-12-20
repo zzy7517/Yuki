@@ -1,12 +1,22 @@
 import type { MachineView } from "@eta/client-contracts";
 import { computed, signal, View } from "nsh";
-import { Button, grow, Header, Label, type Layout } from "../../../components";
+import {
+  Button,
+  grow,
+  Header,
+  Icon,
+  Label,
+  type Layout,
+  SmoothScroll,
+} from "../../../components";
 import { ListSkeleton } from "../../../components/loading-skeleton";
-import { space } from "../../../components/tokens";
+import { icon, space, weight } from "../../../components/tokens";
 import { uiText, useText } from "../../../i18n";
 import { Host, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
-import { SettingsHostPicker } from "../host-picker";
+import { ListRow } from "../../../ui/list-row";
+import { StatusLine } from "../section";
+import { SettingsHostPicker, useSettingsHostStatus } from "../host-picker";
 import { McpSettings } from "../mcp/server-list";
 import { SkillSettings } from "../skills/skill-list";
 import type { useSettingsOverview } from "../overview";
@@ -38,17 +48,7 @@ export function MachineLibrary(props: Props) {
               title={title()}
               onBack={props.layout === "phone" ? props.onBack : undefined}
             />
-            <View style={{ gap: space[8], padding: space[16] }}>
-              <Label>{uiText("sshHostLabel")}</Label>
-              <Each of={props.scope.choices()} key={(machine) => machine.id}>
-                {(machine) => (
-                  <Button
-                    label={machine().name}
-                    onPress={() => props.scope.select(machine().id)}
-                  />
-                )}
-              </Each>
-            </View>
+            <HostChoices scope={props.scope} />
           </View>
         }
       >
@@ -68,6 +68,45 @@ export function MachineLibrary(props: Props) {
     </If>
   );
 }
+
+const hostListWidth = 480;
+
+function HostChoices(props: Pick<Props, "scope">) {
+  const hostStatus = useSettingsHostStatus();
+  return (
+    <SmoothScroll style={grow} contentStyle={{ padding: space[16] }}>
+      <View style={{ maxWidth: hostListWidth }}>
+        <Label
+          tone="mutedInk"
+          variant="small"
+          weight={weight.medium}
+          style={{ paddingHorizontal: space[8], paddingBottom: space[4] }}
+        >
+          {uiText("settingsChooseHost")}
+        </Label>
+        <Each of={props.scope.choices()} key={(machine) => machine.id}>
+          {(machine) => (
+            <ListRow
+              title={machine().name}
+              leading={
+                <Icon
+                  name={machine().kind === "primary" ? "monitor" : "hardDrives"}
+                  size={icon.md}
+                  tone="mutedInk"
+                />
+              }
+              trailing={<StatusLine status={hostStatus(machine())} />}
+              chevron
+              style={{ minHeight: space[48], paddingHorizontal: space[8] }}
+              onPress={() => props.scope.select(machine().id)}
+            />
+          )}
+        </Each>
+      </View>
+    </SmoothScroll>
+  );
+}
+
 function Pages(props: Props & { machine?: MachineView }) {
   const host = useHost();
   const picker = () =>

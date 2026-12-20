@@ -274,6 +274,7 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
   const fonts = signal({ interface: "", mono: "" });
   function Fixture() {
     const variant = UrlScheme.url()?.split("/").at(-1) ?? "full";
+    const multiple = variant === "machines" || variant === "offline";
     const host = createHost();
     const calls = signal<string[]>([]);
     let servers = initialServers(variant);
@@ -294,9 +295,10 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
       ...state,
       status: "open",
       ops: [
-        ...(variant === "machines"
+        ...(multiple || variant === "single"
           ? ["agents.library", "agents.runtimes"]
           : []),
+        ...(multiple ? ["sshHosts.add", "sshHosts.connect"] : []),
         "mcp.add",
         "mcp.update",
         "mcp.remove",
@@ -315,14 +317,29 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
         ...state.targets,
         // `alone`: no agent at all, so there is nobody to choose from.
         agents: list(variant === "alone" ? [] : agents),
+        sshHosts: list(
+          multiple
+            ? [
+                {
+                  machineId: "m2",
+                  host: "build",
+                  port: 22,
+                  connection: {
+                    status:
+                      variant === "offline" ? "disconnected" : "connected",
+                  },
+                },
+              ]
+            : [],
+        ),
         machines: list([
-          ...(variant === "machines"
+          ...(multiple
             ? [
                 {
                   id: "m2",
                   kind: "ssh",
                   name: "Build machine",
-                  status: "online",
+                  status: variant === "offline" ? "offline" : "online",
                   os: "linux",
                 },
               ]
@@ -537,7 +554,9 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
           <Screen.Provider value={layout}>
             <Host.Provider value={host}>
               <If
-                when={variant === "workspace" || variant === "machines"}
+                when={
+                  variant === "workspace" || multiple || variant === "single"
+                }
                 else={
                   <View style={{ flex: 1 }}>
                     <Text>{calls().join("\n")}</Text>
