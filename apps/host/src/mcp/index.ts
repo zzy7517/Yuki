@@ -209,13 +209,19 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
   /**
    * The agents that already have a found server of their own: each through its runtime, which
    * keeps a file it was found in. A page shows them as the ones that have it, and they are left
-   * unticked when it is brought in, so that the agent is not given the same tools twice.
+   * unticked when it is brought in, so that the agent is not given the same tools twice. Only
+   * an agent of the machine the files were read on has it that way: the same runtime on another
+   * machine keeps its own files there.
    */
   const havers = (one: Found): string[] => {
     const runtimes = new Set(one.from.map((place) => place.runtime));
     return (deps.agents ?? { list: () => [] })
       .list()
-      .filter((agent) => runtimes.has(agent.runtime))
+      .filter(
+        (agent) =>
+          (agent.machineId ?? deps.primary) === deps.primary &&
+          runtimes.has(agent.runtime),
+      )
       .map((agent) => agent.id);
   };
   /** A found server as the page sees it, with the agents that already have it. */
