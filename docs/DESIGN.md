@@ -142,7 +142,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 4. 字体和分工
 
-侧栏、标题、消息、输入框共用比例字体 Geist（400、500、600）。行内代码、代码块、分支、路径、diff 行号、工作区编辑器和命令输出使用 JetBrains Mono（400、700）。两族共约 325 KB，均为仓库已有的 OFL 字体，来源见 [VENDORED.md](../VENDORED.md)。[同一段对话的改前改后截图和选型依据](design/fonts/README.md)。
+侧栏、标题、消息、输入框共用比例字体 Geist（400、500、600）。行内代码、代码块、分支、路径、diff 行号、工作区编辑器和命令输出使用 JetBrains Mono（400、700）。两族共约 325 KB，均为仓库已有的 OFL 字体，许可见 [README 的「许可与致谢」](../README.md#许可与致谢)。[同一段对话的改前改后截图和选型依据](design/fonts/README.md)。
 
 外观设置分别保存界面和等宽字体。`App.tsx` 通过 `Fonts.Provider` 传递用户偏好，`components/theme.ts` 统一补齐两条字体栈。缺字按字形回退。
 

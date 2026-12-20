@@ -1,8 +1,8 @@
 # 界面字体候选调研
 
-> **决定（2026-12-01）：界面文字改用 Geist，JetBrains Mono 只留给机器给出的文字。** 人读的文字（消息、标题、标签）用 Geist，带 Regular、Medium、SemiBold 三个面，共 138 KB；代码、路径、分支、哈希、快捷键用 JetBrains Mono。原因有两个：整站等宽时，中文的每一句都是两种字体拼起来的（拉丁等宽、汉字是系统黑体），行里的节奏不齐；等宽只带了 Regular 和 Bold 两个字重，页面分不出层次。两个字体都是 SIL OFL 1.1，文件和许可见 [VENDORED.md](../VENDORED.md)，字体栈在 `apps/client/src/components/theme.ts`（`systemFont` 和 `monospaceFont` 各一处）。下面 11-29 的决定和 11-28 的调研是在「界面用哪个等宽字体」的前提下做的，候选都是等宽字体。
+> **决定（2026-12-01）：界面文字改用 Geist，JetBrains Mono 只留给机器给出的文字。** 人读的文字（消息、标题、标签）用 Geist，带 Regular、Medium、SemiBold 三个面，共 138 KB；代码、路径、分支、哈希、快捷键用 JetBrains Mono。原因有两个：整站等宽时，中文的每一句都是两种字体拼起来的（拉丁等宽、汉字是系统黑体），行里的节奏不齐；等宽只带了 Regular 和 Bold 两个字重，页面分不出层次。两个字体都是 SIL OFL 1.1，许可见 [README 的「许可与致谢」](../README.md#许可与致谢)，字体栈在 `apps/client/src/components/theme.ts`（`systemFont` 和 `monospaceFont` 各一处）。下面 11-29 的决定和 11-28 的调研是在「界面用哪个等宽字体」的前提下做的，候选都是等宽字体。
 >
-> **决定（2026-11-29）：选定 JetBrains Mono，只带 Regular 和 Bold，中文交给系统字体。** 已照下文「选定之后怎么换」换上：v2.304 发行包里的两个 woff2 和许可全文在 `apps/client/assets/`，来源和许可见 [VENDORED.md](../VENDORED.md)，说明见 README 的「界面字体」。实测首屏从 2.93 MB 到 3.12 MB（多 187 KB），拉丁文字和 600 字重都落在 JetBrains Mono 上，中文仍是系统字体。
+> **决定（2026-11-29）：选定 JetBrains Mono，只带 Regular 和 Bold，中文交给系统字体。** 已照下文「选定之后怎么换」换上：v2.304 发行包里的两个 woff2 和许可全文在 `apps/client/assets/`，字体许可见 [README 的「许可与致谢」](../README.md#许可与致谢)。实测首屏从 2.93 MB 到 3.12 MB（多 187 KB），拉丁文字和 600 字重都落在 JetBrains Mono 上，中文仍是系统字体。
 >
 > 下面是 2026-11-28 的调研记录，原样保留。其中「客户端现在不带字体文件」「换字体排在第二期之后」说的是当时的情况。
 
