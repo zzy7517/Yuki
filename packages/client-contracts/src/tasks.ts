@@ -48,28 +48,33 @@ const TASK_WORKSPACE_MODES = ["worktree", "local"] as const;
 export type TaskBaseBranch = string | null;
 export type TaskWorkspaceMode = (typeof TASK_WORKSPACE_MODES)[number];
 
+/** Starting and running occupy a machine. A queued run is active but still waiting. */
+export const EXECUTING_RUN_STATUSES = ["starting", "running"] as const;
+
+export const ACTIVE_RUN_STATUSES = [
+  "queued",
+  ...EXECUTING_RUN_STATUSES,
+] as const;
+
 /** A run waits, executes, then ends. */
 const TASK_RUN_STATUSES = [
-  "queued",
-  "starting",
-  "running",
+  ...ACTIVE_RUN_STATUSES,
   "completed",
   "failed",
   "interrupted",
 ] as const;
 export type TaskRunStatus = (typeof TASK_RUN_STATUSES)[number];
 
-/** Starting and running occupy a machine. A queued run is active but still waiting. */
 export function isExecutingRunStatus(
   status: TaskRunStatus | null | undefined,
 ): boolean {
-  return status === "starting" || status === "running";
+  return (EXECUTING_RUN_STATUSES as readonly unknown[]).includes(status);
 }
 
 export function isActiveRunStatus(
   status: TaskRunStatus | null | undefined,
 ): boolean {
-  return status === "queued" || isExecutingRunStatus(status);
+  return (ACTIVE_RUN_STATUSES as readonly unknown[]).includes(status);
 }
 
 /**

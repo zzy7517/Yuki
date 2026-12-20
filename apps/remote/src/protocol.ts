@@ -56,6 +56,7 @@ import type {
   RustHostProbe,
   RustSessionActivation,
 } from "@eta/client-contracts";
+import { REMOTE_MAX_FRAME_BYTES } from "@eta/client-contracts";
 import type {
   Leftover,
   ProjectWorkspace,
@@ -80,7 +81,7 @@ export const SENTINEL_MS = 15_000;
 export const HEADER = 13;
 export const FrameType = { Regular: 1, Handshake: 2, KeepAlive: 9 } as const;
 /** The most one frame's payload may hold (orca's relay allowed 16 MiB; records are far smaller). */
-export const MAX_FRAME = 4 * 1024 * 1024;
+export const MAX_FRAME = REMOTE_MAX_FRAME_BYTES;
 /** The most an incompletely read frame may leave in the decoder before the connection is bad. */
 export const MAX_RETAINED = MAX_FRAME + HEADER + 1024 * 1024;
 /** How often each end sends a keepalive frame, and how long without any frame ends the connection. */

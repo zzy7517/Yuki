@@ -38,14 +38,15 @@ export async function openTelegram(
   const id = (bot as { result?: { id?: unknown } } | null)?.result?.id;
   if ((bot as { ok?: boolean } | null)?.ok !== true || typeof id !== "number")
     throw new ChannelError("Telegram could not verify the bot");
+  const closed = new AbortController();
   return {
     account: String(id),
-    async poll(cursor) {
+    async poll(cursor, pollSignal) {
       const offset =
         cursor === null || cursor === "" ? "" : `&offset=${cursor}`;
       const body = await platformFetch(
         `${root(channel.token)}/getUpdates?timeout=25${offset}`,
-        { signal },
+        { signal: AbortSignal.any([signal, pollSignal, closed.signal]) },
         channel.token,
       );
       const parsed = telegramInbound(body);
@@ -57,8 +58,7 @@ export async function openTelegram(
       };
     },
     close() {
-      // The poll's fetch ends when the service aborts `signal`.
-      void signal;
+      closed.abort();
     },
   };
 }

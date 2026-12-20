@@ -22,6 +22,37 @@ import { problemText } from "../../../services/problem-text";
 import { askRuntime, askRuntimeIds, runtimeReason } from "../runtimes/status";
 import { createAvatarDraw } from "./avatar";
 
+const AGENT_FIELD_EQUALS: {
+  readonly [K in keyof Required<AgentFields>]: (
+    next: AgentFields[K],
+    prev: AgentFields[K],
+  ) => boolean;
+} = {
+  name: Object.is,
+  instructions: Object.is,
+  persona: Object.is,
+  runtime: Object.is,
+  model: Object.is,
+  thinkingLevel: Object.is,
+  machineId: Object.is,
+  plugins: (a, b) => JSON.stringify(a) === JSON.stringify(b),
+};
+
+export function changedAgentFields(
+  fields: AgentFields,
+  saved: AgentFields,
+): Partial<AgentFields> {
+  const patch: Partial<AgentFields> = {};
+  const set = <K extends keyof AgentFields>(key: K) => {
+    if (!AGENT_FIELD_EQUALS[key](fields[key], saved[key]))
+      patch[key] = fields[key];
+  };
+  for (const key of Object.keys(AGENT_FIELD_EQUALS) as (keyof AgentFields)[]) {
+    set(key);
+  }
+  return patch;
+}
+
 export interface AgentEditorProps {
   mode?: "named" | "runtime";
 
@@ -477,25 +508,7 @@ export function createAgentForm(props: AgentEditorProps) {
       machineId: machineId(),
       thinkingLevel: thinking(),
     };
-    const patch = saved
-      ? {
-          ...(fields.name !== saved.name && { name: fields.name }),
-          ...(fields.instructions !== saved.instructions && {
-            instructions: fields.instructions,
-          }),
-          ...(fields.model !== saved.model && { model: fields.model }),
-          ...(fields.runtime !== saved.runtime && { runtime: fields.runtime }),
-          ...(fields.persona !== saved.persona && { persona: fields.persona }),
-          ...(fields.machineId !== saved.machineId && {
-            machineId: fields.machineId,
-          }),
-          ...(fields.thinkingLevel !== saved.thinkingLevel && {
-            thinkingLevel: fields.thinkingLevel,
-          }),
-          ...(JSON.stringify(fields.plugins) !==
-            JSON.stringify(saved.plugins) && { plugins: fields.plugins }),
-        }
-      : fields;
+    const patch = saved ? changedAgentFields(fields, saved) : fields;
     busy.set(true);
     let made: AgentView | undefined;
     const result = await host.action(() =>

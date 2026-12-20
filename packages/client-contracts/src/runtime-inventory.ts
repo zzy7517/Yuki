@@ -38,7 +38,15 @@ export interface SlashList {
   status?: "ok" | "partial" | "unavailable" | "unsupported";
 }
 
-// Leaves room for the RPC envelope after base64 encoding in a 4 MiB frame.
+/** Maximum payload size of a single remote-daemon frame (`apps/remote` `MAX_FRAME`). */
+export const REMOTE_MAX_FRAME_BYTES = 4 * 1024 * 1024;
+
+/** Exact base64 character length for a payload of `bytes` raw bytes. */
+export function base64EncodedLength(bytes: number): number {
+  return Math.ceil(bytes / 3) * 4;
+}
+
+// Leaves room for the RPC envelope after base64 encoding in `REMOTE_MAX_FRAME_BYTES`.
 export const MAX_DICTATION_BYTES = 2_950_000;
 export type SpeechLocation = "cloud" | "host-local" | "unknown";
 export type DictationInput =
