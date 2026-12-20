@@ -135,6 +135,8 @@ const LET_GO = "let go: nothing under way with no host connected";
 
 interface Entry {
   readonly work: SessionWork;
+  readonly additionalDirectories: readonly string[];
+  readonly rustSignature: string;
   readonly restricted: boolean;
   /** A missing record invalidates replies for this reader until its next attach. */
   readonly gaps: WeakMap<Client, RefusalShape>;
@@ -907,7 +909,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             kind: record.kind,
           });
     });
-    const work = new SessionWork();
+    const work = new SessionWork(runtimeId);
     for (const record of initial) {
       work.seeRecord(record);
       ring.push(record);
@@ -915,6 +917,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     const entry: Entry = {
       work,
       restricted: isLeaderLaunch(given),
+      additionalDirectories: given.additionalDirectories ?? [],
+      rustSignature:
+        typeof params.rustSignature === "string" ? params.rustSignature : "off",
       gaps: new WeakMap(),
       sessionId: session.id,
       hostId,
@@ -1715,6 +1720,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           ...(entry.ring.firstSeq > 0
             ? { nativeWorkPrefix: entry.work.before(entry.ring.firstSeq) }
             : {}),
+          additionalDirectories: entry.additionalDirectories,
+          rustSignature: entry.rustSignature,
           fromSeq: afterSeq,
           toSeq,
           replayed,

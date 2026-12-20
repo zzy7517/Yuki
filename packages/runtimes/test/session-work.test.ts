@@ -18,7 +18,7 @@ const ended = {
 } as const;
 
 it("keeps outstanding starts outside the replay, scoped to the exact session and path", () => {
-  const work = new SessionWork();
+  const work = new SessionWork("claude");
   work.see(started);
   work.see({ ...started, agentPath: ["nested"] });
   work.see({ ...ended, sessionId: "another" });
@@ -31,7 +31,7 @@ it("keeps outstanding starts outside the replay, scoped to the exact session and
 });
 
 it("ignores ambient updates and protects reopened tasks until a terminal update", () => {
-  const work = new SessionWork();
+  const work = new SessionWork("claude");
   const update = {
     ...started,
     kind: "task_updated",
@@ -53,4 +53,43 @@ it("ignores ambient updates and protects reopened tasks until a terminal update"
       },
     }),
   ).toBe(true);
+});
+
+it("settles a Codex follow-up reported by its child thread when the parent ends it", () => {
+  const work = new SessionWork("codex");
+  const child = { ...started, childSessionId: started.taskId };
+  work.see(child);
+  work.see(ended);
+  expect(work.hasTasks).toBe(false);
+  work.see({
+    kind: "task_updated",
+    seq: 7,
+    receivedAt: 2,
+    sessionId: child.childSessionId,
+    agentPath: [],
+    taskId: child.taskId,
+    status: "running",
+  });
+  expect(work.hasTasks).toBe(true);
+  expect(work.before(8)).toMatchObject([
+    { kind: "task_started", sessionId: "root", childSessionId: "same" },
+  ]);
+  work.see({ ...ended, seq: 8 });
+  expect(work.hasTasks).toBe(false);
+});
+
+it("settles a Codex thread reopened after resume without its original start", () => {
+  const work = new SessionWork("codex");
+  work.see({
+    kind: "task_updated",
+    taskId: "child",
+    sessionId: "child",
+    agentPath: [],
+    status: "running",
+    seq: 1,
+    receivedAt: 1,
+  });
+  expect(work.hasTasks).toBe(true);
+  work.see({ ...ended, taskId: "child" });
+  expect(work.hasTasks).toBe(false);
 });

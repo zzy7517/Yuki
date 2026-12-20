@@ -682,7 +682,7 @@ export class Live {
   /** Actual Rust acceleration status observed when this session process opened. */
   readonly rustActivation: RustSessionActivation;
   readonly nativeChildren = new NativeChildren();
-  readonly #work = new SessionWork();
+  readonly #work: SessionWork;
 
   /** Native turns and children may be working after our reply has settled. */
   get hasWork(): boolean {
@@ -793,6 +793,7 @@ export class Live {
 
   constructor(options: LiveOptions) {
     this.record = options.record;
+    this.#work = new SessionWork(options.record.runtime);
     this.directories = [...(options.directories ?? [])];
     this.rustSignature = options.rustSignature ?? "off";
     this.rustActivation = options.rustActivation ?? { status: "off" };
@@ -1488,8 +1489,9 @@ export class Live {
   }
 
   #observeWork(event: Event): void {
-    this.#work.see(event);
-    if (this.nativeChildren.see(event, this.session.id)) this.#onChange(this);
+    const observed = this.#work.see(event);
+    if (this.nativeChildren.see(observed, this.session.id))
+      this.#onChange(this);
   }
 
   #see(event: Event): void {
@@ -3077,6 +3079,8 @@ export class Sessions {
     const live = this.#makeLive(record, remote, {
       session: taken.session,
       nativeWorkPrefix: taken.nativeWorkPrefix,
+      directories: taken.additionalDirectories,
+      rustSignature: taken.rustSignature,
       leader: this.isLeader(record),
       resumed: true,
       instructed: true,
@@ -4228,6 +4232,7 @@ export class Sessions {
         ? (built: SessionOptions) =>
             runtime.runtimes.open(runtime, installation, built, record.id, {
               ...remoteRust,
+              rustSignature: rust.signature,
               runtimeLibrary:
                 record.purpose !== "naming" && !this.isLeader(record),
             })
