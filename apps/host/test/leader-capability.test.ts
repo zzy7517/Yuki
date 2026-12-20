@@ -1,8 +1,8 @@
 /*
  * Whether an agent may be a Leader is said once, from what its runtime declares on its machine
  * (`@yuki/runtimes` `leaderRefusal`): the agent's row says it (`canLead`), a runtime's row says
- * it, and the host refuses a Leader session in the same words. An agent that cannot be a Leader
- * is a Worker as any other.
+ * it, the host refuses a Leader session in the same words, and the host seats nobody as the
+ * first Leader unasked. An agent that cannot be a Leader is a Worker as any other.
  *
  * Mistral Vibe stands for a runtime no Leader can be opened on: vibe-acp takes no launch
  * argument and offers no way to confine it to the host's tools, so its declaration refuses them.
@@ -153,6 +153,86 @@ describe("an agent says whether it can be a Leader", () => {
       "Leader restrictions unavailable on vibe: vibe-acp takes no launch arguments",
     );
     expect(vibe.prompts).toHaveLength(1);
+  });
+
+  it("is not seated as the first Leader unasked: the home is left for the person to choose, and it says of whom", async () => {
+    const vibe = speaker("vibe");
+    const claude = speaker("claude");
+    world = await World.start({
+      runtimes: registryOf(vibe.runtime, claude.runtime),
+    });
+    const worker = await world.agent("Vibe Worker", "vibe");
+    type Kept = { globalLeader: { conversationId: string; agentId: string } };
+    const ensure = (agentId?: string) =>
+      world.call<Kept>("conversations", "ensureGlobalLeader", { agentId });
+    /** `leader.globalChat` as it is stored: nothing while there is no Leader. */
+    const saved = () =>
+      world.host.store.get(
+        "SELECT value FROM setting WHERE key = 'leader.globalChat'",
+      );
+    const passedOver = { agentId: worker.id };
+
+    // Only Mistral Vibe is on this computer: the one agent there is, and no Leader. The host
+    // names it, for the page to say why, and makes no chat.
+    await expect(ensure()).rejects.toMatchObject({
+      problem: { code: "global_leader_required", params: passedOver },
+    });
+    expect(world.conversations()).toHaveLength(0);
+    expect(saved()).toBeUndefined();
+
+    // A Worker as any other while nobody is the Leader.
+    const { project } = await world.project();
+    const chat = await world.workerChat(project.id, worker.id);
+    const said = await world.send({ conversationId: chat.id, text: "hello" });
+    const reply = await world.settled(chat.id, said.replies[0]!.id, "done");
+    expect(reply.text).toBe("vibe answers");
+
+    // The default agent, with Claude Code beside it: still nobody's, and not Claude Code's
+    // in its place.
+    const ada = await world.agent("Ada");
+    await world.call("agents", "setDefault", { agentId: worker.id });
+    await expect(ensure()).rejects.toMatchObject({
+      problem: { code: "global_leader_required", params: passedOver },
+    });
+    expect(saved()).toBeUndefined();
+
+    // The person's own choice is seated, and asked again it is that one.
+    const chosen = await ensure(ada.id);
+    expect(chosen.globalLeader.agentId).toBe(ada.id);
+    expect(await ensure()).toEqual(chosen);
+  });
+
+  it("is seated unasked when it can be a Leader, and what was saved is never rewritten", async () => {
+    const vibe = speaker("vibe");
+    const claude = speaker("claude");
+    const runtimes = () => registryOf(vibe.runtime, claude.runtime);
+    world = await World.start({ runtimes: runtimes() });
+    type Kept = { globalLeader: { conversationId: string; agentId: string } };
+    const ensure = (agentId?: string) =>
+      world.call<Kept>("conversations", "ensureGlobalLeader", { agentId });
+
+    // The default agent can be a Leader: it is seated as before, whoever else is there.
+    const ada = await world.agent("Ada");
+    const worker = await world.agent("Vibe Worker", "vibe");
+    await world.call("agents", "setDefault", { agentId: ada.id });
+    expect((await ensure()).globalLeader.agentId).toBe(ada.id);
+
+    // An entry deliberately cleared stays cleared: nobody is seated, and nobody is named.
+    await world.call("conversations", "setGlobalLeader", {
+      conversationId: null,
+    });
+    await expect(ensure()).rejects.toMatchObject({
+      problem: { code: "global_leader_required" },
+    });
+
+    // What a person or an older client saved stands, whoever it is: a Mistral Vibe Leader is
+    // not rewritten here, nor after a restart. (Its session is refused when one is opened.)
+    const older = await ensure(worker.id);
+    expect(older.globalLeader.agentId).toBe(worker.id);
+    expect(await ensure()).toEqual(older);
+    await world.halt();
+    world = await World.start({ dataDir: world.dataDir, runtimes: runtimes() });
+    expect(await ensure()).toEqual(older);
   });
 
   it("is read on the machine the agent runs on, as that machine's runtime declares", () => {

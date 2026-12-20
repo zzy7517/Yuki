@@ -92,6 +92,7 @@
 - **自由聊天的智能体**：`conversation.steward_id`（老字段，自由聊天继续用它）。
 - **全局 Leader** 拥有一条长期会话，主机用 `leader.globalChat` 保存它的 ID。首页优先复用已绑定的聊天和历史。
   首次打开且从未绑定时，主机优先选本机默认智能体，或使用本机唯一的普通智能体。其他情况由用户选择。SSH 智能体必须显式选择。
+  这一位不能当 Leader 时（它的运行方式无法限制工具权限），也不替人选：主机保持未指定，用 `global_leader_required` 回答并带上这位的 `agentId`，首页说明原因，由人来选或新建。不会改派给别的运行方式，已经保存过的绑定也不改写。
   主机在一个事务内新建独立的自由聊天并绑定，多个窗口同时打开也只建一条。打开首页不会发送消息或启动模型。
   界面上称为「Leader」。在输入框底部点击智能体名称，可切换至本机或在线 SSH 主机的普通智能体。菜单同时列出机器名称和离线状态。
   切换保留聊天 ID、历史和草稿。新智能体在自己的工作目录开启新运行时会话，下次发送消息时按自由聊天的规则接收历史。原有执行任务继续独立运行。
@@ -271,7 +272,7 @@ occupied:   () => { projectId: string; agentId: string; conversationId: string; 
 | `project_has_no_directory` | 项目没有目录，发不了消息（原有码）                                 | `projectId`                                                        | 聊天页里提示「关联目录」                               |
 | `project_archived`         | 往已归档项目里发第一条消息、建主聊天                               | `projectId`                                                        | 「项目已归档」→ 去项目页恢复                           |
 | `leader_is_project_wide`   | 老客户端对项目聊天 `setSteward`                                    | —                                                                  | 升级提示                                               |
-| `global_leader_required`   | 首页无法自动选择智能体                                             | —                                                                  | 选择或创建全局 Leader                                  |
+| `global_leader_required`   | 首页无法自动选择智能体，或唯一、默认的那一位不能当 Leader          | `agentId`：被跳过的那位                                            | 选择或创建全局 Leader；首页说明原因                    |
 | `global_leader_chat`       | 归档 Leader 会话、用 `setSteward` 替换或删除其智能体               | `conversationId`                                                   | 「请先在设置里更换 Leader」                            |
 | `not_a_free_chat`          | `setGlobalLeader` 指向的不是「有一位智能体的自由聊天」             | `conversationId`                                                   | 「请选一条自由聊天」                                   |
 | `agent_in_use`             | 删除的智能体仍与设置、聊天、会话或任务关联                         | 无                                                                 | 「智能体仍在使用中，设置和历史记录已保留。」           |
@@ -618,6 +619,7 @@ These are counts. An open task is not one that needs the person: the inbox's row
   手输的名字按最长完整匹配解析。管理已有目标的 `/goal` 命令只使用唯一目标的会话。没有对应会话时，输入框保留命令并提示重新选择。
   草稿和附件在失败时都保留。
 - **全局 Leader 会话** 是聊天首页，固定在聊天列表顶部，命令面板可以直达。手机首次进入首页后，可返回查看列表。其他自由聊天仍可设为入口。当前入口不提供取消操作，更换配置保留聊天历史。
+  首次打开时，本机默认或唯一的那位不能当 Leader，主机就不替人选：首页在选择器上方用单独一行说明原因（不放进菜单），选一位或新建一位都由人来，只问主机一次。
 - 支持首页的主机在[全局 Leader 面板](../apps/client/src/pages/chat/conversation-panel.tsx)默认显示[本会话发起的任务](../apps/client/src/pages/chat/leader-tasks.tsx)。主机将草稿提出者写入 `createdBy`，将来源写入 `originConversationId`，看板与归档列表都提供这两个字段。只列智能体提出的任务，按来源会话匹配，换执行者或 Leader 不改变归属。旧看板缺来源字段时使用当前讨论会话 `conversationId`，改绑后可能与原始来源不同。另两个页签打开[文件](workspace/README.md)和 [BTW](subsystems/sessions.md)。待答问题与审批留在页签下方。
   指向具体聊天、项目或任务的链接优先。若用户在创建期间打开了其他页面，创建完成后保持当前页面。
   连接不支持 `conversations.ensureGlobalLeader` 的旧主机时，保留原有自由聊天入口和默认选中行为。
@@ -747,5 +749,7 @@ These are counts. An open task is not one that needs the person: the inbox's row
 - 智能体和运行方式两处的 `canLead`；同一个智能体做 Worker 照常回答，当 Leader 时在模型看到提示词之前被拒，回复里是运行方式自己的原因：`apps/host/test/leader-capability.test.ts`。
 - 选择器、运行配置表单、新建项目的字段、首页和项目的提示、设置页的说明，含 1024 和 390 两种宽度，以及「设为 Leader 会话」的按钮：`apps/client/test/leader-unsupported.test.tsx`。把 `canLead` 当作永远是 true、`unsupportedLeader` 当作永远没有（改动之前的行为），十条里九条变红；把表单的 `canLeadHere` 也这样改，剩下那一条变红；只去掉按钮的判断，只有它那一条变红。
 - 为 Leader 新建智能体的三个入口（首页、项目的聊天、项目的设置）打开的是 Leader 的表单，别的入口照旧：`apps/client/test/leader-unsupported-creator.test.tsx`，在整个工作区上。把 `createLeaderAgent` 交给表单的 `leader` 去掉，三条变红，对照的那条照常绿。
+- 首次设置不替人挑不能当 Leader 的那一位：只有 Vibe、默认是 Vibe 而别人能当、默认的那位能当、清空过的入口、显式存下的 Vibe Leader 和重启之后，都在 `apps/host/test/leader-capability.test.ts`。去掉主机的这道判断，前一条变红；把它扩大成谁都拦，后一条和原有的四条变红；不带上被跳过的那一位，前一条变红。
+- 首页的说明，以及只问一次、不空白、不替人选，含 390 宽：`apps/client/test/leader-first-setup.test.tsx`。页面不显示原因，三条都变红；读不出主机说的那一位，这三条和 `leader.test.tsx` 里的一条变红。
 
 对 vibe-acp 3.2.7 做过隔离实验（模拟的模型端点、独立的 `VIBE_HOME`、只有回环地址的网络命名空间），只为确认它不能当 Leader；脚本和记录不进仓库。

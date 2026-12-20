@@ -18,7 +18,9 @@ export type LeaderRefusal =
   | { code: "agent_in_use" }
   | { code: "agent_is_leader"; projects: string[] }
   | { code: "shared_context" }
-  | { code: "shared_context_confirm"; conversations: string[] };
+  | { code: "shared_context_confirm"; conversations: string[] }
+  /** First setup could not seat a Leader: the agent it passed over, when there was one. */
+  | { code: "global_leader_required"; agentId?: string };
 
 /** A host's parameter that is a list of ids, comma-joined. */
 const joined = (params: Record<string, unknown>, key: string): string[] => {
@@ -89,6 +91,11 @@ export function leaderRefusal(problem: unknown): LeaderRefusal | undefined {
       return {
         code: "shared_context_confirm",
         conversations: joined(params, "conversations"),
+      };
+    case "global_leader_required":
+      return {
+        code: "global_leader_required",
+        agentId: named(params, "agentId"),
       };
     default:
       return undefined;
@@ -167,5 +174,7 @@ export function leaderRefusalText(
       return uiText("resetProjectTitle", {
         name: uiText("agent"),
       });
+    case "global_leader_required":
+      return uiText("globalLeaderChoose");
   }
 }

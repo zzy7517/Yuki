@@ -81,6 +81,11 @@ export const leaderMessages = {
     "{{name}} cannot be a Leader: its tools cannot be limited",
     "{{name}} 不能担任 Leader：无法限制它的工具",
   ],
+  // First setup: the agent the host would have seated as the Leader, passed over.
+  leaderPassedOver: [
+    "{{name}} cannot be a Leader: its tools cannot be limited. Choose another agent, or make a new one.",
+    "{{name}} 不能担任 Leader：无法限制它的工具。请另选一位，或新建一位。",
+  ],
   leaderPickSearch: ["Search agents", "搜索智能体"],
   leaderNewAgent: ["New agent…", "新建智能体…"],
   leaderRequiredTitle: [

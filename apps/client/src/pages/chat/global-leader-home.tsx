@@ -1,5 +1,9 @@
 import { RuntimeButton } from "../settings/agents/runtime";
-import type { ConversationInfo, GlobalLeaderView } from "@eta/client-contracts";
+import type {
+  AgentView,
+  ConversationInfo,
+  GlobalLeaderView,
+} from "@eta/client-contracts";
 import { showToast } from "../../components/toast";
 import type { ViewRef } from "nsh";
 import type { Layout } from "../../components";
@@ -18,7 +22,7 @@ import { localizedText, uiText, useText } from "../../i18n";
 import { RailButton } from "../../navigation/rail-controls";
 import { useHost } from "../../services/host";
 import { unsupportedLeader } from "../../services/leader";
-import { refusalCode } from "../../services/leader-refusal";
+import { leaderRefusal } from "../../services/leader-refusal";
 import { problemText } from "../../services/problem-text";
 import { WarningLine } from "../../ui";
 
@@ -36,6 +40,12 @@ export function GlobalLeaderHome(props: {
   const c = colors();
   const busy = signal(false);
   const failure = signal("");
+  /**
+   * The agent the host passed over on first setup, as one that cannot be a Leader: its runtime
+   * takes no restriction. Said here, under what the page already offers to choose or make one;
+   * nothing is chosen in its place.
+   */
+  const passedOver = signal<AgentView | undefined>(undefined);
   const runtime = () => host.can("agents.resolveRuntime");
   const choose = signal(false);
   const ready = () =>
@@ -50,9 +60,16 @@ export function GlobalLeaderHome(props: {
         "ensureGlobalLeader",
         agentId ? { agentId } : {},
       );
+      passedOver.set(undefined);
     } catch (problem) {
-      if (refusalCode(problem) !== "global_leader_required")
-        failure.set(problemText(problem, host.names));
+      const refused = leaderRefusal(problem);
+      if (refused?.code === "global_leader_required")
+        passedOver.set(
+          refused.agentId === undefined
+            ? undefined
+            : host.agent(refused.agentId),
+        );
+      else failure.set(problemText(problem, host.names));
       choose.set(true);
     } finally {
       busy.set(false);
@@ -112,6 +129,14 @@ export function GlobalLeaderHome(props: {
             </Label>
             <If when={failure()}>
               <Label tone="red">{failure()}</Label>
+            </If>
+            <If when={passedOver()}>
+              {(one) => (
+                <WarningLine
+                  outline
+                  text={uiText("leaderPassedOver", { name: one().name })}
+                />
+              )}
             </If>
             <If when={runtime()}>
               <RuntimeButton

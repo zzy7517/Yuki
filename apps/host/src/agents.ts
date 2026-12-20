@@ -292,6 +292,20 @@ export class Agents {
     return this.#home;
   }
 
+  /**
+   * Whether the agent may be a Leader: a Leader session on its runtime opens with every
+   * restriction the host requires, by what the runtime declares on the agent's machine. What its
+   * row says (`view`), and what the host asks before seating one as a Leader unasked.
+   */
+  canLead(record: Pick<AgentRecord, "runtime" | "machineId">): boolean {
+    return (
+      leaderRefusal(
+        record.runtime,
+        this.#refused(record.runtime, record.machineId ?? this.#primary.id),
+      ) === undefined
+    );
+  }
+
   view(record: AgentRecord, status: AgentStatus = "idle"): AgentView {
     const home = this.#projects.homeOf(record.id);
     const homePath = home?.primary?.path ?? join(this.home, record.id);
@@ -301,12 +315,7 @@ export class Agents {
       instructions: record.instructions,
       persona: record.persona,
       runtime: record.runtime as AgentRuntime,
-      // From what its runtime declares on its machine, the same word a page picks a Leader by.
-      canLead:
-        leaderRefusal(
-          record.runtime,
-          this.#refused(record.runtime, record.machineId ?? this.#primary.id),
-        ) === undefined,
+      canLead: this.canLead(record),
       model: record.model,
       thinkingLevel: record.thinkingLevel as ThinkingLevel | null,
       machineId: record.machineId,
