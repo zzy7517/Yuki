@@ -95,6 +95,7 @@ import { restored, SessionContext, type ContextSaved } from "./context";
 import {
   type ChargedBaseline,
   type UsageDelta,
+  chargedBaselineUnreadable,
   Fold,
   parseChargedBaseline,
   type RunEnd,
@@ -197,6 +198,12 @@ export interface SessionRecord {
    * release or host restart does not re-bill historical turns.
    */
   chargedUsage?: ChargedBaseline | null;
+  /**
+   * The session's kept `chargedUsage` is there and could not be read: what was counted before is
+   * not known, which is not nothing having been. The next turn starts the count where the runtime
+   * says it stands, counting nothing of the past again. Not kept in the row.
+   */
+  chargedUsageUnreadable?: boolean;
   usageSeq?: number | null;
 }
 
@@ -289,6 +296,9 @@ function recordOf(row: Row): SessionRecord {
     lastSeq: Number(row.last_seq),
     remoteSeq: (row.remote_seq as number | null | undefined) ?? null,
     chargedUsage: parseChargedBaseline(row.charged_usage),
+    ...(chargedBaselineUnreadable(row.charged_usage)
+      ? { chargedUsageUnreadable: true }
+      : {}),
     usageSeq: typeof row.usage_seq === "number" ? row.usage_seq : null,
     context:
       row.context_observed_at === null || row.context_observed_at === undefined
@@ -750,6 +760,12 @@ export class Live {
   #stopping: Turn | undefined;
   /** The running token total baseline the last message was charged up to; persisted on `session`. */
   #charged: ChargedBaseline | undefined;
+  /**
+   * What was counted before is not known (`chargedUsage` kept and not readable): the next turn
+   * starts the count where the runtime says it stands, and counts nothing of what it sums of the
+   * past. Over as soon as a turn leaves a baseline that can be read.
+   */
+  #chargedUnknown = false;
   #model: string | null;
   #gone = false;
   #idle: ReturnType<typeof setTimeout> | undefined;
@@ -823,6 +839,13 @@ export class Live {
       if (sessionId === options.session.id) this.closed(reason);
     });
     this.#warn = options.warn;
+    this.#chargedUnknown =
+      this.#charged === undefined &&
+      options.record.chargedUsageUnreadable === true;
+    if (this.#chargedUnknown)
+      this.#warn(
+        `[sessions] what was counted of ${options.record.id}'s usage before now could not be read: the next report is taken as where the count stands, and nothing before it is counted again`,
+      );
     this.#onCommit = options.onCommit;
     this.#onSpan = options.onSpan;
     this.#onEnd = options.onEnd;
@@ -1218,6 +1241,7 @@ export class Live {
       this.record.runtime,
       this.#model ?? "",
       this.#charged,
+      this.#chargedUnknown,
     );
     let settle!: (end: RunEnd) => void;
     const done = new Promise<RunEnd>((resolve) => (settle = resolve));
@@ -1277,6 +1301,7 @@ export class Live {
       this.record.runtime,
       this.#model ?? "",
       this.#charged,
+      this.#chargedUnknown,
     );
     let settle!: (end: RunEnd) => void;
     const done = new Promise<RunEnd>((resolve) => (settle = resolve));
@@ -1446,7 +1471,12 @@ export class Live {
     const done = new Promise<RunEnd>((resolve) => (settle = resolve));
     const turn: Turn = {
       id: newId(),
-      fold: new Fold(this.record.runtime, this.#model ?? "", this.#charged),
+      fold: new Fold(
+        this.record.runtime,
+        this.#model ?? "",
+        this.#charged,
+        this.#chargedUnknown,
+      ),
       rows: [],
       done,
       settle,
@@ -1735,6 +1765,8 @@ export class Live {
     if (this.#turn !== turn) return;
     this.#turn = undefined;
     this.#charged = turn.fold.chargedBaseline;
+    // A turn that said where the count stands ended not knowing: the turns after count from there.
+    if (this.#charged !== undefined) this.#chargedUnknown = false;
     this.#context.end();
     this.#restart();
     const accounting = this.#onEnd?.(this, turn, end);

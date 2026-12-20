@@ -180,6 +180,17 @@ export function parseChargedBaseline(raw: unknown): ChargedBaseline | null {
   }
 }
 
+/**
+ * Whether a session's kept `charged_usage` is there and says nothing: it cannot be read as a
+ * baseline. Nothing kept is not that: a session's first turn, or a runtime whose count starts
+ * over at each opening. One that cannot be read leaves unknown what was counted before, which is
+ * not the same as nothing having been.
+ */
+export function chargedBaselineUnreadable(raw: unknown): boolean {
+  if (typeof raw !== "string") return raw !== null && raw !== undefined;
+  return raw.trim() !== "" && parseChargedBaseline(raw) === null;
+}
+
 export function emptyUsage(): Usage {
   return {
     input: 0,
@@ -314,6 +325,11 @@ export class Fold {
   #billedSinceTotal: BilledAccumulator = zeroBilled();
   /** Whether at least one usage commit already happened in this turn. */
   #hadUsageInTurn = false;
+  /**
+   * Whether where each counter stood before this run is not known: the first total a counter
+   * reports is taken as where it stood, and nothing is counted of it.
+   */
+  readonly #unknownBefore: boolean;
   #open: OpenMessage | undefined;
   readonly #pending = new Map<string, PendingCall>();
   #rows: AgentMessage[] = [];
@@ -335,14 +351,19 @@ export class Fold {
 
   /**
    * @param charged the total (or full baseline) charged before this run: usage is counted from the session's opening
+   * @param unknownBefore whether what was counted before is not known (the kept baseline could not
+   *   be read). Then the first total each counter reports is where it stood, and nothing is counted
+   *   of it: a runtime's report sums the session's whole past, which is not one run's work.
    */
   constructor(
     runtime: string,
     model: string,
     charged: TokenTotals | ChargedBaseline | undefined,
+    unknownBefore = false,
   ) {
     this.#runtime = runtime;
     this.#model = model;
+    this.#unknownBefore = unknownBefore;
     if (charged !== undefined) {
       if (isTokenTotals(charged)) {
         this.#chargedRoot = charged;
@@ -602,13 +623,17 @@ export class Fold {
       const previous = child
         ? this.#chargedChildren.get(childKey)
         : this.#chargedRoot;
-      const reset = isCounterReset(previous, tokens);
+      // Not known where this counter stood: what it says now is where it stood.
+      const unknownBefore = this.#unknownBefore && previous === undefined;
+      const reset = !unknownBefore && isCounterReset(previous, tokens);
       if (reset && !child && !this.#chargedTotal)
         this.#billedSinceTotal = zeroBilled();
-      const next = reset ? tokens : { ...previous, ...tokens };
+      const next = unknownBefore || reset ? tokens : { ...previous, ...tokens };
       if (child) this.#chargedChildren.set(childKey, next);
       else this.#chargedRoot = next;
-      const usage = usageBetween(previous, tokens)!;
+      const usage = unknownBefore
+        ? emptyUsage()
+        : usageBetween(previous, tokens)!;
       addBilled(this.#billedSinceTotal, usage);
       record(usage, tokens);
     }
@@ -616,10 +641,15 @@ export class Fold {
     // the unaccounted portion is extra, and it cannot establish a price tier.
     if (report.total) {
       const total = report.total;
-      const usage = usageBetween(this.#chargedTotal, total)!;
-      this.#chargedTotal = isCounterReset(this.#chargedTotal, total)
-        ? total
-        : { ...this.#chargedTotal, ...total };
+      const unknownBefore =
+        this.#unknownBefore && this.#chargedTotal === undefined;
+      const usage = unknownBefore
+        ? emptyUsage()
+        : usageBetween(this.#chargedTotal, total)!;
+      this.#chargedTotal =
+        unknownBefore || isCounterReset(this.#chargedTotal, total)
+          ? total
+          : { ...this.#chargedTotal, ...total };
       for (const key of [
         "input",
         "output",
