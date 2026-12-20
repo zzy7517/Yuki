@@ -302,15 +302,18 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
     ),
     op(deps.wire, "mcp", "found", () => {
       const rows = catalog.rows();
+      const read = foundServers(home, env);
       return {
-        servers: foundServers(home, env)
+        servers: read.servers
           .filter((one) => !rows.some((row) => sameLaunch(row, one)))
           .map(foundShown),
+        // Said, for a server written past the trouble is not in the list.
+        unread: read.unread,
       };
     }),
     op(deps.wire, "mcp", "import", (args) => {
       const key = args.string("key");
-      const one = requireFound(foundServers(home, env), key);
+      const one = requireFound(foundServers(home, env).servers, key);
       const asked =
         args.raw("agents") === undefined ? undefined : args.strings("agents");
       // Not asked: every agent but those that already have it of their own.

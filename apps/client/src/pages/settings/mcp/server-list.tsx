@@ -153,6 +153,9 @@ export function McpSettings(props: {
   // What the runtimes have of their own: asked again whenever the catalog is written to, as
   // what is found is what the catalog does not have.
   const found = signal<McpFoundView[]>([]);
+  // Their files that are there and could not be read to the end: a server of theirs is not
+  // among those found, and nothing else would say so. An older host says nothing of them.
+  const unread = signal<UnreadFile[]>([]);
   effect(() => {
     if (!host.can("mcp.found")) return;
     void servers()
@@ -161,7 +164,8 @@ export function McpSettings(props: {
     untracked(
       () =>
         void host.call("mcp", "found", {}).then(
-          (result) =>
+          (result) => {
+            unread.set(result.unread ?? []);
             found.set(
               props.targets
                 ? result.servers.map((one) => ({
@@ -169,7 +173,8 @@ export function McpSettings(props: {
                     has: one.from.map((place) => "runtime:" + place.runtime),
                   }))
                 : result.servers,
-            ),
+            );
+          },
           () => undefined,
         ),
     );
@@ -515,6 +520,9 @@ export function McpSettings(props: {
                 </Card>
               </View>
             </View>
+          </If>
+          <If when={unread().length > 0 ? unread() : undefined}>
+            {(files) => <UnreadFiles files={files()} />}
           </If>
           <If when={host.can("mcp.market")}>
             <Discover<MarketCard>
@@ -1145,6 +1153,64 @@ function FoundRow(props: {
           onBring={props.onBring}
         />
       </If>
+    </View>
+  );
+}
+
+type UnreadFile = { runtime: string; file: string };
+
+/**
+ * The runtimes' configuration files that are there and could not be read to the end, each by
+ * the runtime that keeps it and where it is.
+ */
+function UnreadFiles(props: { files: UnreadFile[] }) {
+  const c = colors();
+  const files = () => props.files;
+  return (
+    <View
+      testID="mcp-unread"
+      style={{
+        paddingHorizontal: space[16],
+        paddingTop: space[16],
+        gap: space[8],
+      }}
+    >
+      <Label variant="small" tone="warning">
+        {uiText("mcpFilesUnread")}
+      </Label>
+      <Card>
+        <Each of={files()} key={(one) => one.file}>
+          {(one) => (
+            <View
+              testID={`mcp-unread-row-${one().runtime}`}
+              style={{
+                ...row,
+                alignItems: "center",
+                flexShrink: 1,
+                gap: space[8],
+                paddingHorizontal: space[12],
+                paddingVertical: space[8],
+                borderBottomWidth:
+                  files()[files().length - 1]?.file === one().file ? 0 : 1,
+                borderColor: c().border,
+              }}
+            >
+              <Label variant="small" tone="muted" style={{ flexShrink: 0 }}>
+                {runtimeName(one().runtime)}
+              </Label>
+              <Label
+                variant="small"
+                mono
+                tone="muted"
+                lines={2}
+                style={{ flex: 1, minWidth: 0 }}
+              >
+                {one().file}
+              </Label>
+            </View>
+          )}
+        </Each>
+      </Card>
     </View>
   );
 }

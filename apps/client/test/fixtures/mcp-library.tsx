@@ -36,8 +36,9 @@ import { createHost, Host } from "../../src/services/host";
 // `empty` (no server yet), `many` (twelve servers, so the list can be searched), `missing`
 // (the host names the catalog's calls but answers nothing for it), `alone` (no agent, so
 // there is nobody to choose from when bringing one in), `stubborn` (the browser's server
-// cannot be brought in), `workspace` (the whole workspace over the same host, to reach
-// Settings the way the user does).
+// cannot be brought in), `unread` (two of the agents' own files are there and could not be
+// read to the end), `workspace` (the whole workspace over the same host, to reach Settings the
+// way the user does).
 
 const now = Date.now();
 
@@ -481,6 +482,15 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
             servers: found.filter(
               (item) => !servers.some((row) => row.name === item.name),
             ),
+            // In `unread`: files the host could not read to the end.
+            ...(variant === "unread"
+              ? {
+                  unread: [
+                    { runtime: "codex", file: "/home/ada/.codex/config.toml" },
+                    { runtime: "cursor", file: "/home/ada/.cursor/mcp.json" },
+                  ],
+                }
+              : {}),
           } as T;
         case "import": {
           const item = found.find((entry) => entry.key === input.key);

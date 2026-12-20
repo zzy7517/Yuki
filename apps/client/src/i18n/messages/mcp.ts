@@ -3,6 +3,10 @@
 export const mcpMessages = {
   // The pane.
   mcpInLibrary: ["In the library", "资源库里的"],
+  mcpFilesUnread: [
+    "These configuration files could not be read to the end, so a server of theirs may be missing:",
+    "这些配置文件没读到头，里面的服务器可能没列全：",
+  ],
   mcpServersHintRuntime: [
     "Choose which runtimes can use each server in new sessions",
     "选择哪些运行时可以在新会话中使用服务器",

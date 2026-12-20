@@ -181,7 +181,15 @@ export interface McpResults {
   tools: { tools: McpToolView[]; health: McpHealth | null };
   /** The server was started again and its tools asked for again. */
   reconnect: { health: McpHealth | null };
-  found: { servers: McpFoundView[] };
+  /**
+   * The servers found in the runtimes' own files, and the files that are there and could not be
+   * read to the end (a server written past the trouble is not among the former). `unread` is
+   * absent from an older host.
+   */
+  found: {
+    servers: McpFoundView[];
+    unread?: { runtime: string; file: string }[];
+  };
   import: { server: McpServerView };
   /** `error` says why the Registry's part of the answer is missing; the host's own few are there whatever it says. */
   market: { servers: McpMarketView[]; error: string | null };

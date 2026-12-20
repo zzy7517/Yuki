@@ -7,9 +7,11 @@
  * into the catalog: the file it came from is left as it is, so that runtime goes on having it
  * of its own.
  *
- * A file that is not there, cannot be read or does not parse contributes nothing: nothing here
- * is ever a reason for something else to fail. A server whose definition cannot be understood
- * (a command that is not a string, an address that is not http) is left out the same way.
+ * A file that is not there contributes nothing. One that is there and cannot be read to the end
+ * (it cannot be opened, or it stops making sense part-way) contributes what was read of it
+ * before that, and is said so: nothing here is ever a reason for something else to fail. A
+ * server whose definition cannot be understood (a command that is not a string, an address that
+ * is not http) is left out the same way.
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -213,7 +215,10 @@ const tomlTable = (
 /**
  * A TOML file, as far as these files go: tables and arrays of tables, dotted and quoted keys,
  * strings (basic, literal and multi-line), numbers, booleans, arrays and inline tables. What it
- * cannot read ends the reading there: what came before is kept.
+ * cannot read ends the reading there: what came before is kept, and `problem` is told what went
+ * wrong, where (`at`), and in which table's key it went wrong (`table`: the header's parts, none
+ * before the first header). What was being written into that table when the reading stopped is
+ * not whole.
  */
 /** Put a value where its key says, making the tables on the way (`a.b.c = 1`). */
 function assign(into: Record<string, Toml>, parts: string[], item: Toml): void {
@@ -231,12 +236,16 @@ function assign(into: Record<string, Toml>, parts: string[], item: Toml): void {
 
 export function toml(
   source: string,
-  problem?: ((message: string, at: number) => void) | undefined,
+  problem?:
+    | ((message: string, at: number, table: string[]) => void)
+    | undefined,
 ): Record<string, Toml> {
   const root: Record<string, Toml> = {};
   let at = 0;
   // The table a key is written to: the document's own until a header names another.
   let current: Record<string, Toml> = root;
+  // Its key, as the header wrote it.
+  let path: string[] = [];
   const space = (): void => {
     while (at < source.length) {
       const char = source[at]!;
@@ -300,6 +309,10 @@ export function toml(
   };
   const value = (): Toml => {
     space();
+    // A file cut off here, as one that does not end its list: this is where the reading ends.
+    // To read on would be to read nothing, over and over.
+    if (at >= source.length)
+      throw new Error("the file ends where a value was expected");
     const char = source[at]!;
     if (char === '"' || char === "'") return string(char);
     if (char === "[") {
@@ -376,6 +389,7 @@ export function toml(
           into = next;
         }
         const last = parts[parts.length - 1]!;
+        path = parts;
         if (many) {
           const list = Array.isArray(into[last]) ? (into[last] as Toml[]) : [];
           into[last] = list;
@@ -396,7 +410,7 @@ export function toml(
     }
   } catch (error) {
     // What was read to here is kept.
-    problem?.(error instanceof Error ? error.message : String(error), at);
+    problem?.(error instanceof Error ? error.message : String(error), at, path);
   }
   return root;
 }
@@ -483,31 +497,54 @@ function entry(
   };
 }
 
-/** The servers in one file, as it writes them. */
-function serversOf(file: McpFile): Omit<Found, "key" | "from">[] {
+/** Whether a file could not be read for there being none there: nothing at its path, or no directory on the way to it. */
+const noFile = (error: unknown): boolean =>
+  typeof error === "object" &&
+  error !== null &&
+  "code" in error &&
+  (error.code === "ENOENT" || error.code === "ENOTDIR");
+
+type Launch = Omit<Found, "key" | "from">;
+
+/**
+ * The servers in one file, as it writes them. `unread`: the file is there and could not be read
+ * to the end (it cannot be opened, or it stops making sense part-way). What was read of it
+ * before that is still listed, and the page is told: a server written past the trouble would
+ * else be missing without a word.
+ */
+function serversOf(file: McpFile): { servers: Launch[]; unread: boolean } {
   let raw: string;
   try {
     raw = readFileSync(file.path, "utf8");
-  } catch {
-    return [];
+  } catch (error) {
+    return { servers: [], unread: !noFile(error) };
   }
-  const out: Omit<Found, "key" | "from">[] = [];
+  let unread = false;
+  const out: Launch[] = [];
   try {
     if (file.shape === "codex" || file.shape === "vibe") {
-      const doc = toml(raw);
+      // The table the reading stopped in: its server is not whole (a start without its
+      // arguments is another server), so it is not listed. Those before it are.
+      let open: string[] | undefined;
+      const doc = toml(raw, (_message, _at, table) => {
+        unread = true;
+        open = table;
+      });
       const servers = doc.mcp_servers;
       const rows: [string, Toml][] = [];
       if (Array.isArray(servers)) {
-        // Vibe writes an array of tables, each with its own name.
-        for (const row of servers) {
+        // Vibe writes an array of tables, each with its own name; the last is the open one.
+        const tables = servers.filter((row) => tomlTable(row) !== undefined);
+        const whole = open?.length === 1 ? tables.slice(0, -1) : tables;
+        for (const row of whole) {
           const name = text(tomlTable(row)?.name);
-          if (tomlTable(row) !== undefined && name !== undefined)
-            rows.push([name, row]);
+          if (name !== undefined) rows.push([name, row]);
         }
       } else {
         // Codex writes one table a server, named by its header.
         for (const [name, value] of Object.entries(tomlTable(servers) ?? {}))
-          rows.push([name, value]);
+          if (open?.[0] !== "mcp_servers" || open[1] !== name)
+            rows.push([name, value]);
       }
       for (const [name, value] of rows) {
         if (tomlTable(value) === undefined || name === "") continue;
@@ -528,10 +565,11 @@ function serversOf(file: McpFile): Omit<Found, "key" | "from">[] {
         });
         if (made !== undefined) out.push(made);
       }
-      return out;
+      return { servers: out, unread };
     }
     const doc = loose(raw);
-    if (!isTable(doc)) return [];
+    // Read whole, and not a settings file: nothing can be read of it.
+    if (!isTable(doc)) return { servers: [], unread: true };
     if (file.shape === "opencode") {
       for (const [name, value] of Object.entries(tomlLike(doc.mcp))) {
         if (!isTable(value)) continue;
@@ -556,7 +594,7 @@ function serversOf(file: McpFile): Omit<Found, "key" | "from">[] {
         });
         if (made !== undefined) out.push(made);
       }
-      return out;
+      return { servers: out, unread };
     }
     for (const [name, value] of Object.entries(tomlLike(doc.mcpServers))) {
       if (!isTable(value)) continue;
@@ -580,9 +618,10 @@ function serversOf(file: McpFile): Omit<Found, "key" | "from">[] {
       if (made !== undefined) out.push(made);
     }
   } catch {
-    // Not a file this can read: nothing in it is listed.
+    // Not a file this can read as it is: nothing more is listed of it, and that is said.
+    unread = true;
   }
-  return out;
+  return { servers: out, unread };
 }
 
 /** A JSON value as a table, where it is one. */
@@ -590,14 +629,27 @@ function tomlLike(value: Json): Record<string, Json> {
   return isTable(value) ? value : {};
 }
 
+/** A configuration file that is there and could not be read to the end. */
+export interface UnreadFile {
+  runtime: string;
+  file: string;
+}
+
 /**
  * Every server the runtimes have of their own. Two runtimes that have the same one (the same
- * command and arguments, or the same address) are one entry, said to be in both.
+ * command and arguments, or the same address) are one entry, said to be in both. With them, the
+ * files that are there and could not be read to the end (`serversOf`).
  */
-export function foundServers(home: string, env: Env): Found[] {
+export function foundServers(
+  home: string,
+  env: Env,
+): { servers: Found[]; unread: UnreadFile[] } {
   const out = new Map<string, Found>();
-  for (const file of mcpFiles(home, env))
-    for (const made of serversOf(file)) {
+  const unread: UnreadFile[] = [];
+  for (const file of mcpFiles(home, env)) {
+    const read = serversOf(file);
+    if (read.unread) unread.push({ runtime: file.runtime, file: file.path });
+    for (const made of read.servers) {
       const key = createHash("sha256")
         .update(
           JSON.stringify([made.transport, made.command, made.args, made.url]),
@@ -614,7 +666,8 @@ export function foundServers(home: string, env: Env): Found[] {
       else if (!known.from.some((one) => one.runtime === file.runtime))
         known.from.push({ runtime: file.runtime, file: file.path });
     }
-  return [...out.values()];
+  }
+  return { servers: [...out.values()], unread };
 }
 
 /**
