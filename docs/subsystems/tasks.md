@@ -37,6 +37,8 @@ Leader 的 `draft_task` 和 Worker 的 `draft_task`、`create_subtask` 支持指
 
 [准备工作树](../../packages/reposcan/src/worktree.ts)时，只有 Git 确认任务分支不存在才允许回退到项目当前提交。分支查询超时或失败会停止创建。[清理](../../packages/reposcan/src/cleanup.ts)时，起点无法确认就保留分支。普通 Git worktree 删除分支前，若提交不在基线历史中，还需要证明模拟合并不改变基线树，或在分叉后的基线历史中找到完全相同的文件树。历史比较最多检查最近 256 个提交，更早合入后又改过的分支可能保留。
 
+本机和 SSH 主机用同一套规则检查 Git 忽略的文件。清理时会跳过可重新生成的目录，包括 Umi 的 `.umi-production/` 和 Husky 的 `.husky/_/`。这些目录里的忽略文件会随工作树删除。`.husky/pre-commit` 等自定义钩子和其他位置的 `_/` 仍按原规则检查。已暂存、未暂存或未跟踪的改动都会阻止自动清理。
+
 ## LayerFS 工作空间
 
 客户端、任务表和主机间协议继续使用 `worktree` 表示隔离模式，目录、分支名和子目录 cwd 沿用原规则。`local` 仍在项目目录工作。已有 Git worktree 原地复用。

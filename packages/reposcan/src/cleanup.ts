@@ -483,7 +483,14 @@ const DISPOSABLE: ReadonlySet<string> = new Set([
 ]);
 const DISPOSABLE_ENDING = [".pyc", ".pyo", ".tsbuildinfo", ".log"];
 
-const isRegenerableEntry = (name: string): boolean =>
+// Husky generates helpers under .husky/_/; the hooks beside it belong to the user.
+const isRegenerableEntry = (
+  name: string,
+  parent: string | undefined,
+  directory: boolean,
+): boolean =>
+  (directory &&
+    (name === ".umi-production" || (parent === ".husky" && name === "_"))) ||
   REGENERABLE.has(name) ||
   DISPOSABLE.has(name) ||
   DISPOSABLE_ENDING.some((ending) => name.endsWith(ending));
@@ -492,8 +499,9 @@ const isRegenerableEntry = (name: string): boolean =>
 const isRegenerable = (row: string): boolean =>
   row
     .split("/")
-    .filter((segment) => segment !== "")
-    .some((segment) => isRegenerableEntry(segment));
+    .some((name, index, parts) =>
+      isRegenerableEntry(name, parts[index - 1], index < parts.length - 1),
+    );
 
 /** How many names of ignored files at risk are said. */
 export const AT_RISK_SAMPLE = 3;
@@ -621,7 +629,11 @@ async function directoryVerdict(
   try {
     for await (const child of await opendir(entry)) {
       // A directory made again is passed over whole, wherever it lies.
-      if (child.isDirectory() && isRegenerableEntry(child.name)) continue;
+      if (
+        child.isDirectory() &&
+        isRegenerableEntry(child.name, basename(entry), true)
+      )
+        continue;
       const verdict = await verdictOf(
         join(entry, child.name),
         main === null ? null : join(main, child.name),

@@ -318,6 +318,55 @@ describe("what a worktree holds", () => {
 });
 
 describe("the ignored files a removal would lose", () => {
+  it.each([
+    ["src/.umi-production", "umi.ts", "src/index.ts"],
+    [".husky/_", "h", ".husky/pre-commit"],
+  ])("skips ignored %s beside tracked files", async (output, file, tracked) => {
+    const { project, work } = projectWithWorktree(scratch());
+    const front = join(work, "app", "front");
+    mkdirSync(join(front, output), { recursive: true });
+    writeFileSync(join(front, tracked), "tracked\n");
+    writeFileSync(join(work, ".gitignore"), `app/front/${output}/\n`);
+    git(work, "add", ".");
+    git(
+      work,
+      "commit",
+      "--quiet",
+      "-m",
+      "Track the source beside generated files",
+    );
+    writeFileSync(join(front, output, file), "generated\n");
+
+    const facts = await inspectWorktree(runnerOf("remote"), {
+      path: work,
+      projectPath: project,
+    });
+    expect(facts.changed).toEqual({ staged: 0, unstaged: 0, untracked: 0 });
+    expect(facts.atRisk).toEqual({ count: 0, samplePaths: [], complete: true });
+  });
+
+  it("protects custom hooks, unrelated underscores and files named like generated directories", async () => {
+    const { project, work } = projectWithWorktree(scratch());
+    writeFileSync(join(work, ".gitignore"), ".husky/\n_/\n.umi-production\n");
+    git(work, "commit", "--quiet", "-am", "Ignore local files");
+    mkdirSync(join(work, ".husky", "_"), { recursive: true });
+    writeFileSync(join(work, ".husky", "_", "h"), "generated\n");
+    writeFileSync(join(work, ".husky", "pre-commit"), "custom hook\n");
+    mkdirSync(join(work, "_"));
+    writeFileSync(join(work, "_", ".env"), "local\n");
+    writeFileSync(join(work, ".umi-production"), "local file\n");
+
+    const facts = await inspectWorktree(runnerOf("host"), {
+      path: work,
+      projectPath: project,
+    });
+    expect(facts.atRisk).toEqual({
+      count: 3,
+      samplePaths: expect.arrayContaining([".husky/", "_/", ".umi-production"]),
+      complete: true,
+    });
+  });
+
   it("are the ones the checkout has no copy of: .env above all, never node_modules or build output", async () => {
     const dir = scratch();
     const { project, work } = projectWithWorktree(dir);
