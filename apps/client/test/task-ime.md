@@ -1,4 +1,4 @@
-# 任务输入框首字回归（#135）
+# 任务输入框首字回归（#135，#157）
 
 `inbox-navigation.test.tsx` 用未指定目标的按键检查焦点。`nsh test` 的 `compose` 会先聚焦，并且空串表示取消。下面用 Chromium 的输入法协议检查真正的预编辑和提交。只打开本地假主机夹具，使用全新浏览器上下文。
 
@@ -79,3 +79,7 @@ JS
 ```
 
 修复前，打开任务后焦点在页面上，第一处检查只看到占位文字。在第一次 `open` 后加一行 `await editor.click();` 可单测第二处。预编辑从已转换的「你」开始时，浏览器提交「你好」，编辑器与草稿只剩「好」。改成从纯拼音 `nihao` 开始则能通过这一处。这个对照区分了旧前缀被扣除与一般的拼音输入。
+
+## 再按当前任务的行（#157）
+
+#135 的自动聚焦只在输入框挂载时触发。Web 主机在 `mousedown` 落到非输入区域时让当前字段失焦；再按侧栏里当前任务的行不换任务，`<Each>` 的键不变，输入框不重新挂载，自动聚焦不重触发，下一键就丢在页面上。`inbox-navigation.test.tsx` 的「desktop task input keeps the keyboard when its own row is pressed again」用 `nsh test` 的 press 复现这一步（press 走同样的焦点路径）；修复在 `workspace.tsx` 的 `changeTask` 里，任务未变时把键盘交还给输入框。用上面的浏览器脚本验证：`open("#481 Row A")` 后再 `open("#481 Row A")`（同行），不点输入框直接 `page.keyboard.press("a")`，编辑器应显示「a」；修复前此键丢失。
