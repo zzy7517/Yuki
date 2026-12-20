@@ -262,6 +262,21 @@ export function Workspace(props: {
       else if (was || action.type === "related") taskPush.swap("end");
       else void taskPush.enter();
     }
+    // Pressing the row of the task already open blurs its composer (the web
+    // host drops a field's focus on a press that lands on no input), and no
+    // remount re-fires the autoFocus #135 added: the next key would be lost.
+    // Give the keyboard back to the task's composer.
+    if (
+      next &&
+      next === was &&
+      props.layout === "desktop" &&
+      action.type !== "back" &&
+      action.type !== "clear"
+    )
+      areas
+        .areas()
+        .find((area) => area.id === "composer")
+        ?.focus();
   }
   function openOnTaskPage(id: string) {
     if (id) changeTask({ type: "inbox", id });

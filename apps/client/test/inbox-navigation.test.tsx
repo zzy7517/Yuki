@@ -124,6 +124,37 @@ test("desktop task input takes the first key and resumes at the end of its own d
   }
 });
 
+test("desktop task input keeps the keyboard when its own row is pressed again", async () => {
+  const app = await window(1440, 900, "default", "web");
+  const input = "id:task-chat >> id:eta-editor";
+  // Pressing the row of the task already open blurs the composer (the web
+  // host drops a field's focus on a press that lands on no input); no
+  // remount re-fires the autoFocus, so without the workspace giving the
+  // keyboard back the next key is lost. type() would focus the target and
+  // mask it, so the key is pressed untargeted, as above.
+  await app.press(`id:desktop-sidebar >> ${rowA}`);
+  await app.waitFor(input);
+  await app.keyboard.press("a");
+  expect(app.texts()).toContain("a");
+  for (const key of ["b", "c"]) {
+    await app.press(`id:desktop-sidebar >> ${rowA}`);
+    await app.waitFor(input);
+    await app.keyboard.press(key);
+  }
+  expect(app.texts()).toContain("abc");
+  // The same after a round trip to the other task and back.
+  await app.press(`id:desktop-sidebar >> ${rowB}`);
+  await app.waitFor(input);
+  await app.keyboard.press("x");
+  expect(app.texts()).toContain("x");
+  await app.press(`id:desktop-sidebar >> ${rowA}`);
+  await app.waitFor(input);
+  await app.press(`id:desktop-sidebar >> ${rowA}`);
+  await app.waitFor(input);
+  await app.keyboard.press("d");
+  expect(app.texts()).toContain("abcd");
+});
+
 test("Back from desktop settings returns to the open task", async () => {
   const app = await window(1440, 900, "default", "web");
   await app.press(`id:desktop-sidebar >> ${rowA}`);
