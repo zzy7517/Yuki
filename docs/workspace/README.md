@@ -53,6 +53,27 @@
 
 可编辑文件需是完整、可写且换行一致的 UTF-8 文本。保留 BOM 和原有 LF 或 CRLF，文件末尾是否换行由编辑框中的文本决定。超过 512 KiB、8,000 行或单行 2,000 个 UTF-16 代码单元的内容仅提供预览。二进制文件、链接和无法安全还原的编码不能写回。
 
+## 在工作区里开终端
+
+工作区面板多一个「终端」页签，只在[主机声明了终端操作](../../apps/host/src/tasks/index.ts)时出现——主机开不了伪终端（没有 `node-pty`，且非 Windows 上也没有 `python3`）就不声明，客户端就不画这个页签；声明用的谓词与 `openPty` 实际能起的后端完全一致。
+
+- **开什么**。本机绑定的目录里起用户的登录 shell（`$SHELL`、账户登录 shell，取不到退回 zsh/bash/`/bin/sh`）；SSH 主机绑定的目录里起一条交互式 `ssh -tt`，远端命令先 `cd` 到绑定目录（逐字引号，带空格的路径也对）再 exec 那边的登录 shell。SSH 一侧失败就拒绝，**绝不退回本机 shell**。
+- **连线不传路径**。六个操作（`terminalOpen`、`terminalList`、`terminalAttach`、`terminalInput`、`terminalResize`、`terminalClose`）都像面板其他操作一样只带任务或会话与目录 ID，机器和目录由[主机按绑定解析](../../apps/host/src/tasks/task-workspace.ts)；终端归属按绑定的 scope 键隔离，别的任务报同样的 terminalId 也被拒（`no_terminal`）。
+- **属于谁**。终端属于绑定，不属于客户端：离开页签、关掉应用、断线，程序照跑；回来时 `terminalList` 找到还开着的再 `terminalAttach`，主机回放最后 64K 字符和 `end` 偏移，客户端按 `end` 去重，不重画。集合自己清理掉的已结束终端，主机在 `open`/`list` 时对账注销它的 wire 目标，不靠有人碰巧来列表才清。SSH 终端是它自己的会话：连接或远端 shell 结束就在面板上显示「已退出」并可重新打开，不保证断线后常驻。
+- **输出与清理**。输出合批：攒够 16K 字符立即发出；孤立的一小段（一次回显）在静默窗口过后**立即**发出（前沿），不必等定时器；突发里的小段按 16 毫秒定时器合并。保留尾巴存成整块列表加运行长度，只有 `attach` 时才拼成字符串——每次 flush 不再重拷 64K 字符。终端的 `data` 事件**不进** wire 的事件环（`attach` 的回放已经回答追赶，环里囤输出只会按目标囤兆字节、并重发给每个订阅者）；`exit` 事件仍保留。resize 按值去重：两端都不重发没变的尺寸。单次输入上限 1 MiB；同时开着的终端最多 16 个。关闭先挂断（SIGHUP），1 秒后还活着强杀进程组；主机停止时全部结束。重放期间终端模拟器自动回答的查询（设备属性、光标报告）在 500 毫秒内不当按键发回程序。
+- **伪终端从哪来**。[`apps/host/src/terminal/pty.ts`](../../apps/host/src/terminal/pty.ts) 先尝试加载 `node-pty`（macOS/Windows 有预编译包）；加载不到时用 `python3 -c` 跑一段内嵌助手（`pty.fork` 出真实控制终端，字节经管道转发，fd 3 传 resize/close 控制消息），这是没有 C 编译器的 Linux 机器上的路线。fd 3 在 fork 前置成 close-on-exec，程序继承不到控制管道；关闭消息在 `killed` 标志置位**之前**发出（标志之后 `send` 是空操作）。Resize 时助手设置窗口大小，内核向前台进程组发 SIGWINCH——`ssh -tt` 正是靠这个把尺寸变化转发到远端的。
+- **SSH 复用已有配置**。路由、身份文件、主机密钥校验（`known_hosts`、`accept-new`）和保持连接的 control socket 都取自现有的 [`SshHosts.terminal`](../../apps/host/src/ssh/hosts.ts)；密码等提示在终端里直接回答，不经过页面的 askpass。
+
+验证：`pnpm exec vitest run apps/host/test/terminal.test.ts apps/host/test/terminal-manager.test.ts apps/host/test/terminal-ssh.test.ts apps/host/test/terminal-wire.test.ts`。其中 `terminal-ssh.test.ts` 起一台临时回环 sshd（临时密钥、隔离目录、不碰系统服务和用户 SSH 配置）做真实 SSH 验证；没有 `sshd`/`ssh`/`python3` 的机器上对应用例跳过并说明原因。客户端纯函数见 `pnpm --filter @yuki/client test test/terminal-session.test.ts`。
+
+### 与 Paseo 的对照（调研自本机检出 /data/zzy/hahaha/paseo，2026-12-20）
+
+Paseo 的终端（`packages/server/src/terminal/`）走的是另一条路线，本实现按 Setsuna 的约束取舍如下：
+
+- **采纳**：客户端 resize 100 毫秒防抖（拖动面板边缘不洪泛连线）；会话按绑定隔离、输出带序号去重、断线重附着回放——这些与 Paseo 的做法同构。
+- **路线不同，各有原因**：Paseo 的 SSH 终端是 `ssh -W` 字节隧道接到远端**已常驻**的 daemon，由远端持有 PTY；本实现用本机 PTY 跑 `ssh -tt`，不要求远端安装任何东西，复用现有的 SSH 配置与主机密钥校验，代价是不保证断线后常驻（任务明确不强求）。Paseo 直接依赖 `node-pty`；本实现在没有编译器的 Linux 机器上退到 python3 助手，`node-pty` 可加载时优先用它。
+- **暂不采纳，记在此处**：服务端 headless xterm 生成 ANSI 快照回放（本实现用 64K 字符尾部 + `end` 偏移，更轻）；resize 的「当前尺寸所有者」校验（需要把 socket 身份穿过操作层，改动面大）；单观看者积压超限只断该观看者（连线层的背压是全目标既有缺口，不在本次范围）。
+
 ## 界面示例
 
 以下是工作区测试页的历史截图。平板和桌面示例中的旧主题已移除。

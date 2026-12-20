@@ -110,6 +110,8 @@ import {
 import { TaskProposals } from "./proposals";
 import { anyRuleOn, WorkspaceCleanup, type WorkspaceMachine } from "./cleanup";
 import { TaskWorkspace } from "./task-workspace";
+import { TaskTerminals } from "./terminal";
+import { ptyBackend } from "../terminal/pty";
 import { TaskInbox } from "./inbox";
 import { TaskQuestions } from "./questions";
 import { executorOf, type TaskRecord, TaskStore } from "./store";
@@ -422,6 +424,7 @@ interface TasksDeps {
         | "noteMachine"
         | "probe"
         | "list"
+        | "terminal"
       >
     | undefined;
   /** The host's data directory. */
@@ -455,6 +458,8 @@ export class Tasks {
   readonly #inbox: TaskInbox;
   readonly #cleanup: WorkspaceCleanup;
   readonly #workspacePanel: TaskWorkspace;
+  /** The interactive terminals of the workspaces, when this machine can open a PTY. */
+  readonly #terminals: TaskTerminals;
   /** The files a comment carries, as the board and the runner see them. */
   readonly #attachments: Attachments;
 
@@ -552,6 +557,17 @@ export class Tasks {
       machineOf: deps.machineOf,
       primaryId: deps.primary.id,
       warn: deps.warn,
+    });
+    // The workspaces' interactive terminals (`terminal.ts`): a person's shell in the bound
+    // directory, on the machine the binding resolves to. Held whether or not a PTY can be
+    // opened; the ops are declared only when one can (`register`).
+    this.#terminals = new TaskTerminals({
+      wire: deps.wire,
+      workspace: this.#workspacePanel,
+      ...(deps.ssh === undefined ? {} : { ssh: deps.ssh }),
+      primaryId: deps.primary.id,
+      warn: deps.warn,
+      ...(deps.now === undefined ? {} : { now: deps.now }),
     });
     this.#runner = new TaskRunner({
       dataDir: deps.dataDir,
@@ -2225,6 +2241,91 @@ export class Tasks {
           ),
       ),
 
+      // The workspaces' interactive terminals (`terminal.ts`): a person at a keyboard, not a
+      // session tool. Declared only when this machine can open a PTY (`pty.ts`); a host that
+      // cannot declares nothing, and the client draws no terminal entry. Every op names the
+      // workspace like the panel's others — the host resolves the machine and the directory —
+      // and is unordered, so a key does not wait behind the calls around it.
+      ...(ptyBackend()
+        ? [
+            op(
+              wire,
+              "taskWorkspace",
+              "terminalOpen",
+              (args): Promise<TaskWorkspaceResults["terminalOpen"]> =>
+                this.#terminals.open(
+                  workspaceOwner(args),
+                  panelDirectory(args),
+                  args.optionalInteger("cols"),
+                  args.optionalInteger("rows"),
+                ),
+              { unordered: true },
+            ),
+            op(
+              wire,
+              "taskWorkspace",
+              "terminalList",
+              (args): Promise<TaskWorkspaceResults["terminalList"]> =>
+                this.#terminals.list(
+                  workspaceOwner(args),
+                  panelDirectory(args),
+                ),
+              { unordered: true },
+            ),
+            op(
+              wire,
+              "taskWorkspace",
+              "terminalAttach",
+              (args): Promise<TaskWorkspaceResults["terminalAttach"]> =>
+                this.#terminals.attach(
+                  workspaceOwner(args),
+                  panelDirectory(args),
+                  args.string("terminalId"),
+                ),
+              { unordered: true },
+            ),
+            op(
+              wire,
+              "taskWorkspace",
+              "terminalInput",
+              (args): Promise<TaskWorkspaceResults["terminalInput"]> =>
+                this.#terminals.input(
+                  workspaceOwner(args),
+                  panelDirectory(args),
+                  args.string("terminalId"),
+                  args.optionalString("data") ?? "",
+                ),
+              { unordered: true },
+            ),
+            op(
+              wire,
+              "taskWorkspace",
+              "terminalResize",
+              (args): Promise<TaskWorkspaceResults["terminalResize"]> =>
+                this.#terminals.resize(
+                  workspaceOwner(args),
+                  panelDirectory(args),
+                  args.string("terminalId"),
+                  args.integer("cols"),
+                  args.integer("rows"),
+                ),
+              { unordered: true },
+            ),
+            op(
+              wire,
+              "taskWorkspace",
+              "terminalClose",
+              (args): Promise<TaskWorkspaceResults["terminalClose"]> =>
+                this.#terminals.close(
+                  workspaceOwner(args),
+                  panelDirectory(args),
+                  args.string("terminalId"),
+                ),
+              { unordered: true },
+            ),
+          ]
+        : []),
+
       // The user answers a question a task's executor asked. What it means for the task and for
       // the run that asked is `questions.ts`; answering one that is over changes nothing, says so.
       op(
@@ -2282,6 +2383,7 @@ export class Tasks {
     return () => {
       if (hourly !== undefined) clearInterval(hourly);
       if (inboxClock !== undefined) clearInterval(inboxClock);
+      this.#terminals.dispose();
       this.#cleanup.stop();
       this.#archiver.stop();
       this.#runner.detach();

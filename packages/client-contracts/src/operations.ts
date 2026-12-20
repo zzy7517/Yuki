@@ -268,6 +268,12 @@ export const OPERATION_ACTIONS = {
     "tree",
     "save",
     "commit",
+    "terminalOpen",
+    "terminalList",
+    "terminalAttach",
+    "terminalInput",
+    "terminalResize",
+    "terminalClose",
   ],
   /** The checkout the host runs from (`product.ts`): checked, brought forward, and ended. */
   upgrade: ["check", "start", "cancel"],

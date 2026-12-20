@@ -276,4 +276,24 @@ export const taskWorkspaceMessages = {
     "This parent task tracks subtasks. Send feedback in a subtask",
     "父任务按子任务汇总，请在对应子任务中发送批注",
   ],
+  workspaceTerminalTab: ["Terminal", "终端"],
+  terminalLabel: ["Terminal", "终端"],
+  terminalUnsupported: [
+    "This machine cannot open a terminal",
+    "这台机器暂时无法打开终端",
+  ],
+  terminalUnsupportedDetail: [
+    "The host needs node-pty or python3 to open a terminal. Nothing else on this page is affected.",
+    "主机需要 node-pty 或 python3 才能打开终端。本页其他功能不受影响。",
+  ],
+  terminalOffline: ["The connection to the host is down", "与主机的连接已断开"],
+  terminalOfflineDetail: [
+    "Reconnect to reach the terminal. A program that was running keeps running on the host.",
+    "重新连接后即可使用终端。已在运行的程序会继续在主机上运行。",
+  ],
+  terminalGone: ["The terminal is gone", "终端已不存在"],
+  terminalExited: ["Exited with code {{code}}", "已退出，退出码 {{code}}"],
+  terminalExitedPlain: ["Exited", "已退出"],
+  terminalReopen: ["Open a fresh terminal", "重新打开终端"],
+  terminalFailed: ["The terminal could not be opened", "终端无法打开"],
 };

@@ -88,9 +88,11 @@ import {
   CONFIG_MS,
   configArgs,
   CONNECTION_FAILED,
+  controlSocket,
   EXIT_MS,
   exitArgs,
   failureOfRun,
+  type HostKeys,
   remoteCommand,
   RESOLVE_MS,
   type SshOptions,
@@ -1048,6 +1050,36 @@ export class SshHosts {
       identityFile: record.identityFile,
       proxyCommand: record.proxyCommand,
       jumpHost: record.jumpHost,
+    };
+  }
+
+  /**
+   * What an interactive terminal on this host's machine starts `ssh` with: the program, the
+   * arguments every call gets (a test's config), the route, the host's keys, and the socket of
+   * the kept connection when one can be shared. A word ssh needs is asked in the terminal
+   * itself, not through the page, so no askpass channel is opened here.
+   */
+  async terminal(machineId: string): Promise<{
+    program: string;
+    options: SshOptions;
+    route: SshRoute;
+    explicit: boolean;
+    keys: HostKeys;
+    socket: string | null;
+  }> {
+    const record = this.requireMachine(machineId);
+    const byAlias = byAliasOf(record);
+    const route = this.routeOf(record);
+    const keys = await this.#known.keys(route, byAlias);
+    const dir = this.#socketDirectory();
+    const socket = dir === undefined ? null : controlSocket(route, dir, MASTER);
+    return {
+      program: this.#program(),
+      options: this.#options,
+      route,
+      explicit: !byAlias,
+      keys,
+      socket,
     };
   }
 

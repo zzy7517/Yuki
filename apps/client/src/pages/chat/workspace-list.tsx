@@ -9,7 +9,8 @@ export type ListState = Pick<WorkspaceState, "expanded" | "offsets" | "toggle">;
 
 export function WorkspaceList<T extends { path: string }>(props: {
   state: ListState;
-  tab: WorkspaceTab;
+  /** The list tabs only: the terminal tab draws no scrollable list. */
+  tab: Exclude<WorkspaceTab, "terminal">;
   items: T[];
   render: (node: T, depth: number) => JSX.Element;
   children?: JSX.Element;

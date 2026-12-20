@@ -56,9 +56,16 @@ interface ProjectOnMachine {
   directories: readonly { id: string; machineId: string; path: string }[];
 }
 
-type BoundCheckout = Checkout & { key: string; base: string | null };
+export type BoundCheckout = Checkout & {
+  key: string;
+  base: string | null;
+  /** The binding's own key: what its terminals are listed and reached by. */
+  scope: string;
+  /** The machine the directory is on, as the machines list names it. */
+  machineId: string;
+};
 
-type Owner = string | { conversationId: string };
+export type Owner = string | { conversationId: string };
 
 interface Chat {
   kind: string;
@@ -343,6 +350,11 @@ export class TaskWorkspace {
     return { commit };
   }
 
+  /** The binding of a task or conversation, resolved as every call resolves it. */
+  async where(owner: Owner, directoryId?: string): Promise<BoundCheckout> {
+    return this.#where(owner, directoryId);
+  }
+
   async #where(owner: Owner, directoryId?: string): Promise<BoundCheckout> {
     const projects = this.#deps.projects();
     const projectOf = (id: string | null | undefined) =>
@@ -443,6 +455,7 @@ export class TaskWorkspace {
       scope,
       path,
       machine,
+      machineId: directory.machineId,
       local: directory.machineId === this.#deps.primaryId,
       warn: this.#warn,
       ...(this.#deps.read ? { read: this.#deps.read } : {}),

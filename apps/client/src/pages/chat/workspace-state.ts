@@ -45,6 +45,7 @@ export type ListedChange = WorkspaceChangeView & {
 export const workspaceTabs = [
   { value: "changes", label: "workspaceChangesTab" },
   { value: "files", label: "workspaceFilesTab" },
+  { value: "terminal", label: "workspaceTerminalTab" },
 ] as const;
 export type WorkspaceTab = (typeof workspaceTabs)[number]["value"];
 export type WorkspaceState = ReturnType<typeof createWorkspaceState>;
@@ -1134,6 +1135,7 @@ export function createWorkspaceState(
   return {
     sections,
     activeStatus,
+    openedTarget,
     review,
     offsets,
     expanded,

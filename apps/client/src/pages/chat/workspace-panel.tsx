@@ -12,6 +12,7 @@ import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { FilesPane } from "./workspace-files";
 import { inWorkspace, type FileReference } from "./workspace-links";
 import { OpenedFile } from "./workspace-opened";
+import { WorkspaceTerminal } from "./workspace-terminal";
 import {
   branchWords,
   commitShown,
@@ -169,8 +170,13 @@ export function WorkspacePanel(props: {
     );
   }
 
-  /** The two lists with their tabs, and the file opened over them. */
+  /** The two lists with their tabs, the terminal, and the file opened over them. */
   function Body() {
+    // The terminal tab exists only where the host declared the terminal ops: a host that
+    // cannot open a PTY declares nothing, and the tab is not drawn.
+    const terminalShown = () => host.can("taskWorkspace.terminalOpen");
+    const tab = () =>
+      state.tab() === "terminal" && !terminalShown() ? "changes" : state.tab();
     return (
       <View style={{ ...grow, minHeight: 0 }}>
         <If when={state.listShown()}>
@@ -190,20 +196,25 @@ export function WorkspacePanel(props: {
               </Scroll>
             </If>
             <Segmented
-              options={workspaceTabs.map((one) => ({
-                value: one.value,
-                label: uiText(one.label),
-              }))}
-              value={state.tab()}
+              options={workspaceTabs
+                .filter((one) => one.value !== "terminal" || terminalShown())
+                .map((one) => ({
+                  value: one.value,
+                  label: uiText(one.label),
+                }))}
+              value={tab()}
               onChange={(value) => state.tab.set(value)}
             />
           </View>
         </If>
-        <If when={state.listShown() && state.tab() === "changes"}>
+        <If when={state.listShown() && tab() === "changes"}>
           <ChangesPane state={state} />
         </If>
-        <If when={state.listShown() && state.tab() === "files"}>
+        <If when={state.listShown() && tab() === "files"}>
           <FilesPane state={state} />
+        </If>
+        <If when={state.listShown() && tab() === "terminal"}>
+          <WorkspaceTerminal target={state.openedTarget()} />
         </If>
         <If when={!state.listShown()}>
           <OpenedFile state={state} />

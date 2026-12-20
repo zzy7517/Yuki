@@ -109,9 +109,12 @@ const SOCKET_PATH_MAX = (process.platform === "darwin" ? 104 : 108) - 18;
 export function fixed(
   keys: HostKeys | undefined,
   asking: AskpassEnv | undefined,
+  interactive = false,
 ): string[] {
   return [
-    "-T",
+    // A terminal forces a PTY (`-tt`) and asks no batch mode: a word ssh needs (a password) is
+    // typed into the terminal itself, not answered through the page.
+    interactive ? "-tt" : "-T",
     "-o",
     `StrictHostKeyChecking=${keys?.strict ?? "yes"}`,
     "-o",
@@ -135,7 +138,7 @@ export function fixed(
     "PermitLocalCommand=no",
     "-o",
     "NumberOfPasswordPrompts=1",
-    ...(asking === undefined ? ["-o", "BatchMode=yes"] : []),
+    ...(asking === undefined && !interactive ? ["-o", "BatchMode=yes"] : []),
   ];
 }
 
@@ -310,6 +313,33 @@ export function exitArgs(socket: string, options: SshOptions): string[] {
 /** `ssh -G <alias>`: prints the effective config and leaves, connecting to nothing. */
 export function configArgs(alias: string, options: SshOptions): string[] {
   return [...(options.args ?? []), "-G", "--", alias];
+}
+
+/**
+ * The arguments of an interactive `ssh -tt` for a terminal: what a test puts first, the fixed
+ * options with a PTY forced and no batch mode, the kept connection's socket when there is one
+ * to share (a slave: it reuses the master when it is up, and connects on its own when it is
+ * not), the destination, and the one remote command. The command runs through `sh -c` with
+ * every word quoted (`remoteCommand`), so a directory with spaces in it survives.
+ */
+export function terminalArgs(
+  route: SshRoute,
+  options: SshOptions & { keys?: HostKeys; explicit?: boolean },
+  socket: string | null,
+  script: string,
+): string[] {
+  const args = [
+    ...(options.args ?? []),
+    ...fixed(options.keys, undefined, true),
+  ];
+  if (socket !== null) {
+    args.push("-o", "ControlMaster=no", "-o", `ControlPath=${socket}`);
+  } else {
+    args.push("-S", "none");
+  }
+  args.push(...destination(route, options.explicit !== false));
+  args.push(remoteCommand(script));
+  return args;
 }
 
 /** What a run ended in, when it is not an answer. */

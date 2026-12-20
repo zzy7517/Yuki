@@ -339,7 +339,8 @@ function Fixture(props: {
     scenario === "edit" ||
     scenario === "offline" ||
     scenario === "conflict" ||
-    scenario === "changing";
+    scenario === "changing" ||
+    scenario === "terminal";
   const choices = new Map<string, string>();
   let saved = "";
   let conflict = false;
@@ -372,8 +373,8 @@ function Fixture(props: {
   host.state.update((state) => ({
     ...state,
     status: "open",
-    ops:
-      props.reply && scenario !== "old"
+    ops: [
+      ...(props.reply && scenario !== "old"
         ? ["taskWorkspace.status", "taskWorkspace.file", "taskWorkspace.save"]
         : switchable
           ? [
@@ -385,7 +386,19 @@ function Fixture(props: {
             ]
           : modern && scenario !== "old"
             ? ["taskWorkspace.save"]
-            : [],
+            : []),
+      // The terminal tab is drawn only where the host declared its ops.
+      ...(scenario === "terminal"
+        ? [
+            "taskWorkspace.terminalOpen",
+            "taskWorkspace.terminalList",
+            "taskWorkspace.terminalAttach",
+            "taskWorkspace.terminalInput",
+            "taskWorkspace.terminalResize",
+            "taskWorkspace.terminalClose",
+          ]
+        : []),
+    ],
     targets: {
       ...state.targets,
       projects: {
@@ -528,6 +541,17 @@ function Fixture(props: {
       return { taskId: task.id };
     }
     if (target !== "taskWorkspace") return undefined;
+    if (scenario === "terminal") {
+      // The terminal ops answer as a host with one fresh shell would: nothing listed, an open
+      // gives an id, an attach replays a prompt, input and resize are taken, close ends it.
+      if (action === "terminalList") return { terminals: [] };
+      if (action === "terminalOpen") return { terminalId: "term-1" };
+      if (action === "terminalAttach")
+        return { text: "$ ", end: 2, open: true, code: null };
+      if (action === "terminalInput" || action === "terminalResize")
+        return { ok: true };
+      if (action === "terminalClose") return { closed: true };
+    }
     if (scenario === "pictures") {
       if (action === "status")
         return {
