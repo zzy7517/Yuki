@@ -1348,7 +1348,11 @@ export class Timeline {
     return changes > 0;
   }
 
-  /** End a reply: its status, its words, and what it keeps. A field left out stays as it was. */
+  /**
+   * End a reply: its status, its words, and what it keeps. A field left out stays as it was.
+   * Only a reply in flight can end: one that ended keeps what it has, so the second write of a
+   * race is dropped (`TaskRunStore.finish` drops the same one), whoever sends it.
+   */
   finish(
     id: string,
     end: {
@@ -1361,7 +1365,8 @@ export class Timeline {
     const current = this.get(id);
     if (current === undefined) return;
     this.#store.run(
-      "UPDATE message SET status = ?, text = ?, thinking = ?, data = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
+      `UPDATE message SET status = ?, text = ?, thinking = ?, data = ?, revision = revision + 1, updated_at = ?
+        WHERE id = ? AND status IN ${IN_FLIGHT_SQL}`,
       end.status,
       end.text ?? current.text,
       end.thinking ?? current.thinking,

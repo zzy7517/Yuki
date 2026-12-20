@@ -1506,4 +1506,55 @@ describe("the rules of making a conversation", () => {
       world.clean();
     }
   });
+
+  it("a reply ends once: what comes to end it again is nobody's", () => {
+    const world = records();
+    try {
+      const ada = world.agents.create({ name: "Ada", runtime: "claude" });
+      const { record: code } = world.projects.ensure({
+        machineId: ada.machineId!,
+        path: join(world.home, "code"),
+        name: "code",
+      });
+      const room = world.conversations.create(
+        { directoryIds: [code.id], agentIds: [ada.id] },
+        {
+          agentOf: world.agentOf,
+          project: code,
+          directories: [code.directories[0]!],
+        },
+      );
+      const t = world.timeline;
+      const first = t.append({
+        conversationId: room.id,
+        kind: "message",
+        author: "user",
+        text: "one",
+        rootMessageId: "u1",
+        id: "u1",
+      });
+      const a1 = t.reply(room.id, ada.id, first);
+      t.transition(a1.id, ["queued"], "working");
+      t.finish(a1.id, { status: "done", text: "Ada's answer" });
+      const ended = t.get(a1.id);
+      expect(ended).toMatchObject({ status: "done", text: "Ada's answer" });
+      // The same turn settling a second time (the host closing under it, a late word of the run):
+      // the row keeps the end it already has, with its words and its revision.
+      t.finish(a1.id, {
+        status: "failed",
+        text: "too late",
+        data: { code: "run_failed" },
+      });
+      expect(t.get(a1.id)).toEqual(ended);
+      // A reply still in flight ends, from whichever status it is in.
+      const a2 = t.reply(room.id, ada.id, first);
+      t.transition(a2.id, ["queued"], "waiting_for_input");
+      t.finish(a2.id, { status: "stopped" });
+      expect(t.get(a2.id)).toMatchObject({ status: "stopped" });
+      // A row that is not there ends nothing, and throws nothing.
+      expect(() => t.finish("nope", { status: "done" })).not.toThrow();
+    } finally {
+      world.clean();
+    }
+  });
 });
