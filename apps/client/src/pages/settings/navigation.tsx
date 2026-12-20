@@ -24,6 +24,7 @@ import {
 
 const groups = {
   Agents: "settingsExecution",
+  "Custom agents": "settingsExecution",
   "MCP servers": "settingsExecution",
   Skills: "settingsExecution",
   Machines: "settingsConnections",
@@ -80,8 +81,12 @@ export function SettingsNavigation(props: {
   const sectionTitle = useSectionTitle();
   // The sections the host has (`settingSectionsOf` leaves out the rest), read as the host says.
   const features = useFeatures();
+  const host = useHost();
   const available = computed(() => {
-    const items = settingSectionsOf(features);
+    const items = settingSectionsOf(
+      features,
+      host.can("agents.resolveRuntime") && host.can("agents.update"),
+    );
     const withPicker = props.scope.enabled();
     const order: Group[] = withPicker
       ? [

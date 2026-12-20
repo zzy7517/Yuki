@@ -52,10 +52,9 @@ import type {
 } from "@eta/client-contracts";
 import type { ProjectWorkspace } from "@yuki/reposcan";
 import { basename } from "node:path";
-import type { AgentSnapshot } from "../agents";
 import type { Attachments } from "../attachments";
 import { AgentFiles } from "../agent-files";
-import { Agents } from "../agents";
+import { Agents, type AgentSnapshot, scopedModel } from "../agents";
 import {
   agentOtherMachine,
   type DirectoryRecord,
@@ -180,6 +179,7 @@ interface SendInput {
   conversationId?: string;
   projectId?: string;
   main?: boolean;
+  modelOverride?: string | undefined;
   expectedAgentId?: string | undefined;
   text: string;
   mentions?: readonly string[] | undefined;
@@ -1098,6 +1098,22 @@ export class Engine {
         const { id, made } = making.write();
         conversation = this.#conversations.require(id);
         // Made here, in this step: shown to clients from now on, as a chat made by `create` is.
+        if (input.modelOverride !== undefined) {
+          if (!made || !input.expectedAgentId)
+            throw new Refusal(
+              "leader_changed",
+              "The chat already exists. Check its model.",
+            );
+          const model = scopedModel(
+            this.#agents.require(input.expectedAgentId),
+            input.modelOverride,
+          );
+          this.#store.run(
+            "UPDATE conversation SET model_override = ? WHERE id = ?",
+            model ?? null,
+            id,
+          );
+        }
         if (made) madeChat = id;
         // The project's main chat, put away and written to from the project: it comes back with
         // the message, so the reply is where the person is looking. (The project's door is this
@@ -2516,7 +2532,12 @@ export class Engine {
       await this.turn(
         {
           session,
-          agent: this.#snapshot(agent, conversation),
+          agent: this.#snapshot(
+            conversation.modelOverride
+              ? { ...agent, modelOverride: conversation.modelOverride }
+              : agent,
+            conversation,
+          ),
           name: `${agent.name} · ${conversation.name}`,
         },
         {

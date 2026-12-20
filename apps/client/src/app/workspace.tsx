@@ -1425,6 +1425,7 @@ export function Workspace(props: {
             <If when={agentCreator()}>
               {(pending) => (
                 <AgentEditor
+                  mode="named"
                   phone={phone()}
                   tablet={props.layout === "tablet"}
                   machineId={pending().machineId}

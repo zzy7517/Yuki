@@ -324,7 +324,10 @@ function Fixture(props: {
   host.address.set({ origin: "http://example.invalid" });
   const scenario = props.scenario || "changes";
   const task = taskOf(scenario);
-  const switchable = scenario === "handoff" || scenario === "cancelled";
+  const switchable =
+    scenario === "custom-handoff" ||
+    scenario === "handoff" ||
+    scenario === "cancelled";
   if (scenario === "cancelled") task.status = "cancelled";
   const group = scenario.startsWith("group");
   const chat = group || scenario === "home" || scenario === "old";
@@ -368,7 +371,12 @@ function Fixture(props: {
       props.reply && scenario !== "old"
         ? ["taskWorkspace.status", "taskWorkspace.file", "taskWorkspace.save"]
         : switchable
-          ? ["conversations.switchTaskAgent"]
+          ? [
+              "conversations.switchTaskAgent",
+              ...(scenario === "custom-handoff"
+                ? ["agents.resolveRuntime", "conversations.setModelOverride"]
+                : []),
+            ]
           : modern && scenario !== "old"
             ? ["taskWorkspace.save"]
             : [],
@@ -395,7 +403,7 @@ function Fixture(props: {
         revisions: {},
         sections: {
           list: [
-            { id: "ada", name: "Ada", machineId: "dev" },
+            { id: "ada", name: "Ada", machineId: "dev", runtime: "claude" },
             ...(switchable
               ? [
                   {
@@ -476,11 +484,19 @@ function Fixture(props: {
       const pick = args as {
         conversationId: string;
         previousAgentId: string;
+        modelOverride?: string;
         agentId: string;
       };
       sent.set([
         ...sent(),
-        [pick.conversationId, pick.previousAgentId, pick.agentId].join("/"),
+        [
+          pick.conversationId,
+          pick.previousAgentId,
+          pick.agentId,
+          pick.modelOverride,
+        ]
+          .filter(Boolean)
+          .join("/"),
       ]);
       return { taskId: task.id };
     }

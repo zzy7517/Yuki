@@ -141,18 +141,29 @@ export function AgentSetting(props: {
   /** Under the name: the runtime and the week's tokens off a phone; what the agent is told to
    * be on a phone. A row without a menu says its model, as it has no menu to. */
   const meta = () =>
-    [
-      hasModels()
-        ? (runtime()?.label ?? runtimeName(props.agent.runtime))
-        : (props.agent.model ?? runtimeName(props.agent.runtime)),
-      props.phone
-        ? brief()
-        : usage()
-          ? uiText("agentModelUsage", { usage: tokens(usage()!) })
-          : "",
-    ]
-      .filter(Boolean)
-      .join(" · ");
+    host.can("agents.resolveRuntime")
+      ? [
+          runtimeName(props.agent.runtime),
+          hasModels() ? undefined : props.agent.model?.replace(/^[^:]+:/u, ""),
+          machine()?.name ??
+            host.names.machine?.(
+              props.agent.machineId ?? host.primaryId() ?? "",
+            ),
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : [
+          hasModels()
+            ? (runtime()?.label ?? runtimeName(props.agent.runtime))
+            : (props.agent.model ?? runtimeName(props.agent.runtime)),
+          props.phone
+            ? brief()
+            : usage()
+              ? uiText("agentModelUsage", { usage: tokens(usage()!) })
+              : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
   const metaLine = () => (
     <Label variant="small" tone="muted" lines={1}>
       {meta()}
@@ -170,7 +181,11 @@ export function AgentSetting(props: {
       caret={props.phone}
       meta={metaLine()}
       status={status()}
-      menuLabel={props.agent.name}
+      menuLabel={
+        host.can("agents.resolveRuntime")
+          ? uiText("agentEdit") + " · " + props.agent.name
+          : props.agent.name
+      }
       menu={
         <ActionItem label={uiText("settingsEdit")} onSelect={props.onPress} />
       }

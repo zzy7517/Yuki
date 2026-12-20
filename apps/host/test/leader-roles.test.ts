@@ -141,6 +141,160 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     await world?.stop();
   });
 
+  it("launches named Leaders and Workers by ID and scopes their models to the selected chat or task", async () => {
+    const base = brain().runtime;
+    const opened: SessionOptions[] = [];
+    const runtime: Runtime = {
+      ...base,
+      session: async (installation, options, context) => {
+        opened.push(options);
+        return base.session(installation, options, context);
+      },
+    };
+    world = await World.start({ runtimes: registryOf(runtime) });
+    const named = async (name: string, instructions: string) =>
+      (
+        await world.call<{ agent: { id: string } }>("agents", "create", {
+          name,
+          instructions,
+          runtime: "claude",
+          model: "claude:base",
+        })
+      ).agent.id;
+    const a = await named("Ada", "AZURE-PRESET");
+    const b = await named("Ben", "BRONZE-PRESET");
+    const auto = (
+      await world.call<{ agent: { id: string } }>("agents", "resolveRuntime", {
+        runtime: "claude",
+        model: "claude:base",
+      })
+    ).agent.id;
+    expect(new Set([a, b, auto]).size).toBe(3);
+    await world.halt();
+    world = await World.start({
+      dataDir: world.dataDir,
+      runtimes: registryOf(runtime),
+    });
+    expect(world.agents().find((agent) => agent.id === b)?.instructions).toBe(
+      "BRONZE-PRESET",
+    );
+    const { globalLeader } = await world.call<
+      ConversationResults["ensureGlobalLeader"]
+    >("conversations", "ensureGlobalLeader", { agentId: a });
+    const id = globalLeader.conversationId;
+    await world.follow("conversations." + id);
+    const path = join(world.dataDir, "named");
+    repository(path);
+    const { project } = await world.call<{ project: ProjectView }>(
+      "projects",
+      "create",
+      { path },
+    );
+    const verify = (model: string, prompt: string, other: string) => {
+      const options = opened.at(-1);
+      expect(options?.model).toBe(model);
+      expect(options?.appendSystemPrompt).toContain(prompt);
+      expect(options?.appendSystemPrompt).not.toContain(other);
+    };
+    await askIn(world, id, "Hello");
+    verify("base", "AZURE-PRESET", "BRONZE-PRESET");
+    await world.call("conversations", "setModelOverride", {
+      conversationId: id,
+      agentId: a,
+      model: "claude:home",
+    });
+    await askIn(world, id, "Home only");
+    verify("home", "AZURE-PRESET", "BRONZE-PRESET");
+    await world.call("projects", "setRuntime", {
+      projectId: project.id,
+      previousAgentId: a,
+      agentId: b,
+    });
+    const first = await world.send({
+      projectId: project.id,
+      main: true,
+      expectedLeaderId: b,
+      modelOverride: "claude:chat",
+      text: "Hello",
+    });
+    const chat = first.message.conversationId;
+    await world.follow("conversations." + chat);
+    await world.settled(chat, first.replies[0]!.id, "done");
+    expect(first.replies[0]?.agentId).toBe(b);
+    verify("chat", "BRONZE-PRESET", "AZURE-PRESET");
+    await world.call("conversations", "setModelOverride", {
+      conversationId: chat,
+      agentId: b,
+      model: null,
+    });
+    await askIn(world, chat, "Reset");
+    verify("base", "BRONZE-PRESET", "AZURE-PRESET");
+    const board = world.host.product.tasks.board;
+    for (const [title, selection] of [
+      ["Review", { assignee: a, model: "review" }],
+      ["Ordinary", { assignee: a }],
+      ["Check", { assignee: b }],
+      ["Project default", {}],
+      ["Fresh", { runtime: "claude", model: "base" }],
+    ] as const) {
+      const result = await askIn(
+        world,
+        id,
+        "CALL draft_task " +
+          JSON.stringify({
+            project: project.id,
+            title,
+            goal: "REPORT in_review complete",
+            acceptance: "done",
+            workspace: "local",
+            ...selection,
+          }),
+      );
+      expect(result).toMatch(/draft/i);
+      const draft = world
+        .timeline(id)
+        .find((row) => row.kind === "task_draft" && row.data.title === title);
+      const { task } = await world.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        { conversationId: id, messageId: draft?.id },
+      );
+      expect(task.assigneeAgentId).toBe(
+        "assignee" in selection
+          ? selection.assignee
+          : "runtime" in selection
+            ? auto
+            : b,
+      );
+      await until(
+        () => board.find(task.id)?.status === "in_review",
+        "report from " + title,
+      );
+      if (title === "Review") verify("review", "AZURE-PRESET", "BRONZE-PRESET");
+      else if (title === "Ordinary")
+        verify("base", "AZURE-PRESET", "BRONZE-PRESET");
+      else if (title === "Check" || title === "Project default")
+        verify("base", "BRONZE-PRESET", "AZURE-PRESET");
+      else {
+        expect(opened.at(-1)?.model).toBe("base");
+        expect(opened.at(-1)?.appendSystemPrompt ?? "").not.toMatch(
+          /AZURE-PRESET|BRONZE-PRESET/,
+        );
+      }
+    }
+    expect(world.agents().map((one) => one.model)).toEqual([
+      "claude:base",
+      "claude:base",
+      "claude:base",
+    ]);
+    await world.call("agents", "update", {
+      agentId: b,
+      instructions: "UPDATED-PRESET",
+    });
+    await askIn(world, chat, "Again");
+    verify("base", "UPDATED-PRESET", "BRONZE-PRESET");
+  }, 30000);
+
   it("dispatches temporary Workers with project defaults, overrides and task-only skills", async () => {
     world = await World.start({ runtimes: registryOf(model.runtime) });
     const resolve = async (model: string) =>

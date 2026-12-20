@@ -729,3 +729,21 @@ test("the task agent picker hands off to a same-machine agent without starting a
     expect(sent(app)).not.toContain("conversations.send");
   }
 });
+
+test("a named Worker can use a task-only model and hand off without changing the project Leader", async () => {
+  const app = await openAt("custom-handoff", 390);
+  await app.press("id:runtime-picker");
+  expect(app.shows("label:Other machine")).toBe(false);
+  await app.press("label:Model for this task");
+  await app.waitFor("label:Model");
+  await app.type("label:Model", "fast");
+  await app.press("label:Apply");
+  await app.waitUntil(() =>
+    sent(app).includes("execution/ada/ada/claude:fast"),
+  );
+  await app.press("id:runtime-picker");
+  await app.press("label:Ben");
+  await app.waitUntil(() => sent(app).includes("execution/ada/ben"));
+  expect(sent(app)).not.toContain("projects.setRuntime");
+  expect(sent(app)).not.toContain("agents.update");
+});

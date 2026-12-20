@@ -15,7 +15,7 @@ import {
 import { WireError } from "@eta/client-contracts/wire";
 import { cleanup, computed, effect, signal, Storage } from "nsh";
 import { showToast } from "../../components/toast";
-import { uiText } from "../../i18n";
+import { localizedText, uiText } from "../../i18n";
 import { openChat } from "../../services/chat-opener";
 import { sendAddressOf } from "../../services/conversation-kind";
 import { busyTitle, leaderRefusal } from "../../services/leader-refusal";
@@ -33,6 +33,7 @@ export interface Outgoing {
   text: string;
   expectedLeaderId?: string;
   expectedAgentId?: string;
+  modelOverride?: string;
   mentions?: string[];
   attachments: AttachmentView[];
   blocks?: PasteRange[];
@@ -63,6 +64,7 @@ export interface Landed {
 interface Draft {
   /** Local choice for a main chat that does not yet exist. */
   pendingAgentId?: string;
+  pendingModel?: { agentId: string; model: string };
   doc: DocNode | null;
   /** Uploaded attachments by block id (the document's attachment blocks name them). */
   uploads: Record<string, AttachmentView>;
@@ -165,6 +167,7 @@ function createDraft(key: string, legacyKey: string) {
         const saved = JSON.parse(raw) as Partial<Draft>;
         adopt({
           pendingAgentId: saved.pendingAgentId,
+          pendingModel: saved.pendingModel,
           doc: saved.doc ?? null,
           uploads: saved.uploads ?? {},
           sticky: saved.sticky,
@@ -217,6 +220,8 @@ function createDraft(key: string, legacyKey: string) {
           !blank ||
           Object.keys(next.uploads).length ||
           next.sticky ||
+          next.pendingAgentId ||
+          next.pendingModel ||
           next.outgoing.length
         )
           await Storage.setItem(key, JSON.stringify(next));
@@ -299,9 +304,17 @@ function createDraft(key: string, legacyKey: string) {
           const words =
             theirs.doc && !isBlankDoc(theirs.doc) ? theirs.doc : null;
           // Nothing was kept there: no write is made for either.
-          if (!words && !failed.length && theirs.sticky === undefined) return;
+          if (
+            !words &&
+            !failed.length &&
+            theirs.sticky === undefined &&
+            !theirs.pendingAgentId &&
+            !theirs.pendingModel
+          )
+            return;
           other.edit({
             pendingAgentId: undefined,
+            pendingModel: undefined,
             doc: null,
             outgoing: theirs.outgoing.filter((item) => !item.failure),
             sticky: undefined,
@@ -426,11 +439,24 @@ export async function drainOutbox(
           "projectId" in address &&
           message.expectedAgentId &&
           message.expectedAgentId !== message.expectedLeaderId;
+        if (
+          message.modelOverride &&
+          !host.can("conversations.setModelOverride")
+        )
+          throw new Error(
+            localizedText(
+              "This host cannot apply the temporary model.",
+              "此主机不支持临时模型。",
+            ),
+          );
         const sent = await host.call<ConversationResults["send"]>(
           "conversations",
           chosen ? "sendProjectMain" : "send",
           {
             ...address,
+            ...(message.modelOverride
+              ? { modelOverride: message.modelOverride }
+              : {}),
             ...(message.expectedAgentId
               ? { expectedAgentId: message.expectedAgentId }
               : {}),

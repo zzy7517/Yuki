@@ -113,6 +113,7 @@ export function GlobalLeaderHome(props: {
             </If>
             <If when={runtime()}>
               <RuntimeButton
+                purpose="leader"
                 phone={phone()}
                 disabled={busy()}
                 onSelect={(id) => void ensure(id)}

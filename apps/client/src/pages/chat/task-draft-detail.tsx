@@ -90,11 +90,14 @@ export function TaskDraftDetail(props: {
   const assignee = signal<string>(
     data().assignee ?? props.message.agentId ?? "",
   );
+  const override = signal<string | null>(data().modelOverride ?? null);
   const workspace = signal<TaskWorkspaceMode>(data().workspace ?? "worktree");
   /** The machines the draft's projects are on: who can run the task has to run on every one of them. */
   const projectMachineIds = () => {
     const projects = host.projects();
-    const explicit = data().projectId;
+    const explicit =
+      data().projectId ??
+      host.tasks().find((one) => one.id === data().parentId)?.projectId;
     if (typeof explicit === "string" && explicit !== "") {
       const target = projects.find(
         (entry) => entry.id === explicit && entry.kind !== "agent_home",
@@ -188,6 +191,9 @@ export function TaskDraftDetail(props: {
             // Who does it and where, as the form now shows them: the draft's own are kept when
             // they were not touched.
             ...(assignee() === "" ? {} : { assignee: assignee() }),
+            ...(override() || data().modelOverride
+              ? { modelOverride: override() }
+              : {}),
             workspace: workspace(),
             ...(data().projectId ? { projectId: data().projectId } : {}),
           },
@@ -374,10 +380,17 @@ export function TaskDraftDetail(props: {
                   }
                 >
                   <RuntimeButton
+                    purpose="worker"
+                    modelOverride={override() ?? undefined}
+                    onModel={override.set}
+                    disabled={busy() || projectMachineIds().length !== 1}
                     current={assignee()}
                     machineId={projectMachineIds()[0]}
                     phone={props.phone}
-                    onSelect={assignee.set}
+                    onSelect={(id) => {
+                      assignee.set(id);
+                      override.set(null);
+                    }}
                   />
                 </If>
               </View>

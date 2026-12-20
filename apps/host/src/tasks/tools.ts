@@ -674,7 +674,7 @@ function runTools(
         );
         runner.requireGoing(run, "the draft was not written");
         const assignee = selected
-          ? { id: selected, name: nameOf(selected) }
+          ? { id: selected.id, name: nameOf(selected.id) }
           : asked === ""
             ? undefined
             : deps.agentNamed(asked);
@@ -709,6 +709,9 @@ function runTools(
           workspace,
           status,
           ...(assignee === undefined ? {} : { assignee: assignee.id }),
+          ...(selected?.modelOverride
+            ? { modelOverride: selected.modelOverride }
+            : {}),
           ...(base === undefined || base === "" ? {} : { base }),
           ...(subtask ? { parentId: who.taskId, delegated: true } : {}),
         };

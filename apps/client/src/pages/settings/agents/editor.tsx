@@ -62,9 +62,11 @@ export function AgentEditor(props: AgentEditorProps) {
   const step = signal<1 | 2>(1);
   const deleting = signal(false);
   const title = () =>
-    form.runtimeOnly
-      ? localizedText("Runtime configuration", "运行配置")
-      : (saved?.name ?? localizedText("New agent", "新建智能体"));
+    form.modelOnly
+      ? localizedText("Temporary model", "临时模型")
+      : form.runtimeOnly
+        ? localizedText("Runtime configuration", "运行配置")
+        : (saved?.name ?? localizedText("New agent", "新建智能体"));
   /** Wide editors pin the row under the Instructions and Plugins tabs; the phone lists it after them. */
   const pinned = () => !props.phone && tab() !== "general";
   function deleteRow() {
@@ -116,6 +118,7 @@ export function AgentEditor(props: AgentEditorProps) {
             : editorHeight
       }
       modalFocus
+      overPhoneNavigation
       hideHeader
       dismissible={!busy()}
       onClose={close}
@@ -426,7 +429,7 @@ export function AgentEditor(props: AgentEditorProps) {
           }
         >
           <Button
-            label={uiText("next")}
+            label={localizedText("Next", "下一步")}
             tone="primary"
             disabled={!name().trim()}
             size={phoneEditor() ? control.lg : undefined}
@@ -449,8 +452,8 @@ export function AgentEditor(props: AgentEditorProps) {
           <View style={{ padding: space[16], gap: space[12] }}>
             <Label>
               {localizedText(
-                `Delete ${title()}? Its direct chat will be archived. Its files stay on the host.`,
-                `删除${title()}？其私聊将归档，文件会留在主机上。`,
+                `Delete ${title()}? Its settings cannot be recovered. Its files stay on the host.`,
+                `删除「${title()}」？智能体设置无法恢复，文件会留在主机上。`,
               )}
             </Label>
             <View style={{ ...row, justifyContent: "flex-end", gap: space[8] }}>
@@ -462,7 +465,7 @@ export function AgentEditor(props: AgentEditorProps) {
                 onPress={() => deleting.set(false)}
               />
               <Button
-                label={localizedText("Delete", "删除")}
+                label={localizedText("Delete agent", "删除智能体")}
                 tone="danger"
                 busy={busy()}
                 onPress={() => void remove()}

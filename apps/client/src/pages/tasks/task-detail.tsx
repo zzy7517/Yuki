@@ -70,6 +70,7 @@ export function TaskDetail(props: TaskDetailProps) {
                     )}
                     fileOpener={open}
                     access={state.access()}
+                    taskModel={state.task()?.modelOverride}
                     focusComposer={props.layout === "desktop" && !props.docked}
                     questionRuns={state.task()?.runs ?? []}
                   />

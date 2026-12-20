@@ -57,7 +57,7 @@ import { readFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
 import { promisify } from "node:util";
-import type { Agents } from "../agents";
+import { type Agents, scopedModel } from "../agents";
 import { onThisHost } from "../agent-files";
 import type { Attachments } from "../attachments";
 import type { Engine } from "../conversations/engine";
@@ -250,6 +250,7 @@ function fieldsOf(args: Args<TaskFields>): FieldsInput {
  */
 function draftEditsOf(args: Args): FieldsInput & {
   assignee?: string | undefined;
+  modelOverride?: string | null | undefined;
   workspace?: TaskWorkspaceMode | undefined;
   projectId?: string | undefined;
 } {
@@ -276,6 +277,7 @@ function draftEditsOf(args: Args): FieldsInput & {
   return {
     ...fieldsOf(edits),
     assignee: edits.optionalString("assignee"),
+    modelOverride: edits.nullableString("modelOverride"),
     ...(workspace === undefined ? {} : { workspace }),
     ...(projectId === undefined ? {} : { projectId }),
   };
@@ -309,6 +311,7 @@ function newTasksOf(args: Args<TaskArgs["create"]>): NewTaskInput[] {
       title: one.string("title"),
       description: one.optionalString("description"),
       assignee: one.string("assignee"),
+      modelOverride: one.optionalString("modelOverride"),
       dependsOn: dependsOn.map((edge, j): DependencyInput => {
         if (!isObject(edge) || typeof edge.task !== "string")
           throw new TypeError(
@@ -1780,6 +1783,12 @@ export class Tasks {
                 title: edits.title ?? data.title,
                 description: edits.description ?? data.description,
                 assignee,
+                modelOverride:
+                  edits.modelOverride === undefined
+                    ? assignee === data.assignee
+                      ? data.modelOverride
+                      : undefined
+                    : (edits.modelOverride ?? undefined),
                 ...(data.base === undefined ? {} : { base: data.base }),
                 ...(data.dependsOn === undefined
                   ? {}
@@ -1871,16 +1880,20 @@ export class Tasks {
           );
         if (agents.require(next).systemRole)
           throw new Refusal("unknown_agent", "Choose a project agent.");
-        if (previous !== next) {
+        const override = args.nullableString("modelOverride");
+        if (previous !== next || override !== undefined) {
+          const model = scopedModel(agents.require(next), override);
           this.#executorOn(next, project.id);
           store.transaction(() => {
             store.run(
-              "UPDATE task SET assignee_agent = ?, updated_at = ? WHERE id = ?",
+              "UPDATE task SET assignee_agent = ?, model_override = ?, updated_at = ? WHERE id = ?",
               next,
+              model ?? null,
               this.#deps.now?.() ?? Date.now(),
               task.id,
             );
-            engine.conversations.switchProjectAgent(id, next);
+            if (previous !== next)
+              engine.conversations.switchProjectAgent(id, next);
           });
           wire.pushNow("tasks");
           wire.pushNow(`tasks.${task.id}`);

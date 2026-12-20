@@ -48,6 +48,7 @@ export function NewTask(props: {
   const type = textFaces();
   const title = signal("");
   const agent = signal("");
+  const override = signal<string | null>(null);
   const conversation = signal(
     props.projectId ? "" : (props.conversation ?? ""),
   );
@@ -96,9 +97,11 @@ export function NewTask(props: {
     () => (free() ? undefined : effectiveGroup()?.directoryIds),
   );
   const projectMachineId = () => {
-    const projectId = free()
-      ? (selectedParent()?.projectId ?? shownProjectId())
-      : (effectiveGroup()?.projectId ?? (shownProjectId() || undefined));
+    const projectId =
+      selectedParent()?.projectId ??
+      (free()
+        ? shownProjectId()
+        : (effectiveGroup()?.projectId ?? shownProjectId()));
     if (!projectId) return undefined;
     const found = host.projects().find((entry) => entry.id === projectId);
     return found && found.kind !== "agent_home" ? found.machineId : undefined;
@@ -117,6 +120,7 @@ export function NewTask(props: {
     const picked = agent();
     if (picked && candidates.some((entry) => entry.id === picked))
       return picked;
+    if (picked && host.can("agents.resolveRuntime")) return "";
     if (host.can("agents.resolveRuntime")) {
       const id = selectedParent()?.projectId ?? shownProjectId();
       const leader = host
@@ -166,7 +170,10 @@ export function NewTask(props: {
     !description.tooLong();
   function selectConversation(id: string) {
     conversation.set(id);
-    if (free()) agent.set("");
+    if (free()) {
+      agent.set("");
+      override.set(null);
+    }
     if (!id) return;
     const item = host.conversations().find((entry) => entry.id === id);
     if (!item) return;
@@ -199,6 +206,7 @@ export function NewTask(props: {
             title: title().trim(),
             description: text,
             assignee: executor(),
+            ...(override() ? { modelOverride: override() } : {}),
             dependsOn: waitsFor().map((task) => ({ task })),
           },
         ],
@@ -324,11 +332,20 @@ export function NewTask(props: {
               }
             >
               <RuntimeButton
+                purpose="worker"
+                modelOverride={override() ?? undefined}
+                onModel={(model) => {
+                  agent.set(executor());
+                  override.set(model);
+                }}
                 current={executor()}
                 machineId={projectMachineId()}
-                disabled={!projectMachineId()}
+                disabled={!projectMachineId() || busy()}
                 phone={props.phone}
-                onSelect={agent.set}
+                onSelect={(id) => {
+                  agent.set(id);
+                  override.set(null);
+                }}
               />
             </If>
           </NewTaskRow>

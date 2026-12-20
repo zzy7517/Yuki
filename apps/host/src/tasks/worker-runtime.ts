@@ -1,5 +1,6 @@
 import { isAgentRuntime, isThinkingLevel } from "@eta/client-contracts";
-import type { Agents } from "../agents";
+import { resolveAssignee } from "./assignee";
+import { type Agents, scopedModel } from "../agents";
 import type { Projects } from "../projects";
 import type { RuntimeBindings } from "../runtime-bindings";
 
@@ -8,7 +9,8 @@ export type WorkerRuntime = (
   input: Input,
   projectId: string | null,
   proposer: string,
-) => Promise<string | undefined>;
+  leaderRole?: "project" | "global" | undefined,
+) => Promise<{ id: string; modelOverride?: string | undefined } | undefined>;
 export const workerProperties = {
   runtime: {
     type: "string",
@@ -52,21 +54,36 @@ export function workerRuntime(
   agents: Agents,
   projects: Pick<Projects, "get">,
 ): WorkerRuntime {
-  return async (input, projectId, proposer) => {
+  return async (input, projectId, proposer, leaderRole) => {
     const override = ["runtime", "model", "thinkingLevel"].some(
       (key) => input[key] !== undefined,
     );
     if (typeof input.assignee === "string" && input.assignee.trim()) {
-      if (override)
+      if (input.runtime !== undefined || input.thinkingLevel !== undefined)
+        throw new Error("Use either a runtime configuration or an assignee.");
+      if (input.model === undefined) return;
+      const id = resolveAssignee(input.assignee, agents);
+      if (!id || bindings.has(id))
         throw new Error(
-          "Use either a runtime configuration or a legacy assignee.",
+          "Use either a runtime or a named assignee to configure this model.",
         );
-      return;
+      const named = agents.require(id);
+      const raw = typeof input.model === "string" ? input.model.trim() : "";
+      if (!raw) throw new Error("Invalid model");
+      return {
+        id,
+        modelOverride: scopedModel(
+          named,
+          raw.includes(":") ? raw : named.runtime + ":" + raw,
+        ),
+      };
     }
     const project = projectId ? projects.get(projectId) : undefined;
     const base = project?.leaderAgentId ?? proposer;
-    // An existing named chat can still dispatch to its previous executor.
-    if (!override && !bindings.has(base) && !bindings.has(proposer)) return;
+    // A Leader dispatches to the project's default. A named Worker keeps
+    // its own child unless it explicitly delegates or requests a runtime.
+    if (!override && !bindings.has(base))
+      return leaderRole ? { id: base } : undefined;
     if (!project || project.kind !== "project" || project.archived)
       throw new Error("Choose an active project for the Worker.");
     const defaults = agents.require(base);
@@ -115,6 +132,6 @@ export function workerRuntime(
       latest.leaderAgentId !== project.leaderAgentId
     )
       throw new Error("Project changed. Retry the task.");
-    return agent.id;
+    return { id: agent.id };
   };
 }

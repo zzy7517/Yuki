@@ -46,7 +46,7 @@ import {
 import { PlaceError } from "@eta/places";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { Agents, type AgentSnapshot } from "./agents";
+import { Agents, scopedModel, type AgentSnapshot } from "./agents";
 import { Attachments } from "./attachments";
 import type { Args } from "./wire";
 import { type Engine, Engine as EngineClass } from "./conversations/engine";
@@ -640,18 +640,17 @@ export function registerProduct(deps: ProductDeps): Product {
     engine.conversations.keepMain(chat, next, replacing);
   };
   const inheritedChats = (next: string) =>
-    bindings.has(next)
-      ? projects.list().flatMap((project) => {
-          if (
-            project.kind !== "project" ||
-            project.leaderAgentId === next ||
-            !projects.followsHome(project.id)
-          )
-            return [];
-          const chat = engine.conversations.mainOf(project.id);
-          return chat?.directAgentId && !chat.archived ? [chat] : [];
-        })
-      : [];
+    projects.list().flatMap((project) => {
+      if (
+        project.kind !== "project" ||
+        project.leaderAgentId === next ||
+        !projects.followsHome(project.id) ||
+        (!bindings.has(next) && engine.conversations.directOf(project.id, next))
+      )
+        return [];
+      const chat = engine.conversations.mainOf(project.id);
+      return chat?.directAgentId && !chat.archived ? [chat] : [];
+    });
   const syncLeader = () =>
     store.transaction(() => {
       const next = globalLeader()?.agentId;
@@ -1254,6 +1253,12 @@ export function registerProduct(deps: ProductDeps): Product {
         deps.placements.changed(agentId);
       if (after.runtime !== before.runtime) sessions.retireAgent(agentId);
       else if (
+        after.instructions !== before.instructions &&
+        after.model === before.model &&
+        after.thinkingLevel === before.thinkingLevel
+      )
+        await sessions.releaseAgent(agentId);
+      else if (
         after.model !== before.model ||
         after.thinkingLevel !== before.thinkingLevel
       )
@@ -1271,7 +1276,7 @@ export function registerProduct(deps: ProductDeps): Product {
         ),
       };
     }),
-    op(wire, "agents", "delete", async (args) => {
+    op(wire, "agents", "delete", (args) => {
       const agentId = args.string("agentId");
       bindings.checkEditable(agentId);
       agents.require(agentId);
@@ -1295,16 +1300,16 @@ export function registerProduct(deps: ProductDeps): Product {
           "This agent is with the chat that is the global Leader's door. Choose another door, or end it, first.",
           { conversationId: door.conversationId },
         );
-      // What it has in flight is stopped and has ended before it goes: no reply is written for an
-      // agent that is not there, and no run of a task outlives its agent. The reason is the
-      // host's own sentence, not the agent's name: a name is whatever its user wrote, and a page
-      // shows a run's end only when it is a sentence.
-      tasks.stopAgent(agentId, "The agent was deleted.");
-      await engine.stopAgent(agentId);
-      await sessions.releaseAgent(agentId);
-      await engine.drained(agentId);
+      if (
+        defaultAgent() === agentId ||
+        namingSettings(settings).agentId === agentId ||
+        memory.view().agentId === agentId
+      )
+        throw new Refusal(
+          "agent_in_use",
+          "Choose another agent in settings first.",
+        );
       agents.delete(agentId);
-      if (defaultAgent() === agentId) settings.set("chat.defaultAgent", null);
       wire.pushNow("channels");
       // It is not ticked for a skill any more: what was placed for it goes, where it was the last.
       deps.placements.changed(agentId);
@@ -1528,11 +1533,8 @@ export function registerProduct(deps: ProductDeps): Product {
       if (agentId === null && !globalLeader())
         throw new Refusal("global_leader_required", "Configure Leader first.");
       if (agentId !== null) {
-        if (!bindings.has(agentId))
-          throw new Refusal(
-            "unknown_runtime",
-            "Choose a runtime configuration.",
-          );
+        if (agents.require(agentId).systemRole)
+          throw new Refusal("unknown_agent", "Choose a project agent.");
         membersOn([project], [agentId]);
       }
       const chat = engine.conversations.mainOf(id);
@@ -1826,6 +1828,7 @@ export function registerProduct(deps: ProductDeps): Product {
         "Open the project to speak to its current Leader.",
       );
     return await engine.send({
+      ...(main ? { modelOverride: args.optionalString("modelOverride") } : {}),
       expectedAgentId: chosen
         ? args.string("expectedAgentId")
         : main
@@ -2104,6 +2107,35 @@ export function registerProduct(deps: ProductDeps): Product {
       // Who took part in a project's chat is a record of the past, and is kept.
       if (chatType(chat, projects.get(chat.projectId)) !== "project")
         await engine.part(id, args.string("agentId"));
+      moved([id]);
+      return { conversation: conversationNow(id) };
+    }),
+    op(wire, "conversations", "setModelOverride", (args) => {
+      const id = editableChat(args.string("conversationId"));
+      const chat = engine.conversations.require(id);
+      const agent = agents.require(args.string("agentId"));
+      const project = projects.require(chat.projectId);
+      if (
+        agent.systemRole ||
+        chat.archived ||
+        project.archived ||
+        (chat.directAgentId
+          ? directRecipient(chat)
+          : globalLeader()?.conversationId === id
+            ? globalLeader()?.agentId
+            : undefined) !== agent.id
+      )
+        throw new Refusal(
+          "leader_changed",
+          "Select the current recipient again.",
+        );
+      checkIdle(chat);
+      const model = scopedModel(agent, args.nullableString("model"));
+      store.run(
+        "UPDATE conversation SET model_override = ? WHERE id = ?",
+        model ?? null,
+        id,
+      );
       moved([id]);
       return { conversation: conversationNow(id) };
     }),

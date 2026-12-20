@@ -10,6 +10,7 @@ const messages = {
   settings: ["Settings", "设置"],
   appearance: ["Appearance", "外观"],
   agents: ["Agents", "智能体"],
+  customAgents: ["Custom agents", "自定义智能体"],
   modelServices: ["Model services", "模型服务"],
   machines: ["Machines", "机器"],
   sshHosts: ["SSH hosts", "SSH 主机"],

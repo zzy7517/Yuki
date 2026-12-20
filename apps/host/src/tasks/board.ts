@@ -36,7 +36,7 @@ import type {
   TaskWaitView,
   TaskWorkspaceMode,
 } from "@eta/client-contracts";
-import type { Agents } from "../agents";
+import { type Agents, scopedModel } from "../agents";
 import type { Attachments } from "../attachments";
 import type { Conversations } from "../conversations/store";
 import type { Projects } from "../projects";
@@ -63,6 +63,7 @@ export interface NewTaskInput {
   description?: string | undefined;
   /** Who executes it: an agent's name or id. */
   assignee: string;
+  modelOverride?: string | undefined;
   dependsOn?: readonly DependencyInput[] | undefined;
   /** Earlier tasks of the batch it waits for, by index. */
   after?: readonly number[] | undefined;
@@ -258,6 +259,7 @@ const viewOf = (task: TaskRecord, graph: TaskGraph): BoardTaskView => ({
   status: task.status,
   createdBy: task.createdBy,
   assigneeAgentId: task.assigneeAgentId,
+  ...(task.modelOverride ? { modelOverride: task.modelOverride } : {}),
   conversationId: task.conversationId,
   // Said here too (Yuki's own), so a page can pick a project's tasks out of the list without
   // opening each one.
@@ -594,6 +596,10 @@ export class TaskBoard {
         throw new Error(`task ${index + 1} needs an executor`);
       // Whoever works in a project is to run on its machine: asked of the project it works in.
       this.#deps.executorFits?.(assigneeAgent, projectId);
+      const agent = this.#deps.agents.get(assigneeAgent);
+      if (!agent || agent.systemRole)
+        throw new Error("Choose an ordinary agent.");
+      const modelOverride = scopedModel(agent, entry.modelOverride);
       for (const at of [
         ...(entry.after ?? []),
         ...(entry.under === undefined ? [] : [entry.under]),
@@ -606,6 +612,7 @@ export class TaskBoard {
         title,
         description,
         assigneeAgent,
+        modelOverride,
         dependsOn: this.#dependenciesOf(entry.dependsOn),
         after: [...new Set(entry.after ?? [])],
         under: entry.under,
@@ -633,6 +640,7 @@ export class TaskBoard {
           description: entry.description,
           status,
           assigneeAgent: entry.assigneeAgent,
+          modelOverride: entry.modelOverride,
           ...(input.madeBy === undefined
             ? {}
             : { createdByAgent: input.madeBy }),

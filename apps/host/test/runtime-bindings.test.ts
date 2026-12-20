@@ -87,3 +87,44 @@ it("keeps one project timeline through inheritance, a pinned override and reset"
   await change(b.id, null);
   expect(await send("fourth")).toEqual({ id, agent: a.id });
 });
+
+it("pins a named Leader and refuses to erase an earlier participant", async () => {
+  world = await World.start({ runtimes: registryOf(CLAUDE) });
+  const a = await world.agent("Ada");
+  const b = await world.agent("Ben");
+  await world.call("conversations", "ensureGlobalLeader", { agentId: a.id });
+  const { project } = await world.call<ProjectResults["create"]>(
+    "projects",
+    "create",
+    { path: world.dataDir },
+  );
+  const result = await world.send({
+    projectId: project.id,
+    main: true,
+    text: "first",
+  });
+  const id = result.message.conversationId;
+  await world.follow("conversations." + id);
+  await world.settled(id, result.replies[0]!.id, "done");
+  await world.call("projects", "setRuntime", {
+    projectId: project.id,
+    previousAgentId: a.id,
+    agentId: b.id,
+  });
+  await world.call("conversations", "setGlobalLeader", {
+    conversationId: null,
+  });
+  await refused(
+    world.call("agents", "delete", { agentId: a.id }),
+    "agent_in_use",
+  );
+  expect(world.timeline(id).some((row) => row.agentId === a.id)).toBe(true);
+  const unused = await world.agent("Unused");
+  await world.call("agents", "delete", { agentId: unused.id });
+  expect(world.agents().some((agent) => agent.id === unused.id)).toBe(false);
+  const auto = await resolve("claude:a");
+  await refused(
+    world.call("agents", "delete", { agentId: auto.id }),
+    "runtime_fixed",
+  );
+});
