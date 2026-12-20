@@ -601,6 +601,9 @@ class HttpBackend implements Backend {
     const link = await this.#sseOpen(row);
     const id = this.#next++;
     const waiting = note ? undefined : link.wait(id, method);
+    // The POST may hang, or fail, before the answer is awaited: a refusal with nobody on it
+    // would end the host.
+    void waiting?.catch(() => undefined);
     let res: Response;
     try {
       res = await this.fetchImpl(link.endpoint, {
@@ -614,25 +617,23 @@ class HttpBackend implements Backend {
             ? { jsonrpc: "2.0", method }
             : { jsonrpc: "2.0", id, method, params },
         ),
+        // Given up when the answer's wait is, so no call that could be answered is cut short.
+        signal: AbortSignal.timeout(CALL_MS),
       });
     } catch (error) {
-      waiting?.catch(() => undefined);
       throw networkFailure(error);
     }
     if (res.status === 401) {
       this.onUnauthorized();
-      waiting?.catch(() => undefined);
       throw new McpFailure("auth", "the server asked for a sign-in", {
         code: 401,
       });
     }
     if (note) return undefined;
-    if (!res.ok) {
-      waiting!.catch(() => undefined);
+    if (!res.ok)
       throw new McpFailure("http", `the server answered ${res.status}`, {
         code: res.status,
       });
-    }
     const answer = await waiting!;
     if (answer.error !== undefined)
       throw new McpFailure(
