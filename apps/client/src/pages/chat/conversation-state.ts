@@ -59,6 +59,7 @@ function isEmptyStoppedReply(message: MessageView): boolean {
 export function createConversationState(props: {
   id: string;
   access?: ConversationAccess;
+  taskRunStarts?: ReadonlyMap<string, number>;
   captain?: boolean;
 }) {
   const host = useHost();
@@ -365,7 +366,7 @@ export function createConversationState(props: {
       ...sending().map((entry) => outgoingRow(props.id, entry.message)),
     ]);
   });
-  const indexed = computed(() => indexInserts(messages()));
+  const indexed = computed(() => indexInserts(messages(), props.taskRunStarts));
   /** The newest of this window's messages in the transcript, and whether it failed. */
   const ownNewest = computed(() => {
     const own = messages().findLast((message) => mine().has(message.id));

@@ -41,6 +41,12 @@
 
 本机和 SSH 主机用同一套规则检查 Git 忽略的文件。清理时会跳过可重新生成的目录，包括 Umi 的 `.umi-production/` 和 Husky 的 `.husky/_/`。这些目录里的忽略文件会随工作树删除。`.husky/pre-commit` 等自定义钩子和其他位置的 `_/` 仍按原规则检查。已暂存、未暂存或未跟踪的改动都会阻止自动清理。
 
+## 任务聊天时间线
+
+[任务聊天](../../apps/host/src/tasks/chats.ts)在 `run_queued` 时预留执行者回复，开工后复用原行。等待依赖时，Leader 用 `record` 留下的独立评论可能比回复行的序号大，却早于实际开工。[任务详情](../../apps/client/src/pages/tasks/task-detail-state.ts)按 `taskRunId` 对应的 `run_started` 事件提供开工时间。[聊天索引](../../apps/client/src/pages/chat/insert-message.tsx)先按原序号确定插话和阶段汇报归属，再把预留回复紧随的、早于开工的独立记录显示在回复上方。回复头显示开工时间。没有开工事件时沿用原顺序和时间。
+
+插话仍按执行过程分段，跳转到承载它的任务回复。插话收件人仍关联原请求，停止仍针对实际回复。分页和已读位置使用原序号。验证见[任务聊天布局](../../apps/client/test/task-chat-ordering.test.tsx)和[插话归属](../../apps/client/test/insert-message.test.ts)。
+
 ## LayerFS 安装任务
 
 [安装操作](../../apps/host/src/tasks/layerfs.ts)只接受在线的本机。项目概述指定项目，机器设置使用唯一符合条件的项目，有多个时返回选项。只允许主目录在本机且可访问的未归档普通项目。依次检查项目默认执行者和默认智能体，要求在本机运行并支持主机工具。没有合适配置时交给用户选择，显式指定失败时不会换人。新建前复查缺包状态、机器、项目和执行者。

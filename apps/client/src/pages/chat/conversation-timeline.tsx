@@ -48,6 +48,7 @@ import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { rowFocus } from "../../services/inbox-trail";
 import { useLoadState } from "../../services/load-status";
+import { taskReplyStart } from "./insert-message";
 import { Message } from "./message";
 import { questionRowIndex } from "./question-row";
 import { createQuoteSelection, QuoteSelectionOverlay } from "./quote-selection";
@@ -73,6 +74,7 @@ export function ConversationTimeline(props: {
   onAccessLost: () => void;
   onReadDraft?: () => void;
   rows: MessageView[];
+  taskRunStarts?: ReadonlyMap<string, number>;
   additions: Map<string, MessageView[]>;
   /** Inserts drawn between a reply's processes, by that reply's id. */
   processInserts?: Map<string, MessageView[]>;
@@ -634,6 +636,7 @@ export function ConversationTimeline(props: {
               >
                 <Message
                   item={message()}
+                  taskStartedAt={taskReplyStart(message(), props.taskRunStarts)}
                   onOpenFile={props.onOpenFile}
                   onReadDraft={readDraft}
                   registerAction={registerAction}
