@@ -500,7 +500,9 @@ test("on a phone the list is one run of rows: a project's main chat under the pr
   expect(app.shows("label:Fold site")).toBe(false);
   expect(app.shows("label:New topic in site")).toBe(false);
   expect(app.shows("label:api")).toBe(true);
-  expect(app.shows("label:api >> text:Leader · Ada")).toBe(true);
+  expect(app.shows("label:api >> text:model")).toBe(true);
+  expect(app.shows("id:project-leader-runtime-api")).toBe(true);
+  expect(app.shows("label:api >> text:Leader · Ada")).toBe(false);
   expect(app.shows("label:Pricing page >> text:site")).toBe(true);
   // A project whose main chat is put away is not a page before the first message: its first
   // message would go into the chat that is put away. The chat comes back from Archived.
@@ -1640,7 +1642,9 @@ test("desktop combines project and Leader above the tasks while preserving the p
   expect(app.shows(side + "label:site >> text:3")).toBe(true);
   expect(app.shows(side + "text:LEAD")).toBe(false);
   expect(app.shows(side + "label:Fold tasks in site >> text:5")).toBe(true);
-  expect(app.shows(side + "label:site >> text:Leader · Ada")).toBe(true);
+  expect(app.shows(side + "label:site >> text:model")).toBe(true);
+  expect(app.shows("id:project-leader-runtime-site")).toBe(true);
+  expect(app.shows(side + "label:site >> text:Leader · Ada")).toBe(false);
   expect(app.shows(side + "label:#481 Price the page >> text:Failed")).toBe(
     true,
   );
