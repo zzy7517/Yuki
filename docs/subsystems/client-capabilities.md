@@ -22,6 +22,8 @@
 
 [LayerFS 设置](../../apps/client/src/pages/settings/layerfs-panel.tsx)在主机声明 `layerfs.status` 时显示。安装和停用分别检查 `layerfs.install`、`layerfs.disable`。客户端只提供机器 ID，状态和安装包由主机决定。有 `layerfs.guide` 时，组件读取执行机检查结果并[按缺项给出操作](../../apps/client/src/pages/settings/layerfs-guide.tsx)。命令由客户端根据已知包管理器选择固定文本，只能复制。旧主机沿用 `layerfs.status`。项目概述和机器详情复用同一个面板，直接显示主操作。打开时只检测，点击后按机器发起安装或停用并重新读取状态，切换机器时丢弃迟到的结果。命令和检查项按需展开。[设置测试](../../apps/client/test/layerfs.test.tsx)覆盖中英文、手机、重新检查和指定机器的操作。
 
+「暂无适用的安装包」（noPackage）时，若这是本机（`host.primaryId()` 与面板机器一致）且主机提供 `conversations.ensureGlobalLeader` 与 `conversations.send`，面板多显示「让智能体来安装」：点按后先调 `ensureGlobalLeader` 拿到首页默认智能体的会话（主机侧自动选择、已绑定则复用），再把源码安装提示词作为一条用户消息 `send` 进该会话，最后用 `openChat`（`services/chat-opener.ts`）跳转过去。提示词钉上游 v2.0.0 安装指南，要求每次 sudo、系统包、镜像拉取前询问用户，不改动 /dev/fuse 与 fusermount3 权限。主机没有「每台机器的默认智能体」这一概念，SSH 机器不显示此入口，仍走管理员离线包；主机 refusing `global_leader_required` 时面板提示先去「设置 → Leader」选智能体。整个流程只组合已有操作，不新增主机 op。
+
 ## 主要运行路径
 
 1. 套接字连上，第一帧是 hello。`Wire.hello` 记下 `ops` 和当时的 state。

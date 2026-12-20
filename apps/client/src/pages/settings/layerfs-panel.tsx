@@ -7,7 +7,10 @@ import { cleanup, effect, signal, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
 import { control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { openChat } from "../../services/chat-opener";
 import { useHost } from "../../services/host";
+import { refusalCode } from "../../services/leader-refusal";
+import { problemText } from "../../services/problem-text";
 import { command, LayerChecklist, LayerHelp, nextStep } from "./layerfs-guide";
 
 const descriptions = {
@@ -44,6 +47,9 @@ export function LayerPanel(props: {
   const busy = signal<LayerAction>();
   let generation = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const asking = signal(false);
+  const askFailure = signal("");
+  let askSeq = 0;
   const shown = () => host.can("layerfs.status");
   const working = () => busy() !== undefined || status() === "installing";
   const active = () => status() === "enabled" || status() === "automatic";
@@ -118,6 +124,9 @@ export function LayerPanel(props: {
     failure.set(undefined);
     status.set(online ? undefined : "offline");
     busy.set(undefined);
+    askSeq++;
+    asking.set(false);
+    askFailure.set("");
     if (shown() && online) void request("status", machineId);
     cleanup(() => {
       generation++;
@@ -128,6 +137,45 @@ export function LayerPanel(props: {
     if (!working() && props.online && host.can(`layerfs.${action}`))
       void request(action, props.machineId);
   };
+  // Only this computer: the home page's default agent runs here, and the host
+  // has no per-machine default to hand an SSH machine's install to.
+  const canAsk = () =>
+    status() === "noPackage" &&
+    props.online &&
+    host.primaryId() === props.machineId &&
+    host.can("conversations.ensureGlobalLeader") &&
+    host.can("conversations.send");
+  async function ask() {
+    if (asking() || !canAsk()) return;
+    const seq = ++askSeq;
+    asking.set(true);
+    askFailure.set("");
+    try {
+      const ensured = await host.call(
+        "conversations",
+        "ensureGlobalLeader",
+        {},
+      );
+      if (seq !== askSeq) return;
+      const conversationId = ensured.globalLeader.conversationId;
+      await host.call("conversations", "send", {
+        conversationId,
+        text: uiText("layerInstallPrompt", { machine: machine() }),
+        clientId: crypto.randomUUID(),
+      });
+      if (seq !== askSeq) return;
+      openChat(conversationId);
+    } catch (problem) {
+      if (seq !== askSeq) return;
+      askFailure.set(
+        refusalCode(problem) === "global_leader_required"
+          ? uiText("layerAskAgentNoLeader")
+          : problemText(problem, host.names) || uiText("layerAskAgentFailed"),
+      );
+    } finally {
+      if (seq === askSeq) asking.set(false);
+    }
+  }
   const description = () => {
     if (busy() === "status") return uiText("layerChecking");
     if (busy() === "install") return uiText("layerInstalling");
@@ -135,6 +183,7 @@ export function LayerPanel(props: {
     const value = status();
     const issue = failure();
     if (issue && (enable() || active())) return uiText(descriptions[issue]);
+    if (value === "noPackage" && canAsk()) return uiText("layerNoPackageAgent");
     return value
       ? (nextStep(value, checks()) ?? uiText(descriptions[value]))
       : uiText("layerChecking");
@@ -185,6 +234,11 @@ export function LayerPanel(props: {
         <Label variant="small" tone="muted">
           {uiText("layerMachineScope")}
         </Label>
+        <If when={canAsk() && askFailure() !== ""}>
+          <Label variant="small" tone="red">
+            {askFailure()}
+          </Label>
+        </If>
         <If when={props.online && !!status()}>
           <View
             style={{
@@ -202,6 +256,16 @@ export function LayerPanel(props: {
                 disabled={working()}
                 busy={busy() === "install"}
                 onPress={() => run("install")}
+              />
+            </If>
+            <If when={canAsk()}>
+              <Button
+                label={uiText("layerAskAgent")}
+                tone="primary"
+                size={control.md}
+                disabled={working() || asking()}
+                busy={asking()}
+                onPress={() => void ask()}
               />
             </If>
             <If when={active() && host.can("layerfs.disable")}>

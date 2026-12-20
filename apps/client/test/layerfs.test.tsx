@@ -90,3 +90,44 @@ test("keeps setup failures visible after inspection and retries on the same mach
   await app.waitFor("label:Disable LayerFS");
   expect(app.texts().join(" ")).not.toContain("layerfs.install dev");
 });
+
+test("asks the home page agent to install from source on this computer only", async () => {
+  const app = await open(fixture, {
+    platform: "macos",
+    width: 1024,
+    height: 850,
+    locale: "en-US",
+    urlScheme: "eta://fixture/ask",
+  });
+  await app.waitFor("label:Ask the agent to install");
+  expect(app.shows("label:Ask the agent to install >> nth=1")).toBe(false);
+  await app.waitFor(
+    "text:No package for this machine. The agent can build and install LayerFS from source, asking you as it goes.",
+  );
+  await app.press("label:Ask the agent to install");
+  await app.waitUntil(() =>
+    app.texts().join(" ").includes("conversations.send chat-1"),
+  );
+  const texts = app.texts().join(" ");
+  expect(texts).toContain("conversations.ensureGlobalLeader");
+  expect(texts).toContain("opened:chat-1");
+  expect(texts).toContain(
+    "https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/install/README.md",
+  );
+});
+
+test("explains in Chinese when no home page agent is chosen", async () => {
+  const app = await open(fixture, {
+    platform: "ios",
+    width: 390,
+    height: 890,
+    locale: "zh-CN",
+    urlScheme: "eta://fixture/ask-noleader",
+  });
+  await app.waitFor("label:让智能体来安装");
+  await app.press("label:让智能体来安装");
+  await app.waitFor(
+    "text:请先在「设置 → Leader」里为首页选一个智能体，再点这里。",
+  );
+  expect(app.texts().join(" ")).not.toContain("conversations.send");
+});

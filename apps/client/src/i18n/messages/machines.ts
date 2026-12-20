@@ -120,6 +120,23 @@ export const machinesMessages = {
     "Snapshots include ignored files created by the task",
     "快照包含任务中新写入的忽略文件",
   ],
+  layerAskAgent: ["Ask the agent to install", "让智能体来安装"],
+  layerNoPackageAgent: [
+    "No package for this machine. The agent can build and install LayerFS from source, asking you as it goes.",
+    "这台机器暂无安装包。可以让智能体照源码指南来装，过程中它会问你。",
+  ],
+  layerInstallPrompt: [
+    "Please install LayerFS on this machine ({{machine}}) from source, following the official guide at https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/install/README.md: check out the v2.0.0 tag, not main, because Yuki verifies the version. First inspect the machine (OS, architecture, free disk space, installed toolchain) and tell me what you find before changing anything. On Linux also seal the Linux bundle (step 3 of the guide); Yuki needs it for workspace mounts. Ask me before every sudo command, system package and Docker image pull, and ask me where to build and where to put the installed files. Yuki detects `layerfs` on the PATH of its own host process (for example ~/.local/bin); keep the guide's layout so the daemon and the sealed bundle sit beside the binary (a symlink into ~/.local/bin works). Verify `layerfs --version` runs on this machine before calling it done. Never change /dev/fuse or fusermount3 permissions. Stop at the first refusal and show it to me. When you are done, tell me and I will recheck in Settings → Machines and verify the mount there.",
+    "请在这台机器（{{machine}}）上从源码安装 LayerFS，照官方指南操作：https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/install/README.md，用 v2.0.0 标签的代码，不要用 main，因为 Yuki 会核对版本。先查看这台机器的情况（系统、架构、磁盘剩余空间、已装的工具链），告诉我你看到什么，再动东西。Linux 上还要封好 Linux bundle（指南第 3 步），Yuki 挂载工作区需要它。每次 sudo 命令、安装系统包、拉取 Docker 镜像前都先问我；构建放哪里、装好的文件放哪里，也先问我。Yuki 在它自己主机进程的 PATH 里找 `layerfs`（比如 ~/.local/bin）；保持指南的目录布局，让 daemon 和封好的 bundle 跟二进制放在一起（建个软链接到 ~/.local/bin 就可以）。宣布完成前，先在这台机器上跑一下 `layerfs --version` 确认能运行。不要改动 /dev/fuse 或 fusermount3 的权限。遇到拒绝就停下来给我看。装完告诉我，我会回「设置 → 机器」点「重新检查」，在那里验证挂载。",
+  ],
+  layerAskAgentNoLeader: [
+    "Choose an agent for the home page first (Settings → Leader), then click again.",
+    "请先在「设置 → Leader」里为首页选一个智能体，再点这里。",
+  ],
+  layerAskAgentFailed: [
+    "Could not open the installation chat. Check the connection, then click again.",
+    "没能打开安装会话。请检查连接，再点一次。",
+  ],
   machinePrimary: ["Primary", "本机"],
   machineOnline: ["Online", "在线"],
   machineOffline: ["Offline", "离线"],
