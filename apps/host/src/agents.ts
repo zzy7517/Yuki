@@ -18,6 +18,8 @@ import type {
   ThinkingLevel,
 } from "@eta/client-contracts";
 import { isAgentRuntime, isThinkingLevel } from "@eta/client-contracts";
+import type { RefusedSessionOptions } from "@botiverse/oar";
+import { leaderRefusal } from "@yuki/runtimes";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { MachineRecord } from "./machines";
@@ -111,6 +113,15 @@ export class Agents {
   readonly #primary: MachineRecord;
   readonly #home: string;
   readonly #installed: (runtime: string) => boolean;
+  /**
+   * What the runtime an agent runs on declares it refuses at open, on the agent's machine;
+   * undefined when the machine has not said. Its CLI is not asked: the declaration alone says
+   * whether the agent can be a Leader (`view`).
+   */
+  readonly #refused: (
+    runtime: string,
+    machineId: string,
+  ) => RefusedSessionOptions | undefined;
   /** The SSH machines, as asked before an agent is made on one (`ssh/hosts.ts`). */
   readonly #ssh:
     | {
@@ -131,6 +142,14 @@ export class Agents {
       home: string;
       /** Whether a runtime is one this machine has (through oar). */
       installed: (runtime: string) => boolean;
+      /**
+       * What a runtime declares it refuses at open, on the machine it runs on (this computer's,
+       * or an SSH host's as that machine has said); undefined when nothing is known of it.
+       */
+      refused: (
+        runtime: string,
+        machineId: string,
+      ) => RefusedSessionOptions | undefined;
       /** The SSH hosts: an agent can be made on one, and what it has is asked there. */
       ssh?:
         | {
@@ -148,6 +167,7 @@ export class Agents {
     this.#primary = deps.primary;
     this.#home = deps.home;
     this.#installed = deps.installed;
+    this.#refused = deps.refused;
     this.#ssh = deps.ssh;
     this.#now = deps.now ?? Date.now;
   }
@@ -281,6 +301,12 @@ export class Agents {
       instructions: record.instructions,
       persona: record.persona,
       runtime: record.runtime as AgentRuntime,
+      // From what its runtime declares on its machine, the same word a page picks a Leader by.
+      canLead:
+        leaderRefusal(
+          record.runtime,
+          this.#refused(record.runtime, record.machineId ?? this.#primary.id),
+        ) === undefined,
       model: record.model,
       thinkingLevel: record.thinkingLevel as ThinkingLevel | null,
       machineId: record.machineId,

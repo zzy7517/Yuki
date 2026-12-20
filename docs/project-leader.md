@@ -129,7 +129,9 @@
 - 本机和 SSH 都从 `packages/runtimes/src/leader.ts` 获取启动限制。Leader 只连接主机 `yuki` MCP。SSH 通过原有桥接传输，遇到同名存活进程无法验证权限时拒绝接管。关闭旧进程后重试。任务的 SSH 断线重连沿用原流程。
 - Claude Code 使用 `--restricted`、严格 MCP 配置和内置工具白名单。只有主机能接收问题时才开放 `AskUserQuestion`。技能和命令关闭，原生旁路提问不可用。
 - Codex 使用只读沙箱、禁止联网和提权，关闭 Shell、子代理、应用、插件、钩子等入口。仓库的 OAR 补丁读取有效配置，关闭每个继承的 MCP 服务并核对工具开关和沙箱。与原生 `yuki` 服务重名时拒绝。未打补丁的 OAR 会拒绝专用的 `disallowedTools` 值。
-- 恢复、分叉和启动重试都携带限制。分叉建立后按新聊天身份判断，不复制全局入口绑定。关键选项不支持或回读不符时失败。其他运行时暂不支持 Leader。机器全局配置不变。此处信任安装的 CLI、主机和 Git 仓库配置，限制针对模型可调用的工具，不提供操作系统账户隔离。
+- 恢复、分叉和启动重试都携带限制。分叉建立后按新聊天身份判断，不复制全局入口绑定。关键选项不支持或回读不符时失败。机器全局配置不变。此处信任安装的 CLI、主机和 Git 仓库配置，限制针对模型可调用的工具，不提供操作系统账户隔离。
+- **谁能当 Leader** 只在一处判定：[`leaderRefusal`](../packages/runtimes/src/leader.ts)（`@yuki/runtimes`）按运行方式自己的声明回答，开会话时的主机拒绝（`leaderOptions`）、每个智能体的 `canLead`（[`Agents.view`](../apps/host/src/agents.ts)）和运行方式那一行的 `canLead`（[`rowOf`](../packages/runtimes/src/offer.ts)）说的都是它；本机和 SSH 主机同一判定，旧主机不带这两个字段。只有 Claude Code 和 Codex 能当 Leader，其余运行方式（包括 Mistral Vibe）都不能：Leader 会话必须限制到只连主机的 `yuki` 工具，而它们的接口没有可以核对的办法做到这一点。vibe-acp 不收任何启动参数，OAR 对它拒绝 `launchArgs`、`disallowedTools`、`userConfiguration` 和 `appendSystemPrompt`，它提出的权限请求由 OAR 一律放行。Vibe 自己的配置（`enabled_tools` 这些）只在调用时拒绝，工具照样列给模型，主机读不回来，也不随会话走，所以不拿它当限制。声明读不到时只按运行方式判断；装的版本太旧、缺某个选项的那一部分，仍由开会话时的主机拒绝，回复里写明缺的是哪一项。
+- 已经保存、却不能当 Leader 的配置（旧客户端存的，或主机后来才说的）不被改写，也不替人换一位：首页和项目主聊天上方说明原因，并在那里换人（[`HomeLeaderUnsupported`](../apps/client/src/pages/chat/leader-unsupported.tsx)、[`ProjectNotices`](../apps/client/src/pages/chat/project-notices.tsx)）；Leader 设置页和项目设置页在选择器下面说明（`leaderUnsupportedChosen`）。这位智能体做 Worker、在普通聊天里回答，都不受影响。
 - 本机使用 Claude Code 2.1.352 和 Codex 0.179.0 配合本地模拟模型端点检查了新建、恢复与分叉请求中的工具。SSH 测试使用模拟传输、真实守护进程和脚本化 CLI，未连接真实远程主机。
 
 ---
@@ -599,6 +601,13 @@ These are counts. An open task is not one that needs the person: the inbox's row
 - **换 Leader、共享汇报**：聊天页头的「<名字> Leader」一块点开就是项目设置；项目设置页（`pages/projects/project-detail.tsx`）里能看、
   能换 Leader（`projects.setLeader`，主机随后推每条聊天的 target）、能切「共享最近任务汇报」（`projects.update { shareReports }`）。
   开着的那条聊天自己也从项目列表里读 `leaderAgentId`（`conversation-state.ts`）：在横幅、设置页或别的窗口里改了，座位、收件人、右栏立刻跟上。
+- **不能当 Leader 的提前拿掉**：主机说了不能当的（`canLead` 为 false）智能体和运行方式，在选 Leader 的每个地方都置灰并写明原因，选不了（列表和表单的菜单里排在最后）：
+  [`LeaderSelect`](../apps/client/src/components/leader-select.tsx)、[`RuntimePicker`](../apps/client/src/pages/settings/agents/runtime.tsx)（`purpose` 是 `leader` 或 `project`，或者输入框里换的正是全局 Leader、项目 Leader 的配置），
+  以及它们打开的运行配置表单（[`createAgentForm`](../apps/client/src/pages/settings/agents/form.ts) 的 `leader`：运行方式菜单里说一句，字段下面写全，没换成能当的就不能应用）。
+  为 Leader 新建智能体的入口（首页的「选择 Leader」，项目的聊天和设置里没人能当时，新建项目的表单）打开的也是这份表单（[`Workspace`](../apps/client/src/app/workspace.tsx) 的 `createLeaderAgent`）：新建的智能体一建出来就当 Leader，或者被列为候选，所以不能让它建在不能当 Leader 的运行方式上。为别的用途新建智能体照旧。
+  把一条自由聊天设为 Leader 会话的按钮（[`SetLeaderButton`](../apps/client/src/pages/chat/global-leader-home.tsx)），在聊天的这位不能当时不可按，下面写明原因。
+  新建项目的表单不从它们里头自动挑（[`useProjectLeader`](../apps/client/src/services/leader.ts)），这台机器上的智能体都不能当时列表直说，并照常提供新建。
+  指定 Worker、给普通聊天换人的选择不变；`canLead` 缺席的旧主机什么都不拿掉。
 - **还没有 Leader**：聊天页上方一条提示，就地选一个（`pages/chat/project-notices.tsx`）；未指定收件人的消息会等到选好 Leader 才能发送，也可以直接用 `@` 指定收件人。项目没有工作目录时可以写草稿，关联目录后才能发送。
 - **输入框**（`pages/chat/composer.tsx`、`composer-recipients.tsx`、`addressing.ts`）：默认收件人是 Leader（`mentions: []`，换了 Leader 自动跟着）；
   `@` 出来的候选是**这个项目的机器上能用的全部智能体**（搜索、同名用「名字·id」区分、可多选、可取消）。一条消息点名谁，从编辑器的文档里读：
@@ -729,3 +738,14 @@ These are counts. An open task is not one that needs the person: the inbox's row
 变异检查的做法：把模型里的一道门或一步故意改错（回答的那一轮不占人、发消息不查另一条聊天、回答落下时不告诉发起方、运行时没接受也推游标……），重跑 TLC，看它报不报。每一处都报了；日志在 `reviews/2026-12-17-leader/final2/mutations/`。
 
 模型是照代码写的，所以它证明的是「代码里的规则和用规则写出来的那一份一致」，不是「真实运行时会怎么表现」。
+
+### 10.5 谁能当 Leader
+
+都是脚本化的运行方式和模拟的主机数据，不装也不跑真的 vibe-acp。
+
+- 判定本身，以及运行方式那一行怎么说：`packages/runtimes/test/leader.test.ts`、`packages/runtimes/test/offer.test.ts`。
+- 智能体和运行方式两处的 `canLead`；同一个智能体做 Worker 照常回答，当 Leader 时在模型看到提示词之前被拒，回复里是运行方式自己的原因：`apps/host/test/leader-capability.test.ts`。
+- 选择器、运行配置表单、新建项目的字段、首页和项目的提示、设置页的说明，含 1024 和 390 两种宽度，以及「设为 Leader 会话」的按钮：`apps/client/test/leader-unsupported.test.tsx`。把 `canLead` 当作永远是 true、`unsupportedLeader` 当作永远没有（改动之前的行为），十条里九条变红；把表单的 `canLeadHere` 也这样改，剩下那一条变红；只去掉按钮的判断，只有它那一条变红。
+- 为 Leader 新建智能体的三个入口（首页、项目的聊天、项目的设置）打开的是 Leader 的表单，别的入口照旧：`apps/client/test/leader-unsupported-creator.test.tsx`，在整个工作区上。把 `createLeaderAgent` 交给表单的 `leader` 去掉，三条变红，对照的那条照常绿。
+
+对 vibe-acp 3.2.7 做过隔离实验（模拟的模型端点、独立的 `VIBE_HOME`、只有回环地址的网络命名空间），只为确认它不能当 Leader；脚本和记录不进仓库。

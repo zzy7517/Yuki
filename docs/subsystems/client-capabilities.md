@@ -36,6 +36,8 @@
 
 `agents.resolveRuntime` 启用[运行配置选择器](../../apps/client/src/pages/settings/agents/runtime.tsx)。客户端按主机给出的模型和思考等级绘制选项。提供 `agents.update` 时，Leader 旁显示「自定义智能体」。只展示普通具名记录，排除系统角色和 `runtimeOnly`。新建和删除分别检查主机权限。旧运行配置主机没有引用保护，客户端在这类主机上隐藏删除按钮。客户端用 `conversations.setModelOverride` 判断项目 Leader 能否选具名智能体，避免把具名 ID 发给只接受运行配置的旧接口。已有聊天和任务按 [ADR-0009](../adr/0009-agent-and-runtime-selection.md) 只为 `runtimeOnly` 提供运行配置入口。项目覆盖使用 `projects.setRuntime`，Leader 提示词使用 `conversations.setLeaderInstructions`。不提供这些能力的旧主机沿用现有的具名智能体入口。详见[项目 Leader](../project-leader.md)。
 
+选 Leader 时（选择器的 `purpose` 是 `leader` 或 `project`，或者输入框里换的正是 Leader 的配置），主机说了不能当的智能体和运行方式（`AgentView.canLead`、`AgentRuntimeInfo.canLead` 为 false）被提前拿掉并写明原因，见[项目 Leader](../project-leader.md#运行时边界)。为 Leader 新建智能体的入口打开的表单也拿掉不能当的运行方式，为别的用途新建的照旧。这个判断来自主机：字段缺席的旧主机什么都不拿掉，会话开不成时仍由主机拒绝。
+
 ## 更新与重连
 
 「设置 → 更新」由 `upgrade.check` 控制。[更新说明](../../README.md#更新)列出更新范围和核验步骤。[registerUpgrade](../../apps/host/src/upgrade/index.ts) 返回的 [UpgradeCheckView](../../packages/client-contracts/src/product.ts) 中，`runningCommit` 与 [startHost](../../apps/host/src/host.ts) 交给 `/version` 和监督进程的启动提交相同，旧主机缺字段或值为空时显示未知。`commit` 表示检查时磁盘上的检出。原生应用另用 nsh 的 `appInfo()` 显示运行代码的版本与构建号。

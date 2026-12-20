@@ -983,6 +983,7 @@ describe("the rules of making a conversation", () => {
       primary,
       home,
       installed: () => true,
+      refused: () => undefined,
     });
     const agentOf = (id: string) => agents.get(id);
     return {

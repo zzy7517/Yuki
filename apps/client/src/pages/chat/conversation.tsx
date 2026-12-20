@@ -76,6 +76,7 @@ import { createConversationState } from "./conversation-state";
 import { InsertMessage } from "./insert-message";
 import { InviteAgents, StewardMenu } from "./members";
 import { QuestionDialog } from "./pending";
+import { HomeLeaderUnsupported } from "./leader-unsupported";
 import { ProjectNotices } from "./project-notices";
 import { ResetProjectDialog, resetRefusalText } from "./reset-project-dialog";
 import {
@@ -975,6 +976,10 @@ export function Conversation(props: {
           </If>
           <If when={link()}>
             {(one) => <MachineLinkNote link={one()} what="talk" />}
+          </If>
+          {/* The home's Leader cannot be one: said here, and another is chosen here. */}
+          <If when={globalHome()}>
+            <HomeLeaderUnsupported phone={phone()} />
           </If>
           {/* What the project lacks before a word can be sent: its Leader, a folder. */}
           <If
