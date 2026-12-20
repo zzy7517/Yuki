@@ -128,8 +128,9 @@ Mac 上用 `pnpm --filter @yuki/client dev:native` 开发，可用 `ETA_HOST_ORI
 
 ## 许可与致谢
 
-Yuki 使用 [Apache-2.0](LICENSE)。第三方代码、图标和字体保留各自的[版权与许可](VENDORED.md)。
+Yuki 使用 [Apache-2.0](LICENSE)。第三方代码与资源保留各自的许可。
 
-Yuki borrows code from [eta](https://github.com/0xfe-project/eta) and [Orca](https://github.com/stablyai/orca), including work on the client, task board, repository discovery and SSH.
-It runs coding sessions through [oar](https://github.com/botiverse/oar) and builds the client with [nsh](https://github.com/longbridge/nsh).
-Thanks to [Multica](https://github.com/multica-ai/multica), [Magpie](https://github.com/yetone/magpie) and [ToneNote](https://github.com/realchendahuang/tonenote) for design ideas.
+- Yuki borrows code from [eta](https://github.com/0xfe-project/eta) ([MIT](scripts/vendor/eta-LICENSE)), [Orca](https://github.com/stablyai/orca) ([MIT](scripts/vendor/orca-LICENSE)) and [Paseo](https://github.com/getpaseo/paseo) ([Apache-2.0](packages/client-contracts/src/places/LICENSE)).
+- 感谢 [oar](https://github.com/botiverse/oar) 提供会话运行支持、[nsh](https://github.com/longbridge/nsh) 提供客户端框架，以及 [Multica](https://github.com/multica-ai/multica) 和 [Magpie](https://github.com/yetone/magpie) 提供设计灵感。
+- [Tone UI](https://github.com/realchendahuang/tonenote)（© 2026 ToneNote Contributors）、[角色模板](https://github.com/unicodef1wn/grokbot-field-notes)（© 2026 unicodef1wn）和[价格数据](https://models.dev)（© 2025 models.dev）适用相同的 [MIT 许可条款](scripts/vendor/eta-LICENSE#L5-L21)。
+- 字体 [Geist](apps/client/assets/Geist-OFL.txt) 和 [JetBrains Mono](apps/client/assets/JetBrainsMono-OFL.txt) 使用 SIL OFL 1.1。运行方式图标来自 Orca，商标归各自所有者所有。
