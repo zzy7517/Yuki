@@ -4,6 +4,24 @@ import { uiText } from "../../i18n";
 import type { createHost } from "../../services/host";
 import { runStateText } from "./run-state";
 
+/**
+ * The runtime the task's executor actually runs. Named agents and runtime-only bindings both
+ * carry it on the agent record. A `runtime:` id is the library's direct runtime choice. Leader,
+ * model and the executor's name are not used: they can name a different brand.
+ */
+export function taskExecutorRuntime(
+  task: Pick<BoardTaskView, "assigneeAgentId" | "createdBy">,
+  agent: (id: string) => { runtime: string } | undefined,
+): string | undefined {
+  const id = executorOf(task);
+  if (id === null || id === "") return undefined;
+  const known = agent(id)?.runtime;
+  if (known !== undefined && known !== "") return known;
+  if (!id.startsWith("runtime:")) return undefined;
+  const runtime = id.slice("runtime:".length);
+  return runtime === "" ? undefined : runtime;
+}
+
 /** When a task last moved, said in full: "6 minutes ago", or the day (11-17) once a day has passed or it is over. */
 export function taskTime(task: BoardTaskView) {
   const minutes = Math.floor(Math.abs(Date.now() - task.updatedAt) / 60_000);

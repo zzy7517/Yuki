@@ -1,14 +1,32 @@
 import type { BoardTaskView } from "@eta/client-contracts";
-import { computed, View } from "nsh";
-import { Label } from "../../components";
+import { isExecutingRunStatus } from "@eta/client-contracts";
+import { cleanup, computed, signal, View } from "nsh";
+import { Label, row } from "../../components";
+import { runtimeHasMark, RuntimeMark } from "../../components/runtime-mark";
 import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
+import { runtimeName } from "../../services/machine-refusal";
 import { Disclosure, ListRow } from "../../ui";
+import { taskExecutorRuntime } from "../tasks/facts";
 import { statusName, TaskGlyph, tones } from "../tasks/status";
 
 function ended(task: BoardTaskView): number {
   return Number(task.status === "done" || task.status === "cancelled");
+}
+
+/** Time in the current run, otherwise time since the task last moved. */
+function elapsed(task: BoardTaskView, now: number): string {
+  const active =
+    task.status === "in_progress" && isExecutingRunStatus(task.runStatus);
+  const since =
+    (active ? task.runStartedAt : task.lastActivityAt) ?? task.updatedAt;
+  const minutes = Math.floor((now - since) / 60_000);
+  if (minutes < 1) return uiText("taskJustNow");
+  if (minutes < 60) return uiText("taskMinutes", { count: minutes });
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return uiText("taskHours", { count: hours });
+  return uiText("subDays", { n: Math.floor(hours / 24) });
 }
 
 export function LeaderTasks(props: {
@@ -16,6 +34,9 @@ export function LeaderTasks(props: {
   onTask: (id: string) => void;
 }) {
   const host = useHost();
+  const now = signal(Date.now());
+  const tick = setInterval(() => now.set(Date.now()), 60_000);
+  cleanup(() => clearInterval(tick));
   const fromHere = (task: BoardTaskView) =>
     task.createdBy.kind === "agent" &&
     (task.originConversationId === undefined
@@ -59,6 +80,11 @@ export function LeaderTasks(props: {
     return (
       <Each of={propsRows.entries} key={(task) => task.id}>
         {(task) => {
+          const runtime = computed(() => {
+            const id = taskExecutorRuntime(task(), host.agent);
+            return id && runtimeHasMark(id) ? id : undefined;
+          });
+          const time = computed(() => elapsed(task(), now()));
           const detail = () =>
             ["#" + task().number, projects().get(task().projectId ?? "")]
               .filter(Boolean)
@@ -72,12 +98,33 @@ export function LeaderTasks(props: {
                 task().title,
                 statusName(task().status),
                 detail(),
-              ].join(" · ")}
-              leading={<TaskGlyph status={task().status} />}
+                runtimeName(runtime() ?? ""),
+                time(),
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+              leading={
+                <View style={{ ...row, gap: space[4] }}>
+                  <TaskGlyph status={task().status} />
+                  <If when={runtime()}>
+                    {(id) => (
+                      <RuntimeMark
+                        runtime={id()}
+                        testID={`leader-task-runtime-${task().id}-${id()}`}
+                      />
+                    )}
+                  </If>
+                </View>
+              }
               trailing={
-                <Label variant="small" tone={tones[task().status]}>
-                  {statusName(task().status)}
-                </Label>
+                <View style={{ alignItems: "flex-end", gap: space[2] }}>
+                  <Label variant="small" tone={tones[task().status]}>
+                    {statusName(task().status)}
+                  </Label>
+                  <Label variant="small" tone="muted">
+                    {time()}
+                  </Label>
+                </View>
               }
               onPress={() => props.onTask(task().id)}
             />
