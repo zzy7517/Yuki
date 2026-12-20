@@ -1275,7 +1275,6 @@ function ComposerBody(
               props.phone && props.agentPicker ? control.touch : footHeight
             }
             blocked={blocked()}
-            routingBlocked={routingBlocked()}
             composing={editor.composing()}
             writing={props.writing}
             blank={state().blank && state().files === 0}
@@ -1294,8 +1293,6 @@ function ComposerBody(
               takesFiles() && !hasSessionMenu() && props.canAttach !== false
             }
             onAttach={pickFiles}
-            uploading={state().uploading}
-            failed={state().failed}
             disabled={!sendable()}
             onSend={send}
             onStop={props.writing ? stopConversation : undefined}

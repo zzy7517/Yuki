@@ -1,3 +1,4 @@
+import { control } from "../src/components/tokens";
 import type { App } from "nsh/test";
 import type { PaletteId } from "../src/components/palettes";
 import { expect, open, test } from "nsh/test";
@@ -270,3 +271,31 @@ for (const [layout, width, height] of [
     await app.press("id:toast >> label:Undo");
     await app.waitFor("label:1 waiting for you");
   });
+
+test("unread tasks leave the phone list and the task's status control clear", async () => {
+  const app = await window(360, 820, "default", "ios", true);
+  await app.press("label:Tasks");
+  await app.waitUntil(() => taskList(app));
+  const above = (selector: string) => {
+    expect(app.count("id:island-capsule")).toBe(1);
+    const pill = app.layout("id:island-capsule")!;
+    expect(pill.y + pill.height).toBeLessThanOrEqual(app.layout(selector)!.y);
+  };
+  above("text:Needs you");
+  await app.press("text:Row B");
+  await app.waitFor("id:task-chat-context");
+  await app.wait(300);
+  above("label:Change status");
+  const status = app.layout("label:Change status")!;
+  expect(status.height).toBeGreaterThanOrEqual(control.touch);
+  expect(status.clipped).toBe(false);
+  expect(status.x + status.width).toBeLessThanOrEqual(
+    app.layout("label:Archive")!.x,
+  );
+  await app.press("label:Change status");
+  await app.waitFor("text:In progress");
+  await app.keyboard.press("Escape");
+  await app.press("label:Back");
+  await app.waitUntil(() => taskList(app));
+  above("text:Needs you");
+});

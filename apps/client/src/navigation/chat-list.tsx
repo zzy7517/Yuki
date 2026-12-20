@@ -438,16 +438,15 @@ export function ChatList(
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
   });
-  const phoneProject = (project: ProjectView, chat?: ConversationSummary) => {
-    if (chat && !mainChatOf(project, [chat])) return { topicOf: project.name };
+  const projectLeader = (project: ProjectView) => {
     const leader =
       project.leaderAgentId &&
       (host.agent(project.leaderAgentId)?.name ?? project.leaderAgentId);
-    return {
-      leader: leader
-        ? `${uiText("leader")} · ${leader}`
-        : uiText("leaderUnset"),
-    };
+    return leader ? `${uiText("leader")} · ${leader}` : uiText("leaderUnset");
+  };
+  const phoneProject = (project: ProjectView, chat?: ConversationSummary) => {
+    if (chat && !mainChatOf(project, [chat])) return { topicOf: project.name };
+    return { leader: projectLeader(project) };
   };
   const working = () => placed().working;
   const shownWorking = computed(() =>
@@ -737,6 +736,11 @@ export function ChatList(
               selected={headingSelected()}
               asChat={asChat()}
               direct={byAgent()}
+              leader={
+                showProjectWork(folder())
+                  ? projectLeader(folder().project!)
+                  : undefined
+              }
               work={showProjectWork(folder()) ? tasks() : undefined}
               tasksFolded={tasksFolded()}
               onToggleTasks={() => tasksFolded.set(!tasksFolded())}

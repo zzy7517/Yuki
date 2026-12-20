@@ -23,6 +23,7 @@ import { visibleStatuses } from "./workspace-board";
 /** A parent's heading row over its subtasks (and the orphans'); its progress bar. */
 const groupHeight = { tablet: 32, desktop: 28 } as const;
 const progressWidth = { desktop: 80, tablet: 92 } as const;
+const parentTitleMaxWidth = "55%";
 
 export function TaskWorkspaceList(props: {
   layout: Layout;
@@ -158,7 +159,16 @@ export function TaskWorkspaceList(props: {
                           status={group().parent.status}
                           size={icon.sm}
                         />
-                        <Label variant="small" weight={weight.strong} lines={1}>
+                        <Label
+                          variant="small"
+                          weight={weight.strong}
+                          lines={1}
+                          style={{
+                            flexShrink: 1,
+                            minWidth: 0,
+                            maxWidth: parentTitleMaxWidth,
+                          }}
+                        >
                           {group().parent.title}
                         </Label>
                         <Label

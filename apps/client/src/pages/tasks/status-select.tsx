@@ -81,11 +81,18 @@ export function StatusSelect(props: {
         hoverStyle={
           props.quiet && !busy() ? { backgroundColor: c().selected } : undefined
         }
-        focusVisibleStyle={props.quiet ? focusRing(c(), "inset") : undefined}
+        focusVisibleStyle={
+          pressable || props.quiet ? focusRing(c(), "inset") : undefined
+        }
         style={{
           ...row,
-          height: plain() || dense() ? control.sm : control.md,
-          minWidth: plain() || props.quiet ? undefined : selectWidth,
+          height: pressable
+            ? control.touch
+            : plain() || dense()
+              ? control.sm
+              : control.md,
+          minWidth:
+            pressable || plain() || props.quiet ? undefined : selectWidth,
           maxWidth: "100%",
           paddingHorizontal: space[8],
           marginLeft: props.quiet ? -space[8] : undefined,
@@ -108,7 +115,11 @@ export function StatusSelect(props: {
           weight={plain() ? weight.strong : weight.regular}
           tone={ink()}
           lines={1}
-          style={plain() || props.quiet ? undefined : { flex: 1, minWidth: 0 }}
+          style={
+            plain() || props.quiet || pressable
+              ? undefined
+              : { flex: 1, minWidth: 0 }
+          }
         >
           {statusName(props.item.status)}
         </Label>

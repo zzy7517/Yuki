@@ -101,6 +101,8 @@ function FollowTask(props: { id: string }) {
   return null;
 }
 
+const phoneLeaderMaxWidth = "40%";
+
 /**
  * The project's Leader at the head of one of its chats: who a message that names nobody goes
  * to. Not a menu: every chat of the project shares them, and the Leader is changed in the
@@ -125,7 +127,7 @@ function LeaderSeat(props: {
         uiText(props.onChange ? "leaderChangeInSettings" : "leader"),
         c,
       )}
-      onMouseEnter={() => hovered.set(canHover)}
+      onMouseEnter={() => hovered.set(!!props.onChange && canHover)}
       onMouseLeave={() => hovered.set(false)}
       hoverStyle={
         props.onChange && canHover
@@ -136,20 +138,21 @@ function LeaderSeat(props: {
       onPress={props.onChange}
       style={{
         ...row,
-        height: control.sm,
+        height: props.phone ? control.touch : control.sm,
         gap: space[4],
         paddingHorizontal: space[8],
         borderWidth: 1,
         borderRadius: radius.md,
         borderColor: hovered() ? c().border : "transparent",
-        backgroundColor: hovered() ? c().selectedSoft : c().surface,
-        flexShrink: 1,
+        backgroundColor: hovered() ? c().selectedSoft : "transparent",
+        maxWidth: props.phone ? phoneLeaderMaxWidth : undefined,
+        flexShrink: props.phone ? 0 : 1,
         minWidth: 0,
         cursor: props.onChange ? "pointer" : "default",
         ...hoverFade(),
       }}
     >
-      <If when={props.phone ? null : props.id}>
+      <If when={props.id}>
         {(id) => <AgentFace id={id()} size={avatar.sm} />}
       </If>
       <Label
@@ -160,7 +163,7 @@ function LeaderSeat(props: {
       >
         {name()}
       </Label>
-      <If when={props.id}>
+      <If when={props.id && !props.phone}>
         <Label variant="caption" tone="muted" lines={1}>
           {uiText("leader")}
         </Label>

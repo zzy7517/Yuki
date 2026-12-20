@@ -1,3 +1,4 @@
+import type { JSX } from "nsh";
 import type { Layout } from "../../components";
 import { uiText } from "../../i18n";
 import { Conversation } from "../chat/conversation";
@@ -9,6 +10,7 @@ import { createTaskDetailState } from "./task-detail-state";
 
 interface TaskDetailProps {
   id: string;
+  unread?: (() => JSX.Element) | undefined;
   layout: Layout;
   onClose: () => void;
   /** Opens a task related to this one: over it, with a way back to it. */
@@ -29,11 +31,14 @@ export function TaskDetail(props: TaskDetailProps) {
     <If
       when={chat()}
       else={
-        <TaskDetailMissing
-          state={state}
-          skeleton={<TaskDetailSkeleton label={uiText("loadingTask")} />}
-          onBack={props.onClose}
-        />
+        <>
+          {props.unread?.()}
+          <TaskDetailMissing
+            state={state}
+            skeleton={<TaskDetailSkeleton label={uiText("loadingTask")} />}
+            onBack={props.onClose}
+          />
+        </>
       }
     >
       {(chatId) => (
@@ -57,7 +62,12 @@ export function TaskDetail(props: TaskDetailProps) {
                     onAccessLost={props.onClose}
                     onCloseTask={props.onClose}
                     contextTitle={`#${state.task()?.number} ${state.task()?.title}`}
-                    contextHeader={header}
+                    contextHeader={() => (
+                      <>
+                        {props.unread?.()}
+                        {header()}
+                      </>
+                    )}
                     fileOpener={open}
                     access={state.access()}
                     focusComposer={props.layout === "desktop" && !props.docked}

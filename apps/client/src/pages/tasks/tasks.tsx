@@ -61,6 +61,7 @@ export function Tasks(props: {
    */
   projectId?: string;
   condensed?: boolean;
+  unread?: () => JSX.Element;
   /** The task open beside the list, highlighted in it. */
   selected?: string;
   /** Off for a project where no task can be started (one on an SSH host): New is closed, and says why. */
@@ -554,6 +555,7 @@ export function Tasks(props: {
           </If>
         </Header>
       </If>
+      {props.unread?.()}
       <If when={!archive() && filtered().length > 0}>
         <FilterBar
           items={activeFilters()}

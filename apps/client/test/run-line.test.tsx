@@ -53,3 +53,26 @@ test("in Chinese", async () => {
   expect(stateAbove("Waits its turn")).toBe("排队中");
   expect(stateAbove("Waits for lab")).toBe("排队中 · 等待 lab 连上");
 });
+
+test("switching to List preserves the run result and the queue reason on each task", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  await app.waitFor("text:Failed outright");
+  await app.press("label:List");
+  await app.waitFor("text:Not part of anything");
+  for (const [title, result] of [
+    ["Failed outright", "Failed"],
+    ["Stopped mid-way", "Stopped"],
+    ["Done without a word", "Done"],
+    ["Never ran", "In progress"],
+    ["Waits its turn", "Queued"],
+    ["Waits for lab", "Queued · waiting for lab"],
+    ["Runs now", "Running 1 min"],
+    ["On an old host", "Running 1 min"],
+  ]) {
+    expect(app.shows(`label:${title} >> text:${result}`)).toBe(true);
+  }
+});

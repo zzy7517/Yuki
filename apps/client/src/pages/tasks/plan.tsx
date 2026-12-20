@@ -31,6 +31,7 @@ import {
   isWaiting,
   planLevels,
   runLine,
+  runTone,
   standaloneDependencyChains,
   taskDay,
   taskHint,
@@ -432,7 +433,7 @@ function PlanCard(props: {
     props.task.status === "in_review"
       ? "warning"
       : props.task.status === "in_progress"
-        ? "blue"
+        ? runTone(props.task)
         : "muted";
   return (
     <View

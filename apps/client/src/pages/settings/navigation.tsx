@@ -8,6 +8,7 @@ import {
   row,
   SmoothScroll,
 } from "../../components";
+import { hoverFade } from "../../components/motion";
 import { StatusDot } from "../../components/status-dot";
 import { icon, radius, space, weight } from "../../components/tokens";
 import { useHost } from "../../services/host";
@@ -156,9 +157,15 @@ export function SettingsNavigation(props: {
                     }}
                     onPress={() => props.onSelect(item()[0])}
                     focusVisibleStyle={focusRing(c(), "inset")}
-                    hoverStyle={{ backgroundColor: c().selectedSoft }}
+                    hoverStyle={{
+                      backgroundColor:
+                        props.current === item()[0]
+                          ? c().selected
+                          : c().selectedSoft,
+                    }}
                     style={{
                       ...row,
+                      ...hoverFade(),
                       height: props.phone ? phoneNavRow : navRow,
                       paddingHorizontal: props.phone ? space[16] : space[12],
                       gap: props.phone ? space[12] : space[8],
@@ -182,7 +189,7 @@ export function SettingsNavigation(props: {
                     <Label
                       weight={
                         props.current === item()[0]
-                          ? weight.medium
+                          ? weight.strong
                           : weight.regular
                       }
                       lines={1}

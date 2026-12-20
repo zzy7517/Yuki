@@ -97,6 +97,7 @@ export function ProjectHeading(props: {
   asChat: boolean;
   hasTopics: boolean;
   work?: BoardTaskView[];
+  leader?: string;
   tasksFolded: boolean;
   onToggleTasks: () => void;
   direct?: boolean;
@@ -123,22 +124,32 @@ export function ProjectHeading(props: {
       project: props.folder.name,
     });
   const fold = () => foldProjects([id()], props.open, props.direct);
+  const location = () =>
+    props.direct
+      ? projectChatLocation(props.folder.project)
+      : props.folder.project?.display;
   const face = (children?: JSX.Element) => (
     <View
       ref={(node) => props.drag.register(id(), node)}
       role="button"
       accessibilityLabel={props.folder.name}
       testID={live() ? `project-chat-${id()}` : undefined}
-      accessibilityHint={live() ? uiText("openMainChat") : undefined}
+      accessibilityHint={
+        live()
+          ? [props.leader, uiText("openMainChat")].filter(Boolean).join(" · ")
+          : undefined
+      }
       accessibilityState={
         live()
           ? { selected: props.selected }
           : { expanded: props.open, selected: props.selected }
       }
       tooltip={hint(
-        props.direct
-          ? projectChatLocation(props.folder.project)
-          : props.folder.project?.display,
+        props.leader
+          ? [props.folder.name, props.leader, location()]
+              .filter(Boolean)
+              .join("\n")
+          : location(),
         c,
       )}
       onPress={live() ? () => props.onOpenProject?.(id()) : fold}
@@ -166,29 +177,42 @@ export function ProjectHeading(props: {
           tone={props.selected ? "ink" : "muted"}
         />
       </If>
-      <Label
-        variant={props.work ? "body" : "small"}
-        weight={
-          props.work && (props.open || props.selected || props.work.length)
-            ? weight.strong
-            : props.selected
-              ? weight.medium
-              : weight.regular
-        }
-        tone={
-          props.work || props.selected || props.unread > 0 ? "ink" : "mutedInk"
-        }
-        lines={1}
-        style={{ flex: 1, minWidth: 0 }}
-      >
-        {props.folder.name}
-      </Label>
-      <If when={props.work && !props.folder.project?.leaderAgentId}>
-        <Label variant="caption" tone="muted" lines={1}>
-          {uiText("leaderUnset")}
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Label
+          variant={props.work ? "body" : "small"}
+          weight={
+            props.work && (props.open || props.selected || props.work.length)
+              ? weight.strong
+              : props.selected
+                ? weight.medium
+                : weight.regular
+          }
+          tone={
+            props.work || props.selected || props.unread > 0
+              ? "ink"
+              : "mutedInk"
+          }
+          lines={1}
+        >
+          {props.folder.name}
         </Label>
-      </If>
-      <If when={live() && props.open && props.mainRunning}>
+        <If when={props.leader}>
+          <View style={{ ...row, gap: space[8] }}>
+            <Label
+              variant="caption"
+              tone="muted"
+              lines={1}
+              style={{ minWidth: 0, flexShrink: 1 }}
+            >
+              {props.leader}
+            </Label>
+            <If when={live() && props.open && props.mainRunning}>
+              <RunningChats />
+            </If>
+          </View>
+        </If>
+      </View>
+      <If when={!props.leader && live() && props.open && props.mainRunning}>
         <RunningChats />
       </If>
       <If when={(!live() || !props.open) && props.running > 0 && !props.work}>
@@ -233,7 +257,7 @@ export function ProjectHeading(props: {
         height: props.phone
           ? control.touch
           : props.work
-            ? space[32] + space[4]
+            ? space[48]
             : space[32],
         flexShrink: 0,
         ...(props.phone

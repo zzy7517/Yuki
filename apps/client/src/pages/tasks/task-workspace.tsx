@@ -1,3 +1,4 @@
+import type { JSX } from "nsh";
 import type { Layout } from "../../components";
 import { View } from "nsh";
 import { colors, fill, grow, row } from "../../components";
@@ -11,6 +12,7 @@ export const taskPaneListWidth = 300;
 export function TaskWorkspace(props: {
   layout: Layout;
   taskId: string;
+  unread?: () => JSX.Element;
   /** Only the tasks of this project, when the list is a project's. */
   projectId?: string;
   onOpen: (id: string) => void;
@@ -51,6 +53,7 @@ export function TaskWorkspace(props: {
   const detail = (id: string) => (
     <TaskDetail
       id={id}
+      unread={props.unread}
       layout={props.layout}
       onClose={close}
       onTask={related}
@@ -82,6 +85,7 @@ export function TaskWorkspace(props: {
           projectId={props.projectId}
           condensed={!!props.taskId && props.layout === "tablet"}
           selected={props.taskId}
+          unread={() => <If when={!props.taskId}>{props.unread?.()}</If>}
           onOpen={open}
           canCreate={props.canCreate}
           onCreate={props.onCreate}

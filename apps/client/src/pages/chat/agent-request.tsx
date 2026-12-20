@@ -1,7 +1,7 @@
 import type { AgentRequestView, MessageView } from "@eta/client-contracts";
 import type { Layout } from "../../components";
 import { signal, View } from "nsh";
-import { Button, colors, Icon, Label, row } from "../../components";
+import { Button, colors, focusRing, Icon, Label, row } from "../../components";
 import { AgentFace } from "../../components/agent-face";
 import { StatusDot } from "../../components/status-dot";
 import { showToast } from "../../components/toast";
@@ -135,7 +135,8 @@ export function AgentRequestCard(props: {
         accessibilityLabel={line()}
         accessibilityState={{ expanded: open() }}
         onPress={() => open.set(!open())}
-        hoverStyle={{ backgroundColor: c().selected }}
+        hoverStyle={{ backgroundColor: c().selectedSoft }}
+        focusVisibleStyle={focusRing(c(), "inset")}
         style={{
           ...row,
           alignItems: "center",
@@ -151,7 +152,7 @@ export function AgentRequestCard(props: {
           size={icon.sm}
           tone="muted"
         />
-        <If when={one()}>
+        <If when={phone() ? undefined : one()}>
           {(current) => (
             <>
               <AgentFace id={current().from.agentId} size={avatar.sm} />
@@ -159,7 +160,11 @@ export function AgentRequestCard(props: {
             </>
           )}
         </If>
-        <Label variant="small" lines={1} style={{ flex: 1, minWidth: 0 }}>
+        <Label
+          variant="small"
+          lines={phone() ? 2 : 1}
+          style={{ flex: 1, minWidth: 0 }}
+        >
           {line()}
         </Label>
         <If when={status()}>

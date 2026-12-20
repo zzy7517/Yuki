@@ -1640,6 +1640,10 @@ test("desktop combines project and Leader above the tasks while preserving the p
   expect(app.shows(side + "label:site >> text:3")).toBe(true);
   expect(app.shows(side + "text:LEAD")).toBe(false);
   expect(app.shows(side + "label:Fold tasks in site >> text:5")).toBe(true);
+  expect(app.shows(side + "label:site >> text:Leader · Ada")).toBe(true);
+  expect(app.shows(side + "label:#481 Price the page >> text:Failed")).toBe(
+    true,
+  );
   const projectName = app.layout(side + "text:site")!;
   const title = app.layout(task + " >> text:Ship the header")!;
   expect(title.x).toBeGreaterThan(projectName.x);
