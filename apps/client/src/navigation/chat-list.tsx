@@ -61,6 +61,7 @@ import {
   ProjectHeading,
 } from "./project-folder";
 import { ProjectWork } from "./project-work";
+import { projectLeaderCaption } from "./project-leader-caption";
 import { GlobalLeaderRow } from "./global-leader-row";
 import { GroupRow } from "./chat-list-rows";
 import { groupRowsDrag } from "./group-drag";
@@ -438,15 +439,20 @@ export function ChatList(
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
   });
-  const projectLeader = (project: ProjectView) => {
-    const leader =
-      project.leaderAgentId &&
-      (host.agent(project.leaderAgentId)?.name ?? project.leaderAgentId);
-    return leader ? `${uiText("leader")} · ${leader}` : uiText("leaderUnset");
-  };
+  const projectLeader = (project: ProjectView) =>
+    projectLeaderCaption(
+      project,
+      project.leaderAgentId ? host.agent(project.leaderAgentId) : undefined,
+    );
   const phoneProject = (project: ProjectView, chat?: ConversationSummary) => {
     if (chat && !mainChatOf(project, [chat])) return { topicOf: project.name };
-    return { leader: projectLeader(project) };
+    const caption = projectLeader(project);
+    return {
+      leader: caption.spoken,
+      ...(caption.runtime ? { runtime: caption.runtime } : {}),
+      ...(caption.model ? { model: caption.model } : {}),
+      ...(caption.fallback ? { fallback: caption.fallback } : {}),
+    };
   };
   const working = () => placed().working;
   const shownWorking = computed(() =>

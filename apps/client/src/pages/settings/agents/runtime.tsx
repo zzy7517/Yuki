@@ -16,11 +16,22 @@ import {
   SmoothScroll,
 } from "../../../components";
 import { AgentFace } from "../../../components/agent-face";
+import {
+  RuntimeMark,
+  runtimeHasMark,
+  shownRuntimeModel,
+} from "../../../components/runtime-mark";
 import { SearchField } from "../../../ui";
 import { createRovingFocus } from "../../../ui/behaviors";
 import { agentAllowedOnMachine } from "../../../services/agent-machine";
 import { signal, View } from "nsh";
-import { control, icon, radius, space } from "../../../components/tokens";
+import {
+  avatar,
+  control,
+  icon,
+  radius,
+  space,
+} from "../../../components/tokens";
 import { localizedText, uiText, useText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { runtimeName } from "../../../services/machine-refusal";
@@ -36,6 +47,8 @@ interface PickerProps {
   phone?: boolean | undefined;
   disabled?: boolean | undefined;
   memory?: boolean;
+  /** Composer trigger: the runtime name becomes its brand mark. */
+  markRuntime?: boolean;
   onSelect: (id: string) => void;
   onFollow?: (() => void) | undefined;
 }
@@ -63,7 +76,7 @@ function runtimeDetails(
   const machine = agent.machineId ?? host.primaryId();
   return [
     runtimeName(agent.runtime),
-    model?.replace(/^[^:]+:/u, ""),
+    shownRuntimeModel(model),
     agent.thinkingLevel,
     machine ? host.names.machine?.(machine) : undefined,
   ]
@@ -75,12 +88,31 @@ export function RuntimeButton(props: PickerProps) {
   const host = useHost();
   const c = colors();
   const open = signal(false);
+  const current = () => host.agent(props.current);
+  const marked = () => {
+    const agent = current();
+    return !!props.markRuntime && !!agent && runtimeHasMark(agent.runtime);
+  };
   const label = () => {
-    const agent = host.agent(props.current);
+    const agent = current();
     if (!agent) return pickerTitle(props.purpose);
     return [
       props.purpose && !agent.runtimeOnly ? agent.name : undefined,
       runtimeDetails(agent, host, props.modelOverride ?? agent.model),
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  };
+  const visible = () => {
+    const agent = current();
+    if (!agent || !props.markRuntime) return label();
+    const machine = agent.machineId ?? host.primaryId();
+    return [
+      props.purpose && !agent.runtimeOnly ? agent.name : undefined,
+      marked() ? undefined : runtimeName(agent.runtime),
+      shownRuntimeModel(props.modelOverride ?? agent.model),
+      agent.thinkingLevel,
+      machine ? host.names.machine?.(machine) : undefined,
     ]
       .filter(Boolean)
       .join(" · ");
@@ -108,14 +140,25 @@ export function RuntimeButton(props: PickerProps) {
           cursor: "pointer",
         }}
       >
-        <Label
-          lines={1}
-          variant="small"
-          tone={props.disabled ? "muted" : "mutedInk"}
-          style={{ flexShrink: 1 }}
-        >
-          {label()}
-        </Label>
+        <If when={marked() ? current() : undefined}>
+          {(agent) => (
+            <RuntimeMark
+              runtime={agent().runtime}
+              size={avatar.sm}
+              testID="runtime-picker-mark"
+            />
+          )}
+        </If>
+        <If when={visible()}>
+          <Label
+            lines={1}
+            variant="small"
+            tone={props.disabled ? "muted" : "mutedInk"}
+            style={{ flexShrink: 1 }}
+          >
+            {visible()}
+          </Label>
+        </If>
         <Icon name="down" size={icon.sm} tone="muted" />
       </View>
       <If when={open()}>

@@ -1,5 +1,9 @@
 import type { BoardTaskView } from "@eta/client-contracts";
 import { ProjectTaskToggle, ProjectWorkSummary } from "./project-work";
+import {
+  type ProjectLeaderCaption,
+  ProjectLeaderCaptionView,
+} from "./project-leader-caption";
 import { projectChatLocation } from "../services/project-chats";
 import type { ChatFolder } from "./project-tree";
 import type { groupRowsDrag } from "./group-drag";
@@ -97,7 +101,7 @@ export function ProjectHeading(props: {
   asChat: boolean;
   hasTopics: boolean;
   work?: BoardTaskView[];
-  leader?: string;
+  leader?: ProjectLeaderCaption;
   tasksFolded: boolean;
   onToggleTasks: () => void;
   direct?: boolean;
@@ -136,7 +140,9 @@ export function ProjectHeading(props: {
       testID={live() ? `project-chat-${id()}` : undefined}
       accessibilityHint={
         live()
-          ? [props.leader, uiText("openMainChat")].filter(Boolean).join(" · ")
+          ? [props.leader?.spoken, uiText("openMainChat")]
+              .filter(Boolean)
+              .join(" · ")
           : undefined
       }
       accessibilityState={
@@ -146,7 +152,7 @@ export function ProjectHeading(props: {
       }
       tooltip={hint(
         props.leader
-          ? [props.folder.name, props.leader, location()]
+          ? [props.folder.name, props.leader.spoken, location()]
               .filter(Boolean)
               .join("\n")
           : location(),
@@ -197,19 +203,17 @@ export function ProjectHeading(props: {
           {props.folder.name}
         </Label>
         <If when={props.leader}>
-          <View style={{ ...row, gap: space[8] }}>
-            <Label
-              variant="caption"
-              tone="muted"
-              lines={1}
-              style={{ minWidth: 0, flexShrink: 1 }}
-            >
-              {props.leader}
-            </Label>
-            <If when={live() && props.open && props.mainRunning}>
-              <RunningChats />
-            </If>
-          </View>
+          {(leader) => (
+            <View style={{ ...row, gap: space[8] }}>
+              <ProjectLeaderCaptionView
+                caption={leader()}
+                testID={`project-leader-runtime-${id()}`}
+              />
+              <If when={live() && props.open && props.mainRunning}>
+                <RunningChats />
+              </If>
+            </View>
+          )}
         </If>
       </View>
       <If when={!props.leader && live() && props.open && props.mainRunning}>

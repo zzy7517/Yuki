@@ -278,6 +278,7 @@ export function StewardMenu(props: {
       >
         <RuntimeButton
           purpose={props.pendingProject ? "chat" : undefined}
+          markRuntime
           modelOverride={props.modelOverride}
           phone={props.phone}
           current={answering()}

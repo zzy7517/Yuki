@@ -4,6 +4,17 @@ import { runtimeLogo } from "./runtime-logos";
 import { colors } from "./theme";
 import { avatar } from "./tokens";
 
+/** Whether this runtime has a bundled brand mark. Names and models are not used to guess. */
+export function runtimeHasMark(runtime: string): boolean {
+  return runtimeLogo(runtime, runtime) !== undefined;
+}
+
+/** The model id as lists show it: the runtime prefix is not part of the name. */
+export function shownRuntimeModel(model?: string | null): string | undefined {
+  const shown = model?.replace(/^[^:]+:/u, "").trim();
+  return shown ? shown : undefined;
+}
+
 /**
  * The runtime's brand mark, never an agent's custom avatar. Chat rows use `AgentFace`, which a
  * saved picture or character can replace; a task row that needs the runtime itself draws this.
