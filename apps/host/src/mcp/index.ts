@@ -39,6 +39,7 @@ import {
   type Found,
   foundServers,
   requireFound,
+  sameLaunch,
   viewOf as foundView,
 } from "./found";
 import { listenHub } from "./hub";
@@ -303,7 +304,7 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       const rows = catalog.rows();
       return {
         servers: foundServers(home, env)
-          .filter((one) => !rows.some((row) => sameServer(row, one)))
+          .filter((one) => !rows.some((row) => sameLaunch(row, one)))
           .map(foundShown),
       };
     }),
@@ -383,22 +384,4 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       await hub.close();
     },
   };
-}
-
-/** Whether a catalog row is a server the runtimes have of their own: the same thing, started the same way. */
-function sameServer(
-  row: McpRow,
-  one: {
-    transport: string;
-    command: string | null;
-    args: string[];
-    url: string | null;
-  },
-): boolean {
-  return (
-    row.transport === one.transport &&
-    row.command === one.command &&
-    row.url === one.url &&
-    JSON.stringify(row.args) === JSON.stringify(one.args)
-  );
 }
