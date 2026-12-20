@@ -983,7 +983,11 @@ export class Deployer {
   }
 }
 
-/** Where the built program is: `apps/remote/dist`, built by `scripts/remote.mjs` when it is not or when what it is made of is newer. */
+/**
+ * Where the built program is: `apps/remote/dist`, built by `scripts/remote.mjs` when it is not or
+ * when what it is made of is newer. Built once while it goes; a build that did not go is not kept,
+ * and the next connection builds again.
+ */
 export function bundleOf(root: string): () => Promise<RemoteBundle> {
   const dist = join(root, "apps", "remote", "dist");
   let building: Promise<RemoteBundle> | undefined;
@@ -1036,7 +1040,12 @@ export function bundleOf(root: string): () => Promise<RemoteBundle> {
           );
       }
       return bundle;
-    })();
+    })().catch((error: unknown) => {
+      // A build that did not go is kept for no one: its failure's step is to connect again, and
+      // that connection is to build again, not to be told of the one before.
+      building = undefined;
+      throw error;
+    });
     return building;
   };
 }

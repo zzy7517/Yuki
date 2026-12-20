@@ -4,7 +4,9 @@
  * and joined; the machine's places, repositories, new projects and worktrees asked of it there,
  * by the same code as this machine's; a session that outlives the connection it was opened on and
  * is read on from where the host left off; the Node brought to a machine that has none; and a
- * machine that cannot run the program, connected without it and saying why.
+ * machine that cannot run the program, connected without it and saying why. The program is built
+ * from the checkout when a connection needs it: built again at the next connection after a build
+ * did not go.
  *
  * The program runs on the "host" for real: the fake runs the scripts with this machine's `sh`
  * under the scratch home, so the daemon is a daemon, its files are files, and its sessions run
@@ -44,6 +46,7 @@ import type {
 import { section, until } from "./world";
 import { reads } from "./sentence";
 import { anotherBuild, FENCE, repository, usual, yard } from "./sshyard";
+import { bundleOf } from "../src/ssh/deploy";
 import { sha256Of } from "../src/ssh/node-runtime";
 import { describe, expect, it } from "vitest";
 
@@ -266,6 +269,86 @@ ${
     close: () => rmSync(fixture, { recursive: true, force: true }),
   };
 }
+
+/**
+ * A checkout of the test's own, whose build (`scripts/remote.mjs`) is scripted: while a file
+ * `no-room` is in its root it fails as one does when the disk is full, and after that it puts the
+ * build of this checkout under its own `apps/remote/dist` with a meta of the real one's shape
+ * (naming the files from the checkout's root).
+ */
+function checkoutWhoseBuildFailsFirst() {
+  const root = mkdtempSync(join(tmpdir(), "yuki-build-root-"));
+  mkdirSync(join(root, "scripts"), { recursive: true });
+  writeFileSync(join(root, "no-room"), "");
+  const built = join(import.meta.dirname, "..", "..", "remote", "dist");
+  writeFileSync(
+    join(root, "scripts", "remote.mjs"),
+    `import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+if (existsSync(join(root, "no-room"))) {
+  process.stderr.write("node:fs: ENOSPC: no space left on device, write '\\n");
+  process.exit(1);
+}
+const from = ${JSON.stringify(built)};
+const dist = join(root, "apps", "remote", "dist");
+mkdirSync(dist, { recursive: true });
+const put = (name) => {
+  copyFileSync(join(from, name), join(dist, name));
+  return { file: relative(root, join(dist, name)), sha256: createHash("sha256").update(readFileSync(join(dist, name))).digest("hex") };
+};
+const program = put("yuki-remote.cjs");
+const relay = put("yuki-remote-relay.cjs");
+writeFileSync(join(dist, "yuki-remote.meta.json"), JSON.stringify({ file: program.file, sha256: program.sha256, relay }, null, 2) + "\\n");
+console.log(program.file + ": sha256 " + program.sha256);
+`,
+  );
+  return {
+    root,
+    /** Room is made on this computer: the build goes from now on. */
+    roomMade: () => rmSync(join(root, "no-room")),
+    close: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+describe("the program on an SSH host, built from this checkout", {
+  timeout: 120_000,
+}, () => {
+  it("is built again at the next connection after a build did not go, as that failure's step says", async () => {
+    const one = checkoutWhoseBuildFailsFirst();
+    const lab = await yard({ bundle: bundleOf(one.root) }, usual);
+    try {
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      const first = await lab.standing(host.id, "connected");
+      const text =
+        "Yuki's remote program is not built on this computer and could not be built.";
+      const next =
+        "Look at what is kept of the attempt in the Details of the host, then connect again.";
+      const log = (await lab.details(host.id)).log;
+      // The connection stands without the program, and the page says why and what to do.
+      expect(first.program, log).toEqual({
+        status: "failed",
+        failure: { kind: "other", text, next },
+      });
+      expect(log).toContain("the build ended with");
+      // The cause is gone and the host connects again: the build is tried once more, and the
+      // program is put there and runs.
+      one.roomMade();
+      await lab.disconnect(host.id);
+      await lab.connect(host.id);
+      const again = await lab.standing(host.id, "connected");
+      const log2 = (await lab.details(host.id)).log;
+      expect(again.program, log2).toEqual({ status: "running", failure: null });
+      await lab.disconnect(host.id);
+    } finally {
+      await lab.close();
+      one.close();
+    }
+  });
+});
 
 describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
   it("is put on the machine by a connection, stage by stage, and joined", async () => {
