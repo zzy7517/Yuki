@@ -4,13 +4,13 @@
 
 ## 临时 Worker
 
-任务新建、草稿确认、计划子任务和任务聊天都能[选择 Worker](../../apps/client/src/pages/settings/agents/runtime.tsx)。Leader 的 [`draft_task`](../../apps/host/src/tasks/conversation-tools.ts) 和 Worker 的 [`draft_task`、`create_subtask`](../../apps/host/src/tasks/tools.ts) 共用[解析器](../../apps/host/src/tasks/worker-runtime.ts)。
+新建任务、确认草稿和添加计划子任务时都能[选择 Worker](../../apps/client/src/pages/settings/agents/runtime.tsx)。Leader 的 [`draft_task`](../../apps/host/src/tasks/conversation-tools.ts) 和 Worker 的 [`draft_task`、`create_subtask`](../../apps/host/src/tasks/tools.ts) 共用[解析器](../../apps/host/src/tasks/worker-runtime.ts)。
 
 - 指定 `assignee`（名称或 ID）保留具名智能体身份和专属提示词。可附带同一运行时的 `model`，只覆盖本任务。不能再指定 `runtime` 或 `thinkingLevel`。
 - 直接指定 `runtime` 可附带 `model` 和 `thinkingLevel`。更换运行时时，未指定的模型和思考等级回到运行时默认值。更换模型时也会重置未指定的思考等级。
 - Leader 省略选择时使用项目默认执行者。项目默认使用具名智能体时，Worker 未点名的子任务仍由该 Worker 执行。机器由项目决定，跨机器派活须选用项目机器上的智能体或运行方式。等待机器响应后，工具重新确认项目和调用者状态。两条路径的 `skills` 都只是任务要求中列出的技能名，沿用已有的安装和授权范围。
 
-草稿保存执行者和临时模型，确认时更换执行者不会继承上一人的临时模型。修改 Leader 不会重定向已有任务。任务聊天沿用 `switchTaskAgent` 的空闲检查和交接流程，保留任务、聊天、工作目录和已有汇报。只改当前 Worker 的 `modelOverride` 时下一轮使用新模型，传 `null` 恢复预设。验证见[任务界面](../../apps/client/test/task-workspace.test.tsx)和[实际启动参数](../../apps/host/test/leader-roles.test.ts)。
+按 [ADR-0009](../adr/0009-agent-and-runtime-selection.md)，普通任务的输入框可以直接切换运行方式。具名 Worker 只显示头像和名称，预设在设置里修改。工具和旧客户端仍可传入临时模型。草稿保存执行者和临时模型，确认时更换执行者不会继承上一人的临时模型。修改 Leader 不会重定向已有任务。任务聊天沿用 `switchTaskAgent` 的空闲检查和交接流程，保留任务、聊天、工作目录和已有汇报。只改当前 Worker 的 `modelOverride` 时下一轮使用新模型，传 `null` 恢复预设。验证见[任务界面](../../apps/client/test/task-workspace.test.tsx)和[实际启动参数](../../apps/host/test/leader-roles.test.ts)。
 
 ## 职责与边界
 

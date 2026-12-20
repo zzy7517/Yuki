@@ -10,7 +10,8 @@
 | [0002](0002-task-conversations.md)               | 任务与普通单聊共用会话执行流程                                        | Accepted                                        |
 | [0003](0003-project-directories.md)              | 群聊和任务归属一个项目，工作目录可以有多个                            | Accepted；其中「群聊 / 单聊」的分法被 0004 取代 |
 | [0004](0004-project-leader-shared-context.md)    | 项目只有一位 Leader，聊天是话题，智能体在一个项目里共用一份上下文     | Accepted。单聊规则见 0005                       |
-| [0005](0005-project-agent-chats.md)              | 项目内每位智能体一条单聊，使用项目的全部目录                          | Accepted                                        |
+| [0005](0005-project-agent-chats.md)              | 项目内每位智能体一条单聊，使用项目的全部目录。输入框选择见 0009       | Accepted                                        |
 | [0006](0006-desktop-sidebar-tasks.md)            | 桌面侧栏以全局 Leader 代替「聊天」，收件箱默认展示两条                | Accepted                                        |
 | [0007](0007-rust-worktree-build-acceleration.md) | Rust 跨 Worktree 构建加速：私有目录托管 `huacnlee/cargo` 与会话级注入 | Accepted                                        |
 | [0008](0008-leader-memory.md)                    | Leader 记忆与执行配置分离                                             | 已确认方向，分阶段实施                          |
+| [0009](0009-agent-and-runtime-selection.md)      | 创建时选择执行者，已有普通聊天和任务保留运行方式切换                  | Accepted                                        |

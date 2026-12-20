@@ -48,7 +48,6 @@ export function NewTask(props: {
   const type = textFaces();
   const title = signal("");
   const agent = signal("");
-  const override = signal<string | null>(null);
   const conversation = signal(
     props.projectId ? "" : (props.conversation ?? ""),
   );
@@ -172,7 +171,6 @@ export function NewTask(props: {
     conversation.set(id);
     if (free()) {
       agent.set("");
-      override.set(null);
     }
     if (!id) return;
     const item = host.conversations().find((entry) => entry.id === id);
@@ -206,7 +204,6 @@ export function NewTask(props: {
             title: title().trim(),
             description: text,
             assignee: executor(),
-            ...(override() ? { modelOverride: override() } : {}),
             dependsOn: waitsFor().map((task) => ({ task })),
           },
         ],
@@ -333,19 +330,11 @@ export function NewTask(props: {
             >
               <RuntimeButton
                 purpose="worker"
-                modelOverride={override() ?? undefined}
-                onModel={(model) => {
-                  agent.set(executor());
-                  override.set(model);
-                }}
                 current={executor()}
                 machineId={projectMachineId()}
                 disabled={!projectMachineId() || busy()}
                 phone={props.phone}
-                onSelect={(id) => {
-                  agent.set(id);
-                  override.set(null);
-                }}
+                onSelect={agent.set}
               />
             </If>
           </NewTaskRow>

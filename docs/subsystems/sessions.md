@@ -18,6 +18,8 @@
 
 ## 临时模型
 
+[ADR-0009](../adr/0009-agent-and-runtime-selection.md) 移除了客户端的临时模型按钮。工具派活、旧客户端和已有覆盖仍沿用以下规则。
+
 [迁移 0045](../../apps/host/src/migrations/0045-model-overrides.sql) 将临时模型分别保存在聊天、任务上。聊天更换回复者时清除，任务验收不使用 Worker 的覆盖值。会话记录另存上次启动使用的覆盖值。[Sessions.open](../../apps/host/src/sessions/index.ts) 在切换或清除覆盖值时释放旧进程，下一次启动按本轮快照选择模型，保留历史和会话关联。不会写入智能体预设或共用运行配置。验证见[启动参数测试](../../apps/host/test/leader-roles.test.ts)。
 
 ## 会话名称

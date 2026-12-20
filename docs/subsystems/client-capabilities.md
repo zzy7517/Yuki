@@ -30,7 +30,7 @@
 
 ## 运行配置
 
-`agents.resolveRuntime` 启用[运行配置选择器](../../apps/client/src/pages/settings/agents/runtime.tsx)。客户端按主机给出的模型和思考等级绘制选项。提供 `agents.update` 时，Leader 旁显示「自定义智能体」。只展示普通具名记录，排除系统角色和 `runtimeOnly`。新建和删除分别检查主机权限。旧运行配置主机没有引用保护，客户端在这类主机上隐藏删除按钮。提供 `conversations.setModelOverride` 才显示临时模型和项目 Leader 的具名选项，避免把具名 ID 发给只接受运行配置的旧接口。项目覆盖使用 `projects.setRuntime`，Leader 提示词使用 `conversations.setLeaderInstructions`。不提供这些能力的旧主机沿用现有的具名智能体入口。详见[项目 Leader](../project-leader.md)。
+`agents.resolveRuntime` 启用[运行配置选择器](../../apps/client/src/pages/settings/agents/runtime.tsx)。客户端按主机给出的模型和思考等级绘制选项。提供 `agents.update` 时，Leader 旁显示「自定义智能体」。只展示普通具名记录，排除系统角色和 `runtimeOnly`。新建和删除分别检查主机权限。旧运行配置主机没有引用保护，客户端在这类主机上隐藏删除按钮。客户端用 `conversations.setModelOverride` 判断项目 Leader 能否选具名智能体，避免把具名 ID 发给只接受运行配置的旧接口。已有聊天和任务按 [ADR-0009](../adr/0009-agent-and-runtime-selection.md) 只为 `runtimeOnly` 提供运行配置入口。项目覆盖使用 `projects.setRuntime`，Leader 提示词使用 `conversations.setLeaderInstructions`。不提供这些能力的旧主机沿用现有的具名智能体入口。详见[项目 Leader](../project-leader.md)。
 
 ## 更新与重连
 

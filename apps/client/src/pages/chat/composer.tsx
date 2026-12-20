@@ -1335,14 +1335,6 @@ function ComposerBody(
                 taskProject={props.taskProject}
                 pendingProject={props.pendingProject}
                 modelOverride={pendingModel() ?? props.modelOverride}
-                onPendingModel={(model) =>
-                  void edit({
-                    pendingModel:
-                      model && props.leader
-                        ? { agentId: props.leader, model }
-                        : undefined,
-                  })
-                }
                 disabled={
                   blocked() ||
                   switching() ||

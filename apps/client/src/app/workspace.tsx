@@ -90,6 +90,7 @@ import { TopicDirectoriesDialog } from "../pages/chat/topic-directories";
 import { Onboard } from "../pages/onboarding";
 import { PhoneHostSetup } from "../pages/onboarding/phone-host-setup";
 import { Projects } from "../pages/projects/projects";
+import { RuntimePicker } from "../pages/settings/agents/runtime";
 import { AgentEditor } from "../pages/settings/agents/editor";
 import { Settings } from "../pages/settings/settings";
 import { NewTask } from "../pages/tasks/new-task";
@@ -305,6 +306,7 @@ export function Workspace(props: {
     | undefined
   >(undefined);
   const startingChat = signal(false);
+  const choosingChat = signal(false);
   /** Opens the agent creator on a machine; `onCreated` goes on with the agent it made. */
   function createAgent(
     machineId: string | undefined,
@@ -377,6 +379,14 @@ export function Workspace(props: {
   const pendingProject = signal<string | undefined>(undefined);
   function openDirectChat(projectId?: string) {
     if (startingChat() || agentCreator()) return;
+    if (
+      !projectId &&
+      host.can("agents.resolveRuntime") &&
+      host.can("conversations.create")
+    ) {
+      choosingChat.set(true);
+      return;
+    }
     const plan = directInput(projectId);
     if (plan.kind === "wait") {
       pendingDirect.set(true);
@@ -490,7 +500,7 @@ export function Workspace(props: {
     }
   }
   /**
-   * New chat: a free chat with the default agent, or (with a project) a topic of it. On an
+   * A free chat picks its executor before creation. A project opens its main chat. On an
    * older host a project's "+" makes a chat with the default agent in it, as it did: a chat
    * there needs a steward to answer.
    */
@@ -1421,6 +1431,14 @@ export function Workspace(props: {
                   </View>
                 );
               }}
+            </If>
+            <If when={choosingChat()}>
+              <RuntimePicker
+                purpose="chat"
+                phone={phone()}
+                onSelect={(id) => beginDirect(id)}
+                onClose={() => choosingChat.set(false)}
+              />
             </If>
             <If when={agentCreator()}>
               {(pending) => (

@@ -325,6 +325,7 @@ function Fixture(props: {
   const scenario = props.scenario || "changes";
   const task = taskOf(scenario);
   const switchable =
+    scenario === "runtime-handoff" ||
     scenario === "custom-handoff" ||
     scenario === "handoff" ||
     scenario === "cancelled";
@@ -373,7 +374,8 @@ function Fixture(props: {
         : switchable
           ? [
               "conversations.switchTaskAgent",
-              ...(scenario === "custom-handoff"
+              ...(scenario === "custom-handoff" ||
+              scenario === "runtime-handoff"
                 ? ["agents.resolveRuntime", "conversations.setModelOverride"]
                 : []),
             ]
@@ -403,7 +405,13 @@ function Fixture(props: {
         revisions: {},
         sections: {
           list: [
-            { id: "ada", name: "Ada", machineId: "dev", runtime: "claude" },
+            {
+              id: "ada",
+              name: "Ada",
+              machineId: "dev",
+              runtime: "claude",
+              runtimeOnly: scenario === "runtime-handoff",
+            },
             ...(switchable
               ? [
                   {
@@ -480,6 +488,10 @@ function Fixture(props: {
       ...sent(),
       `${target}.${action} ${[scope.directoryId, call.path ?? call.message ?? ""].filter((part) => part !== undefined && part !== "").join(" ")}`.trim(),
     ]);
+    if (target === "agents" && action === "resolveRuntime") {
+      sent.set([...sent(), JSON.stringify(args)]);
+      return { agent: { id: "fresh", runtimeOnly: true } };
+    }
     if (target === "conversations" && action === "switchTaskAgent") {
       const pick = args as {
         conversationId: string;

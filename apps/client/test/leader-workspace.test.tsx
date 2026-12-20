@@ -2002,15 +2002,35 @@ test("the first Leader needs no custom agents", async () => {
   expect(called(app, "call:agents.create ")).toBe(false);
 });
 
-test("configure the Leader directly from the composer without naming or creating a person", async () => {
+test("a named Leader is read-only in chat and can be changed in settings", async () => {
   const app = await workspace({ address: "global-home-bound-runtime-mode" });
+  await app.waitFor("text:Hi.");
+  await app.waitFor("id:composer-agent-name >> text:Ada");
+  expect(app.shows("id:runtime-picker")).toBe(false);
+  await app.press(side + "label:Settings");
+  await app.press("id:settings-page >> id:runtime-picker");
+  expect(app.shows("label:Model for this chat")).toBe(false);
+  await app.press("label:Ben");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'call:conversations.switchGlobalLeader {"conversationId":"free-ada","previousAgentId":"ada","agentId":"ben"}',
+    ),
+  );
+});
+
+test("an ordinary Leader chat opens runtime settings directly and keeps the draft", async () => {
+  const app = await workspace({
+    address: "global-home-bound-runtime-mode-runtime-ada",
+  });
   await app.waitFor("text:Hi.");
   await app.type(input, "Carry on");
   await app.press("id:runtime-picker");
-  await app.press("label:Choose runtime and model");
+  expect(app.shows("label:Ben")).toBe(false);
   await app.waitFor("text:Runtime configuration");
   expect(app.shows("text:Name")).toBe(false);
   expect(app.shows("text:From a template")).toBe(false);
+  await app.type("label:Model", "fast");
   await app.press("label:Apply");
   expect(app.value(input)).toBe("Carry on");
   expect(called(app, "call:agents.resolveRuntime ")).toBe(true);
@@ -2018,38 +2038,133 @@ test("configure the Leader directly from the composer without naming or creating
   expect(
     called(
       app,
-      'call:conversations.switchGlobalLeader {"conversationId":"free-ada","previousAgentId":"ada","agentId":"ben"}',
+      'call:conversations.switchGlobalLeader {"conversationId":"free-ada","previousAgentId":"ada","agentId":"fast"}',
     ),
   ).toBe(true);
 });
 
-test("a project runtime can be pinned and reset before the first send", async () => {
+test("new free chats offer both choices before creation and keep a named agent afterwards", async () => {
+  const app = await workspace({ address: pendingPicker + "-runtime-mode" });
+  await app.press(side + "label:New free chat");
+  expect(called(app, "call:conversations.create ")).toBe(false);
+  await app.waitFor("label:Choose runtime and model");
+  await app.press("label:Ben");
+  await app.waitFor("text:Chat with Ben");
+  await app.waitFor("id:composer-agent-name >> text:Ben");
+  expect(app.shows("id:runtime-picker")).toBe(false);
+  expect(
+    called(
+      app,
+      'call:conversations.create {"agentIds":["ben"],"stewardId":"ben"}',
+    ),
+  ).toBe(true);
+});
+
+test("a free chat started without an agent keeps direct runtime selection", async () => {
+  const app = await workspace({ address: pendingPicker + "-runtime-mode" });
+  await app.press(side + "label:New free chat");
+  await app.type("label:Search agents and runtimes", "codex");
+  await app.press("label:Codex");
+  await app.press("label:Apply");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'call:conversations.create {"agentIds":["internal"],"stewardId":"internal"}',
+    ),
+  );
+  await app.type(input, "First draft");
+  await app.press("label:Send");
+  await app.waitFor("text:Reply: First draft");
+  await app.type(input, "Continue here");
+  await app.press("id:runtime-picker");
+  await app.waitFor("text:Runtime configuration");
+  expect(app.shows("label:Ben")).toBe(false);
+  await app.type("label:Model", "fast");
+  await app.press("label:Apply");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'call:conversations.setSteward {"conversationId":"free-chat-1","agentId":"fast"}',
+    ),
+  );
+  expect(app.shows("text:Reply: First draft")).toBe(true);
+  expect(app.value(input)).toBe("Continue here");
+  expect(called(app, "call:conversations.switchGlobalLeader ")).toBe(false);
+});
+
+test("project runtime selection updates an ordinary main Leader and retains history", async () => {
+  const app = await workspace({
+    address: pendingPicker + "-runtime-mode-runtime-ada",
+    conversation: "main-site",
+  });
+  await app.waitFor("text:Looking at it now.");
+  await app.type(input, "Continue the review");
+  await app.press("id:runtime-picker");
+  await app.waitFor("text:Runtime configuration");
+  expect(app.shows("label:Ben")).toBe(false);
+  await app.type("label:Model", "fast");
+  await app.press("label:Apply");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'call:projects.setRuntime {"projectId":"site","previousAgentId":"ada","agentId":"fast"}',
+    ),
+  );
+  expect(called(app, "call:conversations.switchProjectAgent ")).toBe(false);
+  expect(app.value(input)).toBe("Continue the review");
+  expect(app.shows("text:Looking at it now.")).toBe(true);
+});
+
+test("project runtime selection in settings can choose a named Leader and restore inheritance", async () => {
+  const app = await workspace({
+    address: pendingPicker + "-runtime-mode",
+    conversation: "main-site",
+  });
+  await app.waitFor("id:composer-agent-name >> text:Ada");
+  await app.press(side + "label:Project actions >> nth=0");
+  await app.press("label:Project settings…");
+  await app.press("id:runtime-picker");
+  expect(app.shows("label:Zed")).toBe(false);
+  await app.press("label:Ben");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'call:projects.setRuntime {"projectId":"site","previousAgentId":"ada","agentId":"ben"}',
+    ),
+  );
+  await app.press("id:runtime-picker");
+  await app.press("label:Follow Leader");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'call:projects.setRuntime {"projectId":"site","previousAgentId":"ben","agentId":null}',
+    ),
+  );
+  await app.waitFor("text:Following Leader");
+});
+
+test("a project draft can start with a runtime without replacing its Leader", async () => {
   const app = await workspace({
     address: pendingPicker + "-runtime-mode",
     conversation: "project:api",
   });
-  await app.waitFor("id:runtime-picker");
   await app.type(input, "Keep this draft");
   await app.press("id:runtime-picker");
+  expect(app.shows("label:Switch responder only")).toBe(false);
   await app.press("label:Choose runtime and model");
   await app.waitFor("label:Apply");
   expect(app.shows("text:This computer")).toBe(true);
   await app.press("label:Apply");
-  await app.waitUntil(() => called(app, "call:projects.setRuntime "));
   expect(calls(app).find((one) => one.includes("resolveRuntime "))).toContain(
     '"machineId":"m-local"',
   );
   expect(app.value(input)).toBe("Keep this draft");
-  await app.press("id:runtime-picker");
-  await app.waitFor("label:Follow Leader");
-  await app.press("label:Follow Leader");
-  await app.waitUntil(
-    () =>
-      calls(app).filter((one) => one.includes("projects.setRuntime "))
-        .length === 2,
+  await app.press("label:Send");
+  await app.waitUntil(() => called(app, "call:conversations.sendProjectMain "));
+  expect(calls(app).find((one) => one.includes("sendProjectMain "))).toContain(
+    '"expectedAgentId":"internal"',
   );
-  expect(called(app, "call:conversations.send")).toBe(false);
-  expect(app.value(input)).toBe("Keep this draft");
+  expect(called(app, "call:projects.setRuntime ")).toBe(false);
 });
 
 test("Leader settings offer a runtime and instructions in place of the roster", async () => {
@@ -2112,7 +2227,7 @@ test("custom agents can be made in a project draft without changing its Leader",
   });
   await app.type(input, "Keep my words");
   await app.press("id:runtime-picker");
-  await app.press("label:Switch responder only");
+  expect(app.shows("label:Switch responder only")).toBe(false);
   expect(app.shows("label:Zed")).toBe(false);
   expect(app.shows("label:Auto only")).toBe(false);
   await app.type("label:Search agents and runtimes", "Ben");
@@ -2125,16 +2240,17 @@ test("custom agents can be made in a project draft without changing its Leader",
   await app.waitFor("text:Chat with Tester");
   expect(app.value(input)).toBe("Keep my words");
   await app.press("id:runtime-picker");
-  await app.press("label:Model for this chat");
-  await app.type("label:Model", "temporary");
-  await app.press("label:Apply");
+  expect(app.shows("label:Model for this chat")).toBe(false);
+  await app.keyboard.press("Escape");
   await app.press("label:Send");
   await app.waitUntil(() => called(app, "call:conversations.sendProjectMain "));
   const sent = calls(app).find((line) =>
     line.startsWith("call:conversations.sendProjectMain "),
   );
   expect(sent).toContain('"expectedAgentId":"new-agent"');
-  expect(sent).toContain('"modelOverride":"codex:temporary"');
+  expect(sent).not.toContain("modelOverride");
+  await app.waitFor("id:composer-agent-name >> text:Tester");
+  expect(app.shows("id:runtime-picker")).toBe(false);
   expect(called(app, "call:projects.setRuntime ")).toBe(false);
   expect(called(app, "call:agents.update ")).toBe(false);
 });
