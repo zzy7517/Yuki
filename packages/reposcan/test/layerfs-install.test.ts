@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { layerArchive } from "./fixtures/layerfs-package";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -58,23 +58,8 @@ it.skipIf(process.platform === "win32")(
   "checks pinned bytes before extracting and activates the tested executable only",
   async () => {
     vi.stubEnv("YUKI_LAYERFS_BIN", undefined);
-    const build = join(root, "package");
-    const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
-    const folder = join(build, "bundle", "linux-" + arch);
-    mkdirSync(folder, { recursive: true });
-    mkdirSync(join(build, "bin"));
-    for (const dir of [folder, join(build, "bin")])
-      copyFileSync(join(root, "layerfs"), join(dir, "layerfs-daemon"));
-    copyFileSync(join(root, "layerfs"), join(build, "bin/layerfs"));
-    writeFileSync(join(folder, "bundle.json"), "{}");
-    const archive = execFileSync("tar", [
-      "-czf",
-      "-",
-      "-C",
-      build,
-      "bin",
-      "bundle",
-    ]);
+    vi.stubEnv("PATH", dirname(process.execPath) + ":/usr/bin:/bin");
+    const archive = layerArchive(root);
     const fetcher = vi.fn(async () => new Response(new Uint8Array(archive)));
     vi.stubGlobal("fetch", fetcher);
     const key = process.platform + "-" + process.arch;
@@ -83,20 +68,32 @@ it.skipIf(process.platform === "win32")(
       sha256: "0".repeat(64),
     };
     const packages = { [key]: pkg };
-    vi.stubEnv("PATH", dirname(process.execPath) + ":/usr/bin:/bin");
+    vi.stubEnv("YUKI_LAYERFS_PACKAGES", undefined);
+    fetcher.mockRejectedValueOnce(new Error("disconnected"));
+    expect(
+      await manageLayer(root, "install", packages, async () => undefined),
+    ).toBe("downloadFailed");
+    expect(existsSync(join(root, ".layerfs/settings.json"))).toBe(false);
     expect(
       await manageLayer(root, "install", packages, async () => undefined),
     ).toBe("checksumFailed");
     expect(existsSync(join(root, ".layerfs/settings.json"))).toBe(false);
     pkg.sha256 = createHash("sha256").update(archive).digest("hex");
+    const shipped = await layerPackages(root, packages);
+    expect(existsSync(join(root, "tools"))).toBe(false);
     const installed = manageLayer(
       root,
       "install",
-      packages,
+      shipped,
       async () => undefined,
     );
     expect(await manageLayer(root, "status", packages)).toBe("installing");
+    expect(await manageLayer(root, "install", shipped)).toBe("installing");
     expect(await installed).toBe("enabled");
+    writeFileSync(join(root, ".layerfs/runtime/fail-mount"), "");
+    expect(await manageLayer(root, "install", {}, async () => undefined)).toBe(
+      "enabled",
+    );
     const offline = join(root, "offline");
     writeFileSync(join(root, pkg.sha256 + ".tar.gz"), archive);
     pkg.url = "";
@@ -110,7 +107,7 @@ it.skipIf(process.platform === "win32")(
       ),
     ).toBe("enabled");
     expect(await layerBinary(offline, true)).toContain(pkg.sha256);
-    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher).toHaveBeenCalledTimes(3);
     expect(readFileSync((await layerBinary(root, true))!, "utf8")).toContain(
       "host CLI",
     );
@@ -149,3 +146,69 @@ it("checks an unused task root without creating it, downloading packages or chan
   expect(existsSync(join(root, "new"))).toBe(false);
   expect(fetcher).not.toHaveBeenCalled();
 });
+
+it("uses Yuki's reviewed pins only on a clean host and honors offline policy", async () => {
+  vi.stubEnv("YUKI_LAYERFS_PACKAGES", undefined);
+  const pin = {
+    url: "https://packages.example.invalid/tool",
+    sha256: "1".repeat(64),
+  };
+  const release = { "darwin-arm64": pin };
+  expect(await layerPackages(root, release)).toEqual(release);
+  const dir = join(root, "tools/layerfs");
+  expect(existsSync(dir)).toBe(false);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, pin.sha256 + ".tar.gz"), "offline");
+  expect(await layerPackages(root, release)).toEqual({
+    "darwin-arm64": { ...pin, url: "" },
+  });
+  writeFileSync(join(dir, "packages.json"), "{}");
+  expect(await layerPackages(root, release)).toEqual({});
+  writeFileSync(join(dir, "packages.json"), "broken");
+  await expect(layerPackages(root, release)).rejects.toThrow();
+  vi.stubEnv("YUKI_LAYERFS_PACKAGES", join(root, "missing"));
+  expect(await layerPackages(root, release)).toEqual({});
+});
+
+it("keeps the administrator lock and rejects unsupported machines before fetching", async () => {
+  const fetcher = vi.fn();
+  vi.stubGlobal("fetch", fetcher);
+  vi.stubEnv("YUKI_LAYERFS_BIN", "");
+  expect(await manageLayer(root, "install")).toBe("locked");
+  vi.stubEnv("YUKI_LAYERFS_BIN", undefined);
+  expect(
+    await manageLayer(root, "install", {}, async () => "unsupported" as const),
+  ).toBe("unsupported");
+  expect(existsSync(join(root, ".layerfs"))).toBe(false);
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
+it.skipIf(process.platform !== "linux")(
+  "rejects an incomplete Linux bundle even with a matching archive digest",
+  async () => {
+    vi.stubEnv("PATH", dirname(process.execPath) + ":/usr/bin:/bin");
+    vi.stubEnv("YUKI_LAYERFS_BIN", undefined);
+    const bytes = layerArchive(root, false);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    writeFileSync(join(root, sha256 + ".tar.gz"), bytes);
+    const packages = { ["linux-" + process.arch]: { url: "", sha256 } };
+    expect(
+      await manageLayer(root, "install", packages, async () => undefined, root),
+    ).toBe("checksumFailed");
+    expect(existsSync(join(root, ".layerfs/settings.json"))).toBe(false);
+  },
+);
+
+it.skipIf(process.platform !== "linux")(
+  "does not strand existing workspaces when a PATH bundle lacks the sandbox image",
+  async () => {
+    layerArchive(root, false);
+    const bin = join(root, "staging", "bin");
+    vi.stubEnv("PATH", bin);
+    vi.stubEnv("YUKI_LAYERFS_BIN", undefined);
+    expect(await manageLayer(root, "status", {}, async () => undefined)).toBe(
+      "noPackage",
+    );
+    expect(await layerBinary(root, true)).toBe(join(bin, "layerfs"));
+  },
+);
