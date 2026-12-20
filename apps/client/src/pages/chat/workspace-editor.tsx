@@ -4,23 +4,16 @@ import {
   type WorkspaceImage,
 } from "@eta/client-contracts";
 import { Lightbox } from "../../components/picture-viewer";
-import { cleanup, Image, keymap, signal, View } from "nsh";
-import {
-  Button,
-  Fonts,
-  grow,
-  Label,
-  monoFontFamily,
-  row,
-  Screen,
-} from "../../components";
+import { Image, keymap, signal, View } from "nsh";
+import { Button, grow, Label, row, Screen } from "../../components";
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { ConfirmDialog, Field } from "../../ui";
-import { type FileViewState, WorkspaceFile } from "./workspace-diff";
+import { ConfirmDialog } from "../../ui";
+import { WorkspaceCode } from "./workspace-code";
+import type { FileViewState } from "./workspace-diff";
 import { FailureLine } from "./workspace-failure";
 import { opensOnDiff, workspaceProblem } from "./workspace-policy";
-import type { WorkspaceState } from "./workspace-state";
+import { content, type WorkspaceState } from "./workspace-state";
 
 export type EditorState = FileViewState &
   Pick<
@@ -57,7 +50,7 @@ function ImagePreview(props: { path: string; image: WorkspaceImage }) {
     <If
       when={src && !failed()}
       else={
-        <Label tone="muted" variant="small" style={{ padding: space[8] }}>
+        <Label variant="small" tone="muted" style={{ padding: space[8] }}>
           {uiText("pictureFailed")}
         </Label>
       }
@@ -81,207 +74,220 @@ function ImagePreview(props: { path: string; image: WorkspaceImage }) {
   );
 }
 
-function Preview(props: {
-  file: WorkspaceFileView;
-  state?: FileViewState;
-  onEdit?: () => void;
-}) {
-  return (
-    <>
-      <If
-        when={props.file.edit && props.onEdit}
-        else={
-          <Label variant="small" tone="muted" style={{ padding: space[8] }}>
-            {uiText(
-              props.file.kind === "missing"
-                ? "workspaceDeleted"
-                : props.file.kind === "binary"
-                  ? "workspaceFileBinary"
-                  : props.file.truncated
-                    ? "workspaceFileTooBig"
-                    : "workspaceReadOnly",
-            )}
-          </Label>
-        }
-      >
-        <View
-          style={{
-            ...row,
-            justifyContent: "flex-end",
-            paddingHorizontal: space[8],
-          }}
-        >
-          <Button
-            label={uiText("edit")}
-            icon="pencil"
-            tone="plain"
-            size={control.md}
-            onPress={() => props.onEdit?.()}
-          />
-        </View>
-      </If>
-      <If when={props.file.kind === "text"}>
-        <WorkspaceFile file={props.file} state={props.state} />
-      </If>
-    </>
+/** Why a file whose words are shown cannot be written from here. */
+function readOnlyReason(file: WorkspaceFileView) {
+  return uiText(
+    file.kind === "missing"
+      ? "workspaceDeleted"
+      : file.kind === "binary"
+        ? "workspaceFileBinary"
+        : file.truncated
+          ? "workspaceFileTooBig"
+          : "workspaceReadOnly",
   );
 }
 
-export function WorkspaceEditor(props: { state: EditorState }) {
-  const { state } = props;
-  const fonts = Fonts();
-  const layout = Screen();
-  const confirm = signal(false);
-  const comparing = signal(false);
-  const path = () => state.file()!.path;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  // The line this editor was opened on, once it has taken the reader there: a file of 8000
-  // lines is split and walked once, not on every render of every keystroke.
-  let taken = "";
-  cleanup(() => clearTimeout(timer));
-  keymap.bind("mod+s", () => void state.save(), { when: "always" });
+/** Said where a file's words are shown that cannot be written from here; nothing where they can. */
+function ReadOnlyNote(props: { file: WorkspaceFileView }) {
+  return (
+    <If when={!props.file.edit}>
+      <Label variant="small" tone="muted" style={{ padding: space[8] }}>
+        {readOnlyReason(props.file)}
+      </Label>
+    </If>
+  );
+}
+
+/** Above a file's words in the preview: the way in to edit it, or why there is none. */
+function PreviewHead(props: { file: WorkspaceFileView; onEdit?: () => void }) {
   return (
     <If
-      when={state.file()?.edit && state.opened()?.mode === "edit"}
-      else={
-        <If
-          when={
-            state.file()?.kind === "binary" ? state.file()?.image : undefined
-          }
-          else={
-            <Preview
-              file={state.file()!}
-              state={state}
-              onEdit={state.startEditing}
-            />
-          }
-        >
-          {(image) => <ImagePreview path={path()} image={image()} />}
-        </If>
-      }
+      when={props.file.edit && props.onEdit}
+      else={<ReadOnlyNote file={props.file} />}
     >
       <View
         style={{
           ...row,
-          gap: space[4],
+          justifyContent: "flex-end",
           paddingHorizontal: space[8],
-          paddingBottom: space[4],
-          flexShrink: 0,
         }}
       >
-        <Label
-          variant="caption"
-          tone={state.dirty() ? "warning" : "muted"}
-          style={{ flex: 1 }}
-        >
-          {state.dirty() ? uiText("workspaceDirty") : "UTF-8"}
-        </Label>
-        <If when={opensOnDiff(state.activeStatus(), path())}>
-          <Button
-            label={uiText("workspaceReview")}
-            tone="ghost"
-            size={control.md}
-            onPress={() =>
-              void state.showDiff(path(), state.opened()?.from ?? null)
-            }
-          />
-        </If>
         <Button
-          label={uiText("workspaceReload")}
-          tone="ghost"
+          label={uiText("edit")}
+          icon="pencil"
+          tone="plain"
           size={control.md}
-          disabled={state.saving()}
-          onPress={() =>
-            state.dirty() ? confirm.set(true) : void state.reload()
-          }
-        />
-        <Button
-          label={uiText("save")}
-          size={control.md}
-          tone="primary"
-          busy={state.saving()}
-          disabled={!state.dirty()}
-          onPress={() => void state.save()}
+          onPress={() => props.onEdit?.()}
         />
       </View>
-      <If when={state.issue()}>
-        <FailureLine
-          text={
-            uiText("workspaceKept") +
-            " " +
-            (typeof state.issue() === "string"
-              ? String(state.issue())
-              : workspaceProblem(state.issue()))
-          }
-        />
-        <If when={state.disk()}>
-          <Button
-            label={uiText(
-              comparing() ? "workspaceHideDisk" : "workspaceCompare",
-            )}
-            tone="plain"
-            size={control.md}
-            onPress={() => comparing.set(!comparing())}
-          />
-          <If when={comparing()}>
-            <View style={{ ...grow, minHeight: 0 }}>
-              <Label variant="caption" tone="muted">
-                {uiText("workspaceDisk")}
-              </Label>
-              <If
-                when={state.disk()?.edit}
-                else={<Preview file={state.disk()!} />}
-              >
-                <WorkspaceFile file={state.disk()!} />
+    </If>
+  );
+}
+
+/** Under the last of a file's words that go on past what the host sends: that there is more
+ * of it, where a reader who read to the end lands. */
+function MoreOfFile() {
+  return (
+    <Label
+      variant="caption"
+      tone="muted"
+      style={{ padding: space[8], flexShrink: 0 }}
+    >
+      {uiText("workspaceFileTooBig")}
+    </Label>
+  );
+}
+
+/*
+ * A file opened on its words: its picture where it is one, else the text in one editor, that a
+ * reader only reads until they press Edit and then writes in. It is the same editor before and
+ * after, so where they were reading is where they start writing; the panel makes the whole view
+ * anew for each file they open.
+ */
+export function WorkspaceEditor(props: { state: EditorState }) {
+  const { state } = props;
+  const layout = Screen();
+  const confirm = signal(false);
+  const comparing = signal(false);
+  const file = () => state.file()!;
+  const path = () => file().path;
+  /** The panel's editor: the file can be written, and the reader is writing it. */
+  const editing = () => state.opened()?.mode === "edit" && Boolean(file().edit);
+  /** A picture opens as itself. Any other file on its words, a deleted or a binary one on why it
+   * has none to show. */
+  const picture = () =>
+    !editing() && file().kind === "binary" ? file().image : undefined;
+  const disk = () => state.disk()!;
+  const cited = () => state.opened()?.line ?? 0;
+  keymap.bind("mod+s", () => void state.save(), { when: "always" });
+  return (
+    <>
+      <If when={picture()}>
+        {(image) => <ImagePreview path={path()} image={image()} />}
+      </If>
+      <If when={!picture()}>
+        <If
+          when={editing()}
+          else={<PreviewHead file={file()} onEdit={state.startEditing} />}
+        >
+          <View
+            style={{
+              ...row,
+              gap: space[4],
+              paddingHorizontal: space[8],
+              paddingBottom: space[4],
+              flexShrink: 0,
+            }}
+          >
+            <Label
+              variant="caption"
+              tone={state.dirty() ? "warning" : "muted"}
+              style={{ flex: 1 }}
+            >
+              {state.dirty() ? uiText("workspaceDirty") : "UTF-8"}
+            </Label>
+            <If when={opensOnDiff(state.activeStatus(), path())}>
+              <Button
+                label={uiText("workspaceReview")}
+                tone="ghost"
+                size={control.md}
+                onPress={() =>
+                  void state.showDiff(path(), state.opened()?.from ?? null)
+                }
+              />
+            </If>
+            <Button
+              label={uiText("workspaceReload")}
+              tone="ghost"
+              size={control.md}
+              disabled={state.saving()}
+              onPress={() =>
+                state.dirty() ? confirm.set(true) : void state.reload()
+              }
+            />
+            <Button
+              label={uiText("save")}
+              size={control.md}
+              tone="primary"
+              busy={state.saving()}
+              disabled={!state.dirty()}
+              onPress={() => void state.save()}
+            />
+          </View>
+          <If when={state.issue()}>
+            <FailureLine
+              text={
+                uiText("workspaceKept") +
+                " " +
+                (typeof state.issue() === "string"
+                  ? String(state.issue())
+                  : workspaceProblem(state.issue()))
+              }
+            />
+            <If when={state.disk()}>
+              <Button
+                label={uiText(
+                  comparing() ? "workspaceHideDisk" : "workspaceCompare",
+                )}
+                tone="plain"
+                size={control.md}
+                onPress={() => comparing.set(!comparing())}
+              />
+              <If when={comparing()}>
+                <View style={{ ...grow, minHeight: 0 }}>
+                  <Label variant="caption" tone="muted">
+                    {uiText("workspaceDisk")}
+                  </Label>
+                  <ReadOnlyNote file={disk()} />
+                  <If when={disk().kind === "text"}>
+                    <WorkspaceCode
+                      file={disk()}
+                      editable={false}
+                      value={() => content(disk())}
+                      testID="workspace-disk"
+                    />
+                    <If when={disk().truncated}>
+                      <MoreOfFile />
+                    </If>
+                  </If>
+                  <Label variant="caption" tone="warning">
+                    {uiText("workspaceDirty")}
+                  </Label>
+                </View>
               </If>
-              <Label variant="caption" tone="warning">
-                {uiText("workspaceDirty")}
-              </Label>
-            </View>
+            </If>
           </If>
         </If>
+        <If when={file().kind === "text"}>
+          <WorkspaceCode
+            file={file()}
+            editable={editing() && !state.saving()}
+            value={state.text}
+            onChange={state.update}
+            label={editing() ? uiText("workspaceEditor") : undefined}
+            testID="workspace-file"
+            state={state}
+            line={state.opened()?.line}
+            autoFocus={editing() && cited() > 1}
+          />
+          <If when={file().truncated}>
+            <MoreOfFile />
+          </If>
+        </If>
+        <If when={confirm()}>
+          <ConfirmDialog
+            phone={layout() === "phone"}
+            title={uiText("workspaceDiscard")}
+            tone="danger"
+            confirmLabel={uiText("workspaceReload")}
+            onClose={() => confirm.set(false)}
+            onConfirm={() => {
+              confirm.set(false);
+              void state.reload();
+            }}
+          />
+        </If>
       </If>
-      <Field
-        label={uiText("workspaceEditor")}
-        value={state.text()}
-        multiline
-        readonly={state.saving()}
-        onChange={(value) => {
-          clearTimeout(timer);
-          state.update(value);
-        }}
-        style={{ flex: 1, minHeight: 0, fontFamily: monoFontFamily(fonts()) }}
-        inputRef={(node) => {
-          const at = state.opened()?.line ?? 1;
-          const token = `${path()}#${at}#${state.file()?.edit?.version ?? ""}`;
-          if (at <= 1 || taken === token) return;
-          taken = token;
-          clearTimeout(timer);
-          timer = setTimeout(() => {
-            if (state.dirty()) return;
-            const lines = state.text().split("\n");
-            const index = Math.min(at, lines.length) - 1;
-            let start = 0;
-            for (let line = 0; line < index; line++)
-              start += (lines[line]?.length ?? 0) + 1;
-            node.focus();
-            node.setSelection(start, start);
-          }, 50);
-        }}
-      />
-      <If when={confirm()}>
-        <ConfirmDialog
-          phone={layout() === "phone"}
-          title={uiText("workspaceDiscard")}
-          tone="danger"
-          confirmLabel={uiText("workspaceReload")}
-          onClose={() => confirm.set(false)}
-          onConfirm={() => {
-            confirm.set(false);
-            void state.reload();
-          }}
-        />
-      </If>
-    </If>
+    </>
   );
 }

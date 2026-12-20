@@ -42,6 +42,20 @@ async function inView(app: Awaited<ReturnType<typeof openAt>>, id: string) {
   });
 }
 
+/** The editor's box: from its top edge to its bottom one. */
+function viewport(app: Awaited<ReturnType<typeof openAt>>) {
+  const box = app.layout("id:workspace-file")!;
+  return { top: box.y, bottom: box.y + box.height };
+}
+
+/** Whether a line of the open file is drawn in the editor's viewport. */
+function lineInView(app: Awaited<ReturnType<typeof openAt>>, line: string) {
+  const row = app.layout(`text:${line}`);
+  if (!row) return false;
+  const { top, bottom } = viewport(app);
+  return row.y >= top - 1 && row.y + row.height <= bottom + 1;
+}
+
 /** The chat's transcript has room of its own, whatever is beside it. */
 function transcriptHasRoom(app: Awaited<ReturnType<typeof openAt>>) {
   const transcript = app.layout("id:conversation-messages");
@@ -172,8 +186,10 @@ test("from the Files tab a changed file opens on its diff, and any other on its 
   expect(sent(app)).toBe(
     "Sent: taskWorkspace.status, taskWorkspace.tree, taskWorkspace.diff README.md, taskWorkspace.file src/util.ts",
   );
-  expect(app.shows("id:workspace-file-line-1")).toBe(true);
-  expect(app.shows("id:workspace-file-line-2")).toBe(false);
+  // In the editor, its lines numbered from the first: the second is there, and there is no third.
+  expect(app.texts()).toContain("// the file, as it is on disk");
+  expect(app.texts()).toContain("2");
+  expect(app.texts()).not.toContain("3");
 });
 
 test("a commit sends its message, then reads the workspace again", async () => {
@@ -393,15 +409,19 @@ test("scroll all the way down a long file", async () => {
   await app.press("label:Files");
   await app.waitFor("label:src/util.ts");
   await app.press("label:src/util.ts");
-  await app.waitFor("id:workspace-file-line-0");
-  // 180 rows, of which the list draws the ones near the viewport: the last one is not drawn
-  // until the reader scrolls to it.
-  expect(app.shows("id:workspace-file-line-179")).toBe(false);
-  await app.scroll("id:workspace-file", 10000);
-  // The rows moved with them, down to the file's last line and its real text.
-  await app.waitUntil(() => app.shows("id:workspace-file-line-179"));
-  expect(app.texts()).toContain("file line 179");
-  expect(app.texts()).not.toContain("file line 0");
+  await app.waitFor("id:workspace-file");
+  // 180 lines, of which the editor draws the ones in its viewport: the last one is not drawn
+  // until the reader goes to it. (A key typed in the read-only editor only gives it the focus.)
+  expect(lineInView(app, "file line 0")).toBe(true);
+  expect(app.layout("text:file line 179")).toBeNull();
+  await app.type("id:workspace-file", "x");
+  await app.keyboard.press("ctrl+end");
+  // The reader is at the end: the file's last line is in view with its real text, the first is not.
+  await app.waitUntil(() => lineInView(app, "file line 179"));
+  expect(app.layout("text:file line 0")).toBeNull();
+  expect(app.value("id:workspace-file")).toBe(
+    Array.from({ length: 180 }, (_, i) => "file line " + i).join("\n"),
+  );
 });
 
 test("scroll all the way down a long diff", async () => {
@@ -655,15 +675,26 @@ test("typing in a cached editable file is never overwritten by a later disk resp
   // Reopening paints cached version 1 immediately; type before version 2 arrives (150ms).
   await app.press("label:src/editable.ts");
   await app.waitFor("label:File contents");
-  await app.type("label:File contents", " user edit");
+  await app.type("label:File contents", "user edit");
   await app.waitFor("label:Compare with disk");
-  // The user's typed text is kept, never clobbered by version 2.
-  expect(app.value("label:File contents")).toBe("editable version 1 user edit");
-  // Opening and scrolling the stateless disk comparison never throws and renders scrolled disk rows.
+  // The user's typed text is kept, never clobbered by version 2 (it went in at the caret, the
+  // top of the file).
+  await app.waitUntil(
+    () => app.value("label:File contents") === "user editeditable version 1",
+  );
+  // Opening and scrolling the stateless disk comparison never throws and shows the disk's rows
+  // down to its last one.
   await app.press("label:Compare with disk");
   await app.waitFor("text:editable version 2");
-  await app.scroll("id:workspace-file", 2000);
-  await app.waitUntil(() => app.texts().includes("disk row 79"));
+  await app.type("id:workspace-disk", "x");
+  await app.keyboard.press("ctrl+end");
+  await app.waitUntil(() => {
+    const row = app.layout("text:disk row 79");
+    const box = app.layout("id:workspace-disk");
+    return !!row && !!box && row.y < box.y + box.height;
+  });
+  // The draft above is still the reader's.
+  expect(app.value("label:File contents")).toBe("user editeditable version 1");
 });
 
 test("scrolling a diff before jumping to a change preserves the jumped change across edit and mode toggle", async () => {
