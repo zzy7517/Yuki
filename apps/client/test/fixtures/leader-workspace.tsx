@@ -73,10 +73,20 @@ const agent = (
 });
 const agents: AgentView[] = [
   agent("captain", "Captain", { systemRole: "captain" }),
-  agent("ada", "Ada"),
+  agent(
+    "ada",
+    "Ada",
+    address.includes("runtime-ada") ? { runtimeOnly: true, model: null } : {},
+  ),
   agent("ben", "Ben"),
   ...(address.includes("runtime-mode")
-    ? [agent("internal", "Auto only", { runtimeOnly: true })]
+    ? [
+        agent("internal", "Auto only", { runtimeOnly: true, model: null }),
+        agent("fast", "Fast runtime", {
+          runtimeOnly: true,
+          model: "codex:fast",
+        }),
+      ]
     : []),
   // Another machine: it cannot be named in a chat of a project on this computer.
   agent("zed", "Zed", { machineId: "m-lab" }),
@@ -947,10 +957,9 @@ function Fixture(props: { skin: PaletteId }) {
     }
     if (target === "agents" && action === "resolveRuntime")
       return {
-        agent: agents.find(
-          (one) =>
-            one.id === (address.includes("no-custom") ? "internal" : "ben"),
-        ),
+        agent:
+          agents.find((one) => one.runtimeOnly && one.model === args.model) ??
+          agents.find((one) => one.id === "internal"),
       } as T;
     if (target === "conversations" && action === "readMemory") {
       return {

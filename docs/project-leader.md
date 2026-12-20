@@ -8,27 +8,27 @@
 
 首页、项目和任务使用[同一选择器](../apps/client/src/pages/settings/agents/runtime.tsx)。可以搜索和就地新建，也可以直接选择运行方式、模型和思考等级。项目和任务固定在项目机器。选择自定义智能体使用其 ID 和专属提示词。同一机器、运行时、模型下的不同智能体各自独立。
 
-- 项目主聊天区分「更换项目 Leader」和「仅切换回复者」。前者修改项目默认值，后者只影响当前聊天。任务里的选择只指定 Worker。
-- 临时模型只在当前聊天或任务生效。首发随草稿和预期回复者提交，已有单聊通过 `conversations.setModelOverride` 校验接收者和空闲状态。换人后清除，传 `null` 恢复预设。启动参数验证见 [Leader 与 Worker 集成测试](../apps/host/test/leader-roles.test.ts)。
+- 按 [ADR-0009](adr/0009-agent-and-runtime-selection.md)，新建自由聊天、发送项目首条消息前、指定新任务的 Worker 时可以选择智能体或运行方式。已有普通聊天和任务在输入框直接切换运行时、模型和思考等级。使用自定义智能体时只显示头像和名称，预设在设置里修改。
+- 客户端不再提供临时模型按钮。旧草稿、待重试消息和旧客户端仍可携带模型覆盖。主机保留 `conversations.setModelOverride` 的接收者和空闲校验。启动参数验证见 [Leader 与 Worker 集成测试](../apps/host/test/leader-roles.test.ts)。
 - 首页 Leader 有独立聊天。提示词保存在主机的 `leader.instructions` 中，首页和项目 Leader 在普通对话轮次中读取它。更换配置不会改变记忆范围。任务单独接收要求，见[任务](subsystems/tasks.md)。
-- 项目默认跟随首页。要固定配置，在项目聊天或项目设置里应用一次配置即可，即使选的和首页一样。选择「跟随 Leader」恢复继承。配置在首条消息前就能保存，聊天仍然等到发消息时创建。
+- 项目默认跟随首页。在项目设置里可以固定配置，即使选的和首页一样。项目主聊天仍由项目 Leader 回复且使用运行配置时，在输入框切换也会更新项目 Leader 的配置。首条消息前的输入框选择只作用于当前聊天。选择「跟随 Leader」恢复继承。配置在首条消息前就能保存，聊天仍然等到发消息时创建。
 - 首页可以从自己的机器协调 SSH 上的项目。跨机器时，派活要明确指定目标机器的运行时，或者先给该项目设置本机可用的配置。断线不会回退到本机。
 - [运行配置解析](../apps/host/src/runtime-bindings.ts)用机器、运行时、模型和思考等级复用内部记录。同一个记录可以用于多个任务，每个任务都有独立会话。新记录没有私人提示词。历史记录和明确点名的旧任务仍保留原来的 ID，旧客户端也能按原协议读取。运行配置不能通过旧接口改写或删除。
 - `projects.setRuntime` 检查调用者看到的上一个配置，拒绝过期操作。切换时保留项目主聊天的 ID 和历史。跟随首页切换到已有项目单聊的具名智能体时，沿用它原来的单聊，两个聊天的历史各自保留。旧的独立会话退役，新会话在下一次对话时读入交接记录。共享会话可继续服务旧话题。项目主聊天仍在回复时，等回复结束再切换。已有任务沿用创建时的配置。
 
 没有提供运行配置接口的旧主机沿用原选人流程。历史话题和非主聊天继续遵循原来的路由。
 
-客户端用模拟主机数据截取了[桌面设置列表](design/custom-agents/settings1320light.png)、[桌面选择器](design/custom-agents/picker1320light.png)、[手机设置列表](design/custom-agents/settings390dark.png)和[手机选择器](design/custom-agents/picker390dark.png)。
+客户端用模拟主机数据截取了[桌面设置列表](design/custom-agents/settings1320light.png)、[桌面选择器](design/custom-agents/picker1320light.png)、[手机设置列表](design/custom-agents/settings390dark.png)、[手机选择器](design/custom-agents/picker390dark.png)、[项目首发](design/custom-agents/project1320light.png)、[就地新建](design/custom-agents/create1320light.png)、[智能体聊天](design/custom-agents/named1320light.png)和[普通聊天切换运行方式](design/custom-agents/runtime1320light.png)。
 
 ## 项目单聊（迁移 0039）
 
 主机支持 `conversations.openProjectChat` 时按 [ADR-0005](adr/0005-project-agent-chats.md) 实现。下文关于创建话题、点名路由、分叉和聊天独立选目录的规则只适用于旧版或历史记录。
 
-- 客户端通过项目的主聊天入口打开当前 Leader 的单聊。没有记录时，[ProjectMainChat](../apps/client/src/pages/chat/project-main.tsx) 默认选中 Leader。主机同时提供 `conversations.switchProjectAgent` 和 `conversations.sendProjectMain` 时，输入框沿用项目单聊的 [StewardMenu](../apps/client/src/pages/chat/members.tsx)。可以选择项目所在机器的普通智能体，也可以选回 Leader。选择随草稿保存在客户端，问候同步更新，打开页面和换人都不创建聊天。
+- 客户端通过项目的主聊天入口打开当前 Leader 的单聊。没有记录时，[ProjectMainChat](../apps/client/src/pages/chat/project-main.tsx) 默认选中 Leader。主机同时提供 `conversations.switchProjectAgent` 和 `conversations.sendProjectMain` 时，输入框沿用项目单聊的 [StewardMenu](../apps/client/src/pages/chat/members.tsx)。可以选择项目所在机器的智能体或运行方式，也可以选回 Leader。选择随草稿保存在客户端，问候同步更新，打开页面和换人都不创建聊天。
 - 默认、切回 Leader 或连接旧主机时，首发仍用 `conversations.send({projectId, main: true, ...})`。改选后用 [`conversations.sendProjectMain`](../packages/client-contracts/src/product.ts)，另传 `expectedLeaderId` 指定项目入口、`expectedAgentId` 指定回复者和 `clientId` 标识这条消息。[主机](../apps/host/src/conversations/store.ts) 将主聊天和首条消息一起写入，直接使用回复者的配置和独立上下文，保留其原有单聊。项目 Leader 和权限不变。
 - 另一端已创建主聊天时，[Engine.send](../apps/host/src/conversations/engine.ts) 只在入口和回复者一致时接受新消息，不替另一端切换。目标失效或发生冲突时保留失败消息。[发件箱](../apps/client/src/pages/chat/composer-draft.ts) 重试沿用原消息 ID 和目标，即使草稿已转给真实聊天也会核对回复者。验证见 [客户端](../apps/client/test/leader-workspace.test.tsx) 和 [主机](../apps/host/test/project-leader.test.ts)。
 - 选择 Worker 时调用 `conversations.openProjectChat({projectId, agentId})`，返回 `{conversation}`。同一个项目与智能体只对应一个聊天 ID。归档后再打开可恢复。
-- 在已有项目单聊的输入框下选择智能体，调用 `conversations.switchProjectAgent({conversationId, previousAgentId, agentId})`。主机在会话空闲时先启动目标智能体，启动失败保留原会话。聊天记录、项目目录和项目 Leader 保持不变。旧话题和任务执行聊天不提供切换。
+- 独立的普通项目单聊切换运行配置时，调用 `conversations.switchProjectAgent({conversationId, previousAgentId, agentId})`。主机在会话空闲时先启动目标智能体，启动失败保留原会话。聊天记录、项目目录和项目 Leader 保持不变。旧话题不提供切换。任务聊天使用独立的交接接口。
 - `directAgentId` 和 `leaderId` 表示当前回复者。切换后如与原入口不同，`projectEntryAgentId` 标识原入口。项目权限仍取决于 `leaderAgentId`。已有单聊发送时传入 `expectedAgentId` 可防止另一台设备切换后误发。旧客户端的 `setSteward` 仍会被拒绝。
 - 切换后的聊天使用独立上下文。每次换人都新开运行时会话，首次发送时附上清空上下文之后最近 80 条记录中的对话、工具摘要（名称、文件路径、失败标记）和切换记录，最多 10 万字符。超出时优先保留较新的内容。历史附件、推理过程和工具原始参数及输出不会自动转发。原智能体和接手者在其他聊天中的上下文不受影响。
 - `effective_conversation_directory` 为单聊读取项目当前的目录顺序，为历史话题和任务读取原有绑定。修改目录请调用项目操作。多个目录时由 `prepareProjectWorkspace` 在项目所在机器创建链接，统一工作空间作为 `cwd`，所有原路径作为 `additionalDirectories`。任务的执行范围仍按自己的工作区确定。

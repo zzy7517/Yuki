@@ -27,12 +27,10 @@ import { runtimeName } from "../../../services/machine-refusal";
 import { AgentEditor } from "./editor";
 
 const choiceHeight = 224;
-export function RuntimeButton(props: {
-  purpose?: "leader" | "project" | "worker" | "reply" | undefined;
-  onReply?: ((id: string) => void) | undefined;
+interface PickerProps {
+  /** Omit the purpose for an existing runtime configuration. */
+  purpose?: "leader" | "project" | "worker" | "chat" | undefined;
   modelOverride?: string | undefined;
-  onModel?: ((model: string | null) => void) | undefined;
-  projectLeaderId?: string | null | undefined;
   current?: string | null | undefined;
   machineId?: string | undefined;
   phone?: boolean | undefined;
@@ -40,99 +38,49 @@ export function RuntimeButton(props: {
   memory?: boolean;
   onSelect: (id: string) => void;
   onFollow?: (() => void) | undefined;
-}) {
-  const host = useHost();
-  const text = useText();
-  const page = signal<"choose" | "runtime" | "named" | "model" | undefined>();
-  const replying = signal(false);
-  const query = signal("");
-  const close = () => page.set(undefined);
-  const select = (id: string) => {
-    if (!props.disabled) {
-      if (replying()) props.onReply?.(id);
-      else props.onSelect(id);
-    }
-    close();
-  };
-  const purpose = () => (replying() ? "reply" : props.purpose);
-  const checkedId = () =>
-    purpose() === "project" && props.projectLeaderId !== undefined
-      ? props.projectLeaderId
-      : props.current;
-  const title = () =>
-    purpose() === "project"
-      ? localizedText("Change project Leader", "更换项目 Leader")
-      : purpose() === "worker"
-        ? localizedText("Choose Worker", "指定 Worker")
-        : purpose() === "reply"
-          ? localizedText("Switch responder", "切换回复者")
-          : uiText("switchLeaderAgent");
-  const search = () => query().trim().toLowerCase();
-  const matches = (value: string) => value.toLowerCase().includes(search());
-  const details = (agent: AgentView, model = agent.model) => {
-    const machine = agent.machineId ?? host.primaryId();
-    return [
-      runtimeName(agent.runtime),
-      model?.replace(/^[^:]+:/u, ""),
-      agent.thinkingLevel,
-      machine ? host.names.machine?.(machine) : undefined,
-    ]
-      .filter(Boolean)
-      .join(" · ");
-  };
-  const offline = (agent: AgentView) =>
-    host
-      .list<MachineView>("machines")
-      .some(
-        (m) =>
-          m.id === agent.machineId && m.kind === "ssh" && m.status !== "online",
-      );
-  const custom = () =>
-    host
-      .people()
-      .filter(
-        (agent) =>
-          !agent.runtimeOnly &&
-          agentAllowedOnMachine(agent, props.machineId, host.primaryId()) &&
-          matches(agent.name + " " + details(agent)),
-      );
-  const roving = createRovingFocus({
-    orientation: "vertical",
-    items: () =>
-      custom().map((one) => ({ id: one.id, disabled: offline(one) })),
-  });
-  const runtimeMatch = () =>
-    search()
-      ? AGENT_RUNTIMES.find((id) => matches(runtimeName(id)))
-      : undefined;
-  const supportsNamed = () =>
-    !!props.purpose &&
-    (props.purpose !== "project" || host.can("conversations.setModelOverride"));
+}
 
+function pickerTitle(purpose: PickerProps["purpose"]) {
+  switch (purpose) {
+    case "leader":
+      return uiText("switchLeaderAgent");
+    case "project":
+      return localizedText("Change project Leader", "更换项目 Leader");
+    case "worker":
+      return localizedText("Choose Worker", "指定 Worker");
+    case "chat":
+      return localizedText("New chat", "新建聊天");
+    default:
+      return localizedText("Choose runtime", "选择运行配置");
+  }
+}
+
+function runtimeDetails(
+  agent: AgentView,
+  host: ReturnType<typeof useHost>,
+  model = agent.model,
+) {
+  const machine = agent.machineId ?? host.primaryId();
+  return [
+    runtimeName(agent.runtime),
+    model?.replace(/^[^:]+:/u, ""),
+    agent.thinkingLevel,
+    machine ? host.names.machine?.(machine) : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+export function RuntimeButton(props: PickerProps) {
+  const host = useHost();
   const c = colors();
-  const active = () => host.agent(props.current);
-  const initial = (): AgentView | undefined => {
-    const agent = page() === "runtime" ? host.agent(checkedId()) : active();
-    if (page() === "model" && agent)
-      return { ...agent, model: props.modelOverride ?? null };
-    return props.machineId &&
-      props.machineId !== (agent?.machineId ?? host.primaryId())
-      ? undefined
-      : agent;
-  };
-  const offlineActive = () => {
-    const agent = active();
-    return !!agent && offline(agent);
-  };
+  const open = signal(false);
   const label = () => {
-    const agent = active();
-    if (!agent)
-      return props.purpose
-        ? title()
-        : localizedText("Choose runtime", "选择运行配置");
+    const agent = host.agent(props.current);
+    if (!agent) return pickerTitle(props.purpose);
     return [
       props.purpose && !agent.runtimeOnly ? agent.name : undefined,
-      details(agent, props.modelOverride ?? agent.model),
+      runtimeDetails(agent, host, props.modelOverride ?? agent.model),
     ]
       .filter(Boolean)
       .join(" · ");
@@ -146,9 +94,7 @@ export function RuntimeButton(props: {
         accessibilityState={{ disabled: !!props.disabled }}
         onPress={() => {
           if (props.disabled) return;
-          query.set("");
-          replying.set(false);
-          page.set(supportsNamed() ? "choose" : "runtime");
+          open.set(true);
         }}
         hoverStyle={{ backgroundColor: c().selected }}
         focusVisibleStyle={focusRing(c())}
@@ -172,28 +118,75 @@ export function RuntimeButton(props: {
         </Label>
         <Icon name="down" size={icon.sm} tone="muted" />
       </View>
+      <If when={open()}>
+        <RuntimePicker {...props} onClose={() => open.set(false)} />
+      </If>
+    </View>
+  );
+}
+
+export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
+  const host = useHost();
+  const c = colors();
+  const text = useText();
+  // Earlier hosts only accept runtime bindings for projects.setRuntime.
+  const supportsNamed =
+    !!props.purpose &&
+    (props.purpose !== "project" || host.can("conversations.setModelOverride"));
+  const page = signal<"choose" | "runtime" | "named">(
+    supportsNamed ? "choose" : "runtime",
+  );
+  const query = signal("");
+  const select = (id: string) => {
+    if (!props.disabled) props.onSelect(id);
+    props.onClose();
+  };
+  const initial = () => {
+    const agent = host.agent(props.current);
+    return props.machineId &&
+      props.machineId !== (agent?.machineId ?? host.primaryId())
+      ? undefined
+      : agent;
+  };
+  const search = () => query().trim().toLowerCase();
+  const matches = (value: string) => value.toLowerCase().includes(search());
+  const offline = (agent: AgentView) =>
+    host
+      .list<MachineView>("machines")
+      .some(
+        (m) =>
+          m.id === agent.machineId && m.kind === "ssh" && m.status !== "online",
+      );
+  const custom = () =>
+    host
+      .people()
+      .filter(
+        (agent) =>
+          !agent.runtimeOnly &&
+          agentAllowedOnMachine(agent, props.machineId, host.primaryId()) &&
+          matches(agent.name + " " + runtimeDetails(agent, host)),
+      );
+  const roving = createRovingFocus({
+    orientation: "vertical",
+    items: () =>
+      custom().map((one) => ({ id: one.id, disabled: offline(one) })),
+  });
+  const runtimeMatch = () =>
+    search()
+      ? AGENT_RUNTIMES.find((id) => matches(runtimeName(id)))
+      : undefined;
+  return (
+    <>
       <If when={page() === "choose"}>
         <Modal
-          title={title()}
+          title={pickerTitle(props.purpose)}
           width={dialogWidth.md}
           phone={props.phone}
           overPhoneNavigation
           modalFocus
-          onClose={close}
+          onClose={props.onClose}
         >
           <View style={{ padding: space[12], gap: space[8], flexShrink: 1 }}>
-            <If when={props.onReply}>
-              <Button
-                size={props.phone ? control.touch : undefined}
-                tone="ghost"
-                label={
-                  replying()
-                    ? localizedText("Change project Leader", "更换项目 Leader")
-                    : localizedText("Switch responder only", "仅切换回复者")
-                }
-                onPress={() => replying.set(!replying())}
-              />
-            </If>
             <SearchField
               autoFocus={!props.phone}
               label={localizedText(
@@ -231,7 +224,7 @@ export function RuntimeButton(props: {
                       role="radio"
                       accessibilityLabel={item().name}
                       accessibilityState={{
-                        checked: item().id === checkedId(),
+                        checked: item().id === props.current,
                         disabled: offline(item()),
                       }}
                       ref={(node) => roving.register(item().id, node)}
@@ -263,13 +256,13 @@ export function RuntimeButton(props: {
                             offline(item())
                               ? uiText("machineOffline")
                               : undefined,
-                            details(item()),
+                            runtimeDetails(item(), host),
                           ]
                             .filter(Boolean)
                             .join(" · ")}
                         </Label>
                       </View>
-                      <If when={item().id === checkedId()}>
+                      <If when={item().id === props.current}>
                         <Icon name="check" size={icon.sm} />
                       </If>
                     </View>
@@ -300,66 +293,37 @@ export function RuntimeButton(props: {
               icon="cpu"
               onPress={() => page.set("runtime")}
             />
-            <If
-              when={
-                !offlineActive() &&
-                props.onModel &&
-                host.can("conversations.setModelOverride") &&
-                initial() &&
-                !initial()?.runtimeOnly
-              }
-            >
-              <Button
-                size={props.phone ? control.touch : undefined}
-                tone="ghost"
-                label={
-                  props.purpose === "worker"
-                    ? localizedText("Model for this task", "仅更改本任务模型")
-                    : localizedText("Model for this chat", "仅更改本次聊天模型")
-                }
-                onPress={() => page.set("model")}
-              />
-            </If>
-            <If when={!replying() && props.onFollow}>
+            <If when={props.onFollow}>
               <Button
                 size={props.phone ? control.touch : undefined}
                 tone="ghost"
                 label={localizedText("Follow Leader", "跟随 Leader")}
                 onPress={() => {
                   props.onFollow?.();
-                  close();
+                  props.onClose();
                 }}
               />
             </If>
           </View>
         </Modal>
       </If>
-      <If when={page() !== "choose" && page()}>
+      <If when={page() !== "choose"}>
         <AgentEditor
-          mode={
-            page() === "model"
-              ? "model"
-              : page() === "named"
-                ? "named"
-                : "runtime"
-          }
+          mode={page() === "named" ? "named" : "runtime"}
           phone={!!props.phone}
           machineId={props.machineId}
           initial={
-            page() === "model" || (page() === "runtime" && !runtimeMatch())
-              ? initial()
-              : undefined
+            page() === "runtime" && !runtimeMatch() ? initial() : undefined
           }
           initialRuntime={page() === "runtime" ? runtimeMatch() : undefined}
           fixedMachine={!!props.machineId}
           memory={!!props.memory}
-          onModel={props.onModel}
-          onFollow={!supportsNamed() ? props.onFollow : undefined}
+          onFollow={!supportsNamed ? props.onFollow : undefined}
           onCreated={(agent) => select(agent.id)}
-          onClose={close}
+          onClose={props.onClose}
         />
       </If>
-    </View>
+    </>
   );
 }
 

@@ -62,11 +62,9 @@ export function AgentEditor(props: AgentEditorProps) {
   const step = signal<1 | 2>(1);
   const deleting = signal(false);
   const title = () =>
-    form.modelOnly
-      ? localizedText("Temporary model", "临时模型")
-      : form.runtimeOnly
-        ? localizedText("Runtime configuration", "运行配置")
-        : (saved?.name ?? localizedText("New agent", "新建智能体"));
+    form.runtimeOnly
+      ? localizedText("Runtime configuration", "运行配置")
+      : (saved?.name ?? localizedText("New agent", "新建智能体"));
   /** Wide editors pin the row under the Instructions and Plugins tabs; the phone lists it after them. */
   const pinned = () => !props.phone && tab() !== "general";
   function deleteRow() {

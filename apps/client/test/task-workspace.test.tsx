@@ -730,20 +730,26 @@ test("the task agent picker hands off to a same-machine agent without starting a
   }
 });
 
-test("a named Worker can use a task-only model and hand off without changing the project Leader", async () => {
+test("a named Worker has no model or agent switch in the composer", async () => {
   const app = await openAt("custom-handoff", 390);
+  await app.waitFor("id:composer-agent-name >> text:Ada");
+  expect(app.shows("id:runtime-picker")).toBe(false);
+  expect(app.shows("id:composer-agent-picker")).toBe(false);
+});
+
+test("an ordinary Worker switches runtime on its own machine without choosing an agent", async () => {
+  const app = await openAt("runtime-handoff", 390);
   await app.press("id:runtime-picker");
-  expect(app.shows("label:Other machine")).toBe(false);
-  await app.press("label:Model for this task");
+  expect(app.shows("label:Ben")).toBe(false);
   await app.waitFor("label:Model");
+  await app.press("label:Runtime");
+  await app.press("label:Codex");
   await app.type("label:Model", "fast");
   await app.press("label:Apply");
-  await app.waitUntil(() =>
-    sent(app).includes("execution/ada/ada/claude:fast"),
-  );
-  await app.press("id:runtime-picker");
-  await app.press("label:Ben");
-  await app.waitUntil(() => sent(app).includes("execution/ada/ben"));
+  await app.waitUntil(() => sent(app).includes("execution/ada/fresh"));
+  expect(sent(app)).toContain('"runtime":"codex"');
+  expect(sent(app)).toContain('"model":"codex:fast"');
+  expect(sent(app)).toContain('"machineId":"dev"');
   expect(sent(app)).not.toContain("projects.setRuntime");
   expect(sent(app)).not.toContain("agents.update");
 });

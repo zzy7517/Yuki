@@ -23,8 +23,7 @@ import { askRuntime, askRuntimeIds, runtimeReason } from "../runtimes/status";
 import { createAvatarDraw } from "./avatar";
 
 export interface AgentEditorProps {
-  mode?: "named" | "runtime" | "model";
-  onModel?: ((model: string | null) => void) | undefined;
+  mode?: "named" | "runtime";
 
   id?: string;
   initial?: AgentView | undefined;
@@ -63,8 +62,7 @@ export function createAgentForm(props: AgentEditorProps) {
   const host = useHost();
   const saved = props.id ? host.agent(props.id) : undefined;
   const initial = saved ?? props.initial;
-  const modelOnly = props.mode === "model";
-  const runtimeOnly = props.mode === "runtime" || modelOnly;
+  const runtimeOnly = props.mode === "runtime";
   const name = signal(saved?.name ?? "");
   const instructions = signal(saved?.instructions ?? "");
   const model = signal(initial?.model ?? "");
@@ -433,11 +431,6 @@ export function createAgentForm(props: AgentEditorProps) {
 
   async function save() {
     if (!canSave()) return;
-    if (modelOnly) {
-      props.onModel?.(runtimeModel());
-      close();
-      return;
-    }
     if (runtimeOnly) {
       busy.set(true);
       const result = await host.action(() =>
@@ -520,7 +513,6 @@ export function createAgentForm(props: AgentEditorProps) {
 
   return {
     runtimeOnly,
-    modelOnly,
     fixedMachine: props.fixedMachine,
     name,
     instructions,

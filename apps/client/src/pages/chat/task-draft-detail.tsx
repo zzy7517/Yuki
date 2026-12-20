@@ -382,7 +382,6 @@ export function TaskDraftDetail(props: {
                   <RuntimeButton
                     purpose="worker"
                     modelOverride={override() ?? undefined}
-                    onModel={override.set}
                     disabled={busy() || projectMachineIds().length !== 1}
                     current={assignee()}
                     machineId={projectMachineIds()[0]}

@@ -81,7 +81,6 @@ export function StewardMenu(props: {
   onSwitching?: (busy: boolean) => void;
   onChosen?: (agentId: string) => void;
   modelOverride?: string | undefined;
-  onPendingModel?: ((model: string | null) => void) | undefined;
 }) {
   const host = useHost();
   const c = colors();
@@ -100,31 +99,24 @@ export function StewardMenu(props: {
           host.conversations().find((chat) => chat.id === props.conversationId)
             ?.projectId,
       );
-  const main = () =>
-    !props.taskProject &&
-    (props.pendingProject ||
-      (props.projectChat &&
-        project()?.mainConversationId === props.conversationId))
-      ? project()
-      : undefined;
   const runtime = () =>
     host.can("agents.resolveRuntime") && props.appearance === "composer";
-  function choose(agentId: string | null, replyOnly = false) {
-    if (props.disabled) return;
-    const target =
-      runtime() && !replyOnly && host.can("projects.setRuntime")
-        ? main()
-        : undefined;
-    if (
-      target
-        ? agentId === target.leaderAgentId && !target.followsHome
-        : agentId === activeSteward()
-    )
-      return;
-    if (props.pendingProject && !target) {
+  function choose(agentId: string | null) {
+    if (props.disabled || agentId === activeSteward()) return;
+    if (props.pendingProject) {
       if (agentId) props.onChosen?.(agentId);
       return;
     }
+    // Only a main chat still answered by its Leader configures that role.
+    const currentProject = project();
+    const target =
+      runtime() &&
+      props.projectChat &&
+      host.can("projects.setRuntime") &&
+      currentProject?.mainConversationId === props.conversationId &&
+      currentProject.leaderAgentId === props.current
+        ? currentProject
+        : undefined;
     const previousAgentId = props.current;
     const switchOp = props.taskProject
       ? "switchTaskAgent"
@@ -159,8 +151,7 @@ export function StewardMenu(props: {
     void request
       .then(() => {
         if (turn !== currentTurn) return;
-        if (target && props.pendingProject) props.onChosen?.("");
-        else if (agentId) props.onChosen?.(agentId);
+        if (agentId) props.onChosen?.(agentId);
         if (target || switchOp) pending.set(undefined);
         else
           setTimeout(() => {
@@ -176,7 +167,7 @@ export function StewardMenu(props: {
           tone: "red",
           action: {
             label: uiText("retry"),
-            onPress: () => choose(agentId, replyOnly),
+            onPress: () => choose(agentId),
           },
         });
       })
@@ -258,71 +249,54 @@ export function StewardMenu(props: {
   const answering = () => activeSteward() ?? props.members[0]?.agentId;
   const answeringName = () => host.agent(answering())?.name ?? uiText("agent");
 
-  async function setModel(model: string | null) {
-    const agentId = props.current;
-    if (!agentId || props.disabled) return;
-    if (props.pendingProject) return props.onPendingModel?.(model);
-    props.onSwitching?.(true);
-    try {
-      await host.action(async () =>
-        props.taskProject
-          ? host.call("conversations", "switchTaskAgent", {
-              conversationId: props.conversationId,
-              previousAgentId: agentId,
-              agentId,
-              modelOverride: model,
-            })
-          : host.call("conversations", "setModelOverride", {
-              conversationId: props.conversationId,
-              agentId,
-              model,
-            }),
-      );
-    } finally {
-      props.onSwitching?.(false);
-    }
-  }
-  const projectLeader = () => !!main() && host.can("projects.setRuntime");
   if (runtime())
     return (
-      <RuntimeButton
-        purpose={
-          props.taskProject
-            ? "worker"
-            : props.leader
-              ? "leader"
-              : projectLeader()
-                ? "project"
-                : "reply"
+      <If
+        when={props.pendingProject || host.agent(answering())?.runtimeOnly}
+        else={
+          <View
+            testID="composer-agent-name"
+            style={{
+              ...row,
+              minWidth: 0,
+              flexShrink: 1,
+              gap: space[4],
+              paddingHorizontal: space[8],
+            }}
+          >
+            <AgentFace id={answering()} size={avatar.sm} />
+            <Label
+              variant="small"
+              tone="mutedInk"
+              lines={1}
+              style={{ flexShrink: 1 }}
+            >
+              {answeringName()}
+            </Label>
+          </View>
         }
-        projectLeaderId={main()?.leaderAgentId}
-        modelOverride={props.modelOverride}
-        onModel={
-          props.taskProject || props.leader || props.projectChat
-            ? setModel
-            : undefined
-        }
-        onReply={
-          projectLeader() && host.can("conversations.switchProjectAgent")
-            ? (id) => choose(id, true)
-            : undefined
-        }
-        phone={props.phone}
-        current={answering()}
-        disabled={props.disabled}
-        machineId={
-          props.taskProject?.machineId ??
-          (props.projectChat || props.pendingProject
-            ? project()?.machineId
-            : undefined)
-        }
-        onSelect={choose}
-        onFollow={
-          projectLeader() && main()?.followsHome === false
-            ? () => choose(null)
-            : undefined
-        }
-      />
+      >
+        <RuntimeButton
+          purpose={props.pendingProject ? "chat" : undefined}
+          modelOverride={props.modelOverride}
+          phone={props.phone}
+          current={answering()}
+          disabled={props.disabled}
+          machineId={
+            props.taskProject?.machineId ??
+            (props.projectChat || props.pendingProject
+              ? project()?.machineId
+              : undefined)
+          }
+          onSelect={choose}
+          onFollow={
+            props.pendingProject?.leaderAgentId &&
+            props.current !== props.pendingProject.leaderAgentId
+              ? () => choose(props.pendingProject?.leaderAgentId ?? null)
+              : undefined
+          }
+        />
+      </If>
     );
   return (
     <MenuFrame

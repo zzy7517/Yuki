@@ -524,7 +524,6 @@ function createPlanEditing(owner: (parent: string) => string | undefined) {
   >(undefined);
   const stepTitle = signal("");
   const picked = signal<string>();
-  const override = signal<string | null>(null);
   const machine = () =>
     host
       .projects()
@@ -549,7 +548,6 @@ function createPlanEditing(owner: (parent: string) => string | undefined) {
           {
             title: stepTitle().trim(),
             assignee,
-            ...(override() ? { modelOverride: override() } : {}),
             dependsOn: target.dependsOn.map((task) => ({ task })),
           },
         ],
@@ -570,7 +568,6 @@ function createPlanEditing(owner: (parent: string) => string | undefined) {
   function startAdding(parent: string, dependsOn: string[], title: string) {
     stepTitle.set("");
     picked.set(undefined);
-    override.set(null);
     adding.set({ parent, dependsOn, title });
   }
   function startConnecting(tasks: BoardTaskView[], from: string) {
@@ -607,15 +604,7 @@ function createPlanEditing(owner: (parent: string) => string | undefined) {
                     machineId={machine()}
                     disabled={!machine() || saving()}
                     current={picked() ?? owner(target().parent)}
-                    onSelect={(id) => {
-                      picked.set(id);
-                      override.set(null);
-                    }}
-                    modelOverride={override() ?? undefined}
-                    onModel={(model) => {
-                      picked.set(picked() ?? owner(target().parent));
-                      override.set(model);
-                    }}
+                    onSelect={picked.set}
                   />
                 </If>
                 <Button
