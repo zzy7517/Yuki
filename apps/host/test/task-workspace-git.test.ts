@@ -477,4 +477,55 @@ describe("a task's workspace, asked of git itself", () => {
       branch: "main",
     });
   });
+
+  it("reads a repository with no commits yet as one, its files all-new with their lines", async () => {
+    // A project started and never committed: there is no HEAD to count against. Git says so of
+    // the count, and of the question asked after it quietly (exit 1, nothing said), which is the
+    // one answer that means "no HEAD" and not a failure.
+    const fresh = join(root, "fresh");
+    mkdirSync(fresh);
+    git(fresh, "init", "--quiet", "-b", "main");
+    write(join(fresh, "a.txt"), "one\ntwo\n");
+    write(join(fresh, "b.txt"), "three\n");
+    const here = inFolder(fresh);
+    const allNew = {
+      isGit: true,
+      branch: "main",
+      path: fresh,
+      changes: [
+        {
+          path: "a.txt",
+          from: null,
+          change: "untracked",
+          staged: false,
+          plus: 2,
+          minus: 0,
+        },
+        {
+          path: "b.txt",
+          from: null,
+          change: "untracked",
+          staged: false,
+          plus: 1,
+          minus: 0,
+        },
+      ],
+      plus: 3,
+      minus: 0,
+      truncated: false,
+    };
+    expect(await here.status("t3")).toMatchObject(allNew);
+    // Staged, and still nothing to count against: read the same, as added.
+    git(fresh, "add", ".");
+    expect(await here.status("t3")).toMatchObject({
+      isGit: true,
+      branch: "main",
+      changes: [
+        { path: "a.txt", change: "added", staged: true, plus: 2, minus: 0 },
+        { path: "b.txt", change: "added", staged: true, plus: 1, minus: 0 },
+      ],
+      plus: 3,
+      minus: 0,
+    });
+  });
 });
