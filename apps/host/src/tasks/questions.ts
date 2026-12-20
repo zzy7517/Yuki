@@ -31,6 +31,7 @@ import { commentEntry, commentForExecutor } from "@eta/client-contracts";
 import { type Row, type Store, newId } from "../store";
 import type { TaskBoard } from "./board";
 import type { TaskRunner } from "./runner";
+import { finished } from "./status";
 import { executorOf } from "./store";
 
 /** How long a question that is over stays, as eta keeps one settled: a month. */
@@ -475,7 +476,7 @@ export class TaskQuestions {
       this.cancelPendingOf(taskId, "the task was deleted");
       return;
     }
-    if (task.status === "done" || task.status === "cancelled") {
+    if (finished(task.status)) {
       this.cancelPendingOf(taskId, `the task is ${task.status}`);
       return;
     }

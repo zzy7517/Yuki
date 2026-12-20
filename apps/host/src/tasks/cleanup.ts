@@ -39,6 +39,7 @@ import {
   MERGED_DAYS,
   RUNS_KEPT,
 } from "@eta/client-contracts";
+import { finished } from "./status";
 import {
   branchNames,
   keptForIgnoredFiles,
@@ -103,8 +104,7 @@ const matchedRule = (
   // A parent that is done because its subtasks are has nothing to take away yet: its work is the
   // thing being reviewed, and only archiving ends that.
   const finishedForUs =
-    (task.status === "done" || task.status === "cancelled") &&
-    !(task.hasChildren && !task.archived);
+    finished(task.status) && !(task.hasChildren && !task.archived);
   if (input.settings.finished && (finishedForUs || task.archived))
     return { rule: "finished" };
 

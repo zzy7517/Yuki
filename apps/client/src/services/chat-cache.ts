@@ -4,6 +4,7 @@ import type {
 } from "@eta/client-contracts";
 import { Storage } from "nsh";
 import type { HostAddress } from "./host";
+import { hostStorageKey } from "./host-storage-key";
 
 export interface ReadingPosition {
   id: string;
@@ -28,17 +29,7 @@ const maxCharacters = 1_000_000;
 const maxChats = 4;
 
 function keyFor(address: HostAddress) {
-  const prefix = `yuki.chat-preview.v1:${address.origin}`;
-  if (!address.token) return prefix;
-  try {
-    return (
-      prefix +
-      ":" +
-      crypto.createHash("sha256").update(address.token).digest("hex")
-    );
-  } catch {
-    return undefined;
-  }
+  return hostStorageKey("yuki.chat-preview.v1", address);
 }
 
 function parse(raw: string): Snapshot | undefined {

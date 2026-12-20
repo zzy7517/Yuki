@@ -116,7 +116,6 @@ export interface InboxSections {
 
 export interface InboxResults {
   answer: { interaction: InteractionView; answered: boolean };
-  setApprovals: { approvals: ApprovalList };
   /** The rows the call changed, so the client can offer to undo it. */
   markRead: { ids: string[] };
   archive: { ids: string[] };

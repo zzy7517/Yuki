@@ -6,6 +6,11 @@ import {
   dropIndexAt,
   moveGroupTo,
 } from "../src/navigation/group-sort";
+import {
+  expandedContacts,
+  foldedProjects,
+  foldProjects,
+} from "../src/navigation/group-sort-preference";
 
 const now = 1_700_000_000_000;
 const group = (id: string, name: string, at: number): ConversationSummary => ({
@@ -139,4 +144,20 @@ test("a drop keeps the ids the list does not show now in their places", () => {
       9,
     ),
   ).toEqual(["launch", "docs", "pricing"]);
+});
+
+test("foldProjects separates direct project expansion from the unnamed freeChats folder", () => {
+  foldedProjects.set([]);
+  expandedContacts.set([]);
+
+  foldProjects(["p-site", ""], false, true);
+  expect(expandedContacts.get()).toEqual(["p-site"]);
+  expect(foldedProjects.get()).toEqual([]);
+
+  foldProjects(["p-site", ""], true, true);
+  expect(expandedContacts.get()).toEqual([]);
+  expect(foldedProjects.get()).toEqual([""]);
+
+  foldProjects(["p-site", ""], true, false);
+  expect(foldedProjects.get()).toEqual(["", "p-site"]);
 });

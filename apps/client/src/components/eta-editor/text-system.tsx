@@ -97,9 +97,20 @@ function viewOf(plugins: TextPlugin[]) {
   };
 }
 
-/** The view's styles for a theme, made once per theme, plugins and size: a transcript shows many
- * texts. */
+/** The view's styles for a theme, made once per theme, plugin instances and size: a transcript
+ * shows many texts, while two systems with plugins of the same name stay distinct. */
 const looks = new WeakMap<object, Map<string, TextViewStyles>>();
+const pluginIds = new WeakMap<TextPlugin, number>();
+let nextPluginId = 1;
+function idOfPlugin(plugin: TextPlugin): number {
+  let id = pluginIds.get(plugin);
+  if (id === undefined) {
+    id = nextPluginId++;
+    pluginIds.set(plugin, id);
+  }
+  return id;
+}
+
 function styles(
   plugins: readonly TextPlugin[],
   theme: TextTheme,
@@ -114,7 +125,7 @@ function styles(
     theme.font,
     theme.mono,
     variant,
-    ...plugins.map((plugin) => plugin.name),
+    ...plugins.map((plugin) => `${plugin.name}#${idOfPlugin(plugin)}`),
   ].join("|");
   let look = byTheme.get(key);
   if (!look) {

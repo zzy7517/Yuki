@@ -55,6 +55,7 @@ import { basename } from "node:path";
 import type { Attachments } from "../attachments";
 import { AgentFiles } from "../agent-files";
 import { Agents, type AgentSnapshot, scopedModel } from "../agents";
+import { hasPendingRequestFrom } from "../collab";
 import {
   agentOtherMachine,
   type DirectoryRecord,
@@ -2191,10 +2192,7 @@ export class Engine {
     if (
       this.#timeline.active(id).length ||
       this.occupancies().some((one) => one.conversationId === id) ||
-      this.#store.value(
-        "SELECT 1 FROM agent_request WHERE from_conversation_id = ? AND brought_at IS NULL AND status IN ('queued', 'working') LIMIT 1",
-        id,
-      ) ||
+      hasPendingRequestFrom(this.#store, id) ||
       [...this.#answering.values()].some((one) => one.conversationId === id)
     )
       throw new Refusal(

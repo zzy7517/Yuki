@@ -7,7 +7,7 @@ import type { RichEditorFile, RichEditorSession, RichNodeJSON } from "nsh/base";
 import type { TextPlugin } from "./plugin";
 import { MAX_ATTACHMENT_BYTES } from "@eta/client-contracts";
 import { classifyClipboard } from "@eta/client-contracts/composer-doc";
-import { cleanup, Clipboard, effect, signal, View } from "nsh";
+import { cleanup, Clipboard, computed, effect, signal, View } from "nsh";
 import {
   createRichEditor,
   defineExtension,
@@ -291,7 +291,7 @@ export function EtaEditor(props: {
   const density = densityDefaults();
   const theme = useTextTheme();
   /** The plugins' styles, over one another in their order. */
-  const looks = () => editorLook(props.editor.plugins, theme());
+  const looks = computed(() => editorLook(props.editor.plugins, theme()));
   const pad = () => props.padding ?? { top: 8, bottom: 8, left: 8, right: 8 };
   const editor = props.editor;
   const room = signal(0);

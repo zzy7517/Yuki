@@ -28,6 +28,7 @@ import { conversationData, statusData, titleData } from "@eta/client-contracts";
  * without asking anyone.
  */
 import type { Row, Store } from "../store";
+import { FINISHED_SQL } from "./status";
 import { newId } from "../store";
 
 /**
@@ -721,7 +722,7 @@ export class TaskStore {
     const workspaces = this.#workspacesByTask();
     return this.#store
       .all<TaskRow>(
-        `${SELECT_TASK} WHERE (t.status IN ('done', 'cancelled') OR t.archived_at IS NOT NULL)
+        `${SELECT_TASK} WHERE (t.status IN (${FINISHED_SQL}) OR t.archived_at IS NOT NULL)
            AND EXISTS (SELECT 1 FROM task_workspace w WHERE w.task_id = t.id AND w.path IS NOT NULL)`,
       )
       .map((row) =>

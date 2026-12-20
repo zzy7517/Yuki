@@ -63,7 +63,8 @@ function releaseOf(update: AppUpdate): string {
 }
 
 // Waiting, fetching, installing, building twice and restarting can each
-// use their full host budget before the last reconnect.
+// use their full host budget before the last reconnect. One app binary exists
+// per Mac, so the receipt is app-wide (recording `origin` inside) rather than per token.
 const verificationWindow = 90 * 60_000;
 const receiptKey = "yuki.mac.install";
 interface Receipt {
