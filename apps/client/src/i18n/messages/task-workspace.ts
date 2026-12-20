@@ -73,6 +73,10 @@ export const taskWorkspaceMessages = {
   ],
   workspaceUnborn: ["No HEAD commit", "尚无 HEAD 提交"],
   workspaceUnrelated: ["No common ancestor found", "找不到共同祖先"],
+  workspaceCrossed: [
+    "Several common ancestors · cannot say whether it is merged",
+    "共同祖先不止一个 · 无法确认是否合入",
+  ],
   workspaceCompareError: ["Comparison unavailable", "无法比较分支"],
   workspaceScope: [
     "Uncommitted · HEAD to disk, including new files",

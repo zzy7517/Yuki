@@ -198,7 +198,13 @@ async function resolve(
     return;
   }
   const bases = rowsOf(fork.stdout);
-  if (bases.length !== 1) return;
+  // More than one common ancestor (each branch merged the other's older tips): which of them to
+  // compare from is not git's to say, so nothing is compared. Said apart from a failure, for
+  // nothing failed, and comparing again would change nothing.
+  if (bases.length !== 1) {
+    if (bases.length > 1) view.cause = "crossed";
+    return;
+  }
   const base = bases[0]!;
   return {
     head,

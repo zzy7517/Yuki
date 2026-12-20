@@ -596,6 +596,23 @@ test("comparison never offers to commit a squash and keeps local changes on a fa
   expect(app.shows("label:Commit message")).toBe(true);
 });
 
+test("branches with more than one common ancestor are said so, as what they are, with nothing listed as committed", async () => {
+  const app = await openAt("crossed");
+  await app.waitFor(
+    "text:Several common ancestors · cannot say whether it is merged",
+  );
+  // Nothing failed, so nothing to retry; and no committed change is listed or offered.
+  expect(app.texts()).not.toContain("Comparison unavailable");
+  expect(app.shows("label:Committed 0")).toBe(false);
+  expect(app.shows("label:src/login.ts")).toBe(true);
+});
+
+test("a comparison state this client does not know is drawn as unavailable, the panel still whole", async () => {
+  const app = await openAt("newer-state");
+  await app.waitFor("text:Comparison unavailable");
+  expect(app.shows("label:src/login.ts")).toBe(true);
+});
+
 test("cached diff and read-only file update on screen when disk changes", async () => {
   const app = await openAt("changing");
   await app.waitFor("label:src/login.ts");
