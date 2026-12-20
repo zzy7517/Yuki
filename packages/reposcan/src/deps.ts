@@ -56,10 +56,12 @@ import {
   type Stats,
 } from "node:fs";
 import {
+  chmod,
   lstat,
   mkdir,
   mkdtemp,
   open,
+  readdir,
   readFile,
   rename,
   rm,
@@ -290,7 +292,7 @@ export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
         if (seeded) {
           const current = await lstat(target).catch(() => undefined);
           if (current?.dev === seeded.dev && current.ino === seeded.ino)
-            await rm(target, { recursive: true, force: true }).catch(() => {});
+            await discardCopy(target).catch(() => {});
         }
         continue;
       }
@@ -549,7 +551,7 @@ async function keep(
   try {
     // The tree is cloned in and the marker written over it, so a reader that finds the marker finds
     // a whole tree: an entry half made is an entry nothing reads.
-    await rm(entry, { recursive: true, force: true });
+    await discardCopy(entry);
     await mkdir(entry, { recursive: true });
     await cloneTree(from, join(entry, DEPENDENCIES));
     await writeFile(
@@ -572,7 +574,7 @@ async function keep(
     input.warn(
       `[deps] could not keep the installed dependencies of ${point.directory}: ${said(error)}`,
     );
-    await rm(entry, { recursive: true, force: true }).catch(() => {});
+    await discardCopy(entry).catch(() => {});
     return false;
   }
 }
@@ -669,21 +671,46 @@ function occupied(path: string): boolean {
  * --reflink=auto, so no second copy can descend into a partial first attempt.
  */
 async function cloneTree(from: string, to: string): Promise<Stats> {
+  if (!(await lstat(from)).isDirectory())
+    throw new Error(`Expected a directory at ${from}`);
   const parent = dirname(to);
   await mkdir(parent, { recursive: true });
+  // A read-only directory can be renamed within its parent, but cannot change parents on Linux.
   const scratch = await mkdtemp(join(parent, ".yuki-deps-"));
-  const tree = join(scratch, DEPENDENCIES);
   try {
     const clone = process.platform === "linux" ? "--reflink=auto" : "-c";
-    await run("cp", ["-a", clone, from, tree]);
-    const copied = await lstat(tree);
-    if (!copied.isDirectory())
-      throw new Error(`Expected a directory at ${tree}`);
+    await run("cp", ["-a", clone, `${from}/.`, scratch]);
+    const copied = await lstat(scratch);
     if (occupied(to)) throw new Error(`Destination already exists: ${to}`);
-    await rename(tree, to);
+    await rename(scratch, to);
     return copied;
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
+  } catch (error) {
+    await discardCopy(scratch);
+    throw error;
+  }
+}
+
+/** cp -a preserves read-only directories. Only change permissions inside a discarded copy. */
+async function discardCopy(path: string): Promise<void> {
+  const remove = (): Promise<void> =>
+    rm(path, { recursive: true, force: true });
+  try {
+    await remove();
+  } catch (error) {
+    if (!(error instanceof Error) || !("code" in error)) throw error;
+    if (error.code !== "EACCES" && error.code !== "EPERM") throw error;
+    await allowRemoval(path);
+    await remove();
+  }
+}
+
+/** Files need no change, and package symlinks can point outside the copy. */
+async function allowRemoval(path: string): Promise<void> {
+  const info = await lstat(path);
+  if (!info.isDirectory()) return;
+  await chmod(path, 0o700);
+  for (const item of await readdir(path, { withFileTypes: true })) {
+    if (item.isDirectory()) await allowRemoval(join(path, item.name));
   }
 }
 
@@ -749,7 +776,7 @@ async function pruneDirectoryOverflow(
   let evicted = 0;
   for (const stale of candidates.slice(keepSiblings)) {
     try {
-      await rm(stale.path, { recursive: true, force: true });
+      await discardCopy(stale.path);
       evicted += 1;
     } catch {
       // Left for the next sweep.
@@ -826,7 +853,7 @@ export async function evictStale(
         continue;
       }
       try {
-        await rm(at, { recursive: true, force: true });
+        await discardCopy(at);
         evicted += 1;
       } catch {
         // Left for the next sweep.
@@ -854,7 +881,7 @@ async function evictOverflowGroups(
     );
     for (const overflow of items.slice(maxPerDirectory)) {
       try {
-        await rm(overflow.path, { recursive: true, force: true });
+        await discardCopy(overflow.path);
         evicted += 1;
       } catch {
         // Left for the next sweep.

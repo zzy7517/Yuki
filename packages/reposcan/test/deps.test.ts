@@ -16,6 +16,7 @@ import {
   readFileSync,
   readlinkSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -562,6 +563,53 @@ exit 1`);
       existsSync(join(await keptTree(cache, first), ".yuki-deps.json")),
     ).toBe(false);
     expect(readFileSync(join(modules, "package"), "utf8")).toBe("installed");
+  });
+
+  it("cleans up a failed read-only copy without following package links", async () => {
+    const input = await warmCache(project("readonly-first"));
+    const second = project("readonly-second");
+    const outside = somewhere("link-target");
+    chmodSync(outside, 0o555);
+    scriptCp(`mkdir -p "$4/pkg"
+ln -s "${outside}" "$4/pkg/link"
+chmod 555 "$4/pkg"
+exit 1`);
+    try {
+      expect(await prepareDeps({ ...input, worktreePath: second })).toEqual({
+        kind: "none",
+      });
+      expect(readdirSync(second).sort()).toEqual([
+        "package.json",
+        "pnpm-lock.yaml",
+      ]);
+      expect(statSync(outside).mode & 0o777).toBe(0o555);
+    } finally {
+      chmodSync(outside, 0o755);
+      for (const name of readdirSync(second)) {
+        const dir = join(second, name, "pkg");
+        if (existsSync(dir)) chmodSync(dir, 0o755);
+      }
+    }
+  });
+
+  it("can discard a read-only seed after a failed install and evict its cache", async () => {
+    const first = project("readonly-seed");
+    const input = await warmCache(first);
+    const kept = join(await keptTree(input.cacheRoot, first), "node_modules");
+    const second = project("failed-install");
+    const target = join(second, "node_modules");
+    writeFileSync(join(second, "pnpm-lock.yaml"), "changed");
+    scriptPnpm("test -f node_modules/package && touch seeded\nexit 1");
+    chmodSync(kept, 0o555);
+    try {
+      await prepareDeps({ ...input, worktreePath: second });
+      expect(existsSync(join(second, "seeded"))).toBe(true);
+      expect(existsSync(target)).toBe(false);
+      expect(await evictStale(input.cacheRoot, 0)).toBe(1);
+    } finally {
+      for (const dir of [kept, target])
+        if (existsSync(dir)) chmodSync(dir, 0o755);
+    }
   });
 
   it("leaves a replacement alone when the installer fails after seeding", async () => {
