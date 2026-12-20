@@ -286,6 +286,55 @@ describe("giving a worktree its dependencies", () => {
     expect(two).toEqual({ kind: "installed", directories: 1 });
   });
 
+  it.each(["same", "changed"])(
+    "ignores an old hollow cache when the lockfile is %s",
+    async (lockfile) => {
+      const first = project("legacy");
+      const input = await warmCache(first);
+      const entry = await keptTree(input.cacheRoot, first);
+      const marker = join(entry, ".yuki-deps.json");
+      writeFileSync(
+        marker,
+        JSON.stringify({
+          directory: ".",
+          lockfile: "pnpm-lock.yaml",
+          command: "pnpm install",
+          keptAt: new Date().toISOString(),
+        }),
+      );
+      writeFileSync(join(entry, "node_modules", "package"), "");
+      expect(await prepareDeps({ ...input, worktreePath: first })).toEqual({
+        kind: "none",
+      });
+      const second = project("after-upgrade");
+      if (lockfile === "changed")
+        writeFileSync(join(second, "pnpm-lock.yaml"), "changed");
+      const next = { ...input, worktreePath: second };
+      // LayerFS can only use a completed snapshot. A cold worktree must start clean.
+      expect(await prepareDeps({ ...next, cachedOnly: true })).toEqual({
+        kind: "none",
+      });
+      expect(existsSync(join(second, "node_modules"))).toBe(false);
+      scriptPnpm(
+        "mkdir node_modules || exit 1\nprintf fresh > node_modules/package",
+      );
+      expect(await prepareDeps(next)).toEqual({
+        kind: "installed",
+        directories: 1,
+      });
+      const third = project("after-rebuild");
+      if (lockfile === "changed")
+        writeFileSync(join(third, "pnpm-lock.yaml"), "changed");
+      expect(await prepareDeps({ ...input, worktreePath: third })).toEqual({
+        kind: "cloned",
+        directories: 1,
+      });
+      expect(readFileSync(join(third, "node_modules", "package"), "utf8")).toBe(
+        "fresh",
+      );
+    },
+  );
+
   it("installs again for a lockfile it has not kept", async () => {
     const first = project("raised-first");
     const second = project("raised-second");
@@ -729,14 +778,12 @@ exit 1`);
     });
     // A tree whose marker names a directory that is not this one is nobody's here: it is installed
     // and kept again rather than cloned into a place it was never installed for.
+    const marker = join(await keptTree(cache, at), ".yuki-deps.json");
+    const contents: unknown = JSON.parse(readFileSync(marker, "utf8"));
+    expect.assert(typeof contents === "object" && contents !== null);
     writeFileSync(
-      join(await keptTree(cache, at), ".yuki-deps.json"),
-      `${JSON.stringify({
-        directory: "apps/elsewhere",
-        command: "pnpm install",
-        lockfile: "pnpm-lock.yaml",
-        keptAt: new Date().toISOString(),
-      })}\n`,
+      marker,
+      JSON.stringify({ ...contents, directory: "apps/elsewhere" }),
     );
     rmSync(join(at, "node_modules"), { recursive: true, force: true });
 

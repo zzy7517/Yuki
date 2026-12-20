@@ -142,6 +142,9 @@ const BUILT_FROM = [
 /** Written last, so an entry without it is an install that did not finish. */
 const MARKER = ".yuki-deps.json";
 
+/** Unversioned copies may contain zero-byte files from a failed reflink. */
+const COPY_VERSION = 2;
+
 /**
  * The name an install's lock takes beside the entry it guards. A file, made exclusively: it is not
  * one of the entries a sweep meets, so nothing but its holder and the tasks waiting on it take it.
@@ -235,12 +238,9 @@ export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
     // Something is already there: the executor made it, or an earlier run of this task did. Left
     // alone, and kept if it is not kept yet — it cost what it cost, and the next task can have it.
     if (occupied(target)) {
-      if (input.cachedOnly) continue;
-      if (
-        !(await keptHere(entry, point)) &&
-        (await keepIfNoOneElseIs(input, point, entry))
-      )
-        kept += 1;
+      // An existing worktree may itself be a copy of an old, damaged entry.
+      if (input.cachedOnly || occupied(join(entry, MARKER))) continue;
+      if (await keepIfNoOneElseIs(input, point, entry)) kept += 1;
       continue;
     }
 
@@ -414,6 +414,7 @@ function directorySegment(directory: string): string {
 }
 
 interface KeptMarker {
+  version?: unknown;
   directory?: unknown;
   lockfile?: unknown;
 }
@@ -433,15 +434,14 @@ async function readMarker(entry: string): Promise<KeptMarker | null> {
   }
 }
 
-/**
- * Whether the kept tree at this entry is the one this directory installs: the marker names the
- * directory it was kept from and is written last, so a marker that reads back names a whole tree of
- * this directory's. An entry kept before a project's directories were named in it reads as absent,
- * and is installed and kept again rather than cloned into the wrong place.
- */
+/** Direct clones and incremental installs must agree on which snapshots can be reused. */
 async function keptHere(entry: string, point: InstallPoint): Promise<boolean> {
   const marker = await readMarker(entry);
-  return marker?.directory === point.directory;
+  return (
+    marker?.version === COPY_VERSION &&
+    marker.directory === point.directory &&
+    marker.lockfile === point.lockfile
+  );
 }
 
 /** Refresh a kept entry's marker mtime on clone so LRU eviction tracks last use, not creation. */
@@ -484,14 +484,7 @@ async function seedFromSibling(
     } catch {
       // No active lock.
     }
-    const marker = await readMarker(candidate);
-    if (
-      marker === null ||
-      marker.directory !== point.directory ||
-      marker.lockfile !== point.lockfile
-    ) {
-      continue;
-    }
+    if (!(await keptHere(candidate, point))) continue;
     let mtimeMs: number;
     try {
       mtimeMs = statSync(join(candidate, MARKER)).mtimeMs;
@@ -563,6 +556,7 @@ async function keep(
       join(entry, MARKER),
       `${JSON.stringify(
         {
+          version: COPY_VERSION,
           directory: point.directory,
           command: point.command,
           lockfile: point.lockfile,
@@ -596,7 +590,7 @@ async function keepIfNoOneElseIs(
     return false;
   try {
     // Another task may have kept this lockfile while this one waited for the lock.
-    if (await keptHere(entry, point)) return false;
+    if (occupied(join(entry, MARKER))) return false;
     return await keep(input, point, entry);
   } finally {
     await release(entry);
