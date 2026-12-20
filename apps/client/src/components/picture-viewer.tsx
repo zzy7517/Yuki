@@ -15,6 +15,8 @@ const barHeight = 32;
 /** One picture as the preview and the lightbox show it: where it is, and its caption. */
 export interface ViewedPicture {
   key: string;
+  /** A workspace snapshot knows its size and never uses the attachment cache. */
+  size?: PixelSize;
   /** "image.png · 24.6 KB", or "PNG · 84 KB" for a picture with no name. */
   caption: string;
   /** What `<Image>` shows, once it has it. */
@@ -54,7 +56,7 @@ function PictureImage(props: {
   maxHeight: number;
   actual?: boolean;
 }) {
-  const size = signal(sizes.get(props.picture.key));
+  const size = signal(props.picture.size ?? sizes.get(props.picture.key));
   const box = () => {
     const known = size();
     if (!known)
@@ -93,7 +95,7 @@ function PictureImage(props: {
           style={{ ...box(), objectFit: "contain" }}
           onLoad={(event) => {
             if (event.size.width <= 0 || event.size.height <= 0) return;
-            sizes.set(props.picture.key, event.size);
+            if (!props.picture.size) sizes.set(props.picture.key, event.size);
             size.set(event.size);
           }}
         />

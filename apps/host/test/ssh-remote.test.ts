@@ -28,6 +28,7 @@ import { join } from "node:path";
 import type {
   AgentResults,
   WorkspaceStatusView,
+  WorkspaceFileView,
   WorkspaceDiffView,
   CloneView,
   NestedScan,
@@ -803,6 +804,21 @@ esac
         { ...target, branch: "origin/main" },
       );
       expect(selected.comparison?.custom).toBe(true);
+      const data =
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP8z8DAwMAAAAYIAQHLR3Z1AAAAAElFTkSuQmCC";
+      writeFileSync(join(repo, "picker.png"), Buffer.from(data, "base64"));
+      const picture = await world.call<WorkspaceFileView>(
+        "taskWorkspace",
+        "file",
+        { ...target, path: "picker.png", image: true },
+      );
+      expect(picture.image).toEqual({
+        mime: "image/png",
+        width: 2,
+        height: 1,
+        data,
+      });
+      expect(picture.edit).toBeUndefined();
       const status = await world.call<WorkspaceStatusView>(
         "taskWorkspace",
         "status",

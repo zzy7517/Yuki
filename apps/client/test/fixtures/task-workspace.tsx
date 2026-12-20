@@ -29,6 +29,7 @@ import { createHost, Host } from "../../src/services/host";
  * One running task on its page, with a worktree a run has made, for the workspace panel beside
  * its chat. The host answers `taskWorkspace.*` as the scenario says (storage `scenario`):
  *
+ * "pictures"              changed PNG, legacy binary and a held reply across task switches;
  * "changes" (the default)  three files changed, one of them with a very long line;
  * "clean"                  nothing changed;
  * "failed"                 the workspace cannot be read;
@@ -333,6 +334,7 @@ function Fixture(props: {
   const chat = group || scenario === "home" || scenario === "old";
   const modern =
     chat ||
+    scenario === "pictures" ||
     scenario === "edit" ||
     scenario === "offline" ||
     scenario === "conflict" ||
@@ -341,6 +343,8 @@ function Fixture(props: {
   let saved = "";
   let conflict = false;
   const readCounts = new Map<string, number>();
+  const activeTask = signal("t2");
+  let releaseImage: (() => void) | undefined;
   const sent = signal<string[]>([]);
   const messages: MessageView[] = props.reply
     ? [
@@ -421,7 +425,17 @@ function Fixture(props: {
       tasks: {
         version: 1,
         revisions: {},
-        sections: { list: [task] },
+        sections: {
+          list:
+            scenario === "pictures"
+              ? [task, { ...task, id: "t3", number: 3 }]
+              : [task],
+        },
+      },
+      "tasks.t3": {
+        version: 1,
+        revisions: {},
+        sections: { task: { ...task, id: "t3", number: 3 }, activity: [] },
       },
       "tasks.t2": {
         version: 1,
@@ -469,6 +483,7 @@ function Fixture(props: {
       committed?: string;
       branch?: string;
       refreshRemote?: boolean;
+      image?: boolean;
     };
     if (
       target === "taskWorkspace" &&
@@ -501,6 +516,40 @@ function Fixture(props: {
       return { taskId: task.id };
     }
     if (target !== "taskWorkspace") return undefined;
+    if (scenario === "pictures") {
+      if (action === "status")
+        return {
+          ...status,
+          changes: [{ ...status.changes[0], path: "picker.png" }],
+        };
+      if (action === "tree")
+        return { files: ["picker.png", "old.png"], truncated: false };
+      if (action === "file" && call.path?.endsWith(".png")) {
+        const binary = {
+          path: call.path,
+          kind: "binary",
+          lines: [],
+          truncated: false,
+        };
+        if (call.path === "slow.png" && scope.taskId === "t2") {
+          await new Promise<void>((resolve) => {
+            releaseImage = resolve;
+          });
+          sent.set([...sent(), "slow answered"]);
+        }
+        if (!scope.image || scope.taskId === "t3" || call.path === "old.png")
+          return binary;
+        return {
+          ...binary,
+          image: {
+            mime: "image/png",
+            width: 2,
+            height: 1,
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP8z8DAwMAAAAYIAQHLR3Z1AAAAAElFTkSuQmCC",
+          },
+        };
+      }
+    }
     if (scenario === "changing") {
       if (action === "status") return status;
       if (action === "tree")
@@ -839,6 +888,16 @@ function Fixture(props: {
             <If when={!props.capture}>
               <View style={{ flexDirection: "row", gap: 8, padding: 4 }}>
                 <Text style={{ flex: 1 }}>{`Sent: ${sent().join(", ")}`}</Text>
+                <If when={scenario === "pictures"}>
+                  <Button
+                    label="Switch task"
+                    onPress={() => activeTask.set("t3")}
+                  />
+                  <Button
+                    label="Release image"
+                    onPress={() => releaseImage?.()}
+                  />
+                </If>
                 <If when={scenario === "home"}>
                   <Button
                     label="Check restart"
@@ -877,7 +936,7 @@ function Fixture(props: {
               when={chat}
               else={
                 <TaskDetail
-                  id="t2"
+                  id={activeTask()}
                   layout={layout()}
                   onClose={noop}
                   onTask={noop}

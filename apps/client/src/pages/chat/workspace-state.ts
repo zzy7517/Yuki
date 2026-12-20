@@ -9,7 +9,7 @@ import type {
   WorkspaceFileView,
   WorkspaceStatusView,
 } from "@eta/client-contracts";
-import { executorOf } from "@eta/client-contracts";
+import { executorOf, workspaceImageMime } from "@eta/client-contracts";
 import {
   charCount,
   MAX_MESSAGE_CHARS,
@@ -167,6 +167,7 @@ function sameFile(a: WorkspaceFileView | undefined, b: WorkspaceFileView) {
     !a ||
     a.path !== b.path ||
     a.kind !== b.kind ||
+    a.image !== b.image ||
     a.truncated !== b.truncated
   )
     return false;
@@ -556,6 +557,7 @@ export function createWorkspaceState(
   function open(path: string, from: string | null) {
     openedTarget.set(defaultTarget);
     change.set(0);
+    if (workspaceImageMime(path)) return edit(path, undefined, true);
     return opensOnDiff(status(), path)
       ? showDiff(path, from ?? working(path)?.from ?? null)
       : edit(path);
@@ -605,9 +607,14 @@ export function createWorkspaceState(
       const answer = await host.call("taskWorkspace", "file", {
         ...openedTarget(),
         path,
+        ...(workspaceImageMime(path) && !initialDraft ? { image: true } : {}),
       });
       if (requestId !== openedRequestId) return;
-      remember(key, { ...readCache.get(key), checkout, path, file: answer });
+      if (answer.path !== path) throw new Error("Unexpected workspace file");
+      // Keep large image payloads only for the lifetime of this open file.
+      if (answer.image) dropReading(key, "file");
+      else
+        remember(key, { ...readCache.get(key), checkout, path, file: answer });
       const liveDraft = initialDraft ?? cache()?.get(path);
       const userEdited =
         liveDraft !== undefined ||
