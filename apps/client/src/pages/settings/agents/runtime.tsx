@@ -35,6 +35,7 @@ import {
 import { localizedText, uiText, useText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { runtimeName } from "../../../services/machine-refusal";
+import { Badge } from "../../../ui/badge";
 import { AgentEditor } from "./editor";
 
 const choiceHeight = 224;
@@ -49,6 +50,14 @@ interface PickerProps {
   memory?: boolean;
   /** Composer trigger: the runtime name becomes its brand mark. */
   markRuntime?: boolean;
+  /**
+   * The project's Leader where this chat is the project's main chat and another executor answers
+   * it. The trigger then marks the executor as this chat's own pick, and the picker says who
+   * answers the chat and who the Leader is.
+   */
+  projectLeader?: string | undefined;
+  /** No mark beside the control, which would not fit beside its model: the composer says it. */
+  unmarked?: boolean | undefined;
   onSelect: (id: string) => void;
   onFollow?: (() => void) | undefined;
 }
@@ -84,6 +93,86 @@ function runtimeDetails(
     .join(" · ");
 }
 
+/** An agent as the picker names it when it says who is who: its name too unless it is a runtime. */
+function agentTitle(
+  agent: AgentView,
+  host: ReturnType<typeof useHost>,
+): string {
+  return [
+    agent.runtimeOnly ? undefined : agent.name,
+    runtimeDetails(agent, host),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+/**
+ * Another executor than the project's Leader answers a project's main chat, made or not yet: both
+ * are known here, and are not one. The composer then says of the chat what it shows, as the
+ * project's row says of the Leader something else; with the Leader answering, or anywhere but a
+ * main chat, there is nothing to tell apart.
+ */
+export function apartFromLeader(
+  host: ReturnType<typeof useHost>,
+  executor: string | null | undefined,
+  projectLeader: string | undefined,
+): boolean {
+  return (
+    !!projectLeader &&
+    !!executor &&
+    projectLeader !== executor &&
+    !!host.agent(projectLeader) &&
+    !!host.agent(executor)
+  );
+}
+
+/** The mark beside the composer's control while `apartFromLeader` says there is something to tell apart. */
+export function ChatOwnPick() {
+  return <Badge icon="info" label={uiText("chatOwnPick")} />;
+}
+
+/** Who answers this chat and who the project's Leader is, each with what it runs. */
+function ExecutorNote(props: { of: string; leader: string }) {
+  const host = useHost();
+  const line = (agentId: string, role: string, testID: string) => {
+    const agent = () => host.agent(agentId);
+    return (
+      <If when={agent()}>
+        {(one) => (
+          <View
+            testID={testID}
+            style={{ ...row, gap: space[8], minWidth: 0, flexShrink: 1 }}
+          >
+            <AgentFace id={agentId} size={avatar.sm} />
+            <Label variant="small" tone="muted" style={{ flexShrink: 0 }}>
+              {role}
+            </Label>
+            <Label
+              variant="small"
+              lines={1}
+              style={{ flexShrink: 1, minWidth: 0 }}
+            >
+              {agentTitle(one(), host)}
+            </Label>
+          </View>
+        )}
+      </If>
+    );
+  };
+  return (
+    <View
+      testID="executor-note"
+      style={{ gap: space[4], minWidth: 0, flexShrink: 1 }}
+    >
+      {line(props.of, uiText("chatExecutor"), "executor-note-chat")}
+      {line(props.leader, uiText("projectLeaderLabel"), "executor-note-leader")}
+      <Label variant="caption" tone="muted">
+        {uiText("chatOwnPickScope")}
+      </Label>
+    </View>
+  );
+}
+
 export function RuntimeButton(props: PickerProps) {
   const host = useHost();
   const c = colors();
@@ -92,6 +181,18 @@ export function RuntimeButton(props: PickerProps) {
   const marked = () => {
     const agent = current();
     return !!props.markRuntime && !!agent && runtimeHasMark(agent.runtime);
+  };
+  const apart = () => apartFromLeader(host, props.current, props.projectLeader);
+  /** The mark beside the control: there is something to tell apart, and room to say it there. */
+  const badged = () => apart() && !props.unmarked;
+  const spoken = () => {
+    const base = label();
+    const leader = host.agent(props.projectLeader);
+    return apart() && leader
+      ? base +
+          ". " +
+          uiText("chatOwnPickSpoken", { leader: agentTitle(leader, host) })
+      : base;
   };
   const label = () => {
     const agent = current();
@@ -118,11 +219,19 @@ export function RuntimeButton(props: PickerProps) {
       .join(" · ");
   };
   return (
-    <View style={{ minWidth: 0, flexShrink: 1 }}>
+    <View
+      style={{
+        // Should the two not fit after all (a long model), the control's own text gives way as it
+        // does without the mark: the mark never runs over what follows it.
+        ...(badged() ? { ...row, alignItems: "center", gap: space[4] } : {}),
+        minWidth: 0,
+        flexShrink: 1,
+      }}
+    >
       <View
         testID="runtime-picker"
         role="button"
-        accessibilityLabel={label()}
+        accessibilityLabel={spoken()}
         accessibilityState={{ disabled: !!props.disabled }}
         onPress={() => {
           if (props.disabled) return;
@@ -133,6 +242,7 @@ export function RuntimeButton(props: PickerProps) {
         style={{
           ...row,
           minWidth: 0,
+          ...(badged() ? { flexShrink: 1 } : {}),
           gap: space[4],
           paddingHorizontal: space[8],
           height: props.phone ? control.touch : control.md,
@@ -161,6 +271,9 @@ export function RuntimeButton(props: PickerProps) {
         </If>
         <Icon name="down" size={icon.sm} tone="muted" />
       </View>
+      <If when={badged()}>
+        <ChatOwnPick />
+      </If>
       <If when={open()}>
         <RuntimePicker {...props} onClose={() => open.set(false)} />
       </If>
@@ -218,6 +331,11 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
     search()
       ? AGENT_RUNTIMES.find((id) => matches(runtimeName(id)))
       : undefined;
+  // Said in either page while another executor than the project's Leader answers this chat.
+  const said = () => apartFromLeader(host, props.current, props.projectLeader);
+  const note = () => (
+    <ExecutorNote of={props.current!} leader={props.projectLeader!} />
+  );
   return (
     <>
       <If when={page() === "choose"}>
@@ -230,6 +348,7 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
           onClose={props.onClose}
         >
           <View style={{ padding: space[12], gap: space[8], flexShrink: 1 }}>
+            <If when={said()}>{note()}</If>
             <SearchField
               autoFocus={!props.phone}
               label={localizedText(
@@ -361,6 +480,7 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
           initialRuntime={page() === "runtime" ? runtimeMatch() : undefined}
           fixedMachine={!!props.machineId}
           memory={!!props.memory}
+          note={said() ? note() : undefined}
           onFollow={!supportsNamed ? props.onFollow : undefined}
           onCreated={(agent) => select(agent.id)}
           onClose={props.onClose}

@@ -1,5 +1,6 @@
 import { changeGoal, goalDetail, type Goal } from "./native-goal";
-import { StewardMenu } from "./members";
+import { chatProjectLeader, StewardMenu } from "./members";
+import { apartFromLeader, ChatOwnPick } from "../settings/agents/runtime";
 import { rememberChatAgent } from "./last-chat-agent";
 import { SessionMenu } from "./native-actions";
 import {
@@ -184,6 +185,8 @@ const editorPad = { top: space[12], bottom: space[8], left: space[12] };
 const footHeight = space[40];
 /** Width below which the secondary status row folds cost & cache details into the usage tray. */
 const narrowStatusAt = 520;
+/** Width below which the composer's own-pick mark takes a line of its own above its control. */
+const ownPickInlineAt = 520;
 
 /** The box while the saved draft loads: its outline at the empty box's height, so the layout
  * does not jump. */
@@ -239,6 +242,25 @@ function ComposerBody(
   });
   const { store, origin } = props;
   const conversationId = props.id;
+  /**
+   * The project's Leader where this is a project's main chat, and another executor than it
+   * answers (`chatProjectLeader`). The composer then marks the executor as this chat's own pick.
+   * A runtime control has room for the mark beside it only in a wide composer (`ownPickInlineAt`);
+   * elsewhere the mark takes a line of its own above it. A named executor is but a name, which
+   * has room for the mark beside it always.
+   */
+  const projectLeader = () =>
+    chatProjectLeader(host, {
+      conversationId,
+      pendingProject: props.pendingProject,
+      projectChat: props.agentPicker === "project",
+    });
+  const ownPick = () => apartFromLeader(host, props.leader, projectLeader());
+  const pickBeside = () =>
+    !!props.pendingProject || !!host.agent(props.leader)?.runtimeOnly
+      ? !props.phone && (composerWidth() ?? ownPickInlineAt) >= ownPickInlineAt
+      : true;
+  const pickAbove = () => ownPick() && !pickBeside();
   const flush = () =>
     void drainOutbox(store, host, origin, conversationId, (answer) =>
       props.onSent?.(answer.message.conversationId),
@@ -1284,6 +1306,17 @@ function ComposerBody(
               right: space[12],
             }}
           />
+          <If when={pickAbove()}>
+            <View
+              style={{
+                ...row,
+                paddingLeft: space[12],
+                paddingBottom: space[2],
+              }}
+            >
+              <ChatOwnPick />
+            </View>
+          </If>
           <PromptComposerActions
             phone={props.phone}
             height={
@@ -1341,6 +1374,8 @@ function ComposerBody(
                 projectChat={props.agentPicker === "project"}
                 taskProject={props.taskProject}
                 pendingProject={props.pendingProject}
+                projectLeader={ownPick() ? projectLeader() : undefined}
+                unmarked={!pickBeside()}
                 modelOverride={pendingModel() ?? props.modelOverride}
                 disabled={
                   blocked() ||

@@ -17,7 +17,10 @@ import { cleanup, computed, effect, signal, Storage } from "nsh";
 import { showToast } from "../../components/toast";
 import { localizedText, uiText } from "../../i18n";
 import { openChat } from "../../services/chat-opener";
-import { sendAddressOf } from "../../services/conversation-kind";
+import {
+  pendingMainChat,
+  sendAddressOf,
+} from "../../services/conversation-kind";
 import { busyTitle, leaderRefusal } from "../../services/leader-refusal";
 import { waitsForOf } from "./outbox";
 import { forgetPicture } from "../../services/pictures";
@@ -633,5 +636,95 @@ export function resumeComposerOutbox(host: Host) {
         }
       })
       .catch(() => {});
+  });
+}
+
+/**
+ * The choice a kept draft names for a main chat that has no chat yet; undefined when it names
+ * none or cannot be read, which says nothing either way.
+ */
+function keptChoice(raw: string | null): string | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  try {
+    const saved: Partial<Draft> = JSON.parse(raw);
+    return typeof saved?.pendingAgentId === "string"
+      ? saved.pendingAgentId
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The choice kept for a main chat that has no chat yet is let go of where the Leader is what it
+ * chose. A draft open in this run is asked; one an earlier run kept is read where it is kept, and
+ * opened only when there is something to let go of.
+ */
+async function letGoOfLeader(
+  origin: string,
+  projectId: string,
+  leaderAgentId: string,
+): Promise<void> {
+  const name = JSON.stringify([origin, pendingMainChat(projectId)]);
+  const open = opened.get(storagePrefix + name);
+  if (open) {
+    await open.loaded;
+    if (open.value().pendingAgentId === leaderAgentId) {
+      await open.edit({ pendingAgentId: undefined });
+    }
+    return;
+  }
+  let raw: string | null = null;
+  try {
+    raw = await Storage.getItem(storagePrefix + name);
+  } catch {
+    // Not readable: nothing is known of what was kept, so nothing is done.
+  }
+  if (keptChoice(raw) !== leaderAgentId) {
+    return;
+  }
+  const draft = getDraft(name);
+  await draft.loaded;
+  try {
+    if (draft.value().pendingAgentId === leaderAgentId) {
+      await draft.edit({ pendingAgentId: undefined });
+    }
+  } finally {
+    draft.release();
+  }
+}
+
+/**
+ * A main chat that has no chat yet may keep a choice of who answers it, apart from the project's
+ * Leader (`pendingAgentId`). Once the Leader is that same agent there is nothing left to choose:
+ * the page says of the chat what it says of any other and offers no way back to the Leader, as
+ * there is none to go back to. The choice is let go of then, whether or not that page is open and
+ * whichever run of the app kept it. Left there, it would come back as the chat's own when the
+ * Leader moved on again (the project follows another home Leader, is set on its own, is given a
+ * named agent), and the composer would say of the chat what the project's row no longer says of
+ * its Leader.
+ */
+export function followLeaderChoices(host: Host): void {
+  effect((): void => {
+    const origin = host.address()?.origin;
+    const projects = host.state().targets.projects
+      ? host.projects()
+      : undefined;
+    if (!origin || !projects) {
+      return;
+    }
+    for (const project of projects) {
+      // A project with a main chat has no page before a first message: what it kept went to
+      // the chat's own draft.
+      if (
+        project.leaderAgentId &&
+        !project.mainConversationId &&
+        project.kind !== "agent_home"
+      ) {
+        void letGoOfLeader(origin, project.id, project.leaderAgentId);
+      }
+    }
   });
 }

@@ -113,6 +113,20 @@ export const leaderMessages = {
     "No other topic in this project yet. The main chat is the project's own row in the sidebar.",
     "这个项目还没有别的话题。主聊天就是侧栏里项目自己的那一行。",
   ],
+  /* --------------- the main chat answered by another executor than the project's Leader */
+  /** Beside the composer's control: the executor shown there was picked for this chat. */
+  chatOwnPick: ["This chat’s pick", "本聊天另选"],
+  chatExecutor: ["This chat", "本聊天"],
+  projectLeaderLabel: ["Project Leader", "项目 Leader"],
+  chatOwnPickScope: [
+    "Choosing here changes who answers this chat. The project’s Leader stays as it is.",
+    "在这里更换只改这段聊天的回复者，项目 Leader 不变",
+  ],
+  /** What the composer's control says to assistive technologies, with the Leader as its details name it. */
+  chatOwnPickSpoken: [
+    "This chat’s pick. The project’s Leader is {{leader}}.",
+    "本聊天另选，项目 Leader 是 {{leader}}",
+  ],
 
   /* --------------------------------------------------------------- addressing */
   recipientBusy: ["Busy", "忙碌"],

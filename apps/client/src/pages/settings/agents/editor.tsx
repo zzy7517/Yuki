@@ -198,6 +198,19 @@ export function AgentEditor(props: AgentEditorProps) {
           />
         </If>
       </View>
+      <If when={!!props.note}>
+        <View
+          style={{
+            paddingVertical: space[8],
+            paddingHorizontal: space[16],
+            borderBottomWidth: 1,
+            borderColor: c().border,
+            flexShrink: 0,
+          }}
+        >
+          {props.note}
+        </View>
+      </If>
       <If
         when={creating}
         else={
