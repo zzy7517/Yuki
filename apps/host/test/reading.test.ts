@@ -344,6 +344,37 @@ describe("an open runtime session", () => {
     });
   });
 
+  it("shows a Codex follow-up reported by the child until the parent settles it", async () => {
+    const p = puppet("codex");
+    const { live } = open(p, "codex");
+    let say: (body: Say) => void = () => {};
+    p.play((emit) => {
+      say = emit;
+      emit({
+        kind: "task_started",
+        taskId: "child",
+        childSessionId: "child",
+        taskType: "agent",
+      });
+      emit({ kind: "task_ended", taskId: "child", status: "completed" });
+      end(emit);
+    });
+    try {
+      await live.prompt("delegate");
+      say({
+        kind: "task_updated",
+        sessionId: "child",
+        taskId: "child",
+        status: "running",
+      });
+      expect(live.nativeChildren.view()).toMatchObject([{ status: "running" }]);
+      say({ kind: "task_ended", taskId: "child", status: "completed" });
+      expect(live.hasWork).toBe(false);
+    } finally {
+      await live.release();
+    }
+  });
+
   it("protects Claude children and shell tasks from idle cleanup after the parent ends", async () => {
     const p = puppet("claude");
     const { live } = open(p, "claude");
