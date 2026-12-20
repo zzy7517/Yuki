@@ -1193,3 +1193,25 @@ test("the command that forgets a changed key names the host as OpenSSH writes it
     "ssh-keygen -R lab.internal",
   );
 });
+
+test("machine details install directly and a late reply cannot enable the next machine", async () => {
+  const app = await pane({
+    urlScheme: "eta://fixture/combined-single-layer-ready",
+    ready: "text:studio",
+  });
+  await app.press("label:studio");
+  await app.waitFor("label:Install and enable");
+  expect(count(app, "layerfs.install")).toBe(0);
+  await app.press("label:Install and enable");
+  await app.press("label:Close");
+  await app.waitUntil(() => !app.shows("id:layerfs-m-studio"));
+  await app.press("label:lab");
+  await app.waitFor("id:layerfs-m-lab");
+  await app.waitFor("label:Install and enable");
+  expect(args(app, "layerfs.install")).toEqual({ machineId: "m-studio" });
+  await app.press("label:Install and enable");
+  await app.waitFor("label:Disable LayerFS");
+  expect(count(app, "layerfs.install")).toBe(2);
+  expect(args(app, "layerfs.install")).toEqual({ machineId: "m-lab" });
+  expect(args(app, "layerfs.guide")).toEqual({ machineId: "m-lab" });
+});

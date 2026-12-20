@@ -14,6 +14,7 @@ import {
   rename,
   rm,
   rmdir,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -41,15 +42,37 @@ export function layerPackageDir(dataDir: string): string {
   return process.env.YUKI_LAYERFS_PACKAGES || join(dataDir, "tools", "layerfs");
 }
 
-export async function layerPackages(dataDir: string): Promise<LayerPackages> {
-  const file = join(layerPackageDir(dataDir), "packages.json");
-  const raw = await readFile(file, "utf8").catch(
+export async function layerPackages(
+  dataDir: string,
+  release: unknown = {},
+): Promise<LayerPackages> {
+  const directory = layerPackageDir(dataDir);
+  // Explicit directories and even empty local catalogs are authoritative.
+  // Only absence on an unconfigured host permits the shipped release pins.
+  const raw = await readFile(join(directory, "packages.json"), "utf8").catch(
     (error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return "{}";
+      if (error.code === "ENOENT") return undefined;
       throw error;
     },
   );
-  return parseLayerPackages(JSON.parse(raw));
+  const packages = parseLayerPackages(
+    raw !== undefined
+      ? JSON.parse(raw)
+      : process.env.YUKI_LAYERFS_PACKAGES !== undefined
+        ? {}
+        : release,
+  );
+  for (const [target, pin] of Object.entries(packages)) {
+    const archive = await stat(join(directory, pin.sha256 + ".tar.gz")).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return undefined;
+        throw error;
+      },
+    );
+    if (archive?.isFile()) pin.url = "";
+    else if (!pin.url) delete packages[target];
+  }
+  return packages;
 }
 
 export function parseLayerPackages(catalog: unknown): LayerPackages {
@@ -273,6 +296,7 @@ export async function manageLayer(
     }
     let bin = await installedLayer(root, settings);
     if (action === "status") return selection(bin, settings, packages);
+    if (bin && settings?.enabled) return "enabled";
     const pkg = packages[process.platform + "-" + process.arch];
     await mkdir(dir, { recursive: true, mode: 0o700 });
     let packageId = settings?.packageId;

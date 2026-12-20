@@ -8,7 +8,7 @@ import { CopyButton } from "../../ui";
 type Checks = NonNullable<LayerGuide["checks"]>;
 
 // Only these literal commands may go to the clipboard, even for an SSH host.
-function command(checks: Checks): string | undefined {
+export function command(checks: Checks): string | undefined {
   if (checks.helper !== "missing") return undefined;
   if (checks.manager === "dnf") return "sudo dnf install fuse3";
   if (checks.manager === "apt") return "sudo apt install fuse3";

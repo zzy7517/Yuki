@@ -1,3 +1,4 @@
+import { layerMachine, layerOps } from "./layerfs-machine";
 import type {
   MachineView,
   ProjectView,
@@ -352,6 +353,7 @@ export function sshFakeHost(variant: string): {
   extra: { ops: string[]; targets: Record<string, unknown> };
 } {
   const host = createHost();
+  const layer = layerMachine(variant);
   const phase2 = variant.includes("phase2");
   const calls = signal<string[]>([]);
   // The sessions the remote program has on a computer (with "sessions" in the URL): two running,
@@ -507,7 +509,11 @@ export function sshFakeHost(variant: string): {
       ops: [
         ...opsOf(variant),
         ...extra.ops,
-        ...(variant.includes("combined") ? ["layerfs.status"] : []),
+        ...(variant.includes("layer-")
+          ? layerOps
+          : variant.includes("combined")
+            ? ["layerfs.status"]
+            : []),
       ],
       targets: {
         ...prev.targets,
@@ -736,8 +742,11 @@ export function sshFakeHost(variant: string): {
 
   host.call = async <T>(target: string, action: string, args?: unknown) => {
     log(target, action, args);
-    if (target === "layerfs" && action === "status") return "available" as T;
     const input = (args ?? {}) as Record<string, string>;
+    if (target === "layerfs")
+      return variant.includes("layer-")
+        ? ((await layer(action, String(input.machineId))) as T)
+        : ("available" as T);
     if (target === "sshHosts" && action === "configHosts")
       return {
         hosts: variant.includes("in-sync")

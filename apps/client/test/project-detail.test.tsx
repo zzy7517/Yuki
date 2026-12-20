@@ -523,7 +523,7 @@ test("a Git project offers LayerFS guidance on its SSH machine, plain folders do
   await opened(app, "Lab site");
   await app.waitFor("text:lab · New isolated tasks use Git worktree");
   expect(app.shows("label:Copy command")).toBe(false);
-  await app.press("label:Configure LayerFS");
+  await app.press("label:Show command");
   await app.waitFor("text:Rocky Linux 9.7");
   await app.waitFor("text:sudo dnf install fuse3");
   await app.waitFor("label:Copy command");
@@ -531,5 +531,27 @@ test("a Git project offers LayerFS guidance on its SSH machine, plain folders do
   expect(app.texts().join(" ")).not.toContain("layerfs.install ");
   await app.press("label:Back");
   await opened(app, "Site");
-  expect(app.shows("label:Configure LayerFS")).toBe(false);
+  expect(app.shows("label:Show command")).toBe(false);
+});
+
+test("installs directly from the project overview and refreshes the SSH machine", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 980,
+    locale: "en-US",
+    storage: { runs: "yes" },
+    urlScheme: "eta://fixture/layer-ready",
+  });
+  await opened(app, "Lab site");
+  await app.waitFor("label:Install and enable");
+  expect(app.shows("text:Rocky Linux 9.7")).toBe(false);
+  expect(app.texts().join(" ")).not.toContain("layerfs.install ");
+  await app.press("label:Install and enable");
+  await app.waitFor("text:Setting up LayerFS and checking the mount…");
+  await app.waitFor("label:Disable LayerFS");
+  expect(calls(app).filter((s) => s.startsWith("layerfs."))).toEqual([
+    'layerfs.guide {"machineId":"m-lab"}',
+    'layerfs.install {"machineId":"m-lab"}',
+    'layerfs.guide {"machineId":"m-lab"}',
+  ]);
 });

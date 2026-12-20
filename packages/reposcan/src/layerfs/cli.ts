@@ -65,25 +65,40 @@ export async function layerRequirements(
   return layerIssue(await layerChecks(root));
 }
 
-export async function completeLayerBinary(cli: string): Promise<boolean> {
+export async function completeLayerBinary(
+  cli: string,
+  existing = false,
+): Promise<boolean> {
   if (!(await executable(cli))) return false;
   const folder = dirname(await realpath(cli));
   if (process.platform === "darwin")
     return executable(join(folder, "layerfs-daemon"));
   const arch = process.arch === "x64" ? "x86_64" : "aarch64";
   const bundle = join(folder, "..", "bundle", "linux-" + arch);
-  return (
-    (await executable(join(bundle, "layerfs-daemon"))) &&
-    (await stat(join(bundle, "bundle.json")).then(
-      (s) => s.isFile(),
-      () => false,
-    ))
-  );
+  // Existing tasks retain the earlier lookup contract even if other bundle
+  // components have disappeared. Only new installs and tasks require all files.
+  const programs = existing
+    ? ["layerfs-daemon"]
+    : ["layerfs", "layerfs-daemon", "layerfs-sandbox-helper"];
+  const data = existing
+    ? ["bundle.json"]
+    : ["bundle.json", "sandbox-image.tar"];
+  const files = await Promise.all([
+    ...programs.map((name) => executable(join(bundle, name))),
+    ...data.map((name) =>
+      stat(join(bundle, name)).then(
+        (info) => info.isFile(),
+        () => false,
+      ),
+    ),
+  ]);
+  return files.every(Boolean);
 }
 
 export async function installedLayer(
   root: string,
   settings?: LayerSettings,
+  existing = false,
 ): Promise<string | undefined> {
   const selected = process.env.YUKI_LAYERFS_BIN;
   if (selected === "") return undefined;
@@ -94,10 +109,10 @@ export async function installedLayer(
   }
   if (settings?.packageId) {
     const bin = join(packageFolder(root, settings.packageId), "bin", "layerfs");
-    return (await completeLayerBinary(bin)) ? bin : undefined;
+    return (await completeLayerBinary(bin, existing)) ? bin : undefined;
   }
   const cli = await find("layerfs");
-  return cli && (await completeLayerBinary(cli)) ? cli : undefined;
+  return cli && (await completeLayerBinary(cli, existing)) ? cli : undefined;
 }
 
 // Disabling the backend never strands a task that already owns a layer.
@@ -114,7 +129,7 @@ export async function layerBinary(
     !existing
   )
     return undefined;
-  const bin = await installedLayer(root, settings);
+  const bin = await installedLayer(root, settings, existing);
   if (
     bin &&
     !existing &&

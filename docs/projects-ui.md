@@ -3,7 +3,7 @@
 取材自 multica（`packages/views/projects/*`、`packages/views/layout/collection-*`、
 `packages/core/projects/config.ts`、`packages/ui/styles/tokens.css` 与 `docs/theming.md`）的
 **设计**，不是代码：它是 Multica License，一行都没取。这里记的是 Yuki 自己的实现落在哪里，
-以及哪些地方故意和它不一样。许可与「借了什么」的正式记录在 [VENDORED.md](../VENDORED.md)。
+以及哪些地方故意和它不一样。项目致谢见 [README 的「许可与致谢」](../README.md#许可与致谢)。
 
 ## 视觉层（`components/tokens.ts`、`components/theme.ts`）
 
@@ -33,7 +33,7 @@
 
 ## 项目页（`pages/projects/project-detail.tsx`）
 
-含 Git 目录的未归档项目在右栏或手机概述中显示[LayerFS 工作空间](layerfs-install.md)。用户可以展开同一台机器的安装引导，设置会影响该机所有项目。这里只说明新隔离任务的默认方式。入口由[主机能力](subsystems/client-capabilities.md)控制，见[项目页测试](../apps/client/test/project-detail.test.tsx)。
+含 Git 目录的未归档项目在右栏或手机概述中显示[LayerFS 工作空间](layerfs-install.md)。直接显示执行机、状态和安装或停用操作，影响该机所有项目的新隔离任务，已有任务不变。技术检查默认折叠。入口由[主机能力](subsystems/client-capabilities.md)控制，见[项目页测试](../apps/client/test/project-detail.test.tsx)。
 
 - **标题即菜单**：项目名 + 计数不再是标题文字，而是打开 重命名 / 移除（或恢复）的菜单；顶栏
   只剩它和返回。

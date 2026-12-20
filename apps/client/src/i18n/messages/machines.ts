@@ -1,12 +1,13 @@
 export const machinesMessages = {
-  layerConfigure: ["Configure LayerFS", "配置 LayerFS"],
+  layerShowCommand: ["Show command", "查看命令"],
+  layerRetry: ["Retry setup", "重试启用"],
   layerTarget: [
     "{{machine}} · New isolated tasks use {{engine}}",
     "{{machine}} · 新隔离任务使用 {{engine}}",
   ],
   layerMachineScope: [
-    "Changes apply to all projects on {{machine}}",
-    "设置会影响「{{machine}}」上的所有项目",
+    "Applies to new isolated tasks in all projects on this machine. Existing tasks stay unchanged",
+    "仅影响该机所有项目的新隔离任务，已有任务不变",
   ],
   layerDevice: ["FUSE device", "FUSE 设备"],
   layerHelper: ["FUSE 3 helper", "FUSE 3 工具"],
@@ -29,8 +30,8 @@ export const machinesMessages = {
     "请选择 x64 或 arm64 的 Linux 或 macOS 机器",
   ],
   layerRunCommand: [
-    "Have an administrator run this on the selected machine, then check again",
-    "请管理员在所选机器上运行以下命令，再点「重新检查」",
+    "Ask an administrator to run the FUSE 3 command on this machine, then check again",
+    "请管理员在这台机器上运行 FUSE 3 安装命令，再点「重新检查」",
   ],
   layerAdminFuse: [
     "Ask an administrator to install FUSE 3 on this machine, then check again",
@@ -48,21 +49,24 @@ export const machinesMessages = {
   layerReadGuide: ["View setup guide", "查看安装说明"],
   layerTitle: ["LayerFS workspaces", "LayerFS 工作空间"],
   layerAutomatic: [
-    "New tasks use the LayerFS installation on this machine",
-    "新任务自动使用本机已有的 LayerFS",
+    "Already in use. You can verify the existing installation",
+    "正在使用已有的 LayerFS，可验证挂载",
   ],
-  layerEnabled: ["Enabled for new tasks", "新任务已启用 LayerFS"],
-  layerDisabled: ["New tasks use Git worktree", "新任务使用 Git worktree"],
+  layerEnabled: ["LayerFS enabled", "已启用 LayerFS"],
+  layerDisabled: [
+    "LayerFS is installed and disabled",
+    "已安装 LayerFS，当前已停用",
+  ],
   layerAvailable: [
     "LayerFS is installed. Verify a mount to enable it",
     "已安装 LayerFS，验证挂载后可启用",
   ],
   layerInstallable: [
-    "Download LayerFS to this machine and verify a test mount",
-    "下载 LayerFS 到这台机器并验证挂载",
+    "Ready to install. Yuki checks the mount before enabling LayerFS",
+    "安装后自动验证挂载，通过后启用 LayerFS",
   ],
   layerInstalling: [
-    "Preparing LayerFS and checking a test mount…",
+    "Setting up LayerFS and checking the mount…",
     "正在准备 LayerFS 并验证挂载…",
   ],
   layerDisabling: ["Disabling LayerFS…", "正在停用 LayerFS…"],
@@ -76,24 +80,24 @@ export const machinesMessages = {
     "请管理员安装 FUSE 3，并允许访问 /dev/fuse",
   ],
   layerNoPackage: [
-    "Ask the Yuki host administrator to add a LayerFS package for this machine, then check again",
-    "请 Yuki 主机管理员按安装说明配置这台机器的安装包，再点「重新检查」",
+    "No package is available for this machine. Ask the Yuki administrator about an offline package",
+    "暂无适用的安装包，请联系 Yuki 管理员提供离线包",
   ],
   layerLocked: [
     "LayerFS is disabled by the machine configuration",
     "这台机器的配置已禁用 LayerFS",
   ],
   layerVerifyFailed: [
-    "LayerFS verification failed. Settings were kept",
-    "LayerFS 验证失败，已保留原设置",
+    "Mount check failed. Settings are unchanged. Ask an administrator to check mount permissions",
+    "挂载验证未通过，已保留原设置。请管理员检查挂载权限",
   ],
   layerChecksumFailed: [
-    "The downloaded package failed verification",
-    "下载的安装包未通过校验",
+    "Package verification failed. Ask the Yuki administrator to check the package",
+    "安装包未通过校验，请 Yuki 管理员核对安装包",
   ],
   layerDownloadFailed: [
-    "Could not download or unpack LayerFS",
-    "无法下载或解压 LayerFS",
+    "Could not get or unpack LayerFS. Check the connection and disk space",
+    "无法获取或解压安装包，请检查网络和磁盘空间",
   ],
   layerOffline: [
     "Connect this machine to manage LayerFS",
@@ -104,8 +108,8 @@ export const machinesMessages = {
     "重新连接以更新远端程序",
   ],
   layerFailed: [
-    "Could not confirm the LayerFS settings",
-    "无法确认 LayerFS 设置",
+    "Could not confirm LayerFS settings. Check the connection and check again",
+    "无法确认 LayerFS 设置，请确认连接后重新检查",
   ],
   layerInstall: ["Install and enable", "安装并启用"],
   layerVerify: ["Verify mount", "验证挂载"],
@@ -113,8 +117,8 @@ export const machinesMessages = {
   layerDisable: ["Disable LayerFS", "停用 LayerFS"],
   layerRecheck: ["Check again", "重新检查"],
   layerScope: [
-    "Existing tasks keep their workspaces. Snapshots include ignored files created in the task",
-    "已有任务继续使用原工作空间。快照包含任务中新写入的忽略文件",
+    "Snapshots include ignored files created by the task",
+    "快照包含任务中新写入的忽略文件",
   ],
   machinePrimary: ["Primary", "本机"],
   machineOnline: ["Online", "在线"],
