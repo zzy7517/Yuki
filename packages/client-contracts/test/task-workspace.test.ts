@@ -1,5 +1,10 @@
 import { expect, it } from "vitest";
 import {
+  base64EncodedLength,
+  MAX_DICTATION_BYTES,
+  REMOTE_MAX_FRAME_BYTES,
+} from "../src/runtime-inventory";
+import {
   fitsWorkspaceImage,
   workspaceImageMime,
   workspaceImageSource,
@@ -46,7 +51,17 @@ it("does not treat mismatched, oversized or URL payloads as images", () => {
   for (const data of [
     "file:///tmp/a",
     "data:image/svg+xml;base64,AAAA",
-    "A".repeat(Math.ceil(WORKSPACE_IMAGE_BYTES / 3) * 4 + 4),
+    "A".repeat(base64EncodedLength(WORKSPACE_IMAGE_BYTES) + 4),
   ])
     expect(workspaceImageSource("a.png", { ...image, data })).toBeUndefined();
+});
+
+it("keeps base64-encoded workspace images and dictation audio safely inside the 4 MiB remote frame", () => {
+  const envelopeAllowance = 64 * 1024;
+  expect(
+    base64EncodedLength(WORKSPACE_IMAGE_BYTES) + envelopeAllowance,
+  ).toBeLessThan(REMOTE_MAX_FRAME_BYTES);
+  expect(
+    base64EncodedLength(MAX_DICTATION_BYTES) + envelopeAllowance,
+  ).toBeLessThan(REMOTE_MAX_FRAME_BYTES);
 });

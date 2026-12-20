@@ -118,7 +118,8 @@ export interface WorkspaceDiffView {
   minus: number;
 }
 
-/** Allow room for base64 and JSON in the remote daemon's 4 MiB frame. */
+import { base64EncodedLength } from "./runtime-inventory";
+/** Allow room for base64 and JSON in `REMOTE_MAX_FRAME_BYTES`. */
 export const WORKSPACE_IMAGE_BYTES = 2 * 1024 * 1024;
 
 type RasterMime = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
@@ -164,7 +165,7 @@ export function workspaceImageSource(
     typeof data !== "string" ||
     !data.length ||
     data.length % 4 !== 0 ||
-    data.length > Math.ceil(WORKSPACE_IMAGE_BYTES / 3) * 4 ||
+    data.length > base64EncodedLength(WORKSPACE_IMAGE_BYTES) ||
     !/^[A-Za-z0-9+/]+={0,2}$/.test(data)
   )
     return;

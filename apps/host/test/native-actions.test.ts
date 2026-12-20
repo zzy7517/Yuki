@@ -338,7 +338,14 @@ describe("native actions on a chat member", () => {
     expect(request.result({ value: [1] })).toContain("1");
     expect(() => request.result({ value: [1.2] })).toThrow();
     expect(() => request.result({ value: [1], extra: true })).toThrow();
-    expect(() => request.result(null, '{"value":[1]}')).toThrow();
+    expect(() => request.result(null, '{"value":[1]}', "codex")).toThrow();
+    expect(request.result(undefined, '{"value":[1]}', "codex")).toContain("1");
+    expect(() => request.result(undefined, '{"value":[1]}', "claude")).toThrow(
+      "The model did not return the requested JSON structure",
+    );
+    expect(() => request.result(undefined, '{"value":[1]}')).toThrow(
+      "The model did not return the requested JSON structure",
+    );
     expect(() =>
       structuredRequest(JSON.stringify({ ...objectSchema, $ref: "other" })),
     ).toThrow();

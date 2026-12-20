@@ -82,6 +82,21 @@ const annotations = new WeakMap<
 >();
 const EMPTY_SELECTIONS_MAX = 24;
 const draftFlags = new WeakMap<object, Signal<boolean>>();
+const draftVersions = new WeakMap<object, Signal<number>>();
+
+function draftVersionOf(host: object): Signal<number> {
+  let version = draftVersions.get(host);
+  if (!version) {
+    version = signal(0);
+    draftVersions.set(host, version);
+  }
+  return version;
+}
+
+function touchDrafts(host: object): void {
+  draftFlags.get(host)?.set(anyDrafts(host));
+  draftVersionOf(host).update((n) => n + 1);
+}
 
 export function hasWorkspaceDrafts(host: object): boolean {
   let flag = draftFlags.get(host);
@@ -278,7 +293,7 @@ export function createWorkspaceState(
   const text = signal("");
   const issue = signal<unknown>(undefined);
   const disk = signal<WorkspaceFileView | undefined>(undefined);
-  const drafts = signal<string[]>([]);
+  const draftVersion = draftVersionOf(host);
   const change = signal(0);
   const wrap = signal(false);
   const split = signal(false);
@@ -306,6 +321,10 @@ export function createWorkspaceState(
   const scope = () =>
     JSON.stringify([address, openedTarget(), activeStatus()?.path]);
   const cache = () => session.get(scope());
+  const drafts = computed(() => {
+    draftVersion();
+    return [...(cache()?.keys() ?? [])];
+  });
   const readCache = readings.get(host) ?? new Map<string, Reading>();
   readings.set(host, readCache);
   const readPlaces = places.get(host) ?? new Map<string, PlaceEntry>();
@@ -400,8 +419,7 @@ export function createWorkspaceState(
     else entries.delete(base.path);
     if (entries.size) session.set(scope(), entries);
     else session.delete(scope());
-    draftFlags.get(host)?.set(anyDrafts(host));
-    drafts.set([...entries.keys()]);
+    touchDrafts(host);
   }
 
   /** Only a status response applied to this workspace returns its request number. */
@@ -471,7 +489,6 @@ export function createWorkspaceState(
         if (filesAsked) void readFiles();
       }
       status.set(selected.answer);
-      drafts.set([...(cache()?.keys() ?? [])]);
       failure.set(undefined);
       gitless.set(
         answers.some((row) => row.answer) &&
@@ -500,7 +517,6 @@ export function createWorkspaceState(
   function back() {
     clearOpened();
     openedTarget.set(defaultTarget);
-    drafts.set([...(cache()?.keys() ?? [])]);
   }
 
   function clearOpened() {
@@ -695,7 +711,8 @@ export function createWorkspaceState(
     const { path } = current;
     const requestId = ++openedRequestId;
     const sent = text();
-    const entries = cache();
+    const savedScope = scope();
+    const entries = session.get(savedScope);
     const pending = entries?.get(path);
     saving.set(true);
     issue.set(undefined);
@@ -712,7 +729,8 @@ export function createWorkspaceState(
       // Never erase newer edits, including those made after this panel was remounted.
       if (entries && entries.get(path) === pending) {
         entries.delete(path);
-        draftFlags.get(host)?.set(anyDrafts(host));
+        if (!entries.size) session.delete(savedScope);
+        touchDrafts(host);
       }
       if (!alive) return;
       if (requestId === openedRequestId) {

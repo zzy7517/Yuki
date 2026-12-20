@@ -95,11 +95,11 @@ export function structuredRequest(source: string) {
   const matches = validate(schema);
   return {
     schema,
-    result(native: unknown, text?: string): string {
+    result(native: unknown, text?: string, runtime?: string): string {
       let value = native;
       // Only Codex documents a text-only response. A missing Claude
       // structuredOutput, or an explicit null, must never use a text fallback.
-      if (value === undefined && text !== undefined) {
+      if (runtime === "codex" && value === undefined && text !== undefined) {
         try {
           value = JSON.parse(text);
         } catch {

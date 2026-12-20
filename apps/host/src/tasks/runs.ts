@@ -4,10 +4,13 @@
  * bun:sqlite; there is no `sessionKey` (a session is a row of this host's, `sessions/index.ts`,
  * not a file kept under a key) and no `usageCounted` (no usage is counted by run).
  */
-import type {
-  TaskQueueReason,
-  TaskRunStatus,
-  TaskRunView,
+import {
+  ACTIVE_RUN_STATUSES,
+  EXECUTING_RUN_STATUSES,
+  isActiveRunStatus,
+  type TaskQueueReason,
+  type TaskRunStatus,
+  type TaskRunView,
 } from "@eta/client-contracts";
 /**
  * The runs of tasks: the rows, and nothing that decides.
@@ -111,8 +114,10 @@ export const viewOf = ({
   ...view
 }: RunRecord): TaskRunView => view;
 
-/** The statuses of a run that has not ended. */
-const OPEN_RUN_STATUSES = ["queued", "starting", "running"] as const;
+const ACTIVE_RUN_SQL = ACTIVE_RUN_STATUSES.map((s) => `'${s}'`).join(", ");
+const EXECUTING_RUN_SQL = EXECUTING_RUN_STATUSES.map((s) => `'${s}'`).join(
+  ", ",
+);
 
 /** How a failed run is classified, as the runtime sorted it. */
 export interface RunFailure {
@@ -174,7 +179,7 @@ export class TaskRunStore {
       taskId,
       runId,
     );
-    return status !== undefined && open(status);
+    return status !== undefined && isActiveRunStatus(status as TaskRunStatus);
   }
 
   /** A task's runs, oldest first. */
@@ -217,7 +222,7 @@ export class TaskRunStore {
 
   /** The task's runs that have not ended. */
   openOf(taskId: string): RunRecord[] {
-    return this.ofTask(taskId).filter((run) => open(run.status));
+    return this.ofTask(taskId).filter((run) => isActiveRunStatus(run.status));
   }
 
   /** Open runs belonging to an agent (either as a review lane or as the task's executor). */
@@ -226,7 +231,7 @@ export class TaskRunStore {
       .all<RunRow>(
         `SELECT r.* FROM task_run r
           JOIN task t ON t.id = r.task_id
-          WHERE r.status IN ('queued', 'starting', 'running')
+          WHERE r.status IN (${ACTIVE_RUN_SQL})
             AND (
               r.agent_id = ?
               OR (r.agent_id IS NULL AND COALESCE(t.assignee_agent, t.created_by_agent) = ?)
@@ -244,7 +249,7 @@ export class TaskRunStore {
       Number(
         this.#store.value(
           `SELECT COUNT(*) FROM task_run
-            WHERE task_id = ? AND agent_id IS ? AND id <> ? AND status IN ('starting', 'running')`,
+            WHERE task_id = ? AND agent_id IS ? AND id <> ? AND status IN (${EXECUTING_RUN_SQL})`,
           run.taskId,
           run.agentId,
           run.id,
@@ -328,7 +333,7 @@ export class TaskRunStore {
   /** The run reported on its task (`runner.ts`, at the `finish_task` that was written). */
   reported(id: string): void {
     this.#store.run(
-      "UPDATE task_run SET reported = 1 WHERE id = ? AND status IN ('starting', 'running')",
+      `UPDATE task_run SET reported = 1 WHERE id = ? AND status IN (${EXECUTING_RUN_SQL})`,
       id,
     );
   }
@@ -344,7 +349,7 @@ export class TaskRunStore {
     const changed = this.#store.run(
       `UPDATE task_run SET status = ?, error = ?, error_code = ?, retryable = ?,
           queue_reason = NULL, last_event_at = ?, finished_at = ?
-        WHERE id = ? AND status IN ('queued', 'starting', 'running')`,
+        WHERE id = ? AND status IN (${ACTIVE_RUN_SQL})`,
       status,
       error,
       failure?.code ?? null,
@@ -360,7 +365,7 @@ export class TaskRunStore {
   open(): RunRecord[] {
     return this.#store
       .all<RunRow>(
-        "SELECT * FROM task_run WHERE status IN ('starting', 'running') ORDER BY created_at, rowid",
+        `SELECT * FROM task_run WHERE status IN (${EXECUTING_RUN_SQL}) ORDER BY created_at, rowid`,
       )
       .map(recordOf);
   }
@@ -378,6 +383,3 @@ export class TaskRunStore {
       .flatMap((run) => this.finish(run.id, "failed", error) ?? []);
   }
 }
-
-const open = (status: string): boolean =>
-  (OPEN_RUN_STATUSES as readonly string[]).includes(status);

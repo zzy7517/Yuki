@@ -49,3 +49,11 @@ test("a newer status request during diff validation prevents delivery until retr
   await app.waitUntil(() => app.texts().includes("sent:1"));
   expect(app.texts()).toContain("clear");
 });
+
+test("saving a file after navigating back clears drafts list when its trailing status read is superseded", async () => {
+  const app = await open(fixture);
+  await app.press("label:SaveBack");
+  await app.waitUntil(() => app.texts().includes("saved-after-back"));
+  expect(app.texts()).toContain("clear");
+  expect(app.texts()).toContain("drafts:");
+});
