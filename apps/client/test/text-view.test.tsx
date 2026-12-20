@@ -28,5 +28,7 @@ test("a plugin's editor half and view half both take effect", async () => {
     locale: "en-US",
   });
   await app.waitFor("label:Ticket 12");
-  expect(app.shows("text:editors: 1")).toBe(true);
+  await app.waitUntil(() => app.shows("text:editors: 1"));
+  expect(app.shows("text:editor-looks: 1")).toBe(true);
+  expect(app.shows("text:view-looks: 2")).toBe(true);
 });

@@ -12,6 +12,7 @@
 import type { InboxItemKind, InboxItemView } from "@eta/client-contracts";
 import { statusEntry } from "@eta/client-contracts";
 import type { Row, Store } from "../store";
+import { finished, FINISHED_SQL } from "./status";
 
 export type InboxKind = InboxItemKind;
 
@@ -72,8 +73,7 @@ const askPrefix = "Question for the user:";
  * not an event; the caller archives a row that was only that question.
  */
 export function eventFromTask(task: InboxTaskFacts): InboxDecision {
-  if (task.archived || task.status === "done" || task.status === "cancelled")
-    return { type: "archive" };
+  if (task.archived || finished(task.status)) return { type: "archive" };
   for (let index = task.activities.length - 1; index >= 0; index--) {
     const activity = task.activities[index]!;
     if (activity.actor === "user") continue;
@@ -505,7 +505,7 @@ export class TaskInbox {
           JOIN task t ON t.id = i.task_id
           WHERE i.archived = 0
             AND (i.snooze_until IS NULL OR i.snooze_until <= ?)
-            AND (t.status IN ('done', 'cancelled') OR t.archived_at IS NOT NULL)`,
+            AND (t.status IN (${FINISHED_SQL}) OR t.archived_at IS NOT NULL)`,
         now,
       )
       .map((row) => row.id);

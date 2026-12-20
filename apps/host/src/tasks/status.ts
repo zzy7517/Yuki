@@ -39,5 +39,12 @@ export const workable = (status: BoardTaskStatus): boolean =>
   MEANING[status].workable;
 
 /** Done or cancelled: the statuses a task can be archived in by itself. */
-export const finished = (status: BoardTaskStatus): boolean =>
+export const FINISHED_STATUSES = [
+  "done",
+  "cancelled",
+] as const satisfies readonly BoardTaskStatus[];
+
+export const FINISHED_SQL = `'${FINISHED_STATUSES[0]}', '${FINISHED_STATUSES[1]}'`;
+
+export const finished = (status: BoardTaskStatus | string): boolean =>
   status === "done" || status === "cancelled";

@@ -711,9 +711,7 @@ export class TaskBoard {
     // whole of it is off.
     const cancelled =
       parent && fields.status === "cancelled"
-        ? graph
-            .descendantsOf(id)
-            .filter((t) => t.status !== "done" && t.status !== "cancelled")
+        ? graph.descendantsOf(id).filter((t) => !finished(t.status))
         : [];
     // Its parent takes its status again in the same write: a parent's status is a copy of what
     // its subtasks make, and a copy written apart from them is one a crash in between leaves stale.
@@ -756,7 +754,7 @@ export class TaskBoard {
     if (after.status !== before.status) {
       // Done or cancelled work is not worked on any more. Out of the backlog, a task that never
       // ran starts; one that has run already is rerun by hand.
-      if (after.status === "done" || after.status === "cancelled") {
+      if (finished(after.status)) {
         this.#runs?.stop(id, `The task is ${after.status}.`);
         this.#runs?.release(after);
         if (after.status === "done") this.#deps.onCompleted?.(after);

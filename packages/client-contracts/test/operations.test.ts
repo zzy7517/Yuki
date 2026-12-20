@@ -144,3 +144,23 @@ it("keeps fixed chats distinct from agent bindings and requires explicit pairing
   expect(legacy.agentId).toBeUndefined();
   expect(confirm.senderId).toBe("U1");
 });
+
+it("matches InboxResults keys to the declared inbox actions", () => {
+  type InboxAction = (typeof OPERATION_ACTIONS.inbox)[number];
+  type InboxResultKey = keyof import("../src/inbox").InboxResults;
+  const checkToResult: Record<InboxAction, true> = {
+    answer: true,
+    markRead: true,
+    archive: true,
+    unarchive: true,
+    snooze: true,
+    wake: true,
+    markAllRead: true,
+    archiveRead: true,
+    archiveCompleted: true,
+    archiveAll: true,
+  } satisfies Record<InboxResultKey, true>;
+  expect(Object.keys(checkToResult).sort()).toEqual(
+    [...OPERATION_ACTIONS.inbox].sort(),
+  );
+});

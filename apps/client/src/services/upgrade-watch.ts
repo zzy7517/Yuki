@@ -1,5 +1,6 @@
 import type { UpgradeStatusView } from "@eta/client-contracts";
 import type { HostAddress } from "./host";
+import { hostStorageKey } from "./host-storage-key";
 import { signal, Storage, untracked } from "nsh";
 
 /** The host also finishes with done when a second fetch found nothing to install. */
@@ -106,18 +107,7 @@ interface Probe {
 }
 
 function storageKey(address: HostAddress): string | undefined {
-  const key = `yuki.upgrade-restart:${address.origin}`;
-  if (!address.token) return key;
-  try {
-    const fingerprint = crypto
-      .createHash("sha256")
-      .update(address.token)
-      .digest("hex");
-    return `${key}:${fingerprint}`;
-  } catch {
-    // Persistence is optional on an engine without a native hash implementation.
-    return undefined;
-  }
+  return hostStorageKey("yuki.upgrade-restart", address);
 }
 
 export function createUpgradeWatch(onFinished: () => void) {

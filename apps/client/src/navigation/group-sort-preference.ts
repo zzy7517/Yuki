@@ -136,6 +136,14 @@ export function foldProjects(
     }
     if (next.size !== preference.get().length) preference.set([...next]);
   };
-  if (direct) update(expandedContacts, ids.filter(Boolean), !fold);
-  update(foldedProjects, direct ? ids.filter((id) => !id) : ids, fold);
+  if (!direct) {
+    update(foldedProjects, ids, fold);
+    return;
+  }
+  // In direct mode, named projects store open state in `expandedContacts` (inverted from `fold`),
+  // while the unnamed `freeChats` folder (`""`) still stores folded state in `foldedProjects`.
+  const projectIds = ids.filter((id) => id !== "");
+  const freeChatIds = ids.filter((id) => id === "");
+  update(expandedContacts, projectIds, !fold);
+  update(foldedProjects, freeChatIds, fold);
 }

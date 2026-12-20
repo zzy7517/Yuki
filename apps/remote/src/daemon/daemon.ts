@@ -713,6 +713,52 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     return value;
   };
 
+  const dictationInput = (
+    raw: unknown,
+  ): import("@eta/client-contracts").DictationInput => {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw))
+      throw badRequest("input must be an object");
+    const input = raw as Record<string, unknown>;
+    if (input.kind === "sources") return { kind: "sources" };
+    if (input.kind !== "transcribe")
+      throw badRequest("input.kind must be sources or transcribe");
+    const location = input.location;
+    if (
+      location !== "cloud" &&
+      location !== "host-local" &&
+      location !== "unknown"
+    )
+      throw badRequest("input.location must be cloud, host-local or unknown");
+    return {
+      kind: "transcribe",
+      id: text(input, "id"),
+      location,
+      data: text(input, "data"),
+    };
+  };
+
+  const rustAccelerationOf = (
+    raw: unknown,
+  ): { enabled?: boolean; includePromptHint?: boolean } | undefined => {
+    if (raw === undefined) return undefined;
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw))
+      throw badRequest("rustAcceleration must be an object");
+    const value = raw as Record<string, unknown>;
+    if (value.enabled !== undefined && typeof value.enabled !== "boolean")
+      throw badRequest("rustAcceleration.enabled must be a boolean");
+    if (
+      value.includePromptHint !== undefined &&
+      typeof value.includePromptHint !== "boolean"
+    )
+      throw badRequest("rustAcceleration.includePromptHint must be a boolean");
+    return {
+      ...(value.enabled === undefined ? {} : { enabled: value.enabled }),
+      ...(value.includePromptHint === undefined
+        ? {}
+        : { includePromptHint: value.includePromptHint }),
+    };
+  };
+
   const startSession = async (
     client: Client,
     params: Record<string, unknown>,
@@ -761,9 +807,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       bridged.push(...catalog);
     }
     const baseOptions: SessionOptions = machineOptions(given, bridged);
-    const rustReq = params.rustAcceleration as
-      | { enabled?: boolean; includePromptHint?: boolean }
-      | undefined;
+    const rustReq = rustAccelerationOf(params.rustAcceleration);
     let rustActivation: RustSessionActivation = { status: "off" };
     let options: SessionOptions = baseOptions;
     let rustEnvInjected = false;
@@ -1555,16 +1599,10 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     "runtime.dictation": async (client, id, params) => {
       const runtime = services.registry.get(text(params, "runtimeId"));
       if (!runtime) throw badRequest("Unknown runtime");
+      const cwd = text(params, "cwd");
+      const input = dictationInput(params.input);
       const { dictate } = await import("@yuki/runtimes");
-      respond(
-        client,
-        id,
-        await dictate(
-          runtime,
-          text(params, "cwd"),
-          params.input as import("@eta/client-contracts").DictationInput,
-        ),
-      );
+      respond(client, id, await dictate(runtime, cwd, input));
     },
     "runtime.tools": async (client, id, params) =>
       respond(

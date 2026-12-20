@@ -311,3 +311,16 @@ export class AgentRequests {
       .map(recordOf);
   }
 }
+
+/** Whether a chat still has an outgoing request waiting to be answered and brought back. */
+export function hasPendingRequestFrom(
+  store: Store,
+  conversationId: string,
+): boolean {
+  return Boolean(
+    store.value(
+      "SELECT 1 FROM agent_request WHERE from_conversation_id = ? AND brought_at IS NULL AND status IN ('queued', 'working') LIMIT 1",
+      conversationId,
+    ),
+  );
+}

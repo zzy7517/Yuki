@@ -21,7 +21,7 @@ import { type Store, messageOf } from "../store";
 import { AgentRequests, type AgentRequest } from "./requests";
 import { collaborationTools, type CollaborationDeps } from "./tools";
 
-export type { AgentRequest } from "./requests";
+export { hasPendingRequestFrom, type AgentRequest } from "./requests";
 
 /** What the collaboration needs of the host. */
 export interface CollaborationDepsOfHost {

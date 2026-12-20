@@ -28,6 +28,7 @@ import type {
 } from "@eta/client-contracts";
 import type { DependencyInput, NewTaskInput, TaskBoard } from "./board";
 import type { TaskDrafts } from "./drafts";
+import { finished } from "./status";
 import { landingStatus } from "./drafts";
 
 /**
@@ -61,9 +62,6 @@ export function proposedDescription(input: {
 
 /** The user, as the board names whoever a call acts for. The setting is their yes; they act. */
 const USER: TaskActor = { kind: "user", agentId: null };
-
-/** The closed statuses: an open task with a proposal's title is the one it would duplicate. */
-const CLOSED: ReadonlySet<string> = new Set(["done", "cancelled"]);
 
 /** What a proposal needs of the board and of the conversation. */
 interface ProposalDeps {
@@ -242,7 +240,7 @@ function duplicateOf(input: {
   const wanted = foldedTitle(input.title);
   const projects = new Set(input.projectIds);
   return input.tasks.find((task) => {
-    if (CLOSED.has(task.status)) return false;
+    if (finished(task.status)) return false;
     if ((task.parentId ?? null) !== input.parentId) return false;
     if (!projectsOf(task).some((id) => projects.has(id))) return false;
     return foldedTitle(task.title) === wanted;
