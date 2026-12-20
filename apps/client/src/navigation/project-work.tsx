@@ -137,7 +137,7 @@ function ProjectTask(props: {
       style={{
         ...row,
         ...hoverFade(),
-        marginLeft: space[24],
+        marginLeft: space[40],
         marginRight: space[8],
         paddingHorizontal: space[8],
         gap: space[8],

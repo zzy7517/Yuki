@@ -35,6 +35,8 @@ test("project task rows show each executor runtime beside the title", async () =
   // Ada's custom fox avatar must not replace the Codex mark.
   expect(app.texts()).not.toContain("🦊");
   const status = app.layout("id:project-task-task-codex")!;
+  const rail = app.layout("id:desktop-sidebar")!;
+  expect(status.x - rail.x).toBe(space[40]);
   const logo = app.layout(mark("task-codex", "codex"))!;
   const title = app.layout(`${side}label:#150 Codex row >> text:Codex row`)!;
   expect(logo.width).toBe(avatar.sm);
