@@ -131,3 +131,43 @@ test("an idle task chat exposes its native subagent and its subsequent output", 
     expect(app.texts()).toContain("Completed · Background · sonnet");
   }
 });
+
+for (const width of [1200, 390]) {
+  test(`Pi notes stay in order outside folded task details (${width})`, async () => {
+    const app = await open(fixture, {
+      width,
+      height: 1300,
+      urlScheme: "eta://fixture/deferred-pi-notes",
+    });
+    await app.waitFor("text:" + report);
+    expect(app.count("text:Checking the configuration.")).toBe(1);
+    expect(app.count("text:The check ran.")).toBe(1);
+    expect(app.layout("text:Checking the configuration.")!.y).toBeLessThan(
+      app.layout("text:The check ran.")!.y,
+    );
+    expect(app.shows("label:Note")).toBe(false);
+    expect(app.shows("text:Process requests: 0")).toBe(true);
+    expect(app.shows("text:Private task detail.")).toBe(false);
+    expect(app.shows("text:Configuration verified.")).toBe(false);
+    await app.press("text:inspect");
+    await app.waitFor("text:Process requests: 1");
+    expect(app.count("text:Checking the configuration.")).toBe(1);
+    expect(app.count("text:The check ran.")).toBe(1);
+    expect(app.shows("text:Private task detail.")).toBe(false);
+  });
+}
+
+test("a missing Pi answer explains the follow-up in Chinese", async () => {
+  const app = await open(fixture, {
+    width: 390,
+    height: 1050,
+    locale: "zh-CN",
+    urlScheme: "eta://fixture/pi-no-answer",
+  });
+  expect(
+    app.texts().some((t) => t.includes("已追问一次，Pi 仍未给出最终答复")),
+  ).toBe(true);
+  expect(app.texts().some((t) => t.includes("Pi returned no answer"))).toBe(
+    false,
+  );
+});

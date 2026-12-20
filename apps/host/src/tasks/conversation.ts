@@ -69,7 +69,23 @@ interface Dependencies {
 
 type Start = { where: Where[]; started: () => void } | { resume: true };
 
-/** Each scheduled run drives one turn, including any input steered into it. */
+/** Pi can end normally after a reasoning block without writing an answer. */
+function thinkingOnly(rows: readonly AgentMessage[]): boolean {
+  const last = rows.at(-1);
+  return (
+    last?.role === "assistant" &&
+    last.stopReason === "stop" &&
+    last.content.some(
+      (part) => part.type === "thinking" && part.thinking.trim() !== "",
+    ) &&
+    last.content.every(
+      (part) =>
+        part.type === "thinking" || (part.type === "text" && !part.text.trim()),
+    )
+  );
+}
+
+/** Each scheduled run owns one reply, including any input steered into it. */
 export class TaskConversation {
   #execution?: Execution;
   inputStarted = false;
@@ -282,6 +298,7 @@ export class TaskConversation {
     const { agent } = execution;
     const run = this.run;
     let replyId: string | undefined;
+    let nudged = run.nudged;
     // A remote turn may have been taken up while a stop was arriving.
     // Let the engine stop and drain it before the run ends here.
     if (this.stopped !== undefined && !execution.resumed)
@@ -312,11 +329,31 @@ export class TaskConversation {
         if (!reserved)
           throw new Error("The execution conversation has no request.");
         replyId = reserved.reply.id;
-        return engine.turn(execution, input, {
-          conversation: engine.conversations.require(conversationId),
-          agent,
-          ...reserved,
-        });
+        return engine.turn(
+          execution,
+          {
+            ...input,
+            finalAnswerPrompt: (rows) => {
+              if (
+                agent.runtime !== "pi" ||
+                nudged ||
+                this.reported ||
+                this.asked ||
+                this.closing() ||
+                !thinkingOnly(rows) ||
+                !this.deps.runs.claimNudge(run.id)
+              )
+                return undefined;
+              nudged = true;
+              return "Your last turn ended without a visible answer. Reply in the user's language with a brief summary of progress, what remains and any blockers. Do not use tools, repeat actions, or claim work you have not verified.";
+            },
+          },
+          {
+            conversation: engine.conversations.require(conversationId),
+            agent,
+            ...reserved,
+          },
+        );
       });
     } catch (error) {
       return {
@@ -364,6 +401,15 @@ export class TaskConversation {
       (replyId && engine.timeline.get(replyId)?.text.trim())
     )
       return { ended: { status: "completed" } };
+    if (nudged && agent.runtime === "pi")
+      return {
+        ended: {
+          status: "failed",
+          error:
+            "Pi returned no answer after one follow-up. Check the work already done, then try another model.",
+          failure: { code: "pi_no_answer", retryable: false },
+        },
+      };
     return {
       ended: {
         status: "failed",

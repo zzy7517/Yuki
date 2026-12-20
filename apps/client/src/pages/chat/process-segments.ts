@@ -5,6 +5,7 @@ export interface ProcessSegment {
   /** Stable for the life of the segment: `"start"`, the steer that opened it, or the progress note after which it resumed. */
   id: string;
   steps: RunBlock[];
+  note?: string;
 }
 
 /**
@@ -110,6 +111,7 @@ export function runFlowPieces(
   inserts: readonly MessageView[],
   progress: readonly MessageView[],
   keepEmptyTail: boolean,
+  inlineNotes = false,
 ): RunFlowPiece[] {
   const events: (
     | { type: "insert"; message: MessageView }
@@ -132,6 +134,15 @@ export function runFlowPieces(
   };
 
   for (const step of steps) {
+    if (inlineNotes && step.type === "text" && step.text.trim()) {
+      flushSegment();
+      pieces.push({
+        type: "segment",
+        segment: { id: `note-${step.id}`, note: step.text, steps: [] },
+      });
+      segment = { id: `after-note-${step.id}`, steps: [] };
+      continue;
+    }
     if (step.type === "steer") {
       // Never let a steer leap ahead of an earlier progress note (lower seq).
       while (eventAt < events.length && events[eventAt]!.type === "progress") {

@@ -4,7 +4,7 @@ import type {
   MessageView,
   ViewMessageRow,
 } from "@eta/client-contracts";
-import { colorScheme, mount, signal, View, windowSize } from "nsh";
+import { colorScheme, mount, signal, UrlScheme, View, windowSize } from "nsh";
 import { Button, Label, palette, Palette } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
 import { Message } from "../../src/pages/chat/message";
@@ -341,6 +341,7 @@ function insertMessage(id: string, text: string, seq: number): MessageView {
 
 function Fixture() {
   const host = createHost();
+  const pi = UrlScheme.url()?.includes("pi-task");
   host.address.set({ origin: "http://example.invalid" });
   const stopCalls = signal<string[]>([]);
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
@@ -425,7 +426,9 @@ function Fixture() {
       agents: {
         version: 1,
         revisions: {},
-        sections: { list: [{ id: "ada", name: "Ada" }] },
+        sections: {
+          list: [{ id: "ada", name: "Ada", runtime: pi ? "pi" : "claude" }],
+        },
       },
       "sessions.s-ada": sessionTarget(),
     },
@@ -445,7 +448,10 @@ function Fixture() {
     mentions: [],
     rootMessageId: "user-1",
     replyToId: "user-1",
-    data: runFrom() === undefined ? {} : { runFrom: runFrom() },
+    data:
+      runFrom() === undefined
+        ? {}
+        : { runFrom: runFrom(), ...(pi ? { taskRunId: "pi-run" } : {}) },
     createdAt: at,
     updatedAt: at,
     ...(atWork()
