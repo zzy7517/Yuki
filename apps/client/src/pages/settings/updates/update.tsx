@@ -23,6 +23,7 @@ import { UpdateConfirm } from "./confirm";
 import {
   appVersion,
   blockText,
+  blockedWord,
   completionText,
   nativeUpdateNote,
   checkoutName,
@@ -63,7 +64,10 @@ function Note(props: { text: string; mono?: boolean; testID?: string }) {
 }
 
 /** The word for how the checkout stands. */
-function standingWord(standing: Standing, behind: number): string {
+function standingWord(
+  standing: Standing,
+  view: UpgradeCheckView | undefined,
+): string {
   switch (standing) {
     case "checking":
       return uiText("updateChecking");
@@ -71,14 +75,17 @@ function standingWord(standing: Standing, behind: number): string {
       return uiText("updateNeverChecked");
     case "up-to-date":
       return uiText("updateUpToDate");
-    case "behind":
+    case "behind": {
+      const behind = view?.behind ?? 0;
       return behind === 1
         ? uiText("updateBehindOne")
         : uiText("updateBehindCount", { count: behind });
+    }
     case "failed":
       return uiText("updateCheckFailed");
     case "blocked":
-      return uiText("updateCannotHere");
+      // Said by the block itself: not from here, or only not for now.
+      return blockedWord(view, uiText);
   }
 }
 
@@ -260,7 +267,7 @@ export function UpdateSettings(props: { layout: Layout }) {
           <SettingRow
             testID="update-checkout"
             name={checkout()}
-            hint={standingWord(standing(), view()?.behind ?? 0)}
+            hint={standingWord(standing(), view())}
           >
             <StandingMark standing={standing()} />
           </SettingRow>

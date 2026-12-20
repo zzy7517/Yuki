@@ -145,15 +145,21 @@ describe("Slack's Web API", () => {
       return Response.json({ ok: false, error });
     });
     await expect(
-      sendSlack(channel("slack"), {
-        replyTo: "D1",
-        pieces: [{ source: "hi", body: "hi" }],
-        files: [],
-      }),
+      sendSlack(
+        channel("slack"),
+        {
+          replyTo: "D1",
+          pieces: [{ source: "hi", body: "hi" }],
+          files: [],
+        },
+        new AbortController().signal,
+      ),
     ).rejects.toMatchObject({
       name: "ChannelError",
       message: "Slack refused the call: channel_not_found",
     });
+    // The send's signal was its own; what the open asks with is the one it was given.
+    seen.length = 0;
     const controller = new AbortController();
     await expect(
       openSlack(channel("slack"), controller.signal),
@@ -174,7 +180,8 @@ describe("Slack's Web API", () => {
     );
     const pending = openSlack(channel("slack"), controller.signal);
     controller.abort();
-    await expect(pending).rejects.toBeInstanceOf(ChannelError);
+    // Called off, and said as that: not a platform that could not be reached.
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
   });
 });
 
@@ -239,7 +246,7 @@ describe("DingTalk's stream", () => {
     );
     const pending = openDingtalk(channel("dingtalk"), controller.signal);
     controller.abort();
-    await expect(pending).rejects.toBeInstanceOf(ChannelError);
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
     expect(seen?.aborted).toBe(true);
   });
 });

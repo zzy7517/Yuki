@@ -15,6 +15,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { promisify } from "node:util";
@@ -23,6 +24,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  attachmentBytes,
   Attachments,
   DRAFT_ATTACHMENT_TTL,
   fileSize,
@@ -297,6 +299,59 @@ describe("what a reader is told of a file", () => {
     expect((await at.tell(owner, [file], false)).lines).toEqual([
       "- shot.png (image/png, 240 KB): not available in this session",
     ]);
+  });
+
+  // Its place is taken by a link that leads only to itself: there, and not to be read.
+  const unreadable = (path: string): void => {
+    mkdirSync(dirname(path), { recursive: true });
+    rmSync(path, { force: true });
+    symlinkSync(path, path);
+  };
+
+  it("is said to be there and not readable when it is, which is neither gone nor elsewhere", async () => {
+    const one = open();
+    const path = one.attachments.pathOf(owner, file.id, file.name);
+    unreadable(path);
+    expect((await one.attachments.tell(owner, [file], true)).lines).toEqual([
+      `- shot.png (image/png, 240 KB): on disk but could not be read`,
+    ]);
+    // And to a reader on another machine, which reads it here to push it there.
+    const pushing = new Attachments(one.store, {
+      dir: one.files,
+      send: async () => "/elsewhere/shot.png",
+    });
+    expect(
+      (await pushing.tell(owner, [file], false, { machineId: "m-2" })).lines,
+    ).toEqual([
+      "- shot.png (image/png, 240 KB): on disk but could not be read",
+    ]);
+  });
+
+  it("is refused as unreadable when its bytes are there and cannot be read, and is nothing to an id that is nobody's", async () => {
+    const one = open();
+    const view = await whole(one.attachments, "up-9", Buffer.from("abc"));
+    unreadable(one.attachments.pathOf(owner, view.id, view.name));
+    await expect(one.attachments.read("up-9")).rejects.toMatchObject({
+      problem: { code: "unreadable" },
+    });
+    expect(await one.attachments.read("nobody")).toBeUndefined();
+  });
+
+  it("has its bytes read where they are, with the two ways they cannot be told apart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "yuki-bytes-"));
+    try {
+      writeFileSync(join(dir, "a"), "abc");
+      expect((await attachmentBytes(join(dir, "a"))).toString()).toBe("abc");
+      await expect(attachmentBytes(join(dir, "none"))).rejects.toMatchObject({
+        problem: { code: "not_found" },
+      });
+      unreadable(join(dir, "loop"));
+      await expect(attachmentBytes(join(dir, "loop"))).rejects.toMatchObject({
+        problem: { code: "unreadable" },
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("puts at most 4 images on the turn and names every file that was not", async () => {

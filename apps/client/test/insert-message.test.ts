@@ -862,3 +862,77 @@ test("legacy steering visits only its run and matching replies as history grows"
   expect(result.processInserts.get("r99")?.[0]?.id).toBe("s99");
   expect(reads).toBeLessThan(40 * history.length);
 });
+
+test("only pre-start records pass a reserved reply, with insert jumps on the reply and recipients on the prompt", () => {
+  const request = msg("request");
+  const reply = msg("reply", {
+    seq: 2,
+    author: "agent",
+    agentId: "same",
+    replyToId: request.id,
+    rootMessageId: request.id,
+    createdAt: 10,
+    updatedAt: 90,
+    status: "working",
+    data: { taskRunId: "run", taskRole: "executor" },
+  });
+  const record = (seq: number, createdAt: number) =>
+    msg("note" + seq, {
+      seq,
+      createdAt,
+      rootMessageId: "note" + seq,
+      author: "agent",
+      agentId: "same",
+      data: { delivery: "record", taskRole: "leader" },
+    });
+  const insert = msg("steer", {
+    seq: 5,
+    createdAt: 50,
+    data: { joined: ["same"], joinedReplies: { same: reply.id }, woke: [] },
+  });
+  const queued = msg("queued", {
+    seq: 6,
+    createdAt: 60,
+    data: { woke: ["same"], joined: [] },
+  });
+  const history = [
+    request,
+    reply,
+    record(3, 20),
+    record(4, 40),
+    insert,
+    queued,
+    record(7, 70),
+  ];
+  const result = indexInserts(
+    history,
+    new Map([
+      ["run", 30],
+      ["other", 80],
+    ]),
+  );
+  expect(result.rows.map((row) => row.id)).toEqual([
+    "request",
+    "note3",
+    "reply",
+    "note4",
+    "queued",
+    "note7",
+  ]);
+  expect(result.foldedTo.get("steer")).toBe(reply.id);
+  expect(result.recipients.get(request.id)).toEqual(["same"]);
+  expect(result.processInserts.get(reply.id)).toEqual([insert]);
+  expect(history.map((row) => row.seq)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+  expect(reply.createdAt).toBe(10);
+  // No start event or same-millisecond timestamps give no evidence for moving a record.
+  for (const starts of [undefined, new Map([["run", 20]])]) {
+    expect(indexInserts(history, starts).rows.map((row) => row.id)).toEqual([
+      "request",
+      "reply",
+      "note3",
+      "note4",
+      "queued",
+      "note7",
+    ]);
+  }
+});

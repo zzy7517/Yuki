@@ -178,6 +178,7 @@ export function Conversation(props: {
   id: string;
   layout: Layout;
   access?: ConversationAccess;
+  taskRunStarts?: ReadonlyMap<string, number>;
   focusComposer?: boolean;
   contextTitle?: string;
   contextHeader?: () => JSX.Element;
@@ -1064,6 +1065,7 @@ export function Conversation(props: {
                 }
                 onReadDraft={props.onReadDraft}
                 rows={indexed().rows}
+                taskRunStarts={props.taskRunStarts}
                 additions={indexed().additions}
                 processInserts={indexed().processInserts}
                 processProgress={indexed().processProgress}

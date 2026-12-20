@@ -49,36 +49,76 @@ export const taskUploads = (host: Host, taskId: string): UploadTarget => ({
 /**
  * Upload files that were pasted into a new task's description before the task existed: same ids
  * the editor already used, so a following `tasks.update` can claim them onto the description.
+ *
+ * Each file on its own: one that cannot be sent neither takes the others with it nor stops the
+ * ones after it. It is counted (`failed`), for the task is made all the same.
  */
 export async function uploadTaskFiles(
   host: Host,
   taskId: string,
   files: readonly { id: string; file: File }[],
-): Promise<AttachmentView[]> {
+): Promise<{ uploaded: AttachmentView[]; failed: number }> {
   const target = taskUploads(host, taskId);
-  const out: AttachmentView[] = [];
+  const uploaded: AttachmentView[] = [];
+  let failed = 0;
   for (const { id, file } of files) {
-    const data = new Uint8Array(await file.arrayBuffer());
-    let attachment: AttachmentView | null = null;
-    for (
-      let offset = 0, index = 0;
-      offset < data.length || index === 0;
-      offset += ATTACH_CHUNK_BYTES, index++
-    ) {
-      const chunk = data.subarray(offset, offset + ATTACH_CHUNK_BYTES);
-      const result = await target.attach({
-        uploadId: id,
-        name: file.name,
-        contentType: file.type || undefined,
-        index,
-        last: offset + ATTACH_CHUNK_BYTES >= data.length,
-        data: Buffer.from(chunk).toString("base64"),
-      });
-      if (result.attachment) attachment = result.attachment;
+    try {
+      const data = new Uint8Array(await file.arrayBuffer());
+      let attachment: AttachmentView | null = null;
+      for (
+        let offset = 0, index = 0;
+        offset < data.length || index === 0;
+        offset += ATTACH_CHUNK_BYTES, index++
+      ) {
+        const chunk = data.subarray(offset, offset + ATTACH_CHUNK_BYTES);
+        const result = await target.attach({
+          uploadId: id,
+          name: file.name,
+          contentType: file.type || undefined,
+          index,
+          last: offset + ATTACH_CHUNK_BYTES >= data.length,
+          data: Buffer.from(chunk).toString("base64"),
+        });
+        if (result.attachment) attachment = result.attachment;
+      }
+      if (attachment) uploaded.push(attachment);
+      else failed += 1;
+    } catch {
+      failed += 1;
     }
-    if (attachment) out.push(attachment);
   }
-  return out;
+  return { uploaded, failed };
+}
+
+/**
+ * What becomes of the files pasted into a task's description before the task existed, now that
+ * it does: sent (`uploadTaskFiles`), and those that were put on the description. Returns how many
+ * are not on the task: the ones that could not be sent, or all of them when none could be put on.
+ * The task is made all the same; the caller says the count, and they can be added again from the
+ * task's page.
+ */
+export async function landTaskFiles(
+  host: Host,
+  taskId: string,
+  description: string,
+  files: readonly { id: string; file: File }[],
+): Promise<number> {
+  if (files.length === 0) return 0;
+  const { uploaded, failed } = await uploadTaskFiles(host, taskId, files);
+  let missing = failed;
+  if (uploaded.length > 0) {
+    try {
+      await host.call("tasks", "update", {
+        taskId,
+        description,
+        attachments: uploaded.map((file) => file.id),
+      });
+    } catch {
+      // Not one of them was put on the description: said of all of them.
+      missing = files.length;
+    }
+  }
+  return missing;
 }
 
 /**

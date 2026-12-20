@@ -308,6 +308,89 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
     ).toBe(235_000);
   });
 
+  it("starts each counter where it says it stands, counting nothing, when what was counted before is not known", () => {
+    // The session's kept baseline could not be read, so where each counter stood is not known.
+    // The runtime sums the session's whole past: none of that is this run's to count again.
+    const lost = new Fold("claude", "claude-opus-5", undefined, true);
+    lost.see(textEvent("after a lost baseline", "m1"));
+    lost.see(
+      usageEvent({
+        tokens: {
+          input: 230_000,
+          output: 15_000,
+          cacheRead: 0,
+          cacheWrite: 10_000,
+        },
+        total: {
+          input: 260_000,
+          output: 17_000,
+          cacheRead: 0,
+          cacheWrite: 10_000,
+        },
+      }),
+    );
+    lost.end({ status: "completed" });
+    const afterLoss = lost.take()[0] as AssistantMessage;
+    expect(lost.reported(afterLoss)).toBe(true);
+    expect(afterLoss.usage.totalTokens).toBe(0);
+    expect(lost.takeRequests()).toEqual([]);
+    expect(lost.takeExtraUsage()).toHaveLength(0);
+    expect(lost.chargedBaseline).toEqual({
+      root: {
+        input: 230_000,
+        output: 15_000,
+        cacheRead: 0,
+        cacheWrite: 10_000,
+      },
+      total: {
+        input: 260_000,
+        output: 17_000,
+        cacheRead: 0,
+        cacheWrite: 10_000,
+      },
+    });
+
+    // From there the count goes on as it always does: only what grew is this run's.
+    const onward = new Fold("claude", "claude-opus-5", lost.chargedBaseline);
+    onward.see(textEvent("and on", "m2"));
+    onward.see(
+      usageEvent({
+        tokens: {
+          input: 260_000,
+          output: 20_000,
+          cacheRead: 0,
+          cacheWrite: 10_000,
+        },
+        total: {
+          input: 290_000,
+          output: 22_000,
+          cacheRead: 0,
+          cacheWrite: 10_000,
+        },
+      }),
+    );
+    onward.end({ status: "completed" });
+    const afterOnward = onward.take()[0] as AssistantMessage;
+    expect(afterOnward.usage.totalTokens).toBe(35_000);
+    expect(
+      onward.takeRequests().map((delta) => delta.usage.totalTokens),
+    ).toEqual([35_000]);
+
+    // Without being told, a fold with no baseline counts a first report in full: a session's
+    // first turn is all its own.
+    const fresh = new Fold("claude", "claude-opus-5", undefined);
+    fresh.see(textEvent("a first turn", "m3"));
+    fresh.see(
+      usageEvent({
+        tokens: { input: 230_000, output: 15_000, cacheRead: 0, cacheWrite: 0 },
+      }),
+    );
+    fresh.end({ status: "completed" });
+    expect((fresh.take()[0] as AssistantMessage).usage.totalTokens).toBe(
+      245_000,
+    );
+  });
+
   it("propagates cacheWriteByTtl['1h'] on open assistant messages and prices 1h cache writes at 2x input", () => {
     const fold = new Fold("claude", "claude-opus-5", undefined);
     fold.see(textEvent("hello", "m1"));
@@ -381,6 +464,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
     });
 
     const p = puppet("claude");
+    const warnings: string[] = [];
     const makeSessions = () => {
       const db = openDatabase(dbPath);
       applyMigrations(
@@ -451,7 +535,7 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
         remote: () => {
           throw new Error("no remote");
         },
-        warn: () => {},
+        warn: (line: string) => warnings.push(line),
         pricing,
         now: () => now,
       });
@@ -568,10 +652,100 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
       // Total across turns 1 (200k) + 2 (45k) + reset turn 3 (10k) = 255k (no loss, no double-count).
       const sum = rowsAfter3.reduce((acc, r) => acc + Number(r.total), 0);
       expect(sum).toBe(255_000);
-
       await boot3.sessions.releaseAgent("agent-1");
       boot3.wire.dispose();
       boot3.db.close();
+
+      // The kept baseline goes bad on disk (a write cut short). What was counted before is
+      // then not known, and the next turn's report, which sums the counter's whole past
+      // (9k + 11k in, 1k + 3k out), is where the counter stands: nothing of it is counted.
+      const rawDb = openDatabase(dbPath);
+      new Store(rawDb).run(
+        "UPDATE session SET charged_usage = ? WHERE id = ?",
+        '{"root":{"input":9000,"out',
+        rec1.id,
+      );
+      rawDb.close();
+      const boot4 = makeSessions();
+      const rec4 = boot4.sessions.of("agent-1", "conv-1")!;
+      p.play((emit) => {
+        emit({ kind: "model", model: "claude-opus-5" });
+        emit({ kind: "text_delta", text: "turn 4", messageId: "m4" });
+        emit({
+          kind: "usage",
+          usage: {
+            tokens: {
+              input: 20_000,
+              output: 4_000,
+              cacheRead: 0,
+              cacheWrite: 0,
+            },
+          },
+        });
+        emit({ kind: "turn_ended", outcome: { kind: "completed" } });
+      });
+      await boot4.sessions.run(
+        rec4,
+        boot4.agent,
+        "after the bad write",
+        "Chat",
+      );
+      const rowsAfter4 = boot4.store.all<Row>(
+        "SELECT total FROM usage WHERE session_id = ? ORDER BY id ASC",
+        rec1.id,
+      );
+      expect(rowsAfter4.map((r) => r.total)).toEqual([200_000, 45_000, 10_000]);
+      expect(
+        warnings.filter((line) => line.includes("could not be read")),
+      ).toHaveLength(1);
+      // What the runtime said is kept as where the count stands, so the turns after go on from it.
+      expect(
+        parseChargedBaseline(
+          boot4.store.get<Row>(
+            "SELECT charged_usage FROM session WHERE id = ?",
+            rec1.id,
+          )?.charged_usage,
+        ),
+      ).toEqual({
+        root: { input: 20_000, output: 4_000, cacheRead: 0, cacheWrite: 0 },
+      });
+      await boot4.sessions.releaseAgent("agent-1");
+      boot4.wire.dispose();
+      boot4.db.close();
+
+      const boot5 = makeSessions();
+      const rec5 = boot5.sessions.of("agent-1", "conv-1")!;
+      p.play((emit) => {
+        emit({ kind: "model", model: "claude-opus-5" });
+        emit({ kind: "text_delta", text: "turn 5", messageId: "m5" });
+        emit({
+          kind: "usage",
+          usage: {
+            tokens: {
+              input: 30_000,
+              output: 6_000,
+              cacheRead: 0,
+              cacheWrite: 0,
+            },
+          },
+        });
+        emit({ kind: "turn_ended", outcome: { kind: "completed" } });
+      });
+      await boot5.sessions.run(rec5, boot5.agent, "and on", "Chat");
+      const rowsAfter5 = boot5.store.all<Row>(
+        "SELECT total FROM usage WHERE session_id = ? ORDER BY id ASC",
+        rec1.id,
+      );
+      expect(rowsAfter5.map((r) => r.total)).toEqual([
+        200_000, 45_000, 10_000, 12_000,
+      ]);
+      // Said once, for the one turn that could not know: not again once the count stands on something read.
+      expect(
+        warnings.filter((line) => line.includes("could not be read")),
+      ).toHaveLength(1);
+      await boot5.sessions.releaseAgent("agent-1");
+      boot5.wire.dispose();
+      boot5.db.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -680,7 +680,7 @@ export function MagpieSetting(props: { machineId?: string } = {}) {
         .filter(
           (m) =>
             (!props.machineId || props.machineId === m.machineId) &&
-            (m.magpieDetected || m.useMagpie),
+            (m.magpieDetected || m.useMagpie || m.magpieUnread === true),
         )}
       key={(m) => m.machineId}
     >
@@ -689,11 +689,16 @@ export function MagpieSetting(props: { machineId?: string } = {}) {
           host
             .list<MachineView>("machines")
             .find((one) => one.id === m().machineId);
+        // The saved quotas are there and could not be read: said so, in place of what the
+        // switch does.
+        const unread = () => m().magpieUnread === true;
         return (
           <SettingGroup title={uiText("subTitle")}>
             <SettingRow
               name={uiText("subMagpie")}
-              hint={uiText("subMagpieHint", { name: machine()?.name })}
+              hint={uiText(unread() ? "subMagpieUnreadHint" : "subMagpieHint", {
+                name: machine()?.name,
+              })}
             >
               <ToggleSwitch
                 label={uiText("subMagpie")}
@@ -701,7 +706,9 @@ export function MagpieSetting(props: { machineId?: string } = {}) {
                 disabled={
                   pending() ||
                   machine()?.status !== "online" ||
-                  host.state().status !== "open"
+                  host.state().status !== "open" ||
+                  // Never found to be there: nothing to turn on until it can be read.
+                  (unread() && !m().magpieDetected && m().useMagpie !== true)
                 }
                 onChange={(on) => void change(m().machineId, on)}
               />

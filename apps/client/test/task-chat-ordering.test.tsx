@@ -259,3 +259,74 @@ for (const scenario of [
     );
   });
 }
+
+for (const phase of ["waiting", "done"]) {
+  test(`Task #163 keeps pre-start Leader records above the reserved reply and its two inserts (${phase})`, async () => {
+    const app = await open("./fixtures/task-chat-wait.tsx", {
+      platform: "macos",
+      width: 1200,
+      height: 2000,
+      locale: "zh-CN",
+      urlScheme: `eta://fixture/${phase}`,
+    });
+    const first = "text:请核对项目入口";
+    const second = "text:目标是去掉单独的项目leader哈。";
+    const notes = [1, 2, 3, 4, 5].map((i) => `text:评审留言 ${i}`);
+    const order = (live: boolean) => {
+      const segment = live ? "id:process-earlier" : "label:这一轮做了什么";
+      const selectors = [
+        "text:等待依赖后评审",
+        ...notes,
+        `${segment} >> nth=0`,
+        first,
+        `${segment} >> nth=1`,
+        second,
+        ...(live
+          ? ["id:process-window"]
+          : [`${segment} >> nth=2`, "text:评审完成", "text:验收留言"]),
+      ];
+      const positions = selectors.map((s) => {
+        const box = app.layout(s);
+        expect(box).toBeDefined();
+        return box?.y ?? -1;
+      });
+
+      for (const selector of selectors) expect(app.count(selector)).toBe(1);
+      expect(positions).toEqual([...new Set(positions)].sort((a, b) => a - b));
+      expect(app.count("id:steered-insert")).toBe(2);
+      expect(app.count("id:progress-report")).toBe(0);
+      expect(app.count(segment)).toBe(live ? 2 : 3);
+      expect(app.count("id:process-window")).toBe(live ? 1 : 0);
+      expect(app.shows("id:process-window >> label:停止")).toBe(live);
+      expect(app.count("id:reply-meta >> text:codex")).toBe(live ? 5 : 6);
+      expect(app.count("id:reply-meta >> text:pi")).toBe(1);
+      expect(app.count("id:reply-meta >> text: · Leader")).toBe(live ? 5 : 6);
+      expect(app.shows("id:reply-meta >> text: · 执行者")).toBe(true);
+      expect(app.count("id:reply-resumed-meta >> text: · 执行者")).toBe(2);
+      expect(app.count("label:停止")).toBe(live ? 1 : 0);
+    };
+    if (phase === "waiting") {
+      await app.waitFor("text:评审留言 5");
+      expect(app.shows("id:process-window >> text:排队中")).toBe(true);
+      expect(app.count("id:steered-insert")).toBe(0);
+      await app.press("label:Start");
+      await app.waitFor(second);
+      order(true);
+      for (const reconnect of [false, true]) {
+        if (reconnect) await app.press("label:Disconnect");
+        await app.press("label:Stream");
+        await app.waitFor(
+          "id:process-window >> text:commandExecution · check-removal",
+        );
+        order(true);
+      }
+      await app.press("id:process-window >> label:停止");
+      await app.waitFor(
+        'text:conversations.stop {"conversationId":"review-chat","messageId":"reserved"}',
+      );
+      await app.press("label:Finish");
+    }
+    await app.waitFor("text:评审完成");
+    order(false);
+  });
+}

@@ -19,6 +19,9 @@ import type { ChannelRecord } from "../src/channels/store";
 import { sendTelegram, typeTelegram } from "../src/channels/telegram";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+/** Of a channel nobody stops while this runs: nothing here is called off (`channel-stop.test.ts`). */
+const live = new AbortController().signal;
+
 function channel(platform: ChannelRecord["platform"]): ChannelRecord {
   return {
     id: "c1",
@@ -109,20 +112,33 @@ describe("the markup each platform is sent", () => {
     await sendTelegram(
       channel("telegram"),
       outbound(telegramHtml("**Hi**"), "**Hi**"),
+      live,
     );
-    await sendDiscord(channel("discord"), {
-      ...outbound("**Hi**"),
-      replyTo: "channel-1",
-    });
-    await sendSlack(channel("slack"), {
-      ...outbound(slackMrkdwn("**Hi**"), "**Hi**"),
-      replyTo: "D1",
-      quoteId: "1.2",
-    });
-    await sendDingtalk(channel("dingtalk"), {
-      ...outbound("**Hi**"),
-      replyTo: "https://oapi.dingtalk.com/robot/sendBySession?session=1",
-    });
+    await sendDiscord(
+      channel("discord"),
+      {
+        ...outbound("**Hi**"),
+        replyTo: "channel-1",
+      },
+      live,
+    );
+    await sendSlack(
+      channel("slack"),
+      {
+        ...outbound(slackMrkdwn("**Hi**"), "**Hi**"),
+        replyTo: "D1",
+        quoteId: "1.2",
+      },
+      live,
+    );
+    await sendDingtalk(
+      channel("dingtalk"),
+      {
+        ...outbound("**Hi**"),
+        replyTo: "https://oapi.dingtalk.com/robot/sendBySession?session=1",
+      },
+      live,
+    );
     expect(seen[0]?.body).toMatchObject({
       text: "<b>Hi</b>",
       parse_mode: "HTML",
@@ -155,12 +171,14 @@ describe("a sender's name and typing", () => {
         },
       }),
     );
-    await expect(slackSenderName(channel("slack"), "U1")).resolves.toBe("Ada");
+    await expect(slackSenderName(channel("slack"), "U1", live)).resolves.toBe(
+      "Ada",
+    );
     vi.stubGlobal("fetch", async () =>
       Response.json({ ok: false, error: "user_not_found" }),
     );
     await expect(
-      slackSenderName(channel("slack"), "U1"),
+      slackSenderName(channel("slack"), "U1", live),
     ).resolves.toBeUndefined();
   });
 
@@ -180,13 +198,21 @@ describe("a sender's name and typing", () => {
       replyTo: "9",
       messageId: "42",
     };
-    await typeTelegram(channel("telegram"), mark);
-    await typeDiscord(channel("discord"), { ...mark, replyTo: "channel-1" });
-    await typeSlack(channel("slack"), {
-      ...mark,
-      replyTo: "D1",
-      messageId: "1.2",
-    });
+    await typeTelegram(channel("telegram"), mark, live);
+    await typeDiscord(
+      channel("discord"),
+      { ...mark, replyTo: "channel-1" },
+      live,
+    );
+    await typeSlack(
+      channel("slack"),
+      {
+        ...mark,
+        replyTo: "D1",
+        messageId: "1.2",
+      },
+      live,
+    );
     expect(calls[0]).toContain("sendChatAction");
     expect(calls[0]).toContain('"action":"typing"');
     expect(calls[1]).toContain("/channels/channel-1/typing");

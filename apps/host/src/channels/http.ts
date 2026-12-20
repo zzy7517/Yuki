@@ -1,6 +1,10 @@
 /**
  * One request to a platform. The token never goes into the error: a URL that carries it
  * (Telegram's) would otherwise be the message a log keeps.
+ *
+ * A request is given the channel's `signal` (`init.signal`), and is called off with it: that
+ * is answered as an `AbortError`, which is not the platform failing to answer. Nothing else
+ * bounds a request: it has the time the runtime's own fetch gives it.
  */
 import { ChannelAuthError, ChannelError } from "./parse";
 
@@ -13,6 +17,8 @@ export async function platformFetch(
   try {
     response = await fetch(url, init);
   } catch {
+    // Called off: said as that. The platform was not asked to the end.
+    if (init.signal?.aborted === true) throw called();
     throw new ChannelError("the platform could not be reached");
   }
   if (response.status === 401 || response.status === 403)
@@ -29,10 +35,15 @@ export async function platformFetch(
   return body;
 }
 
+/** A request that was called off, as the runtime names it. */
+export const called = (): DOMException =>
+  new DOMException("aborted", "AbortError");
+
 /**
  * The bytes of one file. A failure is nothing: the caller says the file could
  * not be fetched, and the URL (which may carry a token) is never the error.
  * More than `max` bytes is the same as a failure, so a huge file is not kept.
+ * Called off (`init.signal`), it is nothing too: nothing more is asked for.
  */
 export async function platformBytes(
   url: string,

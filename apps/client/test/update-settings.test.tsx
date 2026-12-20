@@ -34,6 +34,14 @@ const words: Record<string, string[]> = {
     "changes not committed",
     "src/a.ts\nsrc/b.ts",
   ],
+  // Behind its upstream, and not to be updated from here all the same: the host cannot say
+  // whether an update is going on. Said with what to do about it, and without the button.
+  "status-unreadable": [
+    "main · a1b2c3d",
+    "Can't update for now",
+    "can't read its update status file",
+    "take that file away and check again",
+  ],
   none: ["Not checked yet"],
 };
 
@@ -148,4 +156,24 @@ test("macOS: distinguish the app, the connected host and a legacy checkout", asy
   expect(app.shows("text:/主机检出 · main · a1b2c3d/")).toBe(true);
   await app.press("label:更新并重启主机");
   await app.waitFor("text:将主机更新到 b2c3d4e 并重启？");
+});
+
+test("status-unreadable: said in the page's language as not for now, with what to do", async () => {
+  const app = await open(fixture, {
+    platform: "linux",
+    locale: "zh-CN",
+    clock: {},
+    storage: {
+      page: "settings",
+      layout: "phone",
+      standing: "status-unreadable",
+    },
+  });
+  await app.waitFor("id:update-checkout");
+  // Not "cannot be updated from here": the checkout is fine, and this goes away.
+  expect(app.texts()).toContain("暂时不能更新");
+  expect(app.shows("text:/把这个文件拿走再检查一次/")).toBe(true);
+  expect(app.shows("text:/upgrade-status.json/")).toBe(true);
+  expect(app.shows("label:更新并重启主机")).toBe(false);
+  app.dispose();
 });

@@ -46,10 +46,9 @@ import {
   manageLayer,
 } from "@yuki/reposcan";
 import { PlaceError } from "@eta/places";
-import { readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { Agents, scopedModel, type AgentSnapshot } from "./agents";
-import { Attachments } from "./attachments";
+import { attachmentBytes, Attachments } from "./attachments";
 import type { Args } from "./wire";
 import { type Engine, Engine as EngineClass } from "./conversations/engine";
 import type { AgentRequestEnd, AgentRequestView } from "@eta/client-contracts";
@@ -614,6 +613,7 @@ export function registerProduct(deps: ProductDeps): Product {
     ssh,
     primaryId: primary.id,
     dataDir: deps.dataDir,
+    warn: deps.warn,
   });
   sessions.useLeaderPolicy((record) => {
     if (record.taskId !== null) return false;
@@ -707,7 +707,7 @@ export function registerProduct(deps: ProductDeps): Product {
         return {
           name: found.attachment.name,
           contentType: found.attachment.contentType,
-          bytes: await readFile(found.path),
+          bytes: await attachmentBytes(found.path),
         };
       },
     },
@@ -716,6 +716,7 @@ export function registerProduct(deps: ProductDeps): Product {
   working = (reply, conversation) => channels.working(reply, conversation);
   ended = (reply) => channels.done(reply);
   const views = new Views({
+    agentRuntime: (id) => agents.get(id)?.runtime,
     conversations: engine.conversations,
     timeline: engine.timeline,
     projects,
@@ -2534,7 +2535,7 @@ export function registerProduct(deps: ProductDeps): Product {
           throw new Refusal("not_found", "there is no such file");
         return {
           contentType: file.attachment.contentType,
-          data: (await readFile(file.path)).toString("base64"),
+          data: (await attachmentBytes(file.path)).toString("base64"),
         };
       },
       { unordered: true },

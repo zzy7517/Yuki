@@ -629,6 +629,9 @@ const NO_BASE = (base: string) =>
 const NOT_INSTALLED = "Claude Code is not installed on this machine";
 const NOT_OPENED =
   "Claude Code could not open the session this run works in. Its own words are in the host's log.";
+/** What a run says when the runtime could not be looked at before it started. */
+const NOT_ASKED =
+  "Claude Code could not be looked at on this machine, so the run was not started. Try again.";
 
 /** What a run says when its turn was stopped by nothing that stops a run. */
 const STOPPED_OUTSIDE =
@@ -2294,6 +2297,121 @@ describe("a task's run", () => {
     }
   });
 
+  it("asks Pi once for a final answer after a thinking-only stop without replaying the task", async () => {
+    const pi = model(async (turn) => {
+      turn.say("Checking the files.");
+      await turn.tool("read", "{}", () => "ok");
+      turn.think("Considering the result.");
+    }, says("The review is still in progress."));
+    const { world, task } = await yard({
+      runtime: "pi",
+      runtimes: [runtimeOf("pi", pi.turn, "Pi")],
+    });
+    try {
+      const made = await task({ title: "Review the migration" });
+      const chat = (await page(world, made.id)).executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      const run = await runIs(world, made.id, "completed");
+      expect(run.nudged).toBe(true);
+      expect(runsOf(world, made.id)).toHaveLength(1);
+      expect(pi.told).toHaveLength(2);
+      expect(pi.told[1]!.input).not.toContain("Review the migration");
+      expect(pi.told[1]!.input).toContain("Do not use tools");
+      const replies = world
+        .timeline(chat)
+        .filter((row) => row.author === "agent");
+      expect(replies).toHaveLength(1);
+      expect(replies[0]?.text).toBe("The review is still in progress.");
+      expect(replies[0]?.data.activity).toHaveLength(1);
+      expect(replies[0]?.data.process).toContainEqual({
+        type: "text",
+        text: "Checking the files.",
+      });
+      expect(JSON.stringify(replies[0])).not.toContain(
+        "Considering the result.",
+      );
+      expect(replies[0]?.data.process).not.toContainEqual({ type: "steer" });
+      expect((await taskIs(world, made.id, "in_progress")).runStatus).toBe(
+        "completed",
+      );
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("stops after a second thinking-only Pi result and explains the missing answer", async () => {
+    const pi = model(async (turn) => {
+      turn.think("No answer.");
+    });
+    const { world, task } = await yard({
+      runtime: "pi",
+      runtimes: [runtimeOf("pi", pi.turn, "Pi")],
+    });
+    try {
+      const made = await task({ title: "Review" });
+      const chat = (await page(world, made.id)).executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      const run = await runIs(world, made.id, "failed");
+      expect(world.timeline(chat).at(-1)?.data.code).toBe("pi_no_answer");
+      expect(pi.told).toHaveLength(2);
+      expect(run.error).toContain("Pi");
+      expect(run.error).toContain("another model");
+      expect(run.nudged).toBe(true);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("does not prompt Pi again after finish_task even if it ends with thinking", async () => {
+    const pi = model(async (turn, tools) => {
+      await served(tools).call("finish_task", { summary: "Reviewed." });
+      turn.think("No more changes.");
+    });
+    const { world, task } = await yard({
+      runtime: "pi",
+      runtimes: [runtimeOf("pi", pi.turn, "Pi")],
+    });
+    try {
+      const made = await task({ title: "Review" });
+      await page(world, made.id);
+      expect(await runIs(world, made.id, "completed")).toMatchObject({
+        nudged: false,
+      });
+      expect(pi.told).toHaveLength(1);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("does not follow up after the user stops Pi during reasoning", async () => {
+    const pi = model(async (turn) => {
+      turn.think("Considering.");
+      await new Promise<void>((resolve) =>
+        turn.signal.addEventListener("abort", () => resolve(), { once: true }),
+      );
+    });
+    const { world, task } = await yard({
+      runtime: "pi",
+      runtimes: [runtimeOf("pi", pi.turn, "Pi")],
+    });
+    try {
+      const made = await task({ title: "Review" });
+      await page(world, made.id);
+      const run = await runIs(world, made.id, "running");
+      await until(() => pi.told.length === 1, "Pi to start");
+      await world.call("tasks", "interrupt", {
+        taskId: made.id,
+        runId: run.id,
+      });
+      expect(await runIs(world, made.id, "interrupted")).toMatchObject({
+        nudged: false,
+      });
+      expect(pi.told).toHaveLength(1);
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("fails an empty reply without a second turn", async () => {
     const ada = model(says("   "));
     const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
@@ -3050,6 +3168,51 @@ describe("the queue", () => {
           "Codex takes no tools from the host, so an agent on it cannot report on a task. Give the task to an agent on another runtime.",
       });
       // Nothing was opened for it: no turn, no session.
+      expect(ada.told).toEqual([]);
+      expect(
+        Number(
+          world.host.store.value<number>(
+            "SELECT COUNT(*) FROM session s JOIN conversation c ON s.conversation_id=c.id WHERE c.task_id = ?",
+            made.id,
+          ),
+        ),
+      ).toBe(0);
+      expect(kindsOf(world, made.id)).toEqual([
+        "created",
+        "run_queued",
+        "run_failed",
+      ]);
+      expect(await taskIs(world, made.id, "todo")).toMatchObject({
+        runStatus: "failed",
+      });
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("does not start a run on a runtime that cannot be asked what it takes, and says so", async () => {
+    const ada = model(finishes("Never said."));
+    // Whether the runtime takes the host's tools is asked of its installation before a run
+    // starts. Here the asking itself fails, as it does when the machine does not answer in time.
+    const unasked: Runtime = {
+      ...claude(ada.turn),
+      installation: async () => {
+        throw new Error("claude --version timed out");
+      },
+    };
+    const { world, task } = await yard({ runtimes: [unasked] });
+    try {
+      const made = await task({ title: "Greet", description: "Say hello." });
+      await page(world, made.id);
+      expect(await runIs(world, made.id, "failed")).toMatchObject({
+        sessionId: null,
+        error: NOT_ASKED,
+      });
+      // What went wrong is the runtime's own words, in the host's log.
+      expect(world.logs.join("\n")).toMatch(
+        /could not be asked whether it takes the host's tools: .*claude --version timed out/,
+      );
+      // Not knowing is not taken as knowing: nothing was opened for it, no turn, no session.
       expect(ada.told).toEqual([]);
       expect(
         Number(

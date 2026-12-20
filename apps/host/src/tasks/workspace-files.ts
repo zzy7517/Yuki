@@ -12,10 +12,15 @@
  * them apart, and the index where that says nothing (an unchanged tracked file and a missing one
  * read alike). Where there is no repository git knows nothing of any path, and the silence reads
  * as an empty file: the listing named the path, and one gone since is not worth more.
+ *
+ * A file that is there and cannot be read is never said to be missing: it is refused as one that
+ * could not be read (`file_io`, the word of `workspace-file.ts` too), for the page's word for
+ * `missing` is that the file was deleted.
  */
 import type { TaskWorkspaceTreeResult } from "@eta/client-contracts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { messageOf } from "../store";
 import { Refusal } from "../wire";
 import {
   isRepository,
@@ -52,14 +57,24 @@ export async function listFiles(
 /**
  * One file's words. This host's own files are read from the disk as they are; a machine reached
  * over SSH has them read by `git grep --no-index` (the file's header). A file of bytes reads as
- * `binary`; none at the path as `missing`.
+ * `binary`; none at the path as `missing`; one that is there and could not be read is refused.
  */
 export async function readWorkspaceFile(
   checkout: Checkout,
   path: string,
 ): Promise<ReadFile> {
-  if (checkout.local)
-    return readBytes((checkout.read ?? readDisk)(join(checkout.path, path)));
+  if (checkout.local) {
+    // None at the path is `missing`. Anything else that went wrong is not known to be that: it
+    // is refused, and the system's own word for it is for the log.
+    const bytes = await (checkout.read ?? readDisk)(
+      join(checkout.path, path),
+    ).catch((error: unknown) => {
+      if (noneThere(error)) return null;
+      checkout.warn(`[taskWorkspace] reading ${path}: ${messageOf(error)}`);
+      throw new Refusal("file_io", "the file is there and could not be read");
+    });
+    return readBytes(bytes);
+  }
   const what = "reading the file";
   const reply = await checkout.machine.git(
     [
@@ -121,18 +136,27 @@ export async function readWorkspaceFile(
 
 /* ---------------------------------------------------------------- the disk */
 
-/** This machine's own read of a file, as bytes; null where there is none. */
+/** Whether nothing is at a path: no file there, or no directory on the way to it. */
+const noneThere = (error: unknown): boolean => {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+};
+
+/**
+ * This machine's own read of a file, as bytes; null where there is none. What else goes wrong
+ * is the system's error, thrown as it came for `readWorkspaceFile` to say.
+ */
 async function readDisk(path: string): Promise<Buffer | null> {
   try {
     return await readFile(path);
-  } catch {
-    return null;
+  } catch (error) {
+    if (noneThere(error)) return null;
+    throw error;
   }
 }
 
-/** A file's bytes read to be read: cut at the byte limit, split to lines, each line held readable. */
-async function readBytes(waiting: Promise<Buffer | null>): Promise<ReadFile> {
-  const bytes = await waiting;
+/** A file's bytes read to be read: cut at the byte limit, split to lines, each line held readable. Null is none at the path. */
+function readBytes(bytes: Buffer | null): ReadFile {
   if (bytes === null) return { kind: "missing" };
   if (bytes.length > 0 && bytes.subarray(0, FILE_TYPE_SAMPLE_BYTES).includes(0))
     return { kind: "binary" };

@@ -16,7 +16,11 @@ import type {
   SubscriptionSource,
 } from "@eta/client-contracts";
 import { describe, expect, it } from "vitest";
-import { accountUsageOf, type AccountRead } from "@yuki/runtimes";
+import {
+  accountUsageOf,
+  type AccountRead,
+  type MagpieCards,
+} from "@yuki/runtimes";
 import {
   SourceFailure,
   SubscriptionUsage,
@@ -459,6 +463,58 @@ describe("the cache a machine's readings are kept in", () => {
     for (const source of ["claude", "codex"] as const) {
       expect(readingOf(restoredFile, source).pools).toEqual([]);
     }
+  });
+
+  it("keeps the saved cards it had when the machine says it could not read them, says so, and reads again at the next refresh", async () => {
+    let now = NOW;
+    const { route } = routeOf({ claude: available([window("Weekly", 0.9)]) });
+    const card = { sampledAt: NOW - 1000, windows: [window("Weekly", 0.2)] };
+    let answer: MagpieCards | { unread: true } | null = { unread: true };
+    route.magpie = {
+      enabled: () => true,
+      set: () => {},
+      read: async () => answer,
+    };
+    const usage = new SubscriptionUsage(route, { now: () => now });
+    const args = { machineId: "this-machine" } as const;
+    // The first reading could not be made: said so, and not taken for Magpie not being there.
+    // Nor kept: the next refresh reads again.
+    expect(await usage.refresh(args)).toMatchObject({
+      magpieDetected: false,
+      magpieUnread: true,
+    });
+    answer = { claude: card };
+    const read = await usage.refresh(args);
+    expect(read).toMatchObject({ magpieDetected: true });
+    expect(read.magpieUnread).toBeUndefined();
+    expect(readingOf(read, "claude")).toMatchObject({
+      viaMagpie: true,
+      status: "ok",
+    });
+    // Then not again: what was read stands, that is said, and the next refresh reads.
+    now = NOW + 20 * 60_000;
+    answer = { unread: true };
+    const unread = await usage.refresh(args);
+    expect(unread).toMatchObject({ magpieDetected: true, magpieUnread: true });
+    expect(readingOf(unread, "claude")).toEqual(readingOf(read, "claude"));
+    now += 1000;
+    answer = { claude: card };
+    const again = await usage.refresh(args);
+    expect(again.magpieUnread).toBeUndefined();
+    expect(readingOf(again, "claude").readAt).toBe(now);
+
+    // A machine that cannot be asked at all is not one that said it could not read: what was
+    // read stands unsaid, and that too is not kept.
+    route.magpie.read = async () => {
+      throw new Error("the machine is not connected");
+    };
+    now += 20 * 60_000;
+    const away = await usage.refresh(args);
+    expect(away.magpieUnread).toBeUndefined();
+    expect(readingOf(away, "claude")).toEqual(readingOf(again, "claude"));
+    route.magpie.read = async () => null;
+    now += 1000;
+    expect((await usage.refresh(args)).magpieDetected).toBe(false);
   });
 
   it("drops the Vibe budget when a different sign-in fails its first read", async () => {

@@ -701,6 +701,8 @@ export class ThinRuntime implements Runtime {
 
 /** What comes of taking a session up again (`RemoteRuntimes.resume`). */
 export interface Taken {
+  readonly additionalDirectories: Attached["additionalDirectories"];
+  readonly rustSignature: Attached["rustSignature"];
   readonly nativeWorkPrefix?: Attached["nativeWorkPrefix"];
   readonly session: Session;
   /** The machine's session is over: nothing can run in it again. */
@@ -1042,6 +1044,7 @@ export class RemoteRuntimes {
     given: SessionOptions,
     hostId: string,
     extra?: {
+      readonly rustSignature?: string;
       readonly runtimeLibrary?: boolean;
       readonly rustAcceleration?: {
         readonly enabled: boolean;
@@ -1080,6 +1083,9 @@ export class RemoteRuntimes {
           installation,
           options,
           runtimeLibrary: extra?.runtimeLibrary === true,
+          ...(extra?.rustSignature
+            ? { rustSignature: extra.rustSignature }
+            : {}),
           mcp: bridges.map(({ name, bridgeId }) => ({ name, bridgeId })),
           ...(extra?.rustAcceleration === undefined
             ? {}
@@ -1225,6 +1231,8 @@ export class RemoteRuntimes {
     return {
       session,
       nativeWorkPrefix: attached.nativeWorkPrefix,
+      additionalDirectories: attached.additionalDirectories,
+      rustSignature: attached.rustSignature,
       dead: attached.dead,
       reason: attached.reason,
       underWay: turnUnderWay(session, attached.runtimeId),

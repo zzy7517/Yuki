@@ -85,12 +85,18 @@ export class ChannelService {
     | ((
         channel: ChannelRecord,
         file: InboundFile,
+        signal: AbortSignal,
       ) => Promise<OutboundFile | undefined>)
     | undefined;
   readonly #expiry = new Map<string, NodeJS.Timeout>();
   readonly #pairings = new Map<string, NonNullable<ChannelView["pairing"]>>();
   readonly #now: () => number;
   readonly #loops = new Map<string, AbortController>();
+  // Each channel that is on has one signal for what it asks of its platform beside the read
+  // loop: a reply sent back, typing shown. It ends when the channel is stopped (the switch off,
+  // the account taken away, the host stopping), and calls off what is then on its way. An edit
+  // while the channel is on starts the loop again and leaves this alone.
+  readonly #lives = new Map<string, AbortController>();
 
   constructor(deps: {
     store: ChannelsStore;
@@ -108,6 +114,7 @@ export class ChannelService {
       | ((
           channel: ChannelRecord,
           file: InboundFile,
+          signal: AbortSignal,
         ) => Promise<OutboundFile | undefined>)
       | undefined;
   }) {
@@ -211,7 +218,7 @@ export class ChannelService {
 
   stop(): void {
     for (const id of this.#pairings.keys()) this.#forget(id);
-    for (const id of [...this.#loops.keys()]) this.#disarm(id);
+    for (const id of [...this.#lives.keys()]) this.#retire(id);
   }
 
   add(input: {
@@ -358,15 +365,17 @@ export class ChannelService {
       status: enabled ? "connecting" : "disabled",
       ...(token === undefined || token === "" ? {} : { cursor: null }),
     });
-    this.#disarm(current.id);
+    // Off: the loop with what else is on its way. On: the loop again, and what is on its way
+    // goes on.
     if (enabled) this.#arm(current.id);
+    else this.#retire(current.id);
     this.#changed();
     return this.#view(this.#require(current.id));
   }
 
   remove(channelId: string): void {
     this.#require(channelId);
-    this.#disarm(channelId);
+    this.#retire(channelId);
     this.#forget(channelId);
     this.#store.remove(channelId);
     this.#changed();
@@ -388,14 +397,21 @@ export class ChannelService {
     if (mark === undefined || root?.conversationId !== conversation.id) return;
     const channel = this.#destination(mark, conversation.id);
     if (!channel) return;
-    void this.#send(channel, mark, text, files, conversation.id).catch(
-      (error) => {
-        const said = scrub(messageOf(error), channel.token, channel.appKey);
-        this.#warn(`[channels] ${channel.id} could not answer: ${said}`);
-        this.#store.delivery(channel.id, said);
-        this.#changed();
-      },
-    );
+    void this.#send(
+      channel,
+      mark,
+      text,
+      files,
+      conversation.id,
+      this.#life(channel.id),
+    ).catch((error) => {
+      // Called off with the channel, which was stopped: the platform was not asked to the end.
+      if (isAbort(error)) return;
+      const said = scrub(messageOf(error), channel.token, channel.appKey);
+      this.#warn(`[channels] ${channel.id} could not answer: ${said}`);
+      this.#store.delivery(channel.id, said);
+      this.#changed();
+    });
   }
 
   /**
@@ -411,11 +427,14 @@ export class ChannelService {
       !has(platform.capabilities, Cap.typing)
     )
       return;
-    void platform.typing(channel, mark).catch((error: unknown) => {
-      this.#warn(
-        `[channels] ${channel.name} could not show typing: ${scrub(messageOf(error), channel.token, channel.appKey)}`,
-      );
-    });
+    void platform
+      .typing(channel, mark, this.#life(channel.id))
+      .catch((error: unknown) => {
+        if (isAbort(error)) return;
+        this.#warn(
+          `[channels] ${channel.name} could not show typing: ${scrub(messageOf(error), channel.token, channel.appKey)}`,
+        );
+      });
   }
 
   /** The turn ended. A signal that stays up until then (Slack's reaction) comes down. */
@@ -429,7 +448,7 @@ export class ChannelService {
     if (!channel) return;
     const clear = platforms[channel.platform].clearTyping;
     if (clear === undefined) return;
-    void clear(channel, mark).catch(() => undefined);
+    void clear(channel, mark, this.#life(channel.id)).catch(() => undefined);
   }
 
   #require(id: string): ChannelRecord {
@@ -452,12 +471,25 @@ export class ChannelService {
     this.#disarm(id);
     const controller = new AbortController();
     this.#loops.set(id, controller);
+    this.#lives.set(id, this.#lives.get(id) ?? new AbortController());
     void this.#loop(id, controller.signal);
   }
 
   #disarm(id: string): void {
     this.#loops.get(id)?.abort();
     this.#loops.delete(id);
+  }
+
+  /** The channel is stopped: its loop, and anything else it has on its way to the platform. */
+  #retire(id: string): void {
+    this.#disarm(id);
+    this.#lives.get(id)?.abort();
+    this.#lives.delete(id);
+  }
+
+  /** What asks the platform of a channel that is on is called off by, when it is stopped. */
+  #life(id: string): AbortSignal {
+    return this.#lives.get(id)?.signal ?? new AbortController().signal;
   }
 
   async #loop(id: string, signal: AbortSignal): Promise<void> {
@@ -609,6 +641,7 @@ export class ChannelService {
       channel,
       message.senderId,
       message.senderName,
+      signal,
     );
     const notes: string[] = [];
     const attachmentIds: string[] = [];
@@ -617,6 +650,7 @@ export class ChannelService {
       const kept = await this.#keep(
         { ...channel, conversationId: target },
         file,
+        signal,
       );
       if (kept === undefined) notes.push(fileNote(file));
       else attachmentIds.push(kept);
@@ -661,7 +695,7 @@ export class ChannelService {
       const said = `Not delivered: ${messageOf(error)} Nothing was kept: send it again once it can be taken.`;
       this.#warn(`[channels] ${channel.name}: ${said}`);
       try {
-        await this.#send(channel, mark, said, [], target);
+        await this.#send(channel, mark, said, [], target, signal);
       } catch (problem) {
         this.#warn(
           `[channels] ${channel.name} could not say that a message was not taken: ${scrub(messageOf(problem), channel.token, channel.appKey)}`,
@@ -677,13 +711,16 @@ export class ChannelService {
     channel: ChannelRecord,
     senderId: string,
     fallback: string,
+    signal: AbortSignal,
   ): Promise<string> {
     const lookup = platforms[channel.platform].senderName;
     if (lookup === undefined) return fallback;
     try {
-      const named = await lookup(channel, senderId);
+      const named = await lookup(channel, senderId, signal);
       return named === undefined || named === "" ? fallback : named;
     } catch (error) {
+      // Called off: the channel is stopping, and nothing is the matter with the platform.
+      if (isAbort(error)) return fallback;
       this.#warn(
         `[channels] ${channel.name} could not read a sender's name: ${scrub(messageOf(error), channel.token, channel.appKey)}`,
       );
@@ -695,6 +732,7 @@ export class ChannelService {
   async #keep(
     channel: ChannelRecord,
     file: InboundFile,
+    signal: AbortSignal,
   ): Promise<string | undefined> {
     if (this.#files === undefined) return undefined;
     if (file.size !== undefined && file.size > MAX_ATTACHMENT_BYTES)
@@ -703,8 +741,9 @@ export class ChannelService {
     if (pull === undefined) return undefined;
     let got: OutboundFile | undefined;
     try {
-      got = await pull(channel, file);
+      got = await pull(channel, file, signal);
     } catch (error) {
+      if (isAbort(error)) return undefined;
       this.#warn(
         `[channels] ${channel.name} could not fetch a file: ${scrub(messageOf(error), channel.token, channel.appKey)}`,
       );
@@ -733,6 +772,7 @@ export class ChannelService {
     text: string,
     files: readonly { id: string; name: string }[],
     conversationId: string,
+    signal: AbortSignal,
   ): Promise<void> {
     if (channel.agentId && channel.status !== "connected")
       throw new Error("Account disconnected before delivery");
@@ -781,7 +821,7 @@ export class ChannelService {
       return;
     if (current.agentId && current.status !== "connected")
       throw new Error("Account disconnected before delivery");
-    await this.#sendBack(channel, outbound);
+    await this.#sendBack(channel, outbound, signal);
     this.#store.delivery(
       channel.id,
       files.length === outboundFiles.length
@@ -838,8 +878,12 @@ function openOf(
   return platforms[channel.platform].open(channel, signal);
 }
 
-function sendOf(channel: ChannelRecord, outbound: Outbound): Promise<void> {
-  return platforms[channel.platform].send(channel, outbound);
+function sendOf(
+  channel: ChannelRecord,
+  outbound: Outbound,
+  signal: AbortSignal,
+): Promise<void> {
+  return platforms[channel.platform].send(channel, outbound, signal);
 }
 
 function clientId(channelId: string, messageId: string): string {

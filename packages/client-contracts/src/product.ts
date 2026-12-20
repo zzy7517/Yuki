@@ -1260,6 +1260,8 @@ export interface UpgradeStatusView {
  * Why this checkout cannot be updated from the page. `dev` (the host runs under `pnpm dev`,
  * which restarts it on every change) and `no-supervisor` (started without `pnpm start`) can
  * still be checked: nothing else stops the update but the restart there is the person's.
+ * `status-unreadable` (the host's update status file is there and cannot be read, so whether an
+ * update is already going on is not known) lasts only until that file is seen to.
  */
 export type UpgradeBlock =
   | "no-git"
@@ -1268,7 +1270,8 @@ export type UpgradeBlock =
   | "dirty"
   | "ahead"
   | "dev"
-  | "no-supervisor";
+  | "no-supervisor"
+  | "status-unreadable";
 
 /**
  * How the remote program on an SSH host stands against the build the checkout has now. It follows

@@ -232,6 +232,49 @@ it("keeps a rebased copy on a diverged target unverified", async () => {
   });
 });
 
+it("says of branches that merged each other's older tips that no one base is had, and compares nothing", async () => {
+  // Each side merged the other before the other's merge existed: two common ancestors, neither
+  // an ancestor of the other. A legal history, and not one anything went wrong in.
+  commit(work, "a", "on topic");
+  commit(web, "other", "on main");
+  const onMain = git(web, "rev-parse", "HEAD");
+  git(web, "merge", "-q", "--no-edit", "topic");
+  git(work, "merge", "-q", "--no-edit", onMain);
+  expect(
+    git(web, "merge-base", "--all", "main", "topic").split("\n"),
+  ).toHaveLength(2);
+  const said: string[] = [];
+  const crossed = await compareCheckout(
+    {
+      path: work,
+      local: true,
+      base: null,
+      warn: (message: string) => said.push(message),
+      machine: { git: gitHere("git").ask } as Machine,
+    },
+    "topic",
+    undefined,
+    true,
+  );
+  // Not compared, and said why apart from a failure: nothing failed, and a retry changes nothing.
+  expect(crossed).toMatchObject({
+    state: "error",
+    cause: "crossed",
+    freshness: "fetched",
+    target: "origin/main",
+  });
+  expect(crossed.committed).toBeUndefined();
+  expect(said).toEqual([]);
+  // Once one branch has the other's merge, there is one base again, and it is compared.
+  git(work, "merge", "-q", "--no-edit", "main");
+  const after = await status(true);
+  expect(after).toMatchObject({
+    state: "ahead",
+    committed: { changes: [] },
+  });
+  expect(after.cause).toBeUndefined();
+});
+
 it("says in the log why the branches could not be compared", async () => {
   const said: string[] = [];
   const where = {

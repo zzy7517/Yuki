@@ -94,7 +94,10 @@ export interface TaskWorkspaceDeps {
   /** This host's own machine: whose files are read from the disk as they are. */
   primaryId: string;
   warn: (message: string) => void;
-  /** This machine's own read of a file, as bytes; null where there is none. A test hands in its own. */
+  /**
+   * This machine's own read of a file, as bytes; null where there is none, and the system's error
+   * thrown where there may be one and it could not be read. A test hands in its own.
+   */
   read?: (path: string) => Promise<Buffer | null>;
 }
 

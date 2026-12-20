@@ -279,6 +279,14 @@ export const tasksMessages = {
     "Task #{{number}} added to Backlog",
     "已放入积压 #{{number}}",
   ],
+  taskPictureNotSent: [
+    "1 picture didn't upload. Add it again from the task",
+    "1 张图片没传上，可以打开任务重新添加",
+  ],
+  taskPicturesNotSent: [
+    "{{count}} pictures didn't upload. Add them again from the task",
+    "{{count}} 张图片没传上，可以打开任务重新添加",
+  ],
   draftConfirmFailed: [
     "Could not create the task: {{reason}}",
     "没能创建任务：{{reason}}",

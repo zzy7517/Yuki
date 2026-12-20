@@ -53,12 +53,12 @@ import {
   takeAwayWorktree,
 } from "@yuki/reposcan";
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
 import { promisify } from "node:util";
 import { type Agents, scopedModel } from "../agents";
 import { onThisHost } from "../agent-files";
+import { attachmentBytes } from "../attachments";
 import type { Attachments } from "../attachments";
 import type { Engine } from "../conversations/engine";
 import { TaskChats } from "./chats";
@@ -160,17 +160,28 @@ const GIT = "git";
 
 /**
  * Whether a directory is inside a git work tree. A directory that is not there, or cannot be
- * entered, is not in one (eta's shell says the same when its `cd` fails). A machine that cannot
- * be asked (no git, no answer in time) says so; a git that says no is a directory that is not in
- * one. Git is asked in the environment every git here is given (`@yuki/reposcan`'s `gitEnv`),
- * for the host's own may name another repository (`GIT_DIR`), which every directory would then
- * seem to be in.
+ * entered, is not in one (eta's shell says the same when its `cd` fails). Anything else the
+ * machine says of the path (a disk that cannot be read, a mount that does not answer) says
+ * nothing either way, and is said as a machine that cannot be asked is: a task made there works
+ * in a worktree, and a run says what is wrong, never in the directory itself on not knowing. A
+ * machine that cannot be asked (no git, no answer in time) says so; a git that says no is a
+ * directory that is not in one. Git is asked in the environment every git here is given
+ * (`@yuki/reposcan`'s `gitEnv`), for the host's own may name another repository (`GIT_DIR`),
+ * which every directory would then seem to be in.
  */
 async function isRepository(path: string, git = GIT): Promise<boolean> {
   try {
     await access(path, constants.X_OK);
-  } catch {
-    return false;
+  } catch (error) {
+    const code = (error as { code?: unknown }).code;
+    if (
+      code === "ENOENT" ||
+      code === "ENOTDIR" ||
+      code === "EACCES" ||
+      code === "EPERM"
+    )
+      return false;
+    throw new Error("the machine did not answer", { cause: error });
   }
   try {
     await run(git, ["rev-parse", "--is-inside-work-tree"], {
@@ -464,7 +475,7 @@ export class Tasks {
     const git = deps.git ?? GIT;
     this.#isRepository =
       deps.isRepository ?? ((path) => isRepository(path, git));
-    const tasks = new TaskStore(deps.store);
+    const tasks = new TaskStore(deps.store, deps.warn);
     const runs = new TaskRunStore(deps.store);
     this.#runs = runs;
     this.#chats = new TaskChats(
@@ -1948,7 +1959,7 @@ export class Tasks {
             throw new Refusal("not_found", "there is no such file");
           return {
             contentType: file.attachment.contentType,
-            data: (await readFile(file.path)).toString("base64"),
+            data: (await attachmentBytes(file.path)).toString("base64"),
           };
         },
         { unordered: true },

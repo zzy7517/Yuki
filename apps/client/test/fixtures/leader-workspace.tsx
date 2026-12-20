@@ -87,7 +87,7 @@ const agents: AgentView[] = [
     "Ada",
     address.includes("runtime-ada") ? { runtimeOnly: true, model: null } : {},
   ),
-  agent("ben", "Ben"),
+  agent("ben", "Ben", panel ? { runtime: "claude" } : {}),
   ...(address.includes("runtime-mode")
     ? [
         agent("internal", "Auto only", { runtimeOnly: true, model: null }),
@@ -530,7 +530,7 @@ const task = (
     projectId,
     runStatus: null,
     comments: 0,
-    createdAt: now - 3000,
+    createdAt: now - (panel ? 8 * 86_400_000 : 3000),
     updatedAt: now - 3000,
   }) as unknown as BoardTaskView;
 const tasks: BoardTaskView[] = [
@@ -539,6 +539,8 @@ const tasks: BoardTaskView[] = [
         {
           ...task("finished", 490, "Update dependencies", "free-ada", "site"),
           status: "done" as const,
+          assigneeAgentId: "runtime:codex",
+          lastActivityAt: now - 4 * 86_400_000,
         },
         {
           ...task("manual", 489, "Manual task", "free-ada", "site"),
@@ -551,12 +553,40 @@ const tasks: BoardTaskView[] = [
         {
           ...task("deploy", 487, "Prepare release notes", "free-ada", "site"),
           assigneeAgentId: "ben",
+          runStatus: "running" as const,
+          runStartedAt: now - 6 * 60_000,
         },
         {
           ...task("schema", 486, "Review API schema", "elsewhere", "api"),
           originConversationId: "free-ada",
+          assigneeAgentId: leaderSync ? grokLead : "ada",
+          lastActivityAt: now - 2 * 3_600_000,
           createdBy: { kind: "agent" as const, agentId: "previous" },
           status: "in_review" as const,
+        },
+      ]
+    : []),
+  ...(panel && leaderSync
+    ? [
+        {
+          ...task("missing", 479, "Check the build", "free-ada", "site"),
+          assigneeAgentId: "deleted",
+          modelOverride: "codex:fast",
+        },
+        {
+          ...task("unknown", 478, "Check the logs", "free-ada", "site"),
+          assigneeAgentId: "runtime:acp.gemini",
+        },
+        {
+          ...task(
+            "long",
+            477,
+            "Verify the release on every supported platform before publishing the new version",
+            "free-ada",
+            "site",
+          ),
+          assigneeAgentId: "runtime:cursor",
+          updatedAt: now - 53 * 60_000,
         },
       ]
     : []),
@@ -859,6 +889,10 @@ function Fixture(props: { skin: PaletteId }) {
           : tasks,
   );
   let quota = withUsage ? allowances(primary, false, false) : undefined;
+  // `quota-unread`: Magpie's saved cards are there on the machine and could not be read, and
+  // whether Magpie is there was never found out.
+  if (quota && address.includes("quota-unread"))
+    quota = { ...quota, magpieDetected: false, magpieUnread: true };
   const sync = () =>
     host.state.update((state) => ({
       ...state,
@@ -914,6 +948,8 @@ function Fixture(props: { skin: PaletteId }) {
                   ...task("old", 411, "Past release", "free-ada", "site"),
                   status: "done",
                   archivedAt: now,
+                  assigneeAgentId: "ben",
+                  lastActivityAt: now - 7 * 86_400_000,
                 },
               ]
             : [],
@@ -1548,11 +1584,34 @@ function Fixture(props: { skin: PaletteId }) {
       <If when={!withUsage}>
         <If when={panel}>
           <Button
+            label="Reassign release"
+            onPress={() => {
+              work.update((all) =>
+                all.map((t) =>
+                  t.id === "deploy"
+                    ? {
+                        ...t,
+                        assigneeAgentId: "runtime:cursor",
+                        runStatus: null,
+                      }
+                    : t,
+                ),
+              );
+              sync();
+            }}
+          />
+          <Button
             label="Complete release"
             onPress={() => {
               work.update((all) =>
                 all.map((t) =>
-                  t.id === "deploy" ? { ...t, status: "done" as const } : t,
+                  t.id === "deploy"
+                    ? {
+                        ...t,
+                        status: "done" as const,
+                        runStatus: "completed" as const,
+                      }
+                    : t,
                 ),
               );
               sync();
@@ -1631,7 +1690,7 @@ function Fixture(props: { skin: PaletteId }) {
   // The skin storage names (`eta.appearance.palette`), as the app wears it. The default is what
   // the app reads without a provider of its own. The tree is made where it is put: a provider is
   // found through the place its children were made in.
-  return skin() === "default" && !withUsage ? (
+  return skin() === "default" && !withUsage && !panel ? (
     tree()
   ) : (
     <Palette.Provider value={() => palette(colorScheme(), skin())}>

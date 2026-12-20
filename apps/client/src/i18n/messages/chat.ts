@@ -353,6 +353,10 @@ export const chatMessages = {
   captainReviewTitle: ["Captain review", "Captain 巡检"],
   captainObservations: ["{{count}} observation(s)", "{{count}} 项观察"],
   reviewRawDetails: ["Raw details", "原始详情"],
+  piNoAnswer: [
+    "Pi still gave no final answer after one follow-up. Check the work already done before switching models.",
+    "已追问一次，Pi 仍未给出最终答复。请先检查已有改动，再换个模型继续。",
+  ],
   replyFailed: ["Reply failed.", "回复失败。"],
   replyRestart: [
     "The host restarted before this reply was finished.",

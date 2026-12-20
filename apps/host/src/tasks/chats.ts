@@ -311,6 +311,9 @@ export class TaskChats {
             data: {
               taskRunId: event.runId,
               taskRole: "executor",
+              ...(event.data.code === "pi_no_answer"
+                ? { code: event.data.code }
+                : {}),
               ...(last?.data.inputIds ? { inputIds: last.data.inputIds } : {}),
             },
           });

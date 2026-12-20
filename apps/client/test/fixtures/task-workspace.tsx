@@ -699,6 +699,22 @@ function Fixture(props: {
       } satisfies WorkspaceStatusView;
     }
     if (action === "status") {
+      // Branches that merged each other's older tips: more than one common ancestor, so nothing
+      // is compared. The second is a state a newer host knows and this client does not.
+      if (scenario === "crossed" || scenario === "newer-state") {
+        const crossed = scenario === "crossed";
+        return {
+          ...status,
+          comparison: {
+            target: "origin/topic",
+            custom: true,
+            branches: ["origin/topic"],
+            state: crossed ? "error" : ("newer" as never),
+            ...(crossed ? { cause: "crossed" as const } : {}),
+            freshness: "cached",
+          },
+        } satisfies WorkspaceStatusView;
+      }
       if (scenario === "squash" || scenario === "missing") {
         const missing = scenario === "missing";
         return {

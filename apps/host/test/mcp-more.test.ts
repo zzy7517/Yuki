@@ -551,6 +551,43 @@ describe("the servers the runtimes have of their own", () => {
     expect(readFileSync(codex, "utf8")).toBe(codexText);
   });
 
+  it("says which of their files are there and could not be read to the end, with what was read of the others", async () => {
+    const home = mkdtempSync(join(tmpdir(), "yuki-mcp-home-"));
+    folders.push(home);
+    mkdirSync(join(home, ".codex"));
+    const codex = join(home, ".codex", "config.toml");
+    // Cut off in its second server: the first is listed, the half of the second is not.
+    writeFileSync(
+      codex,
+      [
+        "[mcp_servers.whole]",
+        'command = "uvx"',
+        "",
+        "[mcp_servers.cut]",
+        'command = "npx"',
+        'args = ["unterminated',
+      ].join("\n"),
+    );
+    const wire = createWire();
+    const mcp = await startMcp({
+      store: database(),
+      wire,
+      spawn: scripted().spawn,
+      clock: new ManualClock(),
+      home,
+      env: {},
+    });
+    running.push(mcp);
+    const answer = await call<{
+      servers: McpFoundLike[];
+      unread: { runtime: string; file: string }[];
+    }>(wire, "found", {});
+    expect(answer.servers.map((one) => [one.name, one.command])).toEqual([
+      ["whole", "uvx"],
+    ]);
+    expect(answer.unread).toEqual([{ runtime: "codex", file: codex }]);
+  });
+
   it("does not say an agent on another machine has what was found on this one, and ticks it when that is brought in", async () => {
     const home = mkdtempSync(join(tmpdir(), "yuki-mcp-home-"));
     folders.push(home);

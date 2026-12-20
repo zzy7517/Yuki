@@ -20,6 +20,10 @@
  * - A failed ask keeps the pools of the last one, and says why it did not move (`SubscriptionReading`
  *   in the contract): a bar does not empty for a transient failure, and `sampledAt` says how old it
  *   is. A source that has nothing to read (`unavailable`) keeps nothing.
+ * - Magpie's saved cards, asked the same way: a reading of them that fails is not kept. What was
+ *   read before stands where it is, and the next refresh asks again. When the machine says the cards
+ *   are there and could not be read, that is said (`magpieUnread`); a machine that cannot be asked
+ *   at all says nothing, for it was not asked.
  */
 import {
   isSubscriptionSource,
@@ -32,7 +36,7 @@ import {
   type SubscriptionReading,
   type SubscriptionSource,
 } from "@eta/client-contracts";
-import type { AccountRead, MagpieCards } from "@yuki/runtimes";
+import type { AccountRead, MagpieCards, MagpieUnread } from "@yuki/runtimes";
 import type { Wire } from "../pipe/wire-service";
 import { op, publish, Refusal } from "../wire";
 import { subscriptionReadingOf } from "./reading";
@@ -60,7 +64,10 @@ export interface SubscriptionRoute {
   magpie?: {
     enabled: (id: string) => boolean;
     set: (id: string, on: boolean) => void;
-    read: (id: string, on: boolean) => Promise<MagpieCards | null>;
+    read: (
+      id: string,
+      on: boolean,
+    ) => Promise<MagpieCards | MagpieUnread | null>;
   };
   /** One source of one machine, asked where its sign-in is. Throws `SourceFailure` to say why. */
   read: (
@@ -91,7 +98,14 @@ export class SubscriptionUsage {
   // Reading the shared file for one source must not publish changes to the others.
   readonly #shownCards = new Map<string, SubscriptionReading>();
   readonly #accountChangedAt = new Map<string, number>();
-  readonly #loading = new Map<string, Promise<MagpieCards | null>>();
+  readonly #loading = new Map<
+    string,
+    Promise<{ answer: MagpieCards | MagpieUnread | null | undefined }>
+  >();
+  // Machines that said their saved cards are there and could not be read, the last time they
+  // were asked (`magpieUnread`). A reading that failed is not kept in `#cards`, so the next
+  // refresh asks again.
+  readonly #unread = new Set<string>();
   readonly #kept = new Map<string, Kept>();
   readonly #flights = new Map<string, Promise<SubscriptionReading>>();
 
@@ -112,6 +126,7 @@ export class SubscriptionUsage {
     return this.#route.machines().map((machineId) => ({
       machineId,
       magpieDetected: this.#cards.get(machineId)?.detected ?? false,
+      ...(this.#unread.has(machineId) ? { magpieUnread: true as const } : {}),
       useMagpie: this.#route.magpie?.enabled(machineId) ?? false,
       readings: SUBSCRIPTION_SOURCES.map(
         (source) =>
@@ -167,11 +182,25 @@ export class SubscriptionUsage {
     const enabled = magpie.enabled(id);
     const pending =
       this.#loading.get(id) ??
-      within(magpie.read(id, enabled), 3000).catch(() => null);
+      within(magpie.read(id, enabled), 3000).then(
+        (answer) => ({ answer }),
+        // The machine could not be asked (not connected, or it did not answer in time): that is
+        // not its saying the cards could not be read.
+        (): { answer: undefined } => ({ answer: undefined }),
+      );
     this.#loading.set(id, pending);
-    const cards = await pending;
+    const { answer } = await pending;
     if (this.#loading.get(id) !== pending) return;
     this.#loading.delete(id);
+    // Not read this time, either way: what was read before stands where it is, and nothing of
+    // this is kept, so the next refresh asks again.
+    if (answer === undefined) return;
+    if (answer !== null && "unread" in answer) {
+      this.#unread.add(id);
+      return;
+    }
+    this.#unread.delete(id);
+    const cards = answer;
     const readings: Partial<Record<SubscriptionSource, SubscriptionReading>> =
       {};
     for (const source of SUBSCRIPTION_SOURCES) {

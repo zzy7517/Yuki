@@ -116,6 +116,19 @@ const views: Record<string, UpgradeCheckView> = {
       "the checkout has changes not committed (src/a.ts, src/b.ts): commit or stash them first",
     dirty: ["src/a.ts", "src/b.ts"],
   },
+  // Behind its upstream and free to be updated, for all that the host cannot say whether an
+  // update is already going on: nothing is started over what may be one.
+  "status-unreadable": {
+    ...upToDate,
+    target: second,
+    targetAt: "2026-12-18T09:30:00+08:00",
+    behind: 1,
+    commits: commits.slice(2),
+    available: true,
+    blocked: "status-unreadable",
+    reason:
+      "whether an update is under way cannot be read from this host's status file (upgrade-status.json in its data directory), so another is not started: if no update is going on, take that file away and check again",
+  },
 };
 
 void Promise.all(

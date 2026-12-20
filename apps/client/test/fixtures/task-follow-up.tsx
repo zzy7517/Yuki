@@ -66,6 +66,23 @@ function Fixture() {
   host.address.set({ origin: "http://example.invalid" });
   const cache = createChatCache(host.address()!);
   const deferred = url.includes("deferred");
+  const pi = url.includes("pi-notes");
+  if (url.includes("pi-no-answer")) {
+    rows[1]!.status = "failed";
+    rows[1]!.text = "Pi returned no answer after one follow-up.";
+    rows[1]!.data = {
+      taskRunId: "run2",
+      code: "pi_no_answer",
+      taskRole: "executor",
+    };
+  }
+  if (pi)
+    rows[1]!.data.process = [
+      { type: "text", text: "Checking the configuration." },
+      { type: "tool", id: "call" },
+      { type: "text", text: "The check ran." },
+      { type: "thinking", text: "Private task detail." },
+    ];
   const requests = signal(0);
   const offline = url.includes("offline");
   const saved = signal(false);
@@ -92,7 +109,14 @@ function Fixture() {
         data: {
           ...rows[1]!.data,
           processDeferred: true,
-          process: [{ type: "tool", id: "call" }],
+          process: pi
+            ? [
+                { type: "text", text: "Checking the configuration." },
+                { type: "tool", id: "call" },
+                { type: "text", text: "The check ran." },
+                { type: "thinking", text: "" },
+              ]
+            : [{ type: "tool", id: "call" }],
         },
       };
     if (working)
@@ -110,7 +134,9 @@ function Fixture() {
         agents: {
           version: 1,
           revisions: {},
-          sections: { list: [{ id: "ada", name: "Ada" }] },
+          sections: {
+            list: [{ id: "ada", name: "Ada", runtime: pi ? "pi" : "claude" }],
+          },
         },
         ...(url.includes("subagents")
           ? {

@@ -163,6 +163,24 @@ const states = {
   error: "workspaceCompareError",
 } as const;
 
+/** What the comparison says of itself, in the page's words. */
+function comparisonWord(
+  info: WorkspaceComparison,
+): Parameters<typeof uiText>[0] {
+  // Nothing failed: the branches merged each other's older tips, so there is no one base.
+  if (info.state === "error" && info.cause === "crossed")
+    return "workspaceCrossed";
+  // A state a newer host knows and this one does not is said as unavailable: a word that is
+  // not there would take the whole panel with it.
+  return (
+    (
+      states as Partial<
+        Record<WorkspaceComparison["state"], Parameters<typeof uiText>[0]>
+      >
+    )[info.state] ?? "workspaceCompareError"
+  );
+}
+
 type Section = ReturnType<WorkspaceState["sections"]>[number];
 
 function Baseline(props: {
@@ -245,7 +263,7 @@ function Baseline(props: {
                 : "warning"
           }
         >
-          {uiText(states[info.state])}
+          {uiText(comparisonWord(info))}
         </Label>
       </If>
     </View>

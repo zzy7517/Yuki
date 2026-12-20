@@ -2,8 +2,10 @@
  * Ported from eta (`apps/eta/src/tasks/store.ts`), 0xfe-project/eta at the commit in VENDORED.md,
  * under the MIT license. Changed: the rows are read and written through this host's `Store`
  * (`store.ts`), not bun:sqlite; Captain's two columns are gone; the executor's newest run is read
- * with the task (`SELECT_TASK`) as in eta, from this host's `task_run` (`runs.ts`); and what only a
- * conversation's task card reads (`lastComment`) and writes (`annotate`) is left out with the cards.
+ * with the task (`SELECT_TASK`) as in eta, from this host's `task_run` (`runs.ts`); what only a
+ * conversation's task card reads (`lastComment`) and writes (`annotate`) is left out with the
+ * cards; and a column that was written as JSON and does not read back is shown as empty, with a
+ * line in the log (`warn`).
  */
 import type {
   AttachmentView,
@@ -171,25 +173,44 @@ interface ActivityRow extends Row {
   created_at: number;
 }
 
-/** The files a description carries, as the column keeps them. */
-function attachmentsOf(raw: string | null | undefined): AttachmentView[] {
+/**
+ * The files a description carries, as the column keeps them. A column that holds what it should
+ * not is shown as none of them (nothing else can be drawn), and said so through `unreadable`.
+ */
+function attachmentsOf(
+  raw: string | null | undefined,
+  unreadable: (how: string) => void = () => undefined,
+): AttachmentView[] {
   if (raw === null || raw === undefined || raw === "") return [];
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (file): file is AttachmentView =>
-        !!file &&
-        typeof file === "object" &&
-        typeof (file as AttachmentView).id === "string" &&
-        typeof (file as AttachmentView).name === "string" &&
-        typeof (file as AttachmentView).contentType === "string" &&
-        typeof (file as AttachmentView).size === "number",
-    );
+    parsed = JSON.parse(raw) as unknown;
   } catch {
+    unreadable("not JSON");
     return [];
   }
+  if (!Array.isArray(parsed)) {
+    unreadable("not a list");
+    return [];
+  }
+  const files = parsed.filter(
+    (file): file is AttachmentView =>
+      !!file &&
+      typeof file === "object" &&
+      typeof (file as AttachmentView).id === "string" &&
+      typeof (file as AttachmentView).name === "string" &&
+      typeof (file as AttachmentView).contentType === "string" &&
+      typeof (file as AttachmentView).size === "number",
+  );
+  if (files.length !== parsed.length)
+    unreadable(
+      `${parsed.length - files.length} of ${parsed.length} entries are not whole files`,
+    );
+  return files;
 }
+
+/** Said where a row's own column holds what it should not. */
+type Unreadable = (what: string) => void;
 
 const sameAttachments = (
   left: readonly AttachmentView[],
@@ -201,12 +222,15 @@ const sameAttachments = (
 const recordOf = (
   row: TaskRow,
   workspaces: readonly TaskWorkspaceRecord[],
+  unreadable: Unreadable = () => undefined,
 ): TaskRecord => ({
   id: row.id,
   number: row.number,
   title: row.title,
   description: row.description,
-  descriptionAttachments: attachmentsOf(row.description_attachments),
+  descriptionAttachments: attachmentsOf(row.description_attachments, (how) =>
+    unreadable(`the files of task ${row.id}'s description (${how})`),
+  ),
   status: row.status as BoardTaskStatus,
   projectId: row.project_id,
   // A task with a project always has a row for it, written with the task; one that predates them
@@ -255,7 +279,12 @@ const recordOf = (
   archivedBy: row.archived_by,
 });
 
-const activityOf = (row: ActivityRow): TaskActivityView => {
+const activityOf = (
+  row: ActivityRow,
+  unreadable: Unreadable = () => undefined,
+): TaskActivityView => {
+  const theEntry = (how: string): string =>
+    `the data of entry ${row.id} of task ${row.task_id} (${how})`;
   let data: Record<string, unknown> = {};
   try {
     const parsed: unknown = JSON.parse(row.data);
@@ -265,9 +294,10 @@ const activityOf = (row: ActivityRow): TaskActivityView => {
       !Array.isArray(parsed)
     ) {
       data = parsed as Record<string, unknown>;
-    }
+    } else unreadable(theEntry("not an object"));
   } catch {
-    // A column that holds JSON can hold anything; a bad one degrades to empty.
+    // A column that holds JSON can hold anything; a bad one degrades to empty, and is said so.
+    unreadable(theEntry("not JSON"));
   }
   return {
     id: row.id,
@@ -313,9 +343,25 @@ const RUN_ENDS: readonly TaskActivityKind[] = [
 
 export class TaskStore {
   readonly #store: Store;
+  readonly #warn: (line: string) => void;
+  // What was said already of a column that holds what it should not: a task's own, or an entry's.
+  // Once each for as long as this store lives, for the board's lists are read on every look.
+  readonly #said = new Set<string>();
 
-  constructor(store: Store) {
+  constructor(store: Store, warn: (line: string) => void = () => undefined) {
     this.#store = store;
+    this.#warn = warn;
+  }
+
+  /** To hand wherever a row is read: says of that row's own column, once, what it could not be read as. */
+  #unreadableOf(key: string): Unreadable {
+    return (what) => {
+      if (this.#said.has(key)) return;
+      this.#said.add(key);
+      this.#warn(
+        `[tasks] ${what} could not be read as it was written, and is shown as empty`,
+      );
+    };
   }
 
   /**
@@ -377,7 +423,7 @@ export class TaskStore {
   get(id: string): TaskRecord | undefined {
     const row = this.#store.get<TaskRow>(`${SELECT_TASK} WHERE t.id = ?`, id);
     if (row === undefined) return undefined;
-    return recordOf(row, this.#workspacesOf(id));
+    return recordOf(row, this.#workspacesOf(id), this.#unreadableOf(row.id));
   }
 
   /** A task by id or by number: the board says `12`, the wire says an id, and both are one task. */
@@ -390,7 +436,11 @@ export class TaskStore {
       Number(idOrNumber.replace("#", "")),
     );
     if (row === undefined) return undefined;
-    return recordOf(row, this.#workspacesOf(row.id));
+    return recordOf(
+      row,
+      this.#workspacesOf(row.id),
+      this.#unreadableOf(row.id),
+    );
   }
 
   /** The board: the task touched last first. */
@@ -400,7 +450,9 @@ export class TaskStore {
     const workspaces = this.#workspacesByTask();
     return this.#store
       .all<TaskRow>(`${SELECT_TASK} ORDER BY t.updated_at DESC, t.number DESC`)
-      .map((row) => recordOf(row, workspaces.get(row.id) ?? []));
+      .map((row) =>
+        recordOf(row, workspaces.get(row.id) ?? [], this.#unreadableOf(row.id)),
+      );
   }
 
   /** Every task's workspaces, in their order, from one read. */
@@ -672,7 +724,9 @@ export class TaskStore {
         `${SELECT_TASK} WHERE (t.status IN ('done', 'cancelled') OR t.archived_at IS NOT NULL)
            AND EXISTS (SELECT 1 FROM task_workspace w WHERE w.task_id = t.id AND w.path IS NOT NULL)`,
       )
-      .map((row) => recordOf(row, workspaces.get(row.id) ?? []));
+      .map((row) =>
+        recordOf(row, workspaces.get(row.id) ?? [], this.#unreadableOf(row.id)),
+      );
   }
 
   /** The newest `status` entry of a task: who moved it last, and why. */
@@ -682,7 +736,9 @@ export class TaskStore {
         ORDER BY rowid DESC LIMIT 1`,
       taskId,
     );
-    return row === undefined ? undefined : activityOf(row);
+    return row === undefined
+      ? undefined
+      : activityOf(row, this.#unreadableOf(row.id));
   }
 
   /** A delegating task keeps its own status even when the host restarts. */
@@ -808,7 +864,7 @@ export class TaskStore {
          WHERE a.task_id = ? ORDER BY a.rowid`,
         taskId,
       )
-      .map(activityOf);
+      .map((row) => activityOf(row, this.#unreadableOf(row.id)));
   }
 
   #log(

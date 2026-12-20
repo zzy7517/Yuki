@@ -38,6 +38,8 @@
 
 换密钥时，[LeaderMemory.configure](../../apps/host/src/memory/index.ts) 先写入未使用的文件，再在同一笔 SQLite 事务中切换文件、更新配置和清空旧队列。重启只使用已提交的文件名，旧版配置沿用 `everos.key`。事务失败后，旧队列仍使用旧密钥。
 
+密钥文件在、却读不出来（权限不够、磁盘出错）时不算没配：开关和「已配置」保持原样，日志记一行，整理显示失败并照常退避重试，记忆面板读不出来，此时再打开开关会提示 `The service key could not be read`。每次用到密钥都重新读文件，能读了就接着用，不需要重启。读不出来期间文件被删掉，按没给密钥处理。只有文件不存在才算没给密钥。
+
 ## 验证
 
 - `pnpm exec vitest run apps/host/test/leader-memory.test.ts`

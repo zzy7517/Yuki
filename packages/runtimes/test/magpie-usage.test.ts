@@ -1,5 +1,14 @@
-import { describe, it, expect } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, it, expect } from "vitest";
 import { magpieCards, projectMagpie } from "../src/magpie-usage";
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0))
+    rmSync(dir, { recursive: true, force: true });
+});
 
 const now = Date.parse("2026-12-18T06:00:00Z");
 function card(provider: string, windows: unknown[]) {
@@ -63,5 +72,34 @@ describe("saved Magpie allowances", () => {
     expect(
       await magpieCards(true, { HOME: "/nonexistent", PATH: "" }),
     ).toBeNull();
+  });
+  it("answers that the cards could not be read when their file is there and cannot be, which is not that there are none", async () => {
+    const config = mkdtempSync(join(tmpdir(), "magpie-"));
+    dirs.push(config);
+    const file = join(config, "magpie", "quotas.json");
+    mkdirSync(join(config, "magpie"));
+    const env = { XDG_CONFIG_HOME: config, PATH: "" };
+    // Cut short while it was being saved.
+    writeFileSync(file, '{"a": {"quota": {"provider": "claude"');
+    expect(await magpieCards(true, env)).toEqual({ unread: true });
+    // More than will be read.
+    writeFileSync(file, " ".repeat(4 * 1024 * 1024 + 1));
+    expect(await magpieCards(true, env)).toEqual({ unread: true });
+    // Not asked for, the switch being off: nothing is read, and nothing is said to be unreadable.
+    writeFileSync(file, "not json");
+    expect(await magpieCards(false, env)).toEqual({});
+    // Read as it should be: what is saved (saved just now, for a card only stands five minutes).
+    writeFileSync(
+      file,
+      JSON.stringify({
+        a: {
+          ...card("claude", [{ name: "7 days", used: 12 }]),
+          at: new Date().toISOString(),
+        },
+      }),
+    );
+    expect(await magpieCards(true, env)).toMatchObject({
+      claude: { windows: [{ usedRatio: 0.12 }] },
+    });
   });
 });

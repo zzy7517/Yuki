@@ -34,6 +34,7 @@ const DOWNLOAD = "https://api.dingtalk.com/v1.0/robot/messageFiles/download";
 export async function sendDingtalk(
   _channel: ChannelRecord,
   outbound: Outbound,
+  signal: AbortSignal,
 ): Promise<void> {
   if (!outbound.replyTo.startsWith("https://"))
     throw new ChannelError("DingTalk did not give an address to answer at");
@@ -50,6 +51,7 @@ export async function sendDingtalk(
             text: piece.body,
           },
         }),
+        signal,
       },
       "",
     );
@@ -68,9 +70,10 @@ export async function sendDingtalk(
 export async function pullDingtalk(
   channel: ChannelRecord,
   file: InboundFile,
+  signal: AbortSignal,
 ): Promise<OutboundFile | undefined> {
   try {
-    const token = await accessToken(channel);
+    const token = await accessToken(channel, signal);
     if (token === undefined) return undefined;
     const [code, robot] = file.ref.split("\n");
     const robotCode = robot || channel.appKey;
@@ -90,13 +93,14 @@ export async function pullDingtalk(
           "x-acs-dingtalk-access-token": token,
         },
         body: JSON.stringify({ downloadCode: code, robotCode }),
+        signal,
       },
       channel.token,
     );
     const url = (opened as { downloadUrl?: unknown }).downloadUrl;
     if (typeof url !== "string" || !url.startsWith("https://"))
       return undefined;
-    const bytes = await platformBytes(url, {}, MAX_ATTACHMENT_BYTES);
+    const bytes = await platformBytes(url, { signal }, MAX_ATTACHMENT_BYTES);
     if (bytes === undefined) return undefined;
     return {
       name: file.name,
@@ -112,6 +116,7 @@ const tokens = new Map<string, { token: string; until: number }>();
 
 async function accessToken(
   channel: ChannelRecord,
+  signal: AbortSignal,
 ): Promise<string | undefined> {
   const key = channel.appKey;
   if (key === null || key === "") return undefined;
@@ -123,6 +128,7 @@ async function accessToken(
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ appKey: key, appSecret: channel.token }),
+      signal,
     },
     channel.token,
   );

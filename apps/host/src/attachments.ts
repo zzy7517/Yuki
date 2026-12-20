@@ -94,6 +94,32 @@ const NO_IMAGES = "this runtime takes no images";
 const ONLY_FIRST = `only the first ${MAX_IMAGES} images were sent`;
 const NOT_IN_SESSION = "not available in this session";
 const DELETED = "deleted";
+const UNREADABLE = "on disk but could not be read";
+
+/** Whether nothing is at a path: no file there, or no directory on the way to it. */
+const noneThere = (error: unknown): boolean => {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+};
+
+/**
+ * Why a file's bytes could not be read, as a refusal: there is no such file, or the file is
+ * there and could not be read. The second is not said as the first, for "no such file" has a
+ * reader take the file for deleted and ask for it again.
+ */
+const whyNotRead = (error: unknown): Refusal =>
+  noneThere(error)
+    ? new Refusal("not_found", "there is no such file")
+    : new Refusal("unreadable", "the file is there and could not be read");
+
+/** A file's bytes from where they are kept (`read` said where). */
+export async function attachmentBytes(path: string): Promise<Buffer> {
+  try {
+    return await readFile(path);
+  } catch (error) {
+    throw whyNotRead(error);
+  }
+}
 
 /** The most of a name that is kept: enough to read, short enough for any file system. */
 const NAME_MAX = 120;
@@ -509,8 +535,11 @@ export class Attachments {
     const path = this.#pathOf(row);
     try {
       await stat(path);
-    } catch {
-      return undefined;
+    } catch (error) {
+      // No file there is no such file. Anything else is not known to be that: the file may be
+      // there, and refused as one that could not be read.
+      if (noneThere(error)) return undefined;
+      throw whyNotRead(error);
     }
     return { attachment: viewOf(row), path };
   }
@@ -554,16 +583,21 @@ export class Attachments {
         }
       }
       const placed = onThisMachine
-        ? local
+        ? { path: local }
         : await this.#placed(local, options?.machineId);
       if (placed === undefined) {
         lines.push(said(await this.#whyNot(local)));
         continue;
       }
+      // Read here to be pushed there, and could not be: said as that.
+      if ("why" in placed) {
+        lines.push(said(placed.why));
+        continue;
+      }
       const image = IMAGE_TYPES.has(file.contentType);
       // Not an image the model is shown: the path stays, so the agent can open the file itself.
       if (!image) {
-        lines.push(said(`open it at ${placed}`));
+        lines.push(said(`open it at ${placed.path}`));
         continue;
       }
       // Dropped as an image, and said why. The turn goes on with the text.
@@ -575,45 +609,47 @@ export class Attachments {
         lines.push(said(ONLY_FIRST));
         continue;
       }
-      lines.push(said(`open it at ${placed}`));
-      images.push({ path: placed, mediaType: file.contentType });
+      lines.push(said(`open it at ${placed.path}`));
+      images.push({ path: placed.path, mediaType: file.contentType });
     }
     return { lines, images };
   }
 
   /**
-   * The path on the agent's machine, once the bytes are there. Undefined when they could not be
-   * put there: the caller names the file with why, and nothing is thrown.
+   * The path on the agent's machine, once the bytes are there. `why` when they could not be read
+   * here (gone, or there and not readable). Undefined when they could not be put there: the
+   * caller names the file with why, and nothing is thrown.
    */
   async #placed(
     local: string,
     machineId: string | null | undefined,
-  ): Promise<string | undefined> {
+  ): Promise<{ path: string } | { why: string } | undefined> {
     const send = this.#send;
     if (send === undefined || machineId == null || machineId === "")
       return undefined;
     let bytes: Buffer;
     try {
       bytes = await readFile(local);
-    } catch {
-      return undefined;
+    } catch (error) {
+      return { why: noneThere(error) ? DELETED : UNREADABLE };
     }
     try {
-      return await send(machineId, local, bytes);
+      const path = await send(machineId, local, bytes);
+      // Not put there: the caller names the file with why.
+      return path === undefined ? undefined : { path };
     } catch {
       // A push that throws is the same as one that could not: the file is named, the turn is not.
       return undefined;
     }
   }
 
-  /** `deleted` when the bytes are gone; undefined when the file is there. */
+  /** `deleted` when the bytes are gone; unreadable when their place is there and cannot be looked into; undefined when the file is there. */
   async #missing(local: string): Promise<string | undefined> {
     try {
       await stat(local);
       return undefined;
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      return code === "ENOENT" ? DELETED : NOT_IN_SESSION;
+      return noneThere(error) ? DELETED : UNREADABLE;
     }
   }
 

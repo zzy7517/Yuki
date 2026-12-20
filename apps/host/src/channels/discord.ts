@@ -37,12 +37,18 @@ export function openDiscord(
 export async function sendDiscord(
   channel: ChannelRecord,
   outbound: Outbound,
+  signal: AbortSignal,
 ): Promise<void> {
   for (const piece of outbound.pieces)
-    await post(channel, outbound.replyTo, {
-      content: piece.body,
-      ...reference(outbound.quoteId),
-    });
+    await post(
+      channel,
+      outbound.replyTo,
+      {
+        content: piece.body,
+        ...reference(outbound.quoteId),
+      },
+      signal,
+    );
   if (outbound.files.length === 0) return;
   const form = new FormData();
   form.append(
@@ -60,6 +66,7 @@ export async function sendDiscord(
       method: "POST",
       headers: { authorization: `Bot ${channel.token}` },
       body: form,
+      signal,
     },
     channel.token,
   );
@@ -69,12 +76,14 @@ export async function sendDiscord(
 export async function typeDiscord(
   channel: ChannelRecord,
   mark: ChannelMark,
+  signal: AbortSignal,
 ): Promise<void> {
   await platformFetch(
     `${API}/channels/${encodeURIComponent(mark.replyTo)}/typing`,
     {
       method: "POST",
       headers: { authorization: `Bot ${channel.token}` },
+      signal,
     },
     channel.token,
   );
@@ -84,14 +93,15 @@ export async function typeDiscord(
 export async function pullDiscord(
   channel: ChannelRecord,
   file: InboundFile,
+  signal: AbortSignal,
 ): Promise<OutboundFile | undefined> {
   if (!file.ref.startsWith("https://")) return undefined;
   if (file.size !== undefined && file.size > MAX_ATTACHMENT_BYTES)
     return undefined;
   const headers = { authorization: `Bot ${channel.token}` };
   const bytes =
-    (await platformBytes(file.ref, {}, MAX_ATTACHMENT_BYTES)) ??
-    (await platformBytes(file.ref, { headers }, MAX_ATTACHMENT_BYTES));
+    (await platformBytes(file.ref, { signal }, MAX_ATTACHMENT_BYTES)) ??
+    (await platformBytes(file.ref, { headers, signal }, MAX_ATTACHMENT_BYTES));
   if (bytes === undefined) return undefined;
   return {
     name: file.name,
@@ -120,6 +130,7 @@ async function post(
   channel: ChannelRecord,
   replyTo: string,
   payload: Record<string, unknown>,
+  signal: AbortSignal,
 ): Promise<void> {
   await platformFetch(
     messages(replyTo),
@@ -130,6 +141,7 @@ async function post(
         "content-type": "application/json",
       },
       body: JSON.stringify(payload),
+      signal,
     },
     channel.token,
   );

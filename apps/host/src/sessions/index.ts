@@ -95,6 +95,7 @@ import { restored, SessionContext, type ContextSaved } from "./context";
 import {
   type ChargedBaseline,
   type UsageDelta,
+  chargedBaselineUnreadable,
   Fold,
   parseChargedBaseline,
   type RunEnd,
@@ -197,6 +198,12 @@ export interface SessionRecord {
    * release or host restart does not re-bill historical turns.
    */
   chargedUsage?: ChargedBaseline | null;
+  /**
+   * The session's kept `chargedUsage` is there and could not be read: what was counted before is
+   * not known, which is not nothing having been. The next turn starts the count where the runtime
+   * says it stands, counting nothing of the past again. Not kept in the row.
+   */
+  chargedUsageUnreadable?: boolean;
   usageSeq?: number | null;
 }
 
@@ -289,6 +296,9 @@ function recordOf(row: Row): SessionRecord {
     lastSeq: Number(row.last_seq),
     remoteSeq: (row.remote_seq as number | null | undefined) ?? null,
     chargedUsage: parseChargedBaseline(row.charged_usage),
+    ...(chargedBaselineUnreadable(row.charged_usage)
+      ? { chargedUsageUnreadable: true }
+      : {}),
     usageSeq: typeof row.usage_seq === "number" ? row.usage_seq : null,
     context:
       row.context_observed_at === null || row.context_observed_at === undefined
@@ -682,7 +692,7 @@ export class Live {
   /** Actual Rust acceleration status observed when this session process opened. */
   readonly rustActivation: RustSessionActivation;
   readonly nativeChildren = new NativeChildren();
-  readonly #work = new SessionWork();
+  readonly #work: SessionWork;
 
   /** Native turns and children may be working after our reply has settled. */
   get hasWork(): boolean {
@@ -750,6 +760,12 @@ export class Live {
   #stopping: Turn | undefined;
   /** The running token total baseline the last message was charged up to; persisted on `session`. */
   #charged: ChargedBaseline | undefined;
+  /**
+   * What was counted before is not known (`chargedUsage` kept and not readable): the next turn
+   * starts the count where the runtime says it stands, and counts nothing of what it sums of the
+   * past. Over as soon as a turn leaves a baseline that can be read.
+   */
+  #chargedUnknown = false;
   #model: string | null;
   #gone = false;
   #idle: ReturnType<typeof setTimeout> | undefined;
@@ -793,6 +809,7 @@ export class Live {
 
   constructor(options: LiveOptions) {
     this.record = options.record;
+    this.#work = new SessionWork(options.record.runtime);
     this.directories = [...(options.directories ?? [])];
     this.rustSignature = options.rustSignature ?? "off";
     this.rustActivation = options.rustActivation ?? { status: "off" };
@@ -822,6 +839,13 @@ export class Live {
       if (sessionId === options.session.id) this.closed(reason);
     });
     this.#warn = options.warn;
+    this.#chargedUnknown =
+      this.#charged === undefined &&
+      options.record.chargedUsageUnreadable === true;
+    if (this.#chargedUnknown)
+      this.#warn(
+        `[sessions] what was counted of ${options.record.id}'s usage before now could not be read: the next report is taken as where the count stands, and nothing before it is counted again`,
+      );
     this.#onCommit = options.onCommit;
     this.#onSpan = options.onSpan;
     this.#onEnd = options.onEnd;
@@ -1217,13 +1241,16 @@ export class Live {
       this.record.runtime,
       this.#model ?? "",
       this.#charged,
+      this.#chargedUnknown,
     );
     let settle!: (end: RunEnd) => void;
     const done = new Promise<RunEnd>((resolve) => (settle = resolve));
     const turn: Turn = { id: newId(), fold, rows: [], done, settle, taskRunId };
     this.#turn = turn;
     // The briefing waits in the fold: it is written only once the runtime has taken it.
-    fold.user(text);
+    // A host request for a missing answer is not a user interjection.
+    if (origin?.kind !== "automation" || origin.source !== "task-final-answer")
+      fold.user(text);
     this.#onChange(this);
     let taken: ControlOutcome;
     try {
@@ -1276,6 +1303,7 @@ export class Live {
       this.record.runtime,
       this.#model ?? "",
       this.#charged,
+      this.#chargedUnknown,
     );
     let settle!: (end: RunEnd) => void;
     const done = new Promise<RunEnd>((resolve) => (settle = resolve));
@@ -1445,7 +1473,12 @@ export class Live {
     const done = new Promise<RunEnd>((resolve) => (settle = resolve));
     const turn: Turn = {
       id: newId(),
-      fold: new Fold(this.record.runtime, this.#model ?? "", this.#charged),
+      fold: new Fold(
+        this.record.runtime,
+        this.#model ?? "",
+        this.#charged,
+        this.#chargedUnknown,
+      ),
       rows: [],
       done,
       settle,
@@ -1488,8 +1521,9 @@ export class Live {
   }
 
   #observeWork(event: Event): void {
-    this.#work.see(event);
-    if (this.nativeChildren.see(event, this.session.id)) this.#onChange(this);
+    const observed = this.#work.see(event);
+    if (this.nativeChildren.see(observed, this.session.id))
+      this.#onChange(this);
   }
 
   #see(event: Event): void {
@@ -1733,6 +1767,8 @@ export class Live {
     if (this.#turn !== turn) return;
     this.#turn = undefined;
     this.#charged = turn.fold.chargedBaseline;
+    // A turn that said where the count stands ended not knowing: the turns after count from there.
+    if (this.#charged !== undefined) this.#chargedUnknown = false;
     this.#context.end();
     this.#restart();
     const accounting = this.#onEnd?.(this, turn, end);
@@ -2055,8 +2091,11 @@ export class Sessions {
 
   /**
    * What a runtime refuses when a session is opened on it, as its installed self says: whether,
-   * for one, it takes the host's tools (`mcpServers`). Nothing when it cannot be asked. On
-   * another machine than this one, it is asked there.
+   * for one, it takes the host's tools (`mcpServers`). Nothing when there is no such runtime. On
+   * another machine than this one, it is asked there. A runtime that cannot be asked (it is not
+   * installed, or asking for its installation got no answer) is not taken to refuse nothing: what
+   * went wrong is thrown (`Unavailable`), for whoever would start a run on it to say
+   * (`tasks/runner.ts`).
    */
   async refusedOf(
     runtimeId: string,
@@ -2066,21 +2105,19 @@ export class Sessions {
     const machine = this.#machineNamed(machineId);
     const runtime = this.#runtimeOf(runtimeId, machine);
     if (runtime === undefined) return {};
-    try {
-      const installation = await this.#installed(runtime, {
-        runtime: runtimeId,
-      });
-      const refused = refusalsOf(runtime, installation);
-      // On an SSH machine the host's tools cross as a stdio server the machine starts
-      // (`ssh/runtimes.ts`): a runtime that takes those, and no credentials with them, is given
-      // them all the same.
-      if (machine === null) return refused;
-      const cleared = { ...refused };
-      delete cleared.mcpServerCredentials;
-      return cleared;
-    } catch {
-      return {};
-    }
+    const installation = await this.#installed(
+      runtime,
+      { runtime: runtimeId },
+      machine,
+    );
+    const refused = refusalsOf(runtime, installation);
+    // On an SSH machine the host's tools cross as a stdio server the machine starts
+    // (`ssh/runtimes.ts`): a runtime that takes those, and no credentials with them, is given
+    // them all the same.
+    if (machine === null) return refused;
+    const cleared = { ...refused };
+    delete cleared.mcpServerCredentials;
+    return cleared;
   }
 
   /**
@@ -3077,6 +3114,8 @@ export class Sessions {
     const live = this.#makeLive(record, remote, {
       session: taken.session,
       nativeWorkPrefix: taken.nativeWorkPrefix,
+      directories: taken.additionalDirectories,
+      rustSignature: taken.rustSignature,
       leader: this.isLeader(record),
       resumed: true,
       instructed: true,
@@ -4228,6 +4267,7 @@ export class Sessions {
         ? (built: SessionOptions) =>
             runtime.runtimes.open(runtime, installation, built, record.id, {
               ...remoteRust,
+              rustSignature: rust.signature,
               runtimeLibrary:
                 record.purpose !== "naming" && !this.isLeader(record),
             })

@@ -66,6 +66,15 @@ export interface WorkspaceComparison {
     | "unborn"
     | "unrelated"
     | "error";
+  /**
+   * Why `error` when nothing failed. `crossed`: the branches merged each other's older tips, so
+   * they have more than one common ancestor and none of them is the one to compare from.
+   *
+   * Not a state of its own: a client cannot draw a state it does not know, and one that does
+   * not know this still says that the comparison is unavailable. Absent from an older host, and
+   * whenever anything else is the matter.
+   */
+  cause?: "crossed";
   targetOid?: string;
   /** Present only when the committed range was read successfully. */
   committed?: {

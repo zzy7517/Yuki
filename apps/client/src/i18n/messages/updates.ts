@@ -8,6 +8,7 @@ export const updatesMessages = {
     "This checkout can't be updated from here",
     "这份检出不能在这里更新",
   ],
+  updateCannotForNow: ["Can't update for now", "暂时不能更新"],
   updateNeverChecked: ["Not checked yet", "还没有检查过"],
   updateRunningNow: ["An update is under way", "更新正在进行"],
   updateCheckedAt: ["Checked {{time}}", "{{time}} 检查过"],
@@ -146,6 +147,10 @@ export const updatesMessages = {
   updateBlockNoSupervisor: [
     "The host wasn't started by “pnpm start”, so nothing would restart it. Start it that way to update from here.",
     "主机不是由 “pnpm start” 启动的，更新后没人重启它。用 “pnpm start” 启动后才能在这里更新。",
+  ],
+  updateBlockStatusUnreadable: [
+    "The host can't read its update status file (upgrade-status.json in its data directory), so it won't start another update. If none is going on, take that file away and check again.",
+    "主机读不出自己的更新状态文件（数据目录里的 upgrade-status.json），所以不会再开始新的更新。如果没有更新在进行，把这个文件拿走再检查一次。",
   ],
   // ---- Asking before the restart
   updateConfirmTitle: [

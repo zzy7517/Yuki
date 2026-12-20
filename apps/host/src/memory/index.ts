@@ -46,17 +46,27 @@ interface Dependencies {
     signal: AbortSignal,
   ) => Promise<string>;
   entry: (id: string) => (Entry & { scope: string }) | undefined;
+  warn: (line: string) => void;
 }
 export const PERSONAL = "personal";
 export const projectScope = (id: string): string => `project-${id}`;
 const SETTINGS = "leader.memory";
 const PENDING = "leader.memory.pending";
+/** Said to the user when the service key is there and cannot be read. */
+const KEY_NOT_READ = "The service key could not be read";
 
-function secret(path: string): string {
+/** The service key as its file keeps it: read, or why not. No file is no key given; one that is there and cannot be read is not that. */
+type KeptKey = { key: string } | "absent" | "unreadable";
+
+function keptSecret(path: string): KeptKey {
   try {
-    return readFileSync(path, "utf8").trim();
-  } catch {
-    return "";
+    return { key: readFileSync(path, "utf8").trim() };
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? error.code
+        : undefined;
+    return code === "ENOENT" || code === "ENOTDIR" ? "absent" : "unreadable";
   }
 }
 
@@ -76,6 +86,13 @@ export class LeaderMemory {
   readonly #deps: Dependencies;
   #config: Configuration;
   #key: string;
+  /**
+   * The service key's file is there and could not be read. That is not known to be no key:
+   * memory stays as it was set, and what needs the key says it could not be read (`#serviceKey`).
+   */
+  #keyUnreadable = false;
+  /** Said in the log that the key could not be read: once for as long as it cannot be. */
+  #notReadSaid = false;
   #queue: Pending[];
   #status: MemorySettings["status"] = "idle";
   #controller = new AbortController();
@@ -99,7 +116,9 @@ export class LeaderMemory {
         : raw.keyFile === "everos.key" || raw.keyFile === "everos.key.next"
           ? raw.keyFile
           : null;
-    this.#key = keyFile ? secret(join(deps.dir, keyFile)) : "";
+    const kept = keyFile ? keptSecret(join(deps.dir, keyFile)) : "absent";
+    this.#key = typeof kept === "object" ? kept.key : "";
+    this.#keyUnreadable = kept === "unreadable";
     this.#config = {
       keyFile,
       revision:
@@ -111,7 +130,8 @@ export class LeaderMemory {
         owner !== null &&
         (raw.provider === "mastra"
           ? agentId !== null
-          : raw.provider === "everos" && this.#key.length > 0),
+          : raw.provider === "everos" &&
+            (this.#key.length > 0 || this.#keyUnreadable)),
       provider: raw.provider === "everos" ? "everos" : "mastra",
       agentId,
       owner: owner ?? `yuki-${randomUUID()}`,
@@ -127,6 +147,10 @@ export class LeaderMemory {
               typeof e.scope === "string",
           )
         : [];
+    if (this.#keyUnreadable) {
+      this.#notReadSaid = true;
+      this.#deps.warn(this.#keyNotRead(keyFile));
+    }
     this.#schedule();
   }
 
@@ -137,7 +161,7 @@ export class LeaderMemory {
       provider,
       agentId,
       revision: this.#config.revision,
-      hasKey: Boolean(this.#key),
+      hasKey: Boolean(this.#key) || this.#keyUnreadable,
       pending: this.#queue.length,
       status: this.#status,
     };
@@ -155,14 +179,19 @@ export class LeaderMemory {
     const enabled =
       input.enabled ??
       (!changed && agentId === this.#config.agentId && this.#config.enabled);
+    // A key that is there and cannot be read is not known to be no key.
+    const keyMissing = !key && !this.#keyUnreadable;
     if (
       enabled &&
       (provider === "mastra"
         ? agentId === null || this.#deps.available(agentId) === "missing"
-        : !key)
+        : keyMissing)
     ) {
       throw new Error("Choose a memory runtime or enter the service key first");
     }
+    // Asked to be on with a key that cannot be read: said so, for on it would only fail in use.
+    if (enabled && provider === "everos" && !key && input.enabled === true)
+      throw new Error(KEY_NOT_READ);
     // Write the inactive slot first. The transaction selects the key and its
     // queue together, even when a crash leaves both files on disk.
     const previous = this.#config.keyFile;
@@ -204,6 +233,8 @@ export class LeaderMemory {
     this.#reset();
     this.#config = config;
     this.#key = key;
+    if (key) this.#keyUnreadable = false;
+    this.#notReadSaid = this.#keyUnreadable;
     this.#status = "idle";
     this.#failures = 0;
     this.#schedule();
@@ -230,7 +261,7 @@ export class LeaderMemory {
     ]);
     try {
       if (provider === "everos") {
-        const key = apiKey?.trim() ?? this.#key;
+        const key = apiKey?.trim() ?? (this.#key || this.#serviceKey());
         if (!key) {
           return false;
         }
@@ -292,11 +323,53 @@ export class LeaderMemory {
     this.#queue = queue;
   }
 
+  #keyNotRead(file: KeyFile | null): string {
+    return `[memory] the service key${file === null ? "" : ` (${file})`} is there and could not be read: it is not taken for no key, memory stays as it was set, and what needs the key says so until it can be read`;
+  }
+
+  /**
+   * The service key for what needs it. One that could not be read is read again first: a file
+   * that is there is not taken for no key, and a read that failed need not fail again. Until it
+   * can be read that is what is said, in a sentence for a timeline (the system's own words go to
+   * the log, once for as long as it cannot be read).
+   */
+  #serviceKey(): string {
+    if (this.#key) return this.#key;
+    if (!this.#keyUnreadable) throw new Error("Memory unavailable");
+    const file = this.#config.keyFile;
+    const kept =
+      file === null ? "absent" : keptSecret(join(this.#deps.dir, file));
+    if (typeof kept === "object" && kept.key.length > 0) {
+      this.#key = kept.key;
+      this.#keyUnreadable = false;
+      this.#notReadSaid = false;
+      return kept.key;
+    }
+    const gone = kept !== "unreadable";
+    // Said once for as long as it cannot be read, not at each thing that needs it (gone
+    // happens once: after it there is no key to read).
+    if (gone || !this.#notReadSaid) {
+      this.#deps.warn(
+        gone
+          ? "[memory] the service key's file is gone: memory is off until a key is given"
+          : this.#keyNotRead(file),
+      );
+    }
+    this.#keyUnreadable = !gone;
+    this.#notReadSaid = !gone;
+    if (gone && this.#config.enabled) {
+      // Gone is no key, as at a start that finds no key file.
+      this.#config.enabled = false;
+      this.#deps.changed();
+    }
+    throw new Error(gone ? "Memory unavailable" : KEY_NOT_READ);
+  }
+
   async #open(): Promise<Provider> {
     const { provider, agentId, owner } = this.#config;
     const { signal } = this.#controller;
     if (provider === "everos") {
-      return cloudMemory(this.#key, owner, signal);
+      return cloudMemory(this.#serviceKey(), owner, signal);
     }
     const { localMemory } = await import("./mastra");
     signal.throwIfAborted();
@@ -330,9 +403,10 @@ export class LeaderMemory {
     page: number,
   ): Promise<ConversationResults["readMemory"]> {
     const { provider, enabled } = this.#config;
-    if (this.#stopped || (provider === "everos" && !this.#key)) {
+    if (this.#stopped) {
       throw new Error("Memory unavailable");
     }
+    if (provider === "everos") this.#serviceKey();
     if (
       provider === "mastra" &&
       !statSync(join(this.#deps.dir, "leader-memory.db"), {

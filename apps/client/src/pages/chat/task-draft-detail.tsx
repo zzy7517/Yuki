@@ -33,7 +33,7 @@ import { uiText } from "../../i18n";
 import { agentAllowedOnMachine } from "../../services/agent-machine";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
-import { uploadTaskFiles } from "../../services/upload-queue";
+import { landTaskFiles } from "../../services/upload-queue";
 import { createDescription, DescriptionBox } from "../tasks/description-box";
 import { Segmented } from "../tasks/segmented";
 
@@ -205,18 +205,12 @@ export function TaskDraftDetail(props: {
       return;
     }
     const { task } = result;
-    if (pending.length > 0) {
-      try {
-        const uploaded = await uploadTaskFiles(host, task.id, pending);
-        await host.call("tasks", "update", {
-          taskId: task.id,
-          description: text,
-          attachments: uploaded.map((file) => file.id),
-        });
-      } catch {
-        // The task is on the board; its pictures can be added again from its page.
-      }
-    }
+    // The task is on the board, whatever becomes of its pictures: those not put on it are
+    // counted and said below, and can be added again from its page.
+    const missing =
+      pending.length > 0
+        ? await landTaskFiles(host, task.id, text, pending)
+        : 0;
     busy.set(false);
     showToast({
       title: uiText(
@@ -227,6 +221,14 @@ export function TaskDraftDetail(props: {
       ),
       body: toastTitle(task.title),
     });
+    if (missing > 0)
+      showToast({
+        title: uiText(
+          missing === 1 ? "taskPictureNotSent" : "taskPicturesNotSent",
+          { count: missing },
+        ),
+        tone: "warning",
+      });
     if (open) props.onClose();
   }
   /** A row of a project the task targets: explicit cross-project target when set, else the group's. */

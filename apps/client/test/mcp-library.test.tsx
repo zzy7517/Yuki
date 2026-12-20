@@ -16,6 +16,7 @@ import {
 import type { McpHealth, McpServerView, McpWhy } from "@eta/client-contracts";
 import { detailOf, statusOf } from "../src/pages/settings/mcp/health";
 import { control } from "../src/components/tokens";
+import { testThemes, themeStorage } from "./theme-storage";
 
 // Settings › MCP servers: what the list says of each server and what it does from a row (the
 // tools, the ticks, the sign-in); the servers the agents keep of their own; Discover; the
@@ -24,7 +25,14 @@ import { control } from "../src/components/tokens";
 const fixture = "./fixtures/mcp-library.tsx";
 
 type App = Awaited<ReturnType<typeof open>>;
-type Variant = "full" | "empty" | "many" | "missing" | "alone" | "stubborn";
+type Variant =
+  | "full"
+  | "empty"
+  | "many"
+  | "missing"
+  | "alone"
+  | "stubborn"
+  | "unread";
 
 async function page(
   options: {
@@ -1192,4 +1200,48 @@ test("on a phone and in Chinese the same is said, and nothing runs past the scre
     called(app, 'mcp.import {"key":"k-browser","agents":[]}'),
   );
   await app.waitFor("text:browser 已带进来");
+});
+
+test("a configuration file the host could not read to the end is said under what was found, by runtime and path, in every skin; on a phone in Chinese it stays inside the screen", async () => {
+  const sentence =
+    "These configuration files could not be read to the end, so a server of theirs may be missing:";
+  const said: Record<string, string[]> = {};
+  for (const skin of testThemes) {
+    const app = await open(fixture, {
+      platform: "linux",
+      width: 1280,
+      height: 900,
+      locale: "en-US",
+      urlScheme: "eta://fixture/unread",
+      storage: themeStorage(skin),
+    });
+    await app.waitFor("id:mcp-unread");
+    const texts = app.texts();
+    const at = texts.indexOf(sentence);
+    // After what was found of the other files, and before what comes next.
+    expect(at).toBeGreaterThan(texts.indexOf("In your agents"));
+    expect(at).toBeLessThan(texts.indexOf("Discover"));
+    said[skin] = texts.slice(at, at + 5);
+    app.dispose();
+  }
+  expect(said[testThemes[0]]).toEqual([
+    sentence,
+    "Codex",
+    "/home/ada/.codex/config.toml",
+    "Cursor CLI",
+    "/home/ada/.cursor/mcp.json",
+  ]);
+  for (const skin of testThemes)
+    expect(said[skin]).toEqual(said[testThemes[0]]);
+  const phone = await page({ width: 390, locale: "zh-CN", variant: "unread" });
+  await phone.waitFor("id:mcp-unread");
+  expect(phone.texts()).toContain(
+    "这些配置文件没读到头，里面的服务器可能没列全：",
+  );
+  // Down to it: the path's row ends inside the screen (the path is cut to two lines, not run out).
+  await phone.drag("label:12 个工具", { y: -900 });
+  await phone.waitUntil(() => phone.shows("id:mcp-unread-row-codex"));
+  const row = phone.layout("id:mcp-unread-row-codex")!;
+  expect(row.x).toBeGreaterThan(0);
+  expect(row.x + row.width).toBeLessThanOrEqual(390);
 });

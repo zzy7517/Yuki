@@ -1375,17 +1375,19 @@ describe("the daemon", { timeout: 90_000 }, () => {
   it("owns a session through the connection's death: the turn goes on, and the host attaches to what it missed", async () => {
     const one = await daemon({ idleMs: 60_000 });
     const first = await Client.open(one.paths.socket);
+    const launch = sessionStart(one, "task-1", {
+      YUKI_SCRIPT_TICK_MS: "40",
+      YUKI_SCRIPT_COUNT: "40",
+    });
     const started = await first.ask<{
       sessionId: string;
       lastSeq: number;
       members: Record<string, boolean>;
-    }>(
-      "session.start",
-      sessionStart(one, "task-1", {
-        YUKI_SCRIPT_TICK_MS: "40",
-        YUKI_SCRIPT_COUNT: "40",
-      }),
-    );
+    }>("session.start", {
+      ...launch,
+      options: { ...launch.options, additionalDirectories: [one.dir] },
+      rustSignature: "remote:1:test",
+    });
     expect(started.lastSeq).toBeGreaterThanOrEqual(2);
     expect(first.lastSeq(started.sessionId)).toBe(started.lastSeq);
     expect(started.members.steer).toBe(true);
@@ -1438,6 +1440,10 @@ describe("the daemon", { timeout: 90_000 }, () => {
     }>("session.attach", {
       sessionId: started.sessionId,
       afterSeq: missed,
+    });
+    expect(attached).toMatchObject({
+      additionalDirectories: [one.dir],
+      rustSignature: "remote:1:test",
     });
     expect(attached.fromSeq).toBe(missed);
     expect(attached.toSeq).toBeGreaterThanOrEqual(attached.fromSeq);

@@ -1,5 +1,9 @@
 /** Read only Magpie's last saved cards (provider/quota_last.go). Running "quota"
- * may contact vendors, refresh credentials or start plugins. Never execute it. */
+ * may contact vendors, refresh credentials or start plugins. Never execute it.
+ *
+ * A reading answers one of three things: Magpie is not there (`null`); it is there, and nothing
+ * it saved can be shown (`{}`); or its saved cards are there and could not be read
+ * (`{ unread: true }`). The last is not the one before: whether there are cards is not known. */
 import { access, readFile, stat } from "node:fs/promises";
 import { constants } from "node:fs";
 import { homedir } from "node:os";
@@ -20,6 +24,11 @@ export type MagpieCards = Partial<
     }
   >
 >;
+
+/** The saved cards are there and could not be read. */
+export interface MagpieUnread {
+  unread: true;
+}
 
 type Fields = Record<string, unknown>;
 const fields = (value: unknown): Fields =>
@@ -141,14 +150,23 @@ export function projectMagpie(cache: unknown, now: number): MagpieCards {
 export async function magpieCards(
   enabled: boolean,
   env = process.env,
-): Promise<MagpieCards | null> {
+): Promise<MagpieCards | MagpieUnread | null> {
   const home = env.HOME || env.USERPROFILE || homedir();
   const config =
     env.XDG_CONFIG_HOME ||
     (process.platform === "win32" ? env.APPDATA : undefined) ||
     join(home, ".config");
   const file = join(config, "magpie", "quotas.json");
-  const info = await stat(file).catch(() => undefined);
+  const info = await stat(file).catch((error: unknown) => {
+    // No file there is nothing to read; a file that cannot even be looked at may be one.
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? error.code
+        : undefined;
+    return code === "ENOENT" || code === "ENOTDIR"
+      ? undefined
+      : Promise.reject(error);
+  });
   if (!info?.isFile()) {
     const executable = process.platform === "win32" ? "magpie.exe" : "magpie";
     for (const dir of (env.PATH ?? "").split(delimiter)) {
@@ -163,10 +181,14 @@ export async function magpieCards(
     }
     return null;
   }
-  if (!enabled || info.size > 4 * 1024 * 1024) return {};
+  // Not asked for (the switch is off): nothing is read, which is not a reading that failed.
+  if (!enabled) return {};
+  const unread: MagpieUnread = { unread: true };
+  if (info.size > 4 * 1024 * 1024) return unread;
   try {
     return projectMagpie(JSON.parse(await readFile(file, "utf8")), Date.now());
   } catch {
-    return {};
+    // There, and not as it should be (cut short while it was being saved): not read.
+    return unread;
   }
 }

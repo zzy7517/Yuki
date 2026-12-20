@@ -212,7 +212,9 @@ export interface Methods {
   /** Detect Magpie and optionally read only saved, redacted subscription windows. */
   readonly "runtime.magpieCards": Method<
     { readonly enabled: boolean },
-    import("@yuki/runtimes").MagpieCards | null,
+    | import("@yuki/runtimes").MagpieCards
+    | import("@yuki/runtimes").MagpieUnread
+    | null,
     typeof ErrorCode.unknown_runtime
   >;
   /**
@@ -558,6 +560,9 @@ export interface Started {
 
 /** What `session.attach` answers: the same of a session the host takes up again, and how far its records were replayed. */
 export interface Attached {
+  /** Preserve the launch settings used to decide whether the process can be reused. */
+  readonly additionalDirectories?: readonly string[];
+  readonly rustSignature?: string;
   /** Outstanding tasks that predate the retained stream. Never transcript or usage. */
   readonly nativeWorkPrefix?: readonly Extract<
     import("@botiverse/oar").Event,
@@ -665,6 +670,7 @@ export type ControlCall<O extends ControlOp> = Control & { readonly op: O };
 
 /** What `session.start` takes: a session for one of the host's, on one of the machine's runtimes. */
 export type SessionOpening = {
+  readonly rustSignature?: string;
   readonly runtimeLibrary?: boolean;
   readonly hostId: string;
   readonly runtimeId: string;

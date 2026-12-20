@@ -2657,6 +2657,7 @@ export class Engine {
       images: readonly InputImage[];
       go: () => boolean;
       compact?: boolean;
+      finalAnswerPrompt?: (rows: RunOutcome["rows"]) => string | undefined;
       options: TurnOptions;
       /** Said when the runtime begins the turn: what its prompt told of is taken as told. */
       accepted?: (() => void) | undefined;
@@ -2781,6 +2782,32 @@ export class Engine {
           : this.#sessions.run(session, agent, input.prompt, name, hooks));
         work.session = result.record;
         outcome = result;
+      }
+      // Keep the original reply, process, stop controls and usage attribution.
+      // Never open a replacement session or replay the original request.
+      const live = work.live;
+      if (
+        input.finalAnswerPrompt &&
+        outcome.end.status === "completed" &&
+        live &&
+        !live.gone &&
+        !live.detached &&
+        !live.running &&
+        input.go() &&
+        !this.#closing
+      ) {
+        const prompt = input.finalAnswerPrompt(outcome.rows);
+        if (prompt) {
+          live.watchAsk(hooks.onAsk);
+          const answer = await live.prompt(
+            prompt,
+            undefined,
+            [],
+            { kind: "automation", source: "task-final-answer" },
+            input.options.taskRunId,
+          );
+          outcome = { ...answer, rows: [...outcome.rows, ...answer.rows] };
+        }
       }
       if (work.live?.detached && outcome.end.status === "aborted")
         return outcome;
