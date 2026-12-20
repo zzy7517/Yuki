@@ -173,7 +173,7 @@ export const OPERATION_ACTIONS = {
     "files",
     "scanNested",
   ],
-  layerfs: ["status", "guide", "install", "disable"],
+  layerfs: ["status", "guide", "install", "disable", "installTask"],
   rustAcceleration: [
     "status",
     "setEnabled",
@@ -300,7 +300,10 @@ export interface OperationResults extends UnknownResults {
   mcp: McpResults;
   places: PlacesResults;
   projects: ProjectResults;
-  layerfs: Record<LayerAction, LayerStatus> & { guide: LayerGuide };
+  layerfs: Record<LayerAction, LayerStatus> & {
+    guide: LayerGuide;
+    installTask: LayerTaskResult;
+  };
   rustAcceleration: RustAccelerationResults;
   sessions: {
     subagent: { id: string };
@@ -386,7 +389,15 @@ export interface OperationArgs extends UnknownArgs {
   mcp: McpArgs;
   places: PlaceArgs;
   projects: ProjectArgs;
-  layerfs: Record<LayerAction | "guide", { machineId: string }>;
+  layerfs: Record<LayerAction | "guide", { machineId: string }> & {
+    installTask: {
+      machineId: string;
+      projectId?: string;
+      agentId?: string;
+      title: string;
+      description: string;
+    };
+  };
   rustAcceleration: RustAccelerationArgs;
   sessions: SessionArgs;
   skills: SkillLibraryArgs;
@@ -973,6 +984,13 @@ export type ProviderCall = {
     args: ProviderArgs[A];
   };
 }[ProviderAction];
+
+/** An existing or newly queued installation, a missing choice, or a request to recheck status. */
+export type LayerTaskResult =
+  | { kind: "task"; taskId: string; created: boolean }
+  | { kind: "project"; choices: { id: string; name: string }[] }
+  | { kind: "worker"; projectId: string }
+  | { kind: "changed" };
 
 /** Per execution machine. Only future workspace allocation follows this setting. */
 export type LayerAction = "status" | "install" | "disable";

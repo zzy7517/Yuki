@@ -2,12 +2,17 @@ import type {
   LayerAction,
   LayerGuide,
   LayerStatus,
+  LayerTaskResult,
 } from "@eta/client-contracts";
-import { cleanup, effect, signal, View } from "nsh";
+import { cleanup, computed, effect, signal, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
 import { control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { showToast } from "../../components/toast";
+import { RuntimeButton } from "./agents/runtime";
 import { useHost } from "../../services/host";
+import { refusalCode } from "../../services/leader-refusal";
+import { problemText } from "../../services/problem-text";
 import { command, LayerChecklist, LayerHelp, nextStep } from "./layerfs-guide";
 
 const descriptions = {
@@ -33,7 +38,9 @@ export function LayerPanel(props: {
   machineId: string;
   online: boolean;
   machineName?: string;
-  project?: boolean;
+  projectId?: string;
+  phone?: boolean;
+  onTask?: (id: string) => void;
 }) {
   const host = useHost();
   const c = colors();
@@ -44,7 +51,25 @@ export function LayerPanel(props: {
   const busy = signal<LayerAction>();
   let generation = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const shown = () => host.can("layerfs.status");
+  const asking = signal(false);
+  const askFailure = signal("");
+  const choices = signal<{ id: string; name: string }[]>([]);
+  const workerFor = signal("");
+  let askSeq = 0;
+  function resetAsk() {
+    askSeq++;
+    asking.set(false);
+    askFailure.set("");
+    choices.set([]);
+    workerFor.set("");
+  }
+  // Starting a task pushes a board update before the call returns. Only changes
+  // to this panel's target or capabilities should invalidate its pending call.
+  const shown = computed(() => host.can("layerfs.status"));
+  const target = computed(() => props.machineId);
+  const connected = computed(() => props.online);
+  const owner = computed(() => props.projectId);
+  const guide = computed(() => host.can("layerfs.guide"));
   const working = () => busy() !== undefined || status() === "installing";
   const active = () => status() === "enabled" || status() === "automatic";
   const enable = () =>
@@ -60,7 +85,7 @@ export function LayerPanel(props: {
   const retry = () => !!failure() && failure() !== "failed" && enable();
   async function inspect(machineId: string): Promise<LayerGuide> {
     const timeout = { timeoutMs: 20_000 };
-    return host.can("layerfs.guide")
+    return guide()
       ? host.call<LayerGuide>("layerfs", "guide", { machineId }, timeout)
       : {
           status: await host.call<LayerStatus>(
@@ -111,23 +136,91 @@ export function LayerPanel(props: {
     }
   }
   effect(() => {
-    const machineId = props.machineId;
-    const online = props.online;
+    const machineId = target();
+    const online = connected();
+    owner(); // A same-machine project switch also retires the pending request.
     checks.set(undefined);
     expanded.set(false);
     failure.set(undefined);
     status.set(online ? undefined : "offline");
     busy.set(undefined);
+    resetAsk();
     if (shown() && online) void request("status", machineId);
     cleanup(() => {
       generation++;
+      askSeq++;
       clearTimeout(timer);
     });
   });
   const run = (action: LayerAction) => {
-    if (!working() && props.online && host.can(`layerfs.${action}`))
+    if (!working() && props.online && host.can(`layerfs.${action}`)) {
+      resetAsk();
       void request(action, props.machineId);
+    }
   };
+  const canAsk = () =>
+    status() === "noPackage" &&
+    props.online &&
+    !!props.onTask &&
+    host.primaryId() === props.machineId &&
+    host.can("layerfs.installTask") &&
+    host.can("tasks.create");
+  async function ask(projectId = props.projectId, agentId?: string) {
+    if (asking() || working() || !canAsk()) return;
+    const seq = ++askSeq;
+    asking.set(true);
+    askFailure.set("");
+    try {
+      const result: LayerTaskResult = await host.call(
+        "layerfs",
+        "installTask",
+        {
+          machineId: props.machineId,
+          ...(projectId ? { projectId } : {}),
+          ...(agentId ? { agentId } : {}),
+          title: uiText("layerTaskTitle"),
+          description: uiText("layerInstallPrompt", { machine: machine() }),
+        },
+      );
+      if (seq !== askSeq || !canAsk()) return;
+      switch (result.kind) {
+        case "project":
+          workerFor.set("");
+          choices.set(result.choices);
+          if (!result.choices.length)
+            askFailure.set(uiText("layerNeedProject"));
+          break;
+        case "worker":
+          choices.set([]);
+          workerFor.set(result.projectId);
+          break;
+        case "changed":
+          run("status");
+          break;
+        case "task":
+          choices.set([]);
+          workerFor.set("");
+          if (result.created)
+            showToast({ title: uiText("layerTaskCreated"), tone: "green" });
+          props.onTask?.(result.taskId);
+          break;
+      }
+    } catch (problem) {
+      if (seq !== askSeq) return;
+      const code = refusalCode(problem);
+      askFailure.set(
+        code === "layer_project"
+          ? uiText("layerNeedProject")
+          : code === "layer_task_unavailable"
+            ? uiText("layerCheckTask")
+            : code
+              ? problemText(problem, host.names)
+              : uiText("layerAskAgentFailed"),
+      );
+    } finally {
+      if (seq === askSeq) asking.set(false);
+    }
+  }
   const description = () => {
     if (busy() === "status") return uiText("layerChecking");
     if (busy() === "install") return uiText("layerInstalling");
@@ -135,6 +228,7 @@ export function LayerPanel(props: {
     const value = status();
     const issue = failure();
     if (issue && (enable() || active())) return uiText(descriptions[issue]);
+    if (value === "noPackage" && canAsk()) return uiText("layerNoPackageAgent");
     return value
       ? (nextStep(value, checks()) ?? uiText(descriptions[value]))
       : uiText("layerChecking");
@@ -162,13 +256,13 @@ export function LayerPanel(props: {
       <View
         testID={`layerfs-${props.machineId}`}
         style={{
-          padding: props.project ? 0 : space[16],
+          padding: props.projectId ? 0 : space[16],
           gap: space[8],
-          borderTopWidth: props.project ? 0 : 1,
+          borderTopWidth: props.projectId ? 0 : 1,
           borderColor: c().border,
         }}
       >
-        <If when={!props.project}>
+        <If when={!props.projectId}>
           <Label weight={weight.strong}>{uiText("layerTitle")}</Label>
         </If>
         <Label variant="small" weight={weight.strong}>
@@ -185,6 +279,35 @@ export function LayerPanel(props: {
         <Label variant="small" tone="muted">
           {uiText("layerMachineScope")}
         </Label>
+        <If when={canAsk() && choices().length > 0}>
+          <Label variant="small">{uiText("layerPickProject")}</Label>
+          <Each of={choices()} key={(p) => p.id}>
+            {(p) => (
+              <Button
+                label={p().name}
+                disabled={asking()}
+                onPress={() => void ask(p().id)}
+              />
+            )}
+          </Each>
+        </If>
+        <If when={canAsk() && !!workerFor()}>
+          <Label variant="small">{uiText("layerNeedWorker")}</Label>
+          <If when={host.can("agents.resolveRuntime")}>
+            <RuntimeButton
+              purpose="worker"
+              phone={props.phone}
+              machineId={props.machineId}
+              disabled={asking()}
+              onSelect={(id) => void ask(workerFor(), id)}
+            />
+          </If>
+        </If>
+        <If when={canAsk() && askFailure() !== ""}>
+          <Label variant="small" tone="red">
+            {askFailure()}
+          </Label>
+        </If>
         <If when={props.online && !!status()}>
           <View
             style={{
@@ -202,6 +325,16 @@ export function LayerPanel(props: {
                 disabled={working()}
                 busy={busy() === "install"}
                 onPress={() => run("install")}
+              />
+            </If>
+            <If when={canAsk()}>
+              <Button
+                label={uiText("layerAskAgent")}
+                tone="primary"
+                size={control.md}
+                disabled={working() || asking()}
+                busy={asking()}
+                onPress={() => void ask()}
               />
             </If>
             <If when={active() && host.can("layerfs.disable")}>

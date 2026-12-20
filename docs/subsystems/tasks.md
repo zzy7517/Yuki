@@ -41,9 +41,17 @@
 
 本机和 SSH 主机用同一套规则检查 Git 忽略的文件。清理时会跳过可重新生成的目录，包括 Umi 的 `.umi-production/` 和 Husky 的 `.husky/_/`。这些目录里的忽略文件会随工作树删除。`.husky/pre-commit` 等自定义钩子和其他位置的 `_/` 仍按原规则检查。已暂存、未暂存或未跟踪的改动都会阻止自动清理。
 
+## LayerFS 安装任务
+
+[安装操作](../../apps/host/src/tasks/layerfs.ts)只接受在线的本机。项目概述指定项目，机器设置使用唯一符合条件的项目，有多个时返回选项。只允许主目录在本机且可访问的未归档普通项目。依次检查项目默认执行者和默认智能体，要求在本机运行并支持主机工具。没有合适配置时交给用户选择，显式指定失败时不会换人。新建前复查缺包状态、机器、项目和执行者。
+
+[任务表](../../apps/host/src/migrations/0046-layerfs-task.sql)在创建时保存安装目标，普通 `tasks.create` 无法写入此标记。最后一次查重和 [TaskBoard.make](../../apps/host/src/tasks/board.ts) 之间没有异步等待。同机已有未归档且未完成、未取消的安装任务时返回其 ID，包括等待回答和待验收的任务。标题变更、跨入口并发或丢失回执不影响识别。执行者或项目失效时提示检查已有任务。
+
+新任务从 `todo` 按标准队列启动，没有来源聊天。[执行器](../../apps/host/src/tasks/runner.ts)和[文件面板](../../apps/host/src/tasks/task-workspace.ts)对这种 `local` 任务使用主机数据目录下的 `layerfs-tasks/<任务 ID>`，项目目录只用于归属。启动不分配 Git 工作树或 LayerFS 挂载。安装和验证分开，见[安装指南](../layerfs-install.md)。隔离验证运行 `pnpm exec vitest run apps/host/test/layerfs-task.test.ts`。
+
 ## LayerFS 工作空间
 
-客户端、任务表和主机间协议继续使用 `worktree` 表示隔离模式，目录、分支名和子目录 cwd 沿用原规则。`local` 仍在项目目录工作。已有 Git worktree 原地复用。
+客户端、任务表和主机间协议继续使用 `worktree` 表示隔离模式，目录、分支名和子目录 cwd 沿用原规则。除[安装任务](#layerfs-安装任务)外，`local` 仍在项目目录工作。已有 Git worktree 原地复用。
 
 - [系统检查](../../packages/reposcan/src/layerfs/checks.ts)由任务分配和安装引导共用。引导通过 [layerGuide](../../packages/reposcan/src/layerfs/install.ts) 额外识别执行机的发行版、FUSE 设备和工具。第一次查看时按最近的已有父目录检查磁盘，不创建任务目录、下载安装包或试挂载。
 - 选择引擎见 [layerfs/cli.ts](../../packages/reposcan/src/layerfs/cli.ts)。新任务在普通用户的 Linux 执行机上检查本地任务盘（ext4、XFS、Btrfs），并查找 [LayerFS 2.0](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/install/README.md)、配套 daemon 和 Linux bundle、setuid fusermount3 及可读写的 /dev/fuse。缺少条件时沿用 Git。macOS 默认沿用 Git。执行机可用环境变量 `YUKI_LAYERFS_BIN` 指向实验 CLI 的绝对路径，空值禁用 CLI，连已有 LayerFS 任务也无法打开。已有 LayerFS 记录必须用原引擎恢复，无法打开时保留现场，禁止改用空检出。

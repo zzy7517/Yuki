@@ -111,6 +111,7 @@ const groupHeight = 40;
 export function Projects(props: {
   layout: Layout;
   taskId: string;
+  onDetailChange?: (visible: boolean) => void;
   onOpenTask: (id: string) => void;
   onRelatedTask: (id: string) => void;
   onCloseTask: () => void;
@@ -157,6 +158,7 @@ export function Projects(props: {
   const adding = signal(false);
   const list = createProjectListState();
   const opened = () => host.projects().find((entry) => entry.id === open());
+  effect(() => props.onDetailChange?.(!!opened()));
   /** The project whose page was shown before the last change. */
   let page = "";
   effect(() => {

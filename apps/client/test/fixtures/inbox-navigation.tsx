@@ -98,7 +98,8 @@ void Promise.all([
   Storage.getItem("direct"),
   Storage.getItem("legacyPRs"),
 ]).then(([storedSkin, unread, transcript, execution, direct, legacyPRs]) => {
-  const messages: MessageView[] = JSON.parse(transcript || "[]");
+  const layer = transcript === "layer";
+  const messages: MessageView[] = JSON.parse(layer ? "[]" : transcript || "[]");
   const board = transcript
     ? [
         detail("avatars", 83, "Change avatars"),
@@ -106,6 +107,13 @@ void Promise.all([
       ]
     : details;
 
+  if (layer)
+    board.push({
+      ...detail("install-37", 37, "Install LayerFS"),
+      projectId: "site",
+      conversationId: null,
+      originConversationId: null,
+    });
   const archived = transcript ? [detail("archived", 77, "Past task")] : [];
   for (const task of board)
     task.executionConversationId =
@@ -126,14 +134,58 @@ void Promise.all([
       ...state,
       status: "open",
       // A previous host may still advertise the retired list and both scan actions.
-      ops: legacyPRs
-        ? ["pullRequests.scan", "pullRequests.scanTask"]
-        : state.ops,
+      ops: layer
+        ? [
+            "layerfs.status",
+            "layerfs.installTask",
+            "tasks.create",
+            "projects.add",
+            "conversations.send",
+          ]
+        : legacyPRs
+          ? ["pullRequests.scan", "pullRequests.scanTask"]
+          : state.ops,
       missing: transcript ? { "tasks.other": true } : state.missing,
       targets: {
         ...state.targets,
         agents: target({ list: [{ id: "ada", name: "Ada" }] }),
-        projects: target({ list: [] }),
+        projects: target({
+          list: layer
+            ? [
+                {
+                  id: "site",
+                  kind: "project",
+                  name: "Website",
+                  path: "/repo",
+                  machineId: "local",
+                  git: true,
+                  archived: false,
+                  directories: [
+                    {
+                      id: "folder",
+                      machineId: "local",
+                      path: "/repo",
+                      git: true,
+                    },
+                  ],
+                },
+              ]
+            : [],
+        }),
+        ...(layer
+          ? {
+              machines: target({
+                list: [
+                  {
+                    id: "local",
+                    kind: "primary",
+                    name: "Studio",
+                    status: "online",
+                  },
+                ],
+              }),
+            }
+          : {}),
         conversations: target({ list: [group] }),
         ...(transcript
           ? {
@@ -174,7 +226,7 @@ void Promise.all([
             }),
           ]),
         ),
-        tasks: target({ list: board, archived }),
+        tasks: target({ list: layer ? board.slice(0, -1) : board, archived }),
         ...Object.fromEntries(
           [...board, ...archived]
             .filter((task) => task.id !== "other")
@@ -223,10 +275,40 @@ void Promise.all([
         action: string,
         args?: unknown,
       ) => {
+        if (layer && _target === "taskWorkspace" && action === "status")
+          return {
+            isGit: false,
+            path: "/installation",
+            branch: null,
+            changes: [],
+            plus: 0,
+            minus: 0,
+            truncated: false,
+          } as T;
+        if (_target === "layerfs") {
+          if (action === "installTask") {
+            // The board push can arrive before the reply to the create operation.
+            host.state.update((state) => ({
+              ...state,
+              targets: {
+                ...state.targets,
+                tasks: target({ list: [...board], archived }),
+              },
+            }));
+            await Storage.setItem("install", JSON.stringify(args));
+            return { kind: "task", created: true, taskId: "install-37" } as T;
+          }
+          return "noPackage" as T;
+        }
+        if (action === "ensureGlobalLeader")
+          await Storage.setItem("ensured", "true");
         if (_target === "pullRequests") await Storage.setItem("prCall", action);
         if (_target === "conversations" && action === "send") {
           await Storage.setItem("sent", JSON.stringify(args));
-          const { clientId, text } = args as { clientId: string; text: string };
+          const { clientId, text } = args as {
+            clientId: string;
+            text: string;
+          };
           return {
             message: { id: clientId, text, data: {} },
             joined: [],

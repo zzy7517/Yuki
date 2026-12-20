@@ -58,6 +58,8 @@ import { deliverReport, type ReportDelivery, type Submission } from "./report";
 import { TaskBriefing, type Where } from "./briefing";
 import type { RefusedSessionOptions } from "@botiverse/oar";
 import { basename } from "node:path";
+import { layerTaskDirectory } from "./layerfs";
+import { mkdir } from "node:fs/promises";
 import type { AgentSnapshot } from "../agents";
 import type { Attachments } from "../attachments";
 import type { MachineRecord } from "../machines";
@@ -133,6 +135,7 @@ const nameOfDirectory = (directory: { path: string }): string =>
 type Task = TaskRecord;
 
 interface TaskRunnerDeps extends ReportDelivery {
+  dataDir: string;
   chats: Pick<TaskChats, "reserveReply">;
   engine: Engine;
   board: TaskBoard;
@@ -164,6 +167,7 @@ interface TaskRunnerDeps extends ReportDelivery {
           id: string;
           name: string;
           machineId: string;
+          archived?: boolean;
           description?: string | undefined;
           directories: readonly {
             id: string;
@@ -1089,6 +1093,20 @@ export class TaskRunner implements TaskRuns {
       return {
         ended: { status: "failed", error: "The task's project is gone." },
       };
+    if (
+      task.layerMachineId &&
+      (task.layerMachineId !== this.#deps.machine().id ||
+        project.machineId !== task.layerMachineId ||
+        task.workspaceMode !== "local" ||
+        project.archived ||
+        (agent.machineId ?? this.#deps.machine().id) !== task.layerMachineId)
+    )
+      return {
+        ended: {
+          status: "failed",
+          error: "The LayerFS installation target has changed.",
+        },
+      };
     if (resume) {
       const paths =
         task.workspaceMode === "worktree"
@@ -1170,6 +1188,15 @@ export class TaskRunner implements TaskRuns {
         },
       };
 
+    // A repository owns the task, but neither its checkout nor a LayerFS mount is the installer's cwd.
+    if (task.layerMachineId) {
+      const cwd = layerTaskDirectory(this.#deps.dataDir, task.id);
+      await mkdir(cwd, { recursive: true, mode: 0o700 });
+      for (const one of where) {
+        one.cwd = cwd;
+        delete one.description;
+      }
+    }
     // Where it works: a worktree a directory in `worktree`, the directory itself in `local`.
     // They are made one after another, the first first, and every one is made before the session
     // opens: a task that works in two directories works in both or in neither.

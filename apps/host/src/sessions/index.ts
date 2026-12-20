@@ -2003,6 +2003,22 @@ export class Sessions {
     }
   }
 
+  /** Fail closed before dispatching a local Worker that must be able to ask questions. */
+  async supportsLocalWorker(runtimeId: string): Promise<boolean> {
+    const runtime = this.#runtimeOf(runtimeId, null);
+    if (!runtime) return false;
+    try {
+      const installed = await this.#installed(runtime, { runtime: runtimeId });
+      const refused = refusalsOf(runtime, installed);
+      return (
+        refused.mcpServers === undefined &&
+        refused.mcpServerCredentials === undefined
+      );
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * What a runtime refuses when a session is opened on it, as its installed self says: whether,
    * for one, it takes the host's tools (`mcpServers`). Nothing when it cannot be asked. On

@@ -450,13 +450,15 @@ export function ProjectDetail(props: {
 
   /** Which of the page's parts is shown: the tab, when that tab is one this page has. */
   const shown = () =>
-    tab() === "tasks" && !features.tasks()
-      ? withGroups()
-        ? "groups"
-        : "overview"
-      : tab() === "groups" && !withGroups()
-        ? "overview"
-        : tab();
+    props.taskId && features.tasks()
+      ? "tasks"
+      : tab() === "tasks" && !features.tasks()
+        ? withGroups()
+          ? "groups"
+          : "overview"
+        : tab() === "groups" && !withGroups()
+          ? "overview"
+          : tab();
   const tabs = () => [
     ...(railBeside()
       ? []
@@ -614,7 +616,9 @@ export function ProjectDetail(props: {
             onToggle={() => fold("layerfs")}
           >
             <LayerPanel
-              project
+              projectId={project().id}
+              phone={phone()}
+              onTask={props.taskId ? props.onRelatedTask : props.onOpenTask}
               machineId={project().machineId}
               machineName={remote()?.name ?? uiText("projectThisMachine")}
               online={!link()}

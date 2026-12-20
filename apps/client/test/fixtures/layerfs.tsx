@@ -4,13 +4,23 @@ import { createHost, Host } from "../../src/services/host";
 
 function Fixture() {
   const host = createHost();
-  const guided = UrlScheme.url()?.includes("guide");
+  const url = UrlScheme.url() ?? "";
+  const guided = url.includes("guide");
+  const askScenario = url.includes("ask");
+  const local = signal("local");
+  const shown = signal(true);
+  let fail = url.includes("fail");
+  let release: (() => void) | undefined;
   let reads = 0;
-  const failures = UrlScheme.url()?.includes("retry")
+  const failures = url.includes("retry")
     ? ["downloadFailed", "checksumFailed", "verifyFailed"]
     : [];
   const states = new Map<string, string>();
   const calls = signal<string[]>([]);
+  const opened = signal<string[]>([]);
+  const sent = signal("");
+  const openTask = (id: string) =>
+    opened.update((all) => [...all, "opened:" + id]);
   host.state.update((state) => ({
     ...state,
     status: "open",
@@ -19,11 +29,62 @@ function Fixture() {
       "layerfs.status",
       "layerfs.install",
       "layerfs.disable",
+      "conversations.ensureGlobalLeader",
+      "conversations.send",
+      "tasks.create",
+      ...(url.includes("old") ? [] : ["layerfs.installTask"]),
     ],
+    targets: {
+      ...state.targets,
+      machines: {
+        version: 1,
+        revisions: {},
+        sections: {
+          list: [
+            { id: "local", name: "local", kind: "primary", status: "online" },
+            { id: "dev", name: "dev", kind: "ssh", status: "online" },
+            { id: "blocked", name: "blocked", kind: "ssh", status: "online" },
+          ],
+        },
+      },
+    },
   }));
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
-    const id = (args as { machineId: string }).machineId;
-    calls.update((all) => [...all, target + "." + action + " " + id]);
+    const given = (args ?? {}) as {
+      machineId?: string;
+      conversationId?: string;
+      title?: string;
+      description?: string;
+      projectId?: string;
+    };
+    const id = given.machineId ?? given.conversationId ?? "";
+    calls.update((all) => [
+      ...all,
+      target + "." + action + (id ? " " + id : ""),
+    ]);
+    if (action === "installTask") {
+      if (fail) {
+        fail = false;
+        throw new Error("offline");
+      }
+      if (url.includes("slow"))
+        await new Promise<void>((done) => {
+          release = done;
+        });
+      if (url.includes("choose") && !given.projectId)
+        return {
+          kind: "project",
+          choices: [
+            { id: "site", name: "Website" },
+            { id: "app", name: "Mobile" },
+          ],
+        } as T;
+      if (url.includes("worker"))
+        return { kind: "worker", projectId: "site" } as T;
+      sent.set([given.projectId, given.title, given.description].join(" "));
+      states.set("local", "automatic");
+      return { kind: "task", taskId: "task-37", created: true } as T;
+    }
     if (action === "install" && failures.length) return failures.shift() as T;
     if (action === "install" || action === "disable")
       states.set(id, action === "install" ? "enabled" : "disabled");
@@ -48,11 +109,13 @@ function Fixture() {
     }
     if (action === "status")
       return (
-        id === "local"
-          ? "installable"
-          : id === "blocked"
-            ? "needsFuse"
-            : "disabled"
+        askScenario
+          ? "noPackage"
+          : id === "local"
+            ? "installable"
+            : id === "blocked"
+              ? "needsFuse"
+              : "disabled"
       ) as T;
     return (action === "disable" ? "disabled" : "enabled") as T;
   };
@@ -69,8 +132,26 @@ function Fixture() {
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
         <Text>{calls().join(" | ")}</Text>
-        <LayerPanel machineId="local" online />
-        <LayerPanel machineId="dev" online />
+        <Text>{opened().join(" | ")}</Text>
+        <Text>{sent()}</Text>
+        <If when={shown()}>
+          <LayerPanel
+            machineId={local()}
+            projectId={url.includes("project") ? "site" : undefined}
+            online
+            onTask={openTask}
+          />
+        </If>
+        <View testID="switch" onPress={() => local.set("dev")}>
+          <Text>Switch</Text>
+        </View>
+        <View testID="leave" onPress={() => shown.set(false)}>
+          <Text>Leave</Text>
+        </View>
+        <View testID="release" onPress={() => release?.()}>
+          <Text>Release</Text>
+        </View>
+        <LayerPanel machineId="dev" online onTask={openTask} />
         <LayerPanel machineId="blocked" online />
         <LayerPanel machineId="unreachable" online={false} />
       </View>

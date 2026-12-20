@@ -51,6 +51,7 @@ export interface TaskRecord extends BoardTaskView {
   projectId: string | null;
   /** Every directory it works in, in its order; empty for a task with no project. */
   workspaces: TaskWorkspaceRecord[];
+  layerMachineId?: string;
   workspaceMode: TaskWorkspaceMode;
   /** The branch or commit the worktree starts at, as the proposer named it; null is the checkout's HEAD. */
   baseBranch: string | null;
@@ -84,6 +85,7 @@ export interface NewTask {
   projectId?: string | undefined;
   /** Every directory it works in, the first one first; absent is none. */
   directoryIds?: string[] | undefined;
+  layerMachineId?: string | undefined;
   workspaceMode?: TaskWorkspaceMode | undefined;
   /** More for the `created` entry. */
   origin?: Record<string, unknown> | undefined;
@@ -139,6 +141,7 @@ interface TaskRow extends Row {
   created_by_agent: string | null;
   conversation_id: string | null;
   project_id: string | null;
+  layerfs_machine_id: string | null;
   workspace_mode: string;
   base_branch: string | null;
   parent_id: string | null;
@@ -222,6 +225,7 @@ const recordOf = (
               branch: row.worktree_branch,
             },
           ],
+  ...(row.layerfs_machine_id ? { layerMachineId: row.layerfs_machine_id } : {}),
   workspaceMode: row.workspace_mode as TaskWorkspaceMode,
   baseBranch: row.base_branch,
   parentId: row.parent_id,
@@ -330,8 +334,8 @@ export class TaskStore {
       this.#store.run(
         `INSERT INTO task
            (id, title, description, description_attachments, status, created_by_agent, assignee_agent, model_override, conversation_id, origin_conversation_id,
-            project_id, workspace_mode, base_branch, parent_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            project_id, layerfs_machine_id, workspace_mode, base_branch, parent_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id,
         input.title,
         input.description ?? "",
@@ -343,6 +347,7 @@ export class TaskStore {
         input.conversationId ?? null,
         input.conversationId ?? null,
         projectId,
+        input.layerMachineId ?? null,
         input.workspaceMode ?? "local",
         input.baseBranch ?? null,
         input.parentId ?? null,

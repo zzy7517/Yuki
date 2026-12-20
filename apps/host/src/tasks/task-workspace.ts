@@ -21,6 +21,7 @@ import {
 } from "./workspace-comparison";
 import type { MachineOf } from "../machine-work";
 import { Refusal } from "../wire";
+import { layerTaskDirectory } from "./layerfs";
 import { listFiles, readWorkspaceFile } from "./workspace-files";
 import {
   commitAll,
@@ -33,6 +34,7 @@ import {
 
 /** A task as this module reads it: where it works, nothing else of it. */
 interface TaskWithWorkspaces {
+  layerMachineId?: string;
   id: string;
   assigneeAgentId?: string | null;
   createdBy?: { agentId: string | null };
@@ -81,6 +83,7 @@ function checked(reply: WorkspaceReply) {
 }
 
 export interface TaskWorkspaceDeps {
+  dataDir?: string;
   settings?: Pick<Settings, "get" | "set">;
   chat?: (id: string) => Chat | undefined;
   machineForAgent?: (id: string) => string | undefined;
@@ -383,7 +386,15 @@ export class TaskWorkspace {
       directory = found;
       const agent = executorOf(task);
       agents = agent ? [agent] : [];
-      if (task.workspaceMode === "local") {
+      if (task.layerMachineId) {
+        if (
+          !this.#deps.dataDir ||
+          task.layerMachineId !== this.#deps.primaryId ||
+          directory.machineId !== task.layerMachineId
+        )
+          throw unavailable();
+        path = layerTaskDirectory(this.#deps.dataDir, task.id);
+      } else if (task.workspaceMode === "local") {
         if (bound?.path && bound.path !== directory.path) throw unavailable();
         path = directory.path;
       } else {

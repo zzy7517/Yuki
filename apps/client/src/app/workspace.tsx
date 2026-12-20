@@ -234,7 +234,11 @@ export function Workspace(props: {
   const settingsPush = pushed();
   /** The task going back off the page it opened from, drawn while it goes. */
   let leavingTask = "";
+  let projectDetailOpen = false;
+  let taskOrigin: { page: Page; mobileOpen: boolean } | undefined;
   function changeTask(action: TaskAction) {
+    if (action.type !== "back" && action.type !== "related")
+      taskOrigin = undefined;
     const was = task();
     const route = taskRoute(
       {
@@ -250,6 +254,22 @@ export function Workspace(props: {
     if (route.show) showPage(route.show);
     inboxTrail.set(route.trail);
     taskStack.set(route.stack);
+    if (action.type === "back" && taskOrigin && !route.stack.length) {
+      const origin = taskOrigin;
+      taskOrigin = undefined;
+      page.set(origin.page);
+      mobileOpen.set(origin.mobileOpen);
+      link(
+        origin.page,
+        origin.page === "chat"
+          ? projectChat()
+            ? `project:${projectChat()}`
+            : conversation() || undefined
+          : undefined,
+      );
+      taskPush.settle();
+      return;
+    }
 
     // Tasks and projects animate their own detail pane.
     const next = task();
@@ -1285,6 +1305,9 @@ export function Workspace(props: {
                   <Projects
                     layout={props.layout}
                     taskId={task()}
+                    onDetailChange={(visible) => {
+                      projectDetailOpen = visible;
+                    }}
                     openProject={managed()}
                     onOpenConversation={open}
                     onOpenProject={openProject}
@@ -1299,7 +1322,9 @@ export function Workspace(props: {
                         made?.(agent);
                       })
                     }
-                    onOpenTask={openTask}
+                    onOpenTask={(id) => {
+                      if (!settings()) openTask(id);
+                    }}
                     onRelatedTask={openRelatedTask}
                     onCloseTask={closeTask}
                     onLeaveTasks={leaveTasks}
@@ -1432,9 +1457,25 @@ export function Workspace(props: {
                       chatRail={props.chatRail}
                       onChatRail={props.onChatRail}
                       onFonts={props.onFonts}
-                      onTask={(id) => {
+                      onTask={(id, returnToPage) => {
+                        if (!settings()) return;
+                        // The project list has no task pane until a project is open.
+                        if (
+                          returnToPage &&
+                          (page() === "tasks" ||
+                            (page() === "projects" && projectDetailOpen))
+                        ) {
+                          closeSettings(section());
+                          openRelatedTask(id);
+                          return;
+                        }
+                        const origin = {
+                          page: page(),
+                          mobileOpen: mobileOpen(),
+                        };
                         navigate("tasks");
                         openTask(id);
+                        if (returnToPage) taskOrigin = origin;
                       }}
                       onConnect={props.onConnect}
                       onClose={() => closeSettings(section())}

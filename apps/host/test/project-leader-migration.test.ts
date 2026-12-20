@@ -241,6 +241,7 @@ describe("the migration that gives a project one Leader and an agent one context
         "0043-session-native-title",
         "0044-task-branch-changes",
         "0045-model-overrides",
+        "0046-layerfs-task",
       ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);

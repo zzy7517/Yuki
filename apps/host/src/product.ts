@@ -36,6 +36,7 @@ import {
   parseChatAnswer,
 } from "@eta/client-contracts";
 import releasePackages from "./layerfs-packages.json" with { type: "json" };
+import { installTask } from "./tasks/layerfs";
 import { sendLayerPackage } from "./ssh/deploy";
 import {
   prepareProjectWorkspace,
@@ -3011,6 +3012,27 @@ export function registerProduct(deps: ProductDeps): Product {
     }
   };
   offs.push(
+    op(
+      wire,
+      "layerfs",
+      "installTask",
+      (args) =>
+        installTask(
+          {
+            primary,
+            store,
+            agents,
+            projects,
+            sessions,
+            board: tasks.board,
+            defaultAgent,
+            missing: async () =>
+              (await layer(primary.id, "status")).status === "noPackage",
+          },
+          args,
+        ),
+      { unordered: true },
+    ),
     op(
       wire,
       "layerfs",

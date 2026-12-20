@@ -120,6 +120,37 @@ export const machinesMessages = {
     "Snapshots include ignored files created by the task",
     "快照包含任务中新写入的忽略文件",
   ],
+  layerAskAgent: ["Ask the agent to install", "让智能体来安装"],
+  layerNoPackageAgent: [
+    "No package is available. A Worker can build LayerFS from source and ask for approval in a separate task",
+    "暂无安装包。智能体可在独立任务中向你确认后从源码安装",
+  ],
+  layerTaskTitle: ["Install LayerFS", "安装 LayerFS"],
+  layerTaskCreated: ["Installation task created", "已创建安装任务"],
+  layerNeedProject: [
+    "Add an accessible local folder to an active project",
+    "请先为未归档的项目添加可访问的本机目录",
+  ],
+  layerPickProject: [
+    "Choose a project for the installation task",
+    "选择安装任务所属的项目",
+  ],
+  layerNeedWorker: [
+    "Choose an available Worker on this machine or set up a runtime in Settings",
+    "请选择本机可用的执行者，或在设置里配置运行方式",
+  ],
+  layerCheckTask: [
+    "Check the project and Worker of the existing installation task",
+    "请检查已有安装任务的项目和执行者",
+  ],
+  layerInstallPrompt: [
+    "Install LayerFS from source on this machine ({{machine}}). First inspect the OS, architecture, free space, tools and FUSE support. Report your findings before making changes. Ask me in this task where to build and where to install permanently. Keep both outside project repositories and task workspaces. Ask and wait for approval before each sudo command, system package installation or image pull. Stop on refusal. Never change /dev/fuse or fusermount3 permissions. Follow https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/install/README.md at tag v2.0.0. On Linux seal the Linux bundle. Keep the daemon and bundle beside the binary and make layerfs discoverable on the Yuki host process PATH. Run layerfs --version here to confirm the program works. Report only what you verified. Remind me to check again in Settings → Machines and verify the mount before reporting enablement.",
+    "请在这台机器（{{machine}}）上从源码安装 LayerFS。先检查系统、架构、磁盘空间、工具链和 FUSE 支持，报告结果后再做更改。在本任务里先问我构建目录和持久安装目录，两者都要放在项目仓库和任务工作区之外。每次使用 sudo、安装系统包或拉取镜像前都要单独询问并等我同意，拒绝即停。不要修改 /dev/fuse 或 fusermount3 的权限。按官方指南 https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/install/README.md 使用 v2.0.0 标签。Linux 上还要封装 Linux bundle。让 daemon 和 bundle 与程序放在一起，确保 Yuki 主机进程能在 PATH 中找到 layerfs。在本机运行 layerfs --version 确认程序可用。只报告已验证的结果，提醒我回「设置 → 机器」点「重新检查」，验证挂载通过后才能说已启用",
+  ],
+  layerAskAgentFailed: [
+    "Could not open the installation task. Check the connection",
+    "没能打开安装任务，请检查连接",
+  ],
   machinePrimary: ["Primary", "本机"],
   machineOnline: ["Online", "在线"],
   machineOffline: ["Offline", "离线"],
