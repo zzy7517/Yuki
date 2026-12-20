@@ -63,8 +63,32 @@ export function rememberLeader(
 }
 
 /**
+ * Whether an agent may be chosen as a Leader, as the host says of it (`canLead`): a Leader
+ * session opens with every restriction the host requires, and a runtime it cannot so confine
+ * (Mistral Vibe) is no Leader, as a Worker as any other. A host that says nothing of it is not
+ * read as a refusal: it refuses the session when it opens, as it always did.
+ */
+export function canLead(
+  agent: Pick<AgentView, "canLead"> | undefined,
+): boolean {
+  return agent?.canLead !== false;
+}
+
+/**
+ * The agent named, when it is one the host says cannot be a Leader: a Leader so chosen is
+ * saved, and nothing is switched for the person; where it is chosen, and in the chats it would
+ * answer, that is said with the way to choose another.
+ */
+export function unsupportedLeader(
+  agent: AgentView | undefined,
+): AgentView | undefined {
+  return agent !== undefined && !canLead(agent) ? agent : undefined;
+}
+
+/**
  * Who can be a Leader in a project on `machineId`: the agents that run there (this computer,
- * `primaryId`, for a project that names no machine). Nobody else: the host refuses another.
+ * `primaryId`, for a project that names no machine). Nobody else: the host refuses another. One
+ * that cannot be a Leader is among them still, for a picker to show it and say why not.
  */
 export function leaderCandidates(
   agents: readonly AgentView[],
@@ -96,6 +120,8 @@ export function useProjectLeader(
     leaderCandidates(host.people(), machineId(), primaryId()).filter(
       (agent) => agent.id !== options.exclude?.(),
     );
+  /** Those of them a project may open with: the Leader is picked among these alone. */
+  const able = () => candidates().filter(canLead);
   /** What the device remembered when this last ran: an automatic pick gives way when it arrives. */
   let lastRemembered: string | undefined;
   effect(() => {
@@ -108,9 +134,10 @@ export function useProjectLeader(
     const arrived =
       rememberedNow !== undefined && rememberedNow !== lastRemembered;
     lastRemembered = rememberedNow;
-    if (!repickLeader(current, picked(), list, arrived)) return;
+    // The remembered Leader is passed over when it can no longer be one: nothing is saved yet.
+    if (!repickLeader(current, picked(), able(), arrived)) return;
     chosen.set(
-      pickAgentForMachine(list, rememberedNow, machineId(), primaryId())?.id,
+      pickAgentForMachine(able(), rememberedNow, machineId(), primaryId())?.id,
     );
   });
   return {
@@ -121,6 +148,15 @@ export function useProjectLeader(
       chosen.set(id);
     },
   };
+}
+
+/** Whether a project form may go on with the Leader it shows: one there is, and it can be one. */
+export function leaderChosen(
+  leader: ReturnType<typeof useProjectLeader>,
+): boolean {
+  return leader
+    .candidates()
+    .some((agent) => agent.id === leader.chosen() && canLead(agent));
 }
 
 /**

@@ -34,7 +34,9 @@ import {
 } from "../../../components/tokens";
 import { localizedText, uiText, useText } from "../../../i18n";
 import { useHost } from "../../../services/host";
+import { canLead, unsupportedLeader } from "../../../services/leader";
 import { runtimeName } from "../../../services/machine-refusal";
+import { WarningLine } from "../../../ui";
 import { AgentEditor } from "./editor";
 
 const choiceHeight = 224;
@@ -47,6 +49,12 @@ interface PickerProps {
   phone?: boolean | undefined;
   disabled?: boolean | undefined;
   memory?: boolean;
+  /**
+   * The choice configures a Leader, as the home's and a project's do: an agent or runtime the
+   * host says cannot be one is left out, each saying why. A Worker's or a chat's choice leaves
+   * them all in.
+   */
+  leader?: boolean;
   /** Composer trigger: the runtime name becomes its brand mark. */
   markRuntime?: boolean;
   onSelect: (id: string) => void;
@@ -200,6 +208,12 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
         (m) =>
           m.id === agent.machineId && m.kind === "ssh" && m.status !== "online",
       );
+  // The home's and a project's configuration choose a Leader; a Worker's or a chat's does not.
+  const forLeader = () =>
+    props.leader === true ||
+    props.purpose === "leader" ||
+    props.purpose === "project";
+  const noLeader = (agent: AgentView) => forLeader() && !canLead(agent);
   const custom = () =>
     host
       .people()
@@ -212,7 +226,10 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
   const roving = createRovingFocus({
     orientation: "vertical",
     items: () =>
-      custom().map((one) => ({ id: one.id, disabled: offline(one) })),
+      custom().map((one) => ({
+        id: one.id,
+        disabled: offline(one) || noLeader(one),
+      })),
   });
   const runtimeMatch = () =>
     search()
@@ -268,12 +285,13 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
                       accessibilityLabel={item().name}
                       accessibilityState={{
                         checked: item().id === props.current,
-                        disabled: offline(item()),
+                        disabled: offline(item()) || noLeader(item()),
                       }}
                       ref={(node) => roving.register(item().id, node)}
                       focusable={roving.isTabStop(item().id)}
                       onPress={() => {
-                        if (!offline(item())) select(item().id);
+                        if (!offline(item()) && !noLeader(item()))
+                          select(item().id);
                       }}
                       hoverStyle={{ backgroundColor: c().selectedSoft }}
                       focusVisibleStyle={focusRing(c(), "inset")}
@@ -282,7 +300,10 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
                         minHeight: control.touch,
                         paddingHorizontal: space[8],
                         gap: space[8],
-                        cursor: offline(item()) ? "default" : "pointer",
+                        cursor:
+                          offline(item()) || noLeader(item())
+                            ? "default"
+                            : "pointer",
                         borderRadius: radius.md,
                       }}
                     >
@@ -290,7 +311,11 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
                       <View style={{ flex: 1, minWidth: 0 }}>
                         <Label
                           lines={1}
-                          tone={offline(item()) ? "muted" : "ink"}
+                          tone={
+                            offline(item()) || noLeader(item())
+                              ? "muted"
+                              : "ink"
+                          }
                         >
                           {item().name}
                         </Label>
@@ -298,6 +323,9 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
                           {[
                             offline(item())
                               ? uiText("machineOffline")
+                              : undefined,
+                            noLeader(item())
+                              ? uiText("leaderCantLeadReason")
                               : undefined,
                             runtimeDetails(item(), host),
                           ]
@@ -361,6 +389,7 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
           initialRuntime={page() === "runtime" ? runtimeMatch() : undefined}
           fixedMachine={!!props.machineId}
           memory={!!props.memory}
+          leader={forLeader()}
           onFollow={!supportsNamed ? props.onFollow : undefined}
           onCreated={(agent) => select(agent.id)}
           onClose={props.onClose}
@@ -401,6 +430,14 @@ export function ProjectRuntime(props: {
           props.project.followsHome ? undefined : () => void change(null)
         }
       />
+      <If when={unsupportedLeader(host.agent(props.project.leaderAgentId))}>
+        {(one) => (
+          <WarningLine
+            outline
+            text={uiText("leaderUnsupportedChosen", { name: one().name })}
+          />
+        )}
+      </If>
       <Label variant="caption" tone="muted">
         {props.project.followsHome
           ? localizedText("Following Leader", "跟随 Leader")

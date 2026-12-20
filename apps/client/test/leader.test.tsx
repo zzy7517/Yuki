@@ -636,6 +636,16 @@ test("each refusal of the Leader version is known by its code, with the ids it n
     code: "shared_context_confirm",
     conversations: ["main", "topic"],
   });
+  // The first Leader, which the host would not seat unasked: the one it passed over, when
+  // there was one; nothing named where there was none.
+  expect(
+    leaderRefusal(refused("global_leader_required", { agentId: "vibe" })),
+  ).toEqual({ code: "global_leader_required", agentId: "vibe" });
+  const unnamed = leaderRefusal(refused("global_leader_required"));
+  expect(unnamed?.code).toBe("global_leader_required");
+  expect(
+    unnamed && "agentId" in unnamed ? unnamed.agentId : undefined,
+  ).toBeUndefined();
   // Anything else is no refusal of these.
   expect(
     leaderRefusal(refused("machine_offline", { machineId: "m-lab" })),
@@ -703,6 +713,9 @@ test("each is said in the person's words, with the names the lists have", () => 
   );
   expect(leaderRefusalText(refused("shared_context"), names)).toBe(
     "Topics of a project share this agent's context, so a message cannot be edited and run again from there. Send a new message saying what to change.",
+  );
+  expect(leaderRefusalText(refused("global_leader_required"), names)).toBe(
+    "Choose a Leader",
   );
   // Any other failure is not this page's to word.
   expect(leaderRefusalText(refused("machine_offline"), names)).toBeUndefined();

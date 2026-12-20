@@ -1,5 +1,6 @@
 import type {
   AgentRequestView,
+  AgentRuntimeInfo,
   AgentView,
   BoardTaskView,
   ChatAbilities,
@@ -93,6 +94,48 @@ const agents: AgentView[] = [
 ];
 if (address.includes("no-custom"))
   agents.splice(0, agents.length, ...agents.filter((one) => one.runtimeOnly));
+// With "vibe-default" in the address the default agent is on Mistral Vibe, which the host says
+// cannot be a Leader (`canLead` false); with "vibe-only" it is the one ordinary agent. With
+// "passed-over" the host, asked for the first Leader unasked, passes that one by and names it.
+const vibeWorker = agent("vibe", "Vibe Worker", {
+  runtime: "vibe",
+  canLead: false,
+  ...(address.includes("vibe-default") ? { isDefault: true } : {}),
+});
+if (address.includes("vibe-default")) agents.push(vibeWorker);
+if (address.includes("vibe-only"))
+  agents.splice(
+    0,
+    agents.length,
+    agents[0]!,
+    ...agents.filter((one) => one.runtimeOnly),
+    vibeWorker,
+  );
+// With "vibe-rows" in the address this computer's runtimes answer as the host does, each saying
+// whether it can be a Leader (`canLead`): Claude Code and Codex are not installed, Mistral Vibe
+// is and cannot be a Leader, and a runtime after it in the list can. A creator opened for a
+// Leader passes Mistral Vibe by and does not offer it; any other creator opens on it.
+const vibeRows = address.includes("vibe-rows");
+const runtimeRows = [
+  { id: "vibe", label: "Mistral Vibe", canLead: false, model: "magistral" },
+  { id: "bottega", label: "Later runtime", canLead: true, model: "late-model" },
+] as const;
+const answerRuntimes = (args: Record<string, unknown>) => ({
+  runtimes: runtimeRows
+    .filter((one) => one.id === args.runtime)
+    .map(
+      (one): AgentRuntimeInfo => ({
+        id: one.id,
+        label: one.label,
+        status: "available",
+        version: "1.0",
+        canLead: one.canLead,
+        models: [
+          { id: one.model, name: one.model, default: true, efforts: [] },
+        ],
+      }),
+    ),
+});
 const machines = [
   { id: primary, kind: "primary", name: "This computer", status: "online" },
   { id: "m-lab", kind: "ssh", name: "lab", status: "online" },
@@ -553,6 +596,7 @@ const ops = [
   ...(address.includes("global-home")
     ? ["conversations.ensureGlobalLeader", "conversations.switchGlobalLeader"]
     : []),
+  ...(vibeRows ? ["agents.runtimes"] : []),
   "collaboration.list",
   "collaboration.cancel",
 ];
@@ -864,6 +908,8 @@ function Fixture(props: { skin: PaletteId }) {
       `call:${target}.${action} ${JSON.stringify(payload) ?? ""}`,
     ]);
     const args = (payload ?? {}) as Record<string, unknown>;
+    if (vibeRows && target === "agents" && action === "runtimes")
+      return answerRuntimes(args) as T;
     if (target === "sessions" && action === "nativeActions")
       return { sideQuestion: !address.includes("unsupported") } as T;
     if (target === "sessions" && action === "sideQuestion") {
@@ -1230,6 +1276,11 @@ function Fixture(props: { skin: PaletteId }) {
       return projects().find((one) => one.id === args.projectId) as T;
     }
     if (target === "conversations" && action === "ensureGlobalLeader") {
+      if (address.includes("passed-over") && !args.agentId)
+        throw new WireError("server", "Choose an agent", {
+          code: "global_leader_required",
+          params: { agentId: "vibe" },
+        });
       if (address.includes("global-home-pick") && !args.agentId)
         throw new WireError("server", "Choose an agent", {
           code: "global_leader_required",

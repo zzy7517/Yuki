@@ -1,11 +1,10 @@
 import type { ProjectView } from "@eta/client-contracts";
-import type { JSX } from "nsh";
 import type { Layout } from "../../components";
 import { signal, View } from "nsh";
-import { Button, colors, Icon, Label, row } from "../../components";
+import { Button, Label } from "../../components";
 import { LeaderSelect } from "../../components/leader-select";
 import { showToast } from "../../components/toast";
-import { border, control, space, weight } from "../../components/tokens";
+import { control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
@@ -14,16 +13,19 @@ import {
   hasProjectChats,
   singleLeader,
 } from "../../services/project-chats";
-import { rememberLeader } from "../../services/leader";
+import { rememberLeader, unsupportedLeader } from "../../services/leader";
+import { Notice } from "./chat-notice";
+import { LeaderUnsupported } from "./leader-unsupported";
 
 /** The Leader picker's own width in a banner: a name and its arrow, not the banner's whole width. */
 const pickerWidth = 220;
 
 /**
  * What stops a project's chat before the first word, said in the chat itself with the way out:
- * the project has no Leader yet (one is chosen here), or no folder (the project's settings link
- * one). Drawn where the host's refusals `leader_required` and `project_has_no_directory` would
- * otherwise be the first the person heard of it.
+ * the project has no Leader yet (one is chosen here), its Leader cannot be one (another is
+ * chosen here), or it has no folder (the project's settings link one). Drawn where the host's
+ * refusals `leader_required` and `project_has_no_directory`, and its refusal of a Leader session
+ * on a runtime it cannot confine, would otherwise be the first the person heard of it.
  */
 export function ProjectNotices(props: {
   project: ProjectView;
@@ -41,6 +43,11 @@ export function ProjectNotices(props: {
   const noFolder = () =>
     props.project.directories !== undefined &&
     props.project.directories.length === 0;
+  /** The project's Leader, when the host says it cannot be one. */
+  const unable = () =>
+    props.worker
+      ? undefined
+      : unsupportedLeader(host.agent(props.project.leaderAgentId));
   return (
     <>
       <If
@@ -100,6 +107,21 @@ export function ProjectNotices(props: {
           </If>
         </Notice>
       </If>
+      <If when={unable()}>
+        {(one) => (
+          <LeaderUnsupported
+            phone={phone()}
+            testID="project-notice-leader-runtime"
+            agent={one()}
+          >
+            <LeaderPicker
+              phone={phone()}
+              project={props.project}
+              onCreateAgent={props.onCreateAgent}
+            />
+          </LeaderUnsupported>
+        )}
+      </If>
       <If when={noFolder()}>
         <Notice phone={phone()} testID="project-notice-folder">
           <View
@@ -128,38 +150,6 @@ export function ProjectNotices(props: {
         </Notice>
       </If>
     </>
-  );
-}
-
-/** One line of warning: what is missing, and the control that supplies it. */
-function Notice(props: {
-  phone: boolean;
-  testID: string;
-  children?: JSX.Element;
-}) {
-  const c = colors();
-  return (
-    <View
-      testID={props.testID}
-      role="alert"
-      style={{
-        ...(props.phone
-          ? { flexDirection: "column", alignItems: "stretch" }
-          : { ...row, alignItems: "center" }),
-        paddingVertical: space[8],
-        paddingHorizontal: space[16],
-        gap: space[8],
-        flexShrink: 0,
-        backgroundColor: c().warningFill,
-        borderBottomWidth: border.hair,
-        borderColor: c().warning,
-      }}
-    >
-      <If when={!props.phone}>
-        <Icon name="warning" tone="warningInk" size={control.sm} />
-      </If>
-      {props.children}
-    </View>
   );
 }
 

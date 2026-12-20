@@ -101,22 +101,37 @@ export function StewardMenu(props: {
       );
   const runtime = () =>
     host.can("agents.resolveRuntime") && props.appearance === "composer";
+  /**
+   * The project whose Leader configuration a choice here changes: its main chat, while its
+   * Leader still answers there. Only such a main chat configures that role.
+   */
+  const ledProject = () => {
+    const currentProject = project();
+    return runtime() &&
+      props.projectChat &&
+      host.can("projects.setRuntime") &&
+      currentProject?.mainConversationId === props.conversationId &&
+      currentProject.leaderAgentId === props.current
+      ? currentProject
+      : undefined;
+  };
+  /**
+   * Whether the choice is a Leader's: the global Leader's own, or a project's configuration.
+   * A Worker's, or whoever is to answer a chat not made yet, is chosen as any agent.
+   */
+  const choosesLeader = () =>
+    (!props.pendingProject &&
+      !props.taskProject &&
+      !props.projectChat &&
+      props.leader) ||
+    ledProject() !== undefined;
   function choose(agentId: string | null) {
     if (props.disabled || agentId === activeSteward()) return;
     if (props.pendingProject) {
       if (agentId) props.onChosen?.(agentId);
       return;
     }
-    // Only a main chat still answered by its Leader configures that role.
-    const currentProject = project();
-    const target =
-      runtime() &&
-      props.projectChat &&
-      host.can("projects.setRuntime") &&
-      currentProject?.mainConversationId === props.conversationId &&
-      currentProject.leaderAgentId === props.current
-        ? currentProject
-        : undefined;
+    const target = ledProject();
     const previousAgentId = props.current;
     const switchOp = props.taskProject
       ? "switchTaskAgent"
@@ -278,6 +293,7 @@ export function StewardMenu(props: {
       >
         <RuntimeButton
           purpose={props.pendingProject ? "chat" : undefined}
+          leader={choosesLeader()}
           markRuntime
           modelOverride={props.modelOverride}
           phone={props.phone}

@@ -35,7 +35,11 @@ import { type AddWay, AddProjectDialog } from "./add-project-dialog";
 import { LeaderField } from "./leader-field";
 import { singleLeader } from "../../../services/project-chats";
 import { hasLeader } from "../../../services/conversation-kind";
-import { rememberLeader, useProjectLeader } from "../../../services/leader";
+import {
+  leaderChosen,
+  rememberLeader,
+  useProjectLeader,
+} from "../../../services/leader";
 
 /** The menu's width (orca's `w-60`): a name, and the host it adds on. */
 const menuWidth = 264;
@@ -88,7 +92,7 @@ export function AddProjectMenu(props: {
   const phone = () => props.layout === "phone";
   /** The new project's Leader, among the agents of the host chosen for it. */
   const leader = useProjectLeader(() => machineId());
-  const leaderReady = () => !withLeader() || !!leader.chosen();
+  const leaderReady = () => !withLeader() || leaderChosen(leader);
   async function createEmpty() {
     if (!name().trim() || busy() || !leaderReady()) return;
     busy.set(true);

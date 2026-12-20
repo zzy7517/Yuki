@@ -28,7 +28,7 @@ import {
 } from "./tokens";
 import { uiText } from "../i18n";
 import { useHost } from "../services/host";
-import { leaderCandidates } from "../services/leader";
+import { canLead, leaderCandidates } from "../services/leader";
 
 /** The picker's popup, wide enough for a disambiguated name. */
 const popupWidth = 288;
@@ -45,6 +45,11 @@ const sheetMaxHeight = "80%";
  * ticked. Where the machine has no agent, it says so and offers the agent creator
  * (`onCreateAgent`). `value` is an agent id; one that cannot run on the machine is not shown as
  * chosen (the host refuses it), so the field reads "No Leader yet" until another is picked.
+ *
+ * An agent that cannot be a Leader (the host's `canLead`: a Leader session cannot be opened on
+ * its runtime) is still listed, after the others and dimmed, saying so: it cannot be picked.
+ * Where the machine's agents are all like that, the list says that instead, and still offers
+ * the agent creator.
  */
 export function LeaderSelect(props: {
   value: string | undefined;
@@ -76,14 +81,24 @@ export function LeaderSelect(props: {
           ?.id,
       ));
   const chosen = () => candidates().find((agent) => agent.id === props.value);
+  /** The rows in the order drawn: those that can be a Leader by name, then the rest. */
+  const rows = () => {
+    const all = candidates();
+    return [...all.filter(canLead), ...all.filter((agent) => !canLead(agent))];
+  };
+  /** The machine has agents, and not one of them can be a Leader. */
+  const noneCanLead = () => rows().length > 0 && !rows().some(canLead);
   // Two agents of one name are told apart as `@` tells them: by the start of their id.
   const items = () =>
-    candidates().map(
-      (agent): SelectItem => ({
-        value: agent.id,
-        title: mentionLabel(agent, candidates()),
-      }),
-    );
+    noneCanLead()
+      ? []
+      : rows().map(
+          (agent): SelectItem => ({
+            value: agent.id,
+            title: mentionLabel(agent, candidates()),
+            disabled: !canLead(agent),
+          }),
+        );
   /**
    * What the empty list says: the machine's name, as a person knows it, for "no agent on it yet";
    * a project with no folder yet is on no machine, and says to link one.
@@ -96,29 +111,49 @@ export function LeaderSelect(props: {
             .list<MachineView>("machines")
             .find((one) => one.id === props.machineId)?.name ?? props.machineId)
         : uiText("sshHostThisComputer");
-  const item = (id: string, title: string) => (
-    <View
-      style={{
-        ...row,
-        flex: 1,
-        height: phone() ? sheetRowHeight : control.md,
-        gap: phone() ? space[12] : space[8],
-        paddingHorizontal: phone() ? space[16] : space[12],
-        ...(phone() ? { borderTopWidth: 1, borderColor: c().border } : {}),
-        backgroundColor: id === chosen()?.id ? c().selected : "transparent",
-      }}
-    >
-      <AgentFace id={id} size={avatar.sm} />
-      <Label variant="small" lines={1} tone="ink" style={{ flex: 1 }}>
-        {title}
-      </Label>
-      <View style={{ width: space[12], height: space[12], flexShrink: 0 }}>
-        <If when={id === chosen()?.id}>
-          <Icon name="check" size={icon.sm} />
+  const item = (id: string, title: string) => {
+    // Dimmed and saying so: the agent is on the machine, and is no Leader.
+    const noLeader = !canLead(candidates().find((agent) => agent.id === id));
+    return (
+      <View
+        style={{
+          ...row,
+          flex: 1,
+          height: phone() ? sheetRowHeight : control.md,
+          gap: phone() ? space[12] : space[8],
+          paddingHorizontal: phone() ? space[16] : space[12],
+          ...(phone() ? { borderTopWidth: 1, borderColor: c().border } : {}),
+          backgroundColor: id === chosen()?.id ? c().selected : "transparent",
+          opacity: noLeader ? opacity.disabled : undefined,
+        }}
+      >
+        <AgentFace id={id} size={avatar.sm} />
+        <Label
+          variant="small"
+          lines={1}
+          tone={noLeader ? "muted" : "ink"}
+          style={{ flex: 1 }}
+        >
+          {title}
+        </Label>
+        <If when={noLeader}>
+          <Label
+            variant="caption"
+            lines={1}
+            tone="muted"
+            style={{ flexShrink: 0 }}
+          >
+            {uiText("leaderCantLead")}
+          </Label>
         </If>
+        <View style={{ width: space[12], height: space[12], flexShrink: 0 }}>
+          <If when={id === chosen()?.id}>
+            <Icon name="check" size={icon.sm} />
+          </If>
+        </View>
       </View>
-    </View>
-  );
+    );
+  };
   return (
     <Select
       accessibilityLabel={props.accessibilityLabel ?? uiText("leaderPick")}
@@ -182,7 +217,9 @@ export function LeaderSelect(props: {
           <Label variant="small" tone="muted">
             {props.machineId === ""
               ? machine()
-              : uiText("leaderNoneOnMachine", { machine: machine() })}
+              : noneCanLead()
+                ? uiText("leaderNoneCapable", { machine: machine() })
+                : uiText("leaderNoneOnMachine", { machine: machine() })}
           </Label>
           <If when={props.onCreateAgent}>
             <Button
