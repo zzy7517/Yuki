@@ -11,11 +11,10 @@
 - 按 [ADR-0009](adr/0009-agent-and-runtime-selection.md)，新建自由聊天、发送项目首条消息前、指定新任务的 Worker 时可以选择智能体或运行方式。已有普通聊天和任务在输入框直接切换运行时、模型和思考等级。输入框触发按钮用运行时标志代替运行时名称，模型、思考等级和机器仍写出。使用自定义智能体时只显示头像和名称，预设在设置里修改。
 - 客户端不再提供临时模型按钮。旧草稿、待重试消息和旧客户端仍可携带模型覆盖。主机保留 `conversations.setModelOverride` 的接收者和空闲校验。启动参数验证见 [Leader 与 Worker 集成测试](../apps/host/test/leader-roles.test.ts)。
 - 首页 Leader 有独立聊天。提示词保存在主机的 `leader.instructions` 中，首页和项目 Leader 在普通对话轮次中读取它。更换配置不会改变记忆范围。任务单独接收要求，见[任务](subsystems/tasks.md)。
-- 项目默认跟随首页。在项目设置里可以固定配置，即使选的和首页一样。项目主聊天仍由项目 Leader 回复且使用运行配置时，在输入框切换也会更新项目 Leader 的配置。首条消息前的输入框选择只作用于当前聊天，随草稿留在客户端。项目的 Leader 之后换成所选的那位时（跟随的首页 Leader 换了、项目单独配置了、换了具名智能体），这条选择不再保留：那一页开没开着、草稿是不是上一次运行留下的都一样，Leader 再换时输入框跟着 Leader，不回到当初选的那位（[`followLeaderChoices`](../apps/client/src/pages/chat/composer-draft.ts)，由 [`Workspace`](../apps/client/src/app/workspace.tsx) 挂上）。应用没在运行时 Leader 变成过它、后来又换了别的，这条选择照旧。选择「跟随 Leader」恢复继承。配置在首条消息前就能保存，聊天仍然等到发消息时创建。
-- 侧栏项目行说的是项目 Leader，主聊天输入框说的是谁回复这段聊天。两者不是同一位时（首条消息之前另选了执行者，或已有主聊天的回复者被换过），输入框在运行方式按钮旁标「本聊天另选」，输入框窄得放不下时标在按钮那一行的上面。点开的菜单（首条消息之前的选择器、已有聊天的运行配置）开头写两行，「本聊天」和「项目 Leader」各自的运行方式、模型、思考等级和机器，再说明在这里更换只改这段聊天的回复者、项目 Leader 不变。回复者就是 Leader 时没有标记，也没有这两行；别处的聊天（话题、任务、非主聊天的单聊）不标。样式见 [DESIGN §9](DESIGN.md#9-状态标记)，实现见 [`runtime.tsx`](../apps/client/src/pages/settings/agents/runtime.tsx) 的 `apartFromLeader`、`ChatOwnPick`，[`composer.tsx`](../apps/client/src/pages/chat/composer.tsx) 决定标在按钮旁还是另一行。
+- 项目默认跟随首页。在项目设置里可以固定配置，即使选的和首页一样。项目主聊天仍由项目 Leader 回复且使用运行配置时，在输入框切换也会更新项目 Leader 的配置。首条消息前的输入框选择只作用于当前聊天。选择「跟随 Leader」恢复继承。配置在首条消息前就能保存，聊天仍然等到发消息时创建。
 - 首页可以从自己的机器协调 SSH 上的项目。跨机器时，派活要明确指定目标机器的运行时，或者先给该项目设置本机可用的配置。断线不会回退到本机。
 - [运行配置解析](../apps/host/src/runtime-bindings.ts)用机器、运行时、模型和思考等级复用内部记录。同一个记录可以用于多个任务，每个任务都有独立会话。新记录没有私人提示词。历史记录和明确点名的旧任务仍保留原来的 ID，旧客户端也能按原协议读取。运行配置不能通过旧接口改写或删除。
-- `projects.setRuntime` 检查调用者看到的上一个配置，拒绝过期操作。切换时保留项目主聊天的 ID 和历史：已有主聊天交给新的 Leader，不论此前由谁回复，所以由另一个执行者回复的主聊天也跟着 Leader 走（首页 Leader 换了也是，[`inheritedChats`](../apps/host/src/product.ts)）。跟随首页切换到已有项目单聊的具名智能体时，沿用它原来的单聊，两个聊天的历史各自保留。旧的独立会话退役，新会话在下一次对话时读入交接记录。共享会话可继续服务旧话题。项目主聊天仍在回复时，等回复结束再切换。已有任务沿用创建时的配置。
+- `projects.setRuntime` 检查调用者看到的上一个配置，拒绝过期操作。切换时保留项目主聊天的 ID 和历史。跟随首页切换到已有项目单聊的具名智能体时，沿用它原来的单聊，两个聊天的历史各自保留。旧的独立会话退役，新会话在下一次对话时读入交接记录。共享会话可继续服务旧话题。项目主聊天仍在回复时，等回复结束再切换。已有任务沿用创建时的配置。
 
 没有提供运行配置接口的旧主机沿用原选人流程。历史话题和非主聊天继续遵循原来的路由。
 
@@ -25,7 +24,7 @@
 
 主机支持 `conversations.openProjectChat` 时按 [ADR-0005](adr/0005-project-agent-chats.md) 实现。下文关于创建话题、点名路由、分叉和聊天独立选目录的规则只适用于旧版或历史记录。
 
-- 客户端通过项目的主聊天入口打开当前 Leader 的单聊。没有记录时，[ProjectMainChat](../apps/client/src/pages/chat/project-main.tsx) 默认选中 Leader。主机同时提供 `conversations.switchProjectAgent` 和 `conversations.sendProjectMain` 时，输入框沿用项目单聊的 [StewardMenu](../apps/client/src/pages/chat/members.tsx)。可以选择项目所在机器的智能体或运行方式，也可以选回 Leader。选择随草稿保存在客户端，问候同步更新，打开页面和换人都不创建聊天；项目的 Leader 换成所选的那位之后，这条选择不再保留（见上文）。
+- 客户端通过项目的主聊天入口打开当前 Leader 的单聊。没有记录时，[ProjectMainChat](../apps/client/src/pages/chat/project-main.tsx) 默认选中 Leader。主机同时提供 `conversations.switchProjectAgent` 和 `conversations.sendProjectMain` 时，输入框沿用项目单聊的 [StewardMenu](../apps/client/src/pages/chat/members.tsx)。可以选择项目所在机器的智能体或运行方式，也可以选回 Leader。选择随草稿保存在客户端，问候同步更新，打开页面和换人都不创建聊天。
 - 默认、切回 Leader 或连接旧主机时，首发仍用 `conversations.send({projectId, main: true, ...})`。改选后用 [`conversations.sendProjectMain`](../packages/client-contracts/src/product.ts)，另传 `expectedLeaderId` 指定项目入口、`expectedAgentId` 指定回复者和 `clientId` 标识这条消息。[主机](../apps/host/src/conversations/store.ts) 将主聊天和首条消息一起写入，直接使用回复者的配置和独立上下文，保留其原有单聊。项目 Leader 和权限不变。
 - 另一端已创建主聊天时，[Engine.send](../apps/host/src/conversations/engine.ts) 只在入口和回复者一致时接受新消息，不替另一端切换。目标失效或发生冲突时保留失败消息。[发件箱](../apps/client/src/pages/chat/composer-draft.ts) 重试沿用原消息 ID 和目标，即使草稿已转给真实聊天也会核对回复者。验证见 [客户端](../apps/client/test/leader-workspace.test.tsx) 和 [主机](../apps/host/test/project-leader.test.ts)。
 - 选择 Worker 时调用 `conversations.openProjectChat({projectId, agentId})`，返回 `{conversation}`。同一个项目与智能体只对应一个聊天 ID。归档后再打开可恢复。
@@ -626,10 +625,9 @@ These are counts. An open task is not one that needs the person: the inbox's row
   未读浮条跳过当前可见的聊天，保留侧栏和列表的未读计数。手机聊天页给其他未读通知留出一行。
 - **测试**：`leader-workspace.test.tsx`（工作区的行为）、`leader-skins.test.tsx`（默认和本地主题下的桌面、平板、手机及折叠栏）、
   `composer-leader.test.tsx`、`leader-settings.test.tsx`、`add-project-leader.test.tsx`、`leader.test.tsx`（文案和拒绝码）、
-  `addressing.test.ts`、`leader-pick.test.ts`；项目 Leader 在侧栏和主聊天输入框两处说的是同一位、首条消息前的选择何时作废、说的不是同一位时输入框的标记和菜单里的说明，见 `leader-runtime-sync.test.tsx`。
+  `addressing.test.ts`、`leader-pick.test.ts`。
 - **没做的**：「首条消息之前」的那一页上不能带附件（上传要聊天的 id）；Android 的返回键在那一页和手机的信息页上没在真机上验；
-  没有「清除 Leader」的界面（`projects.setLeader` 收 `agentId: null`，要不要留一个没有 Leader 的项目是产品决定）；
-  由另一个执行者回复的已有主聊天没有「跟随 Leader」的按钮，要回去得在输入框里选 Leader 的配置（Leader 须在项目的机器上）。
+  没有「清除 Leader」的界面（`projects.setLeader` 收 `agentId: null`，要不要留一个没有 Leader 的项目是产品决定）。
 
 ---
 

@@ -1,8 +1,4 @@
-import {
-  apartFromLeader,
-  ChatOwnPick,
-  RuntimeButton,
-} from "../settings/agents/runtime";
+import { RuntimeButton } from "../settings/agents/runtime";
 import type {
   MachineView,
   MemberView,
@@ -70,36 +66,6 @@ const inviteHeaderHeight = 40;
 const agentRowHeight = { phone: 52, desktop: 32 } as const;
 const phoneSheetHeight = 380;
 const phoneFooterHeight = 56;
-type Host = ReturnType<typeof useHost>;
-
-/**
- * The project's Leader where a composer's chat is the project's own main chat, made or not yet.
- * The composer shows who answers the chat, which is that Leader until another executor is picked
- * for the chat (ADR-0009, `apartFromLeader`); anywhere else it is nobody's to say.
- */
-export function chatProjectLeader(
-  host: Host,
-  chat: {
-    conversationId: string;
-    pendingProject?: ProjectView | undefined;
-    projectChat?: boolean | undefined;
-  },
-): string | undefined {
-  if (chat.pendingProject)
-    return chat.pendingProject.leaderAgentId ?? undefined;
-  if (!chat.projectChat) return undefined;
-  const project = host
-    .projects()
-    .find(
-      (one) =>
-        one.id ===
-        host.conversations().find((entry) => entry.id === chat.conversationId)
-          ?.projectId,
-    );
-  return project?.mainConversationId === chat.conversationId
-    ? (project?.leaderAgentId ?? undefined)
-    : undefined;
-}
 
 export function StewardMenu(props: {
   conversationId: string;
@@ -111,13 +77,6 @@ export function StewardMenu(props: {
   projectChat?: boolean;
   taskProject?: ProjectView | undefined;
   pendingProject?: ProjectView | undefined;
-  /**
-   * The project's Leader where this is a project's main chat (`chatProjectLeader`). With another
-   * executor answering, the control is marked as this chat's own pick.
-   */
-  projectLeader?: string | undefined;
-  /** No mark beside the control, which would not fit beside its model: the composer says it. */
-  unmarked?: boolean | undefined;
   disabled?: boolean;
   onSwitching?: (busy: boolean) => void;
   onChosen?: (agentId: string) => void;
@@ -289,8 +248,6 @@ export function StewardMenu(props: {
   /** Who answers a chat of one, even before a steward is named: its only member. */
   const answering = () => activeSteward() ?? props.members[0]?.agentId;
   const answeringName = () => host.agent(answering())?.name ?? uiText("agent");
-  /** Another executor than the project's Leader answers this project's main chat. */
-  const apart = () => apartFromLeader(host, answering(), props.projectLeader);
 
   if (runtime())
     return (
@@ -316,16 +273,11 @@ export function StewardMenu(props: {
             >
               {answeringName()}
             </Label>
-            <If when={apart()}>
-              <ChatOwnPick />
-            </If>
           </View>
         }
       >
         <RuntimeButton
           purpose={props.pendingProject ? "chat" : undefined}
-          projectLeader={props.projectLeader}
-          unmarked={props.unmarked}
           markRuntime
           modelOverride={props.modelOverride}
           phone={props.phone}

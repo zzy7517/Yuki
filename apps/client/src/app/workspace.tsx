@@ -84,7 +84,7 @@ import {
   rememberChatAgent,
 } from "../pages/chat/last-chat-agent";
 import { directChatArgs, planDirectChat } from "../pages/chat/start-chat";
-import { followLeaderChoices, handDraft } from "../pages/chat/composer-draft";
+import { handDraft } from "../pages/chat/composer-draft";
 import { ProjectMainChat } from "../pages/chat/project-main";
 import { TopicDirectoriesDialog } from "../pages/chat/topic-directories";
 import { Onboard } from "../pages/onboarding";
@@ -896,12 +896,6 @@ export function Workspace(props: {
       : activeId();
   const conversationVisible = () =>
     Boolean(shownChat()) && (!phone() || mobileOpen() || chatPush.leaving());
-  /**
-   * A main chat before its first message may keep a choice of who answers it, apart from the
-   * project's Leader. It follows the Leader again once the Leader is what it chose, whichever page
-   * is open (`followLeaderChoices`).
-   */
-  followLeaderChoices(host);
   effect(() => {
     if (
       !checkedSetup &&

@@ -14,7 +14,6 @@ import {
   keptLevel,
 } from "@eta/client-contracts";
 import { cleanup, computed, effect, signal, untracked } from "nsh";
-import type { JSX } from "nsh";
 import { colors, textFaces } from "../../../components";
 import { space } from "../../../components/tokens";
 import { follow, useHost } from "../../../services/host";
@@ -35,11 +34,6 @@ export interface AgentEditorProps {
   phone: boolean;
   tablet?: boolean;
   onClose: () => void;
-  /**
-   * A few lines under the title, of what this editor is for where it is opened on one agent of a
-   * chat (the composer says there who answers the chat and who the project's Leader is).
-   */
-  note?: JSX.Element | undefined;
   /** Leave for Settings › Runtimes, where a runtime's sign-in is shown; no link without it. */
   onRuntimes?: () => void;
   /** Start from a template instead (the template gallery); no button without it. */
