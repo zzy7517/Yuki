@@ -58,6 +58,8 @@ class FakeSocket extends EventTarget {
   static CLOSING = 2;
   static CLOSED = 3;
   readyState = FakeSocket.CONNECTING;
+  /** How much the host has sent on it. */
+  sends = 0;
   constructor(_url: string) {
     super();
     sockets.push(this);
@@ -69,6 +71,7 @@ class FakeSocket extends EventTarget {
     );
   }
   send(_data: string) {
+    this.sends += 1;
     this.deliver({ op: 0, t: "READY", d: { user: { id: "bot" } } });
   }
   close() {
@@ -193,6 +196,30 @@ describe("Discord's gateway", () => {
       message: "Discord's session was invalidated",
     });
     session.close();
+  });
+
+  it("keeps one heartbeat a socket, and none once the socket is closed", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("WebSocket", FakeSocket);
+      vi.stubGlobal("fetch", async () =>
+        Response.json({ url: "wss://gateway.example" }),
+      );
+      const controller = new AbortController();
+      const pending = openDiscord(channel("discord"), controller.signal);
+      await until(() => sockets.length === 1);
+      sockets[0]!.hello();
+      const session = await pending;
+      // Greeted a second time, the heartbeat it asks for takes the first one's place.
+      sockets[0]!.hello();
+      // Each greeting is answered, so the second has been had once two were sent.
+      await until(() => sockets[0]!.sends === 2);
+      expect(vi.getTimerCount()).toBe(1);
+      session.close();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

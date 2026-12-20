@@ -191,6 +191,8 @@ async function connect(
         const interval = (frame.d as { heartbeat_interval?: unknown })
           ?.heartbeat_interval;
         if (typeof interval === "number") {
+          // Greeted again, the heartbeat it asks for takes the last one's place.
+          if (heartbeat !== undefined) clearInterval(heartbeat);
           heartbeat = setInterval(() => {
             if (ws.readyState === WebSocket.OPEN)
               ws.send(JSON.stringify({ op: 1, d: sequence }));
