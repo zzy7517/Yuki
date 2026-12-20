@@ -1,14 +1,34 @@
 import type { BoardTaskView } from "@eta/client-contracts";
-import { isExecutingRunStatus } from "@eta/client-contracts";
+import { executorOf, isExecutingRunStatus } from "@eta/client-contracts";
 import { computed, View } from "nsh";
 import { colors, focusRing, Icon, Label, row } from "../components";
 import { hoverFade } from "../components/motion";
+import { RuntimeMark } from "../components/runtime-mark";
 import { StatusDot } from "../components/status-dot";
-import { icon, radius, space, weight } from "../components/tokens";
+import { avatar, icon, radius, space, weight } from "../components/tokens";
 import { uiText } from "../i18n";
 import { runStateText } from "../pages/tasks/run-state";
 import { statusName, TaskGlyph } from "../pages/tasks/status";
+import { useHost } from "../services/host";
 import { hint } from "../ui";
+
+/**
+ * The runtime the task's executor actually runs. Named agents and runtime-only bindings both
+ * carry it on the agent record. A `runtime:` id is the library's direct runtime choice. Leader,
+ * model and the executor's name are not used: they can name a different brand.
+ */
+export function taskExecutorRuntime(
+  task: Pick<BoardTaskView, "assigneeAgentId" | "createdBy">,
+  agent: (id: string) => { runtime: string } | undefined,
+): string | undefined {
+  const id = executorOf(task);
+  if (id === null || id === "") return undefined;
+  const known = agent(id)?.runtime;
+  if (known !== undefined && known !== "") return known;
+  if (!id.startsWith("runtime:")) return undefined;
+  const runtime = id.slice("runtime:".length);
+  return runtime === "" ? undefined : runtime;
+}
 
 /** An in-progress task may have stopped, failed or still be queued. */
 const running = (task: BoardTaskView) =>
@@ -92,7 +112,9 @@ function ProjectTask(props: {
   onPress: () => void;
 }) {
   const c = colors();
+  const host = useHost();
   const title = () => `#${props.task.number} ${props.task.title}`;
+  const runtime = () => taskExecutorRuntime(props.task, host.agent);
   const state = () => {
     const { status, runStatus } = props.task;
     return status === "in_progress" && runStatus
@@ -142,6 +164,15 @@ function ProjectTask(props: {
           />
         </If>
       </View>
+      <If when={runtime()}>
+        {(id) => (
+          <RuntimeMark
+            runtime={id()}
+            size={avatar.sm}
+            testID={`task-runtime-${props.task.id}-${id()}`}
+          />
+        )}
+      </If>
       <Label
         variant="small"
         tone={props.selected ? "ink" : "mutedInk"}

@@ -1,0 +1,47 @@
+import { Image, View } from "nsh";
+import { logoSource } from "./model-logos";
+import { runtimeLogo } from "./runtime-logos";
+import { colors } from "./theme";
+import { avatar } from "./tokens";
+
+/**
+ * The runtime's brand mark, never an agent's custom avatar. Chat rows use `AgentFace`, which a
+ * saved picture or character can replace; a task row that needs the runtime itself draws this.
+ */
+export function RuntimeMark(props: {
+  runtime: string;
+  size?: number;
+  testID?: string;
+}) {
+  const c = colors();
+  const size = () => props.size ?? avatar.sm;
+  const src = () => {
+    const mark = runtimeLogo(props.runtime, props.runtime);
+    return mark === undefined ? undefined : logoSource(mark, c().ink);
+  };
+  // Match Orca's 14px glyph in a 16px chat avatar. Square marks keep their corners.
+  const markSide = () => Math.max(1, Math.round(size() * 0.875));
+  return (
+    <If when={src()}>
+      {(logo) => (
+        <View
+          testID={props.testID}
+          accessibilityElementsHidden
+          style={{
+            width: size(),
+            height: size(),
+            flexShrink: 0,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Image
+            src={logo()}
+            fadeDuration={0}
+            style={{ width: markSide(), height: markSide() }}
+          />
+        </View>
+      )}
+    </If>
+  );
+}
