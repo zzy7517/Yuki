@@ -112,3 +112,22 @@ for (const scenario of ["deferred", "deferred-stale"]) {
     ).toBe(false);
   });
 }
+
+test("an idle task chat exposes its native subagent and its subsequent output", async () => {
+  for (const width of [1200, 390]) {
+    const app = await open(fixture, {
+      width,
+      height: 900,
+      locale: "en-US",
+      urlScheme: "eta://fixture/subagents",
+    });
+    const label = width === 390 ? "Subagents · 1" : "Subagents · 1 · 1 running";
+    await app.waitFor("label:" + label);
+    await app.press("label:" + label);
+    await app.waitFor("text:Check references");
+    expect(app.texts()).toContain("Checking");
+    await app.press("label:Finish");
+    await app.waitFor("text:Reviewed 8 files");
+    expect(app.texts()).toContain("Completed · Background · sonnet");
+  }
+});

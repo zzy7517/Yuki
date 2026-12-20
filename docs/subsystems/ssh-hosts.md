@@ -52,3 +52,9 @@
 普通 SSH 会话启动时由[远端程序](../../apps/remote/src/daemon/daemon.ts) 按运行时加入远端的 MCP。主机的任务工具仍走桥接，本机资源库不会转发。Leader 和命名会话不接入远端资源库。改动共享的主机资源库或迁移会使远端打包缓存失效。
 
 验证用 `pnpm exec vitest run apps/remote/test/library.test.ts apps/remote/test/daemon.test.ts apps/host/test/mcp.test.ts` 和 `pnpm test:client test/machine-library.test.tsx`。
+
+## 后台任务和版本切换
+
+[守护进程](../../apps/remote/src/daemon/daemon.ts) 按会话和智能体路径跟踪运行时报告的原生任务。即使主回复已经结束，未结束的子智能体和后台命令仍会阻止无人连接时的空闲回收与自动换版。部署只请求 `daemon.stop { ifIdle: true }`，守护进程在停止前再次核对在途请求、会话状态和未读结果。旧守护进程不认识该参数，有存活会话时会拒绝停止，主机保留它并暂存新版本。用户明确停止会话的操作仍然有效。
+
+重新连接时，任务调度器恢复正在运行的任务。已经结束回复、仍有原生任务的会话由 [Sessions.rejoinBackground](../../apps/host/src/sessions/index.ts) 核对主机记录、运行时、工作目录和权限后接回。只恢复观察与工具连接，不为旧回复再建一轮。若启动记录已超出日志窗口，守护进程会随连接返回仍在运行的任务信息，供主机恢复列表，不重复写入聊天记录。旧版守护进程没有后台任务标志，不能主动接回这类会话。验证见 [SSH 重启测试](../../apps/host/test/ssh-agents.test.ts) 和 [守护进程测试](../../apps/remote/test/daemon.test.ts)。

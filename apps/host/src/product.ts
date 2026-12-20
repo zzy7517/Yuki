@@ -3205,6 +3205,28 @@ export function registerProduct(deps: ProductDeps): Product {
             return [];
           return [{ kind: "reply" as const, name: conversation.name }];
         });
+      for (const record of sessions.localBackground()) {
+        const task = record.taskId
+          ? tasks.board.find(record.taskId)
+          : undefined;
+        if (task) {
+          if (!tasksAtWork.some((item) => item.number === task.number))
+            tasksAtWork.push({
+              kind: "task",
+              name: task.title,
+              number: task.number,
+            });
+        } else {
+          const chat = record.conversationId
+            ? engine.conversations.get(record.conversationId)
+            : undefined;
+          replies.push({
+            kind: "reply",
+            name:
+              chat?.name ?? agents.get(record.agentId)?.name ?? record.runtime,
+          });
+        }
+      }
       return [...tasksAtWork, ...replies];
     },
     channels,

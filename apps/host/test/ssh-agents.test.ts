@@ -1639,7 +1639,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       // The fake `claude` through oar's own Claude adapter, in a task's session opened with the
       // host's tools over MCP.
       fakeClaude(lab);
-      longTurns(join(lab.home, "repo"), 40);
+      longTurns(join(lab.home, "repo"), 40, { RESUME_NOTIFICATION: true });
       const { host } = await lab.lab();
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
@@ -1696,12 +1696,16 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       await until(
         () =>
           world.host.store.value<number>(
-            "SELECT COUNT(*) FROM task_run WHERE task_id = ? AND status = 'completed'",
+            "SELECT COUNT(*) FROM task_run WHERE task_id = ? AND status IN ('completed', 'failed')",
             task.id,
           ) === 2,
         "the continuation run to complete",
         90_000,
       );
+      expect(runOf(world, task.id)).toMatchObject({
+        status: "completed",
+        reported: 1,
+      });
       await until(
         () =>
           world.host.store.value<string>(
@@ -1726,6 +1730,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         Array.from({ length: records.length }, (_value, at) => at),
       );
       expect(JSON.stringify(records)).toContain("once more");
+      expect(JSON.stringify(records)).toContain("input_queued");
       // Nothing of it was a failure: not in the host's log, not in the host's Details, and no
       // MCP server of the CLI's was turned away from its bridge on the machine.
       expect(world.logs.join("\n")).not.toMatch(
@@ -2043,6 +2048,71 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       expect(label("no-such")).toBe("its runtime");
     } finally {
       await close();
+    }
+  });
+
+  it("rejoins Claude children after a completed parent turn across a host update", async () => {
+    const builds = await anotherBuild();
+    const lab = await yard(
+      { runs: true, retainBytes: 6000, bundle: builds.bundle },
+      usual,
+    );
+    let world = lab.world;
+    try {
+      fakeClaude(lab);
+      longTurns(join(lab.home, "repo"), 12, { BACKGROUND: true });
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const { project } = await lab.addProject(host.machineId, "~/repo");
+      const { agent } = await world.call<AgentResults["create"]>(
+        "agents",
+        "create",
+        { name: "Far", runtime: "claude", machineId: host.machineId },
+      );
+      const { tasks } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            { title: "Child work", description: "Say hi.", assignee: agent.id },
+          ],
+        },
+      );
+      const task = tasks[0]!;
+      const run = await runIs(world, task.id, "completed");
+      const session = run.session_id!;
+      const target = `sessions.${session}`;
+      const children = () =>
+        section<{ status: string }[]>(world.client, target, "nativeChildren");
+      await world.follow(target);
+      expect(children()).toMatchObject([{ status: "running" }]);
+      const original = nativeOf(world, session);
+      await world.halt();
+      world = await lab.again();
+      await standing(world, host.id, "connected");
+      await world.follow(target);
+      expect(world.host.ssh.requireProgram(host.machineId).hello.sha256).toBe(
+        builds.first.sha256,
+      );
+      await until(
+        () => children()?.[0]?.status === "running",
+        "the original child after restart",
+        8000,
+      );
+      expect(world.core(session)?.running).toBe(false);
+      expect(runOf(world, task.id)).toEqual(run);
+      await world.sendTask(task.id, { text: "finish background work" });
+      await until(
+        () => children()?.[0]?.status === "completed",
+        "the child's terminal event",
+        10000,
+      );
+      expect(nativeOf(world, session)).toBe(original);
+    } finally {
+      await lab.close();
+      builds.close();
     }
   });
 

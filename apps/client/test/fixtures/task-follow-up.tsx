@@ -112,6 +112,26 @@ function Fixture() {
           revisions: {},
           sections: { list: [{ id: "ada", name: "Ada" }] },
         },
+        ...(url.includes("subagents")
+          ? {
+              "sessions.session": {
+                version: 1,
+                revisions: {},
+                sections: {
+                  nativeChildren: [
+                    {
+                      id: "child",
+                      name: "Check references",
+                      background: true,
+                      model: "sonnet",
+                      status: end === 2 ? "running" : "completed",
+                      output: end === 2 ? "Checking" : "Reviewed 8 files",
+                    },
+                  ],
+                },
+              },
+            }
+          : {}),
         "conversations.execution": {
           version: 1,
           revisions: {},

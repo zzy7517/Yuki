@@ -434,6 +434,7 @@ export async function yard(
     timings?: Partial<Timings>;
     /** How long the remote program's daemon waits for work before it ends. */
     idleMs?: number;
+    retainBytes?: number;
     /** How long a session with nothing under way stays open there with no host connected (ten minutes, as the host starts it). */
     unattendedMs?: number;
     /** How the Node brought to a machine is fetched and kept; a test scripts it. */
@@ -474,6 +475,9 @@ export async function yard(
       remote: {
         daemonArgs: [
           "--no-login-shell",
+          ...(options.retainBytes
+            ? ["--retain-bytes", String(options.retainBytes)]
+            : []),
           "--idle-ms",
           String(options.idleMs ?? 60_000),
           ...(options.unattendedMs === undefined

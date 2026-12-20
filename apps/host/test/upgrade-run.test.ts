@@ -337,6 +337,21 @@ describe("an update, as the host does it", () => {
     expect(supervisor.asked()).toBeDefined();
   }, 60_000);
 
+  it("keeps the host serving when work starts during a build", async () => {
+    const { one, first } = behind();
+    const supervisor = await boss();
+    const started = await start(one, supervisor, {
+      busy: () =>
+        one.calls().length ? [{ kind: "reply", name: "Late child" }] : [],
+    });
+    await started.host.upgrade.start(false);
+    await started.host.upgrade.idle();
+    expect(supervisor.asked()).toBeUndefined();
+    expect(statusOf(started)?.error).toContain("work started while building");
+    expect(one.head()).toBe(first);
+    await serving(started.host);
+  }, 60000);
+
   it("waits no longer than its time, and then nothing changed", async () => {
     const { one, first } = behind();
     const supervisor = await boss();

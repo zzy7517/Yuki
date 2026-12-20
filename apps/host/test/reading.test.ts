@@ -344,6 +344,47 @@ describe("an open runtime session", () => {
     });
   });
 
+  it("protects Claude children and shell tasks from idle cleanup after the parent ends", async () => {
+    const p = puppet("claude");
+    const { live } = open(p, "claude");
+    let say: (body: Say) => void = () => {};
+    p.play((emit) => {
+      say = emit;
+      emit({
+        kind: "task_started",
+        taskId: "a",
+        taskType: "agent",
+        background: true,
+      });
+      emit({
+        kind: "task_started",
+        taskId: "b",
+        taskType: "shell",
+        background: true,
+      });
+      end(emit);
+    });
+    try {
+      await live.prompt("delegate");
+      expect(live.running).toBe(false);
+      expect(live.hasWork).toBe(true);
+      say({
+        kind: "task_ended",
+        taskId: "a",
+        status: "completed",
+        summary: "Done",
+      });
+      expect(live.hasWork).toBe(true);
+      say({ kind: "task_ended", taskId: "b", status: "stopped" });
+      expect(live.hasWork).toBe(false);
+      expect(live.nativeChildren.view()).toMatchObject([
+        { status: "completed", summary: "Done" },
+      ]);
+    } finally {
+      await live.release();
+    }
+  });
+
   it("writes the runtime's messages under the model it named, in the run that named it", async () => {
     const p = puppet("claude");
     const { live, commits } = open(p, "claude");

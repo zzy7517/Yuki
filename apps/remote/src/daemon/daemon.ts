@@ -43,7 +43,7 @@ import type { WorkspaceOp } from "../workspace-file";
  * asks for the same id and is served on it, until the session's end closes it for good.
  */
 import { machineLibrary } from "./library";
-import { nativeUsage, isLeaderLaunch } from "@yuki/runtimes";
+import { nativeUsage, isLeaderLaunch, SessionWork } from "@yuki/runtimes";
 import { execFile } from "node:child_process";
 import {
   appendFile,
@@ -134,6 +134,8 @@ export interface DaemonEnd {
 const LET_GO = "let go: nothing under way with no host connected";
 
 interface Entry {
+  readonly work: SessionWork;
+  readonly restricted: boolean;
   /** A missing record invalidates replies for this reader until its next attach. */
   readonly gaps: WeakMap<Client, RefusalShape>;
   readonly sessionId: string;
@@ -417,6 +419,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   const clients = new Set<Client>();
   let nextClientId = 1;
   let idleSince: number | null = null;
+  let startingOrControlling = 0;
   let sweep: ReturnType<typeof setInterval> | undefined;
 
   const hostClients = (): Client[] =>
@@ -568,6 +571,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
 
   const observe = (entry: Entry): void => {
     entry.unsubscribe = entry.session.rawEvents((record) => {
+      entry.work.seeRecord(record);
       entry.ring.push(record);
       const root =
         record.sessionId === entry.sessionId && record.agentPath.length === 0;
@@ -647,23 +651,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     idleSince = null;
   };
 
-  /**
-   * Whether work is under way in a session: a turn the runtime has not ended, or content it sent
-   * outside one a moment ago (tasks it runs beside the turn). What cannot be read is taken to be
-   * under way: a session is let go only on the runtime's own word that nothing is going on.
-   */
-  const underWay = (entry: Entry): boolean => {
-    try {
-      const { value } = entry.session.status();
-      if (value.kind === "running") return true;
-      return (
-        value.activity !== undefined &&
-        Date.now() - value.activity.lastEventAt < 60_000
-      );
-    } catch {
-      return true;
-    }
-  };
+  const underWay = (entry: Entry): boolean => entry.work.busy(entry.session);
 
   /**
    * The daemon's own letting go of a session, for a host that is not connected to do it: the
@@ -919,8 +907,14 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             kind: record.kind,
           });
     });
-    for (const record of initial) ring.push(record);
+    const work = new SessionWork();
+    for (const record of initial) {
+      work.seeRecord(record);
+      ring.push(record);
+    }
     const entry: Entry = {
+      work,
+      restricted: isLeaderLaunch(given),
       gaps: new WeakMap(),
       sessionId: session.id,
       hostId,
@@ -1247,6 +1241,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       live: !entry.dead,
       // A turn under way in it, as the runtime says (what a build is kept for, and what is never let go)…
       running: !entry.dead && underWay(entry),
+      ...(!entry.dead && entry.work.hasTasks
+        ? { nativeWork: true, restricted: entry.restricted }
+        : {}),
       // …and whether it said what no host has read (kept for the host that comes back).
       unread: unread(entry),
       reason: entry.reason,
@@ -1498,14 +1495,25 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     "daemon.status": (client, id) => respond(client, id, status()),
     "daemon.stop": (client, id, params) => {
       const live = liveSessions();
-      if (live.length > 0 && params.force !== true)
+      // Check again at the point of stopping. Work can start after daemon.status.
+      if (
+        params.ifIdle === true &&
+        (startingOrControlling ||
+          live.some(underWay) ||
+          [...entries.values()].some((entry) => entry.dead && unread(entry)))
+      )
+        throw new Refused(
+          ErrorCode.busy,
+          "Work started or a session has unread output.",
+        );
+      if (live.length > 0 && params.force !== true && params.ifIdle !== true)
         throw new Refused(
           ErrorCode.busy,
           `${live.length} session(s) still open`,
           { sessions: live.map((entry) => entry.sessionId) },
         );
       respond(client, id, { stopping: true, sessions: live.length });
-      void shutdown("request", live.length > 0);
+      void shutdown("request", params.force === true && live.length > 0);
     },
     "runtime.inventory": async (client, id, params) =>
       respond(client, id, await services.inventory(text(params, "runtimeId"))),
@@ -1704,6 +1712,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           sessionId,
           hostId: entry.hostId,
           runtimeId: entry.runtimeId,
+          ...(entry.ring.firstSeq > 0
+            ? { nativeWorkPrefix: entry.work.before(entry.ring.firstSeq) }
+            : {}),
           fromSeq: afterSeq,
           toSeq,
           replayed,
@@ -1851,11 +1862,19 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     const method = request.method;
     if (!Object.hasOwn(handling, method))
       throw badRequest(`no method ${method}`);
-    await handling[method as MethodName](
-      client,
-      request.id,
-      (request.params ?? {}) as Record<string, unknown>,
-    );
+    const starting = method === "session.start" || method === "session.control";
+    if (starting && stopping !== null)
+      throw new Refused(ErrorCode.busy, "Daemon is stopping.");
+    if (starting) startingOrControlling++;
+    try {
+      await handling[method as MethodName](
+        client,
+        request.id,
+        (request.params ?? {}) as Record<string, unknown>,
+      );
+    } finally {
+      if (starting) startingOrControlling--;
+    }
   };
 
   const handleMessage = async (

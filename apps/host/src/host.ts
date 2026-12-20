@@ -380,6 +380,19 @@ export async function startHost(options: HostOptions): Promise<Host> {
   // The connections the host that stopped was asked to keep up are brought up again now, before
   // the board looks at what it left going: a run that went on on a machine is taken up as the
   // machine is linked (`tasks/runner.ts`).
+  // A parent reply can already be complete. Such a session has no pending
+  // run to drive recovery, but still has children that need their bridge.
+  const checked = new WeakSet<object>();
+  ssh.onChange((machineId) => {
+    const program = ssh.program(machineId);
+    if (!program || checked.has(program)) return;
+    checked.add(program);
+    void sessions
+      .rejoinBackground(machineId)
+      .catch((error) =>
+        warn(`[sessions] checking background work: ${messageOf(error)}`),
+      );
+  });
   ssh.resume();
   const product = registerProduct({
     store,

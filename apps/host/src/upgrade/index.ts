@@ -652,6 +652,11 @@ export class Upgrader {
       });
       writer.log("the new host loads");
 
+      // A turn or native child may have started during the build.
+      if (!force && options.busy().length)
+        throw new UpgradeFailure(
+          "work started while building: retry the update when it finishes",
+        );
       run.handedOff = true;
       writer.phase("stopping");
       const taken = await this.#ask(
