@@ -629,6 +629,9 @@ const NO_BASE = (base: string) =>
 const NOT_INSTALLED = "Claude Code is not installed on this machine";
 const NOT_OPENED =
   "Claude Code could not open the session this run works in. Its own words are in the host's log.";
+/** What a run says when the runtime could not be looked at before it started. */
+const NOT_ASKED =
+  "Claude Code could not be looked at on this machine, so the run was not started. Try again.";
 
 /** What a run says when its turn was stopped by nothing that stops a run. */
 const STOPPED_OUTSIDE =
@@ -3050,6 +3053,51 @@ describe("the queue", () => {
           "Codex takes no tools from the host, so an agent on it cannot report on a task. Give the task to an agent on another runtime.",
       });
       // Nothing was opened for it: no turn, no session.
+      expect(ada.told).toEqual([]);
+      expect(
+        Number(
+          world.host.store.value<number>(
+            "SELECT COUNT(*) FROM session s JOIN conversation c ON s.conversation_id=c.id WHERE c.task_id = ?",
+            made.id,
+          ),
+        ),
+      ).toBe(0);
+      expect(kindsOf(world, made.id)).toEqual([
+        "created",
+        "run_queued",
+        "run_failed",
+      ]);
+      expect(await taskIs(world, made.id, "todo")).toMatchObject({
+        runStatus: "failed",
+      });
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("does not start a run on a runtime that cannot be asked what it takes, and says so", async () => {
+    const ada = model(finishes("Never said."));
+    // Whether the runtime takes the host's tools is asked of its installation before a run
+    // starts. Here the asking itself fails, as it does when the machine does not answer in time.
+    const unasked: Runtime = {
+      ...claude(ada.turn),
+      installation: async () => {
+        throw new Error("claude --version timed out");
+      },
+    };
+    const { world, task } = await yard({ runtimes: [unasked] });
+    try {
+      const made = await task({ title: "Greet", description: "Say hello." });
+      await page(world, made.id);
+      expect(await runIs(world, made.id, "failed")).toMatchObject({
+        sessionId: null,
+        error: NOT_ASKED,
+      });
+      // What went wrong is the runtime's own words, in the host's log.
+      expect(world.logs.join("\n")).toMatch(
+        /could not be asked whether it takes the host's tools: .*claude --version timed out/,
+      );
+      // Not knowing is not taken as knowing: nothing was opened for it, no turn, no session.
       expect(ada.told).toEqual([]);
       expect(
         Number(

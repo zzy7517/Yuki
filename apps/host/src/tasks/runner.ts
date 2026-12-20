@@ -64,7 +64,7 @@ import type { AgentSnapshot } from "../agents";
 import type { Attachments } from "../attachments";
 import type { MachineRecord } from "../machines";
 import { settlesWithin, type Engine } from "../conversations/engine";
-import type { Sessions } from "../sessions";
+import { Unavailable, type Sessions } from "../sessions";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
 import { onThisHost } from "../agent-files";
@@ -1174,9 +1174,29 @@ export class TaskRunner implements TaskRuns {
 
     // A runtime that takes no tools from the host cannot be told to report on the task, and a run
     // that cannot report is a run that fails at its end: it is not started. Asked of its machine.
-    const refused = await this.#deps.sessions
-      .refusedOf(agent.runtime, machineId)
-      .catch(() => ({}) as RefusedSessionOptions);
+    // Whether it takes them not being known is not taken for yes: a runtime that could not be
+    // asked starts no run either, before any directory is made for it.
+    let refused: RefusedSessionOptions;
+    try {
+      refused = await this.#deps.sessions.refusedOf(agent.runtime, machineId);
+    } catch (error) {
+      const label = this.#deps.runtimeLabel(agent.runtime, agent.machineId);
+      // What the sessions say of a runtime that is not there is a sentence of the host's own
+      // already (`Unavailable` without a cause). The rest carries what went wrong, for the log.
+      const said = error instanceof Unavailable && error.cause === undefined;
+      if (!said)
+        this.#deps.warn(
+          `[tasks] run ${run.id} of task ${run.taskId}: ${label} could not be asked whether it takes the host's tools: ${messageOf(error)}`,
+        );
+      return {
+        ended: {
+          status: "failed",
+          error: said
+            ? messageOf(error)
+            : `${label} could not be looked at ${remote ? "on that SSH host" : "on this machine"}, so the run was not started. Try again.`,
+        },
+      };
+    }
     if (
       refused.mcpServers !== undefined ||
       refused.mcpServerCredentials !== undefined

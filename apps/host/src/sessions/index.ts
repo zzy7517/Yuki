@@ -2057,8 +2057,11 @@ export class Sessions {
 
   /**
    * What a runtime refuses when a session is opened on it, as its installed self says: whether,
-   * for one, it takes the host's tools (`mcpServers`). Nothing when it cannot be asked. On
-   * another machine than this one, it is asked there.
+   * for one, it takes the host's tools (`mcpServers`). Nothing when there is no such runtime. On
+   * another machine than this one, it is asked there. A runtime that cannot be asked (it is not
+   * installed, or asking for its installation got no answer) is not taken to refuse nothing: what
+   * went wrong is thrown (`Unavailable`), for whoever would start a run on it to say
+   * (`tasks/runner.ts`).
    */
   async refusedOf(
     runtimeId: string,
@@ -2068,21 +2071,19 @@ export class Sessions {
     const machine = this.#machineNamed(machineId);
     const runtime = this.#runtimeOf(runtimeId, machine);
     if (runtime === undefined) return {};
-    try {
-      const installation = await this.#installed(runtime, {
-        runtime: runtimeId,
-      });
-      const refused = refusalsOf(runtime, installation);
-      // On an SSH machine the host's tools cross as a stdio server the machine starts
-      // (`ssh/runtimes.ts`): a runtime that takes those, and no credentials with them, is given
-      // them all the same.
-      if (machine === null) return refused;
-      const cleared = { ...refused };
-      delete cleared.mcpServerCredentials;
-      return cleared;
-    } catch {
-      return {};
-    }
+    const installation = await this.#installed(
+      runtime,
+      { runtime: runtimeId },
+      machine,
+    );
+    const refused = refusalsOf(runtime, installation);
+    // On an SSH machine the host's tools cross as a stdio server the machine starts
+    // (`ssh/runtimes.ts`): a runtime that takes those, and no credentials with them, is given
+    // them all the same.
+    if (machine === null) return refused;
+    const cleared = { ...refused };
+    delete cleared.mcpServerCredentials;
+    return cleared;
   }
 
   /**
