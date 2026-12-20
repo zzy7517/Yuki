@@ -2,6 +2,10 @@
  * Each platform, by the capabilities it declares. The core asks this table what
  * a platform can do and calls the method that is there; a missing method is the
  * degrade, not a branch in the core.
+ *
+ * Every method that asks the platform something is given a `signal`, and its request is called
+ * off with it: the read loop's own, or (for what else is asked of a channel that is on) one that
+ * ends when the channel is stopped.
  */
 import type { ChannelPlatform } from "@eta/client-contracts";
 import { PLATFORM } from "./capability";
@@ -41,17 +45,31 @@ export interface Platform {
     channel: ChannelRecord,
     signal: AbortSignal,
   ): Promise<ChannelSession> | ChannelSession;
-  send(channel: ChannelRecord, outbound: Outbound): Promise<void>;
+  send(
+    channel: ChannelRecord,
+    outbound: Outbound,
+    signal: AbortSignal,
+  ): Promise<void>;
   pull?(
     channel: ChannelRecord,
     file: InboundFile,
+    signal: AbortSignal,
   ): Promise<OutboundFile | undefined>;
   senderName?(
     channel: ChannelRecord,
     senderId: string,
+    signal: AbortSignal,
   ): Promise<string | undefined>;
-  typing?(channel: ChannelRecord, mark: ChannelMark): Promise<void>;
-  clearTyping?(channel: ChannelRecord, mark: ChannelMark): Promise<void>;
+  typing?(
+    channel: ChannelRecord,
+    mark: ChannelMark,
+    signal: AbortSignal,
+  ): Promise<void>;
+  clearTyping?(
+    channel: ChannelRecord,
+    mark: ChannelMark,
+    signal: AbortSignal,
+  ): Promise<void>;
 }
 
 export const platforms: Record<ChannelPlatform, Platform> = {

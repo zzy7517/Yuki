@@ -66,33 +66,41 @@ export async function openTelegram(
 export async function sendTelegram(
   channel: ChannelRecord,
   outbound: Outbound,
+  signal: AbortSignal,
 ): Promise<void> {
   for (const piece of outbound.pieces)
-    await sendText(channel, outbound.replyTo, piece, outbound.quoteId);
+    await sendText(channel, outbound.replyTo, piece, outbound.quoteId, signal);
   for (const file of outbound.files)
-    await sendFile(channel, outbound.replyTo, file, outbound.quoteId);
+    await sendFile(channel, outbound.replyTo, file, outbound.quoteId, signal);
 }
 
 /** `sendChatAction` shows "typing" for a few seconds. One call, not a loop. */
 export async function typeTelegram(
   channel: ChannelRecord,
   mark: ChannelMark,
+  signal: AbortSignal,
 ): Promise<void> {
-  await call(channel, "sendChatAction", {
-    chat_id: mark.replyTo,
-    action: "typing",
-  });
+  await call(
+    channel,
+    "sendChatAction",
+    {
+      chat_id: mark.replyTo,
+      action: "typing",
+    },
+    signal,
+  );
 }
 
 /** `getFile`, then the file URL. A miss is nothing, so the chat can say a file arrived. */
 export async function pullTelegram(
   channel: ChannelRecord,
   file: InboundFile,
+  signal: AbortSignal,
 ): Promise<OutboundFile | undefined> {
   try {
     const body = await platformFetch(
       `${root(channel.token)}/getFile?file_id=${encodeURIComponent(file.ref)}`,
-      {},
+      { signal },
       channel.token,
     );
     const result = (
@@ -111,7 +119,7 @@ export async function pullTelegram(
       .join("/");
     const bytes = await platformBytes(
       `https://api.telegram.org/file/bot${encodeURIComponent(channel.token)}/${path}`,
-      {},
+      { signal },
       MAX_ATTACHMENT_BYTES,
     );
     if (bytes === undefined) return undefined;
@@ -130,24 +138,35 @@ async function sendText(
   replyTo: string,
   piece: Outbound["pieces"][number],
   quoteId: string | undefined,
+  signal: AbortSignal,
 ): Promise<void> {
   const reply = replyParameters(quoteId);
   try {
-    await call(channel, "sendMessage", {
-      chat_id: replyTo,
-      text: piece.body,
-      parse_mode: "HTML",
-      ...(reply === undefined ? {} : { reply_parameters: reply }),
-    });
+    await call(
+      channel,
+      "sendMessage",
+      {
+        chat_id: replyTo,
+        text: piece.body,
+        parse_mode: "HTML",
+        ...(reply === undefined ? {} : { reply_parameters: reply }),
+      },
+      signal,
+    );
   } catch (error) {
     // HTML the platform rejects is sent as the markdown it was cut from.
     if (!(error instanceof ChannelError) || !error.message.includes("400"))
       throw error;
-    await call(channel, "sendMessage", {
-      chat_id: replyTo,
-      text: piece.source,
-      ...(reply === undefined ? {} : { reply_parameters: reply }),
-    });
+    await call(
+      channel,
+      "sendMessage",
+      {
+        chat_id: replyTo,
+        text: piece.source,
+        ...(reply === undefined ? {} : { reply_parameters: reply }),
+      },
+      signal,
+    );
   }
 }
 
@@ -156,6 +175,7 @@ async function sendFile(
   replyTo: string,
   file: OutboundFile,
   quoteId: string | undefined,
+  signal: AbortSignal,
 ): Promise<void> {
   const photo = /^image\/(jpeg|png|gif|webp)$/u.test(file.contentType);
   const form = new FormData();
@@ -168,7 +188,7 @@ async function sendFile(
   const reply = replyParameters(quoteId);
   if (reply !== undefined)
     form.append("reply_parameters", JSON.stringify(reply));
-  await call(channel, photo ? "sendPhoto" : "sendDocument", form);
+  await call(channel, photo ? "sendPhoto" : "sendDocument", form, signal);
 }
 
 function replyParameters(
@@ -182,6 +202,7 @@ async function call(
   channel: ChannelRecord,
   method: string,
   body: Record<string, unknown> | FormData,
+  signal: AbortSignal,
 ): Promise<void> {
   const init: RequestInit =
     body instanceof FormData
@@ -193,7 +214,7 @@ async function call(
         };
   const answered = await platformFetch(
     `${root(channel.token)}/${method}`,
-    init,
+    { ...init, signal },
     channel.token,
   );
   const read = answered as { ok?: unknown; description?: unknown } | null;

@@ -10,7 +10,7 @@ import type { ChannelMark } from "./mark";
 import type { Outbound, OutboundFile } from "./outbound";
 import type { InboundFile } from "./parse";
 import type { ChannelRecord } from "./store";
-import { platformBytes, platformFetch } from "./http";
+import { called, platformBytes, platformFetch } from "./http";
 import { ChannelAuthError, ChannelError, slackInbound } from "./parse";
 import { pushSession } from "./socket";
 import type { ChannelSession } from "./telegram";
@@ -31,17 +31,23 @@ const API = "https://slack.com/api";
 export async function sendSlack(
   channel: ChannelRecord,
   outbound: Outbound,
+  signal: AbortSignal,
 ): Promise<void> {
   for (const piece of outbound.pieces)
-    await post(channel, "chat.postMessage", {
-      channel: outbound.replyTo,
-      text: piece.body,
-      ...(outbound.quoteId === undefined
-        ? {}
-        : { thread_ts: outbound.quoteId }),
-    });
+    await post(
+      channel,
+      "chat.postMessage",
+      {
+        channel: outbound.replyTo,
+        text: piece.body,
+        ...(outbound.quoteId === undefined
+          ? {}
+          : { thread_ts: outbound.quoteId }),
+      },
+      signal,
+    );
   for (const file of outbound.files)
-    await upload(channel, outbound.replyTo, file, outbound.quoteId);
+    await upload(channel, outbound.replyTo, file, outbound.quoteId, signal);
 }
 
 /**
@@ -51,11 +57,15 @@ export async function sendSlack(
 export async function slackSenderName(
   channel: ChannelRecord,
   senderId: string,
+  signal: AbortSignal,
 ): Promise<string | undefined> {
   try {
     const body = await platformFetch(
       `${API}/users.info?user=${encodeURIComponent(senderId)}`,
-      { headers: { authorization: `Bearer ${channel.token}` } },
+      {
+        headers: { authorization: `Bearer ${channel.token}` },
+        signal,
+      },
       channel.token,
     );
     refuseSlack(body);
@@ -84,29 +94,32 @@ export async function slackSenderName(
 export function typeSlack(
   channel: ChannelRecord,
   mark: ChannelMark,
+  signal: AbortSignal,
 ): Promise<void> {
-  return react(channel, "reactions.add", mark);
+  return react(channel, "reactions.add", mark, signal);
 }
 
 /** Takes that reaction off once the reply has been sent, or the turn has ended. */
 export function clearSlackTyping(
   channel: ChannelRecord,
   mark: ChannelMark,
+  signal: AbortSignal,
 ): Promise<void> {
-  return react(channel, "reactions.remove", mark);
+  return react(channel, "reactions.remove", mark, signal);
 }
 
 /** `url_private` needs the bot token. Anything else is not fetched. */
 export async function pullSlack(
   channel: ChannelRecord,
   file: InboundFile,
+  signal: AbortSignal,
 ): Promise<OutboundFile | undefined> {
   if (!file.ref.startsWith("https://")) return undefined;
   if (file.size !== undefined && file.size > MAX_ATTACHMENT_BYTES)
     return undefined;
   const bytes = await platformBytes(
     file.ref,
-    { headers: { authorization: `Bearer ${channel.token}` } },
+    { headers: { authorization: `Bearer ${channel.token}` }, signal },
     MAX_ATTACHMENT_BYTES,
   );
   if (bytes === undefined) return undefined;
@@ -121,13 +134,19 @@ async function react(
   channel: ChannelRecord,
   method: "reactions.add" | "reactions.remove",
   mark: ChannelMark,
+  signal: AbortSignal,
 ): Promise<void> {
   if (mark.messageId === undefined) return;
-  await post(channel, method, {
-    channel: mark.replyTo,
-    timestamp: mark.messageId,
-    name: "eyes",
-  });
+  await post(
+    channel,
+    method,
+    {
+      channel: mark.replyTo,
+      timestamp: mark.messageId,
+      name: "eyes",
+    },
+    signal,
+  );
 }
 
 async function upload(
@@ -135,21 +154,32 @@ async function upload(
   replyTo: string,
   file: OutboundFile,
   quoteId: string | undefined,
+  signal: AbortSignal,
 ): Promise<void> {
-  const opened = await post(channel, "files.getUploadURLExternal", {
-    filename: file.name,
-    length: file.bytes.byteLength,
-  });
+  const opened = await post(
+    channel,
+    "files.getUploadURLExternal",
+    {
+      filename: file.name,
+      length: file.bytes.byteLength,
+    },
+    signal,
+  );
   const uploadUrl = (opened as { upload_url?: unknown }).upload_url;
   const fileId = (opened as { file_id?: unknown }).file_id;
   if (typeof uploadUrl !== "string" || typeof fileId !== "string")
     throw new ChannelError("Slack did not take the file");
-  await putBytes(uploadUrl, file.bytes, file.contentType);
-  await post(channel, "files.completeUploadExternal", {
-    files: [{ id: fileId, title: file.name }],
-    channel_id: replyTo,
-    ...(quoteId === undefined ? {} : { thread_ts: quoteId }),
-  });
+  await putBytes(uploadUrl, file.bytes, file.contentType, signal);
+  await post(
+    channel,
+    "files.completeUploadExternal",
+    {
+      files: [{ id: fileId, title: file.name }],
+      channel_id: replyTo,
+      ...(quoteId === undefined ? {} : { thread_ts: quoteId }),
+    },
+    signal,
+  );
 }
 
 /** The signed upload URL answers without JSON. Its address stays out of the error. */
@@ -157,6 +187,7 @@ async function putBytes(
   url: string,
   bytes: Buffer,
   contentType: string,
+  signal: AbortSignal,
 ): Promise<void> {
   let response: Response;
   try {
@@ -164,8 +195,10 @@ async function putBytes(
       method: "POST",
       headers: { "content-type": contentType },
       body: new Uint8Array(bytes),
+      signal,
     });
   } catch {
+    if (signal.aborted) throw called();
     throw new ChannelError("Slack did not take the file");
   }
   if (!response.ok) throw new ChannelError("Slack did not take the file");
@@ -179,6 +212,7 @@ async function post(
   channel: ChannelRecord,
   method: string,
   payload: Record<string, unknown>,
+  signal: AbortSignal,
 ): Promise<unknown> {
   const body = await platformFetch(
     `${API}/${method}`,
@@ -189,6 +223,7 @@ async function post(
         "content-type": "application/json; charset=utf-8",
       },
       body: JSON.stringify(payload),
+      signal,
     },
     channel.token,
   );
