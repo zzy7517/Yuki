@@ -105,6 +105,7 @@ export function ProjectHeading(props: {
   unread: number;
   drag: ListDrag;
   onCreate: CreateChat;
+  freeCreateLabel?: string;
   onOpenProject?: (projectId: string) => void;
   onManageProject?: (projectId: string) => void;
 }) {
@@ -115,7 +116,8 @@ export function ProjectHeading(props: {
   const draggable = () => canHover && !free();
   const held = props.drag.gesture(id());
   const topicLabel = () =>
-    uiText(free() || !props.asChat ? "chatNewInProject" : "newTopicIn", {
+    props.freeCreateLabel ??
+    uiText(!props.asChat ? "chatNewInProject" : "newTopicIn", {
       project: props.folder.name,
     });
   const fold = () => foldProjects([id()], props.open, props.direct);
@@ -206,9 +208,11 @@ export function ProjectHeading(props: {
       size={control.sm}
       iconSize={icon.sm}
       style={{ opacity: showCreate() ? 1 : 0 }}
-      iconTestID={`sidebar-new-topic-${id()}`}
+      iconTestID={
+        free() ? "sidebar-new-group-icon" : `sidebar-new-topic-${id()}`
+      }
       tone="ghost"
-      onPress={() => props.onCreate(free() ? undefined : id())}
+      onPress={() => (free() ? props.onCreate() : props.onCreate(id()))}
     />
   );
   return (
@@ -272,11 +276,7 @@ export function ProjectHeading(props: {
         {face()}
       </If>
       {/* Every project row offers a new chat of its own; the free folder keeps its own rule. */}
-      <If
-        when={
-          (!free() && props.direct) || (!props.direct && (props.open || live()))
-        }
-      >
+      <If when={free() ? !props.phone : props.direct || props.open || live()}>
         {topic()}
       </If>
       <If when={!free() && props.onManageProject}>

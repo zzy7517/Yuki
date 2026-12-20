@@ -1815,6 +1815,62 @@ test("recent projects put a new task from the global Leader above an old project
   );
 });
 
+test("free chat history stays above scrolled projects, scrolls independently and keeps the draft", async () => {
+  const app = await workspace({
+    address: "direct-project-single-leader-global-home-bound-sidebar-long-list",
+    height: 600,
+  });
+  await app.waitFor("text:Hi.");
+  const heading = side + "label:Free chats";
+  const first = side + "label:Morning ideas";
+  const create = side + "label:New free chat";
+  const project = side + "label:site";
+  const leader = side + "label:Leader";
+  const top = (selector: string) => app.layout(selector)!.y;
+  expect(app.count(heading)).toBe(1);
+  expect(app.count(leader)).toBe(1);
+  expect(top(heading)).toBeGreaterThan(top(leader));
+  expect(top(heading)).toBeLessThan(top(project));
+  expect(app.layout(first)!.clipped).toBe(false);
+  expect(app.layout(project)!.clipped).toBe(false);
+  expect(app.shows(heading + " >> text:2")).toBe(true);
+  const y = top(heading);
+  await app.drag("label:Resize sidebar", { x: -50 });
+  await app.scroll(project, 800);
+  expect(top(project)).toBeLessThan(y);
+  expect(top(heading)).toBe(y);
+  expect(app.layout(create)!.clipped).toBe(false);
+  expect(top(create)).toBeGreaterThanOrEqual(y);
+  expect(top(create)).toBeLessThan(y + app.layout(heading)!.height);
+  await app.scroll(first, 400);
+  expect(top(first)).toBeLessThan(y);
+  const before = calls(app);
+  await app.press(heading);
+  expect(app.shows(first)).toBe(false);
+  expect(app.accessibility(heading)?.expanded).toBe(false);
+  expect(app.shows(heading + " >> text:2")).toBe(true);
+  await app.press(heading);
+  expect(app.layout(first)!.clipped).toBe(false);
+  expect(selected(app, leader)).toBe(true);
+  expect(calls(app)).toEqual(before);
+  await app.press(first);
+  await app.waitFor("text:Saved reply.");
+  expect(selected(app, first)).toBe(true);
+  await app.type(input, "Continue later");
+  await app.press(leader);
+  await app.waitFor("text:Hi.");
+  await app.press(first);
+  await app.waitFor("text:Earlier thought.");
+  await app.waitUntil(() => app.value(input) === "Continue later");
+  await app.press(create);
+  await app.waitFor("text:Chat with Ada");
+  expect(
+    calls(app).filter((call) => call.startsWith("call:conversations.create")),
+  ).toEqual([
+    'call:conversations.create {"agentIds":["ada"],"stewardId":"ada"}',
+  ]);
+});
+
 test("single Leader desktop creates independent free chats without overwriting Leader or projects", async () => {
   const app = await workspace({
     address: "direct-project-single-leader-global-home-bound-sidebar",
@@ -1824,8 +1880,8 @@ test("single Leader desktop creates independent free chats without overwriting L
   expect(app.shows("id:sidebar-nav-icon-chat")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-tasks")).toBe(false);
   expect(selected(app, side + "label:Leader")).toBe(true);
-  expect(app.shows(side + "label:Free chats")).toBe(false);
-  expect(app.shows(side + "label:New free chat")).toBe(true);
+  expect(app.count(side + "label:Free chats")).toBe(1);
+  expect(app.count(side + "label:New free chat")).toBe(1);
   // Creating a free chat from the sidebar "+" opens a separate chat under Free chats.
   await app.press(side + "label:New free chat");
   await app.waitFor("text:Chat with Ada");
@@ -1869,7 +1925,7 @@ test("single Leader desktop creates independent free chats without overwriting L
     calls(app).filter((call) => call.startsWith("call:conversations.create"))
       .length;
 
-  // Repeated creation from the sidebar "+", Free chats "+", and command palette each make distinct chats.
+  // Repeated creation from the sidebar and command palette each make distinct chats.
   await app.press(side + "label:New free chat");
   await app.waitFor("text:Chat with Ada");
   expect(createdCount()).toBe(2);
@@ -1886,7 +1942,8 @@ test("single Leader desktop creates independent free chats without overwriting L
   expect(app.shows(side + "label:Brainstorm release notes")).toBe(true);
   expect(app.shows(side + "label:Second standalone note")).toBe(true);
 
-  await app.press(side + "label:New chat in Free chats");
+  await app.press(side + "label:Free chats");
+  await app.press(side + "label:New free chat");
   await app.waitFor("text:Chat with Ada");
   expect(createdCount()).toBe(3);
 
@@ -1988,6 +2045,29 @@ test("single Leader tablet and phone expose a single New free chat action", asyn
   phone.dispose();
 });
 
+test("phone search shows a folded free chat once without a second Leader", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    urlScheme:
+      "eta://fixture/direct-project-single-leader-global-home-bound-long-list/",
+  });
+  await app.waitFor("text:Hi.");
+  await app.press("label:Back");
+  await app.waitFor("label:Free chats");
+  await app.press("label:Free chats");
+  expect(app.shows("label:Morning ideas")).toBe(false);
+  await app.press("label:Search conversations");
+  await app.type("label:Search conversations", "morning");
+  expect(app.count("label:Morning ideas")).toBe(1);
+  expect(app.count("label:Leader")).toBe(1);
+  expect(app.count("label:New free chat")).toBe(1);
+  await app.press("label:Morning ideas");
+  await app.waitFor("text:Saved reply.");
+});
+
 test("the first Leader needs no custom agents", async () => {
   const app = await workspace({
     address: "global-home-runtime-mode-no-custom",
@@ -2049,7 +2129,12 @@ test("an ordinary Leader chat opens runtime settings directly and keeps the draf
 test("new free chats offer both choices before creation and keep a named agent afterwards", async () => {
   const app = await workspace({ address: pendingPicker + "-runtime-mode" });
   await app.press(side + "label:New free chat");
+  await app.waitFor("label:Choose runtime and model");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("label:Choose runtime and model"));
   expect(called(app, "call:conversations.create ")).toBe(false);
+  expect(selected(app, side + "label:Leader")).toBe(true);
+  await app.press(side + "label:New free chat");
   await app.waitFor("label:Choose runtime and model");
   await app.press("label:Ben");
   await app.waitFor("text:Chat with Ben");
