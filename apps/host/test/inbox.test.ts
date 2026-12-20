@@ -447,4 +447,236 @@ describe("the inbox table", () => {
     expect(second.list("open", undefined, now)).toHaveLength(1);
     again.close();
   });
+
+  it("follows the task's current title, number and status when no new event arrives", () => {
+    const inbox = open();
+    const created = activity("c", "created", "agent", now, { agentId: "ada" });
+    inbox.sync(
+      task({
+        status: "todo",
+        title: "Ship the inbox",
+        activities: [created],
+      }),
+      now,
+    );
+    inbox.markRead(["t1"], false, now);
+    const before = inbox.get("t1");
+    expect(before).toBeDefined();
+    inbox.sync(
+      task({
+        status: "in_progress",
+        title: "Ship the inbox now",
+        number: 12,
+        activities: [
+          created,
+          activity("s", "status", "system", now + 1, {
+            data: { from: "todo", to: "in_progress" },
+          }),
+        ],
+      }),
+      now + 1,
+    );
+    expect(inbox.get("t1")).toMatchObject({
+      title: "Ship the inbox now",
+      number: 12,
+      status: "in_progress",
+      kind: "created",
+      detail: "Created a task",
+      unread: false,
+      at: before?.at,
+      surfacedAt: before?.surfacedAt,
+    });
+    expect(inbox.unreadCount(now + 1)).toBe(0);
+  });
+
+  it("shows in progress again after review without opening a new notification", () => {
+    const inbox = open();
+    const review = activity("r", "status", "agent", now, {
+      data: { from: "in_progress", to: "in_review" },
+    });
+    inbox.sync(task({ status: "in_review", activities: [review] }), now);
+    inbox.markRead(["t1"], false, now);
+    inbox.sync(
+      task({
+        status: "in_progress",
+        activities: [
+          review,
+          activity("s", "status", "user", now + 1, {
+            data: { from: "in_review", to: "in_progress" },
+          }),
+        ],
+      }),
+      now + 1,
+    );
+    expect(inbox.get("t1")).toMatchObject({
+      kind: "review",
+      detail: "Ready for review",
+      status: "in_progress",
+      unread: false,
+      at: now,
+    });
+  });
+
+  it("updates a failed or blocked task's current status and keeps the event", () => {
+    const inbox = open();
+    inbox.sync(
+      task({
+        status: "in_progress",
+        activities: [
+          activity("f", "run_failed", "system", now, { body: "boom" }),
+        ],
+      }),
+      now,
+    );
+    expect(inbox.get("t1")).toMatchObject({
+      kind: "failed",
+      status: "in_progress",
+      detail: "boom",
+    });
+    inbox.sync(
+      task({
+        status: "blocked",
+        activities: [
+          activity("f", "run_failed", "system", now, { body: "boom" }),
+          activity("b", "status", "user", now + 1, {
+            data: { from: "in_progress", to: "blocked" },
+          }),
+        ],
+      }),
+      now + 1,
+    );
+    expect(inbox.get("t1")).toMatchObject({
+      kind: "failed",
+      detail: "boom",
+      status: "blocked",
+      unread: true,
+      at: now,
+    });
+  });
+
+  it("refreshes a snoozed row in place and does not wake it", () => {
+    const inbox = open();
+    const created = activity("c", "created", "agent", now, { agentId: "ada" });
+    inbox.sync(task({ status: "todo", activities: [created] }), now);
+    inbox.snooze(["t1"], now + 3_600_000, now);
+    inbox.sync(
+      task({
+        status: "in_progress",
+        title: "Still hidden",
+        activities: [
+          created,
+          activity("s", "status", "system", now + 1, {
+            data: { from: "todo", to: "in_progress" },
+          }),
+        ],
+      }),
+      now + 1,
+    );
+    expect(inbox.list("open", undefined, now + 1)).toEqual([]);
+    expect(inbox.get("t1")).toMatchObject({
+      title: "Still hidden",
+      status: "in_progress",
+      kind: "created",
+      unread: true,
+      held: 0,
+      snoozeUntil: now + 3_600_000,
+      surfacedAt: now,
+    });
+    expect(inbox.unreadCount(now + 1)).toBe(0);
+  });
+
+  it("keeps two tasks apart when both change at once", () => {
+    const inbox = open();
+    inbox.sync(
+      task({
+        id: "t1",
+        number: 1,
+        title: "One",
+        status: "todo",
+        activities: [activity("c1", "created", "agent", now)],
+      }),
+      now,
+    );
+    inbox.sync(
+      task({
+        id: "t2",
+        number: 2,
+        title: "Two",
+        status: "todo",
+        activities: [activity("c2", "created", "agent", now + 1)],
+      }),
+      now + 1,
+    );
+    inbox.sync(
+      task({
+        id: "t1",
+        number: 1,
+        title: "One running",
+        status: "in_progress",
+        activities: [activity("c1", "created", "agent", now)],
+      }),
+      now + 2,
+    );
+    inbox.sync(
+      task({
+        id: "t2",
+        number: 2,
+        title: "Two blocked",
+        status: "blocked",
+        activities: [activity("c2", "created", "agent", now + 1)],
+      }),
+      now + 2,
+    );
+    expect(inbox.get("t1")).toMatchObject({
+      taskId: "t1",
+      title: "One running",
+      status: "in_progress",
+    });
+    expect(inbox.get("t2")).toMatchObject({
+      taskId: "t2",
+      title: "Two blocked",
+      status: "blocked",
+    });
+    expect(inbox.list("open", undefined, now + 2).map((row) => row.id)).toEqual(
+      ["t2", "t1"],
+    );
+  });
+
+  it("leaves a draft row alone when a task's facts change", () => {
+    const inbox = open();
+    inbox.draft(
+      {
+        messageId: "m1",
+        conversationId: "c1",
+        title: "A draft",
+        at: now,
+      },
+      now,
+    );
+    inbox.sync(
+      task({
+        status: "todo",
+        activities: [activity("c", "created", "agent", now + 1)],
+      }),
+      now + 1,
+    );
+    inbox.sync(
+      task({
+        status: "in_progress",
+        title: "Renamed",
+        activities: [activity("c", "created", "agent", now + 1)],
+      }),
+      now + 2,
+    );
+    expect(inbox.get("draft:m1")).toMatchObject({
+      kind: "draft",
+      title: "A draft",
+      status: null,
+      taskId: null,
+    });
+    expect(inbox.get("t1")).toMatchObject({
+      title: "Renamed",
+      status: "in_progress",
+    });
+  });
 });
