@@ -124,6 +124,7 @@ export function puppet(runtime = "pi") {
   const session = {
     id: "native-1",
     capabilities: { attribution: "opaque" },
+    status: () => ({ value: { kind: "idle" }, seq }),
     usage: () => ({ value: { total: null }, seq }),
     contextUsage: () => ({ value: null, seq }),
     effort: () => ({ value: null, seq }),

@@ -38,8 +38,10 @@ import { createReadStream, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { SshConnectionStage, SshFailure } from "@eta/client-contracts";
 import { Refusal } from "../wire";
+import { ErrorCode } from "@yuki/remote/protocol";
 import {
   RemoteNoDaemon,
+  RemoteRefusal,
   RemoteProgram,
   type RemoteOptions,
   type RemoteSession,
@@ -510,7 +512,24 @@ export class Deployer {
         const unread = status.sessions.some(
           (one) => !one.live && one.unread === true,
         );
-        if (working || unread) {
+        // Older daemons ignore ifIdle and refuse to stop with a live session.
+        // Never force an update from an earlier observation of idleness.
+        let deferred = working || unread;
+        if (!deferred) {
+          try {
+            await existing.request("daemon.stop", { ifIdle: true }, 10_000);
+          } catch (error) {
+            if (
+              !(error instanceof RemoteRefusal) ||
+              error.remoteCode !== ErrorCode.busy
+            ) {
+              existing.close();
+              throw error;
+            }
+            deferred = true;
+          }
+        }
+        if (deferred) {
           // Left to finish its work, or to be read: the new build is put beside it, and takes its
           // place when that is done.
           link.deploying("updating");
@@ -531,9 +550,11 @@ export class Deployer {
             note,
           );
           note(
-            working
-              ? "the remote program there is another build with work under way: it is kept until that ends, and this build takes its place at the next connection"
-              : "the remote program there is another build with what a session said that no host has read yet: it is kept until it is read, and this build takes its place at the next connection",
+            !working && !unread
+              ? "the remote program declined an idle-only stop: it is kept and the new build waits for the next connection"
+              : working
+                ? "the remote program there is another build with work under way: it is kept until that ends, and this build takes its place at the next connection"
+                : "the remote program there is another build with what a session said that no host has read yet: it is kept until it is read, and this build takes its place at the next connection",
           );
           await this.#joinedAndAttach(hostId, existing);
           return { program: existing, failure: null, update: true };
@@ -542,9 +563,6 @@ export class Deployer {
         note(
           `stopping the remote program there (${found.sha256.slice(0, 12)}) to put this build in its place${open.length === 0 ? "" : `, and letting go ${open.length} ${open.length === 1 ? "session" : "sessions"} ${open.length === 1 ? "that is" : "that are"} only open in it`}`,
         );
-        await existing
-          .request("daemon.stop", { force: open.length > 0 }, 10_000)
-          .catch(() => undefined);
         existing.close();
         await this.#gone(link, found.pid, note);
         running = null;

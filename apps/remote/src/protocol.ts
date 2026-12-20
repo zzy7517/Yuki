@@ -125,9 +125,9 @@ export interface Methods {
   readonly ping: Method<Record<string, never>, Pong>;
   /** The daemon's own account of itself: its sessions as they stand, and the runtimes it has. */
   readonly "daemon.status": Method<Record<string, never>, DaemonStatus>;
-  /** Ask the daemon to go: refused `busy` while a session is alive in it, unless `force`. */
+  /** Ask the daemon to go. Updates use ifIdle for an atomic check; only an explicit force can stop active sessions. */
   readonly "daemon.stop": Method<
-    { readonly force?: boolean },
+    { readonly force?: boolean; readonly ifIdle?: boolean },
     { readonly stopping: true; readonly sessions: number },
     typeof ErrorCode.busy
   >;
@@ -495,8 +495,12 @@ export interface RemoteSessionStatus {
   readonly runtimeId: string;
   readonly cwd: string | null;
   readonly live: boolean;
-  /** A turn under way in it, as the runtime there says (not said by a daemon of an earlier build). */
+  /** A turn or background work under way in it, as the runtime there says (not said by a daemon of an earlier build). */
   readonly running?: boolean;
+  /** Native tasks can outlive the parent reply and need their own observer after restart. */
+  readonly nativeWork?: boolean;
+  /** Reported together with nativeWork, so a new host need not infer the role. */
+  readonly restricted?: boolean;
   /** Whether it said what no host has read yet: kept on the machine until one does (the same builds say it). */
   readonly unread?: boolean;
   readonly reason: string | null;
@@ -554,6 +558,11 @@ export interface Started {
 
 /** What `session.attach` answers: the same of a session the host takes up again, and how far its records were replayed. */
 export interface Attached {
+  /** Outstanding tasks that predate the retained stream. Never transcript or usage. */
+  readonly nativeWorkPrefix?: readonly Extract<
+    import("@botiverse/oar").Event,
+    { kind: "task_started" | "task_updated" }
+  >[];
   readonly sessionId: string;
   readonly hostId: string;
   readonly runtimeId: string;

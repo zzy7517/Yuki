@@ -51,6 +51,12 @@
 
 撤回只对时间线末尾、所有回复仍由运行时排队保管的消息生效。如果等待撤回时有新消息到达，或有接收者未同意撤回，保留原消息，已撤出运行时的回复在原位置改走普通投递。撤回失败不表示对方已经读过。回归用例见 [held-messages.test.ts](../../apps/host/test/held-messages.test.ts)。
 
+## Claude Code 恢复时的后台通知
+
+Claude Code 恢复会话时，后台任务通知可能先于刚提交的输入完成。收到原生排队回执后，[promptEvents](../../apps/host/src/sessions/prompt-events.ts) 等对应输入开始，或等明确包含该输入的结果。在此之前，通知自己的输出和结束事件不会写成用户请求的回复。输入被撤销或进程退出仍会结束等待。未报告排队的旧版 CLI 沿用原有行为。
+
+SSH 重连从保留的记录重建待处理输入，任务状态观察也读取游标之前的记录，正文只从已保存位置续接。回归见 [Claude 回合](../../apps/host/test/claude-prompt.test.ts) 和 [SSH 任务续跑](../../apps/host/test/ssh-agents.test.ts)。
+
 ## 运行时用量
 
 本机与 SSH 机器都使用 [codexRequests](../../packages/runtimes/src/native-usage.ts) 读取 Codex 原生日志。事件类型可写在载荷之后。响应按回合和输入、输出数量寻找对应计数，逐条核对可选的缓存和推理用量。累计计数的差额只在同一回合内扣减，压缩记录单独统计。见[解析测试](../../packages/runtimes/test/native-usage.test.ts)和[记账测试](../../apps/host/test/request-usage.test.ts)。
@@ -65,3 +71,5 @@
 
 - `pnpm test` 覆盖会话的开、停、折叠和任务运行（`apps/host/test/task-runs.test.ts` 以及聊天相关的 host 测试）。运行时用 oar 的脚本化实现，不起真实的模型进程。
 - 客户端不验证会话引擎。界面只画主机已经推过来的时间线。
+
+[SessionWork](../../packages/runtimes/src/session-work.ts) 将原生任务的生命周期与父回复分开。客户端「子智能体」面板从保留的会话事件重建，包含父回复结束后收到的状态与输出。运行时没有上报的子进程无法据此识别。主机的空闲计时器会延后回收仍有工作的进程。普通更新会等待本机后台工作，并在交给监督进程之前复查。强制重启仍可能中断本机进程。SSH 端的行为见 [后台任务和版本切换](ssh-hosts.md#后台任务和版本切换)。

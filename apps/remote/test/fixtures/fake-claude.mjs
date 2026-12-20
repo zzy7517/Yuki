@@ -195,6 +195,29 @@ const endTurn = (mine, stopped) => {
 async function runTurn(text) {
   const mine = { serial: ++serial, interrupted: false, began: Date.now() };
   turn = mine;
+  const startWork =
+    text === "start background work" ||
+    (knob("BACKGROUND", false) && mine.serial === 1);
+  if (startWork || text.includes("finish background work")) {
+    for (const task_type of ["local_agent", "local_bash"]) {
+      const task = {
+        type: "system",
+        session_id: sessionId,
+        task_id: task_type,
+        task_type,
+      };
+      say(
+        startWork
+          ? { ...task, subtype: "task_started", is_backgrounded: true }
+          : {
+              ...task,
+              subtype: "task_notification",
+              status: "completed",
+              summary: "Done",
+            },
+      );
+    }
+  }
   for (let piece = 1; piece <= count && !mine.interrupted; piece += 1) {
     await sleep(tick);
     say({
@@ -426,6 +449,17 @@ const onLine = (line) => {
     if (!initialized) {
       held.push(line);
       return;
+    }
+    // A background completion can open a native turn while the resumed prompt
+    // waits. Claude reports the queue receipt before the notification's result.
+    if (value("--resume") && knob("RESUME_NOTIFICATION", false)) {
+      say({ type: "system", subtype: "init", session_id: sessionId, model });
+      say({
+        type: "command_lifecycle",
+        command_uuid: message.uuid,
+        state: "queued",
+      });
+      endTurn({ began: Date.now() }, false);
     }
     // Claude Code's receipt of the input (`--replay-user-messages` echoes it after this).
     if (message.uuid !== undefined)

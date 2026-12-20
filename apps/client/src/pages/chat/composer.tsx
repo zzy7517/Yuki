@@ -958,10 +958,17 @@ function ComposerBody(
     contextSessionId,
   );
   const expandedDetail = signal<SessionPillKind | null>(null);
+  // A status or output patch replaces the member row, not the session.
+  // Keep the tray open while the child being inspected is still reporting.
+  let shownAgent: string | undefined;
+  let shownSession: string | undefined;
   effect(() => {
-    activeAgentId();
-    contextSessionId();
-    expandedDetail.set(null);
+    const agent = activeAgentId();
+    const session = contextSessionId();
+    if (agent !== shownAgent || session !== shownSession)
+      expandedDetail.set(null);
+    shownAgent = agent;
+    shownSession = session;
   });
   const toggleDetail = (kind: SessionPillKind) =>
     expandedDetail.set(expandedDetail() === kind ? null : kind);

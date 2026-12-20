@@ -250,7 +250,7 @@ export class SshHosts {
   /** Each machine's runtimes as thin clients of its remote program (`ssh/runtimes.ts`), by machine. */
   readonly #runtimes = new Map<string, RemoteRuntimes>();
   /** Told whenever how a host stands moved: a run that waited for a machine looks again. */
-  readonly #moved = new Set<() => void>();
+  readonly #moved = new Set<(machineId: string) => void>();
   /** Told before a session is ended from the page (`stopSession`), by the machine's id of it: the run that works in it is stopped as the user stopped it. */
   readonly #stoppers = new Set<(sessionId: string) => void>();
   /** How long things wait (`connection.ts`'s `Timings`), a test shortening them. */
@@ -367,13 +367,13 @@ export class SshHosts {
         return this.#deployer.bringUp(record.id, link, machine);
       },
       stopping: (record, program) => this.#stopping(record, program),
-      moved: () => {
+      moved: (record) => {
         this.#wire.pushNow("sshHosts");
         this.#wire.pushNow("machines");
         // A handler must not take the link down: what it had to say is for the log.
         for (const handler of [...this.#moved])
           try {
-            handler();
+            handler(record.machineId);
           } catch (error) {
             this.#warn(
               `[ssh] told of a host moving, a reader failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -525,7 +525,7 @@ export class SshHosts {
   }
 
   /** Told whenever how a host stands moved (it came up, went, or is being made); what it returns stops that. */
-  onChange(handler: () => void): () => void {
+  onChange(handler: (machineId: string) => void): () => void {
     this.#moved.add(handler);
     return () => {
       this.#moved.delete(handler);

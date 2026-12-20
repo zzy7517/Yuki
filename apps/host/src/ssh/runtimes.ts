@@ -31,6 +31,7 @@
  * What a runtime is on the machine (installed, which models, whether it takes the host's tools)
  * is asked of the machine (`runtime.inventory`): each CLI's own `--version` runs there, not here.
  */
+import { promptEvents } from "../sessions/prompt-events";
 import { createHash, randomUUID } from "node:crypto";
 import {
   createSessionKernel,
@@ -700,6 +701,7 @@ export class ThinRuntime implements Runtime {
 
 /** What comes of taking a session up again (`RemoteRuntimes.resume`). */
 export interface Taken {
+  readonly nativeWorkPrefix?: Attached["nativeWorkPrefix"];
   readonly session: Session;
   /** The machine's session is over: nothing can run in it again. */
   readonly dead: boolean;
@@ -713,10 +715,12 @@ export interface Taken {
  * events from the start: a prompt request begins one, and its end, a refusal of it, or the
  * process going ends it. Synchronous, and nothing is left subscribed.
  */
-function turnUnderWay(session: Session): boolean {
+function turnUnderWay(session: Session, runtime: string): boolean {
   let going = false;
   let begun = "";
-  const off = session.events(
+  const off = promptEvents(
+    session,
+    runtime,
     (event) => {
       // A subagent's steps ride on the call they work in: they say nothing of the turn itself.
       if (event.agentPath.length > 0) return;
@@ -724,6 +728,10 @@ function turnUnderWay(session: Session): boolean {
         case "turn_started":
           going = true;
           begun = event.requestId;
+          break;
+        case "input_queued":
+          // A clipped replay may start after the original prompt request.
+          if (runtime === "claude") going = true;
           break;
         case "turn_ended":
           going = false;
@@ -737,7 +745,7 @@ function turnUnderWay(session: Session): boolean {
         default:
       }
     },
-    { cursor: { sessionId: session.id, afterSeq: -1 } },
+    { sessionId: session.id, afterSeq: -1 },
   );
   off();
   return going;
@@ -1216,9 +1224,10 @@ export class RemoteRuntimes {
     );
     return {
       session,
+      nativeWorkPrefix: attached.nativeWorkPrefix,
       dead: attached.dead,
       reason: attached.reason,
-      underWay: turnUnderWay(session),
+      underWay: turnUnderWay(session, attached.runtimeId),
     };
   }
 

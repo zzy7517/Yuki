@@ -52,7 +52,7 @@ import {
   type UserQuestionAnswer,
 } from "@botiverse/oar";
 import { userQuestionOf } from "@botiverse/oar/observe";
-import { leaderOptions } from "@yuki/runtimes";
+import { leaderOptions, SessionWork } from "@yuki/runtimes";
 import { mergeMcpServers, type SessionMcp } from "../mcp/session";
 import type {
   AgentMessage,
@@ -80,6 +80,7 @@ import {
   effortsFor,
   type Offering,
 } from "@yuki/runtimes";
+import { promptEvents } from "./prompt-events";
 import { modelAskedFor } from "./model-id";
 import { type RemoteRuntimes, type Taken, ThinRuntime } from "../ssh/runtimes";
 import { messageOf, newId, type Row, type Store } from "../store";
@@ -352,15 +353,21 @@ function exitText(event: Extract<Event, { kind: "exited" }>): string {
  * on while nobody read it, and is over now. A subagent's steps say nothing of the turn itself.
  * Synchronous, and nothing is left subscribed.
  */
-function turnEndedIn(session: Session, seq: number | null): boolean {
+function turnEndedIn(
+  session: Session,
+  seq: number | null,
+  runtime: string,
+): boolean {
   let ended = false;
-  const off = session.events(
+  const off = promptEvents(
+    session,
+    runtime,
     (event) => {
       if (event.agentPath.length > 0 || event.sessionId !== session.id) return;
       if (event.kind === "turn_ended") ended = true;
     },
     // What the machine keeps after that record: replayed at the subscribing, and synchronous.
-    { cursor: { sessionId: session.id, afterSeq: seq ?? -1 } },
+    { sessionId: session.id, afterSeq: seq ?? -1 },
   );
   off();
   return ended;
@@ -611,6 +618,7 @@ export interface TurnOptions extends Omit<TurnOpen, "onAsk"> {
 }
 
 interface LiveStart {
+  nativeWorkPrefix?: Taken["nativeWorkPrefix"];
   session: Session;
   resumed: boolean;
   leader?: boolean;
@@ -674,6 +682,15 @@ export class Live {
   /** Actual Rust acceleration status observed when this session process opened. */
   readonly rustActivation: RustSessionActivation;
   readonly nativeChildren = new NativeChildren();
+  readonly #work = new SessionWork();
+
+  /** Native turns and children may be working after our reply has settled. */
+  get hasWork(): boolean {
+    return (
+      !this.#gone &&
+      (this.running || this.children.busy || this.#work.busy(this.session))
+    );
+  }
   readonly children = new Children(() => {
     this.#onChange(this);
     this.#armIdle();
@@ -863,7 +880,11 @@ export class Live {
             }
           }, frameCursor)
         : undefined;
-    this.#off = options.session.events(
+    for (const event of options.nativeWorkPrefix ?? [])
+      this.#observeWork(event);
+    this.#off = promptEvents(
+      options.session,
+      record.runtime,
       (event) => {
         // An observer that throws is inside the runtime's reader: it must not take it down.
         try {
@@ -874,7 +895,16 @@ export class Live {
           );
         }
       },
-      cursor === undefined ? undefined : { cursor },
+      cursor,
+      (event) => {
+        try {
+          this.#observeWork(event);
+        } catch (error) {
+          options.warn(
+            `[sessions] reading session work failed: ${messageOf(error)}`,
+          );
+        }
+      },
     );
     this.#armIdle();
   }
@@ -1457,6 +1487,11 @@ export class Live {
     await this.#tools?.close().catch(() => undefined);
   }
 
+  #observeWork(event: Event): void {
+    this.#work.see(event);
+    if (this.nativeChildren.see(event, this.session.id)) this.#onChange(this);
+  }
+
   #see(event: Event): void {
     // What the transcript stands at already (a session taken up again): folded once, not twice.
     if (this.#skipBefore !== null && event.seq <= this.#skipBefore) return;
@@ -1464,7 +1499,6 @@ export class Live {
     this.#remoteSeq = event.seq;
     if (event.kind === "usage" && event.seq <= this.#replayedUsage) return;
     const active = this.#turn;
-    if (this.nativeChildren.see(event, this.session.id)) this.#onChange(this);
     if (this.record.runtime === "codex") {
       if (event.sessionId !== this.session.id) {
         if (!active || (event.kind !== "model" && event.kind !== "usage"))
@@ -1784,8 +1818,8 @@ export class Live {
     if (this.#gone) return;
     this.#idle = setTimeout(() => {
       this.#idle = undefined;
-      if (this.children.busy) this.#armIdle();
-      else if (!this.running) this.#onIdle(this);
+      if (this.hasWork) this.#armIdle();
+      else this.#onIdle(this);
     }, IDLE_MS);
     this.#idle.unref();
   }
@@ -2919,6 +2953,61 @@ export class Sessions {
    * that session again: the next turn opens the conversation where it stood.
    */
   async resumeTask(record: SessionRecord, agent: AgentSnapshot, runId: string) {
+    return this.#attach(record, agent, runId);
+  }
+
+  /** Restore only processes this host still owns. Active runs have their own
+   * reader. Merely observing a child must not create a turn, run or message. */
+  async rejoinBackground(machineId: string): Promise<void> {
+    const remote = this.#remote(machineId);
+    const program = remote.joined;
+    const entries = await remote.sessionsOf();
+    for (const entry of entries) {
+      if (this.#closing || remote.joined !== program) return;
+      if (
+        !entry.live ||
+        !entry.nativeWork ||
+        !entry.hostId ||
+        this.#live.has(entry.hostId) ||
+        this.#opening.has(entry.hostId)
+      )
+        continue;
+      const record = this.get(entry.hostId);
+      if (
+        !record ||
+        record.retired ||
+        record.purpose !== "chat" ||
+        record.nativeId !== entry.sessionId ||
+        record.runtime !== entry.runtimeId ||
+        this.#store.value(
+          "SELECT 1 FROM task_run WHERE session_id=? AND status IN ('starting','running') LIMIT 1",
+          record.id,
+        )
+      )
+        continue;
+      const agent = this.#agentOf(record.agentId);
+      if (
+        !agent ||
+        agent.machineId !== machineId ||
+        agent.runtime !== record.runtime ||
+        entry.restricted !== this.isLeader(record) ||
+        record.cwd !== entry.cwd
+      )
+        continue;
+      const opening = this.#attach(record, agent)
+        .then((result) => {
+          if ("gone" in result) throw new Unavailable(result.why);
+          return result.live;
+        })
+        .finally(() => this.#opening.delete(record.id));
+      this.#opening.set(record.id, opening);
+      void opening.catch((error) =>
+        this.#warn(`[sessions] rejoining background work: ${messageOf(error)}`),
+      );
+    }
+  }
+
+  async #attach(record: SessionRecord, agent: AgentSnapshot, runId?: string) {
     const tools = await this.#toolsFor(record);
     let attached = false;
     try {
@@ -2976,18 +3065,25 @@ export class Sessions {
       return { gone: true, why: messageOf(error) };
     }
     const over = taken.reason ?? "the session is over on the machine";
-    const ended = turnEndedIn(taken.session, record.remoteSeq);
-    if (!ended && !taken.underWay)
+    if (this.#closing || this.get(record.id)?.nativeId !== record.nativeId)
+      return { gone: true, why: "the owner of the session changed" };
+    const observing = taskRunId === undefined;
+    const ended =
+      !observing &&
+      turnEndedIn(taken.session, record.remoteSeq, record.runtime);
+    if (!observing && !ended && !taken.underWay)
       await this.reconcile(record, taskRunId ?? null, remote, taken.session);
     if (taken.dead && !ended) return { gone: true, why: over };
     const live = this.#makeLive(record, remote, {
       session: taken.session,
+      nativeWorkPrefix: taken.nativeWorkPrefix,
+      leader: this.isLeader(record),
       resumed: true,
       instructed: true,
       skipBefore: record.remoteSeq ?? -1,
       // The turn is begun before the replay, as one still going there is, so that what it said
       // from where the transcript stood is folded into it and not passed over.
-      underWay: taken.underWay || ended,
+      underWay: !observing && (taken.underWay || ended),
       taskRunId: taskRunId ?? null,
       tools,
       // No installation in hand: the machine's runtime answers without reading one.
@@ -3495,6 +3591,13 @@ export class Sessions {
   closing(): void {
     this.#closing = true;
     for (const live of this.#live.values()) live.releasing();
+  }
+
+  /** Background-only sessions do not have an active task_run or a working message. */
+  localBackground(): SessionRecord[] {
+    return [...this.#live.values()]
+      .filter((live) => !live.remote && !live.running && live.hasWork)
+      .map((live) => live.record);
   }
 
   async closeAll(): Promise<void> {

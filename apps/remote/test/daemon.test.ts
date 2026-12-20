@@ -2152,7 +2152,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
     host.end();
   });
 
-  it("runs the lab's fake `claude` as the adapter runs the real one: found by its identity, asked for its models, and a turn's call to finish_task carried over the bridge by name", async () => {
+  async function claudeMachine() {
     // A launcher of the fixture (`fixtures/fake-claude.mjs`), as a machine of the lab's
     // `~/.local/bin/claude` is: the machine's Node, the file, and what it was asked. The daemon
     // is told of it where the adapter looks first, and is given no scripted runtime: the
@@ -2174,6 +2174,59 @@ describe("the daemon", { timeout: 90_000 }, () => {
       scripted: false,
       env: { OAR_CLAUDE_BIN: bin },
     });
+    return { one, dir, bin };
+  }
+
+  it("protects Claude background work after the parent reply and rechecks before replacing the daemon", async () => {
+    const { one, dir } = await claudeMachine();
+    const host = await Client.open(one.paths.socket);
+    const { installation } = await host.ask("runtime.inventory", {
+      runtimeId: "claude",
+    });
+    const { sessionId } = await host.ask<{ sessionId: string }>(
+      "session.start",
+      {
+        hostId: "with-children",
+        runtimeId: "claude",
+        installation,
+        options: { cwd: dir },
+      },
+    );
+    const turn = async (input: string, count: number) => {
+      await host.ask("session.control", {
+        sessionId,
+        op: "prompt",
+        args: { input },
+      });
+      await until(
+        () =>
+          eventsOf(host, sessionId).filter((e) => e.kind === "turn_ended")
+            .length === count,
+        "parent turn to end",
+      );
+    };
+    await turn("start background work", 1);
+    expect(
+      eventsOf(host, sessionId).filter((e) => e.kind === "task_started"),
+    ).toHaveLength(2);
+    expect(await host.ask("daemon.status")).toMatchObject({
+      sessions: [{ sessionId, running: true }],
+    });
+    expect((await host.refuse("daemon.stop", { ifIdle: true })).code).toBe(
+      ErrorCode.busy,
+    );
+    await turn("finish background work", 2);
+    expect(await host.ask("daemon.status")).toMatchObject({
+      sessions: [{ sessionId, running: false }],
+    });
+    expect(await host.ask("daemon.stop", { ifIdle: true })).toMatchObject({
+      stopping: true,
+    });
+    host.drop();
+  });
+
+  it("runs the lab's fake `claude` as the adapter runs the real one: found by its identity, asked for its models, and a turn's call to finish_task carried over the bridge by name", async () => {
+    const { one, dir, bin } = await claudeMachine();
     const host = await Client.open(one.paths.socket);
     // What the host asks of a machine before an agent is made on a runtime there: its identity,
     // its models and its account, each from a process of the fake's own.
