@@ -249,6 +249,9 @@ class StdioBackend implements Backend {
       try {
         messages = this.#reader.push(chunk);
       } catch {
+        // Let go of while it still runs, it is stopped too: nothing more is sent to it, and the
+        // next call starts a new one.
+        if (!this.#dead) this.child.kill();
         this.#fail(
           new McpFailure("protocol", "the server's answer was not JSON"),
         );

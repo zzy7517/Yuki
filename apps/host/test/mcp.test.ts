@@ -57,7 +57,7 @@ function tools(count: number, prefix = "tool"): RemoteTool[] {
   }));
 }
 
-function scripted(): {
+function scripted(options: { unreadable?: boolean } = {}): {
   spawn: Spawner;
   spawns: () => number;
   kills: () => number;
@@ -76,6 +76,11 @@ function scripted(): {
       for (const message of reader.push(chunk)) {
         const rpc = message as { id?: number; method?: string };
         if (rpc.id === undefined) continue;
+        if (options.unreadable && rpc.method === "tools/call") {
+          // A line that begins like an answer and is cut before it is JSON.
+          stdout.write('{"jsonrpc": "2.0", "id": 3, "result":\n');
+          continue;
+        }
         const result =
           rpc.method === "initialize"
             ? {
@@ -273,6 +278,48 @@ describe("MCP catalog", () => {
     expect(fake.kills()).toBe(2);
     expect(mcp.serversFor("alpha", "claude")).toEqual([]);
     expect(mcp.serversFor("beta", "claude")).toEqual([]);
+  });
+
+  it("stops the process of a server that wrote what is not JSON, and starts a new one next time", async () => {
+    const wire = createWire();
+    const clock = new ManualClock();
+    const fake = scripted({ unreadable: true });
+    fake.set("echo-mcp", tools(1, "echo"));
+    const mcp = await startMcp({
+      store: database(),
+      wire,
+      spawn: fake.spawn,
+      clock,
+      idleMs: IDLE_MS,
+    });
+    running.push(mcp);
+    await call(wire, "add", {
+      name: "echo",
+      transport: "stdio",
+      command: "echo-mcp",
+      agents: ["alpha"],
+    });
+    const entry = httpOf(mcp.serversFor("alpha", "claude"));
+    const refused = (await rpc(entry, "tools/call", {
+      name: "echo__echo_1",
+      arguments: {},
+    })) as { isError?: boolean; content?: { text?: string }[] };
+    expect(refused.isError).toBe(true);
+    expect(refused.content?.[0]?.text).toContain(
+      "the server's answer was not JSON",
+    );
+    // It is let go of at once, so its process is not kept until the idle clock runs out.
+    expect(fake.spawns()).toBe(1);
+    expect(fake.kills()).toBe(1);
+    clock.advance(IDLE_MS);
+    expect(fake.kills()).toBe(1);
+    const again = (await rpc(entry, "tools/call", {
+      name: "echo__echo_1",
+      arguments: {},
+    })) as { isError?: boolean; content?: { text?: string }[] };
+    expect(again.isError).toBe(true);
+    expect(fake.spawns()).toBe(2);
+    expect(fake.kills()).toBe(2);
   });
 
   it("lists every tool up to ten, and find_tools past that unless the runtime searches", async () => {
