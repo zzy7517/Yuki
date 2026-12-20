@@ -89,23 +89,36 @@ for (const [layout, width, height] of [
     await openSettings(app, phone);
     await app.press("label:Skills");
     await app.waitFor("label:release-notes");
+    expect(app.count("label:Add skill")).toBe(1);
     for (const text of [
-      "Write release notes from the commits",
       "Local folder",
       "acme/deploy-skill",
-      // Who is ticked is on the row, as chips.
-      "All",
-      "Ada",
-      "Bob",
-      "Changed here",
-      "Update ready",
       "Conflict",
-      "Copy",
+      "Update ready",
       "Folder gone",
     ])
       expect(app.texts()).toContain(text);
-    expect(app.count("label:Add skill")).toBe(1);
     // No trace of the market on the pane.
     expect(app.texts()).not.toContain("Plugin sources");
+
+    if (phone) {
+      await app.press("label:release-notes");
+      await app.waitFor("text:Where it is");
+    }
+    for (const text of [
+      "Write release notes from the commits",
+      "All",
+      "Ada",
+      "Bob",
+    ])
+      expect(app.texts()).toContain(text);
+
+    if (phone) {
+      await app.press("label:Back");
+      await app.waitFor("label:deploy");
+    }
+    await app.press("label:deploy");
+    await app.waitFor("text:Changed here");
+    expect(app.texts()).toContain("Copy");
   });
 }

@@ -251,22 +251,40 @@ export function EntityRow(props: {
   );
 }
 
-/** Small library rows use a transport or skill symbol when no brand is available. */
-export function LibraryGlyph(props: { kind: "terminal" | "globe" | "book" }) {
+/** Small library rows and detail headers use a transport or skill symbol when no brand is available. */
+export function LibraryGlyph(props: {
+  kind: "terminal" | "globe" | "book";
+  size?: "sm" | "md" | "lg";
+}) {
   const c = colors();
+  const box = () =>
+    props.size === "lg"
+      ? space[40]
+      : props.size === "md"
+        ? space[32]
+        : space[24];
+  const corner = () =>
+    props.size === "lg"
+      ? radius.lg
+      : props.size === "md"
+        ? radius.md
+        : radius.sm;
+  const glyph = () => (props.size === "lg" ? icon.lg : icon.md);
   return (
     <View
       style={{
-        width: space[24],
-        height: space[24],
+        width: box(),
+        height: box(),
         alignItems: "center",
         justifyContent: "center",
-        borderRadius: radius.sm,
+        borderRadius: corner(),
+        borderWidth: props.size ? 1 : 0,
+        borderColor: c().border,
         backgroundColor: c().selected,
         flexShrink: 0,
       }}
     >
-      <Icon name={props.kind} size={icon.md} tone="mutedInk" />
+      <Icon name={props.kind} size={glyph()} tone="mutedInk" />
     </View>
   );
 }

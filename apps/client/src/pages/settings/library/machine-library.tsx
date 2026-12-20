@@ -1,5 +1,5 @@
-import type { MachineView } from "@eta/client-contracts";
-import { computed, signal, View } from "nsh";
+import type { AgentRuntimeInfo, MachineView } from "@eta/client-contracts";
+import { cleanup, computed, signal, View } from "nsh";
 import {
   Button,
   grow,
@@ -115,6 +115,11 @@ function Pages(props: Props & { machine?: MachineView }) {
     props.scope.choices().length > 1 ? (
       <SettingsHostPicker scope={props.scope} phone inline />
     ) : undefined;
+  const runtimes = (): readonly AgentRuntimeInfo[] | undefined => {
+    const machine = props.machine;
+    if (!machine) return undefined;
+    return props.listing.runtimes(machine) ?? undefined;
+  };
   const targets = computed(() => {
     const machine = props.machine;
     if (!machine) return undefined;
@@ -146,6 +151,7 @@ function Pages(props: Props & { machine?: MachineView }) {
       else={
         <McpSettings
           targets={targets()}
+          runtimes={runtimes()}
           picker={picker()}
           layout={props.layout}
           onBack={props.onBack}
@@ -157,6 +163,7 @@ function Pages(props: Props & { machine?: MachineView }) {
           props.machine?.kind === "primary" ? undefined : props.machine?.id
         }
         targets={targets()}
+        runtimes={runtimes()}
         picker={picker()}
         layout={props.layout}
         onBack={props.onBack}
@@ -178,6 +185,10 @@ function Connected(props: Props & { machine: MachineView }) {
   const list = <T,>(name: string, key = "list") =>
     section<T[]>(name, key) ?? [];
   let serial = 0;
+  let active = true;
+  cleanup(() => {
+    active = false;
+  });
   async function request(action?: string, input?: unknown) {
     const reply = await host.call(
       "agents",
@@ -185,7 +196,12 @@ function Connected(props: Props & { machine: MachineView }) {
       { machineId, target, ...(action ? { action, input } : {}) },
       { timeoutMs: 125000 },
     );
-    if (action !== "found" && action !== "market" && reply.sequence > serial) {
+    if (
+      active &&
+      action !== "found" &&
+      action !== "market" &&
+      reply.sequence > serial
+    ) {
       serial = reply.sequence;
       snapshot.set(reply.sections);
     }
@@ -203,9 +219,9 @@ function Connected(props: Props & { machine: MachineView }) {
   const scoped = { ...host, list, section, call };
   function load() {
     error.set(undefined);
-    void request().catch((reason) =>
-      error.set(problemText(reason, host.names)),
-    );
+    void request().catch((reason) => {
+      if (active) error.set(problemText(reason, host.names));
+    });
   }
   load();
   return (

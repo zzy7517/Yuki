@@ -102,12 +102,14 @@ export function ToggleSwitch(props: {
   checked: boolean;
   disabled?: boolean;
   compact?: boolean;
+  testID?: string | undefined;
   onChange: (checked: boolean) => void;
 }) {
   const c = colors();
   const thumbSize = () => (props.compact ? 10 : 14);
   return (
     <BaseSwitch
+      testID={props.testID}
       accessibilityLabel={props.label}
       checked={props.checked}
       disabled={props.disabled}

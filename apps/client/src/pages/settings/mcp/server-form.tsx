@@ -82,6 +82,7 @@ export function ServerForm(props: {
   /** The draft it opens on: a server from Discover, or an empty one. */
   start?: Draft;
   existing?: McpServerView;
+  onSaved?: (servers: McpServerView[]) => void;
   onClose: () => void;
   onRemove?: () => void;
 }) {
@@ -199,12 +200,13 @@ export function ServerForm(props: {
       if (ones === undefined) return;
       saving.set(true);
       try {
+        const saved: McpServerView[] = [];
         for (const [at, one] of ones.entries()) {
           if (existing !== undefined && at === 0) {
             // How the server is started, as the JSON says it, and nothing else: who it is
             // given to, whether it is on and what it is for are not in the JSON, and stay.
             const launch = launchOf(keeping(one.draft, existing));
-            await host.call("mcp", "update", {
+            const reply = await host.call("mcp", "update", {
               id: existing.id,
               name: one.name,
               ...launch,
@@ -213,14 +215,17 @@ export function ServerForm(props: {
                 ? { env: launch.env ?? {}, direct: draft().direct }
                 : { headers: launch.headers ?? {} }),
             });
+            saved.push(reply.server);
             continue;
           }
 
-          await host.call("mcp", "add", {
+          const reply = await host.call("mcp", "add", {
             ...addOf(one.draft),
             name: one.name,
           });
+          saved.push(reply.server);
         }
+        props.onSaved?.(saved);
         props.onClose();
       } catch (error) {
         showToast({ title: problemDetail(error) });
@@ -240,9 +245,10 @@ export function ServerForm(props: {
     saving.set(true);
     try {
       const body = addOf(now);
-      if (existing)
-        await host.call("mcp", "update", { id: existing.id, ...body });
-      else await host.call("mcp", "add", body);
+      const reply = existing
+        ? await host.call("mcp", "update", { id: existing.id, ...body })
+        : await host.call("mcp", "add", body);
+      props.onSaved?.([reply.server]);
       props.onClose();
     } catch (error) {
       showToast({ title: problemDetail(error) });

@@ -1,19 +1,20 @@
 import { createFoundSelection } from "../library/found-selection";
 import type {
+  AgentRuntimeInfo,
   MachineView,
   SkillFoundView,
   SkillMarketView,
   SkillRootsView,
   SkillView,
 } from "@eta/client-contracts";
+import type { JSX } from "nsh";
 import type { Layout } from "../../../components";
 import { effect, signal, untracked, View } from "nsh";
-import { SmoothScroll } from "../../../components/smooth-scroll";
-import { colors, grow, Header, row } from "../../../components";
+import { colors, grow, row } from "../../../components";
 import { EmptyState } from "../../../components/empty-state";
-import { canHover, touchScreen } from "../../../components/menu";
+import { touchScreen } from "../../../components/menu";
 import { showToast } from "../../../components/toast";
-import { control, icon, space, weight } from "../../../components/tokens";
+import { control, space, weight } from "../../../components/tokens";
 import { uiText, useText } from "../../../i18n";
 import { runtimeName } from "../../../services/machine-refusal";
 import { follow, useHost } from "../../../services/host";
@@ -23,11 +24,12 @@ import {
   Card,
   CheckControl,
   ConfirmDialog,
+  Empty,
   Label,
   SearchField,
 } from "../../../ui";
-import { createPressable } from "../../../ui/behaviors";
-import { AgentChips, assignedTo, type ChipAgent } from "../library/agent-chips";
+import { createRovingFocus } from "../../../ui/behaviors";
+import { assignedTo, type ChipAgent } from "../library/agent-chips";
 import { Discover, type DiscoverItem } from "../library/discover";
 import {
   AgentFaces,
@@ -35,31 +37,36 @@ import {
   BringInMenu,
   PickBar,
 } from "../library/found";
-import { emptyStyle, LetterBox, LibraryGlyph, SectionHeader } from "../section";
+import {
+  LibraryListRow,
+  LibraryMasterDetail,
+  ProblemPill,
+  useSplitMode,
+} from "../library/master-detail";
+import { emptyStyle, LetterBox } from "../section";
 import { AddSkillDialog } from "./add-skill-dialog";
 import { skillFailure } from "./failure";
-import { type Given, marksOf, sourceShort, tickBlocked } from "./library";
-import { SkillMarks } from "./marks";
+import {
+  type Given,
+  type LibraryTarget,
+  markLabel,
+  marksOf,
+  sourceShort,
+  tickBlocked,
+} from "./library";
 import { NewSkillDialog } from "./new-skill-dialog";
-import { SkillDialog } from "./skill-dialog";
+import { SkillDetail } from "./skill-dialog";
 import { SkillEditor } from "./skill-editor";
 import { FileViewer } from "./skill-files";
 
-/** Past this many skills the list can be searched. */
-const SEARCH_AT = 8;
-
-/** How wide the list's search is at least; on a phone it fills what is left of its row. */
-const searchWidth = 200;
-
-/** The room left where a row's actions appear under the pointer. */
-const actionsWidth = 88;
+/** Minimum width for the search field in the list column toolbar. */
+const searchMinWidth = 140;
 
 /** A skill of skills.sh as Discover's card shows it. */
 type MarketCard = SkillMarketView & DiscoverItem;
 
 const cardOf = (one: SkillMarketView): MarketCard => ({
   ...one,
-  // skills.sh says of a skill only where it is, not what it is for.
   description: "",
   title: one.name,
   by: one.by,
@@ -74,19 +81,17 @@ const placesOf = (one: SkillFoundView): string =>
     .join(", ");
 
 /**
- * Settings › Skills: the host's library as one library (docs/DESIGN.md §17).
- *
- * A row is a skill: its marks beside its name, what it says of itself, where it came from, and
- * the agents it is ticked for, ticked on the row. Under the pointer it can be updated or
- * removed without being opened; pressed, it opens. Above the list every repository is looked
- * at at once. Under the list are the skills the agents keep in folders of their own, to be
- * brought in: who gets it is chosen as it is, and several can be picked to come in together.
- * The page can show one agent's rows. Then what skills.sh lists, to be added.
+ * Settings › Skills: master-detail split view.
+ * Left column (~30%): compact list of skills with book glyph, source, enabled agent icons, and
+ * status badge, plus search/filter, batch git update check, unimported local skills, and Discover.
+ * Right column (~70%): selected skill header, Check/Update/Edit/Remove actions, SKILL.md preview
+ * & folder files, Runtimes/Agents switches, and placement/project conflict resolution.
  */
 export function SkillSettings(props: {
   machineId?: string | undefined;
-  picker?: import("nsh").JSX.Element | undefined;
-  targets?: import("../skills/library").LibraryTarget[] | undefined;
+  picker?: JSX.Element | undefined;
+  targets?: LibraryTarget[] | undefined;
+  runtimes?: readonly AgentRuntimeInfo[] | undefined;
   layout: Layout;
   onBack: () => void;
 }) {
@@ -94,37 +99,79 @@ export function SkillSettings(props: {
   const text = useText();
   follow(() => "skills");
   follow(() => "agents");
-  // This computer's id, for which agents are on the machine the library is on.
   follow(() => "machines");
   const phone = () => props.layout === "phone";
+  const { split, onLayout } = useSplitMode(() => props.layout);
+
   const adding = signal(false);
   const making = signal(false);
-  const opened = signal<string | undefined>(undefined);
+  const selectedId = signal<string | undefined>(undefined);
+  const detailMode = signal<"item" | "discover">("item");
+  const mobileDetailOpen = signal(false);
   const editing = signal<string | undefined>(undefined);
-  /** Another file of a skill's folder, open to be read. */
   const reading = signal<{ id: string; path: string } | undefined>(undefined);
   const removing = signal<SkillView | undefined>(undefined);
+  const previewRevision = signal(0);
+
   const query = signal("");
   const looking = signal(false);
   const updating = signal(false);
-  /** What an update of all could not bring in, by skill. */
   const notUpdated = signal<{ id: string; why: string }[]>([]);
   const found = signal<SkillFoundView[]>([]);
-  /** Skills of skills.sh being added, by id. */
   const taking = signal<readonly string[]>([]);
+  const pendingAgents = signal<Record<string, readonly string[]>>({});
+
   const skills = () => host.list<SkillView>("skills");
   const load = useLoadState({ targets: () => ["skills"] });
   const agents = () => props.targets ?? host.people();
   const roots = () => host.section<SkillRootsView>("skills", "roots");
-  /** What the projects are given: a skill's marks count a conflict in a project's folder too. */
   const given = () => host.section<Given>("skills", "projects");
   const primaryId = () =>
     host.list<MachineView>("machines").find((one) => one.kind === "primary")
       ?.id;
-  /** The skill whose dialog is open, as the library has it now; gone, its dialog goes with it. */
-  const skill = () => skills().find((one) => one.id === opened());
-  /** The skill whose editor is open. */
   const edited = () => skills().find((one) => one.id === editing());
+
+  const tickedOf = (one: SkillView): readonly string[] =>
+    pendingAgents()[one.id] ?? one.agents;
+
+  // Clear optimistic pending agent lists once the host's list catches up.
+  effect(() => {
+    const map = pendingAgents();
+    const keys = Object.keys(map);
+    if (keys.length === 0) return;
+    const byId = new Map(skills().map((one) => [one.id, one]));
+    let changed = false;
+    const next: Record<string, readonly string[]> = {};
+    for (const [id, want] of Object.entries(map)) {
+      const now = byId.get(id);
+      if (
+        now === undefined ||
+        (want.length === now.agents.length &&
+          want.every((a) => now.agents.includes(a)))
+      ) {
+        changed = true;
+      } else {
+        next[id] = want;
+      }
+    }
+    if (changed) untracked(() => pendingAgents.set(next));
+  });
+
+  const writeAgents = async (
+    id: string,
+    nextAgents: string[],
+  ): Promise<boolean> => {
+    pendingAgents.set({ ...pendingAgents(), [id]: nextAgents });
+    try {
+      await host.call("skills", "setAgents", { id, agents: nextAgents });
+      return true;
+    } catch (problem) {
+      const copy = { ...pendingAgents() };
+      delete copy[id];
+      pendingAgents.set(copy);
+      throw problem;
+    }
+  };
 
   const search = () => query().trim().toLowerCase();
   const matches = (one: SkillView): boolean =>
@@ -166,11 +213,9 @@ export function SkillSettings(props: {
     }
   }
 
-  // What the agents have of their own: asked again whenever the library is written to, as what
-  // is found is what the library does not have.
   effect(() => {
     if (!host.can("skills.found")) return;
-    const stamp = skills()
+    void skills()
       .map((one) => `${one.id}:${one.agents.join("+")}:${one.name}`)
       .join(",");
     untracked(
@@ -191,8 +236,7 @@ export function SkillSettings(props: {
         ),
     );
   });
-  // Whose rows are shown: every agent's, or one agent's — the skills ticked for it, and the
-  // ones it already reads in a folder of its own. Searched and chosen at once.
+
   const whose = signal<string | undefined>(undefined);
   const theirs = (ids: readonly string[]): boolean =>
     whose() === undefined ||
@@ -203,16 +247,90 @@ export function SkillSettings(props: {
   const shown = () =>
     skills().filter((one) => matches(one) && theirs(one.agents));
   const foundShown = () => found().filter((one) => theirs(one.has));
-  // An agent that is no more is no longer the one whose rows are shown.
+
   effect(() => {
     const ids = agents().map((one) => one.id);
     const id = untracked(() => whose());
     if (id !== undefined && !ids.includes(id)) whose.set(undefined);
   });
-  /** How many skills the list is headed with: every one, or the agent's; whatever is searched. */
+
+  // Keep selection valid as skills are loaded, filtered, added, or removed.
+  let previousShownIds: string[] = [];
+  effect(() => {
+    const list = shown();
+    const all = skills();
+    const current = selectedId();
+    if (current !== undefined && !all.some((one) => one.id === current)) {
+      const oldIndex = previousShownIds.indexOf(current);
+      const nextId =
+        oldIndex >= 0 && list.length > 0
+          ? list[Math.min(oldIndex, list.length - 1)]?.id
+          : list[0]?.id;
+      previousShownIds = list.map((one) => one.id);
+      untracked(() => {
+        selectedId.set(nextId);
+        if (!split() && detailMode() === "item") mobileDetailOpen.set(false);
+      });
+      return;
+    }
+    previousShownIds = list.map((one) => one.id);
+    if (split() && detailMode() === "item" && list.length > 0) {
+      if (current === undefined || !list.some((one) => one.id === current)) {
+        untracked(() => selectedId.set(list[0]?.id));
+      }
+    }
+  });
+
+  const activeSkill = (): SkillView | undefined => {
+    const list = shown();
+    const current = selectedId();
+    if (current !== undefined) {
+      const exact =
+        list.find((one) => one.id === current) ??
+        (!split() ? skills().find((one) => one.id === current) : undefined);
+      if (exact !== undefined) return exact;
+    }
+    return split() ? list[0] : undefined;
+  };
+
+  const selectSkill = (id: string): void => {
+    selectedId.set(id);
+    detailMode.set("item");
+    if (!split()) mobileDetailOpen.set(true);
+  };
+
+  const openDiscover = (): void => {
+    detailMode.set("discover");
+    if (!split()) mobileDetailOpen.set(true);
+  };
+
+  const closeMobileDetail = (): void => {
+    mobileDetailOpen.set(false);
+    if (detailMode() === "discover") detailMode.set("item");
+  };
+
+  const handleRemoved = (removedId: string): void => {
+    const list = shown();
+    const index = list.findIndex((entry) => entry.id === removedId);
+    const neighbor = list[index + 1]?.id ?? list[index - 1]?.id ?? undefined;
+    if (selectedId() === removedId) {
+      selectedId.set(neighbor);
+      if (!split()) mobileDetailOpen.set(false);
+    }
+  };
+
+  const roving = createRovingFocus({
+    orientation: "vertical",
+    activeId: () => activeSkill()?.id ?? shown()[0]?.id,
+    items: () => shown().map((one) => ({ id: one.id })),
+    onFocusChange: (id) => {
+      selectedId.set(id);
+      if (split()) detailMode.set("item");
+    },
+  });
+
   const whoseOf = (): number =>
     skills().filter((one) => theirs(one.agents)).length;
-  /** How many rows are an agent's: the skills ticked for it, and the ones it already reads. */
   const rowsOf = (id: string | undefined): number =>
     skills().filter(
       (one) =>
@@ -223,7 +341,6 @@ export function SkillSettings(props: {
         ),
     ).length +
     found().filter((one) => id === undefined || one.has.includes(id)).length;
-  /** The one line of the list when nothing is shown: the search's doing, or the agent's. */
   const nothing = (): string =>
     search() !== ""
       ? uiText("librarySearchNothing")
@@ -236,9 +353,8 @@ export function SkillSettings(props: {
       .filter((one) => ids.includes(one.id))
       .map((one) => one.name)
       .join(", ");
-  const said = (name: string, given: readonly string[]): void => {
-    // An agent the page does not know is not named; none named, none is said to have it.
-    const who = names(given);
+  const said = (name: string, givenAgents: readonly string[]): void => {
+    const who = names(givenAgents);
     showToast({
       title:
         who === ""
@@ -246,38 +362,42 @@ export function SkillSettings(props: {
           : uiText("libraryBroughtFor", { name, agents: who }),
     });
   };
-  // Asked for no agents in particular, the host ticks the agents that already read it.
-  const importOne = (one: SkillFoundView, given?: string[]) =>
+  const importOne = (one: SkillFoundView, givenAgents?: string[]) =>
     host.call("skills", "importSkill", {
       key: one.key,
       ...(props.targets
-        ? { agents: [...new Set([...one.has, ...(given ?? [])])] }
-        : given === undefined
+        ? { agents: [...new Set([...one.has, ...(givenAgents ?? [])])] }
+        : givenAgents === undefined
           ? {}
-          : { agents: given }),
+          : { agents: givenAgents }),
     });
-  /**
-   * Brought in with the agents chosen in its menu; the host says which it ended ticked for
-   * (those that already read it stay), and that is said.
-   */
   const bring = async (
     one: SkillFoundView,
-    given?: string[],
+    givenAgents?: string[],
   ): Promise<void> => {
     try {
-      const { skill } = await importOne(one, given);
+      const { skill } = await importOne(one, givenAgents);
+      selectedId.set(skill.id);
+      detailMode.set("item");
       said(skill.name, skill.agents);
     } catch (problem: unknown) {
       say(problem);
     }
   };
-  // Several as the host would have them: each that could not be is said, the rest as one.
   const bringMany = async (ones: readonly SkillFoundView[]): Promise<void> => {
     const taken = await Promise.allSettled(ones.map((one) => importOne(one)));
     for (const one of taken) if (one.status === "rejected") say(one.reason);
-    const count = taken.filter((one) => one.status === "fulfilled").length;
-    if (count > 0)
-      showToast({ title: uiText("libraryBroughtSome", { count }) });
+    const fulfilled = taken.flatMap((one) =>
+      one.status === "fulfilled" ? [one.value.skill] : [],
+    );
+    if (fulfilled[0]) {
+      selectedId.set(fulfilled[0].id);
+      detailMode.set("item");
+    }
+    if (fulfilled.length > 0)
+      showToast({
+        title: uiText("libraryBroughtSome", { count: fulfilled.length }),
+      });
   };
 
   const {
@@ -291,7 +411,6 @@ export function SkillSettings(props: {
     allShownPicked,
   } = createFoundSelection(found, foundShown, bringMany);
 
-  // Discover: what skills.sh lists for a search, and its most installed before any.
   const featured = signal<readonly MarketCard[]>([]);
   const find = (words: string): Promise<readonly MarketCard[]> =>
     host
@@ -318,8 +437,11 @@ export function SkillSettings(props: {
       })
       .then(
         (result) => {
-          // Those not brought in are said; those that were are in the list.
           for (const miss of result.failed) showToast({ title: miss.why });
+          if (result.skills[0]) {
+            selectedId.set(result.skills[0].id);
+            detailMode.set("item");
+          }
         },
         (problem: unknown) => say(problem),
       )
@@ -333,61 +455,110 @@ export function SkillSettings(props: {
     return why === undefined ? undefined : uiText(why);
   };
 
-  /** Whether every repository was looked at since the page opened: then "up to date" is known. */
   const checked = (): boolean =>
     fromGit() &&
     skills().every((one) => one.source.kind !== "git" || one.update !== null);
-  /** The list's search, and whose rows are shown: in the header, or under it on a phone. */
-  const Tools = () => (
-    <>
-      <If when={agents().length > 1}>
-        <AgentFilter
-          agents={agents()}
-          count={rowsOf}
-          value={() => whose()}
-          onChange={(id) => whose.set(id)}
-        />
-      </If>
-      <If when={skills().length > SEARCH_AT}>
-        <View style={{ flexBasis: searchWidth, flexGrow: 1, minWidth: 0 }}>
-          <SearchField
-            compact
-            label={uiText("librarySearch")}
-            value={query()}
-            onChange={(value) => query.set(value)}
+
+  const rowBadge = (one: SkillView): JSX.Element | undefined => {
+    const marks = marksOf(one, given());
+    const urgent = marks.find(
+      (m) => m.key === "missing" || m.key === "conflict" || m.key === "update",
+    );
+    if (urgent) return <ProblemPill label={markLabel(urgent)} />;
+    return undefined;
+  };
+
+  const discoverView = () => (
+    <Discover<MarketCard>
+      title={uiText("mcpDiscover")}
+      searchLabel={uiText("librarySearchRegistry")}
+      featured={() => featured()}
+      find={find}
+      nothing={uiText("libraryDiscoverNothing")}
+      meta={(one) => (
+        <Label variant="small" tone="mutedInk" lines={1}>
+          {uiText("libraryInstalls", { count: one.installs ?? 0 })}
+        </Label>
+      )}
+      action={(one) => (
+        <If
+          when={!added(one)}
+          else={
+            <Button
+              label={uiText("mcpAdded")}
+              size={control.sm}
+              onPress={() => {
+                const mine = skills().find(
+                  (it) => it.name === one.have || it.name === one.name,
+                );
+                if (mine) selectSkill(mine.id);
+              }}
+            />
+          }
+        >
+          <Button
+            label={uiText("discoverAdd")}
+            size={control.sm}
+            busy={taking().includes(one.id)}
+            disabled={!host.can("skills.install") || one.by === null}
+            onPress={() => take(one)}
           />
-        </View>
-      </If>
-    </>
+        </If>
+      )}
+    />
   );
+
+  const hasToolbar = () =>
+    skills().length > 0 || query().trim() !== "" || agents().length > 1;
 
   return (
     <View style={grow}>
-      <If when={phone() || !props.targets}>
-        <Header
-          title={text("skills")}
-          onBack={phone() ? props.onBack : undefined}
-        >
-          {props.picker}
-        </Header>
-      </If>
-      <SmoothScroll style={grow}>
-        <View style={{ paddingBottom: space[24] }}>
-          <SectionHeader
-            title={text("skills")}
-            count={whoseOf() || undefined}
-            description={uiText(
-              host.can("agents.library") ? "libraryHintRuntime" : "libraryHint",
-            )}
-            phone={phone()}
-          >
-            <If when={!phone()}>
-              <Tools />
+      <LibraryMasterDetail
+        layout={props.layout}
+        split={split()}
+        onContainerWidth={onLayout}
+        title={text("skills")}
+        count={whoseOf() || undefined}
+        picker={props.picker}
+        listScrollTestID="skills-list-scroll"
+        detailScrollTestID="skills-detail-scroll"
+        onBack={props.onBack}
+        detailOpen={mobileDetailOpen()}
+        detailTitle={
+          detailMode() === "discover"
+            ? uiText("mcpDiscover")
+            : activeSkill()?.name
+        }
+        detailHeaderActions={
+          !split() && detailMode() === "item" && activeSkill() ? (
+            <Button
+              label={uiText("edit")}
+              size={control.md}
+              disabled={activeSkill()!.missing}
+              onPress={() => editing.set(activeSkill()!.id)}
+            />
+          ) : undefined
+        }
+        onCloseDetail={closeMobileDetail}
+        listActions={
+          <>
+            <If when={host.can("skills.market")}>
+              <Button
+                label={uiText("mcpDiscover")}
+                icon="globe"
+                tone={
+                  detailMode() === "discover" && (split() || mobileDetailOpen())
+                    ? "plain"
+                    : "ghost"
+                }
+                size={control.sm}
+                onPress={openDiscover}
+              />
             </If>
             <Button
               label={uiText("libraryNew")}
               icon="plus"
-              size={control.md}
+              size={control.sm}
               disabled={!host.can("skills.create")}
               onPress={() => making.set(true)}
             />
@@ -395,190 +566,231 @@ export function SkillSettings(props: {
               label={uiText("libraryAdd")}
               tone="primary"
               icon="plus"
-              size={control.md}
+              size={control.sm}
               disabled={!host.can("skills.add")}
               onPress={() => adding.set(true)}
             />
-          </SectionHeader>
-          {/* A phone's header has no room for them beside its buttons: a row of their own under it. */}
-          <If
-            when={
-              phone() && (agents().length > 1 || skills().length > SEARCH_AT)
-            }
-          >
-            <View
-              style={{
-                ...row,
-                flexWrap: "wrap",
-                alignItems: "center",
-                gap: space[8],
-                paddingHorizontal: space[16],
-                paddingTop: space[8],
-              }}
-            >
-              <Tools />
-            </View>
-          </If>
-          <If when={fromGit() && host.can("skills.checkUpdates")}>
-            <View
-              style={{
-                ...row,
-                flexWrap: "wrap",
-                gap: space[8],
-                paddingHorizontal: space[16],
-                paddingTop: space[8],
-              }}
-            >
-              <Label
-                variant="small"
-                tone={waiting().length > 0 ? "ink" : "muted"}
-                style={{ flex: 1, minWidth: 0 }}
-                lines={1}
-              >
-                {waiting().length > 0
-                  ? uiText("libraryUpdatesReady", { count: waiting().length })
-                  : checked()
-                    ? uiText("libraryUpToDate")
-                    : uiText("libraryNotCheckedAll")}
-              </Label>
-              <Button
-                label={uiText("libraryCheckAll")}
-                icon="refreshAll"
-                size={control.sm}
-                busy={looking()}
-                disabled={updating()}
-                onPress={() => void checkAll()}
-              />
-              <If when={waiting().length > 0}>
-                <Button
-                  label={uiText("libraryUpdateAll", {
-                    count: waiting().length,
-                  })}
-                  tone="primary"
-                  size={control.sm}
-                  busy={updating()}
-                  disabled={looking()}
-                  onPress={() => void updateAll()}
+          </>
+        }
+        toolbar={
+          hasToolbar() ? (
+            <>
+              <If when={skills().length > 0 || query().trim() !== ""}>
+                <View
+                  style={{
+                    flexBasis: searchMinWidth,
+                    flexGrow: 1,
+                    minWidth: 0,
+                  }}
+                >
+                  <SearchField
+                    compact
+                    label={uiText("librarySearch")}
+                    value={query()}
+                    onChange={(value) => query.set(value)}
+                  />
+                </View>
+              </If>
+              <If when={agents().length > 1}>
+                <AgentFilter
+                  agents={agents()}
+                  count={rowsOf}
+                  value={() => whose()}
+                  onChange={(id) => whose.set(id)}
                 />
               </If>
-            </View>
-            <If when={notUpdated().length > 0}>
-              <View style={{ paddingHorizontal: space[16], gap: space[2] }}>
-                <Each of={notUpdated()} key={(one) => one.id}>
-                  {(one) => (
-                    <Label variant="small" tone="red" lines={2}>
-                      {`${skills().find((mine) => mine.id === one().id)?.name ?? one().id}: ${one().why}`}
-                    </Label>
-                  )}
-                </Each>
-                <Label variant="small" tone="muted">
-                  {uiText("libraryNotUpdatedNote")}
+            </>
+          ) : undefined
+        }
+        subHeader={
+          fromGit() && host.can("skills.checkUpdates") ? (
+            <View style={{ gap: space[4] }}>
+              <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
+                <Label
+                  variant="caption"
+                  tone={waiting().length > 0 ? "ink" : "muted"}
+                  style={{ flex: 1, minWidth: 0 }}
+                  lines={1}
+                >
+                  {waiting().length > 0
+                    ? uiText("libraryUpdatesReady", { count: waiting().length })
+                    : checked()
+                      ? uiText("libraryUpToDate")
+                      : uiText("libraryNotCheckedAll")}
                 </Label>
-              </View>
-            </If>
-          </If>
-          <If
-            when={skills().length > 0}
-            else={
-              <View style={emptyStyle}>
-                <EmptyState
-                  size="page"
-                  width="narrow"
-                  status={load.shown()}
-                  loading={<Label>{uiText("libraryLoading")}</Label>}
-                  error={{
-                    title: uiText("libraryDidNotLoad"),
-                    description: load.why(),
-                    retry: load.retry,
-                    retrying: load.retrying(),
-                  }}
-                  empty={{
-                    title: uiText("libraryEmptyTitle"),
-                    description: uiText(
-                      host.can("agents.library")
-                        ? "libraryEmptyHintRuntime"
-                        : "libraryEmptyHint",
-                    ),
-                  }}
+                <Button
+                  label={uiText("libraryCheckAll")}
+                  icon="refreshAll"
+                  size={control.sm}
+                  busy={looking()}
+                  disabled={updating()}
+                  onPress={() => void checkAll()}
                 />
+                <If when={waiting().length > 0}>
+                  <Button
+                    label={uiText("libraryUpdateAll", {
+                      count: waiting().length,
+                    })}
+                    size={control.sm}
+                    busy={updating()}
+                    disabled={looking()}
+                    onPress={() => void updateAll()}
+                  />
+                </If>
               </View>
-            }
-          >
-            <View
-              style={{ paddingHorizontal: space[16], paddingTop: space[8] }}
+              <If when={notUpdated().length > 0}>
+                <View style={{ gap: space[2] }}>
+                  <Each of={notUpdated()} key={(one) => one.id}>
+                    {(one) => (
+                      <Label variant="caption" tone="red" lines={2}>
+                        {`${skills().find((mine) => mine.id === one().id)?.name ?? one().id}: ${one().why}`}
+                      </Label>
+                    )}
+                  </Each>
+                  <Label variant="caption" tone="muted">
+                    {uiText("libraryNotUpdatedNote")}
+                  </Label>
+                </View>
+              </If>
+            </View>
+          ) : undefined
+        }
+        listContent={
+          <>
+            <If
+              when={skills().length > 0}
+              else={
+                <View style={{ paddingVertical: space[16] }}>
+                  <EmptyState
+                    size="page"
+                    width="narrow"
+                    status={load.shown()}
+                    loading={<Label>{uiText("libraryLoading")}</Label>}
+                    error={{
+                      title: uiText("libraryDidNotLoad"),
+                      description: load.why(),
+                      retry: load.retry,
+                      retrying: load.retrying(),
+                    }}
+                    empty={{
+                      title: uiText("libraryEmptyTitle"),
+                      description: uiText(
+                        host.can("agents.library")
+                          ? "libraryEmptyHintRuntime"
+                          : "libraryEmptyHint",
+                      ),
+                    }}
+                  />
+                </View>
+              }
             >
-              <Card>
-                <Each of={shown()} key={(item) => item.id}>
-                  {(item) => (
-                    <SkillRow
-                      targets={agents()}
-                      item={item()}
-                      given={given()}
-                      canTick={canWrite()}
-                      whyBlocked={whyBlocked}
-                      last={shown()[shown().length - 1]?.id === item().id}
-                      onPress={() => opened.set(item().id)}
-                      onRemove={() => removing.set(item())}
-                    />
-                  )}
-                </Each>
-                <If when={shown().length === 0}>
-                  <View style={{ padding: space[16] }}>
+              <If
+                when={shown().length > 0}
+                else={
+                  <Card padding={space[16]}>
                     <Label variant="small" tone="muted">
                       {nothing()}
                     </Label>
-                  </View>
-                </If>
-              </Card>
-            </View>
-          </If>
-          <If when={foundShown().length > 0}>
-            <View style={{ paddingTop: space[16] }}>
-              <SectionHeader
-                title={uiText(
-                  host.can("agents.library")
-                    ? "libraryInAgentsRuntime"
-                    : "libraryInAgents",
-                )}
-                count={foundShown().length}
-                description={uiText(
-                  host.can("agents.library")
-                    ? "libraryInAgentsHintRuntime"
-                    : "libraryInAgentsHint",
-                )}
-                phone={phone()}
+                  </Card>
+                }
               >
-                <If
-                  when={picking()}
-                  else={
-                    <>
-                      {/* Nobody to bring anything in for: nothing to pick. */}
-                      <If when={host.can("skills.importSkill")}>
-                        <Button
-                          label={uiText("libraryPick")}
-                          size={control.md}
-                          onPress={() => picking.set(true)}
-                        />
-                      </If>
-                      <Button
-                        label={uiText("libraryBringAllIn")}
-                        size={control.md}
-                        disabled={!host.can("skills.importSkill")}
-                        onPress={() => void bringMany(foundShown())}
-                      />
-                    </>
-                  }
+                <View
+                  captureKeys={roving.captureKeys}
+                  onKeyDown={roving.onKeyDown}
+                  style={{ gap: space[8] }}
                 >
-                  <Button
-                    label={uiText("done")}
-                    size={control.md}
-                    onPress={endPicking}
-                  />
-                </If>
-              </SectionHeader>
-              <View
-                style={{ paddingHorizontal: space[16], paddingTop: space[8] }}
-              >
+                  <Each of={shown()} key={(item) => item.id}>
+                    {(item) => (
+                      <LibraryListRow
+                        id={item().id}
+                        testID={`skill-row-${item().id}`}
+                        title={item().name}
+                        monoTitle={!host.can("agents.library")}
+                        titleTone={item().missing ? "muted" : "ink"}
+                        glyph="book"
+                        trailing={rowBadge(item())}
+                        kindText={sourceShort(item().source)}
+                        agents={agents()}
+                        ticked={tickedOf(item())}
+                        unenabledLabel={uiText("mcpUnenabled")}
+                        selected={
+                          detailMode() === "item" &&
+                          (split()
+                            ? activeSkill()?.id === item().id
+                            : selectedId() === item().id)
+                        }
+                        narrow={!split()}
+                        roving={roving}
+                        onSelect={() => selectSkill(item().id)}
+                      />
+                    )}
+                  </Each>
+                </View>
+              </If>
+            </If>
+
+            <If when={foundShown().length > 0}>
+              <View style={{ paddingTop: space[12], gap: space[8] }}>
+                <View
+                  style={{
+                    ...row,
+                    flexWrap: "wrap",
+                    gap: space[8],
+                    paddingHorizontal: space[4],
+                  }}
+                >
+                  <View style={{ ...row, gap: space[8], flex: 1, minWidth: 0 }}>
+                    <Label variant="small" weight={weight.strong} lines={1}>
+                      {uiText(
+                        host.can("agents.library")
+                          ? "libraryInAgentsRuntime"
+                          : "libraryInAgents",
+                      )}
+                    </Label>
+                    <Label variant="caption" tone="muted">
+                      {String(foundShown().length)}
+                    </Label>
+                  </View>
+                  <View style={{ ...row, gap: space[4] }}>
+                    <If
+                      when={picking()}
+                      else={
+                        <>
+                          <If when={host.can("skills.importSkill")}>
+                            <Button
+                              label={uiText("libraryPick")}
+                              size={control.sm}
+                              onPress={() => picking.set(true)}
+                            />
+                          </If>
+                          <Button
+                            label={uiText("libraryBringAllIn")}
+                            size={control.sm}
+                            disabled={!host.can("skills.importSkill")}
+                            onPress={() => void bringMany(foundShown())}
+                          />
+                        </>
+                      }
+                    >
+                      <Button
+                        label={uiText("done")}
+                        size={control.sm}
+                        onPress={endPicking}
+                      />
+                    </If>
+                  </View>
+                </View>
+                <Label
+                  variant="caption"
+                  tone="muted"
+                  style={{ paddingHorizontal: space[4] }}
+                >
+                  {uiText(
+                    host.can("agents.library")
+                      ? "libraryInAgentsHintRuntime"
+                      : "libraryInAgentsHint",
+                  )}
+                </Label>
                 <Card>
                   <If when={picking()}>
                     <PickBar
@@ -610,62 +822,82 @@ export function SkillSettings(props: {
                           one().key
                         }
                         disabled={!host.can("skills.importSkill")}
-                        onBring={(given) => void bring(one(), given)}
+                        onBring={(givenAgents) =>
+                          void bring(one(), givenAgents)
+                        }
                       />
                     )}
                   </Each>
                 </Card>
               </View>
-            </View>
-          </If>
-          <If when={host.can("skills.market")}>
-            <Discover<MarketCard>
-              title={uiText("mcpDiscover")}
-              searchLabel={uiText("librarySearchRegistry")}
-              featured={() => featured()}
-              find={find}
-              nothing={uiText("libraryDiscoverNothing")}
-              meta={(one) => (
-                <Label variant="small" tone="mutedInk" lines={1}>
-                  {uiText("libraryInstalls", { count: one.installs ?? 0 })}
-                </Label>
-              )}
-              action={(one) => (
+            </If>
+          </>
+        }
+        detailContent={
+          <If when={detailMode() !== "discover"} else={discoverView()}>
+            <If
+              when={activeSkill()}
+              else={
                 <If
-                  when={!added(one)}
+                  when={
+                    skills().length === 0 &&
+                    load.shown() === "empty" &&
+                    host.can("skills.market")
+                  }
                   else={
-                    <Button
-                      label={uiText("mcpAdded")}
-                      size={control.sm}
-                      onPress={() => {
-                        const mine = skills().find(
-                          (it) => it.name === one.have || it.name === one.name,
-                        );
-                        if (mine) opened.set(mine.id);
-                      }}
-                    />
+                    <View style={emptyStyle}>
+                      <Empty
+                        title={
+                          skills().length > 0 && shown().length === 0
+                            ? nothing()
+                            : uiText("librarySelectPrompt")
+                        }
+                      />
+                    </View>
                   }
                 >
-                  <Button
-                    label={uiText("discoverAdd")}
-                    size={control.sm}
-                    busy={taking().includes(one.id)}
-                    disabled={!host.can("skills.install") || one.by === null}
-                    onPress={() => take(one)}
-                  />
+                  {discoverView()}
                 </If>
+              }
+            >
+              {(item) => (
+                <Each of={[item()]} key={(one) => one.id}>
+                  {(one) => (
+                    <SkillDetail
+                      skill={one()}
+                      ticked={tickedOf(one())}
+                      phone={phone()}
+                      narrow={!split()}
+                      agents={agents()}
+                      runtimes={props.runtimes}
+                      roots={roots()}
+                      primaryId={primaryId()}
+                      projects={host.projects()}
+                      previewRevision={previewRevision()}
+                      canWrite={canWrite()}
+                      canRemove={host.can("skills.remove")}
+                      onWriteAgents={(nextAgents) =>
+                        writeAgents(one().id, nextAgents)
+                      }
+                      onEdit={() => editing.set(one().id)}
+                      onRead={(path) => reading.set({ id: one().id, path })}
+                      onRemoved={() => handleRemoved(one().id)}
+                    />
+                  )}
+                </Each>
               )}
-            />
+            </If>
           </If>
-        </View>
-      </SmoothScroll>
+        }
+      />
+
       <If when={adding()}>
         <AddSkillDialog
           machineId={props.machineId}
           phone={phone()}
-          onAdded={(added) => {
+          onAdded={(addedSkills) => {
             adding.set(false);
-            if (added.length === 1) opened.set(added[0]?.id);
+            if (addedSkills[0]) selectSkill(addedSkills[0].id);
           }}
           onClose={() => adding.set(false)}
         />
@@ -674,32 +906,18 @@ export function SkillSettings(props: {
         <NewSkillDialog
           onMade={(one) => {
             making.set(false);
+            selectSkill(one.id);
             editing.set(one.id);
           }}
           onClose={() => making.set(false)}
         />
-      </If>
-      <If when={skill()}>
-        {(one) => (
-          <SkillDialog
-            skill={one()}
-            phone={phone()}
-            agents={agents()}
-            roots={roots()}
-            primaryId={primaryId()}
-            projects={host.projects()}
-            onEdit={() => editing.set(one().id)}
-            onRead={(path) => reading.set({ id: one().id, path })}
-            onRemoved={() => opened.set(undefined)}
-            onClose={() => opened.set(undefined)}
-          />
-        )}
       </If>
       <If when={edited()}>
         {(one) => (
           <SkillEditor
             skillId={one().id}
             phone={phone()}
+            onSaved={() => previewRevision.set(previewRevision() + 1)}
             onClose={() => editing.set(undefined)}
           />
         )}
@@ -729,6 +947,7 @@ export function SkillSettings(props: {
             onConfirm={() => {
               const id = one().id;
               removing.set(undefined);
+              handleRemoved(id);
               void host
                 .call("skills", "remove", { id })
                 .catch((problem: unknown) => say(problem));
@@ -742,220 +961,12 @@ export function SkillSettings(props: {
 }
 
 /**
- * One skill of the list: its name and its marks, what it says of itself, where it came from,
- * and who is ticked for it. Under the pointer: updated, removed. Pressed: opened.
- */
-function SkillRow(props: {
-  targets: readonly ChipAgent[];
-  item: SkillView;
-  /** What the projects are given, for the marks. */
-  given: Given | undefined;
-  canTick: boolean;
-  whyBlocked: (id: string) => string | undefined;
-  last: boolean;
-  onPress: () => void;
-  onRemove: () => void;
-}) {
-  const host = useHost();
-  const c = colors();
-  const item = () => props.item;
-  const marks = () => marksOf(item(), props.given);
-  const hovered = signal(false);
-  const updating = signal(false);
-  const pressed = createPressable({
-    label: () => item().name,
-    onPress: props.onPress,
-  });
-  /** What was just ticked, shown at once and kept until the list says the same. */
-  const justTicked = signal<string[] | undefined>(undefined);
-  const agents = (): string[] => justTicked() ?? item().agents;
-  effect(() => {
-    const mine = justTicked();
-    if (mine === undefined) return;
-    const now = item().agents;
-    if (mine.length === now.length && mine.every((id) => now.includes(id)))
-      untracked(() => justTicked.set(undefined));
-  });
-  const tickNow = (next: string[]): void => {
-    justTicked.set(next);
-    void host
-      .call("skills", "setAgents", { id: item().id, agents: next })
-      .catch((problem: unknown) => {
-        // Taken back: the list still says what is saved.
-        justTicked.set(undefined);
-        showToast({ title: skillFailure(problem).text });
-      });
-  };
-  async function update(): Promise<void> {
-    // Changed here: the dialog asks first, and keeps what was changed in the backups.
-    if (item().edited) {
-      props.onPress();
-      return;
-    }
-    if (updating()) return;
-    updating.set(true);
-    try {
-      await host.call("skills", "applyUpdate", { id: item().id });
-    } catch (problem) {
-      showToast({ title: skillFailure(problem).text });
-    } finally {
-      updating.set(false);
-    }
-  }
-  const under = space[24] + space[12] + space[8];
-  return (
-    <View
-      onMouseEnter={() => hovered.set(true)}
-      onMouseLeave={() => hovered.set(false)}
-      style={{
-        borderBottomWidth: props.last ? 0 : 1,
-        borderColor: c().border,
-      }}
-    >
-      <View
-        hoverStyle={canHover ? { backgroundColor: c().selected } : undefined}
-        style={{
-          flexDirection:
-            props.targets.some((one) => one.id.startsWith("runtime:")) &&
-            !touchScreen
-              ? "row"
-              : "column",
-          alignItems: "stretch",
-        }}
-      >
-        <View style={{ flexGrow: 1, flexShrink: 1, minWidth: 0 }}>
-          <View
-            role="button"
-            accessibilityLabel={item().name}
-            accessibilityState={pressed.accessibilityState()}
-            onMouseEnter={pressed.onMouseEnter}
-            onMouseLeave={pressed.onMouseLeave}
-            onPress={pressed.press}
-            focusVisibleStyle={pressed.focusVisibleStyle()}
-            style={{
-              ...row,
-              alignItems: "center",
-              gap: space[8],
-              paddingHorizontal: space[12],
-              paddingTop: space[8],
-            }}
-          >
-            <If
-              when={host.can("agents.library")}
-              else={<LetterBox name={item().name} />}
-            >
-              <LibraryGlyph kind="book" />
-            </If>
-            <Label
-              mono={!host.can("agents.library")}
-              weight={weight.medium}
-              tone={item().missing ? "muted" : "ink"}
-              lines={1}
-              style={{ flexShrink: 1 }}
-            >
-              {item().name}
-            </Label>
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <SkillMarks marks={marks()} />
-            </View>
-            <If when={canHover && hovered()}>
-              <View
-                testID="skill-row-actions"
-                style={{
-                  ...row,
-                  gap: space[4],
-                  width: actionsWidth,
-                  justifyContent: "flex-end",
-                }}
-              >
-                <If
-                  when={item().update?.state === "available" && !item().missing}
-                >
-                  <Button
-                    label={uiText("update")}
-                    icon="refresh"
-                    iconOnly
-                    size={control.sm}
-                    iconSize={icon.md}
-                    busy={updating()}
-                    onPress={() => void update()}
-                  />
-                </If>
-                <Button
-                  label={uiText("libraryRemove")}
-                  icon="trash"
-                  iconOnly
-                  size={control.sm}
-                  iconSize={icon.md}
-                  onPress={props.onRemove}
-                />
-              </View>
-            </If>
-          </View>
-          <View
-            style={{
-              paddingLeft: under,
-              paddingRight: space[12],
-              paddingBottom: space[8],
-              gap: space[4],
-            }}
-          >
-            <If
-              when={item().description}
-              else={
-                <Label variant="small" tone="muted" lines={1}>
-                  {uiText("libraryNoDescription")}
-                </Label>
-              }
-            >
-              <Label variant="small" tone="mutedInk" lines={2}>
-                {item().description}
-              </Label>
-            </If>
-            <Label variant="small" tone="muted" lines={1}>
-              {sourceShort(item().source)}
-            </Label>
-          </View>
-        </View>
-        <If when={props.targets.length > 0}>
-          <View
-            style={{
-              justifyContent: "center",
-              paddingLeft: space[8],
-              paddingRight: space[12],
-              paddingVertical: space[4],
-            }}
-          >
-            <AgentChips
-              agents={props.targets}
-              compact={props.targets.some((one) =>
-                one.id.startsWith("runtime:"),
-              )}
-              ticked={agents()}
-              blocked={props.whyBlocked}
-              disabled={!props.canTick || item().missing}
-              all
-              id={(agent) => `skill-chip-${item().id}-${agent}`}
-              onChange={tickNow}
-            />
-          </View>
-        </If>
-      </View>
-    </View>
-  );
-}
-
-/**
- * A skill the agents have in a skills folder of their own, to be brought into the library. Its
- * row says which agents already read it, as faces; "Bring in" opens the menu of the agents,
- * where who else gets it is chosen. While some rows are picked, its box stands for it instead.
+ * A skill the agents have in a skills folder of their own, to be brought into the library.
  */
 function FoundRow(props: {
   item: SkillFoundView;
   agents: readonly ChipAgent[];
-  /** Why an agent cannot be ticked, where it cannot; undefined where it can. */
   whyBlocked: (id: string) => string | undefined;
-  /** While some of the found rows are picked: whether this one is, and what its box does. */
   picking?: { checked: boolean; onToggle: () => void } | undefined;
   last: boolean;
   disabled: boolean;
@@ -977,8 +988,6 @@ function FoundRow(props: {
     >
       <If when={props.picking} else={<LetterBox name={item().name} />}>
         {(picking) => (
-          // The box is as wide as the leading box, so nothing moves; a finger's is bigger
-          // still, over the box's edges.
           <View
             style={{
               width: space[24],
@@ -1002,14 +1011,14 @@ function FoundRow(props: {
           {item().name}
         </Label>
         <If when={item().description !== ""}>
-          <Label variant="small" tone="mutedInk" lines={2}>
+          <Label variant="caption" tone="mutedInk" lines={2}>
             {item().description}
           </Label>
         </If>
-        <Label variant="small" tone="muted" lines={1}>
+        <Label variant="caption" tone="muted" lines={1}>
           {uiText("mcpFoundIn", { agents: placesOf(item()) })}
         </Label>
-        <Label variant="small" mono tone="muted" lines={1}>
+        <Label variant="caption" mono tone="muted" lines={1}>
           {item().key}
         </Label>
         <If when={props.agents.length > 0}>
@@ -1025,7 +1034,6 @@ function FoundRow(props: {
           label={uiText("libraryBringIn")}
           agents={props.agents}
           has={item().has}
-          // None of the others starts ticked: left unasked, the host ticks those that read it.
           ticked={[]}
           blocked={props.whyBlocked}
           how={() => uiText("libraryReadsIt")}

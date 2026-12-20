@@ -3,18 +3,15 @@ import { testThemes, themeStorage } from "./theme-storage";
 import { addedTexts, saidInDialog } from "./dialog-said";
 
 // A skin changes how the Skills pane looks, never what it says (docs/DESIGN.md §3): every
-// theme lists the same skills with the same marks, opens a skill's dialog with the
-// same words and the same choices to press, shows the same under the pointer, says who
-// already reads what the agents have of their own, opens the same picker, and opens the two
-// dialogs that add with the same in them. Every skin in `testThemes` is exercised, so
-// another one is checked the day it is added.
+// theme lists the same skills in the master list, opens the same inline detail pane with
+// placement choices and agent switches, opens the same Bring in picker, and opens the two add
+// dialogs with the same content.
 
 const fixture = "./fixtures/skill-library.tsx";
 
 test("both themes show the same skills, details and add dialogs", async () => {
   const lists: Record<string, string[]> = {};
-  const dialogs: Record<string, string[]> = {};
-  const hovered: Record<string, unknown> = {};
+  const details: Record<string, string[]> = {};
   const adders: Record<string, string[]> = {};
   const pickers: Record<string, unknown[]> = {};
   for (const skin of testThemes) {
@@ -26,34 +23,26 @@ test("both themes show the same skills, details and add dialogs", async () => {
       storage: themeStorage(skin),
     });
     await app.waitFor("label:Add skill");
-    lists[skin] = app.texts();
-    await app.press("label:deploy");
-    await app.waitFor("text:Where it is");
-    // Count the title separately from the rest of the dialog.
-    const texts = app.texts();
-    const body = texts.slice(texts.lastIndexOf("Skills") + 1);
-    expect(body.filter((text) => text === "deploy")).toHaveLength(1);
-    dialogs[skin] = body.filter((text) => text !== "deploy");
-    expect(app.accessibility("role:dialog")).toMatchObject({ name: "deploy" });
-    // The choices are there to press in each skin, not only to read: the conflict's two, and
-    // the one for what was kept in the project's folder.
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("# Release notes")),
+    );
+    lists[skin] = app.texts().slice(2);
+
+    // Switch to `deploy` in the master list; detail updates inline without stacking a dialog.
+    await app.press("id:skill-row-s-deploy");
+    await app.waitFor("text:Changed here");
+    expect(app.count("role:dialog")).toBe(0);
     expect(app.count("label:Use the library's")).toBe(2);
     expect(app.enabled("label:Keep what's there")).toBe(true);
-    // The agents are ticked in the dialog, and on the row behind it too: the dialog's are the
-    // ones asked for.
-    expect(app.enabled("role:dialog >> label:Ada")).toBe(true);
-    expect(app.enabled("role:dialog >> label:Rex")).toBe(false);
-    await app.press("label:Close");
-    await app.waitUntil(() => app.count("role:dialog") === 0);
-    // Under the pointer, a row offers the same two.
-    await app.hover("label:deploy");
-    await app.waitFor("id:skill-row-actions");
-    hovered[skin] = app.accessibility("id:skill-row-actions");
-    // Who already reads what the agents have of their own, and the picker "Bring in" opens:
-    // the same rows, ticked the same, in every skin.
+    expect(app.enabled("id:skill-chip-s-deploy-ada")).toBe(true);
+    expect(app.enabled("id:skill-chip-s-deploy-rex")).toBe(false);
+    details[skin] = app.texts().slice(2);
+
+    // Who already reads what the agents have of their own, and the picker "Bring in" opens.
+    await app.waitFor("label:Bring in");
     pickers[skin] = [
-      app.accessibility("role:text >> nth=0")?.label,
-      app.accessibility("role:text >> nth=1")?.label ?? "",
+      app.accessibility("id:skill-row-s-notes")?.name,
+      app.accessibility("id:skill-row-s-deploy")?.name,
     ];
     await app.press("label:Bring in >> nth=0");
     await app.waitFor("role:menu");
@@ -68,8 +57,7 @@ test("both themes show the same skills, details and add dialogs", async () => {
     );
     await app.keyboard.press("escape");
     await app.waitUntil(() => !app.shows("role:menu"));
-    // The two dialogs that add. The pointer stays on the row, so the page behind is the same
-    // one in each skin.
+
     const page = app.texts();
     await app.press("label:Add skill");
     await app.waitFor("label:Where to look");
@@ -84,8 +72,7 @@ test("both themes show the same skills, details and add dialogs", async () => {
   const first = testThemes[0];
   for (const skin of testThemes) {
     expect(lists[skin]).toEqual(lists[first]);
-    expect(dialogs[skin]).toEqual(dialogs[first]);
-    expect(hovered[skin]).toEqual(hovered[first]);
+    expect(details[skin]).toEqual(details[first]);
     expect(adders[skin]).toEqual(adders[first]);
     expect(pickers[skin]).toEqual(pickers[first]);
   }

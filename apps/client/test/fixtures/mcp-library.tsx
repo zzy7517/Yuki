@@ -439,6 +439,8 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
         case "reconnect":
           return { health: one().health } as T;
         case "update": {
+          if (variant === "fail-write")
+            return refuse("unavailable", "the catalog could not be written");
           const next = {
             ...one(),
             ...(input.agents === undefined
