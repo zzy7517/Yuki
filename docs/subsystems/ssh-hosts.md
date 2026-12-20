@@ -30,6 +30,12 @@
 
 主机重启接回会话或同一会话 ID 重新开流时，[RemoteRuntimes](../../apps/host/src/ssh/runtimes.ts) 从守护进程保留的第一条记录回放，保留远端序号与转录进度对齐。回放过程中出现断号、提前关闭或等不到目标记录时，主机会报告恢复失败。若回放未结束，远端缓冲区已淘汰下一条记录，[守护进程](../../apps/remote/src/daemon/daemon.ts)会通知该连接 `session.gap`，并以 `gap` 拒绝仍在等待这些记录的响应。该连接成功重新接入后恢复控制，其他连接不受影响。已经发出的操作可能已在远端执行。
 
+## 交互式终端
+
+工作区面板的「终端」页签在 SSH 机器上走的是**本机 PTY 里跑 `ssh -tt`** 的路径（[工作区](workspace/README.md)），不是守护进程的路径：远端不需要安装任何东西。路由、身份文件、主机密钥校验和可复用的 control socket 来自 [`SshHosts.terminal`](../../apps/host/src/ssh/hosts.ts) 给出的种子，参数由 [`terminalArgs`](../../apps/host/src/ssh/run.ts) 拼（`-tt` 代替 `-T`，不开 BatchMode，口令在终端里直接回答，不经页面的 askpass）；远端命令先 `cd` 到绑定目录再 exec 那边的登录 shell，逐字引号，带空格的路径也对。SSH 一侧起不来就拒绝（`no_terminal`），**绝不退回本机 shell**。这条会话不保证断线后常驻：连接或远端 shell 结束，面板显示「已退出」并可重新打开。
+
+验证：`apps/host/test/terminal-ssh.test.ts`（临时回环 sshd、临时密钥、隔离目录，真实 SSH；没有 `sshd` 的机器跳过）。
+
 ## 约束
 
 - 参数以数组传给 `ssh`。远端脚本是 `sh -c` 加逐字引号。`ProxyCommand` 和 `Match exec` 仍会由登录 shell 在本机执行，所以只接受用户自己看得懂的配置。

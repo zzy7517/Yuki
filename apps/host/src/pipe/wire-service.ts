@@ -81,7 +81,15 @@ export interface Wire {
   pushNow: (target: string) => void;
   /** Say which targets someone is looking at: those stream tightly, the rest settle. */
   focus: (targets: readonly string[]) => void;
-  event: (target: string, name: string, data: unknown) => void;
+  /** An event on a target. `retain` false keeps it out of the target's ring: a high-volume
+      event whose catch-up another path already answers (a terminal's output, which attach
+      replays) must not pin megabytes per target and re-send them to every subscriber. */
+  event: (
+    target: string,
+    name: string,
+    data: unknown,
+    retain?: boolean,
+  ) => void;
   descriptors: () => OpDescriptor[];
   snapshot: (target: string) => StateSnapshot | undefined;
   subscribe: (socketId: number, target: string, filter?: string) => void;
@@ -211,14 +219,16 @@ export function createWire(options: WireOptions = {}): Wire {
         for (const watcher of state.watchersOf(target))
           pacerFor(watcher.socketId, target).relax();
     },
-    event: (target, name, data) => {
+    event: (target, name, data, retain = true) => {
       // Strictly increasing per target: the time, or one past the last when two come in a
       // millisecond.
       const at = Math.max(Date.now(), (lastAt.get(target) ?? 0) + 1);
       lastAt.set(target, at);
       const frame: EventFrame = { type: "event", target, name, data, at };
-      // The ring keeps it whether or not anyone is listening: an event is a fact that happened.
-      ringFor(target).push(frame);
+      // The ring keeps the event whether or not anyone is listening — an event is a fact that
+      // happened — unless the sender opted out: a high-volume event whose catch-up another
+      // path already answers must not pin megabytes per target.
+      if (retain) ringFor(target).push(frame);
       for (const watcher of state.watchersOf(target)) {
         if (!matchesFilter(name, watcher.filter)) continue;
         sink?.({ frame, target, socketId: watcher.socketId });

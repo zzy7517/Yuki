@@ -205,6 +205,38 @@ export type TaskWorkspaceTreeResult = {
   truncated: boolean;
 };
 
+/** One interactive terminal of a workspace, as a list says it. */
+export interface WorkspaceTerminalInfo {
+  terminalId: string;
+  /** False once the program has exited. */
+  open: boolean;
+  /** The exit status once it has exited; null while it runs or when there is none. */
+  code: number | null;
+  startedAt: number;
+  /** A login shell on this computer, or an interactive `ssh` to the workspace's machine. */
+  kind: "local" | "ssh";
+  /** The machine the program runs on, as the machines list names it. */
+  machineId: string;
+}
+
+/**
+ * What attaching gives: the output the terminal kept, and where it ends (`end`, characters
+ * since the program started). Output after that comes as `data` events with their own `end`, so
+ * whoever joins the two drops what it already has.
+ */
+export interface WorkspaceTerminalReplay {
+  text: string;
+  end: number;
+  open: boolean;
+  code: number | null;
+}
+
+/** A `data` event of `taskWorkspace.terminals.<terminalId>`. */
+export interface WorkspaceTerminalData {
+  text: string;
+  end: number;
+}
+
 /** `taskWorkspace.commit`: the commit that was made, named by its short hash. */
 export type TaskWorkspaceCommitResult = { commit: string };
 
@@ -235,6 +267,24 @@ export interface TaskWorkspaceArgs {
     directoryId?: string;
     projectId?: string;
   };
+  /**
+   * The terminal ops name the workspace like every other op: the host resolves the machine and
+   * the directory, and a terminal belongs to that binding alone. `terminalOpen` starts a login
+   * shell in the directory (this computer) or an interactive `ssh -tt` into it (an SSH
+   * machine); the wire never carries a path. The output and the exit are events of
+   * `taskWorkspace.terminals.<terminalId>`: `data` is `WorkspaceTerminalData`, `exit` is
+   * `{ code: number | null }`.
+   */
+  terminalOpen: WorkspaceTarget & { cols?: number; rows?: number };
+  terminalList: WorkspaceTarget;
+  terminalAttach: WorkspaceTarget & { terminalId: string };
+  terminalInput: WorkspaceTarget & { terminalId: string; data: string };
+  terminalResize: WorkspaceTarget & {
+    terminalId: string;
+    cols: number;
+    rows: number;
+  };
+  terminalClose: WorkspaceTarget & { terminalId: string };
 }
 
 /** What the `taskWorkspace` calls answer. */
@@ -246,4 +296,10 @@ export interface TaskWorkspaceResults {
   save: WorkspaceFileView;
   tree: TaskWorkspaceTreeResult;
   commit: TaskWorkspaceCommitResult;
+  terminalOpen: { terminalId: string };
+  terminalList: { terminals: WorkspaceTerminalInfo[] };
+  terminalAttach: WorkspaceTerminalReplay;
+  terminalInput: { ok: boolean };
+  terminalResize: { ok: boolean };
+  terminalClose: { closed: boolean };
 }
