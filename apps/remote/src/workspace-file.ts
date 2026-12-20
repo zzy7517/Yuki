@@ -263,7 +263,10 @@ export async function workspaceFile(op: WorkspaceOp): Promise<WorkspaceReply> {
       saving.delete(key);
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT")
+    // Nothing at the path (no file there, or no directory on the way to it) is missing. A file
+    // that is there and cannot be read is not that: it is a file that could not be read.
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR")
       return save
         ? { error: "file_changed" }
         : { file: { path, kind: "missing", lines: [], truncated: false } };

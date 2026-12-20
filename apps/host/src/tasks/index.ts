@@ -53,12 +53,12 @@ import {
   takeAwayWorktree,
 } from "@yuki/reposcan";
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
 import { promisify } from "node:util";
 import { type Agents, scopedModel } from "../agents";
 import { onThisHost } from "../agent-files";
+import { attachmentBytes } from "../attachments";
 import type { Attachments } from "../attachments";
 import type { Engine } from "../conversations/engine";
 import { TaskChats } from "./chats";
@@ -475,7 +475,7 @@ export class Tasks {
     const git = deps.git ?? GIT;
     this.#isRepository =
       deps.isRepository ?? ((path) => isRepository(path, git));
-    const tasks = new TaskStore(deps.store);
+    const tasks = new TaskStore(deps.store, deps.warn);
     const runs = new TaskRunStore(deps.store);
     this.#runs = runs;
     this.#chats = new TaskChats(
@@ -1959,7 +1959,7 @@ export class Tasks {
             throw new Refusal("not_found", "there is no such file");
           return {
             contentType: file.attachment.contentType,
-            data: (await readFile(file.path)).toString("base64"),
+            data: (await attachmentBytes(file.path)).toString("base64"),
           };
         },
         { unordered: true },

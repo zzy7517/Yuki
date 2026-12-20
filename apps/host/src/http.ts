@@ -17,6 +17,7 @@ import type { AttachmentView, UpgradeStatusView } from "@eta/client-contracts";
 import { isPictureType } from "@eta/client-contracts";
 import { readFile, stat } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
+import { Refusal } from "./wire";
 
 const TYPES: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8",
@@ -214,12 +215,22 @@ export function createSite(options: {
       } catch {
         return new Response("not found", { status: 404 });
       }
-      const file = await options.attachments.read(id);
-      if (file === undefined) return new Response("not found", { status: 404 });
+      // No such file is 404, which has a reader take it for deleted. A file that is there and
+      // could not be read is not said so: it is 500, and said.
+      const unreadable = (error: unknown): Response | undefined =>
+        error instanceof Refusal && error.problem.code === "unreadable"
+          ? new Response("could not be read", { status: 500 })
+          : undefined;
+      let file: Awaited<ReturnType<SiteAttachments["read"]>>;
       let bytes: Buffer;
       try {
+        file = await options.attachments.read(id);
+        if (file === undefined)
+          return new Response("not found", { status: 404 });
         bytes = await readFile(file.path);
-      } catch {
+      } catch (error) {
+        const said = unreadable(error);
+        if (said !== undefined) return said;
         return new Response("not found", { status: 404 });
       }
       const picture = isPictureType(file.attachment.contentType);

@@ -16,6 +16,7 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -227,6 +228,34 @@ describe("the port", () => {
         true,
       );
     }
+  });
+
+  it("answers a file that is there and cannot be read as that, and one gone or unknown as no such file", async () => {
+    const { attachments } = open();
+    await attachments.put(
+      owner,
+      chunk(0, true, Buffer.from("\u0089PNG"), { id: "loop" }),
+    );
+    const path = attachments.pathOf(owner, "loop", "shot.png");
+    // Its place is taken by a link that leads only to itself: there, and not to be read.
+    rmSync(path);
+    symlinkSync(path, path);
+    const unreadable = await site(attachments)(
+      new Request("http://h/attachments/loop"),
+    );
+    // Not 404, which says there is no such file: a reader that shows why would say it was deleted.
+    expect(unreadable?.status).toBe(500);
+    expect(await unreadable?.text()).toBe("could not be read");
+    // Gone since it was made, or an id that is nobody's: no such file.
+    await attachments.put(
+      owner,
+      chunk(0, true, Buffer.from("x"), { id: "gone" }),
+    );
+    rmSync(attachments.pathOf(owner, "gone", "shot.png"));
+    expect(
+      (await site(attachments)(new Request("http://h/attachments/gone")))
+        ?.status,
+    ).toBe(404);
   });
 
   it("never lets a file be read as a page on the host's own origin", async () => {

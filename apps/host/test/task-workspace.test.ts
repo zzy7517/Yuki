@@ -6,9 +6,14 @@
  * what those answers mean.
  */
 import type { GitReply } from "@yuki/reposcan";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { Machine, MachineOf } from "../src/machine-work";
 import { TaskWorkspace } from "../src/tasks/task-workspace";
+import type { Checkout } from "../src/tasks/workspace-git";
+import { readWorkspaceFile } from "../src/tasks/workspace-files";
 
 /** A task that works in a worktree, as every case starts from. */
 const WORKTREE = "worktree" as const;
@@ -71,6 +76,7 @@ function panel(over: {
   ) => Promise<GitReply>;
   files?: () => Promise<{ files: string[]; truncated: boolean }>;
   read?: (path: string) => Promise<Buffer | null>;
+  warn?: (line: string) => void;
 }): TaskWorkspace {
   return new TaskWorkspace({
     tasks: () => TASKS,
@@ -80,7 +86,7 @@ function panel(over: {
       over.files,
     ),
     primaryId: "m1",
-    warn: () => undefined,
+    warn: over.warn ?? (() => undefined),
     ...(over.read === undefined ? {} : { read: over.read }),
   });
 }
@@ -486,6 +492,60 @@ describe("one file's words", () => {
     expect(await read.file("t1", "nope.ts")).toMatchObject({
       kind: "missing",
     });
+  });
+
+  it("says of a file that is there and cannot be read that it could not be, and not that nothing is there", async () => {
+    const said: string[] = [];
+    const denied = Object.assign(
+      new Error("EACCES: permission denied, open '/ws/locked.ts'"),
+      { code: "EACCES" },
+    );
+    const read = panel({
+      warn: (line) => said.push(line),
+      read: async (path) => {
+        if (path === "/ws/locked.ts") throw denied;
+        return null;
+      },
+    });
+    // The same word the machines that read whole snapshots give (`workspace-file.ts`): the page
+    // says the file could not be read, where `missing` would say it was deleted.
+    await expect(read.file("t1", "locked.ts")).rejects.toMatchObject({
+      problem: { code: "file_io" },
+    });
+    expect(said).toEqual([
+      "[taskWorkspace] reading locked.ts: EACCES: permission denied, open '/ws/locked.ts'",
+    ]);
+    expect(await read.file("t1", "gone.ts")).toMatchObject({ kind: "missing" });
+  });
+
+  it("reads the disk itself: a file, none, and a place that cannot be read as one", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "yuki-words-"));
+    const said: string[] = [];
+    try {
+      writeFileSync(join(dir, "a.ts"), "one\n");
+      // Where a file is asked for, a folder: there, and not a file to read.
+      mkdirSync(join(dir, "folder"));
+      const where = {
+        path: dir,
+        local: true,
+        warn: (line: string) => said.push(line),
+      } as unknown as Checkout;
+      expect(await readWorkspaceFile(where, "a.ts")).toEqual({
+        kind: "text",
+        lines: ["one"],
+        truncated: false,
+      });
+      expect(await readWorkspaceFile(where, "gone.ts")).toEqual({
+        kind: "missing",
+      });
+      await expect(readWorkspaceFile(where, "folder")).rejects.toMatchObject({
+        problem: { code: "file_io" },
+      });
+      expect(said).toHaveLength(1);
+      expect(said[0]).toContain("folder");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("reads a machine reached over SSH by its grep, and settles its silences", async () => {
