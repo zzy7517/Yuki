@@ -106,7 +106,8 @@ export interface Machine {
   /**
    * What is under `versions/` and `runtimes/`, by file name: what the machine says each is, its
    * sha256 or (`size:`) its size where it has no `sha256sum`. A file is there as far as the deploy
-   * is concerned when what is said of it is what its name says (`isThere`).
+   * is concerned when what is said of it is what its name says (`isThere`). A file a transfer has
+   * under way, or cut short left (`*.part`), is not among them.
    */
   readonly files: ReadonlyMap<string, string>;
 }
@@ -399,9 +400,11 @@ export class Deployer {
     // What is there of the program's and of Node's, each by what the machine itself says it is: a
     // file's hash where the machine can say it (its size where it cannot), so that one there
     // under its name and not what the name says is found and sent again, not trusted. What a
-    // transfer or an unpacking cut short left half-written is taken away.
-    `rm -rf "$r/versions"/*.part "$r/runtimes"/*.part 2>/dev/null`,
-    `for f in "$r/versions"/* "$r/runtimes"/*; do [ -f "$f" ] || continue; n="$(basename "$f")"; if command -v sha256sum >/dev/null 2>&1; then printf 'file=%s %s\\n' "$n" "$(sha256sum "$f" | cut -d" " -f1)"; else printf 'file=%s size:%s\\n' "$n" "$(wc -c < "$f")"; fi; done`,
+    // transfer has under way, or cut short left (`*.part`), is not one of them: it is neither read
+    // nor taken away here — the probe runs whenever anything asks of the host (a browse, a test),
+    // and another computer's Yuki may be writing that file. (`bringUp` takes the left ones away,
+    // before this connection puts anything of its own.)
+    `for f in "$r/versions"/* "$r/runtimes"/*; do [ -f "$f" ] || continue; n="$(basename "$f")"; case "$n" in *.part) continue;; esac; if command -v sha256sum >/dev/null 2>&1; then printf 'file=%s %s\\n' "$n" "$(sha256sum "$f" | cut -d" " -f1)"; else printf 'file=%s size:%s\\n' "$n" "$(wc -c < "$f")"; fi; done`,
   ];
 
   /**
@@ -477,6 +480,13 @@ export class Deployer {
     const note = (line: string): void => link.note(line);
     try {
       link.deploying("probing");
+      // What a transfer or an unpacking cut short left half-written is taken away. Here, before
+      // this connection puts anything of its own: in the probe it fell at any asking of any host
+      // (a browse, a test), and took the file out from under a transfer that another computer's
+      // Yuki had under way. What cannot be taken away is left: nothing is read from a `.part`.
+      await link.command(
+        `rm -rf ${at("versions")}/*.part ${at("runtimes")}/*.part 2>/dev/null`,
+      );
       const node = await this.#node(machine, link, note);
       const bundle = await this.#options.bundle();
       link.deploying("uploading");

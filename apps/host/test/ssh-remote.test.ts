@@ -314,6 +314,26 @@ console.log(program.file + ": sha256 " + program.sha256);
   };
 }
 
+/**
+ * A "host" whose `cat` waits before it takes anything, as a machine on a slow or a busy disk
+ * would have it: a file being put there is under way, its `.part` on the disk and still empty,
+ * for that long. Every other tool is this machine's.
+ */
+function hostWhoseCatWaits(ms: number): { path: string; close(): void } {
+  const fixture = mkdtempSync(join(tmpdir(), "yuki-slow-cat-"));
+  const tools = join(fixture, "tools");
+  mkdirSync(tools);
+  writeFileSync(
+    join(tools, "cat"),
+    `#!/bin/sh\nsleep ${ms / 1000}\nexec /bin/cat "$@"\n`,
+    { mode: 0o755 },
+  );
+  return {
+    path: `${tools}:${process.env.PATH}`,
+    close: () => rmSync(fixture, { recursive: true, force: true }),
+  };
+}
+
 describe("the program on an SSH host, built from this checkout", {
   timeout: 120_000,
 }, () => {
@@ -361,8 +381,11 @@ describe("the program put on a machine over a connection", () => {
     ]);
     const notes: string[] = [];
     const link: LinkAccess = {
-      command: () =>
-        Promise.reject(new Error("nothing was to be asked of the machine")),
+      async command(script) {
+        // Asked of nothing but taking away what a transfer cut short left, before anything is put.
+        expect(script).toContain('rm -rf "$HOME/.yuki-remote/versions"/*.part');
+        return { code: 0, stdout: "", stderr: "" };
+      },
       stream: () => Promise.resolve(standing),
       deploying: () => undefined,
       note: (line) => notes.push(line),
@@ -1927,6 +1950,56 @@ esac
       await lab.disconnect(host.id);
     } finally {
       await lab.close();
+    }
+  });
+
+  it("is put there though another Yuki asks the machine what it has meanwhile: an asking takes nothing away from a file under way", async () => {
+    const slow = hostWhoseCatWaits(1_500);
+    const lab = await yard({}, usual);
+    let asking: ReturnType<typeof spawn> | undefined;
+    try {
+      const { host } = await lab.lab();
+      const { sha256 } = built();
+      const versions = join(lab.home, ".yuki-remote", "versions");
+      lab.ssh.plan({ path: slow.path });
+      await lab.connect(host.id);
+      // The relay is under way on the machine: its `.part` is there, and nothing in it yet.
+      await until(
+        () => existsSync(join(versions, `${sha256}.relay.cjs.part`)),
+        "the relay to be under way on the machine",
+        30_000,
+      );
+      // Another computer's Yuki asks the machine what it has, as this one does (browsing a folder,
+      // testing the connection): the very script this host asked with, run beside the transfer.
+      const probe = lab.ssh.over()[0]?.at(-1);
+      if (probe === undefined)
+        throw new Error("the host asked nothing over the master yet");
+      const other = spawn("sh", ["-c", probe], {
+        cwd: lab.home,
+        env: { HOME: lab.home, PATH: slow.path, LANG: "C" },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      asking = other;
+      const asked = new Promise<number | null>((resolve) =>
+        other.on("close", (code) => resolve(code)),
+      );
+      await until(
+        () => lab.connection(host.id)?.status === "connected",
+        `the connection to be connected (it reads ${lab.connection(host.id)?.status})`,
+        30_000,
+      );
+      const up = lab.connection(host.id)!;
+      const log = (await lab.details(host.id)).log;
+      // The asking ended as any does; the file under way was left to arrive whole.
+      expect(await asked).toBe(0);
+      expect(up.program, log).toEqual({ status: "running", failure: null });
+      expect(log).not.toContain("did not go");
+      expect(sha256Of(join(versions, `${sha256}.cjs`))).toBe(sha256);
+      await lab.disconnect(host.id);
+    } finally {
+      asking?.kill("SIGKILL");
+      await lab.close();
+      slow.close();
     }
   });
 
