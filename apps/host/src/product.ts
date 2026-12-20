@@ -614,6 +614,7 @@ export function registerProduct(deps: ProductDeps): Product {
     ssh,
     primaryId: primary.id,
     dataDir: deps.dataDir,
+    warn: deps.warn,
   });
   sessions.useLeaderPolicy((record) => {
     if (record.taskId !== null) return false;

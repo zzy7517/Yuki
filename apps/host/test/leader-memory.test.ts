@@ -1,4 +1,11 @@
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type {
@@ -278,6 +285,7 @@ it("queues only references offline, rechecks on restart, and stops when disabled
     dir,
     settings,
     changed: () => {},
+    warn: () => {},
     available: () => (online ? ("ready" as const) : ("offline" as const)),
     generate,
     entry: (id: string) =>
@@ -342,6 +350,7 @@ it("only repeats the cloud flush after a partial failure and restart", async () 
     dir,
     settings,
     changed: () => {},
+    warn: () => {},
     available: () => "missing" as const,
     generate: async () => "",
     entry: (id: string) => ({
@@ -371,6 +380,111 @@ it("only repeats the cloud flush after a partial failure and restart", async () 
     await memory.flush();
     expect(memory.view().pending).toBe(0);
     expect(calls).toEqual(["add", "flush", "flush"]);
+  } finally {
+    memory.stop();
+    request.mockRestore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("does not take a service key that is there and cannot be read for no key", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "memory-key-"));
+  const state = new Map<string, unknown>();
+  const settings = {
+    get: (k: string) => state.get(k),
+    set: (k: string, v: unknown) => {
+      state.set(k, v);
+    },
+    transaction: <T>(work: () => T) => work(),
+  };
+  const warnings: string[] = [];
+  const deps = {
+    dir,
+    settings,
+    changed: () => {},
+    available: () => "missing" as const,
+    generate: async () => "",
+    entry: (id: string) => ({
+      id,
+      scope: PERSONAL,
+      at: 123,
+      text: "Use Chinese",
+    }),
+    warn: (line: string) => warnings.push(line),
+  };
+  const request = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async () => Response.json({ data: {} }));
+  const said = () =>
+    warnings.filter((line) => line.includes("could not be read")).length;
+  let memory = new LeaderMemory(deps);
+  try {
+    memory.configure({ enabled: true, provider: "everos", apiKey: "demo-key" });
+    memory.stop();
+
+    // The key file is there and cannot be read: its place is taken by a directory.
+    const key = join(dir, "everos.key");
+    rmSync(key);
+    mkdirSync(key);
+    memory = new LeaderMemory(deps);
+    // Not taken for no key: memory stays as it was set, and the key is still had.
+    expect(memory.view()).toMatchObject({ enabled: true, hasKey: true });
+    expect(said()).toBe(1);
+
+    // What needs the key says that it could not be read. Nothing is sent, nothing is dropped.
+    await expect(memory.inspect(PERSONAL, 1)).rejects.toThrow(
+      "The service key could not be read",
+    );
+    memory.enqueue("source");
+    await memory.flush();
+    expect(memory.view()).toMatchObject({ status: "failed", pending: 1 });
+    expect(request).not.toHaveBeenCalled();
+
+    // Asked to be on again, that is what it says. Saving the same service again keeps the
+    // key's place: neither turns a key that cannot be read into no key.
+    expect(() => memory.configure({ enabled: true })).toThrow(
+      "The service key could not be read",
+    );
+    memory.configure({ provider: "everos" });
+    expect(memory.view()).toMatchObject({
+      enabled: true,
+      hasKey: true,
+      provider: "everos",
+    });
+    expect(statSync(key).isDirectory()).toBe(true);
+    // Said once for as long as the key cannot be read, not at each thing that needs it.
+    expect(said()).toBe(1);
+
+    // Readable again, the next thing that needs it reads it: no restart, nothing lost.
+    rmSync(key, { recursive: true });
+    writeFileSync(key, "demo-key", { mode: 0o600 });
+    await memory.flush();
+    expect(memory.view()).toMatchObject({ status: "idle", pending: 0 });
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(said()).toBe(1);
+
+    // Gone before it could be read again is no key, as at a start that finds none: said so
+    // once, memory is off, and what was not sent is kept.
+    rmSync(key);
+    mkdirSync(key);
+    memory.stop();
+    memory = new LeaderMemory(deps);
+    expect(said()).toBe(2);
+    rmdirSync(key);
+    memory.enqueue("source");
+    await memory.flush();
+    expect(memory.view()).toMatchObject({
+      status: "failed",
+      hasKey: false,
+      enabled: false,
+      pending: 1,
+    });
+    await expect(memory.inspect(PERSONAL, 1)).rejects.toThrow(
+      "Memory unavailable",
+    );
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(warnings).toHaveLength(3);
+    expect(warnings[2]).toContain("memory is off until a key is given");
   } finally {
     memory.stop();
     request.mockRestore();
@@ -509,6 +623,7 @@ it("does not export old queued text with a new key after SQLite aborts the chang
     dir: w.dataDir,
     settings,
     changed: () => {},
+    warn: () => {},
     available: () => "missing" as const,
     generate: async () => "",
     entry: (id: string) => ({

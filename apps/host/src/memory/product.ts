@@ -21,6 +21,7 @@ interface MemoryHost {
   ssh: Pick<SshHosts, "online">;
   primaryId: string;
   dataDir: string;
+  warn: (line: string) => void;
 }
 
 /** Collection, prompt injection and the panel each have their own access rules. */
@@ -35,6 +36,7 @@ export function productMemory({
   ssh,
   primaryId,
   dataDir,
+  warn,
 }: MemoryHost): {
   memory: LeaderMemory;
   memoryNote: Engine["memoryNote"];
@@ -60,6 +62,7 @@ export function productMemory({
     settings,
     dir: dataDir,
     changed: () => wire.pushNow("conversations"),
+    warn,
     available: (id) => {
       const agent = agents.get(id);
       if (
