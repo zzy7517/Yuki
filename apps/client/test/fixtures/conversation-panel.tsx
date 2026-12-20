@@ -175,7 +175,8 @@ function fixtureRequest() {
 
 function Fixture() {
   const host = createHost();
-  const scenario = fixtureRequest();
+  const global = fixtureRequest() === "leader";
+  const scenario = global ? "proposal" : fixtureRequest();
   const messages = [
     ...Array.from({ length: 41 }, (_, i) => message(i)).map((row) =>
       row.id === "m4"
@@ -266,6 +267,7 @@ function Fixture() {
     host.state.update((s) => ({
       ...s,
       status: "open",
+      ...(global ? { ops: ["conversations.ensureGlobalLeader"] } : {}),
       targets: {
         ...s.targets,
         agents: list([
@@ -276,7 +278,15 @@ function Fixture() {
         inbox: list(inbox),
         // The operations are one section of Captain's, by its own name.
         captain: { ...list([]), sections: { operations: ops } },
-        conversations: list([summary]),
+        conversations: global
+          ? {
+              ...list([summary]),
+              sections: {
+                list: [summary],
+                globalLeader: { conversationId: "group", agentId: "ada" },
+              },
+            }
+          : list([summary]),
         "conversations.group": {
           version: 1,
           revisions: {},

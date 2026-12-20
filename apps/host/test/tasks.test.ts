@@ -484,6 +484,7 @@ describe("the task board", () => {
         createdBy: { kind: "user", agentId: null },
         assigneeAgentId: agent.id,
         conversationId: conversation.id,
+        originConversationId: conversation.id,
         // Said on the board's rows too, so a page can pick a project's tasks out.
         projectId: project.id,
         projectIds: [project.id],
@@ -555,7 +556,6 @@ describe("the task board", () => {
       const only = {
         executionConversationId: expect.any(String),
         projectId: project.id,
-        originConversationId: conversation.id,
         workspace: { mode: "local", base: null, path: null, branch: null },
         workspaces: [
           {
@@ -2099,6 +2099,12 @@ describe("the task board", () => {
         "tasks",
         "link",
         { taskId: first!.id, conversationId: null },
+      );
+      expect(listed(world).find((task) => task.id === first!.id)).toMatchObject(
+        {
+          conversationId: null,
+          originConversationId: conversation.id,
+        },
       );
       expect(unlinked).toMatchObject({
         conversationId: null,

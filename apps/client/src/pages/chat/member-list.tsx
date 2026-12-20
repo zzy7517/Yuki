@@ -5,7 +5,7 @@ import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { hasLeader } from "../../services/conversation-kind";
 import { useHost } from "../../services/host";
-import { GlobalLeaderSetting } from "./global-leader-home";
+import { canSetLeader, SetLeaderButton } from "./global-leader-home";
 
 /**
  * Right-panel context body.
@@ -37,12 +37,13 @@ export function ConversationMembers(props: {
         ? props.info.type === "free"
         : !projectOf(props.info.projectId)
       : false;
-  const showGlobalLeader = () => leaderHost() && free();
+  const showGlobalLeader = () =>
+    leaderHost() && free() && canSetLeader(host, props.info);
 
   return (
     <>
       <If when={showGlobalLeader()}>
-        <GlobalLeaderSetting info={props.info} />
+        <SetLeaderButton info={props.info} />
       </If>
       <If when={!showGlobalLeader() && !props.hasOtherContent}>
         <View style={{ padding: space[12] }}>

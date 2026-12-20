@@ -17,7 +17,7 @@
 
 ## 阅读已保存的记忆
 
-在桌面聊天的[右侧边栏](../../apps/client/src/pages/chat/conversation-panel.tsx)或手机的[聊天信息](../../apps/client/src/pages/chat/conversation-info.tsx)中，展开[个人记忆或项目记忆](../../apps/client/src/pages/chat/memory-panel.tsx)即可阅读和刷新。默认收起，旧主机未提供 `conversations.readMemory` 时隐藏。面板按需请求内容，记忆正文不进入聊天列表、消息记录或通用状态推送。关闭自动记忆后仍可主动阅读。
+在桌面聊天的[右侧边栏](../../apps/client/src/pages/chat/conversation-panel.tsx)或手机的[聊天信息](../../apps/client/src/pages/chat/conversation-info.tsx)中，展开[个人记忆或项目记忆](../../apps/client/src/pages/chat/memory-panel.tsx)即可阅读和刷新。默认收起，旧主机未提供 `conversations.readMemory` 时隐藏。面板按需请求内容，记忆正文不进入聊天列表、消息记录或通用状态推送。关闭自动记忆后，个人记忆从聊天面板收起，设置的记忆页仍可展开阅读已保存的个人记忆。重新开启后入口回到全局 Leader 的任务页签。项目记忆仍可在项目聊天阅读。
 
 - [主机](../../apps/host/src/memory/product.ts)根据聊天 ID 确认范围，响应前再次检查。首页只显示个人记忆，项目主聊天只显示本项目记忆。任务、其他聊天、已归档的聊天和已归档的项目都不能读取。尚无主聊天的项目不会为了阅读创建聊天。
 - [Mastra](../../apps/host/src/memory/mastra.ts) 展示当前有效观察的完整文本，不受聊天注入长度限制。读取不需要调用模型或等待 SSH 重连。已有观察经反思压缩后，面板显示压缩后的版本。

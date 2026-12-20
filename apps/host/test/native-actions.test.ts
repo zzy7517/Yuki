@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { Runtime, SessionOptions } from "@botiverse/oar";
 import { describe, expect, it } from "vitest";
 import { structuredRequest } from "../src/sessions/structured";
-import { World, registryOf, runtimeOf, puppet } from "./world";
+import { World, registryOf, runtimeOf, puppet, gated, until } from "./world";
 
 const objectSchema = {
   type: "object",
@@ -37,6 +37,92 @@ async function runningChat(runtime: Runtime) {
 }
 
 describe("native actions on a chat member", () => {
+  it.each(["codex", "claude"])(
+    "asks global Leader BTW in a restricted %s turn without tools or resume",
+    async (id) => {
+      const original = runtimeOf(id, (turn) =>
+        turn.say(
+          turn.input.includes("separate question") ? "separate answer" : "done",
+        ),
+      );
+      const opened: SessionOptions[] = [];
+      const { world, session, conversation } = await runningChat({
+        ...original,
+        session: async (installation, options, context) => {
+          opened.push(options);
+          return original.session(installation, options, context);
+        },
+      });
+      try {
+        await world.call("conversations", "setGlobalLeader", {
+          conversationId: conversation.id,
+        });
+        const source = world.host.product.sessions.require(session);
+        expect(
+          await world.call("sessions", "nativeActions", { session }),
+        ).toMatchObject({ sideQuestion: true });
+        expect(
+          await world.call("sessions", "sideQuestion", {
+            session,
+            question: "separate question",
+          }),
+        ).toMatchObject({ answer: "separate answer" });
+        const last = opened.at(-1);
+        expect(last?.resume).toBeUndefined();
+        expect(last?.mcpServers ?? []).toEqual([]);
+        expect(last?.launchArgs).toContain(
+          id === "claude" ? "--restricted" : "--strict-config",
+        );
+        expect(world.host.product.sessions.require(session).lastSeq).toBe(
+          source.lastSeq,
+        );
+        expect(world.members(conversation.id)[0]?.sessionId).toBe(session);
+      } finally {
+        await world.stop();
+      }
+    },
+  );
+
+  it("keeps the global Leader reply running while BTW answers separately", async () => {
+    const gate = gated("main still running");
+    let started = false;
+    const runtime = runtimeOf("codex", async (turn) => {
+      if (turn.input.includes("private question")) turn.say("private answer");
+      else {
+        started = true;
+        await gate.turn(turn);
+      }
+    });
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    try {
+      const { agent, conversation } = await world.freeChat("Ada", runtime.id);
+      const conversationId = conversation.id;
+      await world.call("conversations", "setGlobalLeader", { conversationId });
+      const sent = await world.send({ conversationId, text: "main question" });
+      const session = await world.session(conversationId, agent.id);
+      const reply = sent.replies[0]!.id;
+      await until(() => started, "main reply to start");
+      expect(
+        await world.call("sessions", "sideQuestion", {
+          session,
+          question: "private question",
+        }),
+      ).toEqual({ answer: "private answer" });
+      expect(world.members(conversationId)[0]?.status).toBe("working");
+      gate.release();
+      await world.settled(conversationId, reply, "done");
+      expect(
+        world
+          .timeline(conversationId)
+          .map((row) => row.text)
+          .join(" "),
+      ).not.toContain("private");
+    } finally {
+      gate.release();
+      await world.stop();
+    }
+  });
+
   it("uses the session id and cwd of the source and keeps side answers out of the chat", async () => {
     const original = runtimeOf("claude", (turn) => turn.say("done"));
     const { world, session, conversation } = await runningChat({

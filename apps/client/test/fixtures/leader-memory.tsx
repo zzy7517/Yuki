@@ -22,13 +22,21 @@ function Fixture() {
     host.state.update((state) => ({
       ...state,
       status: "open",
-      ops: ["conversations.testMemory", "conversations.setMemory"],
+      ops: [
+        "conversations.readMemory",
+        "conversations.testMemory",
+        "conversations.setMemory",
+      ],
       targets: {
         ...state.targets,
         conversations: {
           version: 1,
           revisions: {},
-          sections: { list: [], memory },
+          sections: {
+            list: [],
+            memory,
+            globalLeader: { conversationId: "home", agentId: "ada" },
+          },
         },
         machines: {
           version: 1,
@@ -65,6 +73,13 @@ function Fixture() {
   }
   draw();
   host.call = async <T,>(_target: string, action: string, args?: unknown) => {
+    if (action === "readMemory")
+      return {
+        enabled: false,
+        provider: "mastra",
+        text: "Saved observation",
+        hasMore: false,
+      } as T;
     if (action === "testMemory") {
       return { ok: true } as T;
     }

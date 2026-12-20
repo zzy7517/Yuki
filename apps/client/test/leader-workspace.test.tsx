@@ -417,18 +417,15 @@ test("a free chat keeps its agent switch, offers nobody to `@`, and says whether
     "“Ada” is the Leader chat for coordinating projects.",
   );
   await app.press("label:Use this chat for Leader");
-  await app.waitFor("text:“Ada” is the Leader chat for coordinating projects.");
+  await app.waitUntil(() => !app.shows("label:Use this chat for Leader"));
   expect(
     called(
       app,
       'call:conversations.setGlobalLeader {"conversationId":"free-ada"}',
     ),
   ).toBe(true);
-  await app.press("label:Unset Leader chat");
-  await app.waitUntil(() => app.shows("label:Use this chat for Leader"));
-  expect(
-    called(app, 'call:conversations.setGlobalLeader {"conversationId":null}'),
-  ).toBe(true);
+  expect(app.shows("label:Unset Leader chat")).toBe(false);
+  expect(app.shows("text:Hi.")).toBe(true);
 });
 
 test("the projects page opens a project on its main chat; its row's menu opens the settings, which show and change the Leader", async () => {
@@ -1210,14 +1207,17 @@ test("an empty Leader chat explains its scope without sending a prompt", async (
   await app.waitFor("text:Chat with Ada");
 });
 
-test("removing the Leader leaves its history in the free chat and keeps home available", async () => {
+test("Leader opens on empty tasks and keeps its chat without an unset action", async () => {
   const app = await workspace({ address: "global-home-bound" });
   await app.waitFor("text:Hi.");
-  await app.waitFor(
-    "text:Ada is the Leader and coordinates work across projects.",
-  );
-  await app.press("label:Unset Leader chat");
-  await app.waitFor(side + "label:Ada");
+  expect(app.shows("label:Unset Leader chat")).toBe(false);
+  expect(
+    app.shows("text:Ada is the Leader and coordinates work across projects."),
+  ).toBe(false);
+  await app.waitFor("text:No tasks in this chat yet");
+  await app.press("label:BTW");
+  await app.waitFor("text:Session unavailable");
+  await app.press("label:Tasks");
   expect(app.shows("text:Hi.")).toBe(true);
   expect(app.shows(side + "label:Leader")).toBe(true);
   expect(called(app, "call:conversations.ensureGlobalLeader")).toBe(false);

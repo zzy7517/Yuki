@@ -52,7 +52,8 @@ import {
 } from "../../components/tokens";
 import { uiText, useText } from "../../i18n";
 import { RailButton } from "../../navigation/rail-controls";
-import { WorkspaceDock } from "./workspace-dock";
+import { createBtwThread, type BtwThread } from "./leader-btw";
+import { LeaderFiles, WorkspaceDock } from "./workspace-dock";
 import { createWorkspaceLinks, type OpenReference } from "./workspace-links";
 import { conversationProjects, projectsOf } from "../../services/bindings";
 import { follow, useHost } from "../../services/host";
@@ -63,7 +64,7 @@ import { flashQuestion } from "./question-card";
 import { Question, PendingStrip, pendingStripHeight } from "./approvals";
 import { CardKeys, type CardRef } from "./card-keys";
 import { Composer, type AddressableAgent } from "./composer";
-import { PhoneConversationInfo } from "./conversation-info";
+import { PhoneConversationInfo, PhoneSession } from "./conversation-info";
 import {
   ConversationPanel,
   panelAttention,
@@ -211,13 +212,41 @@ export function Conversation(props: {
   const text = useText();
   const c = colors();
   const desktopPanel = useDesktopPanel();
-  const panel = signal<PanelTab>("Context");
+  const panel = signal<PanelTab>("Tasks");
   const drawer = signal(false);
   const workspace = signal(false);
   const canBrowse = () =>
     !props.fileOpener && !props.captain && host.can("taskWorkspace.save");
-  const browsing = () => canBrowse() && workspace();
-  const links = createWorkspaceLinks(canBrowse, () => workspace.set(true));
+  const browsing = () => !globalHome() && canBrowse() && workspace();
+  function showFiles() {
+    if (!globalHome()) {
+      workspace.set(true);
+      return;
+    }
+    panel.set("Files");
+    if (props.layout === "desktop") desktopPanel.set(true);
+    else drawer.set(true);
+  }
+  const links = createWorkspaceLinks(canBrowse, showFiles);
+  const chosenDirectory = signal("");
+  let thread: { key: string; value: BtwThread } | undefined;
+  function btw() {
+    const agent = host.section<GlobalLeaderView | null>(
+      "conversations",
+      "globalLeader",
+    )?.agentId;
+    const session = members().find((one) => one.agentId === agent)?.sessionId;
+    if (!session) return;
+    const key = JSON.stringify([
+      host.address()?.origin,
+      props.id,
+      agent,
+      session,
+    ]);
+    if (thread?.key !== key)
+      thread = { key, value: createBtwThread(host, session) };
+    return thread.value;
+  }
   const invite = signal(false);
   const removing = signal<string | undefined>(undefined);
   const member = signal<{ id: string; session: string }>();
@@ -654,7 +683,27 @@ export function Conversation(props: {
         layout={props.layout}
         captain={props.captain}
         taskId={props.taskId}
-        drawer={props.layout === "tablet" && drawer()}
+        drawer={props.layout !== "desktop" && drawer()}
+        global={globalHome()}
+        files={() => (
+          <LeaderFiles
+            id={props.id}
+            layout={props.layout}
+            pending={links.pending}
+            chosen={chosenDirectory}
+            available={canBrowse()}
+          />
+        )}
+        btw={btw}
+        inspect={
+          phone() && globalHome() ? (
+            <PhoneSession
+              members={members()}
+              leaderId={leaderId()}
+              onInspect={member.set}
+            />
+          ) : undefined
+        }
         tab={panel}
         model={model}
         info={info()}
@@ -669,7 +718,10 @@ export function Conversation(props: {
         }
         onInvite={() => invite.set(true)}
         onRemove={removing.set}
-        onTask={props.onTask}
+        onTask={(id) => {
+          drawer.set(false);
+          openTask(id);
+        }}
         onRelatedTask={props.onRelatedTask}
         onCloseTask={props.onCloseTask}
         onCloseDrawer={() => drawer.set(false)}
@@ -726,12 +778,16 @@ export function Conversation(props: {
           icon="folder"
           iconOnly
           iconTestID="chat-workspace-toggle"
-          expanded={browsing()}
+          expanded={
+            globalHome()
+              ? panel() === "Files" && (panelOpen() || drawer())
+              : browsing()
+          }
           tone="ghost"
           labelTone="muted"
           size={phone() ? control.touch : control.md}
           iconSize={icon.md}
-          onPress={() => workspace.set(!workspace())}
+          onPress={() => (browsing() ? workspace.set(false) : showFiles())}
         />
       </If>
       <If when={canResetContext()}>
@@ -1291,7 +1347,7 @@ export function Conversation(props: {
             phone={phone()}
             onClose={closeDrawer}
           >
-            <If when={phone()} else={<Panel />}>
+            <If when={phone() && !globalHome()} else={<Panel />}>
               <PhoneConversationInfo
                 id={props.id}
                 name={title()}

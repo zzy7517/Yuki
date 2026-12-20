@@ -1,4 +1,4 @@
-import { cleanup, signal, type Signal, View } from "nsh";
+import { cleanup, computed, signal, type Signal, View } from "nsh";
 import {
   colors,
   Compact,
@@ -11,6 +11,7 @@ import {
 } from "../../components";
 import { space } from "../../components/tokens";
 import { paneWidth } from "../../app/pane-width";
+import { agentAllowedOnMachine } from "../../services/agent-machine";
 import { useHost } from "../../services/host";
 import { uiText } from "../../i18n";
 import { LayoutSelect } from "../../ui";
@@ -21,7 +22,7 @@ import {
   WindowChrome,
 } from "../../ui/desktop-frame";
 import { WorkspacePanel } from "./workspace-panel";
-import type { FileReference } from "./workspace-links";
+import { inWorkspace, type FileReference } from "./workspace-links";
 
 type DockProps = {
   owner: { taskId: string } | { conversationId: string };
@@ -125,42 +126,22 @@ function Projects(props: DockProps) {
       ? uiText("workspaceHome")
       : project.name || project.path;
   };
-  const label = () => (
-    <View
-      style={{
-        ...row,
-        paddingHorizontal: space[12],
-        paddingVertical: space[8],
-      }}
-    >
-      <Label variant="small" lines={1} style={{ flex: 1 }}>
-        {name(id() ?? "")}
-      </Label>
-      <If when={props.ids.length > 1}>
-        <Label tone="muted">▾</Label>
-      </If>
-    </View>
-  );
   return (
     <>
       <If when={!id()}>
         <Label style={{ padding: space[12] }}>{uiText("workspaceBind")}</Label>
       </If>
       <If when={id()}>
-        <If when={props.ids.length > 1} else={label()}>
-          <LayoutSelect
-            accessibilityLabel={uiText(
-              props.byDirectory ? "workingDirectories" : "workspaceProject",
-            )}
-            items={props.ids.map((key) => ({ value: key, title: name(key) }))}
-            value={id()}
-            trigger={label()}
-            onChange={({ value }) => {
-              props.pending.set(undefined);
-              chosen.set(value ?? "");
-            }}
-          />
-        </If>
+        <WorkspacePicker
+          ids={props.ids}
+          name={name}
+          id={id()}
+          byDirectory={props.byDirectory}
+          onSelect={(value) => {
+            props.pending.set(undefined);
+            chosen.set(value);
+          }}
+        />
         <Each
           of={[
             {
@@ -192,5 +173,184 @@ function Projects(props: DockProps) {
         </Each>
       </If>
     </>
+  );
+}
+
+function WorkspacePicker(props: {
+  ids: string[];
+  id?: string;
+  name: (key: string) => string;
+  byDirectory?: boolean;
+  onSelect: (key: string) => void;
+}) {
+  const label = () => (
+    <View
+      style={{
+        ...row,
+        paddingHorizontal: space[12],
+        paddingVertical: space[8],
+      }}
+    >
+      <Label variant="small" lines={1} style={{ flex: 1 }}>
+        {props.name(props.id ?? "")}
+      </Label>
+      <If when={props.ids.length > 1}>
+        <Label tone="muted">▾</Label>
+      </If>
+    </View>
+  );
+  return (
+    <If when={props.ids.length > 1} else={label()}>
+      <LayoutSelect
+        accessibilityLabel={uiText(
+          props.byDirectory ? "workingDirectories" : "workspaceProject",
+        )}
+        items={props.ids.map((key) => ({ value: key, title: props.name(key) }))}
+        value={props.id}
+        trigger={label()}
+        onChange={({ value }) => props.onSelect(value ?? "")}
+      />
+    </If>
+  );
+}
+
+/** Use only existing chat bindings. A project row by itself grants no file access. */
+export function LeaderFiles(props: {
+  id: string;
+  layout: Layout;
+  pending: Signal<FileReference | undefined>;
+  chosen: Signal<string>;
+  available: boolean;
+}) {
+  const host = useHost();
+  cleanup(() => props.pending.set(undefined));
+  const choices = computed(() => {
+    const projects = new Map(host.projects().map((p) => [p.id, p]));
+    const options = new Map<
+      string,
+      { conversationId: string; path: string; label: string }
+    >();
+    const chats = host
+      .conversations()
+      .filter(
+        (chat) =>
+          !chat.archived && chat.kind === "group" && chat.participants.length,
+      );
+    // Keep a directory attached to the same draft owner across unread and activity updates.
+    chats.sort(
+      (a, b) =>
+        Number(!!b.isMain) - Number(!!a.isMain) || a.id.localeCompare(b.id),
+    );
+    const agents = new Map(host.agents().map((a) => [a.id, a]));
+    const primary = host.primaryId();
+    for (const chat of chats) {
+      const project = projects.get(chat.projectId);
+      if (
+        !project ||
+        project.archived ||
+        (project.kind === "agent_home" && chat.id !== props.id)
+      )
+        continue;
+      const dirs = project.directories ?? [];
+      for (const dir of dirs) {
+        if (
+          !dir.path ||
+          !chat.directoryIds?.includes(dir.id) ||
+          options.has(dir.id)
+        )
+          continue;
+        if (
+          chat.participants.some((member) => {
+            const agent = agents.get(member.agentId);
+            return (
+              !agent || !agentAllowedOnMachine(agent, dir.machineId, primary)
+            );
+          })
+        )
+          continue;
+        const label =
+          project.kind === "agent_home"
+            ? uiText("workspaceHome")
+            : project.name;
+        options.set(dir.id, {
+          conversationId: chat.id,
+          path: dir.path,
+          label: label + " · " + dir.display,
+        });
+      }
+    }
+    return options;
+  });
+  const ids = () => [...choices().keys()];
+  const current = () => {
+    const selected = props.chosen();
+    const keys = ids();
+    const file = props.pending();
+    if (file && /^(?:\/|[a-z]:\/)/i.test(file.path)) {
+      // For equal roots on different machines, prefer the user's selection.
+      if (keys.includes(selected)) keys.unshift(selected);
+      const match = inWorkspace(
+        file,
+        keys.map((key) => choices().get(key)?.path),
+      );
+      if (match) return keys[match.index];
+    }
+    return keys.includes(selected)
+      ? selected
+      : (keys.find((key) => choices().get(key)?.conversationId === props.id) ??
+          keys[0]);
+  };
+  const target = () => {
+    const directoryId = current();
+    const entry = directoryId && choices().get(directoryId);
+    return entry ? [{ conversationId: entry.conversationId, directoryId }] : [];
+  };
+  return (
+    <If
+      when={
+        props.available &&
+        host.can("taskWorkspace.status") &&
+        host.can("taskWorkspace.file")
+      }
+      else={
+        <Label tone="muted" style={{ padding: space[12] }}>
+          {uiText("workspaceUnavailable")}
+        </Label>
+      }
+    >
+      <If when={!current()}>
+        <Label variant="small" tone="muted" style={{ padding: space[12] }}>
+          {uiText("leaderFilesEmpty")}
+        </Label>
+      </If>
+      <If when={current()}>
+        <WorkspacePicker
+          byDirectory
+          ids={ids()}
+          id={current()}
+          name={(key) => choices().get(key)?.label ?? key}
+          onSelect={(key) => {
+            props.pending.set(undefined);
+            props.chosen.set(key);
+          }}
+        />
+        <Each
+          of={target()}
+          key={(one) => JSON.stringify([host.address()?.origin, one])}
+        >
+          {(one) => {
+            props.chosen.set(one().directoryId);
+            return (
+              <WorkspacePanel
+                target={one()}
+                pending={props.pending}
+                transparent={props.layout === "desktop"}
+                select={props.chosen.set}
+              />
+            );
+          }}
+        </Each>
+      </If>
+    </If>
   );
 }

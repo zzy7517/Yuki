@@ -16,7 +16,7 @@ import {
 import { uiText } from "../../i18n";
 import { hasLeader } from "../../services/conversation-kind";
 import { useHost } from "../../services/host";
-import { GlobalLeaderSetting } from "./global-leader-home";
+import { canSetLeader, SetLeaderButton } from "./global-leader-home";
 import { MemoryPanel, memoryScope } from "./memory-panel";
 
 const rowHeight = 52;
@@ -48,15 +48,7 @@ export function PhoneConversationInfo(props: {
   const leaderHost = () => hasLeader(host);
   const free = () => props.info?.type === "free";
   const showGlobalLeader = () =>
-    leaderHost() && free() && host.can("conversations.setGlobalLeader");
-  const activeAgentId = () =>
-    props.info?.directAgentId ?? props.leaderId ?? props.members[0]?.agentId;
-  const activeMember = () => {
-    const id = activeAgentId();
-    return id
-      ? props.members.find((member) => member.agentId === id)
-      : props.members[0];
-  };
+    leaderHost() && free() && canSetLeader(host, props.info);
   return (
     <View style={grow}>
       <View
@@ -93,53 +85,14 @@ export function PhoneConversationInfo(props: {
           {(scope) => <MemoryPanel id={props.id} scope={scope()} phone />}
         </If>
         <If when={showGlobalLeader()}>
-          <GlobalLeaderSetting info={props.info} phone />
+          <SetLeaderButton info={props.info} phone />
         </If>
-        <If
-          when={activeMember()?.sessionId ? activeMember() : undefined}
-          else={
-            <If when={!showGlobalLeader() && !memory()}>
-              <EmptyState
-                size="row"
-                status="empty"
-                loading={null}
-                error={null}
-                empty={{
-                  title: uiText("nothingIsWaitingForYou"),
-                  description: uiText("nothingIsWaitingForYouDescription"),
-                }}
-                style={infoEmpty}
-              />
-            </If>
-          }
-        >
-          {(member) => (
-            <InfoRow
-              testID={`info-member-${member().agentId}`}
-              height={rowHeight}
-              title={host.agent(member().agentId)?.name ?? uiText("agent")}
-              detail={uiText("composerInspectAgent")}
-              onPress={() =>
-                props.onInspect({
-                  id: member().agentId,
-                  session: member().sessionId!,
-                })
-              }
-            >
-              <View
-                style={{
-                  width: space[32],
-                  height: space[32],
-                  alignItems: "center",
-                  justifyContent: "center",
-                  flexShrink: 0,
-                }}
-              >
-                <AgentFace id={member().agentId} size={avatar.md} />
-              </View>
-            </InfoRow>
-          )}
-        </If>
+        <PhoneSession
+          members={props.members}
+          leaderId={props.info?.directAgentId ?? props.leaderId}
+          onInspect={props.onInspect}
+          showEmpty={!showGlobalLeader() && !memory()}
+        />
       </SmoothScroll>
     </View>
   );
@@ -188,5 +141,68 @@ function InfoRow(props: {
         <Icon name="right" size={icon.md} />
       </View>
     </View>
+  );
+}
+
+export function PhoneSession(props: {
+  members: MemberView[];
+  leaderId?: string | null;
+  onInspect: (value: { id: string; session: string }) => void;
+  showEmpty?: boolean;
+}) {
+  const host = useHost();
+  const activeAgentId = () => props.leaderId ?? props.members[0]?.agentId;
+  const activeMember = () => {
+    const id = activeAgentId();
+    return id
+      ? props.members.find((member) => member.agentId === id)
+      : props.members[0];
+  };
+  return (
+    <If
+      when={activeMember()?.sessionId ? activeMember() : undefined}
+      else={
+        <If when={props.showEmpty}>
+          <EmptyState
+            size="row"
+            status="empty"
+            loading={null}
+            error={null}
+            empty={{
+              title: uiText("nothingIsWaitingForYou"),
+              description: uiText("nothingIsWaitingForYouDescription"),
+            }}
+            style={infoEmpty}
+          />
+        </If>
+      }
+    >
+      {(member) => (
+        <InfoRow
+          testID={`info-member-${member().agentId}`}
+          height={rowHeight}
+          title={host.agent(member().agentId)?.name ?? uiText("agent")}
+          detail={uiText("composerInspectAgent")}
+          onPress={() =>
+            props.onInspect({
+              id: member().agentId,
+              session: member().sessionId!,
+            })
+          }
+        >
+          <View
+            style={{
+              width: space[32],
+              height: space[32],
+              alignItems: "center",
+              justifyContent: "center",
+              flexShrink: 0,
+            }}
+          >
+            <AgentFace id={member().agentId} size={avatar.md} />
+          </View>
+        </InfoRow>
+      )}
+    </If>
   );
 }

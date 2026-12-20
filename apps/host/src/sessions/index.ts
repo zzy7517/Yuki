@@ -3091,25 +3091,69 @@ export class Sessions {
   }
 
   /** Read against the installed version, on the session's own machine. */
-  async nativeActions(record: SessionRecord, agent: AgentSnapshot) {
+  async nativeActions(
+    record: SessionRecord,
+    agent: AgentSnapshot,
+    globalSource: () => boolean,
+  ) {
     const machine = this.#machineNamed(agent.machineId);
     const runtime = this.#runtimeOf(record.runtime, machine);
     if (!runtime) throw new Unavailable("The runtime is not available");
+    const isolated = globalSource();
     const installation = await this.#installed(runtime, record, machine);
     const refused = refusalsOf(runtime, installation);
     const nativeId = record.nativeId;
+    // Native side questions cannot enforce Leader restrictions. A global Leader
+    // can instead start a fresh, tool-free turn on the same machine.
+    let restricted = false;
+    if (isolated) {
+      try {
+        leaderOptions(record.runtime, refused, false);
+        restricted = true;
+      } catch {
+        // This installation cannot enforce the Leader policy.
+      }
+    }
     const sideQuestion =
+      !isolated &&
       !this.isLeader(record) &&
       runtime.sideQuestion !== undefined &&
       runtime.sessionCapabilities?.(installation).sideQuestion === true;
     return {
       available: {
         fork: nativeId !== null && refused.fork === undefined,
-        sideQuestion: nativeId !== null && sideQuestion,
+        sideQuestion: restricted || (nativeId !== null && sideQuestion),
         structuredOutput: refused.outputSchema === undefined,
       },
       ask: async (question: string) => {
-        if (!sideQuestion || !runtime.sideQuestion || nativeId === null)
+        if (restricted && globalSource()) {
+          const result = await this.oneshot(
+            record.modelOverride
+              ? { ...agent, modelOverride: record.modelOverride }
+              : agent,
+            {
+              conversationId: record.conversationId,
+              cwd: record.cwd,
+              restricted: true,
+              name: "BTW",
+              prompt: question,
+              timeoutMs: 60_000,
+            },
+          );
+          if (result.end.status !== "completed" || !result.text.trim())
+            throw new Unavailable(
+              result.timedOut
+                ? "Side question timed out"
+                : "No side answer received",
+            );
+          return { answer: result.text };
+        }
+        if (
+          !sideQuestion ||
+          !runtime.sideQuestion ||
+          nativeId === null ||
+          this.isLeader(record)
+        )
           throw new Unavailable("This session does not support side questions");
         const result = await runtime.sideQuestion(installation, {
           sessionId: nativeId,
