@@ -889,6 +889,10 @@ function Fixture(props: { skin: PaletteId }) {
           : tasks,
   );
   let quota = withUsage ? allowances(primary, false, false) : undefined;
+  // `quota-unread`: Magpie's saved cards are there on the machine and could not be read, and
+  // whether Magpie is there was never found out.
+  if (quota && address.includes("quota-unread"))
+    quota = { ...quota, magpieDetected: false, magpieUnread: true };
   const sync = () =>
     host.state.update((state) => ({
       ...state,

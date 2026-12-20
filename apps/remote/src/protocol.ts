@@ -212,7 +212,9 @@ export interface Methods {
   /** Detect Magpie and optionally read only saved, redacted subscription windows. */
   readonly "runtime.magpieCards": Method<
     { readonly enabled: boolean },
-    import("@yuki/runtimes").MagpieCards | null,
+    | import("@yuki/runtimes").MagpieCards
+    | import("@yuki/runtimes").MagpieUnread
+    | null,
     typeof ErrorCode.unknown_runtime
   >;
   /**

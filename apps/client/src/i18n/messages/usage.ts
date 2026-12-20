@@ -38,6 +38,10 @@ export const usageMessages = {
     "Prefer recent saved quotas on {{name}}. Fall back to native readings",
     "优先用「{{name}}」上近期保存的额度，缺失时使用原生读数",
   ],
+  subMagpieUnreadHint: [
+    "Could not read the saved quotas on {{name}}. Try again later",
+    "读不到「{{name}}」上保存的额度，稍后再试",
+  ],
   subMagpieFailed: ["Could not change the usage source", "未能切换用量来源"],
   subCached: [
     "Using cached readings. Wait 30 seconds between refreshes",

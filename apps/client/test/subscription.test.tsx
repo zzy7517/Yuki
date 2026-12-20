@@ -104,6 +104,27 @@ test("the usage settings switch reflects the host's Magpie preference", async ()
   );
 });
 
+test("saved Magpie quotas that could not be read are said so under the switch, which cannot be turned on until they can be", async () => {
+  const app = await open("./fixtures/leader-workspace.tsx", {
+    platform: "web",
+    locale: "en-US",
+    width: 1440,
+    height: 820,
+    urlScheme: "eta://fixture/leader/quota-unread/?conversation=main-site",
+  });
+  await app.press("label:Settings");
+  await app.waitFor("label:Usage");
+  await app.press("label:Usage");
+  await app.waitFor("label:Use Magpie");
+  const texts = app.texts();
+  expect(
+    texts.some((text) =>
+      /^Could not read the saved quotas on .+\. Try again later$/.test(text),
+    ),
+  ).toBe(true);
+  expect(app.enabled("label:Use Magpie")).toBe(false);
+});
+
 test("a delayed refresh stays with its machine and login, including expired and full windows", async () => {
   const app = await open("./fixtures/subscription-switch.tsx", {
     platform: "web",

@@ -164,6 +164,12 @@ export interface SubscriptionReading {
 export interface SubscriptionMachine {
   machineId: string;
   magpieDetected?: boolean;
+  /**
+   * Magpie's saved cards are there on this machine and could not be read the last time they
+   * were asked for. What is shown of them is what was read before; the next refresh asks again,
+   * for a reading that failed is not kept. Absent from an older host.
+   */
+  magpieUnread?: true;
   useMagpie?: boolean;
   readings: SubscriptionReading[];
 }
