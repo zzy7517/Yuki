@@ -15,8 +15,6 @@ import type { AddressInfo } from "node:net";
 import type { McpSignIn } from "@eta/client-contracts";
 import type { Catalog, McpRow, OAuthTokens } from "./catalog";
 
-export type FetchLike = typeof fetch;
-
 /** How long the listener waits for the browser to come back. */
 const WAIT_MS = 5 * 60_000;
 
@@ -61,7 +59,7 @@ async function readJson(
 }
 
 async function getJson(
-  fetchImpl: FetchLike,
+  fetchImpl: typeof fetch,
   url: string,
 ): Promise<Record<string, unknown> | undefined> {
   try {
@@ -122,7 +120,7 @@ export class OAuth {
   readonly #stood = new Map<string, McpSignIn>();
 
   constructor(
-    private readonly fetchImpl: FetchLike,
+    private readonly fetchImpl: typeof fetch,
     private readonly now: () => number = Date.now,
   ) {}
 

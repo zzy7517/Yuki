@@ -45,7 +45,7 @@ import {
 import { listenHub } from "./hub";
 import { Market } from "./market";
 import { sanitize } from "./names";
-import { type FetchLike, OAuth } from "./oauth";
+import { OAuth } from "./oauth";
 import type { SessionMcp } from "./session";
 
 export type { SessionMcp } from "./session";
@@ -59,7 +59,7 @@ interface McpDeps {
   wire: Wire;
   warn?: (message: string) => void;
   spawn?: Spawner;
-  fetch?: FetchLike;
+  fetch?: typeof fetch;
   clock?: Clock;
   idleMs?: number;
   cwd?: string;

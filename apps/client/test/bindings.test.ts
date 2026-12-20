@@ -3,6 +3,9 @@ import { expect, test } from "nsh/test";
 import {
   conversationProjectNames,
   conversationProjects,
+  groupInProject,
+  projectsOf,
+  taskInProject,
 } from "../src/services/bindings";
 
 const now = 1_700_000_000_000;
@@ -79,4 +82,22 @@ test("conversationProjects skips unknown project ids", () => {
   expect(conversationProjectNames({ projectId: "p-missing" }, projects)).toBe(
     "",
   );
+});
+
+test("projectsOf resolves project lists identically for conversations and tasks", () => {
+  expect(projectsOf({ projectId: "p-a", projectIds: ["p-a", "p-b"] })).toEqual([
+    "p-a",
+    "p-b",
+  ]);
+  expect(projectsOf({ projectId: "p-a", projectIds: [] })).toEqual(["p-a"]);
+  expect(projectsOf({ projectId: "p-a" })).toEqual(["p-a"]);
+  expect(projectsOf({ projectId: null, projectIds: [] })).toEqual([]);
+  expect(projectsOf({})).toEqual([]);
+  expect(groupInProject({ projectId: "p-a", projectIds: ["p-b"] }, "p-b")).toBe(
+    true,
+  );
+  expect(taskInProject({ projectId: null, projectIds: ["p-a"] }, "p-a")).toBe(
+    true,
+  );
+  expect(taskInProject({ projectId: null }, "p-a")).toBe(false);
 });

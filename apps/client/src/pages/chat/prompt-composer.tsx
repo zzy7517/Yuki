@@ -2,7 +2,7 @@ import type { GenerationRate } from "@eta/client-contracts";
 import { MAX_ATTACHMENTS } from "@eta/client-contracts";
 import { type JSX, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
-import { hint } from "../../components/controls";
+import { hint } from "../../ui/button";
 import type { EtaEditorHandle } from "../../components/eta-editor/editor";
 import { RollingNumber } from "../../components/rolling-number";
 import { control, icon, radius, space, weight } from "../../components/tokens";

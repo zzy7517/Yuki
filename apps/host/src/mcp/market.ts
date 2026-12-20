@@ -17,7 +17,6 @@ import type {
   McpMarketView,
   McpTransport,
 } from "@eta/client-contracts";
-import type { FetchLike } from "./oauth";
 import { sanitize } from "./names";
 
 /** The MCP Registry's search. A variable, for a test to answer it. */
@@ -556,7 +555,7 @@ export class Market {
 
   constructor(
     private readonly deps: {
-      fetch: FetchLike;
+      fetch: typeof fetch;
       now: () => number;
       warn: (message: string) => void;
       /** The Registry's search; the real one unless a test answers it. */

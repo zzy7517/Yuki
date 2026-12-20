@@ -18,11 +18,14 @@ import type {
 /** What a group needs said of it: its one project, or every project it works in. */
 type Bindings = Pick<ConversationSummary, "projectId" | "projectIds">;
 
-/** Every project a group works in, the first the one its members' sessions start in. */
-export function projectsOf(conversation: Bindings): string[] {
-  const all = conversation.projectIds;
+/** What a task needs said of it: where it works, in brief. */
+type TaskBindings = Pick<BoardTaskView, "projectId" | "projectIds">;
+
+/** Every project a conversation or a task works in, the first the one its sessions or runs start in. */
+export function projectsOf(item: Bindings | TaskBindings): string[] {
+  const all = item.projectIds;
   if (all !== undefined && all.length > 0) return all;
-  return conversation.projectId ? [conversation.projectId] : [];
+  return item.projectId ? [item.projectId] : [];
 }
 
 /** Whether a group works in a project, in any position. */
@@ -57,19 +60,9 @@ export function conversationProjectNames(
   return list.map((one) => one.name).join(" · ");
 }
 
-/** What a task needs said of it: where it works, in brief. */
-type TaskBindings = Pick<BoardTaskView, "projectId" | "projectIds">;
-
-/** Every project a task works in, the first the one its runs start in. */
-export function taskProjectsOf(task: TaskBindings): string[] {
-  const all = task.projectIds;
-  if (all !== undefined && all.length > 0) return all;
-  return task.projectId ? [task.projectId] : [];
-}
-
 /** Whether a task works in a project, in any position. */
 export function taskInProject(task: TaskBindings, projectId: string): boolean {
-  return taskProjectsOf(task).includes(projectId);
+  return projectsOf(task).includes(projectId);
 }
 
 /** Where a task's runs work, a project at a time: `workspace` alone for an older host. */

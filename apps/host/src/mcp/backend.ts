@@ -9,7 +9,7 @@ import type { Readable, Writable } from "node:stream";
 import { homedir } from "node:os";
 import { FrameReader, encodeFrame } from "./frame";
 import { backendKey, type Catalog, type McpRow } from "./catalog";
-import { type FetchLike, type OAuth } from "./oauth";
+import type { OAuth } from "./oauth";
 import { schemaOf } from "./names";
 
 /**
@@ -440,7 +440,7 @@ class HttpBackend implements Backend {
   constructor(
     private readonly row: () => McpRow,
     private readonly headers: () => Promise<Record<string, string>>,
-    private readonly fetchImpl: FetchLike,
+    private readonly fetchImpl: typeof fetch,
     private readonly onUnauthorized: () => void,
   ) {}
 
@@ -848,7 +848,7 @@ export class BackendPool {
       catalog: Catalog;
       oauth: OAuth;
       spawn: Spawner;
-      fetch: FetchLike;
+      fetch: typeof fetch;
       clock: Clock;
       idleMs: number;
       cwd: string;

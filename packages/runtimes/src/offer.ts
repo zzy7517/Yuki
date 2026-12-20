@@ -114,10 +114,7 @@ export function offered(options: OfferOptions = {}): Offering {
       { ...createVibeRuntime(), accountUsage: vibeUsageReader() },
       ...extra,
     ]);
-  const runtimes =
-    options.registry === undefined
-      ? registry.list()
-      : [...registry.list(), ...extra];
+  const runtimes = registry.list();
 
   const byId = new Map(runtimes.map((runtime) => [runtime.id, runtime]));
   const seats = new Map<string, Seat>();

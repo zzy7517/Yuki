@@ -28,7 +28,7 @@ import { EmptyState } from "../../components/empty-state";
 import { foldNext } from "../../components/motion";
 import { avatar, control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { taskProjectsOf } from "../../services/bindings";
+import { projectsOf } from "../../services/bindings";
 import { follow, useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
 import { taskDropZones } from "./drag";
@@ -110,10 +110,10 @@ export function Tasks(props: {
    */
   const own = () => props.projectId;
   const inProject = (task: BoardTaskView) =>
-    !own() || taskProjectsOf(task).includes(own()!);
+    !own() || projectsOf(task).includes(own()!);
   /** The Project filter's choice, on the board; the page's own project is not offered there. */
   const inFilter = (task: BoardTaskView) =>
-    !project() || taskProjectsOf(task).includes(project());
+    !project() || projectsOf(task).includes(project());
   const shown = () =>
     (archive()
       ? host.list<BoardTaskView>("tasks", "archived")
@@ -126,7 +126,7 @@ export function Tasks(props: {
    * when its last task leaves the board, so the filter still says which is chosen. */
   const projectsWithTasks = () => {
     // Every project a task works in, in any position: a task of several is under each of them.
-    const ids = new Set(shown().flatMap(taskProjectsOf));
+    const ids = new Set(shown().flatMap(projectsOf));
     if (project()) ids.add(project());
     return host
       .projects()

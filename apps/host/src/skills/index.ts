@@ -56,7 +56,7 @@ import type { Wire } from "../pipe/wire-service";
 import type { ProjectRecord } from "../projects";
 import { messageOf, type Store } from "../store";
 import { type Args, op, publish, Refusal } from "../wire";
-import { Backups } from "./backups";
+import { Backups, stampOf } from "./backups";
 import { Catalog, type NewSkill, type SkillRow } from "./catalog";
 import {
   copyFolder,
@@ -95,7 +95,6 @@ import {
   takeAway,
   userWhere,
 } from "./place";
-import type { FetchLike } from "../mcp/oauth";
 import {
   checkUpdates,
   files,
@@ -164,7 +163,7 @@ export interface SkillsDeps {
   /** The GitHub base that `owner/repo` is an address of. */
   githubBase?: string | undefined;
   /** How skills.sh is asked; the machine's way unless a test brings its own. */
-  fetch?: FetchLike | undefined;
+  fetch?: typeof fetch | undefined;
   /** Where skills.sh is; the real one unless a test says. */
   marketBase?: string | undefined;
   /** How long git has; less in a test. */
@@ -1092,9 +1091,7 @@ export class Library {
   ): Promise<string> {
     const dir = join(this.deps.dataDir, "skill-origins");
     await mkdir(dir, { recursive: true });
-    const stamp = new Date(this.deps.now?.() ?? Date.now())
-      .toISOString()
-      .replace(/[-:.]/g, "");
+    const stamp = stampOf(this.deps.now?.() ?? Date.now());
     const to = join(dir, `${stamp}-${label}`);
     await mkdir(to, { recursive: true });
     await move(path, join(to, basename(path)));

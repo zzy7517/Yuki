@@ -20,11 +20,6 @@ import {
 
 import { HintBox } from "../../ui/hint-box";
 
-// The formatters and HintBox live in `src/usage/` now (one contract for Settings, Tasks and Chat);
-// they are re-exported here only for the task pages' existing import sites inside this directory.
-export { exactTokens, tokens } from "../../usage";
-export { HintBox } from "../../ui/hint-box";
-
 /**
  * A task's token usage where tasks are listed (#669): the board's cards, the list's rows, the
  * chat's task cards and the panel's Tasks rows. One setting, off by default, shows it in all of
