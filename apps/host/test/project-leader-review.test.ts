@@ -619,7 +619,7 @@ describe("what an agent's turn speaks for", () => {
     expect(requests(world).map((one) => one.depth)).toEqual([0, 1, 0, 0]);
   }, 30000);
 
-  it("is not changed while it answers a request, and taking it away ends the answer and tells the one who asked", async () => {
+  it("is not changed or deleted while it answers a request", async () => {
     const model = brain();
     world = await World.start({ runtimes: registryOf(model.runtime) });
     const { ada, cal, main } = await stage(world);
@@ -643,16 +643,12 @@ describe("what an agent's turn speaks for", () => {
       }),
       "busy",
     );
-    // Taken away all the same: its turn is stopped first, and the one who asked is told.
-    await world.call("agents", "delete", { agentId: cal.id });
-    await until(() => saidOf(world, main).includes("GOT"), "Ada to be told");
-    expect(requests(world)[0]?.status).toBe("failed");
-    expect(
-      world
-        .timeline(main)
-        .find((row) => row.data.event === "agent_request_result")?.text,
-    ).toContain("[no answer from");
-    expect(world.agents().map((one) => one.id)).not.toContain(cal.id);
+    await refused(
+      world.call("agents", "delete", { agentId: cal.id }),
+      "agent_in_use",
+    );
+    expect(requests(world)[0]?.status).toBe("working");
+    expect(world.agents().map((one) => one.id)).toContain(cal.id);
     expect(ada.id).toBeDefined();
   }, 20000);
 });

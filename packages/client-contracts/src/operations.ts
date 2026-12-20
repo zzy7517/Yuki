@@ -106,6 +106,7 @@ export const OPERATION_ACTIONS = {
     "ensureGlobalLeader",
     "sendProjectMain",
     "switchProjectAgent",
+    "setModelOverride",
     "switchTaskAgent",
     "setLeaderInstructions",
     "switchGlobalLeader",
@@ -434,6 +435,7 @@ export interface NewTaskInput {
   description?: string;
   /** Who does it: an agent's id, or its name as the user typed it. */
   assignee: string;
+  modelOverride?: string;
   dependsOn?: { task: string; requireDone?: boolean }[];
   /** Earlier tasks of the batch it waits for, by index. */
   after?: number[];

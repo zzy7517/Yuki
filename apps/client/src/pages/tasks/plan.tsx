@@ -1,3 +1,4 @@
+import { RuntimeButton } from "../settings/agents/runtime";
 import type {
   BoardTaskDetail,
   BoardTaskView,
@@ -522,12 +523,23 @@ function createPlanEditing(owner: (parent: string) => string | undefined) {
     { parent: string; dependsOn: string[]; title: string } | undefined
   >(undefined);
   const stepTitle = signal("");
+  const picked = signal<string>();
+  const override = signal<string | null>(null);
+  const machine = () =>
+    host
+      .projects()
+      .find(
+        (p) =>
+          p.id ===
+          host.tasks().find((t) => t.id === adding()?.parent)?.projectId,
+      )?.machineId;
+
   const connecting = signal<{ tasks: BoardTaskView[] } | undefined>(undefined);
   const prerequisite = signal("");
   const dependent = signal("");
   async function create() {
     const target = adding();
-    const assignee = target && owner(target.parent);
+    const assignee = picked() ?? (target && owner(target.parent));
     if (!target || !assignee || !stepTitle().trim() || saving()) return;
     saving.set(true);
     const result = await host.action(() =>
@@ -537,6 +549,7 @@ function createPlanEditing(owner: (parent: string) => string | undefined) {
           {
             title: stepTitle().trim(),
             assignee,
+            ...(override() ? { modelOverride: override() } : {}),
             dependsOn: target.dependsOn.map((task) => ({ task })),
           },
         ],
@@ -556,6 +569,8 @@ function createPlanEditing(owner: (parent: string) => string | undefined) {
   }
   function startAdding(parent: string, dependsOn: string[], title: string) {
     stepTitle.set("");
+    picked.set(undefined);
+    override.set(null);
     adding.set({ parent, dependsOn, title });
   }
   function startConnecting(tasks: BoardTaskView[], from: string) {
@@ -586,10 +601,29 @@ function createPlanEditing(owner: (parent: string) => string | undefined) {
                   onChange={stepTitle.set}
                   onSubmit={() => void create()}
                 />
+                <If when={host.can("agents.resolveRuntime")}>
+                  <RuntimeButton
+                    purpose="worker"
+                    machineId={machine()}
+                    disabled={!machine() || saving()}
+                    current={picked() ?? owner(target().parent)}
+                    onSelect={(id) => {
+                      picked.set(id);
+                      override.set(null);
+                    }}
+                    modelOverride={override() ?? undefined}
+                    onModel={(model) => {
+                      picked.set(picked() ?? owner(target().parent));
+                      override.set(model);
+                    }}
+                  />
+                </If>
                 <Button
                   label={uiText("addTask")}
                   tone="primary"
-                  disabled={!stepTitle().trim()}
+                  disabled={
+                    !stepTitle().trim() || !(picked() ?? owner(target().parent))
+                  }
                   busy={saving()}
                   onPress={() => void create()}
                 />

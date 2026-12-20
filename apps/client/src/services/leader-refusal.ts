@@ -15,6 +15,7 @@ export type LeaderRefusal =
   | { code: "leader_busy" | "leader_changed" }
   | { code: "global_leader_chat"; conversationId?: string }
   | { code: "not_a_free_chat"; conversationId?: string }
+  | { code: "agent_in_use" }
   | { code: "agent_is_leader"; projects: string[] }
   | { code: "shared_context" }
   | { code: "shared_context_confirm"; conversations: string[] };
@@ -78,6 +79,8 @@ export function leaderRefusal(problem: unknown): LeaderRefusal | undefined {
         code: "not_a_free_chat",
         conversationId: named(params, "conversationId"),
       };
+    case "agent_in_use":
+      return { code: "agent_in_use" };
     case "agent_is_leader":
       return { code: "agent_is_leader", projects: joined(params, "projects") };
     case "shared_context":
@@ -146,6 +149,11 @@ export function leaderRefusalText(
       return uiText("globalLeaderChatRefused");
     case "not_a_free_chat":
       return uiText("notAFreeChat");
+    case "agent_in_use":
+      return localizedText(
+        "This agent is still in use. Its settings and history are unchanged.",
+        "智能体仍在使用中，设置和历史记录已保留。",
+      );
     case "agent_is_leader": {
       const projects = refused.projects.map((id) => names.project?.(id) ?? id);
       return uiText("agentIsLeader", {

@@ -172,6 +172,7 @@ export interface SessionRecord {
    * reported is not stored here.
    */
   model: string | null;
+  modelOverride?: string | null;
   /** The side moved to another runtime session; this one is only what was said. */
   retired: boolean;
   createdAt: number;
@@ -201,7 +202,7 @@ export interface SessionRecord {
 const COLUMNS = `id, agent_id, conversation_id, project_id,
    CASE WHEN conversation_id IS NULL THEN task_id
      ELSE (SELECT c.task_id FROM conversation c WHERE c.id = session.conversation_id) END AS task_id,
-   purpose, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage, usage_seq`;
+   purpose, runtime, native_id, cwd, model, model_override, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage, usage_seq`;
 
 /** The host's tools of one task session, served over MCP: what a runtime session is opened with, and how to stop serving them. */
 export interface TaskToolServer {
@@ -278,6 +279,9 @@ function recordOf(row: Row): SessionRecord {
     nativeId: (row.native_id as string | null) ?? null,
     cwd: row.cwd as string,
     model: (row.model as string | null) ?? null,
+    ...(typeof row.model_override === "string"
+      ? { modelOverride: row.model_override }
+      : {}),
     retired: Number(row.retired) === 1,
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
@@ -2606,6 +2610,12 @@ export class Sessions {
     name: string,
     turn?: TurnOpen,
   ): Promise<Live> {
+    // A project session can serve several chats. Reopen on a change in either
+    // direction, including returning to a chat with no local override.
+    const override = agent.modelOverride ?? null;
+    if (override && !override.startsWith(agent.runtime + ":"))
+      throw new Unavailable("The agent runtime changed. Choose another model.");
+    const changedModel = (record.modelOverride ?? null) !== override;
     const leader = this.isLeader(record) || turn?.restrictFork === true;
     const rust = await this.#resolveRust(record);
     const open = this.#live.get(record.id);
@@ -2614,7 +2624,8 @@ export class Sessions {
       // toolchain configuration: release the old process and reopen/resume with the new one.
       if (
         !open.gone &&
-        (open.leader !== leader ||
+        (changedModel ||
+          open.leader !== leader ||
           !sameDirectories(open.directories, turn?.additionalDirectories) ||
           open.rustSignature !== rust.signature)
       ) {
@@ -2639,6 +2650,16 @@ export class Sessions {
         throw new Unavailable("Leader changed while opening. Retry.");
       live.watchAsk(turn?.onAsk);
       return live;
+    }
+    if (changedModel || override) {
+      record.model = modelIdOf(override ?? agent.model);
+      record.modelOverride = override;
+      this.#store.run(
+        "UPDATE session SET model = ?, model_override = ? WHERE id = ?",
+        record.model,
+        override,
+        record.id,
+      );
     }
     const started = this.#openRuntime(
       record,

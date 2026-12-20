@@ -16,6 +16,10 @@
 - 禁掉运行时自带的、会把问题问到没人的地方的工具：`disallowedToolsFor`（同文件 `sessions/index.ts`）。
 - 聊天这一侧何时把一句用户的话送进会话：`apps/host/src/conversations/engine.ts`。
 
+## 临时模型
+
+[迁移 0045](../../apps/host/src/migrations/0045-model-overrides.sql) 将临时模型分别保存在聊天、任务上。聊天更换回复者时清除，任务验收不使用 Worker 的覆盖值。会话记录另存上次启动使用的覆盖值。[Sessions.open](../../apps/host/src/sessions/index.ts) 在切换或清除覆盖值时释放旧进程，下一次启动按本轮快照选择模型，保留历史和会话关联。不会写入智能体预设或共用运行配置。验证见[启动参数测试](../../apps/host/test/leader-roles.test.ts)。
+
 ## 会话名称
 
 跟随会话名称时，单聊和项目聊天先用首条消息起名。任务执行会话也不预设名称，任务页始终保留任务编号和标题。主机从本地和 SSH 的根会话读取[原生标题](../../apps/host/src/sessions/title.ts)，包括打开和恢复时的通知。

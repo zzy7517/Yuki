@@ -374,6 +374,7 @@ export interface ConversationSummary {
   archived: boolean;
   /** Default recipient for older clients. See `leaderId`. */
   stewardId: string | null;
+  modelOverride?: string;
   /** How the chat is placed. Absent from an older host. */
   type?: ConversationType;
   /** This chat is its project's main chat: the one a click on the project opens. */
@@ -1586,6 +1587,8 @@ export interface ConversationArgs {
     expectedLeaderId?: string;
     /** Refuse delivery if another client switched this direct chat while the message was queued. */
     expectedAgentId?: string;
+    /** Only on creation of the main chat. */
+    modelOverride?: string;
     /** Only a historical project topic supports addressing other agents. A direct chat rejects a different recipient. */
     mentions?: string[];
     mode?: "queue" | "steer";
@@ -1680,7 +1683,14 @@ export interface ConversationArgs {
     expectedAgentId: string;
     clientId: string;
   };
-  switchTaskAgent: ConversationArgs["switchProjectAgent"];
+  setModelOverride: {
+    conversationId: string;
+    agentId: string;
+    model: string | null;
+  };
+  switchTaskAgent: ConversationArgs["switchProjectAgent"] & {
+    modelOverride?: string | null;
+  };
   /** Switch a direct chat without changing the project Leader or contact entry. */
   switchProjectAgent: {
     conversationId: string;
@@ -1839,6 +1849,7 @@ export interface ConversationResults {
   retract: { retracted: boolean; message?: MessageView };
   resetContext: { cleared: number; conversations: string[] };
   ensureGlobalLeader: { globalLeader: GlobalLeaderView };
+  setModelOverride: { conversation: ConversationSummary };
   switchTaskAgent: { taskId: string };
   switchProjectAgent: { conversation: ConversationSummary };
   switchGlobalLeader: { globalLeader: GlobalLeaderView };

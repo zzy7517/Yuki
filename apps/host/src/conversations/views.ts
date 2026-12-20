@@ -146,6 +146,9 @@ export class Views {
       ownContext: inProject && conversation.ownContext,
       leaderId,
       // For a client older than `leaderId`: the same agent, so it shows who will answer.
+      ...(conversation.modelOverride
+        ? { modelOverride: conversation.modelOverride }
+        : {}),
       stewardId: inProject ? leaderId : conversation.stewardId,
       busy:
         elsewhere === undefined || elsewhere.conversationId === null

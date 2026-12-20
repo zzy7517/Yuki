@@ -133,7 +133,9 @@ export class TaskConversation {
     try {
       const taken = await this.#open(
         task,
-        agent,
+        !reviewing && task.modelOverride
+          ? { ...agent, modelOverride: task.modelOverride }
+          : agent,
         conversationId,
         source,
         previous,

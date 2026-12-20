@@ -5,15 +5,11 @@
 import type { CredentialProblem, FailureClass, Runtime } from "@botiverse/oar";
 import { SessionNotFoundError } from "@botiverse/oar";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
-import type {
-  AgentResults,
-  ConversationResults,
-  ConversationSummary,
-} from "@eta/client-contracts";
+import type { AgentResults, ConversationResults } from "@eta/client-contracts";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { section, until } from "./client";
+import { until } from "./client";
 import { reads } from "./sentence";
 import { explain, machineInSentence } from "../src/sessions/failure";
 import {
@@ -635,44 +631,24 @@ describe("the runtime's side of a conversation", () => {
       const after = await world.session(conversation.id, agent.id);
       expect(after).toBe(before);
 
-      // Taken away: it stops being anybody's Leader, a chat it was alone in is put away, and its
-      // directory stays on disk as a project. An agent that leads a project is not deleted while
-      // it does: the project is left to wait for a choice first.
+      // A former Leader still owns its history and sessions.
       const solo = await world.conversation(agent.homeProjectId, [agent.id]);
       await world.call("projects", "setLeader", {
         projectId: conversation.projectId,
         agentId: null,
       });
-      await world.call("agents", "delete", { agentId: agent.id });
-      expect(world.agents()).toEqual([]);
-      expect(world.projects()).toContainEqual(
-        expect.objectContaining({
-          id: agent.homeProjectId,
-          ownerAgentId: null,
-        }),
-      );
-      expect(world.conversations().some((one) => one.id === solo.id)).toBe(
-        false,
-      );
-      world.client.wire.subscribe("archivedConversations");
-      const archive = () =>
-        section<ConversationSummary[]>(
-          world.client,
-          "archivedConversations",
-          "list",
-        );
-      await until(() => archive() !== undefined, "archived chats");
-      expect(archive()?.find((one) => one.id === solo.id)).toMatchObject({
-        archived: true,
-      });
-      // Its history stays bound to the deleted agent and cannot follow a new Leader.
-      expect(
-        archive()?.find((one) => one.id === conversation.id),
-      ).toMatchObject({ directAgentId: agent.id, isMain: false });
       await refused(
-        world.call("agents", "update", { agentId: agent.id, name: "Back" }),
-        "unknown_agent",
+        world.call("agents", "delete", { agentId: agent.id }),
+        "agent_in_use",
       );
+      expect(await world.session(conversation.id, agent.id)).toBe(before);
+      expect(world.conversations().some((one) => one.id === solo.id)).toBe(
+        true,
+      );
+      expect(
+        world.projects().find((one) => one.id === agent.homeProjectId)
+          ?.ownerAgentId,
+      ).toBe(agent.id);
     } finally {
       await world.stop();
     }

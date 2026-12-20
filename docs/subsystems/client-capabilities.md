@@ -16,7 +16,7 @@
 
 [设置 → 机器](../../apps/client/src/pages/settings/machines/machines.tsx)先列本机。主机声明 `sshHosts.add` 时，同页显示 [SSH 主机](../../apps/client/src/pages/settings/ssh/ssh-hosts.tsx)。`machines.list` 中的 SSH 机器只通过对应的 `sshHosts.list` 行展示。手机目录的在线数按 `machines.list` 的在线状态统计。点击本机名称打开本机详情，点击 SSH 主机名称打开远端详情（需 `sshHosts.details`）。[设置测试](../../apps/client/test/ssh-hosts.test.tsx)覆盖三种布局和两种详情的机器 ID。
 
-设置里有多台可选机器或能添加 SSH 主机时，[主机选择器](../../apps/client/src/pages/settings/host-picker.tsx)默认显示「全部主机」。同一次打开设置期间，[运行方式、用量和工作区](../../apps/client/src/pages/settings/overview.ts)共享选择。旧版智能体列表随主机筛选，提供 `agents.resolveRuntime` 的主机显示全局 Leader 设置，默认配置和提示词不随筛选变化。选择离线主机不会发起连接。机器管理始终列出所有机器。
+设置里有多台可选机器或能添加 SSH 主机时，[主机选择器](../../apps/client/src/pages/settings/host-picker.tsx)默认显示「全部主机」。同一次打开设置期间，[运行方式、用量和工作区](../../apps/client/src/pages/settings/overview.ts)共享选择。旧版智能体列表随主机筛选，提供 `agents.resolveRuntime` 的主机显示全局 Leader 设置，默认配置、提示词和自定义智能体列表不随筛选变化。选择离线主机不会发起连接。机器管理始终列出所有机器。
 
 [用量](../../apps/client/src/pages/settings/machine-usage.ts)按智能体固定的机器归属筛选小时记录，未指定机器的智能体归本机。无法关联智能体的记录和旧版本的汇总数据只在「全部主机」中统计。模型价格由所有主机共用。工作区扫描、清理规则、立即清理和历史记录也属于全部主机，单台主机下仍可单独删除工作区。见[用量与智能体测试](../../apps/client/test/usage-settings.test.tsx)、[运行方式测试](../../apps/client/test/runtimes.test.tsx)和[工作区测试](../../apps/client/test/workspaces.test.tsx)。
 
@@ -30,7 +30,7 @@
 
 ## 运行配置
 
-`agents.resolveRuntime` 启用[运行配置选择器](../../apps/client/src/pages/settings/agents/runtime.tsx)。客户端按主机给出的模型和思考等级绘制选项。项目覆盖使用 `projects.setRuntime`，Leader 提示词使用 `conversations.setLeaderInstructions`。不提供这些能力的旧主机沿用现有的具名智能体入口。详见[项目 Leader](../project-leader.md)。
+`agents.resolveRuntime` 启用[运行配置选择器](../../apps/client/src/pages/settings/agents/runtime.tsx)。客户端按主机给出的模型和思考等级绘制选项。提供 `agents.update` 时，Leader 旁显示「自定义智能体」。只展示普通具名记录，排除系统角色和 `runtimeOnly`。新建和删除分别检查主机权限。旧运行配置主机没有引用保护，客户端在这类主机上隐藏删除按钮。提供 `conversations.setModelOverride` 才显示临时模型和项目 Leader 的具名选项，避免把具名 ID 发给只接受运行配置的旧接口。项目覆盖使用 `projects.setRuntime`，Leader 提示词使用 `conversations.setLeaderInstructions`。不提供这些能力的旧主机沿用现有的具名智能体入口。详见[项目 Leader](../project-leader.md)。
 
 ## 更新与重连
 

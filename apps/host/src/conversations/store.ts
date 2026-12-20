@@ -55,6 +55,7 @@ export interface ConversationRecord {
   main: boolean;
   /** Stable project entry. The current recipient is resolved by directRecipient(). */
   directAgentId?: string;
+  modelOverride?: string;
   /**
    * A fork or a switched direct chat keeps its context separate from other chats.
    */
@@ -80,7 +81,7 @@ interface ParticipantRecord {
 export type MessageRecord = MessageView;
 
 const CONVERSATION_COLUMNS =
-  "id, task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, main, own_context, archived, read_seq, last_seq, created_at, updated_at";
+  "id, task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, model_override, main, own_context, archived, read_seq, last_seq, created_at, updated_at";
 
 const MESSAGE_COLUMNS =
   "id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at";
@@ -117,6 +118,9 @@ function conversationOf(
       ? { directAgentId: row.direct_agent_id }
       : {}),
     main: Number(row.main) === 1,
+    ...(typeof row.model_override === "string"
+      ? { modelOverride: row.model_override }
+      : {}),
     ownContext: Number(row.own_context) === 1,
     archived: Number(row.archived) === 1,
     readSeq: Number(row.read_seq),

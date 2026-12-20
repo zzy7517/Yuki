@@ -200,6 +200,7 @@ export function Conversation(props: {
   alignComposer?: boolean;
   rail?: boolean;
   taskId?: string;
+  taskModel?: string | undefined;
   onCloseTask: () => void;
   /** Opens a project's settings: where its Leader and its folders are changed. */
   onManageProject?: ((projectId: string) => void) | undefined;
@@ -1137,6 +1138,7 @@ export function Conversation(props: {
                   props.focusComposer && !firstAsk() && !firstProposal()
                 }
                 agentPicker={agentPicker()}
+                modelOverride={props.taskModel ?? summary()?.modelOverride}
                 taskProject={taskProject()}
                 id={props.id}
                 name={title()}

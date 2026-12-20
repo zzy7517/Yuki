@@ -169,6 +169,7 @@ export interface BoardTaskView {
    * else's behalf. Null (or a task made before this field) is the maker, as it always was.
    */
   assigneeAgentId: string | null;
+  modelOverride?: string;
   /** The conversation it is discussed in, if linked. */
   conversationId: string | null;
   /**
@@ -816,6 +817,7 @@ export interface TaskDraftData {
    * proposing agent, which executes it itself, as it always was.
    */
   assignee?: string | undefined;
+  modelOverride?: string;
   /**
    * The tasks it will wait for, checked and resolved to ids when it was drafted and checked again
    * when it is confirmed. Absent is none, as it always was.
@@ -1047,6 +1049,7 @@ export interface TaskFields {
 export interface TaskDraftEdits extends TaskFields {
   /** The agent that does it: an id, or the name as the user typed it. Absent is the draft's own. */
   assignee?: string;
+  modelOverride?: string | null;
   /** Where it works; absent is the draft's own. */
   workspace?: TaskWorkspaceMode;
   /** Target project id override; absent keeps the draft's or conversation's own project. */

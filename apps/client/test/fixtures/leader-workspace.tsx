@@ -74,9 +74,14 @@ const agents: AgentView[] = [
   agent("captain", "Captain", { systemRole: "captain" }),
   agent("ada", "Ada"),
   agent("ben", "Ben"),
+  ...(address.includes("runtime-mode")
+    ? [agent("internal", "Auto only", { runtimeOnly: true })]
+    : []),
   // Another machine: it cannot be named in a chat of a project on this computer.
   agent("zed", "Zed", { machineId: "m-lab" }),
 ];
+if (address.includes("no-custom"))
+  agents.splice(0, agents.length, ...agents.filter((one) => one.runtimeOnly));
 const machines = [
   { id: primary, kind: "primary", name: "This computer", status: "online" },
   { id: "m-lab", kind: "ssh", name: "lab", status: "online" },
@@ -459,6 +464,10 @@ const ops = [
   ...(address.includes("runtime-mode")
     ? [
         "agents.resolveRuntime",
+        "agents.create",
+        "agents.update",
+        "agents.delete",
+        "conversations.setModelOverride",
         "projects.setRuntime",
         "conversations.setLeaderInstructions",
       ]
@@ -763,8 +772,22 @@ function Fixture(props: { skin: PaletteId }) {
       sync();
       return { project: next } as T;
     }
+    if (target === "agents" && action === "create") {
+      const made = agent("new-agent", String(args.name), {
+        instructions: String(args.instructions),
+        machineId: primary,
+      });
+      agents.push(made);
+      sync();
+      return { agent: made } as T;
+    }
     if (target === "agents" && action === "resolveRuntime")
-      return { agent: agents.find((one) => one.id === "ben") } as T;
+      return {
+        agent: agents.find(
+          (one) =>
+            one.id === (address.includes("no-custom") ? "internal" : "ben"),
+        ),
+      } as T;
     if (target === "conversations" && action === "readMemory") {
       return {
         provider: "mastra",

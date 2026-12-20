@@ -73,6 +73,7 @@ export interface NewTask {
   createdByAgent?: string | undefined;
   /** The agent that executes it, when that is not the maker. */
   assigneeAgent?: string | undefined;
+  modelOverride?: string | undefined;
   /** The branch or commit its worktree starts at; null is the project checkout's HEAD. */
   baseBranch?: string | null | undefined;
   /** The task it is a subtask of; checking it is the graph's. */
@@ -143,6 +144,7 @@ interface TaskRow extends Row {
   parent_id: string | null;
   runs_with_children: number;
   assignee_agent: string | null;
+  model_override: string | null;
   worktree_path: string | null;
   worktree_branch: string | null;
   origin_conversation_id: string | null;
@@ -225,6 +227,7 @@ const recordOf = (
   parentId: row.parent_id,
   ...(row.runs_with_children === 1 ? { runsWithChildren: true } : {}),
   assigneeAgentId: row.assignee_agent,
+  ...(row.model_override ? { modelOverride: row.model_override } : {}),
   worktreePath: row.worktree_path,
   worktreeBranch: row.worktree_branch,
   originConversationId: row.origin_conversation_id,
@@ -326,9 +329,9 @@ export class TaskStore {
     this.#store.transaction(() => {
       this.#store.run(
         `INSERT INTO task
-           (id, title, description, description_attachments, status, created_by_agent, assignee_agent, conversation_id, origin_conversation_id,
+           (id, title, description, description_attachments, status, created_by_agent, assignee_agent, model_override, conversation_id, origin_conversation_id,
             project_id, workspace_mode, base_branch, parent_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id,
         input.title,
         input.description ?? "",
@@ -336,6 +339,7 @@ export class TaskStore {
         status,
         input.createdByAgent ?? null,
         input.assigneeAgent ?? null,
+        input.modelOverride ?? null,
         input.conversationId ?? null,
         input.conversationId ?? null,
         projectId,

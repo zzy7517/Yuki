@@ -99,6 +99,7 @@ interface ComposerProps {
   autoFocus?: boolean;
   agentPicker?: "leader" | "project" | "task" | "chat" | undefined;
   taskProject?: ProjectView | undefined;
+  modelOverride?: string | undefined;
   pendingProject?: ProjectView;
   draft?: ReturnType<typeof openComposerDraft>;
   id: string;
@@ -693,6 +694,12 @@ function ComposerBody(
     !blocked() &&
     !routingBlocked() &&
     state().files <= MAX_ATTACHMENTS;
+  const pendingModel = () => {
+    const picked = store.value().pendingModel;
+    return props.pendingProject && picked && picked.agentId === props.leader
+      ? picked.model
+      : undefined;
+  };
   const outgoing = () => store.value().outgoing;
   /**
    * Messages on their way that wait in the queue (every agent they go to was answering as they
@@ -792,6 +799,7 @@ function ComposerBody(
           {
             id: crypto.randomUUID(),
             text: sent.text,
+            ...(pendingModel() ? { modelOverride: pendingModel() } : {}),
             ...((props.agentPicker === "project" ||
               props.agentPicker === "task") &&
             props.leader
@@ -1326,6 +1334,15 @@ function ComposerBody(
                 projectChat={props.agentPicker === "project"}
                 taskProject={props.taskProject}
                 pendingProject={props.pendingProject}
+                modelOverride={pendingModel() ?? props.modelOverride}
+                onPendingModel={(model) =>
+                  void edit({
+                    pendingModel:
+                      model && props.leader
+                        ? { agentId: props.leader, model }
+                        : undefined,
+                  })
+                }
                 disabled={
                   blocked() ||
                   switching() ||
@@ -1336,9 +1353,9 @@ function ComposerBody(
                 onChosen={(id) => {
                   if (props.pendingProject)
                     void edit({
+                      pendingModel: undefined,
                       pendingAgentId:
-                        host.can("projects.setRuntime") ||
-                        id === props.pendingProject.leaderAgentId
+                        !id || id === props.pendingProject.leaderAgentId
                           ? undefined
                           : id,
                     });

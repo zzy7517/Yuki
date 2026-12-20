@@ -15,6 +15,7 @@ export function SearchField(props: {
   value: string;
   compact?: boolean;
   clearable?: boolean;
+  autoFocus?: boolean;
   style?: ViewStyle;
   inputStyle?: TextStyle;
   onChange: (value: string) => void;
@@ -25,6 +26,7 @@ export function SearchField(props: {
     <View style={{ position: "relative", minWidth: 0, ...props.style }}>
       <Field
         label={props.label}
+        autoFocus={props.autoFocus}
         placeholder={props.placeholder ?? props.label}
         value={props.value}
         compact={props.compact}

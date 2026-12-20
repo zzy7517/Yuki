@@ -380,6 +380,15 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
           previousAgentId,
         });
       await refused(set(local.id, local.id), "agent_other_machine");
+      const named = (
+        await world.call<AgentResults["create"]>("agents", "create", {
+          name: "Remote specialist",
+          runtime: "scripted",
+          machineId: host.machineId,
+        })
+      ).agent;
+      const here = await world.agent("Local specialist");
+      await refused(set(here.id, local.id), "agent_other_machine");
       const far = (await resolve("scripted", host.machineId)).agent;
       expect(far).toMatchObject({
         machineId: host.machineId,
@@ -391,6 +400,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       await lab.disconnect(host.id);
       await lab.standing(host.id, "disconnected");
       await refused(resolve("scripted", host.machineId), "machine_offline");
+      await refused(set(named.id, far.id), "machine_offline");
       expect(await set(null, far.id)).toMatchObject({
         project: { followsHome: true, leaderAgentId: local.id },
       });

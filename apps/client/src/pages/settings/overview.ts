@@ -23,6 +23,7 @@ import { type Given, inConflict } from "./skills/library";
 
 export const sections = [
   ["Agents", "robot", "agents"],
+  ["Custom agents", "robot", "customAgents"],
   ["Machines", "monitor", "machines"],
   ["Messaging", "chat", "channels"],
   ["Chats", "chat", "chats"],
@@ -58,9 +59,12 @@ export const settingSectionsOf = (
     | "channels"
     | "upgrade"
   >,
+  customAgents: boolean,
 ): (typeof sections)[number][] =>
   sections.filter(([name]) => {
     switch (name) {
+      case "Custom agents":
+        return customAgents;
       case "Memory":
         return features.memory();
       case "MCP servers":
@@ -150,15 +154,19 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
     enabled,
   };
   const people = computed(() => {
-    const machine = selected();
+    const machine = scope.includes("Agents") ? selected() : undefined;
     return machine
-      ? agentsOnMachine(host.people(), machine.id, host.primaryId())
-      : host.people();
+      ? agentsOnMachine(host.people(), machine.id, host.primaryId()).filter(
+          (one) => !one.runtimeOnly,
+        )
+      : host.people().filter((one) => !one.runtimeOnly);
   });
   const summary = (
     name: SettingsSection,
   ): { text: string; tone?: "warning" | "red" } => {
     switch (name) {
+      case "Custom agents":
+        return { text: String(people().length) };
       case "Agents":
         return {
           text: host.can("agents.resolveRuntime")

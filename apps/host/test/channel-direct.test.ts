@@ -276,9 +276,12 @@ it("rejects a replacement bot, repairs a lost binding explicitly and never mirro
     await until(() => row()?.status === "needs_reauth", "refuse another bot");
     await world.call("channels", "update", { channelId, token: "first" });
     await until(() => row()?.status === "connected", "credentials restored");
-    await world.call("agents", "delete", { agentId: ada.id });
-    await until(() => row()?.status === "target_unavailable", "lost binding");
-    expect(world.agents().some((a) => a.isDefault)).toBe(false);
+    await refused(
+      world.call("agents", "delete", { agentId: ada.id }),
+      "agent_in_use",
+    );
+    expect(row()?.status).toBe("connected");
+    expect(world.agents().find((a) => a.isDefault)?.id).toBe(ada.id);
     await world.call("agents", "setDefault", { agentId: lin.id });
     expect(row()?.agentId).toBe(ada.id);
     await world.call("channels", "update", { channelId, agentId: lin.id });

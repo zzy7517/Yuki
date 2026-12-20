@@ -171,7 +171,7 @@ export const DISPATCH_INSTRUCTIONS = [
     "entry files in `decided`, concrete verifiable `acceptance` criteria, and clear scope " +
     "boundaries (what to change and what not to touch). Keep tightly coupled changes in one " +
     "task; split only when boundaries are clean, using `depends_on` for order.",
-  "Default to the project runtime. Override runtime, model, thinkingLevel or skills only as needed. " +
+  "Default to the project executor. For a custom agent pass assignee and optionally a task-only model. For a fresh configuration pass runtime, model and thinkingLevel without assignee. " +
     "Ask which code project to use if unclear, even if only one exists. If the machines differ, " +
     "ask the user to choose a compatible project or executor. Never substitute either silently. " +
     "For external DMs, only report work requested here. Confirm drafts in Yuki.",
@@ -990,7 +990,7 @@ export function conversationTools(
         assignee: {
           type: "string",
           description:
-            "The agent to do it, by name or id, as list_agents names them; absent is you. It has " +
+            "The agent to do it, by name or id, as list_agents names them. Leader defaults to the project executor. It has " +
             "to run on the machine of the target project: list_agents says which do",
         },
         workspace: {
@@ -1080,11 +1080,13 @@ export function conversationTools(
           input,
           projectId,
           who.agentId,
+          leaderAtOpen,
         );
         if (role() !== leaderAtOpen || conversation().id !== source)
           throw new Error("Leader changed. Retry in a new turn.");
         if (projectId) authorize(projectId);
-        const assignee = selected ?? resolved ?? who.agentId;
+        const assignee = selected?.id ?? resolved ?? who.agentId;
+        const modelOverride = selected?.modelOverride;
         deps.assigneeFits(
           conversation().id,
           assignee,
@@ -1127,6 +1129,7 @@ export function conversationTools(
           workspace: workspace as TaskWorkspaceMode,
           status,
           assignee,
+          ...(modelOverride ? { modelOverride } : {}),
           ...(parent === undefined && targetProject !== undefined
             ? { projectId: targetProject.id }
             : {}),

@@ -199,68 +199,70 @@ export function AgentGeneral(props: {
           />
         </EditorRow>
       </If>
-      <If
-        when={!props.form.fixedMachine}
-        else={
-          <EditorRow label={uiText("runsOn")} stack={stacked()}>
-            <Label>
-              {props.form
-                .machines()
-                .find((item) => item.id === props.form.machineId())?.name ??
-                props.form.machineId()}
-            </Label>
-          </EditorRow>
-        }
-      >
-        <MachineField form={props.form} />
-      </If>
-      <If when={!creating && props.form.saved?.runtime !== runtime()}>
-        <Label
-          style={{ paddingHorizontal: space[16], paddingTop: space[8] }}
-          tone="warning"
-          variant="small"
+      <If when={!props.form.modelOnly}>
+        <If
+          when={!props.form.fixedMachine}
+          else={
+            <EditorRow label={uiText("runsOn")} stack={stacked()}>
+              <Label>
+                {props.form
+                  .machines()
+                  .find((item) => item.id === props.form.machineId())?.name ??
+                  props.form.machineId()}
+              </Label>
+            </EditorRow>
+          }
         >
-          {uiText("channelsSwitch")}
-        </Label>
-      </If>
-      <EditorRow
-        label={uiText("runtime")}
-        stack={stacked()}
-        phone={phoneEditor()}
-        hint={
-          <RuntimeHints
-            runtimes={installed()}
-            chosen={selectedRuntime()}
-            probing={probing()}
-            error={probeError()}
-            onMachine={sshMachineName()}
-            noneToRun={nothingToRunOn()}
-            onRetry={() => void reprobe()}
-            onRuntimes={props.onRuntimes}
-          />
-        }
-      >
-        <ActionMenu
+          <MachineField form={props.form} />
+        </If>
+        <If when={!creating && props.form.saved?.runtime !== runtime()}>
+          <Label
+            style={{ paddingHorizontal: space[16], paddingTop: space[8] }}
+            tone="warning"
+            variant="small"
+          >
+            {uiText("channelsSwitch")}
+          </Label>
+        </If>
+        <EditorRow
           label={uiText("runtime")}
-          value={runtimeLabel(runtime())}
-          triggerStyle={selectStyle()}
-          // Wide enough for a name and its reason on one line ("OpenCode  Probe timed out (30s)").
-          popupWidth={runtimeMenuWidth}
+          stack={stacked()}
+          phone={phoneEditor()}
+          hint={
+            <RuntimeHints
+              runtimes={installed()}
+              chosen={selectedRuntime()}
+              probing={probing()}
+              error={probeError()}
+              onMachine={sshMachineName()}
+              noneToRun={nothingToRunOn()}
+              onRetry={() => void reprobe()}
+              onRuntimes={props.onRuntimes}
+            />
+          }
         >
-          <Each of={runtimeList()}>
-            {(item) => (
-              <ActionItem
-                label={runtimeLabel(item())}
-                detail={reasonOf(item())}
-                // One that cannot run stays selectable only while it is the agent's own.
-                disabled={!!reasonOf(item()) && runtime() !== item()}
-                checked={runtime() === item()}
-                onSelect={() => chooseRuntime(item())}
-              />
-            )}
-          </Each>
-        </ActionMenu>
-      </EditorRow>
+          <ActionMenu
+            label={uiText("runtime")}
+            value={runtimeLabel(runtime())}
+            triggerStyle={selectStyle()}
+            // Wide enough for a name and its reason on one line ("OpenCode  Probe timed out (30s)").
+            popupWidth={runtimeMenuWidth}
+          >
+            <Each of={runtimeList()}>
+              {(item) => (
+                <ActionItem
+                  label={runtimeLabel(item())}
+                  detail={reasonOf(item())}
+                  // One that cannot run stays selectable only while it is the agent's own.
+                  disabled={!!reasonOf(item()) && runtime() !== item()}
+                  checked={runtime() === item()}
+                  onSelect={() => chooseRuntime(item())}
+                />
+              )}
+            </Each>
+          </ActionMenu>
+        </EditorRow>
+      </If>
       <EditorRow
         label={uiText("model")}
         stack={stacked()}
@@ -288,12 +290,18 @@ export function AgentGeneral(props: {
                 (entry) => `${runtime()}:${entry.id}` === model(),
               )?.name ||
               model() ||
-              uiText("runtimeDefault")
+              (props.form.modelOnly
+                ? localizedText("Agent default", "智能体默认模型")
+                : uiText("runtimeDefault"))
             }
             triggerStyle={{ ...selectStyle(), ...modelInset() }}
           >
             <ActionItem
-              label={uiText("runtimeDefault")}
+              label={
+                props.form.modelOnly
+                  ? localizedText("Agent default", "智能体默认模型")
+                  : uiText("runtimeDefault")
+              }
               checked={!model()}
               onSelect={() => chooseModel("")}
             />
@@ -335,7 +343,12 @@ export function AgentGeneral(props: {
       {/* Thinking only where the model declares levels, or where they are not
           known yet. A runtime with no effort setting (basis `none`) hides the
           row — Cursor's levels hang on the model family in the list above. */}
-      <If when={levels().basis !== "none" || thinking() !== null}>
+      <If
+        when={
+          !props.form.modelOnly &&
+          (levels().basis !== "none" || thinking() !== null)
+        }
+      >
         <EditorRow
           label={uiText("thinkingLevel")}
           stack={stacked()}

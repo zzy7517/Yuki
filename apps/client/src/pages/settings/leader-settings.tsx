@@ -43,12 +43,20 @@ export function LeaderSettings(props: { phone: boolean }) {
   return (
     <SmoothScroll style={grow} scrollbar={false}>
       <View style={{ padding: space[16], gap: space[12] }}>
-        <Label>{localizedText("Default runtime", "默认运行配置")}</Label>
+        <Label>{localizedText("Default Leader", "默认 Leader")}</Label>
         <View style={{ alignItems: "flex-start" }}>
           <RuntimeButton
+            purpose="leader"
             phone={props.phone}
             current={leader()?.agentId}
-            disabled={busy()}
+            disabled={
+              busy() ||
+              !host.can(
+                leader()
+                  ? "conversations.switchGlobalLeader"
+                  : "conversations.ensureGlobalLeader",
+              )
+            }
             onSelect={(id) => void change(id)}
           />
         </View>
@@ -69,8 +77,8 @@ export function LeaderSettings(props: { phone: boolean }) {
           />
           <Label tone="muted" variant="small">
             {localizedText(
-              "Applied to Leader turns at home and in projects. Workers receive their task instructions separately.",
-              "适用于首页和项目中的 Leader。Worker 只接收各自的任务要求。",
+              "Applied to Leader turns at home and in projects. Workers use their own instructions and task brief.",
+              "适用于首页和项目中的 Leader。Worker 使用自身指令和任务要求。",
             )}
           </Label>
           <View style={{ alignItems: "flex-end" }}>

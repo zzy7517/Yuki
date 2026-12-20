@@ -1985,11 +1985,29 @@ test("single Leader tablet and phone expose a single New free chat action", asyn
   phone.dispose();
 });
 
+test("the first Leader needs no custom agents", async () => {
+  const app = await workspace({
+    address: "global-home-runtime-mode-no-custom",
+  });
+  await app.press("id:runtime-picker");
+  await app.waitFor("text:No agents yet");
+  expect(app.shows("text:Auto only")).toBe(false);
+  await app.type("label:Search agents and runtimes", "codex");
+  await app.press("label:Codex");
+  await app.press("label:Apply");
+  await app.waitUntil(() =>
+    called(app, 'call:conversations.ensureGlobalLeader {"agentId":"internal"}'),
+  );
+  expect(called(app, "call:agents.resolveRuntime ")).toBe(true);
+  expect(called(app, "call:agents.create ")).toBe(false);
+});
+
 test("configure the Leader directly from the composer without naming or creating a person", async () => {
   const app = await workspace({ address: "global-home-bound-runtime-mode" });
   await app.waitFor("text:Hi.");
   await app.type(input, "Carry on");
   await app.press("id:runtime-picker");
+  await app.press("label:Choose runtime and model");
   await app.waitFor("text:Runtime configuration");
   expect(app.shows("text:Name")).toBe(false);
   expect(app.shows("text:From a template")).toBe(false);
@@ -2013,6 +2031,7 @@ test("a project runtime can be pinned and reset before the first send", async ()
   await app.waitFor("id:runtime-picker");
   await app.type(input, "Keep this draft");
   await app.press("id:runtime-picker");
+  await app.press("label:Choose runtime and model");
   await app.waitFor("label:Apply");
   expect(app.shows("text:This computer")).toBe(true);
   await app.press("label:Apply");
@@ -2037,10 +2056,11 @@ test("Leader settings offer a runtime and instructions in place of the roster", 
   const app = await workspace({ address: "global-home-bound-runtime-mode" });
   await app.waitFor("text:Hi.");
   await app.press(side + "label:Settings");
-  await app.waitFor("id:settings-page >> text:Default runtime");
+  await app.waitFor("id:settings-page >> text:Default Leader");
   expect(app.shows("id:settings-page >> text:Instructions")).toBe(true);
   expect(app.shows("id:settings-page >> text:Ben")).toBe(false);
   expect(app.shows("id:settings-page >> text:Agents")).toBe(false);
+  expect(app.shows("id:settings-page >> label:Custom agents")).toBe(true);
   await app.type("id:settings-page >> label:Instructions", "Use short reports");
   await app.press("id:settings-page >> label:Save");
   await app.waitUntil(() =>
@@ -2049,4 +2069,72 @@ test("Leader settings offer a runtime and instructions in place of the roster", 
       'call:conversations.setLeaderInstructions {"instructions":"Use short reports"}',
     ),
   );
+});
+
+test("custom agents stay separate from launch configurations in Settings", async () => {
+  const app = await workspace({ address: "global-home-bound-runtime-mode" });
+  await app.press(side + "label:Settings");
+  await app.press("label:Custom agents");
+  await app.waitFor("id:settings-page >> text:Ben");
+  expect(app.shows("id:settings-page >> text:Auto only")).toBe(false);
+  await app.press("label:New");
+  await app.type("label:Name", "Reviewer");
+  await app.press("label:Next");
+  await app.type("label:Instructions", "Read twice");
+  await app.press("label:Create");
+  await app.waitUntil(() => called(app, "call:agents.create "));
+  expect(
+    calls(app).find((line) => line.startsWith("call:agents.create ")),
+  ).toContain('"instructions":"Read twice"');
+  expect(called(app, "call:agents.resolveRuntime ")).toBe(false);
+});
+
+test("deleting a custom agent requires confirmation", async () => {
+  const app = await workspace({ address: "global-home-bound-runtime-mode" });
+  await app.press(side + "label:Settings");
+  await app.press("label:Custom agents");
+  await app.press("label:Edit agent · Ben");
+  await app.press("label:Edit");
+  await app.press("label:Delete");
+  await app.press("label:Cancel >> nth=0");
+  expect(called(app, "call:agents.delete ")).toBe(false);
+  await app.press("label:Delete");
+  await app.press("label:Delete agent");
+  await app.waitUntil(() =>
+    called(app, 'call:agents.delete {"agentId":"ben"}'),
+  );
+});
+
+test("custom agents can be made in a project draft without changing its Leader", async () => {
+  const app = await workspace({
+    address: pendingPicker + "-runtime-mode",
+    conversation: "project:api",
+  });
+  await app.type(input, "Keep my words");
+  await app.press("id:runtime-picker");
+  await app.press("label:Switch responder only");
+  expect(app.shows("label:Zed")).toBe(false);
+  expect(app.shows("label:Auto only")).toBe(false);
+  await app.type("label:Search agents and runtimes", "Ben");
+  expect(app.shows("label:Ben")).toBe(true);
+  await app.press("label:New agent");
+  await app.type("label:Name", "Tester");
+  await app.press("label:Next");
+  await app.type("label:Instructions", "Run all tests");
+  await app.press("label:Create");
+  await app.waitFor("text:Chat with Tester");
+  expect(app.value(input)).toBe("Keep my words");
+  await app.press("id:runtime-picker");
+  await app.press("label:Model for this chat");
+  await app.type("label:Model", "temporary");
+  await app.press("label:Apply");
+  await app.press("label:Send");
+  await app.waitUntil(() => called(app, "call:conversations.sendProjectMain "));
+  const sent = calls(app).find((line) =>
+    line.startsWith("call:conversations.sendProjectMain "),
+  );
+  expect(sent).toContain('"expectedAgentId":"new-agent"');
+  expect(sent).toContain('"modelOverride":"codex:temporary"');
+  expect(called(app, "call:projects.setRuntime ")).toBe(false);
+  expect(called(app, "call:agents.update ")).toBe(false);
 });

@@ -148,7 +148,7 @@ test("Leader settings stay global when usage is filtered by host", async () => {
   await app.press("label:devbox");
   await app.press("label:Back");
   await app.press("label:Leader");
-  await app.waitFor("text:Default runtime");
+  await app.waitFor("text:Default Leader");
   expect(app.shows("label:Host")).toBe(false);
   await app.press("label:Back");
   await app.press("label:Usage");

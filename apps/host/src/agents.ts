@@ -44,7 +44,7 @@ export interface AgentRecord {
 }
 
 /** An agent as the run-taking modules read it: what a session opens with. */
-export type AgentSnapshot = Readonly<AgentRecord>;
+export type AgentSnapshot = Readonly<AgentRecord & { modelOverride?: string }>;
 
 /** What a validated create or update asks for, every field settled. */
 interface AgentDraft {
@@ -80,6 +80,19 @@ function recordOf(row: Row): AgentRecord {
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
+}
+
+export function scopedModel(
+  agent: AgentSnapshot,
+  value: string | null | undefined,
+): string | undefined {
+  if (value == null) return;
+  if (!isModelOf(agent.runtime, value))
+    throw new Refusal(
+      "model_mismatch",
+      "Choose a model from this agent's runtime.",
+    );
+  return value;
 }
 
 /** Whether a model is written as one of a runtime's: its id, a colon, the model's own name. */
@@ -385,39 +398,32 @@ export class Agents {
     );
   }
 
-  /**
-   * Take an agent away. It stops being any conversation's steward, a chat it was alone in is put
-   * away, and its directory stays on disk (as a project of its own, with those chats).
-   */
+  /** Check historical links too. Deleting an agent cascades to its sessions. */
   delete(agentId: string): void {
-    this.require(agentId);
-    const status = this.#replies().get(agentId) ?? "idle";
-    if (status !== "idle")
+    const agent = this.require(agentId);
+    const linked = this.#store.value<number>(
+      `SELECT 1 FROM (SELECT ? AS target_id) WHERE
+        EXISTS (SELECT 1 FROM participant WHERE agent_id = target_id)
+        OR EXISTS (SELECT 1 FROM conversation WHERE steward_id = target_id OR direct_agent_id = target_id)
+        OR EXISTS (SELECT 1 FROM session WHERE agent_id = target_id)
+        OR EXISTS (SELECT 1 FROM report_cursor WHERE agent_id = target_id)
+        OR EXISTS (SELECT 1 FROM agent_context WHERE agent_id = target_id)
+        OR EXISTS (SELECT 1 FROM task WHERE created_by_agent = target_id OR assignee_agent = target_id)
+        OR EXISTS (SELECT 1 FROM task_run WHERE agent_id = target_id)
+        OR EXISTS (SELECT 1 FROM task_activity WHERE actor_agent = target_id)
+        OR EXISTS (SELECT 1 FROM task_question WHERE agent_id = target_id)
+        OR EXISTS (SELECT 1 FROM channel WHERE agent_id = target_id)
+        OR EXISTS (SELECT 1 FROM agent_request WHERE from_agent_id = target_id OR to_agent_id = target_id)
+        OR EXISTS (SELECT 1 FROM message WHERE agent_id = target_id OR (kind = 'task_draft' AND json_extract(data, '$.assignee') = target_id))
+    `,
+      agentId,
+    );
+    if (agent.systemRole || linked)
       throw new Refusal(
-        "busy",
-        "the agent is answering; stop its replies first",
-        {
-          agentId,
-          status,
-        },
+        "agent_in_use",
+        "This agent is still referenced by a chat, task or session.",
       );
-    this.#store.transaction(() => {
-      const now = this.#now();
-      this.#store.run(
-        "UPDATE conversation SET steward_id = NULL, updated_at = ? WHERE steward_id = ?",
-        now,
-        agentId,
-      );
-      this.#store.run(
-        `UPDATE conversation SET archived = 1, updated_at = ?
-         WHERE archived = 0
-           AND EXISTS (SELECT 1 FROM participant WHERE conversation_id = conversation.id AND agent_id = ?)
-           AND (SELECT COUNT(*) FROM participant WHERE conversation_id = conversation.id) = 1`,
-        now,
-        agentId,
-      );
-      this.#store.run("DELETE FROM agent WHERE id = ?", agentId);
-    });
+    this.#store.run("DELETE FROM agent WHERE id = ?", agentId);
   }
 
   /**

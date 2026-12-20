@@ -79,10 +79,11 @@ export function Settings(
     () => onlyMode(props.paletteId) ?? props.theme,
   );
   const agentsLoad = useLoadState({ targets: () => ["agents"] });
+  const roster = (name: SettingsSection) =>
+    name === "Custom agents" ||
+    (name === "Agents" && !host.can("agents.resolveRuntime"));
   const sectionCount = (name: SettingsSection) =>
-    (name === "Agents" && !host.can("agents.resolveRuntime")
-      ? people().length
-      : undefined) || undefined;
+    (roster(name) ? people().length : undefined) || undefined;
   const sectionHint = (name: SettingsSection) =>
     name === "Runtimes" ? uiText("runtimesHint") : undefined;
   /** Panes that draw their own header instead of the section header. */
@@ -98,7 +99,9 @@ export function Settings(
     tall() ? { paddingHorizontal: space[12], gap: space[4] } : undefined;
   const actions = (name: SettingsSection) => (
     <>
-      <If when={name === "Agents" && !host.can("agents.resolveRuntime")}>
+      <If
+        when={roster(name) && (name === "Agents" || host.can("agents.create"))}
+      >
         <Button
           label={uiText("new")}
           size={actionSize()}
@@ -169,11 +172,7 @@ export function Settings(
               >
                 <LeaderSettings phone={phone()} />
               </If>
-              <If
-                when={
-                  current() === "Agents" && !host.can("agents.resolveRuntime")
-                }
-              >
+              <If when={roster(current())}>
                 <If
                   when={people().length}
                   else={
@@ -191,14 +190,20 @@ export function Settings(
                       }}
                       empty={{
                         title: uiText("settingsNoAgents"),
-                        description: uiText("settingsNoAgentsHint"),
-                        actions: [
-                          {
-                            label: uiText("newAgent"),
-                            icon: "plus",
-                            onPress: () => agent.set("new"),
-                          },
-                        ],
+                        description:
+                          current() === "Custom agents"
+                            ? undefined
+                            : uiText("settingsNoAgentsHint"),
+                        actions:
+                          current() === "Custom agents"
+                            ? []
+                            : [
+                                {
+                                  label: uiText("newAgent"),
+                                  icon: "plus",
+                                  onPress: () => agent.set("new"),
+                                },
+                              ],
                       }}
                     />
                   }
@@ -312,8 +317,13 @@ export function Settings(
       <If when={agent()}>
         {(value) => (
           <AgentEditor
+            mode="named"
             id={value() === "new" ? undefined : value()}
-            machineId={value() === "new" ? scope.selected()?.id : undefined}
+            machineId={
+              value() === "new" && scope.includes("Agents")
+                ? scope.selected()?.id
+                : undefined
+            }
             onCreated={(made) => {
               if (scope.selected())
                 scope.select(made.machineId ?? host.primaryId());
@@ -326,11 +336,13 @@ export function Settings(
               section.set("Runtimes");
             }}
             onTemplates={
-              props.onTemplates &&
-              (() => {
-                agent.set(undefined);
-                props.onTemplates?.();
-              })
+              host.can("agents.resolveRuntime")
+                ? undefined
+                : props.onTemplates &&
+                  (() => {
+                    agent.set(undefined);
+                    props.onTemplates?.();
+                  })
             }
           />
         )}

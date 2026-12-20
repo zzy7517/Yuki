@@ -4,15 +4,21 @@
 
 ## 一个 Leader，按任务启动 Worker
 
-主机提供 `agents.resolveRuntime` 时，设置里的 **Leader** 页面管理默认运行配置和自定义提示词。首页、项目入口和任务聊天都能从输入框选择运行配置。先选机器，再选运行时、模型和思考等级。项目和任务会把机器固定在项目所在的位置。
+设置里的 **Leader** 页面管理首页默认选择和通用提示词。旁边的 **自定义智能体** 列出普通智能体，包括以前创建的记录。可新建、编辑，机器在创建时确定，保存后可改头像。删除需要确认，[主机](../apps/host/src/agents.ts)拒绝删除仍有关联的智能体，包括已归档聊天、历史参与者、会话、任务和草稿。删除请求不会停止执行中的工作。
 
+首页、项目和任务使用[同一选择器](../apps/client/src/pages/settings/agents/runtime.tsx)。可以搜索和就地新建，也可以直接选择运行方式、模型和思考等级。项目和任务固定在项目机器。选择自定义智能体使用其 ID 和专属提示词。同一机器、运行时、模型下的不同智能体各自独立。
+
+- 项目主聊天区分「更换项目 Leader」和「仅切换回复者」。前者修改项目默认值，后者只影响当前聊天。任务里的选择只指定 Worker。
+- 临时模型只在当前聊天或任务生效。首发随草稿和预期回复者提交，已有单聊通过 `conversations.setModelOverride` 校验接收者和空闲状态。换人后清除，传 `null` 恢复预设。启动参数验证见 [Leader 与 Worker 集成测试](../apps/host/test/leader-roles.test.ts)。
 - 首页 Leader 有独立聊天。提示词保存在主机的 `leader.instructions` 中，首页和项目 Leader 在普通对话轮次中读取它。更换配置不会改变记忆范围。任务单独接收要求，见[任务](subsystems/tasks.md)。
 - 项目默认跟随首页。要固定配置，在项目聊天或项目设置里应用一次配置即可，即使选的和首页一样。选择「跟随 Leader」恢复继承。配置在首条消息前就能保存，聊天仍然等到发消息时创建。
 - 首页可以从自己的机器协调 SSH 上的项目。跨机器时，派活要明确指定目标机器的运行时，或者先给该项目设置本机可用的配置。断线不会回退到本机。
 - [运行配置解析](../apps/host/src/runtime-bindings.ts)用机器、运行时、模型和思考等级复用内部记录。同一个记录可以用于多个任务，每个任务都有独立会话。新记录没有私人提示词。历史记录和明确点名的旧任务仍保留原来的 ID，旧客户端也能按原协议读取。运行配置不能通过旧接口改写或删除。
-- `projects.setRuntime` 检查调用者看到的上一个配置，拒绝过期操作。切换时保留项目主聊天的 ID 和历史。旧的独立会话退役，新会话在下一次对话时读入交接记录。共享会话可继续服务旧话题。项目主聊天仍在回复时，等回复结束再切换。已有任务沿用创建时的配置。
+- `projects.setRuntime` 检查调用者看到的上一个配置，拒绝过期操作。切换时保留项目主聊天的 ID 和历史。跟随首页切换到已有项目单聊的具名智能体时，沿用它原来的单聊，两个聊天的历史各自保留。旧的独立会话退役，新会话在下一次对话时读入交接记录。共享会话可继续服务旧话题。项目主聊天仍在回复时，等回复结束再切换。已有任务沿用创建时的配置。
 
-下文的选人流程适用于没有提供运行配置接口的旧主机。历史话题和非主聊天继续遵循原来的路由。
+没有提供运行配置接口的旧主机沿用原选人流程。历史话题和非主聊天继续遵循原来的路由。
+
+客户端用模拟主机数据截取了[桌面设置列表](design/custom-agents/settings1320light.png)、[桌面选择器](design/custom-agents/picker1320light.png)、[手机设置列表](design/custom-agents/settings390dark.png)和[手机选择器](design/custom-agents/picker390dark.png)。
 
 ## 项目单聊（迁移 0039）
 
@@ -266,6 +272,7 @@ occupied:   () => { projectId: string; agentId: string; conversationId: string; 
 | `global_leader_required`   | 首页无法自动选择智能体                                             | —                                                                  | 选择或创建全局 Leader                                  |
 | `global_leader_chat`       | 归档 Leader 会话、用 `setSteward` 替换或删除其智能体               | `conversationId`                                                   | 「先在设置里更换或取消 Leader」                        |
 | `not_a_free_chat`          | `setGlobalLeader` 指向的不是「有一位智能体的自由聊天」             | `conversationId`                                                   | 「请选一条自由聊天」                                   |
+| `agent_in_use`             | 删除的智能体仍与设置、聊天、会话或任务关联                         | 无                                                                 | 「智能体仍在使用中，设置和历史记录已保留。」           |
 | `agent_is_leader`          | 删除的智能体还是某些项目的 Leader                                  | `projects`（逗号分隔）                                             | 「先给这些项目改派 Leader」                            |
 | `shared_context`           | 对共享上下文的项目聊天做编辑重跑（`rewind`）                       | —                                                                  | 不给入口；提示「发一条新消息说明要改什么」             |
 | `shared_context_confirm`   | `resetContext` 没带 `scope: "project"`                             | `conversations`                                                    | 弹确认框，列出会受影响的全部话题                       |
@@ -702,7 +709,7 @@ These are counts. An open task is not one that needs the person: the inbox's row
 | 主聊天建出来那一刻的通知发在写事务里，事务回滚之后客户端却已经被告知                                                                 | `#onCreated` 挪到事务之后                                                                                                  | （没有单独的用例：评审是读代码找到的，没有能触发的路径）                                                                                                                                                         |
 | 回答请求的那一轮不写回复行，它问别人的次数没人计                                                                                     | 按 `from_reply_id` 计：回答的那一轮按它回答的那条请求计                                                                    | collaboration：counts what a turn that answers asks against that turn, as any other: five times, and no more                                                                                                     |
 | 评审之后写用例时自己发现的：回复被接受之后、一轮开始之前出的错，回复结成了失败，客户端却没被告知                                     | 结成失败之后通知客户端                                                                                                     | review「a reply whose turn cannot be set up」：is ended as failed at once, and holds the agent nowhere                                                                                                           |
-| 评审之后自己加的：回答请求的时候不能改这位智能体的运行方式、模型或说明，但可以删（删会先停掉它）                                     | `Agents.#replies()` 把排队中和处理中的请求也算「在忙」                                                                     | review：is not changed while it answers a request, and taking it away ends the answer and tells the one who asked                                                                                                |
+| 评审之后自己加的：回答请求的时候不能改这位智能体的运行方式、模型或说明，也不能删除它                                                 | `Agents.#replies()` 把排队中和处理中的请求也算「在忙」                                                                     | review：is not changed or deleted while it answers a request                                                                                                                                                     |
 
 **评审找到、没有改的**（都记在 ADR-0004 的已知限制里）：
 

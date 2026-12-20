@@ -157,6 +157,7 @@ export class TaskProposals {
       title: data.title,
       description: data.description,
       assignee: data.assignee ?? agentId,
+      modelOverride: data.modelOverride,
       ...(data.dependsOn === undefined || data.dependsOn.length === 0
         ? {}
         : {

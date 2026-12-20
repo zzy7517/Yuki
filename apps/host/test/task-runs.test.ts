@@ -3536,15 +3536,12 @@ describe("stopping", () => {
     }
   });
 
-  it("fails the runs of an agent that is deleted, saying why, and writes no report of theirs", async () => {
+  it("protects the running executor and still accepts its report after a refused deletion", async () => {
     const stopped = latch();
     const said: { text: string; refused: boolean }[] = [];
     const ada = model(async (turn, tools) => {
       turn.say("Working.");
       await stopped.wait;
-      // The agent is deleted under the run: the turn goes on for a moment, and the model gets a
-      // report in. It is not written: not on the task, and not in the conversation, for an agent
-      // that is no longer there.
       said.push(
         await served(tools).call("finish_task", { summary: "Done, honestly." }),
       );
@@ -3563,32 +3560,19 @@ describe("stopping", () => {
         projectId: conversation.projectId,
         agentId: null,
       });
-      // The runs end at once; the agent goes once its turn has.
-      const deleting = world.call("agents", "delete", { agentId: agent.id });
-      expect(await runIs(world, made.id, "failed")).toMatchObject({
-        id: run.id,
-        error: "The agent was deleted.",
-      });
-      expect(logOf(world, made.id)).toContainEqual(
-        expect.objectContaining({
-          kind: "run_failed",
-          runId: run.id,
-          body: "The agent was deleted.",
-        }),
+      await refused(
+        world.call("agents", "delete", { agentId: agent.id }),
+        "agent_in_use",
       );
+      expect((await runIs(world, made.id, "running")).id).toBe(run.id);
       stopped.open();
-      await deleting;
-      // The run ended with the agent, before the model's report came in: there is nothing to report to.
-      expect(said).toEqual([
-        {
-          text: "no run of this task is going, so there is nothing to report to",
-          refused: true,
-        },
-      ]);
-      expect(
-        logOf(world, made.id).filter((entry) => entry.kind === "comment"),
-      ).toEqual([]);
-      expect(world.timeline(conversation.id)).toEqual([]);
+      expect((await runIs(world, made.id, "completed")).id).toBe(run.id);
+      await until(() => said.length === 1, "report acknowledged");
+      expect(said[0]?.refused).toBe(false);
+      await refused(
+        world.call("agents", "delete", { agentId: agent.id }),
+        "agent_in_use",
+      );
     } finally {
       stopped.open();
       await world.stop();
@@ -4212,6 +4196,12 @@ describe("the host's tools", () => {
       runtimes: [claude(ada.turn)],
     });
     try {
+      // The Worker does not hand the child to the Leader unless asked.
+      const leader = await world.agent("Lead");
+      await world.call("projects", "setLeader", {
+        projectId: project.id,
+        agentId: leader.id,
+      });
       const { tasks } = await world.call<TaskResults["create"]>(
         "tasks",
         "create",
@@ -4240,6 +4230,7 @@ describe("the host's tools", () => {
       );
       expect(task).toMatchObject({
         parentId: parent.id,
+        assigneeAgentId: agent.id,
         projectId: project.id,
         status: "backlog",
       });
