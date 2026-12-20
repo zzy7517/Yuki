@@ -37,6 +37,7 @@ import { Disclosure } from "../ui";
 import { projectsOf } from "../services/bindings";
 import {
   hasLeader,
+  leaderOf,
   mainChatIdOf,
   mainChatOf,
   pendingMainChat,
@@ -61,6 +62,7 @@ import {
   ProjectHeading,
 } from "./project-folder";
 import { ProjectWork } from "./project-work";
+import { openComposerDraft } from "../pages/chat/composer-draft";
 import { projectLeaderCaption } from "./project-leader-caption";
 import { GlobalLeaderRow } from "./global-leader-row";
 import { GroupRow } from "./chat-list-rows";
@@ -439,10 +441,51 @@ export function ChatList(
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
   });
+  /**
+   * The drafts of the main chats that have no chat yet, by project, kept open while their project
+   * awaits one: the choice made for such a chat is kept with its draft, where its composer reads
+   * it. A row reads it from here, so that it follows the draft as a composer does.
+   */
+  const drafts = signal<
+    ReadonlyMap<string, ReturnType<typeof openComposerDraft>>
+  >(new Map());
+  effect(() => {
+    const origin = host.address()?.origin;
+    const next = new Map<string, ReturnType<typeof openComposerDraft>>();
+    // Kept only where a main chat may pick who answers it, as its composer offers.
+    if (
+      origin &&
+      direct() &&
+      host.can("conversations.switchProjectAgent") &&
+      host.can("conversations.sendProjectMain")
+    )
+      for (const project of quiet())
+        if (awaiting(project) && project.leaderAgentId)
+          next.set(
+            project.id,
+            openComposerDraft(origin, pendingMainChat(project.id)),
+          );
+    drafts.set(next);
+  });
+  /**
+   * Who answers the project's main chat, as the composer of it says: the project's Leader, or
+   * another executor picked for the chat (ADR-0009). The row says of the chat what the composer
+   * says, so that the two do not disagree.
+   */
+  const answering = (project: ProjectView): string | null | undefined => {
+    const leader = project.leaderAgentId;
+    // An older host answers a project's chats with its Leader, as the page of the chat does.
+    if (!direct()) return leader;
+    const chat = mainChatOf(project, host.conversations());
+    if (chat) return leaderOf(chat) ?? leader;
+    return drafts().get(project.id)?.value().pendingAgentId ?? leader;
+  };
   const projectLeader = (project: ProjectView) =>
     projectLeaderCaption(
       project,
-      project.leaderAgentId ? host.agent(project.leaderAgentId) : undefined,
+      project.leaderAgentId
+        ? host.agent(answering(project) ?? undefined)
+        : undefined,
     );
   const phoneProject = (project: ProjectView, chat?: ConversationSummary) => {
     if (chat && !mainChatOf(project, [chat])) return { topicOf: project.name };
