@@ -2,7 +2,8 @@
  * The update page's answer (`upgrade.check`) against a real git: a checkout that is behind its
  * upstream, ahead of it, clean, with changes, on a detached HEAD, with no upstream, with an
  * upstream that cannot be reached, and no working tree at all. And what `/version` and
- * `/upgrade/status` say.
+ * `/upgrade/status` say; and whether an update is under way by the status file, which another is
+ * not started over — said by it, or not to be read from it.
  *
  * The upstream is a bare repository in a directory of the test's (the "remote"), and the
  * checkout a clone of it: what a person has, in little. The supervisor is a stand-in: an HTTP
@@ -25,6 +26,7 @@ import type {
   SshFailure,
   SshProgram,
   UpgradeCheckView,
+  UpgradeState,
   UpgradeStatusView,
 } from "@eta/client-contracts";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -38,7 +40,13 @@ import {
   gitRunner,
   sshOfFetch,
 } from "../src/upgrade/git";
-import { upgradeStatusPath, writeUpgradeStatus } from "../src/upgrade/status";
+import {
+  readStoredUpgradeStatus,
+  upgradeStatusPath,
+  upgradeUnderWay,
+  writeUpgradeStatus,
+  type StoredUpgradeStatus,
+} from "../src/upgrade/status";
 
 /** What an address answers as JSON. */
 async function readJson(url: string): Promise<Record<string, unknown>> {
@@ -477,6 +485,86 @@ describe("the upgrade on the port", () => {
       await host.stop();
       rmSync(dataDir, { recursive: true, force: true });
       rmSync(plain, { recursive: true, force: true });
+    }
+  });
+
+  it("a status file that is there and cannot be read may be an update under way: not started over, and said so", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "yuki-upgrade-data-"));
+    // As a host that died writing it can leave it: not a status, and not nothing either. While
+    // the supervisor restarts a host it is the only word on whether an update is going on.
+    writeFileSync(upgradeStatusPath(dataDir), "{not json");
+    const plain = mkdtempSync(join(tmpdir(), "yuki-upgrade-plain-"));
+    const host = await startHost({
+      dataDir,
+      port: 0,
+      warn: () => undefined,
+      upgrade: { root: plain },
+    });
+    try {
+      // The page has nothing to wait for (as above); the guard is not passed for all that.
+      const client = connect(`${host.url.replace(/^http/, "ws")}/ws`);
+      await client.greeted;
+      await expect(
+        client.wire.call("upgrade", "start", { force: true }),
+      ).rejects.toMatchObject({
+        problem: { code: "upgrade_running" },
+        message: expect.stringContaining("cannot be read"),
+      });
+      client.close();
+    } finally {
+      await host.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(plain, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("whether an update is under way, by the status file", () => {
+  /** A data directory of the test's, taken away after the test. */
+  const dataDir = (): string => {
+    const dir = mkdtempSync(join(tmpdir(), "yuki-upgrade-data-"));
+    dirs.push(dir);
+    return dir;
+  };
+  /** A status as the supervisor writes it, by how it stands and who is doing it. */
+  const status = (state: UpgradeState, pid: number): StoredUpgradeStatus => ({
+    id: "u3",
+    state,
+    phase: "building",
+    from: "a".repeat(40),
+    startedAt: Date.now(),
+    log: [],
+    owner: "supervisor",
+    pid,
+  });
+
+  it("it is while the process named lives; with no file, one that ended, or a process that is gone, it is not", () => {
+    const dir = dataDir();
+    expect(upgradeUnderWay(dir)).toBe("no");
+    writeUpgradeStatus(dir, status("running", process.pid));
+    expect(upgradeUnderWay(dir)).toBe("yes");
+    writeUpgradeStatus(dir, status("failed", process.pid));
+    expect(upgradeUnderWay(dir)).toBe("no");
+    // No process 999_999_999 is.
+    writeUpgradeStatus(dir, status("running", 999_999_999));
+    expect(upgradeUnderWay(dir)).toBe("no");
+  });
+
+  it("a file that is there and cannot be read as a status may be one: unknown, never that none is", () => {
+    // Cut short, as one being written when the disk filled or the host died is; empty, as a crash
+    // can leave it; read, and not a status; and a directory where the file should be.
+    const cut = dataDir();
+    writeFileSync(upgradeStatusPath(cut), '{"id":"u3","state":"run');
+    const empty = dataDir();
+    writeFileSync(upgradeStatusPath(empty), "");
+    const other = dataDir();
+    writeFileSync(upgradeStatusPath(other), "{}");
+    const folder = dataDir();
+    mkdirSync(upgradeStatusPath(folder));
+    for (const dir of [cut, empty, other, folder]) {
+      expect(upgradeUnderWay(dir), dir).toBe("unknown");
+      // Nothing to show of it either: the page is not told of an update that may not be.
+      expect(readStoredUpgradeStatus(dir), dir).toBeUndefined();
     }
   });
 });

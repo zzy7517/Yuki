@@ -47,17 +47,44 @@ export function writeUpgradeStatus(
   renameSync(part, path);
 }
 
+/** Why nothing was read of the status file: there is none, or there is one and it cannot be read as a status. */
+export type NoStatus = "absent" | "unknown";
+
+/** Whether an error of reading is that there is no file there, and nothing else that went wrong. */
+const noFile = (error: unknown): boolean =>
+  typeof error === "object" &&
+  error !== null &&
+  "code" in error &&
+  error.code === "ENOENT";
+
+/**
+ * The status file as it stands: the status, or why none was read. One that is there and cannot be
+ * read, or that is not a status once read, is `unknown`: whether an update is under way cannot be
+ * said of it, and that is not the same as none being under way.
+ */
+export function readStatusFile(
+  dataDir: string,
+): StoredUpgradeStatus | NoStatus {
+  let text: string;
+  try {
+    text = readFileSync(upgradeStatusPath(dataDir), "utf8");
+  } catch (error) {
+    return noFile(error) ? "absent" : "unknown";
+  }
+  try {
+    const status = JSON.parse(text) as StoredUpgradeStatus;
+    return typeof status.id === "string" ? status : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+/** The status file as it is on disk: undefined when there is none, and when none could be read of it. */
 export function readStoredUpgradeStatus(
   dataDir: string,
 ): StoredUpgradeStatus | undefined {
-  try {
-    const status = JSON.parse(
-      readFileSync(upgradeStatusPath(dataDir), "utf8"),
-    ) as StoredUpgradeStatus;
-    return typeof status.id === "string" ? status : undefined;
-  } catch {
-    return undefined;
-  }
+  const read = readStatusFile(dataDir);
+  return typeof read === "string" ? undefined : read;
 }
 
 function alive(pid: number): boolean {
@@ -92,16 +119,25 @@ export function readUpgradeStatus(
   };
 }
 
-/** Whether an upgrade is under way, by the status file: one is writing it, and lives. */
-export function upgradeUnderWay(dataDir: string): boolean {
-  const stored = readStoredUpgradeStatus(dataDir);
-  return (
-    stored !== undefined &&
-    stored.state === "running" &&
-    typeof stored.pid === "number" &&
-    stored.pid !== 0 &&
-    alive(stored.pid)
-  );
+/** What the status file says of an update being under way: it is, it is not, or it may be (`unknown`: the file is there and cannot be read). */
+export type UnderWay = "yes" | "no" | "unknown";
+
+/**
+ * Whether an upgrade is under way, by the status file: one is writing it, and lives. A file that
+ * is there and cannot be read says nothing either way, and is `unknown`: starting an update is
+ * refused on it as on one under way, for another started over an update that may be going on is
+ * the costlier mistake.
+ */
+export function upgradeUnderWay(dataDir: string): UnderWay {
+  const read = readStatusFile(dataDir);
+  if (read === "unknown") return "unknown";
+  if (read === "absent") return "no";
+  return read.state === "running" &&
+    typeof read.pid === "number" &&
+    read.pid !== 0 &&
+    alive(read.pid)
+    ? "yes"
+    : "no";
 }
 
 /**

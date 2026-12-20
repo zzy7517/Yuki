@@ -220,6 +220,10 @@ class UpgradeFailure extends Error {}
 const NO_SUPERVISOR =
   'this host was not started by its supervisor ("pnpm start"), so nothing would restart it: start it that way to update from here';
 
+/** Said when an update is not started because the status file cannot say whether one is under way. */
+const STATUS_UNREADABLE =
+  "whether an update is under way cannot be read from this host's status file (upgrade-status.json in its data directory), so another is not started: if no update is going on, take that file away and check again";
+
 const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
   new Promise<void>((resolve, reject) => {
     const stop = (): void => {
@@ -435,12 +439,13 @@ export class Upgrader {
   }
 
   /**
-   * Starts an update: refused while one is under way, when the checkout cannot be updated from
-   * here, or when there is nothing to bring. Resolves as soon as the status file says `running`.
+   * Starts an update: refused while one may be under way (this host's own, one the status file
+   * tells of, or one it cannot tell of, its file not being readable), when the checkout cannot be
+   * updated from here, or when there is nothing to bring. Resolves as soon as the status file says
+   * `running`.
    */
   async start(force: boolean, release?: string): Promise<{ id: string }> {
-    if (this.#run !== undefined || upgradeUnderWay(this.#options.dataDir))
-      throw new Refusal("upgrade_running", "an update is already under way");
+    this.#refuseUnderWay();
     const view = await this.check();
     if (view.error !== null)
       throw new Refusal("upgrade_check_failed", view.error);
@@ -464,8 +469,7 @@ export class Upgrader {
         "upgrade_blocked",
         "The release does not match the upstream tip.",
       );
-    if (this.#run !== undefined || upgradeUnderWay(this.#options.dataDir))
-      throw new Refusal("upgrade_running", "an update is already under way");
+    this.#refuseUnderWay();
     const run: Run = {
       id: randomUUID(),
       from: view.commit,
@@ -486,6 +490,21 @@ export class Upgrader {
   /** When no update is under way: the one started last has ended. */
   async idle(): Promise<void> {
     await this.#run?.done;
+  }
+
+  /**
+   * The guard of `start`: nothing is started over an update under way, this host's own or one the
+   * status file tells of — and none over a file that cannot say (`upgradeUnderWay`), which is
+   * refused in a sentence of its own.
+   */
+  #refuseUnderWay(): void {
+    const way =
+      this.#run === undefined ? upgradeUnderWay(this.#options.dataDir) : "yes";
+    if (way === "no") return;
+    throw new Refusal(
+      "upgrade_running",
+      way === "unknown" ? STATUS_UNREADABLE : "an update is already under way",
+    );
   }
 
   /**
