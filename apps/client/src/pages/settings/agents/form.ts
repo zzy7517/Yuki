@@ -30,6 +30,12 @@ export interface AgentEditorProps {
   initialRuntime?: AgentRuntime | undefined;
   fixedMachine?: boolean;
   memory?: boolean;
+  /**
+   * The configuration is to be a Leader's: a runtime that cannot be one (the host's `canLead`:
+   * no Leader session can be opened confined to the host's tools on it) is left out here, its
+   * row saying why. Nothing else of the form changes.
+   */
+  leader?: boolean;
   onFollow?: (() => void) | undefined;
   phone: boolean;
   tablet?: boolean;
@@ -135,8 +141,9 @@ export function createAgentForm(props: AgentEditorProps) {
     !saved?.runtimeOnly &&
     (runtimeOnly
       ? !runtimeReasonOf(runtime()) &&
-        (!props.memory || runtime() === "claude" || runtime() === "codex")
-      : !!name().trim()) &&
+        (!props.memory || runtime() === "claude" || runtime() === "codex") &&
+        canLeadHere(runtime())
+      : !!name().trim() && canLeadHere(runtime())) &&
     machineId() !== null;
   follow(() => "machines");
   // An SSH host's machine is a choice whenever the host keeps connections (the third phase's
@@ -211,10 +218,18 @@ export function createAgentForm(props: AgentEditorProps) {
     return "failed";
   };
   /**
+   * Whether the runtime on screen can be a Leader's, for a form that configures one. False
+   * only where the host said so of the machine's row; a runtime not answered yet, and a host
+   * that says nothing of it, are not read as a refusal.
+   */
+  const canLeadHere = (id: AgentRuntime) =>
+    !props.leader || slots()[id]?.info?.canLead !== false;
+  /**
    * Every runtime to offer, the ones that can run here first and the rest after them: a runtime
-   * that cannot run stays in the list (the agent's own one is still readable there) but last.
-   * What the machine has by an id this page cannot draw (an SSH machine's own names) is left
-   * out, as the contract says; the agent's own runtime stays whatever its id.
+   * that cannot run stays in the list (the agent's own one is still readable there) but last,
+   * as one that cannot be a Leader does in a Leader's form. What the machine has by an id this
+   * page cannot draw (an SSH machine's own names) is left out, as the contract says; the
+   * agent's own runtime stays whatever its id.
    */
   const runtimeList = () => {
     const all = [
@@ -228,9 +243,11 @@ export function createAgentForm(props: AgentEditorProps) {
     ];
     if (props.memory)
       return all.filter((id) => id === "claude" || id === "codex");
+    const leftOut = (id: AgentRuntime) =>
+      !!runtimeReasonOf(id) || !canLeadHere(id);
     return [
-      ...all.filter((id) => !runtimeReasonOf(id)),
-      ...all.filter((id) => runtimeReasonOf(id)),
+      ...all.filter((id) => !leftOut(id)),
+      ...all.filter((id) => leftOut(id)),
     ];
   };
   /** The SSH host the agent is to run on, by name; undefined for this computer. */
@@ -381,11 +398,13 @@ export function createAgentForm(props: AgentEditorProps) {
   // Start with the first known runtime. Only move an automatic choice when the
   // machine has said another runtime can run.
   let automatic = creating && !initial && !props.initialRuntime;
+  // A Leader's form passes over what cannot be one as it does over what cannot run.
   effect(() => {
-    if (!automatic || !runtimeReasonOf(runtime())) return;
+    if (!automatic || (!runtimeReasonOf(runtime()) && canLeadHere(runtime())))
+      return;
     const first = runtimeList().find((id) => {
       const info = slots()[id]?.info;
-      return info !== undefined && !runtimeReason(info);
+      return info !== undefined && !runtimeReason(info) && canLeadHere(info.id);
     });
     if (first) setRuntime(first);
   });
@@ -536,6 +555,7 @@ export function createAgentForm(props: AgentEditorProps) {
     runtimeList,
     runtimeLabel,
     runtimeReasonOf,
+    canLeadHere,
     sshMachineName,
     nothingToRunOn,
     selectedRuntime,

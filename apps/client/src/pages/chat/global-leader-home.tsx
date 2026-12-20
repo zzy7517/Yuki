@@ -1,5 +1,9 @@
 import { RuntimeButton } from "../settings/agents/runtime";
-import type { ConversationInfo, GlobalLeaderView } from "@eta/client-contracts";
+import type {
+  AgentView,
+  ConversationInfo,
+  GlobalLeaderView,
+} from "@eta/client-contracts";
 import { showToast } from "../../components/toast";
 import type { ViewRef } from "nsh";
 import type { Layout } from "../../components";
@@ -17,8 +21,10 @@ import { control, icon, space } from "../../components/tokens";
 import { localizedText, uiText, useText } from "../../i18n";
 import { RailButton } from "../../navigation/rail-controls";
 import { useHost } from "../../services/host";
-import { refusalCode } from "../../services/leader-refusal";
+import { unsupportedLeader } from "../../services/leader";
+import { leaderRefusal } from "../../services/leader-refusal";
 import { problemText } from "../../services/problem-text";
+import { WarningLine } from "../../ui";
 
 /** The host decides whether it can pick a local Leader. The conversations subscription
  * opens the resulting chat only while this page is still selected, even on another device. */
@@ -34,6 +40,12 @@ export function GlobalLeaderHome(props: {
   const c = colors();
   const busy = signal(false);
   const failure = signal("");
+  /**
+   * The agent the host passed over on first setup, as one that cannot be a Leader: its runtime
+   * takes no restriction. Said here, under what the page already offers to choose or make one;
+   * nothing is chosen in its place.
+   */
+  const passedOver = signal<AgentView | undefined>(undefined);
   const runtime = () => host.can("agents.resolveRuntime");
   const choose = signal(false);
   const ready = () =>
@@ -48,9 +60,16 @@ export function GlobalLeaderHome(props: {
         "ensureGlobalLeader",
         agentId ? { agentId } : {},
       );
+      passedOver.set(undefined);
     } catch (problem) {
-      if (refusalCode(problem) !== "global_leader_required")
-        failure.set(problemText(problem, host.names));
+      const refused = leaderRefusal(problem);
+      if (refused?.code === "global_leader_required")
+        passedOver.set(
+          refused.agentId === undefined
+            ? undefined
+            : host.agent(refused.agentId),
+        );
+      else failure.set(problemText(problem, host.names));
       choose.set(true);
     } finally {
       busy.set(false);
@@ -111,6 +130,14 @@ export function GlobalLeaderHome(props: {
             <If when={failure()}>
               <Label tone="red">{failure()}</Label>
             </If>
+            <If when={passedOver()}>
+              {(one) => (
+                <WarningLine
+                  outline
+                  text={uiText("leaderPassedOver", { name: one().name })}
+                />
+              )}
+            </If>
             <If when={runtime()}>
               <RuntimeButton
                 purpose="leader"
@@ -167,15 +194,29 @@ export function canSetLeader(
   );
 }
 
+/**
+ * Make this free chat the global entry: its own agent would be the Leader. One the host says
+ * cannot be (the host's `canLead`) is not offered, the reason said under the button, and nothing
+ * is chosen for the person.
+ */
 export function SetLeaderButton(props: {
   info?: ConversationInfo;
   phone?: boolean;
 }) {
   const host = useHost();
   const busy = signal(false);
+  // The agent the entry would have is the one this chat is with (its steward, as the host reads it).
+  const noLeader = () =>
+    unsupportedLeader(host.agent(props.info?.stewardId ?? undefined));
   function set() {
     const conversationId = props.info?.id;
-    if (!conversationId || busy() || !canSetLeader(host, props.info)) return;
+    if (
+      !conversationId ||
+      busy() ||
+      noLeader() ||
+      !canSetLeader(host, props.info)
+    )
+      return;
     busy.set(true);
     void host
       .call("conversations", "setGlobalLeader", { conversationId })
@@ -193,6 +234,7 @@ export function SetLeaderButton(props: {
       style={{
         paddingHorizontal: props.phone ? space[16] : space[12],
         paddingVertical: space[8],
+        gap: space[4],
       }}
     >
       <Button
@@ -201,9 +243,19 @@ export function SetLeaderButton(props: {
         labelTone="muted"
         size={props.phone ? control.touch : control.sm}
         busy={busy()}
-        disabled={!host.conversation(props.info?.id)}
+        disabled={
+          !host.conversation(props.info?.id) || noLeader() !== undefined
+        }
         onPress={set}
       />
+      <If when={noLeader()}>
+        {(one) => (
+          <WarningLine
+            outline
+            text={uiText("leaderUnsupportedDoor", { name: one().name })}
+          />
+        )}
+      </If>
     </View>
   );
 }

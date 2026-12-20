@@ -4,6 +4,8 @@ import { Button, Field, grow, Label, SmoothScroll } from "../../components";
 import { space } from "../../components/tokens";
 import { localizedText, uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
+import { unsupportedLeader } from "../../services/leader";
+import { WarningLine } from "../../ui";
 import { RuntimeButton } from "./agents/runtime";
 
 const instructionsHeight = 160;
@@ -59,6 +61,14 @@ export function LeaderSettings(props: { phone: boolean }) {
             }
             onSelect={(id) => void change(id)}
           />
+          <If when={unsupportedLeader(host.agent(leader()?.agentId))}>
+            {(one) => (
+              <WarningLine
+                outline
+                text={uiText("leaderUnsupportedChosen", { name: one().name })}
+              />
+            )}
+          </If>
         </View>
         <Label tone="muted" variant="small">
           {localizedText(

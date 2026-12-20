@@ -32,6 +32,6 @@ export { nativeUsage, type NativeUsage } from "./native-usage";
 export { dictate, validRecording } from "./dictation";
 
 export { RuntimeAdmin, adminRequest } from "./admin";
-export { isLeaderLaunch, leaderOptions } from "./leader";
+export { isLeaderLaunch, leaderOptions, leaderRefusal } from "./leader";
 export { magpieCards, type MagpieCards } from "./magpie-usage";
 export { SessionWork } from "./session-work";

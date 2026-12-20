@@ -53,7 +53,11 @@ import { toastAddedMany, useAddProject } from "./added";
 import { LeaderField, leaderFieldHeight } from "./leader-field";
 import { singleLeader } from "../../../services/project-chats";
 import { hasLeader } from "../../../services/conversation-kind";
-import { rememberLeader, useProjectLeader } from "../../../services/leader";
+import {
+  leaderChosen,
+  rememberLeader,
+  useProjectLeader,
+} from "../../../services/leader";
 import { CloneStep } from "./clone-step";
 import { CreateStep } from "./create-step";
 import { FolderBrowser } from "./folder-browser";
@@ -214,7 +218,7 @@ export function AddProjectDialog(props: {
   const leader = useProjectLeader(() => (remote() ? machineId() : undefined));
   const leaderAgentId = () => (withLeader() ? leader.chosen() : undefined);
   /** Whether a project can be made now: a Leader is picked, where the host has them. */
-  const leaderReady = () => !withLeader() || !!leader.chosen();
+  const leaderReady = () => !withLeader() || leaderChosen(leader);
   const leaderField = () =>
     withLeader() ? (
       <LeaderField

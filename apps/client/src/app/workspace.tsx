@@ -337,6 +337,8 @@ export function Workspace(props: {
     | {
         machineId?: string;
         onCreated: (agent: AgentView) => void;
+        /** The agent is to be a Leader's: its form leaves out what cannot be one. */
+        leader: boolean;
       }
     | undefined
   >(undefined);
@@ -346,9 +348,10 @@ export function Workspace(props: {
   function createAgent(
     machineId: string | undefined,
     onCreated: (agent: AgentView) => void,
+    leader = false,
   ) {
     if (agentCreator()) return;
-    agentCreator.set({ machineId, onCreated });
+    agentCreator.set({ machineId, onCreated, leader });
   }
   const primaryMachineId = () =>
     host.list<MachineView>("machines").find((one) => one.kind === "primary")
@@ -840,9 +843,22 @@ export function Workspace(props: {
         });
       });
   };
-  /** The agent creator, for a project's chat whose machine has no agent to be its Leader. */
-  const createLeaderAgent = (machineId: string | undefined) =>
-    createAgent(machineId, (agent) =>
+  /**
+   * The agent creator, opened for a Leader: from the home, a project's settings, a new project's
+   * form, or a project's chat where there was nobody to choose one from. The agent it makes is
+   * seated as the Leader, or offered as one, so its form is a Leader's (what cannot be one is
+   * left out, saying why).
+   */
+  const createLeaderAgent = (
+    machineId: string | undefined,
+    onCreated: (agent: AgentView) => void,
+  ) => createAgent(machineId, onCreated, true);
+  /**
+   * An agent made from a project's chat (where there was nobody to choose a Leader from): it
+   * becomes that project's Leader, and the one the next project opens with.
+   */
+  const leaderFromChat = (machineId: string | undefined) =>
+    createLeaderAgent(machineId, (agent) =>
       makeLeader(
         projectChat() || host.conversation(conversation())?.projectId,
         agent,
@@ -1055,7 +1071,9 @@ export function Workspace(props: {
                 onExpandList={listHidden() ? toggleList : undefined}
                 attachExpandList={attachListToggle}
                 onCreateAgent={(choose) =>
-                  createAgent(primaryMachineId(), (agent) => choose(agent.id))
+                  createLeaderAgent(primaryMachineId(), (agent) =>
+                    choose(agent.id),
+                  )
                 }
               />
             </If>
@@ -1083,7 +1101,7 @@ export function Workspace(props: {
                 phoneStatus={inlineStatus() ? status : undefined}
                 onBack={phone() && page() === "chat" ? back : undefined}
                 onManageProject={toProjectSettings}
-                onCreateAgent={createLeaderAgent}
+                onCreateAgent={leaderFromChat}
               />
             )}
           </Each>
@@ -1102,7 +1120,7 @@ export function Workspace(props: {
                 onCreated={(made) => mainChatMade(projectId, made)}
                 onTask={openChatTask}
                 onManageProject={toProjectSettings}
-                onCreateAgent={createLeaderAgent}
+                onCreateAgent={leaderFromChat}
                 phoneStatus={inlineStatus() ? status : undefined}
                 onBack={phone() && page() === "chat" ? back : undefined}
                 onExpandList={listHidden() ? toggleList : undefined}
@@ -1314,7 +1332,7 @@ export function Workspace(props: {
                     onOpenContact={openContact}
                     onNewTopic={newTopic}
                     onCreateAgent={(machineId, made) =>
-                      createAgent(machineId, (agent) => {
+                      createLeaderAgent(machineId, (agent) => {
                         // An agent made where a new project had nobody to be its Leader: the
                         // form's picker lists it as soon as it exists, and remembers it. One made
                         // from a project's own settings is that project's Leader (`made`).
@@ -1503,6 +1521,7 @@ export function Workspace(props: {
                   phone={phone()}
                   tablet={props.layout === "tablet"}
                   machineId={pending().machineId}
+                  leader={pending().leader}
                   onClose={() => agentCreator.set(undefined)}
                   onCreated={(agent) => {
                     const goOn = agentCreator()?.onCreated;

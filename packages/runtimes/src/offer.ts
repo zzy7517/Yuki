@@ -23,6 +23,7 @@ import { createVibeRuntime } from "@botiverse/oar/community";
 import { AGENT_RUNTIMES, type AgentRuntimeInfo } from "@eta/client-contracts";
 import { vibeUsageReader } from "./vibe-account-usage";
 import { cursorRuntime } from "./cursor-cli";
+import { leaderRefusal } from "./leader";
 
 /** What a registry has to answer, as oar's own does: a test's scripted one, or a build's. */
 export interface Registry {
@@ -304,6 +305,10 @@ export async function rowOf(
     ...(installation.via === "executable" && installation.version !== undefined
       ? { version: installation.version }
       : {}),
+    // By what the runtime declares, so a page choosing a Leader leaves it out before anything
+    // opens; a CLI too old for an option is refused by the host when the session opens.
+    canLead:
+      leaderRefusal(runtime.id, runtime.refusedSessionOptions) === undefined,
     models: [],
   };
   if (runtime.listModels === undefined) return info;

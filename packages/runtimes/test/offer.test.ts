@@ -188,6 +188,7 @@ describe("what a process offers", () => {
       id: "claude",
       label: "claude",
       status: "available",
+      canLead: true,
       models: [],
     });
     clock += 1_000;
@@ -195,6 +196,48 @@ describe("what a process offers", () => {
     expect(asked).toBe(1);
     await host.rows(true);
     expect(asked).toBe(2);
+  });
+
+  // A page choosing a Leader leaves out what no Leader session can be opened on, before anything
+  // opens: the row says it from what the runtime declares, as the host's refusal does.
+  it("says of a row whether a session on it can be a Leader's", async () => {
+    const declaring = (
+      id: string,
+      refusedSessionOptions?: Record<string, string>,
+    ): Runtime =>
+      ({ ...runtime(id), refusedSessionOptions }) as unknown as Runtime;
+    const claude = declaring("claude");
+    const codex = declaring("codex");
+    const vibe = declaring("vibe", {
+      launchArgs: "vibe-acp takes no launch arguments",
+    });
+    const pi = declaring("pi");
+    const old = declaring("opencode", { disallowedTools: "no deny channel" });
+    const rows = offered({
+      registry: {
+        get: (id) =>
+          (
+            ({ claude, codex, vibe, pi, opencode: old }) as Record<
+              string,
+              Runtime
+            >
+          )[id],
+        list: () => [claude, codex, vibe, pi, old],
+      },
+    });
+    const said = new Map(
+      (await rows.rows()).map((row) => [row.id, row.canLead]),
+    );
+    expect(said.get("claude")).toBe(true);
+    expect(said.get("codex")).toBe(true);
+    // Mistral Vibe declares it takes nothing that would confine it to the host's tools.
+    expect(said.get("vibe")).toBe(false);
+    // A runtime that refuses nothing is still no Leader: only Claude Code and Codex open as one.
+    expect(said.get("pi")).toBe(false);
+    expect(said.get("opencode")).toBe(false);
+    // A row that cannot run says nothing of it: it cannot be picked as anything.
+    expect(said.get("grok")).toBeUndefined();
+    expect(said.has("grok")).toBe(true);
   });
 
   it("answers one runtime while another's listModels is still going", async () => {

@@ -1737,7 +1737,8 @@ export function registerProduct(deps: ProductDeps): Product {
   };
 
   /** Only on first setup: a stored null means the user deliberately cleared the entry.
-   * Never implicitly grant an SSH agent the cross-project view. */
+   * Never implicitly grant an SSH agent the cross-project view, nor seat one that cannot be a
+   * Leader (`ensureGlobalLeader` names it and asks): another is never picked in its place. */
   const initialGlobalLeader = (): AgentSnapshot | undefined => {
     // Anything kept under the key counts, a value that cannot be read included: it is not known
     // that nobody chose, so nobody is granted.
@@ -2206,10 +2207,18 @@ export function registerProduct(deps: ProductDeps): Product {
         const existing = globalLeader();
         if (existing) return { globalLeader: existing, created: false };
         const requested = args.optionalString("agentId");
+        const initial =
+          requested === undefined ? initialGlobalLeader() : undefined;
+        // First setup seats nobody on a runtime no Leader session can be confined on: the one
+        // it would have picked is named for the page to say why, and the person chooses.
+        if (initial !== undefined && !agents.canLead(initial))
+          throw new Refusal(
+            "global_leader_required",
+            `${initial.name} cannot be the global Leader. Choose an agent for the global Leader chat.`,
+            { agentId: initial.id },
+          );
         const agent =
-          requested === undefined
-            ? initialGlobalLeader()
-            : agents.require(requested);
+          requested === undefined ? initial : agents.require(requested);
         if (!agent || agent.systemRole !== null)
           throw new Refusal(
             "global_leader_required",

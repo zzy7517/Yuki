@@ -40,6 +40,13 @@ export interface AgentView {
   /** Legacy wire field. Machine runtimes take instructions instead. */
   persona: string;
   runtime: AgentRuntime;
+  /**
+   * Whether the agent can be a Leader: a Leader session on its runtime opens with every
+   * restriction the host requires, by what the runtime declares on the agent's machine. False for
+   * a runtime nothing confines to the host's tools (Mistral Vibe), which a Leader must never be
+   * opened on. A Worker needs none of this. Absent on an older host, and until a machine has said.
+   */
+  canLead?: boolean;
   /** `runtime:modelId` in the runtime's names, or null for its default. */
   model: string | null;
   thinkingLevel: ThinkingLevel | null;
@@ -666,6 +673,11 @@ export interface AgentRuntimeInfo {
   status: "available" | "unauthenticated" | "missing" | "error";
   version?: string;
   detail?: string;
+  /**
+   * Whether a session on it can be a Leader's, by what the runtime declares here: the same word
+   * as `AgentView.canLead`. Absent on an older host, and on a row that cannot run.
+   */
+  canLead?: boolean;
   models: AgentRuntimeModel[];
 }
 

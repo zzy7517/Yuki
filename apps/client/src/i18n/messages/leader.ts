@@ -54,6 +54,38 @@ export const leaderMessages = {
     "No agent on {{machine}} yet",
     "{{machine}} 上还没有智能体",
   ],
+  leaderNoneCapable: [
+    "No agent on {{machine}} can be a Leader yet",
+    "{{machine}} 上还没有能担任 Leader 的智能体",
+  ],
+  // A runtime the host cannot confine to its own tools (Mistral Vibe) is no Leader.
+  leaderCantLead: ["Cannot be a Leader", "不能担任 Leader"],
+  leaderCantLeadReason: [
+    "Cannot be a Leader: its tools cannot be limited",
+    "不能担任 Leader：无法限制它的工具",
+  ],
+  leaderUnsupportedTitle: [
+    "{{name}} cannot be a Leader",
+    "{{name}} 不能担任 Leader",
+  ],
+  leaderUnsupportedBody: [
+    "A Leader may only use the host's own tools, and {{runtime}} cannot be limited to them. Choose another Leader to talk here.",
+    "Leader 只能使用主机自己的工具，{{runtime}} 无法被限制到这个范围。换一位 Leader 后才能在这里对话。",
+  ],
+  leaderUnsupportedChosen: [
+    "{{name}} cannot be a Leader. Choose another",
+    "{{name}} 不能担任 Leader，请更换",
+  ],
+  // Under "Use this chat for Leader", for the agent the chat is with.
+  leaderUnsupportedDoor: [
+    "{{name}} cannot be a Leader: its tools cannot be limited",
+    "{{name}} 不能担任 Leader：无法限制它的工具",
+  ],
+  // First setup: the agent the host would have seated as the Leader, passed over.
+  leaderPassedOver: [
+    "{{name}} cannot be a Leader: its tools cannot be limited. Choose another agent, or make a new one.",
+    "{{name}} 不能担任 Leader：无法限制它的工具。请另选一位，或新建一位。",
+  ],
   leaderPickSearch: ["Search agents", "搜索智能体"],
   leaderNewAgent: ["New agent…", "新建智能体…"],
   leaderRequiredTitle: [

@@ -302,6 +302,14 @@ export async function startHost(options: HostOptions): Promise<Host> {
     primary,
     home: agentsHome,
     installed: (runtime) => runtimes.seats.has(runtime),
+    // What a runtime declares it refuses at open, as a page is told whether an agent can be a
+    // Leader: this computer's from the inventory, an SSH host's from what it has said.
+    refused: (runtime, machineId) =>
+      machineId === primary.id
+        ? runtimes.registry.get(runtime)?.refusedSessionOptions
+        : ssh.byMachine(machineId) === undefined
+          ? undefined
+          : ssh.runtimes(machineId).get(runtime)?.refusedSessionOptions,
     ssh: {
       // What is asked of an SSH machine before an agent is made on it (`agents.ts`).
       isMachine: (machineId) => ssh.byMachine(machineId) !== undefined,

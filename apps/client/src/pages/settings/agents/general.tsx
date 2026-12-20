@@ -1,4 +1,5 @@
 import type { TextVariant } from "../../../components";
+import type { AgentRuntime } from "@eta/client-contracts";
 import type { AgentForm } from "./form";
 import { levelSupport } from "@eta/client-contracts";
 import { View } from "nsh";
@@ -34,6 +35,7 @@ export function AgentGeneral(props: {
     runtimeLabel,
     runtimeList,
     runtimeReasonOf,
+    canLeadHere,
     sshMachineName,
     nothingToRunOn,
     chooseRuntime,
@@ -157,11 +159,26 @@ export function AgentGeneral(props: {
       </If>
     );
   }
-  /** Why a runtime cannot be picked, in a few words; its own words are under Details. */
+  /**
+   * Why a runtime cannot be picked, in a few words; its own words are under Details. In a
+   * Leader's form one that cannot be a Leader is said so beside the ones that cannot run.
+   */
   const reasonOf = (id: string) => {
     const reason = runtimeReasonOf(id);
-    return reason ? uiText(reasonText[reason]) : undefined;
+    return reason
+      ? uiText(reasonText[reason])
+      : canLeadHere(id as AgentRuntime)
+        ? undefined
+        : uiText("leaderCantLead");
   };
+  /** Why the runtime on screen cannot be a Leader, said in full under the field. */
+  function leaderWarning() {
+    return (
+      <If when={!canLeadHere(runtime())}>
+        <WarningLine outline text={uiText("leaderCantLeadReason")} />
+      </If>
+    );
+  }
   return (
     <View
       style={
@@ -228,16 +245,19 @@ export function AgentGeneral(props: {
         stack={stacked()}
         phone={phoneEditor()}
         hint={
-          <RuntimeHints
-            runtimes={installed()}
-            chosen={selectedRuntime()}
-            probing={probing()}
-            error={probeError()}
-            onMachine={sshMachineName()}
-            noneToRun={nothingToRunOn()}
-            onRetry={() => void reprobe()}
-            onRuntimes={props.onRuntimes}
-          />
+          <>
+            <RuntimeHints
+              runtimes={installed()}
+              chosen={selectedRuntime()}
+              probing={probing()}
+              error={probeError()}
+              onMachine={sshMachineName()}
+              noneToRun={nothingToRunOn()}
+              onRetry={() => void reprobe()}
+              onRuntimes={props.onRuntimes}
+            />
+            {leaderWarning()}
+          </>
         }
       >
         <ActionMenu
