@@ -15,7 +15,7 @@ import type {
   TaskResults,
 } from "@eta/client-contracts";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { section, until } from "./client";
@@ -2037,6 +2037,17 @@ describe("the task board", () => {
       rmSync(gone, { recursive: true });
       expect(await where(real, { conversationId: goneGroup })).toEqual({
         mode: "local",
+      });
+      // A directory that is there and cannot be looked at for any other reason (here a link
+      // that leads to itself) is not known to be outside a repository. Not knowing is not taken
+      // for knowing: the worktree is chosen, the surer of the two, and a run says what is wrong.
+      const stuck = join(real.dataDir, "stuck");
+      mkdirSync(stuck, { recursive: true });
+      const stuckGroup = await group(stuck);
+      rmSync(stuck, { recursive: true });
+      symlinkSync("stuck", stuck);
+      expect(await where(real, { conversationId: stuckGroup })).toEqual({
+        mode: "worktree",
       });
     } finally {
       await real.stop();
