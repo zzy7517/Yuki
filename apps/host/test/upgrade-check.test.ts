@@ -137,9 +137,12 @@ async function checked(options: {
   root: string;
   supervisor?: { url: string; token: string };
   dev?: boolean;
-}): Promise<{ view: UpgradeCheckView; host: Host }> {
+  /** Of the host's data directory, before the host starts. */
+  prepare?: (dataDir: string) => void;
+}): Promise<{ view: UpgradeCheckView; host: Host; dataDir: string }> {
   const dataDir = mkdtempSync(join(tmpdir(), "yuki-upgrade-data-"));
   dirs.push(dataDir);
+  options.prepare?.(dataDir);
   const host = await startHost({
     dataDir,
     port: 0,
@@ -153,12 +156,18 @@ async function checked(options: {
     },
   });
   hosts.push(host);
+  const view = await checkOf(host);
+  return { view, host, dataDir };
+}
+
+/** What the page is answered by this host's `upgrade.check`. */
+async function checkOf(host: Host): Promise<UpgradeCheckView> {
   const client = connect(`${host.url.replace(/^http/, "ws")}/ws`);
   await client.greeted;
   expect(client.state().ops).toContain("upgrade.check");
   const view = await client.wire.call<UpgradeCheckView>("upgrade", "check", {});
   client.close();
-  return { view, host };
+  return view;
 }
 
 describe("upgrade.check", () => {
@@ -339,6 +348,47 @@ describe("upgrade.check", () => {
       behind: 0,
     });
     expect(view.reason).toContain("pnpm start");
+    rmSync(one.dir, { recursive: true, force: true });
+  });
+
+  it("a status file that is there and cannot be read: said by the check, with the way out, until it is gone", async () => {
+    const one = lab();
+    const { view, host, dataDir } = await checked({
+      root: one.checkout,
+      supervisor: remote,
+      prepare: (dir) => writeFileSync(upgradeStatusPath(dir), "{not json"),
+    });
+    // Nothing is the matter with the checkout; what is in the way is that whether an update is
+    // under way cannot be known. Until the page says so, "Update and restart" is pressed to no end.
+    expect(view).toMatchObject({
+      behind: 0,
+      available: false,
+      blocked: "status-unreadable",
+      supervised: true,
+      error: null,
+    });
+    expect(view.reason).toContain("cannot be read");
+    expect(view.reason).toContain("take that file away");
+    // Taken away, the next check has nothing in the way.
+    rmSync(upgradeStatusPath(dataDir));
+    expect(await checkOf(host)).toMatchObject({
+      blocked: null,
+      reason: null,
+      supervised: true,
+    });
+    rmSync(one.dir, { recursive: true, force: true });
+  });
+
+  it("with a reason of its own not to be updated, the checkout says that one, whatever the status file", async () => {
+    const one = lab();
+    commit(one.checkout, "mine.txt", "mine\n", "mine, not pushed");
+    const { view } = await checked({
+      root: one.checkout,
+      supervisor: remote,
+      prepare: (dir) => writeFileSync(upgradeStatusPath(dir), "{not json"),
+    });
+    expect(view.blocked).toBe("ahead");
+    expect(view.reason).toContain("push them first");
     rmSync(one.dir, { recursive: true, force: true });
   });
 

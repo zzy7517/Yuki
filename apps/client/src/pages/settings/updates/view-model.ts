@@ -121,6 +121,8 @@ export function blockText(view: UpgradeCheckView, text: Say): string {
       return text("updateBlockDev");
     case "no-supervisor":
       return text("updateBlockNoSupervisor");
+    case "status-unreadable":
+      return text("updateBlockStatusUnreadable");
     case "no-git":
       return text("updateBlockNoGit");
     case null:
@@ -128,6 +130,19 @@ export function blockText(view: UpgradeCheckView, text: Say): string {
     default:
       return view.reason ?? "";
   }
+}
+
+/**
+ * The word for how the checkout stands under a block: not from here, or not for now (what is
+ * in the way is the host's, and the person can take it away and check again).
+ */
+export function blockedWord(
+  view: Pick<UpgradeCheckView, "blocked"> | undefined,
+  text: Say,
+): string {
+  return view?.blocked === "status-unreadable"
+    ? text("updateCannotForNow")
+    : text("updateCannotHere");
 }
 
 /** One thing a restart would end, as the page names it. */

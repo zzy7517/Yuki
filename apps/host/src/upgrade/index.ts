@@ -220,7 +220,10 @@ class UpgradeFailure extends Error {}
 const NO_SUPERVISOR =
   'this host was not started by its supervisor ("pnpm start"), so nothing would restart it: start it that way to update from here';
 
-/** Said when an update is not started because the status file cannot say whether one is under way. */
+/**
+ * Said when an update is not started because the status file cannot say whether one is under
+ * way, and by `check` as the reason the page cannot update from here.
+ */
 const STATUS_UNREADABLE =
   "whether an update is under way cannot be read from this host's status file (upgrade-status.json in its data directory), so another is not started: if no update is going on, take that file away and check again";
 
@@ -416,7 +419,15 @@ export class Upgrader {
         ? await this.supervised()
         : false;
     view.supervised = supervised;
-    if (block.blocked === null && !supervised) {
+    // Of a checkout that could be updated, what may still be in the way: nobody to restart it,
+    // or not knowing whether an update is already going on (`upgradeUnderWay`). Both are said
+    // here, for the button that starts an update would only be refused (`#refuseUnderWay`).
+    const underWay =
+      block.blocked === null ? upgradeUnderWay(this.#options.dataDir) : "no";
+    if (underWay === "unknown") {
+      view.blocked = "status-unreadable";
+      view.reason = STATUS_UNREADABLE;
+    } else if (block.blocked === null && !supervised) {
       view.blocked = "no-supervisor";
       view.reason = NO_SUPERVISOR;
     } else {
