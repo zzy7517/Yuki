@@ -8,6 +8,7 @@ import { Settings } from "../src/settings";
 import { Store } from "../src/store";
 import type { Machine } from "../src/machine-work";
 import { TaskWorkspace } from "../src/tasks/task-workspace";
+import { compareCheckout } from "../src/tasks/workspace-comparison";
 import { gitHere } from "../src/tasks/workspace";
 
 const git = (cwd: string, ...args: string[]) =>
@@ -229,4 +230,72 @@ it("keeps a rebased copy on a diverged target unverified", async () => {
     state: "diverged",
     committed: { changes: [{ path: "a" }] },
   });
+});
+
+it("says in the log why the branches could not be compared", async () => {
+  const said: string[] = [];
+  const where = {
+    path: work,
+    local: true,
+    base: null,
+    warn: (message: string) => said.push(message),
+  };
+  const withGit = (git: Machine["git"]) => ({
+    ...where,
+    machine: { git } as unknown as Machine,
+  });
+  // A git that answered, and not as asked: its own words, and which question.
+  const refused = (saidByGit: string) => ({
+    ok: false as const,
+    why: "refused" as const,
+    said: saidByGit,
+  });
+  expect(
+    await compareCheckout(
+      withGit(async () => refused("fatal: not a git repository")),
+      null,
+      undefined,
+      false,
+    ),
+  ).toMatchObject({ state: "error" });
+  expect(said).toEqual([
+    "[taskWorkspace] comparing branches: for-each-ref: fatal: not a git repository",
+  ]);
+
+  // A machine that could not be asked at all, as one whose connection is gone: what that said.
+  said.length = 0;
+  expect(
+    await compareCheckout(
+      withGit(async () => {
+        throw new Error("the connection to the machine was lost");
+      }),
+      null,
+      undefined,
+      false,
+    ),
+  ).toMatchObject({ state: "error" });
+  expect(said).toEqual([
+    "[taskWorkspace] comparing branches: the connection to the machine was lost",
+  ]);
+
+  // A refresh whose fetch failed keeps the comparison, and says why it is not fresh.
+  said.length = 0;
+  const tip = git(web, "rev-parse", "main");
+  const refs = [
+    `refs/remotes/origin/main\t${tip}\t`,
+    `refs/remotes/origin/HEAD\t${tip}\trefs/remotes/origin/main`,
+  ].join("\n");
+  const asked = async (args: readonly string[]) =>
+    args[1] === "fetch"
+      ? refused("fatal: unable to access 'origin': Could not resolve host")
+      : {
+          ok: true as const,
+          stdout: args[1] === "remote" ? "origin\n" : `${refs}\n`,
+        };
+  expect(
+    await compareCheckout(withGit(asked), null, undefined, true),
+  ).toMatchObject({ freshness: "failed" });
+  expect(said).toEqual([
+    "[taskWorkspace] comparing branches, fetching: fetch: fatal: unable to access 'origin': Could not resolve host",
+  ]);
 });

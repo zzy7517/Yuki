@@ -2,6 +2,7 @@ import type {
   WorkspaceChangeView,
   WorkspaceComparison,
 } from "@eta/client-contracts";
+import { messageOf } from "../store";
 import { Refusal } from "../wire";
 import { CHANGES_MAX, readDiff, rowsOf, type Checkout } from "./workspace-git";
 
@@ -21,8 +22,21 @@ async function git(where: Checkout, ...args: string[]) {
     where.path,
     "comparing branches",
   );
-  if (!reply.ok) throw new Refusal("git_failed", "Could not compare branches");
+  // Git's own words, and which question it did not answer, go with the refusal: the page is told
+  // no more than that the branches could not be compared, and whoever catches it says them
+  // (`saidOf`).
+  if (!reply.ok)
+    throw new Refusal("git_failed", "Could not compare branches", {
+      detail: `${args[0]}: ${reply.said}`.slice(0, 300),
+    });
   return reply.stdout;
+}
+
+/** What a comparison that failed said: git's own words when it answered, the error's otherwise. */
+function saidOf(error: unknown): string {
+  return error instanceof Refusal
+    ? String(error.problem.params?.detail ?? error.message)
+    : messageOf(error);
 }
 
 export async function remoteRefs(where: Checkout) {
@@ -149,7 +163,10 @@ async function resolve(
       available = await remoteRefs(where);
       view.target = target();
       view.freshness = fetched ? "fetched" : "failed";
-    } catch {
+    } catch (error) {
+      where.warn(
+        `[taskWorkspace] comparing branches, fetching: ${saidOf(error)}`,
+      );
       view.freshness = "failed";
     }
   }
@@ -236,7 +253,10 @@ export async function compareCheckout(
           view.state = "equivalent";
       }
     }
-  } catch {
+  } catch (error) {
+    // The page is told no more than that the branches could not be compared. What went wrong is
+    // for the log: git's own words, or what the machine's connection said.
+    where.warn(`[taskWorkspace] comparing branches: ${saidOf(error)}`);
     view.state = "error";
   }
   return view;
