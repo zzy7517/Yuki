@@ -550,6 +550,50 @@ describe("the servers the runtimes have of their own", () => {
     expect(readFileSync(claude, "utf8")).toContain('"linear"');
     expect(readFileSync(codex, "utf8")).toBe(codexText);
   });
+
+  it("does not say an agent on another machine has what was found on this one, and ticks it when that is brought in", async () => {
+    const home = mkdtempSync(join(tmpdir(), "yuki-mcp-home-"));
+    folders.push(home);
+    writeFileSync(
+      join(home, ".claude.json"),
+      JSON.stringify({
+        mcpServers: {
+          linear: {
+            command: "npx",
+            args: ["-y", "mcp-remote", "https://mcp.linear.app/mcp"],
+          },
+        },
+      }),
+    );
+    const wire = createWire();
+    const mcp = await startMcp({
+      store: database(),
+      wire,
+      spawn: scripted().spawn,
+      clock: new ManualClock(),
+      home,
+      env: {},
+      primary: "here",
+      agents: {
+        // The same runtime on both machines; only one of them reads the file that was found.
+        list: () =>
+          [
+            { id: "ada", runtime: "claude", machineId: null },
+            { id: "far", runtime: "claude", machineId: "there" },
+          ] as never,
+      },
+    });
+    running.push(mcp);
+    const found = await call<{ servers: McpFoundLike[] }>(wire, "found", {});
+    expect(found.servers.map((one) => [one.name, one.has])).toEqual([
+      ["linear", ["ada"]],
+    ]);
+    // Brought in for every agent but those that have it of their own: that is the far one.
+    const brought = await call<{ server: McpServerView }>(wire, "import", {
+      key: found.servers[0]!.key,
+    });
+    expect(brought.server.agents).toEqual(["far"]);
+  });
 });
 
 describe("the sign-in", () => {

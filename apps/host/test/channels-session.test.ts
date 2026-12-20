@@ -1,9 +1,10 @@
 /**
- * A pushing channel's wait must not leak abort listeners, Slack's HTTP 200 failures must
- * surface, and a Discord invalid session must reconnect instead of retiring the token.
+ * A pushing channel's wait must not leak abort listeners, on its poll and on the socket it
+ * opens; Slack's HTTP 200 failures must surface, and a Discord invalid session must reconnect
+ * instead of retiring the token.
  */
 import { getEventListeners } from "node:events";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDiscord } from "../src/channels/discord";
 import { openDingtalk } from "../src/channels/dingtalk";
 import {
@@ -43,6 +44,54 @@ const message = (id: string): Inbound => ({
   senderName: "Ada",
   text: "hi",
   replyTo: "9",
+});
+
+/**
+ * A platform's socket, as the host sees it. It speaks as Discord's gateway: greeted, it says
+ * READY to what is sent. What Slack's and DingTalk's handlers make of those frames is nothing.
+ */
+const sockets: FakeSocket[] = [];
+
+class FakeSocket extends EventTarget {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+  readyState = FakeSocket.CONNECTING;
+  /** How much the host has sent on it. */
+  sends = 0;
+  constructor(_url: string) {
+    super();
+    sockets.push(this);
+  }
+  /** What Discord's gateway says first: the heartbeat it wants. */
+  hello(): void {
+    queueMicrotask(() =>
+      this.deliver({ op: 10, d: { heartbeat_interval: 60_000 } }),
+    );
+  }
+  send(_data: string) {
+    this.sends += 1;
+    this.deliver({ op: 0, t: "READY", d: { user: { id: "bot" } } });
+  }
+  close() {
+    this.readyState = FakeSocket.CLOSED;
+  }
+  deliver(frame: unknown) {
+    const event = new Event("message");
+    Object.defineProperty(event, "data", {
+      value: JSON.stringify(frame),
+    });
+    this.dispatchEvent(event);
+  }
+  /** A connection event that carries nothing. */
+  fire(type: "open" | "close" | "error"): void {
+    this.dispatchEvent(new Event(type));
+  }
+}
+
+beforeEach(() => {
+  sockets.length = 0;
 });
 
 afterEach(() => {
@@ -131,47 +180,46 @@ describe("Slack's Web API", () => {
 
 describe("Discord's gateway", () => {
   it("reconnects on an invalid session and aborts the gateway request", async () => {
-    const sockets: FakeSocket[] = [];
-    class FakeSocket extends EventTarget {
-      static CONNECTING = 0;
-      static OPEN = 1;
-      static CLOSING = 2;
-      static CLOSED = 3;
-      readyState = FakeSocket.CONNECTING;
-      constructor(_url: string) {
-        super();
-        sockets.push(this);
-        queueMicrotask(() =>
-          this.deliver({ op: 10, d: { heartbeat_interval: 60_000 } }),
-        );
-      }
-      send(_data: string) {
-        this.deliver({ op: 0, t: "READY", d: { user: { id: "bot" } } });
-      }
-      close() {
-        this.readyState = FakeSocket.CLOSED;
-      }
-      deliver(frame: unknown) {
-        const event = new Event("message");
-        Object.defineProperty(event, "data", {
-          value: JSON.stringify(frame),
-        });
-        this.dispatchEvent(event);
-      }
-    }
     vi.stubGlobal("WebSocket", FakeSocket);
     const controller = new AbortController();
     vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
       expect(init.signal).toBe(controller.signal);
       return Response.json({ url: "wss://gateway.example" });
     });
-    const session = await openDiscord(channel("discord"), controller.signal);
+    const pending = openDiscord(channel("discord"), controller.signal);
+    await until(() => sockets.length === 1);
+    sockets[0]!.hello();
+    const session = await pending;
     sockets[0]!.deliver({ op: 9, d: false });
     await expect(session.poll("", controller.signal)).rejects.toMatchObject({
       name: "ChannelError",
       message: "Discord's session was invalidated",
     });
     session.close();
+  });
+
+  it("keeps one heartbeat a socket, and none once the socket is closed", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("WebSocket", FakeSocket);
+      vi.stubGlobal("fetch", async () =>
+        Response.json({ url: "wss://gateway.example" }),
+      );
+      const controller = new AbortController();
+      const pending = openDiscord(channel("discord"), controller.signal);
+      await until(() => sockets.length === 1);
+      sockets[0]!.hello();
+      const session = await pending;
+      // Greeted a second time, the heartbeat it asks for takes the first one's place.
+      sockets[0]!.hello();
+      // Each greeting is answered, so the second has been had once two were sent.
+      await until(() => sockets[0]!.sends === 2);
+      expect(vi.getTimerCount()).toBe(1);
+      session.close();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -195,3 +243,79 @@ describe("DingTalk's stream", () => {
     expect(seen?.aborted).toBe(true);
   });
 });
+
+describe("the abort listener a socket leaves on the channel's signal", () => {
+  // The channel's signal lives as long as the channel, and the loop retries on it: a listener
+  // left behind by a socket that is done piles up, one a retry.
+  const platforms = {
+    discord: {
+      open: openDiscord,
+      answer: (_url: string): unknown => ({ url: "wss://gateway.example" }),
+    },
+    slack: {
+      open: openSlack,
+      answer: (url: string): unknown =>
+        url.includes("connections.open")
+          ? { ok: true, url: "wss://slack.example" }
+          : { ok: true, user_id: "U1", team_id: "T1" },
+    },
+    dingtalk: {
+      open: openDingtalk,
+      answer: (_url: string): unknown => ({
+        endpoint: "wss://dingtalk.example",
+        ticket: "ticket",
+      }),
+    },
+  } as const;
+  const listen = (name: keyof typeof platforms): AbortController => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    vi.stubGlobal("fetch", async (url: string) =>
+      Response.json(platforms[name].answer(url)),
+    );
+    return new AbortController();
+  };
+
+  it.each(Object.keys(platforms) as (keyof typeof platforms)[])(
+    "is taken off when the %s socket fails before it is open",
+    async (name) => {
+      const controller = listen(name);
+      const pending = platforms[name].open(channel(name), controller.signal);
+      await until(() => sockets.length === 1);
+      sockets[0]!.fire("close");
+      await expect(pending).rejects.toBeInstanceOf(ChannelError);
+      expect(getEventListeners(controller.signal, "abort")).toEqual([]);
+    },
+  );
+
+  it.each(Object.keys(platforms) as (keyof typeof platforms)[])(
+    "is taken off when the %s socket closes after it was open",
+    async (name) => {
+      const controller = listen(name);
+      const pending = platforms[name].open(channel(name), controller.signal);
+      await until(() => sockets.length === 1);
+      // What opens each one: Discord's gateway once greeted (it says READY to what is sent),
+      // and the others' sockets saying they are open.
+      if (name === "discord") sockets[0]!.hello();
+      else sockets[0]!.fire("open");
+      const session = await pending;
+      expect(getEventListeners(controller.signal, "abort").length).toBe(1);
+      sockets[0]!.fire("close");
+      await expect(session.poll("", controller.signal)).rejects.toBeInstanceOf(
+        ChannelError,
+      );
+      expect(getEventListeners(controller.signal, "abort")).toEqual([]);
+    },
+  );
+});
+
+/** Waits by microtasks alone: nothing here needs a timer. */
+function until(ready: () => boolean): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const look = (left: number): void => {
+      if (ready()) resolve();
+      else if (left === 0) reject(new Error("it did not happen"));
+      else void Promise.resolve().then(() => look(left - 1));
+    };
+    look(2000);
+  });
+}

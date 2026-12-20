@@ -6,15 +6,19 @@ import type { CallFrame } from "@eta/client-wire-proto";
 import type { McpServer } from "@botiverse/oar";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import {
+  BackendPool,
   type Clock,
   type McpChild,
+  McpFailure,
   type SpawnSpec,
   type Spawner,
 } from "../src/mcp/backend";
 import { FrameReader, encodeFrame } from "../src/mcp/frame";
+import { Catalog } from "../src/mcp/catalog";
+import { OAuth } from "../src/mcp/oauth";
 import { IDLE_MS, startMcp } from "../src/mcp";
 import { mergeMcpServers } from "../src/mcp/session";
 import type { RemoteTool } from "../src/mcp/backend";
@@ -57,7 +61,7 @@ function tools(count: number, prefix = "tool"): RemoteTool[] {
   }));
 }
 
-function scripted(): {
+function scripted(options: { unreadable?: boolean } = {}): {
   spawn: Spawner;
   spawns: () => number;
   kills: () => number;
@@ -76,6 +80,11 @@ function scripted(): {
       for (const message of reader.push(chunk)) {
         const rpc = message as { id?: number; method?: string };
         if (rpc.id === undefined) continue;
+        if (options.unreadable && rpc.method === "tools/call") {
+          // A line that begins like an answer and is cut before it is JSON.
+          stdout.write('{"jsonrpc": "2.0", "id": 3, "result":\n');
+          continue;
+        }
         const result =
           rpc.method === "initialize"
             ? {
@@ -275,6 +284,48 @@ describe("MCP catalog", () => {
     expect(mcp.serversFor("beta", "claude")).toEqual([]);
   });
 
+  it("stops the process of a server that wrote what is not JSON, and starts a new one next time", async () => {
+    const wire = createWire();
+    const clock = new ManualClock();
+    const fake = scripted({ unreadable: true });
+    fake.set("echo-mcp", tools(1, "echo"));
+    const mcp = await startMcp({
+      store: database(),
+      wire,
+      spawn: fake.spawn,
+      clock,
+      idleMs: IDLE_MS,
+    });
+    running.push(mcp);
+    await call(wire, "add", {
+      name: "echo",
+      transport: "stdio",
+      command: "echo-mcp",
+      agents: ["alpha"],
+    });
+    const entry = httpOf(mcp.serversFor("alpha", "claude"));
+    const refused = (await rpc(entry, "tools/call", {
+      name: "echo__echo_1",
+      arguments: {},
+    })) as { isError?: boolean; content?: { text?: string }[] };
+    expect(refused.isError).toBe(true);
+    expect(refused.content?.[0]?.text).toContain(
+      "the server's answer was not JSON",
+    );
+    // It is let go of at once, so its process is not kept until the idle clock runs out.
+    expect(fake.spawns()).toBe(1);
+    expect(fake.kills()).toBe(1);
+    clock.advance(IDLE_MS);
+    expect(fake.kills()).toBe(1);
+    const again = (await rpc(entry, "tools/call", {
+      name: "echo__echo_1",
+      arguments: {},
+    })) as { isError?: boolean; content?: { text?: string }[] };
+    expect(again.isError).toBe(true);
+    expect(fake.spawns()).toBe(2);
+    expect(fake.kills()).toBe(2);
+  });
+
   it("lists every tool up to ten, and find_tools past that unless the runtime searches", async () => {
     const wire = createWire();
     const fake = scripted();
@@ -431,6 +482,123 @@ describe("MCP catalog", () => {
     const after = JSON.stringify(wire.snapshot("mcp"));
     expect(after).not.toContain(token);
     expect(after).toContain("needs_login");
+  });
+});
+
+/** How long backend.ts waits for an answer on the SSE transport. */
+const CALL_MS = 50_000;
+
+/**
+ * A server on the old SSE transport, as a fetch stand-in: one open GET carries the answers, and
+ * every POST is answered on it at once, except the method told to hang.
+ */
+function ssePlatform(hangOn: string): {
+  fetch: typeof fetch;
+  posts: RequestInit[];
+} {
+  let send: (text: string) => void = () => undefined;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const encoder = new TextEncoder();
+      send = (text) => controller.enqueue(encoder.encode(text));
+      send("event: endpoint\ndata: http://127.0.0.1/messages\n\n");
+    },
+  });
+  const posts: RequestInit[] = [];
+  const fake: typeof fetch = async (_input, init) => {
+    if (init?.method !== "POST")
+      return new Response(stream, {
+        headers: { "content-type": "text/event-stream" },
+      });
+    posts.push(init);
+    const message = JSON.parse(String(init.body)) as {
+      id?: number;
+      method?: string;
+    };
+    if (message.method === hangOn)
+      return new Promise<Response>((_resolve, reject) => {
+        const giveUp = (): void =>
+          reject(new DOMException("timed out", "TimeoutError"));
+        // A signal's own clock is the platform's, which a fake clock cannot reach: a request
+        // sent with one is given up when the fake clock reaches how long it was given.
+        init.signal?.addEventListener("abort", giveUp);
+        if (init.signal !== undefined && init.signal !== null)
+          setTimeout(giveUp, CALL_MS);
+      });
+    if (message.id === undefined) return new Response(null, { status: 202 });
+    const result =
+      message.method === "initialize"
+        ? {
+            protocolVersion: "2025-03-26",
+            serverInfo: { name: "old", version: "0" },
+          }
+        : message.method === "tools/list"
+          ? {
+              tools: [
+                {
+                  name: "ping",
+                  description: "pings",
+                  inputSchema: { type: "object" },
+                },
+              ],
+            }
+          : { content: [] };
+    send(
+      `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: message.id, result })}\n\n`,
+    );
+    return new Response(null, { status: 202 });
+  };
+  return { fetch: fake, posts };
+}
+
+describe("a server on the old SSE transport", () => {
+  it("gives up on a request its POST never answers, and leaves no refusal unseen", async () => {
+    const platform = ssePlatform("tools/call");
+    const catalog = new Catalog(database());
+    catalog.add({
+      name: "old",
+      transport: "sse",
+      url: "http://127.0.0.1/sse",
+      agents: ["alpha"],
+    });
+    const pool = new BackendPool({
+      catalog,
+      oauth: new OAuth(platform.fetch),
+      spawn: scripted().spawn,
+      fetch: platform.fetch,
+      clock: new ManualClock(),
+      idleMs: IDLE_MS,
+      cwd: "",
+    });
+    // Started and asked for its tools under the real clock: both are answered at once.
+    const row = catalog.rows()[0]!;
+    await pool.use(row, (backend) => backend.list());
+    const unseen: unknown[] = [];
+    const listen = (error: unknown): void => {
+      unseen.push(error);
+    };
+    process.on("unhandledRejection", listen);
+    vi.useFakeTimers();
+    let failure: McpFailure | undefined;
+    try {
+      void pool
+        .use(row, (backend) => backend.call("ping", {}))
+        .then(
+          () => undefined,
+          (error: McpFailure) => {
+            failure = error;
+          },
+        );
+      await vi.advanceTimersByTimeAsync(CALL_MS);
+    } finally {
+      vi.useRealTimers();
+      process.off("unhandledRejection", listen);
+      pool.stopAll();
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(unseen).toEqual([]);
+    expect(failure).toMatchObject({ why: "timeout" });
+    expect(platform.posts.at(-1)?.signal).toBeInstanceOf(AbortSignal);
   });
 });
 

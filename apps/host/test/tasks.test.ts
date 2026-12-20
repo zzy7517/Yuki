@@ -629,6 +629,64 @@ describe("the task board", () => {
     }
   });
 
+  it("keeps the request in a task's execution chat in step with what the board says", async () => {
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+      taskRuns: false,
+    });
+    try {
+      const { agent, conversation } = await place(world);
+      const { tasks } = await make(world, {
+        conversationId: conversation.id,
+        tasks: [
+          {
+            title: "First",
+            assignee: agent.id,
+            description: "What is to be done.",
+          },
+        ],
+      });
+      const task = tasks[0]!;
+      const chat = world.host.store.value<string>(
+        "SELECT id FROM conversation WHERE task_id = ?",
+        task.id,
+      )!;
+      // The chat's first row is the request as the board wrote it.
+      const request = () =>
+        world.host.store.get<{ text: string; data: string }>(
+          "SELECT text, data FROM message WHERE conversation_id = ? AND author = 'user' ORDER BY seq LIMIT 1",
+          chat,
+        );
+      expect(request()).toMatchObject({ text: "What is to be done." });
+
+      // The task is renamed and its description edited on the board (or its image finished
+      // uploading): the request says what the board says now, and nothing else was written.
+      const before = world.host.store.value<number>(
+        "SELECT COUNT(*) FROM message WHERE conversation_id = ?",
+        chat,
+      );
+      await update(world, task.id, {
+        title: "Renamed",
+        description: "In other words.",
+      });
+      expect(request()).toMatchObject({ text: "In other words." });
+      expect(
+        world.host.store.value<string>(
+          "SELECT name FROM conversation WHERE id = ?",
+          chat,
+        ),
+      ).toBe("#1 Renamed");
+      expect(
+        world.host.store.value<number>(
+          "SELECT COUNT(*) FROM message WHERE conversation_id = ?",
+          chat,
+        ),
+      ).toBe(before);
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("moves a task between statuses, refuses one that is not a status, and starts nothing", async () => {
     const world = await World.start({
       runtimes: registryOf(CLAUDE),

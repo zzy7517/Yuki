@@ -49,6 +49,7 @@ import {
 import { stopProcessGroup } from "./process";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
+import { StringDecoder } from "node:string_decoder";
 import {
   existsSync,
   mkdirSync,
@@ -898,18 +899,21 @@ function capture(
   },
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    let stdout = "";
-    let stderr = "";
+    // Each pipe is decoded across its chunks: the bytes of one character can arrive split
+    // between two of them, and decoded one chunk at a time they read as broken ones.
+    const out = { text: "", decoding: new StringDecoder("utf8") };
+    const err = { text: "", decoding: new StringDecoder("utf8") };
     let settled = false;
-    const finish = (result: {
-      code: number | null;
-      stdout: string;
-      stderr: string;
-    }) => {
+    const finish = (code: number | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(result);
+      // Bytes a pipe left undecoded are a character its last chunk cut: written out as that one.
+      resolve({
+        code,
+        stdout: out.text + out.decoding.end(),
+        stderr: err.text + err.decoding.end(),
+      });
     };
     const child = spawn(command, [...args], {
       cwd: options.cwd,
@@ -923,8 +927,8 @@ function capture(
         reject(new Error(`${COMMAND} ${args[0] ?? ""} timed out`));
       }
     }, options.timeoutMs);
-    const take = (into: "out" | "err") => (chunk: Buffer) => {
-      const next = (into === "out" ? stdout : stderr) + chunk.toString("utf8");
+    const take = (pipe: typeof out) => (chunk: Buffer) => {
+      const next = pipe.text + pipe.decoding.write(chunk);
       if (next.length > OUTPUT_CAP) {
         kill(child);
         if (!settled) {
@@ -934,18 +938,17 @@ function capture(
         }
         return;
       }
-      if (into === "out") stdout = next;
-      else stderr = next;
+      pipe.text = next;
     };
-    child.stdout?.on("data", take("out"));
-    child.stderr?.on("data", take("err"));
+    child.stdout?.on("data", take(out));
+    child.stderr?.on("data", take(err));
     child.on("error", (error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       reject(error);
     });
-    child.on("close", (code) => finish({ code, stdout, stderr }));
+    child.on("close", finish);
   });
 }
 

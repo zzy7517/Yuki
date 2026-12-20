@@ -269,7 +269,23 @@ async function countedChanges(
     "counting what changed",
   );
   const counts = new Map<string, { plus: number; minus: number }>();
-  if (out === undefined) return counts;
+  if (out === undefined) {
+    // Only a branch with nothing on it yet has no HEAD to count against, and then the files read
+    // as all-new. Git says that its own quiet way (`--quiet`: exit 1, nothing said), as a grep
+    // says "no match". Anything else, a HEAD there or a question that went unanswered, is a
+    // failure, never "nothing moved by a line": the same rule as a file's diff (`readCheckoutDiff`).
+    const what = "checking what the counts are against";
+    const head = await checkout.machine.git(
+      ["rev-parse", "--verify", "--quiet", "HEAD"],
+      checkout.path,
+      what,
+    );
+    if (head.ok || head.said !== `${what} (exit 1)`)
+      throw new Refusal("git_failed", "Could not count what changed", {
+        ...(head.ok ? {} : { detail: head.said.slice(0, 300) }),
+      });
+    return counts;
+  }
   for (const line of out.split("\n")) {
     if (line === "") continue;
     const cut = line.split("\t");

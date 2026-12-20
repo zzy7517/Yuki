@@ -165,7 +165,10 @@ async function connect(
   if (typeof endpoint !== "string" || typeof ticket !== "string")
     throw new ChannelError("DingTalk did not give a stream");
   const ws = new WebSocket(`${endpoint}?ticket=${encodeURIComponent(ticket)}`);
+  // The channel's signal lives as long as the channel, and the loop retries on it: once this
+  // socket is done its listener is taken off, whichever way it ended.
   const stop = (): void => {
+    signal.removeEventListener("abort", stop);
     if (
       ws.readyState === WebSocket.OPEN ||
       ws.readyState === WebSocket.CONNECTING

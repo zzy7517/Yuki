@@ -164,6 +164,10 @@ describe("the status", () => {
         return said("## No commits yet on main\0?? img.png\0?? f.txt\0");
       if (question.startsWith("diff --numstat"))
         return refused("fatal: ambiguous argument 'HEAD'");
+      // Asked of the failed count: a branch with nothing on it yet has no HEAD, which git says
+      // its own quiet way.
+      if (question === "rev-parse --verify --quiet HEAD")
+        return refused("checking what the counts are against (exit 1)");
       if (question.startsWith("grep"))
         return said("Binary file img.png matches\nf.txt:1:hi\n");
       return refused(`unexpected: ${question}`);
@@ -192,6 +196,37 @@ describe("the status", () => {
     expect(status.minus).toBe(0);
   });
 
+  it("does not read a count git would not make as a repository with no commits", async () => {
+    // The status answers and the checkout has a HEAD: only the count failed (a broken object
+    // store, a question that went unanswered). That is not "every added file is new, and
+    // nothing else moved by a line".
+    const countRefused = (head: GitReply) => {
+      const git = async (args: readonly string[]): Promise<GitReply> => {
+        const question = asked(args);
+        if (question.startsWith("status --porcelain=v1 -z --branch"))
+          return said("## main\0 M a.txt\0A  added.ts\0");
+        if (question.startsWith("diff --numstat"))
+          return refused("fatal: bad object HEAD");
+        if (question === "rev-parse --verify --quiet HEAD") return head;
+        return refused(`unexpected: ${question}`);
+      };
+      return git;
+    };
+    // A HEAD is there: the count is a failure.
+    await expect(
+      panel({ git: countRefused(said("a1b2c3d4\n")) }).status("t1"),
+    ).rejects.toMatchObject({ problem: { code: "git_failed" } });
+    // Whether one is there could not be learned either: still a failure, never "no HEAD".
+    const unanswered = countRefused({
+      ok: false,
+      why: "timeout",
+      said: "checking what the counts are against (no answer in 60000 ms)",
+    });
+    await expect(panel({ git: unanswered }).status("t1")).rejects.toMatchObject(
+      { problem: { code: "git_failed" } },
+    );
+  });
+
   it("reads a detached HEAD as no branch, and an empty grep as no lines", async () => {
     const git = async (
       args: readonly string[],
@@ -200,6 +235,8 @@ describe("the status", () => {
       const question = asked(args);
       if (question.startsWith("status --porcelain=v1 -z --branch"))
         return said("## HEAD (no branch)\0?? empty.ts\0");
+      // A detached HEAD is a HEAD: nothing tracked changed against it.
+      if (question.startsWith("diff --numstat")) return said("");
       if (question.startsWith("grep")) return refused(noMatch(what));
       return refused(`unexpected: ${question}`);
     };
@@ -225,6 +262,7 @@ describe("the status", () => {
       const question = asked(args);
       if (question.startsWith("status --porcelain=v1 -z --branch"))
         return said(`## main\0${many}\0`);
+      if (question.startsWith("diff --numstat")) return said("");
       if (question.startsWith("grep")) return said("");
       return refused(`unexpected: ${question}`);
     };
@@ -241,6 +279,7 @@ describe("the status", () => {
       const question = asked(args);
       if (question.startsWith("status --porcelain=v1 -z --branch"))
         return said(`## main\0${files.map((one) => `?? ${one}`).join("\0")}\0`);
+      if (question.startsWith("diff --numstat")) return said("");
       if (question.startsWith("grep")) {
         const given = args.slice(args.indexOf("--") + 1);
         batches.push(given.length);
@@ -267,6 +306,7 @@ describe("the status", () => {
       const question = asked(args);
       if (question.startsWith("status --porcelain=v1 -z --branch"))
         return said(`## main\0${files.map((one) => `?? ${one}`).join("\0")}\0`);
+      if (question.startsWith("diff --numstat")) return said("");
       if (question.startsWith("grep")) {
         const given = args.slice(args.indexOf("--") + 1);
         return given[0] === "f0.txt"
@@ -769,6 +809,7 @@ describe("where a question is asked", () => {
         const question = asked(args);
         if (question.startsWith("status --porcelain=v1 -z --branch"))
           return said("## main\0");
+        if (question.startsWith("diff --numstat")) return said("");
         return refused(`unexpected: ${question}`);
       }),
       primaryId: "m1",
@@ -827,6 +868,7 @@ describe("where a question is asked", () => {
         const question = asked(args);
         if (question.startsWith("status --porcelain=v1 -z --branch"))
           return said("## other\0");
+        if (question.startsWith("diff --numstat")) return said("");
         return refused(`unexpected: ${question}`);
       }),
       primaryId: "m1",

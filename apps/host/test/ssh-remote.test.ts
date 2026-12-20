@@ -4,7 +4,9 @@
  * and joined; the machine's places, repositories, new projects and worktrees asked of it there,
  * by the same code as this machine's; a session that outlives the connection it was opened on and
  * is read on from where the host left off; the Node brought to a machine that has none; and a
- * machine that cannot run the program, connected without it and saying why.
+ * machine that cannot run the program, connected without it and saying why. The program is built
+ * from the checkout when a connection needs it: built again at the next connection after a build
+ * did not go. A file put over a connection is waited for no longer than a transfer's time.
  *
  * The program runs on the "host" for real: the fake runs the scripts with this machine's `sh`
  * under the scratch home, so the daemon is a daemon, its files are files, and its sessions run
@@ -44,7 +46,9 @@ import type {
 import { section, until } from "./world";
 import { reads } from "./sentence";
 import { anotherBuild, FENCE, repository, usual, yard } from "./sshyard";
+import { bundleOf, Deployer, type LinkAccess } from "../src/ssh/deploy";
 import { sha256Of } from "../src/ssh/node-runtime";
+import { spawnSshStream } from "../src/ssh/run";
 import { describe, expect, it } from "vitest";
 
 /** The build the host sends, as its build says of it. */
@@ -266,6 +270,175 @@ ${
     close: () => rmSync(fixture, { recursive: true, force: true }),
   };
 }
+
+/**
+ * A checkout of the test's own, whose build (`scripts/remote.mjs`) is scripted: while a file
+ * `no-room` is in its root it fails as one does when the disk is full, and after that it puts the
+ * build of this checkout under its own `apps/remote/dist` with a meta of the real one's shape
+ * (naming the files from the checkout's root).
+ */
+function checkoutWhoseBuildFailsFirst() {
+  const root = mkdtempSync(join(tmpdir(), "yuki-build-root-"));
+  mkdirSync(join(root, "scripts"), { recursive: true });
+  writeFileSync(join(root, "no-room"), "");
+  const built = join(import.meta.dirname, "..", "..", "remote", "dist");
+  writeFileSync(
+    join(root, "scripts", "remote.mjs"),
+    `import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+if (existsSync(join(root, "no-room"))) {
+  process.stderr.write("node:fs: ENOSPC: no space left on device, write '\\n");
+  process.exit(1);
+}
+const from = ${JSON.stringify(built)};
+const dist = join(root, "apps", "remote", "dist");
+mkdirSync(dist, { recursive: true });
+const put = (name) => {
+  copyFileSync(join(from, name), join(dist, name));
+  return { file: relative(root, join(dist, name)), sha256: createHash("sha256").update(readFileSync(join(dist, name))).digest("hex") };
+};
+const program = put("yuki-remote.cjs");
+const relay = put("yuki-remote-relay.cjs");
+writeFileSync(join(dist, "yuki-remote.meta.json"), JSON.stringify({ file: program.file, sha256: program.sha256, relay }, null, 2) + "\\n");
+console.log(program.file + ": sha256 " + program.sha256);
+`,
+  );
+  return {
+    root,
+    /** Room is made on this computer: the build goes from now on. */
+    roomMade: () => rmSync(join(root, "no-room")),
+    close: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+/**
+ * A "host" whose `cat` waits before it takes anything, as a machine on a slow or a busy disk
+ * would have it: a file being put there is under way, its `.part` on the disk and still empty,
+ * for that long. Every other tool is this machine's.
+ */
+function hostWhoseCatWaits(ms: number): { path: string; close(): void } {
+  const fixture = mkdtempSync(join(tmpdir(), "yuki-slow-cat-"));
+  const tools = join(fixture, "tools");
+  mkdirSync(tools);
+  writeFileSync(
+    join(tools, "cat"),
+    `#!/bin/sh\nsleep ${ms / 1000}\nexec /bin/cat "$@"\n`,
+    { mode: 0o755 },
+  );
+  return {
+    path: `${tools}:${process.env.PATH}`,
+    close: () => rmSync(fixture, { recursive: true, force: true }),
+  };
+}
+
+describe("the program on an SSH host, built from this checkout", {
+  timeout: 120_000,
+}, () => {
+  it("is built again at the next connection after a build did not go, as that failure's step says", async () => {
+    const one = checkoutWhoseBuildFailsFirst();
+    const lab = await yard({ bundle: bundleOf(one.root) }, usual);
+    try {
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      const first = await lab.standing(host.id, "connected");
+      const text =
+        "Yuki's remote program is not built on this computer and could not be built.";
+      const next =
+        "Look at what is kept of the attempt in the Details of the host, then connect again.";
+      const log = (await lab.details(host.id)).log;
+      // The connection stands without the program, and the page says why and what to do.
+      expect(first.program, log).toEqual({
+        status: "failed",
+        failure: { kind: "other", text, next },
+      });
+      expect(log).toContain("the build ended with");
+      // The cause is gone and the host connects again: the build is tried once more, and the
+      // program is put there and runs.
+      one.roomMade();
+      await lab.disconnect(host.id);
+      await lab.connect(host.id);
+      const again = await lab.standing(host.id, "connected");
+      const log2 = (await lab.details(host.id)).log;
+      expect(again.program, log2).toEqual({ status: "running", failure: null });
+      await lab.disconnect(host.id);
+    } finally {
+      await lab.close();
+      one.close();
+    }
+  });
+});
+
+describe("the program put on a machine over a connection", () => {
+  it("waits no longer than a transfer's time for a machine that stops taking the file: the program is not put there, and said so", async () => {
+    // An ssh whose machine stopped taking the file (a disk or a channel stuck): its stream never
+    // ends until it is stopped.
+    const standing = spawnSshStream(process.execPath, [
+      "-e",
+      "setInterval(() => undefined, 1000)",
+    ]);
+    const notes: string[] = [];
+    const link: LinkAccess = {
+      async command(script) {
+        // Asked of nothing but taking away what a transfer cut short left, before anything is put.
+        expect(script).toContain('rm -rf "$HOME/.yuki-remote/versions"/*.part');
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      stream: () => Promise.resolve(standing),
+      deploying: () => undefined,
+      note: (line) => notes.push(line),
+      // The fifteen minutes a transfer has, short for the test.
+      transferMs: 50,
+    };
+    try {
+      const dist = join(import.meta.dirname, "..", "..", "remote", "dist");
+      const deployer = new Deployer({
+        bundle: async () => ({
+          program: join(dist, "yuki-remote.cjs"),
+          relay: join(dist, "yuki-remote-relay.cjs"),
+          sha256: built().sha256,
+          relaySha256: sha256Of(join(dist, "yuki-remote-relay.cjs")),
+        }),
+        // Never asked: the machine has a Node of its own.
+        node: { dir: join(tmpdir(), "yuki-node-never-asked") },
+      });
+      const machine = Deployer.machine([
+        "arch=x86_64",
+        "libc=glibc",
+        "node=/usr/bin/node",
+        "nodeversion=v24.1.0",
+        "have=sha256sum",
+        "daemon=none",
+        "socket=no",
+      ]);
+      const deployed = await Promise.race([
+        deployer.bringUp("host-1", link, machine),
+        sleep(2_000).then(() => "still uploading" as const),
+      ]);
+      const text =
+        "Yuki's remote program could not be put on the machine, or what arrived was not what was sent.";
+      const next =
+        "Check that there is room in the home directory on the machine and that it can be written to, then connect again.";
+      expect(deployed, notes.join("\n")).toEqual({
+        program: null,
+        failure: { kind: "other", text, next },
+        update: false,
+      });
+      // Said in the Details as a transfer that did not go, not as one that arrived wrong. The
+      // relay is sent first, named as the build names it (by the program's hash).
+      const said = notes.join("\n");
+      expect(said).toContain(
+        `sending ${built().sha256}.relay.cjs did not go (-1)`,
+      );
+      expect(said).not.toContain("wrong");
+      expect(standing.ended()).toBe(true);
+    } finally {
+      if (!standing.ended()) standing.kill();
+    }
+  });
+});
 
 describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
   it("is put on the machine by a connection, stage by stage, and joined", async () => {
@@ -1777,6 +1950,56 @@ esac
       await lab.disconnect(host.id);
     } finally {
       await lab.close();
+    }
+  });
+
+  it("is put there though another Yuki asks the machine what it has meanwhile: an asking takes nothing away from a file under way", async () => {
+    const slow = hostWhoseCatWaits(1_500);
+    const lab = await yard({}, usual);
+    let asking: ReturnType<typeof spawn> | undefined;
+    try {
+      const { host } = await lab.lab();
+      const { sha256 } = built();
+      const versions = join(lab.home, ".yuki-remote", "versions");
+      lab.ssh.plan({ path: slow.path });
+      await lab.connect(host.id);
+      // The relay is under way on the machine: its `.part` is there, and nothing in it yet.
+      await until(
+        () => existsSync(join(versions, `${sha256}.relay.cjs.part`)),
+        "the relay to be under way on the machine",
+        30_000,
+      );
+      // Another computer's Yuki asks the machine what it has, as this one does (browsing a folder,
+      // testing the connection): the very script this host asked with, run beside the transfer.
+      const probe = lab.ssh.over()[0]?.at(-1);
+      if (probe === undefined)
+        throw new Error("the host asked nothing over the master yet");
+      const other = spawn("sh", ["-c", probe], {
+        cwd: lab.home,
+        env: { HOME: lab.home, PATH: slow.path, LANG: "C" },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      asking = other;
+      const asked = new Promise<number | null>((resolve) =>
+        other.on("close", (code) => resolve(code)),
+      );
+      await until(
+        () => lab.connection(host.id)?.status === "connected",
+        `the connection to be connected (it reads ${lab.connection(host.id)?.status})`,
+        30_000,
+      );
+      const up = lab.connection(host.id)!;
+      const log = (await lab.details(host.id)).log;
+      // The asking ended as any does; the file under way was left to arrive whole.
+      expect(await asked).toBe(0);
+      expect(up.program, log).toEqual({ status: "running", failure: null });
+      expect(log).not.toContain("did not go");
+      expect(sha256Of(join(versions, `${sha256}.cjs`))).toBe(sha256);
+      await lab.disconnect(host.id);
+    } finally {
+      asking?.kill("SIGKILL");
+      await lab.close();
+      slow.close();
     }
   });
 

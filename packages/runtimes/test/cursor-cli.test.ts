@@ -490,6 +490,31 @@ describe("cursorRuntime", () => {
       else process.env.CURSOR_FAKE_RELEASE = previousRelease;
     }
   });
+
+  it("reads a character whole that the CLI wrote across two chunks", async () => {
+    // `create-chat` refuses in the words of a Chinese system, in two writes: the first byte
+    // of its last character goes with the line, the rest of it a moment later.
+    const { bin } = fake(`#!/usr/bin/env node
+const text = Buffer.from("无法连接到 Cursor：请检查网络后重试\\n", "utf8");
+if (process.argv.includes("--version")) process.stdout.write("2026.11.30\\n");
+else if (process.argv[2] === "create-chat") {
+  process.stderr.write(text.subarray(0, text.length - 3));
+  setTimeout(() => {
+    process.stderr.write(text.subarray(text.length - 3));
+    process.exit(1);
+  }, 50);
+}
+`);
+    const cwd = mkdtempSync(join(tmpdir(), "cursor-cwd-"));
+    homes.push(cwd);
+    await withPath(bin, async () => {
+      const found = await cursorRuntime.installation?.();
+      if (found?.kind !== "available") throw new Error("expected the CLI");
+      await expect(cursorRuntime.session(found, { cwd })).rejects.toThrow(
+        "无法连接到 Cursor：请检查网络后重试",
+      );
+    });
+  });
 });
 
 function exists(path: string): boolean {

@@ -152,7 +152,10 @@ async function connect(
   const ws = new WebSocket(`${url}?v=10&encoding=json`);
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let sequence: number | null = null;
+  // The channel's signal lives as long as the channel, and the loop retries on it: once this
+  // socket is done its listener is taken off, whichever way it ended.
   const stop = (): void => {
+    signal.removeEventListener("abort", stop);
     if (heartbeat !== undefined) clearInterval(heartbeat);
     heartbeat = undefined;
     if (
@@ -188,6 +191,8 @@ async function connect(
         const interval = (frame.d as { heartbeat_interval?: unknown })
           ?.heartbeat_interval;
         if (typeof interval === "number") {
+          // Greeted again, the heartbeat it asks for takes the last one's place.
+          if (heartbeat !== undefined) clearInterval(heartbeat);
           heartbeat = setInterval(() => {
             if (ws.readyState === WebSocket.OPEN)
               ws.send(JSON.stringify({ op: 1, d: sequence }));

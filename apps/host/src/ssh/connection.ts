@@ -95,6 +95,8 @@ export interface Timings {
   pollMs: number;
   /** How long a master has to come up, a word waited for aside. */
   readyMs: number;
+  /** How long a file being put over the connection has before it is stopped (`ssh/deploy.ts`); left out, the fifteen minutes. */
+  transferMs?: number | undefined;
 }
 
 export const TIMINGS: Timings = {
@@ -288,6 +290,8 @@ export class Link {
   readonly #waiting = new Set<() => void>();
   /** The host is stopping: a command still waiting is refused, and runs nothing. */
   #resting = false;
+  /** How long a file being put over this connection has (`ssh/deploy.ts`): as the timings say, else what the deploy gives. */
+  readonly transferMs: number | undefined;
 
   constructor(
     private readonly deps: LinkDeps,
@@ -295,6 +299,7 @@ export class Link {
     saved?: Saved | undefined,
   ) {
     this.#record = record;
+    this.transferMs = deps.timings.transferMs;
     if (saved === undefined) {
       this.at = record.createdAt;
       return;

@@ -120,10 +120,12 @@ export class TaskChats {
     });
     const first = this.engine.timeline.firstUserMessage(id);
     if (!first) return;
-    this.engine.timeline.finish(first.id, {
-      status: "done",
-      text: task.description.trim() || task.title,
-      data: { ...first.data, attachments: task.descriptionAttachments },
+    // The request is a row already said (`done`), not a reply to end: only its words change.
+    const timeline = this.engine.timeline;
+    timeline.setText(first.id, task.description.trim() || task.title);
+    timeline.setData(first.id, {
+      ...first.data,
+      attachments: task.descriptionAttachments,
     });
   }
 

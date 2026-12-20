@@ -30,7 +30,7 @@ import {
   storedName,
 } from "../src/attachments";
 import { putBytes, type LinkAccess } from "../src/ssh/deploy";
-import { shellQuote } from "../src/ssh/run";
+import { shellQuote, spawnSshStream } from "../src/ssh/run";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { Store } from "../src/store";
 import { projectRows } from "./project-rows";
@@ -364,6 +364,40 @@ describe("what a reader is told of a file", () => {
       expect(writes).toBe(0);
       expect(readFileSync(file)).toEqual(bytes);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("waits no longer than a transfer's time for a machine that stops taking the file: the file is not handed over", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "yuki-put-"));
+    // An ssh whose machine stopped taking the file: its stream never ends until it is stopped.
+    const standing = spawnSshStream(process.execPath, [
+      "-e",
+      "setInterval(() => undefined, 1000)",
+    ]);
+    try {
+      const file = join(dir, "shot.png");
+      const link: LinkAccess = {
+        async command(script) {
+          const run = await sh("sh", ["-c", script]);
+          return { code: 0, stdout: run.stdout, stderr: run.stderr };
+        },
+        stream: () => Promise.resolve(standing),
+        deploying() {},
+        note() {},
+        // The fifteen minutes a transfer has, short for the test.
+        transferMs: 50,
+      };
+      const put = await Promise.race([
+        putBytes(link, shellQuote(file), Buffer.from("going nowhere")),
+        new Promise((resolve) =>
+          setTimeout(() => resolve("still waiting"), 2_000),
+        ),
+      ]);
+      expect(put).toBeUndefined();
+      expect(standing.ended()).toBe(true);
+    } finally {
+      if (!standing.ended()) standing.kill();
       rmSync(dir, { recursive: true, force: true });
     }
   });

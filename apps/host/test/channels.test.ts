@@ -3,7 +3,9 @@
  * and sends an agent's reply back. The platform itself is a fake: the parsers are tested on
  * the payloads the real ones hand over.
  */
+import { getEventListeners } from "node:events";
 import {
+  ChannelError,
   discordInbound,
   dingtalkInbound,
   slackInbound,
@@ -17,7 +19,7 @@ import type { ChannelSession } from "../src/channels/telegram";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { messageOf, Store } from "../src/store";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { dirname, join } from "node:path";
 
 const migrationsDir = join(
@@ -428,6 +430,50 @@ describe("channels", () => {
         enabled: true,
       }),
     ).toThrow(/at least one sender/);
+  });
+
+  it("does not leave a listener on the channel's signal behind every retry", async () => {
+    vi.useFakeTimers();
+    try {
+      const db = openDatabase(":memory:");
+      applyMigrations(db, loadMigrations(migrationsDir));
+      const store = new ChannelsStore(new Store(db), () => 1_700_000_000_000);
+      let signal: AbortSignal | undefined;
+      let tries = 0;
+      const service = new ChannelService({
+        store,
+        engine: {
+          conversation: () => ({ id: "group-1", archived: false }) as never,
+          message: () => undefined,
+          send: async () => ({ message: {} as never }),
+        },
+        warn: () => undefined,
+        changed: () => undefined,
+        // The platform is down: every try fails the way the loop retries.
+        open: (_channel, the) => {
+          signal = the;
+          tries += 1;
+          throw new ChannelError("the platform could not be reached");
+        },
+      });
+      service.add({
+        platform: "telegram",
+        name: "Ada's bot",
+        conversationId: "group-1",
+        token: "t",
+        allowedSenders: ["9"],
+        enabled: true,
+      });
+      // Long enough for the back-off (2 s, 4 s, on up to 60 s) to let several tries through.
+      for (let n = 0; n < 4; n += 1) await vi.advanceTimersByTimeAsync(60_000);
+      expect(tries).toBeGreaterThan(5);
+      // One for the wait that is under way, and not one more for each try before it.
+      expect(getEventListeners(signal!, "abort").length).toBeLessThanOrEqual(1);
+      service.stop();
+      expect(getEventListeners(signal!, "abort")).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("sends an agent's reply back to the person it answers", async () => {

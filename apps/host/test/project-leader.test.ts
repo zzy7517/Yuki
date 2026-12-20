@@ -703,6 +703,25 @@ describe("a project and its Leader", () => {
     expect(await ensureLeader()).toEqual(first);
   });
 
+  it("does not take a stored choice it cannot read as no choice made", async () => {
+    world = await World.start({ runtimes: registryOf(CLAUDE) });
+    const ada = await world.agent("Ada");
+    // Ada is the one ordinary agent on this machine: what a first setup would pick by itself.
+    // What is kept under the key is not JSON, so it cannot be read. That is not "never chosen".
+    world.host.store.run(
+      "INSERT INTO setting (key, value, updated_at) VALUES ('leader.globalChat', '{\"id\":', 0)",
+    );
+    await refused(ensureLeader(), "global_leader_required");
+    expect(world.conversations()).toHaveLength(0);
+    expect(
+      world.host.store.value<string>(
+        "SELECT value FROM setting WHERE key = 'leader.globalChat'",
+      ),
+    ).toBe('{"id":');
+    // A choice that names the agent is written over it.
+    expect((await ensureLeader(ada.id)).globalLeader.agentId).toBe(ada.id);
+  });
+
   it("excludes legacy system agents even if set as the default", async () => {
     world = await World.start({ runtimes: registryOf(CLAUDE) });
     const { agent, conversation } = await world.freeChat("Legacy");
