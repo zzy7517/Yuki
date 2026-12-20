@@ -15,14 +15,15 @@ test("desktop with right sidebar closed shows agent switcher, speed, current-age
   await app.waitFor("id:composer-status-bar");
 
   // Sidebar is closed initially, yet agent switcher & telemetry are visible right in the composer.
-  expect(app.shows("id:panel-strip")).toBe(true);
+  expect(app.shows("label:展开面板")).toBe(true);
+  expect(app.shows("id:panel-strip")).toBe(false);
   expect(app.shows("id:composer-agent-picker")).toBe(true);
   expect(app.shows("id:composer-metric-rate")).toBe(true);
   expect(app.texts()).toContain("114.2M tok · $1.285 · 缓存命中 98%");
   expect(app.shows("id:composer-metric-context >> text:64%")).toBe(true);
 
   // Toggle right sidebar open: no duplicate member usage card, composer stays aligned without overlap.
-  await app.press("id:panel-edge");
+  await app.press("label:展开面板");
   await app.waitFor("id:group-status");
   expect(app.shows("id:composer-status-bar")).toBe(true);
   expect(app.shows("id:participant-ada")).toBe(false);
@@ -30,8 +31,8 @@ test("desktop with right sidebar closed shows agent switcher, speed, current-age
   const openBox = app.layout(composer)!;
   expect(openBox.x + openBox.width).toBeLessThanOrEqual(1280);
 
-  await app.press("id:panel-edge");
-  await app.waitFor("id:panel-strip");
+  await app.press("label:收起面板");
+  await app.waitFor("label:展开面板");
   expect(app.shows("id:composer-status-bar")).toBe(true);
 });
 

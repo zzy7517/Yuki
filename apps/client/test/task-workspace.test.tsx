@@ -336,8 +336,9 @@ for (const scenario of ["home", "group"]) {
   test(`${scenario} opens the bound workspace without task commit and keeps a dirty file across closing`, async () => {
     const app = await openAt(scenario);
     const file = scenario === "group" ? "Portal/src/login.ts" : "src/login.ts";
-    await app.waitFor("id:chat-workspace-toggle");
-    await app.press("id:chat-workspace-toggle");
+    expect(app.shows("id:chat-workspace-toggle")).toBe(false);
+    await app.waitFor("label:Files");
+    await app.press("label:Files");
     await app.waitFor(`label:${file}`);
     expect(app.shows("label:Commit message")).toBe(false);
     expect(app.texts()).toContain(
@@ -349,8 +350,8 @@ for (const scenario of ["home", "group"]) {
     await app.waitFor("label:File contents");
     await app.type("label:File contents", "my draft");
     await app.waitFor("text:Unsaved");
-    await app.press("id:chat-workspace-toggle");
-    await app.press("id:chat-workspace-toggle");
+    await app.press("label:Hide panel");
+    await app.press("label:Show panel");
     await app.waitFor("label:Unsaved · src/login.ts");
     await app.press("label:Unsaved · src/login.ts");
     await app.waitFor("text:Unsaved");
@@ -367,6 +368,7 @@ test("old hosts omit the chat action", async () => {
   const app = await openAt("old");
   await app.waitFor("id:conversation-messages");
   expect(app.shows("id:chat-workspace-toggle")).toBe(false);
+  expect(app.shows("label:Files")).toBe(false);
 });
 test("a conflict keeps the draft and offers a disk comparison", async () => {
   const app = await openAt("conflict", 390);
@@ -742,8 +744,8 @@ test("folded diff jumps to the same change in each view and can reveal the skipp
 
 test("a closed workspace with an unsaved draft prevents app restart until saved", async () => {
   const app = await openAt("home");
-  await app.waitFor("id:chat-workspace-toggle");
-  await app.press("id:chat-workspace-toggle");
+  await app.waitFor("label:Files");
+  await app.press("label:Files");
   await app.waitFor("label:src/login.ts");
   await app.press("label:src/login.ts");
   await app.waitFor("id:workspace-edit");
@@ -751,10 +753,10 @@ test("a closed workspace with an unsaved draft prevents app restart until saved"
   await app.waitFor("label:File contents");
   await app.type("label:File contents", "keep me");
   await app.waitFor("text:Unsaved");
-  await app.press("id:chat-workspace-toggle");
+  await app.press("label:Hide panel");
   await app.press("label:Check restart");
   expect(app.texts()).toContain("Blocked");
-  await app.press("id:chat-workspace-toggle");
+  await app.press("label:Show panel");
   await app.waitFor("label:Unsaved · src/login.ts");
   await app.press("label:Unsaved · src/login.ts");
   await app.waitFor("text:Unsaved");

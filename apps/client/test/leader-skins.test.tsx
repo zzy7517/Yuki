@@ -66,7 +66,7 @@ async function assertTree(
   // The page: who answers, as a button to the project's settings; the panel, where it stands open.
   expect(app.accessibility("role:button[Leader: Ada]")?.role).toBe("button");
   if (panelOpen) {
-    expect(app.accessibility("id:panel-edge")?.expanded).toBe(true);
+    expect(app.accessibility("label:Hide panel")?.expanded).toBe(true);
     expect(app.shows("text:Nothing is waiting for you")).toBe(true);
   }
 }

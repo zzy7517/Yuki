@@ -34,7 +34,7 @@ import { Empty, Tabs } from "../../ui";
 import { LeaderBtw, type BtwThread } from "./leader-btw";
 import { LeaderTasks } from "./leader-tasks";
 
-export type PanelTab = "Tasks" | "Files" | "BTW";
+export type PanelTab = "Tasks" | "Files" | "BTW" | "Context";
 
 /** How much of the panel what waits for the user may take at most; the rest stays the middle's. */
 const waitingMaxHeight = "50%";
@@ -81,6 +81,8 @@ export function ConversationPanel(props: {
   drawer: boolean;
   tab: Signal<PanelTab>;
   global?: boolean;
+  /** Desktop ordinary chats: Context and Files share this panel. */
+  chatFiles?: boolean;
   files?: () => JSX.Element;
   btw?: () => BtwThread | undefined;
   inspect?: JSX.Element;
@@ -102,19 +104,28 @@ export function ConversationPanel(props: {
   onRelatedTask: (id: string) => void;
   onCloseTask: () => void;
   onCloseDrawer: () => void;
-  /** Desktop only: the fold control, on the tab row's side toward the transcript. */
-  edge?: JSX.Element;
 }) {
   const host = useHost();
   const memory = () => memoryScope(host, props.id, props.info);
   const c = colors();
   const features = useFeatures();
   const tabs = () =>
-    [
-      { value: "Tasks", label: uiText("tasks2") },
-      { value: "Files", label: uiText("workspaceFilesTab") },
-      { value: "BTW", label: uiText("leaderBtw") },
-    ] as const;
+    props.global
+      ? ([
+          { value: "Tasks", label: uiText("tasks2") },
+          { value: "Files", label: uiText("workspaceFilesTab") },
+          { value: "BTW", label: uiText("leaderBtw") },
+        ] as const)
+      : ([
+          { value: "Context", label: uiText("chatContext") },
+          { value: "Files", label: uiText("workspaceFilesTab") },
+        ] as const);
+  const tabbed = () => !!props.global || !!props.chatFiles;
+  const currentTab = (): PanelTab => {
+    if (props.global) return props.tab() === "Context" ? "Tasks" : props.tab();
+    if (props.chatFiles) return props.tab() === "Files" ? "Files" : "Context";
+    return "Context";
+  };
   const panel = props.tab;
   const model = props.model;
   const savingModel = signal(false);
@@ -164,16 +175,12 @@ export function ConversationPanel(props: {
           }}
         >
           <GroupStatus waiting={waiting()} members={props.members} />
-          <If when={!!props.edge || docked() || props.global}>
+          <If when={docked() || tabbed()}>
             <View
               style={{
                 ...row,
-                justifyContent: docked()
-                  ? "space-between"
-                  : props.edge
-                    ? "flex-start"
-                    : "center",
-                gap: props.edge ? 0 : space[2],
+                justifyContent: docked() ? "space-between" : "center",
+                gap: space[2],
                 paddingLeft: docked() ? space[12] : 0,
                 paddingRight: docked() ? space[8] : 0,
                 height: space[40],
@@ -182,17 +189,10 @@ export function ConversationPanel(props: {
                 borderColor: c().border,
               }}
             >
-              <If when={props.edge}>
-                {(edge) => (
-                  <View style={{ flexShrink: 0, marginLeft: space[4] }}>
-                    {edge()}
-                  </View>
-                )}
-              </If>
-              <If when={props.global}>
+              <If when={tabbed()}>
                 <Tabs<PanelTab>
                   options={tabs()}
-                  value={panel()}
+                  value={currentTab()}
                   stretch
                   labelVariant="small"
                   style={{ flex: 1, minWidth: 0, borderBottomWidth: 0 }}
@@ -208,10 +208,10 @@ export function ConversationPanel(props: {
               </If>
             </View>
           </If>
-          <If when={props.global && panel() === "Files"}>
+          <If when={tabbed() && currentTab() === "Files"}>
             {() => props.files?.()}
           </If>
-          <If when={props.global && panel() === "BTW"}>
+          <If when={props.global && currentTab() === "BTW"}>
             <If
               when={
                 host.can("sessions.sideQuestion") &&
@@ -233,7 +233,11 @@ export function ConversationPanel(props: {
               </Each>
             </If>
           </If>
-          <If when={!props.global || panel() === "Tasks"}>
+          <If
+            when={
+              props.global ? currentTab() === "Tasks" : currentTab() !== "Files"
+            }
+          >
             <SmoothScroll style={grow} scrollbar={false}>
               <If when={props.global}>
                 <LeaderTasks id={props.id} onTask={props.onTask} />
