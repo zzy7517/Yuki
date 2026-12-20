@@ -26,17 +26,26 @@ function fakePty(onExit?: (code: number | null) => void) {
   const asked: {
     written: string[];
     resizes: [number, number][];
+    /** Writes and resizes in the order the PTY saw them. */
+    ops: string[];
     killed: number;
   } = {
     written: [],
     resizes: [],
+    ops: [],
     killed: 0,
   };
   let data: ((text: string) => void) | undefined;
   let exit: ((code: number | null) => void) | undefined;
   const pty: LivePty = {
-    write: (text) => asked.written.push(text),
-    resize: (cols, rows) => asked.resizes.push([cols, rows]),
+    write: (text) => {
+      asked.written.push(text);
+      asked.ops.push(`w:${text}`);
+    },
+    resize: (cols, rows) => {
+      asked.resizes.push([cols, rows]);
+      asked.ops.push(`r:${cols}x${rows}`);
+    },
     kill: () => {
       asked.killed += 1;
     },
@@ -80,6 +89,9 @@ describe("TerminalSet", () => {
   let fake: ReturnType<typeof fakePty>;
   const events: { id: string; text: string; end: number }[] = [];
   const exits: { id: string; code: number | null }[] = [];
+
+  /** One macrotask: the keys a turn held have reached the PTY by the time it resolves. */
+  const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
 
   beforeEach(() => {
     fake = fakePty();
@@ -145,15 +157,92 @@ describe("TerminalSet", () => {
     expect(replay.text.startsWith("\udc00")).toBe(false);
   });
 
+  it("keeps a bounded tail and coalesced events across a flood of small writes", async () => {
+    const info = await set.open({ tag: "a", spawn });
+    // Far more output than the tail keeps, in small emits across many flush windows. A
+    // group's first emit goes out on the leading edge and the rest coalesce on the flush
+    // timer; timers cannot fire inside synchronous code, so each group is one window.
+    const groups = 10;
+    const emitsPerGroup = 2000;
+    const charsPerEmit = 8;
+    let said = "";
+    for (let group = 0; group < groups; group++) {
+      for (let i = 0; i < emitsPerGroup; i++) {
+        const piece = `${group}.${i};`.padStart(charsPerEmit, "0");
+        fake.emit(piece);
+        said += piece;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const replay = set.attach(info.terminalId);
+      // The tail never grows past keepChars however long the flood runs, and `end` keeps
+      // counting every character.
+      expect(replay?.end).toBe(said.length);
+      expect(replay?.text.length ?? 0).toBeLessThanOrEqual(
+        TERMINAL_LIMITS.keepChars,
+      );
+      expect(replay?.text).toBe(said.slice(-TERMINAL_LIMITS.keepChars));
+    }
+    // Not one event per emit: every window left at most its two coalesced events (the
+    // leading edge and the timer flush), so 20,000 emits left at most 20 events.
+    expect(events.length).toBeGreaterThanOrEqual(groups);
+    expect(events.length).toBeLessThanOrEqual(groups * 2);
+    // Every event is a contiguous piece of the flood with an honest `end`, and together
+    // they are all of it.
+    let at = 0;
+    for (const event of events) {
+      expect(event.end).toBe(at + event.text.length);
+      expect(event.text).toBe(said.slice(at, event.end));
+      at = event.end;
+    }
+    expect(at).toBe(said.length);
+  });
+
   it("sends input and resize to the program, and refuses a paste over the limit", async () => {
     const info = await set.open({ tag: "a", spawn });
     expect(set.input(info.terminalId, "ls\n")).toEqual({ ok: true });
+    // The keys of a turn are held and written as one batch on the next turn.
+    expect(fake.asked.written).toEqual([]);
+    await nextTurn();
     expect(fake.asked.written).toEqual(["ls\n"]);
     expect(set.resize(info.terminalId, 120, 40)).toEqual({ ok: true });
     expect(fake.asked.resizes).toEqual([[120, 40]]);
     expect(() =>
       set.input(info.terminalId, "x".repeat(TERMINAL_LIMITS.maxInputBytes + 1)),
     ).toThrow();
+  });
+
+  it("writes the keys of one turn to the PTY as a single batch", async () => {
+    const info = await set.open({ tag: "a", spawn });
+    expect(set.input(info.terminalId, "pw")).toEqual({ ok: true });
+    expect(set.input(info.terminalId, "d\n")).toEqual({ ok: true });
+    await nextTurn();
+    expect(fake.asked.written).toEqual(["pwd\n"]);
+  });
+
+  it("writes held keys before a resize, so the size change never overtakes them", async () => {
+    const info = await set.open({ tag: "a", spawn });
+    set.input(info.terminalId, "ls\n");
+    // No macrotask in between: the resize itself flushed the held keys first.
+    set.resize(info.terminalId, 132, 43);
+    expect(fake.asked.ops).toEqual(["w:ls\n", "r:132x43"]);
+  });
+
+  it("close drops keys that have not reached the program", async () => {
+    const info = await set.open({ tag: "a", spawn });
+    set.input(info.terminalId, "sleep 100\n");
+    expect(set.close(info.terminalId)).toEqual({ closed: true });
+    await nextTurn();
+    expect(fake.asked.written).toEqual([]);
+    expect(fake.asked.killed).toBe(1);
+  });
+
+  it("keys held when the program ends are not written after it", async () => {
+    const info = await set.open({ tag: "a", spawn });
+    set.input(info.terminalId, "x");
+    fake.exit(0);
+    await nextTurn();
+    expect(fake.asked.written).toEqual([]);
+    expect(set.attach(info.terminalId)?.open).toBe(false);
   });
 
   it("does not send a resize that changes nothing", async () => {
@@ -172,6 +261,9 @@ describe("TerminalSet", () => {
     const info = await set.open({ tag: "a", spawn });
     fake.exit(0);
     expect(set.input(info.terminalId, "x")).toEqual({ ok: false });
+    await nextTurn();
+    // Refused input is not held either: nothing reaches the PTY later.
+    expect(fake.asked.written).toEqual([]);
     expect(set.resize(info.terminalId, 80, 24)).toEqual({ ok: false });
     expect(exits).toEqual([{ id: info.terminalId, code: 0 }]);
     expect(set.attach(info.terminalId)?.open).toBe(false);

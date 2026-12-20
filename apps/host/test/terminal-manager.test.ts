@@ -262,6 +262,8 @@ describe("TaskTerminals", () => {
     ).toEqual({
       ok: true,
     });
+    // Keys are held for the turn and reach the program as one batch on the next turn.
+    await new Promise((resolve) => setImmediate(resolve));
     expect(opener.writes).toEqual(["ls\n"]);
     expect(
       await terminals.resize("taskA", undefined, terminalId, 120, 40),

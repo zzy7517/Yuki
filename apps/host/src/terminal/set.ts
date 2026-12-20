@@ -13,9 +13,17 @@
  * duplicates and without gaps.
  *
  * Output is coalesced before it is sent on (`flushMs` or `flushChars`, whichever comes first),
- * so a program that prints in small pieces does not produce one message per piece. A terminal
- * ends when its program exits, when someone closes it, or when the host goes away; ended
- * terminals are kept briefly per binding so a client that comes back can see how one ended.
+ * so a program that prints in small pieces does not produce one message per piece.
+ *
+ * Keys are batched in the other direction: `input` holds what one turn brings and hands it to
+ * the program in a single write on the next turn, so a key at a time does not become a write
+ * (and an ssh packet) at a time. A resize writes what is held before it applies the new size,
+ * so a size change never overtakes typed bytes; a close drops keys that have not reached the
+ * program, because a close ends it rather than running what was typed.
+ *
+ * A terminal ends when its program exits, when someone closes it, or when the host goes away;
+ * ended terminals are kept briefly per binding so a client that comes back can see how one
+ * ended.
  */
 import { randomUUID } from "node:crypto";
 import { openPty, type LivePty, type OpenPty } from "./pty";
@@ -89,6 +97,10 @@ interface Live {
   /** Output not sent on yet. */
   pending: string;
   timer: ReturnType<typeof setTimeout> | undefined;
+  /** Keys not written to the PTY yet: what one turn brought, written as one batch on the next
+      turn. */
+  held: string;
+  heldTimer: ReturnType<typeof setImmediate> | undefined;
   /** When the last flush went out: a chunk that arrives after a quiet window is sent at once
       (the leading edge) instead of waiting out the flush timer. */
   lastFlushAt: number | undefined;
@@ -172,6 +184,8 @@ export class TerminalSet {
       end: 0,
       pending: "",
       timer: undefined,
+      held: "",
+      heldTimer: undefined,
       lastFlushAt: undefined,
       cols: size.cols,
       rows: size.rows,
@@ -225,14 +239,19 @@ export class TerminalSet {
     return this.#terminals.has(terminalId);
   }
 
-  /** Keys for the program. Returns ok:false when the terminal is not running. */
+  /** Keys for the program, held and written as one batch on the next turn. Returns
+      ok:false when the terminal is not running. */
   input(terminalId: string, data: string): { ok: boolean } {
     const live = this.#running(terminalId);
     if (live === undefined) return { ok: false };
     if (Buffer.byteLength(data) > TERMINAL_LIMITS.maxInputBytes) {
       throw new Error("terminal input is too large");
     }
-    if (data !== "") live.pty?.write(data);
+    if (data === "") return { ok: true };
+    live.held += data;
+    if (live.heldTimer === undefined) {
+      live.heldTimer = setImmediate(() => this.#writeHeld(live));
+    }
     return { ok: true };
   }
 
@@ -244,6 +263,9 @@ export class TerminalSet {
     // A size the program already has is not sent again: a drag reports the same cells many
     // times, and every PTY resize can make a full-screen program redraw.
     if (size.cols === live.cols && size.rows === live.rows) return { ok: true };
+    // Held keys go to the program before its window changes, so a resize never overtakes
+    // typed bytes.
+    this.#writeHeld(live);
     live.cols = size.cols;
     live.rows = size.rows;
     live.pty?.resize(size.cols, size.rows);
@@ -254,6 +276,9 @@ export class TerminalSet {
   close(terminalId: string): { closed: boolean } {
     const live = this.#terminals.get(terminalId);
     if (live === undefined) return { closed: false };
+    // Keys that have not reached the program are dropped, not delivered: a close ends the
+    // program, and keys are not run by a program being ended.
+    this.#dropHeld(live);
     if (live.info.open) live.pty?.kill();
     if (live.timer !== undefined) clearTimeout(live.timer);
     this.#terminals.delete(terminalId);
@@ -272,6 +297,32 @@ export class TerminalSet {
       return undefined;
     }
     return live;
+  }
+
+  /** Write the held keys to the program as one batch. Keys held for a program that has since
+      ended, or for a terminal the set no longer holds, are dropped: they cannot be delivered
+      any more. */
+  #writeHeld(live: Live): void {
+    if (live.heldTimer !== undefined) {
+      clearImmediate(live.heldTimer);
+      live.heldTimer = undefined;
+    }
+    const data = live.held;
+    if (data === "") return;
+    live.held = "";
+    if (!live.info.open || this.#terminals.get(live.info.terminalId) !== live) {
+      return;
+    }
+    live.pty?.write(data);
+  }
+
+  /** Held keys are forgotten without being delivered. */
+  #dropHeld(live: Live): void {
+    if (live.heldTimer !== undefined) {
+      clearImmediate(live.heldTimer);
+      live.heldTimer = undefined;
+    }
+    live.held = "";
   }
 
   /** Drop the ended terminals of a binding beyond the few kept. */
