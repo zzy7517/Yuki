@@ -437,12 +437,12 @@ test("on a host whose project row is the main chat, a project with no chat is a 
   const quiet = [site, api, lab, gone];
   const chats = [group("main", "site main", { projectId: "p-site" })];
   const ids = (sort: "recent" | "manual" | "az", order: string[] = []) =>
-    chatFolders(chats, projects, sort, order, "Free", "?", quiet).map(
+    chatFolders(chats, projects, sort, order, "Free", "?", quiet).projects.map(
       (folder) => folder.id,
     );
   // Without them (an older host, or a caller that passes none): only what has a chat.
   expect(
-    chatFolders(chats, projects, "recent", [], "Free", "?").map(
+    chatFolders(chats, projects, "recent", [], "Free", "?").projects.map(
       (one) => one.id,
     ),
   ).toEqual(["p-site"]);
@@ -453,7 +453,15 @@ test("on a host whose project row is the main chat, a project with no chat is a 
   expect(ids("manual", ["p-lab"])).toEqual(["p-lab", "p-api", "p-site"]);
   expect(ids("az")).toEqual(["p-api", "p-lab", "p-site"]);
   // A project that already has a chat is not listed twice.
-  const folders = chatFolders(chats, projects, "az", [], "Free", "?", quiet);
+  const folders = chatFolders(
+    chats,
+    projects,
+    "az",
+    [],
+    "Free",
+    "?",
+    quiet,
+  ).projects;
   expect(
     folders.find((one) => one.id === "p-site")?.chats.map((one) => one.id),
   ).toEqual(["main"]);
@@ -503,16 +511,23 @@ test("recent projects use the newest message or task event, breaking ties by pro
     }),
   ];
   const ids = (work: BoardTaskView[]) =>
-    chatFolders(chats, projects, "recent", [], "Free", "?", rows, work).map(
-      (folder) => folder.id,
-    );
-  expect(ids(tasks)).toEqual(["a", "b", "z", "empty", "quiet", ""]);
+    chatFolders(
+      chats,
+      projects,
+      "recent",
+      [],
+      "Free",
+      "?",
+      rows,
+      work,
+    ).projects.map((folder) => folder.id);
+  expect(ids(tasks)).toEqual(["a", "b", "z", "empty", "quiet"]);
   expect(
     ids([
       ...tasks,
       task("t4", null, { projectId: "quiet", runStartedAt: now + 1 }),
     ]),
-  ).toEqual(["quiet", "a", "b", "z", "empty", ""]);
+  ).toEqual(["quiet", "a", "b", "z", "empty"]);
   expect(
     ids([
       ...tasks,
@@ -522,7 +537,7 @@ test("recent projects use the newest message or task event, breaking ties by pro
         lastActivityAt: now + 2,
       }),
     ]),
-  ).toEqual(["z", "a", "b", "empty", "quiet", ""]);
+  ).toEqual(["z", "a", "b", "empty", "quiet"]);
 });
 
 test("chats marked type free stay in the Free chats folder even before their agent_home project arrives", () => {
@@ -538,7 +553,10 @@ test("chats marked type free stay in the Free chats folder even before their age
     "Free chats",
     "Unavailable project",
   );
-  expect(folders.map((folder) => [folder.id, folder.name])).toEqual([
-    ["", "Free chats"],
-  ]);
+  expect(folders.projects).toEqual([]);
+  expect(folders.free).toEqual({
+    id: "",
+    name: "Free chats",
+    chats: [freeChat],
+  });
 });

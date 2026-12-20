@@ -13,7 +13,7 @@ export interface ChatFolder {
   chats: ConversationSummary[];
 }
 
-// All the agents' private home directories share one folder, pinned last.
+// All the agents' private home directories share one folder outside the project order.
 export const freeChats = "";
 
 export function chatFolderId(
@@ -38,17 +38,22 @@ export function chatFolders(
   unknownLabel: string,
   quiet: readonly ProjectView[] = [],
   tasks?: readonly BoardTaskView[],
-): ChatFolder[] {
+): { free: ChatFolder; projects: ChatFolder[] } {
+  const free: ChatFolder = { id: freeChats, name: freeLabel, chats: [] };
   const folders = new Map<string, ChatFolder>();
   for (const chat of chats) {
     const id = chatFolderId(chat, projects);
+    if (id === freeChats) {
+      free.chats.push(chat);
+      continue;
+    }
     let folder = folders.get(id);
     if (!folder) {
       const project = projects.get(id);
       folder = {
         id,
         project,
-        name: id === freeChats ? freeLabel : (project?.name ?? unknownLabel),
+        name: project?.name ?? unknownLabel,
         chats: [],
       };
       folders.set(id, folder);
@@ -63,8 +68,6 @@ export function chatFolders(
         name: project.name,
         chats: [],
       });
-  const free = folders.get(freeChats);
-  folders.delete(freeChats);
   const result = [...folders.values()];
   if (mode !== "recent") {
     const rank = new Map(
@@ -116,6 +119,5 @@ export function chatFolders(
       return aQuiet ? 1 : -1;
     });
   }
-  if (free) result.push(free);
-  return result;
+  return { free, projects: result };
 }

@@ -65,11 +65,11 @@ const collapseButtonRightInset = -(control.md - icon.md) / 2;
 /** The portrait beside the name. A face does not read at the old ring's 12px. */
 const markSize = space[24];
 /**
- * Reserve the toolbar and project rows even when the inbox expands. What is
+ * Reserve the toolbar, Free chats heading and space for both lists. What is
  * above it gives way first: the navigation's own items are fixed, and the inbox section among
  * them is the one part that shrinks (`InboxSection`), its rows scrolling inside what is left.
  */
-const chatListLeast = space[32] * 2 + space[48] * 2;
+const chatListLeast = space[32] * 2 + space[48] * 2 + space[16];
 
 /** Desktop sidebar keeps Projects and Inbox above the always-visible chat list (ADR-0006). */
 const desktopSections: Destination[] = [
@@ -494,7 +494,7 @@ export function DesktopSidebar(
           flexShrink: props.collapsed ? 1 : 0,
           flexBasis: props.collapsed
             ? 0
-            : chatListLeast + (leader() ? space[64] : 0),
+            : chatListLeast + (leader() ? space[48] * 2 : 0),
           minHeight: 0,
         }}
       >

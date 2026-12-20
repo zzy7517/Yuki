@@ -704,6 +704,7 @@ function Fixture(props: { skin: PaletteId }) {
   const calls = signal<string[]>([]);
   const url = signal(UrlScheme.url() ?? "");
   UrlScheme.on("change", () => url.set(UrlScheme.url() ?? ""));
+  const longList = address.includes("long-list");
   const noProjects = address.includes("no-projects");
   const savedFreeInfo = info(
     "saved-free",
@@ -717,6 +718,11 @@ function Fixture(props: { skin: PaletteId }) {
       ? [home]
       : [
           project("site", { mainConversationId: "main-site" }),
+          ...(longList
+            ? Array.from({ length: 30 }, (_, i) =>
+                project("workspace-" + (i + 10)),
+              )
+            : []),
           ...(leaderSync
             ? [
                 project("web", {
@@ -791,6 +797,22 @@ function Fixture(props: { skin: PaletteId }) {
             directoryIds: ["dir-site"],
           }),
           summary(topicInfo, topicMembers),
+          ...(longList
+            ? [
+                summary(savedFreeInfo, freeMembers, {
+                  unread: 2,
+                  preview: "Saved reply.",
+                }),
+                ...Array.from({ length: 20 }, (_, i) =>
+                  summary(freeInfo, freeMembers, {
+                    id: "notes-" + i,
+                    name: "Notes " + (i + 1),
+                    lastMessageAt: now - (i + 1) * 60_000,
+                    updatedAt: now - (i + 1) * 60_000,
+                  }),
+                ),
+              ]
+            : []),
           ...(leaderSync
             ? [summary(mainWebInfo, [member(grokLead)], old)]
             : []),
@@ -822,7 +844,7 @@ function Fixture(props: { skin: PaletteId }) {
   const made = signal<
     Record<string, ConversationSections & Record<string, unknown>>
   >(
-    address.includes("saved-free")
+    longList || address.includes("saved-free")
       ? {
           "saved-free": sections(savedFreeInfo, freeMembers, [
             message("saved-free", 1, "user", null, "Earlier thought."),
