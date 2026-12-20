@@ -86,7 +86,7 @@ function MachineRow(props: {
 export function Machines(props: {
   machines: MachineView[];
   layout: Layout;
-  onTask: (id: string) => void;
+  onTask: (id: string, returnToPage?: boolean) => void;
   onBack: () => void;
 }) {
   const features = useFeatures();

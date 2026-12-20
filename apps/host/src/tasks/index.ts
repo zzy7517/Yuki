@@ -530,6 +530,7 @@ export class Tasks {
     // the directory its runs work in, asked of the machine that directory is on. Only the
     // comparison choice persists across requests.
     this.#workspacePanel = new TaskWorkspace({
+      dataDir: deps.dataDir,
       settings: deps.settings,
       chat: (id) => {
         const chat = deps.conversations.get(id);
@@ -553,6 +554,7 @@ export class Tasks {
       warn: deps.warn,
     });
     this.#runner = new TaskRunner({
+      dataDir: deps.dataDir,
       chats: this.#chats,
       engine: deps.engine,
       board: this.board,

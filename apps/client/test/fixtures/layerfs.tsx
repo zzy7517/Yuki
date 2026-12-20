@@ -1,7 +1,5 @@
-import { WireError } from "@eta/client-contracts/wire";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { LayerPanel } from "../../src/pages/settings/layerfs-panel";
-import { setChatOpener } from "../../src/services/chat-opener";
 import { createHost, Host } from "../../src/services/host";
 
 function Fixture() {
@@ -9,7 +7,10 @@ function Fixture() {
   const url = UrlScheme.url() ?? "";
   const guided = url.includes("guide");
   const askScenario = url.includes("ask");
-  const noLeader = url.includes("noleader");
+  const local = signal("local");
+  const shown = signal(true);
+  let fail = url.includes("fail");
+  let release: (() => void) | undefined;
   let reads = 0;
   const failures = url.includes("retry")
     ? ["downloadFailed", "checksumFailed", "verifyFailed"]
@@ -18,7 +19,8 @@ function Fixture() {
   const calls = signal<string[]>([]);
   const opened = signal<string[]>([]);
   const sent = signal("");
-  setChatOpener((id) => opened.update((all) => [...all, "opened:" + id]));
+  const openTask = (id: string) =>
+    opened.update((all) => [...all, "opened:" + id]);
   host.state.update((state) => ({
     ...state,
     status: "open",
@@ -29,6 +31,8 @@ function Fixture() {
       "layerfs.disable",
       "conversations.ensureGlobalLeader",
       "conversations.send",
+      "tasks.create",
+      ...(url.includes("old") ? [] : ["layerfs.installTask"]),
     ],
     targets: {
       ...state.targets,
@@ -49,27 +53,37 @@ function Fixture() {
     const given = (args ?? {}) as {
       machineId?: string;
       conversationId?: string;
-      text?: string;
+      title?: string;
+      description?: string;
+      projectId?: string;
     };
     const id = given.machineId ?? given.conversationId ?? "";
     calls.update((all) => [
       ...all,
       target + "." + action + (id ? " " + id : ""),
     ]);
-    if (action === "ensureGlobalLeader") {
-      if (noLeader)
-        throw new WireError(
-          "server",
-          "Choose an agent for the global Leader chat.",
-          { code: "global_leader_required", params: {} },
-        );
-      return {
-        globalLeader: { conversationId: "chat-1", agentId: "agent-1" },
-      } as T;
-    }
-    if (action === "send") {
-      sent.set(given.text ?? "");
-      return { message: { id: "m-1" } } as T;
+    if (action === "installTask") {
+      if (fail) {
+        fail = false;
+        throw new Error("offline");
+      }
+      if (url.includes("slow"))
+        await new Promise<void>((done) => {
+          release = done;
+        });
+      if (url.includes("choose") && !given.projectId)
+        return {
+          kind: "project",
+          choices: [
+            { id: "site", name: "Website" },
+            { id: "app", name: "Mobile" },
+          ],
+        } as T;
+      if (url.includes("worker"))
+        return { kind: "worker", projectId: "site" } as T;
+      sent.set([given.projectId, given.title, given.description].join(" "));
+      states.set("local", "automatic");
+      return { kind: "task", taskId: "task-37", created: true } as T;
     }
     if (action === "install" && failures.length) return failures.shift() as T;
     if (action === "install" || action === "disable")
@@ -95,13 +109,13 @@ function Fixture() {
     }
     if (action === "status")
       return (
-        id === "local"
-          ? askScenario
-            ? "noPackage"
-            : "installable"
-          : id === "blocked"
-            ? "needsFuse"
-            : "disabled"
+        askScenario
+          ? "noPackage"
+          : id === "local"
+            ? "installable"
+            : id === "blocked"
+              ? "needsFuse"
+              : "disabled"
       ) as T;
     return (action === "disable" ? "disabled" : "enabled") as T;
   };
@@ -120,8 +134,24 @@ function Fixture() {
         <Text>{calls().join(" | ")}</Text>
         <Text>{opened().join(" | ")}</Text>
         <Text>{sent()}</Text>
-        <LayerPanel machineId="local" online />
-        <LayerPanel machineId="dev" online />
+        <If when={shown()}>
+          <LayerPanel
+            machineId={local()}
+            projectId={url.includes("project") ? "site" : undefined}
+            online
+            onTask={openTask}
+          />
+        </If>
+        <View testID="switch" onPress={() => local.set("dev")}>
+          <Text>Switch</Text>
+        </View>
+        <View testID="leave" onPress={() => shown.set(false)}>
+          <Text>Leave</Text>
+        </View>
+        <View testID="release" onPress={() => release?.()}>
+          <Text>Release</Text>
+        </View>
+        <LayerPanel machineId="dev" online onTask={openTask} />
         <LayerPanel machineId="blocked" online />
         <LayerPanel machineId="unreachable" online={false} />
       </View>

@@ -190,7 +190,9 @@ export class TaskBriefing {
         ? undefined
         : `Source chat: "${conversation.name}" (${conversation.id}).`,
       aboutProject(where),
-      `## Where you work\n\n${workingInAll(where)}`,
+      task.layerMachineId
+        ? `## Where you work\n\n${workIsAt(where)} is a private task directory. Keep the build and permanent installation outside this directory and all project checkouts. Ask the user before choosing either location.`
+        : `## Where you work\n\n${workingInAll(where)}`,
       `## Reporting\n\n${reporting(native)}\nDo not merge into main unless explicitly requested.`,
     ]
       .filter((part) => part !== undefined)

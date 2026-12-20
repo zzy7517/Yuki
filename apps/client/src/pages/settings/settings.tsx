@@ -54,7 +54,7 @@ export function Settings(
     initial: SettingsSection;
     layout: Layout;
     onConnect: () => void;
-    onTask: (id: string) => void;
+    onTask: (id: string, returnToPage?: boolean) => void;
     onConversation?: (id: string) => void;
     /** Start from a template instead: the workspace opens the template gallery; no link without it. */
     onTemplates?: () => void;

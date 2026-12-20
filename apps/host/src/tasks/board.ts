@@ -553,6 +553,8 @@ export class TaskBoard {
        * still the user: an agent cannot make tasks behind their back.
        */
       madeBy?: string | undefined;
+      /** Host-only installation target. Never read from tasks.create. */
+      layerMachineId?: string;
       /** A Worker called create_subtask on its own task. Never set from user-supplied edits. */
       delegated?: boolean | undefined;
     },
@@ -648,6 +650,7 @@ export class TaskBoard {
           conversationId,
           projectId,
           directoryIds,
+          layerMachineId: input.layerMachineId,
           workspaceMode: workspace,
           baseBranch: entry.base,
         }),

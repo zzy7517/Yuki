@@ -34,7 +34,7 @@ const detailHeight = 488;
 export function MachineDetail(props: {
   item: MachineView;
   phone: boolean;
-  onTask: (id: string) => void;
+  onTask: (id: string, returnToPage?: boolean) => void;
   onClose: () => void;
 }) {
   const host = useHost();
@@ -275,6 +275,8 @@ export function MachineDetail(props: {
         </If>
         <If when={props.item.kind === "primary"}>
           <LayerPanel
+            phone={props.phone}
+            onTask={(id) => props.onTask(id, true)}
             machineName={props.item.name}
             machineId={props.item.id}
             online={props.item.status === "online"}
