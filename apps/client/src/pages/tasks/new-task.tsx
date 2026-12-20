@@ -18,12 +18,13 @@ import {
   textStyle,
 } from "../../components";
 import { sendShortcut } from "../../components/eta-editor";
+import { showToast } from "../../components/toast";
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { agentAllowedOnMachine } from "../../services/agent-machine";
 import { leaderOf } from "../../services/conversation-kind";
 import { useHost } from "../../services/host";
-import { uploadTaskFiles } from "../../services/upload-queue";
+import { landTaskFiles } from "../../services/upload-queue";
 import { createDescription, DescriptionBox } from "./description-box";
 import { taskFreeChats, taskGroups } from "./task-place";
 
@@ -214,22 +215,24 @@ export function NewTask(props: {
       }),
     );
     const made = result?.tasks[0];
-    if (made && pending.length > 0) {
-      try {
-        const uploaded = await uploadTaskFiles(host, made.id, pending);
-        await host.call("tasks", "update", {
-          taskId: made.id,
-          description: text,
-          attachments: uploaded.map((file) => file.id),
-        });
-      } catch {
-        // The task is made; its pictures can be added again from the page.
-      }
-    }
+    // The task is made, whatever becomes of its pictures: those not put on it are counted and
+    // said below, and can be added again from its page.
+    const missing =
+      made && pending.length > 0
+        ? await landTaskFiles(host, made.id, text, pending)
+        : 0;
     busy.set(false);
     if (made) {
       props.onClose();
       props.onOpen(made.id);
+      if (missing > 0)
+        showToast({
+          title: uiText(
+            missing === 1 ? "taskPictureNotSent" : "taskPicturesNotSent",
+            { count: missing },
+          ),
+          tone: "warning",
+        });
     }
   }
   const projectName = () =>
