@@ -14,7 +14,6 @@ export {
 } from "./format";
 export {
   addLocalDays,
-  addTaskTokenTotals,
   buildUsageDashboard,
   localDayKey,
   modelFilterKey,

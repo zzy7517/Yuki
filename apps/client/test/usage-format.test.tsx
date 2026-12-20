@@ -1,7 +1,6 @@
-import type { TaskTokenTotals, UsageHourBucket } from "@eta/client-contracts";
+import type { UsageHourBucket } from "@eta/client-contracts";
 import { describe, expect, test } from "nsh/test";
 import {
-  addTaskTokenTotals,
   buildUsageDashboard,
   formatConversationUsageLine,
   formatCost,
@@ -110,49 +109,6 @@ describe("usage formatting and additive contract", () => {
       },
     );
     expect(line).toBe("25.0k tok · $0.1234+ · 80% cache");
-  });
-
-  test("addTaskTokenTotals preserves cost, unpriced, cache hit counters, and cacheSavings across multi-round tasks", () => {
-    const r1: TaskTokenTotals = {
-      input: 10_000,
-      output: 2_000,
-      cacheRead: 8_000,
-      cacheWrite: 1_000,
-      reasoning: 500,
-      total: 21_000,
-      cost: 0.12,
-      unpriced: 0,
-      cacheReportedPrompt: 19_000,
-      cacheReportedRead: 8_000,
-      cacheSavings: 0.03,
-    };
-    const r2: TaskTokenTotals = {
-      input: 5_000,
-      output: 1_000,
-      cacheRead: 0,
-      cacheWrite: 0,
-      reasoning: null,
-      total: 6_000,
-      cost: null,
-      unpriced: 1,
-      unpricedTokens: 6_000,
-      cacheReportedPrompt: 0,
-      cacheReportedRead: 0,
-      cacheSavings: 0,
-    };
-    const merged = addTaskTokenTotals(r1, r2)!;
-    expect(merged.total).toBe(27_000);
-    expectClose(merged.cost, 0.12);
-    expect(merged.unpriced).toBe(1);
-    expect(merged.unpricedTokens).toBe(6_000);
-    expect(merged.cacheReportedPrompt).toBe(19_000);
-    expect(merged.cacheReportedRead).toBe(8_000);
-    expectClose(merged.cacheSavings, 0.03);
-
-    // Two unpriced rounds stay cost: null (never 0)
-    const bothUnpriced = addTaskTokenTotals(r2, r2)!;
-    expect(bothUnpriced.cost).toBeNull();
-    expect(bothUnpriced.unpriced).toBe(2);
   });
 
   test("localDayKey buckets UTC hours into viewer local timezone (UTC+8 midnight boundary)", () => {

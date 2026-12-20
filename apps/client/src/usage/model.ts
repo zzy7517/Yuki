@@ -2,8 +2,6 @@
  * Zero-UI pure view model for token & cost analytics.
  *
  * Handles:
- * - TaskTokenTotals merging (preserving `cost`, `unpriced`, `providerCost`, cache hit counters,
- *   and `cacheSavings` across multi-round tasks).
  * - Local-timezone day bucketing from UTC `UsageHourBucket` streams.
  * - Linked range (`today` / `7d` / `14d` / `30d`), day drilldown, metric (`tokens` / `cost`),
  *   "include cache reads" toggle, and cross-dimension filtering (agent / model / provider).
@@ -15,7 +13,6 @@ import type {
   DayUsage,
   ModelUsage,
   ProviderUsage,
-  TaskTokenTotals,
   UsageHourBucket,
   UsageTotals,
 } from "@eta/client-contracts";
@@ -33,59 +30,6 @@ const RANGE_DAY_COUNT: Readonly<Record<UsageRangeKey, number>> = {
   "14d": 14,
   "30d": 30,
 };
-
-/**
- * Merge two `TaskTokenTotals` preserving strict `null` vs `0` semantics for `cost` and `reasoning`
- * and keeping `unpriced`, `providerCost`, `cacheWrite1h`, cache hit counters, and `cacheSavings`.
- */
-export function addTaskTokenTotals(
-  a: TaskTokenTotals | null,
-  b: TaskTokenTotals | null,
-): TaskTokenTotals | null {
-  if (!b) return a;
-  if (!a) return { ...b };
-  const reasoning =
-    a.reasoning === null && b.reasoning === null
-      ? null
-      : (a.reasoning ?? 0) + (b.reasoning ?? 0);
-  const aHasCost = a.cost !== undefined && a.cost !== null;
-  const bHasCost = b.cost !== undefined && b.cost !== null;
-  const cost = aHasCost || bHasCost ? (a.cost ?? 0) + (b.cost ?? 0) : null;
-  const unpriced = (a.unpriced ?? 0) + (b.unpriced ?? 0);
-  const unpricedTokens = (a.unpricedTokens ?? 0) + (b.unpricedTokens ?? 0);
-  const cacheWrite1h = (a.cacheWrite1h ?? 0) + (b.cacheWrite1h ?? 0);
-  const providerCost = (a.providerCost ?? 0) + (b.providerCost ?? 0);
-  const cacheReportedPrompt =
-    (a.cacheReportedPrompt ?? 0) + (b.cacheReportedPrompt ?? 0);
-  const cacheReportedRead =
-    (a.cacheReportedRead ?? 0) + (b.cacheReportedRead ?? 0);
-  const cacheSavings = (a.cacheSavings ?? 0) + (b.cacheSavings ?? 0);
-  return {
-    requests: (a.requests ?? 0) + (b.requests ?? 0),
-    estimatedRequests: (a.estimatedRequests ?? 0) + (b.estimatedRequests ?? 0),
-    childTokens: (a.childTokens ?? 0) + (b.childTokens ?? 0),
-    childRequests: (a.childRequests ?? 0) + (b.childRequests ?? 0),
-    childUnpriced: (a.childUnpriced ?? 0) + (b.childUnpriced ?? 0),
-    childCost:
-      a.childCost == null && b.childCost == null
-        ? null
-        : (a.childCost ?? 0) + (b.childCost ?? 0),
-    input: a.input + b.input,
-    output: a.output + b.output,
-    cacheRead: a.cacheRead + b.cacheRead,
-    cacheWrite: a.cacheWrite + b.cacheWrite,
-    ...(cacheWrite1h > 0 ? { cacheWrite1h } : {}),
-    reasoning,
-    total: a.total + b.total,
-    cost,
-    ...(providerCost > 0 ? { providerCost } : {}),
-    unpriced,
-    ...(unpricedTokens > 0 ? { unpricedTokens } : {}),
-    ...(cacheReportedPrompt > 0 ? { cacheReportedPrompt } : {}),
-    ...(cacheReportedRead > 0 ? { cacheReportedRead } : {}),
-    ...(cacheSavings !== 0 ? { cacheSavings } : {}),
-  };
-}
 
 /**
  * Convert an epoch-ms instant to `YYYY-MM-DD` in the viewer's local timezone.
