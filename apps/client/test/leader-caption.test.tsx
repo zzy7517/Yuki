@@ -1,10 +1,18 @@
 import { expect, open, test } from "nsh/test";
-import { avatar } from "../src/components/tokens";
+import type { App } from "nsh/test";
 
 const fixture = "./fixtures/leader-caption.tsx";
 const workspaceFixture = "./fixtures/leader-workspace.tsx";
 const input = "id:eta-editor";
 const side = "id:desktop-sidebar >> ";
+
+/** What the host was asked, in order. */
+const calls = (app: App) =>
+  app
+    .texts()
+    .flatMap((text) => (text?.startsWith("call:") ? text.split("\n") : []));
+const called = (app: App, start: string) =>
+  calls(app).some((call) => call.startsWith(start));
 
 async function caption(
   options: { scheme?: "light" | "dark"; width?: number; locale?: string } = {},
@@ -20,48 +28,35 @@ async function caption(
   return app;
 }
 
-test("project Leader rows show the runtime mark and model only", async () => {
+test("project rows show no Leader caption: no mark, no model, no prefix", async () => {
   const app = await caption();
-  expect(app.shows("label:Setsuna >> text:gpt-6.3-astra")).toBe(true);
-  expect(app.shows("id:project-leader-runtime-setsuna")).toBe(true);
-  expect(app.shows("label:oar >> text:mistral-5-0-flash")).toBe(true);
-  expect(app.shows("id:project-leader-runtime-oar")).toBe(true);
-  expect(app.shows("label:named >> text:gpt-6.3-astra")).toBe(true);
+  // The project name is there, and nothing of a Leader under it.
+  expect(app.shows("label:Setsuna")).toBe(true);
+  expect(app.shows("id:project-leader-runtime-setsuna")).toBe(false);
+  expect(app.shows("label:Setsuna >> text:gpt-6.3-astra")).toBe(false);
+  expect(app.shows("label:oar >> text:mistral-5-0-flash")).toBe(false);
   expect(app.shows("label:named >> text:Ada")).toBe(false);
   expect(app.texts()).not.toContain("Leader · Codex");
-  expect(app.shows("label:Setsuna >> text:high")).toBe(false);
-  expect(app.shows("label:Setsuna >> text:dev")).toBe(false);
   expect(app.shows("label:Setsuna >> text:Leader ·")).toBe(false);
-  expect(app.layout("id:project-leader-runtime-setsuna")!.width).toBe(
-    avatar.sm,
-  );
+  expect(app.shows("label:bare >> text:No Leader yet")).toBe(false);
 });
 
-test("missing marks, models, Leaders and agent records stay operable", async () => {
+test("the project name still opens its main chat, and the arrow folds", async () => {
   const app = await caption();
-  expect(app.shows("id:project-leader-runtime-nologo")).toBe(false);
-  expect(app.shows("label:nologo >> text:gemini-flash")).toBe(true);
-  expect(app.shows("id:project-leader-runtime-nomodel")).toBe(true);
-  expect(app.shows("label:nomodel >> text:claude")).toBe(false);
-  expect(app.shows("label:bare >> text:No Leader yet")).toBe(true);
-  expect(app.shows("id:project-leader-runtime-bare")).toBe(false);
-  expect(app.shows("label:missing >> text:gone")).toBe(false);
-  await app.press("label:Drop agents");
-  await app.waitUntil(
-    () => app.shows("id:project-leader-runtime-setsuna") === false,
-  );
-  expect(app.shows("label:Setsuna >> text:gpt-6.3-astra")).toBe(false);
+  // The name keeps its own press target, separate from the arrow.
+  expect(app.accessibility("label:Setsuna")?.role).toBe("button");
   await app.press("label:Setsuna");
   expect(app.shows("id:opened-project >> text:setsuna")).toBe(true);
 });
 
-test("clicking and keyboard still open the project Leader chat", async () => {
+test("the arrow still folds and unfolds the project", async () => {
   const app = await caption();
-  await app.press("label:oar");
-  expect(app.shows("id:opened-project >> text:oar")).toBe(true);
-  await app.press("label:Setsuna");
-  await app.keyboard.press("enter");
-  expect(app.shows("id:opened-project >> text:setsuna")).toBe(true);
+  await app.press("label:Expand Setsuna");
+  await app.waitFor("label:#150 Codex row");
+  expect(app.shows("label:Fold Setsuna")).toBe(true);
+  await app.press("label:Fold Setsuna");
+  await app.waitFor("label:Expand Setsuna");
+  expect(app.shows("label:#150 Codex row")).toBe(false);
 });
 
 test("the composer trigger swaps the runtime name for its mark", async () => {
@@ -101,11 +96,13 @@ test("a named Leader chat still shows the agent name in the composer", async () 
   });
   await app.waitFor("id:composer-agent-name >> text:Ada");
   expect(app.shows("id:runtime-picker")).toBe(false);
-  expect(app.shows(side + "label:site >> text:model")).toBe(true);
   expect(app.shows("id:global-leader-row")).toBe(true);
+  // No Leader caption under the project's name in the sidebar.
+  expect(app.shows(side + "label:site >> text:model")).toBe(false);
+  expect(app.shows("id:project-leader-runtime-site")).toBe(false);
 });
 
-test("switching a runtime Leader keeps the draft and updates the mark", async () => {
+test("switching a runtime Leader keeps the draft and updates the composer mark", async () => {
   const app = await open(workspaceFixture, {
     platform: "web",
     width: 1440,
@@ -123,14 +120,18 @@ test("switching a runtime Leader keeps the draft and updates the mark", async ()
   expect(app.shows("text:Codex")).toBe(true);
   await app.type("label:Model", "fast");
   await app.press("label:Apply");
-  await app.waitFor(side + "label:site >> text:fast");
+  // The host took the new configuration; the sidebar shows no caption either way.
+  await app.waitUntil(() =>
+    called(app, 'call:projects.setRuntime {"projectId":"site"'),
+  );
   expect(app.shows("id:runtime-picker-mark")).toBe(true);
-  expect(app.shows("text:fast")).toBe(true);
   expect(app.shows("id:runtime-picker >> text:Codex")).toBe(false);
+  expect(app.shows("id:project-leader-runtime-site")).toBe(false);
+  expect(app.shows(side + "label:site >> text:fast")).toBe(false);
   expect(app.value(input)).toBe("Continue the review");
 });
 
-test("a phone project row shows the runtime mark and model", async () => {
+test("a phone project row shows no Leader caption", async () => {
   const app = await open(workspaceFixture, {
     platform: "web",
     width: 390,
@@ -138,25 +139,10 @@ test("a phone project row shows the runtime mark and model", async () => {
     locale: "en-US",
   });
   await app.waitFor("label:api");
-  expect(app.shows("label:api >> text:model")).toBe(true);
-  expect(app.shows("id:project-leader-runtime-api")).toBe(true);
+  expect(app.shows("label:api >> text:model")).toBe(false);
+  expect(app.shows("id:project-leader-runtime-api")).toBe(false);
   expect(app.shows("label:api >> text:Leader · Ada")).toBe(false);
 });
-
-for (const scheme of ["light", "dark"] as const) {
-  test(`narrow sidebar keeps the Leader mark and model (${scheme})`, async () => {
-    const app = await caption({ scheme, width: 1440 });
-    const row = app.layout("label:long")!;
-    const logo = app.layout("id:project-leader-runtime-long")!;
-    const model = app.layout(
-      "label:long >> text:a-very-long-model-name-that-must-ellipsize-in-the-sidebar",
-    )!;
-    expect(logo.clipped).toBe(false);
-    expect(logo.width).toBe(avatar.sm);
-    expect(model.x).toBeGreaterThanOrEqual(logo.x + logo.width);
-    expect(model.x + model.width).toBeLessThanOrEqual(row.x + row.width + 1);
-  });
-}
 
 test("task rows still show their own runtime marks", async () => {
   const app = await caption();

@@ -24,7 +24,7 @@
 
 主机支持 `conversations.openProjectChat` 时按 [ADR-0005](adr/0005-project-agent-chats.md) 实现。下文关于创建话题、点名路由、分叉和聊天独立选目录的规则只适用于旧版或历史记录。
 
-- 客户端通过项目的主聊天入口打开当前 Leader 的单聊。没有记录时，[ProjectMainChat](../apps/client/src/pages/chat/project-main.tsx) 默认选中 Leader。主机同时提供 `conversations.switchProjectAgent` 和 `conversations.sendProjectMain` 时，输入框沿用项目单聊的 [StewardMenu](../apps/client/src/pages/chat/members.tsx)。可以选择项目所在机器的智能体或运行方式，也可以选回 Leader。选择随草稿保存在客户端，问候同步更新，打开页面和换人都不创建聊天。侧栏的项目行显示回复这条主聊天的执行者（[chat-list.tsx](../apps/client/src/navigation/chat-list.tsx) 的 `answering`），和这里的输入框一致，见 [leader-row-sync](../apps/client/test/leader-row-sync.test.tsx)。
+- 客户端通过项目的主聊天入口打开当前 Leader 的单聊。没有记录时，[ProjectMainChat](../apps/client/src/pages/chat/project-main.tsx) 默认选中 Leader。主机同时提供 `conversations.switchProjectAgent` 和 `conversations.sendProjectMain` 时，输入框沿用项目单聊的 [StewardMenu](../apps/client/src/pages/chat/members.tsx)。可以选择项目所在机器的智能体或运行方式，也可以选回 Leader。选择随草稿保存在客户端，问候同步更新，打开页面和换人都不创建聊天。侧栏的项目行不显示回复者（副标题已取消，见 §9 桌面侧栏）。
 - 默认、切回 Leader 或连接旧主机时，首发仍用 `conversations.send({projectId, main: true, ...})`。改选后用 [`conversations.sendProjectMain`](../packages/client-contracts/src/product.ts)，另传 `expectedLeaderId` 指定项目入口、`expectedAgentId` 指定回复者和 `clientId` 标识这条消息。[主机](../apps/host/src/conversations/store.ts) 将主聊天和首条消息一起写入，直接使用回复者的配置和独立上下文，保留其原有单聊。项目 Leader 和权限不变。
 - 另一端已创建主聊天时，[Engine.send](../apps/host/src/conversations/engine.ts) 只在入口和回复者一致时接受新消息，不替另一端切换。目标失效或发生冲突时保留失败消息。[发件箱](../apps/client/src/pages/chat/composer-draft.ts) 重试沿用原消息 ID 和目标，即使草稿已转给真实聊天也会核对回复者。验证见 [客户端](../apps/client/test/leader-workspace.test.tsx) 和 [主机](../apps/host/test/project-leader.test.ts)。
 - 选择 Worker 时调用 `conversations.openProjectChat({projectId, agentId})`，返回 `{conversation}`。同一个项目与智能体只对应一个聊天 ID。归档后再打开可恢复。
@@ -585,8 +585,8 @@ These are counts. An open task is not one that needs the person: the inbox's row
   老主机上点项目还是打开项目页，项目旁的「+」还是老办法建一条带默认智能体的聊天。
 - **主聊天被归档了**：客户端按项目的 `mainConversationId` 打开原聊天，归档列表未加载时也能查看原历史。聊天页提供取消归档操作。直接向项目发送的请求仍由主机恢复原聊天（§3.2）。手机列表和折叠栏不画
   「首条消息之前」的行（否则第一条消息会落进被归档的聊天）。不另建第二条主聊天。
-- **桌面侧栏**（`navigation/chat-list.tsx` 的 `showProjectWork`、`project-folder.tsx` 的 `ProjectHeading`、`project-work.tsx` 的 `ProjectWork`）：项目名直接打开主聊天并承载选中态，即使没有任务也能进入。有子项时，左箭头展开或收起整个项目。展开后，右侧任务总数和箭头只折叠或展开任务，点任务打开详情。项目行展开时显示主聊天未读，收起时汇总未读。
-- **兼容入口**：手机列表在话题下方标明项目，空项目显示 Leader。
+- **桌面侧栏**（`navigation/chat-list.tsx` 的 `showProjectWork`、`project-folder.tsx` 的 `ProjectHeading`、`project-work.tsx` 的 `ProjectWork`）：项目名直接打开主聊天并承载选中态，即使没有任务也能进入。有子项时，左箭头展开或收起整个项目。**项目名下不显示 Leader 或回复者的副标题**（标志、模型都不画）；项目的运行配置只在项目设置里呈现。展开后任务随项目一起列出，点任务打开详情；右侧只折叠任务的单独开关不再提供。项目行的「+」与「…」菜单在单 Leader 主机上也显示：点「+」选智能体或运行方式后，在该项目内新建或打开一条单聊（走 `conversations.openProjectChat`；选到项目 Leader 时沿用主聊天入口）。项目行展开时显示主聊天未读，收起时汇总未读。
+- **兼容入口**：手机列表在话题下方标明项目，空项目不显示 Leader 副标题（与桌面侧栏一致）。
   折叠箭头、名字、「+ 新话题」、「… 项目操作」各有各的点击区域。折叠成窄条时，项目名下面一行是主聊天，
   或者「首条消息之前」的行，带着项目的菜单；其他话题是它下面的行。项目分组、折叠、最近活动排序、手动排序、拖拽、未读、收件箱定位都保留。
   指向别的聊天、任务、审批、收件箱、历史链接的导航照常，不被主聊天重定向吞掉。

@@ -30,7 +30,6 @@ import { formatUnread } from "../services/unread";
 import { GlobalLeaderRow } from "./global-leader-row";
 import { activityOf } from "./group-sort";
 import { RunningChats } from "./project-folder";
-import { ProjectLeaderCaptionView } from "./project-leader-caption";
 import { hint, UnreadPill } from "../ui";
 import { RailEntry } from "./rail-controls";
 
@@ -45,14 +44,8 @@ export function GroupRow(props: {
   history?: boolean;
   /** A phone has no tree to show a topic's parent. */
   project?:
-    | { topicOf: string; leader?: never }
-    | {
-        leader: string;
-        topicOf?: never;
-        runtime?: string;
-        model?: string;
-        fallback?: string;
-      }
+    | { topicOf: string; folder?: never }
+    | { folder: true; topicOf?: never }
     | undefined;
   selected: boolean;
   layout: Layout;
@@ -120,34 +113,8 @@ export function GroupRow(props: {
   };
   const c = colors();
   const phone = () => props.layout === "phone";
-  const projectLeader = () => {
-    const project = props.project;
-    if (!project || project.topicOf !== undefined) return undefined;
-    return project;
-  };
-  const preview = () => {
-    const caption = projectLeader();
-    return [
-      props.project?.topicOf,
-      props.group.preview ||
-        (caption && !caption.runtime && !caption.model
-          ? caption.fallback
-          : undefined),
-    ]
-      .filter(Boolean)
-      .join(" · ");
-  };
-  const leaderCaption = () => {
-    const caption = projectLeader();
-    if (!caption || props.group.preview) return undefined;
-    if (!caption.runtime && !caption.model) return undefined;
-    return {
-      spoken: caption.leader,
-      ...(caption.runtime ? { runtime: caption.runtime } : {}),
-      ...(caption.model ? { model: caption.model } : {}),
-      ...(caption.fallback ? { fallback: caption.fallback } : {}),
-    };
-  };
+  const preview = () =>
+    [props.project?.topicOf, props.group.preview].filter(Boolean).join(" · ");
 
   const current = () => props.selected && !archived();
   const archived = () => !!props.restore;
@@ -248,7 +215,7 @@ export function GroupRow(props: {
           }}
         >
           <If
-            when={props.project?.leader || (props.project && !people().length)}
+            when={props.project?.folder || (props.project && !people().length)}
             else={
               <Each of={people()}>
                 {(person, index) => (
@@ -260,7 +227,7 @@ export function GroupRow(props: {
             }
           >
             <Icon
-              name={props.project?.leader ? "folder" : "chat"}
+              name={props.project?.folder ? "folder" : "chat"}
               size={icon.lg}
               tone="mutedInk"
             />
@@ -274,16 +241,8 @@ export function GroupRow(props: {
           >
             {props.group.name}
           </Label>
-          <If when={preview() || props.note || leaderCaption()}>
+          <If when={preview() || props.note}>
             <View style={{ ...row, gap: space[4] }}>
-              <If when={leaderCaption()}>
-                {(caption) => (
-                  <ProjectLeaderCaptionView
-                    caption={caption()}
-                    testID={`project-leader-runtime-${props.group.projectId}`}
-                  />
-                )}
-              </If>
               <If when={preview()}>
                 <Label
                   variant="caption"

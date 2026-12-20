@@ -184,50 +184,6 @@ function ProjectTask(props: {
   );
 }
 
-export function ProjectTaskToggle(props: {
-  project: string;
-  count: number;
-  folded: boolean;
-  onToggle: () => void;
-}) {
-  const c = colors();
-  const toggle = () =>
-    uiText(props.folded ? "expandProjectTasks" : "foldProjectTasks", {
-      project: props.project,
-    });
-  return (
-    <View
-      role="button"
-      accessibilityLabel={toggle()}
-      accessibilityHint={uiText("projectTaskCount", { count: props.count })}
-      accessibilityState={{ expanded: !props.folded }}
-      tooltip={hint(toggle(), c)}
-      onPress={props.onToggle}
-      focusVisibleStyle={focusRing(c(), "inset")}
-      hoverStyle={{ backgroundColor: c().selectedSoft }}
-      style={{
-        ...row,
-        ...hoverFade(),
-        height: space[32],
-        flexShrink: 0,
-        paddingHorizontal: space[8],
-        gap: space[8],
-        borderRadius: radius.md,
-        cursor: "pointer",
-      }}
-    >
-      <Label variant="small" tone="muted">
-        {props.count}
-      </Label>
-      <Icon
-        name={props.folded ? "right" : "down"}
-        size={icon.sm}
-        tone="muted"
-      />
-    </View>
-  );
-}
-
 export function ProjectWork(props: {
   tasks: BoardTaskView[];
   selectedTask?: string;

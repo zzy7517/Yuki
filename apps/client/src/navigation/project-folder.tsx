@@ -1,9 +1,5 @@
 import type { BoardTaskView } from "@eta/client-contracts";
-import { ProjectTaskToggle, ProjectWorkSummary } from "./project-work";
-import {
-  type ProjectLeaderCaption,
-  ProjectLeaderCaptionView,
-} from "./project-leader-caption";
+import { ProjectWorkSummary } from "./project-work";
 import { projectChatLocation } from "../services/project-chats";
 import type { ChatFolder } from "./project-tree";
 import type { groupRowsDrag } from "./group-drag";
@@ -101,15 +97,10 @@ export function ProjectHeading(props: {
   asChat: boolean;
   hasTopics: boolean;
   work?: BoardTaskView[];
-  leader?: ProjectLeaderCaption;
-  tasksFolded: boolean;
-  onToggleTasks: () => void;
   direct?: boolean;
   phone?: boolean;
   /** How many of the folder's chats have someone at work. */
   running: number;
-  /** Whether the main chat itself has someone at work. */
-  mainRunning?: boolean;
   /** What the row's pill counts: the main chat's unread, or the folder's while folded. */
   unread: number;
   drag: ListDrag;
@@ -138,26 +129,12 @@ export function ProjectHeading(props: {
       role="button"
       accessibilityLabel={props.folder.name}
       testID={live() ? `project-chat-${id()}` : undefined}
-      accessibilityHint={
-        live()
-          ? [props.leader?.spoken, uiText("openMainChat")]
-              .filter(Boolean)
-              .join(" · ")
-          : undefined
-      }
       accessibilityState={
         live()
           ? { selected: props.selected }
           : { expanded: props.open, selected: props.selected }
       }
-      tooltip={hint(
-        props.leader
-          ? [props.folder.name, props.leader.spoken, location()]
-              .filter(Boolean)
-              .join("\n")
-          : location(),
-        c,
-      )}
+      tooltip={hint(location(), c)}
       onPress={live() ? () => props.onOpenProject?.(id()) : fold}
       onPressDown={held.onPressDown}
       onPanStart={draggable() ? held.onPanStart : undefined}
@@ -202,23 +179,7 @@ export function ProjectHeading(props: {
         >
           {props.folder.name}
         </Label>
-        <If when={props.leader}>
-          {(leader) => (
-            <View style={{ ...row, gap: space[8] }}>
-              <ProjectLeaderCaptionView
-                caption={leader()}
-                testID={`project-leader-runtime-${id()}`}
-              />
-              <If when={live() && props.open && props.mainRunning}>
-                <RunningChats />
-              </If>
-            </View>
-          )}
-        </If>
       </View>
-      <If when={!props.leader && live() && props.open && props.mainRunning}>
-        <RunningChats />
-      </If>
       <If when={(!live() || !props.open) && props.running > 0 && !props.work}>
         <RunningChats count={props.running} />
       </If>
@@ -310,8 +271,14 @@ export function ProjectHeading(props: {
         </If>
         {face()}
       </If>
-      {/* A project's row offers its topic folded or open; a heading that only folds, open. */}
-      <If when={!props.direct && (props.open || live())}>{topic()}</If>
+      {/* Every project row offers a new chat of its own; the free folder keeps its own rule. */}
+      <If
+        when={
+          (!free() && props.direct) || (!props.direct && (props.open || live()))
+        }
+      >
+        {topic()}
+      </If>
       <If when={!free() && props.onManageProject}>
         <ActionMenu
           label={uiText("projectActions")}
@@ -326,25 +293,15 @@ export function ProjectHeading(props: {
             opacity: showCreate() ? 1 : 0,
           }}
         >
-          <If when={!props.direct}>
-            <ActionItem
-              label={uiText("newTopicIn", { project: props.folder.name })}
-              onSelect={() => props.onCreate(id())}
-            />
-          </If>
+          <ActionItem
+            label={uiText("newTopicIn", { project: props.folder.name })}
+            onSelect={() => props.onCreate(id())}
+          />
           <ActionItem
             label={uiText("manageProject")}
             onSelect={() => props.onManageProject?.(id())}
           />
         </ActionMenu>
-      </If>
-      <If when={props.open && props.work?.length}>
-        <ProjectTaskToggle
-          project={props.folder.name}
-          count={props.work?.length ?? 0}
-          folded={props.tasksFolded}
-          onToggle={props.onToggleTasks}
-        />
       </If>
       <If when={props.work}>
         {(tasks) => (
