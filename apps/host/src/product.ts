@@ -1739,7 +1739,9 @@ export function registerProduct(deps: ProductDeps): Product {
   /** Only on first setup: a stored null means the user deliberately cleared the entry.
    * Never implicitly grant an SSH agent the cross-project view. */
   const initialGlobalLeader = (): AgentSnapshot | undefined => {
-    if (settings.get("leader.globalChat") !== undefined) return undefined;
+    // Anything kept under the key counts, a value that cannot be read included: it is not known
+    // that nobody chose, so nobody is granted.
+    if (settings.has("leader.globalChat")) return undefined;
     const local = agents
       .list()
       .filter(

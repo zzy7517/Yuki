@@ -29,6 +29,16 @@ export class Settings {
     }
   }
 
+  /**
+   * Whether something is kept under `key`, whatever it reads as now. A choice that cannot be read
+   * is kept too: it is not a key nothing was ever set under, which is what `get` alone cannot say.
+   */
+  has(key: string): boolean {
+    return (
+      this.#store.get("SELECT 1 FROM setting WHERE key = ?", key) !== undefined
+    );
+  }
+
   set(key: string, value: unknown): void {
     this.#store.run(
       "INSERT INTO setting (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
