@@ -1,5 +1,6 @@
 import { it, expect } from "vitest";
 import type { EventBody } from "@botiverse/oar";
+import { vibeTaskViews } from "@botiverse/oar/community";
 import { NativeChildren } from "../src/sessions/native-children";
 
 function fixture() {
@@ -78,5 +79,50 @@ it("joins exact agent paths, excludes ambient tasks and keeps parent tool output
     { status: "running", output: "first" },
     { status: "stopped", output: "second" },
     { output: "report" },
+  ]);
+});
+
+it("shows Vibe children mapped from spawn metadata and ignores a list query", () => {
+  const { children, see } = fixture();
+  for (const update of [
+    {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "list-1",
+      status: "completed",
+      _meta: { tool_name: "agents.list", effect_kind: "tool" },
+      rawOutput: {
+        structured_content: {
+          agents: [{ name: "scout", status: "idle" }],
+        },
+      },
+    },
+    {
+      sessionUpdate: "tool_call",
+      toolCallId: "spawn-1",
+      status: "in_progress",
+      _meta: {
+        tool_name: "agents.spawn",
+        effect_kind: "subagent",
+        agent: "explore",
+        task: "Reply with pong.",
+      },
+    },
+    {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "spawn-1",
+      status: "completed",
+      _meta: {
+        tool_name: "agents.spawn",
+        effect_kind: "subagent",
+        agent: "explore",
+        task: "Reply with pong.",
+        child_session_id: "child-1",
+      },
+    },
+  ]) {
+    for (const body of vibeTaskViews(update)) see(body);
+  }
+  expect(children.view()).toMatchObject([
+    { name: "Reply with pong.", status: "running", background: true },
   ]);
 });
