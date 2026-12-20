@@ -3,16 +3,15 @@ import { testThemes, themeStorage } from "./theme-storage";
 import { addedTexts, saidInDialog } from "./dialog-said";
 
 // A skin changes how the MCP servers pane looks, never what it says (docs/DESIGN.md §3): every
-// theme lists the same servers with the same status, opens the same list of tools, and
-// opens the editor, the question about removing, and the add dialog with the same in them,
-// says who already has what the agents have of their own, and opens the same picker.
-// Every skin in `testThemes` is exercised, so another one is checked the day it is added.
+// theme lists the same servers in the master list, opens the same detail pane with tools and
+// agent switches, opens the editor, the remove confirmation, and the add dialog with the same in
+// them, and opens the same Bring in picker.
 
 const fixture = "./fixtures/mcp-library.tsx";
 
-test("both themes list the same servers and open the same tools and editor", async () => {
+test("both themes list the same servers and open the same detail, tools and editor", async () => {
   const lists: Record<string, string[]> = {};
-  const tools: Record<string, string[]> = {};
+  const switched: Record<string, string[]> = {};
   const editors: Record<string, string[]> = {};
   const pickers: Record<string, unknown[]> = {};
   for (const skin of testThemes) {
@@ -24,17 +23,23 @@ test("both themes list the same servers and open the same tools and editor", asy
       storage: themeStorage(skin),
     });
     await app.waitFor("label:Add server");
-    await app.waitFor("text:1 tool");
-    // Without the log of calls, that is not the pane's.
-    lists[skin] = app.texts().slice(1);
-    // The list of tools a status opens.
-    await app.press("label:12 tools");
     await app.waitFor("text:resolve-library-id");
-    tools[skin] = app.texts().slice(1);
-    // The chips are to press in each skin, not only to read.
+    // Wait for `fresh` check to finish so the list state is settled identically.
+    await app.waitUntil(
+      () => app.texts()[0]?.includes('mcp.check {"ids":["s-fresh"]}') === true,
+    );
+    lists[skin] = app.texts().slice(1);
     expect(app.enabled("id:mcp-chip-s-context7-ada")).toBe(true);
-    expect(app.enabled("id:mcp-chip-s-old-bob")).toBe(true);
-    // The editor of one, the question its Remove asks, and what adding starts as.
+    expect(app.enabled("id:mcp-chip-s-context7-bob")).toBe(true);
+
+    // Switch selection to `notes` and verify detail switches identically.
+    await app.press("id:mcp-row-s-notes");
+    await app.waitFor("text:spawn notes-mcp ENOENT");
+    switched[skin] = app.texts().slice(1);
+
+    // Back to `context7` to open its editor and remove confirmation.
+    await app.press("id:mcp-row-s-context7");
+    await app.waitFor("text:resolve-library-id");
     const page = app.texts();
     await app.press("label:Edit context7");
     await app.waitFor("role:dialog");
@@ -42,12 +47,10 @@ test("both themes list the same servers and open the same tools and editor", asy
     editors[skin] = [...saidInDialog(app, page)];
     await app.press("label:Remove server");
     await app.waitFor("text:Remove context7?");
-    // Two are open: the question is the second.
     editors[skin].push(
       ...saidInDialog(app, page, "role:dialog >> nth=1"),
       ...addedTexts(app, page),
     );
-    // Said no to: the editor is where it was.
     await app.press("label:Cancel");
     await app.waitUntil(() => app.count("role:dialog") === 1);
     await app.press("label:JSON");
@@ -56,12 +59,12 @@ test("both themes list the same servers and open the same tools and editor", asy
     await app.waitUntil(() => app.value("label:Name") === "context7");
     await app.press("label:Close");
     await app.waitUntil(() => app.count("role:dialog") === 0);
-    // Who already has what the agents have of their own, and the picker "Bring in" opens: the
-    // same rows, ticked the same, in every skin.
+
+    // Unimported servers under "In your agents" and the "Bring in" picker.
     await app.waitFor("label:Bring in");
     pickers[skin] = [
-      app.accessibility("role:text >> nth=0")?.label,
-      app.accessibility("role:text >> nth=1")?.label,
+      app.accessibility("id:mcp-row-s-context7")?.name,
+      app.accessibility("id:mcp-row-s-old")?.name,
     ];
     await app.press("label:Bring in >> nth=1");
     await app.waitFor("role:menu");
@@ -83,7 +86,7 @@ test("both themes list the same servers and open the same tools and editor", asy
   const first = testThemes[0];
   for (const skin of testThemes) {
     expect(lists[skin]).toEqual(lists[first]);
-    expect(tools[skin]).toEqual(tools[first]);
+    expect(switched[skin]).toEqual(switched[first]);
     expect(editors[skin]).toEqual(editors[first]);
     expect(pickers[skin]).toEqual(pickers[first]);
   }

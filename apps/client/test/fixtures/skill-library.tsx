@@ -607,6 +607,11 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
           return put({ ...one(), edited: true });
         }
         case "setAgents":
+          if (variant === "fail-write")
+            return refuse(
+              "unavailable",
+              "the skill's folder could not be linked",
+            );
           return put({ ...one(), agents: input.agents as string[] });
         case "resolve": {
           const state: SkillPlacementState =

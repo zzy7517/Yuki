@@ -11,6 +11,19 @@ export const skillLibraryMessages = {
     "技能放在一处，勾上要用它的智能体，新会话就能读到",
   ],
   libraryAdd: ["Add skill", "添加技能"],
+  librarySelectPrompt: [
+    "Select a skill to view details",
+    "选择一个技能查看详情",
+  ],
+  libraryDefinition: ["Content", "说明与内容"],
+  libraryCopyContent: ["Copy SKILL.md", "复制 SKILL.md"],
+  libraryPreviewLoading: ["Loading SKILL.md…", "正在读取 SKILL.md…"],
+  libraryRemoveEllipsis: ["Remove…", "移除…"],
+  libraryUnsavedTitle: ["Discard unsaved changes?", "丢弃未保存的修改？"],
+  libraryUnsavedBody: [
+    "Your changes to SKILL.md haven't been saved yet",
+    "对 SKILL.md 的修改尚未保存",
+  ],
   libraryEmptyTitle: ["No skills in the library yet", "资源库里还没有技能"],
   libraryEmptyHintRuntime: [
     "Create a skill or import from a folder or Git repository",

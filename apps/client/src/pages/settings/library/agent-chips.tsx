@@ -17,19 +17,78 @@ import { uiText } from "../../../i18n";
 import { createPressable } from "../../../ui/behaviors";
 import { Label } from "../../../ui/text";
 
-export function TargetFace(props: { id: string }) {
+export function TargetFace(props: { id: string; size?: number }) {
   const runtime = () => props.id.slice(8);
+  const faceSize = () => props.size ?? avatar.sm;
   return (
     <If
       when={props.id.startsWith("runtime:")}
-      else={<AgentFace id={props.id} size={avatar.sm} />}
+      else={<AgentFace id={props.id} size={faceSize()} />}
     >
       <LetterBox
         bare
         name={runtime()}
-        size={avatar.sm}
+        size={faceSize()}
         logo={runtimeLogo(runtime(), runtime())}
       />
+    </If>
+  );
+}
+
+/** Max agent icons drawn inline on a compact list row before collapsing the rest into +N. */
+const MAX_INLINE_FACES = 5;
+
+/**
+ * Compact inline agent icons for a library list row: shows small logos/avatars of enabled
+ * agents/runtimes, caps overflow with `+N`, or shows `emptyLabel` when none are enabled.
+ */
+export function AssignedAgentIcons(props: {
+  agents: readonly ChipAgent[];
+  ticked: readonly string[];
+  emptyLabel: string;
+  testID?: string;
+}): JSX.Element {
+  const enabled = () =>
+    props.agents.filter((agent) => assignedTo(agent, props.ticked));
+  const visible = () => enabled().slice(0, MAX_INLINE_FACES);
+  const extra = () => Math.max(0, enabled().length - MAX_INLINE_FACES);
+  return (
+    <If
+      when={enabled().length > 0}
+      else={
+        <Label variant="caption" tone="muted" lines={1}>
+          {props.emptyLabel}
+        </Label>
+      }
+    >
+      <View
+        testID={props.testID}
+        role="text"
+        accessible
+        accessibilityLabel={enabled()
+          .map((one) => one.name)
+          .join(", ")}
+        style={{
+          ...row,
+          gap: space[4],
+          minWidth: 0,
+          flexShrink: 1,
+          overflow: "hidden",
+        }}
+      >
+        <Each of={visible()} key={(agent) => agent.id}>
+          {(agent) => (
+            <View style={{ flexShrink: 0 }}>
+              <TargetFace id={agent().id} size={avatar.sm} />
+            </View>
+          )}
+        </Each>
+        <If when={extra() > 0}>
+          <Label variant="caption" tone="muted" lines={1}>
+            {uiText("libraryMoreCount", { count: extra() })}
+          </Label>
+        </If>
+      </View>
     </If>
   );
 }

@@ -118,6 +118,36 @@ test("an offline library host stays selectable without connecting or loading its
   await app.waitFor("label:MCP servers");
 });
 
+test("switching hosts isolates selection and detail state without mixing data", async () => {
+  const app = await open("./fixtures/mcp-library.tsx", {
+    platform: "linux",
+    width: 1200,
+    height: 800,
+    locale: "en-US",
+    urlScheme: "eta://fixture/machines",
+  });
+  await app.press("label:Settings");
+  await app.press("label:MCP servers");
+  await app.press("label:This computer");
+  await app.waitFor("id:mcp-row-s-notes");
+  await app.press("id:mcp-row-s-notes");
+  await app.waitFor("text:spawn notes-mcp ENOENT");
+
+  // Switch to Build machine: local server details and errors disappear immediately.
+  await app.press("label:Host");
+  await app.press("label:Build machine");
+  await app.waitFor("id:mcp-row-remote");
+  expect(app.shows("text:context7")).toBe(false);
+  expect(app.shows("text:spawn notes-mcp ENOENT")).toBe(false);
+  expect(app.texts()).toContain("remote-docs");
+
+  // Switch back to This computer: remote-docs is gone and local list is intact.
+  await app.press("label:Host");
+  await app.press("label:This computer");
+  await app.waitFor("id:mcp-row-s-context7");
+  expect(app.shows("text:remote-docs")).toBe(false);
+});
+
 test("a single library host opens directly", async () => {
   const app = await open("./fixtures/mcp-library.tsx", {
     platform: "linux",

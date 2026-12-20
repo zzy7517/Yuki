@@ -1,39 +1,40 @@
-import { assignedTo, withoutTarget } from "../library/agent-chips";
+import { AgentChip, assignedTo, withoutTarget } from "../library/agent-chips";
 import type {
+  AgentRuntimeInfo,
   ProjectView,
   SkillRootsView,
   SkillView,
 } from "@eta/client-contracts";
-import { effect, signal, untracked, View, windowSize } from "nsh";
-import { colors, grow, row, SmoothScroll } from "../../../components";
-import {
-  border,
-  control,
-  icon,
-  space,
-  weight,
-} from "../../../components/tokens";
+import { cleanup, effect, signal, untracked, View } from "nsh";
+import { colors, row } from "../../../components";
+import { StatusDot } from "../../../components/status-dot";
+import { control, space, weight } from "../../../components/tokens";
 import { uiText, useText } from "../../../i18n";
+import { runtimeName } from "../../../services/machine-refusal";
 import { useHost } from "../../../services/host";
 import {
-  BackButton,
   Button,
-  CheckControl,
+  CodeBlock,
   ConfirmDialog,
-  dialogWidth,
   Label,
-  Modal,
   SettingCell,
   SettingGroup,
-  SettingRow,
   WarningLine,
 } from "../../../ui";
+import {
+  LibraryAgentRow,
+  LibraryDetailHeader,
+  type StatusTag,
+} from "../library/master-detail";
+import { reasonText, runtimeReason } from "../runtimes/status";
 import { Failure, skillFailure, type SkillFailure } from "./failure";
 import {
   alsoReading,
   commitLike,
   type Given,
+  type LibraryTarget,
   marksOf,
+  placementLabel,
   sourceParts,
   sourceShort,
   tickBlocked,
@@ -42,38 +43,38 @@ import { SkillMarks } from "./marks";
 import { SkillFiles } from "./skill-files";
 import { PlacementLine, type PlacementChoice } from "./placement";
 
-/** How much of a skill's dialog its body takes off a phone; less where the window is short. */
-const dialogBodyHeight = 640;
-
-/** What is under way in the dialog: one thing at a time. */
+/** What is under way in the detail pane: one write/check at a time. */
 type At = "" | "agents" | "resolve" | "check" | "update" | "remove";
 
+const SKILL_FILE_NAME = "SKILL.md";
+
 /**
- * One skill of the library: what it is and where it came from; the agents it is ticked for,
- * saved as the whole list; every folder it is placed in and how it stands there, with the
- * user's choice where something else is in the way; and what can be done with it (the file
- * edited, a git skill checked for updates, the skill removed). A full page on a phone.
+ * Right-hand detail pane for the selected skill:
+ * header with glyph, marks, source & enabled summary, top-right Check/Update/Edit/Remove actions;
+ * description & source details; SKILL.md preview & folder files; Agents/Runtimes switches with
+ * real placement paths & unavailability reasons; placement conflict resolution; and projects.
  */
-export function SkillDialog(props: {
+export function SkillDetail(props: {
   skill: SkillView;
+  ticked: readonly string[];
   phone: boolean;
-  agents: import("./library").LibraryTarget[];
+  narrow: boolean;
+  agents: readonly LibraryTarget[];
+  runtimes?: readonly AgentRuntimeInfo[] | undefined;
   roots: SkillRootsView | undefined;
-  /** This computer, as the machines list names it. */
   primaryId: string | undefined;
-  projects: ProjectView[];
+  projects: readonly ProjectView[];
+  previewRevision: number;
+  canWrite: boolean;
+  canRemove: boolean;
+  onWriteAgents: (agents: string[]) => Promise<boolean>;
   onEdit: () => void;
-  /** Another file of the folder is to be read, where the list opens its editor. */
   onRead: (path: string) => void;
-  /** It left the library. */
   onRemoved: () => void;
-  onClose: () => void;
 }) {
   const host = useHost();
   const c = colors();
   const text = useText();
-  const phone = () => props.phone;
-  /** The skill as the last call answered it, until the host's own copy of that answer lands. */
   const answered = signal<SkillView | undefined>(undefined);
   effect(() => {
     props.skill;
@@ -83,13 +84,43 @@ export function SkillDialog(props: {
   const at = signal<At>("");
   const working = () => at() !== "";
   const failure = signal<SkillFailure | undefined>(undefined);
-  /** A confirmation that stands: updating a copy that was changed here, removing the skill. */
   const confirming = signal<"" | "update" | "remove">("");
   const confirmFailure = signal<SkillFailure | undefined>(undefined);
-  const bodyHeight = () =>
-    Math.min(dialogBodyHeight, windowSize().height - space[64] * 2);
 
-  /** Does what was asked, saying why where it was asked; false when it did not go through. */
+  // Read SKILL.md preview for the selected skill when its folder exists.
+  const preview = signal<string | undefined>(undefined);
+  const previewLoading = signal(false);
+  effect(() => {
+    const id = skill().id;
+    const isMissing = skill().missing;
+    void props.previewRevision;
+    void skill().update;
+    if (isMissing || !host.can("skills.read")) {
+      untracked(() => {
+        preview.set(undefined);
+        previewLoading.set(false);
+      });
+      return;
+    }
+    let alive = true;
+    cleanup(() => {
+      alive = false;
+    });
+    untracked(() => previewLoading.set(true));
+    void host.call("skills", "read", { id }).then(
+      (result) => {
+        if (!alive) return;
+        preview.set(result.text);
+        previewLoading.set(false);
+      },
+      () => {
+        if (!alive) return;
+        preview.set(undefined);
+        previewLoading.set(false);
+      },
+    );
+  });
+
   async function attempt(
     where: typeof failure,
     kind: At,
@@ -109,10 +140,20 @@ export function SkillDialog(props: {
       at.set("");
     }
   }
-  const setAgents = (agents: string[]) =>
-    attempt(failure, "agents", () =>
-      host.call("skills", "setAgents", { id: skill().id, agents }),
-    );
+
+  const setAgents = async (agents: string[]) => {
+    if (working()) return;
+    at.set("agents");
+    failure.set(undefined);
+    try {
+      await props.onWriteAgents(agents);
+    } catch (problem) {
+      failure.set(skillFailure(problem));
+    } finally {
+      at.set("");
+    }
+  };
+
   const resolve = (where: string, choice: PlacementChoice) =>
     attempt(failure, "resolve", () =>
       host.call("skills", "resolve", {
@@ -121,12 +162,13 @@ export function SkillDialog(props: {
         choice,
       }),
     );
+
   const check = () =>
     attempt(failure, "check", () =>
       host.call("skills", "checkUpdate", { id: skill().id }),
     );
+
   async function applyUpdate(replaceEdited: boolean) {
-    // From its confirmation, a refusal is said there; the dialog stays to be read again.
     const fromConfirm = confirming() === "update";
     const done = await attempt(
       fromConfirm ? confirmFailure : failure,
@@ -139,13 +181,14 @@ export function SkillDialog(props: {
     );
     if (done && fromConfirm) confirming.set("");
   }
-  /** A copy changed here is not replaced without asking: the changed one goes to the backups. */
+
   const pressUpdate = () => {
     if (skill().edited) {
       confirmFailure.set(undefined);
       confirming.set("update");
     } else void applyUpdate(false);
   };
+
   async function remove() {
     const done = await attempt(confirmFailure, "remove", () =>
       host.call("skills", "remove", { id: skill().id }),
@@ -156,15 +199,12 @@ export function SkillDialog(props: {
   const agentName = (id: string) =>
     props.agents.find((agent) => assignedTo(agent, [id]))?.name ?? id;
   const also = () =>
-    alsoReading(props.agents, skill().agents, props.roots, props.primaryId);
-  /** The skills given to each project, by the project's id. */
+    alsoReading(props.agents, props.ticked, props.roots, props.primaryId);
   const projectSkills = () => host.section<Given>("skills", "projects") ?? {};
   const marks = () =>
-    // A folder that is gone is said in a line of its own below, with the way on from there.
     marksOf(skill(), projectSkills()).filter((mark) => mark.key !== "missing");
   const userPlacements = () =>
     skill().placements.filter((one) => one.scope === "user");
-  /** Where it is placed inside each project it is given to, the project named. */
   const inProjects = () =>
     skill().projects.map((projectId) => ({
       projectId,
@@ -174,10 +214,10 @@ export function SkillDialog(props: {
     }));
   const projectName = (id: string) =>
     props.projects.find((one) => one.id === id)?.name ?? id;
-  /** What the last look at the repository found, as the row says it. */
+
   const found = (): {
     text: string;
-    tone: "muted" | "ink" | "warning" | "red";
+    tone: "muted" | "ink" | "warningInk" | "red";
     note: string | undefined;
   } => {
     const update = skill().update;
@@ -191,13 +231,13 @@ export function SkillDialog(props: {
       case "available":
         return {
           text: uiText("libraryUpdateAvailable"),
-          tone: "ink",
+          tone: "warningInk",
           note: update.note ?? undefined,
         };
       case "gone":
         return {
           text: uiText("libraryUpdateGone"),
-          tone: "warning",
+          tone: "warningInk",
           note: update.note ?? undefined,
         };
       case "failed":
@@ -216,59 +256,320 @@ export function SkillDialog(props: {
   };
   const note = () => found().note;
 
-  const header = () => (
-    <If when={phone()}>
+  const isRuntimeMode = () =>
+    props.agents.some((one) => one.id.startsWith("runtime:")) ||
+    host.can("agents.library");
+
+  const enabledCount = () =>
+    props.agents.filter((agent) => assignedTo(agent, props.ticked)).length;
+
+  const enabledSummary = (): string => {
+    const count = enabledCount();
+    if (count === 0) return uiText("mcpUnenabled");
+    if (isRuntimeMode()) {
+      return uiText(
+        count === 1 ? "mcpEnabledInRuntimeOne" : "mcpEnabledInRuntimeCount",
+        { count },
+      );
+    }
+    return uiText(count === 1 ? "mcpEnabledInOne" : "mcpEnabledInCount", {
+      count,
+    });
+  };
+
+  const ableTargets = () =>
+    props.agents.filter(
+      (agent) => tickBlocked(agent, props.roots, props.primaryId) === undefined,
+    );
+
+  const everyone = () =>
+    ableTargets().length > 0 &&
+    ableTargets().every((agent) => assignedTo(agent, props.ticked));
+
+  const toggleAll = (): void => {
+    if (!props.canWrite || working() || skill().missing) return;
+    const next = everyone() ? [] : ableTargets().map((one) => one.id);
+    void setAgents(next);
+  };
+
+  interface AgentEntry {
+    key: string;
+    faceId: string;
+    name: string;
+    tags: StatusTag[];
+    detail: string;
+    monoDetail: boolean;
+    checked: boolean;
+    disabled: boolean;
+    target?: LibraryTarget | undefined;
+  }
+
+  const agentEntries = (): AgentEntry[] => {
+    const rootByRuntime = new Map(
+      (props.roots?.runtimes ?? []).map((r) => [r.runtime, r.directory]),
+    );
+    const placementByRuntime = new Map(
+      userPlacements()
+        .filter((p) => p.runtime !== null)
+        .map((p) => [p.runtime as string, p]),
+    );
+
+    if (props.runtimes !== undefined) {
+      const targetById = new Map(props.agents.map((t) => [t.id, t]));
+      return props.runtimes.map((rt) => {
+        const key = "runtime:" + rt.id;
+        const target = targetById.get(key);
+        const checked = assignedTo(
+          target ?? { id: key, name: rt.label },
+          props.ticked,
+        );
+        const blocked = target
+          ? tickBlocked(target, props.roots, props.primaryId)
+          : undefined;
+        const reason = runtimeReason(rt);
+        const placement = placementByRuntime.get(rt.id);
+        const rootDir = rootByRuntime.get(rt.id);
+        const tags: StatusTag[] = [];
+        if (reason !== undefined) {
+          tags.push({
+            label: uiText(reasonText[reason]),
+            tone:
+              reason === "timeout" || reason === "failed"
+                ? "red"
+                : reason === "unauthenticated"
+                  ? "warning"
+                  : "neutral",
+          });
+        }
+        if (blocked !== undefined) {
+          tags.push({ label: uiText(blocked) });
+        }
+        if (placement !== undefined && placement.state !== "linked") {
+          tags.push({
+            label: placementLabel(placement.state),
+            tone:
+              placement.state === "conflict"
+                ? "warning"
+                : placement.state === "error"
+                  ? "red"
+                  : "neutral",
+          });
+        }
+        const path =
+          placement?.directory ??
+          (rootDir !== undefined ? `${rootDir}/${skill().name}` : undefined);
+        const detail =
+          path ??
+          (blocked !== undefined
+            ? uiText(blocked)
+            : (rt.detail ?? uiText("mcpUnenabled")));
+        return {
+          key,
+          faceId: key,
+          name: rt.label,
+          tags,
+          detail,
+          monoDetail: path !== undefined,
+          checked,
+          disabled:
+            !props.canWrite ||
+            working() ||
+            skill().missing ||
+            target === undefined ||
+            blocked !== undefined,
+          target,
+        };
+      });
+    }
+
+    return props.agents.map((agent) => {
+      const checked = assignedTo(agent, props.ticked);
+      const blocked = tickBlocked(agent, props.roots, props.primaryId);
+      const placement = placementByRuntime.get(agent.runtime);
+      const rootDir = rootByRuntime.get(agent.runtime);
+      const tags: StatusTag[] = [];
+      if (blocked !== undefined) {
+        tags.push({ label: uiText(blocked) });
+      } else if (
+        checked &&
+        placement !== undefined &&
+        placement.state !== "linked"
+      ) {
+        tags.push({
+          label: placementLabel(placement.state),
+          tone:
+            placement.state === "conflict"
+              ? "warning"
+              : placement.state === "error"
+                ? "red"
+                : "neutral",
+        });
+      }
+      const path =
+        blocked === undefined
+          ? (placement?.directory ??
+            (rootDir !== undefined ? `${rootDir}/${skill().name}` : undefined))
+          : undefined;
+      const detail =
+        blocked !== undefined
+          ? `${runtimeName(agent.runtime)} · ${uiText(blocked)}`
+          : path !== undefined
+            ? `${runtimeName(agent.runtime)} · ${path}`
+            : runtimeName(agent.runtime);
+      return {
+        key: agent.id,
+        faceId: agent.id,
+        name: agent.name,
+        tags,
+        detail,
+        monoDetail: false,
+        checked,
+        disabled:
+          !props.canWrite ||
+          working() ||
+          skill().missing ||
+          blocked !== undefined,
+        target: agent,
+      };
+    });
+  };
+
+  const dotColor = (): string => {
+    if (skill().missing) return c().red;
+    if (marks().some((m) => m.tone === "warning")) return c().warning;
+    return enabledCount() > 0 ? c().green : c().faint;
+  };
+
+  const sourceDetail = () =>
+    sourceParts(skill().source)
+      .filter((part) => part !== "")
+      .join(" · ");
+
+  return (
+    <View style={{ gap: space[8] }}>
+      <LibraryDetailHeader
+        glyph="book"
+        title={skill().name}
+        badges={<SkillMarks marks={marks()} />}
+        subtitle={
+          <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
+            <Label variant="small" tone="muted">
+              {sourceShort(skill().source)}
+            </Label>
+            <Label variant="small" tone="faint">
+              ·
+            </Label>
+            <View style={{ ...row, gap: space[4] }}>
+              <StatusDot color={dotColor()} failed={skill().missing} />
+              <Label
+                variant="small"
+                tone={
+                  skill().missing
+                    ? "red"
+                    : enabledCount() > 0
+                      ? "green"
+                      : "muted"
+                }
+              >
+                {skill().missing
+                  ? uiText("libraryMarkMissing")
+                  : enabledSummary()}
+              </Label>
+            </View>
+          </View>
+        }
+        actions={
+          <>
+            <If when={skill().source.kind === "git"}>
+              <Button
+                label={uiText("libraryCheck")}
+                icon="refresh"
+                size={control.md}
+                busy={at() === "check"}
+                disabled={working() || skill().missing}
+                onPress={() => void check()}
+              />
+              <If
+                when={skill().update?.state === "available" && !skill().missing}
+              >
+                <Button
+                  label={uiText("update")}
+                  size={control.md}
+                  busy={at() === "update"}
+                  disabled={working()}
+                  onPress={pressUpdate}
+                />
+              </If>
+            </If>
+            <If when={!props.narrow && skill().missing}>
+              <Button
+                label={uiText("edit")}
+                icon="pencil"
+                size={control.md}
+                disabled
+                onPress={props.onEdit}
+              />
+            </If>
+            <Button
+              label={uiText("libraryRemoveEllipsis")}
+              accessibilityLabel={uiText("remove2")}
+              icon="trash"
+              size={control.md}
+              disabled={working() || !props.canRemove}
+              onPress={() => {
+                confirmFailure.set(undefined);
+                confirming.set("remove");
+              }}
+            />
+          </>
+        }
+      />
+
+      {/* Overview: description, source path/repo, update state, warnings */}
       <View
         style={{
-          ...row,
-          height: space[48],
-          flexShrink: 0,
           gap: space[4],
-          paddingHorizontal: space[8],
-          borderBottomWidth: border.hair,
-          borderColor: c().border,
+          paddingHorizontal: space[16],
+          paddingTop: space[8],
         }}
       >
-        <BackButton
-          size={control.touch}
-          iconSize={icon.md}
-          onPress={props.onClose}
-        />
-        <Label weight={weight.strong} lines={1} style={{ flex: 1 }}>
-          {skill().name}
-        </Label>
-        <Button
-          label={uiText("edit")}
-          size={control.md}
-          style={{ paddingHorizontal: space[12], flexShrink: 0 }}
-          disabled={working() || skill().missing}
-          onPress={props.onEdit}
-        />
-      </View>
-    </If>
-  );
-  const body = () => (
-    <View
-      style={{
-        gap: space[16],
-        paddingTop: space[16],
-        paddingBottom: space[24],
-      }}
-    >
-      {/* What it is, and where it came from */}
-      <View style={{ gap: space[4], paddingHorizontal: space[16] }}>
-        <If when={skill().description}>
+        <If
+          when={skill().description !== ""}
+          else={
+            <Label variant="small" tone="muted">
+              {uiText("libraryNoDescription")}
+            </Label>
+          }
+        >
           <Label variant="small" tone="mutedInk">
             {skill().description}
           </Label>
         </If>
-        <Label variant="caption" tone="muted">
-          {sourceShort(skill().source)}
-        </Label>
-        <Label variant="small" tone="muted" mono lines={2}>
-          {sourceParts(skill().source).join(" · ")}
-        </Label>
-        <SkillMarks marks={marks()} top />
+        <If when={sourceDetail() !== ""}>
+          <View selectable>
+            <Label variant="caption" tone="muted" mono>
+              {sourceDetail()}
+            </Label>
+          </View>
+        </If>
+        <If when={skill().source.kind === "git"}>
+          <View style={{ ...row, flexWrap: "wrap", gap: space[4] }}>
+            <Label variant="caption" tone={found().tone}>
+              {found().text}
+            </Label>
+            <If when={note()}>
+              {(said) => (
+                <Label
+                  variant="caption"
+                  tone={found().tone}
+                  mono={commitLike(said())}
+                >
+                  {`· ${said()}`}
+                </Label>
+              )}
+            </If>
+          </View>
+        </If>
         <If when={skill().frontmatter === "unreadable"}>
           <Label variant="small" tone="muted" style={{ paddingTop: space[4] }}>
             {uiText("libraryUnreadableNote")}
@@ -277,72 +578,107 @@ export function SkillDialog(props: {
         <If when={skill().missing}>
           <WarningLine text={uiText("libraryMissingNote")} />
         </If>
+        <If when={failure()}>{(why) => <Failure failure={why()} />}</If>
       </View>
 
-      {/* Who reads it */}
-      <SettingGroup
-        title={text(host.can("agents.library") ? "runtimes" : "agents")}
-      >
-        <SettingCell>
-          <View
+      {/* Content preview (SKILL.md) */}
+      <If when={!skill().missing && host.can("skills.read")}>
+        <SettingGroup
+          title={uiText("libraryDefinition")}
+          actions={
+            !props.narrow ? (
+              <Button
+                label={uiText("edit")}
+                icon="pencil"
+                size={control.sm}
+                disabled={working() || skill().missing}
+                onPress={props.onEdit}
+              />
+            ) : undefined
+          }
+        >
+          <SettingCell style={{ padding: space[12] }}>
+            <If
+              when={preview() !== undefined}
+              else={
+                <Label variant="small" tone="muted">
+                  {previewLoading()
+                    ? uiText("libraryPreviewLoading")
+                    : uiText("libraryNoDescription")}
+                </Label>
+              }
+            >
+              <CodeBlock
+                title={SKILL_FILE_NAME}
+                code={preview() ?? ""}
+                copyLabel={uiText("libraryCopyContent")}
+                tailLines={16}
+              />
+            </If>
+          </SettingCell>
+        </SettingGroup>
+      </If>
+
+      {/* Folder files */}
+      <If when={!skill().missing && host.can("skills.files")}>
+        <SettingGroup title={uiText("libraryFiles")}>
+          <SkillFiles
+            skillId={skill().id}
+            onEdit={props.onEdit}
+            onRead={props.onRead}
+          />
+        </SettingGroup>
+      </If>
+
+      {/* Agents / Runtimes */}
+      <If when={agentEntries().length > 0}>
+        <SettingGroup
+          title={text(isRuntimeMode() ? "runtimes" : "agents")}
+          actions={
+            ableTargets().length > 1 ? (
+              <AgentChip
+                testID={`skill-chip-${skill().id}-all`}
+                label={uiText("libraryEveryAgent")}
+                disabled={!props.canWrite || working() || skill().missing}
+                selected={everyone()}
+                onPress={toggleAll}
+              />
+            ) : undefined
+          }
+        >
+          <Each of={agentEntries()} key={(entry) => entry.key}>
+            {(entry) => (
+              <LibraryAgentRow
+                faceId={entry().faceId}
+                name={entry().name}
+                tags={entry().tags}
+                detail={entry().detail}
+                monoDetail={entry().monoDetail}
+                checked={entry().checked}
+                disabled={entry().disabled}
+                testID={`skill-chip-${skill().id}-${entry().key}`}
+                onToggle={(checked) => {
+                  const target = entry().target;
+                  if (!target) return;
+                  const next = checked
+                    ? assignedTo(target, props.ticked)
+                      ? [...props.ticked]
+                      : [...props.ticked, target.id]
+                    : withoutTarget(target, props.ticked);
+                  void setAgents(next);
+                }}
+              />
+            )}
+          </Each>
+          <SettingCell
             style={{
               paddingHorizontal: space[16],
-              paddingTop: space[8],
-              paddingBottom: space[12],
+              paddingVertical: space[8],
               gap: space[4],
             }}
           >
-            <Each of={props.agents} key={(agent) => agent.id}>
-              {(agent) => {
-                const blocked = () =>
-                  tickBlocked(agent(), props.roots, props.primaryId);
-                return (
-                  <View style={{ gap: space[2], paddingBottom: space[4] }}>
-                    <CheckControl
-                      label={agent().name}
-                      checked={assignedTo(agent(), skill().agents)}
-                      size={icon.md}
-                      disabled={working() || blocked() !== undefined}
-                      // A row of its own: the box, then the name beside it.
-                      style={{
-                        ...row,
-                        ...grow,
-                        minHeight: control.lg,
-                        gap: space[8],
-                      }}
-                      onChange={(checked) =>
-                        void setAgents(
-                          checked
-                            ? [...skill().agents, agent().id]
-                            : withoutTarget(agent(), skill().agents),
-                        )
-                      }
-                    >
-                      <Label tone={blocked() ? "muted" : "ink"}>
-                        {agent().name}
-                      </Label>
-                    </CheckControl>
-                    <If when={blocked()}>
-                      {(why) => (
-                        <Label
-                          variant="caption"
-                          tone="muted"
-                          style={{ paddingLeft: icon.md + space[8] }}
-                        >
-                          {uiText(why())}
-                        </Label>
-                      )}
-                    </If>
-                  </View>
-                );
-              }}
-            </Each>
             <If when={also().length > 0}>
-              <Label
-                variant="small"
-                tone="muted"
-                style={{ paddingTop: space[4] }}
-              >
+              <Label variant="caption" tone="muted">
                 {uiText("librarySharedFolderNote", {
                   names: also()
                     .map((agent) => agent.name)
@@ -350,21 +686,16 @@ export function SkillDialog(props: {
                 })}
               </Label>
             </If>
-            <Label
-              variant="small"
-              tone="muted"
-              style={{ paddingTop: space[4] }}
-            >
+            <Label variant="caption" tone="muted">
               {uiText(
-                host.can("agents.library")
+                isRuntimeMode()
                   ? "libraryAgentsHintRuntime"
                   : "libraryAgentsHint",
               )}
             </Label>
-            <If when={failure()}>{(why) => <Failure failure={why()} />}</If>
-          </View>
-        </SettingCell>
-      </SettingGroup>
+          </SettingCell>
+        </SettingGroup>
+      </If>
 
       {/* Where it is placed */}
       <SettingGroup title={uiText("libraryWhere")}>
@@ -373,7 +704,7 @@ export function SkillDialog(props: {
             <View style={{ padding: space[16] }}>
               <Label variant="small" tone="muted">
                 {uiText(
-                  host.can("agents.library")
+                  isRuntimeMode()
                     ? "libraryNotPlacedRuntime"
                     : "libraryNotPlaced",
                 )}
@@ -396,6 +727,8 @@ export function SkillDialog(props: {
           )}
         </Each>
       </SettingGroup>
+
+      {/* Projects */}
       <If when={inProjects().length > 0}>
         <SettingGroup title={uiText("libraryProjects")}>
           <Each of={inProjects()} key={(one) => one.projectId}>
@@ -423,118 +756,13 @@ export function SkillDialog(props: {
         </SettingGroup>
       </If>
 
-      {/* The skill's folder: its own file, and the others to read */}
-      <If when={!skill().missing && host.can("skills.files")}>
-        <SettingGroup title={uiText("libraryFiles")}>
-          <SkillFiles
-            skillId={skill().id}
-            onEdit={props.onEdit}
-            onRead={props.onRead}
-          />
-        </SettingGroup>
-      </If>
-
-      {/* What can be done with it; on a phone the file is edited from the page's own header */}
-      <SettingGroup title={uiText("libraryActions")}>
-        <If when={!phone()}>
-          <SettingRow name={uiText("libraryEditFile")}>
-            <Button
-              label={uiText("edit")}
-              disabled={working() || skill().missing}
-              onPress={props.onEdit}
-            />
-          </SettingRow>
-        </If>
-        <If when={skill().source.kind === "git"}>
-          <SettingCell>
-            <View
-              style={{
-                paddingHorizontal: space[16],
-                paddingVertical: space[8],
-                gap: space[4],
-              }}
-            >
-              <View style={{ ...row, gap: space[16], alignItems: "center" }}>
-                <Label style={{ flex: 1 }}>
-                  {uiText("libraryCheckUpdates")}
-                </Label>
-                <Button
-                  label={uiText("libraryCheck")}
-                  busy={at() === "check"}
-                  disabled={working() || skill().missing}
-                  onPress={() => void check()}
-                />
-              </View>
-              <View style={{ ...row, gap: space[4], alignItems: "center" }}>
-                <Label
-                  variant="small"
-                  tone={found().tone}
-                  style={{ flex: 1, minWidth: 0 }}
-                >
-                  {found().text}
-                </Label>
-                <If when={note()}>
-                  {(said) => (
-                    <Label
-                      variant="small"
-                      tone={found().tone}
-                      mono={commitLike(said())}
-                      lines={1}
-                    >
-                      {`· ${said()}`}
-                    </Label>
-                  )}
-                </If>
-                <If when={skill().update?.state === "available"}>
-                  <Button
-                    label={uiText("update")}
-                    disabled={working()}
-                    onPress={pressUpdate}
-                  />
-                </If>
-              </View>
-            </View>
-          </SettingCell>
-        </If>
-        <SettingRow name={uiText("libraryRemove")}>
-          <Button
-            label={uiText("remove2")}
-            disabled={working()}
-            onPress={() => {
-              confirmFailure.set(undefined);
-              confirming.set("remove");
-            }}
-          />
-        </SettingRow>
-      </SettingGroup>
-    </View>
-  );
-
-  return (
-    <Modal
-      title={skill().name}
-      phone={phone()}
-      phonePage={phone()}
-      hideHeader={phone()}
-      height={phone() ? "100%" : undefined}
-      width={dialogWidth.lg}
-      dismissible={!working()}
-      onClose={props.onClose}
-    >
-      {header()}
-      <SmoothScroll
-        style={phone() ? grow : { maxHeight: bodyHeight() }}
-        scrollbar={false}
-      >
-        {body()}
-      </SmoothScroll>
       <If when={confirming() === "update"}>
         <ConfirmDialog
           title={uiText("libraryUpdateEditedTitle")}
           description={uiText("libraryUpdateEditedBody")}
           confirmLabel={uiText("update")}
           tone="plain"
-          phone={phone()}
+          phone={props.phone}
           busy={at() === "update"}
           error={confirmFailure()?.text}
           onConfirm={() => void applyUpdate(true)}
@@ -545,19 +773,17 @@ export function SkillDialog(props: {
         <ConfirmDialog
           title={uiText("libraryRemoveTitle", { name: skill().name })}
           description={uiText(
-            host.can("agents.library")
-              ? "libraryRemoveBodyRuntime"
-              : "libraryRemoveBody",
+            isRuntimeMode() ? "libraryRemoveBodyRuntime" : "libraryRemoveBody",
           )}
           confirmLabel={uiText("libraryRemove")}
           tone="danger"
-          phone={phone()}
+          phone={props.phone}
           busy={at() === "remove"}
           error={confirmFailure()?.text}
           onConfirm={() => void remove()}
           onClose={() => confirming.set("")}
         />
       </If>
-    </Modal>
+    </View>
   );
 }

@@ -18,6 +18,47 @@ export const mcpMessages = {
   mcpSearchServers: ["Search servers", "搜索服务器"],
   mcpSearchNothing: ["No server matches", "没有相符的服务器"],
   mcpAdd: ["Add server", "添加服务器"],
+  mcpSelectPrompt: [
+    "Select a server to view details",
+    "选择一个服务器查看详情",
+  ],
+  mcpRename: ["Rename", "改名"],
+  mcpRenameTitle: ["Rename server", "重命名服务器"],
+  mcpRemoveEllipsis: ["Remove…", "移除…"],
+  mcpDefinition: ["Definition", "定义"],
+  mcpCopyCommand: ["Copy command", "复制命令"],
+  mcpCopyUrl: ["Copy address", "复制地址"],
+  mcpUnenabled: ["Not enabled", "未启用"],
+  mcpHasProblem: ["Has an issue", "有问题"],
+  mcpEnabledInCount: [
+    "Enabled in {{count}} agents",
+    "已在 {{count}} 个智能体中启用",
+  ],
+  mcpEnabledInOne: [
+    "Enabled in {{count}} agent",
+    "已在 {{count}} 个智能体中启用",
+  ],
+  mcpEnabledInRuntimeCount: [
+    "Enabled in {{count}} runtimes",
+    "已在 {{count}} 个运行时中启用",
+  ],
+  mcpEnabledInRuntimeOne: [
+    "Enabled in {{count}} runtime",
+    "已在 {{count}} 个运行时中启用",
+  ],
+  mcpSharedRouter: [
+    "Shared router (yuki-mcp) in new sessions",
+    "新会话经共享路由（yuki-mcp）接入",
+  ],
+  mcpDirectSession: [
+    "Started directly in each session's project directory",
+    "在新会话的项目目录直接启动",
+  ],
+  mcpOwnConfigAt: [
+    "In its own configuration · {{file}}",
+    "已有自有配置 · {{file}}",
+  ],
+  libraryMoreCount: ["+{{count}}", "+{{count}}"],
   mcpEmptyTitle: ["No MCP servers yet", "还没有 MCP 服务器"],
   loadingMcpServers: ["Loading MCP servers…", "正在读取 MCP 服务器…"],
   mcpDidNotLoad: ["MCP servers didn't load", "MCP 服务器没加载出来"],

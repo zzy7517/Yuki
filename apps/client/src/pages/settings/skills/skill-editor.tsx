@@ -23,11 +23,14 @@ import { useHost } from "../../../services/host";
 import {
   BackButton,
   Button,
+  CloseButton,
+  ConfirmDialog,
   dialogWidth,
   Field,
   Label,
   Modal,
 } from "../../../ui";
+import { createDismissable } from "../../../ui/behaviors";
 import { Failure, skillFailure, type SkillFailure } from "./failure";
 
 /** How tall the text stands off a phone: a file's worth of lines. */
@@ -42,6 +45,7 @@ const editorHeight = 480;
 export function SkillEditor(props: {
   skillId: string;
   phone: boolean;
+  onSaved?: (text: string) => void;
   onClose: () => void;
 }) {
   const host = useHost();
@@ -52,8 +56,14 @@ export function SkillEditor(props: {
   /** The text as the library has it; nothing until it was read, so nothing can be saved. */
   const saved = signal<string | undefined>(undefined);
   const saving = signal(false);
+  const confirmingDiscard = signal(false);
   const failure = signal<SkillFailure | undefined>(undefined);
   const dirty = () => saved() !== undefined && text() !== saved();
+  const requestClose = (): void => {
+    if (saving()) return;
+    if (dirty()) confirmingDiscard.set(true);
+    else props.onClose();
+  };
   const bodyHeight = () =>
     Math.min(editorHeight, windowSize().height - space[64] * 3);
   effect(() => {
@@ -85,6 +95,7 @@ export function SkillEditor(props: {
       });
       // What was typed meanwhile is still not saved.
       saved.set(sent);
+      props.onSaved?.(sent);
       showToast({ title: uiText("librarySaved") });
     } catch (problem) {
       failure.set(skillFailure(problem));
@@ -136,6 +147,12 @@ export function SkillEditor(props: {
       hideHeader={props.phone}
       height={props.phone ? "100%" : undefined}
       width={dialogWidth.xl}
+      dismissible={!saving() && !dirty()}
+      headerActions={
+        !props.phone && dirty() ? (
+          <CloseButton iconSize={icon.md} onPress={requestClose} />
+        ) : undefined
+      }
       onClose={props.onClose}
     >
       <If when={props.phone}>
@@ -153,7 +170,7 @@ export function SkillEditor(props: {
           <BackButton
             size={control.touch}
             iconSize={icon.md}
-            onPress={props.onClose}
+            onPress={requestClose}
           />
           <Label weight={weight.strong} lines={1} style={{ flex: 1 }}>
             {uiText("libraryEditFile")}
@@ -191,6 +208,37 @@ export function SkillEditor(props: {
           {actions}
         </View>
       </SmoothScroll>
+      <If when={dirty() && !confirmingDiscard()}>
+        <DirtyEscapeGuard
+          enabled={() => !saving()}
+          onEscape={() => confirmingDiscard.set(true)}
+        />
+      </If>
+      <If when={confirmingDiscard()}>
+        <ConfirmDialog
+          title={uiText("libraryUnsavedTitle")}
+          description={uiText("libraryUnsavedBody")}
+          confirmLabel={uiText("discard")}
+          tone="danger"
+          phone={props.phone}
+          onConfirm={() => {
+            confirmingDiscard.set(false);
+            props.onClose();
+          }}
+          onClose={() => confirmingDiscard.set(false)}
+        />
+      </If>
     </Modal>
   );
+}
+
+function DirtyEscapeGuard(props: {
+  enabled: () => boolean;
+  onEscape: () => void;
+}) {
+  createDismissable({
+    enabled: props.enabled,
+    onDismiss: props.onEscape,
+  });
+  return <></>;
 }
