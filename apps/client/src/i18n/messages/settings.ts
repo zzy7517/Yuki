@@ -1,5 +1,6 @@
 export const settingsMessages = {
   settingsLanguageAndFonts: ["Language and fonts", "语言与字体"],
+  settingsChooseHost: ["Choose a host", "选择主机"],
   settingsAllHosts: ["All hosts", "全部主机"],
   settingsTools: ["Tools", "工具"],
   settingsExecution: ["Agents and tools", "智能体与工具"],

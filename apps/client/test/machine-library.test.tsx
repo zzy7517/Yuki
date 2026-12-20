@@ -10,6 +10,12 @@ test("MCP opens the chosen machine and ticks runtime ids instead of people", asy
   });
   await app.press("label:Settings");
   await app.press("label:MCP servers");
+  const row = app.layout("label:Build machine");
+  expect(row?.width).toBeLessThan(600);
+  expect(app.shows("text:Choose a host")).toBe(true);
+  expect(app.shows("label:This computer >> text:Online")).toBe(true);
+  expect(app.shows("label:Build machine >> text:Connected")).toBe(true);
+  expect(app.texts().join("\n")).not.toContain("agents.library ");
   await app.press("label:Build machine");
   await app.waitFor("text:remote-docs");
   expect(app.shows("text:context7")).toBe(false);
@@ -49,6 +55,8 @@ test("skills use the remote roots and installed runtime even without an agent th
   });
   await app.press("label:Settings");
   await app.press("label:Skills");
+  expect(app.layout("label:Build machine")?.width).toBeLessThan(600);
+  expect(app.shows("label:Build machine >> text:Online")).toBe(true);
   await app.press("label:Build machine");
   await app.waitFor("text:remote-notes");
   expect(app.shows("text:release-notes")).toBe(false);
@@ -87,4 +95,39 @@ test("the phone header switches host without leaving the MCP page", async () => 
   await app.press("label:This computer");
   await app.waitFor("text:context7");
   expect(app.shows("text:remote-docs")).toBe(false);
+});
+
+test("an offline library host stays selectable without connecting or loading its library", async () => {
+  const app = await open("./fixtures/mcp-library.tsx", {
+    width: 320,
+    height: 640,
+    locale: "en-US",
+    urlScheme: "eta://fixture/offline",
+  });
+  await app.press("label:More");
+  await app.press("label:Settings");
+  await app.press("label:MCP servers");
+  expect(app.shows("label:Build machine >> text:Offline")).toBe(true);
+  expect(app.layout("label:Build machine")?.clipped).toBe(false);
+  await app.press("label:Build machine");
+  await app.waitFor("text:Machine offline");
+  const calls = app.texts().join("\n");
+  expect(calls).not.toContain("sshHosts.connect ");
+  expect(calls).not.toContain("agents.library ");
+  await app.press("label:Back");
+  await app.waitFor("label:MCP servers");
+});
+
+test("a single library host opens directly", async () => {
+  const app = await open("./fixtures/mcp-library.tsx", {
+    platform: "linux",
+    width: 1200,
+    height: 800,
+    locale: "en-US",
+    urlScheme: "eta://fixture/single",
+  });
+  await app.press("label:Settings");
+  await app.press("label:MCP servers");
+  await app.waitFor("text:context7");
+  expect(app.shows("text:Choose a host")).toBe(false);
 });

@@ -1,3 +1,4 @@
+import type { MachineView } from "@eta/client-contracts";
 import { computed, signal, View } from "nsh";
 import {
   ActionItem,
@@ -25,6 +26,26 @@ import { machineStatus } from "./machines/machine-detail";
 const popupWidth = 288;
 const phoneTriggerWidth = 164;
 
+export function useSettingsHostStatus() {
+  const hosts = useSshHosts();
+  const keeps = useSshConnections();
+  const byMachine = computed(
+    () => new Map(hosts().map((host) => [host.machineId, host])),
+  );
+  const c = colors();
+  return (machine: MachineView) => {
+    const ssh = byMachine().get(machine.id);
+    const status = ssh && sshStatus(ssh, keeps());
+    const tone =
+      status?.tone ?? (machine.status === "online" ? "green" : "strong");
+    return {
+      ssh,
+      label: status?.word ?? machineStatus(machine),
+      color: c()[tone],
+    };
+  };
+}
+
 /** Filtering settings must also work offline. Picking a host never starts SSH. */
 export function SettingsHostPicker(props: {
   scope: ReturnType<typeof useSettingsOverview>["scope"];
@@ -32,11 +53,7 @@ export function SettingsHostPicker(props: {
   inline?: boolean;
 }) {
   const features = useFeatures();
-  const hosts = useSshHosts();
-  const keeps = useSshConnections();
-  const byMachine = computed(
-    () => new Map(hosts().map((host) => [host.machineId, host])),
-  );
+  const hostStatus = useSettingsHostStatus();
   const c = colors();
   const adding = signal(false);
   const current = props.scope.selected;
@@ -72,30 +89,19 @@ export function SettingsHostPicker(props: {
         <Each of={props.scope.choices()} key={(machine) => machine.id}>
           {(machine) => {
             const selected = () => machine().id === current()?.id;
-            const ssh = () => byMachine().get(machine().id);
-            const status = computed(() => {
-              const host = ssh();
-              return host ? sshStatus(host, keeps()) : undefined;
-            });
+            const status = computed(() => hostStatus(machine()));
             const detail = () => {
-              const host = ssh();
+              const host = status().ssh;
               const source =
                 machine().kind === "primary"
                   ? uiText("sshHostLocal")
                   : machine().kind === "ssh"
                     ? uiText("sshHostSsh")
                     : undefined;
-              return [
-                source,
-                status()?.word ?? machineStatus(machine()),
-                host && sshAddress(host),
-              ]
+              return [source, status().label, host && sshAddress(host)]
                 .filter(Boolean)
                 .join(" · ");
             };
-            const tone = () =>
-              status()?.tone ??
-              (machine().status === "online" ? "green" : "strong");
             return (
               <MenuRow
                 label={machine().name}
@@ -110,7 +116,7 @@ export function SettingsHostPicker(props: {
                   gap: space[8],
                 }}
               >
-                <StatusDot color={c()[tone()]} />
+                <StatusDot color={status().color} />
                 <Icon
                   name={machine().kind === "primary" ? "monitor" : "hardDrives"}
                   tone="muted"
