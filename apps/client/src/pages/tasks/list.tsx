@@ -26,10 +26,10 @@ import {
   taskHint,
   taskTime,
 } from "./facts";
+import { tokens } from "../../usage";
 import { statusName, TaskGlyph, TaskRunLine } from "./status";
 import {
   cardUsage,
-  tokens,
   UsageLine,
   usageShown,
   usageText,

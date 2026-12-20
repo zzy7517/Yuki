@@ -9,12 +9,6 @@ export {
   type AccountUsageFailureReason,
 } from "./account-usage";
 export {
-  collapseCursorModels,
-  projectCursorModels,
-  resolveCursorModelId,
-  splitCursorId,
-} from "./cursor-models";
-export {
   effortFor,
   effortsFor,
   offered,

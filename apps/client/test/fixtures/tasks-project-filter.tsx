@@ -2,7 +2,7 @@ import type { BoardTaskView, ProjectView } from "@eta/client-contracts";
 import { mount, Text, View, windowSize } from "nsh";
 import { Tasks } from "../../src/pages/tasks/tasks";
 import { createHost, Host } from "../../src/services/host";
-import { taskProjectsOf } from "../../src/services/bindings";
+import { projectsOf } from "../../src/services/bindings";
 
 // The Tasks page over two projects' tasks, one of both, one of neither, and one put away: the
 // Project filter keeps one project's tasks, a task of both under each; the archive lists every
@@ -110,7 +110,7 @@ function Fixture() {
           sections: {
             ...target.sections,
             list: (target.sections.list as BoardTaskView[]).filter(
-              (task) => !taskProjectsOf(task).includes("p-site"),
+              (task) => !projectsOf(task).includes("p-site"),
             ),
           },
         },

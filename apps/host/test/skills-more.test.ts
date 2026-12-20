@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { stampOf } from "../src/skills/backups";
 import {
   agent,
   file,
@@ -374,7 +375,12 @@ describe("the skills the agents already have", () => {
         expect(realpathSync(path)).toBe(realpathSync(w.library(got.skill.id)));
       }
       // The folder of their own is kept as it was, under the originals, with a note of where it came from.
-      expect(w.origins()).toEqual([expect.stringMatching(/-claude-pdf$/)]);
+      expect(stampOf(Date.UTC(2026, 11, 20, 12, 34, 56, 789))).toBe(
+        "20261220T123456789Z",
+      );
+      expect(w.origins()).toEqual([
+        expect.stringMatching(/^\d{8}T\d{9}Z-claude-pdf$/),
+      ]);
       const kept = join(w.dataDir, "skill-origins", w.origins()[0]!);
       expect(readFileSync(join(kept, "FROM.txt"), "utf8")).toContain(
         `pdf was at ${join(w.root("claude"), "pdf")}`,

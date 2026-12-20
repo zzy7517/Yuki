@@ -13,7 +13,6 @@ import type {
   SkillLibraryResults,
   SkillMarketView,
 } from "@eta/client-contracts";
-import type { FetchLike } from "../mcp/oauth";
 import type { SkillRow } from "./catalog";
 import { repositoryName } from "./git-source";
 
@@ -135,7 +134,7 @@ export class SkillMarket {
 
   constructor(
     private readonly deps: {
-      fetch: FetchLike;
+      fetch: typeof fetch;
       now: () => number;
       warn: (message: string) => void;
       base?: string | undefined;

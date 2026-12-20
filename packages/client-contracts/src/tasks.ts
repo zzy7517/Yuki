@@ -21,6 +21,7 @@
  * Times are epoch milliseconds. Names carry a `Board`/`Task` prefix because `Task` and
  * `TaskStatus` already mean the session's todo items.
  */
+import type { TaskStatus } from "./data";
 import type { AttachmentView, MessageView, TimelineSection } from "./product";
 
 /* ------------------------------------------------------------------ views */
@@ -920,13 +921,7 @@ export interface TaskDetailSections {
 
 /* ------------------------------------------------------------------ steps */
 
-const TASK_STEP_STATUSES = [
-  "pending",
-  "in_progress",
-  "completed",
-  "cancelled",
-] as const;
-export type TaskStepStatus = (typeof TASK_STEP_STATUSES)[number];
+export type TaskStepStatus = TaskStatus;
 
 /** One step of an executor's plan, in the order it made them. */
 export interface TaskStepView {

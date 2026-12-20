@@ -25,7 +25,7 @@ const KEPT = 30;
 const NAMED = /^\d{8}T\d{9}Z-/;
 
 /** The time as a folder's name can be sorted by: UTC, to the millisecond. */
-const stampOf = (now: number): string =>
+export const stampOf = (now: number): string =>
   new Date(now).toISOString().replace(/[-:.]/g, "");
 
 export class Backups {

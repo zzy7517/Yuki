@@ -16,7 +16,7 @@ import {
   fileSize as pictureSize,
   useAttachmentPictures,
 } from "../../../services/pictures";
-import { hint } from "../../controls";
+import { hint } from "../../../ui/button";
 import { Lightbox, picturePreview } from "../../picture-viewer";
 import { colors } from "../../theme";
 import { showToast } from "../../toast";

@@ -33,7 +33,7 @@ import {
   row,
 } from "../../components";
 import { AgentFace } from "../../components/agent-face";
-import { hint } from "../../components/controls";
+import { hint } from "../../ui/button";
 import { canHover } from "../../components/menu";
 import { hoverFade } from "../../components/motion";
 import { dotSize, StatusDot } from "../../components/status-dot";
