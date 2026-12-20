@@ -6,6 +6,7 @@
  * is what `deps.ts` makes of an install that finished, of one that did not, and of a lockfile that
  * changed under a tree that was kept from the old one.
  */
+import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -13,7 +14,10 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { utimesSync } from "node:fs";
@@ -22,6 +26,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   DEPS_INSTALL_TIMEOUT_MS,
+  type DepsInput,
   depsRoot,
   evictStale,
   findInstallPoints,
@@ -71,6 +76,31 @@ function scriptPnpm(body: string): void {
   writeFileSync(file, `#!/bin/sh\n${body}\n`);
   chmodSync(file, 0o755);
   process.env.PATH = `${bin}:${savedPath ?? ""}`;
+}
+
+/** Emulate a volume without reflinks and optionally intervene while a copy is in flight. */
+function scriptCp(beforeCopy = ""): void {
+  const real = execFileSync("sh", ["-c", "command -v cp"], {
+    encoding: "utf8",
+  }).trim();
+  const bin = somewhere("cp-bin");
+  const file = join(bin, "cp");
+  writeFileSync(
+    file,
+    `#!/bin/sh
+${beforeCopy}
+case "$2" in
+  --reflink=always)
+    mkdir -p "$4"
+    : > "$4/by-the-manager.txt"
+    exit 1 ;;
+  --reflink=auto) exec "${real}" -a --reflink=never "$3" "$4" ;;
+esac
+exec "${real}" "$@"
+`,
+  );
+  chmodSync(file, 0o755);
+  process.env.PATH = `${bin}:${process.env.PATH ?? ""}`;
 }
 
 beforeEach(() => {
@@ -158,6 +188,24 @@ describe("what a kept tree is a function of", () => {
   });
 });
 
+async function warmCache(
+  projectPath: string,
+): Promise<Omit<DepsInput, "worktreePath">> {
+  const input = {
+    projectPath,
+    cacheRoot: somewhere("cache"),
+    projectId: "project",
+    warn,
+  };
+  mkdirSync(join(projectPath, "node_modules"));
+  writeFileSync(join(projectPath, "node_modules", "package"), "kept");
+  expect(await prepareDeps({ ...input, worktreePath: projectPath })).toEqual({
+    kind: "installed",
+    directories: 1,
+  });
+  return input;
+}
+
 describe("giving a worktree its dependencies", () => {
   it("does nothing for a project that installs nothing", async () => {
     const at = somewhere("none");
@@ -238,6 +286,55 @@ describe("giving a worktree its dependencies", () => {
     });
     expect(two).toEqual({ kind: "installed", directories: 1 });
   });
+
+  it.each(["same", "changed"])(
+    "ignores an old hollow cache when the lockfile is %s",
+    async (lockfile) => {
+      const first = project("legacy");
+      const input = await warmCache(first);
+      const entry = await keptTree(input.cacheRoot, first);
+      const marker = join(entry, ".yuki-deps.json");
+      writeFileSync(
+        marker,
+        JSON.stringify({
+          directory: ".",
+          lockfile: "pnpm-lock.yaml",
+          command: "pnpm install",
+          keptAt: new Date().toISOString(),
+        }),
+      );
+      writeFileSync(join(entry, "node_modules", "package"), "");
+      expect(await prepareDeps({ ...input, worktreePath: first })).toEqual({
+        kind: "none",
+      });
+      const second = project("after-upgrade");
+      if (lockfile === "changed")
+        writeFileSync(join(second, "pnpm-lock.yaml"), "changed");
+      const next = { ...input, worktreePath: second };
+      // LayerFS can only use a completed snapshot. A cold worktree must start clean.
+      expect(await prepareDeps({ ...next, cachedOnly: true })).toEqual({
+        kind: "none",
+      });
+      expect(existsSync(join(second, "node_modules"))).toBe(false);
+      scriptPnpm(
+        "mkdir node_modules || exit 1\nprintf fresh > node_modules/package",
+      );
+      expect(await prepareDeps(next)).toEqual({
+        kind: "installed",
+        directories: 1,
+      });
+      const third = project("after-rebuild");
+      if (lockfile === "changed")
+        writeFileSync(join(third, "pnpm-lock.yaml"), "changed");
+      expect(await prepareDeps({ ...input, worktreePath: third })).toEqual({
+        kind: "cloned",
+        directories: 1,
+      });
+      expect(readFileSync(join(third, "node_modules", "package"), "utf8")).toBe(
+        "fresh",
+      );
+    },
+  );
 
   it("installs again for a lockfile it has not kept", async () => {
     const first = project("raised-first");
@@ -323,6 +420,213 @@ describe("giving a worktree its dependencies", () => {
     // Written into, the same: a kept tree is not a worktree's to change.
     writeFileSync(join(first, "node_modules", "by-the-manager.txt"), "changed");
     expect(readFileSync(keptFile, "utf8")).toBe("installed");
+  });
+
+  it("clones the whole tree where the filesystem cannot share its bytes", async () => {
+    scriptPnpm(
+      `mkdir -p node_modules\nprintf installed > node_modules/by-the-manager.txt`,
+    );
+    // A volume with no reflink of its own, as `ext4` and `tmpfs` have none: `cp` makes the
+    // destination's files and fails, and only the plain copy it falls back to is the tree.
+    scriptCp();
+    const first = project("plain-first");
+    const second = project("plain-second");
+    const cache = somewhere("cache");
+
+    const one = await prepareDeps({
+      projectPath: first,
+      worktreePath: first,
+      cacheRoot: cache,
+      projectId: "project",
+      warn,
+    });
+    expect(one).toEqual({ kind: "installed", directories: 1 });
+    // Kept is the tree that was installed, not the empty files a reflink attempt left.
+    expect(
+      readFileSync(
+        join(
+          await keptTree(cache, first),
+          "node_modules",
+          "by-the-manager.txt",
+        ),
+        "utf8",
+      ),
+    ).toBe("installed");
+
+    const two = await prepareDeps({
+      projectPath: second,
+      worktreePath: second,
+      cacheRoot: cache,
+      projectId: "project",
+      warn,
+    });
+    expect(two).toEqual({ kind: "cloned", directories: 1 });
+    expect(
+      readFileSync(join(second, "node_modules", "by-the-manager.txt"), "utf8"),
+    ).toBe("installed");
+    // Copied over the tree, not into it: nothing of the failed attempt is left beside the file.
+    expect(readdirSync(join(second, "node_modules"))).toEqual([
+      "by-the-manager.txt",
+    ]);
+  });
+
+  it.skipIf(process.platform !== "linux")(
+    "keeps a package with a read-only subdirectory without nesting the tree",
+    async () => {
+      const first = project("readonly");
+      const cache = somewhere("cache");
+      const kept = await keptTree(cache, first);
+      const pkg = join(first, "node_modules", "pkg");
+      mkdirSync(join(pkg, "lib"), { recursive: true });
+      writeFileSync(join(pkg, "index.js"), "installed");
+      chmodSync(pkg, 0o555);
+      // Even an empty directory under a read-only parent can survive a failed copy.
+      scriptCp(`if [ "$2" = "--reflink=always" ]; then
+  mkdir -p "$4/pkg/lib"
+  chmod 555 "$4/pkg"
+  exit 1
+fi`);
+      try {
+        const result = await prepareDeps({
+          projectPath: first,
+          worktreePath: first,
+          cacheRoot: cache,
+          projectId: "project",
+          warn,
+        });
+        expect(result).toEqual({ kind: "installed", directories: 1 });
+        expect(readdirSync(join(kept, "node_modules"))).toEqual(["pkg"]);
+        expect(
+          readFileSync(join(kept, "node_modules/pkg/index.js"), "utf8"),
+        ).toBe("installed");
+      } finally {
+        for (const path of [
+          pkg,
+          join(kept, "node_modules/pkg"),
+          join(kept, "node_modules/node_modules/pkg"),
+        ])
+          if (existsSync(path)) chmodSync(path, 0o755);
+      }
+    },
+  );
+
+  it("leaves a dangling dependency link alone even when the cache is warm", async () => {
+    const first = project("link-first");
+    const second = project("link-second");
+    const input = await warmCache(first);
+    const target = join(second, "node_modules");
+    symlinkSync("../missing", target);
+    expect(await prepareDeps({ ...input, worktreePath: second })).toEqual({
+      kind: "none",
+    });
+    expect(readlinkSync(target)).toBe("../missing");
+  });
+
+  it.each(["hit", "seed"])(
+    "preserves a concurrent install during a cache %s",
+    async (mode) => {
+      const first = project("race-first");
+      const second = project("race-second");
+      const input = await warmCache(first);
+      if (mode === "seed")
+        writeFileSync(join(second, "pnpm-lock.yaml"), "changed");
+      const target = join(second, "node_modules");
+      scriptPnpm("printf ran > installer");
+      // A different installer wins the destination while the copy is in flight.
+      scriptCp(`mkdir "${target}" && printf local > "${target}/mine"
+${mode === "hit" ? "exit 1" : ""}`);
+      const result = await prepareDeps({ ...input, worktreePath: second });
+      expect(readdirSync(target)).toEqual(["mine"]);
+      expect(result).toEqual({ kind: "none" });
+      expect(existsSync(join(second, "installer"))).toBe(false);
+    },
+  );
+
+  it("does not publish a partial copy or mark it complete", async () => {
+    const first = project("partial");
+    const cache = somewhere("cache");
+    const input = {
+      projectPath: first,
+      worktreePath: first,
+      cacheRoot: cache,
+      projectId: "project",
+      warn,
+    };
+    const modules = join(first, "node_modules");
+    mkdirSync(modules);
+    writeFileSync(join(modules, "package"), "installed");
+    scriptCp(`mkdir -p "$4"
+: > "$4/package"
+exit 1`);
+    expect(await prepareDeps(input)).toEqual({ kind: "none" });
+    expect(
+      existsSync(join(await keptTree(cache, first), ".yuki-deps.json")),
+    ).toBe(false);
+    expect(readFileSync(join(modules, "package"), "utf8")).toBe("installed");
+  });
+
+  it("cleans up a failed read-only copy without following package links", async () => {
+    const input = await warmCache(project("readonly-first"));
+    const second = project("readonly-second");
+    const outside = somewhere("link-target");
+    chmodSync(outside, 0o555);
+    scriptCp(`mkdir -p "$4/pkg"
+ln -s "${outside}" "$4/pkg/link"
+chmod 555 "$4/pkg"
+exit 1`);
+    try {
+      expect(await prepareDeps({ ...input, worktreePath: second })).toEqual({
+        kind: "none",
+      });
+      expect(readdirSync(second).sort()).toEqual([
+        "package.json",
+        "pnpm-lock.yaml",
+      ]);
+      expect(statSync(outside).mode & 0o777).toBe(0o555);
+    } finally {
+      chmodSync(outside, 0o755);
+      for (const name of readdirSync(second)) {
+        const dir = join(second, name, "pkg");
+        if (existsSync(dir)) chmodSync(dir, 0o755);
+      }
+    }
+  });
+
+  it("can discard a read-only seed after a failed install and evict its cache", async () => {
+    const first = project("readonly-seed");
+    const input = await warmCache(first);
+    const kept = join(await keptTree(input.cacheRoot, first), "node_modules");
+    const second = project("failed-install");
+    const target = join(second, "node_modules");
+    writeFileSync(join(second, "pnpm-lock.yaml"), "changed");
+    scriptPnpm("test -f node_modules/package && touch seeded\nexit 1");
+    chmodSync(kept, 0o555);
+    try {
+      await prepareDeps({ ...input, worktreePath: second });
+      expect(existsSync(join(second, "seeded"))).toBe(true);
+      expect(existsSync(target)).toBe(false);
+      expect(await evictStale(input.cacheRoot, 0)).toBe(1);
+    } finally {
+      for (const dir of [kept, target])
+        if (existsSync(dir)) chmodSync(dir, 0o755);
+    }
+  });
+
+  it("leaves a replacement alone when the installer fails after seeding", async () => {
+    const first = project("replace-first");
+    const second = project("replace-second");
+    const input = await warmCache(first);
+    writeFileSync(join(second, "pnpm-lock.yaml"), "changed");
+    scriptPnpm(`mv node_modules previous || exit 2
+mkdir node_modules
+printf local > node_modules/mine
+exit 1`);
+    expect(await prepareDeps({ ...input, worktreePath: second })).toEqual({
+      kind: "none",
+    });
+    expect(readFileSync(join(second, "node_modules", "mine"), "utf8")).toBe(
+      "local",
+    );
   });
 
   it("installs once for two tasks of one project that start together", async () => {
@@ -522,14 +826,12 @@ describe("giving a worktree its dependencies", () => {
     });
     // A tree whose marker names a directory that is not this one is nobody's here: it is installed
     // and kept again rather than cloned into a place it was never installed for.
+    const marker = join(await keptTree(cache, at), ".yuki-deps.json");
+    const contents: unknown = JSON.parse(readFileSync(marker, "utf8"));
+    expect.assert(typeof contents === "object" && contents !== null);
     writeFileSync(
-      join(await keptTree(cache, at), ".yuki-deps.json"),
-      `${JSON.stringify({
-        directory: "apps/elsewhere",
-        command: "pnpm install",
-        lockfile: "pnpm-lock.yaml",
-        keptAt: new Date().toISOString(),
-      })}\n`,
+      marker,
+      JSON.stringify({ ...contents, directory: "apps/elsewhere" }),
     );
     rmSync(join(at, "node_modules"), { recursive: true, force: true });
 

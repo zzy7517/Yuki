@@ -95,8 +95,10 @@ test("phone info sheet lists the conversation and not its tasks", async () => {
   await app.waitFor("text:Website");
   const texts = app.texts();
   expect(texts).toContain("~/srv/website");
-  expect(texts).toContain("Members");
-  expect(texts).toContain("No members yet");
+  // The sheet names the conversation and its directory. #133 took the members off it — they are
+  // the sidebar's and the composer's — and the panel keeps the conversation-level note alone.
+  expect(texts).toContain("Nothing is waiting for you");
+  absent(texts, ["Members", "No members yet"]);
   // #112 took tasks off this sheet. Folding stays on the Tasks and Context tabs above.
   absent(texts, [
     "Ship the onboarding",

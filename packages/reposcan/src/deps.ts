@@ -48,11 +48,22 @@
  */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, statSync } from "node:fs";
 import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  statSync,
+  type Stats,
+} from "node:fs";
+import {
+  chmod,
+  lstat,
   mkdir,
+  mkdtemp,
   open,
+  readdir,
   readFile,
+  rename,
   rm,
   stat,
   utimes,
@@ -132,6 +143,9 @@ const BUILT_FROM = [
 
 /** Written last, so an entry without it is an install that did not finish. */
 const MARKER = ".yuki-deps.json";
+
+/** Unversioned copies may contain zero-byte files from a failed reflink. */
+const COPY_VERSION = 2;
 
 /**
  * The name an install's lock takes beside the entry it guards. A file, made exclusively: it is not
@@ -225,13 +239,10 @@ export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
 
     // Something is already there: the executor made it, or an earlier run of this task did. Left
     // alone, and kept if it is not kept yet — it cost what it cost, and the next task can have it.
-    if (existsSync(target)) {
-      if (input.cachedOnly) continue;
-      if (
-        !(await keptHere(entry, point)) &&
-        (await keepIfNoOneElseIs(input, point, entry))
-      )
-        kept += 1;
+    if (occupied(target)) {
+      // An existing worktree may itself be a copy of an old, damaged entry.
+      if (input.cachedOnly || occupied(join(entry, MARKER))) continue;
+      if (await keepIfNoOneElseIs(input, point, entry)) kept += 1;
       continue;
     }
 
@@ -276,9 +287,12 @@ export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
         continue;
       }
       const seeded = await seedFromSibling(input, point, entry, target);
+      if (!seeded && occupied(target)) continue;
       if (!(await install(input, point))) {
         if (seeded) {
-          await rm(target, { recursive: true, force: true }).catch(() => {});
+          const current = await lstat(target).catch(() => undefined);
+          if (current?.dev === seeded.dev && current.ino === seeded.ino)
+            await discardCopy(target).catch(() => {});
         }
         continue;
       }
@@ -402,6 +416,7 @@ function directorySegment(directory: string): string {
 }
 
 interface KeptMarker {
+  version?: unknown;
   directory?: unknown;
   lockfile?: unknown;
 }
@@ -421,15 +436,14 @@ async function readMarker(entry: string): Promise<KeptMarker | null> {
   }
 }
 
-/**
- * Whether the kept tree at this entry is the one this directory installs: the marker names the
- * directory it was kept from and is written last, so a marker that reads back names a whole tree of
- * this directory's. An entry kept before a project's directories were named in it reads as absent,
- * and is installed and kept again rather than cloned into the wrong place.
- */
+/** Direct clones and incremental installs must agree on which snapshots can be reused. */
 async function keptHere(entry: string, point: InstallPoint): Promise<boolean> {
   const marker = await readMarker(entry);
-  return marker?.directory === point.directory;
+  return (
+    marker?.version === COPY_VERSION &&
+    marker.directory === point.directory &&
+    marker.lockfile === point.lockfile
+  );
 }
 
 /** Refresh a kept entry's marker mtime on clone so LRU eviction tracks last use, not creation. */
@@ -443,21 +457,20 @@ async function touchMarker(entry: string): Promise<void> {
  * lockfile manager)` and CoW-clone it into `target` before running an incremental install.
  * On reflink/clonefile filesystems this costs ~0 extra disk blocks and preserves physical extent
  * sharing for every unchanged package (especially valuable for Yarn / npm lockfile updates).
- * Returns `true` only when `target` was populated from a sibling; any failure leaves `target`
- * clean so a normal full install runs.
+ * Remember the seeded directory so a failed install cannot discard a replacement.
  */
 async function seedFromSibling(
   input: DepsInput,
   point: InstallPoint,
   targetEntry: string,
   target: string,
-): Promise<boolean> {
+): Promise<Stats | undefined> {
   const projectDir = join(input.cacheRoot, input.projectId);
   let entries;
   try {
     entries = readdirSync(projectDir, { withFileTypes: true });
   } catch {
-    return false;
+    return undefined;
   }
   const now = Date.now();
   let bestPath: string | null = null;
@@ -473,14 +486,7 @@ async function seedFromSibling(
     } catch {
       // No active lock.
     }
-    const marker = await readMarker(candidate);
-    if (
-      marker === null ||
-      marker.directory !== point.directory ||
-      marker.lockfile !== point.lockfile
-    ) {
-      continue;
-    }
+    if (!(await keptHere(candidate, point))) continue;
     let mtimeMs: number;
     try {
       mtimeMs = statSync(join(candidate, MARKER)).mtimeMs;
@@ -492,13 +498,12 @@ async function seedFromSibling(
       bestPath = candidate;
     }
   }
-  if (bestPath === null) return false;
+  if (bestPath === null) return undefined;
   try {
-    await cloneTree(join(bestPath, DEPENDENCIES), target);
-    return true;
+    return await cloneTree(join(bestPath, DEPENDENCIES), target);
   } catch {
-    await rm(target, { recursive: true, force: true }).catch(() => {});
-    return false;
+    // A concurrent installer may own target. Only cloneTree owns its scratch directory.
+    return undefined;
   }
 }
 
@@ -539,20 +544,21 @@ async function keep(
 ): Promise<boolean> {
   const from = join(input.worktreePath, point.directory, DEPENDENCIES);
   try {
-    if (!(await stat(from)).isDirectory()) return false;
+    if (!(await lstat(from)).isDirectory()) return false;
   } catch {
     return false;
   }
   try {
     // The tree is cloned in and the marker written over it, so a reader that finds the marker finds
     // a whole tree: an entry half made is an entry nothing reads.
-    await rm(entry, { recursive: true, force: true });
+    await discardCopy(entry);
     await mkdir(entry, { recursive: true });
     await cloneTree(from, join(entry, DEPENDENCIES));
     await writeFile(
       join(entry, MARKER),
       `${JSON.stringify(
         {
+          version: COPY_VERSION,
           directory: point.directory,
           command: point.command,
           lockfile: point.lockfile,
@@ -568,7 +574,7 @@ async function keep(
     input.warn(
       `[deps] could not keep the installed dependencies of ${point.directory}: ${said(error)}`,
     );
-    await rm(entry, { recursive: true, force: true }).catch(() => {});
+    await discardCopy(entry).catch(() => {});
     return false;
   }
 }
@@ -586,7 +592,7 @@ async function keepIfNoOneElseIs(
     return false;
   try {
     // Another task may have kept this lockfile while this one waited for the lock.
-    if (await keptHere(entry, point)) return false;
+    if (occupied(join(entry, MARKER))) return false;
     return await keep(input, point, entry);
   } finally {
     await release(entry);
@@ -651,23 +657,61 @@ async function release(entry: string): Promise<void> {
   await rm(`${entry}${LOCKING}`, { force: true }).catch(() => {});
 }
 
-/**
- * Copy a tree, sharing its bytes where the filesystem can. Linux asks `cp` for a reflink first
- * (`--reflink=always`); where the filesystem has none it falls back to `--reflink=auto` (a plain
- * copy). macOS asks for a `clonefile` (`-c`). Preferring `always` stops a silent full copy when
- * the volume supports sharing but `auto` would still succeed as a heavyweight duplicate.
- */
-async function cloneTree(from: string, to: string): Promise<void> {
-  await mkdir(dirname(to), { recursive: true });
-  if (process.platform === "linux") {
-    try {
-      await run("cp", ["-a", "--reflink=always", from, to]);
-    } catch {
-      await run("cp", ["-a", "--reflink=auto", from, to]);
-    }
-    return;
+/** A dangling link also occupies the destination. Leave inaccessible paths alone. */
+function occupied(path: string): boolean {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return true;
   }
-  await run("cp", ["-a", "-c", from, to]);
+}
+
+/**
+ * Copy privately on the destination filesystem. GNU cp falls back per file with
+ * --reflink=auto, so no second copy can descend into a partial first attempt.
+ */
+async function cloneTree(from: string, to: string): Promise<Stats> {
+  if (!(await lstat(from)).isDirectory())
+    throw new Error(`Expected a directory at ${from}`);
+  const parent = dirname(to);
+  await mkdir(parent, { recursive: true });
+  // A read-only directory can be renamed within its parent, but cannot change parents on Linux.
+  const scratch = await mkdtemp(join(parent, ".yuki-deps-"));
+  try {
+    const clone = process.platform === "linux" ? "--reflink=auto" : "-c";
+    await run("cp", ["-a", clone, `${from}/.`, scratch]);
+    const copied = await lstat(scratch);
+    if (occupied(to)) throw new Error(`Destination already exists: ${to}`);
+    await rename(scratch, to);
+    return copied;
+  } catch (error) {
+    await discardCopy(scratch);
+    throw error;
+  }
+}
+
+/** cp -a preserves read-only directories. Only change permissions inside a discarded copy. */
+async function discardCopy(path: string): Promise<void> {
+  const remove = (): Promise<void> =>
+    rm(path, { recursive: true, force: true });
+  try {
+    await remove();
+  } catch (error) {
+    if (!(error instanceof Error) || !("code" in error)) throw error;
+    if (error.code !== "EACCES" && error.code !== "EPERM") throw error;
+    await allowRemoval(path);
+    await remove();
+  }
+}
+
+/** Files need no change, and package symlinks can point outside the copy. */
+async function allowRemoval(path: string): Promise<void> {
+  const info = await lstat(path);
+  if (!info.isDirectory()) return;
+  await chmod(path, 0o700);
+  for (const item of await readdir(path, { withFileTypes: true })) {
+    if (item.isDirectory()) await allowRemoval(join(path, item.name));
+  }
 }
 
 /** Group key for LRU bounding: normalises legacy unnamed entries with the same directory prefix. */
@@ -732,7 +776,7 @@ async function pruneDirectoryOverflow(
   let evicted = 0;
   for (const stale of candidates.slice(keepSiblings)) {
     try {
-      await rm(stale.path, { recursive: true, force: true });
+      await discardCopy(stale.path);
       evicted += 1;
     } catch {
       // Left for the next sweep.
@@ -809,7 +853,7 @@ export async function evictStale(
         continue;
       }
       try {
-        await rm(at, { recursive: true, force: true });
+        await discardCopy(at);
         evicted += 1;
       } catch {
         // Left for the next sweep.
@@ -837,7 +881,7 @@ async function evictOverflowGroups(
     );
     for (const overflow of items.slice(maxPerDirectory)) {
       try {
-        await rm(overflow.path, { recursive: true, force: true });
+        await discardCopy(overflow.path);
         evicted += 1;
       } catch {
         // Left for the next sweep.

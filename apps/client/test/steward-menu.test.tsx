@@ -167,7 +167,7 @@ test("a chat of several lists its members as the seat, and none at all", async (
   expect(app.shows("label:Zed")).toBe(false);
 });
 
-test("a general chat offers no way to invite: its agent's own directory is nobody else's", async () => {
+test("no chat offers a way to invite: who works in one is the host's to settle", async () => {
   const openChat = (storage: Record<string, string>) =>
     open(fixture, {
       platform: "macos",
@@ -177,14 +177,18 @@ test("a general chat offers no way to invite: its agent's own directory is nobod
       colorScheme: "light",
       storage,
     });
-  // A chat in a project has the way in, for the agent who is to join it: on the panel's Context
-  // tab, where its members are listed.
+  // #133 took the invite entry off the panel: a chat's members are the sidebar's and the
+  // composer's, and the panel keeps conversation-level settings alone. Neither a project's chat
+  // nor an agent's own offers one, so nothing here can invite anyone.
   const project = await openChat({});
-  await project.waitFor("label:Invite");
-  // A general chat would be refused anyone: the way in is not offered at all.
+  await project.waitFor("text:Nothing is waiting for you");
+  expect(project.shows("label:Invite")).toBe(false);
   const home = await openChat({ home: "true" });
-  await home.waitFor("text:1 member");
+  await home.waitFor("text:Nothing is waiting for you");
   expect(home.shows("label:Invite")).toBe(false);
+  // The chat is Ada's alone: another agent of this machine is nobody it can call in.
+  expect(home.texts()).toContain("Ada");
+  expect(home.texts()).not.toContain("Ben");
 });
 
 test("a bot offers every agent its machine allows, and no empty seat", async () => {

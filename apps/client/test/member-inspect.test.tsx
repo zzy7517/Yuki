@@ -10,9 +10,19 @@ const fixture = "./fixtures/member-inspect.tsx";
 const tab = (name: string) => `id:inspect-tabs >> label:${name}`;
 
 const phoneOptions = { width: 390, height: 844, locale: "en-US" } as const;
+// The phone's info sheet inspects the chat's own active agent (#133 keeps one row there, not a row
+// per member), so a test says which member that is and opens it.
 async function inspect(name: string) {
-  const app = await open(fixture, phoneOptions);
+  const app = await open(fixture, {
+    ...phoneOptions,
+    storage: { active: name.toLowerCase() },
+  });
+  // Only Ada has a context reading. Switching the inspected member also switches the composer.
+  expect(app.shows("id:composer-metric-context >> text:50%")).toBe(
+    name === "Ada",
+  );
   await app.press("label:Conversation info");
+  expect(app.count("text:Inspect session")).toBe(1);
   await app.press("id:info-member-" + name.toLowerCase());
   return app;
 }
@@ -90,15 +100,20 @@ test("a view still on its way is being read", async () => {
   expect(app.texts()).not.toContain("Could not read this session's context.");
 });
 
-test("the sidebar keeps group controls without duplicating inspect or inventory", async () => {
+test("the sidebar keeps the group's members without a second set of member controls", async () => {
   const app = await open(fixture, {
     width: 1440,
     height: 900,
     locale: "en-US",
   });
+  // The members are the sidebar's and the composer's; the right panel keeps conversation-level
+  // settings alone, so nothing here offers a member its own Inspect, inventory or actions menu.
+  expect(app.texts()).toContain("Website redesign");
+  expect(app.texts()).toContain("Fay");
   expect(app.shows("label:Workspace capabilities")).toBe(false);
   expect(app.shows("label:Inspect")).toBe(false);
-  await app.press("label:Actions for Ada");
-  await app.waitFor("label:Remove member");
-  expect(app.shows("label:Inspect")).toBe(false);
+  expect(app.shows("label:Actions for Ada")).toBe(false);
+  expect(app.shows("label:Remove member")).toBe(false);
+  // What the panel does hold: the conversation-level note, and nothing it has to ask.
+  expect(app.texts()).toContain("Nothing is waiting for you");
 });

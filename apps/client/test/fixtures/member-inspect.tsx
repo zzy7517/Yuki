@@ -1,6 +1,7 @@
 import type { AgentView, ConversationSummary } from "@eta/client-contracts";
+import { memberSnapshot } from "../../../../test/fixtures/member-context";
 import type { Layout } from "../../src/components";
-import { mount, View, windowSize } from "nsh";
+import { mount, Storage, View, windowSize } from "nsh";
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
 
@@ -83,8 +84,23 @@ const tools = [
   { name: "mention", description: "Say something to other members." },
 ];
 
-function Fixture() {
+/**
+ * Which member the phone's info sheet inspects: the chat's own active agent, the one its header
+ * and composer are about. A test names the member whose Context it reads.
+ */
+function Fixture(props: { directAgentId?: string | undefined }) {
   const host = createHost();
+  const active = props.directAgentId;
+  const chat: ConversationSummary =
+    active === undefined
+      ? summary
+      : {
+          ...summary,
+          type: "project",
+          directAgentId: active,
+          leaderId: active,
+          stewardId: active,
+        };
   host.state.update((s) => ({
     ...s,
     status: "open",
@@ -92,7 +108,7 @@ function Fixture() {
     missing: { ...s.missing, "sessions.s-dana": true },
     targets: {
       ...s.targets,
-      conversations: state({ list: [summary] }),
+      conversations: state({ list: [chat] }),
       agents: state({
         list: [
           agent("ada", "Ada"),
@@ -103,6 +119,7 @@ function Fixture() {
         ],
       }),
       "sessions.s-ada": state({
+        ...memberSnapshot("s-ada", "acp"),
         transcript,
         prompt,
         tools,
@@ -111,7 +128,7 @@ function Fixture() {
       "sessions.s-cody": state({ transcript, prompt, tools }),
       "sessions.s-eve": state({ transcript: { messages: [] } }),
       "conversations.group": state({
-        info: summary,
+        info: chat,
         timeline: { messages: [], hasMore: false, held: [] },
       }),
     },
@@ -161,4 +178,9 @@ function Fixture() {
     </Host.Provider>
   );
 }
-mount(Fixture);
+async function main() {
+  const active = await Storage.getItem("active");
+  mount(() => <Fixture directAgentId={active === null ? undefined : active} />);
+}
+
+void main();
