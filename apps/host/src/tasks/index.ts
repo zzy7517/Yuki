@@ -99,7 +99,7 @@ import {
   saveBoardSettings,
   TaskArchiver,
 } from "./archiver";
-import { assigneeScopeFor, resolveAssignee } from "./assignee";
+import { resolveAssignee } from "./assignee";
 import { landingStatus, TaskDrafts } from "./drafts";
 import { serveMcpTools } from "@botiverse/oar/mcp";
 import {
@@ -887,11 +887,7 @@ export class Tasks {
         : this.#deps.engine.conversations.taskChatId(taskId);
     if (!conversationId)
       throw new Error("This task has no conversation to hold a proposal.");
-    resolveAssignee(
-      agentId,
-      this.#deps.agents,
-      assigneeScopeFor(conversationId, this.#deps.conversations),
-    );
+    resolveAssignee(agentId, this.#deps.agents);
     const { projectId } = this.board.whereTheyWork({
       ...(subtask ? { parent: taskId } : {}),
       conversationId,

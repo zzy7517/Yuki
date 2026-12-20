@@ -44,7 +44,7 @@ import type { Store } from "../store";
 import { Refusal } from "../wire";
 import { statusEntry, TASK_STATUSES } from "@eta/client-contracts";
 import { branchOf, taskNumberIn } from "@yuki/reposcan";
-import { assigneeScopeFor, resolveAssignee } from "./assignee";
+import { resolveAssignee } from "./assignee";
 import { branchKnown, nameOf, TaskGraph } from "./graph";
 import type { GraphEdge, GraphTask } from "./graph";
 import { viewOf as runViewOf, type TaskRunStore } from "./runs";
@@ -584,17 +584,12 @@ export class TaskBoard {
       directoryIds: input.directoryIds,
     });
     const workspace = input.workspace ?? parent?.workspaceMode ?? "local";
-    const scope = assigneeScopeFor(conversationId, this.#deps.conversations);
     // Everything named is checked before anything is written.
     const planned = input.tasks.map((entry, index) => {
       const { title, description } = this.#fieldsOf(entry);
       if (title === undefined)
         throw new Error(`task ${index + 1} needs a title`);
-      const assigneeAgent = resolveAssignee(
-        entry.assignee,
-        this.#deps.agents,
-        scope,
-      );
+      const assigneeAgent = resolveAssignee(entry.assignee, this.#deps.agents);
       if (assigneeAgent === undefined)
         throw new Error(`task ${index + 1} needs an executor`);
       // Whoever works in a project is to run on its machine: asked of the project it works in.
