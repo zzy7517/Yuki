@@ -1,4 +1,5 @@
 import type { AgentView, ConversationSummary } from "@eta/client-contracts";
+import { memberSnapshot } from "../../../../test/fixtures/member-context";
 import type { Layout } from "../../src/components";
 import { mount, Storage, View, windowSize } from "nsh";
 import { Conversation } from "../../src/pages/chat/conversation";
@@ -89,6 +90,17 @@ const tools = [
  */
 function Fixture(props: { directAgentId?: string | undefined }) {
   const host = createHost();
+  const active = props.directAgentId;
+  const chat: ConversationSummary =
+    active === undefined
+      ? summary
+      : {
+          ...summary,
+          type: "project",
+          directAgentId: active,
+          leaderId: active,
+          stewardId: active,
+        };
   host.state.update((s) => ({
     ...s,
     status: "open",
@@ -96,7 +108,7 @@ function Fixture(props: { directAgentId?: string | undefined }) {
     missing: { ...s.missing, "sessions.s-dana": true },
     targets: {
       ...s.targets,
-      conversations: state({ list: [summary] }),
+      conversations: state({ list: [chat] }),
       agents: state({
         list: [
           agent("ada", "Ada"),
@@ -107,6 +119,7 @@ function Fixture(props: { directAgentId?: string | undefined }) {
         ],
       }),
       "sessions.s-ada": state({
+        ...memberSnapshot("s-ada", "acp"),
         transcript,
         prompt,
         tools,
@@ -115,12 +128,7 @@ function Fixture(props: { directAgentId?: string | undefined }) {
       "sessions.s-cody": state({ transcript, prompt, tools }),
       "sessions.s-eve": state({ transcript: { messages: [] } }),
       "conversations.group": state({
-        info: {
-          ...summary,
-          ...(props.directAgentId === undefined
-            ? {}
-            : { directAgentId: props.directAgentId }),
-        },
+        info: chat,
         timeline: { messages: [], hasMore: false, held: [] },
       }),
     },
