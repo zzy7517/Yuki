@@ -48,11 +48,20 @@
  */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, statSync } from "node:fs";
 import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  statSync,
+  type Stats,
+} from "node:fs";
+import {
+  lstat,
   mkdir,
+  mkdtemp,
   open,
   readFile,
+  rename,
   rm,
   stat,
   utimes,
@@ -225,7 +234,7 @@ export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
 
     // Something is already there: the executor made it, or an earlier run of this task did. Left
     // alone, and kept if it is not kept yet — it cost what it cost, and the next task can have it.
-    if (existsSync(target)) {
+    if (occupied(target)) {
       if (input.cachedOnly) continue;
       if (
         !(await keptHere(entry, point)) &&
@@ -276,9 +285,12 @@ export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
         continue;
       }
       const seeded = await seedFromSibling(input, point, entry, target);
+      if (!seeded && occupied(target)) continue;
       if (!(await install(input, point))) {
         if (seeded) {
-          await rm(target, { recursive: true, force: true }).catch(() => {});
+          const current = await lstat(target).catch(() => undefined);
+          if (current?.dev === seeded.dev && current.ino === seeded.ino)
+            await rm(target, { recursive: true, force: true }).catch(() => {});
         }
         continue;
       }
@@ -443,21 +455,20 @@ async function touchMarker(entry: string): Promise<void> {
  * lockfile manager)` and CoW-clone it into `target` before running an incremental install.
  * On reflink/clonefile filesystems this costs ~0 extra disk blocks and preserves physical extent
  * sharing for every unchanged package (especially valuable for Yarn / npm lockfile updates).
- * Returns `true` only when `target` was populated from a sibling; any failure leaves `target`
- * clean so a normal full install runs.
+ * Remember the seeded directory so a failed install cannot discard a replacement.
  */
 async function seedFromSibling(
   input: DepsInput,
   point: InstallPoint,
   targetEntry: string,
   target: string,
-): Promise<boolean> {
+): Promise<Stats | undefined> {
   const projectDir = join(input.cacheRoot, input.projectId);
   let entries;
   try {
     entries = readdirSync(projectDir, { withFileTypes: true });
   } catch {
-    return false;
+    return undefined;
   }
   const now = Date.now();
   let bestPath: string | null = null;
@@ -492,13 +503,12 @@ async function seedFromSibling(
       bestPath = candidate;
     }
   }
-  if (bestPath === null) return false;
+  if (bestPath === null) return undefined;
   try {
-    await cloneTree(join(bestPath, DEPENDENCIES), target);
-    return true;
+    return await cloneTree(join(bestPath, DEPENDENCIES), target);
   } catch {
-    await rm(target, { recursive: true, force: true }).catch(() => {});
-    return false;
+    // A concurrent installer may own target. Only cloneTree owns its scratch directory.
+    return undefined;
   }
 }
 
@@ -539,7 +549,7 @@ async function keep(
 ): Promise<boolean> {
   const from = join(input.worktreePath, point.directory, DEPENDENCIES);
   try {
-    if (!(await stat(from)).isDirectory()) return false;
+    if (!(await lstat(from)).isDirectory()) return false;
   } catch {
     return false;
   }
@@ -651,41 +661,35 @@ async function release(entry: string): Promise<void> {
   await rm(`${entry}${LOCKING}`, { force: true }).catch(() => {});
 }
 
-/**
- * Copy a tree, sharing its bytes where the filesystem can. Linux asks `cp` for a reflink first
- * (`--reflink=always`); where the filesystem has none it falls back to `--reflink=auto` (a plain
- * copy). macOS asks for a `clonefile` (`-c`). Preferring `always` stops a silent full copy when
- * the volume supports sharing but `auto` would still succeed as a heavyweight duplicate.
- *
- * A copy that fails leaves the destination it was making: `cp` clones file by file, so a volume
- * with no reflink (`ext4`, `tmpfs`, a container's overlay) holds the tree's files with none of
- * their bytes, and the fallback would copy *into* that directory rather than over it
- * (`<to>/<from>`), succeeding while `<to>` stays hollow. What a failed attempt made is taken away
- * first, so this ends with either the whole tree at `to`, or no `to` at all: a kept tree is read
- * as an install that finished, and one that is half made must never be kept as one.
- */
-async function cloneTree(from: string, to: string): Promise<void> {
-  await mkdir(dirname(to), { recursive: true });
-  if (process.platform === "linux") {
-    try {
-      await copying(["-a", "--reflink=always", from, to], to);
-      return;
-    } catch {
-      // No reflink on this filesystem: a plain copy is the whole tree, only slower to make.
-    }
-    await copying(["-a", "--reflink=auto", from, to], to);
-    return;
+/** A dangling link also occupies the destination. Leave inaccessible paths alone. */
+function occupied(path: string): boolean {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return true;
   }
-  await copying(["-a", "-c", from, to], to);
 }
 
-/** One copy of a tree: `cp` with these arguments, and nothing of it left at `to` if it failed. */
-async function copying(args: readonly string[], to: string): Promise<void> {
+/**
+ * Copy privately on the destination filesystem. GNU cp falls back per file with
+ * --reflink=auto, so no second copy can descend into a partial first attempt.
+ */
+async function cloneTree(from: string, to: string): Promise<Stats> {
+  const parent = dirname(to);
+  await mkdir(parent, { recursive: true });
+  const scratch = await mkdtemp(join(parent, ".yuki-deps-"));
+  const tree = join(scratch, DEPENDENCIES);
   try {
-    await run("cp", [...args]);
-  } catch (error) {
-    await rm(to, { recursive: true, force: true }).catch(() => {});
-    throw error;
+    const clone = process.platform === "linux" ? "--reflink=auto" : "-c";
+    await run("cp", ["-a", clone, from, tree]);
+    const copied = await lstat(tree);
+    if (!copied.isDirectory())
+      throw new Error(`Expected a directory at ${tree}`);
+    if (occupied(to)) throw new Error(`Destination already exists: ${to}`);
+    await rename(tree, to);
+    return copied;
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
   }
 }
 
