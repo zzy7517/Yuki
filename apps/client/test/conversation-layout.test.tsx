@@ -207,7 +207,7 @@ test("the desktop panel remembers both positions and never marks its button with
   const app = await open(fixture, options);
   expect(app.shows("label:Resize panel")).toBe(true);
   expect(app.shows("id:panel-attention")).toBe(false);
-  await app.press("id:panel-edge");
+  await app.press("label:Hide panel");
   expect(app.shows("label:Context")).toBe(false);
   expect(app.shows("label:Resize panel")).toBe(false);
   expect(app.shows("id:panel-attention")).toBe(false);
@@ -216,7 +216,7 @@ test("the desktop panel remembers both positions and never marks its button with
 
   const again = await open(fixture, { ...options, storage: folded });
   await again.waitUntil(() => !again.shows("label:Resize panel"));
-  await again.press("id:panel-edge");
+  await again.press("label:Show panel");
   expect(again.shows("id:group-status")).toBe(true);
   const expanded = again.storage();
   expect(expanded["eta.panel.open"]).toBe("true");
