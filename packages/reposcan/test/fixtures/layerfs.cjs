@@ -17,7 +17,7 @@ const refuse = (error) => {
 };
 if (
   !root ||
-  !root.match(/yuki-(layer-test|test|remote)-/) ||
+  !root.match(/yuki-(layer-test|test|remote|ssh)-/) ||
   !process.argv.includes("--json") ||
   !process.env.LAYERFS_CALLER
 )

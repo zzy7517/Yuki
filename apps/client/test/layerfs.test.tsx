@@ -46,6 +46,9 @@ test("guides a phone through a missing helper, device access and package setup b
     locale: "zh-CN",
     urlScheme: "eta://fixture/guide",
   });
+  await app.waitFor("label:查看命令");
+  expect(app.shows("text:Ubuntu 24.04")).toBe(false);
+  await app.press("label:查看命令");
   await app.waitFor("text:Ubuntu 24.04");
   await app.waitFor("text:sudo apt install fuse3");
   await app.press("label:复制命令");
@@ -54,9 +57,7 @@ test("guides a phone through a missing helper, device access and package setup b
   await app.waitFor("text:请管理员允许当前账号读写 /dev/fuse");
   expect(app.shows("label:复制命令")).toBe(false);
   await app.press("label:重新检查");
-  await app.waitFor(
-    "text:请 Yuki 主机管理员按安装说明配置这台机器的安装包，再点「重新检查」",
-  );
+  await app.waitFor("text:暂无适用的安装包，请联系 Yuki 管理员提供离线包");
   await app.waitFor("label:查看安装说明");
   expect(app.shows("label:安装并启用")).toBe(false);
   await app.press("label:重新检查");
@@ -65,4 +66,27 @@ test("guides a phone through a missing helper, device access and package setup b
   await app.press("label:安装并启用");
   await app.waitFor("label:停用 LayerFS");
   expect(app.texts().join(" ")).toContain("layerfs.install dev");
+});
+
+test("keeps setup failures visible after inspection and retries on the same machine", async () => {
+  const app = await open(fixture, {
+    platform: "macos",
+    width: 1024,
+    height: 920,
+    locale: "en-US",
+    urlScheme: "eta://fixture/retry",
+  });
+  await app.waitFor("label:Install and enable");
+  await app.press("label:Install and enable");
+  for (const reason of [
+    "Could not get or unpack LayerFS. Check the connection and disk space",
+    "Package verification failed. Ask the Yuki administrator to check the package",
+    "Mount check failed. Settings are unchanged. Ask an administrator to check mount permissions",
+  ]) {
+    await app.waitFor("text:" + reason);
+    expect(app.shows("label:Disable LayerFS")).toBe(false);
+    await app.press("label:Retry setup");
+  }
+  await app.waitFor("label:Disable LayerFS");
+  expect(app.texts().join(" ")).not.toContain("layerfs.install dev");
 });

@@ -1,3 +1,4 @@
+import { layerMachine, layerOps } from "./layerfs-machine";
 import type {
   BoardTaskDetail,
   BoardTaskView,
@@ -376,7 +377,10 @@ function Fixture(props: {
     ]);
   /** What the host lists now: a change is kept for the next one, as a host would. */
   let current = props.runs === "yes" ? [...projects, labProject] : projects;
-  const guide = UrlScheme.url()?.includes("layer-guide");
+  const variant = UrlScheme.url() ?? "";
+  const layer = layerMachine(variant);
+  const guide =
+    variant.includes("layer-guide") || variant.includes("layer-ready");
   if (guide)
     current = current.map((item) =>
       item.id === "p-lab" ? { ...item, git: true } : item,
@@ -412,14 +416,7 @@ function Fixture(props: {
     ...state,
     status: "open",
     ops: [
-      ...(guide
-        ? [
-            "layerfs.status",
-            "layerfs.guide",
-            "layerfs.install",
-            "layerfs.disable",
-          ]
-        : []),
+      ...(guide ? layerOps : []),
       ...(directories ? ["projects.addDirectory", "projects.createEmpty"] : []),
       "projects.add",
       "projects.update",
@@ -518,17 +515,8 @@ function Fixture(props: {
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
     log(target, action, args);
     const input = (args ?? {}) as Record<string, unknown>;
-    if (target === "layerfs" && action === "guide")
-      return {
-        status: "needsFuse",
-        checks: {
-          system: "Rocky Linux 9.7",
-          manager: "dnf",
-          helper: "missing",
-          device: true,
-          installed: false,
-        },
-      } as T;
+    if (target === "layerfs")
+      return (await layer(action, String(input.machineId))) as T;
     if (target === "projects" && action === "createEmpty") {
       const created = project("empty", String(input.name), "", {
         directories: [],

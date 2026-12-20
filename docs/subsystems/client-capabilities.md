@@ -20,7 +20,7 @@
 
 [用量](../../apps/client/src/pages/settings/machine-usage.ts)按智能体固定的机器归属筛选小时记录，未指定机器的智能体归本机。无法关联智能体的记录和旧版本的汇总数据只在「全部主机」中统计。模型价格由所有主机共用。工作区扫描、清理规则、立即清理和历史记录也属于全部主机，单台主机下仍可单独删除工作区。见[用量与智能体测试](../../apps/client/test/usage-settings.test.tsx)、[运行方式测试](../../apps/client/test/runtimes.test.tsx)和[工作区测试](../../apps/client/test/workspaces.test.tsx)。
 
-[LayerFS 设置](../../apps/client/src/pages/settings/layerfs-panel.tsx)在主机声明 `layerfs.status` 时显示。安装和停用分别检查 `layerfs.install`、`layerfs.disable`。客户端只提供机器 ID，状态和安装包由主机决定。有 `layerfs.guide` 时，组件读取执行机检查结果并[按缺项给出操作](../../apps/client/src/pages/settings/layerfs-guide.tsx)。命令由客户端根据已知包管理器选择固定文本，只能复制。旧主机沿用 `layerfs.status`。项目概述复用这个组件，展开配置前仅显示新隔离任务的选择或无法确认的原因。[设置测试](../../apps/client/test/layerfs.test.tsx)覆盖中英文、手机、重新检查和指定机器的操作。
+[LayerFS 设置](../../apps/client/src/pages/settings/layerfs-panel.tsx)在主机声明 `layerfs.status` 时显示。安装和停用分别检查 `layerfs.install`、`layerfs.disable`。客户端只提供机器 ID，状态和安装包由主机决定。有 `layerfs.guide` 时，组件读取执行机检查结果并[按缺项给出操作](../../apps/client/src/pages/settings/layerfs-guide.tsx)。命令由客户端根据已知包管理器选择固定文本，只能复制。旧主机沿用 `layerfs.status`。项目概述和机器详情复用同一个面板，直接显示主操作。打开时只检测，点击后按机器发起安装或停用并重新读取状态，切换机器时丢弃迟到的结果。命令和检查项按需展开。[设置测试](../../apps/client/test/layerfs.test.tsx)覆盖中英文、手机、重新检查和指定机器的操作。
 
 ## 主要运行路径
 

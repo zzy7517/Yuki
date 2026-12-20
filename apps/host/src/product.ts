@@ -35,6 +35,7 @@ import {
   isThinkingLevel,
   parseChatAnswer,
 } from "@eta/client-contracts";
+import releasePackages from "./layerfs-packages.json" with { type: "json" };
 import { sendLayerPackage } from "./ssh/deploy";
 import {
   prepareProjectWorkspace,
@@ -2870,11 +2871,54 @@ export function registerProduct(deps: ProductDeps): Product {
       if (!local && !ssh.byMachine(machineId))
         throw new Refusal("unknown_machine", "Unknown machine");
       if (!local && !ssh.online(machineId)) return { status: "offline" };
-      const packages =
-        action === "disable" ? {} : await layerPackages(deps.dataDir);
-      if (local) {
-        if (action === "guide")
-          return await layerGuide(deps.worktreesDir, packages);
+      const program = local ? undefined : ssh.requireProgram(machineId);
+      if (program && !program.hello.capabilities.includes("worktree.layerfs"))
+        return { status: "upgrade" };
+
+      // Check the execution machine before consulting any distribution source.
+      // An installed program (or admin policy) also works with a broken catalog.
+      const inspect = async (): Promise<LayerGuide> => {
+        if (!program)
+          return action === "guide"
+            ? layerGuide(deps.worktreesDir, {})
+            : { status: await manageLayer(deps.worktreesDir, "status") };
+        if (
+          action === "guide" &&
+          program.hello.capabilities.includes("worktree.layerGuide")
+        )
+          return program.request(
+            "worktree.layerGuide",
+            { packages: {} },
+            15_000,
+          );
+        return {
+          status: await program.request(
+            "worktree.layerfs",
+            { action: "status", packages: {} },
+            15_000,
+          ),
+        };
+      };
+      const state = action === "disable" ? undefined : await inspect();
+      const target = program
+        ? program.hello.platform + "-" + program.hello.arch
+        : process.platform + "-" + process.arch;
+      const pin =
+        state?.status === "noPackage"
+          ? (await layerPackages(deps.dataDir, releasePackages))[target]
+          : undefined;
+      if (state && pin) state.status = "installable";
+      if (action === "status" || action === "guide")
+        return state ?? { status: "failed" };
+      if (
+        state &&
+        !["automatic", "available", "disabled", "installable"].includes(
+          state.status,
+        )
+      )
+        return state;
+      const packages = pin ? { [target]: pin } : {};
+      if (!program)
         return {
           status: await manageLayer(
             deps.worktreesDir,
@@ -2884,54 +2928,37 @@ export function registerProduct(deps: ProductDeps): Product {
             layerPackageDir(deps.dataDir),
           ),
         };
-      }
-      const program = ssh.requireProgram(machineId);
-      if (!program.hello.capabilities.includes("worktree.layerfs"))
-        return { status: "upgrade" };
-      const target = program.hello.platform + "-" + program.hello.arch;
-      const pin = packages[target];
-      const selected = pin ? { [target]: pin } : {};
-      if (action === "guide") {
-        if (!program.hello.capabilities.includes("worktree.layerGuide"))
-          return {
-            status: await program.request(
-              "worktree.layerfs",
-              { action: "status", packages: selected },
-              15_000,
-            ),
-          };
-        return await program.request(
-          "worktree.layerGuide",
-          { packages: selected },
-          15_000,
-        );
-      }
-      if (action === "install" && pin?.url === "") {
-        const state = await program.request("worktree.layerfs", {
-          action: "status",
-          packages: selected,
-        });
-        if (state === "installable") {
-          const link = ssh.linkOf(machineId);
-          if (!link) return { status: "offline" };
-          try {
-            await sendLayerPackage(
-              link,
-              layerPackageDir(deps.dataDir),
-              pin.sha256,
-            );
-          } catch {
-            return { status: "downloadFailed" };
-          }
+      const connected = () => ssh.program(machineId) === program;
+      if (!connected()) return { status: "offline" };
+      if (pin?.url === "") {
+        const link = ssh.linkOf(machineId);
+        if (!link) return { status: "offline" };
+        try {
+          await sendLayerPackage(
+            link,
+            layerPackageDir(deps.dataDir),
+            pin.sha256,
+          );
+        } catch {
+          return { status: connected() ? "downloadFailed" : "offline" };
         }
+        if (!connected()) return { status: "offline" };
       }
       return {
         status: await program.request(
           "worktree.layerfs",
-          { action, packages: selected },
+          { action, packages },
           action === "install" ? 30 * 60_000 : 15_000,
         ),
       };
+    } catch (error) {
+      if (
+        machineId !== primary.id &&
+        ssh.byMachine(machineId) &&
+        !ssh.online(machineId)
+      )
+        return { status: "offline" };
+      throw error;
     } finally {
       if (action === "install") installing.delete(machineId);
     }

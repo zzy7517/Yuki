@@ -5,6 +5,7 @@ import { createReadStream } from "node:fs";
 import {
   copyFile,
   cp,
+  stat,
   mkdir,
   mkdtemp,
   readFile,
@@ -15,7 +16,43 @@ import {
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const revision = "1a8d46c24de70d217fa95e510c85beb2575ecfc6";
+export const revision = "1a8d46c24de70d217fa95e510c85beb2575ecfc6";
+
+export async function digest(path) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+export function checkSource(source) {
+  const git = (...args) =>
+    execFileSync("git", ["-C", source, ...args], { encoding: "utf8" }).trim();
+  if (git("rev-parse", "HEAD") !== revision || git("status", "--porcelain"))
+    throw new Error("Use a clean LayerFS v2.0.0 checkout");
+}
+
+async function checkBundle(bundle, meta) {
+  const files = meta.files ?? {};
+  for (const name of [
+    "layerfs",
+    "layerfs-daemon",
+    "layerfs-sandbox-helper",
+    "sandbox-image.tar",
+    "licenses/SOURCES",
+    "runtime/bin/bash",
+    "runtime/bin/busybox",
+  ]) {
+    if (!files[name]) throw new Error("Incomplete Linux bundle: " + name);
+  }
+  for (const [name, hash] of Object.entries(files)) {
+    if (
+      name.startsWith("/") ||
+      name.split("/").includes("..") ||
+      (await digest(join(bundle, name))) !== hash
+    )
+      throw new Error("Invalid Linux bundle entry: " + name);
+  }
+}
 
 export async function pack(source, out, base = "", profile = "release") {
   if (
@@ -36,6 +73,7 @@ export async function pack(source, out, base = "", profile = "release") {
     )
       throw new Error("Expected an HTTPS distribution directory");
   }
+  out = resolve(out);
   const target = process.platform + "-" + process.arch;
   const cli = join(source, "target", profile);
   await mkdir(out, { recursive: true });
@@ -55,24 +93,47 @@ export async function pack(source, out, base = "", profile = "release") {
         await readFile(join(bundle, "bundle.json"), "utf8"),
       );
       if (
+        meta.version !== "2.0.0" ||
         meta.platform !== platform ||
         meta.profile !== profile ||
         meta.source?.head !== revision ||
         meta.source?.dirty !== false
       )
         throw new Error("Use a clean, matching LayerFS 2.0.0 Linux bundle");
+      await checkBundle(bundle, meta);
       await cp(bundle, join(temp, "bundle", platform), {
         recursive: true,
         dereference: true,
       });
       entries.push("bundle");
     }
-    execFileSync("tar", ["-czf", archive, "-C", temp, ...entries], {
-      env: { ...process.env, COPYFILE_DISABLE: "1" },
-    });
-    const hash = createHash("sha256");
-    for await (const chunk of createReadStream(archive)) hash.update(chunk);
-    const sha256 = hash.digest("hex");
+    // Normalize tar ownership, timestamps, order and gzip header on both platforms.
+    execFileSync(
+      "python3",
+      [
+        "-c",
+        `
+import gzip, sys, tarfile
+def normalize(entry):
+    if not (entry.isfile() or entry.isdir()):
+        raise ValueError(entry.name)
+    entry.uid = entry.gid = entry.mtime = 0
+    entry.uname = entry.gname = ""
+    entry.mode = 0o755 if entry.isdir() or entry.mode & 0o111 else 0o644
+    return entry
+with open(sys.argv[1], "xb") as file, gzip.GzipFile(filename="", mode="wb", fileobj=file, mtime=0) as stream:
+    with tarfile.open(mode="w", fileobj=stream) as archive:
+        for name in sys.argv[2:]:
+            archive.add(name, filter=normalize)
+`,
+        archive,
+        ...entries,
+      ],
+      { cwd: temp },
+    );
+    if ((await stat(archive)).size > 2 * 1024 ** 3)
+      throw new Error("Oversized LayerFS archive");
+    const sha256 = await digest(archive);
     const name = sha256 + ".tar.gz";
     const catalog = join(out, "packages.json");
     const packages = JSON.parse(
@@ -106,12 +167,6 @@ if (
     throw new Error(
       "Usage: node scripts/layerfs-package.mjs <checkout> <output> [https-base] [profile]",
     );
-  const git = (...args) =>
-    execFileSync("git", ["-C", source, ...args], { encoding: "utf8" }).trim();
-  if (
-    git("rev-parse", "HEAD") !== revision ||
-    git("status", "--porcelain", "--untracked-files=no")
-  )
-    throw new Error("Use a clean LayerFS v2.0.0 checkout");
+  checkSource(source);
   console.log(await pack(resolve(source), resolve(out), base, profile));
 }

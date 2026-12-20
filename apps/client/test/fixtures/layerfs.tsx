@@ -6,6 +6,10 @@ function Fixture() {
   const host = createHost();
   const guided = UrlScheme.url()?.includes("guide");
   let reads = 0;
+  const failures = UrlScheme.url()?.includes("retry")
+    ? ["downloadFailed", "checksumFailed", "verifyFailed"]
+    : [];
+  const states = new Map<string, string>();
   const calls = signal<string[]>([]);
   host.state.update((state) => ({
     ...state,
@@ -20,6 +24,13 @@ function Fixture() {
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
     const id = (args as { machineId: string }).machineId;
     calls.update((all) => [...all, target + "." + action + " " + id]);
+    if (action === "install" && failures.length) return failures.shift() as T;
+    if (action === "install" || action === "disable")
+      states.set(id, action === "install" ? "enabled" : "disabled");
+    if (states.has(id))
+      return (
+        action === "guide" ? { status: states.get(id) } : states.get(id)
+      ) as T;
     if (action === "guide") {
       reads++;
       const checks = {
