@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   mkdtempSync,
   mkdirSync,
   writeFileSync,
@@ -305,4 +306,50 @@ it("routes a remote task's tree, read, save and stale version through the SSH ma
     "root",
     "save",
   ]);
+});
+
+it("returns the task PNG pixels for a read-only preview", async () => {
+  const data =
+    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP8z8DAwMAAAAYIAQHLR3Z1AAAAAElFTkSuQmCC";
+  writeFileSync(path("worktree/picker.png"), Buffer.from(data, "base64"));
+  const api = panel();
+  expect((await api.file("task", "picker.png")).image).toBeUndefined();
+  const preview = await api.file("task", "picker.png", undefined, true);
+  expect(preview).toMatchObject({
+    kind: "binary",
+    image: { mime: "image/png", width: 2, height: 1, data },
+  });
+  expect(preview.edit).toBeUndefined();
+  await expect(
+    api.save("task", "picker.png", "unknown", "changed"),
+  ).rejects.toMatchObject({ problem: { code: "read_only" } });
+  const read = (name: string) => api.file("task", name, undefined, true);
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    chmodSync(path("worktree/picker.png"), 0);
+    await expect(read("picker.png")).rejects.toMatchObject({
+      problem: { code: "file_io" },
+    });
+  }
+  expect(await read("missing.png")).toMatchObject({ kind: "missing" });
+  await expect(
+    api.file("task", "picker.png", "second", true),
+  ).rejects.toThrow();
+  symlinkSync(path("worktree/picker.png"), path("worktree/link.png"));
+  symlinkSync(path("project"), path("worktree/dir"));
+  for (const name of [
+    "link.png",
+    "dir/picker.png",
+    "../picker.png",
+    ".git/picker.png",
+  ])
+    await expect(read(name)).rejects.toMatchObject({
+      problem: { code: "bad_path" },
+    });
+  writeFileSync(path("worktree/raw.bin"), Buffer.from(data, "base64"));
+  expect(await read("raw.bin")).toEqual({
+    path: "raw.bin",
+    kind: "binary",
+    lines: [],
+    truncated: false,
+  });
 });

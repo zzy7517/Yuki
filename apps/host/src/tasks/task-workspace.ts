@@ -252,9 +252,10 @@ export class TaskWorkspace {
     taskId: Owner,
     path: string,
     directoryId?: string,
+    image = false,
   ): Promise<WorkspaceFileView> {
     insidePath(path);
-    return this.#file(await this.#where(taskId, directoryId), path);
+    return this.#file(await this.#where(taskId, directoryId), path, { image });
   }
 
   async save(
@@ -266,15 +267,14 @@ export class TaskWorkspace {
   ): Promise<WorkspaceFileView> {
     insidePath(path);
     return this.#file(await this.#where(owner, directoryId), path, {
-      version,
-      text,
+      save: { version, text },
     });
   }
 
   async #file(
     where: Checkout,
     path: string,
-    save?: { version: string; text: string },
+    options: { image?: boolean; save?: { version: string; text: string } } = {},
   ): Promise<WorkspaceFileView> {
     if (where.machine.workspace) {
       const answer = checked(
@@ -283,13 +283,13 @@ export class TaskWorkspace {
           root: where.path,
           scope: where.scope!,
           path,
-          ...(save ? { save } : {}),
+          ...options,
         }),
       );
       if ("file" in answer) return answer.file;
       throw new Refusal("file_io", "No file returned");
     }
-    if (save)
+    if (options.save)
       throw new Refusal("read_only", "Upgrade the remote program to save");
     const read = await readWorkspaceFile(where, path);
     return {

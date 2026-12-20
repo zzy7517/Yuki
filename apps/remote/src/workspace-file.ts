@@ -1,5 +1,10 @@
 /** Runs on the machine holding the checkout. A preview is never a write token. */
-import type { WorkspaceFileView } from "@eta/client-contracts";
+import { workspaceImage } from "./workspace-image";
+import {
+  WORKSPACE_IMAGE_BYTES,
+  workspaceImageMime,
+  type WorkspaceFileView,
+} from "@eta/client-contracts";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, lstat, open, rename, unlink } from "node:fs/promises";
@@ -10,6 +15,7 @@ export type WorkspaceOp = {
   root: string;
   scope: string;
   path?: string;
+  image?: boolean;
   save?: { version: string; text: string };
 };
 
@@ -96,8 +102,12 @@ async function snapshot(op: WorkspaceOp, path: string) {
   try {
     const stat = await handle.stat({ bigint: true });
     if (!stat.isFile()) return undefined;
+    const mime =
+      op.image && !op.save && stat.size <= BigInt(WORKSPACE_IMAGE_BYTES)
+        ? workspaceImageMime(path)
+        : undefined;
     const buffer = Buffer.alloc(
-      Number(stat.size > BigInt(limit) ? BigInt(limit + 1) : stat.size),
+      !mime && stat.size > BigInt(limit) ? limit + 1 : Number(stat.size),
     );
     let length = 0;
     while (length < buffer.length) {
@@ -110,8 +120,16 @@ async function snapshot(op: WorkspaceOp, path: string) {
       length += bytesRead;
     }
     const bytes = buffer.subarray(0, length);
-    const view = decode(path, bytes);
-    const text = bytes.toString("utf8");
+    const view = decode(path, bytes.subarray(0, limit + 1));
+    if (mime && length === buffer.length && view.kind === "binary") {
+      const image = await workspaceImage(mime, bytes);
+      if (image) {
+        view.image = image;
+        view.truncated = false;
+      }
+    }
+    const text =
+      view.kind === "text" && !view.truncated ? bytes.toString("utf8") : "";
     const crlf = text.includes("\r\n");
     const writable =
       view.kind === "text" &&

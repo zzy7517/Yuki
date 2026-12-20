@@ -96,7 +96,7 @@ export function inWorkspace(
 // A standalone name needs a familiar extension. A path with a directory
 // or line number is less ambiguous. Don't link a command or a member access.
 const filename =
-  /^[\p{L}\p{N}_.-]+\.(?:[cm]?[jt]sx?|json|mdx?|txt|html|css|py|rs|go|java|ya?ml|toml|sh|sql|vue|svelte|rb|c|cpp|h|swift|kt)$/iu;
+  /^[\p{L}\p{N}_.-]+\.(?:[cm]?[jt]sx?|json|mdx?|txt|html|css|py|rs|go|java|ya?ml|toml|sh|sql|vue|svelte|rb|c|cpp|h|swift|kt|png|jpe?g|webp|gif)$/iu;
 const candidate =
   /(?:^|[\s(（“"'【，。；：、])([\p{L}\p{N}_./\\:@#%+-]*[\p{L}\p{N}_-])(?=$|[\s)）”"'】,.;，。；：、])/gu;
 

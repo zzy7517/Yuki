@@ -1,5 +1,10 @@
-import type { WorkspaceFileView } from "@eta/client-contracts";
-import { cleanup, keymap, signal, View } from "nsh";
+import {
+  workspaceImageSource,
+  type WorkspaceFileView,
+  type WorkspaceImage,
+} from "@eta/client-contracts";
+import { Lightbox } from "../../components/picture-viewer";
+import { cleanup, Image, keymap, signal, View } from "nsh";
 import {
   Button,
   Fonts,
@@ -33,6 +38,48 @@ export type EditorState = FileViewState &
     | "text"
     | "update"
   >;
+
+function ImagePreview(props: { path: string; image: WorkspaceImage }) {
+  const index = signal<number>();
+  const failed = signal(false);
+  const { width, height } = props.image;
+  const src = workspaceImageSource(props.path, props.image);
+  const pictures = [
+    {
+      key: props.path,
+      caption: props.path,
+      size: { width, height },
+      src: () => src,
+      failed,
+    },
+  ];
+  return (
+    <If
+      when={src && !failed()}
+      else={
+        <Label tone="muted" variant="small" style={{ padding: space[8] }}>
+          {uiText("pictureFailed")}
+        </Label>
+      }
+    >
+      <View
+        role="button"
+        testID="workspace-image"
+        accessibilityLabel={uiText("openPictureNamed", { name: props.path })}
+        style={{ ...grow, margin: space[8], cursor: "zoom-in" }}
+        onPress={() => index.set(0)}
+      >
+        <Image
+          src={src}
+          fadeDuration={0}
+          style={{ ...grow, objectFit: "contain" }}
+          onError={() => failed.set(true)}
+        />
+      </View>
+      <Lightbox pictures={() => pictures} index={index} onIndex={index.set} />
+    </If>
+  );
+}
 
 function Preview(props: {
   file: WorkspaceFileView;
@@ -97,11 +144,20 @@ export function WorkspaceEditor(props: { state: EditorState }) {
     <If
       when={state.file()?.edit && state.opened()?.mode === "edit"}
       else={
-        <Preview
-          file={state.file()!}
-          state={state}
-          onEdit={state.startEditing}
-        />
+        <If
+          when={
+            state.file()?.kind === "binary" ? state.file()?.image : undefined
+          }
+          else={
+            <Preview
+              file={state.file()!}
+              state={state}
+              onEdit={state.startEditing}
+            />
+          }
+        >
+          {(image) => <ImagePreview path={path()} image={image()} />}
+        </If>
       }
     >
       <View

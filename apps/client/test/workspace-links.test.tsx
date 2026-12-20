@@ -232,3 +232,63 @@ test("an unavailable parent workspace cannot open links in the chat checkout", a
   expect(app.shows("id:workspace-panel")).toBe(false);
   expect(app.openedUrls()).toEqual([]);
 });
+
+test("a task screenshot opens from Markdown and Files even with a Git change", async () => {
+  const app = await chat("pictures", "[Phone](/w/task-2/picker.png)");
+  await app.waitFor("text:Phone");
+  await app.press("text:Phone");
+  await app.waitFor("id:workspace-image");
+  expect(app.shows("label:File contents")).toBe(false);
+  await app.press("id:workspace-image");
+  await app.waitFor("id:picture-stage");
+  await app.press("id:picture-stage");
+  await app.press("label:Close");
+  await app.press("id:workspace-back");
+  await app.press("label:Files");
+  await app.waitFor("label:picker.png");
+  await app.press("label:picker.png");
+  await app.waitFor("id:workspace-image");
+  expect(app.texts().join(" ")).not.toContain("taskWorkspace.diff");
+});
+
+test("a late image cannot replace another file or a draft", async () => {
+  const app = await chat(
+    "pictures",
+    "[Note](note.md) · [Slow](slow.png) · `old.png`",
+  );
+  await app.waitFor("text:Note");
+  await app.press("text:Note");
+  await app.waitFor("id:workspace-file");
+  await app.press("id:workspace-panel >> label:Edit");
+  await app.type("label:File contents", "Keep me");
+  await app.press("text:Slow");
+  await app.waitUntil(() =>
+    app.texts().join(" ").includes("taskWorkspace.file slow.png"),
+  );
+  await app.press("text:old.png");
+  await app.waitFor("text:Binary file");
+  await app.press("label:Release image");
+  await app.waitUntil(() => app.texts().join(" ").includes("slow answered"));
+  expect(app.texts()).toContain("Binary file");
+  expect(app.shows("id:workspace-image")).toBe(false);
+  await app.press("text:Note");
+  await app.waitFor("label:File contents");
+  expect(app.value("label:File contents")).toContain("Keep me");
+});
+
+test("a second task does not show a late picture at the same path", async () => {
+  const app = await chat("pictures", "[Same](slow.png)");
+  await app.waitFor("text:Same");
+  await app.press("text:Same");
+  await app.waitUntil(() =>
+    app.texts().join(" ").includes("taskWorkspace.file slow.png"),
+  );
+  await app.press("label:Switch task");
+  await app.waitUntil(() => app.texts().join(" ").includes("#3 Build"));
+  await app.press("text:Same");
+  await app.waitFor("text:Binary file");
+  await app.press("label:Release image");
+  await app.waitUntil(() => app.texts().join(" ").includes("slow answered"));
+  expect(app.texts()).toContain("Binary file");
+  expect(app.shows("id:workspace-image")).toBe(false);
+});

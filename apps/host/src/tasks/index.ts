@@ -2192,6 +2192,7 @@ export class Tasks {
             workspaceOwner(args),
             args.string("path"),
             panelDirectory(args),
+            args.optionalBoolean("image"),
           ),
       ),
 

@@ -109,12 +109,80 @@ export interface WorkspaceDiffView {
   minus: number;
 }
 
+/** Allow room for base64 and JSON in the remote daemon's 4 MiB frame. */
+export const WORKSPACE_IMAGE_BYTES = 2 * 1024 * 1024;
+
+type RasterMime = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+
+export function workspaceImageMime(path: string): RasterMime | undefined {
+  if (/\.png$/i.test(path)) return "image/png";
+  if (/\.jpe?g$/i.test(path)) return "image/jpeg";
+  if (/\.webp$/i.test(path)) return "image/webp";
+  if (/\.gif$/i.test(path)) return "image/gif";
+  return undefined;
+}
+
+export interface WorkspaceImage {
+  mime: RasterMime;
+  width: number;
+  height: number;
+  /** Complete file bytes in base64, never a path or URL. */
+  data: string;
+}
+
+export function fitsWorkspaceImage(width: number, height: number): boolean {
+  return (
+    Number.isInteger(width) &&
+    width > 0 &&
+    width <= 8192 &&
+    Number.isInteger(height) &&
+    height > 0 &&
+    height <= 8192 &&
+    width * height <= 16 * 1024 * 1024
+  );
+}
+
+/** Only construct data URLs for bounded raster replies matching the requested file. */
+export function workspaceImageSource(
+  path: string,
+  image: WorkspaceImage,
+): string | undefined {
+  const { mime, data, width, height } = image;
+  if (
+    !mime ||
+    mime !== workspaceImageMime(path) ||
+    !fitsWorkspaceImage(width, height) ||
+    typeof data !== "string" ||
+    !data.length ||
+    data.length % 4 !== 0 ||
+    data.length > Math.ceil(WORKSPACE_IMAGE_BYTES / 3) * 4 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(data)
+  )
+    return;
+  const signatures = {
+    "image/png": "iVBORw0KGgo",
+    "image/jpeg": "/9j/",
+    "image/gif": "R0lGOD",
+    "image/webp": "UklGR",
+  };
+  if (
+    !data.startsWith(signatures[mime]) ||
+    (data.length / 4) * 3 -
+      (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0) >
+      WORKSPACE_IMAGE_BYTES
+  )
+    return;
+  return `data:${mime};base64,${data}`;
+}
+
 /** One file of a workspace, read to be read. */
 export interface WorkspaceFileView {
   path: string;
   /** `text` is lines to read, `binary` a file of bytes, `missing` none at the path. */
   kind: "text" | "binary" | "missing";
   lines: string[];
+  /** Optional read-only preview on binary replies. Older hosts omit it. */
+  image?: WorkspaceImage;
   /** Present only for a complete, writable, round-trippable UTF-8 file.
    * Join lines with LF and append one LF iff finalNewline. Disk format stays on the machine. */
   edit?: { version: string; finalNewline: boolean };
@@ -149,7 +217,7 @@ export interface TaskWorkspaceArgs {
   /** Omit branch to reset to the automatic baseline. */
   setComparison: WorkspaceTarget & { branch?: string };
   diff: WorkspaceTarget & { path: string; from?: string; committed?: string };
-  file: WorkspaceTarget & { path: string };
+  file: WorkspaceTarget & { path: string; image?: boolean };
   tree: WorkspaceTarget;
   save: WorkspaceTarget & { path: string; version: string; text: string };
   commit: {

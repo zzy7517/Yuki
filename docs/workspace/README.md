@@ -14,6 +14,16 @@
 
 [点击和路径测试](../../apps/client/test/workspace-links.test.tsx)可用 `pnpm --filter @yuki/client test test/workspace-links.test.tsx` 运行。
 
+## 查看图片
+
+点聊天中的图片文件引用，或从「文件」打开 PNG、JPEG、静态 GIF 和 WebP，可以在面板里等比查看。点图片进入大图，再点切换到原始大小，可以滚动查看细节。即使 Git 列出了改动，「文件」也先显示当前图片。「更改」仍显示原有的二进制差异提示。
+
+[工作区面板](../../apps/client/src/pages/chat/workspace-state.ts)只在打开这类文件时向 `taskWorkspace.file` 请求图片。[主机](../../apps/host/src/tasks/task-workspace.ts)按当前任务或会话解析目录，本机和 SSH 守护进程都通过 [workspaceFile](../../apps/remote/src/workspace-file.ts) 只读同一份快照。[格式检查](../../apps/remote/src/workspace-image.ts)要求扩展名与文件内容相符，文件最多 2 MiB，单边最多 8192 像素，面积最多 16,777,216 像素。文件树、保存和差异都不传图片。
+
+[文件契约](../../packages/client-contracts/src/task-workspace.ts)在二进制结果里可选地携带图片，不给编辑凭证。旧主机、旧远端程序或图片未通过检查时沿用原有的文件预览。客户端只保留当前打开的图片，切换文件或任务时丢弃过期的读取结果。
+
+用 `pnpm exec vitest run apps/remote/test/workspace-image.test.ts apps/host/test/workspace-edit.test.ts apps/host/test/ssh-remote.test.ts packages/client-contracts/test/task-workspace.test.ts` 检查格式、权限和传输。上面的点击测试覆盖预览、放大和切换任务。
+
 ## 从改动跳到编辑
 
 「更改」展示整个工作区的变化，包含其他人或智能体写入的内容。Git 差异比较 HEAD 和当前磁盘，也显示未跟踪的新文件。部分暂存的文件可能在磁盘上已经恢复到 HEAD，列表仍会显示暂存状态。只有任务面板提供整个工作区的提交操作。
