@@ -1,6 +1,7 @@
 /*
  * A file opened over either list: its name and its path, then its diff where git lists it as
- * changed and its words where it does not (`workspace-diff.tsx`), with the way back to the list.
+ * changed (`workspace-diff.tsx`) and its words where it does not (`workspace-editor.tsx`), with
+ * the way back to the list.
  */
 import { Scroll, View } from "nsh";
 import { Button, grow, Icon, Label, row } from "../../components";
@@ -32,6 +33,7 @@ export type OpenedState = DiffState &
     | "opened"
     | "openedFailure"
     | "review"
+    | "visit"
   >;
 
 export function OpenedFile(props: { state: OpenedState }) {
@@ -193,8 +195,9 @@ export function OpenedFile(props: { state: OpenedState }) {
       <If when={at()?.mode === "diff"}>
         <WorkspaceAnnotationBox state={state} />
       </If>
-      {/* A new jump can reuse the same cached file. Give it a fresh initial position. */}
-      <Each of={state.file() ? [at()] : []}>
+      {/* A new jump can reuse the same cached file. Give it a fresh initial position; only
+          starting to edit keeps the view the reader is in. */}
+      <Each of={state.file() ? [state.visit()] : []}>
         {() => <WorkspaceEditor state={state} />}
       </Each>
     </View>

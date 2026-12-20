@@ -11,6 +11,16 @@ function chat(scenario: string, reply: string, width = 1440) {
   });
 }
 
+type App = Awaited<ReturnType<typeof chat>>;
+
+/** Whether a line of the open file is drawn in the editor's viewport. */
+function lineInView(app: App, line: string) {
+  const row = app.layout(`text:${line}`);
+  const box = app.layout("id:workspace-file");
+  if (!row || !box) return false;
+  return row.y >= box.y - 1 && row.y + row.height <= box.y + box.height + 1;
+}
+
 test("an agent's file link opens the named project in the chat workspace", async () => {
   const app = await chat(
     "group",
@@ -32,10 +42,8 @@ test("a task reference opens the file at the cited line even when git lists a ch
   await app.waitFor("text:src/login.ts:129");
   await app.press("text:src/login.ts:129");
   await app.waitFor("id:workspace-file");
-  await app.waitUntil(() => {
-    const line = app.layout("id:workspace-file-line-128");
-    return !!line && line.y > 0 && line.y < 900;
-  });
+  // The 129th line, as a preview: in the editor's viewport.
+  await app.waitUntil(() => lineInView(app, "file line 128"));
   expect(app.texts().join(" ")).toContain("taskWorkspace.file src/login.ts");
   expect(app.openedUrls()).toEqual([]);
 });
@@ -71,12 +79,10 @@ test("another link to the open file moves the preview and closing consumes the j
   );
   await app.waitFor("text:Start");
   await app.press("text:Start");
-  await app.waitFor("id:workspace-file-line-1");
+  await app.waitFor("id:workspace-file");
+  await app.waitUntil(() => lineInView(app, "file line 1"));
   await app.press("text:Later");
-  await app.waitUntil(() => {
-    const line = app.layout("id:workspace-file-line-128");
-    return !!line && line.y > 0 && line.y < 900;
-  });
+  await app.waitUntil(() => lineInView(app, "file line 128"));
   expect(app.shows("label:File contents")).toBe(false);
   await app.press("id:workspace-back");
   await app.waitFor("label:src/login.ts");

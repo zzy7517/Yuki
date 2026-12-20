@@ -239,6 +239,9 @@ export function createWorkspaceState(
     | { mode: "preview" | "edit"; line?: number; committed?: never }
   );
   const opened = signal<Opened | undefined>(undefined);
+  /** Counts what was opened, a file or a diff. A file's view is made anew for each, and kept
+   * from its preview into its editor: starting to edit opens nothing. */
+  const visit = signal(0);
   const diff = signal<WorkspaceDiffView | undefined>(undefined);
   const file = signal<WorkspaceFileView | undefined>(undefined);
   const status = signal<WorkspaceStatusView | undefined>(undefined);
@@ -519,6 +522,7 @@ export function createWorkspaceState(
     group?: Review,
   ): Promise<number | undefined> {
     const requestId = clearOpened();
+    visit.update((count) => count + 1);
     review.set(group);
     opened.set({
       mode: "diff",
@@ -578,6 +582,7 @@ export function createWorkspaceState(
 
   async function edit(path: string, at?: number, preview = false) {
     const requestId = clearOpened();
+    visit.update((count) => count + 1);
     const from = working(path)?.from ?? null;
     // References open on numbered lines unless there is already a draft.
     const initialDraft = cache()?.get(path);
@@ -1184,6 +1189,7 @@ export function createWorkspaceState(
     startEditing,
     reload,
     showDiff,
+    visit,
     place,
     rememberPlace,
     canAnnotateDiff,

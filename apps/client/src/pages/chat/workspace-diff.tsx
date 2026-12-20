@@ -1,7 +1,6 @@
 import type {
   WorkspaceDiffHunk,
   WorkspaceDiffView,
-  WorkspaceFileView,
 } from "@eta/client-contracts";
 import { diffWordsWithSpace } from "diff";
 import { Segmented } from "../../ui/tabs";
@@ -50,15 +49,16 @@ export type DiffState = FileViewState &
   >;
 
 /*
- * One file's diff, and one file's words, as the workspace panel shows them: a line of the file
- * to a row, with the old and the new line numbers at its left, a row that arrived on green and
- * one that left on red. Unified rows can wrap or scroll sideways. Split rows wrap in their column.
+ * One file's diff, as the workspace panel shows it: a line of the file to a row, with the old and
+ * the new line numbers at its left, a row that arrived on green and one that left on red. Unified
+ * rows can wrap or scroll sideways. Split rows wrap in their column. A file's own words are in
+ * nsh's `Editor` (`workspace-code.tsx`).
  *
- * Both are a virtualized `List`: a file of 8000 lines and a diff of 2500 rows draw the rows near
- * the viewport and keep the ones above and below, so opening one is a frame's work and not
- * thousands, and the rows it keeps out are exactly as tall as the ones it draws. Where the code
- * does not wrap, the list is as wide as its widest line, measured once by a zero-height ruler
- * row, so the sideways scroller never changes width as rows come and go.
+ * It is a virtualized `List`: a diff of 2500 rows draws the rows near the viewport and keeps the
+ * ones above and below, so opening one is a frame's work and not thousands, and the rows it keeps
+ * out are exactly as tall as the ones it draws. Where the code does not wrap, the list is as wide
+ * as its widest line, measured once by a zero-height ruler row, so the sideways scroller never
+ * changes width as rows come and go.
  */
 
 /**
@@ -515,24 +515,6 @@ function mapRow(
   return Math.max(0, toDrawing.rows.length - 1);
 }
 
-const widestFiles = new WeakMap<WorkspaceFileView, string>();
-
-function widestOf(file: WorkspaceFileView): string {
-  const cached = widestFiles.get(file);
-  if (cached !== undefined) return cached;
-  let widest = "";
-  let wide = 0;
-  for (const line of file.lines) {
-    const columns = columnsOf(line);
-    if (columns > wide) {
-      wide = columns;
-      widest = line;
-    }
-  }
-  widestFiles.set(file, widest);
-  return widest;
-}
-
 /** How tall a row is before it is measured: one line of the code's small text. */
 const estimated = space[20];
 const splitAt = 520;
@@ -775,8 +757,8 @@ export function WorkspaceDiff(props: {
 }
 
 /**
- * A reader's place in one file or diff: the row at the top of it, kept in the panel's state for
- * the next time the view is opened, and given to the list it is drawn in as the row it opens at.
+ * A reader's place in a diff: the row at the top of it, kept in the panel's state for the next
+ * time the view is opened, and given to the list it is drawn in as the row it opens at.
  */
 function keeper(
   state: FileViewState | undefined,
@@ -1137,86 +1119,6 @@ function Lines(props: {
     >
       {rows()}
     </If>
-  );
-}
-
-/**
- * One file's words, each with its line number in the old column. Given the panel's state, a
- * reader comes back to the line they left, as they do with a diff.
- */
-export function WorkspaceFile(props: {
-  file: WorkspaceFileView;
-  state?: FileViewState;
-}) {
-  const file = () => props.file;
-  // The code's width, once its widest line is laid out, and the words themselves.
-  const code = signal(0);
-  const place = keeper(props.state, () => "file");
-  const citedLine = props.state?.opened()?.line;
-  let listNode: ListRef | undefined;
-  const glide = wheelScroll((offset, animated) =>
-    listNode?.scrollToOffset({ offset, animated }),
-  );
-  return (
-    <Scroll horizontal style={{ ...grow, minHeight: 0 }}>
-      <List
-        each={file().lines}
-        keyExtractor={(_, index) => String(index)}
-        initialScrollIndex={
-          citedLine === undefined
-            ? place.start(0)
-            : Math.max(0, Math.min(citedLine, file().lines.length) - 1)
-        }
-        estimatedItemSize={estimated}
-        testID="workspace-file"
-        ref={(node) => {
-          listNode = node;
-          place.ref(node);
-        }}
-        scrollEventThrottle={onWindows ? 16 : undefined}
-        onScroll={onWindows ? glide.onScroll : undefined}
-        onScrollEnd={() => place.keep()}
-        style={{
-          height: "100%",
-          minWidth: "100%",
-          ...(code() === 0 ? {} : { width: code() }),
-        }}
-        contentStyle={{ paddingVertical: space[4] }}
-        header={
-          <Ruler
-            text={widestOf(file())}
-            onWidth={(width) => {
-              if (width !== code()) code.set(width);
-            }}
-          />
-        }
-        footer={
-          <If when={file().truncated}>
-            <More text={uiText("workspaceFileTooBig")} />
-          </If>
-        }
-        empty={
-          <Label variant="small" tone="muted" style={{ padding: space[8] }}>
-            {uiText("workspaceEmptyFile")}
-          </Label>
-        }
-      >
-        {(text, at) => {
-          const rowView = (
-            <Line
-              line={{ old: at() + 1, new: null, sign: "", text: text() }}
-              selected={at() + 1 === citedLine}
-              testID={`workspace-file-line-${at()}`}
-            />
-          );
-          return onWindows ? (
-            <View onWheel={glide.onWheel}>{rowView}</View>
-          ) : (
-            rowView
-          );
-        }}
-      </List>
-    </Scroll>
   );
 }
 

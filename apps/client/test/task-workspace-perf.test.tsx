@@ -7,6 +7,12 @@ import { expect, open, test, type WorkCounts } from "nsh/test";
 // A diff of 180 rows takes the same steps, which is what the panel and the steps cost
 // whatever the file is: the big ones' numbers are that floor plus what their size adds.
 //
+// A file's words are in nsh's `Editor`, which keeps its own scroll: the headless steps cannot
+// drag it, so a test gives it the focus with a key (one the read-only editor does not take)
+// and moves through the file with the keyboard. A line of the file is on screen where its row
+// lies inside the editor's box (`lineInView`); the editor reports every line's text whether or
+// not it is drawn, and keeps a row it has drawn for a while after it leaves the box.
+//
 // `app.workCounts()` counts what the app's core did — ops, commits, mount items (the views a
 // commit sent the platform), layouts and text measures — and depends on the app and the steps
 // alone, so these numbers mean the same on every machine and every run: a row the app renders
@@ -59,8 +65,51 @@ async function click(app: App, selector: string, readable: string) {
   return { first, ...measure(before, at, app) };
 }
 
-/** The first line of the big file, as the fixture writes it. */
-const firstLine = '  const row0 = { at: 0, label: "line 0" };';
+/** A line of the big file, as the fixture writes it, and its first one. */
+const line = (at: number) =>
+  `  const row${at} = { at: ${at}, label: "line ${at}" };`;
+const firstLine = line(0);
+const wideLine = `  const wide = "${"a".repeat(4000)}";`;
+
+/** The editor's box, from its top edge to its bottom one. */
+function viewport(app: App) {
+  const box = app.layout("id:workspace-file");
+  return box && { top: box.y - 1, bottom: box.y + box.height + 1 };
+}
+
+/** Whether a file's line is in the editor's viewport. */
+function lineInView(app: App, text: string) {
+  const row = app.layout(`text:${text}`);
+  const box = viewport(app);
+  if (!row || !box) return false;
+  return row.y >= box.top && row.y + row.height <= box.bottom;
+}
+
+/** The first and the last of a file's `count` lines that are in the editor's viewport. */
+function linesInView(app: App, count: number) {
+  const box = viewport(app);
+  if (!box) return undefined;
+  let first = -1;
+  let last = -1;
+  // One reading a line: a test reads this once, where it has come to rest.
+  for (let at = 0; at < count; at++) {
+    const row = app.layout(`text:${line(at)}`);
+    if (!row || row.y < box.top || row.y + row.height > box.bottom) continue;
+    if (first === -1) first = at;
+    last = at;
+  }
+  return first === -1 ? undefined : { first, last };
+}
+
+/** Gives the editor the focus with a key, taking it back where the editor writes. */
+async function focusEditor(app: App) {
+  const selector = app.shows("label:File contents")
+    ? "label:File contents"
+    : "id:workspace-file";
+  await app.type(selector, "x");
+  if (app.shows("label:File contents")) await app.keyboard.press("backspace");
+  await app.wait(40);
+}
 
 test("a diff of 180 rows: what the panel and the steps cost whatever the file is", async () => {
   // Few enough rows that the list draws every one of them: opening it is the panel's own
@@ -100,11 +149,15 @@ test("8000 lines of a writable file open at once, and type", async () => {
   expect(words.split("\n").length).toBe(8001);
 
   // Typing at the end of them: one key at a time, as a reader types.
+  await focusEditor(app);
+  await app.keyboard.press("ctrl+end");
   const before = app.workCounts();
   const at = Date.now();
   await app.type("label:File contents", "abc");
   report("type 3 keys in 8000 lines", measure(before, at, app));
-  expect(app.value("label:File contents")?.endsWith("abc")).toBe(true);
+  await app.waitUntil(
+    () => app.value("label:File contents")?.endsWith("abc") === true,
+  );
 });
 
 test("8000 lines of a read-only file open at once, and scroll", async () => {
@@ -114,25 +167,34 @@ test("8000 lines of a read-only file open at once, and scroll", async () => {
   await app.waitFor("label:src/plain.ts");
   report(
     "open 8000 read-only lines",
-    await click(app, "label:src/plain.ts", "id:workspace-file-line-0"),
+    await click(app, "label:src/plain.ts", "id:workspace-file"),
   );
-  expect(app.shows(`text:${firstLine}`)).toBe(true);
-  // The rows far down the file were never drawn.
-  expect(app.shows("id:workspace-file-line-2000")).toBe(false);
+  // The words of the file are in the editor, all 8000 lines of them. (A file the host will
+  // not write comes without its last line break: the panel joins the lines it was sent.)
+  expect(app.value("id:workspace-file")).toBe(
+    Array.from({ length: 8000 }, (_, at) => line(at)).join("\n"),
+  );
+  expect(lineInView(app, firstLine)).toBe(true);
+  // The lines far down the file are not in view.
+  expect(lineInView(app, line(2000))).toBe(false);
+  await focusEditor(app);
   const before = app.workCounts();
   const at = Date.now();
-  for (let i = 0; i < 20; i++) await app.scroll("id:workspace-file", 600);
-  report("scroll 8000 read-only lines x20", measure(before, at, app));
-  // The rows moved with the reader: the top of the file is gone and row 600's real text is drawn.
-  expect(app.shows("id:workspace-file-line-0")).toBe(false);
-  expect(app.shows("id:workspace-file-line-600")).toBe(true);
-  expect(app.texts()).toContain(
-    '  const row600 = { at: 600, label: "line 600" };',
-  );
-  expect(app.texts()).not.toContain(firstLine);
-  report("first line drawn", {
-    drawn: app.shows("id:workspace-file-line-0") ? 1 : 0,
-  });
+  for (let i = 0; i < 20; i++) await app.keyboard.press("pagedown");
+  report("scroll 8000 read-only lines: 20 pages", measure(before, at, app));
+  // The lines moved with the reader: the top of the file is gone, and lines from further down
+  // are drawn with their real text. (A page of 20 steps before took the reader 600 lines down;
+  // 20 pages take them further.)
+  await app.waitUntil(() => lineInView(app, line(100)) === false);
+  await app.wait(200);
+  const reached = linesInView(app, 8000)!;
+  report("lines in view after 20 pages", reached);
+  expect(reached.first).toBeGreaterThan(100);
+  expect(lineInView(app, firstLine)).toBe(false);
+  await app.keyboard.press("ctrl+end");
+  await app.waitUntil(() => lineInView(app, line(7999)));
+  expect(lineInView(app, firstLine)).toBe(false);
+  report("lines in view at the end", linesInView(app, 8000) ?? {});
 });
 
 test("a diff as long as the host sends opens at once, and scrolls", async () => {
@@ -171,21 +233,27 @@ test("a diff as long as the host sends opens at once, and scrolls", async () => 
   expect(app.texts()).toContain('  const row3 = { at: 3, label: "line 3" };');
 });
 
-test("a line far wider than the panel keeps the code's width as it scrolls", async () => {
+test("a line far wider than the panel stays on one line, and the panel keeps its width", async () => {
   const app = await openAt("bigReadWide");
   await app.waitFor("label:Files");
   await app.press("label:Files");
   await app.waitFor("label:src/plain.ts");
   await app.press("label:src/plain.ts");
-  await app.waitFor("id:workspace-file-line-0");
-  // The wide line is not the first one, and the code is as wide as it all the same: the
-  // sideways scroller has its width before that line is drawn.
-  const top = app.layout("id:workspace-file-line-0")!;
-  expect(top.width).toBeGreaterThan(4000);
-  for (let i = 0; i < 20; i++) await app.scroll("id:workspace-file", 600);
-  const visible = app.layout("id:workspace-file-line-600");
-  expect(visible).not.toBeNull();
-  expect(visible!.width).toBe(top.width);
+  await app.waitFor("id:workspace-file");
+  const width = app.layout("id:workspace-file")!.width;
+  expect(width).toBeLessThanOrEqual(app.layout("id:workspace-panel")!.width);
+  // The wide line is in the middle of the file. It is whole, and one row: no taller than a
+  // short line beside it, so it did not fold.
+  expect(app.value("id:workspace-file")?.split("\n")[4000]).toBe(wideLine);
+  await focusEditor(app);
+  for (let page = 0; page < 400 && !lineInView(app, wideLine); page++)
+    await app.keyboard.press("pagedown");
+  await app.waitUntil(() => lineInView(app, wideLine));
+  const row = app.layout(`text:${wideLine}`)!;
+  const beside = lineInView(app, line(3999)) ? line(3999) : line(4001);
+  expect(row.height).toBe(app.layout(`text:${beside}`)!.height);
+  // It scrolls sideways inside the editor: the editor is as wide as the panel as before.
+  expect(app.layout("id:workspace-file")!.width).toBe(width);
 });
 
 test("switching from one file to another and back", async () => {
@@ -237,23 +305,26 @@ test("a reader comes back to the line they left", async () => {
   await app.press("label:Files");
   await app.waitFor("label:src/plain.ts");
   await app.press("label:src/plain.ts");
-  await app.waitFor("id:workspace-file-line-0");
-  for (let i = 0; i < 20; i++) await app.scroll("id:workspace-file", 600);
-  // 12,000 points down a file of 20-point lines: row 600 is under their eyes, and the
-  // first rows of the file are not drawn at all.
-  expect(app.shows("id:workspace-file-line-600")).toBe(true);
-  expect(app.shows("id:workspace-file-line-0")).toBe(false);
-  expect(app.texts()).toContain(
-    '  const row600 = { at: 600, label: "line 600" };',
-  );
+  await app.waitFor("id:workspace-file");
+  await focusEditor(app);
+  for (let page = 0; page < 100 && !lineInView(app, line(600)); page++)
+    await app.keyboard.press("pagedown");
+  // Some way down the file: line 600 is under their eyes, and the first line of the file is not.
+  const before = linesInView(app, 8000)!;
+  report("left at", before);
+  expect(before.first).toBeGreaterThan(100);
+  expect(before.first).toBeLessThanOrEqual(600);
+  expect(before.last).toBeLessThan(3000);
   await app.press("id:workspace-back");
   await app.waitFor("label:src/plain.ts");
   await app.press("label:src/plain.ts");
   await app.waitFor("id:workspace-file");
-  // The same lines are under their eyes again: not the top of the file.
-  expect(app.shows("id:workspace-file-line-600")).toBe(true);
-  expect(app.shows("id:workspace-file-line-0")).toBe(false);
-  expect(app.texts()).toContain(
-    '  const row600 = { at: 600, label: "line 600" };',
-  );
+  // The same lines are under their eyes again: not the top of the file, and the view no further
+  // from where it was than half a row, the rounding of the line kept for their return.
+  await app.waitUntil(() => lineInView(app, line(before.first + 2)));
+  await app.wait(100);
+  const again = linesInView(app, 8000)!;
+  report("back at", again);
+  expect(lineInView(app, firstLine)).toBe(false);
+  expect(Math.abs(again.first - before.first)).toBeLessThanOrEqual(1);
 });
