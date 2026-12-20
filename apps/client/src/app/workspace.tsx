@@ -344,6 +344,8 @@ export function Workspace(props: {
   >(undefined);
   const startingChat = signal(false);
   const choosingChat = signal(false);
+  /** A project's own new chat: the picker is open for this project. */
+  const choosingProjectChat = signal<string | undefined>(undefined);
   /** Opens the agent creator on a machine; `onCreated` goes on with the agent it made. */
   function createAgent(
     machineId: string | undefined,
@@ -544,7 +546,31 @@ export function Workspace(props: {
    */
   function createChat(projectId?: string) {
     if (singleLeader(host)) {
-      if (projectId) return openProject(projectId);
+      if (projectId) {
+        // A project's own new chat: pick who answers, then open (or make) the direct chat.
+        if (
+          host.can("agents.resolveRuntime") &&
+          host.can("conversations.openProjectChat")
+        ) {
+          choosingProjectChat.set(projectId);
+          return;
+        }
+        const plan = directInput(projectId);
+        if (plan.kind === "create") {
+          const project = host
+            .projects()
+            .find((entry) => entry.id === projectId);
+          if (project?.leaderAgentId === plan.agentId)
+            return openProject(projectId);
+          return void openContact(projectId, plan.agentId);
+        }
+        if (plan.kind === "need-agent") {
+          return createAgent(plan.machineId, (agent) =>
+            openContact(projectId, agent.id),
+          );
+        }
+        return;
+      }
       openDirectChat();
       return;
     }
@@ -1513,6 +1539,31 @@ export function Workspace(props: {
                 onSelect={(id) => beginDirect(id)}
                 onClose={() => choosingChat.set(false)}
               />
+            </If>
+            <If when={choosingProjectChat()}>
+              {(projectId) => {
+                const project = host
+                  .projects()
+                  .find((entry) => entry.id === projectId());
+                return (
+                  <RuntimePicker
+                    purpose="chat"
+                    phone={phone()}
+                    machineId={project?.machineId}
+                    onSelect={(id) => {
+                      const pid = projectId();
+                      choosingProjectChat.set(undefined);
+                      if (!pid) return;
+                      // The project's Leader goes through the main chat's own door (the page
+                      // before the first message makes nothing until the first word); any
+                      // other agent opens (or makes) its direct chat in the project.
+                      if (project?.leaderAgentId === id) openProject(pid);
+                      else void openContact(pid, id);
+                    }}
+                    onClose={() => choosingProjectChat.set(undefined)}
+                  />
+                );
+              }}
             </If>
             <If when={agentCreator()}>
               {(pending) => (

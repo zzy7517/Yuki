@@ -500,8 +500,9 @@ test("on a phone the list is one run of rows: a project's main chat under the pr
   expect(app.shows("label:Fold site")).toBe(false);
   expect(app.shows("label:New topic in site")).toBe(false);
   expect(app.shows("label:api")).toBe(true);
-  expect(app.shows("label:api >> text:model")).toBe(true);
-  expect(app.shows("id:project-leader-runtime-api")).toBe(true);
+  // No Leader caption under the project's name.
+  expect(app.shows("label:api >> text:model")).toBe(false);
+  expect(app.shows("id:project-leader-runtime-api")).toBe(false);
   expect(app.shows("label:api >> text:Leader · Ada")).toBe(false);
   expect(app.shows("label:Pricing page >> text:site")).toBe(true);
   // A project whose main chat is put away is not a page before the first message: its first
@@ -1435,13 +1436,14 @@ test("project agent switch keeps the draft, history and chat address", async () 
   expect(called(app, "call:projects.setLeader")).toBe(false);
 });
 
-test("direct projects open the Leader without topic controls or a recipient picker", async () => {
+test("direct projects open the Leader without a recipient picker; the row offers its own new chat", async () => {
   const app = await workspace({
     address: "direct-project",
     conversation: "main-site",
   });
   await app.waitFor("text:Looking at it now.");
-  expect(app.shows(side + "label:New topic in site")).toBe(false);
+  // The project row offers a new chat of its own (the + and the menu item).
+  expect(app.shows(side + "label:New topic in site")).toBe(true);
   expect(app.shows(side + "label:Pricing page")).toBe(false);
   expect(app.shows(side + "label:Zed")).toBe(false);
   expect(app.shows(side + "label:Captain")).toBe(false);
@@ -1449,7 +1451,7 @@ test("direct projects open the Leader without topic controls or a recipient pick
   expect(app.shows("id:shared-context-note")).toBe(false);
   await app.press(side + "label:Project actions >> nth=0");
   await app.waitFor("label:Project settings…");
-  expect(app.shows("label:New topic in site")).toBe(false);
+  expect(app.shows("label:New topic in site")).toBe(true);
   await app.keyboard.press("escape");
   await app.press(side + "label:api");
   await app.waitFor("text:Chat with Ada");
@@ -1605,7 +1607,8 @@ test("desktop project arrows preserve the draft and the name opens the Leader ch
   await app.type(input, "Keep this draft");
   expect(app.shows(running + " >> text:2")).toBe(true);
   await app.press(side + "label:Expand site");
-  expect(app.shows(side + "label:Fold tasks in site >> text:2")).toBe(true);
+  // No separate task fold toggle anymore; the tasks show under the project.
+  expect(app.shows(side + "label:Fold tasks in site >> text:2")).toBe(false);
   expect(app.shows(running)).toBe(false);
   expect(app.shows("id:project-task-task-main")).toBe(true);
   expect(app.shows("id:project-task-task-topic")).toBe(true);
@@ -1641,9 +1644,10 @@ test("desktop combines project and Leader above the tasks while preserving the p
   expect(app.shows("id:project-alert-site")).toBe(true);
   expect(app.shows(side + "label:site >> text:3")).toBe(true);
   expect(app.shows(side + "text:LEAD")).toBe(false);
-  expect(app.shows(side + "label:Fold tasks in site >> text:5")).toBe(true);
-  expect(app.shows(side + "label:site >> text:model")).toBe(true);
-  expect(app.shows("id:project-leader-runtime-site")).toBe(true);
+  // No Leader caption under the project's name, and no separate task fold toggle.
+  expect(app.shows(side + "label:Fold tasks in site >> text:5")).toBe(false);
+  expect(app.shows(side + "label:site >> text:model")).toBe(false);
+  expect(app.shows("id:project-leader-runtime-site")).toBe(false);
   expect(app.shows(side + "label:site >> text:Leader · Ada")).toBe(false);
   expect(app.shows(side + "label:#481 Price the page >> text:Failed")).toBe(
     true,
@@ -1655,16 +1659,10 @@ test("desktop combines project and Leader above the tasks while preserving the p
   expect(app.shows("id:task-alert-task-topic")).toBe(true);
   expect(app.shows("id:task-alert-task-main")).toBe(false);
   expect(app.shows("id:project-task-layout")).toBe(false);
-  await app.press(side + "label:Fold tasks in site");
-  expect(app.shows(task)).toBe(false);
-  expect(app.accessibility(side + "label:Expand tasks in site")?.expanded).toBe(
-    false,
-  );
   expect(app.shows("id:project-running-site")).toBe(false);
   expect(app.shows("id:project-alert-site")).toBe(true);
   expect(app.shows(side + "label:Pricing page")).toBe(true);
   expect(selected(app, home)).toBe(true);
-  await app.press(side + "label:Expand tasks in site");
   await app.drag("label:Resize sidebar", { x: -40 });
   expect(app.layout("id:project-alert-site")!.clipped).toBe(false);
   expect(app.layout("id:task-alert-board")!.clipped).toBe(false);
@@ -1695,7 +1693,8 @@ test("a project without a Leader or active tasks has no empty task toggle", asyn
   await app.waitFor(side + "label:bare");
   expect(app.shows(side + "label:Expand bare")).toBe(false);
   expect(app.shows("id:project-lead-bare")).toBe(false);
-  expect(app.shows(side + "text:No Leader yet")).toBe(true);
+  // No Leader caption under the project's name anymore.
+  expect(app.shows(side + "text:No Leader yet")).toBe(false);
   expect(app.shows(side + "label:Fold tasks in bare")).toBe(false);
   expect(app.shows("id:project-alert-bare")).toBe(false);
   expect(app.shows("id:project-running-bare")).toBe(false);
