@@ -6,7 +6,7 @@
  * is read on from where the host left off; the Node brought to a machine that has none; and a
  * machine that cannot run the program, connected without it and saying why. The program is built
  * from the checkout when a connection needs it: built again at the next connection after a build
- * did not go.
+ * did not go. A file put over a connection is waited for no longer than a transfer's time.
  *
  * The program runs on the "host" for real: the fake runs the scripts with this machine's `sh`
  * under the scratch home, so the daemon is a daemon, its files are files, and its sessions run
@@ -46,8 +46,9 @@ import type {
 import { section, until } from "./world";
 import { reads } from "./sentence";
 import { anotherBuild, FENCE, repository, usual, yard } from "./sshyard";
-import { bundleOf } from "../src/ssh/deploy";
+import { bundleOf, Deployer, type LinkAccess } from "../src/ssh/deploy";
 import { sha256Of } from "../src/ssh/node-runtime";
+import { spawnSshStream } from "../src/ssh/run";
 import { describe, expect, it } from "vitest";
 
 /** The build the host sends, as its build says of it. */
@@ -346,6 +347,72 @@ describe("the program on an SSH host, built from this checkout", {
     } finally {
       await lab.close();
       one.close();
+    }
+  });
+});
+
+describe("the program put on a machine over a connection", () => {
+  it("waits no longer than a transfer's time for a machine that stops taking the file: the program is not put there, and said so", async () => {
+    // An ssh whose machine stopped taking the file (a disk or a channel stuck): its stream never
+    // ends until it is stopped.
+    const standing = spawnSshStream(process.execPath, [
+      "-e",
+      "setInterval(() => undefined, 1000)",
+    ]);
+    const notes: string[] = [];
+    const link: LinkAccess = {
+      command: () =>
+        Promise.reject(new Error("nothing was to be asked of the machine")),
+      stream: () => Promise.resolve(standing),
+      deploying: () => undefined,
+      note: (line) => notes.push(line),
+      // The fifteen minutes a transfer has, short for the test.
+      transferMs: 50,
+    };
+    try {
+      const dist = join(import.meta.dirname, "..", "..", "remote", "dist");
+      const deployer = new Deployer({
+        bundle: async () => ({
+          program: join(dist, "yuki-remote.cjs"),
+          relay: join(dist, "yuki-remote-relay.cjs"),
+          sha256: built().sha256,
+          relaySha256: sha256Of(join(dist, "yuki-remote-relay.cjs")),
+        }),
+        // Never asked: the machine has a Node of its own.
+        node: { dir: join(tmpdir(), "yuki-node-never-asked") },
+      });
+      const machine = Deployer.machine([
+        "arch=x86_64",
+        "libc=glibc",
+        "node=/usr/bin/node",
+        "nodeversion=v24.1.0",
+        "have=sha256sum",
+        "daemon=none",
+        "socket=no",
+      ]);
+      const deployed = await Promise.race([
+        deployer.bringUp("host-1", link, machine),
+        sleep(2_000).then(() => "still uploading" as const),
+      ]);
+      const text =
+        "Yuki's remote program could not be put on the machine, or what arrived was not what was sent.";
+      const next =
+        "Check that there is room in the home directory on the machine and that it can be written to, then connect again.";
+      expect(deployed, notes.join("\n")).toEqual({
+        program: null,
+        failure: { kind: "other", text, next },
+        update: false,
+      });
+      // Said in the Details as a transfer that did not go, not as one that arrived wrong. The
+      // relay is sent first, named as the build names it (by the program's hash).
+      const said = notes.join("\n");
+      expect(said).toContain(
+        `sending ${built().sha256}.relay.cjs did not go (-1)`,
+      );
+      expect(said).not.toContain("wrong");
+      expect(standing.ended()).toBe(true);
+    } finally {
+      if (!standing.ended()) standing.kill();
     }
   });
 });

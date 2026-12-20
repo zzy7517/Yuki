@@ -69,6 +69,11 @@ export interface LinkAccess {
   stream(script: string): Promise<SshStream>;
   deploying(stage: SshConnectionStage): void;
   note(line: string): void;
+  /**
+   * How long a file being put through the connection has before it is stopped (`writeThrough`);
+   * left out, the fifteen minutes. A test gives less.
+   */
+  readonly transferMs?: number | undefined;
 }
 
 /** The built remote program, as the host sends it. */
@@ -196,6 +201,8 @@ const DEFAULT_POLL_MS = 250;
 const ROOM_NEEDED = 300 * 1024 * 1024;
 /** How long a daemon asked to stop has to go before the new one is started anyway. */
 const STOP_MS = 10_000;
+/** How long a file has to be put over a connection: a machine that stops taking it is not waited on forever. */
+const TRANSFER_MS = 15 * 60_000;
 
 /** A path under the program's root on the machine, as a word of a script there: `$HOME` is read there. */
 const at = (...parts: string[]): string =>
@@ -261,7 +268,7 @@ export async function sendLayerPackage(
   const stream = await link.stream(
     transferScript(at("tools", "layerfs", name), bytes, digest),
   );
-  const timer = setTimeout(() => stream.kill(), 15 * 60_000);
+  const timer = setTimeout(() => stream.kill(), TRANSFER_MS);
   try {
     await pipeline(createReadStream(path), stream.stdin);
     const result = await stream.done;
@@ -290,7 +297,9 @@ export interface Transfer {
 
 /**
  * Write `bytes` through the connection to `remote`, checking them before they take the name.
- * The caller reads `said`: this does not decide that the transfer went.
+ * The caller reads `said`: this does not decide that the transfer went. As with a LayerFS package
+ * (`sendLayerPackage`), a machine that stops taking them is not waited on past the connection's
+ * `transferMs`: the stream is stopped, and it is a transfer that did not go.
  */
 async function writeThrough(
   link: LinkAccess,
@@ -301,23 +310,29 @@ async function writeThrough(
   const stream = await link.stream(
     transferScript(remote, bytes.length, sha256),
   );
-  stream.stdin.on("error", () => undefined);
-  stream.stdin.end(bytes);
-  const run = await stream.done;
-  const lines = afterFence(run.stdout, FENCE);
-  return {
-    code: run.code,
-    stdout: run.stdout,
-    stderr: run.stderr,
-    said: lines[0] ?? "",
-    path: lines.length > 1 ? (lines[lines.length - 1] ?? "") : "",
-  };
+  const timer = setTimeout(() => stream.kill(), link.transferMs ?? TRANSFER_MS);
+  try {
+    stream.stdin.on("error", () => undefined);
+    stream.stdin.end(bytes);
+    const run = await stream.done;
+    const lines = afterFence(run.stdout, FENCE);
+    return {
+      code: run.code,
+      stdout: run.stdout,
+      stderr: run.stderr,
+      said: lines[0] ?? "",
+      path: lines.length > 1 ? (lines[lines.length - 1] ?? "") : "",
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
  * Put `bytes` at `remote` (a shell word on the machine). A file of the same size already there is
  * left as it is and its path is returned: writing it again would only wear the link. Undefined
- * when what arrived was not what was sent. Throws only when the connection itself fails.
+ * when what arrived was not what was sent, or when the machine stopped taking it (`writeThrough`).
+ * Throws only when the connection itself fails.
  */
 export async function putBytes(
   link: LinkAccess,
