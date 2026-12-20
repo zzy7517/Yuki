@@ -33,7 +33,10 @@ export function memoryScope(
     "conversations",
     "globalLeader",
   );
-  return leader?.conversationId === id ? "personal" : undefined;
+  return leader?.conversationId === id &&
+    host.section<MemorySettings>("conversations", "memory")?.enabled === true
+    ? "personal"
+    : undefined;
 }
 
 export function MemoryPanel(props: {

@@ -8,6 +8,10 @@ test("memory offers a remote model and can test it before enabling", async () =>
     platform: "macos",
     locale: "en-US",
   });
+  await app.waitFor("label:Personal memory");
+  await app.press("label:Personal memory");
+  await app.waitFor("text:Saved observation");
+  await app.press("label:Personal memory");
   await app.waitFor("label:Memory model");
   await app.press("label:Memory model");
   const option = "devbox · Codex · test · low · Dev";

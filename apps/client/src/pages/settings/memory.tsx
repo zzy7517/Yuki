@@ -1,6 +1,8 @@
+import { MemoryPanel } from "../chat/memory-panel";
 import { RuntimeButton } from "./agents/runtime";
 import type {
   AgentView,
+  GlobalLeaderView,
   MachineView,
   MemoryChange,
   MemoryProvider,
@@ -277,6 +279,20 @@ export function MemoryPage(props: { phone?: boolean }): JSX.Element {
           </View>
         </SettingRow>
       </SettingGroup>
+      <If
+        when={
+          current()?.enabled === false && host.can("conversations.readMemory")
+            ? host.section<GlobalLeaderView | null>(
+                "conversations",
+                "globalLeader",
+              )?.conversationId
+            : undefined
+        }
+      >
+        {(id) => (
+          <MemoryPanel id={id()} scope="personal" phone={!!props.phone} />
+        )}
+      </If>
     </View>
   );
 }

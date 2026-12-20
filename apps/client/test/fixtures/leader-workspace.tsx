@@ -43,6 +43,7 @@ import { createHost, Host } from "../../src/services/host";
 const now = Date.now();
 const primary = "m-local";
 const address = UrlScheme.url() ?? "";
+const panel = address.includes("leader-panel");
 const direct = address.includes("direct-project");
 
 const agent = (
@@ -310,7 +311,9 @@ const mainMembers = direct
     ? [{ ...member("ben"), sessionId: "session-ben" }]
     : [member("ada"), member("ben")];
 const topicMembers = [member("ben", "working")];
-const freeMembers = [member("ada")];
+const freeMembers = [
+  { ...member("ada"), sessionId: panel ? "ada-session" : null },
+];
 const askRow = message("main-site", 3, "system", null, "", {
   data: { event: "agent_request", requestId: "r1" },
 });
@@ -391,7 +394,13 @@ const pages: Record<string, ConversationSections & Record<string, unknown>> = {
   "main-gone": sections(goneInfo, [], []),
   "free-ada": sections(freeInfo, freeMembers, [
     message("free-ada", 1, "user", null, "Hello."),
-    message("free-ada", 2, "agent", "ada", "Hi."),
+    message(
+      "free-ada",
+      2,
+      "agent",
+      "ada",
+      panel ? "See [release notes](/workspace/site/README.md)." : "Hi.",
+    ),
   ]),
 };
 
@@ -417,6 +426,32 @@ const task = (
     updatedAt: now - 3000,
   }) as unknown as BoardTaskView;
 const tasks: BoardTaskView[] = [
+  ...(panel
+    ? [
+        {
+          ...task("finished", 490, "Update dependencies", "free-ada", "site"),
+          status: "done" as const,
+        },
+        {
+          ...task("manual", 489, "Manual task", "free-ada", "site"),
+          createdBy: { kind: "user" as const, agentId: null },
+        },
+        {
+          ...task("relinked", 488, "Linked later", "free-ada", "site"),
+          originConversationId: "elsewhere",
+        },
+        {
+          ...task("deploy", 487, "Prepare release notes", "free-ada", "site"),
+          assigneeAgentId: "ben",
+        },
+        {
+          ...task("schema", 486, "Review API schema", "elsewhere", "api"),
+          originConversationId: "free-ada",
+          createdBy: { kind: "agent" as const, agentId: "previous" },
+          status: "in_review" as const,
+        },
+      ]
+    : []),
   {
     ...task("task-main", 480, "Ship the header", "main-site", "site"),
     ...(direct ? { subtasks: { total: 2, done: 1 } } : {}),
@@ -477,6 +512,19 @@ const ops = [
     ? ["subscription.refresh", "subscription.setMagpie", "usage.refreshPricing"]
     : []),
   ...(address.includes("sidebar") ? ["projects.add", "inbox.markRead"] : []),
+  ...(panel
+    ? [
+        "tasks.list",
+        "taskWorkspace.status",
+        "taskWorkspace.file",
+        "taskWorkspace.save",
+        "taskWorkspace.tree",
+        "taskWorkspace.diff",
+      ]
+    : []),
+  ...(address.includes("global-home")
+    ? ["sessions.nativeActions", "sessions.sideQuestion"]
+    : []),
   "projects.setLeader",
   "projects.update",
   "conversations.create",
@@ -581,7 +629,10 @@ function Fixture(props: { skin: PaletteId }) {
             : []),
         ]
       : [
-          summary(mainInfo, mainMembers, { unread: 3 }),
+          summary(mainInfo, mainMembers, {
+            unread: 3,
+            directoryIds: ["dir-site"],
+          }),
           summary(topicInfo, topicMembers),
           summary(
             freeInfo,
@@ -592,7 +643,10 @@ function Fixture(props: { skin: PaletteId }) {
           ),
           // Older than "site" (which has `now`): "site" and its topic stay first in the sidebar, as
           // its tests read.
-          summary(mainDuoInfo, [member("ada")], old),
+          summary(mainDuoInfo, [member("ada")], {
+            ...old,
+            directoryIds: ["dir-a", "dir-b"],
+          }),
           summary(topicDuoInfo, [], { ...old, directoryIds: ["dir-b"] }),
           summary(legacyInfo, [member("ben")], {
             ...old,
@@ -684,6 +738,9 @@ function Fixture(props: { skin: PaletteId }) {
           list: chats(),
           archiveCounts: { chat: 0, group: 0 },
           settings: { mode: "session", agentId: null },
+          ...(address.includes("memory")
+            ? { memory: { enabled: true, provider: "mastra" } }
+            : {}),
           globalLeader: globalLeader(),
           occupied: address.includes("busy-ben")
             ? [
@@ -702,7 +759,45 @@ function Fixture(props: { skin: PaletteId }) {
             target(one),
           ]),
         ),
-        tasks: target({ list: work() }),
+        tasks: target({
+          list: work(),
+          archived: panel
+            ? [
+                {
+                  ...task("old", 411, "Past release", "free-ada", "site"),
+                  status: "done",
+                  archivedAt: now,
+                },
+              ]
+            : [],
+        }),
+        ...(panel
+          ? {
+              "tasks.deploy": target({
+                task: {
+                  ...work().find((t) => t.id === "deploy"),
+                  description: "Release draft",
+                  workspace: {
+                    mode: "local",
+                    base: null,
+                    path: null,
+                    branch: null,
+                  },
+                  children: [],
+                  artifacts: [],
+                  runs: [],
+                },
+                activity: [],
+                timeline: {
+                  messages: [
+                    message("deploy", 1, "user", null, "Prepare the release"),
+                  ],
+                  hasMore: false,
+                  held: [],
+                },
+              }),
+            }
+          : {}),
         collaboration: target({ list: requests() }),
         ...Object.fromEntries(
           Object.entries(made()).map(([id, one]) => [
@@ -759,6 +854,75 @@ function Fixture(props: { skin: PaletteId }) {
       `call:${target}.${action} ${JSON.stringify(payload) ?? ""}`,
     ]);
     const args = (payload ?? {}) as Record<string, unknown>;
+    if (target === "sessions" && action === "nativeActions")
+      return { sideQuestion: !address.includes("unsupported") } as T;
+    if (target === "sessions" && action === "sideQuestion") {
+      if (address.includes("failure")) throw new Error("Question failed");
+      if (address.includes("delayed"))
+        await new Promise<void>((resolve) => {
+          finishFirst = resolve;
+        });
+      return {
+        answer: String(args.question).includes("cobalt")
+          ? "The same color is cobalt."
+          : "Use cobalt.",
+      } as T;
+    }
+    if (target === "taskWorkspace" && panel) {
+      const path =
+        args.directoryId === "dir-site"
+          ? "/workspace/site"
+          : args.directoryId === "dir-a"
+            ? "/workspace/duo/a"
+            : "/workspace/duo/b";
+      const change = {
+        path: "README.md",
+        from: null,
+        change: "modified",
+        staged: false,
+        plus: 1,
+        minus: 1,
+      };
+      if (action === "status")
+        return {
+          isGit: true,
+          path,
+          branch: "main",
+          changes: [change],
+          plus: 1,
+          minus: 1,
+          truncated: false,
+        } as T;
+      if (action === "tree")
+        return { files: ["README.md"], truncated: false } as T;
+      if (action === "diff")
+        return {
+          ...change,
+          binary: false,
+          truncated: false,
+          hunks: [
+            {
+              oldStart: 1,
+              oldLines: 1,
+              newStart: 1,
+              newLines: 1,
+              heading: "",
+              lines: [
+                { kind: "del", text: "Release 1.0" },
+                { kind: "add", text: "Release 1.1" },
+              ],
+            },
+          ],
+        } as T;
+      if (action === "file")
+        return {
+          path: args.path,
+          kind: "text",
+          lines: ["Release 1.1"],
+          truncated: false,
+          edit: { version: "v1", finalNewline: true },
+        } as T;
+    }
     if (target === "projects" && action === "setRuntime") {
       const project = projects().find((one) => one.id === args.projectId)!;
       const next = {
@@ -1195,6 +1359,27 @@ function Fixture(props: { skin: PaletteId }) {
         <Text>{`refreshes:${calls().filter((call) => call.startsWith("call:subscription.refresh")).length}`}</Text>
       </If>
       <If when={!withUsage}>
+        <If when={panel}>
+          <Button
+            label="Complete release"
+            onPress={() => {
+              work.update((all) =>
+                all.map((t) =>
+                  t.id === "deploy" ? { ...t, status: "done" as const } : t,
+                ),
+              );
+              sync();
+            }}
+          />
+          <Button
+            label="Replace BTW target"
+            onPress={() => {
+              freeMembers[0]!.sessionId = "new-session";
+              pages["free-ada"]!.members = [...freeMembers];
+              sync();
+            }}
+          />
+        </If>
         <Button
           label="Elsewhere: api main"
           onPress={() => makeChat("new-main", "api", "api main", true)}

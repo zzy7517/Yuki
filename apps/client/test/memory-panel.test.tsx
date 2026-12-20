@@ -25,12 +25,19 @@ test("the project panel only reads on demand and clears on collapse or service s
   expect(app.shows("text:alpha observation 1")).toBe(false);
 });
 
-test("a phone shows personal memory even when collection is disabled", async () => {
+test("personal memory disappears immediately when disabled, without another read", async () => {
   const app = await show("phone");
+  await app.waitFor("text:Reads 0");
+  expect(app.shows("label:个人记忆")).toBe(false);
+  await app.press("label:Toggle memory");
   await app.waitFor("label:个人记忆");
   await app.press("label:个人记忆");
   await app.waitFor("text:home observation 1");
   expect(app.shows("label:项目记忆")).toBe(false);
+  await app.press("label:Toggle memory");
+  expect(app.shows("label:个人记忆")).toBe(false);
+  expect(app.shows("text:home observation 1")).toBe(false);
+  expect(app.shows("text:Reads 1")).toBe(true);
 });
 
 test("a late reply from another project never replaces this project's memory", async () => {

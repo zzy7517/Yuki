@@ -684,7 +684,7 @@ test("each is said in the person's words, with the names the lists have", () => 
     "The project's chats share one Leader. Change it in the project's settings.",
   );
   expect(leaderRefusalText(refused("global_leader_chat"), names)).toBe(
-    "Change or unset the Leader in this chat's settings first.",
+    "Change the Leader in Settings first.",
   );
   // Asked of a chat before its facts arrived, or of a project's chat: not the host's sentence.
   expect(leaderRefusalText(refused("not_a_free_chat"), names)).toBe(

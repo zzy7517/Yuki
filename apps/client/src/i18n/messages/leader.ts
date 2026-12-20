@@ -275,24 +275,23 @@ export const leaderMessages = {
     "Ask about progress across projects or what needs your attention.",
     "可以问我各个项目的进度，或有哪些事需要你决定。",
   ],
-  globalLeaderAgent: [
-    "{{name}} is the Leader and coordinates work across projects.",
-    "{{name}} 是 Leader，负责协调各项目的工作。",
+  leaderBtw: ["BTW", "BTW"],
+  btwUnavailable: ["This session doesn’t support BTW", "当前会话不支持 BTW"],
+  btwQuestion: ["Ask separately", "临时提问"],
+  btwEmpty: ["Only recent BTW replies carry over", "追问仅参考最近的 BTW 对话"],
+  leaderFilesEmpty: [
+    "Open a project chat with a working directory first",
+    "请先打开有工作目录的项目聊天",
   ],
   globalLeaderEntry: ["Leader chat", "Leader 会话"],
-  globalLeaderIs: [
-    "“{{name}}” is the Leader chat for coordinating projects.",
-    "Leader 通过「{{name}}」协调各项目的工作。",
-  ],
   globalLeaderSet: ["Use this chat for Leader", "设为 Leader 会话"],
-  globalLeaderUnset: ["Unset Leader chat", "取消 Leader 会话"],
   globalLeaderFailed: [
     "Could not change the Leader chat",
     "未能更改 Leader 会话",
   ],
   globalLeaderChatRefused: [
-    "Change or unset the Leader in this chat's settings first.",
-    "先在设置里更换或取消 Leader。",
+    "Change the Leader in Settings first.",
+    "请先在设置里更换 Leader。",
   ],
   notAFreeChat: [
     "Choose a free chat with one agent for the Leader.",

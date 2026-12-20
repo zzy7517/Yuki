@@ -96,12 +96,19 @@ function Fixture(props: { mode: string }) {
     },
   });
   const noop = () => {};
-  const tab = signal<PanelTab>("Context");
+  const tab = signal<PanelTab>("Tasks");
   const model = signal("");
   return (
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
         <Label>{done() ? "Released" : "Reads " + reads()}</Label>
+        <Button
+          label="Toggle memory"
+          onPress={() => {
+            memory.enabled = !memory.enabled;
+            publish();
+          }}
+        />
         <Button label="Switch project" onPress={() => id.set("beta")} />
         <Button
           label="Switch service"

@@ -270,7 +270,7 @@ occupied:   () => { projectId: string; agentId: string; conversationId: string; 
 | `project_archived`         | 往已归档项目里发第一条消息、建主聊天                               | `projectId`                                                        | 「项目已归档」→ 去项目页恢复                           |
 | `leader_is_project_wide`   | 老客户端对项目聊天 `setSteward`                                    | —                                                                  | 升级提示                                               |
 | `global_leader_required`   | 首页无法自动选择智能体                                             | —                                                                  | 选择或创建全局 Leader                                  |
-| `global_leader_chat`       | 归档 Leader 会话、用 `setSteward` 替换或删除其智能体               | `conversationId`                                                   | 「先在设置里更换或取消 Leader」                        |
+| `global_leader_chat`       | 归档 Leader 会话、用 `setSteward` 替换或删除其智能体               | `conversationId`                                                   | 「请先在设置里更换 Leader」                            |
 | `not_a_free_chat`          | `setGlobalLeader` 指向的不是「有一位智能体的自由聊天」             | `conversationId`                                                   | 「请选一条自由聊天」                                   |
 | `agent_in_use`             | 删除的智能体仍与设置、聊天、会话或任务关联                         | 无                                                                 | 「智能体仍在使用中，设置和历史记录已保留。」           |
 | `agent_is_leader`          | 删除的智能体还是某些项目的 Leader                                  | `projects`（逗号分隔）                                             | 「先给这些项目改派 Leader」                            |
@@ -608,7 +608,8 @@ These are counts. An open task is not one that needs the person: the inbox's row
   已选收件人失效时保留选择，等用户明确移除。只要一位收件人在别处忙，就暂停整条消息的发送，并在有权查看时提供「打开话题」。
   手输的名字按最长完整匹配解析。管理已有目标的 `/goal` 命令只使用唯一目标的会话。没有对应会话时，输入框保留命令并提示重新选择。
   草稿和附件在失败时都保留。
-- **全局 Leader 会话** 是聊天首页，固定在聊天列表顶部，命令面板可以直达。手机首次进入首页后，可返回查看列表。
+- **全局 Leader 会话** 是聊天首页，固定在聊天列表顶部，命令面板可以直达。手机首次进入首页后，可返回查看列表。其他自由聊天仍可设为入口。当前入口不提供取消操作，更换配置保留聊天历史。
+- 支持首页的主机在[全局 Leader 面板](../apps/client/src/pages/chat/conversation-panel.tsx)默认显示[本会话发起的任务](../apps/client/src/pages/chat/leader-tasks.tsx)。主机将草稿提出者写入 `createdBy`，将来源写入 `originConversationId`，看板与归档列表都提供这两个字段。只列智能体提出的任务，按来源会话匹配，换执行者或 Leader 不改变归属。旧看板缺来源字段时使用当前讨论会话 `conversationId`，改绑后可能与原始来源不同。另两个页签打开[文件](workspace/README.md)和 [BTW](subsystems/sessions.md)。待答问题与审批留在页签下方。
   指向具体聊天、项目或任务的链接优先。若用户在创建期间打开了其他页面，创建完成后保持当前页面。
   连接不支持 `conversations.ensureGlobalLeader` 的旧主机时，保留原有自由聊天入口和默认选中行为。
 - **请求**（`pages/chat/agent-request.tsx`）：时间线里两种行画成可展开的小卡；项目设置的「协作」一节列出这个项目发出和收到的请求

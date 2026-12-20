@@ -59,6 +59,21 @@ test("the tablet's drawer shows the same panel, and its close button puts it awa
   await app.waitUntil(() => !app.shows(question));
 });
 
+test("the global Leader keeps questions and approvals actionable below all tabs", async () => {
+  const app = await openAt("leader");
+  await app.waitFor("id:leader-tasks");
+  await app.waitFor(question);
+  await app.press("label:Files");
+  await app.press("id:panel-waiting >> label:Postgres");
+  await app.waitFor(
+    'text:Answered q1 {"kind":"selection","selections":["Postgres"]}',
+  );
+  await app.press("label:BTW");
+  await app.press("id:panel-waiting >> label:Create");
+  await app.waitFor("text:Decided op-pending approve");
+  expect(app.shows("id:panel-waiting")).toBe(false);
+});
+
 test("a waiting question is answered in the panel, from its options, and goes", async () => {
   const app = await openAt("single");
   await app.waitFor(question);

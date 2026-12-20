@@ -170,6 +170,8 @@ export interface BoardTaskView {
    */
   assigneeAgentId: string | null;
   modelOverride?: string;
+  /** Original proposal chat, unchanged by relinking. Older boards only send conversationId. */
+  originConversationId?: string | null;
   /** The conversation it is discussed in, if linked. */
   conversationId: string | null;
   /**

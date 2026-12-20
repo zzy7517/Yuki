@@ -261,6 +261,7 @@ const viewOf = (task: TaskRecord, graph: TaskGraph): BoardTaskView => ({
   assigneeAgentId: task.assigneeAgentId,
   ...(task.modelOverride ? { modelOverride: task.modelOverride } : {}),
   conversationId: task.conversationId,
+  originConversationId: task.originConversationId,
   // Said here too (Yuki's own), so a page can pick a project's tasks out of the list without
   // opening each one.
   projectId: task.projectId,

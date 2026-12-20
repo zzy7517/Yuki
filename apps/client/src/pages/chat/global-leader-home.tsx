@@ -153,34 +153,29 @@ export function GlobalLeaderHome(props: {
   );
 }
 
-/**
- * A free chat as the global Leader's door: the one chat whose agent coordinates across
- * projects. Set and unset from here; which chat is the door is said while another one is.
- */
-export function GlobalLeaderSetting(props: {
+/** Only another free chat may offer to become the global entry. */
+export function canSetLeader(
+  host: ReturnType<typeof useHost>,
+  info?: ConversationInfo,
+) {
+  return (
+    !!info &&
+    !info.archived &&
+    host.can("conversations.setGlobalLeader") &&
+    host.section<GlobalLeaderView | null>("conversations", "globalLeader")
+      ?.conversationId !== info.id
+  );
+}
+
+export function SetLeaderButton(props: {
   info?: ConversationInfo;
   phone?: boolean;
 }) {
   const host = useHost();
-  const c = colors();
   const busy = signal(false);
-  const leader = () =>
-    host.section<GlobalLeaderView | null>("conversations", "globalLeader");
-  const mine = () => !!leader() && leader()?.conversationId === props.info?.id;
-  const home = () => host.can("conversations.ensureGlobalLeader");
-  const description = () => {
-    const current = leader();
-    if (!current) return uiText("globalLeaderEntry");
-    const agent = host.agent(current.agentId)?.name ?? uiText("agent");
-    return home()
-      ? uiText("globalLeaderAgent", { name: agent })
-      : uiText("globalLeaderIs", {
-          name: host.conversation(current.conversationId)?.name ?? agent,
-        });
-  };
-  const can = () => host.can("conversations.setGlobalLeader");
-  function set(conversationId: string | null) {
-    if (busy() || !can()) return;
+  function set() {
+    const conversationId = props.info?.id;
+    if (!conversationId || busy() || !canSetLeader(host, props.info)) return;
     busy.set(true);
     void host
       .call("conversations", "setGlobalLeader", { conversationId })
@@ -195,31 +190,20 @@ export function GlobalLeaderSetting(props: {
   }
   return (
     <View
-      testID="global-leader-row"
       style={{
         paddingHorizontal: props.phone ? space[16] : space[12],
         paddingVertical: space[8],
-        gap: space[8],
-        borderBottomWidth: 1,
-        borderColor: c().border,
       }}
     >
-      <Label variant="caption" tone="muted">
-        {description()}
-      </Label>
-      <If when={can() && !props.info?.archived}>
-        <View>
-          <Button
-            label={uiText(mine() ? "globalLeaderUnset" : "globalLeaderSet")}
-            tone="ghost"
-            labelTone="muted"
-            size={props.phone ? control.touch : control.sm}
-            busy={busy()}
-            disabled={!mine() && !host.conversation(props.info?.id)}
-            onPress={() => set(mine() ? null : (props.info?.id ?? null))}
-          />
-        </View>
-      </If>
+      <Button
+        label={uiText("globalLeaderSet")}
+        tone="ghost"
+        labelTone="muted"
+        size={props.phone ? control.touch : control.sm}
+        busy={busy()}
+        disabled={!host.conversation(props.info?.id)}
+        onPress={set}
+      />
     </View>
   );
 }
