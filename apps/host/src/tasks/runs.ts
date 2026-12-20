@@ -292,6 +292,16 @@ export class TaskRunStore {
     );
   }
 
+  /** The same run may be reattached after a restart. Claim its one follow-up before sending. */
+  claimNudge(id: string): boolean {
+    return (
+      this.#store.run(
+        "UPDATE task_run SET nudged = 1 WHERE id = ? AND status = 'running' AND nudged = 0 AND reported = 0 AND asked = 0",
+        id,
+      ).changes > 0
+    );
+  }
+
   /** starting -> running. */
   running(id: string): boolean {
     return (

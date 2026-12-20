@@ -42,6 +42,7 @@ import {
   focusRing,
   grow,
   Label,
+  Markdown,
   row,
 } from "../../components";
 import { AgentFace } from "../../components/agent-face";
@@ -709,7 +710,9 @@ function ProcessFlow(props: {
               <If when={showHeader()}>
                 {props.renderResumedHeader(headerStamp())}
               </If>
-              {props.segment(segment)}
+              <If when={segment().note} else={props.segment(segment)}>
+                {(text) => <Markdown value={text()} dense />}
+              </If>
             </View>
           );
         }}
@@ -961,7 +964,13 @@ export function Message(props: {
   const progressNotes = () => props.progress ?? [];
   /** An insert or progress note ends the process underway. Its words sit between the two in seq order. */
   const pieces = () =>
-    runFlowPieces(processSteps(), inserts(), progressNotes(), active());
+    runFlowPieces(
+      processSteps(),
+      inserts(),
+      progressNotes(),
+      active(),
+      !!item().data.taskRunId && host.agent(item().agentId)?.runtime === "pi",
+    );
   const lastSegmentId = () => {
     const list = pieces();
     for (let index = list.length - 1; index >= 0; index--) {
@@ -1103,6 +1112,7 @@ export function Message(props: {
   const failure = () => {
     if (props.sameFailureAsNext) return uiText("replySameFailure");
     const code = String(item().data.code ?? "");
+    if (code === "pi_no_answer") return uiText("piNoAnswer");
     const reason = failureReasons[code] ?? "replyFailed";
     // The host's own words say why; after a restart they only repeat it.
     const detail =

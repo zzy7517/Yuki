@@ -1040,6 +1040,9 @@ export class TaskRunner implements TaskRuns {
     );
     if (done !== undefined) {
       this.#deps.board.runEvent(run.taskId, {
+        ...(done.errorCode === "pi_no_answer"
+          ? { data: { code: done.errorCode } }
+          : {}),
         kind: `run_${ended.status}` as
           | "run_completed"
           | "run_failed"

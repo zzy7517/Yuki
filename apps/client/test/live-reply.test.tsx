@@ -487,3 +487,20 @@ for (const width of [1440, 1024, 390]) {
     );
   });
 }
+
+for (const width of [1440, 390]) {
+  test(`Pi task progress stays visible when the tool panel closes (${width})`, async () => {
+    const app = await open("./fixtures/live-reply.tsx", {
+      width,
+      height: 1150,
+      urlScheme: "eta://fixture/pi-task",
+    });
+    expect(app.shows(note)).toBe(true);
+    expect(app.shows("label:Note")).toBe(false);
+    expect(app.count("label:Stop")).toBe(1);
+    await app.press("id:process-window >> label:Thinking process");
+    expect(app.shows(note)).toBe(true);
+    expect(app.shows(answer)).toBe(true);
+    expect(app.enabled("Stop")).toBe(true);
+  });
+}

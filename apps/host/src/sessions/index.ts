@@ -1248,7 +1248,9 @@ export class Live {
     const turn: Turn = { id: newId(), fold, rows: [], done, settle, taskRunId };
     this.#turn = turn;
     // The briefing waits in the fold: it is written only once the runtime has taken it.
-    fold.user(text);
+    // A host request for a missing answer is not a user interjection.
+    if (origin?.kind !== "automation" || origin.source !== "task-final-answer")
+      fold.user(text);
     this.#onChange(this);
     let taken: ControlOutcome;
     try {
