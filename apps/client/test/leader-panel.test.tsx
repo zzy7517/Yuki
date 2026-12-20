@@ -1,9 +1,15 @@
 import { expect, open, test } from "nsh/test";
+import { avatar, icon, space } from "../src/components/tokens";
 
-const show = (mode = "", width = 1440) =>
+const show = (
+  mode = "",
+  width = 1440,
+  colorScheme: "light" | "dark" = "light",
+) =>
   open("./fixtures/leader-workspace.tsx", {
     platform: "web",
     width,
+    colorScheme,
     height: 900,
     locale: "en-US",
     urlScheme:
@@ -41,6 +47,75 @@ test("global tasks use proposal origin across projects and workers, update and o
   await app.waitFor("id:leader-tasks");
   expect(app.texts().join(" ")).toContain("main draft");
 });
+const mark = (id: string, runtime: string) =>
+  tasks + `id:leader-task-runtime-${id}-${runtime}`;
+
+test("the global Leader shows each executor, elapsed time and reassignment in the same row", async () => {
+  const app = await show("leader-sync");
+  await app.waitFor(tasks + "text:Prepare release notes");
+  expect(app.shows(mark("deploy", "claude"))).toBe(true);
+  expect(app.shows(mark("finished", "codex"))).toBe(true);
+  expect(app.shows(mark("schema", "grok"))).toBe(true);
+  expect(app.shows(tasks + "text:Claude Code")).toBe(false);
+  const release =
+    tasks +
+    "label:Prepare release notes · In progress · #487 · site · Claude Code · 6 min";
+  expect(app.accessibility(release)?.role).toBe("button");
+  expect(app.shows(release + " >> text:6 min")).toBe(true);
+  expect(app.shows(tasks + "text:2 h")).toBe(true);
+  expect(app.shows(tasks + "text:4d")).toBe(true);
+  await app.press(tasks + "label:Archived 1");
+  await app.waitFor(tasks + "text:Past release");
+  expect(app.shows(mark("old", "claude"))).toBe(true);
+  expect(app.shows(tasks + "text:7d")).toBe(true);
+
+  await app.press("label:Reassign release");
+  await app.waitFor(mark("deploy", "cursor"));
+  expect(app.shows(mark("deploy", "claude"))).toBe(false);
+  expect(app.shows(release)).toBe(false);
+  await app.press(
+    tasks +
+      "label:Prepare release notes · In progress · #487 · site · Cursor CLI · Just now",
+  );
+  await app.waitFor("text:Prepare the release");
+});
+
+test("unknown executors and unsupported runtimes leave no gap after the status", async () => {
+  const app = await show("leader-sync");
+  await app.waitFor(tasks + "text:Check the build");
+  const marked = app.layout(tasks + "text:Prepare release notes")!;
+  for (const title of ["Check the build", "Check the logs"]) {
+    const plain = app.layout(tasks + "text:" + title)!;
+    expect(marked.x - plain.x).toBe(avatar.sm + space[4]);
+  }
+});
+
+for (const scheme of ["light", "dark"] as const) {
+  test(`a narrow Leader panel keeps the mark, long title, status and time apart (${scheme})`, async () => {
+    const app = await show("leader-sync", 1440, scheme);
+    const title =
+      "Verify the release on every supported platform before publishing the new version";
+    await app.waitFor(tasks + "text:" + title);
+    await app.drag("label:Resize panel", { x: 100 });
+    const row =
+      tasks +
+      `label:${title} · In progress · #477 · site · Cursor CLI · 53 min`;
+    const logo = app.layout(mark("long", "cursor"))!;
+    const text = app.layout(tasks + "text:" + title)!;
+    expect(logo.clipped).toBe(false);
+    expect(logo.x).toBeGreaterThanOrEqual(
+      app.layout(row)!.x + space[16] + icon.sm,
+    );
+    expect(logo.width).toBe(avatar.sm);
+    expect(text.x).toBeGreaterThanOrEqual(logo.x + logo.width);
+    for (const label of ["In progress", "53 min"]) {
+      const trailing = app.layout(row + " >> text:" + label)!;
+      expect(trailing.clipped).toBe(false);
+      expect(text.x + text.width).toBeLessThanOrEqual(trailing.x);
+    }
+  });
+}
+
 test("BTW keeps two turns and its own draft across tabs without sending a chat message", async () => {
   const app = await show();
   await app.waitFor("label:BTW");
