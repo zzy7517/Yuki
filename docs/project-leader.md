@@ -24,7 +24,7 @@
 
 主机支持 `conversations.openProjectChat` 时按 [ADR-0005](adr/0005-project-agent-chats.md) 实现。下文关于创建话题、点名路由、分叉和聊天独立选目录的规则只适用于旧版或历史记录。
 
-- 客户端通过项目的主聊天入口打开当前 Leader 的单聊。没有记录时，[ProjectMainChat](../apps/client/src/pages/chat/project-main.tsx) 默认选中 Leader。主机同时提供 `conversations.switchProjectAgent` 和 `conversations.sendProjectMain` 时，输入框沿用项目单聊的 [StewardMenu](../apps/client/src/pages/chat/members.tsx)。可以选择项目所在机器的智能体或运行方式，也可以选回 Leader。选择随草稿保存在客户端，问候同步更新，打开页面和换人都不创建聊天。
+- 客户端通过项目的主聊天入口打开当前 Leader 的单聊。没有记录时，[ProjectMainChat](../apps/client/src/pages/chat/project-main.tsx) 默认选中 Leader。主机同时提供 `conversations.switchProjectAgent` 和 `conversations.sendProjectMain` 时，输入框沿用项目单聊的 [StewardMenu](../apps/client/src/pages/chat/members.tsx)。可以选择项目所在机器的智能体或运行方式，也可以选回 Leader。选择随草稿保存在客户端，问候同步更新，打开页面和换人都不创建聊天。侧栏的项目行显示回复这条主聊天的执行者（[chat-list.tsx](../apps/client/src/navigation/chat-list.tsx) 的 `answering`），和这里的输入框一致，见 [leader-row-sync](../apps/client/test/leader-row-sync.test.tsx)。
 - 默认、切回 Leader 或连接旧主机时，首发仍用 `conversations.send({projectId, main: true, ...})`。改选后用 [`conversations.sendProjectMain`](../packages/client-contracts/src/product.ts)，另传 `expectedLeaderId` 指定项目入口、`expectedAgentId` 指定回复者和 `clientId` 标识这条消息。[主机](../apps/host/src/conversations/store.ts) 将主聊天和首条消息一起写入，直接使用回复者的配置和独立上下文，保留其原有单聊。项目 Leader 和权限不变。
 - 另一端已创建主聊天时，[Engine.send](../apps/host/src/conversations/engine.ts) 只在入口和回复者一致时接受新消息，不替另一端切换。目标失效或发生冲突时保留失败消息。[发件箱](../apps/client/src/pages/chat/composer-draft.ts) 重试沿用原消息 ID 和目标，即使草稿已转给真实聊天也会核对回复者。验证见 [客户端](../apps/client/test/leader-workspace.test.tsx) 和 [主机](../apps/host/test/project-leader.test.ts)。
 - 选择 Worker 时调用 `conversations.openProjectChat({projectId, agentId})`，返回 `{conversation}`。同一个项目与智能体只对应一个聊天 ID。归档后再打开可恢复。

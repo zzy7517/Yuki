@@ -46,6 +46,14 @@ const primary = "m-local";
 const address = UrlScheme.url() ?? "";
 const panel = address.includes("leader-panel");
 const direct = address.includes("direct-project");
+/**
+ * "leader-sync": two launch configurations on the SSH host "dev", and the projects "api" and
+ * "bare" on that host following the home Leader (the Codex one), as a project on another machine
+ * does. "web" is there too, its main chat answered by the Grok configuration (`mainWebInfo`).
+ */
+const leaderSync = address.includes("leader-sync");
+const codexLead = "codex-lead";
+const grokLead = "grok-lead";
 
 const agent = (
   id: string,
@@ -91,6 +99,23 @@ const agents: AgentView[] = [
     : []),
   // Another machine: it cannot be named in a chat of a project on this computer.
   agent("zed", "Zed", { machineId: "m-lab" }),
+  ...(leaderSync
+    ? [
+        agent(codexLead, "codex · gpt-6.3-astra · high", {
+          runtimeOnly: true,
+          model: "codex:gpt-6.3-astra",
+          thinkingLevel: "high",
+          machineId: "m-dev",
+        }),
+        agent(grokLead, "grok · grok-4.7 · high", {
+          runtime: "grok",
+          runtimeOnly: true,
+          model: "grok:grok-4.7",
+          thinkingLevel: "high",
+          machineId: "m-dev",
+        }),
+      ]
+    : []),
 ];
 if (address.includes("no-custom"))
   agents.splice(0, agents.length, ...agents.filter((one) => one.runtimeOnly));
@@ -139,6 +164,9 @@ const answerRuntimes = (args: Record<string, unknown>) => ({
 const machines = [
   { id: primary, kind: "primary", name: "This computer", status: "online" },
   { id: "m-lab", kind: "ssh", name: "lab", status: "online" },
+  ...(leaderSync
+    ? [{ id: "m-dev", kind: "ssh", name: "dev", status: "online" }]
+    : []),
 ] as unknown as MachineView[];
 
 const directory = (id: string, path: string) => ({
@@ -171,6 +199,16 @@ const project = (
   createdAt: 0,
   updatedAt: 0,
   ...extra,
+});
+
+/** A project on the SSH host "dev", working in one folder there and following the home Leader. */
+const onDev = (id: string): Partial<ProjectView> => ({
+  machineId: "m-dev",
+  leaderAgentId: codexLead,
+  followsHome: true,
+  directories: [
+    { ...directory("dir-" + id, `/workspace/${id}`), machineId: "m-dev" },
+  ],
 });
 
 /** What a project's chat lets a page do, and what a free chat does. */
@@ -356,6 +394,23 @@ const goneInfo = info(
   {
     isMain: true,
     archived: true,
+  },
+);
+/**
+ * Under "leader-sync": the main chat of "web" is answered by the Grok configuration while the
+ * project follows the Codex Leader, as a main chat is once another executor was picked for it.
+ */
+const mainWebInfo = info(
+  "main-web",
+  "web",
+  "web main",
+  projectAbilities,
+  "project",
+  {
+    isMain: true,
+    stewardId: grokLead,
+    leaderId: grokLead,
+    directAgentId: grokLead,
   },
 );
 const mainMembers = direct
@@ -632,20 +687,38 @@ function Fixture(props: { skin: PaletteId }) {
       ? [home]
       : [
           project("site", { mainConversationId: "main-site" }),
+          ...(leaderSync
+            ? [
+                project("web", {
+                  ...onDev("web"),
+                  mainConversationId: "main-web",
+                }),
+              ]
+            : []),
           project(
             "api",
-            direct
-              ? {
-                  directories: [
-                    directory("dir-api", "/workspace/api"),
-                    { ...directory("dir-sdk", "/workspace/sdk"), position: 1 },
-                  ],
-                }
-              : {},
+            leaderSync
+              ? onDev("api")
+              : direct
+                ? {
+                    directories: [
+                      directory("dir-api", "/workspace/api"),
+                      {
+                        ...directory("dir-sdk", "/workspace/sdk"),
+                        position: 1,
+                      },
+                    ],
+                  }
+                : {},
           ),
-          project("bare", {
-            leaderAgentId: address.includes("two-empty") ? "ada" : null,
-          }),
+          project(
+            "bare",
+            leaderSync
+              ? onDev("bare")
+              : {
+                  leaderAgentId: address.includes("two-empty") ? "ada" : null,
+                },
+          ),
           project("loose", {
             directories: [],
             path: "",
@@ -688,6 +761,9 @@ function Fixture(props: { skin: PaletteId }) {
             directoryIds: ["dir-site"],
           }),
           summary(topicInfo, topicMembers),
+          ...(leaderSync
+            ? [summary(mainWebInfo, [member(grokLead)], old)]
+            : []),
           summary(
             freeInfo,
             freeMembers,
@@ -723,7 +799,24 @@ function Fixture(props: { skin: PaletteId }) {
             message("saved-free", 2, "agent", "ada", "Saved reply."),
           ]),
         }
-      : {},
+      : leaderSync
+        ? {
+            "main-web": sections(
+              mainWebInfo,
+              [member(grokLead)],
+              [
+                message("main-web", 1, "user", null, "Who answers here?"),
+                message(
+                  "main-web",
+                  2,
+                  "agent",
+                  grokLead,
+                  "For this chat, I do.",
+                ),
+              ],
+            ),
+          }
+        : {},
   );
   const globalLeader = signal<{
     conversationId: string;
@@ -898,6 +991,35 @@ function Fixture(props: { skin: PaletteId }) {
     sync();
     return summary(of, members);
   }
+  /**
+   * A project's main chat answered by its new Leader from a change on, as the host hands it over
+   * (`keepMain` in `apps/host/src/product.ts`), whoever answered it before.
+   */
+  const handedTo = (id: string | null | undefined, agentId: string) => {
+    const current = id ? (made()[id] ?? pages[id]) : undefined;
+    if (!id || !current || current.info.archived) return;
+    const info = {
+      ...current.info,
+      stewardId: agentId,
+      leaderId: agentId,
+      directAgentId: agentId,
+    };
+    const members = [member(agentId)];
+    chats.update((all) =>
+      all.map((chat) =>
+        chat.id === id
+          ? {
+              ...chat,
+              stewardId: agentId,
+              leaderId: agentId,
+              directAgentId: agentId,
+              participants: members,
+            }
+          : chat,
+      ),
+    );
+    made.update((all) => ({ ...all, [id]: { ...current, info, members } }));
+  };
   host.call = async <T,>(
     target: string,
     action: string,
@@ -989,6 +1111,8 @@ function Fixture(props: { skin: PaletteId }) {
       projects.update((all) =>
         all.map((one) => (one === project ? next : one)),
       );
+      if (next.leaderAgentId !== project.leaderAgentId)
+        handedTo(next.mainConversationId, next.leaderAgentId);
       sync();
       return { project: next } as T;
     }
@@ -1187,7 +1311,10 @@ function Fixture(props: { skin: PaletteId }) {
         String(args.projectId) + " main",
         true,
         undefined,
-        action === "sendProjectMain" ? String(args.expectedAgentId) : "ada",
+        action === "sendProjectMain"
+          ? String(args.expectedAgentId)
+          : (projects().find((one) => one.id === args.projectId)
+              ?.leaderAgentId ?? "ada"),
       );
       return {
         message: { id: args.clientId, conversationId: "new-main", data: {} },
