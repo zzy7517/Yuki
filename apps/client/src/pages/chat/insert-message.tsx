@@ -142,7 +142,25 @@ function taskSteerHistory(messages: MessageView[]) {
   return { maxJoinedSeqByReply, explicitSteersByReply };
 }
 
-export function indexInserts(messages: MessageView[]) {
+/** Only a reserved reply predates the actual start. A later failure row
+ * for the same run keeps its own time. Older tasks may have no start event. */
+export function taskReplyStart(
+  reply: MessageView,
+  starts?: ReadonlyMap<string, number>,
+): number | undefined {
+  const runId = reply.data.taskRunId;
+  if (!starts || typeof runId !== "string" || !isTaskRunReply(reply))
+    return undefined;
+  const started = starts.get(runId);
+  return started !== undefined && started >= reply.createdAt
+    ? started
+    : undefined;
+}
+
+export function indexInserts(
+  messages: MessageView[],
+  taskRunStarts?: ReadonlyMap<string, number>,
+) {
   const byId = new Map(messages.map((message) => [message.id, message]));
   const proposalByOpId = new Map<string, string>();
   const taskReplyByRunId = new Map<string, MessageView>();
@@ -477,6 +495,10 @@ export function indexInserts(messages: MessageView[]) {
         continue;
       }
       for (const reply of chosen.values()) {
+        // A jump to a task insert must land on the row drawing it, even when
+        // the original prompt is several records above that reply.
+        if (chosen.size === 1 && isTaskRunReply(reply))
+          foldedTo.set(insert.id, reply.id);
         const bucket = processInserts.get(reply.id) ?? [];
         bucket.push(insert);
         processInserts.set(reply.id, bucket);
@@ -500,6 +522,21 @@ export function indexInserts(messages: MessageView[]) {
       const ids = recipients.get(anchorId) ?? [];
       if (!ids.includes(message.agentId)) ids.push(message.agentId);
       recipients.set(anchorId, ids);
+    }
+  }
+  // Only the display rows move. Keep seq order for routing, history and read cursors.
+  // The host reserves a reply at run_queued, then reuses it at run_started.
+  if (taskRunStarts?.size) {
+    for (let i = 1; i < rows.length; i++) {
+      const record = rows[i];
+      const reply = rows[i - 1];
+      if (record.data.delivery !== "record" || !isTaskCommentOnly(record))
+        continue;
+      const started = taskReplyStart(reply, taskRunStarts);
+      if (started !== undefined && record.createdAt < started) {
+        rows[i - 1] = record;
+        rows[i] = reply;
+      }
     }
   }
   return {

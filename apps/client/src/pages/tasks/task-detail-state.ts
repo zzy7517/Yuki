@@ -4,9 +4,10 @@ import type {
   BoardTaskDetail,
   BoardTaskStatus,
   BoardTaskView,
+  TaskActivityView,
 } from "@eta/client-contracts";
 import type { Layout } from "../../components";
-import { effect, signal } from "nsh";
+import { computed, effect, signal } from "nsh";
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
@@ -19,6 +20,19 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
   const target = () => `tasks.${props.id}`;
   follow(target);
   const task = () => host.section<BoardTaskDetail>(target(), "task");
+
+  // A run can wait for dependencies long after its reply was reserved.
+  const activity = computed(() =>
+    host.section<TaskActivityView[]>(target(), "activity"),
+  );
+  const runStarts = computed(() => {
+    const starts = new Map<string, number>();
+    for (const event of activity() ?? []) {
+      if (event.kind === "run_started" && event.runId)
+        starts.set(event.runId, event.createdAt);
+    }
+    return starts;
+  });
 
   const load = useLoadState({
     targets: () => [target()],
@@ -125,6 +139,7 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
   }
   return {
     task,
+    runStarts,
     load,
     gone,
     retryStatus,

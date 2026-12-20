@@ -802,6 +802,7 @@ function TurnSegment(props: {
 
 export function Message(props: {
   item: MessageView;
+  taskStartedAt?: number;
   onOpenFile?: OpenReference;
   additions: MessageView[];
   /** Inserts that cut this reply, in the order they were sent. Drawn between its processes. */
@@ -1038,7 +1039,8 @@ export function Message(props: {
   const agentPlugins = [...shown, replyFiles(() => props.onOpenFile)];
   const pluginsFor: MessagePlugins = (message) =>
     message.author === "agent" ? agentPlugins : shown;
-  const stamp = () => messageTime(item().createdAt, props.phone);
+  const stamp = () =>
+    messageTime(props.taskStartedAt ?? item().createdAt, props.phone);
   // While it works, everything is in the window and nothing outside it.
   const widgets = () =>
     (active() ? [] : steps()).flatMap((step) => {
