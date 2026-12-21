@@ -13,7 +13,6 @@
     "./composer-menu": "./src/composer-menu.ts",
     "./composer-paste": "./src/composer-paste.ts",
     "./composer-target": "./src/composer-target.ts",
-    "./connect-link": "./src/connect-link.ts",
     "./host-launcher": "./src/host-launcher.ts",
     "./plugin-fields": "./src/plugin-fields.ts",
     "./routing": "./src/routing.ts",

@@ -1,6 +1,6 @@
 import type { Layout } from "./src/components";
 import type { HostAddress } from "./src/services/host";
-import { parseConnectLink } from "@yuki/client-contracts/connect-link";
+import { parsePairingOffer } from "@yuki/relay-contract";
 import {
   appInfo,
   cleanup,
@@ -73,12 +73,8 @@ import {
   AttachmentFiles,
   createAttachmentFiles,
 } from "./src/services/attachment-files";
-import {
-  addressFrom,
-  createHost,
-  defaultAddress,
-  Host,
-} from "./src/services/host";
+import { createHost, defaultAddress, Host } from "./src/services/host";
+import { createRelayProfileFromOffer } from "./src/services/relay-transport";
 import { createPictureMode, PictureModes } from "./src/services/picture-mode";
 import {
   createNotificationPreferences,
@@ -92,19 +88,6 @@ const connectKey = "yuki.host";
 
 /** How long after the host said hello the app looks for an update once: past its own start. */
 const updateLookMs = 60_000;
-
-function pairingAddress(
-  url: string | null | undefined,
-): HostAddress | undefined {
-  try {
-    const link = url ? parseConnectLink(url) : undefined;
-    return link
-      ? { origin: addressFrom(link.address), token: link.token || undefined }
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 function App() {
   const host = createHost();
@@ -136,9 +119,11 @@ function App() {
       : windowSize().width < 1200
         ? "tablet"
         : "desktop";
-  const openedWith =
-    platform.os === "web" ? undefined : pairingAddress(UrlScheme.url());
-  const forcedConnect = signal(Boolean(openedWith));
+  const openedOffer =
+    platform.os === "web"
+      ? undefined
+      : parsePairingOffer(UrlScheme.url() ?? "");
+  const forcedConnect = signal(Boolean(openedOffer));
   requestedTemplate.set(takeTemplateFromPage());
   const userConnecting = signal(false);
   const openingWeb = signal(false);
@@ -157,7 +142,12 @@ function App() {
   // The workspace's skeleton, once it appeared, stays its least time before the workspace.
   const workspaceSettled = settled(() => !loadingWebWorkspace());
   const startingLocal = signal(false);
-  const offeredAddress = signal<HostAddress | undefined>(openedWith);
+  const offeredAddress = signal<HostAddress | undefined>(undefined);
+  if (openedOffer) {
+    void createRelayProfileFromOffer(openedOffer)
+      .then((address) => offeredAddress.set(address))
+      .catch(() => {});
+  }
   const applicationVersion = appInfo().version ?? undefined;
   cleanup(() => host.start(null));
   if (initial) host.start(initial);
@@ -246,10 +236,12 @@ function App() {
           requestedTemplate.set(template);
           return;
         }
-        const address = pairingAddress(url);
-        if (!address) return;
-        offeredAddress.set(address);
+        const offer = parsePairingOffer(url);
+        if (!offer) return;
         forcedConnect.set(true);
+        void createRelayProfileFromOffer(offer)
+          .then((address) => offeredAddress.set(address))
+          .catch(() => {});
       }),
     );
   // One look for an update, a minute after the host said hello, each run of the app: when there

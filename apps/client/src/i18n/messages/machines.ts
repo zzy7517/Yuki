@@ -281,8 +281,12 @@ export const machinesMessages = {
     "Force relay route (same-Wi-Fi test)",
     "强制走中转（同 Wi-Fi 验证模式）",
   ],
-  relayCreatePairCode: ["New pairing link", "生成配对码"],
+  relayCreatePairCode: ["New pairing QR", "生成配对二维码"],
   relayCopyPairCode: ["Copy link", "复制链接"],
+  relayScanHint: [
+    "Scan this QR code in the Yuki mobile app on the same Wi-Fi.",
+    "用同一 Wi-Fi 下的 Yuki 手机端扫码即可加密配对。",
+  ],
   relayPairedDevices: ["Paired devices", "已配对设备"],
   relayDeviceConnected: ["Connected now", "当前在线"],
   relayDeviceIdle: ["Paired", "已配对"],

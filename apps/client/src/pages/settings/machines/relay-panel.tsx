@@ -3,15 +3,27 @@ import type {
   RelayPairingCodeView,
   RelayStatusView,
 } from "@yuki/client-contracts";
-import { Clipboard, effect, signal, View } from "nsh";
+import qrcode from "qrcode-generator";
+import { Clipboard, effect, Image, signal, View } from "nsh";
 import { Button, colors, Field, Label, row } from "../../../components";
 import { showToast } from "../../../components/toast";
 import { ToggleSwitch } from "../../../components/toggle-switch";
-import { control, space, weight } from "../../../components/tokens";
+import { control, radius, space, weight } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { follow, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
 import { StatusDot } from "../../../components/status-dot";
+
+/** Rendered QR image dimensions on desktop and mobile. */
+const qrImageSize = 200;
+
+/** Encode a pairing URI as a high-contrast QR code data URL for `<Image>`. */
+export function pairingQrDataUrl(uri: string): string {
+  const qr = qrcode(0, "M");
+  qr.addData(uri);
+  qr.make();
+  return qr.createDataURL(4, 16);
+}
 
 function statusColor(
   status: RelayStatusView["status"] | undefined,
@@ -206,9 +218,32 @@ export function RelayPanel(props: { phone?: boolean }) {
             </View>
             <If when={pairing()}>
               {(code) => (
-                <Label variant="small" tone="muted" lines={2}>
-                  {code().uri}
-                </Label>
+                <View
+                  style={{
+                    alignItems: "center",
+                    gap: space[8],
+                    padding: space[12],
+                    borderWidth: 1,
+                    borderColor: c().border,
+                    borderRadius: radius.md,
+                  }}
+                >
+                  <Image
+                    src={pairingQrDataUrl(code().uri)}
+                    fadeDuration={0}
+                    style={{
+                      width: qrImageSize,
+                      height: qrImageSize,
+                      borderRadius: radius.sm,
+                    }}
+                  />
+                  <Label variant="small" tone="muted">
+                    {uiText("relayScanHint")}
+                  </Label>
+                  <Label variant="small" tone="muted" lines={2}>
+                    {code().uri}
+                  </Label>
+                </View>
               )}
             </If>
           </View>

@@ -971,8 +971,6 @@ interface TailnetPeerView {
 export interface MachineResults {
   rename: { machine: MachineView };
   enroll: { code: string; expiresAt: number; url: string; command: string };
-  /** `link` carries the access token, so it is shown, never logged. */
-  phoneLink: { link: string; url: string };
   approve: { machine: MachineView };
   removePreview: MachineRemovePreview;
   remove: MachineRemoveResult;

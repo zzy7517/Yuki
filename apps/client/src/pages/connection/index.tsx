@@ -1,7 +1,6 @@
 import type { Layout } from "../../components";
 import type { HostAddress } from "../../services/host";
 import type { ConnectionFailure } from "./diagnostics";
-import { parseConnectLink } from "@yuki/client-contracts/connect-link";
 import { parsePairingOffer } from "@yuki/relay-contract";
 import { cleanup, effect, platform, signal, View } from "nsh";
 import { Button, colors, grow, Header, Label, row } from "../../components";
@@ -157,10 +156,9 @@ export function Connection(props: {
       return;
     }
     try {
-      const link = parseConnectLink(draft());
       begin({
-        origin: addressFrom(link?.address ?? draft()),
-        token: (link ? link.token : token().trim()) || undefined,
+        origin: addressFrom(draft()),
+        token: token().trim() || undefined,
       });
     } catch (cause) {
       error.set(problemText(cause));
@@ -201,26 +199,17 @@ export function Connection(props: {
   function code(text: string) {
     scanned.set(false);
     const offer = parsePairingOffer(text);
-    if (offer) {
-      void createRelayProfileFromOffer(offer)
-        .then((profiled) => {
-          draft.set(offer.relay.url);
-          token.set("");
-          begin(profiled);
-        })
-        .catch(() => scanFailure.set("invalid"));
+    if (!offer) {
+      scanFailure.set("invalid");
       return;
     }
-    try {
-      const link = parseConnectLink(text);
-      if (!link) throw new Error("Not a connect code");
-      const origin = addressFrom(link.address);
-      draft.set(origin);
-      token.set(link.token);
-      begin({ origin, token: link.token || undefined });
-    } catch {
-      scanFailure.set("invalid");
-    }
+    void createRelayProfileFromOffer(offer)
+      .then((profiled) => {
+        draft.set(offer.relay.url);
+        token.set("");
+        begin(profiled);
+      })
+      .catch(() => scanFailure.set("invalid"));
   }
 
   function edit(set: (value: string) => void, value: string) {
