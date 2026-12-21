@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 
 // ⌘C / Ctrl+C on text selected in a reply (#385). A headless run selects nothing (it draws no
-// text), so these copies are checked on the real platforms: `nsh test --target macos`, where both
+// text), so these copies are checked on the real platforms: `nsh test --target macos --headless`, where both
 // copied nothing, and `--target linux`. A browser's own copy does not reach the test's clipboard,
 // so the web is left out.
 

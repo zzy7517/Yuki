@@ -248,6 +248,76 @@ function onPath(name) {
   return undefined;
 }
 
+/**
+ * Options of `nsh test` that consume a separate following value when not written `--flag=value`.
+ * Taken from `nsh test --help` in nsh 0.10.1 (`--attach` uses `require_equals = true`).
+ */
+const TEST_VALUE_FLAGS = new Set([
+  "--filter",
+  "--junit",
+  "-j",
+  "--jobs",
+  "--target",
+  "--browser",
+  "--web-host",
+  "--device",
+  "--sign",
+  "--profile",
+  "--display",
+]);
+
+/**
+ * Keep `nsh test --target macos|windows|gpui` off the user's desktop by default (`--headless`),
+ * unless the caller already asked for a visible window (`--foreground`, `--display`, `--attach`)
+ * or `--help`. Linux `--headless` spawns `Xvfb`, so Linux stays untouched unless requested.
+ */
+export function nshArgsFor(argv, platform = process.platform) {
+  if (argv[0] !== "test") {
+    return [...argv];
+  }
+  let end = argv.length;
+  let target = "";
+  for (let i = 1; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--") {
+      end = i;
+      break;
+    }
+    if (
+      arg === "-h" ||
+      arg === "--help" ||
+      arg === "--headless" ||
+      arg === "--foreground" ||
+      arg === "--attach" ||
+      arg?.startsWith("--attach=") ||
+      arg === "--display" ||
+      arg?.startsWith("--display=")
+    ) {
+      return [...argv];
+    }
+    if (arg === "--target") {
+      target = argv[i + 1] ?? "";
+      i += 1;
+      continue;
+    }
+    if (arg?.startsWith("--target=")) {
+      target = arg.slice("--target=".length);
+      continue;
+    }
+    if (arg !== undefined && TEST_VALUE_FLAGS.has(arg)) {
+      i += 1;
+    }
+  }
+  const hostHeadless =
+    target === "macos" ||
+    target === "windows" ||
+    (target === "gpui" && platform !== "linux");
+  if (!hostHeadless) {
+    return [...argv];
+  }
+  return [...argv.slice(0, end), "--headless", ...argv.slice(end)];
+}
+
 /** `--port N` or `--port=N` among the arguments. */
 function portOf(argv) {
   const at = argv.findIndex(
@@ -322,7 +392,7 @@ function run(command, argv) {
 }
 
 async function main() {
-  const argv = args.length > 0 ? args : ["--help"];
+  const argv = nshArgsFor(args.length > 0 ? args : ["--help"]);
   if (APP_COMMANDS.has(args[0])) {
     if (!existsSync(join(app, "node_modules")))
       throw new Error(

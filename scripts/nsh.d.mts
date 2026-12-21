@@ -31,6 +31,11 @@ export function installArchiveToCache(options: {
   removeArchive?: boolean;
 }): string;
 
+export function nshArgsFor(
+  argv: readonly string[],
+  platform?: NodeJS.Platform,
+): string[];
+
 export function dockerArgsFor(options: {
   repoRoot: string;
   appDir: string;
