@@ -64,6 +64,7 @@ function binding(
     key: "k",
     base: null,
     scope: JSON.stringify([owner, directoryId, machineId]),
+    directoryId,
     path,
     machine: {} as BoundCheckout["machine"],
     machineId,

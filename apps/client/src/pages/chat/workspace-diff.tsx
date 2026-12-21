@@ -522,6 +522,7 @@ const splitAt = 520;
 export function WorkspaceDiff(props: {
   view: WorkspaceDiffView;
   state: DiffState;
+  active?: () => boolean;
 }) {
   const { state } = props;
   const view = () => props.view;
@@ -547,8 +548,14 @@ export function WorkspaceDiff(props: {
     jump.update((n) => n + 1);
   }
   keymap.bind({
-    f7: () => go(current() + 1),
-    "shift+f7": () => go(current() - 1),
+    f7: () => {
+      if (props.active && !props.active()) return;
+      go(current() + 1);
+    },
+    "shift+f7": () => {
+      if (props.active && !props.active()) return;
+      go(current() - 1);
+    },
   });
   // Where the code's widest line ends, once the platform has laid it out.
   const code = signal(0);

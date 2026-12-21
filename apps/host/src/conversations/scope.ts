@@ -18,10 +18,11 @@ export type ChatType = "project" | "free" | "task";
 
 /** What a conversation is. A project that is gone is read as a project's: its chats went with it. */
 export function chatType(
-  conversation: Pick<ConversationRecord, "taskId">,
+  conversation: Pick<ConversationRecord, "taskId" | "workspaceTaskId">,
   project: Pick<ProjectRecord, "kind"> | undefined,
 ): ChatType {
   if (conversation.taskId !== undefined) return "task";
+  if (conversation.workspaceTaskId !== undefined) return "free";
   return project?.kind === "agent_home" ? "free" : "project";
 }
 
@@ -31,7 +32,10 @@ export function chatType(
  * its own, which is what forking it was for.
  */
 export function ownsContext(
-  conversation: Pick<ConversationRecord, "taskId" | "ownContext">,
+  conversation: Pick<
+    ConversationRecord,
+    "taskId" | "workspaceTaskId" | "ownContext"
+  >,
   project: Pick<ProjectRecord, "kind"> | undefined,
 ): boolean {
   return (
@@ -51,7 +55,7 @@ export function ownsContext(
  * its scheduler takes each message. So how many took part says something there, and only there.
  */
 export function isSoloChat(
-  conversation: Pick<ConversationRecord, "taskId">,
+  conversation: Pick<ConversationRecord, "taskId" | "workspaceTaskId">,
   project: Pick<ProjectRecord, "kind"> | undefined,
   participants: number,
 ): boolean {
@@ -75,7 +79,7 @@ export function directRecipient(
 export function leaderOf(
   conversation: Pick<
     ConversationRecord,
-    "taskId" | "stewardId" | "directAgentId" | "ownContext"
+    "taskId" | "workspaceTaskId" | "stewardId" | "directAgentId" | "ownContext"
   >,
   project: Pick<ProjectRecord, "kind" | "leaderAgentId"> | undefined,
 ): string | null {

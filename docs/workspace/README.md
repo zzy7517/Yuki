@@ -90,7 +90,26 @@ Paseo 的终端（`packages/server/src/terminal/`）走的是另一条路线，�
 - **路线不同，各有原因**：Paseo 的 SSH 终端是 `ssh -W` 字节隧道接到远端**已常驻**的 daemon，由远端持有 PTY；本实现用本机 PTY 跑 `ssh -tt`，不要求远端安装任何东西，复用现有的 SSH 配置与主机密钥校验，代价是不保证断线后常驻（任务明确不强求）。Paseo 直接依赖 `node-pty`；本实现在没有编译器的 Linux 机器上退到 python3 助手，`node-pty` 可加载时优先用它。
 - **暂不采纳，记在此处**：服务端 headless xterm 生成 ANSI 快照回放（本实现用 64K 字符尾部 + `end` 偏移，更轻）；resize 的「当前尺寸所有者」校验（需要把 socket 身份穿过操作层，改动面大）；单观看者积压超限只断该观看者（连线层的背压是全目标既有缺口，不在本次范围）。
 
+## 中央标签栏与任务临时会话
+
+任务页和可浏览工作区的聊天在中部内容区顶部提供横向[中央标签栏](../../apps/client/src/pages/chat/center-tab-bar.tsx)，把原主会话与文件、文件差异、终端、任务临时会话放在同一行切换，同时保留右侧工作区面板的全部原有使用方式：
+
+- **入口与去重**：右侧「文件」树、「更改」列表、已打开的文件/差异、已有终端以及智能体回复里的文件引用都提供「在中央标签打开」入口。同一 `(target, path)` 文件或同一 `terminalId` 重复打开会聚焦已有标签并保留当前状态；不同文件、多终端和多个临时会话可以并存。标签按主机和任务/会话作用域存放在[中央标签状态](../../apps/client/src/pages/chat/center-tabs-state.ts)中，切换任务不串标签。
+- **文件与文件更改**：[中央文件标签](../../apps/client/src/pages/chat/center-file-tab.tsx)直接复用 `createWorkspaceState`、`WorkspaceDiff` 和 `WorkspaceEditor`，与右栏共享同一份内存草稿、滚动位置、外部修改冲突比对、行内批注和升级草稿保护，并可在标签内直接切「差异」/「文件」。
+- **多终端与关闭语义**：[中央终端标签](../../apps/client/src/pages/chat/center-terminal-tab.tsx)绑定单个 `terminalId`，切换标签保持挂载与后台进程不断，断线重连后自动重新附着。主会话标签不可关闭；关闭未保存文件需确认放弃或取消；关闭运行中的终端弹窗区分「仅关闭标签页」（保留后台终端，可再从 `＋` 菜单连接）与「结束终端」（只对当前 `terminalId` 调用 `taskWorkspace.terminalClose`，不误杀其他终端）。
+- **任务临时会话**：在任务中点标签栏的 `＋` 可新建「终端」或「临时会话」，也可重连已离开标签页的后台终端或重新打开已关闭的临时会话标签。临时会话由[主机任务接口](../../apps/host/src/tasks/index.ts)通过 `taskWorkspace.sessionCreate` / `taskWorkspace.sessionList` 创建和列举（[契约](../../packages/client-contracts/src/task-workspace.ts)），在数据库里带 `workspace_task_id`（见[迁移 0048](../../apps/host/src/migrations/0048-task-temp-sessions.sql)）且不进入侧边栏会话列表。每轮回复的 `cwd` 只由[主机工作目录解析](../../apps/host/src/tasks/index.ts)按任务绑定核对（含真实 worktree、本机目录与 SSH 主机，绝不接受客户端传入路径，不回落到项目根目录或错误机器）；目录被清理、无权限或 SSH 离线时拒绝并明确提示。临时会话拥有独立上下文、独立草稿和锁定在任务所在机器的智能体选择，**不挂载任务/Leader MCP 工具**，不向主任务插话、不创建新任务、不改任务状态；关闭临时会话标签只关闭视图，不删除消息也不中断运行。
+
+验证：
+
+- 主机端到端与 SSH/权限/隔离：`pnpm exec vitest run apps/host/test/task-temp-sessions.test.ts`
+- 契约检查：`pnpm exec vitest run packages/client-contracts/test/operations.test.ts`
+- 客户端状态与交互：`pnpm --filter @yuki/client test test/center-tabs-state.test.ts`、`pnpm --filter @yuki/client test test/center-tabs.test.tsx`
+
 ## 界面示例
+
+中央标签栏（文件编辑、文件差异、终端、`＋` 菜单、临时会话）：
+
+[中央文件编辑](center-file.png) · [中央文件差异](center-diff.png) · [中央终端](center-terminal.png) · [＋ 新建菜单](center-add-menu.png) · [中央临时会话](center-temp-session.png)
 
 以下是工作区测试页的历史截图。平板和桌面示例中的旧主题已移除。
 

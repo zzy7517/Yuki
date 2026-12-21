@@ -76,6 +76,8 @@ export function StewardMenu(props: {
   leader?: boolean;
   projectChat?: boolean;
   taskProject?: ProjectView | undefined;
+  /** Pin agent/runtime choices to this machine (for task temporary sessions). */
+  workspaceMachineId?: string | undefined;
   disabled?: boolean;
   onSwitching?: (busy: boolean) => void;
   onChosen?: (agentId: string) => void;
@@ -174,7 +176,10 @@ export function StewardMenu(props: {
         ? host.projects().find((entry) => entry.id === conversation.projectId)
         : undefined);
     const machineId =
-      project && project.kind !== "agent_home" ? project.machineId : undefined;
+      props.workspaceMachineId ??
+      (project && project.kind !== "agent_home"
+        ? project.machineId
+        : undefined);
     const seen = new Set<string>();
     const ids: string[] = [];
     const add = (id: string) => {
@@ -232,7 +237,10 @@ export function StewardMenu(props: {
   if (runtime())
     return (
       <If
-        when={host.agent(answering())?.runtimeOnly}
+        when={
+          props.workspaceMachineId !== undefined ||
+          host.agent(answering())?.runtimeOnly
+        }
         else={
           <View
             testID="composer-agent-name"
@@ -257,6 +265,7 @@ export function StewardMenu(props: {
         }
       >
         <RuntimeButton
+          purpose={props.workspaceMachineId !== undefined ? "chat" : undefined}
           leader={choosesLeader()}
           markRuntime
           modelOverride={props.modelOverride}
@@ -264,6 +273,7 @@ export function StewardMenu(props: {
           current={answering()}
           disabled={props.disabled}
           machineId={
+            props.workspaceMachineId ??
             props.taskProject?.machineId ??
             (props.projectChat ? project()?.machineId : undefined)
           }

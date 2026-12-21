@@ -1,0 +1,203 @@
+/**
+ * A file or Git diff opened inside the central tab strip.
+ *
+ * Uses `createWorkspaceState` directly so it shares the exact same in-memory draft store,
+ * scroll-place cache, external-modification conflict protection, split/unified diff viewer,
+ * and task diff line annotations as the right-side `WorkspacePanel`.
+ */
+import { cleanup, effect, untracked, View } from "nsh";
+import { Button, colors, grow, Label, row } from "../../components";
+import { EmptyState } from "../../components/empty-state";
+import { control, space } from "../../components/tokens";
+import { uiText } from "../../i18n";
+import {
+  joinDisplayPath,
+  type CenterFileTab,
+  type CenterTabsController,
+} from "./center-tabs-state";
+import { WorkspaceAnnotationBox } from "./workspace-annotation-box";
+import { DiffCounts, WorkspaceDiff } from "./workspace-diff";
+import { WorkspaceEditor } from "./workspace-editor";
+import { FailureLine, failedWords, readingWords } from "./workspace-failure";
+import { openedFailure, opensOnDiff } from "./workspace-policy";
+import { createWorkspaceState } from "./workspace-state";
+
+export function CenterFileTabView(props: {
+  tab: CenterFileTab;
+  controller: CenterTabsController;
+  active: () => boolean;
+}) {
+  const c = colors();
+  const state = createWorkspaceState(props.tab.target, [], {
+    stayInEditorOnSave: true,
+  });
+
+  let lastJumpSeq = 0;
+
+  // Propagate resolved checkout root back to the tab controller for full-path & terminal labels.
+  effect(() => {
+    const resolved = state.activeStatus()?.path ?? state.status()?.path;
+    if (resolved) props.controller.rememberRootPath(props.tab.target, resolved);
+  });
+
+  function openRequested(tab: CenterFileTab) {
+    if (tab.mode === "diff") {
+      void state.showDiff(tab.path, tab.from ?? null, tab.committed);
+      return;
+    }
+    // Preserve any existing unsaved draft; preview when opened on a cited line without a draft.
+    void state.edit(tab.path, tab.line, tab.line !== undefined);
+  }
+
+  // Initial load and subsequent mode switches / line jumps for the same open file tab.
+  effect(() => {
+    const seq = props.tab.jumpSeq;
+    if (seq === lastJumpSeq) return;
+    lastJumpSeq = seq;
+    const current = props.tab;
+    untracked(() => openRequested(current));
+  });
+
+  // Register dirty & discard hooks with the central tabs controller.
+  props.controller.hooks.isFileDirty.set(props.tab.id, state.dirty);
+  props.controller.hooks.discardFileDraft.set(props.tab.id, () =>
+    state.discardDraft(props.tab.path),
+  );
+  cleanup(() => {
+    props.controller.hooks.isFileDirty.delete(props.tab.id);
+    props.controller.hooks.discardFileDraft.delete(props.tab.id);
+  });
+
+  const resolvedRoot = () =>
+    state.activeStatus()?.path ?? state.status()?.path ?? props.tab.rootPath;
+  const isDiff = () => state.opened()?.mode === "diff";
+  const inPreview = () => state.opened()?.mode === "preview";
+  const hasChange = () =>
+    Boolean(props.tab.committed) ||
+    opensOnDiff(state.activeStatus() ?? state.status(), props.tab.path);
+  const displayPath = () => {
+    const at = state.opened();
+    const base = joinDisplayPath(resolvedRoot(), props.tab.path);
+    return at?.from ? `${at.from} → ${base}` : base;
+  };
+
+  return (
+    <View
+      testID={`center-file-view-${props.tab.path}`}
+      style={{ ...grow, minHeight: 0, backgroundColor: c().canvas }}
+    >
+      <View
+        testID="center-file-path"
+        style={{
+          ...row,
+          alignItems: "center",
+          gap: space[8],
+          paddingHorizontal: space[12],
+          paddingVertical: space[8],
+          borderBottomWidth: 1,
+          borderColor: c().border,
+          flexShrink: 0,
+        }}
+      >
+        <Label
+          variant="small"
+          mono
+          tone="muted"
+          lines={1}
+          style={{ flex: 1, minWidth: 0 }}
+        >
+          {displayPath()}
+        </Label>
+        <If when={isDiff() ? state.diff() : undefined}>
+          {(one) => <DiffCounts view={one()} />}
+        </If>
+        <If when={isDiff()}>
+          <Button
+            label={uiText("workspaceFilesTab")}
+            icon="file"
+            tone="ghost"
+            size={control.sm}
+            onPress={() => void state.edit(props.tab.path, undefined, false)}
+          />
+        </If>
+        <If
+          when={
+            !isDiff() &&
+            hasChange() &&
+            (!state.file()?.edit || inPreview() || Boolean(props.tab.committed))
+          }
+        >
+          <Button
+            label={uiText("workspaceReview")}
+            tone="ghost"
+            size={control.sm}
+            onPress={() =>
+              void state.showDiff(
+                props.tab.path,
+                props.tab.from ?? null,
+                props.tab.committed,
+              )
+            }
+          />
+        </If>
+      </View>
+
+      <If when={isDiff() && (state.opened()?.committed || state.diff())}>
+        <View
+          style={{
+            ...row,
+            alignItems: "center",
+            paddingHorizontal: space[12],
+            paddingTop: space[4],
+            gap: space[4],
+            flexShrink: 0,
+          }}
+        >
+          <Label variant="caption" tone="muted" lines={1} style={{ flex: 1 }}>
+            {uiText(
+              state.opened()?.committed
+                ? "workspaceBranchChanges"
+                : "workspaceWorking",
+            ) +
+              (state.opened()?.committed
+                ? " · " +
+                  (state.activeStatus()?.comparison?.target ??
+                    state.status()?.comparison?.target ??
+                    "")
+                : "")}
+          </Label>
+        </View>
+      </If>
+
+      <If
+        when={
+          state.diff() === undefined &&
+          state.file() === undefined &&
+          state.openedFailure() === undefined
+        }
+      >
+        <EmptyState
+          size="page"
+          status="loading"
+          loading={readingWords()}
+          error={null}
+          empty={{ title: failedWords() }}
+        />
+      </If>
+      <If when={state.openedFailure() !== undefined}>
+        <FailureLine text={openedFailure(state.openedFailure())} />
+      </If>
+      <If when={state.diff()}>
+        {(one) => (
+          <WorkspaceDiff view={one()} state={state} active={props.active} />
+        )}
+      </If>
+      <If when={isDiff()}>
+        <WorkspaceAnnotationBox state={state} />
+      </If>
+      <Each of={state.file() ? [state.visit()] : []}>
+        {() => <WorkspaceEditor state={state} active={props.active} />}
+      </Each>
+    </View>
+  );
+}

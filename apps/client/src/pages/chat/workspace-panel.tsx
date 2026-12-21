@@ -7,6 +7,7 @@ import { control, icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { Field, Segmented } from "../../ui";
+import type { CenterOpenActions } from "./center-tabs-state";
 import { ChangesPane } from "./workspace-changes";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { FilesPane } from "./workspace-files";
@@ -32,10 +33,15 @@ export function WorkspacePanel(props: {
   select: (id: string) => void;
   transparent?: boolean;
   repos?: readonly WorkspaceRepo[];
+  center?: CenterOpenActions | undefined;
 }) {
   const host = useHost();
   const c = colors();
   const state = createWorkspaceState(props.target, props.repos ?? []);
+  effect(() => {
+    const resolved = state.status()?.path;
+    if (resolved) props.center?.onRootPath?.(props.target, resolved);
+  });
   effect(() => {
     const file = props.pending();
     if (!file || !state.status()) return;
@@ -208,16 +214,85 @@ export function WorkspacePanel(props: {
           </View>
         </If>
         <If when={state.listShown() && tab() === "changes"}>
-          <ChangesPane state={state} />
+          <ChangesPane
+            state={state}
+            onOpenCenter={
+              props.center
+                ? (change) =>
+                    props.center?.openFile({
+                      target: change.target,
+                      path: change.path,
+                      rootPath:
+                        state
+                          .sections()
+                          .find(
+                            (one) =>
+                              JSON.stringify(one.repo.target) ===
+                              JSON.stringify(change.target),
+                          )?.answer?.path ?? state.status()?.path,
+                      mode: "diff",
+                      from: change.from,
+                      committed: change.committed,
+                    })
+                : undefined
+            }
+          />
         </If>
         <If when={state.listShown() && tab() === "files"}>
-          <FilesPane state={state} />
+          <FilesPane
+            state={state}
+            onOpenCenter={
+              props.center
+                ? (path) =>
+                    props.center?.openFile({
+                      target: props.target,
+                      path,
+                      rootPath: state.status()?.path,
+                      mode: "file",
+                    })
+                : undefined
+            }
+          />
         </If>
         <If when={state.listShown() && tab() === "terminal"}>
-          <WorkspaceTerminal target={state.openedTarget()} />
+          <WorkspaceTerminal
+            target={state.openedTarget()}
+            onOpenCenter={
+              props.center
+                ? (terminalId) =>
+                    props.center?.openTerminal({
+                      target: state.openedTarget(),
+                      terminalId,
+                      rootPath:
+                        state.activeStatus()?.path ?? state.status()?.path,
+                    })
+                : undefined
+            }
+          />
         </If>
         <If when={!state.listShown()}>
-          <OpenedFile state={state} />
+          <OpenedFile
+            state={state}
+            onOpenCenter={
+              props.center
+                ? () => {
+                    const at = state.opened();
+                    if (!at) return;
+                    props.center?.openFile({
+                      target: state.openedTarget(),
+                      path: at.path,
+                      rootPath:
+                        state.activeStatus()?.path ?? state.status()?.path,
+                      mode: at.mode === "diff" ? "diff" : "file",
+                      from: at.from,
+                      ...(at.mode === "diff"
+                        ? { committed: at.committed }
+                        : { line: at.line }),
+                    });
+                  }
+                : undefined
+            }
+          />
         </If>
       </View>
     );

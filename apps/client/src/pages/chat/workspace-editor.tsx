@@ -144,7 +144,11 @@ function MoreOfFile() {
  * after, so where they were reading is where they start writing; the panel makes the whole view
  * anew for each file they open.
  */
-export function WorkspaceEditor(props: { state: EditorState }) {
+export function WorkspaceEditor(props: {
+  state: EditorState;
+  /** When false (a hidden center tab), keyboard save shortcuts yield to the visible tab. */
+  active?: () => boolean;
+}) {
   const { state } = props;
   const layout = Screen();
   const confirm = signal(false);
@@ -159,7 +163,14 @@ export function WorkspaceEditor(props: { state: EditorState }) {
     !editing() && file().kind === "binary" ? file().image : undefined;
   const disk = () => state.disk()!;
   const cited = () => state.opened()?.line ?? 0;
-  keymap.bind("mod+s", () => void state.save(), { when: "always" });
+  keymap.bind(
+    "mod+s",
+    () => {
+      if (props.active && !props.active()) return;
+      void state.save();
+    },
+    { when: "always" },
+  );
   return (
     <>
       <If when={picture()}>

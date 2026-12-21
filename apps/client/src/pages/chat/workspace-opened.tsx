@@ -36,7 +36,10 @@ export type OpenedState = DiffState &
     | "visit"
   >;
 
-export function OpenedFile(props: { state: OpenedState }) {
+export function OpenedFile(props: {
+  state: OpenedState;
+  onOpenCenter?: (() => void) | undefined;
+}) {
   const state = props.state;
   const at = state.opened;
   const problem = state.openedFailure;
@@ -117,6 +120,19 @@ export function OpenedFile(props: { state: OpenedState }) {
           {baseName(at()?.path ?? "")}
         </Label>
         <If when={state.diff()}>{(one) => <DiffCounts view={one()} />}</If>
+        <If when={Boolean(props.onOpenCenter)}>
+          <Button
+            label={uiText("centerOpenInTab")}
+            tooltip={uiText("centerOpenInTab")}
+            icon="external"
+            iconOnly
+            tone="ghost"
+            size={control.md}
+            iconSize={icon.md}
+            iconTestID="workspace-open-in-center"
+            onPress={() => props.onOpenCenter?.()}
+          />
+        </If>
       </View>
       <If when={state.review() || at()?.committed || state.diff()}>
         <View

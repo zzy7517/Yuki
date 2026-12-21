@@ -1,0 +1,831 @@
+/**
+ * Scripted host fixture for the central workspace tab bar (`center-tabs.test.tsx` and
+ * screenshot captures). Provides two isolated tasks (`t2` and `t3`), realistic files & Git diffs,
+ * multi-terminal PTY state with live event emission and disconnect/reconnect simulation, and
+ * multi-turn temporary sessions (`taskWorkspace.sessionCreate` / `sessionList`).
+ */
+import type {
+  BoardTaskDetail,
+  ConversationInfo,
+  MemberView,
+  MessageView,
+  WorkspaceDiffView,
+  WorkspaceFileView,
+  WorkspaceSessionInfo,
+  WorkspaceStatusView,
+  WorkspaceTerminalInfo,
+} from "@eta/client-contracts";
+import { initialWireState, WireError } from "@eta/client-contracts/wire";
+import {
+  colorScheme,
+  mount,
+  signal,
+  Storage,
+  Text,
+  UrlScheme,
+  View,
+  windowSize,
+} from "nsh";
+import { storedPalette } from "../../src/app/appearance-preferences";
+import { palette, Palette, Screen, type Layout } from "../../src/components";
+import { hasWorkspaceDrafts } from "../../src/pages/chat/workspace-state";
+import { TaskDetail } from "../../src/pages/tasks/task-detail";
+import { createHost, Host } from "../../src/services/host";
+import { Button } from "../../src/ui";
+
+const now = Date.UTC(2026, 11, 21, 8, 30);
+
+const layoutOf = (width: number): Layout =>
+  width >= 1024 ? "desktop" : width >= 640 ? "tablet" : "phone";
+
+const t2Path = "/Users/zhongyuanzhang/test/Setsuna";
+const t3Path = "/Users/zhongyuanzhang/test/OtherTask";
+
+const t2Status: WorkspaceStatusView = {
+  isGit: true,
+  branch: "yuki/task-175",
+  path: t2Path,
+  changes: [
+    {
+      path: "src/login.ts",
+      from: null,
+      change: "modified",
+      staged: false,
+      plus: 2,
+      minus: 1,
+    },
+    {
+      path: "apps/host/package.json",
+      from: null,
+      change: "modified",
+      staged: false,
+      plus: 1,
+      minus: 0,
+    },
+  ],
+  plus: 3,
+  minus: 1,
+  truncated: false,
+};
+
+const t3Status: WorkspaceStatusView = {
+  isGit: true,
+  branch: "yuki/task-3",
+  path: t3Path,
+  changes: [],
+  plus: 0,
+  minus: 0,
+  truncated: false,
+};
+
+const loginDiff: WorkspaceDiffView = {
+  path: "src/login.ts",
+  from: null,
+  change: "modified",
+  binary: false,
+  truncated: false,
+  hunks: [
+    {
+      oldStart: 1,
+      oldLines: 2,
+      newStart: 1,
+      newLines: 3,
+      heading: "handler",
+      lines: [
+        { kind: "context", text: "export async function handler(req) {" },
+        { kind: "del", text: "  return login(req.body.user);" },
+        { kind: "add", text: "  const user = await check(req.body.user);" },
+        { kind: "add", text: "  return login(user);" },
+        { kind: "context", text: "}" },
+      ],
+    },
+  ],
+  plus: 2,
+  minus: 1,
+};
+
+const packageJsonLines = [
+  "{",
+  '  "name": "@yuki/host",',
+  '  "private": true,',
+  '  "type": "module",',
+  '  "scripts": {',
+  '    "typecheck": "tsc -p tsconfig.json"',
+  "  }",
+  "}",
+];
+
+function makeTask(id: "t2" | "t3", english = false): BoardTaskDetail {
+  const isTwo = id === "t2";
+  const path = isTwo ? t2Path : t3Path;
+  const branch = isTwo ? "yuki/task-175" : "yuki/task-3";
+  const title = isTwo
+    ? english
+      ? "Pull and rebuild"
+      : "重新拉取构建。"
+    : english
+      ? "Clean worktree"
+      : "清理工作树";
+  return {
+    id,
+    number: isTwo ? 175 : 3,
+    title,
+    status: "in_progress",
+    createdBy: { kind: "agent", agentId: "ada" },
+    assigneeAgentId: "ada",
+    conversationId: "group",
+    executionConversationId: isTwo ? "exec-t2" : "exec-t3",
+    runStatus: null,
+    comments: 0,
+    createdAt: now,
+    updatedAt: now,
+    description: isTwo
+      ? "Implement central workspace tabs."
+      : "Independent task 3.",
+    artifacts: [],
+    projectId: isTwo ? "p1" : "p2",
+    workspace: { mode: "worktree", base: "main", path, branch },
+    workspaces: [
+      {
+        projectId: isTwo ? "p1" : "p2",
+        directoryId: isTwo ? "d1" : "d2",
+        mode: "worktree",
+        base: "main",
+        path,
+        branch,
+      },
+    ],
+    directoryIds: [isTwo ? "d1" : "d2"],
+    originConversationId: "group",
+    runs: isTwo
+      ? [{ agentId: null, sessionId: "run-1", sessionTitle: title }]
+      : [],
+  } as unknown as BoardTaskDetail;
+}
+
+function Fixture(props: { capture: boolean; skin?: string }) {
+  const host = createHost();
+  const log: string[] = [];
+  const sent = signal<string[]>([]);
+  const activeTask = signal<"t2" | "t3">("t2");
+  let broken = false;
+  const restartState = signal("");
+
+  const record = (entry: string) => {
+    log.push(entry);
+    sent.set([...log]);
+  };
+
+  // Event listeners registered by terminal tabs (`host.onEvent`).
+  const listeners = new Map<
+    string,
+    Set<(event: { name: string; data: unknown }) => void>
+  >();
+  host.onEvent = (target, listener) => {
+    let set = listeners.get(target);
+    if (!set) {
+      set = new Set();
+      listeners.set(target, set);
+    }
+    set.add(listener);
+    return () => {
+      set?.delete(listener);
+    };
+  };
+  const emit = (target: string, name: string, data: unknown) => {
+    for (const listener of listeners.get(target) ?? [])
+      listener({ name, data });
+  };
+
+  // Seed files on disk.
+  const files = new Map<string, { version: string; lines: string[] }>([
+    [
+      "t2:apps/host/package.json",
+      { version: "v1", lines: [...packageJsonLines] },
+    ],
+    [
+      "t2:src/login.ts",
+      {
+        version: "v1",
+        lines: [
+          "export async function handler(req) {",
+          "  const user = await check(req.body.user);",
+          "  return login(user);",
+          "}",
+        ],
+      },
+    ],
+    [
+      "t2:README.md",
+      { version: "v1", lines: ["# Setsuna", "Task 175 worktree"] },
+    ],
+    [
+      "t3:README.md",
+      { version: "v1", lines: ["# OtherTask", "Task 3 worktree"] },
+    ],
+  ]);
+
+  // Seed terminals: one pre-existing open terminal on t2 so "connect existing terminal" works.
+  let terminalSeq = 1;
+  const terminals = new Map<
+    string,
+    {
+      taskId: string;
+      info: WorkspaceTerminalInfo;
+      output: string;
+    }
+  >([
+    [
+      "term-1",
+      {
+        taskId: "t2",
+        info: {
+          terminalId: "term-1",
+          open: true,
+          code: null,
+          startedAt: now,
+          kind: "local",
+          machineId: "m1",
+        },
+        output: `$ pwd\r\n${t2Path}\r\n$ `,
+      },
+    ],
+  ]);
+
+  // Seed temporary sessions store.
+  let sessionSeq = 0;
+  const tempSessions = new Map<string, WorkspaceSessionInfo>();
+  const convTimelines = new Map<string, MessageView[]>([
+    [
+      "exec-t2",
+      [
+        {
+          id: "m-main-1",
+          conversationId: "exec-t2",
+          seq: 1,
+          kind: "message",
+          author: "agent",
+          agentId: "ada",
+          text: props.capture
+            ? "Please check [package.json](apps/host/package.json#L1) and verify the scripts."
+            : "请查看 [package.json](apps/host/package.json#L1) 并核对依赖。",
+          thinking: "",
+          status: "done",
+          revision: 1,
+          mentions: [],
+          rootMessageId: "m-main-1",
+          replyToId: null,
+          data: {},
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    ],
+    [
+      "exec-t3",
+      [
+        {
+          id: "m-t3-1",
+          conversationId: "exec-t3",
+          seq: 1,
+          kind: "message",
+          author: "agent",
+          agentId: "ada",
+          text: "这是任务 3 的主会话。",
+          thinking: "",
+          status: "done",
+          revision: 1,
+          mentions: [],
+          rootMessageId: "m-t3-1",
+          replyToId: null,
+          data: {},
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    ],
+  ]);
+
+  const convInfos = new Map<string, ConversationInfo>();
+  const convMembers = new Map<string, MemberView[]>();
+
+  const targets: Record<string, { sections: Record<string, unknown> }> = {
+    machines: {
+      sections: {
+        list: [
+          {
+            id: "m1",
+            name: "This computer",
+            kind: "primary",
+            status: "online",
+          },
+        ],
+      },
+    },
+    agents: {
+      sections: {
+        list: [
+          {
+            id: "ada",
+            name: "Ada",
+            runtime: "claude",
+            model: "claude-sonnet",
+            machineId: "m1",
+            systemRole: null,
+            status: "idle",
+          },
+          {
+            id: "bo",
+            name: "Bo",
+            runtime: "codex",
+            model: "gpt-5",
+            machineId: "m1",
+            systemRole: null,
+            status: "idle",
+          },
+        ],
+      },
+    },
+    projects: {
+      sections: {
+        list: [
+          {
+            id: "p1",
+            name: "Setsuna",
+            path: t2Path,
+            kind: "project",
+            machineId: "m1",
+            leaderAgentId: "ada",
+            directories: [
+              { id: "d1", machineId: "m1", path: t2Path, display: "Setsuna" },
+            ],
+          },
+          {
+            id: "p2",
+            name: "OtherTask",
+            path: t3Path,
+            kind: "project",
+            machineId: "m1",
+            leaderAgentId: "ada",
+            directories: [
+              { id: "d2", machineId: "m1", path: t3Path, display: "OtherTask" },
+            ],
+          },
+        ],
+      },
+    },
+    conversations: { sections: { list: [], globalLeader: null } },
+    tasks: {
+      sections: {
+        list: [makeTask("t2", props.capture), makeTask("t3", props.capture)],
+      },
+    },
+    "tasks.t2": {
+      sections: { task: makeTask("t2", props.capture), activity: [] },
+    },
+    "tasks.t3": {
+      sections: { task: makeTask("t3", props.capture), activity: [] },
+    },
+    "conversations.exec-t2": {
+      sections: {
+        info: {
+          id: "exec-t2",
+          projectId: "p1",
+          projectIds: ["p1"],
+          directoryIds: ["d1"],
+          kind: "group",
+          name: props.capture ? "#175 Pull and rebuild" : "#175 重新拉取构建。",
+          archived: false,
+          stewardId: "ada",
+          leaderId: "ada",
+          readSeq: 1,
+          lastSeq: 1,
+          createdAt: now,
+          updatedAt: now,
+        },
+        members: [
+          { agentId: "ada", sessionId: "s-main-2", lastSeq: 1, status: "idle" },
+        ],
+        timeline: {
+          messages: convTimelines.get("exec-t2")!,
+          hasMore: false,
+          held: [],
+        },
+      },
+    },
+    "conversations.exec-t3": {
+      sections: {
+        info: {
+          id: "exec-t3",
+          projectId: "p2",
+          projectIds: ["p2"],
+          directoryIds: ["d2"],
+          kind: "group",
+          name: "#3 清理工作树",
+          archived: false,
+          stewardId: "ada",
+          leaderId: "ada",
+          readSeq: 1,
+          lastSeq: 1,
+          createdAt: now,
+          updatedAt: now,
+        },
+        members: [
+          { agentId: "ada", sessionId: "s-main-3", lastSeq: 1, status: "idle" },
+        ],
+        timeline: {
+          messages: convTimelines.get("exec-t3")!,
+          hasMore: false,
+          held: [],
+        },
+      },
+    },
+  };
+
+  const ops = [
+    "tasks.update",
+    "tasks.archive",
+    "conversations.send",
+    "conversations.stop",
+    "conversations.read",
+    "conversations.setSteward",
+    "conversations.resetContext",
+    "conversations.retry",
+    "taskWorkspace.status",
+    "taskWorkspace.diff",
+    "taskWorkspace.file",
+    "taskWorkspace.tree",
+    "taskWorkspace.save",
+    "taskWorkspace.commit",
+    "taskWorkspace.terminalOpen",
+    "taskWorkspace.terminalList",
+    "taskWorkspace.terminalAttach",
+    "taskWorkspace.terminalInput",
+    "taskWorkspace.terminalResize",
+    "taskWorkspace.terminalClose",
+    "taskWorkspace.sessionCreate",
+    "taskWorkspace.sessionList",
+  ];
+
+  let hostStatus: "open" | "reconnecting" = "open";
+  const pushState = (status: "open" | "reconnecting" = hostStatus) => {
+    hostStatus = status;
+    const nextTargets: Record<string, { sections: Record<string, unknown> }> = {
+      ...targets,
+    };
+    for (const [id, info] of convInfos) {
+      nextTargets[`conversations.${id}`] = {
+        sections: {
+          info,
+          members: convMembers.get(id) ?? [],
+          timeline: {
+            messages: [...(convTimelines.get(id) ?? [])],
+            hasMore: false,
+            held: [],
+          },
+        },
+      };
+    }
+    host.state.set({
+      ...initialWireState(),
+      status,
+      ops,
+      targets: nextTargets as never,
+    });
+  };
+  host.address.set({ origin: "http://127.0.0.1:8788", token: "t" });
+  pushState("open");
+
+  host.call = (async (
+    target: string,
+    action: string,
+    args: Record<string, unknown> = {},
+  ) => {
+    const taskId = String(args.taskId ?? "");
+    const label =
+      action === "file" || action === "diff" || action === "save"
+        ? `${target}.${action} ${String(args.path)}`
+        : action === "terminalAttach" ||
+            action === "terminalClose" ||
+            action === "terminalInput"
+          ? `${target}.${action} ${String(args.terminalId)}`
+          : action === "send"
+            ? `${target}.${action} ${String(args.conversationId)}`
+            : `${target}.${action}`;
+    record(label);
+
+    if (target === "conversations") {
+      if (action === "read") return { ok: true };
+      if (action === "send") {
+        const cid = String(args.conversationId);
+        if (broken && tempSessions.has(cid)) {
+          throw new WireError("server", "Workspace unavailable", {
+            code: "no_workspace",
+          });
+        }
+        const list = convTimelines.get(cid) ?? [];
+        const seq1 = list.length + 1;
+        const clientId =
+          typeof args.clientId === "string" && args.clientId
+            ? args.clientId
+            : undefined;
+        const msgId = clientId ?? `u-${cid}-${seq1}`;
+        const userMsg: MessageView = {
+          id: msgId,
+          conversationId: cid,
+          seq: seq1,
+          kind: "message",
+          author: "user",
+          agentId: null,
+          text: String(args.text ?? ""),
+          thinking: "",
+          status: "done",
+          revision: 1,
+          mentions: [],
+          rootMessageId: msgId,
+          replyToId: null,
+          data: clientId ? { clientId } : {},
+          createdAt: now + seq1,
+          updatedAt: now + seq1,
+        };
+        const seq2 = seq1 + 1;
+        const cwd = tempSessions.get(cid)?.taskId === "t3" ? t3Path : t2Path;
+        const replyMsg: MessageView = {
+          id: `a-${cid}-${seq2}`,
+          conversationId: cid,
+          seq: seq2,
+          kind: "message",
+          author: "agent",
+          agentId: convInfos.get(cid)?.stewardId ?? "ada",
+          text: props.capture
+            ? `Checked in ${cwd}: ${String(args.text ?? "")}`
+            : `已在 ${cwd} 收到：${String(args.text ?? "")}`,
+          thinking: "",
+          status: "done",
+          revision: 1,
+          mentions: [],
+          rootMessageId: userMsg.id,
+          replyToId: userMsg.id,
+          data: {},
+          createdAt: now + seq2,
+          updatedAt: now + seq2,
+        };
+        convTimelines.set(cid, [...list, userMsg, replyMsg]);
+        pushState();
+        return { message: userMsg };
+      }
+      if (action === "setSteward") {
+        const cid = String(args.conversationId);
+        const agentId = String(args.agentId);
+        const existing = convInfos.get(cid);
+        if (existing) {
+          convInfos.set(cid, {
+            ...existing,
+            stewardId: agentId,
+            leaderId: agentId,
+          });
+          convMembers.set(cid, [
+            {
+              agentId,
+              sessionId: `s-${cid}-${agentId}`,
+              lastSeq: 0,
+              status: "idle",
+            },
+          ]);
+          pushState();
+        }
+        return { ok: true };
+      }
+      if (action === "stop") return { stopped: true };
+      return { ok: true };
+    }
+
+    if (target === "taskWorkspace") {
+      if (broken && (action === "terminalOpen" || action === "sessionCreate")) {
+        throw new WireError("server", "This workspace is unavailable", {
+          code: "no_workspace",
+        });
+      }
+      if (action === "status") {
+        return taskId === "t3" ? t3Status : t2Status;
+      }
+      if (action === "tree") {
+        return {
+          files:
+            taskId === "t3"
+              ? ["README.md"]
+              : ["apps/host/package.json", "src/login.ts", "README.md"],
+          truncated: false,
+        };
+      }
+      if (action === "diff") {
+        return { ...loginDiff, path: String(args.path) };
+      }
+      if (action === "file") {
+        const path = String(args.path);
+        const entry = files.get(`${taskId || "t2"}:${path}`);
+        const view: WorkspaceFileView = entry
+          ? {
+              path,
+              kind: "text",
+              lines: [...entry.lines],
+              truncated: false,
+              edit: { version: entry.version, finalNewline: false },
+            }
+          : { path, kind: "missing", lines: [], truncated: false };
+        return view;
+      }
+      if (action === "save") {
+        const path = String(args.path);
+        const nextText = String(args.text ?? "");
+        const lines = nextText.split("\n");
+        const version = `v${Date.now()}`;
+        files.set(`${taskId || "t2"}:${path}`, { version, lines });
+        return {
+          path,
+          kind: "text",
+          lines,
+          truncated: false,
+          edit: { version, finalNewline: false },
+        } satisfies WorkspaceFileView;
+      }
+      if (action === "terminalList") {
+        const list = [...terminals.values()]
+          .filter((one) => one.taskId === taskId)
+          .map((one) => ({ ...one.info }));
+        return { terminals: list };
+      }
+      if (action === "terminalOpen") {
+        terminalSeq += 1;
+        const id = `term-${terminalSeq}`;
+        const cwd = taskId === "t3" ? t3Path : t2Path;
+        terminals.set(id, {
+          taskId,
+          info: {
+            terminalId: id,
+            open: true,
+            code: null,
+            startedAt: now + terminalSeq,
+            kind: "local",
+            machineId: "m1",
+          },
+          output: `$ pwd\r\n${cwd}\r\n$ `,
+        });
+        return { terminalId: id };
+      }
+      if (action === "terminalAttach") {
+        const id = String(args.terminalId);
+        const term = terminals.get(id);
+        if (!term || term.taskId !== taskId) {
+          throw new WireError("server", "No terminal", { code: "no_terminal" });
+        }
+        return {
+          text: term.output,
+          end: term.output.length,
+          open: term.info.open,
+          code: term.info.code,
+        };
+      }
+      if (action === "terminalInput") {
+        const id = String(args.terminalId);
+        const term = terminals.get(id);
+        if (!term) return { ok: false };
+        const chunk = String(args.data ?? "");
+        term.output += chunk;
+        emit(`taskWorkspace.terminals.${id}`, "data", {
+          text: chunk,
+          end: term.output.length,
+        });
+        return { ok: true };
+      }
+      if (action === "terminalResize") return { ok: true };
+      if (action === "terminalClose") {
+        const id = String(args.terminalId);
+        const term = terminals.get(id);
+        if (term) {
+          term.info.open = false;
+          term.info.code = 0;
+          terminals.delete(id);
+        }
+        return { closed: Boolean(term) };
+      }
+      if (action === "sessionCreate") {
+        sessionSeq += 1;
+        const cid = `temp-${taskId}-${sessionSeq}`;
+        const info: WorkspaceSessionInfo = {
+          conversationId: cid,
+          taskId,
+          directoryId: taskId === "t3" ? "d2" : "d1",
+          machineId: "m1",
+          agentId: "ada",
+          name: taskId === "t3" ? "OtherTask" : "Setsuna",
+          createdAt: now + sessionSeq,
+          updatedAt: now + sessionSeq,
+        };
+        tempSessions.set(cid, info);
+        convInfos.set(cid, {
+          id: cid,
+          projectId: taskId === "t3" ? "p2" : "p1",
+          projectIds: [taskId === "t3" ? "p2" : "p1"],
+          directoryIds: [info.directoryId],
+          kind: "group",
+          name: info.name,
+          archived: false,
+          type: "free",
+          ownContext: true,
+          stewardId: "ada",
+          leaderId: "ada",
+          abilities: {
+            edit: true,
+            reset: "chat",
+            retry: true,
+            slash: true,
+            switchAgent: true,
+            address: false,
+          },
+          readSeq: 0,
+          lastSeq: 0,
+          createdAt: info.createdAt,
+          updatedAt: info.updatedAt,
+        } as unknown as ConversationInfo);
+        convMembers.set(cid, [
+          { agentId: "ada", sessionId: `s-${cid}`, lastSeq: 0, status: "idle" },
+        ]);
+        convTimelines.set(cid, []);
+        pushState();
+        return { session: info };
+      }
+      if (action === "sessionList") {
+        const list = [...tempSessions.values()].filter(
+          (one) => one.taskId === taskId,
+        );
+        return { sessions: list };
+      }
+    }
+    return undefined;
+  }) as typeof host.call;
+
+  const layout = () => layoutOf(windowSize().width);
+
+  return (
+    <Host.Provider value={host}>
+      <Screen.Provider value={layout}>
+        <Palette.Provider
+          value={() => palette(colorScheme(), props.skin as never)}
+        >
+          <View style={{ flex: 1 }}>
+            <If when={!props.capture}>
+              <View style={{ flexDirection: "row", gap: 8, padding: 4 }}>
+                <Text style={{ flex: 1 }}>{`Sent: ${sent().join(", ")}`}</Text>
+                <Button
+                  label="Switch task"
+                  onPress={() =>
+                    activeTask.set(activeTask() === "t2" ? "t3" : "t2")
+                  }
+                />
+                <Button
+                  label="Toggle offline"
+                  onPress={() =>
+                    pushState(hostStatus === "open" ? "reconnecting" : "open")
+                  }
+                />
+                <Button
+                  label="Break workspace"
+                  onPress={() => {
+                    broken = !broken;
+                  }}
+                />
+                <Button
+                  label="Check drafts"
+                  onPress={() =>
+                    restartState.set(
+                      hasWorkspaceDrafts(host) ? "Dirty" : "Clean",
+                    )
+                  }
+                />
+                <Text>{restartState()}</Text>
+              </View>
+            </If>
+            <TaskDetail
+              id={activeTask()}
+              layout={layout()}
+              onClose={() => undefined}
+              onTask={() => undefined}
+            />
+          </View>
+        </Palette.Provider>
+      </Screen.Provider>
+    </Host.Provider>
+  );
+}
+
+async function startFixture() {
+  const url = new URLSearchParams(UrlScheme.url()?.split("?")[1] ?? "");
+  const capture =
+    url.has("capture") || (await Storage.getItem("capture")) === "1";
+  const skin = storedPalette(
+    url.get("skin") ?? (await Storage.getItem("skin")),
+  );
+  mount(() => <Fixture capture={capture} skin={skin} />);
+}
+void startFixture();

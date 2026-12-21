@@ -66,6 +66,7 @@ const followHold = 150;
 export function ConversationTimeline(props: {
   globalLeader?: boolean;
   onOpenFile?: OpenReference;
+  onOpenFileInCenter?: OpenReference;
   directory?: string;
   /** Every project the group is bound to, the first first, for the form that confirms a draft. */
   projectNames?: string[];
@@ -638,6 +639,7 @@ export function ConversationTimeline(props: {
                   item={message()}
                   taskStartedAt={taskReplyStart(message(), props.taskRunStarts)}
                   onOpenFile={props.onOpenFile}
+                  onOpenFileInCenter={props.onOpenFileInCenter}
                   onReadDraft={readDraft}
                   registerAction={registerAction}
                   additions={props.additions.get(message().id) ?? []}

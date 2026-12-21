@@ -33,6 +33,8 @@ export const RESTART_TEXT = "The host restarted before this reply finished.";
 
 export interface ConversationRecord {
   taskId?: string;
+  /** Task whose working directory this independent temporary session runs in. */
+  workspaceTaskId?: string;
   id: string;
   /** The project it belongs to. */
   projectId: string;
@@ -81,7 +83,7 @@ interface ParticipantRecord {
 export type MessageRecord = MessageView;
 
 const CONVERSATION_COLUMNS =
-  "id, task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, model_override, main, own_context, archived, read_seq, last_seq, created_at, updated_at";
+  "id, task_id, workspace_task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, model_override, main, own_context, archived, read_seq, last_seq, created_at, updated_at";
 
 const MESSAGE_COLUMNS =
   "id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at";
@@ -103,6 +105,9 @@ function conversationOf(
   return {
     id: row.id as string,
     ...(typeof row.task_id === "string" ? { taskId: row.task_id } : {}),
+    ...(typeof row.workspace_task_id === "string"
+      ? { workspaceTaskId: row.workspace_task_id }
+      : {}),
     projectId: row.project_id as string,
     // A conversation works in at least one directory; one written before the links were kept has
     // no row, and is the project's own (its id is the directory's, for a project that was one).
@@ -228,7 +233,7 @@ export class Conversations {
 
   directOf(projectId: string, agentId: string): ConversationRecord | undefined {
     const id = this.#store.value<string>(
-      "SELECT id FROM conversation WHERE project_id = ? AND direct_agent_id = ?",
+      "SELECT id FROM conversation WHERE project_id = ? AND direct_agent_id = ? AND task_id IS NULL AND workspace_task_id IS NULL",
       projectId,
       agentId,
     );
@@ -248,13 +253,54 @@ export class Conversations {
   /** The project's historical main chat, when it has one: no new one is made. */
   mainOf(projectId: string): ConversationRecord | undefined {
     const id = this.#store.value<string>(
-      "SELECT id FROM conversation WHERE project_id = ? AND main = 1 AND task_id IS NULL",
+      "SELECT id FROM conversation WHERE project_id = ? AND main = 1 AND task_id IS NULL AND workspace_task_id IS NULL",
       projectId,
     );
     return id === undefined ? undefined : this.get(id);
   }
 
-  /** Execution conversations are opened only through their task. */
+  /** Independent temporary sessions opened in one task's working directory, oldest first. */
+  workspaceSessions(
+    taskId: string,
+    directoryId?: string,
+  ): ConversationRecord[] {
+    const rows = this.#store.all<Row>(
+      `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE workspace_task_id = ? ORDER BY created_at, rowid`,
+      taskId,
+    );
+    const out: ConversationRecord[] = [];
+    for (const row of rows) {
+      const id = row.id as string;
+      const links = this.#store.all<Row>(
+        "SELECT directory_id FROM effective_conversation_directory WHERE conversation_id = ? ORDER BY position",
+        id,
+      );
+      const dirs = links.map((link) => link.directory_id as string);
+      if (directoryId !== undefined && dirs[0] !== directoryId) continue;
+      out.push(conversationOf(row, dirs));
+    }
+    return out;
+  }
+
+  /** Every temporary task session in the database, so the host publishes their targets on startup. */
+  allWorkspaceSessions(): ConversationRecord[] {
+    const rows = this.#store.all<Row>(
+      `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE workspace_task_id IS NOT NULL ORDER BY created_at, rowid`,
+    );
+    return rows.map((row) => {
+      const id = row.id as string;
+      const links = this.#store.all<Row>(
+        "SELECT directory_id FROM effective_conversation_directory WHERE conversation_id = ? ORDER BY position",
+        id,
+      );
+      return conversationOf(
+        row,
+        links.map((link) => link.directory_id as string),
+      );
+    });
+  }
+
+  /** Execution conversations and task temporary sessions are opened only through their task. */
   list(archived?: boolean): ConversationRecord[] {
     // The links of every conversation in one read: `list` is asked often, and a read for each
     // conversation would be a query for each row of the list.
@@ -267,7 +313,7 @@ export class Conversations {
     const links = this.#directoriesOf(filter);
     return this.#store
       .all<Row>(
-        `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE task_id IS NULL${filter} ORDER BY created_at`,
+        `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE task_id IS NULL AND workspace_task_id IS NULL${filter} ORDER BY created_at`,
       )
       .map((row) => conversationOf(row, links.get(row.id as string) ?? []));
   }
@@ -281,7 +327,7 @@ export class Conversations {
     for (const row of this.#store.all<Row>(
       `SELECT (SELECT count(*) FROM participant p WHERE p.conversation_id = c.id) >= 2 AS multi,
               count(*) AS total
-       FROM conversation c WHERE task_id IS NULL AND archived = 1
+       FROM conversation c WHERE task_id IS NULL AND workspace_task_id IS NULL AND archived = 1
        GROUP BY multi`,
     ))
       counts[Number(row.multi) ? "group" : "chat"] = Number(row.total);
@@ -292,7 +338,7 @@ export class Conversations {
   #directoriesOf(filter: string): Map<string, string[]> {
     const out = new Map<string, string[]>();
     for (const link of this.#store.all<Row>(
-      `SELECT conversation_id, directory_id FROM effective_conversation_directory WHERE conversation_id IN (SELECT id FROM conversation WHERE task_id IS NULL${filter}) ORDER BY conversation_id, position`,
+      `SELECT conversation_id, directory_id FROM effective_conversation_directory WHERE conversation_id IN (SELECT id FROM conversation WHERE task_id IS NULL AND workspace_task_id IS NULL${filter}) ORDER BY conversation_id, position`,
     )) {
       const id = link.conversation_id as string;
       const directoryId = link.directory_id as string;
@@ -338,6 +384,8 @@ export class Conversations {
     deps: {
       /** A historical task can outlive its executor and remains readable without a member. */
       taskId?: string;
+      /** Independent temporary session bound to this task's working directory. */
+      workspaceTaskId?: string;
       project: ProjectRecord;
       /** The directories of that project it works in, the first one first; at least one. */
       directories: readonly DirectoryRecord[];
@@ -354,6 +402,7 @@ export class Conversations {
     input: NewConversation,
     deps: {
       taskId?: string;
+      workspaceTaskId?: string;
       project: ProjectRecord;
       directories: readonly DirectoryRecord[];
       agentOf: (agentId: string) => AgentSnapshot | undefined;
@@ -403,6 +452,9 @@ export class Conversations {
     const record: ConversationRecord = {
       id: newId(),
       ...(deps.taskId ? { taskId: deps.taskId } : {}),
+      ...(deps.workspaceTaskId
+        ? { workspaceTaskId: deps.workspaceTaskId }
+        : {}),
       projectId: project.id,
       directoryIds: directories.map((one) => one.id),
       kind: "group",
@@ -416,7 +468,8 @@ export class Conversations {
       stewardId,
       main: input.main === true,
       ...(input.directAgentId ? { directAgentId: input.directAgentId } : {}),
-      ownContext: input.ownContext === true,
+      ownContext:
+        input.ownContext === true || deps.workspaceTaskId !== undefined,
       archived: false,
       readSeq: 0,
       lastSeq: 0,
@@ -436,9 +489,10 @@ export class Conversations {
     const now = record.createdAt;
     this.#store.transaction(() => {
       this.#store.run(
-        "INSERT INTO conversation (id, task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, main, own_context, archived, read_seq, last_seq, created_at, updated_at) VALUES (?, ?, ?, 'group', ?, ?, 0, '', '', ?, ?, ?, ?, 0, 0, 0, ?, ?)",
+        "INSERT INTO conversation (id, task_id, workspace_task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, main, own_context, archived, read_seq, last_seq, created_at, updated_at) VALUES (?, ?, ?, ?, 'group', ?, ?, 0, '', '', ?, ?, ?, ?, 0, 0, 0, ?, ?)",
         record.id,
         record.taskId ?? null,
+        record.workspaceTaskId ?? null,
         record.projectId,
         record.name,
         record.nameSource,
@@ -627,7 +681,7 @@ export class Conversations {
         `SELECT p.conversation_id, p.agent_id, p.session_id, p.last_seq, p.invited_at
            FROM participant p
            JOIN conversation c ON c.id = p.conversation_id
-          WHERE c.project_id = ? AND p.agent_id = ? AND c.task_id IS NULL AND c.own_context = 0
+          WHERE c.project_id = ? AND p.agent_id = ? AND c.task_id IS NULL AND c.workspace_task_id IS NULL AND c.own_context = 0
           ORDER BY p.invited_at, p.rowid`,
         projectId,
         agentId,
@@ -1386,7 +1440,7 @@ export class Timeline {
       `SELECT m.id, m.conversation_id FROM message m
          JOIN conversation c ON c.id = m.conversation_id
          JOIN project p ON p.id = c.project_id
-        WHERE p.id = ? AND m.agent_id = ? AND c.task_id IS NULL AND p.kind = 'project'
+        WHERE p.id = ? AND m.agent_id = ? AND c.task_id IS NULL AND c.workspace_task_id IS NULL AND p.kind = 'project'
           AND m.conversation_id <> ? AND m.status IN ${IN_FLIGHT_SQL}
         ORDER BY m.created_at, m.rowid LIMIT 1`,
       projectId,

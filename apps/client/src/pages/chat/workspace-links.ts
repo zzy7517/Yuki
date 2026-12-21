@@ -142,6 +142,43 @@ function linked(node: TextViewInline): TextViewInline[] | undefined {
   return result;
 }
 
+/** Extract deduplicated workspace file references mentioned in an agent reply's Markdown. */
+export function replyFileReferences(markdown: string): FileReference[] {
+  if (!markdown || !/\.[a-z]|`(?:Dockerfile|Makefile)/i.test(markdown))
+    return [];
+  // Strip fenced code blocks so examples inside ```...``` stay unlinked, matching `replyFiles`.
+  const stripped = markdown.replace(/```[\s\S]*?```/g, "");
+  const out: FileReference[] = [];
+  const seen = new Set<string>();
+  const add = (ref: FileReference | undefined) => {
+    if (!ref) return;
+    const key = `${ref.path}:${ref.line ?? ""}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(ref);
+  };
+  for (const match of stripped.matchAll(/\[[^\]]+\]\(([^)\s]+)\)/g)) {
+    const url = match[1];
+    if (!url || /^(?:https?:\/\/|mailto:|#)/i.test(url)) continue;
+    add(fileReference(url));
+  }
+  for (const match of stripped.matchAll(/`([^`\n]+)`/g)) {
+    const code = match[1];
+    if (!code) continue;
+    if (/^(Dockerfile|Makefile|\.gitignore)$/.test(code) || looksLikeFile(code))
+      add(fileReference(code));
+  }
+  const withoutLinksAndCode = stripped
+    .replace(/\[[^\]]+\]\([^)]+\)/g, " ")
+    .replace(/`[^`\n]+`/g, " ");
+  for (const match of withoutLinksAndCode.matchAll(candidate)) {
+    const word = match[1];
+    if (!word || !looksLikeFile(word)) continue;
+    add(fileReference(word));
+  }
+  return out;
+}
+
 /** Link the parsed reply only. Keep its Markdown, selection, code blocks and existing links intact. */
 export function replyFiles(open: () => OpenReference | undefined): TextPlugin {
   return {
