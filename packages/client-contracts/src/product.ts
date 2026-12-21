@@ -194,9 +194,11 @@ export interface ProjectView {
   /** The id of the directory `path` names; null while the project has none. Absent from an older host. */
   primaryDirectoryId?: string | null;
   /**
-   * The project's Leader, reached from the project's main entry. Worker chats retain their
-   * own recipient. Null until one is chosen (a project that was made without one, or one whose old
-   * stewards could not be read as a single agent). Absent from a host older than this field.
+   * The project's runtime configuration: the agent its tasks dispatch to by default, and who a
+   * message that names nobody reaches in one of its historical topics. Not a Leader: the project
+   * has none of its own, and management belongs to the global Leader. `followsHome` says it is
+   * the home Leader's own configuration. Null until one is set and for agent homes. Absent from a
+   * host older than this field.
    */
   leaderAgentId?: string | null;
   /**
@@ -211,8 +213,9 @@ export interface ProjectView {
    */
   rustAcceleration?: RustAccelerationMode;
   /**
-   * The project's main chat: the one a click on the project opens, with the Leader. Null until
-   * its first message creates it. Absent from an older host.
+   * The project's historical main chat, kept from the Leader version: no new one is made, and
+   * the project's row no longer opens it. Null for a project that never had one. Absent from an
+   * older host.
    */
   mainConversationId?: string | null;
   createdAt: number;
@@ -384,7 +387,7 @@ export interface ConversationSummary {
   modelOverride?: string;
   /** How the chat is placed. Absent from an older host. */
   type?: ConversationType;
-  /** This chat is its project's main chat: the one a click on the project opens. */
+  /** This chat is its project's historical main chat, kept from the Leader version: no new one is made. */
   isMain?: boolean;
   /** The current recipient of a direct project chat.
    * Absent on a historical topic, a free chat or a task. */
@@ -396,7 +399,7 @@ export interface ConversationSummary {
    * here is not shared with the project's other chats.
    */
   ownContext?: boolean;
-  /** Default recipient, including workers in their own chat. Project authority comes from `ProjectView.leaderAgentId`. */
+  /** Default recipient, including workers in their own chat. */
   leaderId?: string | null;
   /** The recipient is working in another chat of this project just now: a message that names nobody is refused until it is free. */
   busy?: BusyView | null;
@@ -1380,7 +1383,6 @@ export interface ProjectArgs {
     path: string;
     machineId?: string;
     name?: string;
-    leaderAgentId?: string;
   };
   /**
    * A directory that is there, as "Add project" gives one (Yuki's own, after orca's
@@ -1395,7 +1397,6 @@ export interface ProjectArgs {
     path: string;
     machineId?: string;
     name?: string;
-    leaderAgentId?: string;
   };
   /**
    * A new project (Yuki's own, after orca's `repos:create`): a directory `name` under
@@ -1412,7 +1413,6 @@ export interface ProjectArgs {
     parent: string;
     name: string;
     machineId?: string;
-    leaderAgentId?: string;
   };
   /**
    * A new name, a description (what the user wrote for the agents; empty clears it), or putting
@@ -1429,18 +1429,7 @@ export interface ProjectArgs {
     /** Project-level Rust build acceleration mode: inherit host setting, enable, or disable. */
     rustAcceleration?: RustAccelerationMode;
   };
-  createEmpty: { name: string; machineId?: string; leaderAgentId?: string };
-  /**
-   * The project's Leader: who a message that names nobody goes to, in every chat of the project.
-   * The agent has to be one there is (`unknown_agent`) and to run on the project's machine
-   * (`agent_other_machine`); a project on an SSH host needs that host up (`machine_offline`).
-   * What was already accepted keeps who it was given to; this changes what comes next.
-   */
-  setLeader: {
-    projectId: string;
-    /** The agent, or null to leave the project with none: its chats then refuse a message that names nobody (`leader_required`). */
-    agentId: string | null;
-  };
+  createEmpty: { name: string; machineId?: string };
   /**
    * A directory the project works in: one that is there (found as `add` finds one, the root of a
    * work tree standing in for a subdirectory), on the project's own machine
@@ -1505,7 +1494,6 @@ export interface ProjectResults {
   createFresh: { project: ProjectView; existed: boolean };
   update: { project: ProjectView };
   createEmpty: { project: ProjectView };
-  setLeader: { project: ProjectView };
   /** `existed` when the project already worked in that directory: it lists it once. */
   addDirectory: {
     project: ProjectView;
@@ -1536,7 +1524,7 @@ export interface ConversationArgs {
   };
   /**
    * Create a free chat, or open the project's direct chat for the named agent. Project clients
-   * should use `openProjectChat`. Naming no agent selects the current project Leader.
+   * should use `openProjectChat`. Naming no agent is refused for a project chat.
    */
   create: {
     /**
@@ -1554,8 +1542,6 @@ export interface ConversationArgs {
     agentIds?: string[];
     /** Older clients may supply the intended recipient here. Must agree with `agentIds`. */
     stewardId?: string | null;
-    /** Require the recipient to be the current Leader. */
-    main?: boolean;
   };
   /**
    * Take back a message that is still waiting for a lane. False when it is no longer held: a lane
@@ -1588,22 +1574,14 @@ export interface ConversationArgs {
    * Send a message to the conversation's recipient.
    * `mode` is how it joins an agent that is already answering: `steer` (the default, ADR-0001)
    * changes the turn in flight; `queue` waits for that reply to end and gets one of its own.
-   * `clientId` makes a retry the same message.
-   * Said in one chat (`conversationId`), or to a project's main chat (`projectId` with `main`),
-   * which is made in the same step as the message when the project has none: nothing is made when
-   * the message is refused.
+   * `clientId` makes a retry the same message. Said in one chat (`conversationId`); the project
+   * main chat of the Leader version is no longer an address: the client opens that chat by its
+   * own id, as any other.
    */
-  send: (
-    | { conversationId: string; projectId?: never; main?: never }
-    | { projectId: string; main: true; conversationId?: never }
-  ) & {
+  send: { conversationId: string } & {
     text: string;
-    /** For main: true, refuse a stale project outbox instead of delivering to a successor. */
-    expectedLeaderId?: string;
     /** Refuse delivery if another client switched this direct chat while the message was queued. */
     expectedAgentId?: string;
-    /** Only on creation of the main chat. */
-    modelOverride?: string;
     /** Only a historical project topic supports addressing other agents. A direct chat rejects a different recipient. */
     mentions?: string[];
     mode?: "queue" | "steer";
@@ -1689,15 +1667,6 @@ export interface ConversationArgs {
    * (`global_leader_required`). A remote agent always requires an explicit choice.
    */
   ensureGlobalLeader: { agentId?: string };
-  /** Create the Leader's main chat with a chosen recipient, or require that
-   * the existing main chat already has that recipient. Never switch it. */
-  sendProjectMain: ConversationArgs["send"] & {
-    projectId: string;
-    main: true;
-    expectedLeaderId: string;
-    expectedAgentId: string;
-    clientId: string;
-  };
   setModelOverride: {
     conversationId: string;
     agentId: string;
@@ -1706,7 +1675,7 @@ export interface ConversationArgs {
   switchTaskAgent: ConversationArgs["switchProjectAgent"] & {
     modelOverride?: string | null;
   };
-  /** Switch a direct chat without changing the project Leader or contact entry. */
+  /** Switch a direct chat's agent without touching any project entry. */
   switchProjectAgent: {
     conversationId: string;
     previousAgentId: string;
@@ -1858,7 +1827,6 @@ export interface ConversationResults {
   remove: { conversation: ConversationSummary };
   setSteward: { conversation: ConversationSummary };
   send: SendResult;
-  sendProjectMain: SendResult;
   rewind: SendResult;
   retry: SendResult;
   retract: { retracted: boolean; message?: MessageView };

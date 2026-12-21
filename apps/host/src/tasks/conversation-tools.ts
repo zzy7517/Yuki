@@ -21,11 +21,12 @@
  *   in. `list_agents` says which those are, and why not for the others.
  * - The same project and parent with a title that reads the same is one piece of work: a second
  *   task is refused unless `allow_duplicate` says it was meant (`proposals.ts`).
- * - A project's Leader sees the whole project's work (`ADR-0004`, `docs/project-leader.md`):
+ * - The global Leader sees every project's work (`ADR-0004`, `docs/project-leader.md`):
  *   `list_tasks` reads `scope: "leading"` (by the role of the turn, never the model's word,
- *   `standing.ts`) and `view: "open"` (by where the work stands, paged by `cursor`); all task
- *   scopes stay within the projects of that Leader. `list_agents` and `list_projects` say who leads
- *   what and where each is working. The tools for asking another agent are `../collab/`.
+ *   `standing.ts`) and `view: "open"` (by where the work stands, paged by `cursor`); that scope is
+ *   the global Leader's door only, and all task scopes stay within the projects of that role.
+ *   `list_agents` and `list_projects` say which project each is the default runtime of and where
+ *   each is working. The tools for asking another agent are `../collab/`.
  *
  * The words the model reads are where the discipline is, as in eta: a model that is told only when
  * the user asked, and what a draft means, does not announce a task that nobody confirmed.
@@ -190,7 +191,7 @@ export const DISPATCH_INSTRUCTIONS = [
   "The inbox (list_inbox, inbox_unread, mark_inbox_read, archive_inbox) is the person's. Read or " +
     "change it only when they ask, and tell them what you changed. Listing it does not mark " +
     "anything read. There is no way to delete a row.",
-  "As a project's Leader (your header says so) you see every open task of the project, whichever " +
+  "As the global Leader (your header says so) you see every open task of every project, whichever " +
     "chat or agent it came from, and the line at the top of each of your turns counts them and " +
     "says what the person's inbox holds. Asked what is going on or what needs the person, call " +
     'list_tasks with view "open" and scope "leading" and read every page (pass the cursor ' +
@@ -198,9 +199,10 @@ export const DISPATCH_INSTRUCTIONS = [
     "say so), then sum up the rest. An open task is not one that needs the person. Reading tasks " +
     "wakes nobody and changes nothing: it does not let you take over, approve or answer for " +
     "another's task.",
-  "To ask another agent without the person carrying the words, use request_agent: in a project " +
-    "ask its Leader, and if you are the Leader ask any agent that works here; across projects " +
-    "project Leaders ask Leaders. From the global door use project to consult or delegate directly to a Worker or Leader. list_agents says who leads what and who is working where.",
+  "To ask another agent without the person carrying the words, use request_agent: only the " +
+    "global Leader asks, from its own chat, naming the project the agent works in (`project`); " +
+    "nothing is asked from a project's chat, so answer with what you have and say what you could " +
+    "not check. list_agents says who works where and who is working now.",
 ].join("\n\n");
 
 /** A failure the model can act on, from anything the board refused. */
@@ -424,8 +426,6 @@ export function conversationTools(
 
   const ledProjects = () => {
     const at = place();
-    if (at.project?.archived && at.project.leaderAgentId === who.agentId)
-      throw new Error("The Leader's project is archived");
     return projectsLedBy(
       {
         agentId: who.agentId,
@@ -439,7 +439,9 @@ export function conversationTools(
   const authorize = (projectId: string | null) => {
     const led = ledProjects();
     if (led && !led.some((one) => one.id === projectId))
-      throw new Error("Outside the projects you lead in this turn");
+      throw new Error(
+        "Outside the projects you manage in this turn (only the global Leader manages any)",
+      );
   };
   const inspectionProject = (asked?: string) => {
     const led = ledProjects();
@@ -485,8 +487,8 @@ export function conversationTools(
           (one) =>
             `- ${one.name} (${one.id}), ${one.primary?.path ?? "no directory"}, on ${deps.machineName(one.machineId)} (${isMachineOnline(one.machineId) ? "online" : "offline"}), ${
               one.leaderAgentId === null
-                ? "no Leader yet"
-                : `led by ${nameOf(one.leaderAgentId)} (${one.leaderAgentId})`
+                ? "no default runtime yet"
+                : `default runtime ${nameOf(one.leaderAgentId)} (${one.leaderAgentId})`
             }${led?.some((item) => item.id === one.id) ? "; directories: " + one.directories.map((dir) => dir.id + " " + dir.path).join(", ") : ""}${runtimes(one)}`,
         );
         return `Projects of this host:\n${lines.join("\n")}`;
@@ -501,8 +503,8 @@ export function conversationTools(
     description:
       "The agents of this host: their id, their name, the runtime they run on, the machine, " +
       "whether they can take work in this chat's project (or, in a general chat, which machine's " +
-      "projects they can work on), what each leads (a project's Leader answers for that project; " +
-      "the global Leader coordinates across projects), and where each is working now (an agent " +
+      "projects they can work on), which project each is the default runtime of (the global " +
+      "Leader coordinates across projects), and where each is working now (an agent " +
       "working in one chat of a project takes nothing else in that project until free). Read it " +
       "before naming an assignee or asking another agent (request_agent), and read it again when " +
       "the user says they made another agent: names, roles and machines change.",
@@ -543,14 +545,16 @@ export function conversationTools(
             const why = whyNotEligible(agent);
             const machine = machineOf(agent);
             const status = statuses.get(agent.id) ?? "idle";
-            const leads = projects
+            const configures = projects
               .filter(
                 (one) =>
                   one.kind === "project" && one.leaderAgentId === agent.id,
               )
               .map((one) => `"${one.name}"`);
             const role = [
-              ...(leads.length === 0 ? [] : [`Leader of ${leads.join(", ")}`]),
+              ...(configures.length === 0
+                ? []
+                : [`default runtime of ${configures.join(", ")}`]),
               ...(door !== null && door.agentId === agent.id
                 ? ["global Leader, in the free chat that is its door"]
                 : []),
@@ -615,8 +619,8 @@ export function conversationTools(
   };
 
   /**
-   * A task of the Leader's list (`view: "open"`): its status, its run, what it waits for, where it
-   * was said and whether the person is waited on, each said apart (`standing.ts`).
+   * A task as the open list says it (`view: "open"`): its status, its run, what it waits for,
+   * where it was said and whether the person is waited on, each said apart (`standing.ts`).
    */
   const openLine = (
     task: BoardTaskView,
@@ -681,15 +685,15 @@ export function conversationTools(
       "line saying status, run, what it waits for and whether the person is waited on; it is " +
       "read newest first and pages by cursor, so a project with many tasks is read whole. scope: " +
       "conversation (this chat's tasks, the default in a chat), project (every task of the " +
-      "chat's project, whichever chat or agent it came from), leading (the projects you are the " +
-      "Leader of in this turn: one project's, or every project for the global Leader in its door; " +
-      "refused for anyone else), or all. Leader results always stay inside the projects led this turn. For strictly in_progress, pass status.",
+      "chat's project, whichever chat or agent it came from), leading (every project, for the " +
+      "global Leader in the chat that is its door; refused for anyone else), or all. For strictly " +
+      "in_progress, pass status.",
     inputSchema: schema({
       scope: {
         type: "string",
         enum: ["conversation", "project", "leading", "all"],
         description:
-          "conversation (this chat's own tasks, the default), project (everything the chat's project holds, from every chat), leading (the projects you lead in this turn), or all",
+          "conversation (this chat's own tasks, the default), project (everything the chat's project holds, from every chat), leading (every project, for the global Leader in its door), or all",
       },
       view: {
         type: "string",
@@ -801,8 +805,8 @@ export function conversationTools(
         if (scope === "leading" && led === undefined)
           throw new Error(
             at.project?.kind === "project"
-              ? `you are not the Leader of "${at.project.name}" in this turn, so there is nothing here for you as a Leader: scope conversation, project or all is what you have`
-              : "you are nobody's Leader in this turn: not a project's, and not the global Leader in this chat. Scope conversation or all is what you have",
+              ? `a project has no Leader of its own, and you are not the global Leader in this turn: scope conversation, project or all is what you have`
+              : "you are not the global Leader in this chat. Scope conversation or all is what you have",
           );
         const mine = at.conversation?.projectId ?? at.project?.id;
         const waiting = deps.waitingOnUser;
@@ -893,7 +897,7 @@ export function conversationTools(
                 ? `the project "${at.project?.name ?? ""}"`
                 : led!.length === 1
                   ? `the project "${led![0]!.name}"`
-                  : `the ${led!.length} projects you lead`;
+                  : `the ${led!.length} projects you manage`;
         const of = (name: string): string =>
           `${name}${
             scope === "conversation" || scope === "all"
@@ -925,7 +929,7 @@ export function conversationTools(
                   );
                   return here.length === 0
                     ? ""
-                    : `Project "${project.name}", led by ${project.leaderAgentId === null ? "nobody yet" : nameOf(project.leaderAgentId)}:\n${page(here)}`;
+                    : `Project "${project.name}":\n${page(here)}`;
                 })
                 .filter((part) => part !== "")
                 .join("\n\n")

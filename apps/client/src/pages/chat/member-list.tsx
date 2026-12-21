@@ -3,7 +3,6 @@ import { View } from "nsh";
 import { EmptyState } from "../../components/empty-state";
 import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { hasLeader } from "../../services/conversation-kind";
 import { useHost } from "../../services/host";
 import { canSetLeader, SetLeaderButton } from "./global-leader-home";
 
@@ -28,7 +27,6 @@ export function ConversationMembers(props: {
   hasOtherContent?: boolean;
 }) {
   const host = useHost();
-  const leaderHost = () => hasLeader(host);
   const projectOf = (id: string | undefined) =>
     id ? host.projects().find((entry) => entry.id === id) : undefined;
   const free = () =>
@@ -37,8 +35,7 @@ export function ConversationMembers(props: {
         ? props.info.type === "free"
         : !projectOf(props.info.projectId)
       : false;
-  const showGlobalLeader = () =>
-    leaderHost() && free() && canSetLeader(host, props.info);
+  const showGlobalLeader = () => free() && canSetLeader(host, props.info);
 
   return (
     <>

@@ -11,6 +11,11 @@ import type { useHost } from "./host";
 type Host = ReturnType<typeof useHost>;
 export const singleLeader = (host: Pick<Host, "section">) =>
   host.section<boolean>("projects", "singleLeader") === true;
+export const hasProjectChats = (host: Pick<Host, "can">) =>
+  host.can("conversations.openProjectChat");
+
+/** A historical main chat whose recipient is the configured runtime that follows the home
+ * Leader: the machines it coordinates between, for the link that says so. */
 export function coordinationMachines(host: Host, project?: ProjectView) {
   if (!singleLeader(host) || !project?.leaderAgentId || !project.machineId)
     return;
@@ -25,8 +30,6 @@ export function coordinationMachines(host: Host, project?: ProjectView) {
     machines.find((machine) => machine.id === id)?.name ?? id;
   return { leader: nameOf(source), project: nameOf(project.machineId) };
 }
-export const hasProjectChats = (host: Pick<Host, "can">) =>
-  host.can("conversations.openProjectChat");
 
 /** A person can be listed before a conversation exists. These entries are never
  * stored in the conversation cache or subscribed to as conversations. */
@@ -58,22 +61,15 @@ export function projectContacts(
       .filter((chat) => chat.directAgentId)
       .map((chat) => [chat.projectEntryAgentId ?? chat.directAgentId, chat]),
   );
-  return agents
-    .filter((agent) => agent.id !== project.leaderAgentId)
-    .map((agent) => ({
-      agentId: agent.id,
-      name: mentionLabel(agent, agents),
-      chat: byAgent.get(agent.id),
-    }));
+  return agents.map((agent) => ({
+    agentId: agent.id,
+    name: mentionLabel(agent, agents),
+    chat: byAgent.get(agent.id),
+  }));
 }
 
 export function projectChatTitle(host: Host, chat: ConversationSummary) {
   if (!chat.directAgentId) return chat.name;
-  if (chat.isMain)
-    return (
-      host.projects().find((project) => project.id === chat.projectId)?.name ??
-      chat.name
-    );
   return host.agent(chat.directAgentId)?.name ?? chat.name;
 }
 

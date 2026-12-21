@@ -32,20 +32,29 @@ import { Workspace } from "../../src/app/workspace";
 import { allowances } from "./subscription";
 import { createHost, Host } from "../../src/services/host";
 
-// The whole workspace on the Leader version's host (`docs/project-leader.md`): a project's row in
-// the sidebar is its main chat, its other chats are topics under it, and a chat has no members to
-// seat or remove. The layout is the one the window's width picks, as the app does. Opened on
-// `?conversation=<id>` (or `project:<id>`, a main chat that has no chat yet). Every call is
-// written out after it, as `call:<target>.<action> <args>`; so is the address bar (`at:`), so a
-// test can see where a step went. Nothing waits for a host: the calls answer from what they were
-// asked. With "fail-first" in the address, the first message of a main chat is refused once, as a
-// host that went away would be. (Read once, here: the app's own links change the address.)
+// The whole workspace on the new version's host: a project's name in the sidebar is a title
+// (the arrow folds it, "+" makes a chat of it, "…" its settings), and its chats are rows under
+// it — the historical main chat among them, named by the agent that answered it. A chat with an
+// agent of a project is had with `conversations.openProjectChat` (one per project and agent,
+// reused); a project's settings change its runtime (`projects.setRuntime`), which touches no
+// chat. The layout is the one the window's width picks, as the app does. Opened on
+// `?conversation=<id>` (or `project:<id>`, an old entry address that resolves to the project's
+// historical main chat). Every call is written out after it, as `call:<target>.<action> <args>`;
+// so is the address bar (`at:`), so a test can see where a step went. Nothing waits for a host:
+// the calls answer from what they were asked. (Read once, here: the app's own links change the
+// address.)
 
 const now = Date.now();
 const primary = "m-local";
 const address = UrlScheme.url() ?? "";
 const panel = address.includes("leader-panel");
 const direct = address.includes("direct-project");
+/**
+ * "legacy-host": a host from before project chats — no `conversations.openProjectChat`, so a
+ * project's chats are topics of its folders, made and changed with `conversations.create` and
+ * `conversations.update`.
+ */
+const legacy = address.includes("legacy-host");
 /**
  * "leader-sync": two launch configurations on the SSH host "dev", and the projects "api" and
  * "bare" on that host following the home Leader (the Codex one), as a project on another machine
@@ -284,7 +293,8 @@ const info = (
   lastSeq: 2,
   createdAt: 0,
   updatedAt: now,
-  ...(direct && extra.isMain
+  // A historical main chat is an ordinary chat of the agent that answered it.
+  ...(extra.isMain
     ? {
         directAgentId: "ada",
         abilities: {
@@ -295,7 +305,7 @@ const info = (
       }
     : {}),
   ...extra,
-  ...(direct && extra.isMain && address.includes("non-main-direct")
+  ...(extra.isMain && address.includes("non-main-direct")
     ? { isMain: false }
     : {}),
 });
@@ -354,7 +364,14 @@ const topicInfo = info(
   projectAbilities,
   "project",
 );
-const freeInfo = info("free-ada", "home-ada", "Ada", freeAbilities, "free");
+// The free chat with Ada, named apart from her: a project's chat with her is titled "Ada" too.
+const freeInfo = info(
+  "free-ada",
+  "home-ada",
+  "Ada free",
+  freeAbilities,
+  "free",
+);
 // "duo" works in two folders: its topic works in the second alone. "legacy" has no Leader yet
 // and a topic that already exists; "gone" has its main chat put away.
 const mainDuoInfo = info(
@@ -366,6 +383,16 @@ const mainDuoInfo = info(
   {
     isMain: true,
   },
+);
+/** With "busy-ben": another chat of "site" with Ben, where naming him is blocked while he is
+ * at work in the project's other topic (the link to which the composer offers). */
+const anotherInfo = info(
+  "topic-site-2",
+  "site",
+  "Another page",
+  projectAbilities,
+  "project",
+  { stewardId: "ben", leaderId: "ben", directAgentId: "ben" },
 );
 const topicDuoInfo = info(
   "topic-duo",
@@ -384,6 +411,18 @@ const legacyInfo = info(
   projectAbilities,
   "project",
   { stewardId: null, leaderId: null },
+);
+/**
+ * A chat of "loose", a project that works in no folder: it says so on its page. It is with Zed,
+ * an agent of another machine — the row is titled by its name, as any chat with an agent is.
+ */
+const looseInfo = info(
+  "chat-loose",
+  "loose",
+  "Loose thread",
+  projectAbilities,
+  "project",
+  { stewardId: "zed", leaderId: "zed", directAgentId: "zed" },
 );
 const goneInfo = info(
   "main-gone",
@@ -477,6 +516,15 @@ const pages: Record<string, ConversationSections & Record<string, unknown>> = {
     message("main-site", 2, "agent", "ada", "Looking at it now."),
     askRow,
   ]),
+  ...(address.includes("busy-ben")
+    ? {
+        "topic-site-2": sections(
+          anotherInfo,
+          [member("ben")],
+          [message("topic-site-2", 1, "agent", "ben", "Quiet in here.")],
+        ),
+      }
+    : {}),
   "topic-site": sections(topicInfo, topicMembers, [
     message("topic-site", 1, "user", null, "What should it cost?"),
     message("topic-site", 2, "agent", "ben", "Working on it."),
@@ -498,6 +546,11 @@ const pages: Record<string, ConversationSections & Record<string, unknown>> = {
     legacyInfo,
     [member("ben")],
     [message("topic-legacy", 1, "user", null, "Who answers here?")],
+  ),
+  "chat-loose": sections(
+    looseInfo,
+    [member("zed")],
+    [message("chat-loose", 1, "agent", "zed", "Nothing to file it under.")],
   ),
   "main-gone": sections(goneInfo, [], []),
   "free-ada": sections(freeInfo, freeMembers, [
@@ -663,7 +716,6 @@ const ops = [
   ...(address.includes("global-home")
     ? ["sessions.nativeActions", "sessions.sideQuestion"]
     : []),
-  "projects.setLeader",
   "projects.update",
   "conversations.create",
   "conversations.send",
@@ -671,10 +723,7 @@ const ops = [
   "conversations.resetContext",
   "conversations.commands",
   "conversations.setGlobalLeader",
-  ...(direct ? ["conversations.openProjectChat"] : []),
-  ...(address.includes("first-picker")
-    ? ["conversations.sendProjectMain"]
-    : []),
+  ...(legacy ? [] : ["conversations.openProjectChat"]),
   ...(address.includes("switchable")
     ? ["conversations.switchProjectAgent"]
     : []),
@@ -776,7 +825,7 @@ function Fixture(props: { skin: PaletteId }) {
               },
             ],
           }),
-          project("legacy", { leaderAgentId: null }),
+          project("legacy", { leaderAgentId: "ben" }),
           project("gone", { mainConversationId: "main-gone" }),
           home,
         ],
@@ -795,8 +844,14 @@ function Fixture(props: { skin: PaletteId }) {
           summary(mainInfo, mainMembers, {
             unread: 3,
             directoryIds: ["dir-site"],
+            ...(address.includes("override-fast")
+              ? { modelOverride: "codex:fast" }
+              : {}),
           }),
           summary(topicInfo, topicMembers),
+          ...(address.includes("busy-ben")
+            ? [summary(anotherInfo, [member("ben")])]
+            : []),
           ...(longList
             ? [
                 summary(savedFreeInfo, freeMembers, {
@@ -835,6 +890,7 @@ function Fixture(props: { skin: PaletteId }) {
             stewardId: null,
             leaderId: null,
           }),
+          summary(looseInfo, [member("zed")], { ...old }),
           ...(address.includes("cold-archive")
             ? []
             : [summary(goneInfo, [], { ...old, archived: true })]),
@@ -1049,35 +1105,6 @@ function Fixture(props: { skin: PaletteId }) {
     sync();
     return summary(of, members);
   }
-  /**
-   * A project's main chat answered by its new Leader from a change on, as the host hands it over
-   * (`keepMain` in `apps/host/src/product.ts`), whoever answered it before.
-   */
-  const handedTo = (id: string | null | undefined, agentId: string) => {
-    const current = id ? (made()[id] ?? pages[id]) : undefined;
-    if (!id || !current || current.info.archived) return;
-    const info = {
-      ...current.info,
-      stewardId: agentId,
-      leaderId: agentId,
-      directAgentId: agentId,
-    };
-    const members = [member(agentId)];
-    chats.update((all) =>
-      all.map((chat) =>
-        chat.id === id
-          ? {
-              ...chat,
-              stewardId: agentId,
-              leaderId: agentId,
-              directAgentId: agentId,
-              participants: members,
-            }
-          : chat,
-      ),
-    );
-    made.update((all) => ({ ...all, [id]: { ...current, info, members } }));
-  };
   host.call = async <T,>(
     target: string,
     action: string,
@@ -1166,11 +1193,11 @@ function Fixture(props: { skin: PaletteId }) {
         leaderAgentId: String(args.agentId ?? "ada"),
         followsHome: args.agentId === null,
       };
+      // The configuration alone changes: no chat is touched, as the host no longer hands a
+      // project's chats to the agent it is set to.
       projects.update((all) =>
         all.map((one) => (one === project ? next : one)),
       );
-      if (next.leaderAgentId !== project.leaderAgentId)
-        handedTo(next.mainConversationId, next.leaderAgentId);
       sync();
       return { project: next } as T;
     }
@@ -1222,6 +1249,15 @@ function Fixture(props: { skin: PaletteId }) {
     if (target === "conversations" && action === "openProjectChat") {
       const agentId = String(args.agentId);
       const projectId = String(args.projectId);
+      // The same project and agent share one chat: the one already there is reused, as the
+      // host's `directOf` does (a historical main chat is the chat of the agent that answered it).
+      const there = chats().find(
+        (chat) =>
+          chat.projectId === projectId &&
+          (chat.projectEntryAgentId ?? chat.directAgentId) === agentId &&
+          !chat.archived,
+      );
+      if (there) return { conversation: there } as T;
       const id = "worker-" + projectId + "-" + agentId;
       const of = info(
         id,
@@ -1345,39 +1381,6 @@ function Fixture(props: { skin: PaletteId }) {
       sync();
       return { conversation: next } as T;
     }
-    if (
-      target === "conversations" &&
-      (action === "send" || action === "sendProjectMain") &&
-      args.main === true
-    ) {
-      if (address.includes("fail-first") && !failed) {
-        failed = true;
-        throw new WireError("server", "the host went away");
-      }
-      // "slow-first": the answer waits, as it would on a slow link.
-      if (address.includes("slow-first") && !failed) {
-        failed = true;
-        await new Promise<void>((resolve) => {
-          finishFirst = resolve;
-        });
-        if (address.includes("late-failure"))
-          throw new WireError("server", "late rejection");
-      }
-      makeChat(
-        "new-main",
-        String(args.projectId),
-        String(args.projectId) + " main",
-        true,
-        undefined,
-        action === "sendProjectMain"
-          ? String(args.expectedAgentId)
-          : (projects().find((one) => one.id === args.projectId)
-              ?.leaderAgentId ?? "ada"),
-      );
-      return {
-        message: { id: args.clientId, conversationId: "new-main", data: {} },
-      } as T;
-    }
     if (target === "conversations" && action === "send") {
       const id = String(args.conversationId);
       const current = made()[id];
@@ -1445,16 +1448,11 @@ function Fixture(props: { skin: PaletteId }) {
         },
       } as T;
     }
-    if (
-      target === "projects" &&
-      (action === "setLeader" || action === "update")
-    ) {
+    if (target === "projects" && action === "update") {
       const { projectId: _id, ...rest } = args;
-      const fields: Partial<ProjectView> =
-        action === "setLeader" ? { leaderAgentId: String(args.agentId) } : rest;
       projects.update((all) =>
         all.map((one) =>
-          one.id === args.projectId ? { ...one, ...fields } : one,
+          one.id === args.projectId ? { ...one, ...rest } : one,
         ),
       );
       sync();

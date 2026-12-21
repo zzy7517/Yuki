@@ -403,17 +403,12 @@ describe("a project's directories", () => {
       const sdkPath = join(world.dataDir, "sdk");
       const ada = await world.agent("Ada");
       const ben = await world.agent("Ben");
-      await world.call("projects", "setLeader", {
-        projectId: app.id,
-        agentId: ada.id,
-      });
+      await world.setRuntime(app.id, ada.id);
+      const leader = (await world.workerChat(app.id, ada.id)).id;
       const sent = await world.send({
-        projectId: app.id,
-        main: true,
+        conversationId: leader,
         text: "Where do you work?",
       });
-      const leader = sent.message.conversationId;
-      world.client.wire.subscribe(`conversations.${leader}`);
       await world.settled(leader, sent.replies[0]!.id, "done");
       const { conversation: worker } = await world.call<
         ConversationResults["openProjectChat"]

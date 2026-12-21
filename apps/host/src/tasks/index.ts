@@ -1026,22 +1026,14 @@ export class Tasks {
   }
 
   /**
-   * The line a Leader is told each turn of where the tasks stand (`ADR-0004`, `standing.ts`):
-   * counts of the open tasks of whole projects, whoever made them and whichever chat they came
-   * from, and what the person's inbox says waits on them. Counts only, so no turn carries the
-   * tasks themselves: `list_tasks` lists them. An open count is not a count of what needs the
-   * person; the inbox's is, and the two are said apart.
+   * The line the global Leader is told each turn of where the tasks stand (`ADR-0004`,
+   * `standing.ts`): counts of the open tasks of every project, whoever made them and whichever
+   * chat they came from, and what the person's inbox says waits on them. Counts only, so no
+   * turn carries the tasks themselves: `list_tasks` lists them. An open count is not a count of
+   * what needs the person; the inbox's is, and the two are said apart.
    */
-  overview(
-    projectIds: readonly string[] | "all",
-    now: number = this.#deps.now?.() ?? Date.now(),
-  ): string {
+  overview(now: number = this.#deps.now?.() ?? Date.now()): string {
     const store = this.#deps.store;
-    const all = projectIds === "all";
-    const ids = all ? [] : [...new Set(projectIds)];
-    const ofProjects = all
-      ? ""
-      : ` AND t.project_id IN (${ids.map(() => "?").join(", ")})`;
     const open = new Map<
       string,
       { status: string; run: string; n: number }[]
@@ -1058,9 +1050,8 @@ export class Tasks {
                 ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1) AS run_status,
               COUNT(*) AS n
          FROM task t
-        WHERE t.archived_at IS NULL AND t.status NOT IN (${FINISHED_SQL})${ofProjects}
+        WHERE t.archived_at IS NULL AND t.status NOT IN (${FINISHED_SQL})
         GROUP BY t.project_id, t.status, run_status`,
-      ...ids,
     )) {
       const list = open.get(row.project_id ?? "") ?? [];
       list.push({
@@ -1082,9 +1073,6 @@ export class Tasks {
     };
     const live =
       "i.archived = 0 AND (i.snooze_until IS NULL OR i.snooze_until <= ?)";
-    const ofTasks = all
-      ? ""
-      : ` AND t.project_id IN (${ids.map(() => "?").join(", ")})`;
     for (const row of store.all<{
       project_id: string | null;
       kind: string;
@@ -1092,22 +1080,17 @@ export class Tasks {
     }>(
       `SELECT t.project_id, i.kind, COUNT(*) AS n
          FROM inbox_item i JOIN task t ON t.id = i.task_id
-        WHERE ${live} AND i.kind IN ('question', 'review', 'blocked', 'failed')${ofTasks}
+        WHERE ${live} AND i.kind IN ('question', 'review', 'blocked', 'failed')
         GROUP BY t.project_id, i.kind`,
       now,
-      ...ids,
     ))
       addInbox(row.project_id, row.kind, Number(row.n));
-    const ofChats = all
-      ? ""
-      : ` AND c.project_id IN (${ids.map(() => "?").join(", ")})`;
     for (const row of store.all<{ project_id: string | null; n: number }>(
       `SELECT c.project_id, COUNT(*) AS n
          FROM inbox_item i JOIN conversation c ON c.id = i.conversation_id
-        WHERE ${live} AND i.kind = 'draft' AND i.task_id IS NULL${ofChats}
+        WHERE ${live} AND i.kind = 'draft' AND i.task_id IS NULL
         GROUP BY c.project_id`,
       now,
-      ...ids,
     ))
       addInbox(row.project_id, "draft", Number(row.n));
 
@@ -1158,19 +1141,6 @@ export class Tasks {
           : `in the person's inbox: ${inboxSaid.join(", ")}`,
       ].join("; ");
     };
-    if (!all) {
-      const project = ids[0];
-      if (project === undefined) return "";
-      const said = clause(project);
-      // A project with nothing open and nothing waiting on the person has no line to take up a
-      // turn with.
-      if (said === "") return "";
-      const named = this.#deps.projects.get(project);
-      return [
-        `[project tasks — "${named?.name ?? project}": every open task of the project, whoever made it and whichever chat it came from. ${said}]`,
-        'These are counts. An open task is not one that needs the person: the inbox\'s rows are. Asked what is going on or what needs them, call list_tasks with view "open" and scope "leading" (it pages: pass the cursor it ends with), then get_task for one. Task reports stay on the task timeline. Read them with get_task as needed.',
-      ].join("\n");
-    }
     const projects = this.#deps.projects
       .list()
       .filter((one) => one.kind === "project" && !one.archived);
@@ -1198,15 +1168,15 @@ export class Tasks {
     // The door's line is said even where nothing is open: it is also what tells the global
     // Leader, in this turn, that it is one.
     const shown = lines.slice(0, 10);
-    const leaderOf = (projectId: string): string =>
+    const runtimeOf = (projectId: string): string =>
       this.#deps.agents.get(
         this.#deps.projects.get(projectId)?.leaderAgentId ?? "",
-      )?.name ?? "no Leader yet";
+      )?.name ?? "no default runtime yet";
     return [
       `[projects — you are the global Leader in this chat, and see every project's tasks. ${shown
         .map(
           (row) =>
-            `"${row.one.name}" (led by ${leaderOf(row.one.id)}): ${row.said}`,
+            `"${row.one.name}" (default runtime ${runtimeOf(row.one.id)}): ${row.said}`,
         )
         .join(
           " | ",

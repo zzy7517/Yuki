@@ -3709,7 +3709,7 @@ describe("stopping", () => {
         await served(tools).call("finish_task", { summary: "Done, honestly." }),
       );
     });
-    const { world, agent, conversation, task } = await yard({
+    const { world, agent, task } = await yard({
       runtimes: [lingering(ada.turn)],
     });
     try {
@@ -3717,12 +3717,8 @@ describe("stopping", () => {
       await page(world, made.id);
       const run = await runIs(world, made.id, "running");
       await turnUnderWay(world, run.sessionId!);
-      // An agent that leads a project is not deleted while it does (its chats would have nobody
-      // to answer): the project is left to wait for a choice first.
-      await world.call("projects", "setLeader", {
-        projectId: conversation.projectId,
-        agentId: null,
-      });
+      // An agent that is running a task is not deleted while it does (the work would have
+      // nobody to answer for it): the project needs no configuration for that.
       await refused(
         world.call("agents", "delete", { agentId: agent.id }),
         "agent_in_use",
@@ -3994,6 +3990,7 @@ describe("the host's tools", () => {
         served: true,
       });
       // A chat's tools: the task board's, and the ones for asking another agent (`collab/`).
+      // (The repository tool is the door's alone now: no chat of a project is served it.)
       expect(chatListed).toEqual([
         "answer_request",
         "archive_inbox",
@@ -4002,7 +3999,6 @@ describe("the host's tools", () => {
         "draft_task",
         "get_task",
         "inbox_unread",
-        "inspect_repository",
         "list_agents",
         "list_inbox",
         "list_projects",
@@ -4359,12 +4355,9 @@ describe("the host's tools", () => {
       runtimes: [claude(ada.turn)],
     });
     try {
-      // The Worker does not hand the child to the Leader unless asked.
+      // The Worker does not hand the child to the configured agent unless asked.
       const leader = await world.agent("Lead");
-      await world.call("projects", "setLeader", {
-        projectId: project.id,
-        agentId: leader.id,
-      });
+      await world.setRuntime(project.id, leader.id);
       const { tasks } = await world.call<TaskResults["create"]>(
         "tasks",
         "create",

@@ -74,6 +74,16 @@ async function topic(
   return world.legacyTopic(projectId, name, directoryIds);
 }
 
+/** A project at the path whose runtime configuration is the named agent. */
+async function configured(world: World, agentId: string, path: string) {
+  const { project } = await world.call<ProjectResults["create"]>(
+    "projects",
+    "create",
+    { path },
+  );
+  return (await world.setRuntime(project.id, agentId)).project;
+}
+
 /* ---------------------------------------------------------------- one directory, two chats */
 
 describe("an agent's context across the chats of a project", () => {
@@ -96,19 +106,12 @@ describe("an agent's context across the chats of a project", () => {
   it("is one session for two chats that start in the same directory, and each chat is told only its own new rows", async () => {
     world = await World.start({ runtimes: registryOf(runtime) });
     const ada = await world.agent("Ada");
-    const project = (
-      await world.call<ProjectResults["create"]>("projects", "create", {
-        path: world.dataDir,
-        leaderAgentId: ada.id,
-      })
-    ).project;
+    const project = await configured(world, ada.id, world.dataDir);
+    const main = (await world.workerChat(project.id, ada.id)).id;
     const first = await world.send({
-      projectId: project.id,
-      main: true,
+      conversationId: main,
       text: "the convention is that errors are typed",
     });
-    const main = first.message.conversationId;
-    world.client.wire.subscribe(`conversations.${main}`);
     await world.settled(main, first.replies[0]!.id, "done");
     expect(told[0]?.resume).toBeUndefined();
 
@@ -155,19 +158,12 @@ describe("an agent's context across the chats of a project", () => {
   it("keeps each chat's timeline, name and unread count its own", async () => {
     world = await World.start({ runtimes: registryOf(runtime) });
     const ada = await world.agent("Ada");
-    const project = (
-      await world.call<ProjectResults["create"]>("projects", "create", {
-        path: world.dataDir,
-        leaderAgentId: ada.id,
-      })
-    ).project;
+    const project = await configured(world, ada.id, world.dataDir);
+    const main = (await world.workerChat(project.id, ada.id)).id;
     const first = await world.send({
-      projectId: project.id,
-      main: true,
+      conversationId: main,
       text: "the convention is that errors are typed",
     });
-    const main = first.message.conversationId;
-    world.client.wire.subscribe(`conversations.${main}`);
     await world.settled(main, first.replies[0]!.id, "done");
     const unreadBefore = summaryOf(world, main)?.unread;
     const nameBefore = summaryOf(world, main)?.name;
@@ -220,12 +216,7 @@ describe("an agent's context across the chats of a project", () => {
     world = await World.start({ runtimes: registryOf(runtime) });
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const project = (
-      await world.call<ProjectResults["create"]>("projects", "create", {
-        path: world.dataDir,
-        leaderAgentId: ada.id,
-      })
-    ).project;
+    const project = await configured(world, ada.id, world.dataDir);
     const other = await topic(
       world,
       project.id,
@@ -256,19 +247,9 @@ describe("an agent's context across the chats of a project", () => {
   it("charges each turn's usage to the chat it was said in", async () => {
     world = await World.start({ runtimes: registryOf(runtime) });
     const ada = await world.agent("Ada");
-    const project = (
-      await world.call<ProjectResults["create"]>("projects", "create", {
-        path: world.dataDir,
-        leaderAgentId: ada.id,
-      })
-    ).project;
-    const first = await world.send({
-      projectId: project.id,
-      main: true,
-      text: "one",
-    });
-    const main = first.message.conversationId;
-    world.client.wire.subscribe(`conversations.${main}`);
+    const project = await configured(world, ada.id, world.dataDir);
+    const main = (await world.workerChat(project.id, ada.id)).id;
+    const first = await world.send({ conversationId: main, text: "one" });
     await world.settled(main, first.replies[0]!.id, "done");
     const other = await topic(
       world,
@@ -333,19 +314,9 @@ describe("a context across directories", () => {
     const b = join(world.dataDir, "b");
     repository(a);
     repository(b);
-    // The second project is made on B; the first on A, and works in B too.
-    const other = (
-      await world.call<ProjectResults["create"]>("projects", "create", {
-        path: b,
-        leaderAgentId: ada,
-      })
-    ).project;
-    const project = (
-      await world.call<ProjectResults["create"]>("projects", "create", {
-        path: a,
-        leaderAgentId: ada,
-      })
-    ).project;
+    // The second project is made on B; the first on A, and works in B too. Both dispatch to Ada.
+    const other = await configured(world, ada, b);
+    const project = await configured(world, ada, a);
     const added = await world.call<ProjectResults["addDirectory"]>(
       "projects",
       "addDirectory",
@@ -516,15 +487,13 @@ describe("a context across directories", () => {
     });
     await world.settled(wide.id, one.replies[0]!.id, "done");
 
-    // Project Q works in B, which P works in too. Its chat starts where P's 乙 would, but its
-    // agent's context is Q's own.
+    // Project Q works in B, which P works in too. Its chat with Ada starts where P's 乙 would,
+    // but its agent's context is Q's own.
+    const qChat = (await world.workerChat(other.id, ada.id)).id;
     const first = await world.send({
-      projectId: other.id,
-      main: true,
+      conversationId: qChat,
       text: "QUEBEC is elsewhere",
     });
-    const qChat = first.message.conversationId;
-    world.client.wire.subscribe(`conversations.${qChat}`);
     await world.settled(qChat, first.replies[0]!.id, "done");
     expect(told.at(-1)?.cwd).toBe(b);
     expect(told.at(-1)?.input).not.toContain("ALPHA");

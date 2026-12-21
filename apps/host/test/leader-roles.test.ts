@@ -1,13 +1,16 @@
 /*
- * One agent as global Leader, as a project's Leader and as a task's executor (`ADR-0004`,
- * `docs/project-leader.md`): three roles, three contexts, and none of them borrows from another.
+ * One agent as global Leader and as a task's executor (`ADR-0004`, `docs/project-leader.md`):
+ * a project has no Leader of its own now, so two standings remain, and neither borrows from
+ * another.
  *
  * - the global Leader's door is a free chat with a session of its own: what is said in the project
  *   is not known there, and what is said there is not known in the project;
  * - the project's chats share the agent's context in the project, and nothing of the door's;
  * - a task the agent executes runs in a task session of its own, in a worktree, told neither, and
  *   keeps its own stop, retry and report;
- * - nobody else is given the global Leader's view for being named in its door.
+ * - nobody else is given the global Leader's view for being named in its door;
+ * - the repository and task tools of management are the door's alone: a project's chats have
+ *   none of them, and the door's reach is the projects it manages.
  *
  * The model is a script; what each of its turns is told is read back from the host.
  */
@@ -39,7 +42,8 @@ import { World, refused, registryOf, runtimeOf } from "./world";
  *   every other run, it reports with finish_task what its prompt's `REPORT <status> <summary>`
  *   line says.
  * - In a chat: `CALL <tool> [json]` calls that tool and says what it answered; `RAW` says its
- *   whole prompt back; anything else is answered with `ok: <line>`.
+ *   whole prompt back; `TOOLS` says the tools its session was given; anything else is answered
+ *   with `ok: <line>`.
  *
  * Every prompt it is given is kept, with whether it was a run's.
  */
@@ -82,6 +86,10 @@ function brain() {
     }
     if (last === "RAW") {
       said.say(said.input);
+      return;
+    }
+    if (last === "TOOLS") {
+      said.say((await tools.names()).sort().join("\n"));
       return;
     }
     said.say(`ok: ${last}`);
@@ -134,14 +142,14 @@ async function askIn(
 const CONVENTION = "CONVENTION-P-9c1 tabs, not spaces";
 const DOOR_ONLY = "DOOR-ONLY-5e2 the launch is on Friday";
 
-describe("one agent as global Leader, project Leader and task executor", () => {
+describe("one agent as global Leader and task executor", () => {
   let world: World;
   const model = brain();
   afterEach(async () => {
     await world?.stop();
   });
 
-  it("launches named Leaders and Workers by ID and scopes their models to the selected chat or task", async () => {
+  it("launches named agents by ID and scopes their models to the selected chat or task", async () => {
     const base = brain().runtime;
     const opened: SessionOptions[] = [];
     const runtime: Runtime = {
@@ -190,6 +198,12 @@ describe("one agent as global Leader, project Leader and task executor", () => {
       "create",
       { path },
     );
+    // The project made under a chosen global Leader follows it until a configuration is set.
+    await world.call("projects", "setRuntime", {
+      projectId: project.id,
+      previousAgentId: a,
+      agentId: b,
+    });
     const verify = (model: string, prompt: string, other: string) => {
       const options = opened.at(-1);
       expect(options?.model).toBe(model);
@@ -205,29 +219,23 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     });
     await askIn(world, id, "Home only");
     verify("home", "AZURE-PRESET", "BRONZE-PRESET");
-    await world.call("projects", "setRuntime", {
-      projectId: project.id,
-      previousAgentId: a,
+    // The project's chat with its configured agent: the chat's model is the chat's own.
+    const chat = await world.workerChat(project.id, b);
+    await world.call("conversations", "setModelOverride", {
+      conversationId: chat.id,
       agentId: b,
+      model: "claude:chat",
     });
-    const first = await world.send({
-      projectId: project.id,
-      main: true,
-      expectedLeaderId: b,
-      modelOverride: "claude:chat",
-      text: "Hello",
-    });
-    const chat = first.message.conversationId;
-    await world.follow("conversations." + chat);
-    await world.settled(chat, first.replies[0]!.id, "done");
+    const first = await world.send({ conversationId: chat.id, text: "Hello" });
+    await world.settled(chat.id, first.replies[0]!.id, "done");
     expect(first.replies[0]?.agentId).toBe(b);
     verify("chat", "BRONZE-PRESET", "AZURE-PRESET");
     await world.call("conversations", "setModelOverride", {
-      conversationId: chat,
+      conversationId: chat.id,
       agentId: b,
       model: null,
     });
-    await askIn(world, chat, "Reset");
+    await askIn(world, chat.id, "Reset");
     verify("base", "BRONZE-PRESET", "AZURE-PRESET");
     const board = world.host.product.tasks.board;
     for (const [title, selection] of [
@@ -291,7 +299,7 @@ describe("one agent as global Leader, project Leader and task executor", () => {
       agentId: b,
       instructions: "UPDATED-PRESET",
     });
-    await askIn(world, chat, "Again");
+    await askIn(world, chat.id, "Again");
     verify("base", "UPDATED-PRESET", "BRONZE-PRESET");
   }, 30000);
 
@@ -315,8 +323,15 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     const { project } = await world.call<{ project: ProjectView }>(
       "projects",
       "create",
-      { path, leaderAgentId: pinned },
+      { path },
     );
+    // The project follows the home Leader; pinning its configuration to one agent is the
+    // settings' own call.
+    await world.call("projects", "setRuntime", {
+      projectId: project.id,
+      previousAgentId: home,
+      agentId: pinned,
+    });
     const id = globalLeader.conversationId;
     await world.follow("conversations." + id);
     await world.call("conversations", "setLeaderInstructions", {
@@ -385,19 +400,15 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     const { project } = await world.call<{ project: ProjectView }>(
       "projects",
       "create",
-      {
-        path: repo,
-        leaderAgentId: ada,
-      },
+      { path: repo },
     );
+    await world.setRuntime(project.id, ada);
+    const main = await world.workerChat(project.id, ada);
     const opened = await world.send({
-      projectId: project.id,
-      main: true,
+      conversationId: main.id,
       text: `remember this: ${CONVENTION}`,
     });
-    const main = opened.message.conversationId;
-    world.client.wire.subscribe(`conversations.${main}`);
-    await world.settled(main, opened.replies.at(-1)!.id, "done");
+    await world.settled(main.id, opened.replies.at(-1)!.id, "done");
     // The same agent's own global Leader chat.
     const { globalLeader } = await world.call<
       ConversationResults["ensureGlobalLeader"]
@@ -409,18 +420,20 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     const chatPrompt = () =>
       model.prompts.filter((one) => !one.run).at(-1)!.input;
 
-    // The door: the global Leader's view of every project, and none of what it knows as this
-    // project's Leader.
+    // The door: the global Leader's view of every project, and none of what it knows in the
+    // project's own chats.
     await askIn(world, doorId, `remember this: ${DOOR_ONLY}`);
     const inDoor = chatPrompt();
     expect(inDoor).toContain(DOOR_ONLY);
     expect(inDoor).toContain("[projects — you are the global Leader");
     expect(inDoor).not.toContain(CONVENTION);
-    // The project's chat: none of the door's.
-    await askIn(world, main, "RAW");
+    // The project's chat: none of the door's, and no management view of its own: a project has
+    // no Leader to give one.
+    await askIn(world, main.id, "RAW");
     const inProject = chatPrompt();
     expect(inProject).not.toContain(DOOR_ONLY);
     expect(inProject).not.toContain("[projects —");
+    expect(inProject).not.toContain("[project tasks —");
     // Another chat of the project is the same session at work, so what it learned in the first
     // it simply has in the second (nothing is said over again); still nothing of the door's.
     const second = await world.legacyTopic(project.id, "Second");
@@ -428,7 +441,6 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     const inSecond = chatPrompt();
     expect(inSecond).not.toContain(DOOR_ONLY);
     expect(inSecond).not.toContain(CONVENTION);
-    // The project's Leader is told the project's line once the project holds something (below).
     expect(inSecond).not.toContain("[project tasks —");
 
     // Three sessions: the door's own, the one instance of the agent's context in the project, and
@@ -443,15 +455,15 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     expect(doorSession).toBeDefined();
     expect(context).toHaveLength(1);
     expect(context).not.toContain(doorSession);
-    expect(sessionOf(main)).toBe(context[0]);
+    expect(sessionOf(main.id)).toBe(context[0]);
     expect(sessionOf(second.id)).toBe(context[0]);
 
     // A task it executes: a session of its own that is no chat's, a worktree of its own, and
-    // told none of the three chats' words nor either Leader's line.
+    // told none of the three chats' words nor the door's line.
     const board = world.host.product.tasks.board;
     const task = (
       await world.call<TaskResults["create"]>("tasks", "create", {
-        conversationId: main,
+        conversationId: main.id,
         tasks: [
           {
             title: "Ship it",
@@ -490,11 +502,12 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     expect(readFileSync(join(session!.cwd, "evidence.txt"), "utf8")).toBe(
       "Worker change",
     );
+    // The door reads the task's work where the run left it.
     expect(
       await askIn(
         world,
-        main,
-        `CALL inspect_repository {"operation":"read","task":"#${task.number}","path":"evidence.txt"}`,
+        doorId,
+        `CALL inspect_repository {"operation":"read","project":"${project.id}","task":"#${task.number}","path":"evidence.txt"}`,
       ),
     ).toContain("Worker change");
     expect(detail.workspace.path).not.toBe(repo);
@@ -513,7 +526,7 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     ).toBe(true);
     expect(
       world.host.product.engine.timeline
-        .after(main, 0)
+        .after(main.id, 0)
         .some((row) => row.data.event === "task_result"),
     ).toBe(false);
 
@@ -521,7 +534,7 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     // and reports.
     const held = (
       await world.call<TaskResults["create"]>("tasks", "create", {
-        conversationId: main,
+        conversationId: main.id,
         tasks: [
           {
             title: "Hold",
@@ -550,20 +563,20 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     expect(board.detail(held.id)!.runs).toHaveLength(2);
     expect(
       world.host.product.engine.timeline
-        .after(main, 0)
+        .after(main.id, 0)
         .filter((row) => row.data.event === "task_result"),
     ).toHaveLength(0);
 
-    // Both Leaders' lines say what the project holds, once it holds something: a task waiting
-    // for acceptance, and the person's inbox row for it.
+    // The door's line says what the project holds, once it holds something: a task waiting for
+    // acceptance, and the person's inbox row for it. No project chat is told any of it.
     await askIn(world, second.id, "RAW");
-    expect(chatPrompt()).toContain(`[project tasks — "${project.name}"`);
+    expect(chatPrompt()).not.toContain("[project tasks —");
     expect(chatPrompt()).not.toContain("ROLES-REPORT-77");
-    expect(chatPrompt()).toContain("Task reports stay on the task timeline");
-    expect(chatPrompt()).toContain("2 open: in progress 0, in review 2");
     await askIn(world, doorId, "RAW");
     const doorAfter = chatPrompt().split("\n")[0]!;
-    expect(doorAfter).toContain(`"${project.name}" (led by Ada): 2 open`);
+    expect(doorAfter).toContain(
+      `"${project.name}" (default runtime Ada): 2 open`,
+    );
     expect(doorAfter).toContain("2 awaiting acceptance");
 
     // Nobody else can so much as be woken in the door: a free chat is with one agent, and naming
@@ -579,123 +592,152 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     );
   }, 60000);
 
-  it("confines both Leaders' repository and task tools to the active projects they manage", async () => {
+  it("confines the global Leader's repository and task tools to the projects it manages, and gives a project's chats none of them", async () => {
     world = await World.start({ runtimes: registryOf(model.runtime) });
     const ada = (await world.agent("Ada")).id;
     const create = async (name: string) => {
       const path = join(world.dataDir, name);
       repository(path);
-      return (
-        await world.call<{ project: ProjectView }>("projects", "create", {
-          path,
-          leaderAgentId: ada,
-        })
-      ).project;
+      const { project } = await world.call<{ project: ProjectView }>(
+        "projects",
+        "create",
+        { path },
+      );
+      return (await world.setRuntime(project.id, ada)).project;
     };
     const p = await create("first");
     const q = await create("second");
-    const sent = await world.send({
-      projectId: p.id,
-      main: true,
-      text: "hello",
-    });
-    const id = sent.message.conversationId;
-    await world.follow("conversations." + id);
-    await world.settled(id, sent.replies[0]!.id, "done");
-    const inspect = (args: object, chat = id) =>
-      askIn(world, chat, "CALL inspect_repository " + JSON.stringify(args));
+    const chat = await world.workerChat(p.id, ada);
     const path = join(world.dataDir, "first");
     symlinkSync(join(world.dataDir, "second", "README.md"), join(path, "link"));
     writeFileSync(join(path, "README.md"), "changed");
-    expect(await inspect({ operation: "read", path: "README.md" })).toContain(
-      "changed",
-    );
-    expect(await inspect({ operation: "files" })).toContain("README.md");
-    expect(await inspect({ operation: "search", query: "changed" })).toContain(
-      "README.md:1",
-    );
     const sub = join(path, "sub");
     mkdirSync(sub);
     writeFileSync(join(sub, "README.md"), "tracked");
     execFileSync("git", ["-C", path, "add", "sub/README.md"]);
     renameSync(sub, join(path, "moved"));
     symlinkSync(join(world.dataDir, "second"), sub, "dir");
-    expect(
-      await inspect({ operation: "search", query: "# Repo" }),
-    ).not.toContain("sub/README.md");
-    expect(await inspect({ operation: "staged" })).toContain("+tracked");
-    expect(await inspect({ operation: "files", role: "global" })).toContain(
-      "Invalid",
+
+    // A chat of the project: an agent at work in it, not a management turn. The repository is
+    // not its tool to reach for, and "leading" is a scope nobody has there.
+    expect(await askIn(world, chat.id, "TOOLS")).not.toContain(
+      "inspect_repository",
     );
-    expect(await inspect({ operation: "status" })).toContain("README.md");
-    expect(await inspect({ operation: "log" })).toContain("First");
-    expect(await inspect({ operation: "diff" })).toContain("+changed");
+    expect(
+      await askIn(
+        world,
+        chat.id,
+        'CALL list_tasks {"scope":"leading","view":"open"}',
+      ),
+    ).toContain("a project has no Leader of its own");
+    // Its own project's tasks it reads as ever, and proposes work as ever.
+    const local = await askIn(
+      world,
+      chat.id,
+      'CALL list_tasks {"scope":"project","view":"open"}',
+    );
+    expect(local).not.toContain("a project has no Leader of its own");
+    expect(
+      await askIn(
+        world,
+        chat.id,
+        'CALL draft_task {"title":"local","goal":"check","acceptance":"done"}',
+      ),
+    ).toMatch(/draft/i);
+
+    // The global Leader, in the chat that is its door: every active project is its to inspect
+    // and to put work in, and it is the only turn with the repository tool at all.
+    const { globalLeader } = await world.call<
+      ConversationResults["ensureGlobalLeader"]
+    >("conversations", "ensureGlobalLeader", { agentId: ada });
+    await world.follow("conversations." + globalLeader.conversationId);
+    const door = globalLeader.conversationId;
+    expect(await askIn(world, door, "TOOLS")).toContain("inspect_repository");
+    const inspect = (args: object) =>
+      askIn(world, door, "CALL inspect_repository " + JSON.stringify(args));
+    // An inspection names no project of its own: the door is bound to none.
+    expect(await inspect({ operation: "files" })).toContain("Specify");
+    expect(await inspect({ operation: "files", project: q.id })).toContain(
+      "README.md",
+    );
+    expect(
+      await inspect({ operation: "read", project: p.id, path: "README.md" }),
+    ).toContain("changed");
+    expect(
+      await inspect({ operation: "search", project: p.id, query: "changed" }),
+    ).toContain("README.md:1");
+    expect(
+      await inspect({ operation: "search", project: p.id, query: "# Repo" }),
+    ).not.toContain("sub/README.md");
+    expect(await inspect({ operation: "staged", project: p.id })).toContain(
+      "+tracked",
+    );
+    expect(
+      await inspect({ operation: "files", project: p.id, role: "global" }),
+    ).toContain("Invalid");
+    expect(await inspect({ operation: "status", project: p.id })).toContain(
+      "README.md",
+    );
+    expect(await inspect({ operation: "log", project: p.id })).toContain(
+      "First",
+    );
+    expect(await inspect({ operation: "diff", project: p.id })).toContain(
+      "+changed",
+    );
     for (const bad of [
       "link",
       "../second/README.md",
       ".git/config",
       "/etc/passwd",
-    ]) {
-      expect(await inspect({ operation: "read", path: bad })).toMatch(
-        /Invalid|No readable/,
-      );
-    }
-    expect(await inspect({ operation: "status", args: "--help" })).toContain(
-      "Invalid",
-    );
-    expect(await inspect({ operation: "files", project: q.id })).toContain(
-      "Outside",
-    );
+    ])
+      expect(
+        await inspect({ operation: "read", project: p.id, path: bad }),
+      ).toMatch(/Invalid|No readable/);
+    expect(
+      await inspect({ operation: "status", project: p.id, args: "--help" }),
+    ).toContain("Invalid");
+
+    // A project put away is none of the door's to touch. Naming it to the repository or the
+    // task tools says so at once — it resolves to no project to work in — and a task of it is
+    // outside the projects this turn manages.
     const other = (
       await world.call<TaskResults["create"]>("tasks", "create", {
         projectId: q.id,
         tasks: [{ title: "private", assignee: ada, status: "backlog" }],
       })
     ).tasks[0]!;
+    await world.call("projects", "update", {
+      projectId: q.id,
+      archived: true,
+    });
+    expect(await inspect({ operation: "files", project: q.id })).toContain(
+      "is archived; call list_projects to choose an active project",
+    );
     expect(
-      await askIn(world, id, `CALL get_task {"task":"${other.id}"}`),
-    ).toContain("Outside");
-    expect(
-      await askIn(world, id, 'CALL list_tasks {"scope":"all"}'),
-    ).not.toContain("private");
+      await askIn(world, door, `CALL get_task {"task":"${other.id}"}`),
+    ).toContain(
+      "Outside the projects you manage in this turn (only the global Leader manages any)",
+    );
     expect(
       await askIn(
         world,
-        id,
+        door,
         `CALL draft_task {"title":"test","goal":"check","acceptance":"done","project":"${q.id}"}`,
       ),
-    ).toContain("Outside");
-    expect(
-      await askIn(
-        world,
-        id,
-        'CALL draft_task {"title":"local","goal":"check","acceptance":"done"}',
-      ),
-    ).toMatch(/draft/i);
+    ).toContain("is archived; call list_projects to choose an active project");
+
+    // A worker in a project's chat asks nobody: asking belongs to the global Leader alone.
     const worker = await world.workerChat(p.id, (await world.agent("Cal")).id);
     expect(
       await askIn(
         world,
         worker.id,
-        `CALL request_agent {"project":"${q.id}","agent":"${ada}","kind":"consult","text":"test","role":"global","agentId":"${ada}"}`,
+        `CALL request_agent {"project":"${q.id}","agent":"${ada}","kind":"consult","text":"test"}`,
       ),
-    ).toContain("you are not one here");
-    const { globalLeader } = await world.call<
-      ConversationResults["ensureGlobalLeader"]
-    >("conversations", "ensureGlobalLeader", { agentId: ada });
-    await world.follow("conversations." + globalLeader.conversationId);
-    expect(
-      await inspect(
-        { operation: "files", project: q.id },
-        globalLeader.conversationId,
-      ),
-    ).toContain("README.md");
-    expect(
-      await inspect({ operation: "files" }, globalLeader.conversationId),
-    ).toContain("Specify");
+    ).toContain("only the global Leader asks");
   }, 60000);
 
-  it("instructs project and global Leaders to delegate execution to Workers, without restricting Workers or ordinary free chats", async () => {
+  it("tells each kind of chat what its agent is, and restricts only the global Leader's door", async () => {
     const opened: { cwd: string; system: string; options: SessionOptions }[] =
       [];
     const base = runtimeOf("claude", (said) => {
@@ -720,48 +762,44 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     const { project } = await world.call<{ project: ProjectView }>(
       "projects",
       "create",
-      { path: repo, leaderAgentId: ada },
+      { path: repo },
     );
+    await world.setRuntime(project.id, ada);
 
-    // 1. Project Leader direct chat
-    const projectMain = await world.send({
-      projectId: project.id,
-      main: true,
-      text: "hello project",
-    });
-    world.client.wire.subscribe(
-      `conversations.${projectMain.message.conversationId}`,
+    // 1. A project's direct chat with the configured agent: an agent working in the project,
+    //    with the ordinary run of the tools — no Leader's restrictions, no Leader's standing.
+    const projectChat = await world.workerChat(project.id, ada);
+    await askIn(world, projectChat.id, "hello project");
+    const projectSystem = opened.at(-1)!.system;
+    expect(projectSystem).toContain(
+      "You are an agent working in this project; the global Leader coordinates projects.",
     );
-    await world.settled(
-      projectMain.message.conversationId,
-      projectMain.replies.at(-1)!.id,
-      "done",
-    );
-    const projectLeaderSystem = opened.at(-1)!.system;
-    expect(projectLeaderSystem).toContain("You are the project Leader.");
-    expect(projectLeaderSystem).toContain("Never edit or run commands");
-    const leader = opened.at(-1)!.options;
-    expect(leader.launchArgs).toContain("--restricted");
-    expect(leader.disallowedTools).toEqual(
-      expect.arrayContaining(["Bash", "Read", "Edit", "Write", "Agent"]),
-    );
-    expect(projectLeaderSystem).toContain("dispatch a Worker via draft_task");
-
-    // 2. Project Worker direct chat
-    const { conversation: workerChat } = await world.call<{
-      conversation: { id: string };
-    }>("conversations", "openProjectChat", {
-      projectId: project.id,
-      agentId: cal,
-    });
-    world.client.wire.subscribe(`conversations.${workerChat.id}`);
-    await askIn(world, workerChat.id, "hello worker");
-    const workerSystem = opened.at(-1)!.system;
+    expect(projectSystem).not.toContain("Never edit or run commands");
     expect(opened.at(-1)!.options.launchArgs).toBeUndefined();
-    expect(workerSystem).toContain("You are a worker in this project.");
-    expect(workerSystem).not.toContain("Never edit or run commands");
+    expect(projectSystem).not.toContain("dispatch a Worker via draft_task");
 
-    // 3. Global Leader door chat
+    // 2. Another agent's own chat in the same project: the same standing, the same freedom.
+    const workerChat = await world.workerChat(project.id, cal);
+    await askIn(world, workerChat.id, "hello worker");
+    expect(opened.at(-1)!.options.launchArgs).toBeUndefined();
+    expect(opened.at(-1)!.system).toContain(
+      "You are an agent working in this project; the global Leader coordinates projects.",
+    );
+    expect(opened.at(-1)!.system).not.toContain("Never edit or run commands");
+
+    // 3. A historical topic: the agent was named, and the project has no Leader of its own.
+    //    (A fresh agent, so the topic's turn opens its own session in the project: one agent
+    //    keeps a single session across a project's chats, and this reads the prompt it opened.)
+    const history = await world.legacyTopic(project.id, "History");
+    const dee = (await world.agent("Dee")).id;
+    await askIn(world, history.id, "hello topic", [dee]);
+    expect(opened.at(-1)!.system).toContain(
+      "The project has no Leader of its own",
+    );
+    expect(opened.at(-1)!.options.launchArgs).toBeUndefined();
+
+    // 4. The global Leader's door chat: the standing role of management, with the
+    //    read-only restrictions that come with it.
     const { globalLeader } = await world.call<
       ConversationResults["ensureGlobalLeader"]
     >("conversations", "ensureGlobalLeader", { agentId: ada });
@@ -772,9 +810,13 @@ describe("one agent as global Leader, project Leader and task executor", () => {
       "You are the global Leader across projects.",
     );
     expect(globalLeaderSystem).toContain("Never edit or run commands");
+    const door = opened.at(-1)!.options;
+    expect(door.launchArgs).toContain("--restricted");
+    expect(door.disallowedTools).toEqual(
+      expect.arrayContaining(["Bash", "Read", "Edit", "Write", "Agent"]),
+    );
 
-    expect(opened.at(-1)!.options.launchArgs).toEqual(leader.launchArgs);
-    // 4. Ordinary free chat (not the global Leader door)
+    // 5. An ordinary free chat (not the door): neither the standing nor the restrictions.
     const { conversation: freeChat } = await world.call<{
       conversation: { id: string };
     }>("conversations", "create", { agentIds: [cal] });
@@ -783,14 +825,19 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     const freeSystem = opened.at(-1)!.system;
     expect(freeSystem).not.toContain("global Leader across projects");
     expect(opened.at(-1)!.options.launchArgs).toBeUndefined();
-    await world.call("projects", "setLeader", {
-      projectId: project.id,
-      agentId: cal,
-    });
+
+    // The configuration is no chat's standing: changing it moves no session, and no chat
+    // gains or loses a restriction. Cal's chat, the project's and the door each go on with
+    // the session they already had — none is reopened for the change, so the recording of
+    // opened sessions sees nothing new — and their turns answer as they always did.
+    await world.setRuntime(project.id, cal);
+    const count = opened.length;
     await askIn(world, workerChat.id, "you edit it");
-    expect(opened.at(-1)!.options.resume).toBeTruthy();
-    expect(opened.at(-1)!.options.launchArgs).toEqual(leader.launchArgs);
-    await askIn(world, projectMain.message.conversationId, "now a Worker");
-    expect(opened.at(-1)!.options.launchArgs).toBeUndefined();
+    expect(opened).toHaveLength(count);
+    await askIn(world, projectChat.id, "still Ada's chat");
+    expect(opened).toHaveLength(count);
+    await askIn(world, globalLeader.conversationId, "still the door");
+    expect(opened).toHaveLength(count);
+    expect(globalLeaderSystem).toContain("Use request_agent with project");
   }, 60000);
 });

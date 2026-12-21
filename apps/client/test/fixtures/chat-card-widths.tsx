@@ -233,7 +233,13 @@ function Fixture() {
           }
         : {}),
       conversations: {
-        sections: { list: folders ? chats : [summary] },
+        sections: {
+          // The first chat is the one the workspace opens; another unread one stays closed, so
+          // the island (which never counts the open chat) has something to speak for.
+          list: folders
+            ? chats
+            : [summary, { ...summary, id: "island-note", name: "Island note" }],
+        },
         revisions: {},
         version: 0,
       },

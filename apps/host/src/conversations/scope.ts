@@ -9,7 +9,7 @@ import type { ProjectRecord } from "../projects";
 import type { ConversationRecord } from "./store";
 
 /**
- * - `project`: a direct chat with the project's Leader or a worker, or a historical topic.
+ * - `project`: a direct chat with one agent of the project, or a historical topic.
  * - `free`: a chat with one agent in that agent's own directory. A chat platform's private
  *   messages with that agent land here too.
  * - `task`: the execution chat of a task, where only its executor answers.
@@ -67,8 +67,10 @@ export function directRecipient(
 }
 
 /**
- * The default recipient. Direct chats always keep their agent, even after a change of Leader.
- * Historical project topics follow the current Leader. This choice does not grant permissions.
+ * The default recipient. Direct chats always keep their agent, even after a change of
+ * configuration. A historical project topic with nobody named reaches for the project's
+ * configured agent, the one its tasks dispatch to by default. This choice does not grant
+ * permissions.
  */
 export function leaderOf(
   conversation: Pick<
@@ -97,43 +99,4 @@ export function clearsContext(
 ): boolean {
   const agents = row.data.agents;
   return !Array.isArray(agents) || agents.includes(agentId);
-}
-
-/** Where an agent stands for this turn: what it may be told and asked, read from the turn, never from a model's words. */
-export interface TurnRole {
-  /** The agent is the Leader of the project the chat is in. */
-  projectLeader: boolean;
-  /** That project, when it leads the one it speaks in. */
-  projectId: string | null;
-  /**
-   * The agent is the global Leader, and this turn speaks in the chat that is its door: it is
-   * told of every project. In any other chat of the same agent it is nobody's global Leader.
-   */
-  globalLeader: boolean;
-}
-
-/**
- * An agent's role in a conversation, from where the turn speaks. The same agent is a project's
- * Leader in one chat, an ordinary agent addressed in another project's, and a task's executor
- * in a task's chat: each turn gets what its own place gives it and nothing more.
- */
-export function roleOf(input: {
-  agentId: string;
-  conversation: Pick<ConversationRecord, "id" | "taskId">;
-  project: Pick<ProjectRecord, "id" | "kind" | "leaderAgentId"> | undefined;
-  /** The free chat that is the global Leader's door, and the agent it is with; none was chosen. */
-  globalChat: { conversationId: string; agentId: string } | null;
-}): TurnRole {
-  const type = chatType(input.conversation, input.project);
-  const projectLeader =
-    type === "project" && input.project?.leaderAgentId === input.agentId;
-  return {
-    projectLeader,
-    projectId: projectLeader ? (input.project?.id ?? null) : null,
-    globalLeader:
-      type === "free" &&
-      input.globalChat !== null &&
-      input.globalChat.conversationId === input.conversation.id &&
-      input.globalChat.agentId === input.agentId,
-  };
 }

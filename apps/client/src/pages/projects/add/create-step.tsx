@@ -22,7 +22,6 @@ import { shownWhile } from "../../../components/pending";
 import { control, space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { follow, useHost } from "../../../services/host";
-import { rememberLeader } from "../../../services/leader";
 import {
   Callout,
   createFieldValidation,
@@ -63,12 +62,6 @@ export function CreateStep(props: {
   onCreated: (id: string) => void;
   /** Hears whether the folder browser stands in for the form, which is taller. */
   onPicking?: (picking: boolean) => void;
-  /** Drawn above the form: what the project is made with (its Leader). */
-  leading?: JSX.Element;
-  /** False while the form may be filled but not made (the project's Leader is not picked). */
-  ready?: boolean;
-  /** The project's Leader, as the dialog chose it. */
-  leaderAgentId?: string | undefined;
 }) {
   const host = useHost();
   const c = colors();
@@ -161,11 +154,7 @@ export function CreateStep(props: {
     !host.can("places.capabilities") || capabilities()?.git !== false;
   const parentOk = () => parent().trim() !== "" && resolved() !== null;
   const valid = () =>
-    nameField.valid() &&
-    parentOk() &&
-    hasGit() &&
-    resolved() !== undefined &&
-    props.ready !== false;
+    nameField.valid() && parentOk() && hasGit() && resolved() !== undefined;
   /** Where the project will be; while the parent typed is being read, as typed. */
   const target = () => {
     const typed = parent().trim();
@@ -213,12 +202,8 @@ export function CreateStep(props: {
           parent: parent().trim(),
           name: name().trim(),
           machineId: props.machineId,
-          ...(props.leaderAgentId
-            ? { leaderAgentId: props.leaderAgentId }
-            : {}),
         },
       );
-      if (props.leaderAgentId) rememberLeader(host, props.leaderAgentId);
       toastAdded(result.project, result.existed, props.hostName !== undefined);
       props.onCreated(result.project.id);
     } catch (problem) {
@@ -257,7 +242,6 @@ export function CreateStep(props: {
             gap: space[16],
           }}
         >
-          {props.leading}
           <Label variant="small" tone="muted">
             {uiText("apCreateHint")}
           </Label>

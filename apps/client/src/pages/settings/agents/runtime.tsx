@@ -34,9 +34,8 @@ import {
 } from "../../../components/tokens";
 import { localizedText, uiText, useText } from "../../../i18n";
 import { useHost } from "../../../services/host";
-import { canLead, unsupportedLeader } from "../../../services/leader";
+import { canLead } from "../../../services/leader";
 import { runtimeName } from "../../../services/machine-refusal";
-import { WarningLine } from "../../../ui";
 import { AgentEditor } from "./editor";
 
 const choiceHeight = 224;
@@ -66,7 +65,7 @@ function pickerTitle(purpose: PickerProps["purpose"]) {
     case "leader":
       return uiText("switchLeaderAgent");
     case "project":
-      return localizedText("Change project Leader", "更换项目 Leader");
+      return localizedText("Choose project runtime", "选择项目运行配置");
     case "worker":
       return localizedText("Choose Worker", "指定 Worker");
     case "chat":
@@ -208,11 +207,9 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
         (m) =>
           m.id === agent.machineId && m.kind === "ssh" && m.status !== "online",
       );
-  // The home's and a project's configuration choose a Leader; a Worker's or a chat's does not.
-  const forLeader = () =>
-    props.leader === true ||
-    props.purpose === "leader" ||
-    props.purpose === "project";
+  // Only a choice of the global Leader needs one that can lead; a project's runtime is a default
+  // executor and recipient, not a Leader, and a Worker's or a chat's is not one either.
+  const forLeader = () => props.leader === true || props.purpose === "leader";
   const noLeader = (agent: AgentView) => forLeader() && !canLead(agent);
   const custom = () =>
     host
@@ -430,14 +427,6 @@ export function ProjectRuntime(props: {
           props.project.followsHome ? undefined : () => void change(null)
         }
       />
-      <If when={unsupportedLeader(host.agent(props.project.leaderAgentId))}>
-        {(one) => (
-          <WarningLine
-            outline
-            text={uiText("leaderUnsupportedChosen", { name: one().name })}
-          />
-        )}
-      </If>
       <Label variant="caption" tone="muted">
         {props.project.followsHome
           ? localizedText("Following Leader", "跟随 Leader")

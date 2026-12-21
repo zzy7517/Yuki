@@ -14,7 +14,6 @@ import {
   weight,
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { hasLeader } from "../../services/conversation-kind";
 import { useHost } from "../../services/host";
 import { canSetLeader, SetLeaderButton } from "./global-leader-home";
 import { MemoryPanel, memoryScope } from "./memory-panel";
@@ -45,10 +44,8 @@ export function PhoneConversationInfo(props: {
   const host = useHost();
   const memory = () => memoryScope(host, props.id, props.info);
   const c = colors();
-  const leaderHost = () => hasLeader(host);
   const free = () => props.info?.type === "free";
-  const showGlobalLeader = () =>
-    leaderHost() && free() && canSetLeader(host, props.info);
+  const showGlobalLeader = () => free() && canSetLeader(host, props.info);
   return (
     <View style={grow}>
       <View

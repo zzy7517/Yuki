@@ -1,12 +1,15 @@
 /*
- * A project has one Leader, and an agent works in one of the project's chats at a time
- * (ADR-0004, `docs/project-leader.md`). What is asked of the host here, with a scripted model:
+ * A project has a runtime configuration and no Leader of its own, and an agent works in one of the
+ * project's chats at a time (ADR-0004, `docs/project-leader.md`). What is asked of the host here,
+ * with a scripted model:
  *
- * - a project is made with its Leader or not at all;
- * - the project's main chat is made with its first message, once, however many write at once,
- *   and nothing is made where there is no directory to work in;
- * - a message that names nobody goes to the Leader, one that names agents goes to them and only
- *   them, whoever is recorded as having taken part;
+ * - the configuration says who a message that names nobody reaches in a historical topic, and
+ *   who the project's tasks dispatch to by default; no chat is made for it and none changes
+ *   hands when it changes (`projects.setRuntime`);
+ * - a project's chat is a chat with one agent of it, opened by name, one per agent; a historical
+ *   main chat of the Leader version is that chat for the agent it was with;
+ * - a message that names nobody goes to the configured agent, one that names agents goes to them
+ *   and only them, whoever is recorded as having taken part;
  * - an agent with a turn under way, or accepted, in one chat is not written to in another, and
  *   is again when it is free;
  * - what one chat cannot do to a context the others share.
@@ -66,14 +69,18 @@ function holding(said = "Working on it") {
   };
 }
 
-/** A project with a Leader, working in a directory (the host's own unless named). */
-async function ledProject(world: World, leader: string, path = world.dataDir) {
-  return (
-    await world.call<ProjectResults["create"]>("projects", "create", {
-      path,
-      leaderAgentId: leader,
-    })
-  ).project;
+/** A project whose runtime configuration is the named agent, working in a directory (the host's own unless named). */
+async function configuredProject(
+  world: World,
+  agentId: string,
+  path = world.dataDir,
+) {
+  const { project } = await world.call<ProjectResults["create"]>(
+    "projects",
+    "create",
+    { path },
+  );
+  return (await world.setRuntime(project.id, agentId)).project;
 }
 
 /**
@@ -129,60 +136,65 @@ async function topic(
   return world.legacyTopic(projectId, name, directoryIds);
 }
 
-/** Say something to a project's main chat: the chat it is written in, and what was sent. */
-async function toMain(world: World, projectId: string, text: string) {
-  const sent = await world.send({ projectId, main: true, text });
-  const chatId = sent.message.conversationId;
-  world.client.wire.subscribe(`conversations.${chatId}`);
-  return { chatId, sent };
+/**
+ * Say something in the named agent's chat of the project: the chat the client's ＋ opens, made
+ * if it is not there. Returns the chat it was said in, and what was sent.
+ */
+async function toAgent(
+  world: World,
+  projectId: string,
+  agentId: string,
+  text: string,
+) {
+  const chat = await world.workerChat(projectId, agentId);
+  const sent = await world.send({ conversationId: chat.id, text });
+  return { chatId: chat.id, sent };
 }
 
 /** The ids in a refusal's comma-joined parameter, in no order that matters. */
 const ids = (joined: string | undefined) => (joined ?? "").split(",").sort();
 
-describe("a project and its Leader", () => {
+describe("a project, its runtime configuration and the global Leader", () => {
   let world: World;
   afterEach(async () => {
     await world?.stop();
   });
 
-  it("is made with its Leader, and is not made when the Leader is not one there is", async () => {
+  it("is made with no configuration of its own, and names the agent its configuration is set to", async () => {
     world = await World.start({ runtimes: registryOf(CLAUDE) });
     const ada = await world.agent("Ada");
     const made = await world.call<ProjectResults["create"]>(
       "projects",
       "create",
-      {
-        path: world.dataDir,
-        leaderAgentId: ada.id,
-      },
+      { path: world.dataDir },
     );
     expect(made.project).toMatchObject({
-      leaderAgentId: ada.id,
+      leaderAgentId: null,
       shareReports: false,
     });
     expect(projectOf(world, made.project.id)?.mainConversationId).toBeNull();
 
-    // An agent that is not there refuses the whole call: no project is left behind.
+    // The configuration is chosen in the project's settings, after the project is there.
+    const configured = await world.setRuntime(made.project.id, ada.id);
+    expect(configured.project.leaderAgentId).toBe(ada.id);
+
+    // An agent that is not one there is refuses the whole call: the configuration is as it was.
     const elsewhere = folder();
     try {
       await refused(
-        world.call("projects", "create", {
-          path: elsewhere,
-          leaderAgentId: "nobody",
-        }),
-        "unknown_leader",
+        world.setRuntime(made.project.id, "nobody"),
+        "unknown_agent",
       );
-      expect(world.projects().map((one) => one.path)).not.toContain(elsewhere);
+      expect(projectOf(world, made.project.id)?.leaderAgentId).toBe(ada.id);
 
-      // An empty project is made with its Leader too.
+      // An empty project is made with no configuration of its own too.
       const empty = await world.call<ProjectResults["createEmpty"]>(
         "projects",
         "createEmpty",
-        { name: "Later", leaderAgentId: ada.id },
+        { name: "Later" },
       );
       expect(empty.project).toMatchObject({
-        leaderAgentId: ada.id,
+        leaderAgentId: null,
         path: "",
         primaryDirectoryId: null,
       });
@@ -191,7 +203,7 @@ describe("a project and its Leader", () => {
     }
   });
 
-  it("is entered at the Leader's main chat without making one, and makes nothing where there is no directory", async () => {
+  it("opens no chat where there is none, and makes nothing where the project has no directory", async () => {
     let turns = 0;
     world = await World.start({
       runtimes: registryOf(
@@ -205,84 +217,114 @@ describe("a project and its Leader", () => {
     const { project } = await world.call<ProjectResults["createEmpty"]>(
       "projects",
       "createEmpty",
-      { name: "Ideas", leaderAgentId: ada.id },
+      { name: "Ideas" },
     );
-    // The project is there to be opened: it names no main chat, no chat exists, and no model ran.
+    // The project is there to be opened: no chat exists, and no model ran.
     expect(projectOf(world, project.id)?.mainConversationId).toBeNull();
     expect(world.conversations()).toEqual([]);
     expect(turns).toBe(0);
 
-    // A first message is refused while the project works in no directory — refused whole: no
-    // chat is made to hold nothing, and no model is asked.
+    // A chat is refused while the project works in no directory — refused whole: no chat is
+    // made to hold nothing, and no model is asked.
     await refused(
-      world.send({ projectId: project.id, main: true, text: "hello" }),
+      world.call("conversations", "openProjectChat", {
+        projectId: project.id,
+        agentId: ada.id,
+      }),
       "project_has_no_directory",
     );
     expect(world.conversations()).toEqual([]);
     expect(turns).toBe(0);
 
-    // A directory joins the project, and the main chat is made with the first message.
+    // A directory joins the project, and the chat with the agent opens and takes a message.
     await world.call("projects", "addDirectory", {
       projectId: project.id,
       path: world.dataDir,
     });
-    const { chatId, sent } = await toMain(world, project.id, "first word");
+    const { chatId, sent } = await toAgent(
+      world,
+      project.id,
+      ada.id,
+      "first word",
+    );
     await world.settled(chatId, sent.replies[0]!.id, "done");
     expect(sent.replies[0]?.agentId).toBe(ada.id);
     expect(summaryOf(world, chatId)).toMatchObject({
       type: "project",
-      isMain: true,
+      isMain: false,
       ownContext: false,
       leaderId: ada.id,
       stewardId: ada.id,
+      directAgentId: ada.id,
       busy: null,
     });
-    expect(projectOf(world, project.id)?.mainConversationId).toBe(chatId);
+    // No chat of a project is its main chat now: the project's row names none.
+    expect(projectOf(world, project.id)?.mainConversationId).toBeNull();
     expect(turns).toBe(1);
   });
 
-  it("makes one main chat however many write to it at once, and keeps every word", async () => {
+  it("reuses a historical main chat as the chat of the agent it was with, and keeps every word however many write at once", async () => {
     world = await World.start({ runtimes: registryOf(CLAUDE) });
     const ada = await world.agent("Ada");
-    const project = await ledProject(world, ada.id);
-    // Two windows, the same moment, to a main chat that does not exist yet.
-    const both = await Promise.all([
-      world.send({
-        projectId: project.id,
-        main: true,
-        text: "from one window",
-      }),
-      world.send({ projectId: project.id, main: true, text: "from the other" }),
+    const project = await configuredProject(world, ada.id);
+    // A main chat of the Leader version: the project's entry, kept as it was, with the agent it
+    // was with. New chats are never main chats; this one stays what it was.
+    const made = await world.workerChat(project.id, ada.id);
+    world.host.store.run(
+      "UPDATE conversation SET main = 1 WHERE id = ?",
+      made.id,
+    );
+    expect(world.host.product.engine.conversations.mainOf(project.id)?.id).toBe(
+      made.id,
+    );
+    // Two windows open the agent's chat, the same moment: the one chat there is, and no other.
+    const [first, second] = await Promise.all([
+      world.call<ConversationResults["openProjectChat"]>(
+        "conversations",
+        "openProjectChat",
+        { projectId: project.id, agentId: ada.id },
+      ),
+      world.call<ConversationResults["openProjectChat"]>(
+        "conversations",
+        "openProjectChat",
+        { projectId: project.id, agentId: ada.id },
+      ),
     ]);
-    const chatId = both[0]!.message.conversationId;
-    world.client.wire.subscribe(`conversations.${chatId}`);
-    expect(both[1]!.message.conversationId).toBe(chatId);
-    for (const one of both)
-      await world.settled(chatId, one.replies.at(-1)!.id, "done");
+    expect(first.conversation).toMatchObject({ id: made.id, isMain: true });
+    expect(second.conversation.id).toBe(made.id);
+    expect(
+      world.conversations().filter((one) => one.projectId === project.id),
+    ).toHaveLength(1);
+
+    // Both messages are kept, and neither is lost nor answered twice.
+    const one = await world.send({
+      conversationId: made.id,
+      text: "from one window",
+    });
+    const other = await world.send({
+      conversationId: made.id,
+      text: "from the other",
+    });
+    for (const sent of [one, other])
+      await world.settled(made.id, sent.replies.at(-1)!.id, "done");
     expect(
       world
-        .timeline(chatId)
+        .timeline(made.id)
         .filter((row) => row.author === "user")
         .map((row) => row.text),
     ).toEqual(["from one window", "from the other"]);
-    // Two messages, two replies: the second joined the first turn or waited for it, and was
-    // neither lost nor answered twice.
     expect(
-      world.timeline(chatId).filter((row) => row.author === "agent"),
+      world.timeline(made.id).filter((row) => row.author === "agent"),
     ).toHaveLength(2);
-    expect(world.conversations().filter((one) => one.isMain)).toHaveLength(1);
 
-    // A topic opened meanwhile, and the project asked for its main chat again: the same chat.
-    const other = await topic(world, project.id);
-    expect(other.isMain).toBe(false);
-    expect(projectOf(world, project.id)?.mainConversationId).toBe(chatId);
-    const again = await world.call<ConversationResults["create"]>(
-      "conversations",
-      "create",
-      { projectId: project.id, main: true },
-    );
-    expect(again.conversation.id).toBe(chatId);
-    expect(world.conversations()).toHaveLength(2);
+    // A topic opened meanwhile: opening the agent's chat again is still that chat, not a new
+    // one, and the topic is a topic.
+    const another = await topic(world, project.id);
+    expect(another.isMain).toBe(false);
+    expect((await world.workerChat(project.id, ada.id)).id).toBe(made.id);
+    expect(
+      world.conversations().filter((one) => one.projectId === project.id),
+    ).toHaveLength(2);
   });
 
   it("takes a task made from the project's own page before there is any chat", async () => {
@@ -291,7 +333,7 @@ describe("a project and its Leader", () => {
       taskRuns: false,
     });
     const ada = await world.agent("Ada");
-    const project = await ledProject(world, ada.id);
+    const project = await configuredProject(world, ada.id);
     const made = await world.call<TaskResults["create"]>("tasks", "create", {
       projectId: project.id,
       tasks: [{ title: "A task", assignee: ada.id }],
@@ -301,7 +343,7 @@ describe("a project and its Leader", () => {
       title: "A task",
     });
     // Runs are off here, so no execution chat was made: no chat of any kind exists, and the
-    // project still has no main chat.
+    // project names no main chat.
     expect(world.conversations()).toEqual([]);
     expect(projectOf(world, project.id)?.mainConversationId).toBeNull();
   });
@@ -318,7 +360,7 @@ describe("a project and its Leader", () => {
     });
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const project = await ledProject(world, ada.id);
+    const project = await configuredProject(world, ada.id);
     const chatId = (await world.legacyTopic(project.id)).id;
     const sent = await world.send({
       conversationId: chatId,
@@ -350,8 +392,7 @@ describe("a project and its Leader", () => {
     await world.settled(chatId, after.replies[0]!.id, "done");
     expect(after.replies.map((reply) => reply.agentId)).toEqual([ada.id]);
 
-    // An agent that is not one is refused whole: nothing is written and nobody is woken. The
-    // Leader is not left to answer a message that named somebody else.
+    // An agent that is not one is refused whole: nothing is written and nobody is woken.
     const rows = world.timeline(chatId).length;
     await refused(
       world.send({ conversationId: chatId, text: "hey", mentions: ["nobody"] }),
@@ -369,7 +410,7 @@ describe("a project and its Leader", () => {
     await world.settled(chatId, quoted.replies[0]!.id, "done");
   });
 
-  it("refuses a message that names nobody in a project with no Leader, rather than choosing someone", async () => {
+  it("refuses a message that names nobody in a project with no configured agent, rather than choosing someone", async () => {
     const inputs: string[] = [];
     world = await World.start({
       runtimes: registryOf(
@@ -381,8 +422,8 @@ describe("a project and its Leader", () => {
     });
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    // An empty project nobody chose a Leader for, given a directory and a topic by a client that
-    // names no agent: as a project is whose old Leader could not be told apart.
+    // An empty project nobody chose an agent for, given a directory and a topic by a client that
+    // names no agent: as a project of the old version could not be told apart.
     const { project } = await world.call<ProjectResults["createEmpty"]>(
       "projects",
       "createEmpty",
@@ -395,12 +436,17 @@ describe("a project and its Leader", () => {
     const chat = await topic(world, project.id);
     expect(projectOf(world, project.id)?.leaderAgentId).toBeNull();
 
-    // Until someone chooses, a message that names nobody is refused and says why…
+    // Until someone chooses, a message that names nobody is refused and says how to name one…
     const refusing = world.send({ conversationId: chat.id, text: "hello?" });
     await refused(refusing, "leader_required");
     await expect(refusing).rejects.toMatchObject({
       problem: { params: { projectId: project.id } },
     });
+    expect(
+      ((await refusing.catch((caught: unknown) => caught)) as Error).message,
+    ).toBe(
+      `${project.name} has no configured agent yet: name one with @ to write here.`,
+    );
     expect(world.timeline(chat.id)).toEqual([]);
     // …and one that names an agent still goes to that agent.
     const named = await world.send({
@@ -411,12 +457,8 @@ describe("a project and its Leader", () => {
     await world.settled(chat.id, named.replies[0]!.id, "done");
     expect(inputs).toHaveLength(1);
 
-    // A Leader is chosen from the project's settings; from then on the default is theirs.
-    const chosen = await world.call<ProjectResults["setLeader"]>(
-      "projects",
-      "setLeader",
-      { projectId: project.id, agentId: bob.id },
-    );
+    // The configuration is chosen in the project's settings; from then on the default is that agent's.
+    const chosen = await world.setRuntime(project.id, bob.id);
     expect(chosen.project.leaderAgentId).toBe(bob.id);
     const next = await world.send({
       conversationId: chat.id,
@@ -427,15 +469,21 @@ describe("a project and its Leader", () => {
     expect(summaryOf(world, chat.id)?.leaderId).toBe(bob.id);
   });
 
-  it("gives messages that name nobody to the new Leader from the change on, and leaves what was accepted with the old one", async () => {
+  it("gives messages that name nobody to the new configuration from the change on, and leaves what was accepted with the old one", async () => {
     const hold = holding();
     world = await World.start({ runtimes: registryOf(hold.runtime) });
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const project = await ledProject(world, ada.id);
-    const { chatId, sent } = await toMain(world, project.id, "start this");
+    const project = await configuredProject(world, ada.id);
+    const { chatId, sent } = await toAgent(
+      world,
+      project.id,
+      ada.id,
+      "start this",
+    );
     await world.settled(chatId, sent.replies[0]!.id, "working");
-    // Accepted while Ada was Leader: a message queued behind her turn is hers whoever leads now.
+    // Accepted while Ada was the configuration: a message queued behind her turn is hers
+    // whoever the configuration names now.
     const queued = await world.send({
       conversationId: chatId,
       text: "and then this",
@@ -443,15 +491,12 @@ describe("a project and its Leader", () => {
     });
     expect(queued.replies[0]?.agentId).toBe(ada.id);
 
-    const changed = await world.call<ProjectResults["setLeader"]>(
-      "projects",
-      "setLeader",
-      { projectId: project.id, agentId: bob.id },
-    );
+    const changed = await world.setRuntime(project.id, bob.id);
     expect(changed.project.leaderAgentId).toBe(bob.id);
     expect(world.row(chatId, queued.replies[0]!.id)?.agentId).toBe(ada.id);
 
-    // The old chat remains Ada's even as the project's entry changes.
+    // The change touches no chat: Ada's chat is Ada's still, and no chat of the project was
+    // moved, archived or made for it.
     expect(projectOf(world, project.id)).toMatchObject({
       mainConversationId: null,
       leaderAgentId: bob.id,
@@ -460,6 +505,7 @@ describe("a project and its Leader", () => {
       isMain: false,
       directAgentId: ada.id,
       leaderId: ada.id,
+      stewardId: ada.id,
       busy: null,
     });
     hold.release();
@@ -471,48 +517,52 @@ describe("a project and its Leader", () => {
     });
     expect(next.replies.map((reply) => reply.agentId)).toEqual([ada.id]);
     await world.settled(chatId, next.replies[0]!.id, "done");
-    const changedChat = await toMain(world, project.id, "new main");
-    expect(changedChat.chatId).not.toBe(chatId);
-    expect(changedChat.sent.replies[0]!.agentId).toBe(bob.id);
-    await world.settled(
-      changedChat.chatId,
-      changedChat.sent.replies[0]!.id,
-      "done",
-    );
+    // The configured agent has a chat of its own, and it is not Ada's.
+    const bobChat = await world.workerChat(project.id, bob.id);
+    expect(bobChat.id).not.toBe(chatId);
+    const toBob = await world.send({
+      conversationId: bobChat.id,
+      text: "hi Bob",
+    });
+    expect(toBob.replies.map((reply) => reply.agentId)).toEqual([bob.id]);
+    await world.settled(bobChat.id, toBob.replies[0]!.id, "done");
 
-    // A Leader that is not one there is refused, and the Leader is as it was.
+    // An agent that is not one there is refused, and so is a configuration named for a project
+    // whose configuration changed meanwhile: it is as it was. (The stale `previousAgentId` is
+    // Ada's, the one the change replaced with Bob.)
+    await refused(world.setRuntime(project.id, "nobody"), "unknown_agent");
     await refused(
-      world.call("projects", "setLeader", {
-        projectId: project.id,
-        agentId: "nobody",
-      }),
-      "unknown_leader",
+      world.setRuntime(project.id, ada.id, ada.id),
+      "leader_changed",
     );
     expect(projectOf(world, project.id)?.leaderAgentId).toBe(bob.id);
   });
 
-  it("does not let a Leader be deleted while it leads, and lets it go once its projects lead another", async () => {
+  it("does not let an agent be deleted while a project's configuration is it, and lets it go once none is", async () => {
     world = await World.start({ runtimes: registryOf(CLAUDE) });
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
     const elsewhere = folder();
     try {
-      const one = await ledProject(world, ada.id, elsewhere);
-      const two = await ledProject(world, ada.id);
+      const one = await configuredProject(world, ada.id, elsewhere);
+      const two = await configuredProject(world, ada.id);
       const refusing = world.call("agents", "delete", { agentId: ada.id });
       await refused(refusing, "agent_is_leader");
       const error = (await refusing.catch((caught: unknown) => caught)) as {
+        message: string;
         problem: { params: { projects: string } };
       };
+      expect(error.message).toBe(
+        "Ada is the configuration of " +
+          [one.name, two.name].sort().join(", ") +
+          ": choose another configuration for them first.",
+      );
       expect(ids(error.problem.params.projects)).toEqual(
         [one.id, two.id].sort(),
       );
       expect(world.agents().map((agent) => agent.id)).toContain(ada.id);
       for (const project of [one, two])
-        await world.call("projects", "setLeader", {
-          projectId: project.id,
-          agentId: bob.id,
-        });
+        await world.setRuntime(project.id, bob.id);
       await world.call("agents", "delete", { agentId: ada.id });
       expect(world.agents().map((agent) => agent.id)).toEqual([bob.id]);
       expect(projectOf(world, two.id)?.leaderAgentId).toBe(bob.id);
@@ -528,30 +578,26 @@ describe("a project and its Leader", () => {
       { agentId },
     );
 
-  it("routes new projects to the home Leader, retaining separate histories through switches and restart", async () => {
+  it("routes new projects to the home Leader, and every chat keeps its own agent through switches and restart", async () => {
     world = await World.start({ runtimes: registryOf(CLAUDE) });
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
     const { project } = await world.project(world.dataDir);
     expect(project.leaderAgentId).toBeNull();
     const { conversationId } = (await ensureLeader(ada.id)).globalLeader;
+    // A project made before the choice follows it from the choice on.
     expect(projectOf(world, project.id)?.leaderAgentId).toBe(ada.id);
-    const first = await toMain(world, project.id, "Only this project");
+    const first = await toAgent(world, project.id, ada.id, "Only this project");
     await world.settled(first.chatId, first.sent.replies[0]!.id, "done");
     expect(first.chatId).not.toBe(conversationId);
-    const { conversation: worker } = await world.call<
-      ConversationResults["openProjectChat"]
-    >("conversations", "openProjectChat", {
-      projectId: project.id,
-      agentId: bob.id,
-    });
-    world.client.wire.subscribe(`conversations.${worker.id}`);
+    const worker = await world.workerChat(project.id, bob.id);
     const toWorker = await world.send({
       conversationId: worker.id,
       text: "Bob's own chat",
     });
     expect(toWorker.replies.map((reply) => reply.agentId)).toEqual([bob.id]);
     await world.settled(worker.id, toWorker.replies[0]!.id, "done");
+    // A project made after the choice is configured with it from the start.
     const { project: empty } = await world.call<ProjectResults["createEmpty"]>(
       "projects",
       "createEmpty",
@@ -559,47 +605,46 @@ describe("a project and its Leader", () => {
     );
     expect(empty.leaderAgentId).toBe(ada.id);
     expect(world.agents()).toHaveLength(2);
+
+    // The home Leader changes: the projects that follow it dispatch to the new one, and no chat
+    // of any of them changes hands.
     await world.call("conversations", "switchGlobalLeader", {
       conversationId,
       previousAgentId: ada.id,
       agentId: bob.id,
     });
     expect(projectOf(world, project.id)?.leaderAgentId).toBe(bob.id);
-    expect(projectOf(world, project.id)?.mainConversationId).toBe(worker.id);
+    // The main marker is history: `0047` dropped the trigger that moved it to the configured
+    // agent's chat, so a project that never had a main chat keeps having none, and no chat of
+    // this one changes hands.
+    expect(projectOf(world, project.id)?.mainConversationId).toBeNull();
     const kept = await world.send({
       conversationId: first.chatId,
       text: "Still Ada",
     });
     expect(kept.replies.map((reply) => reply.agentId)).toEqual([ada.id]);
     await world.settled(first.chatId, kept.replies[0]!.id, "done");
+    const stillBob = await world.send({
+      conversationId: worker.id,
+      text: "Still Bob",
+    });
+    expect(stillBob.replies.map((reply) => reply.agentId)).toEqual([bob.id]);
+    await world.settled(worker.id, stillBob.replies[0]!.id, "done");
     expect(projectOf(world, project.id)?.leaderAgentId).toBe(bob.id);
-    await refused(
-      world.call("conversations", "send", {
-        projectId: project.id,
-        main: true,
-        text: "queued",
-        expectedLeaderId: ada.id,
-      }),
-      "leader_changed",
-    );
-    const second = await toMain(world, project.id, "Separate context");
-    await world.settled(second.chatId, second.sent.replies[0]!.id, "done");
-    expect(second.chatId).not.toBe(first.chatId);
-    expect(second.sent.replies[0]?.agentId).toBe(bob.id);
+
+    // What the host kept is what it starts with again: the configuration, and both chats apart.
     await world.halt();
     world = await World.start({
       dataDir: world.dataDir,
       runtimes: registryOf(CLAUDE),
     });
-    expect(projectOf(world, project.id)?.mainConversationId).toBe(
-      second.chatId,
-    );
+    expect(projectOf(world, project.id)?.leaderAgentId).toBe(bob.id);
     await world.call("conversations", "switchGlobalLeader", {
       conversationId,
       previousAgentId: bob.id,
       agentId: ada.id,
     });
-    expect(projectOf(world, project.id)?.mainConversationId).toBe(first.chatId);
+    expect(projectOf(world, project.id)?.leaderAgentId).toBe(ada.id);
     await world.call("conversations", "setGlobalLeader", {
       conversationId: null,
     });
@@ -777,7 +822,7 @@ describe("a project and its Leader", () => {
     expect(await ensureLeader()).toEqual(set);
 
     // A project's chat is not a door.
-    const project = await ledProject(world, ada.id);
+    const project = await configuredProject(world, ada.id);
     const chat = await topic(world, project.id);
     await refused(
       world.call("conversations", "setGlobalLeader", {
@@ -920,8 +965,8 @@ describe("a project and its Leader", () => {
     const hold = holding();
     world = await World.start({ runtimes: registryOf(hold.runtime) });
     const ada = await world.agent("Ada");
-    const project = await ledProject(world, ada.id);
-    const { chatId, sent } = await toMain(world, project.id, "go");
+    const project = await configuredProject(world, ada.id);
+    const { chatId, sent } = await toAgent(world, project.id, ada.id, "go");
     await world.settled(chatId, sent.replies[0]!.id, "working");
     const info = () =>
       section<{ abilities: unknown }>(
@@ -1011,7 +1056,7 @@ describe("a project and its Leader", () => {
       "not_addressable_here",
     );
     expect(world.timeline(chat.id)).toEqual([]);
-    // Who answers is the project's to say, not one chat's: the old seat is not moved silently,
+    // Who answers is the chat's to say, not the project's: the old seat is not moved silently,
     // the call is refused with what to do instead.
     await refused(
       world.call("conversations", "setSteward", {
@@ -1020,11 +1065,25 @@ describe("a project and its Leader", () => {
       }),
       "leader_is_project_wide",
     );
-    expect(projectOf(world, project.id)?.leaderAgentId).toBe(ada.id);
+    // Opening a chat names no configuration either: what an older client asked of the
+    // project's first chat to decide is not decided by a chat, and its `main` field is not read.
+    expect(projectOf(world, project.id)?.leaderAgentId).toBeNull();
+    const again = await world.call<ConversationResults["create"]>(
+      "conversations",
+      "create",
+      { projectId: project.id, agentIds: [bob.id], main: true },
+    );
+    expect(again.conversation).toMatchObject({
+      type: "project",
+      directAgentId: bob.id,
+      isMain: false,
+    });
+    expect(projectOf(world, project.id)?.leaderAgentId).toBeNull();
+    expect(projectOf(world, project.id)?.mainConversationId).toBeNull();
   });
 });
 
-describe("the main chat put away and come back", () => {
+describe("a project's chat put away and come back", () => {
   let world: World;
   const model = runtimeOf("claude", (turn) => {
     turn.say("ok");
@@ -1033,32 +1092,42 @@ describe("the main chat put away and come back", () => {
     await world?.stop();
   });
 
-  it("comes back with the next message written to the project, and is still the project's one main chat", async () => {
+  it("comes back when the agent's chat is opened again, and a historical main chat keeps its marker", async () => {
     world = await World.start({ runtimes: registryOf(model) });
     const ada = await world.agent("Ada");
-    const project = await ledProject(world, ada.id);
-    const { chatId: main, sent } = await toMain(world, project.id, "hello");
-    await world.settled(main, sent.replies[0]!.id, "done");
+    const project = await configuredProject(world, ada.id);
+    // A main chat of the Leader version, kept as it was: the project's entry to this day.
+    const main = await world.workerChat(project.id, ada.id);
+    world.host.store.run(
+      "UPDATE conversation SET main = 1 WHERE id = ?",
+      main.id,
+    );
+    const said = await world.send({ conversationId: main.id, text: "hello" });
+    await world.settled(main.id, said.replies[0]!.id, "done");
 
-    // Put away, as any chat can be: off the list, and still the project's main chat.
+    // Put away, as any chat can be: off the list, and still the project's historical main chat.
     await world.call("conversations", "update", {
-      conversationId: main,
+      conversationId: main.id,
       archived: true,
     });
-    expect(summaryOf(world, main)).toBeUndefined();
-    expect(projectOf(world, project.id)?.mainConversationId).toBe(main);
+    expect(summaryOf(world, main.id)).toBeUndefined();
+    expect(world.host.product.engine.conversations.mainOf(project.id)?.id).toBe(
+      main.id,
+    );
 
-    // A message to the project is a message to it: it is back, with the reply where the person
-    // is looking, and no second main chat is made.
-    const again = await world.send({
-      projectId: project.id,
-      main: true,
-      text: "and now?",
+    // Opened again — as the client's ＋ opens an agent's chat — it is back, the same chat, and
+    // no second one is made.
+    const back = await world.call<ConversationResults["openProjectChat"]>(
+      "conversations",
+      "openProjectChat",
+      { projectId: project.id, agentId: ada.id },
+    );
+    expect(back.conversation).toMatchObject({
+      id: main.id,
+      isMain: true,
+      archived: false,
     });
-    expect(again.message.conversationId).toBe(main);
-    await world.settled(main, again.replies[0]!.id, "done");
-    expect(summaryOf(world, main)?.isMain).toBe(true);
-    expect(world.host.product.engine.conversations.get(main)?.archived).toBe(
+    expect(world.host.product.engine.conversations.get(main.id)?.archived).toBe(
       false,
     );
     expect(
@@ -1068,22 +1137,13 @@ describe("the main chat put away and come back", () => {
       ),
     ).toBe(1);
 
-    // A message refused before anything is written leaves it where it was.
-    await world.call("conversations", "update", {
-      conversationId: main,
-      archived: true,
+    // It is an ordinary chat now: a message in it is answered by its agent.
+    const again = await world.send({
+      conversationId: main.id,
+      text: "and now?",
     });
-    await world.call("projects", "setLeader", {
-      projectId: project.id,
-      agentId: null,
-    });
-    await refused(
-      world.send({ projectId: project.id, main: true, text: "anybody?" }),
-      "leader_required",
-    );
-    expect(world.host.product.engine.conversations.get(main)?.archived).toBe(
-      true,
-    );
+    await world.settled(main.id, again.replies[0]!.id, "done");
+    expect(again.replies[0]?.agentId).toBe(ada.id);
   });
 });
 
@@ -1099,10 +1159,11 @@ describe("one agent, one chat of a project at a time", () => {
     const hold = holding();
     world = await World.start({ runtimes: registryOf(hold.runtime) });
     const ada = await world.agent("Ada");
-    const project = await ledProject(world, ada.id);
-    const { chatId: main, sent } = await toMain(
+    const project = await configuredProject(world, ada.id);
+    const { chatId: main, sent } = await toAgent(
       world,
       project.id,
+      ada.id,
       "take your time",
     );
     await world.settled(main, sent.replies[0]!.id, "working");
@@ -1181,10 +1242,11 @@ describe("one agent, one chat of a project at a time", () => {
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
     const cal = await world.agent("Cal");
-    const project = await ledProject(world, ada.id);
-    const { chatId: main, sent } = await toMain(
+    const project = await configuredProject(world, ada.id);
+    const { chatId: main, sent } = await toAgent(
       world,
       project.id,
+      ada.id,
       "hold Ada here",
     );
     await world.settled(main, sent.replies[0]!.id, "working");
@@ -1210,10 +1272,11 @@ describe("one agent, one chat of a project at a time", () => {
     const { runtime, heard } = questioning();
     world = await World.start({ runtimes: registryOf(runtime) });
     const ada = await world.agent("Ada");
-    const project = await ledProject(world, ada.id);
-    const { chatId: main, sent } = await toMain(
+    const project = await configuredProject(world, ada.id);
+    const { chatId: main, sent } = await toAgent(
       world,
       project.id,
+      ada.id,
       "look at this",
     );
     const reply = sent.replies[0]!;
@@ -1273,7 +1336,7 @@ describe("one agent, one chat of a project at a time", () => {
     ]);
   });
 
-  it("tells the sender on a channel that their message to a busy Leader was not taken, and keeps nothing to try again", async () => {
+  it("tells the sender on a channel that their message to a busy agent was not taken, and keeps nothing to try again", async () => {
     const bot = fakePlatform("telegram");
     const said: string[] = [];
     vi.mocked(platforms.telegram.send).mockImplementation(
@@ -1284,10 +1347,11 @@ describe("one agent, one chat of a project at a time", () => {
     const hold = holding();
     world = await World.start({ runtimes: registryOf(hold.runtime) });
     const ada = await world.agent("Ada");
-    const project = await ledProject(world, ada.id);
-    const { chatId: main, sent } = await toMain(
+    const project = await configuredProject(world, ada.id);
+    const { chatId: main, sent } = await toAgent(
       world,
       project.id,
+      ada.id,
       "take your time",
     );
     await world.settled(main, sent.replies[0]!.id, "working");
@@ -1313,8 +1377,8 @@ describe("one agent, one chat of a project at a time", () => {
       );
     await until(() => row()?.status === "connected", "connected");
 
-    // The Leader is at work in the main chat: the message from the channel is not written, and
-    // the sender is told why, once.
+    // The agent is at work in another chat of the project: the message from the channel is not
+    // written, and the sender is told why, once.
     bot.emit(channel.id, "9", "1", "from the phone");
     await until(() => said.length === 1, "said back");
     expect(said[0]).toContain("Not delivered: Ada is working in another chat");
@@ -1331,7 +1395,7 @@ describe("one agent, one chat of a project at a time", () => {
     expect(said).toHaveLength(1);
     expect(world.timeline(other.id)).toEqual([]);
 
-    // The Leader free, a message sent again is taken, and answered where it was asked.
+    // The agent free, a message sent again is taken, and answered where it was asked.
     hold.release();
     await world.settled(main, sent.replies[0]!.id, "done");
     bot.emit(channel.id, "9", "2", "from the phone again");
@@ -1349,7 +1413,7 @@ describe("one agent, one chat of a project at a time", () => {
     ]);
   });
 
-  it("tells the sender on a channel that a project has no Leader yet", async () => {
+  it("tells the sender on a channel that a project has no configured agent yet", async () => {
     const bot = fakePlatform("telegram");
     const said: string[] = [];
     vi.mocked(platforms.telegram.send).mockImplementation(
@@ -1391,7 +1455,9 @@ describe("one agent, one chat of a project at a time", () => {
     );
     bot.emit(channel.id, "9", "1", "anybody there?");
     await until(() => said.length === 1, "said back");
-    expect(said[0]).toContain("Not delivered: Unled has no Leader yet");
+    expect(said[0]).toContain(
+      "Not delivered: Unled has no configured agent yet: name one with @ to write here.",
+    );
     expect(world.timeline(chat.id)).toEqual([]);
   });
 
@@ -1399,21 +1465,18 @@ describe("one agent, one chat of a project at a time", () => {
     const hold = holding();
     world = await World.start({ runtimes: registryOf(hold.runtime) });
     const ada = await world.agent("Ada");
-    const project = await ledProject(world, ada.id);
+    const project = await configuredProject(world, ada.id);
+    const chatId = (await world.workerChat(project.id, ada.id)).id;
     const first = await world.send({
-      projectId: project.id,
-      main: true,
+      conversationId: chatId,
       text: "remember me",
       clientId: "window-1/message-1",
     });
-    const chatId = first.message.conversationId;
-    world.client.wire.subscribe(`conversations.${chatId}`);
     await world.settled(chatId, first.replies[0]!.id, "working");
     // The same client id, sent again from the same chat while its reply is under way: the same
     // message and the same replies, not a second turn and not a refusal for being busy.
     const again = await world.send({
-      projectId: project.id,
-      main: true,
+      conversationId: chatId,
       text: "remember me",
       clientId: "window-1/message-1",
     });
@@ -1456,8 +1519,13 @@ describe("one agent, one chat of a project at a time", () => {
       ),
     });
     const ada = await world.agent("Ada");
-    const project = await ledProject(world, ada.id);
-    const { chatId: main, sent } = await toMain(world, project.id, "wait here");
+    const project = await configuredProject(world, ada.id);
+    const { chatId: main, sent } = await toAgent(
+      world,
+      project.id,
+      ada.id,
+      "wait here",
+    );
     await world.settled(main, sent.replies[0]!.id, "working");
     const other = await topic(world, project.id);
     await refused(
@@ -1513,10 +1581,11 @@ describe("one agent, one chat of a project at a time", () => {
     const bob = await world.agent("Bob");
     const elsewhere = folder();
     try {
-      const project = await ledProject(world, ada.id);
-      const { chatId: main, sent } = await toMain(
+      const project = await configuredProject(world, ada.id);
+      const { chatId: main, sent } = await toAgent(
         world,
         project.id,
+        ada.id,
         "hold Ada here",
       );
       await world.settled(main, sent.replies[0]!.id, "working");
@@ -1536,8 +1605,8 @@ describe("one agent, one chat of a project at a time", () => {
       expect(occupied(world).map((one) => one.agentId)).toEqual([ada.id]);
 
       // The same agent, in another project: another context, not held by this one.
-      const second = await ledProject(world, ada.id, elsewhere);
-      const away = await toMain(world, second.id, "hold Ada here too");
+      const second = await configuredProject(world, ada.id, elsewhere);
+      const away = await toAgent(world, second.id, ada.id, "hold Ada here too");
       await world.settled(away.chatId, away.sent.replies[0]!.id, "working");
       expect(away.sent.replies[0]?.agentId).toBe(ada.id);
       expect(held).toBe(2);
@@ -1598,14 +1667,15 @@ describe("one agent, one chat of a project at a time", () => {
     };
     world = await World.start({ runtimes: registryOf(runtime) });
     const ada = await world.agent("Ada");
-    const project = await ledProject(world, ada.id);
+    const project = await configuredProject(world, ada.id);
     const other = await topic(world, project.id);
     // A word in the topic first, so the agent has a session there to hold a queued input in.
     const warm = await world.send({ conversationId: other.id, text: "DELTA" });
     await world.settled(other.id, warm.replies[0]!.id, "working");
     await release(0);
     await world.settled(other.id, warm.replies[0]!.id, "done");
-    const { chatId: main, sent } = await toMain(world, project.id, "ALPHA");
+    const main = (await world.workerChat(project.id, ada.id)).id;
+    const sent = await world.send({ conversationId: main, text: "ALPHA" });
     await world.settled(main, sent.replies[0]!.id, "working");
     const before = runs;
     const inMain = await world.send({
@@ -1685,8 +1755,13 @@ describe("what one chat cannot do to a context the others share", () => {
   it("refuses to run a message again from there, and says why", async () => {
     world = await World.start({ runtimes: registryOf(CLAUDE) });
     const ada = await world.agent("Ada");
-    const project = await ledProject(world, ada.id);
-    const { chatId, sent } = await toMain(world, project.id, "say it again");
+    const project = await configuredProject(world, ada.id);
+    const { chatId, sent } = await toAgent(
+      world,
+      project.id,
+      ada.id,
+      "say it again",
+    );
     await world.settled(chatId, sent.replies[0]!.id, "done");
     await refused(
       world.call("conversations", "rewind", {
@@ -1711,10 +1786,11 @@ describe("what one chat cannot do to a context the others share", () => {
     });
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const project = await ledProject(world, ada.id);
-    const { chatId: main, sent } = await toMain(
+    const project = await configuredProject(world, ada.id);
+    const { chatId: main, sent } = await toAgent(
       world,
       project.id,
+      ada.id,
       "the convention is X",
     );
     await world.settled(main, sent.replies[0]!.id, "done");
@@ -1795,10 +1871,11 @@ describe("what one chat cannot do to a context the others share", () => {
     const hold = holding();
     world = await World.start({ runtimes: registryOf(hold.runtime) });
     const ada = await world.agent("Ada");
-    const project = await ledProject(world, ada.id);
-    const { chatId: main, sent } = await toMain(
+    const project = await configuredProject(world, ada.id);
+    const { chatId: main, sent } = await toAgent(
       world,
       project.id,
+      ada.id,
       "working here",
     );
     await world.settled(main, sent.replies[0]!.id, "working");
@@ -1818,11 +1895,11 @@ describe("what one chat cannot do to a context the others share", () => {
     const path = folder();
     try {
       const agent = await world.agent("Ada");
-      const p = await ledProject(world, agent.id);
-      const q = await ledProject(world, agent.id, path);
-      const first = await toMain(world, p.id, "hi P");
+      const p = await configuredProject(world, agent.id);
+      const q = await configuredProject(world, agent.id, path);
+      const first = await toAgent(world, p.id, agent.id, "hi P");
       await world.settled(first.chatId, first.sent.replies[0]!.id, "done");
-      const second = await toMain(world, q.id, "hi Q");
+      const second = await toAgent(world, q.id, agent.id, "hi Q");
       await world.settled(second.chatId, second.sent.replies[0]!.id, "done");
       const session = (chatId: string) =>
         world.host.store.value(
@@ -1858,7 +1935,7 @@ describe("one direct chat per project agent", () => {
     return conversation;
   };
 
-  it("sends the first main message once to the chosen agent without taking over their own chat", async () => {
+  it("refuses a chat that names no agent, names no configuration for one, and reuses a historical main chat", async () => {
     const prompts: string[] = [];
     world = await World.start({
       runtimes: registryOf(
@@ -1871,98 +1948,52 @@ describe("one direct chat per project agent", () => {
     });
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob", "codex");
-    const project = await ledProject(world, ada.id);
+    const project = await configuredProject(world, ada.id);
+    // A chat names its agent: opened by name, it is that agent's chat alone, with a context of
+    // its own that is the project's.
     const other = await open(project.id, bob.id);
     const separate = await world.send({
       conversationId: other.id,
       text: "Private",
     });
     await world.settled(other.id, separate.replies[0]!.id, "done");
-    const send = () =>
-      world.call<ConversationResults["send"]>(
-        "conversations",
-        "sendProjectMain",
-        {
-          projectId: project.id,
-          main: true,
-          expectedLeaderId: ada.id,
-          expectedAgentId: bob.id,
-          clientId: "chosen-first",
-          text: "Start here",
-        },
-      );
-    const first = await send();
-    const id = first.message.conversationId;
-    world.client.wire.subscribe(`conversations.${id}`);
-    expect(first.replies.map((reply) => reply.agentId)).toEqual([bob.id]);
-    expect((await send()).message.id).toBe(first.message.id);
-    await world.settled(id, first.replies[0]!.id, "done");
-    expect(prompts).toHaveLength(2);
-    expect(prompts.at(-1)).toContain("Start here");
-    expect(prompts.at(-1)).not.toContain("Private");
-    expect(await world.session(id, bob.id)).not.toBe(
-      await world.session(other.id, bob.id),
-    );
-    expect(projectOf(world, project.id)).toMatchObject({
-      leaderAgentId: ada.id,
-      mainConversationId: id,
-    });
-    expect(await open(project.id, ada.id)).toMatchObject({
-      id,
-      isMain: true,
-      leaderId: bob.id,
-      directAgentId: bob.id,
-      projectEntryAgentId: ada.id,
-      ownContext: true,
-    });
-    expect((await open(project.id, bob.id)).id).toBe(other.id);
-    await world.call("conversations", "switchProjectAgent", {
-      conversationId: id,
-      previousAgentId: bob.id,
-      agentId: ada.id,
-    });
-    const next = await world.send({
-      conversationId: id,
-      text: "Continue",
-      expectedAgentId: ada.id,
-    });
-    expect(next.replies.map((reply) => reply.agentId)).toEqual([ada.id]);
-    await world.settled(id, next.replies[0]!.id, "done");
-    expect(
-      world
-        .timeline(id)
-        .filter((row) => row.author === "user")
-        .map((row) => row.text),
-    ).toEqual(["Start here", "Continue"]);
-  });
+    expect(prompts).toHaveLength(1);
+    expect(prompts.at(-1)).toContain("Private");
+    expect(await world.session(other.id, bob.id)).toBeTruthy();
 
-  it("rejects a stale first recipient without creating or switching the main chat", async () => {
-    world = await World.start({ runtimes: registryOf(CLAUDE) });
-    const ada = await world.agent("Ada");
-    const bob = await world.agent("Bob");
-    const project = await ledProject(world, ada.id);
-    const send = (expectedAgentId: string, expectedLeaderId = ada.id) =>
-      world.call("conversations", "sendProjectMain", {
-        projectId: project.id,
-        main: true,
-        expectedLeaderId,
-        expectedAgentId,
-        text: "Only for Bob",
-        clientId: "stale-first",
-      });
-    await refused(send("gone"), "unknown_agent");
-    await refused(send(bob.id, bob.id), "leader_changed");
-    expect(projectOf(world, project.id)?.mainConversationId).toBeNull();
-    const { chatId, sent } = await toMain(world, project.id, "Other window");
-    await world.settled(chatId, sent.replies[0]!.id, "done");
-    await refused(send(bob.id), "leader_changed");
-    expect(summaryOf(world, chatId)?.directAgentId).toBe(ada.id);
-    expect(
-      world
-        .timeline(chatId)
-        .filter((row) => row.author === "user")
-        .map((row) => row.text),
-    ).toEqual(["Other window"]);
+    // A historical main chat, kept from the Leader version: the agent it was with is the
+    // configured one, and opening that agent's chat reuses it.
+    const adaChat = await open(project.id, ada.id);
+    world.host.store.run(
+      "UPDATE conversation SET main = 1 WHERE id = ?",
+      adaChat.id,
+    );
+    const again = await open(project.id, ada.id);
+    expect(again).toMatchObject({ id: adaChat.id, isMain: true });
+    expect((await open(project.id, bob.id)).id).toBe(other.id);
+
+    // A chat that asks for no agent is refused: name one.
+    await refused(
+      world.call("conversations", "create", { projectId: project.id }),
+      "agent_required",
+    );
+    // The `main` field an older client sent is not read: the chat is the named agent's, and
+    // no chat is a main chat now.
+    const named = await world.call<ConversationResults["create"]>(
+      "conversations",
+      "create",
+      { projectId: project.id, agentIds: [bob.id], main: true },
+    );
+    expect(named.conversation).toMatchObject({
+      id: other.id,
+      directAgentId: bob.id,
+      isMain: false,
+    });
+    // Opening a chat names no configuration for the project either.
+    expect(projectOf(world, project.id)?.leaderAgentId).toBe(ada.id);
+    expect(world.host.product.engine.conversations.mainOf(project.id)?.id).toBe(
+      adaChat.id,
+    );
   });
 
   it("hands a project chat to a fresh session once, without moving the project or another chat", async () => {
@@ -1977,7 +2008,7 @@ describe("one direct chat per project agent", () => {
     world = await World.start({ runtimes });
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob", "codex");
-    const project = await ledProject(world, ada.id);
+    const project = await configuredProject(world, ada.id);
     const { id } = await open(project.id, ada.id);
     const other = await open(project.id, bob.id);
     const send = async (chat: string, text: string, agent: string) => {
@@ -1997,15 +2028,16 @@ describe("one direct chat per project agent", () => {
     const switched = await change(ada.id, bob.id);
     expect(switched.conversation).toMatchObject({
       id,
-      isMain: true,
+      isMain: false,
       leaderId: bob.id,
       directAgentId: bob.id,
       projectEntryAgentId: ada.id,
       ownContext: true,
     });
+    // The project's configuration and its entry are not moved by a chat switching agents.
     expect(projectOf(world, project.id)).toMatchObject({
       leaderAgentId: ada.id,
-      mainConversationId: id,
+      mainConversationId: null,
     });
     await refused(change(ada.id, bob.id), "leader_changed");
     await refused(
@@ -2059,8 +2091,8 @@ describe("one direct chat per project agent", () => {
     });
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob", "codex");
-    const project = await ledProject(world, ada.id);
-    const { chatId, sent } = await toMain(world, project.id, "stay");
+    const project = await configuredProject(world, ada.id);
+    const { chatId, sent } = await toAgent(world, project.id, ada.id, "stay");
     await world.settled(chatId, sent.replies[0]!.id, "done");
     const before = await world.session(chatId, ada.id);
     const history = world.timeline(chatId);
@@ -2082,7 +2114,7 @@ describe("one direct chat per project agent", () => {
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
     const carol = await world.agent("Carol");
-    const project = await ledProject(world, ada.id);
+    const project = await configuredProject(world, ada.id);
     const { id } = await open(project.id, ada.id);
     const results = await Promise.allSettled(
       [bob, carol].map((agent) =>
@@ -2112,8 +2144,8 @@ describe("one direct chat per project agent", () => {
     world = await World.start({ runtimes: registryOf(hold.runtime) });
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const project = await ledProject(world, ada.id);
-    const { chatId, sent } = await toMain(world, project.id, "hold");
+    const project = await configuredProject(world, ada.id);
+    const { chatId, sent } = await toAgent(world, project.id, ada.id, "hold");
     await world.settled(chatId, sent.replies[0]!.id, "working");
     try {
       await refused(
@@ -2130,11 +2162,11 @@ describe("one direct chat per project agent", () => {
     }
   });
 
-  it("keeps one entry per agent across simultaneous opens, archival and Leader changes", async () => {
+  it("keeps one entry per agent across simultaneous opens, archival and changes of configuration", async () => {
     world = await World.start({ runtimes: registryOf(CLAUDE) });
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const p = await ledProject(world, ada.id);
+    const p = await configuredProject(world, ada.id);
     const [first, second] = await Promise.all([
       open(p.id, bob.id),
       open(p.id, bob.id),
@@ -2147,19 +2179,20 @@ describe("one direct chat per project agent", () => {
       isMain: false,
     });
     expect(projectOf(world, p.id)?.mainConversationId).toBeNull();
-    const leader = await toMain(world, p.id, "For Ada");
+    const leader = await toAgent(world, p.id, ada.id, "For Ada");
     await world.settled(leader.chatId, leader.sent.replies[0]!.id, "done");
     expect(await open(p.id, ada.id)).toMatchObject({
       id: leader.chatId,
       directAgentId: ada.id,
-      isMain: true,
+      isMain: false,
     });
-    const { conversation } = await world.call<ConversationResults["create"]>(
+    // A chat of the project asked for by name is that agent's chat: no other is made.
+    const named = await world.call<ConversationResults["create"]>(
       "conversations",
       "create",
-      { projectId: p.id, name: "Another topic" },
+      { projectId: p.id, name: "Another topic", agentIds: [bob.id] },
     );
-    expect(conversation.id).toBe(leader.chatId);
+    expect(named.conversation.id).toBe(first.id);
     expect((await world.conversation(p.id, [bob.id])).id).toBe(first.id);
     await world.call("conversations", "update", {
       conversationId: first.id,
@@ -2169,35 +2202,43 @@ describe("one direct chat per project agent", () => {
       id: first.id,
       archived: false,
     });
-    await world.call("projects", "setLeader", {
-      projectId: p.id,
-      agentId: bob.id,
-    });
-    expect(projectOf(world, p.id)?.mainConversationId).toBe(first.id);
+    // The configuration changes: no chat of the project changes hands, and no chat is made for
+    // the newly configured agent by the change. The main marker is history (`0047` dropped the
+    // trigger that moved it): this project never had one, and still has none.
+    await world.setRuntime(p.id, bob.id);
+    expect(projectOf(world, p.id)?.mainConversationId).toBeNull();
     expect(summaryOf(world, leader.chatId)).toMatchObject({
       isMain: false,
       leaderId: ada.id,
+      directAgentId: ada.id,
     });
-    const next = await toMain(world, p.id, "For Bob");
-    expect(next.chatId).toBe(first.id);
-    await world.settled(first.id, next.sent.replies[0]!.id, "done");
+    expect(summaryOf(world, first.id)).toMatchObject({
+      isMain: false,
+      leaderId: bob.id,
+      directAgentId: bob.id,
+    });
+    const next = await world.send({
+      conversationId: first.id,
+      text: "For Bob",
+    });
+    expect(next.replies.map((reply) => reply.agentId)).toEqual([bob.id]);
+    await world.settled(first.id, next.replies[0]!.id, "done");
     expect(world.timeline(first.id).map((row) => row.text)).not.toContain(
       "For Ada",
     );
     expect(world.timeline(leader.chatId).map((row) => row.text)).not.toContain(
       "For Bob",
     );
-    await world.call("projects", "setLeader", {
-      projectId: p.id,
-      agentId: ada.id,
-    });
-    expect(projectOf(world, p.id)?.mainConversationId).toBe(leader.chatId);
+    await world.setRuntime(p.id, ada.id);
+    // The marker stays where history left it, through changes of configuration; the two entries
+    // stay the project's only chats.
+    expect(projectOf(world, p.id)?.mainConversationId).toBeNull();
     expect(
       world.conversations().filter((chat) => chat.projectId === p.id),
     ).toHaveLength(2);
   });
 
-  it("routes a worker's messages only to that worker, even when a reply names the Leader", async () => {
+  it("routes a worker's messages only to that worker, even when a reply names another agent", async () => {
     world = await World.start({
       runtimes: registryOf(
         runtimeOf("claude", (turn) => {
@@ -2207,7 +2248,7 @@ describe("one direct chat per project agent", () => {
     });
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const p = await ledProject(world, ada.id);
+    const p = await configuredProject(world, ada.id);
     const worker = await open(p.id, bob.id);
     const info = () =>
       section<ConversationSummary>(
@@ -2240,7 +2281,7 @@ describe("one direct chat per project agent", () => {
       bob.id,
     ]);
     expect(world.host.product.sessions.contextOf(p.id, ada.id)).toBeUndefined();
-    const leader = await toMain(world, p.id, "Check something else");
+    const leader = await toAgent(world, p.id, ada.id, "Check something else");
     await world.settled(leader.chatId, leader.sent.replies[0]!.id, "done");
     const leaderSession = world.host.product.sessions.contextOf(p.id, ada.id)!;
     await world.call("conversations", "resetContext", {

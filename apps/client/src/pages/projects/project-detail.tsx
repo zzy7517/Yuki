@@ -49,7 +49,6 @@ import { projectFailure, type ProjectFailure } from "./project-failure";
 import { ProjectSkills } from "./project-skills";
 import { LayerPanel } from "../settings/layerfs-panel";
 import { ProjectRuntime } from "../settings/agents/runtime";
-import { LeaderSelect } from "../../components/leader-select";
 import { ToggleSwitch } from "../../components/toggle-switch";
 import { CollaborationList } from "../chat/agent-request";
 import {
@@ -59,8 +58,6 @@ import {
   projectChatTitle,
   projectHistory,
 } from "../../services/project-chats";
-import { hasLeader } from "../../services/conversation-kind";
-import { rememberLeader } from "../../services/leader";
 import { problemText } from "../../services/problem-text";
 
 /** The statuses the board always shows a column for; the others are counted only when they have a task. */
@@ -110,8 +107,6 @@ export function ProjectDetail(props: {
   /** A topic made in this project, from its page. */
   onNewTopic: (projectId: string) => void;
   onOpenContact?: (projectId: string, agentId: string) => void;
-  /** The project's main chat opened (the Leader version's host). */
-  onOpenMainChat?: (projectId: string) => void;
   /**
    * Opens the agent creator on a machine, where there is nobody to choose a Leader from; the
    * agent it makes (`made`) is made this project's Leader, as the chat's banner does.
@@ -125,36 +120,6 @@ export function ProjectDetail(props: {
   const c = colors();
   const features = useFeatures();
   const phone = () => props.layout === "phone";
-  /** This host has the Leader: the project names one, shares reports, and keeps requests between agents. */
-  const leaderHost = () => hasLeader(host);
-  /** The project's Leader, changed here; saved at once, and remembered for the next project. */
-  const changingLeader = signal(false);
-  function setLeader(agentId: string) {
-    const id = project().id;
-    if (changingLeader() || agentId === project().leaderAgentId) return;
-    changingLeader.set(true);
-    void host
-      .optimistic(id, { leaderAgentId: agentId }, () =>
-        host.call("projects", "setLeader", { projectId: id, agentId }),
-      )
-      .then(() => {
-        rememberLeader(host, agentId);
-        showToast({
-          title: uiText("leaderChanged", {
-            name: host.agent(agentId)?.name ?? agentId,
-          }),
-          tone: "green",
-        });
-      })
-      .catch((problem: unknown) => {
-        showToast({
-          title: uiText("leaderChangeFailed"),
-          body: problemText(problem, host.names),
-          tone: "red",
-        });
-      })
-      .finally(() => changingLeader.set(false));
-  }
   /** Whether the project's agents are told of task reports they have not seen. */
   const sharing = signal(false);
   function setShareReports(shareReports: boolean) {
@@ -525,50 +490,17 @@ export function ProjectDetail(props: {
           paddingBottom: space[32],
         }}
       >
-        {/* Who answers for the project, and what its agents are told: this host's version */}
-        <If when={leaderHost()}>
-          <If when={host.can("projects.setRuntime")}>
-            <RailSection
-              label={uiText("leader")}
-              folded={isFolded("leader")}
-              onToggle={() => fold("leader")}
-            >
-              <ProjectRuntime project={project()} phone={phone()} />
-            </RailSection>
-          </If>
-          <If when={!singleLeader(host)}>
-            <RailSection
-              label={uiText("leader")}
-              folded={isFolded("leader")}
-              onToggle={() => fold("leader")}
-            >
-              <View
-                style={{
-                  gap: space[8],
-                  paddingTop: space[4],
-                }}
-              >
-                <LeaderSelect
-                  value={project().leaderAgentId ?? undefined}
-                  machineId={project().machineId}
-                  disabled={changingLeader() || project().archived}
-                  triggerStyle={{ width: "100%", minWidth: 0 }}
-                  onChange={setLeader}
-                  onCreateAgent={
-                    props.onCreateAgent
-                      ? () =>
-                          props.onCreateAgent?.(project().machineId, (agent) =>
-                            setLeader(agent.id),
-                          )
-                      : undefined
-                  }
-                />
-                <Label variant="caption" tone="muted">
-                  {uiText("leaderPickHint")}
-                </Label>
-              </View>
-            </RailSection>
-          </If>
+        {/* What the project dispatches to by default, and what its agents are told */}
+        <If when={host.can("projects.setRuntime")}>
+          <RailSection
+            label={uiText("projectRuntime")}
+            folded={isFolded("runtime")}
+            onToggle={() => fold("runtime")}
+          >
+            <ProjectRuntime project={project()} phone={phone()} />
+          </RailSection>
+        </If>
+        <If when={host.can("projects.update")}>
           <RailSection
             label={uiText("projectReportsSection")}
             folded={isFolded("reports")}
@@ -720,7 +652,7 @@ export function ProjectDetail(props: {
           </If>
         </RailSection>
 
-        <If when={leaderHost() && host.can("collaboration.list")}>
+        <If when={host.can("collaboration.list")}>
           <RailSection
             label={uiText("collaboration")}
             folded={isFolded("collaboration")}
@@ -942,17 +874,7 @@ export function ProjectDetail(props: {
         end={phone() ? space[8] : space[12]}
         background="canvas"
         onBack={leave}
-      >
-        <If when={props.onOpenMainChat && leaderHost()}>
-          <Button
-            label={uiText("openMainChat")}
-            icon="chat"
-            tone="primary"
-            size={phone() ? control.touch : control.md}
-            onPress={() => props.onOpenMainChat?.(project().id)}
-          />
-        </If>
-      </Header>
+      ></Header>
       <If when={notice()}>
         {(why) => (
           <View
@@ -1171,7 +1093,6 @@ function ProjectGroups(props: {
 }) {
   const c = colors();
   const host = useHost();
-  const leaderHost = () => hasLeader(host);
   const direct = () => hasProjectChats(host);
   const available = () =>
     projectContacts(host, props.project, props.groups).filter(
@@ -1191,7 +1112,7 @@ function ProjectGroups(props: {
       <If when={!direct()}>
         <View style={{ ...row, alignItems: "center", gap: space[8] }}>
           <Button
-            label={uiText(leaderHost() ? "newTopic" : "projectNewGroup")}
+            label={uiText("newTopic")}
             tone="primary"
             icon="plus"
             size={props.phone ? control.touch : control.md}
@@ -1213,13 +1134,7 @@ function ProjectGroups(props: {
       </Each>
       <If when={props.groups.length === 0 && !available().length}>
         <Label variant="small" tone="muted">
-          {uiText(
-            direct()
-              ? "projectNoChats"
-              : leaderHost()
-                ? "projectChatsEmpty"
-                : "projectGroupsEmpty",
-          )}
+          {uiText(direct() ? "projectNoChats" : "projectGroupsEmpty")}
         </Label>
       </If>
       <View style={{ borderWidth: 1, borderColor: c().border }}>
@@ -1260,9 +1175,9 @@ function ProjectGroups(props: {
                   ? uiText("projectHistory")
                   : one().isMain
                     ? uiText("mainChat")
-                    : // Who took part in a topic is history on this host's version, not a count of
+                    : // Who took part in a topic is history, not a count of
                       // members; an older host's chats have members.
-                      leaderHost()
+                      direct() || one().type === "project"
                       ? ""
                       : uiText(
                           one().participants.length === 1

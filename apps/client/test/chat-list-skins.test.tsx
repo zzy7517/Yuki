@@ -137,10 +137,11 @@ test("themes support manual drag reordering, sorting, and section folding", asyn
       "Standup",
     ]);
 
-    await app.press("label:site");
+    // The arrow alone folds a project; its name is a title, pressed for nothing.
+    await app.press("label:Fold site");
     expect(app.shows("label:Sketch")).toBe(false);
     expect(app.shows("label:Launch")).toBe(true);
-    await app.press("label:site");
+    await app.press("label:Expand site");
     expect(app.shows("label:Sketch")).toBe(true);
 
     expect(app.shows("label:Archived 1")).toBe(true);

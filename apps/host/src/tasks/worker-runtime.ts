@@ -9,7 +9,7 @@ export type WorkerRuntime = (
   input: Input,
   projectId: string | null,
   proposer: string,
-  leaderRole?: "project" | "global" | undefined,
+  leaderRole?: "global" | undefined,
 ) => Promise<{ id: string; modelOverride?: string | undefined } | undefined>;
 export const workerProperties = {
   runtime: {
@@ -80,7 +80,7 @@ export function workerRuntime(
     }
     const project = projectId ? projects.get(projectId) : undefined;
     const base = project?.leaderAgentId ?? proposer;
-    // A Leader dispatches to the project's default. A named Worker keeps
+    // The global Leader dispatches to the project's default. A named Worker keeps
     // its own child unless it explicitly delegates or requests a runtime.
     if (!override && !bindings.has(base))
       return leaderRole ? { id: base } : undefined;

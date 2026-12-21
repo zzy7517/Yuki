@@ -9,13 +9,12 @@
  * at once, and the answer comes back as a turn of its own.
  *
  * Who may ask whom:
- * - In a project, anyone the project's chats can name may ask the project's Leader, and the Leader
- *   may ask any agent that can work in the project. One worker does not ask another: that is what
- *   the Leader is for.
- * - Across projects, project Leaders ask other Leaders. The global Leader can also ask
- *   Workers directly from the chat that is its door.
+ * - Only the global Leader asks, and only from the chat that is its door. A project has no Leader
+ *   of its own, so nothing is asked from a project's chat: the user is asked there, or the global
+ *   Leader asks from its own chat.
+ * - The `project` names where the one asked works: any agent that runs on that project's machine.
  * - A turn that speaks as no chat of its project — one answering a request where the project has
- *   no main chat — asks nobody: an answer to it would have nowhere to come back to.
+ *   no chat to speak as — asks nobody: an answer to it would have nowhere to come back to.
  * - Nothing goes to an agent that is working: a request for one that is busy elsewhere fails at
  *   once, with why, and is not queued behind a turn the one asking cannot see. A turn answering a
  *   request holds the agent as any turn does, until it has ended.
@@ -52,7 +51,7 @@ export interface CollaborationDeps {
     | undefined;
   /**
    * Where an agent is working: in any chat of a project, or in one chat. A turn answering a request
-   * (`answering`) speaks as the project's main chat, or as no chat (`conversationId` null).
+   * (`answering`) speaks as its direct chat in the project, or as no chat (`conversationId` null).
    */
   busy: {
     anywhere(
@@ -182,11 +181,12 @@ export function collaborationTools(
     description:
       "Ask another agent something and get the answer back here, without the user carrying it. " +
       "Use it when the user asks you to check with, consult or hand something to another agent, " +
-      "and when an answer you owe needs what only they know. In this project, ask the project's " +
-      "Leader; if you are the Leader you may ask any agent that works here. Across projects only " +
-      "Leaders ask Leaders. From the global Leader door you may also ask Workers directly. Pass `project`. Nothing waits on it: your turn goes on, and the " +
-      "answer arrives as a message from the host in this chat. The one you ask is not woken if " +
-      "they are working on something else — the answer says so, and you can ask again later.",
+      "and when an answer you owe needs what only they know. Only the global Leader asks: from " +
+      "its own chat, with `project` naming where the agent works. A project has no Leader of " +
+      "its own, so nothing is asked from a project's chat. Nothing waits on it: your turn goes " +
+      "on, and the answer arrives as a message from the host in this chat. The one you ask is " +
+      "not woken if they are working on something else — the answer says so, and you can ask " +
+      "again later.",
     inputSchema: schema(
       {
         agent: {
@@ -208,7 +208,7 @@ export function collaborationTools(
         project: {
           type: "string",
           description:
-            "The other agent's project, by id or name (list_projects). Required from the global door or to ask another project's Leader; omitted to ask in this project",
+            "The project of the agent you ask, by id or name (list_projects): they must run on its machine. The global Leader names it in every ask",
         },
       },
       ["agent", "kind", "text"],
@@ -229,8 +229,8 @@ export function collaborationTools(
           );
         if (target.id === me)
           return said("that is you: there is nobody else to ask there");
-        // A turn that answers a request in a project with no main chat speaks as no chat: an
-        // answer to what it asked would have no chat to come back to (`AgentCollaboration
+        // A turn that answers a request in a project where it has no direct chat speaks as no
+        // chat: an answer to what it asked would have no chat to come back to (`AgentCollaboration
         // .#deliver`), and nothing it asked would be counted against its turn. It asks nobody.
         if (chat === undefined)
           return said(
@@ -266,45 +266,20 @@ export function collaborationTools(
             { agentId: me, project: mine, conversationId: chat.id },
             deps.globalLeader(),
           );
-          if (!role || mine?.archived)
+          if (role !== "global")
             return said(
-              mine?.kind === "project"
-                ? `only a project's Leader asks another project's Leader, and you are not one here. Ask this project's Leader${
-                    mine.leaderAgentId !== null
-                      ? ` (${nameOf(mine.leaderAgentId)})`
-                      : ""
-                  } to ask "${to.name}", or the user`
-                : "this is not a project's chat, and you are not the global Leader in it: there is nobody you may ask from here. Ask the user to ask from a project's chat",
+              "only the global Leader asks, and you are not it in this chat: there is nobody you may ask from here. Ask the user, or have them ask the global Leader",
             );
-          if (to.id === mine?.id)
-            return said("that is this project: omit `project` to ask in it");
           if (to.archived)
             return said(`"${to.name}" is put away: nobody works in it`);
-          if (role !== "global" && to.leaderAgentId !== target.id)
-            return said(
-              to.leaderAgentId === null
-                ? `"${to.name}" has no Leader yet, so there is nobody there to ask: the user chooses one in the project's settings`
-                : `${target.name} is not the Leader of "${to.name}": its Leader is ${nameOf(to.leaderAgentId)}, and across projects only a Leader is asked`,
-            );
           where = "another project's";
         } else if (mine?.kind === "project") {
-          to = mine;
-          if (to.archived)
-            return said(`"${to.name}" is put away: nobody works in it`);
-          if (to.leaderAgentId === null)
-            return said(
-              "this project has no Leader yet, so nobody answers for it. The user chooses one in the project's settings",
-            );
-          if (to.leaderAgentId !== target.id && to.leaderAgentId !== me)
-            return said(
-              `${target.name} is not the Leader of this project and you are not its Leader: one worker does not ask another. Ask the Leader, ${nameOf(
-                to.leaderAgentId,
-              )}`,
-            );
-          where = "this project's";
+          return said(
+            "nothing is asked from a project's chat: coordination belongs to the global Leader. Answer with what you have, ask the user, or have the global Leader ask from its own chat",
+          );
         } else
           return said(
-            "this is not a project's chat: name the project whose Leader or Worker to ask (`project`, as list_projects names them)",
+            "name the project whose agent to ask (`project`, as list_projects names them)",
           );
         if (!deps.runsIn(target.id, to.id))
           return said(
@@ -352,10 +327,7 @@ export function collaborationTools(
           to: { agentId: target.id, projectId: to.id },
         });
         deps.ask(request);
-        const role =
-          to.leaderAgentId === target.id
-            ? `Leader of "${to.name}"`
-            : `working in "${to.name}"`;
+        const role = `working in "${to.name}"`;
         return answered(
           `${kind === "consult" ? "Asked" : "Put it to"} ${target.name} (${role}, ${where}): ${clip(text)}\nNothing waits on it. ${target.name}'s answer will arrive here as a message from the host: go on, and tell the user it is asked.\n(request ${request.id}: cancel_request takes it back while it is unanswered)`,
         );

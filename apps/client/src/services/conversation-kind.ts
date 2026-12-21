@@ -18,11 +18,6 @@ import { projectsOf } from "./bindings";
  * only, and marked `legacy` where it is.
  */
 
-/** Whether the host has the Leader: `projects.setLeader` is what it serves. */
-export function hasLeader(host: { can(op: string): boolean }): boolean {
-  return host.can("projects.setLeader");
-}
-
 type Placed = Pick<ConversationSummary, "type" | "projectId" | "projectIds">;
 
 /** Whether a chat is a free chat: one with a single agent in that agent's own directory. */
@@ -71,7 +66,7 @@ export function leaderOf(chat: {
   return chat.leaderId !== undefined ? chat.leaderId : chat.stewardId;
 }
 
-/** The project's link still identifies an archived chat when its summary isn't subscribed. */
+/** The project's historical main chat's id, when it has one (drafts of the entry page move there). */
 export function mainChatIdOf(
   project: Pick<ProjectView, "id" | "mainConversationId">,
   chats: readonly ConversationSummary[],
@@ -79,7 +74,7 @@ export function mainChatIdOf(
   return project.mainConversationId ?? mainChatOf(project, chats)?.id;
 }
 
-/** A project's main chat among the chats' rows: the one the project names, else the one marked `isMain`. */
+/** A project's historical main chat among the chats' rows: the one the project names, else the one marked `isMain`. */
 export function mainChatOf(
   project: { id: string; mainConversationId?: string | null },
   chats: readonly ConversationSummary[],
@@ -146,22 +141,13 @@ export function projectRecipients(
 }
 
 /**
- * A project's main chat before its first message: there is no chat yet, so the page that opens
- * on it, and the draft kept for it, go by this name (`project:<projectId>`; the address bar says
- * it as `?conversation=project%3A<id>`). The first message sent from it is addressed to the
- * project and makes the chat (`projectId` and `main`, with the chosen recipient if any).
+ * The name the Leader version gave a project's main chat before its first message
+ * (`project:<projectId>`). No page opens on it any more: it is read to find the drafts the old
+ * page kept, which move to the chat the project names, and to resolve an address that still
+ * says it.
  */
 const pendingMain = "project:";
 export const pendingMainChat = (projectId: string) => pendingMain + projectId;
 export const isPendingMainChat = (id: string) => id.startsWith(pendingMain);
 /** The project a pending main chat's id names. */
 export const pendingProjectId = (id: string) => id.slice(pendingMain.length);
-
-/** Where a draft's messages go: its chat, or, for one of those, the project's main chat. */
-export function sendAddressOf(
-  id: string,
-): { conversationId: string } | { projectId: string; main: true } {
-  return isPendingMainChat(id)
-    ? { projectId: pendingProjectId(id), main: true }
-    : { conversationId: id };
-}

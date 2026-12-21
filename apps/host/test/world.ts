@@ -301,13 +301,38 @@ export class World {
     return views.summary(chat);
   }
 
-  /** The original multi-agent API also selected the first member as initial Leader. */
+  /**
+   * The original multi-agent API also selected the first member as the project's initial
+   * configuration: the agent its tasks dispatch to by default. The project has no Leader of its
+   * own now; this is the same field, set the way a client sets it (`projects.setRuntime`).
+   */
   async legacyGroup(projectId: string, agentIds: string[]) {
-    await this.call("projects", "setLeader", {
-      projectId,
-      agentId: agentIds[0],
-    });
+    await this.setRuntime(projectId, agentIds[0]!);
     return this.legacyTopic(projectId, undefined, undefined, agentIds);
+  }
+
+  /**
+   * The project's runtime configuration: who its tasks dispatch to by default, and who a message
+   * that names nobody reaches in one of its historical topics. `previousAgentId` is read from
+   * the store when not named; a stale one is refused (`leader_changed`), as for a client.
+   */
+  async setRuntime(
+    projectId: string,
+    agentId: string | null,
+    previousAgentId?: string | null,
+  ): Promise<ProjectResults["setRuntime"]> {
+    const current =
+      previousAgentId ??
+      new Projects(this.host.store).require(projectId).leaderAgentId;
+    return await this.call<ProjectResults["setRuntime"]>(
+      "projects",
+      "setRuntime",
+      {
+        projectId,
+        previousAgentId: current,
+        agentId,
+      },
+    );
   }
 
   /** Open a Worker directly without making it the project's initial Leader. */
@@ -374,10 +399,7 @@ export class World {
     return { agent, project, conversation };
   }
 
-  sendTask(
-    taskId: string,
-    input: Omit<Send, "conversationId" | "projectId" | "main">,
-  ) {
+  sendTask(taskId: string, input: Omit<Send, "conversationId">) {
     const conversationId =
       this.host.product.tasks.board.detail(taskId)?.executionConversationId;
     if (!conversationId) throw new Error("Missing task conversation");

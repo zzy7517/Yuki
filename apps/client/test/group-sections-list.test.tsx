@@ -81,7 +81,8 @@ test("the archived fold at the foot, and open by their heading", async () => {
 
 test("folders remember folds, summarize unread and running chats, and reveal a selected chat", async () => {
   const app = await sidebar({ selected: "busy", unread: "sketch,busy" });
-  await app.press("label:site");
+  // The arrow alone folds a project; its name is a title, pressed for nothing.
+  await app.press("label:Fold site");
   expect(app.shows("label:Sketch")).toBe(false);
   expect(app.shows("label:Busy")).toBe(false);
   expect(app.shows("label:Launch")).toBe(true);
@@ -280,12 +281,12 @@ test("a chat of one and a chat of several read in one list: there is no chat-or-
 test("creating from a project's row makes a topic of it at once, with no menu to pick members", async () => {
   const app = await sidebar();
   // The "+" beside a project is a topic of that project; nothing opens to ask who is in it.
-  await app.press("label:New chat in api");
+  await app.press("label:New topic in api");
   await app.waitUntil(() => app.storage().created === "topic:p-api");
   expect(app.shows("label:New group chat")).toBe(false);
   expect(app.shows("label:New direct chat")).toBe(false);
   await app.clock!.runFor(500);
-  await app.press("label:New chat in site");
+  await app.press("label:New topic in site");
   await app.waitUntil(() => app.storage().created === "topic:p-site");
 });
 

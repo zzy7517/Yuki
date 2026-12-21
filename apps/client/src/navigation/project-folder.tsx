@@ -52,7 +52,7 @@ export function RunningChats(props: { count?: number }) {
   );
 }
 
-/** The arrow stays separate from the draggable name. */
+/** The arrow stays separate from the draggable name, and is the row's only way to fold. */
 function FoldArrow(props: {
   phone?: boolean;
   open: boolean;
@@ -89,35 +89,32 @@ function FoldArrow(props: {
   );
 }
 
-/** The name opens the main chat. The arrows control the project and its tasks. */
+/** The project's name: a title, pressed for nothing. The arrow folds, the + makes a chat. */
 export function ProjectHeading(props: {
   folder: ChatFolder;
   open: boolean;
   selected: boolean;
-  asChat: boolean;
   hasTopics: boolean;
   work?: BoardTaskView[];
   direct?: boolean;
   phone?: boolean;
   /** How many of the folder's chats have someone at work. */
   running: number;
-  /** What the row's pill counts: the main chat's unread, or the folder's while folded. */
+  /** What the row's pill counts: the folder's unread chats. */
   unread: number;
   drag: ListDrag;
   onCreate: CreateChat;
   freeCreateLabel?: string;
-  onOpenProject?: (projectId: string) => void;
   onManageProject?: (projectId: string) => void;
 }) {
   const c = colors();
   const id = () => props.folder.id;
   const free = () => id() === freeChats;
-  const live = () => !free() && props.asChat;
   const draggable = () => canHover && !free();
   const held = props.drag.gesture(id());
   const topicLabel = () =>
     props.freeCreateLabel ??
-    uiText(!props.asChat ? "chatNewInProject" : "newTopicIn", {
+    uiText(free() ? "chatNewInProject" : "newTopicIn", {
       project: props.folder.name,
     });
   const fold = () => foldProjects([id()], props.open, props.direct);
@@ -128,27 +125,24 @@ export function ProjectHeading(props: {
   const face = (children?: JSX.Element) => (
     <View
       ref={(node) => props.drag.register(id(), node)}
-      role="button"
+      role={free() ? "button" : undefined}
       accessibilityLabel={props.folder.name}
-      testID={live() ? `project-chat-${id()}` : undefined}
       accessibilityState={
-        live()
-          ? { selected: props.selected }
-          : { expanded: props.open, selected: props.selected }
+        free() ? { expanded: props.open, selected: props.selected } : undefined
       }
       tooltip={hint(location(), c)}
-      onPress={live() ? () => props.onOpenProject?.(id()) : fold}
+      onPress={free() ? fold : undefined}
       onPressDown={held.onPressDown}
       onPanStart={draggable() ? held.onPanStart : undefined}
       onPanEnd={draggable() ? held.onPanEnd : undefined}
-      focusVisibleStyle={focusRing(c(), "inset")}
+      focusVisibleStyle={free() ? focusRing(c(), "inset") : undefined}
       style={{
         ...row,
         gap: space[4],
         height: "100%",
         flex: 1,
         minWidth: 0,
-        cursor: draggable() ? "grab" : "pointer",
+        cursor: free() ? "pointer" : draggable() ? "grab" : "default",
         paddingRight: space[4],
         opacity:
           draggable() && props.drag.active() === id() ? opacity.muted : 1,
@@ -182,7 +176,7 @@ export function ProjectHeading(props: {
           {props.folder.name}
         </Label>
       </View>
-      <If when={(!live() || !props.open) && props.running > 0 && !props.work}>
+      <If when={!props.open && props.running > 0 && !props.work}>
         <RunningChats count={props.running} />
       </If>
       <If when={props.unread > 0}>
@@ -193,7 +187,7 @@ export function ProjectHeading(props: {
   const hovered = signal(false);
   const focused = signal(false);
   const showCreate = () =>
-    !live() ||
+    free() ||
     !canHover ||
     touchScreen ||
     props.selected ||
@@ -253,7 +247,7 @@ export function ProjectHeading(props: {
       }}
     >
       <If
-        when={live()}
+        when={!free()}
         else={face(
           <Icon
             name={props.open ? "down" : "right"}
@@ -276,7 +270,7 @@ export function ProjectHeading(props: {
         {face()}
       </If>
       {/* Every project row offers a new chat of its own; the free folder keeps its own rule. */}
-      <If when={free() ? !props.phone : props.direct || props.open || live()}>
+      <If when={free() ? !props.phone : props.direct || props.open}>
         {topic()}
       </If>
       <If when={!free() && props.onManageProject}>

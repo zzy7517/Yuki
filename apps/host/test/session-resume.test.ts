@@ -426,7 +426,11 @@ describe("Leader launch policy", () => {
     );
     const world = await World.start({ runtimes: registryOf(runtime) });
     try {
-      const { conversation } = await world.chat("Ada", id);
+      // The door is the one restricted seat: its session opens with the Leader's options.
+      const { conversation } = await world.freeChat("Ada", id);
+      await world.call("conversations", "setGlobalLeader", {
+        conversationId: conversation.id,
+      });
       const sent = await world.send({
         conversationId: conversation.id,
         text: "hello",
@@ -450,7 +454,12 @@ describe("Leader launch policy", () => {
       runtimes: registryOf(opens(talking(into, "pi"), into)),
     });
     try {
-      const { conversation } = await world.chat("Ada", "pi");
+      // The door's seat is the one that needs the restrictions; a runtime that cannot take
+      // them is refused before the prompt is written.
+      const { conversation } = await world.freeChat("Ada", "pi");
+      await world.call("conversations", "setGlobalLeader", {
+        conversationId: conversation.id,
+      });
       const sent = await world.send({
         conversationId: conversation.id,
         text: "hello",

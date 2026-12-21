@@ -41,22 +41,47 @@ test("project rows show no Leader caption: no mark, no model, no prefix", async 
   expect(app.shows("label:bare >> text:No Leader yet")).toBe(false);
 });
 
-test("the project name still opens its main chat, and the arrow folds", async () => {
+test("the project name is a title, pressed and keyed for nothing: no chat opens, nothing folds", async () => {
   const app = await caption();
-  // The name keeps its own press target, separate from the arrow.
-  expect(app.accessibility("label:Setsuna")?.role).toBe("button");
-  await app.press("label:Setsuna");
-  expect(app.shows("id:opened-project >> text:setsuna")).toBe(true);
+  // The name is not a control any more: no role, no way to press it.
+  expect(app.accessibility("label:Setsuna")?.role).not.toBe("button");
+  expect(app.accessibility("label:Setsuna")?.expanded).toBeUndefined();
+  // The open chat's folder starts unfolded; a mouse click on the name cannot even land.
+  expect(app.accessibility("label:Fold Setsuna")?.expanded).toBe(true);
+  await app.press("label:Setsuna").then(
+    () => {
+      throw new Error("the project's name is pressable");
+    },
+    (error) => {
+      expect(String((error as Error)?.message ?? error)).toContain(
+        "no pressable view",
+      );
+    },
+  );
+  expect(app.shows("id:opened-project >> text:none")).toBe(true);
+  expect(app.accessibility("label:Fold Setsuna")?.expanded).toBe(true);
+  expect(called(app, "call:conversations.openProjectChat")).toBe(false);
+  // The keys are the same on it: Enter and Space open nothing either.
+  await app.keyboard.press("enter");
+  await app.keyboard.press("space");
+  expect(app.shows("id:opened-project >> text:none")).toBe(true);
+  expect(app.accessibility("label:Fold Setsuna")?.expanded).toBe(true);
+  expect(called(app, "call:conversations.openProjectChat")).toBe(false);
+  expect(called(app, "call:conversations.create")).toBe(false);
 });
 
-test("the arrow still folds and unfolds the project", async () => {
+test("the arrow alone folds and unfolds the project", async () => {
   const app = await caption();
-  await app.press("label:Expand Setsuna");
+  // The open chat's folder starts unfolded (the arrow says so, and only the arrow folds).
   await app.waitFor("label:#150 Codex row");
-  expect(app.shows("label:Fold Setsuna")).toBe(true);
+  expect(app.accessibility("label:Fold Setsuna")?.expanded).toBe(true);
   await app.press("label:Fold Setsuna");
   await app.waitFor("label:Expand Setsuna");
+  expect(app.accessibility("label:Expand Setsuna")?.expanded).toBe(false);
   expect(app.shows("label:#150 Codex row")).toBe(false);
+  await app.press("label:Expand Setsuna");
+  await app.waitFor("label:#150 Codex row");
+  expect(app.accessibility("label:Fold Setsuna")?.expanded).toBe(true);
 });
 
 test("the composer trigger swaps the runtime name for its mark", async () => {
@@ -120,10 +145,15 @@ test("switching a runtime Leader keeps the draft and updates the composer mark",
   expect(app.shows("text:Codex")).toBe(true);
   await app.type("label:Model", "fast");
   await app.press("label:Apply");
-  // The host took the new configuration; the sidebar shows no caption either way.
+  // The chat's own agent changed; the project's configured runtime did not, and no caption
+  // shows either way.
   await app.waitUntil(() =>
-    called(app, 'call:projects.setRuntime {"projectId":"site"'),
+    called(
+      app,
+      'call:conversations.switchProjectAgent {"conversationId":"main-site"',
+    ),
   );
+  expect(called(app, "call:projects.setRuntime ")).toBe(false);
   expect(app.shows("id:runtime-picker-mark")).toBe(true);
   expect(app.shows("id:runtime-picker >> text:Codex")).toBe(false);
   expect(app.shows("id:project-leader-runtime-site")).toBe(false);
@@ -138,15 +168,16 @@ test("a phone project row shows no Leader caption", async () => {
     height: 844,
     locale: "en-US",
   });
-  await app.waitFor("label:api");
-  expect(app.shows("label:api >> text:model")).toBe(false);
-  expect(app.shows("id:project-leader-runtime-api")).toBe(false);
-  expect(app.shows("label:api >> text:Leader · Ada")).toBe(false);
+  await app.waitFor("label:site");
+  // A project with no chat of its own keeps a row of its name; every row shows no caption.
+  expect(app.shows("label:api")).toBe(true);
+  expect(app.shows("label:site >> text:model")).toBe(false);
+  expect(app.shows("id:project-leader-runtime-site")).toBe(false);
+  expect(app.shows("label:site >> text:Leader · Ada")).toBe(false);
 });
 
 test("task rows still show their own runtime marks", async () => {
   const app = await caption();
-  await app.press("label:Expand Setsuna");
   await app.waitFor("label:#150 Codex row");
   expect(app.shows("id:task-runtime-task-codex-codex")).toBe(true);
 });

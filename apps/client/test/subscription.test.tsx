@@ -49,7 +49,8 @@ test("switching chats and tasks on one machine keeps the same subscription", asy
   });
   await app.waitFor("text:42%");
   const sidebar = "id:desktop-sidebar >> label:";
-  await app.press(sidebar + "Expand site");
+  // The open main chat reveals its project's folder on its own; the rows are there to switch to.
+  await app.waitFor(sidebar + "#480 Ship the header");
   for (const target of [
     "Pricing page",
     "#480 Ship the header",

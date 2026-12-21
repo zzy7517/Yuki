@@ -12,7 +12,6 @@ import {
 import { Button } from "../src/components";
 import { NotificationHost } from "../src/components/notifications";
 import { setChatOpener } from "../src/services/chat-opener";
-import { pendingMainChat } from "../src/services/conversation-kind";
 import { Composer, type AddressableAgent } from "../src/pages/chat/composer";
 import {
   discardOutgoing,
@@ -88,15 +87,14 @@ function Fixture() {
   const group = signal("alpha");
   const result = signal("");
   const held = signal<MessageView[]>([]);
-  // The Leader version's composer ("?leader"): the chat is a project's, `@` names every agent
-  // of the project's machine (`addressable`, Bo working in another topic just now), and the
-  // Leader is who a message that names nobody goes to. "?leader-busy": the Leader too is working
-  // in another topic. "?pending": a project's main chat before its first message, addressed to
-  // the project. "?refuse-busy": the host refuses a send with `agent_busy`. "?refuse-plain":
-  // any other failure. What a toast's "Open topic" opens, and the chat a first message made,
-  // are written out.
+  // The new version's composer ("?leader"): the chat is a project's, `@` names every agent of
+  // the project's machine (`addressable`, Bo working in another topic just now), and the
+  // project's configured agent is who a message that names nobody goes to. "?leader-busy": that
+  // agent too is working in another topic. "?refuse-busy": the host refuses a send with
+  // `agent_busy`. "?refuse-plain": any other failure. What a toast's "Open topic" opens is
+  // written out.
   const url = UrlScheme.url() ?? "";
-  const leader = url.includes("leader") || url.includes("pending");
+  const leader = url.includes("leader");
   const opened = signal("");
   setChatOpener((id) => opened.set(`opened ${id}`));
   const removed = signal(false);
@@ -301,22 +299,20 @@ function Fixture() {
                   members={chatMembers}
                 />
                 <Composer
-                  id={url.includes("pending") ? pendingMainChat("site") : id()}
+                  id={id()}
                   name={id()}
                   members={
-                    url.includes("pending")
-                      ? []
-                      : // The Leader working elsewhere is not answering here.
-                        url.includes("leader-busy")
-                        ? [
-                            {
-                              agentId: "Ada",
-                              sessionId: null,
-                              lastSeq: 0,
-                              status: "idle",
-                            },
-                          ]
-                        : chatMembers
+                    // The agent working elsewhere is not answering here.
+                    url.includes("leader-busy")
+                      ? [
+                          {
+                            agentId: "Ada",
+                            sessionId: null,
+                            lastSeq: 0,
+                            status: "idle",
+                          },
+                        ]
+                      : chatMembers
                   }
                   leader={leader ? "Ada" : undefined}
                   addressable={
@@ -332,16 +328,11 @@ function Fixture() {
                       ? { conversationId: "topic-ada", name: "Pricing page" }
                       : undefined
                   }
-                  canAttach={!url.includes("pending")}
-                  onSent={
-                    url.includes("pending")
-                      ? (made) => opened.set(`made ${made}`)
-                      : undefined
-                  }
+                  canAttach
                   group
                   phone={windowSize().width < 600}
                   tablet={windowSize().width === 640}
-                  writing={!url.includes("pending")}
+                  writing
                   projectId="project"
                   held={held()}
                   quote={quote()}

@@ -1,10 +1,11 @@
 import type { App } from "nsh/test";
 import { expect, open, test } from "nsh/test";
 
-// The Leader field of a project's settings on the Leader version's host
-// (`fixtures/leader-settings.tsx`): where the project's machine has no agent, the field offers
-// the agent creator for that machine, and the agent the creator makes is made the project's
-// Leader at once; two agents of one name are told apart there as `@` tells them.
+// The runtime field of a project's settings on the new version's host
+// (`fixtures/leader-settings.tsx`): where the project's machine has no agent, the picker offers
+// the agent creator for that machine, and the agent the creator makes becomes the project's
+// runtime at once; two agents of one name are offered both, and the one chosen is asked for by
+// its id.
 
 const fixture = "./fixtures/leader-settings.tsx";
 
@@ -16,7 +17,7 @@ async function settings(address = "") {
     locale: "en-US",
     urlScheme: `eta://fixture/leader-settings${address}`,
   });
-  await app.waitFor("role:combobox[Leader]");
+  await app.waitFor("id:runtime-picker");
   return app;
 }
 
@@ -26,55 +27,57 @@ const calls = (app: App) =>
     .texts()
     .flatMap((text) => (text?.startsWith("call:") ? text.split("\n") : []));
 
-test("a project on a machine with no agent offers the creator there, and the agent it makes becomes the Leader", async () => {
+test("a project on a machine with no agent makes its runtime of an agent created there", async () => {
   const app = await settings();
-  await app.waitFor("text:No Leader yet");
-  expect(app.shows("text:Ada")).toBe(false);
+  await app.waitFor("text:Project override");
+  expect(app.shows("text:Nova")).toBe(false);
+  // The field with nobody chosen is titled as what it is: the project's runtime.
+  await app.waitFor("id:runtime-picker >> text:Choose project runtime");
 
-  // Opened, the field has nobody to choose from: it says which machine, and offers the creator.
-  await app.press("role:combobox[Leader]");
-  await app.waitFor("role:button[New agent…]");
-  expect(app.shows("text:No agent on lab yet")).toBe(true);
-
-  // The creator is opened for the project's machine, with a way to hand back what it makes;
-  // nothing is asked of the host until an agent exists.
-  await app.press("role:button[New agent…]");
-  await app.waitFor("text:creator:m-lab");
+  // Opened, the picker has nobody to choose from: the creator is offered for the machine.
+  await app.press("id:runtime-picker");
+  await app.waitFor("label:New agent");
+  // The creator is opened for the project's machine; nothing is asked of the host until an
+  // agent exists.
+  await app.press("label:New agent");
+  await app.waitFor("label:Name");
   expect(
-    calls(app).some((call) => call.startsWith("call:projects.setLeader")),
+    calls(app).some((call) => call.startsWith("call:projects.setRuntime")),
   ).toBe(false);
+  await app.type("label:Name", "Nova");
+  await app.press("label:Next");
+  await app.type("label:Instructions", "Answer for the project");
+  await app.press("label:Create");
 
   // The agent made there is chosen at once, as a pick from the list would be.
-  await app.press("role:button[Made agent]");
+  await app.waitUntil(() =>
+    calls(app).some((call) => call.startsWith("call:agents.create ")),
+  );
   await app.waitUntil(() =>
     calls(app).includes(
-      'call:projects.setLeader {"projectId":"duo","agentId":"nova"}',
+      'call:projects.setRuntime {"projectId":"duo","previousAgentId":null,"agentId":"nova"}',
     ),
   );
-  await app.waitFor("text:Nova is the Leader now");
   // The field names her as chosen.
-  await app.waitFor("text:Nova");
-  expect(app.shows("text:No Leader yet")).toBe(false);
+  await app.waitFor("id:runtime-picker >> text:Nova · Codex · model · lab");
   await app.dispose();
 });
 
-test("the Leader field tells two agents of one name apart, as `@` does, and names the chosen one that way", async () => {
+test("the runtime picker offers two agents of one name, and asks for the one chosen by its id", async () => {
   const app = await settings("-solo");
-  // The project's Leader is the first Sam: the field says which.
-  await app.waitFor("text:Sam·sam-01");
-  expect(app.shows("text:Sam·sam-02")).toBe(false);
-  await app.press("role:combobox[Leader]");
-  await app.waitFor("role:option[Sam·sam-01]");
-  expect(app.shows("role:option[Sam·sam-02]")).toBe(true);
-  // The other Sam chosen: the host is asked for him by id, and the field names him as the list did.
-  await app.press("role:option[Sam·sam-02]");
+  // The project's runtime is the first Sam.
+  await app.waitFor(
+    "id:runtime-picker >> text:Sam · Codex · model · This computer",
+  );
+  await app.press("id:runtime-picker");
+  await app.waitFor("role:radio[Sam]");
+  expect(app.count("role:radio[Sam]")).toBe(2);
+  // The second Sam chosen: the host is asked for him by id.
+  await app.press("role:radio[Sam] >> nth=1");
   await app.waitUntil(() =>
     calls(app).includes(
-      'call:projects.setLeader {"projectId":"solo","agentId":"sam-02"}',
+      'call:projects.setRuntime {"projectId":"solo","previousAgentId":"sam-01","agentId":"sam-02"}',
     ),
   );
-  await app.waitUntil(() => !app.shows("role:option[Sam·sam-01]"));
-  await app.waitFor("text:Sam·sam-02");
-  expect(app.shows("text:Sam·sam-01")).toBe(false);
   await app.dispose();
 });

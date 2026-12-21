@@ -408,7 +408,7 @@ test("on a host that makes groups, the page has a Groups tab: this project's gro
   await app.waitUntil(() =>
     app.texts().some((text) => text.startsWith("Opened group: c-planners")),
   );
-  await app.press("label:New chat");
+  await app.press("label:New topic");
   await app.waitUntil(() =>
     app.texts().some((text) => text.includes("New group in: p-notes")),
   );

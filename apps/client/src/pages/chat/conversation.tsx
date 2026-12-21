@@ -50,10 +50,12 @@ import {
 } from "../../components/tokens";
 import { uiText, useText } from "../../i18n";
 import { RailButton } from "../../navigation/rail-controls";
+import { Notice } from "./chat-notice";
 import { createBtwThread, type BtwThread } from "./leader-btw";
 import { ChatFiles, LeaderFiles, WorkspaceDock } from "./workspace-dock";
 import { createWorkspaceLinks, type OpenReference } from "./workspace-links";
 import { conversationProjects, projectsOf } from "../../services/bindings";
+import { hasProjectChats } from "../../services/project-chats";
 import { follow, useHost } from "../../services/host";
 import { useSshHosts } from "../../services/ssh-hosts";
 import { MachineLinkNote, machineLinkOf } from "../../components/machine-link";
@@ -75,7 +77,6 @@ import { InsertMessage } from "./insert-message";
 import { InviteAgents, StewardMenu } from "./members";
 import { QuestionDialog } from "./pending";
 import { HomeLeaderUnsupported } from "./leader-unsupported";
-import { ProjectNotices } from "./project-notices";
 import { ResetProjectDialog, resetRefusalText } from "./reset-project-dialog";
 import {
   conversationQuestions,
@@ -87,7 +88,6 @@ import { MemberInspect } from "./run/member-inspect";
 import { RunPanel } from "./run/run-panel";
 import {
   projectRecipients,
-  hasLeader,
   isProjectChat,
   leaderOf,
 } from "../../services/conversation-kind";
@@ -104,9 +104,9 @@ function FollowTask(props: { id: string }) {
 const phoneLeaderMaxWidth = "40%";
 
 /**
- * The project's Leader at the head of one of its chats: who a message that names nobody goes
- * to. Not a menu: every chat of the project shares them, and the Leader is changed in the
- * project's settings, which a press opens where the page has the way there.
+ * The agent a message that names nobody goes to, at the head of a project's historical topic:
+ * the project's configured agent. Not a menu: it is changed in the project's settings, which a
+ * press opens where the page has the way there.
  */
 function LeaderSeat(props: {
   phone: boolean;
@@ -117,14 +117,16 @@ function LeaderSeat(props: {
   const c = colors();
   const hovered = signal(false);
   const name = () =>
-    props.id ? (host.agent(props.id)?.name ?? props.id) : uiText("leaderUnset");
+    props.id
+      ? (host.agent(props.id)?.name ?? props.id)
+      : uiText("projectAgent");
   return (
     <View
       role={props.onChange ? "button" : undefined}
-      accessibilityLabel={`${uiText("leader")}: ${name()}`}
+      accessibilityLabel={`${uiText("projectAgent")}: ${name()}`}
       accessibilityState={{ disabled: !props.onChange }}
       tooltip={hint(
-        uiText(props.onChange ? "leaderChangeInSettings" : "leader"),
+        uiText(props.onChange ? "projectAgentInSettings" : "projectAgent"),
         c,
       )}
       onMouseEnter={() => hovered.set(!!props.onChange && canHover)}
@@ -165,7 +167,7 @@ function LeaderSeat(props: {
       </Label>
       <If when={props.id && !props.phone}>
         <Label variant="caption" tone="muted" lines={1}>
-          {uiText("leader")}
+          {uiText("projectAgent")}
         </Label>
       </If>
     </View>
@@ -206,7 +208,6 @@ export function Conversation(props: {
   /** Opens a project's settings: where its Leader and its folders are changed. */
   onManageProject?: ((projectId: string) => void) | undefined;
   /** Opens the agent creator on a machine, where there is nobody to choose a Leader from. */
-  onCreateAgent?: ((machineId: string | undefined) => void) | undefined;
 }) {
   const host = useHost();
   const text = useText();
@@ -311,7 +312,7 @@ export function Conversation(props: {
       return host.can("conversations.switchGlobalLeader")
         ? "leader"
         : undefined;
-    return leaderHost() || !messages().length ? "chat" : undefined;
+    return hasProjectChats(host) || !messages().length ? "chat" : undefined;
   };
   const directAgent = () =>
     props.access ? undefined : (info() ?? summary())?.directAgentId;
@@ -321,9 +322,7 @@ export function Conversation(props: {
     const name = host.agent(id)?.name ?? uiText("agent");
     const title = project()?.name;
     if (!title) return name;
-    return isMain()
-      ? title
-      : uiText("projectChatWith", { project: title, name });
+    return uiText("projectChatWith", { project: title, name });
   };
   const title = () =>
     props.contextTitle ??
@@ -343,12 +342,16 @@ export function Conversation(props: {
       info() ?? summary() ?? { projectId: "", projectIds: [] },
       host.projects(),
     );
-  /**
-   * This version's host says how the chat is placed (`type`, `isMain`, `ownContext`), who answers
-   * (`leaderId`) and what can be done in it (`abilities`); an older host says none of it, and the
-   * chat is read by where it sits and by `stewardId`, as before.
-   */
-  const leaderHost = () => hasLeader(host);
+  /** A project's chat whose project lists no directory: nothing can be sent there yet. */
+  const noFolder = () => {
+    const one = project();
+    return (
+      projectChat() &&
+      !historical() &&
+      one?.directories !== undefined &&
+      one.directories.length === 0
+    );
+  };
   const projectChat = () =>
     !props.access &&
     isProjectChat(
@@ -381,7 +384,8 @@ export function Conversation(props: {
    * machine, each with the other topic of the project it works in just now, if it does. */
   const addressable = computed((): AddressableAgent[] | undefined => {
     const one = project();
-    if (!one || !leaderHost() || !capabilities().group) return undefined;
+    if (!one || !hasProjectChats(host) || !capabilities().group)
+      return undefined;
     return projectRecipients(host, one, props.id);
   });
   // The requests between agents a timeline row may be about, kept current while the chat is open.
@@ -725,7 +729,7 @@ export function Conversation(props: {
   const tools = () => (
     <>
       {/* Older hosts keep the steward in the header. */}
-      <If when={!leaderHost() && group()}>
+      <If when={!hasProjectChats(host) && group()}>
         <StewardMenu
           appearance="seat"
           conversationId={props.id}
@@ -735,9 +739,8 @@ export function Conversation(props: {
       </If>
       <If
         when={
-          leaderHost() &&
           !historical() &&
-          (group() || (directAgent() && isMain())) &&
+          group() &&
           projectChat() &&
           !capabilities().chooseAgent
         }
@@ -752,9 +755,9 @@ export function Conversation(props: {
           }
         />
       </If>
-      {/* The faces of a chat of several (an older host's groups): this host's version names the
-          Leader in the seat, and who took part is in the panel. */}
-      <If when={!leaderHost() && !phone() && members().length > 1}>
+      {/* The faces of a chat of several (an older host's groups): this host's version names
+          the recipient in the seat, and who took part is in the panel. */}
+      <If when={!hasProjectChats(host) && !phone() && members().length > 1}>
         <View style={{ ...row, gap: space[8], marginLeft: space[4] }}>
           <Each of={members()} key={(entry) => entry.agentId}>
             {(entry) => <AgentFace id={entry().agentId} size={avatar.sm} />}
@@ -963,22 +966,34 @@ export function Conversation(props: {
           <If when={globalHome()}>
             <HomeLeaderUnsupported phone={phone()} />
           </If>
-          {/* What the project lacks before a word can be sent: its Leader, a folder. */}
-          <If
-            when={
-              leaderHost() && projectChat() && !historical()
-                ? project()
-                : undefined
-            }
-          >
+          {/* What the project lacks before a word can be sent: a folder. */}
+          <If when={noFolder() ? project() : undefined}>
             {(one) => (
-              <ProjectNotices
-                worker={!!directAgent() && !isMain()}
-                project={one()}
-                layout={props.layout}
-                onManageProject={props.onManageProject}
-                onCreateAgent={props.onCreateAgent}
-              />
+              <Notice phone={phone()} testID="project-notice-folder">
+                <View
+                  style={{
+                    flex: phone() ? undefined : 1,
+                    minWidth: 0,
+                    gap: space[4],
+                  }}
+                >
+                  <Label variant="small" weight={weight.strong} lines={2}>
+                    {uiText("noFolderTitle")}
+                  </Label>
+                  <Label variant="caption" lines={2}>
+                    {uiText("noFolderBody")}
+                  </Label>
+                </View>
+                <If when={props.onManageProject}>
+                  <Button
+                    label={uiText("linkFolder")}
+                    icon="folder"
+                    tone="plain"
+                    size={phone() ? control.touch : control.sm}
+                    onPress={() => props.onManageProject?.(one().id)}
+                  />
+                </If>
+              </Notice>
             )}
           </If>
           <View
@@ -1117,7 +1132,7 @@ export function Conversation(props: {
                 onEditMessage={capabilities().edit ? editMessage : undefined}
                 answering={
                   // This host says who answers; an older host's chat of one is read by its member.
-                  leaderHost() && !historical()
+                  hasProjectChats(host) && !historical()
                     ? (leaderId() ?? undefined)
                     : undefined
                 }
@@ -1192,7 +1207,7 @@ export function Conversation(props: {
                 type={info()?.type ?? summary()?.type}
                 addressable={addressable()}
                 missingDirectory={
-                  leaderHost() &&
+                  hasProjectChats(host) &&
                   projectChat() &&
                   project()?.directories?.length === 0
                 }
@@ -1208,8 +1223,8 @@ export function Conversation(props: {
                     : (info() || summary()) &&
                         !members().length &&
                         // A project's chat on this host has no members to add: anyone on its
-                        // machine can be named, and the Leader needs not have taken part yet.
-                        !leaderHost()
+                        // machine can be named, without having taken part.
+                        !hasProjectChats(host)
                       ? "empty"
                       : undefined
                 }

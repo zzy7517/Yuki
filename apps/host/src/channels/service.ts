@@ -64,9 +64,10 @@ interface ChannelFiles {
 const NEEDS_APP_KEY = new Set<ChannelPlatform>(["dingtalk", "slack"]);
 
 /**
- * A chat's refusal of a message that waiting does not mend (ADR-0004): the Leader of the chat's
- * project has a turn under way in another of its chats (`agent_busy`), or the project has no
- * Leader yet (`leader_required`). The person is told on the channel; the message is not tried again.
+ * A chat's refusal of a message that waiting does not mend (ADR-0004): the chat's agent has a
+ * turn under way in another of its project's chats (`agent_busy`), or a message that names
+ * nobody has no configured agent to go to (`leader_required`). The person is told on the
+ * channel; the message is not tried again.
  */
 const notTaken = (error: unknown): boolean =>
   error instanceof Refusal &&
@@ -686,10 +687,11 @@ export class ChannelService {
       });
     } catch (error) {
       if (!notTaken(error)) throw error;
-      // The chat's project has its Leader's turn under way in another of its chats, or no Leader
-      // yet (ADR-0004): waiting here mends neither soon, and keeping the message to try again
-      // would queue it behind that turn without the person knowing. It is dropped, and said
-      // back where this channel answers; they send again once it can be taken.
+      // The chat's agent is working in another of its project's chats, or a message that names
+      // nobody has no configured agent to go to (ADR-0004): waiting here mends neither soon, and
+      // keeping the message to try again would queue it behind that turn without the person
+      // knowing. It is dropped, and said back where this channel answers; they send again once
+      // it can be taken.
       this.#store.dropped(channelId, key);
       this.#changed();
       const said = `Not delivered: ${messageOf(error)} Nothing was kept: send it again once it can be taken.`;
