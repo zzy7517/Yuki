@@ -132,11 +132,11 @@ test("F6 skips an area that is not there", async () => {
 
 test("choosing an IME candidate does not navigate or run a command", async () => {
   const app = await palette();
-  await app.compose(search, "ni");
+  await app.compose(search, "garden");
   await app.keyboard.press("down");
   await app.keyboard.press("enter");
   expect(app.shows("id:command-palette")).toBe(true);
-  await app.compose(search, "");
+  expect(app.value(search)).toBe("garden");
   expect(app.accessibility("id:palette-row:0")?.selected).toBe(true);
   await app.keyboard.press("down");
   expect(app.accessibility("id:palette-row:1")?.selected).toBe(true);

@@ -415,10 +415,10 @@ test("scroll all the way down a long file", async () => {
   await app.press("label:src/util.ts");
   await app.waitFor("id:workspace-file");
   // 180 lines, of which the editor draws the ones in its viewport: the last one is not drawn
-  // until the reader goes to it. (A key typed in the read-only editor only gives it the focus.)
+  // until the reader goes to it.
   expect(lineInView(app, "file line 0")).toBe(true);
   expect(app.layout("text:file line 179")).toBeNull();
-  await app.type("id:workspace-file", "x");
+  await app.press("text:file line 0");
   await app.keyboard.press("ctrl+end");
   // The reader is at the end: the file's last line is in view with its real text, the first is not.
   await app.waitUntil(() => lineInView(app, "file line 179"));
@@ -690,7 +690,7 @@ test("typing in a cached editable file is never overwritten by a later disk resp
   // down to its last one.
   await app.press("label:Compare with disk");
   await app.waitFor("text:editable version 2");
-  await app.type("id:workspace-disk", "x");
+  await app.press("text:editable version 2");
   await app.keyboard.press("ctrl+end");
   await app.waitUntil(() => {
     const row = app.layout("text:disk row 79");

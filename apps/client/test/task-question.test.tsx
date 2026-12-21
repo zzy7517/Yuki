@@ -76,3 +76,27 @@ test("a finished task retains its history and has no composer", async () => {
   await app.waitFor("text:Created the branch.");
   expect(app.shows("id:conversation-composer")).toBe(false);
 });
+
+test("a restored draft does not take a waiting task question's keys", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 900,
+    platform: "web",
+    locale: "en-US",
+    storage: {
+      'eta.composer.v2.["http://example.invalid","execution"]': JSON.stringify({
+        doc: {
+          type: "doc",
+          content: [
+            { type: "paragraph", content: [{ type: "text", text: "saved" }] },
+          ],
+        },
+      }),
+    },
+  });
+  await app.waitFor("text:Which branch should I cut?");
+  await app.waitFor("text:saved");
+  await app.keyboard.press("x");
+  expect(app.texts()).toContain("saved");
+  expect(app.texts()).toContain("Nothing sent");
+});

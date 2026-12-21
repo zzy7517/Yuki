@@ -9,6 +9,7 @@ import { colorScheme, mount, signal, Storage, windowSize } from "nsh";
 import { storedPalette } from "../../src/app/appearance-preferences";
 import { Fonts, Palette, SafeArea, palette } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
+import { resumeComposerOutbox } from "../../src/pages/chat/composer-draft";
 import { Workspace } from "../../src/app/workspace";
 import { Host, createHost } from "../../src/services/host";
 import { inboxTrail } from "../../src/services/inbox-trail";
@@ -97,6 +98,16 @@ void Promise.all([
   Storage.getItem("execution"),
   Storage.getItem("direct"),
   Storage.getItem("legacyPRs"),
+  // This app has its own test engine. Hold reads only for the two synthetic
+  // tasks, so waiting on an unnecessary read cannot pass by timing luck.
+  Storage.getItem("slowDraft").then((slow) => {
+    if (!slow) return;
+    const read = Storage.getItem.bind(Storage);
+    Storage.getItem = (key) =>
+      key.startsWith("eta.composer.") && key.includes("chat-task-")
+        ? new Promise(() => {})
+        : read(key);
+  }),
 ]).then(([storedSkin, unread, transcript, execution, direct, legacyPRs]) => {
   const layer = transcript === "layer";
   const messages: MessageView[] = JSON.parse(layer ? "[]" : transcript || "[]");
@@ -269,6 +280,7 @@ void Promise.all([
       },
     }));
     host.address.set({ origin: "http://example.invalid" });
+    resumeComposerOutbox(host);
     if (transcript) {
       host.call = async <T,>(
         _target: string,

@@ -571,6 +571,8 @@ These are counts. An open task is not one that needs the person: the inbox's row
 
 ## 9. 客户端要点
 
+桌面点选已有自由聊天或 Leader 时，可直接在可写的[输入框](../apps/client/src/pages/chat/composer.tsx)续写。连接时[发件箱](../apps/client/src/pages/chat/composer-draft.ts)按主机扫描草稿。已确认空白或已读到的会话可以在打开时直接挂载编辑器，成功写入后更新这份记录。尚未读到、交接中或其他窗口改过存储时仍等待读取，避免迟到的内容覆盖新输入。验证见[首字回归](../apps/client/test/task-ime.md)。
+
 **认不认得这一版的主机**：`services/project-chats.ts` 的 `hasProjectChats(host)` 就是 `host.can("conversations.openProjectChat")`，`singleLeader(host)` 读能力段 `projects.singleLeader`（只剩全局 Leader 的主机才有）。认得的读
 `ConversationSummary.type / leaderId / isMain`、`ConversationInfo.abilities`、`ProjectView.leaderAgentId / shareReports / mainConversationId`；
 老主机什么都不说时退回老规则（按聊天坐在哪个目录区分自由聊天、按 `stewardId` 找负责人），那条路径在代码里标着 `legacy`。

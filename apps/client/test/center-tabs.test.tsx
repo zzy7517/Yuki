@@ -372,3 +372,22 @@ test("task archive is available from the title on a phone", async () => {
   await app.press("label:Archive");
   await app.waitFor("text:Back to tasks");
 });
+
+test("pressing a session tab gives the keyboard only to its visible composer", async () => {
+  const app = await openAt();
+  await app.waitFor("id:center-tab-add");
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[临时会话]");
+  await app.waitFor("id:temp-session-bar");
+  await app.keyboard.press("x");
+  expect(app.texts()).toContain("x");
+  await app.press("id:center-tab-main");
+  for (const key of "abc") await app.keyboard.press(key);
+  expect(app.texts()).toContain("abc");
+  await app.press("id:center-tab-session:temp-t2-1");
+  await app.keyboard.press("y");
+  expect(app.texts()).toContain("xy");
+  await app.press("id:center-tab-main");
+  await app.keyboard.press("d");
+  expect(app.texts()).toContain("abcd");
+});

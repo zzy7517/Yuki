@@ -95,6 +95,8 @@ import { deliveries } from "./outbox";
 import { addressedIn, type Addressing } from "./addressing";
 
 interface ComposerProps {
+  active?: boolean;
+  deferFocus?: boolean;
   autoFocus?: boolean;
   hasTaskTabs?: (() => boolean) | undefined;
   agentPicker?: "leader" | "project" | "task" | "chat" | undefined;
@@ -362,16 +364,27 @@ function ComposerBody(
     asks = store.clearing();
     untracked(() => editor.clear());
   });
-  // F6 goes here to write: the composer is one of the places the keyboard stops.
-  useFocusArea({
-    id: "composer",
-    focus: () => editor.focus(),
-    focused: () => editor.focused(),
+  // Central tabs keep their editors mounted. Only the visible one owns the
+  // composer stop. A refresh or a question being answered is not a tab switch.
+  const canFocus = () =>
+    props.active !== false && !props.deferFocus && !blocked();
+  effect(() => {
+    if (props.active === false) return;
+    untracked(() => {
+      useFocusArea({
+        id: "composer",
+        focus: () => {
+          if (canFocus()) editor.focus();
+        },
+        focused: () => editor.focused(),
+      });
+    });
   });
   // Choose the initial caret before mounting. A later refresh must not move it.
-  const resume = untracked(() => !isBlankDoc(editor.doc())) && !blocked();
-  const startWriting = props.autoFocus && !blocked();
-  if (startWriting && resume) editor.session.run(focus("end"));
+  const resume = untracked(() => !isBlankDoc(editor.doc()));
+  const initialFocus = (props.autoFocus || resume) && canFocus();
+  if (initialFocus && props.autoFocus && resume)
+    editor.session.run(focus("end"));
 
   // Closing the last extra tab removes its focus target. Preserve roving focus
   // while any tabs remain and never summon the phone keyboard on return.
@@ -381,7 +394,7 @@ function ComposerBody(
       const open = Boolean(props.hasTaskTabs?.());
       if (hadTabs && !open)
         queueMicrotask(() => {
-          if (!props.hasTaskTabs?.() && props.autoFocus && !blocked())
+          if (!props.hasTaskTabs?.() && props.autoFocus && canFocus())
             editor.focus();
         });
       hadTabs = open;
@@ -1278,7 +1291,7 @@ function ComposerBody(
             label={uiText("message")}
             placeholder={uiText("messageWithCount", { name: props.name })}
             editable={!props.blocked && !offline()}
-            autoFocus={resume || startWriting}
+            autoFocus={initialFocus}
             maxHeight={
               // Of the screen above the keyboard while it is up.
               (windowSize().height - keyboardFrame().height) * 0.4

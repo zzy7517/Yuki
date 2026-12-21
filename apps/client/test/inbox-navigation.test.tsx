@@ -347,3 +347,34 @@ test("the compact unread count navigates from a task to another task", async () 
   await app.waitFor("text:#481 Row A");
   expect(app.shows("id:island-card")).toBe(false);
 });
+
+test("opening and revisiting desktop tasks takes keys even with storage reads held after the outbox scan", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    storage: { slowDraft: "true" },
+  });
+  await app.waitFor("text:Core team");
+  for (const [row, keys, expected] of [
+    [rowA, "abc", "abc"],
+    [rowB, "xy", "xy"],
+    [rowA, "de", "abcde"],
+  ] as const) {
+    await app.press(`id:desktop-sidebar >> ${row}`);
+    for (const key of keys) await app.keyboard.press(key);
+    expect(app.texts()).toContain(expected);
+  }
+  await app.keyboard.press("enter");
+  for (const key of "abc") await app.keyboard.press(key);
+  const key = 'eta.composer.v2.["http://example.invalid","chat-task-a"]';
+  await app.waitUntil(
+    () => app.storage()[key]?.includes('"text":"abc"') === true,
+  );
+  expect(app.texts()).toContain("abc");
+  expect(JSON.parse(app.storage()[key] ?? "{}")).toMatchObject({
+    doc: { content: [{ content: [{ text: "abc" }] }] },
+    outgoing: [{ text: "abcde" }],
+  });
+});

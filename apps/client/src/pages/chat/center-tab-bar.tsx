@@ -9,6 +9,7 @@ import {
   Modal,
   row,
 } from "../../components";
+import { FocusAreas } from "../../app/focus-areas";
 import { AgentFace } from "../../components/agent-face";
 import { canHover, touchSlop } from "../../components/menu";
 import { chosenFade, hoverFade } from "../../components/motion";
@@ -61,6 +62,17 @@ export function CenterTabBar(props: {
     ...props.controller.tabs().map((one) => one.id),
   ];
 
+  // Only an explicit press hands off to the newly visible composer.
+  // Arrow keys keep roving on the tab strip.
+  const areas = FocusAreas();
+  function pressTab(tab?: CenterTab) {
+    const id = tab?.id ?? MAIN_TAB_ID;
+    props.controller.select(id);
+    if (!props.phone && (!tab || tab.kind === "session"))
+      queueMicrotask(() => {
+        if (props.controller.activeId() === id) areas?.focusComposer();
+      });
+  }
   const roving = createRovingFocus<string>({
     orientation: "horizontal",
     activeId: () => props.controller.activeId(),
@@ -198,7 +210,7 @@ export function CenterTabBar(props: {
                   hitSlop={touchSlop(control.md)}
                   tooltip={hint(props.mainLabel, c)}
                   accessibilityState={{ selected: active() }}
-                  onPress={() => props.controller.select(MAIN_TAB_ID)}
+                  onPress={() => pressTab()}
                   hoverStyle={
                     canHover && !active()
                       ? { backgroundColor: c().selectedSoft }
@@ -306,7 +318,7 @@ export function CenterTabBar(props: {
                         accessibilityLabel={label()}
                         tooltip={hint(detail(), c)}
                         accessibilityState={{ selected: active() }}
-                        onPress={() => props.controller.select(tab().id)}
+                        onPress={() => pressTab(tab())}
                         hoverStyle={
                           canHover && !active()
                             ? { backgroundColor: c().selectedSoft }

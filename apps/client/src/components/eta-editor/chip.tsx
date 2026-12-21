@@ -247,7 +247,6 @@ export function MentionChip(props: {
   const hovered = signal(false);
   const chip = () => (
     <Text
-      accessibilityLabel={props.onPress ? undefined : props.accessibilityLabel}
       style={{
         fontFamily: fontFamily(fonts().interface),
         fontSize: type(props.variant ?? "body").size,
@@ -263,7 +262,10 @@ export function MentionChip(props: {
     </Text>
   );
   return (
-    <If when={props.onPress} else={chip()}>
+    <If
+      when={props.onPress}
+      else={<View accessibilityLabel={props.accessibilityLabel}>{chip()}</View>}
+    >
       <View
         role="button"
         accessibilityLabel={props.accessibilityLabel}

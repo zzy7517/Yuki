@@ -32,7 +32,7 @@ import process from "node:process";
 import { pathToFileURL } from "node:url";
 
 /** The nsh the client is built and tested with. */
-export const VERSION = "0.9.0";
+export const VERSION = "0.10.1";
 /**
  * The release archives of that version, where the checksum of one is known (it is the digest
  * the release publishes for the archive): it is what a new checkout is fetched, and what it is
@@ -43,15 +43,15 @@ export const VERSION = "0.9.0";
 export const RELEASES = {
   "darwin-arm64": {
     archive: "nsh-macos-arm64.tar.gz",
-    sha256: "eed54ce5bdcafee33fcc99d63203b5bfcae478cb805c72df35c8b65aa27a9913",
+    sha256: "cc5d47a2b914517ccf87d1077562daf8c4f1849ae2bd5a885290642f1aa50678",
   },
   "darwin-x64": {
     archive: "nsh-macos-x86_64.tar.gz",
-    sha256: "e27d99b9fc0570549ad4589099aa2162baebabd48396e5487ceb6a462c3ee061",
+    sha256: "c30785be36c32b79ab788fd0aa60a2b316a4bb188a43daf3311490b36f7835e3",
   },
   "linux-x64": {
     archive: "nsh-linux-x86_64.tar.gz",
-    sha256: "d6fd87bed647299bafbe81da9b1f5d65a035e4c8af420a237c285cbd632cd200",
+    sha256: "2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6",
   },
 };
 /** A base image whose glibc loads that binary; nothing else of it is used. */

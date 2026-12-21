@@ -130,3 +130,16 @@ test("a message sent while the connection is down goes once it is back", async (
   await app.waitUntil(() => !inTranscript(app, "when you can"));
   expect(copies(app, "when you can")).toBe(1);
 });
+
+test("a message refresh preserves the next draft", async () => {
+  const app = await fixture();
+  await app.press("label:Hold sends");
+  await send(app, "first");
+  for (const key of "ac") await app.keyboard.press(key);
+  await app.press("label:Someone speaks");
+  await app.press("label:Answer");
+  await app.waitUntil(() => !inTranscript(app, "first"));
+  expect(copies(app, "first")).toBe(1);
+  expect(app.texts()).toContain("Bo was first");
+  expect(app.texts()).toContain("ac");
+});

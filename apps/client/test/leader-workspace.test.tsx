@@ -2059,3 +2059,29 @@ test("runtime picker reflects conversation modelOverride and project conversatio
   expect(app.shows("text:1 agent")).toBe(false);
   expect(app.shows("text:0 agents")).toBe(false);
 });
+
+for (const leader of [false, true])
+  test(`the selected ${leader ? "Leader" : "free chat"} takes the first keys without clicking the composer`, async () => {
+    const app = await workspace(leader ? { address: "global-home-bound" } : {});
+    await app.waitFor(leader ? "text:Hi." : "text:Looking at it now.");
+    if (leader) await app.press(side + "label:Leader");
+    else {
+      await app.press(side + "label:Free chats");
+      await app.press("id:free-chats-popover >> label:Ada free");
+    }
+    for (const key of "abc") await app.keyboard.press(key);
+    expect(app.texts()).toContain("abc");
+    await app.keyboard.press("enter");
+    await app.keyboard.press("x");
+    const sends = calls(app).filter((line) =>
+      line.startsWith("call:conversations.send "),
+    );
+    expect(sends).toHaveLength(1);
+    expect(
+      JSON.parse((sends[0] ?? "").slice("call:conversations.send ".length)),
+    ).toMatchObject({
+      conversationId: "free-ada",
+      text: "abc",
+    });
+    expect(app.texts()).toContain("x");
+  });

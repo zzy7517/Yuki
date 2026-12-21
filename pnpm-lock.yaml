@@ -259,6 +259,9 @@ importers:
       '@ast-grep/cli':
         specifier: 0.51.3
         version: 0.51.3
+      playwright-core:
+        specifier: 1.66.1
+        version: 1.66.1
 
   apps/host:
     dependencies:
@@ -2623,6 +2626,11 @@ packages:
   pkce-challenge@5.0.2:
     resolution: {integrity: sha512-vCc54+qyIfKC5e2UN28AZKElwqjLINgiIV3RKI8pDu93TjaAJoB3QrgMzEBouy8yOKsXVXdAinO1QArJf9x5WA==}
     engines: {node: '>=16.20.0'}
+
+  playwright-core@1.66.1:
+    resolution: {integrity: sha512-lP5efAl+gYWinAxY57w9Nmrx84KG5xTxwNkMp+wygEFVXHLLjSIoVqRqW0DgJlLcTdr4qOKjyiyMb3tLHxJBAg==}
+    engines: {node: '>=20'}
+    hasBin: true
 
   postcss@8.5.33:
     resolution: {integrity: sha512-RVHEU9/Pp1Fnjr/MpAJsZoADukCKhfIi15OunEYiGktIkYLkPVvC1sioWolGDS7XByMTx9m/IGbro0Js13zhnQ==}
@@ -5456,6 +5464,8 @@ snapshots:
 
   pkce-challenge@5.0.2:
     optional: true
+
+  playwright-core@1.66.1: {}
 
   postcss@8.5.33:
     dependencies:

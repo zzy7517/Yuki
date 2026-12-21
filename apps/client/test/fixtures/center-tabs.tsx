@@ -29,6 +29,7 @@ import {
 import { storedPalette } from "../../src/app/appearance-preferences";
 import { palette, Palette, Screen, type Layout } from "../../src/components";
 import { hasWorkspaceDrafts } from "../../src/pages/chat/workspace-state";
+import { FocusAreas, createFocusAreas } from "../../src/app/focus-areas";
 import { TaskDetail } from "../../src/pages/tasks/task-detail";
 import { createHost, Host } from "../../src/services/host";
 import { Button } from "../../src/ui";
@@ -812,12 +813,14 @@ function Fixture(props: { capture: boolean; skin?: string }) {
                 <Text>{restartState()}</Text>
               </View>
             </If>
-            <TaskDetail
-              id={activeTask()}
-              layout={layout()}
-              onClose={() => undefined}
-              onTask={() => undefined}
-            />
+            <FocusAreas.Provider value={createFocusAreas()}>
+              <TaskDetail
+                id={activeTask()}
+                layout={layout()}
+                onClose={() => undefined}
+                onTask={() => undefined}
+              />
+            </FocusAreas.Provider>
           </View>
         </Palette.Provider>
       </Screen.Provider>

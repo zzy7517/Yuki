@@ -292,10 +292,7 @@ export function Workspace(props: {
       action.type !== "back" &&
       action.type !== "clear"
     )
-      areas
-        .areas()
-        .find((area) => area.id === "composer")
-        ?.focus();
+      areas.focusComposer();
   }
   function openOnTaskPage(id: string) {
     if (id) changeTask({ type: "inbox", id });
@@ -613,7 +610,7 @@ export function Workspace(props: {
   const globalLeader = () =>
     host.section<GlobalLeaderView | null>("conversations", "globalLeader");
   function openGlobalLeader() {
-    open(globalLeader()?.conversationId ?? "");
+    open(globalLeader()?.conversationId ?? "", true);
   }
   const createChatLabel = () =>
     singleLeader(host) ? uiText("newFreeChat") : text("newGroup");
@@ -746,7 +743,12 @@ export function Workspace(props: {
   const previous: string[] = [];
   /** The main chats whose page-draft was handed over in this run: asked of the storage once each. */
   const handed = new Set<string>();
-  function open(id: string) {
+  // A restored page still takes workspace shortcuts. Only an explicit chat
+  // selection asks for the keyboard in an empty composer.
+  let selectedChat = "";
+  function open(id: string, write = false) {
+    selectedChat = write ? id : "";
+    const reselect = page() === "chat" && !task() && conversation() === id;
     openingContact++;
     leaveTasks();
     settings.set(undefined);
@@ -757,6 +759,7 @@ export function Workspace(props: {
     conversation.set(id);
     showConversation(true);
     link("chat", id);
+    if (write && reselect && props.layout === "desktop") areas.focusComposer();
   }
   function back() {
     showConversation(false);
@@ -1019,6 +1022,12 @@ export function Workspace(props: {
         {(id) => (
           <Conversation
             id={id()}
+            focusComposer={
+              props.layout === "desktop" &&
+              selectedChat === id() &&
+              !task() &&
+              !settings()
+            }
             onReadDraft={() => mobileOpen.set(true)}
             captain={false}
             layout={props.layout}
@@ -1110,7 +1119,9 @@ export function Workspace(props: {
                   selected={
                     page() === "chat" && !settings() ? conversation() : ""
                   }
-                  onConversation={open}
+                  onConversation={(id) =>
+                    open(id, host.conversation(id)?.type === "free")
+                  }
                   onOpenContact={openContact}
                   onGlobalLeader={openGlobalLeader}
                   onOpenTask={openChatTask}

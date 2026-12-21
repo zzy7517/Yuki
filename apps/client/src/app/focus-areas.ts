@@ -36,7 +36,11 @@ export function createFocusAreas() {
         : (current + (backward ? -1 : 1) + list.length) % list.length;
     list[at]!.focus();
   };
-  return { areas, register, next };
+  const focusComposer = () =>
+    areas()
+      .find((area) => area.id === "composer")
+      ?.focus();
+  return { areas, register, next, focusComposer };
 }
 
 export type FocusAreas = ReturnType<typeof createFocusAreas>;
