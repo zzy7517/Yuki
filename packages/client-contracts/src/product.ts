@@ -247,6 +247,15 @@ export const CHAT_NAMING_MODES = [
 ] as const;
 export type ChatNamingMode = (typeof CHAT_NAMING_MODES)[number];
 
+export const CHAT_RETENTION_DAYS = [7, 30, 90] as const;
+export type ChatRetentionDays = (typeof CHAT_RETENTION_DAYS)[number];
+export const DEFAULT_CHAT_RETENTION_DAYS: ChatRetentionDays = 7;
+
+export interface ChatArchiveSettings {
+  /** Days since archiving before hiding a chat in Yuki. Null keeps it until manually removed. */
+  deleteAfterDays: ChatRetentionDays | null;
+}
+
 /**
  * How a chat is named after what is said in it, on `conversations`. A chat that was renamed by
  * hand keeps that name whatever this says.
@@ -382,6 +391,8 @@ export interface ConversationSummary {
    */
   nameSource?: ChatNameSource;
   archived: boolean;
+  /** Start of the current archive period in milliseconds, absent on older hosts. */
+  archivedAt?: number;
   /** Default recipient for older clients. See `leaderId`. */
   stewardId: string | null;
   modelOverride?: string;
@@ -603,6 +614,7 @@ export interface ConversationListSections {
   memory?: MemorySettings;
   list: ConversationSummary[];
   archiveCounts: { chat: number; group: number };
+  archiveSettings?: ChatArchiveSettings;
   settings: ChatNamingSettings;
   /** The free chat that is the global Leader's door, or none. Absent from an older host. */
   globalLeader?: GlobalLeaderView | null;
@@ -1725,6 +1737,9 @@ export interface ConversationArgs {
     agentId?: string | null;
     model?: string | null;
   };
+  setArchiveSettings: ChatArchiveSettings;
+  /** Hide only the selected chats that are still archived and idle. */
+  deleteArchived: { conversationIds: string[] };
   /**
    * Name a chat from what is said in it again, as its row's menu offers: the title is derived
    * again from its first message, and tidied again once when an agent was chosen for it.
@@ -1812,6 +1827,8 @@ export interface ConversationResults {
   openProjectChat: { conversation: ConversationSummary };
   create: { conversation: ConversationSummary };
   setSettings: { settings: ChatNamingSettings };
+  setArchiveSettings: { settings: ChatArchiveSettings };
+  deleteArchived: { deleted: string[] };
   regenerateName: { conversation: ConversationSummary };
   readMemory: {
     provider: MemoryProvider;

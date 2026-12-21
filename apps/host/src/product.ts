@@ -51,6 +51,10 @@ import { basename, dirname, join } from "node:path";
 import { Agents, scopedModel, type AgentSnapshot } from "./agents";
 import { attachmentBytes, Attachments } from "./attachments";
 import type { Args } from "./wire";
+import {
+  chatArchiveSettings,
+  registerChatArchive,
+} from "./conversations/archive";
 import { type Engine, Engine as EngineClass } from "./conversations/engine";
 import type { AgentRequestEnd, AgentRequestView } from "@eta/client-contracts";
 import { AgentCollaboration, type AgentRequest } from "./collab";
@@ -174,7 +178,7 @@ interface ProductDeps {
   git?: string;
   /** Whether a directory is inside a git work tree; a test answers for the machine. */
   isRepository?: ((path: string) => Promise<boolean>) | undefined;
-  /** The task board's archiver: `false` leaves its hourly look off, `now` is the time it reads. */
+  /** The task and chat archives: `false` disables periodic checks, `now` supplies the clock. */
   timer?: boolean | undefined;
   now?: (() => number) | undefined;
   /** The host's data directory. */
@@ -496,6 +500,7 @@ export function registerProduct(deps: ProductDeps): Product {
     | ((reply: import("./conversations/store").MessageRecord) => void)
     | undefined;
   const engine: Engine = new EngineClass({
+    ...(deps.now === undefined ? {} : { now: deps.now }),
     memoryNote: (chat, agent, message) => memoryNote(chat, agent, message),
     projectWorkspace: (project) => {
       const directories = project.directories.map((one) => one.path);
@@ -772,10 +777,7 @@ export function registerProduct(deps: ProductDeps): Product {
     engine,
     showChat: (id) => {
       showConversation(id);
-      return () => {
-        shown.get(id)?.();
-        shown.delete(id);
-      };
+      return () => hideConversation(id);
     },
     store,
     wire,
@@ -1060,6 +1062,7 @@ export function registerProduct(deps: ProductDeps): Product {
       {
         list: () => views.summaries(),
         archiveCounts: () => engine.conversations.archiveCounts(),
+        archiveSettings: () => chatArchiveSettings(settings),
         // How chats are named after what is said in them: the settings are the host's own, and
         // every client reads the same ones whatever machine it is on.
         settings: () => namingSettings(settings),
@@ -1118,6 +1121,10 @@ export function registerProduct(deps: ProductDeps): Product {
     lastSeq: 0,
     status: "idle",
   });
+  const hideConversation = (id: string): void => {
+    shown.get(id)?.();
+    shown.delete(id);
+  };
   const showConversation = (id: string): void => {
     if (shown.has(id)) return;
     shown.set(
@@ -1146,6 +1153,22 @@ export function registerProduct(deps: ProductDeps): Product {
   };
   for (const conversation of engine.conversations.list())
     showConversation(conversation.id);
+  offs.push(
+    registerChatArchive({
+      wire,
+      settings,
+      conversations: engine.conversations,
+      timer: deps.timer,
+      now: deps.now ?? Date.now,
+      warn: deps.warn,
+      removed: (ids) => {
+        for (const id of ids) hideConversation(id);
+        pushChats();
+        wire.pushNow("projects");
+        wire.pushNow("channels");
+      },
+    }),
+  );
   sessions.showAll();
 
   /* ---------------------------------------------------------------- agents */

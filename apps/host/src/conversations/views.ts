@@ -197,6 +197,9 @@ export class Views {
       name: conversation.name,
       nameSource: conversation.nameSource,
       archived: conversation.archived,
+      ...(conversation.archivedAt === undefined
+        ? {}
+        : { archivedAt: conversation.archivedAt }),
       ...this.#placement(conversation),
       participants: this.membersOf(conversation.id),
       lastSeq: conversation.lastSeq,

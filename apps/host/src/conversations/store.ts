@@ -63,6 +63,7 @@ export interface ConversationRecord {
    */
   ownContext: boolean;
   archived: boolean;
+  archivedAt?: number;
   /** How far the user has read; the unread count is the distance past it. */
   readSeq: number;
   lastSeq: number;
@@ -83,7 +84,11 @@ interface ParticipantRecord {
 export type MessageRecord = MessageView;
 
 const CONVERSATION_COLUMNS =
-  "id, task_id, workspace_task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, model_override, main, own_context, archived, read_seq, last_seq, created_at, updated_at";
+  "id, task_id, workspace_task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, model_override, main, own_context, archived, archived_at, read_seq, last_seq, created_at, updated_at";
+
+/** Both lists and archive actions exclude task-owned conversations and hidden records. */
+const LISTED_CHAT =
+  "task_id IS NULL AND workspace_task_id IS NULL AND deleted_at IS NULL";
 
 const MESSAGE_COLUMNS =
   "id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at";
@@ -128,6 +133,9 @@ function conversationOf(
       : {}),
     ownContext: Number(row.own_context) === 1,
     archived: Number(row.archived) === 1,
+    ...(typeof row.archived_at === "number"
+      ? { archivedAt: row.archived_at }
+      : {}),
     readSeq: Number(row.read_seq),
     lastSeq: Number(row.last_seq),
     createdAt: Number(row.created_at),
@@ -200,7 +208,7 @@ export class Conversations {
 
   get(id: string): ConversationRecord | undefined {
     const row = this.#store.get<Row>(
-      `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE id = ?`,
+      `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE id = ? AND deleted_at IS NULL`,
       id,
     );
     if (row === undefined) return undefined;
@@ -233,7 +241,7 @@ export class Conversations {
 
   directOf(projectId: string, agentId: string): ConversationRecord | undefined {
     const id = this.#store.value<string>(
-      "SELECT id FROM conversation WHERE project_id = ? AND direct_agent_id = ? AND task_id IS NULL AND workspace_task_id IS NULL",
+      `SELECT id FROM conversation WHERE project_id = ? AND direct_agent_id = ? AND ${LISTED_CHAT}`,
       projectId,
       agentId,
     );
@@ -253,7 +261,7 @@ export class Conversations {
   /** The project's historical main chat, when it has one: no new one is made. */
   mainOf(projectId: string): ConversationRecord | undefined {
     const id = this.#store.value<string>(
-      "SELECT id FROM conversation WHERE project_id = ? AND main = 1 AND task_id IS NULL AND workspace_task_id IS NULL",
+      `SELECT id FROM conversation WHERE project_id = ? AND main = 1 AND ${LISTED_CHAT}`,
       projectId,
     );
     return id === undefined ? undefined : this.get(id);
@@ -313,7 +321,7 @@ export class Conversations {
     const links = this.#directoriesOf(filter);
     return this.#store
       .all<Row>(
-        `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE task_id IS NULL AND workspace_task_id IS NULL${filter} ORDER BY created_at`,
+        `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE ${LISTED_CHAT}${filter} ORDER BY created_at`,
       )
       .map((row) => conversationOf(row, links.get(row.id as string) ?? []));
   }
@@ -327,18 +335,38 @@ export class Conversations {
     for (const row of this.#store.all<Row>(
       `SELECT (SELECT count(*) FROM participant p WHERE p.conversation_id = c.id) >= 2 AS multi,
               count(*) AS total
-       FROM conversation c WHERE task_id IS NULL AND workspace_task_id IS NULL AND archived = 1
+       FROM conversation c WHERE ${LISTED_CHAT} AND archived = 1
        GROUP BY multi`,
     ))
       counts[Number(row.multi) ? "group" : "chat"] = Number(row.total);
     return counts;
   }
 
+  /** One guarded write for a selection or an age cutoff. Never interrupt a reply or delegation. */
+  deleteArchived(
+    selection: { ids: readonly string[] } | { through: number },
+  ): string[] {
+    const selected = "ids" in selection;
+    return this.#store
+      .all<{ id: string }>(
+        `UPDATE conversation SET deleted_at = ?
+        WHERE ${LISTED_CHAT} AND archived = 1
+          AND ${selected ? "id IN (SELECT value FROM json_each(?))" : "archived_at <= ?"}
+          AND id NOT IN (SELECT conversation_id FROM message WHERE status IN ${IN_FLIGHT_SQL})
+          AND NOT EXISTS (SELECT 1 FROM agent_request r WHERE r.status IN ('queued', 'working')
+            AND conversation.id IN (r.from_conversation_id, r.to_conversation_id))
+        RETURNING id`,
+        this.#now(),
+        selected ? JSON.stringify(selection.ids) : selection.through,
+      )
+      .map((row) => row.id);
+  }
+
   /** Every conversation's directories, in their order, from one read. */
   #directoriesOf(filter: string): Map<string, string[]> {
     const out = new Map<string, string[]>();
     for (const link of this.#store.all<Row>(
-      `SELECT conversation_id, directory_id FROM effective_conversation_directory WHERE conversation_id IN (SELECT id FROM conversation WHERE task_id IS NULL AND workspace_task_id IS NULL${filter}) ORDER BY conversation_id, position`,
+      `SELECT conversation_id, directory_id FROM effective_conversation_directory WHERE conversation_id IN (SELECT id FROM conversation WHERE ${LISTED_CHAT}${filter}) ORDER BY conversation_id, position`,
     )) {
       const id = link.conversation_id as string;
       const directoryId = link.directory_id as string;
@@ -577,14 +605,17 @@ export class Conversations {
       change.archived === undefined
     )
       return current;
+    const now = this.#now();
+    const archived = change.archived ?? current.archived;
     this.#store.run(
-      "UPDATE conversation SET name = ?, name_source = ?, goal = ?, decided = ?, archived = ?, updated_at = ? WHERE id = ?",
+      "UPDATE conversation SET name = ?, name_source = ?, goal = ?, decided = ?, archived = ?, archived_at = ?, updated_at = ? WHERE id = ?",
       name ?? current.name,
       name === undefined ? current.nameSource : "user",
       change.goal ?? current.goal,
       change.decided ?? current.decided,
-      (change.archived ?? current.archived) ? 1 : 0,
-      this.#now(),
+      archived ? 1 : 0,
+      archived ? (current.archivedAt ?? now) : null,
+      now,
       id,
     );
     return this.require(id);
@@ -711,7 +742,7 @@ export class Conversations {
         `SELECT p.conversation_id, p.agent_id, p.session_id, p.last_seq, p.invited_at
            FROM participant p
            JOIN conversation c ON c.id = p.conversation_id
-          WHERE c.project_id = ? AND p.agent_id = ? AND c.task_id IS NULL AND c.workspace_task_id IS NULL AND c.own_context = 0
+          WHERE c.project_id = ? AND p.agent_id = ? AND ${LISTED_CHAT} AND c.own_context = 0
           ORDER BY p.invited_at, p.rowid`,
         projectId,
         agentId,

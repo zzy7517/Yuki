@@ -85,6 +85,8 @@ export const OPERATION_ACTIONS = {
     "create",
     "openProjectChat",
     "setSettings",
+    "setArchiveSettings",
+    "deleteArchived",
     "regenerateName",
     "tryTitle",
     "setMemory",
