@@ -35,8 +35,14 @@ import { layerChecks, layerIssue, layerSystem } from "./checks";
 import { serializeLayer } from "./serialize";
 
 const run = promisify(execFile);
-const busy = new Set<string>();
+const defaultBusy = new Set<string>();
+export type LayerGuard = Set<string>;
 export type LayerPackages = Record<string, { url: string; sha256: string }>;
+
+/** Create an isolated in-progress guard so callers and tests do not share module-level state. */
+export function createLayerGuard(): LayerGuard {
+  return new Set<string>();
+}
 
 // Only the primary host's distribution catalog can name downloads. Never accept
 // paths or addresses from a client, or share credentials with the execution machine.
@@ -295,6 +301,7 @@ export async function manageLayerDetailed(
   packages: LayerPackages = {},
   requirements = layerRequirements,
   packageDir = join(dirname(directory), "tools", "layerfs"),
+  busy: LayerGuard = defaultBusy,
 ): Promise<LayerManageResult> {
   const root = resolve(directory);
   const dir = join(root, ".layerfs");
@@ -352,6 +359,7 @@ export async function manageLayer(
   packages: LayerPackages = {},
   requirements = layerRequirements,
   packageDir = join(dirname(directory), "tools", "layerfs"),
+  busy: LayerGuard = defaultBusy,
 ): Promise<LayerStatus> {
   return (
     await manageLayerDetailed(
@@ -360,6 +368,7 @@ export async function manageLayer(
       packages,
       requirements,
       packageDir,
+      busy,
     )
   ).status;
 }
@@ -368,13 +377,21 @@ export async function manageLayer(
 export async function layerGuide(
   directory: string,
   packages: LayerPackages,
+  busy: LayerGuard = defaultBusy,
 ): Promise<LayerGuide> {
   const root = resolve(directory);
   const installDir = managedLayerDir(root);
   const buildDir = managedLayerBuildDir(root);
   if (busy.has(root) || process.env.YUKI_LAYERFS_BIN !== undefined)
     return {
-      status: await manageLayer(root, "status", packages),
+      status: await manageLayer(
+        root,
+        "status",
+        packages,
+        layerRequirements,
+        join(dirname(root), "tools", "layerfs"),
+        busy,
+      ),
       installDir,
       buildDir,
     };

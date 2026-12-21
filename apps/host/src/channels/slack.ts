@@ -12,7 +12,7 @@ import type { InboundFile } from "./parse";
 import type { ChannelRecord } from "./store";
 import { called, platformBytes, platformFetch } from "./http";
 import { ChannelAuthError, ChannelError, slackInbound } from "./parse";
-import { pushSession } from "./socket";
+import { connectSocket, pushSession } from "./socket";
 import type { ChannelSession } from "./telegram";
 
 export function openSlack(
@@ -288,52 +288,22 @@ async function connect(
   const url = (opened as { ok?: unknown; url?: unknown }).url;
   if ((opened as { ok?: unknown }).ok !== true || typeof url !== "string")
     throw new ChannelError("Slack did not open a socket");
-  const ws = new WebSocket(url);
-  // The channel's signal lives as long as the channel, and the loop retries on it: once this
-  // socket is done its listener is taken off, whichever way it ended.
-  const stop = (): void => {
-    signal.removeEventListener("abort", stop);
-    if (
-      ws.readyState === WebSocket.OPEN ||
-      ws.readyState === WebSocket.CONNECTING
-    )
-      ws.close();
-  };
-  signal.addEventListener("abort", stop, { once: true });
-  let ready = false;
-  return new Promise((resolve, reject) => {
-    const fail = (error: Error) => {
-      stop();
-      if (ready) die(error);
-      else reject(error);
-    };
-    ws.addEventListener("error", () =>
-      fail(new ChannelError("Slack's socket closed")),
-    );
-    ws.addEventListener("open", () => {
-      ready = true;
-      resolve({
-        account: verified.team_id + "/" + verified.user_id,
-        close: stop,
-      });
-    });
-    ws.addEventListener("close", () =>
-      fail(new ChannelError("Slack's socket closed")),
-    );
-    ws.addEventListener("message", (event) => {
-      let frame: unknown;
-      try {
-        frame = JSON.parse(String(event.data));
-      } catch {
-        return;
-      }
+  const account = verified.team_id + "/" + verified.user_id;
+  const teamId = verified.team_id;
+  return connectSocket({
+    url,
+    signal,
+    die,
+    closedMessage: "Slack's socket closed",
+    onOpen(ctx) {
+      ctx.ready(account);
+    },
+    onMessage(frame, ctx) {
       const read = slackInbound(frame);
-      if (read?.ack !== undefined && ws.readyState === WebSocket.OPEN)
-        ws.send(JSON.stringify(read.ack));
+      if (read?.ack !== undefined) ctx.sendIfOpen(read.ack);
       const team = (frame as { payload?: { team_id?: unknown } }).payload
         ?.team_id;
-      if (read?.message !== undefined && team === verified.team_id)
-        onFrame(frame);
-    });
+      if (read?.message !== undefined && team === teamId) onFrame(frame);
+    },
   });
 }

@@ -15,7 +15,7 @@ import type { InboundFile } from "./parse";
 import type { ChannelRecord } from "./store";
 import { platformBytes, platformFetch } from "./http";
 import { ChannelAuthError, ChannelError, discordInbound } from "./parse";
-import { pushSession } from "./socket";
+import { connectSocket, pushSession } from "./socket";
 import type { ChannelSession } from "./telegram";
 
 const API = "https://discord.com/api/v10";
@@ -160,84 +160,62 @@ async function connect(
   const url = (gateway as { url?: unknown }).url;
   if (typeof url !== "string")
     throw new ChannelError("Discord did not give a gateway");
-  const ws = new WebSocket(`${url}?v=10&encoding=json`);
-  let heartbeat: ReturnType<typeof setInterval> | undefined;
   let sequence: number | null = null;
-  // The channel's signal lives as long as the channel, and the loop retries on it: once this
-  // socket is done its listener is taken off, whichever way it ended.
-  const stop = (): void => {
-    signal.removeEventListener("abort", stop);
-    if (heartbeat !== undefined) clearInterval(heartbeat);
-    heartbeat = undefined;
-    if (
-      ws.readyState === WebSocket.OPEN ||
-      ws.readyState === WebSocket.CONNECTING
-    )
-      ws.close();
-  };
-  signal.addEventListener("abort", stop, { once: true });
-  let ready = false;
-  return new Promise((resolve, reject) => {
-    const fail = (error: Error) => {
-      stop();
-      if (ready) die(error);
-      else reject(error);
-    };
-    ws.addEventListener("error", () =>
-      fail(new ChannelError("Discord's gateway closed")),
-    );
-    ws.addEventListener("close", (event) => {
-      if (event.code === 4004) fail(new ChannelAuthError());
-      else fail(new ChannelError("Discord's gateway closed"));
-    });
-    ws.addEventListener("message", (event) => {
-      let frame: { op?: number; t?: string; s?: number | null; d?: unknown };
-      try {
-        frame = JSON.parse(String(event.data)) as typeof frame;
-      } catch {
-        return;
+  return connectSocket({
+    url: `${url}?v=10&encoding=json`,
+    signal,
+    die,
+    closedMessage: "Discord's gateway closed",
+    onClose(event, ctx) {
+      if (event.code === 4004) {
+        ctx.fail(new ChannelAuthError());
+        return true;
       }
+      return false;
+    },
+    onMessage(raw, ctx) {
+      const frame = raw as {
+        op?: number;
+        t?: string;
+        s?: number | null;
+        d?: unknown;
+      };
       if (typeof frame.s === "number") sequence = frame.s;
       if (frame.op === 10) {
         const interval = (frame.d as { heartbeat_interval?: unknown })
           ?.heartbeat_interval;
         if (typeof interval === "number") {
           // Greeted again, the heartbeat it asks for takes the last one's place.
-          if (heartbeat !== undefined) clearInterval(heartbeat);
-          heartbeat = setInterval(() => {
-            if (ws.readyState === WebSocket.OPEN)
-              ws.send(JSON.stringify({ op: 1, d: sequence }));
-          }, interval);
+          ctx.heartbeat(interval, () => ctx.send({ op: 1, d: sequence }));
         }
-        ws.send(
-          JSON.stringify({
-            op: 2,
-            d: {
-              token,
-              intents: INTENT,
-              properties: {
-                os: process.platform,
-                browser: "yuki",
-                device: "yuki",
-              },
+        ctx.send({
+          op: 2,
+          d: {
+            token,
+            intents: INTENT,
+            properties: {
+              os: process.platform,
+              browser: "yuki",
+              device: "yuki",
             },
-          }),
-        );
+          },
+        });
         return;
       }
       if (frame.op === 0 && frame.t === "READY") {
         const account = (frame.d as { user?: { id?: unknown } } | null)?.user
           ?.id;
-        if (typeof account !== "string")
-          return fail(new ChannelError("Discord could not verify the bot"));
-        ready = true;
-        resolve({ account, close: stop });
+        if (typeof account !== "string") {
+          ctx.fail(new ChannelError("Discord could not verify the bot"));
+          return;
+        }
+        ctx.ready(account);
         return;
       }
       if (frame.op === 0) onFrame(frame);
       // Invalid Session is transient: reconnect. A refused token is close code 4004.
       if (frame.op === 9)
-        fail(new ChannelError("Discord's session was invalidated"));
-    });
+        ctx.fail(new ChannelError("Discord's session was invalidated"));
+    },
   });
 }

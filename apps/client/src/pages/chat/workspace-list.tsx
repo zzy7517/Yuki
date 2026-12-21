@@ -5,7 +5,10 @@ import { Disclosure } from "../../ui";
 import { isFolder, treeOf, type TreeNode } from "./workspace-tree";
 import type { WorkspaceState, WorkspaceTab } from "./workspace-state";
 
-export type ListState = Pick<WorkspaceState, "expanded" | "offsets" | "toggle">;
+export type ListState = Pick<
+  WorkspaceState,
+  "expanded" | "offset" | "setOffset" | "toggle"
+>;
 
 export function WorkspaceList<T extends { path: string }>(props: {
   state: ListState;
@@ -15,7 +18,7 @@ export function WorkspaceList<T extends { path: string }>(props: {
   children?: JSX.Element;
 }) {
   const { state, tab } = props;
-  const y = state.offsets[tab];
+  const y = state.offset(tab);
   let timer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(timer));
   return (
@@ -27,7 +30,7 @@ export function WorkspaceList<T extends { path: string }>(props: {
           timer = setTimeout(() => node.scrollTo({ y, animated: false }), 0);
       }}
       onScroll={({ offset }) => {
-        state.offsets[tab] = offset.y;
+        state.setOffset(tab, offset.y);
       }}
     >
       <Branch

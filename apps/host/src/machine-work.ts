@@ -255,7 +255,8 @@ function there(
       const found = await ssh.probe(machineId, raw);
       return { path: found.root, repository: found.repository };
     },
-    projectAt: (path) => deps.projects.projectAtSpellings(machineId, path),
+    projectAt: (path) =>
+      Promise.resolve(deps.projects.remoteProjectAt(machineId, path)),
     addProject: async (input) => {
       const found = await ssh.probe(machineId, input.path);
       return deps.projects.addRemote({

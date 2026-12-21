@@ -39,6 +39,7 @@ import { createLayerInstallChat } from "./layerfs-chat";
 import { installTask } from "./tasks/layerfs";
 import { sendLayerPackage } from "./ssh/deploy";
 import {
+  createLayerGuard,
   prepareProjectWorkspace,
   layerGuide,
   layerPackageDir,
@@ -2862,6 +2863,7 @@ export function registerProduct(deps: ProductDeps): Product {
 
   // The client selects a machine, never a binary, a download origin or a path.
   const installing = new Set<string>();
+  const localLayerGuard = createLayerGuard();
   const layerDetailed = async (
     machineId: string,
     action: LayerAction | "guide",
@@ -2882,8 +2884,17 @@ export function registerProduct(deps: ProductDeps): Product {
       const inspect = async (): Promise<LayerGuide> => {
         if (!program)
           return action === "guide"
-            ? layerGuide(deps.worktreesDir, {})
-            : { status: await manageLayer(deps.worktreesDir, "status") };
+            ? layerGuide(deps.worktreesDir, {}, localLayerGuard)
+            : {
+                status: await manageLayer(
+                  deps.worktreesDir,
+                  "status",
+                  {},
+                  undefined,
+                  undefined,
+                  localLayerGuard,
+                ),
+              };
         if (
           action === "guide" &&
           program.hello.capabilities.includes("worktree.layerGuide")
@@ -2927,6 +2938,7 @@ export function registerProduct(deps: ProductDeps): Product {
           packages,
           undefined,
           layerPackageDir(deps.dataDir),
+          localLayerGuard,
         );
       const connected = () => ssh.program(machineId) === program;
       if (!connected()) return { status: "offline" };

@@ -786,6 +786,7 @@ function runTools(
           conversationId,
           agentId: who.agentId,
           data,
+          allowDuplicate: input.allow_duplicate === true,
         });
         return (
           proposalSaid({

@@ -163,7 +163,16 @@ export class RustAccelerationService {
     );
   }
 
-  #record(view: RustHostStatusView): RustHostStatusView {
+  #record(view: RustHostStatusView, forceBump = false): RustHostStatusView {
+    const prev = this.#cache.get(view.machineId);
+    const changed =
+      prev !== undefined &&
+      (prev.enabled !== view.enabled ||
+        prev.online !== view.online ||
+        prev.effectiveStatus !== view.effectiveStatus ||
+        prev.probe?.installed !== view.probe?.installed ||
+        prev.probe?.activeVersion !== view.probe?.activeVersion);
+    if (forceBump || changed) this.#bump(view.machineId);
     this.#cache.set(view.machineId, view);
     this.publish();
     return view;
@@ -259,11 +268,9 @@ export class RustAccelerationService {
         );
       }
       this.#settings.set(settingKey(machine.id), true);
-      this.#bump(machine.id);
-      return this.#record(this.#buildView(machine, true, current.probe));
+      return this.#record(this.#buildView(machine, true, current.probe), true);
     }
     this.#settings.set(settingKey(machine.id), false);
-    this.#bump(machine.id);
     const existing = this.#cache.get(machine.id);
     if (existing !== undefined) {
       return this.#record(
@@ -273,8 +280,10 @@ export class RustAccelerationService {
           existing.probe,
           existing.error,
         ),
+        true,
       );
     }
+    this.#bump(machine.id);
     return await this.status(machine.id);
   }
 
@@ -302,8 +311,7 @@ export class RustAccelerationService {
           180_000,
         );
       }
-      this.#bump(machine.id);
-      return this.#record(this.#buildView(machine, true, probe));
+      return this.#record(this.#buildView(machine, true, probe), true);
     } catch (error) {
       // Refresh status so UI reflects the preserved previous version if verification failed.
       await this.status(machine.id).catch(() => undefined);
@@ -335,8 +343,10 @@ export class RustAccelerationService {
           180_000,
         );
       }
-      if (result.changed) this.#bump(machine.id);
-      const host = this.#record(this.#buildView(machine, true, result.probe));
+      const host = this.#record(
+        this.#buildView(machine, true, result.probe),
+        result.changed,
+      );
       return { host, changed: result.changed };
     } catch (error) {
       await this.status(machine.id).catch(() => undefined);
@@ -368,8 +378,7 @@ export class RustAccelerationService {
           30_000,
         );
       }
-      this.#bump(machine.id);
-      return this.#record(this.#buildView(machine, true, probe));
+      return this.#record(this.#buildView(machine, true, probe), true);
     } catch (error) {
       mapError(error, "rust_rollback_failed");
     }
@@ -401,8 +410,7 @@ export class RustAccelerationService {
       }
       // Disabling on uninstall ensures restoring the stock toolchain and avoids stale enabled flags.
       this.#settings.set(settingKey(machine.id), false);
-      this.#bump(machine.id);
-      return this.#record(this.#buildView(machine, true, probe));
+      return this.#record(this.#buildView(machine, true, probe), true);
     } catch (error) {
       mapError(error, "rust_uninstall_failed");
     }

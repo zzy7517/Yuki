@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { LibraryRequest, LibraryReply } from "@yuki/client-contracts";
+import { LIBRARY_MIGRATIONS } from "../library-migrations";
 import { Store } from "../../../host/src/store";
 import { createWire } from "../../../host/src/pipe/wire-service";
 import { startMcp } from "../../../host/src/mcp";
@@ -30,17 +31,15 @@ export function machineLibrary(
           const sql =
             typeof __LIBRARY_SQL__ === "string"
               ? __LIBRARY_SQL__
-              : ["0025-mcp-catalog", "0026-skill-library", "0034-mcp-about"]
-                  .map((name) =>
-                    readFileSync(
-                      new URL(
-                        "../../../host/src/migrations/" + name + ".sql",
-                        import.meta.url,
-                      ),
-                      "utf8",
+              : LIBRARY_MIGRATIONS.map((name) =>
+                  readFileSync(
+                    new URL(
+                      "../../../host/src/migrations/" + name + ".sql",
+                      import.meta.url,
                     ),
-                  )
-                  .join("\n");
+                    "utf8",
+                  ),
+                ).join("\n");
           db.exec(sql);
           db.exec("PRAGMA user_version=1");
         }

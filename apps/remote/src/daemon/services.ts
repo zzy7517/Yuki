@@ -37,6 +37,7 @@ import {
   type Runtime,
 } from "@botiverse/oar";
 import {
+  createLayerGuard,
   depsRoot,
   type GitRunner,
   gitEnv,
@@ -206,6 +207,7 @@ const flag = (raw: unknown): boolean => raw === true;
 
 export async function makeServices(options: ServiceOptions): Promise<Services> {
   const { paths, login } = options;
+  const layerGuard = createLayerGuard();
   const warn =
     options.warn ?? ((message: string) => console.warn(`[remote] ${message}`));
   // The daemon's environment is what it starts everything with: the login shell's PATH and
@@ -429,6 +431,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
           return await layerGuide(
             paths.worktrees,
             parseLayerPackages(params.packages),
+            layerGuard,
           );
         if (method === "worktree.layerfs") {
           const action = params.action;
@@ -442,6 +445,9 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
             paths.worktrees,
             action,
             parseLayerPackages(params.packages),
+            undefined,
+            undefined,
+            layerGuard,
           );
         }
         if (method === "worktree.checkpoint") {

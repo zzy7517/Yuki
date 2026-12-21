@@ -2679,21 +2679,23 @@ export class Tasks {
       latest?.agent_id ?? executorOf(task) ?? task.createdBy.agentId;
     if (!agentId) return;
     const summary = latest?.text?.trim() ?? "";
-    const text = summary
-      ? `#${task.number} ${task.title}\n\n${summary}`
-      : `#${task.number} ${task.title}`;
-    const lastPosted = this.#deps.store.get<{ text: string }>(
-      `SELECT text FROM message
-        WHERE conversation_id = ?
-          AND json_extract(data, '$.event') = 'task_result'
-          AND json_extract(data, '$.taskId') = ?
-        ORDER BY seq DESC LIMIT 1`,
-      originId,
-      task.id,
-    );
-    if (lastPosted?.text === text) return;
     deliverCompletion(
-      { post: this.#deps.post, warn: this.#deps.warn },
+      {
+        post: this.#deps.post,
+        warn: this.#deps.warn,
+        alreadyDelivered: (conversationId, taskId, text) => {
+          const lastPosted = this.#deps.store.get<{ text: string }>(
+            `SELECT text FROM message
+              WHERE conversation_id = ?
+                AND json_extract(data, '$.event') = 'task_result'
+                AND json_extract(data, '$.taskId') = ?
+              ORDER BY seq DESC LIMIT 1`,
+            conversationId,
+            taskId,
+          );
+          return lastPosted?.text === text;
+        },
+      },
       task,
       agentId,
       summary,

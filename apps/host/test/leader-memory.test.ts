@@ -284,6 +284,35 @@ it("calls Cloud v2 with explicit scopes, flushes after synchronous writes, and o
   await expect(failed.read("project-a", "q", signal)).rejects.toThrow(
     "Memory service error",
   );
+
+  // Search results with mismatched scope/app/owner metadata are filtered out,
+  // and aborting the provider lifecycle signal cancels read() even when caller signal is active.
+  const scoped = cloudMemory("secret", "user", signal, async () =>
+    Response.json({
+      data: {
+        episodes: [
+          { app_id: "yuki", project_id: "project-a", episode: "keep me" },
+          { app_id: "yuki", project_id: "project-b", episode: "wrong project" },
+          { app_id: "other", project_id: "project-a", episode: "wrong app" },
+          {
+            app_id: "yuki",
+            project_id: "project-a",
+            user_id: "other-user",
+            episode: "wrong user",
+          },
+        ],
+      },
+    }),
+  );
+  expect(
+    await scoped.read("project-a", "q", new AbortController().signal),
+  ).toBe("keep me");
+  const stopped = new AbortController();
+  stopped.abort();
+  const closed = cloudMemory("secret", "user", stopped.signal, request);
+  await expect(
+    closed.read("project-a", "q", new AbortController().signal),
+  ).rejects.toThrow();
 });
 
 it("queues only references offline, rechecks on restart, and stops when disabled", async () => {

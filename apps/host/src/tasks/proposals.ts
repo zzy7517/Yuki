@@ -65,7 +65,7 @@ const USER: TaskActor = { kind: "user", agentId: null };
 
 /** What a proposal needs of the board and of the conversation. */
 interface ProposalDeps {
-  board: Pick<TaskBoard, "make">;
+  board: Pick<TaskBoard, "make" | "list" | "whereTheyWork">;
   drafts: Pick<TaskDrafts, "propose" | "confirmed" | "made">;
   /** Whether a proposal is made at once, read at each proposal (`boardSettings().createTasksDirectly`). */
   directly: () => boolean;
@@ -80,6 +80,8 @@ export interface Proposal {
   data: TaskDraftData;
   /** The reply row this proposal came out of, when it came out of one. */
   turnMessageId?: string | undefined;
+  /** Explicitly allow a duplicate open title in the same project and parent. */
+  allowDuplicate?: boolean | undefined;
 }
 
 /** What a proposal left behind: the row, and the task when one was made at once. */
@@ -108,6 +110,15 @@ export class TaskProposals {
    */
   write(proposal: Proposal): ProposalWritten {
     const { data, agentId, conversationId } = proposal;
+    // Enforce the duplicate-title invariant at the proposal seam so no caller can bypass it.
+    requireNoDuplicate({
+      board: this.#deps.board,
+      title: data.title,
+      parentId: data.parentId ?? null,
+      conversationId,
+      ...(data.projectId === undefined ? {} : { projectId: data.projectId }),
+      allowDuplicate: proposal.allowDuplicate,
+    });
     if (!this.direct)
       return {
         message: this.#deps.drafts.propose({

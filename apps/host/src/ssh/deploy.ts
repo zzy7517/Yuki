@@ -44,6 +44,7 @@ import {
   ErrorCode,
   REMOTE_ROOT_NAME,
 } from "@yuki/remote/protocol";
+import { LIBRARY_MIGRATIONS } from "@yuki/remote/library-migrations";
 import {
   RemoteNoDaemon,
   RemoteRefusal,
@@ -1119,9 +1120,8 @@ function stale(dist: string, root: string): boolean {
     "apps/host/src/git.ts",
     "apps/host/src/store.ts",
     "apps/host/src/wire.ts",
-    "apps/host/src/migrations/0025-mcp-catalog.sql",
-    "apps/host/src/migrations/0026-skill-library.sql",
-    "apps/host/src/migrations/0034-mcp-about.sql",
+    "apps/remote/library-migrations.json",
+    ...LIBRARY_MIGRATIONS.map((name) => `apps/host/src/migrations/${name}.sql`),
     "packages/client-wire-proto/src",
     "apps/remote/package.json",
     "patches",

@@ -48,7 +48,7 @@
  */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { byName } from "./scan";
+import { byName, SKIPPED_DIRS } from "./scan";
 import {
   existsSync,
   lstatSync,
@@ -356,7 +356,7 @@ export async function findInstallPoints(
     }
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
-      if (entry.name === "node_modules" || entry.name === ".git") continue;
+      if (entry.name === ".git" || SKIPPED_DIRS.has(entry.name)) continue;
       await look(
         directory === "" ? entry.name : join(directory, entry.name),
         depth + 1,

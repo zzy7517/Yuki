@@ -140,6 +140,16 @@ export function upgradeUnderWay(dataDir: string): UnderWay {
     : "no";
 }
 
+/** Whether `upgrade-status.json` currently records `id` as owned by `owner`. */
+export function isUpgradeOwnedBy(
+  dataDir: string,
+  id: string,
+  owner: UpgradeOwner,
+): boolean {
+  const onDisk = readStoredUpgradeStatus(dataDir);
+  return onDisk?.id === id && onDisk.owner === owner;
+}
+
 /**
  * One writer's side of the status: every change goes to the file at once, because the next
  * moment may be its last. What a program says (`log`, many lines in a second) is written at most
@@ -152,6 +162,7 @@ export class UpgradeStatusWriter {
   #status: StoredUpgradeStatus;
   #pending: string[] = [];
   #timer: ReturnType<typeof setTimeout> | undefined;
+  #yielded = false;
 
   constructor(
     dataDir: string,
@@ -180,10 +191,39 @@ export class UpgradeStatusWriter {
       owner: first.owner,
       pid: first.pid,
     };
-    this.#save();
+    writeUpgradeStatus(this.#dataDir, this.#status);
+  }
+
+  /** Whether another writer (the supervisor, or a newer upgrade) has taken over the status file. */
+  get yielded(): boolean {
+    return this.#yielded;
+  }
+
+  /**
+   * Re-read the file before writing so two processes (host and supervisor) cannot clobber one
+   * another during hand-off: once the supervisor writes its own ownership for this `id`, or a
+   * newer upgrade replaces it, this writer stops writing.
+   */
+  #canWrite(): boolean {
+    if (this.#yielded) return false;
+    const onDisk = readStatusFile(this.#dataDir);
+    if (typeof onDisk === "string") return true;
+    if (
+      onDisk.id !== this.#status.id ||
+      onDisk.owner !== this.#status.owner ||
+      onDisk.pid !== this.#status.pid
+    ) {
+      this.#yielded = true;
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+      this.#pending = [];
+      return false;
+    }
+    return true;
   }
 
   #save(): void {
+    if (!this.#canWrite()) return;
     writeUpgradeStatus(this.#dataDir, this.#status);
   }
 

@@ -1,7 +1,6 @@
-import { signal, Storage } from "nsh";
 import { groupSortModes } from "./group-sort";
 import type { GroupSortMode } from "./group-sort";
-import { readStored } from "../services/stored";
+import { createStoredSignal } from "../services/stored";
 
 /**
  * How the sidebar's groups are put in order, and the arrangement manual mode keeps.
@@ -14,33 +13,6 @@ const modeKey = "yuki.groups-sort.v1";
 
 const orderKey = "yuki.groups-order.v1";
 
-const mode = signal<GroupSortMode>("recent");
-
-const order = signal<readonly string[]>([]);
-
-let loaded = false;
-let modeChosen = false;
-let orderChosen = false;
-
-function load() {
-  if (loaded) return;
-  loaded = true;
-  void readStored(modeKey)
-    .then((raw) => {
-      // A choice made before storage answered is newer than what it held.
-      if (modeChosen) return;
-      const held = groupSortModes.find((candidate) => candidate === raw);
-      if (held) mode.set(held);
-    })
-    .catch(() => {});
-  void readStored(orderKey)
-    .then((raw) => {
-      if (orderChosen || !raw) return;
-      order.set(idsIn(raw));
-    })
-    .catch(() => {});
-}
-
 /** The ids of a stored arrangement, or none when what was stored is not one. */
 function idsIn(raw: string): string[] {
   try {
@@ -52,61 +24,42 @@ function idsIn(raw: string): string[] {
   }
 }
 
+const mode = createStoredSignal<GroupSortMode>({
+  key: modeKey,
+  initial: "recent",
+  parse: (raw) => groupSortModes.find((candidate) => candidate === raw),
+});
+
+const order = createStoredSignal<readonly string[]>({
+  key: orderKey,
+  initial: [],
+  parse: idsIn,
+});
+
 export function groupsSortMode(): GroupSortMode {
-  load();
-  return mode();
+  return mode.get();
 }
 
 export function setGroupsSortMode(next: GroupSortMode): void {
-  load();
-  modeChosen = true;
   mode.set(next);
-  void Storage.setItem(modeKey, next).catch(() => {});
 }
 
 /** The arrangement manual mode keeps, first first; empty until a row is dragged. */
 export function groupsOrder(): readonly string[] {
-  load();
-  return order();
+  return order.get();
 }
 
 export function setGroupsOrder(ids: readonly string[]): void {
-  load();
-  orderChosen = true;
   order.set([...ids]);
-  void Storage.setItem(orderKey, JSON.stringify(ids)).catch(() => {});
 }
 
 /** Folder order and folds are independent of the ordering of chats inside a folder. */
 function projectPreference(key: string) {
-  const ids = signal<readonly string[]>([]);
-  const ready = signal(false);
-  let requested = false;
-  function read() {
-    if (requested) return;
-    requested = true;
-    void readStored(key)
-      .then((raw) => {
-        if (!ready() && raw) ids.set(idsIn(raw));
-      })
-      .catch(() => {})
-      .finally(() => ready.set(true));
-  }
-  return {
-    get() {
-      read();
-      return ids();
-    },
-    loaded() {
-      read();
-      return ready();
-    },
-    set(next: readonly string[]) {
-      ready.set(true);
-      ids.set(next);
-      void Storage.setItem(key, JSON.stringify(next)).catch(() => {});
-    },
-  };
+  return createStoredSignal<readonly string[]>({
+    key,
+    initial: [],
+    parse: idsIn,
+  });
 }
 
 export const projectOrder = projectPreference("yuki.sidebar.project-order.v1");

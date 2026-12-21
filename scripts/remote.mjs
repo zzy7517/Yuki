@@ -155,6 +155,10 @@ process.on("exit", () => {
   for (const part of parts) rmSync(part, { force: true });
 });
 
+const libraryMigrations = JSON.parse(
+  readFileSync(join(app, "library-migrations.json"), "utf8"),
+);
+
 /** One file of the build: everything the entry reaches, in CommonJS, with the import.meta shims. */
 const bundle = (entry, out, bannerText, licenses) =>
   esbuild.build({
@@ -170,7 +174,7 @@ const bundle = (entry, out, bannerText, licenses) =>
     define: {
       ...defines(licenses),
       __LIBRARY_SQL__: JSON.stringify(
-        ["0025-mcp-catalog", "0026-skill-library", "0034-mcp-about"]
+        libraryMigrations
           .map((name) =>
             readFileSync(
               join(root, "apps/host/src/migrations", name + ".sql"),

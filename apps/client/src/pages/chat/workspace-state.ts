@@ -342,6 +342,10 @@ export function createWorkspaceState(
   const files = signal<string[] | undefined>(undefined);
   const partial = signal(false);
   const offsets = { files: 0, changes: 0 };
+  const offset = (kind: WorkspaceTab): number => offsets[kind];
+  const setOffset = (kind: WorkspaceTab, y: number): void => {
+    offsets[kind] = y;
+  };
   const changeFolders = signal(new Map<string, boolean>());
   const folders = signal(new Map<string, boolean>());
   const searching = signal(new Map<string, boolean>());
@@ -1256,7 +1260,8 @@ export function createWorkspaceState(
     activeStatus,
     openedTarget,
     review,
-    offsets,
+    offset,
+    setOffset,
     expanded,
     toggle,
     tab,

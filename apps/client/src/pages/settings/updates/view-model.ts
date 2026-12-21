@@ -6,8 +6,9 @@ import type {
   UpgradeStatusView,
 } from "@yuki/client-contracts";
 import { verifiedUpdate } from "../../../services/upgrade-watch";
+import { shortDateTime } from "../../../services/time-format";
 import { appInfo } from "nsh";
-import { formatLocale, uiText } from "../../../i18n";
+import { uiText } from "../../../i18n";
 
 /*
  * What Settings › Update and the update screen are shown, decided apart from how it is drawn:
@@ -57,15 +58,7 @@ export const shortCommit = (commit: string | null | undefined): string =>
 
 /** When a commit was made: the day and the time, in the page's language. */
 export function commitTime(iso: string | null): string {
-  if (iso === null) return "";
-  const at = new Date(iso);
-  if (Number.isNaN(at.getTime())) return "";
-  return at.toLocaleString(formatLocale(), {
-    month: "numeric",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
+  return shortDateTime(iso);
 }
 
 /** Where the checkout stands, for the section's line and the summary beside "Update". */

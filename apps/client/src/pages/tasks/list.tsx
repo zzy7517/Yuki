@@ -133,24 +133,10 @@ export function PhoneTaskList(props: {
               <Each of={entries()} key={(entry) => entry.id}>
                 {(entry) => {
                   const owner = () => ownerLine(entry(), host.agent);
-                  const state = () => {
-                    const task = entry();
-                    if (task.status === "in_review")
-                      return uiText("forYouToCheck2");
-                    if (task.status === "blocked")
-                      return uiText("taskNeedsDecision");
-                    if (task.subtasks?.total)
-                      return uiText("parentTaskProgress", task.subtasks);
-                    const wait = task.waitingOn?.[0];
-                    if (wait) {
-                      return uiText("waitsForTask", {
-                        title: wait.title || `#${wait.number}`,
-                      });
-                    }
-                    if (task.status === "in_progress")
-                      return runLine(task, host);
-                    return statusName(task.status);
-                  };
+                  const state = () =>
+                    taskRowStateText(entry(), host, {
+                      includeParentProgress: true,
+                    });
                   /** Only the state is toned, after the muted number and owner; a blocked row is muted ink throughout. */
                   const stateTone = () => {
                     const task = entry();
@@ -361,6 +347,29 @@ function PhoneRowEnd(props: { task: BoardTaskView; time: string }) {
   );
 }
 
+/** Shared status-line formatter for task list rows so waitingOn fallback stays consistent. */
+function taskRowStateText(
+  task: BoardTaskView,
+  host: ReturnType<typeof useHost>,
+  options: { includeParentProgress?: boolean; doneStep?: boolean } = {},
+): string {
+  if (task.status === "in_review") return uiText("forYouToCheck2");
+  if (task.status === "blocked") return uiText("taskNeedsDecision");
+  if (options.includeParentProgress && task.subtasks?.total)
+    return uiText("parentTaskProgress", task.subtasks);
+  if (options.doneStep && task.status === "done") {
+    const step = stepOf(task, host.tasks());
+    return step ? uiText("step", { value1: step }) : statusName("done");
+  }
+  const wait = task.waitingOn?.[0];
+  if (wait)
+    return uiText("waitsForTask", {
+      title: wait.title || `#${wait.number}`,
+    });
+  if (task.status === "in_progress") return runLine(task, host);
+  return statusName(task.status);
+}
+
 /** The narrow list beside an open task on tablet: one flat row per task. */
 export function TabletTaskList(props: {
   tasks: BoardTaskView[];
@@ -376,21 +385,7 @@ export function TabletTaskList(props: {
         `#${task.number}`,
         uiText("parentTaskProgress", task.subtasks),
       ].join(" · ");
-    const state = () => {
-      if (task.status === "in_review") return uiText("forYouToCheck2");
-      if (task.status === "blocked") return uiText("taskNeedsDecision");
-      if (task.status === "in_progress") return runLine(task, host);
-      if (task.status === "done") {
-        const step = stepOf(task, host.tasks());
-        return step ? uiText("step", { value1: step }) : statusName("done");
-      }
-      const wait = task.waitingOn?.[0];
-      if (wait)
-        return uiText("waitsForTask", {
-          title: wait.title || `#${wait.number}`,
-        });
-      return statusName(task.status);
-    };
+    const state = () => taskRowStateText(task, host, { doneStep: true });
     return [`#${task.number}`, owner, state()].filter(Boolean).join(" · ");
   };
   const tone = (task: BoardTaskView) =>

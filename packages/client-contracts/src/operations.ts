@@ -23,8 +23,8 @@ import type { CollaborationArgs, CollaborationResults } from "./collaboration";
 import type { McpArgs, McpResults } from "./mcp";
 import type { InboxResponse, InboxResults } from "./inbox";
 import type {
+  AgentArgs,
   AgentResults,
-  RuntimeAdminArgs,
   ConversationArgs,
   ConversationResults,
   ProjectArgs,
@@ -627,59 +627,7 @@ export interface LibraryReply {
   result?: unknown;
 }
 
-/**
- * What an agent call reads. An agent runs on one machine for good (`machine_fixed`): its
- * directory, its chats and its sessions are there. `runtime` and `model` together name a model
- * the machine offers; `machineId` is the machine it runs on, absent being this host's.
- */
-export interface AgentArgs {
-  library: LibraryRequest;
-  resolveRuntime: {
-    runtime: string;
-    machineId?: string | null;
-    model?: string | null;
-    thinkingLevel?: string | null;
-  };
-  setDefault: { agentId: string | null };
-  runtimeAccount: { runtime: string; machineId?: string };
-  runtimeAdmin: RuntimeAdminArgs;
-  /** `name` is required by the host, which refuses a blank one (`name_required`). */
-  create: {
-    name?: string;
-    instructions?: string;
-    persona?: string;
-    runtime?: string;
-    model?: string | null;
-    thinkingLevel?: string | null;
-    machineId?: string | null;
-    plugins?: string[];
-  };
-  /** Absent fields keep their value; null clears a model or a thinking level. */
-  update: {
-    agentId: string;
-    name?: string;
-    instructions?: string;
-    persona?: string;
-    runtime?: string;
-    model?: string | null;
-    thinkingLevel?: string | null;
-    plugins?: string[];
-    /** The face it wears from now on; the ones it wore stay in the list. */
-    avatarSeed?: string;
-  };
-  delete: { agentId: string };
-  /**
-   * What the machine runs. `fresh` asks again instead of reading what it kept.
-   * `runtime` asks only that one, so its models can arrive while another is still
-   * listing. `ids` names what can be drawn and asks nothing.
-   */
-  runtimes: {
-    machineId?: string | null;
-    fresh?: boolean;
-    runtime?: string;
-    ids?: boolean;
-  };
-}
+export type { AgentArgs };
 
 /* ------------------------------------------------------------------ sessions */
 

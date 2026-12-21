@@ -1,6 +1,6 @@
 import type { AttachmentView } from "@yuki/client-contracts";
 import type { useHost } from "./host";
-import { authedGet } from "./authed-fetch";
+import { AUTHED_GET_TIMEOUTS, authedGet } from "./authed-fetch";
 import { attachmentPicturePath } from "@yuki/client-contracts";
 import { Clipboard, context, signal } from "nsh";
 import { startProgress } from "../components/progress-notification";
@@ -67,7 +67,10 @@ export function createAttachmentFiles(host: ReturnType<typeof useHost>) {
     if (!address || busy()) return;
     busy.set(file.id);
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 120_000);
+    const timeout = setTimeout(
+      () => controller.abort(),
+      AUTHED_GET_TIMEOUTS.attachment,
+    );
     const progress = startProgress({
       id: `attachment-${file.id}`,
       icon: "download",

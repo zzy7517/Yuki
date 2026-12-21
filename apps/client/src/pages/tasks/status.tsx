@@ -79,14 +79,28 @@ export function statusHint(status: BoardTaskStatus, waiting = 0) {
   return uiText(statusHints[status]);
 }
 
+/** Single authoritative tone table per BoardTaskStatus: text/glyph tone and progress bar tone. */
+const statusAppearance = {
+  backlog: { tone: "faint", progress: "strong" },
+  todo: { tone: "ink", progress: "strong" },
+  in_progress: { tone: "blue", progress: "blue" },
+  in_review: { tone: "warning", progress: "warning" },
+  blocked: { tone: "red", progress: "red" },
+  done: { tone: "green", progress: "green" },
+  cancelled: { tone: "muted", progress: "strong" },
+} as const satisfies Record<
+  BoardTaskStatus,
+  { tone: string; progress: string }
+>;
+
 export const tones = {
-  backlog: "faint",
-  todo: "ink",
-  in_progress: "blue",
-  in_review: "warning",
-  blocked: "red",
-  done: "green",
-  cancelled: "muted",
+  backlog: statusAppearance.backlog.tone,
+  todo: statusAppearance.todo.tone,
+  in_progress: statusAppearance.in_progress.tone,
+  in_review: statusAppearance.in_review.tone,
+  blocked: statusAppearance.blocked.tone,
+  done: statusAppearance.done.tone,
+  cancelled: statusAppearance.cancelled.tone,
 } as const;
 
 const statusShapes: Record<BoardTaskStatus, string> = {
@@ -244,16 +258,6 @@ export function subtasksOf(tasks: BoardTaskView[], parent: BoardTaskView) {
     .sort((a, b) => a.number - b.number);
 }
 
-const segmentTones = {
-  backlog: "border",
-  todo: "border",
-  in_progress: "blue",
-  in_review: "warning",
-  blocked: "red",
-  done: "green",
-  cancelled: "border",
-} as const;
-
 export function SubtaskSegments(props: {
   subtasks: BoardTaskView[];
   width?: number;
@@ -268,7 +272,7 @@ export function SubtaskSegments(props: {
             style={{
               width: props.width ?? space[4],
               height: space[4],
-              backgroundColor: c()[segmentTones[task().status]],
+              backgroundColor: progressColor(task().status, c()),
             }}
           />
         )}
@@ -346,14 +350,12 @@ export function planNowThen(
     .join(" · ");
 }
 
-/** A subtask's segment in its parent's progress bar: what is not started yet stays grey. */
+/** A subtask's segment in its parent's progress bar: what is not started yet stays neutral. */
 export function progressColor(
   status: BoardTaskStatus,
   c: ReturnType<ReturnType<typeof colors>>,
 ) {
-  return status === "todo" || status === "backlog" || status === "cancelled"
-    ? c.strong
-    : c[tones[status]];
+  return c[statusAppearance[status].progress];
 }
 
 /**

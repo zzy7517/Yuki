@@ -5,7 +5,7 @@ import type { HostAddress } from "./host";
 import { attachmentPicturePath, isPictureType } from "@yuki/client-contracts";
 import { fileSize } from "@yuki/client-contracts/composer-draft";
 import { platform, signal } from "nsh";
-import { authedGet } from "./authed-fetch";
+import { AUTHED_GET_TIMEOUTS, authedGet } from "./authed-fetch";
 import { useHost } from "./host";
 
 /** A Markdown image whose `src` is a host attachment (`/attachments/<id>`). */
@@ -88,7 +88,7 @@ function load(address: HostAddress, id: string) {
   if (entry.request) return;
   const path = attachmentPicturePath(id);
   const request = authedGet(address, path, {
-    signal: AbortSignal.timeout(60_000),
+    signal: AbortSignal.timeout(AUTHED_GET_TIMEOUTS.picture),
   }).then(async (response) => {
     if (!response.ok) throw new Error(`${path}: ${response.status}`);
     const type = response.headers.get("content-type")?.split(";")[0];

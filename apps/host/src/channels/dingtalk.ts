@@ -11,7 +11,7 @@ import { dingtalkTitle } from "./render";
 import type { ChannelRecord } from "./store";
 import { platformBytes, platformFetch } from "./http";
 import { ChannelError, dingtalkInbound } from "./parse";
-import { pushSession } from "./socket";
+import { connectSocket, pushSession } from "./socket";
 import type { ChannelSession } from "./telegram";
 
 const OPEN = "https://api.dingtalk.com/v1.0/gateway/connections/open";
@@ -170,46 +170,19 @@ async function connect(
   const ticket = (opened as { ticket?: unknown }).ticket;
   if (typeof endpoint !== "string" || typeof ticket !== "string")
     throw new ChannelError("DingTalk did not give a stream");
-  const ws = new WebSocket(`${endpoint}?ticket=${encodeURIComponent(ticket)}`);
-  // The channel's signal lives as long as the channel, and the loop retries on it: once this
-  // socket is done its listener is taken off, whichever way it ended.
-  const stop = (): void => {
-    signal.removeEventListener("abort", stop);
-    if (
-      ws.readyState === WebSocket.OPEN ||
-      ws.readyState === WebSocket.CONNECTING
-    )
-      ws.close();
-  };
-  signal.addEventListener("abort", stop, { once: true });
-  let ready = false;
-  return new Promise((resolve, reject) => {
-    const fail = (error: Error) => {
-      stop();
-      if (ready) die(error);
-      else reject(error);
-    };
-    ws.addEventListener("error", () =>
-      fail(new ChannelError("DingTalk's stream closed")),
-    );
-    ws.addEventListener("open", () => {
-      ready = true;
-      resolve({ account: channel.appKey!, close: stop });
-    });
-    ws.addEventListener("close", () =>
-      fail(new ChannelError("DingTalk's stream closed")),
-    );
-    ws.addEventListener("message", (event) => {
-      let frame: unknown;
-      try {
-        frame = JSON.parse(String(event.data));
-      } catch {
-        return;
-      }
+  const account = channel.appKey;
+  return connectSocket({
+    url: `${endpoint}?ticket=${encodeURIComponent(ticket)}`,
+    signal,
+    die,
+    closedMessage: "DingTalk's stream closed",
+    onOpen(ctx) {
+      ctx.ready(account);
+    },
+    onMessage(frame, ctx) {
       const read = dingtalkInbound(frame);
-      if (read !== undefined && ws.readyState === WebSocket.OPEN)
-        ws.send(JSON.stringify(read.ack));
+      if (read !== undefined) ctx.sendIfOpen(read.ack);
       if (read?.message !== undefined) onFrame(frame);
-    });
+    },
   });
 }

@@ -1,6 +1,5 @@
-import { signal, Storage } from "nsh";
 import type { GroupSectionName } from "./group-sections";
-import { readStored } from "../services/stored";
+import { createStoredSignal } from "../services/stored";
 
 /**
  * Which of the sidebar's headings are folded, kept on this device like the sort is
@@ -14,11 +13,6 @@ import { readStored } from "../services/stored";
 const key = "yuki.groups-folded.v1";
 
 const names: readonly GroupSectionName[] = ["working", "archived"];
-
-const folded = signal<Readonly<Record<string, boolean>>>({});
-
-let loaded = false;
-let chosen = false;
 
 /** The sections a stored choice names, or none when what was stored is not one. */
 function entriesIn(raw: string): Record<string, boolean> {
@@ -36,30 +30,19 @@ function entriesIn(raw: string): Record<string, boolean> {
   }
 }
 
-function load() {
-  if (loaded) return;
-  loaded = true;
-  void readStored(key)
-    .then((raw) => {
-      // A choice made before storage answered is newer than what it held.
-      if (chosen || !raw) return;
-      folded.set(entriesIn(raw));
-    })
-    .catch(() => {});
-}
+const folded = createStoredSignal<Readonly<Record<string, boolean>>>({
+  key,
+  initial: {},
+  parse: entriesIn,
+});
 
 export function sectionFolded(section: GroupSectionName): boolean {
-  load();
-  return folded()[section] ?? section === "archived";
+  return folded.get()[section] ?? section === "archived";
 }
 
 export function setSectionFolded(
   section: GroupSectionName,
   value: boolean,
 ): void {
-  load();
-  chosen = true;
-  const next = { ...folded(), [section]: value };
-  folded.set(next);
-  void Storage.setItem(key, JSON.stringify(next)).catch(() => {});
+  folded.set({ ...folded.get(), [section]: value });
 }

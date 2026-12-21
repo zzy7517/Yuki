@@ -1178,6 +1178,7 @@ export function conversationTools(
           conversationId: conversation().id,
           agentId: who.agentId,
           data,
+          allowDuplicate: input.allow_duplicate === true,
           ...(deps.turnOf === undefined
             ? {}
             : {

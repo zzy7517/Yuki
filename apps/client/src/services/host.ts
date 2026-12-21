@@ -39,7 +39,7 @@ import { reflow } from "../components/motion";
 import { createChatCache } from "./chat-cache";
 import { completed } from "./completed";
 import { rowId, rowsMoved } from "./rows-moved";
-import { formatLocale, uiText } from "../i18n";
+import { uiText } from "../i18n";
 import { machineOfAgent } from "./agent-machine";
 import { machineRefusal, type RefusalNames } from "./machine-refusal";
 import {
@@ -834,23 +834,4 @@ export function followSession(session: () => string | undefined) {
   });
 }
 
-export function clock(at: number) {
-  return new Date(at).toLocaleTimeString(formatLocale(), {
-    hour: "numeric",
-    minute: "2-digit",
-  });
-}
-
-export function relativeTime(at: number) {
-  const locale = formatLocale();
-  const minutes = Math.floor(Math.abs(Date.now() - at) / 60_000);
-  const chinese = locale === "zh-CN";
-  if (minutes < 1) return chinese ? "刚刚" : "now";
-  if (minutes < 60) return `${minutes}${chinese ? " 分钟" : "m"}`;
-  if (minutes < 1440)
-    return `${Math.floor(minutes / 60)}${chinese ? " 小时" : "h"}`;
-  return new Date(at).toLocaleDateString(locale, {
-    month: "short",
-    day: "numeric",
-  });
-}
+export { clock, relativeTime } from "./time-format";

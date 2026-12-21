@@ -170,11 +170,28 @@ const LOG_LINES = 200;
 function statusOf(dataDir) {
   let status = readStatus(dataDir);
   let log = status?.log ?? [];
+  let claimed = false;
+  const syncAndCanWrite = () => {
+    const onDisk = readStatus(dataDir);
+    if (onDisk === undefined) return true;
+    if (status?.id !== undefined && onDisk.id !== status.id) return false;
+    if (!claimed) {
+      // Pick up any final lines the host flushed between opening the handle and hand-off.
+      if (onDisk.id === status?.id && Array.isArray(onDisk.log)) {
+        status = onDisk;
+        log = onDisk.log;
+      }
+      claimed = true;
+      return true;
+    }
+    return onDisk.owner === "supervisor" && onDisk.pid === process.pid;
+  };
   return {
     get id() {
       return status?.id;
     },
     phase(phase) {
+      if (!syncAndCanWrite()) return;
       status = {
         ...status,
         state: "running",
@@ -188,11 +205,13 @@ function statusOf(dataDir) {
       writeStatus(dataDir, status);
     },
     log(line) {
+      if (!syncAndCanWrite()) return;
       log = [...log, line.slice(0, 400)].slice(-LOG_LINES);
-      status = { ...status, log };
+      status = { ...status, owner: "supervisor", pid: process.pid, log };
       writeStatus(dataDir, status);
     },
     finish(state, error) {
+      if (!syncAndCanWrite()) return;
       status = {
         ...status,
         state,

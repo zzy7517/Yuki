@@ -17,6 +17,17 @@
 const NOT_FOR_GIT =
   /^(?:GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_COMMON_DIR|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_NAMESPACE|GIT_PREFIX|LANGUAGE|LANG|LC_.*)$/;
 
+/** Non-interactive git overrides shared by worktree and host git commands. */
+export const NON_INTERACTIVE_GIT_ENV = {
+  LC_ALL: "C",
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_ASKPASS: "",
+  SSH_ASKPASS: "",
+  SSH_ASKPASS_REQUIRE: "never",
+  GCM_INTERACTIVE: "never",
+  GIT_OPTIONAL_LOCKS: "0",
+} as const;
+
 /**
  * The environment git is run in, made of `of` (a process's): without the above, its words in
  * English (`C`, which every machine has) so what it says can be read, and no prompt of any kind:
@@ -28,12 +39,6 @@ export function gitEnv(of: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     if (!NOT_FOR_GIT.test(name)) env[name] = value;
   return {
     ...env,
-    LC_ALL: "C",
-    GIT_TERMINAL_PROMPT: "0",
-    GIT_ASKPASS: "",
-    SSH_ASKPASS: "",
-    SSH_ASKPASS_REQUIRE: "never",
-    GCM_INTERACTIVE: "never",
-    GIT_OPTIONAL_LOCKS: "0",
+    ...NON_INTERACTIVE_GIT_ENV,
   };
 }

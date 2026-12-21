@@ -1,6 +1,18 @@
 import type { HostAddress } from "./host";
 
 /**
+ * Named timeout budgets for authenticated host GETs, by payload class:
+ * - `probe`: short health/upgrade-status poll (must fail fast during restarts)
+ * - `picture`: inline image fetch for chat previews
+ * - `attachment`: full binary file download saved to disk
+ */
+export const AUTHED_GET_TIMEOUTS = {
+  probe: 3_500,
+  picture: 60_000,
+  attachment: 120_000,
+} as const;
+
+/**
  * A GET on the host with the host's own credentials: the session cookie same-origin, the token in
  * the Authorization header. A redirect must not carry a credential away from the host, so one is
  * an error. How long the call may take is the caller's to say, in `signal`.

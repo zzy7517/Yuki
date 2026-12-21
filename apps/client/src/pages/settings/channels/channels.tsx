@@ -27,6 +27,7 @@ import { space, weight } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { problemDetail } from "../../../services/problem-text";
 import { follow, useHost } from "../../../services/host";
+import { localizedDateTime } from "../../../services/time-format";
 import {
   ConfirmDialog,
   dialogWidth,
@@ -250,7 +251,7 @@ function ChannelRow(props: {
   const needsRepair = () =>
     props.item.agentId &&
     (!agent() || props.item.chats?.some((chat) => chat.unavailable));
-  const time = (stamp: number) => new Date(stamp).toLocaleString();
+  const time = (stamp: number) => localizedDateTime(stamp);
   return (
     <View style={{ padding: space[16], gap: space[8] }}>
       <View style={row}>

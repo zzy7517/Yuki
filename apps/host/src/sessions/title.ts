@@ -37,7 +37,12 @@ export function sessionTitle(
     const thread = object(data.thread);
     if (thread?.id !== sessionId) return;
     title = thread.name;
-  } else if (type === "session_info_update" && data.sessionId === sessionId) {
+  } else if (
+    runtime !== "claude" &&
+    runtime !== "codex" &&
+    type === "session_info_update" &&
+    data.sessionId === sessionId
+  ) {
     const update = object(data.update);
     if (update?.sessionUpdate !== "session_info_update") return;
     title = update.title;

@@ -6,6 +6,104 @@
 import { ChannelError, type Inbound } from "./parse";
 import type { ChannelSession } from "./telegram";
 
+export interface SocketContext {
+  send(payload: unknown): void;
+  sendIfOpen(payload: unknown): void;
+  ready(account: string): void;
+  fail(error: Error): void;
+  /** Start or replace the periodic heartbeat on this socket; cleared when the socket stops. */
+  heartbeat(intervalMs: number, tick: () => void): void;
+  close(): void;
+}
+
+/**
+ * Shared WebSocket lifecycle for pushing channels (Discord, Slack, DingTalk): opens the socket,
+ * binds abort cleanup, manages an optional heartbeat timer, parses JSON frames, and routes errors
+ * to either the initial connect promise or `die` once ready.
+ */
+export function connectSocket(options: {
+  url: string;
+  signal: AbortSignal;
+  die: (error: Error) => void;
+  closedMessage: string;
+  onOpen?: (ctx: SocketContext) => void;
+  onMessage: (frame: unknown, ctx: SocketContext) => void;
+  /** Return true when a close event was handled with a custom failure (e.g. auth error). */
+  onClose?: (event: CloseEvent, ctx: SocketContext) => boolean | void;
+}): Promise<{ account: string; close(): void }> {
+  const { url, signal, die, closedMessage } = options;
+  const ws = new WebSocket(url);
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let isReady = false;
+  let settled = false;
+
+  // The channel's signal lives as long as the channel, and the loop retries on it: once this
+  // socket is done its listener is taken off, whichever way it ended.
+  const stop = (): void => {
+    signal.removeEventListener("abort", stop);
+    if (timer !== undefined) clearInterval(timer);
+    timer = undefined;
+    if (
+      ws.readyState === WebSocket.OPEN ||
+      ws.readyState === WebSocket.CONNECTING
+    )
+      ws.close();
+  };
+  signal.addEventListener("abort", stop, { once: true });
+
+  return new Promise((resolve, reject) => {
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      stop();
+      if (isReady) die(error);
+      else reject(error);
+    };
+    const ctx: SocketContext = {
+      send(payload) {
+        ws.send(JSON.stringify(payload));
+      },
+      sendIfOpen(payload) {
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
+      },
+      ready(account) {
+        if (settled || isReady) return;
+        isReady = true;
+        resolve({ account, close: stop });
+      },
+      fail,
+      heartbeat(intervalMs, tick) {
+        if (timer !== undefined) clearInterval(timer);
+        timer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) tick();
+        }, intervalMs);
+      },
+      close: stop,
+    };
+
+    if (signal.aborted) {
+      fail(new DOMException("aborted", "AbortError"));
+      return;
+    }
+
+    ws.addEventListener("error", () => fail(new ChannelError(closedMessage)));
+    ws.addEventListener("open", () => options.onOpen?.(ctx));
+    ws.addEventListener("close", (event) => {
+      if (options.onClose?.(event, ctx) === true) return;
+      fail(new ChannelError(closedMessage));
+    });
+    ws.addEventListener("message", (event) => {
+      let frame: unknown;
+      try {
+        frame = JSON.parse(String(event.data));
+      } catch {
+        return;
+      }
+      options.onMessage(frame, ctx);
+    });
+  });
+}
+
 export function pushSession(
   connect: (
     onFrame: (frame: unknown) => void,

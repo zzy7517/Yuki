@@ -1,7 +1,7 @@
-import { context, locale, localeSettings, signal, Storage } from "nsh";
+import { context, locale, localeSettings, signal } from "nsh";
 import { setLocale } from "nsh/i18n";
 import { clientMessages } from "./messages";
-import { readStored } from "../services/stored";
+import { createStoredSignal } from "../services/stored";
 
 export const languageChoices = ["system", "zh", "en"] as const;
 type LanguagePreference = (typeof languageChoices)[number];
@@ -146,26 +146,24 @@ export const LanguageSettings = context<
 >(undefined);
 
 export function createLanguagePreference() {
-  let changed = false;
-
   function apply(value: LanguagePreference) {
     preference.set(value);
     setLocale(value === "system" ? null : value);
   }
 
-  void readStored(languageKey)
-    .then((saved) => {
-      if (!changed && (saved === "en" || saved === "zh")) apply(saved);
-    })
-    .catch(() => {});
+  const stored = createStoredSignal<LanguagePreference>({
+    key: languageKey,
+    initial: preference(),
+    eager: true,
+    parse: (saved) => (saved === "en" || saved === "zh" ? saved : undefined),
+    onApply: apply,
+  });
 
   return {
     preference,
     language: selectedLanguage,
     set(value: LanguagePreference) {
-      changed = true;
-      apply(value);
-      void Storage.setItem(languageKey, value).catch(() => {});
+      stored.set(value);
     },
   };
 }

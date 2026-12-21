@@ -51,12 +51,16 @@ export const MAX_DEPTH = 3;
 /** The most repositories a scan names (orca's `DEFAULT_MAX_REPOS`). */
 export const MAX_REPOSITORIES = 100;
 
-/** Never looked into: what a project holds without being one (orca's `SKIPPED_DIRS`). */
-const HELD = new Set([
+/** Never looked into: build output, caches, and vendored/package stores that hold no projects. */
+export const SKIPPED_DIRS: ReadonlySet<string> = new Set([
   "node_modules",
   ".next",
   "dist",
   "build",
+  "target",
+  "venv",
+  ".venv",
+  "coverage",
   ".cache",
   "vendor",
   "__pycache__",
@@ -72,7 +76,7 @@ const METADATA = new Set([".git", ".svn", ".hg", ".jj", ".sl", ".repo", "CVS"]);
  * asked of it is (`depth`: its parent's), and the machine's system.
  */
 const passedOver = (name: string, depth: number, os: string): boolean =>
-  HELD.has(name) ||
+  SKIPPED_DIRS.has(name) ||
   METADATA.has(name) ||
   // The macOS `Library` is millions of entries of nobody's code, as the search knows it too.
   (name === "Library" && os === "darwin") ||

@@ -16,6 +16,7 @@ import {
   STEPS,
   stepOf,
 } from "../pages/settings/updates/view-model";
+import { elapsedMinutesSeconds } from "../services/time-format";
 import { verifiedUpdate } from "../services/upgrade-watch";
 import { hasWorkspaceDrafts } from "../pages/chat/workspace-state";
 import { Modal } from "../ui";
@@ -38,9 +39,7 @@ const tickMs = 1_000;
 
 /** `m:ss` since `from`. */
 function elapsed(from: number, now: number): string {
-  const seconds = Math.max(0, Math.floor((now - from) / 1000));
-  const rest = seconds % 60;
-  return `${Math.floor(seconds / 60)}:${rest < 10 ? "0" : ""}${rest}`;
+  return elapsedMinutesSeconds(from, now);
 }
 
 /** The phases the host itself does: until the hand-off, an update can be cancelled. */

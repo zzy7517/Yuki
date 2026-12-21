@@ -59,9 +59,12 @@ export function CenterAddMenu(props: {
   let generation = 0;
   async function refreshAddMenu() {
     const request = ++generation;
-    backgroundSessions.set([]);
     const target = props.target();
-    listedScope.set(target ? targetKey(target) : "");
+    const nextScope = target ? targetKey(target) : "";
+    if (nextScope !== listedScope()) {
+      backgroundSessions.set([]);
+      listedScope.set(nextScope);
+    }
     if (
       target?.taskId &&
       canTempSession() &&
@@ -71,8 +74,11 @@ export function CenterAddMenu(props: {
         const listed = await host.call("taskWorkspace", "sessionList", target);
         if (request !== generation) return;
         backgroundSessions.set(listed.sessions);
-      } catch {
+      } catch (error) {
         if (request !== generation) return;
+        // Read failure is unknown, never "empty": keep the previous list and surface the error.
+        logProblem(error);
+        banner.set(workspaceProblem(error));
       }
     }
   }

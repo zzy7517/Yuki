@@ -60,6 +60,33 @@ describe("native session titles", () => {
     expect(
       read({ sessionUpdate: "tool_call", title: "Write file" }),
     ).toBeUndefined();
+    // Claude and Codex use their own native title frames, never ACP session_info_update.
+    expect(
+      sessionTitle(
+        "claude",
+        "root",
+        frame("session_info_update", {
+          sessionId: "root",
+          update: {
+            sessionUpdate: "session_info_update",
+            title: "Should ignore",
+          },
+        }),
+      ),
+    ).toBeUndefined();
+    expect(
+      sessionTitle(
+        "codex",
+        "root",
+        frame("session_info_update", {
+          sessionId: "root",
+          update: {
+            sessionUpdate: "session_info_update",
+            title: "Should ignore",
+          },
+        }),
+      ),
+    ).toBeUndefined();
   });
 
   it("preserves punctuation and bounds a single line by code points", () => {

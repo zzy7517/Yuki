@@ -145,11 +145,18 @@ describe("the directories a project installs in", () => {
     ]);
   });
 
-  it("does not look into an install's own tree", async () => {
+  it("does not look into an install's own tree or vendored/build directories", async () => {
     const at = somewhere("skip");
-    const inside = join(at, "node_modules", "someone");
-    mkdirSync(inside, { recursive: true });
-    writeFileSync(join(inside, "package-lock.json"), "{}\n");
+    for (const dir of [
+      join(at, "node_modules", "someone"),
+      join(at, "vendor", "pkg"),
+      join(at, "dist", "bundle"),
+      join(at, "build", "out"),
+      join(at, ".venv", "lib"),
+    ]) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "package-lock.json"), "{}\n");
+    }
     expect(await findInstallPoints(at)).toEqual([]);
   });
 

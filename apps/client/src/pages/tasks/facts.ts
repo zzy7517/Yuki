@@ -2,6 +2,7 @@ import { executorOf, isExecutingRunStatus } from "@yuki/client-contracts";
 import type { BoardTaskView } from "@yuki/client-contracts";
 import { uiText } from "../../i18n";
 import type { createHost } from "../../services/host";
+import { shortMonthDay } from "../../services/time-format";
 import { runStateText } from "./run-state";
 
 /**
@@ -39,8 +40,7 @@ export function taskTime(task: BoardTaskView) {
 }
 
 export function taskDay(at: number) {
-  const date = new Date(at);
-  return `${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  return shortMonthDay(at);
 }
 
 /**

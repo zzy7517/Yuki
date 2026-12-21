@@ -19,6 +19,29 @@ export function objectValue(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const CLOUD_TIMEOUT_MS = 120_000;
+
+/** Validate an EverOS episode's ownership metadata when present. */
+function isOwnedEpisode(
+  item: Record<string, unknown>,
+  scope: string,
+  owner: string,
+  strict: boolean,
+): boolean {
+  if (strict) {
+    return (
+      item.app_id === "yuki" &&
+      item.project_id === scope &&
+      (item.user_id === undefined || item.user_id === owner)
+    );
+  }
+  return (
+    (item.app_id === undefined || item.app_id === "yuki") &&
+    (item.project_id === undefined || item.project_id === scope) &&
+    (item.user_id === undefined || item.user_id === owner)
+  );
+}
+
 // EverOS Cloud v2. Only send credentials to this origin and do not include
 // upstream errors (potentially containing private messages) in wire responses.
 export function cloudMemory(
@@ -31,15 +54,21 @@ export function cloudMemory(
     path: string,
     scope: string,
     fields: Record<string, unknown>,
-    until: AbortSignal,
+    until?: AbortSignal,
   ): Promise<Record<string, unknown>> => {
-    until.throwIfAborted();
+    const signals: AbortSignal[] = [
+      signal,
+      AbortSignal.timeout(CLOUD_TIMEOUT_MS),
+    ];
+    if (until !== undefined && until !== signal) signals.push(until);
+    const effective = AbortSignal.any(signals);
+    effective.throwIfAborted();
     const response = await request(
       `https://api.evermind.ai/api/v2/memory/${path}`,
       {
         method: "POST",
         redirect: "error",
-        signal: until,
+        signal: effective,
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${key}`,
@@ -89,9 +118,7 @@ export function cloudMemory(
         .map((item: unknown) => {
           if (
             !objectValue(item) ||
-            item.app_id !== "yuki" ||
-            item.project_id !== scope ||
-            (item.user_id !== undefined && item.user_id !== owner) ||
+            !isOwnedEpisode(item, scope, owner, true) ||
             typeof item.episode !== "string" ||
             !item.episode.trim()
           ) {
@@ -113,39 +140,37 @@ export function cloudMemory(
         throw new TypeError("Invalid search result");
       }
       return data.episodes
-        .map((item: unknown) =>
-          objectValue(item) ? (item.episode ?? item.summary) : undefined,
-        )
-        .filter((text): text is string => typeof text === "string")
+        .map((item: unknown) => {
+          if (!objectValue(item) || !isOwnedEpisode(item, scope, owner, false))
+            return undefined;
+          const text = item.episode ?? item.summary;
+          return typeof text === "string" && text.trim() !== ""
+            ? text
+            : undefined;
+        })
+        .filter((text): text is string => text !== undefined)
         .join("\n");
     },
     async write(scope, entries) {
-      const until = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
       const first = entries[0];
       if (!first) {
         throw new Error("Empty cloud memory batch");
       }
       const session_id = `yuki-${first.id}`;
-      await post(
-        "add",
-        scope,
-        {
-          session_id,
-          async_mode: false,
-          messages: entries.map((e) => ({
-            sender_id: owner,
-            role: "user",
-            timestamp: e.at,
-            content: e.text,
-          })),
-        },
-        until,
-      );
+      await post("add", scope, {
+        session_id,
+        async_mode: false,
+        messages: entries.map((e) => ({
+          sender_id: owner,
+          role: "user",
+          timestamp: e.at,
+          content: e.text,
+        })),
+      });
       return session_id;
     },
     async flush(scope, sessionId) {
-      const until = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
-      await post("flush", scope, { session_id: sessionId }, until);
+      await post("flush", scope, { session_id: sessionId });
     },
     async close() {},
   };

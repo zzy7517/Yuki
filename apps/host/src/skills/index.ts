@@ -949,6 +949,41 @@ export class Library {
   }
 
   /**
+   * Shared take-in core for every folder/git/adopt import path: parse SKILL.md identity, refuse a
+   * taken name before copying, stage the directory, re-check the name before inserting the catalog
+   * row (closing the concurrent race window), and land the staged folder.
+   */
+  async #importStaged(input: {
+    dir: string;
+    file: string;
+    called: string;
+    source: NewSkill["source"];
+    commit?: string | undefined;
+  }): Promise<SkillRow> {
+    const about = identityOf(await readFile(input.file, "utf8"), input.called);
+    if (about === undefined)
+      throw this.nameUnusable(`the folder ${input.called}`);
+    this.#catalog.refuseTaken(about.name);
+    const { staging, hash } = await this.staged(input.dir);
+    try {
+      this.#catalog.refuseTaken(about.name);
+      const row = this.#catalog.insert({
+        about,
+        hash,
+        source: input.source,
+        ...(input.commit === undefined ? {} : { commit: input.commit }),
+      });
+      await this.landed(staging, row.id);
+      return row;
+    } catch (error) {
+      await rm(staging, { recursive: true, force: true }).catch(
+        () => undefined,
+      );
+      throw error;
+    }
+  }
+
+  /**
    * Take a folder's files in as a new skill: staged beside the skills, a row, and landed. Its
    * name is refused before anything is copied, and once more before the row is written, as
    * another call may have taken it meanwhile.
@@ -962,19 +997,7 @@ export class Library {
     const file = skillFile(dir);
     if (file === undefined)
       throw this.noSkillAt(dir, "its folder has no SKILL.md");
-    const about = identityOf(await readFile(file, "utf8"), called);
-    if (about === undefined) throw this.nameUnusable(`the folder ${called}`);
-    this.#catalog.refuseTaken(about.name);
-    const { staging, hash } = await this.staged(dir);
-    this.#catalog.refuseTaken(about.name);
-    const row = this.#catalog.insert({
-      about,
-      hash,
-      source,
-      ...(commit === undefined ? {} : { commit }),
-    });
-    await this.landed(staging, row.id);
-    return row;
+    return await this.#importStaged({ dir, file, called, source, commit });
   }
 
   /**
@@ -1008,18 +1031,12 @@ export class Library {
     const file = skillFile(real);
     if (file === undefined)
       throw this.noSkillAt(real, "its folder has no SKILL.md any more");
-    const about = identityOf(await readFile(file, "utf8"), basename(real));
-    if (about === undefined)
-      throw this.nameUnusable(`the folder ${basename(real)}`);
-    this.#catalog.refuseTaken(about.name);
-    const { staging, hash } = await this.staged(real);
-    this.#catalog.refuseTaken(about.name);
-    const row = this.#catalog.insert({
-      about,
-      hash,
+    const row = await this.#importStaged({
+      dir: real,
+      file,
+      called: basename(real),
       source: { kind: "folder", path: real },
     });
-    await this.landed(staging, row.id);
     const folder = this.folderOf(row.id);
     const readers = this.readersOf(one);
     const agents = [
@@ -1048,7 +1065,7 @@ export class Library {
       if (entry === undefined || entry.isSymbolicLink()) continue;
       const kept = await this.keepOriginal(
         place.path,
-        `${place.where}-${about.name}`,
+        `${place.where}-${row.name}`,
         [
           `${basename(place.path)} was at ${place.path}.`,
           `It was moved here on ${when}, when its skill was taken into Yuki's library.`,
@@ -1130,6 +1147,8 @@ export class Library {
       const hash = this.#hashes.of(staging);
       if (hash === undefined)
         throw new Error("the new skill's folder could not be read");
+      // Re-check after async disk staging so concurrent `create` calls cannot slip past the first check.
+      this.#catalog.refuseTaken(about.name);
       const row = this.#catalog.insert({
         about,
         hash,
@@ -1190,19 +1209,12 @@ export class Library {
       });
     const file = skillFile(path);
     if (file === undefined) throw this.noSkill(shown, skillsInside(path));
-    const about = identityOf(await readFile(file, "utf8"), basename(path));
-    if (about === undefined)
-      throw this.nameUnusable(`the folder ${basename(path)}`);
-    this.#catalog.refuseTaken(about.name);
-    const { staging, hash } = await this.staged(path);
-    this.#catalog.refuseTaken(about.name);
-    const row = this.#catalog.insert({
-      about,
-      hash,
+    return await this.#importStaged({
+      dir: path,
+      file,
+      called: basename(path),
       source: { kind: "folder", path },
     });
-    await this.landed(staging, row.id);
-    return row;
   }
 
   /** A skill from a git address: read first (`git-source.ts`), then fetched, then taken in as a folder's is. */
@@ -1225,20 +1237,13 @@ export class Library {
     return await this.fetched(address, async (got) => {
       const file = skillFile(got.dir);
       if (file === undefined) throw this.noSkill(asked, skillsInside(got.dir));
-      const called = nameOf(address);
-      const about = identityOf(await readFile(file, "utf8"), called);
-      if (about === undefined) throw this.nameUnusable(`the folder ${called}`);
-      this.#catalog.refuseTaken(about.name);
-      const { staging, hash } = await this.staged(got.dir);
-      this.#catalog.refuseTaken(about.name);
-      const row = this.#catalog.insert({
-        about,
-        hash,
+      return await this.#importStaged({
+        dir: got.dir,
+        file,
+        called: nameOf(address),
         source: { kind: "git", ...address },
         commit: got.commit,
       });
-      await this.landed(staging, row.id);
-      return row;
     });
   }
 

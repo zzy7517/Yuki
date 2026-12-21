@@ -59,6 +59,7 @@ import {
 } from "./git";
 import { command } from "./run";
 import {
+  isUpgradeOwnedBy,
   readUpgradeStatus,
   upgradeUnderWay,
   UpgradeStatusWriter,
@@ -702,6 +703,13 @@ export class Upgrader {
         timings.handMs,
       );
       if (!taken) {
+        if (isUpgradeOwnedBy(options.dataDir, run.id, "supervisor")) {
+          // The /restart response was lost after the supervisor already took ownership: keep the
+          // hand-off intact so the host does not roll back the checkout or clobber the supervisor's
+          // running status.
+          await options.exit();
+          return;
+        }
         run.handedOff = false;
         throw new UpgradeFailure(
           "the supervisor did not take the restart: start the host again by hand to run the new code",

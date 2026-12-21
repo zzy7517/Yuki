@@ -76,7 +76,14 @@ export function deliverReport(
  * rather than posting a copy to the Global Leader chat on every `finish_task`.
  */
 export function deliverCompletion(
-  deps: Pick<ReportDelivery, "post" | "warn">,
+  deps: Pick<ReportDelivery, "post" | "warn"> & {
+    /** Whether this exact completion text was already posted to `conversationId` for `taskId`. */
+    alreadyDelivered: (
+      conversationId: string,
+      taskId: string,
+      text: string,
+    ) => boolean;
+  },
   task: TaskRecord,
   executorId: string,
   summary: string,
@@ -87,6 +94,7 @@ export function deliverCompletion(
   const text = body
     ? `#${task.number} ${task.title}\n\n${body}`
     : `#${task.number} ${task.title}`;
+  if (deps.alreadyDelivered(conversationId, task.id, text)) return;
   try {
     deps.post({
       conversationId,

@@ -4,7 +4,7 @@ import {
   type UpgradeStatusView,
 } from "@yuki/client-contracts";
 import type { HostAddress } from "./host";
-import { authedGet } from "./authed-fetch";
+import { AUTHED_GET_TIMEOUTS, authedGet } from "./authed-fetch";
 import { hostStorageKey } from "./host-storage-key";
 import { signal, Storage, untracked } from "nsh";
 
@@ -182,7 +182,10 @@ export function createUpgradeWatch(onFinished: () => void) {
   async function read(probe: Probe) {
     const request = new AbortController();
     probe.request = request;
-    const timeout = setTimeout(() => request.abort(), 3500);
+    const timeout = setTimeout(
+      () => request.abort(),
+      AUTHED_GET_TIMEOUTS.probe,
+    );
     const reply = await readUpgradeStatus(probe.address, request.signal);
     clearTimeout(timeout);
     if (current !== probe) return;

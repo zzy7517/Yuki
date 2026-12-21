@@ -5,12 +5,12 @@ import type {
 } from "@yuki/client-contracts";
 import type { TextStyle, ViewStyle } from "nsh";
 import type { TextVariant } from "../../components";
-import { signal, Storage, View } from "nsh";
+import { View } from "nsh";
 import { colors, Label, row } from "../../components";
 import { space, weight } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
 import { followSession, useHost } from "../../services/host";
-import { readStored } from "../../services/stored";
+import { createStoredSignal } from "../../services/stored";
 import {
   exactTokens,
   formatCost,
@@ -28,31 +28,20 @@ import { HintBox } from "../../ui/hint-box";
  */
 
 const shownKey = "yuki.tasks.usage";
-const shown = signal(false);
-let loaded = false;
-let touched = false;
-
-function load() {
-  if (loaded) return;
-  loaded = true;
-  void readStored(shownKey)
-    .then((value) => {
-      if (!touched) shown.set(value === "true");
-    })
-    .catch(() => {});
-}
+const shown = createStoredSignal<boolean>({
+  key: shownKey,
+  initial: false,
+  parse: (value) => value === "true",
+  serialize: (next) => String(next),
+});
 
 /** Whether cards and rows say what their tasks used. */
 export function usageShown(): boolean {
-  load();
-  return shown();
+  return shown.get();
 }
 
 export function setUsageShown(next: boolean): void {
-  load();
-  touched = true;
   shown.set(next);
-  void Storage.setItem(shownKey, String(next)).catch(() => {});
 }
 
 export function runsText(count: number): string {

@@ -8,11 +8,11 @@
  * and they are read out of that. Answers are kept ten minutes, and one search under way is one
  * request. The network is reached through the proxy the environment names, where it names one.
  */
-import { setGlobalProxyFromEnv } from "node:http";
 import type {
   SkillLibraryResults,
   SkillMarketView,
 } from "@yuki/client-contracts";
+import { MARKET_WAIT_MS, MarketCache } from "../market-cache";
 import type { SkillRow } from "./catalog";
 import { repositoryName } from "./git-source";
 import { said } from "./place";
@@ -20,17 +20,11 @@ import { said } from "./place";
 /** Where skills.sh is. */
 const BASE = "https://www.skills.sh";
 
-/** How long an answer is kept. */
-const KEPT_MS = 10 * 60_000;
-
 /** How many a search lists. */
 const SEARCHED = 30;
 
 /** How many of the most installed are named before anything is searched. */
 const POPULAR = 12;
-
-/** How long skills.sh has to answer. */
-const WAIT_MS = 8_000;
 
 /** One skill as skills.sh says of it. */
 interface Listed {
@@ -126,9 +120,7 @@ function viewOf(
 }
 
 export class SkillMarket {
-  readonly #kept = new Map<string, { at: number; answer: Answer }>();
-  readonly #pending = new Map<string, Promise<Answer>>();
-  #proxied = false;
+  readonly #cache: MarketCache<Answer>;
 
   constructor(
     private readonly deps: {
@@ -137,7 +129,13 @@ export class SkillMarket {
       warn: (message: string) => void;
       base?: string | undefined;
     },
-  ) {}
+  ) {
+    this.#cache = new MarketCache({
+      tag: "skills",
+      now: deps.now,
+      warn: deps.warn,
+    });
+  }
 
   /** The most installed when nothing is searched, else what the search lists. Never throws: `error` says why the list is missing. */
   async search(
@@ -145,42 +143,23 @@ export class SkillMarket {
     rows: readonly SkillRow[],
   ): Promise<SkillLibraryResults["market"]> {
     const words = query.trim().toLowerCase();
-    const kept = this.#kept.get(words);
-    const answer =
-      kept !== undefined && this.deps.now() - kept.at < KEPT_MS
-        ? kept.answer
-        : await this.#asked(words);
+    const answer = await this.#cache.get(words, () => this.#ask(words));
     return {
       skills: answer.items.map((item) => viewOf(item, rows, words === "")),
       error: answer.error,
     };
   }
 
-  /** One answer for one search: what was kept, or what the search under way comes to. */
-  async #asked(words: string): Promise<Answer> {
-    const pending = this.#pending.get(words);
-    if (pending !== undefined) return await pending;
-    const asked = this.#ask(words);
-    this.#pending.set(words, asked);
-    try {
-      const answer = await asked;
-      this.#kept.set(words, { at: this.deps.now(), answer });
-      return answer;
-    } finally {
-      this.#pending.delete(words);
-    }
-  }
-
   async #ask(words: string): Promise<Answer> {
     try {
-      this.#proxy();
+      this.#cache.ensureProxy();
       const base = (this.deps.base ?? BASE).replace(/\/+$/, "");
       const search =
         words === ""
           ? `${base}/`
           : `${base}/api/search?q=${encodeURIComponent(words)}&limit=${SEARCHED}`;
       const response = await this.deps.fetch(search, {
-        signal: AbortSignal.timeout(WAIT_MS),
+        signal: AbortSignal.timeout(MARKET_WAIT_MS),
       });
       if (!response.ok)
         throw new Error(`skills.sh answered ${response.status}`);
@@ -201,24 +180,5 @@ export class SkillMarket {
       this.deps.warn(`[skills] skills.sh could not be asked: ${said(error)}`);
       return { items: [], error: said(error) };
     }
-  }
-
-  /** The proxy the environment names, once: Node does not read it for `fetch` by itself. */
-  #proxy(): void {
-    if (this.#proxied) return;
-    this.#proxied = true;
-    if (
-      [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-      ].some(
-        (name) => process.env[name] !== undefined && process.env[name] !== "",
-      )
-    )
-      setGlobalProxyFromEnv();
   }
 }

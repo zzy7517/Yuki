@@ -165,8 +165,9 @@ function poolOf(window: AccountUsageWindow): {
 }
 
 /**
- * A window's key across readings: the runtime's own id when it has one, else the length it runs
- * over, else its name. The label may be reworded between reads; the key may not.
+ * A window's key across readings: prefer the runtime's own stable `id`, else its `durationMs`
+ * length (`window:<ms>`). Only when a runtime provides neither `id` nor `durationMs` do we fall
+ * back to the normalized `label` (whose key changes if the upstream wording changes).
  */
 function windowIdOf(window: AccountUsageWindow): string {
   const own = window.id?.trim();

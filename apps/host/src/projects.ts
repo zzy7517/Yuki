@@ -508,6 +508,17 @@ export class Projects {
       : this.projectOfDirectory(directory.id);
   }
 
+  /**
+   * The project at a path on an SSH host, matched by that host's own path rules (`remoteKey`)
+   * without resolving through the local machine's filesystem (`realpath`).
+   */
+  remoteProjectAt(machineId: string, path: string): ProjectRecord | undefined {
+    const directory = this.#findRemoteDirectory(machineId, path);
+    return directory === undefined
+      ? undefined
+      : this.projectOfDirectory(directory.id);
+  }
+
   /** The same, for a path however it is spelled (a link, another case). */
   async projectAtSpellings(
     machineId: string,
@@ -694,6 +705,24 @@ export class Projects {
     return { record: this.require(record.id), existed: false };
   }
 
+  #findRemoteDirectory(
+    machineId: string,
+    path: string,
+  ): DirectoryRecord | undefined {
+    const typed = this.at(machineId, path);
+    if (typed !== undefined) return typed;
+    const os = this.#systemOf(machineId);
+    const key = remoteKey(path, os);
+    for (const row of this.#store.all<Row>(
+      `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE machine_id = ?`,
+      machineId,
+    )) {
+      const one = directoryOf(row);
+      if (remoteKey(one.path, os) === key) return one;
+    }
+    return undefined;
+  }
+
   /**
    * The directory at a path on an SSH host, found by that host's own rules or made: the answer
    * the host gave of it (`repository`) is kept as what git says of it.
@@ -703,17 +732,8 @@ export class Projects {
     path: string;
     repository: boolean;
   }): DirectoryRecord {
-    const typed = this.at(input.machineId, input.path);
-    if (typed !== undefined) return typed;
-    const os = this.#systemOf(input.machineId);
-    const key = remoteKey(input.path, os);
-    for (const row of this.#store.all<Row>(
-      `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE machine_id = ?`,
-      input.machineId,
-    )) {
-      const one = directoryOf(row);
-      if (remoteKey(one.path, os) === key) return one;
-    }
+    const existing = this.#findRemoteDirectory(input.machineId, input.path);
+    if (existing !== undefined) return existing;
     const directory: DirectoryRecord = {
       id: newId(),
       machineId: input.machineId,

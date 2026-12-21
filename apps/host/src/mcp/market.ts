@@ -11,25 +11,19 @@
  * puts first what its own publisher registered. Answers are kept ten minutes, and one search
  * under way is one request.
  */
-import { setGlobalProxyFromEnv } from "node:http";
 import type {
   McpMarketInput,
   McpMarketView,
   McpTransport,
 } from "@yuki/client-contracts";
+import { MARKET_WAIT_MS, MarketCache } from "../market-cache";
 import { sanitize } from "./names";
 
 /** The MCP Registry's search. A variable, for a test to answer it. */
 const REGISTRY = "https://registry.modelcontextprotocol.io/v0/servers";
 
-/** How long an answer is kept. */
-const KEPT_MS = 10 * 60_000;
-
 /** How many of the Registry's a search lists. */
 const SHOWN = 30;
-
-/** How long the Registry has to answer. */
-const WAIT_MS = 8_000;
 
 /** One of the few servers the host names before anything is searched. */
 interface Featured {
@@ -549,9 +543,7 @@ function scoreOf(server: McpMarketView, query: string): number {
 
 /** Whether a search is an address or a package: found by what it starts, not by a word of its name. */
 export class Market {
-  readonly #kept = new Map<string, { at: number; got: MarketAnswer }>();
-  readonly #underway = new Map<string, Promise<MarketAnswer>>();
-  #proxied = false;
+  readonly #cache: MarketCache<MarketAnswer>;
 
   constructor(
     private readonly deps: {
@@ -561,24 +553,26 @@ export class Market {
       /** The Registry's search; the real one unless a test answers it. */
       registry?: string | undefined;
     },
-  ) {}
+  ) {
+    this.#cache = new MarketCache({
+      tag: "mcp",
+      now: deps.now,
+      warn: deps.warn,
+    });
+  }
 
   /**
    * What Discover shows: with nothing searched, the host's own few; with a search, those of them
    * that match and what the Registry finds, best first.
    */
-  search(query: string, catalog: readonly Launch[]): Promise<MarketAnswer> {
+  async search(
+    query: string,
+    catalog: readonly Launch[],
+  ): Promise<MarketAnswer> {
     const q = query.trim().toLowerCase();
-    const kept = this.#kept.get(q);
-    if (kept !== undefined && this.deps.now() - kept.at < KEPT_MS)
-      return Promise.resolve(this.#fresh(kept.got, catalog));
-    const underway = this.#underway.get(q);
-    if (underway !== undefined)
-      return underway.then((got) => this.#fresh(got, catalog));
+    const got = await this.#cache.get(q, () => this.#ask(q));
     // Which of them the catalog has is read as each answer goes out, the first included.
-    const asked = this.#ask(q, catalog).finally(() => this.#underway.delete(q));
-    this.#underway.set(q, asked);
-    return asked.then((got) => this.#fresh(got, catalog));
+    return this.#fresh(got, catalog);
   }
 
   /** The catalog may have changed since an answer: which of them it has is read again. */
@@ -604,7 +598,7 @@ export class Market {
     return null;
   }
 
-  async #ask(q: string, _catalog: readonly Launch[]): Promise<MarketAnswer> {
+  async #ask(q: string): Promise<MarketAnswer> {
     const own = FEATURED.map(featuredView).filter(
       (server) => scoreOf(server, q) >= 0 || q === "",
     );
@@ -637,19 +631,17 @@ export class Market {
         this.deps.warn(`[mcp] ${error}`);
       }
     }
-    const got: MarketAnswer = { servers, error };
-    this.#kept.set(q, { at: this.deps.now(), got });
-    return got;
+    return { servers, error };
   }
 
   async #registry(q: string): Promise<McpMarketView[]> {
     const url = `${this.deps.registry ?? REGISTRY}?search=${encodeURIComponent(q)}&version=latest&limit=100`;
-    this.#proxy();
+    this.#cache.ensureProxy();
     let res: Response;
     try {
       res = await this.deps.fetch(url, {
         headers: { accept: "application/json" },
-        signal: AbortSignal.timeout(WAIT_MS),
+        signal: AbortSignal.timeout(MARKET_WAIT_MS),
       });
     } catch (problem) {
       throw new Error(
@@ -668,31 +660,5 @@ export class Market {
       out.push(view);
     }
     return out;
-  }
-
-  /**
-   * The Registry is on the public internet, where a machine may reach it through a proxy its
-   * environment names. Node's fetch reads those variables only when told to, once: told here,
-   * the first time the Registry is asked.
-   */
-  #proxy(): void {
-    if (this.#proxied) return;
-    this.#proxied = true;
-    const named = [
-      "HTTPS_PROXY",
-      "https_proxy",
-      "HTTP_PROXY",
-      "http_proxy",
-    ].some(
-      (name) => process.env[name] !== undefined && process.env[name] !== "",
-    );
-    if (!named) return;
-    try {
-      setGlobalProxyFromEnv();
-    } catch (error) {
-      this.deps.warn(
-        `[mcp] the proxy the environment names could not be used: ${String(error)}`,
-      );
-    }
   }
 }

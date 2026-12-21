@@ -24,7 +24,7 @@ export {
   taskNumberIn,
   worktreeDirName,
 } from "./branches";
-export { gitEnv } from "./git";
+export { gitEnv, NON_INTERACTIVE_GIT_ENV } from "./git";
 export {
   type DepsInput,
   type DepsOutcome,
@@ -39,7 +39,13 @@ export {
   MAX_KEPT_PER_DIRECTORY,
   prepareDeps,
 } from "./deps";
-export { byName, MAX_DEPTH, MAX_REPOSITORIES, scanNested } from "./scan";
+export {
+  byName,
+  MAX_DEPTH,
+  MAX_REPOSITORIES,
+  scanNested,
+  SKIPPED_DIRS,
+} from "./scan";
 export {
   type Build,
   type GitReply,
@@ -75,6 +81,7 @@ export {
 } from "./project-workspace";
 export {
   checkpointWorkspace,
+  createLayerGuard,
   layerGuide,
   layerPackageDir,
   layerPackages,
@@ -84,6 +91,7 @@ export {
   managedLayerBuildDir,
   managedLayerDir,
   parseLayerPackages,
+  type LayerGuard,
   type LayerManageResult,
   type LayerPackages,
 } from "./layerfs";

@@ -11,12 +11,14 @@ export {
   managedLayerDir,
 } from "./cli";
 export {
+  createLayerGuard,
   layerGuide,
   layerPackageDir,
   layerPackages,
   manageLayer,
   manageLayerDetailed,
   parseLayerPackages,
+  type LayerGuard,
   type LayerManageResult,
   type LayerPackages,
 } from "./install";

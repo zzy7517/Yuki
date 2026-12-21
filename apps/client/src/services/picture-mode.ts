@@ -1,5 +1,5 @@
-import { context, signal, Storage } from "nsh";
-import { readStored } from "./stored";
+import { context } from "nsh";
+import { createStoredSignal } from "./stored";
 
 // Settings › Appearance › Images in messages, kept on this device. Compact: a picture is its name
 // where it was put, its thumbnail on hover (desktops) and the picture on a press. Expanded: no
@@ -13,20 +13,17 @@ export const pictureModes = ["compact", "expanded"] as const;
 const storageKey = "yuki.messages.pictures";
 
 export function createPictureMode() {
-  const mode = signal<PictureMode>("compact");
-  let changed = false;
-  void readStored(storageKey)
-    .then((stored) => {
-      if (!changed && (stored === "compact" || stored === "expanded"))
-        mode.set(stored);
-    })
-    .catch(() => {});
+  const mode = createStoredSignal<PictureMode>({
+    key: storageKey,
+    initial: "compact",
+    eager: true,
+    parse: (stored) =>
+      stored === "compact" || stored === "expanded" ? stored : undefined,
+  });
   return {
-    mode: () => mode(),
+    mode: () => mode.get(),
     set(next: PictureMode) {
-      changed = true;
       mode.set(next);
-      void Storage.setItem(storageKey, next).catch(() => {});
     },
   };
 }

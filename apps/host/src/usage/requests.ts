@@ -16,6 +16,15 @@ type Charge = Omit<UsageDelta, "seq"> & {
   providerCost?: number | null;
 };
 
+/**
+ * Only a single native/live request row represents an exact API request boundary that can
+ * trigger long-context pricing tiers. Cumulative `"delta"` gaps and `"legacy"` remainders split
+ * from an aggregate fallback row cannot prove a single long-context call.
+ */
+function isRequestBoundary(source: Charge["source"] | "legacy"): boolean {
+  return source !== "delta" && source !== "legacy";
+}
+
 export function charge(
   store: Store,
   pricing: PriceCatalog,
@@ -30,7 +39,7 @@ export function charge(
     entry.model,
     { ...u, cacheWrite1h: entry.cacheWrite1h ?? undefined },
     providerCost ?? undefined,
-    entry.source !== "delta",
+    isRequestBoundary(entry.source),
   );
   return store.run(
     `INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id,
@@ -234,7 +243,7 @@ export function reconcileRequests(
             cacheWrite1h: rest.cacheWrite1h ?? undefined,
           },
           undefined,
-          false,
+          isRequestBoundary("legacy"),
         );
         store.run(
           `UPDATE usage SET input=?,output=?,cache_read=?,cache_write=?,total=?,reasoning=?,cost=?,price_known=?,usage_source='legacy' WHERE id=?`,

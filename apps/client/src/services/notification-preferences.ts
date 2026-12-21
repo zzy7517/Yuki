@@ -1,9 +1,18 @@
-import { context, signal, Storage } from "nsh";
+import { context } from "nsh";
+import { createStoredSignal } from "./stored";
 
 // Settings › Notifications, and a chat's mute, kept on this device. The host's unread counts
 // are the same on every device; whether a banner, a chime or a badge is drawn is not.
 
 const storageKey = "yuki.notifications.v1";
+
+interface NotificationState {
+  system: boolean;
+  sound: boolean;
+  badge: boolean;
+  island: boolean;
+  muted: readonly string[];
+}
 
 interface Stored {
   system?: boolean;
@@ -13,73 +22,73 @@ interface Stored {
   muted?: string[];
 }
 
-export function createNotificationPreferences() {
-  const system = signal(false);
-  const sound = signal(false);
+const defaults: NotificationState = {
+  system: false,
+  sound: false,
   // The icon badge is on until this device turns it off: it needs no prompt of its own.
-  const badge = signal(true);
+  badge: true,
   // The island too: it says nothing while nothing waits, so it is on until it is sent away.
-  const island = signal(true);
-  const mutedIds = signal<readonly string[]>([]);
-  let changed = false;
-  void Storage.getItem(storageKey)
-    .then((raw) => {
-      if (changed || !raw) return;
-      const saved = JSON.parse(raw) as Stored;
-      if (typeof saved.system === "boolean") system.set(saved.system);
-      if (typeof saved.sound === "boolean") sound.set(saved.sound);
-      if (typeof saved.badge === "boolean") badge.set(saved.badge);
-      if (typeof saved.island === "boolean") island.set(saved.island);
-      if (Array.isArray(saved.muted))
-        mutedIds.set(saved.muted.filter((id) => typeof id === "string"));
-    })
-    .catch(() => {});
-  function persist() {
-    changed = true;
-    void Storage.setItem(
-      storageKey,
-      JSON.stringify({
-        system: system(),
-        sound: sound(),
-        badge: badge(),
-        island: island(),
-        muted: mutedIds(),
-      }),
-    ).catch(() => {});
+  island: true,
+  muted: [],
+};
+
+function parseNotifications(raw: string): NotificationState | undefined {
+  try {
+    const saved = JSON.parse(raw) as Stored;
+    if (!saved || typeof saved !== "object") return undefined;
+    return {
+      system:
+        typeof saved.system === "boolean" ? saved.system : defaults.system,
+      sound: typeof saved.sound === "boolean" ? saved.sound : defaults.sound,
+      badge: typeof saved.badge === "boolean" ? saved.badge : defaults.badge,
+      island:
+        typeof saved.island === "boolean" ? saved.island : defaults.island,
+      muted: Array.isArray(saved.muted)
+        ? saved.muted.filter((id): id is string => typeof id === "string")
+        : defaults.muted,
+    };
+  } catch {
+    return undefined;
   }
+}
+
+export function createNotificationPreferences() {
+  const stored = createStoredSignal<NotificationState>({
+    key: storageKey,
+    initial: defaults,
+    eager: true,
+    parse: parseNotifications,
+  });
+  const patch = (next: Partial<NotificationState>) =>
+    stored.set({ ...stored.get(), ...next });
   return {
-    system: () => system(),
-    sound: () => sound(),
-    badge: () => badge(),
+    system: () => stored.get().system,
+    sound: () => stored.get().sound,
+    badge: () => stored.get().badge,
     /**
      * The line at the top of the window (`components/island.tsx`). It is a surface of this device,
      * as the badge is: the host's counts are the same everywhere, whether the line is drawn is not.
      */
-    island: () => island(),
+    island: () => stored.get().island,
     setSystem(next: boolean) {
-      system.set(next);
-      persist();
+      patch({ system: next });
     },
     setSound(next: boolean) {
-      sound.set(next);
-      persist();
+      patch({ sound: next });
     },
     setBadge(next: boolean) {
-      badge.set(next);
-      persist();
+      patch({ badge: next });
     },
     setIsland(next: boolean) {
-      island.set(next);
-      persist();
+      patch({ island: next });
     },
-    muted: (id: string) => mutedIds().includes(id),
+    muted: (id: string) => stored.get().muted.includes(id),
     setMuted(id: string, next: boolean) {
-      const current = mutedIds();
+      const current = stored.get().muted;
       if (next === current.includes(id)) return;
-      mutedIds.set(
-        next ? [...current, id] : current.filter((one) => one !== id),
-      );
-      persist();
+      patch({
+        muted: next ? [...current, id] : current.filter((one) => one !== id),
+      });
     },
   };
 }

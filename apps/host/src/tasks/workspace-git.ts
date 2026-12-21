@@ -305,13 +305,26 @@ async function countedChanges(
  * length it cannot go past, and a path can be long. `git grep --no-index` prints every line of
  * each path numbered, at most `COUNT_LINES_MAX` a file. No paths is no question.
  */
+const GREP_CONCURRENCY = 4;
+
 async function newLinesOf(
   checkout: Checkout,
   paths: string[],
 ): Promise<{ counts: Map<string, { plus: number; minus: number }> }> {
   const counts = new Map<string, { plus: number; minus: number }>();
+  const batches: string[][] = [];
   for (let at = 0; at < paths.length; at += GREP_BATCH)
-    await countLines(checkout, paths.slice(at, at + GREP_BATCH), counts);
+    batches.push(paths.slice(at, at + GREP_BATCH));
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < batches.length) {
+      const batch = batches[cursor++];
+      if (batch !== undefined) await countLines(checkout, batch, counts);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(GREP_CONCURRENCY, batches.length) }, worker),
+  );
   return { counts };
 }
 
@@ -469,7 +482,13 @@ export async function commitAll(
     ["rev-parse", "--short", "HEAD"],
     "naming the commit",
   );
-  return (named ?? "").trim();
+  if (named === undefined) {
+    checkout.warn(
+      "[taskWorkspace] commit succeeded, but `git rev-parse --short HEAD` failed to name it",
+    );
+    return "";
+  }
+  return named.trim();
 }
 
 /* ---------------------------------------------------------------- git's words */

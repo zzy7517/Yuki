@@ -19,9 +19,11 @@ import { classifyNetwork, PlaceError } from "./system";
 /** A clone that writes nothing for this long is stuck, and is stopped like a cancelled one. */
 const STALL_MS = 10 * 60 * 1000;
 
-/** Nothing interactive: no terminal prompt, no credential manager window, no host-key question. */
+/** Nothing interactive: no terminal prompt, no askpass/credential window, no host-key question. */
 const QUIET_ENV = {
   GIT_TERMINAL_PROMPT: "0",
+  GIT_ASKPASS: "",
+  SSH_ASKPASS: "",
   GCM_INTERACTIVE: "never",
   GIT_SSH_COMMAND: "ssh -o BatchMode=yes",
 };

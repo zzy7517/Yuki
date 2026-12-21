@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { layerBinary } from "../src/layerfs/cli";
 import {
+  createLayerGuard,
   layerGuide,
   layerPackages,
   manageLayer,
@@ -279,3 +280,29 @@ it.skipIf(process.platform === "win32")(
   },
   20000,
 );
+
+it("isolates in-progress state when separate LayerGuard instances are supplied", async () => {
+  const firstGuard = createLayerGuard();
+  const secondGuard = createLayerGuard();
+  let release!: () => void;
+  const hold = new Promise<undefined>((resolve) => {
+    release = () => resolve(undefined);
+  });
+  const pending = manageLayer(
+    root,
+    "install",
+    {},
+    () => hold,
+    root,
+    firstGuard,
+  );
+  // Same guard observes installing; an isolated guard does not leak busy state.
+  expect(
+    await manageLayer(root, "status", {}, undefined, root, firstGuard),
+  ).toBe("installing");
+  expect(
+    await manageLayer(root, "status", {}, undefined, root, secondGuard),
+  ).not.toBe("installing");
+  release();
+  await pending;
+});

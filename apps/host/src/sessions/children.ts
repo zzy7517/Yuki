@@ -20,6 +20,13 @@ interface Child {
   shared?: number;
 }
 
+/** Maximum concurrent subagents per parent session. */
+const MAX_SUBAGENTS = 2;
+/** Character cap for a subagent report stored in session state. */
+const MAX_REPORT_CHARS = 64_000;
+/** Character cap for a user follow-up message sent to a subagent. */
+const MAX_FOLLOW_UP_CHARS = 64_000;
+
 /** One OAR owner per slot so a closed child and its stream can be released immediately. */
 export class Children {
   readonly #slots = new Map<string, Child>();
@@ -61,8 +68,11 @@ export class Children {
     task: string,
   ) {
     if (this.#closed) throw new Refusal("session_closed", "Session closed");
-    if (this.#slots.size >= 2)
-      throw new Refusal("child_limit", "Close one of the two subagents first");
+    if (this.#slots.size >= MAX_SUBAGENTS)
+      throw new Refusal(
+        "child_limit",
+        `Close one of the ${MAX_SUBAGENTS} subagents first`,
+      );
     const crew = createSubagents({
       cwd,
       maxRunning: 1,
@@ -76,8 +86,8 @@ export class Children {
       slot.report = {
         ...report,
         text:
-          report.text.length > 64000
-            ? report.text.slice(0, 64000) + "…"
+          report.text.length > MAX_REPORT_CHARS
+            ? report.text.slice(0, MAX_REPORT_CHARS) + "…"
             : report.text,
       };
       if (!this.#closed) this.#changed();
@@ -117,7 +127,7 @@ export class Children {
       throw new Refusal("unknown_child", "Unknown subagent");
     switch (action) {
       case "send": {
-        if (!text?.trim() || text.length > 64000)
+        if (!text?.trim() || text.length > MAX_FOLLOW_UP_CHARS)
           throw new Refusal("bad_message", "Enter a follow-up");
         const sent = await child.agent.send(text);
         if (sent.kind === "rejected") throw new Refusal(sent.code, sent.reason);
