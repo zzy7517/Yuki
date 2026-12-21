@@ -550,6 +550,7 @@ export function ProjectDetail(props: {
               projectId={project().id}
               phone={phone()}
               onTask={props.taskId ? props.onRelatedTask : props.onOpenTask}
+              onConversation={props.onOpenConversation}
               machineId={project().machineId}
               machineName={remote()?.name ?? uiText("projectThisMachine")}
               online={!link()}

@@ -228,6 +228,7 @@ export function Settings(
                   machines={machines()}
                   layout={props.layout}
                   onTask={props.onTask}
+                  onConversation={props.onConversation}
                   onBack={() => section.set(undefined)}
                 />
               </If>

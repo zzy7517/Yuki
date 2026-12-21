@@ -221,6 +221,7 @@ const systemOf = (os: string | null): string | undefined =>
 export function SshDetailsDialog(props: {
   item: SshHostView;
   phone: boolean;
+  onConversation?: (id: string) => void;
   onClose: () => void;
 }) {
   const host = useHost();
@@ -535,6 +536,8 @@ export function SshDetailsDialog(props: {
           </If>
         </View>
         <LayerPanel
+          phone={phone()}
+          onConversation={props.onConversation}
           machineName={props.item.name}
           machineId={props.item.machineId}
           online={sshUp(props.item)}

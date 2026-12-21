@@ -7,6 +7,7 @@ function Fixture() {
   const url = UrlScheme.url() ?? "";
   const guided = url.includes("guide");
   const askScenario = url.includes("ask");
+  const chatScenario = url.includes("chat");
   const local = signal("local");
   const shown = signal(true);
   let fail = url.includes("fail");
@@ -21,6 +22,8 @@ function Fixture() {
   const sent = signal("");
   const openTask = (id: string) =>
     opened.update((all) => [...all, "opened:" + id]);
+  const openChat = (id: string) =>
+    opened.update((all) => [...all, "opened-chat:" + id]);
   host.state.update((state) => ({
     ...state,
     status: "open",
@@ -32,6 +35,7 @@ function Fixture() {
       "conversations.ensureGlobalLeader",
       "conversations.send",
       "tasks.create",
+      ...(chatScenario ? ["layerfs.installChat"] : []),
       ...(url.includes("old") ? [] : ["layerfs.installTask"]),
     ],
     targets: {
@@ -56,12 +60,28 @@ function Fixture() {
       title?: string;
       description?: string;
       projectId?: string;
+      agentId?: string;
+      locale?: string;
     };
     const id = given.machineId ?? given.conversationId ?? "";
     calls.update((all) => [
       ...all,
       target + "." + action + (id ? " " + id : ""),
     ]);
+    if (action === "installChat") {
+      if (fail) {
+        fail = false;
+        throw new Error("offline");
+      }
+      if (url.includes("need-agent") && !given.agentId)
+        return { kind: "agent" } as T;
+      sent.set([given.machineId, given.title, given.locale].join(" "));
+      return {
+        kind: "chat",
+        conversationId: "chat-" + given.machineId,
+        created: true,
+      } as T;
+    }
     if (action === "installTask") {
       if (fail) {
         fail = false;
@@ -110,7 +130,9 @@ function Fixture() {
     if (action === "status")
       return (
         askScenario
-          ? "noPackage"
+          ? id === "blocked" && chatScenario
+            ? "needsFuse"
+            : "noPackage"
           : id === "local"
             ? "installable"
             : id === "blocked"
@@ -140,6 +162,7 @@ function Fixture() {
             projectId={url.includes("project") ? "site" : undefined}
             online
             onTask={openTask}
+            onConversation={chatScenario ? openChat : undefined}
           />
         </If>
         <View testID="switch" onPress={() => local.set("dev")}>
@@ -151,8 +174,17 @@ function Fixture() {
         <View testID="release" onPress={() => release?.()}>
           <Text>Release</Text>
         </View>
-        <LayerPanel machineId="dev" online onTask={openTask} />
-        <LayerPanel machineId="blocked" online />
+        <LayerPanel
+          machineId="dev"
+          online
+          onTask={openTask}
+          onConversation={chatScenario ? openChat : undefined}
+        />
+        <LayerPanel
+          machineId="blocked"
+          online
+          onConversation={chatScenario ? openChat : undefined}
+        />
         <LayerPanel machineId="unreachable" online={false} />
       </View>
     </Host.Provider>

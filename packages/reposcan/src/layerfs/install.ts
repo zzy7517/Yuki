@@ -26,6 +26,8 @@ import {
   installedLayer,
   layerRequirements,
   layerSettings,
+  managedLayerBuildDir,
+  managedLayerDir,
   packageFolder,
   type LayerSettings,
 } from "./cli";
@@ -269,6 +271,81 @@ function selection(
     : "available";
 }
 
+export interface LayerManageResult {
+  status: LayerStatus;
+  detail?: string;
+}
+
+function errorSummary(error: unknown): string | undefined {
+  if (error instanceof Error) {
+    const stderr =
+      "stderr" in error && typeof error.stderr === "string"
+        ? error.stderr.trim()
+        : "";
+    const text = (stderr || error.message).replace(/\s+/g, " ").trim();
+    return text ? text.slice(0, 400) : undefined;
+  }
+  const text = String(error).replace(/\s+/g, " ").trim();
+  return text ? text.slice(0, 400) : undefined;
+}
+
+export async function manageLayerDetailed(
+  directory: string,
+  action: LayerAction,
+  packages: LayerPackages = {},
+  requirements = layerRequirements,
+  packageDir = join(dirname(directory), "tools", "layerfs"),
+): Promise<LayerManageResult> {
+  const root = resolve(directory);
+  const dir = join(root, ".layerfs");
+  if (busy.has(root)) return { status: "installing" };
+  if (action !== "status") busy.add(root);
+  try {
+    const settings = await layerSettings(root);
+    if (action === "disable") {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      await persist(dir, { ...settings, enabled: false });
+      return { status: "disabled" };
+    }
+    if (process.env.YUKI_LAYERFS_BIN === "") return { status: "locked" };
+    if (process.env.YUKI_LAYERFS_BIN === undefined) {
+      if (action === "install")
+        await mkdir(root, { recursive: true, mode: 0o700 });
+      const issue = await requirements(root);
+      if (issue) return { status: issue };
+    }
+    let bin = await installedLayer(root, settings);
+    if (action === "status")
+      return { status: selection(bin, settings, packages) };
+    if (bin && settings?.enabled) return { status: "enabled" };
+    const pkg = packages[process.platform + "-" + process.arch];
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    let packageId = settings?.packageId;
+    if (!bin) {
+      if (!valid(pkg)) return { status: "noPackage" };
+      packageId = pkg.sha256;
+      bin = join(packageFolder(root, packageId), "bin", "layerfs");
+      if (!(await completeLayerBinary(bin))) {
+        const failure = await unpack(root, packageDir, pkg);
+        if (failure) return { status: failure };
+      }
+    }
+    try {
+      await verify(root, bin);
+    } catch (error) {
+      const detail = errorSummary(error);
+      return { status: "verifyFailed", ...(detail ? { detail } : {}) };
+    }
+    await persist(dir, { enabled: true, ...(packageId ? { packageId } : {}) });
+    return { status: "enabled" };
+  } catch (error) {
+    const detail = errorSummary(error);
+    return { status: "failed", ...(detail ? { detail } : {}) };
+  } finally {
+    if (action !== "status") busy.delete(root);
+  }
+}
+
 export async function manageLayer(
   directory: string,
   action: LayerAction,
@@ -276,51 +353,15 @@ export async function manageLayer(
   requirements = layerRequirements,
   packageDir = join(dirname(directory), "tools", "layerfs"),
 ): Promise<LayerStatus> {
-  const root = resolve(directory);
-  const dir = join(root, ".layerfs");
-  if (busy.has(root)) return "installing";
-  if (action !== "status") busy.add(root);
-  try {
-    const settings = await layerSettings(root);
-    if (action === "disable") {
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-      await persist(dir, { ...settings, enabled: false });
-      return "disabled";
-    }
-    if (process.env.YUKI_LAYERFS_BIN === "") return "locked";
-    if (process.env.YUKI_LAYERFS_BIN === undefined) {
-      if (action === "install")
-        await mkdir(root, { recursive: true, mode: 0o700 });
-      const issue = await requirements(root);
-      if (issue) return issue;
-    }
-    let bin = await installedLayer(root, settings);
-    if (action === "status") return selection(bin, settings, packages);
-    if (bin && settings?.enabled) return "enabled";
-    const pkg = packages[process.platform + "-" + process.arch];
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    let packageId = settings?.packageId;
-    if (!bin) {
-      if (!valid(pkg)) return "noPackage";
-      packageId = pkg.sha256;
-      bin = join(packageFolder(root, packageId), "bin", "layerfs");
-      if (!(await completeLayerBinary(bin))) {
-        const failure = await unpack(root, packageDir, pkg);
-        if (failure) return failure;
-      }
-    }
-    try {
-      await verify(root, bin);
-    } catch {
-      return "verifyFailed";
-    }
-    await persist(dir, { enabled: true, ...(packageId ? { packageId } : {}) });
-    return "enabled";
-  } catch {
-    return "failed";
-  } finally {
-    if (action !== "status") busy.delete(root);
-  }
+  return (
+    await manageLayerDetailed(
+      directory,
+      action,
+      packages,
+      requirements,
+      packageDir,
+    )
+  ).status;
 }
 
 // Only the guide reads OS identity and checks for LayerFS even if FUSE is missing.
@@ -329,8 +370,14 @@ export async function layerGuide(
   packages: LayerPackages,
 ): Promise<LayerGuide> {
   const root = resolve(directory);
+  const installDir = managedLayerDir(root);
+  const buildDir = managedLayerBuildDir(root);
   if (busy.has(root) || process.env.YUKI_LAYERFS_BIN !== undefined)
-    return { status: await manageLayer(root, "status", packages) };
+    return {
+      status: await manageLayer(root, "status", packages),
+      installDir,
+      buildDir,
+    };
   const settings = await layerSettings(root);
   const [requirements, system, bin] = await Promise.all([
     layerChecks(root),
@@ -340,5 +387,7 @@ export async function layerGuide(
   return {
     status: layerIssue(requirements) ?? selection(bin, settings, packages),
     checks: { ...requirements, ...system, installed: !!bin },
+    installDir,
+    buildDir,
   };
 }

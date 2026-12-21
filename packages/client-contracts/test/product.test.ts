@@ -6,7 +6,7 @@ import type {
   SendResult,
 } from "../src/index";
 import { describe, expect, it } from "vitest";
-import { agentOnlyChat } from "../src/index";
+import { agentOnlyChat, systemNoticeOf } from "../src/index";
 
 const reply: MessageView = {
   id: "m2",
@@ -138,5 +138,42 @@ describe("an agent's own chat", () => {
         "a1",
       ),
     ).toBe(true);
+  });
+});
+
+describe("systemNoticeOf LayerFS events", () => {
+  it("parses layerfs_enabled and layerfs_verify_failed notices", () => {
+    expect(
+      systemNoticeOf({
+        text: "LayerFS verified and enabled.",
+        data: { event: "layerfs_enabled", machine: "Studio" },
+      }),
+    ).toEqual({ kind: "layerEnabled", machine: "Studio" });
+
+    expect(
+      systemNoticeOf({
+        text: "LayerFS mount verification failed.",
+        data: {
+          event: "layerfs_verify_failed",
+          machine: "DevBox",
+          detail: "permission denied",
+        },
+      }),
+    ).toEqual({
+      kind: "layerVerifyFailed",
+      machine: "DevBox",
+      detail: "permission denied",
+    });
+
+    expect(
+      systemNoticeOf({
+        text: "LayerFS mount verification failed.",
+        data: { event: "layerfs_verify_failed", machine: "DevBox" },
+      }),
+    ).toEqual({
+      kind: "layerVerifyFailed",
+      machine: "DevBox",
+      detail: null,
+    });
   });
 });

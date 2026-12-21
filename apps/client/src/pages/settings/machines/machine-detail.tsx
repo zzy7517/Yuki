@@ -35,6 +35,7 @@ export function MachineDetail(props: {
   item: MachineView;
   phone: boolean;
   onTask: (id: string, returnToPage?: boolean) => void;
+  onConversation?: (id: string) => void;
   onClose: () => void;
 }) {
   const host = useHost();
@@ -273,6 +274,7 @@ export function MachineDetail(props: {
           <LayerPanel
             phone={props.phone}
             onTask={(id) => props.onTask(id, true)}
+            onConversation={props.onConversation}
             machineName={props.item.name}
             machineId={props.item.id}
             online={props.item.status === "online"}

@@ -82,6 +82,15 @@ export function SystemNotice(props: { item: MessageView; phone: boolean }) {
               name: current.name,
               title: current.title,
             });
+      case "layerEnabled":
+        return uiText("systemLayerEnabled", { machine: current.machine });
+      case "layerVerifyFailed":
+        return current.detail === null
+          ? uiText("systemLayerVerifyFailed", { machine: current.machine })
+          : uiText("systemLayerVerifyFailedDetail", {
+              machine: current.machine,
+              detail: current.detail,
+            });
       case "text":
         return current.text;
     }
