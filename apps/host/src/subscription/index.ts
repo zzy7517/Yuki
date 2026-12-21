@@ -432,16 +432,33 @@ function failed(
   };
 }
 
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function isSubscriptionFailureReason(
+  value: unknown,
+): value is SubscriptionFailureReason {
+  return (
+    typeof value === "string" &&
+    (SUBSCRIPTION_FAILURE_REASONS as readonly string[]).includes(value)
+  );
+}
+
 /** Why an ask failed, from what the route threw; nothing of the error's own words is kept. */
 function reasonOf(error: unknown): SubscriptionFailureReason {
   if (error instanceof SourceFailure) return error.reason;
-  const reason = (error as { reason?: unknown } | null)?.reason;
-  for (const code of SUBSCRIPTION_FAILURE_REASONS)
-    if (code === reason) return code;
-  // A machine the host has no runtime of that name for is not a failed read of a real one.
-  const code = (error as { problem?: { code?: unknown } } | null)?.problem
-    ?.code;
-  return code === "unknown_runtime" ? "unknown" : "provider_error";
+  if (isObjectRecord(error)) {
+    if (isSubscriptionFailureReason(error.reason)) return error.reason;
+    // A machine the host has no runtime of that name for is not a failed read of a real one.
+    if (
+      isObjectRecord(error.problem) &&
+      error.problem.code === "unknown_runtime"
+    ) {
+      return "unknown";
+    }
+  }
+  return "provider_error";
 }
 
 /** How far past a read's time its answer may still arrive: a tenth of it, never more than the cap. */

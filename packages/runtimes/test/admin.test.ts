@@ -127,4 +127,23 @@ describe("provider facades", () => {
     });
     admin.dispose();
   });
+
+  it("advertises providers action only for runtimes with provider auth", async () => {
+    const admin = new RuntimeAdmin();
+    const opencodeAccount = await admin.run(adminRuntime("opencode"), {
+      action: "account",
+    });
+    expect(opencodeAccount.kind).toBe("account");
+    if (opencodeAccount.kind === "account") {
+      expect(opencodeAccount.account.actions).toContain("providers");
+    }
+    const claudeAccount = await admin.run(adminRuntime("claude"), {
+      action: "account",
+    });
+    expect(claudeAccount.kind).toBe("account");
+    if (claudeAccount.kind === "account") {
+      expect(claudeAccount.account.actions).not.toContain("providers");
+    }
+    admin.dispose();
+  });
 });

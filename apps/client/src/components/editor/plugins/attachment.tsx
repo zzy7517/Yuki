@@ -3,7 +3,7 @@ import type { Signal } from "nsh";
 import type { RichNodeViewProps } from "nsh/base";
 import type { EditorHandle } from "../editor";
 import type { TextPlugin } from "../plugin";
-import { MAX_ATTACHMENTS } from "@yuki/client-contracts";
+import { isPictureType, MAX_ATTACHMENTS } from "@yuki/client-contracts";
 import { DOC_NODES, docToDraft } from "@yuki/client-contracts/composer-doc";
 import { fileSize } from "@yuki/client-contracts/composer-draft";
 import { computed, effect, signal } from "nsh";
@@ -11,11 +11,7 @@ import { defineExtension, insertContent } from "nsh/base";
 import { uiText } from "../../../i18n";
 import { AttachmentFiles } from "../../../services/attachment-files";
 import { Host } from "../../../services/host";
-import {
-  isPicture,
-  fileSize as pictureSize,
-  useAttachmentPictures,
-} from "../../../services/pictures";
+import { isPicture, useAttachmentPictures } from "../../../services/pictures";
 import { hint } from "../../../ui/button";
 import { Lightbox, picturePreview } from "../../picture-viewer";
 import { colors } from "../../theme";
@@ -39,7 +35,7 @@ export interface Uploads {
   thumbnail: (id: string) => string | undefined;
 }
 
-const isImage = (type: string) => type.startsWith("image/");
+const isImage = (type: string) => isPictureType(type);
 
 function FileView(input: {
   view: RichNodeViewProps;
@@ -111,7 +107,7 @@ function FileView(input: {
         if (picture() && current?.state === "done")
           return uiText("openPicture", {
             name: name(),
-            size: pictureSize(current.attachment.size),
+            size: fileSize(current.attachment.size),
           });
         return uiText(image() ? "imageKindNamed" : "fileKindNamed", {
           name: name(),
@@ -168,7 +164,7 @@ function ShownFileChip(props: {
           picture()
             ? uiText("openPicture", {
                 name: props.file.name,
-                size: pictureSize(props.file.size),
+                size: fileSize(props.file.size),
               })
             : uiText(image() ? "imageKindNamed" : "fileKindNamed", {
                 name: props.file.name,

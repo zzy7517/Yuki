@@ -3,6 +3,12 @@
  * (`telegram.ts` and the sockets) asks these; a test can too, without a network.
  */
 
+import {
+  isPictureExtension,
+  isPictureFileName,
+  isPictureType,
+} from "@yuki/client-contracts";
+
 /** A picture or a file on an inbound message. `ref` is what that platform downloads it by. */
 export interface InboundFile {
   kind: "image" | "file";
@@ -103,7 +109,7 @@ function telegramFiles(
     const contentType =
       typeof document.mime_type === "string" ? document.mime_type : undefined;
     files.push({
-      kind: contentType?.startsWith("image/") === true ? "image" : "file",
+      kind: isPictureType(contentType) ? "image" : "file",
       name,
       ref: document.file_id,
       ...(contentType === undefined ? {} : { contentType }),
@@ -193,9 +199,7 @@ function discordFiles(message: DiscordMessage): InboundFile[] {
         : "file";
     const contentType =
       typeof row.content_type === "string" ? row.content_type : undefined;
-    const image =
-      contentType?.startsWith("image/") === true ||
-      /\.(png|jpe?g|gif|webp)$/iu.test(name);
+    const image = isPictureType(contentType) || isPictureFileName(name);
     files.push({
       kind: image ? "image" : "file",
       name,
@@ -419,10 +423,8 @@ function slackFiles(event: SlackEvent): InboundFile[] {
     const contentType =
       typeof row.mimetype === "string" ? row.mimetype : undefined;
     const image =
-      contentType?.startsWith("image/") === true ||
-      ["png", "jpg", "jpeg", "gif", "webp"].includes(
-        typeof row.filetype === "string" ? row.filetype : "",
-      );
+      isPictureType(contentType) ||
+      isPictureExtension(typeof row.filetype === "string" ? row.filetype : "");
     files.push({
       kind: image ? "image" : "file",
       name,

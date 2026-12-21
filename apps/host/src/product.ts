@@ -1023,7 +1023,7 @@ export function registerProduct(deps: ProductDeps): Product {
     const runtime = runtimes.seats.get(runtimeId)?.runtime;
     if (!runtime)
       throw new Refusal("unknown_runtime", "Unknown machine runtime");
-    return after(await admin.run(runtime, request));
+    return after(await admin.runValidated(runtime, request));
   };
   offs.push(
     usage.register(wire, { timer: deps.timer }),

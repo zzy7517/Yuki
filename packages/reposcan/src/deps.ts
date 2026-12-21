@@ -48,6 +48,7 @@
  */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { byName } from "./scan";
 import {
   existsSync,
   lstatSync,
@@ -771,7 +772,7 @@ async function pruneDirectoryOverflow(
   if (candidates.length <= keepSiblings) return 0;
   candidates.sort(
     (left, right) =>
-      right.mtimeMs - left.mtimeMs || right.name.localeCompare(left.name),
+      right.mtimeMs - left.mtimeMs || byName(right.name, left.name),
   );
   let evicted = 0;
   for (const stale of candidates.slice(keepSiblings)) {
@@ -877,7 +878,7 @@ async function evictOverflowGroups(
     }
     items.sort(
       (left, right) =>
-        right.mtimeMs - left.mtimeMs || right.name.localeCompare(left.name),
+        right.mtimeMs - left.mtimeMs || byName(right.name, left.name),
     );
     for (const overflow of items.slice(maxPerDirectory)) {
       try {

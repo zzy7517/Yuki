@@ -23,3 +23,17 @@ export function jsonStrings(text: string): string[] {
     ? parsed.filter((item): item is string => typeof item === "string")
     : [];
 }
+
+/** A JSON object column, or null when the column holds anything other than a plain object. */
+export function jsonObject(text: string): Record<string, unknown> | null {
+  const parsed: unknown = JSON.parse(text);
+  return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : null;
+}
+
+/** A JSON array column, or empty when the column holds anything other than an array. */
+export function jsonArray(text: string): unknown[] {
+  const parsed: unknown = JSON.parse(text);
+  return Array.isArray(parsed) ? parsed : [];
+}

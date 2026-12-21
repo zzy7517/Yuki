@@ -67,6 +67,7 @@ import type {
   ViewCore,
   ViewMessageRow,
 } from "@yuki/client-contracts";
+import { UNATTENDED_SESSION_MS } from "@yuki/remote/protocol";
 import { rustAccelerationPromptNote } from "@yuki/remote/rust-acceleration";
 import type { ProjectRustResolution } from "../rust-acceleration";
 import type { AgentSnapshot } from "../agents";
@@ -107,7 +108,7 @@ const TRANSCRIPT_WINDOW = 200;
 const INLINE_IMAGE_CHARS = 200_000;
 
 /** An idle runtime's process is let go after this long; the next turn resumes the conversation. */
-const IDLE_MS = 10 * 60_000;
+const IDLE_MS = UNATTENDED_SESSION_MS;
 
 /** A stop the runtime does not confirm in this long ends the turn here, and the process with it. */
 const ABORT_GRACE_MS = 15_000;

@@ -20,7 +20,12 @@ import { useSshHosts } from "../../../services/ssh-hosts";
 import { emptyStyle, EntityRow, SectionHeader } from "../section";
 import { SshDetailsDialog } from "../ssh/ssh-details-dialog";
 import { SshHostsSection } from "../ssh/ssh-hosts";
-import { MachineDetail, machineStatus, machineSystem } from "./machine-detail";
+import {
+  MachineDetail,
+  machineStatus,
+  machineStatusTone,
+  machineSystem,
+} from "./machine-detail";
 import { RemoveMachine } from "./machine-dialogs";
 
 function MachineRow(props: {
@@ -44,14 +49,14 @@ function MachineRow(props: {
     ]
       .filter(Boolean)
       .join(" · ");
-  const statusColor = () =>
-    props.item.status === "offline"
+  const statusColor = () => {
+    const tone = machineStatusTone(props.item);
+    return tone === "muted"
       ? c().strong
-      : props.item.status === "pending" ||
-          props.item.build === "outdated" ||
-          props.item.build === "updating"
+      : tone === "warning"
         ? c().warning
         : c().green;
+  };
   return (
     <>
       <EntityRow

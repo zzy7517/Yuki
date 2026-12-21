@@ -544,10 +544,11 @@ export function createWorkspaceState(
           return requestId;
         }
         // Keep other checkouts available without redirecting commits to them.
+        // Do not fabricate `isGit: false`: the selected repo failed to read, so whether it is a
+        // git repository is unknown (and must not display "Not a Git repository").
         status.set({
           path: "",
           branch: null,
-          isGit: false,
           changes: [],
           plus: 0,
           minus: 0,

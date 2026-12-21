@@ -35,6 +35,7 @@ import { useHost } from "../../../services/host";
 import {
   DEFAULT_PORT,
   parseSshTarget,
+  sshAddress,
   sshFailure,
   useSshConnections,
 } from "../../../services/ssh-hosts";
@@ -285,7 +286,11 @@ export function SshHostForm(props: {
       : all;
   };
   const addressOf = (one: SshConfigHostView) =>
-    `${one.username ? `${one.username}@` : ""}${one.hostname}:${one.port}`;
+    sshAddress({
+      host: one.hostname,
+      port: one.port,
+      username: one.username,
+    });
   const title = () =>
     page() === "config"
       ? uiText("sshConfigPickerTitle")

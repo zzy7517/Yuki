@@ -19,6 +19,7 @@ import { useHost } from "../../services/host";
 import { ownerLine } from "./creator";
 import { dependentsOf, isWaiting, stepOf, taskDay, taskTime } from "./facts";
 import {
+  planNowThen,
   progressColor,
   SubtreeGlyph,
   TaskGlyph,
@@ -104,16 +105,7 @@ export function BoardCard(props: {
       ["taskCountBlocked", tablet() ? 0 : counts("blocked")],
     ] as const;
   };
-  const nowThen = () => {
-    const now = children().find((task) => task.status === "in_progress");
-    const next = children().find((task) => task.status === "todo");
-    return [
-      now && uiText("taskNow", { title: now.title }),
-      next && !tablet() && uiText("taskThen", { title: next.title }),
-    ]
-      .filter(Boolean)
-      .join(" · ");
-  };
+  const nowThen = () => planNowThen(children(), { includeThen: !tablet() });
   async function startNow() {
     const edges = (props.task.waitingOn ?? []).filter(
       (edge) => edge.state === "cancelled" && edge.via === null,

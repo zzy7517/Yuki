@@ -203,15 +203,22 @@ function isCommonGitDirectory(gitDir: string): boolean {
 }
 
 /**
+ * Whether a directory has a valid git work-tree `.git` marker (either a real git directory with
+ * HEAD/objects/refs or a `.git` file pointing to one). Stricter than checking whether `.git`
+ * merely exists, so an empty or corrupt `.git` is never reused as an existing checkout.
+ */
+export function isWorktreeCheckout(path: string): boolean {
+  return typeof worktreeMarker(path) === "object";
+}
+
+/**
  * Whether a directory is the root of a repository, by the markers alone and without git being
  * asked: its `.git` is a repository's (a checkout's, a linked worktree's, a submodule's), or the
  * directory is itself a bare repository. For a walk that asks it of many directories
  * (`nested.ts`), where a git process for each would be the whole cost.
  */
 export async function markedRepository(path: string): Promise<boolean> {
-  return (
-    typeof (await worktreeMarker(path)) === "object" || isBareRepository(path)
-  );
+  return isWorktreeCheckout(path) || isBareRepository(path);
 }
 
 /** A directory that is itself a repository with no work tree, as its markers and its config say (orca's `hasValidBareRepoMarkerSync`). */

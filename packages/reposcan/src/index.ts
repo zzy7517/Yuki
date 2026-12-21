@@ -7,8 +7,23 @@
  * remote program on a machine reached over ssh: one set of rules for both. How a git process is
  * started stays with each program, and is handed to `worktree.ts` and `cleanup.ts` as its runner.
  */
-export { compareKey, markerRoot, markedRepository, realPath } from "./markers";
-export { branchNames, branchOf, projectMark, taskNumberIn } from "./branches";
+export {
+  compareKey,
+  isWorktreeCheckout,
+  markerRoot,
+  markedRepository,
+  realPath,
+} from "./markers";
+export {
+  branchNames,
+  branchOf,
+  parseLegacyWorktreeDir,
+  parseWorktreeDir,
+  projectMark,
+  taskNumberFromBranch,
+  taskNumberIn,
+  worktreeDirName,
+} from "./branches";
 export { gitEnv } from "./git";
 export {
   type DepsInput,
@@ -24,7 +39,7 @@ export {
   MAX_KEPT_PER_DIRECTORY,
   prepareDeps,
 } from "./deps";
-export { MAX_DEPTH, MAX_REPOSITORIES, scanNested } from "./scan";
+export { byName, MAX_DEPTH, MAX_REPOSITORIES, scanNested } from "./scan";
 export {
   type Build,
   type GitReply,

@@ -31,7 +31,13 @@
 import { layerPaths, prepareLayer } from "./layerfs";
 import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { branchNames, branchOf, projectMark, taskNumberIn } from "./branches";
+import {
+  branchNames,
+  branchOf,
+  taskNumberIn,
+  worktreeDirName,
+} from "./branches";
+import { isWorktreeCheckout } from "./markers";
 
 /** Which program is asking: the two differ by where a page reads git's own words. */
 export type Build = "host" | "remote";
@@ -226,11 +232,8 @@ export const isDirectory = async (path: string): Promise<boolean> =>
 const directoryIsEmpty = async (path: string): Promise<boolean> =>
   (await readdir(path)).length === 0;
 
-/** A checkout of its own: a worktree has a `.git` file, a repository a `.git` directory. */
-const isCheckout = async (path: string): Promise<boolean> => {
-  const marker = await stat(join(path, ".git")).catch(() => undefined);
-  return marker?.isFile() === true || marker?.isDirectory() === true;
-};
+/** A checkout of its own: validated `.git` directory or linked `.git` file (never an empty `.git`). */
+const isCheckout = (path: string): boolean => isWorktreeCheckout(path);
 
 /** `task-<N>` for the task's first project; `task-<N>-<mark>` for another project of that number. */
 function worktreePath(
@@ -239,10 +242,7 @@ function worktreePath(
   projectId: string,
   primary: boolean,
 ): string {
-  const name = primary
-    ? `task-${number}`
-    : `task-${number}-${projectMark(projectId)}`;
-  return join(root, name);
+  return join(root, worktreeDirName(number, projectId, primary));
 }
 
 /**

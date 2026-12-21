@@ -3,6 +3,7 @@ import type { Signal } from "nsh";
 import type { ViewedPicture } from "../components/picture-viewer";
 import type { HostAddress } from "./host";
 import { attachmentPicturePath, isPictureType } from "@yuki/client-contracts";
+import { fileSize } from "@yuki/client-contracts/composer-draft";
 import { platform, signal } from "nsh";
 import { authedGet } from "./authed-fetch";
 import { useHost } from "./host";
@@ -50,8 +51,8 @@ function pictureUrl(bytes: Uint8Array, type: string): string {
   return `data:${type};base64,${Buffer.from(bytes).toString("base64")}`;
 }
 
-/** An attachment's size as its chip says it. */
-export const fileSize = (bytes: number) => `${(bytes / 1024).toFixed(1)} KB`;
+/** An attachment's size as its chip says it: shared with `@yuki/client-contracts/composer-draft`. */
+export { fileSize };
 
 /** The composer uploaded `bytes` as attachment `id`: its picture is those bytes. */
 export function rememberPicture(

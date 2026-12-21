@@ -25,6 +25,7 @@ import { showToast } from "../../../components/toast";
 import { control, icon, space, weight } from "../../../components/tokens";
 import { createDataTable, DataTableToolbar } from "../../../ui/data-table";
 import { uiText, useText } from "../../../i18n";
+import { compareByName } from "../../../services/agent-machine";
 import { useHost } from "../../../services/host";
 import {
   sshAddress,
@@ -568,7 +569,7 @@ export function SshHostsSection(props: {
     source: hosts,
     query: filter,
     fields: (item) => [item.name, sshAddress(item)],
-    compare: (a, b) => a.name.localeCompare(b.name),
+    compare: compareByName,
   });
   const shown = table.rows;
   /** Every alias of the config not added yet, brought in at once; nothing to do is said too. */

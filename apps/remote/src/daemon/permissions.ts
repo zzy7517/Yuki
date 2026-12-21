@@ -1,5 +1,5 @@
 import type { McpServer, SessionOptions } from "@botiverse/oar";
-import { isLeaderLaunch } from "@yuki/runtimes";
+import { isLeaderLaunch, YUKI_MCP_BRIDGE_NAME } from "@yuki/runtimes";
 
 /**
  * Keep the host's per-session restrictions intact. Workers keep OAR's
@@ -15,7 +15,7 @@ export function machineOptions(
     isLeaderLaunch(given) &&
     (given.mcpServers?.length ||
       bridged.length > 1 ||
-      bridged.some((server) => server.name !== "yuki"))
+      bridged.some((server) => server.name !== YUKI_MCP_BRIDGE_NAME))
   )
     throw new Error("Leader sessions only accept the Yuki host bridge");
   return { ...given, mcpServers: [...(given.mcpServers ?? []), ...bridged] };

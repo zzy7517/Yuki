@@ -43,3 +43,17 @@ export function inboundText(mark: ChannelMark, text: string): string {
     .join("\n");
   return `${header}\n${body}`;
 }
+
+/**
+ * Strip the `[platform] sender (id)` header and `> ` quote prefix produced by `inboundText`,
+ * returning the user's own words. Co-located with `inboundText` so format and parsing stay in sync.
+ */
+export function stripChannelMark(text: string): string {
+  const nl = text.indexOf("\n");
+  if (nl === -1) return "";
+  return text
+    .slice(nl + 1)
+    .split("\n")
+    .map((line) => line.replace(/^> ?/, ""))
+    .join("\n");
+}

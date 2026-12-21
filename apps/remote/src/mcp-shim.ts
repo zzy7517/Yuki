@@ -14,7 +14,14 @@
  * When the host is back, the calls go through again.
  */
 import { createConnection, type Socket } from "node:net";
-import { encodeJson, errorMessage, FrameDecoder, parseJson } from "./protocol";
+import {
+  decodeAllFrames,
+  encodeJson,
+  errorMessage,
+  FrameDecoder,
+  isJsonFrame,
+  parseJson,
+} from "./protocol";
 import { paths as defaultPaths, type Paths } from "./self";
 
 interface ShimOptions {
@@ -56,13 +63,13 @@ export async function runMcpShim(options: ShimOptions): Promise<void> {
   socket.on("data", (chunk: Buffer) => {
     let frames;
     try {
-      frames = [...decoder.feed(chunk), ...decoder.flush()];
+      frames = decodeAllFrames(decoder, chunk);
     } catch {
       finish(1);
       return;
     }
     for (const frame of frames) {
-      if (frame.type !== 1 && frame.type !== 2) continue;
+      if (!isJsonFrame(frame)) continue;
       let message;
       try {
         message = parseJson(frame.payload);

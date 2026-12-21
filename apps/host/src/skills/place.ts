@@ -29,6 +29,7 @@ import { lstatSync, readFileSync, readlinkSync } from "node:fs";
 import { mkdir, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { copyFolder } from "./files";
 import { dirname, join, resolve } from "node:path";
+import { messageOf } from "../store";
 
 /** The environment as the runtimes read it. */
 export type Env = Record<string, string | undefined>;
@@ -188,8 +189,7 @@ export type Standing =
   | { state: "error"; detail: string };
 
 /** The system's words for a failure, as the view shows them. */
-export const said = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
+export const said = messageOf;
 
 const isErrno = (error: unknown, code: string): boolean =>
   (error as NodeJS.ErrnoException | null)?.code === code;

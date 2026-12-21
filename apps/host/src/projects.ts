@@ -29,8 +29,9 @@ import {
   type ProjectView,
   type RustAccelerationMode,
 } from "@yuki/client-contracts";
+import { PathRules } from "@yuki/places";
 import { homedir } from "node:os";
-import { basename, isAbsolute, relative, sep } from "node:path";
+import { basename } from "node:path";
 import {
   compareKey,
   inspect,
@@ -139,16 +140,6 @@ function recordOf(row: Row, directories: DirectoryRecord[]): ProjectRecord {
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
-}
-
-/** The path as a person reads it: short under the home, itself elsewhere. */
-function displayPath(path: string, home: string): string {
-  const under = relative(home, path);
-  if (under === "") return "~";
-  // Outside the home (or on another drive) there is nothing to shorten.
-  const outside =
-    under === ".." || under.startsWith(`..${sep}`) || isAbsolute(under);
-  return outside ? path : `~/${under}`;
 }
 
 /**
@@ -1331,9 +1322,13 @@ export class Projects {
   /** The path as a person reads it: short under the home, itself elsewhere. A host that has not said where its home is shows the path itself. */
   #displayOf(record: DirectoryRecord): string {
     const home = this.#homeOf(record.machineId);
-    return home === null || home === ""
-      ? record.path
-      : displayPath(record.path, home);
+    if (home === null || home === "") return record.path;
+    const os = this.#remote(record.machineId)
+      ? (this.#systemOf(record.machineId) ?? "linux")
+      : process.platform;
+    return new PathRules(os === "win32" ? "win32" : "posix", home).display(
+      record.path,
+    );
   }
 
   /** A project as a client reads it, with what its tasks say of it. */

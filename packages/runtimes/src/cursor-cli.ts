@@ -66,6 +66,8 @@ import { delimiter, join } from "node:path";
 const COMMAND = "cursor-agent";
 const VERSION_MS = 10_000;
 const MODELS_MS = 30_000;
+/** How long a `cursor-agent models` listing is reused when opening sessions. */
+const MODELS_CACHE_MS = 60_000;
 const CREATE_CHAT_MS = 20_000;
 const OUTPUT_CAP = 1024 * 1024;
 /** How long the process may stay alive after its `result`: it has said the turn is over. */
@@ -139,10 +141,20 @@ function installation(): Promise<InstallationSnapshot> {
   }));
 }
 
+type RawModelsResult =
+  | { kind: "ok"; models: CursorListedModel[] }
+  | { kind: "unauthenticated"; detail?: string };
+
+const modelsCache = new Map<
+  string,
+  { models: CursorListedModel[]; at: number }
+>();
+const modelsInflight = new Map<string, Promise<RawModelsResult>>();
+
 async function listModels(
   found: AvailableInstallation,
 ): Promise<ListModelsResult> {
-  const listed = await rawModels(found);
+  const listed = await rawModels(found, false);
   if (listed.kind !== "ok") return listed;
   return { kind: "ok", models: projectCursorModels(listed.models) };
 }
@@ -150,20 +162,37 @@ async function listModels(
 /** The CLI's own lines, before families are folded for the picker. */
 async function rawModels(
   found: AvailableInstallation,
-): Promise<
-  | { kind: "ok"; models: CursorListedModel[] }
-  | { kind: "unauthenticated"; detail?: string }
-> {
+  allowCache = true,
+): Promise<RawModelsResult> {
   const command = executable(found);
-  const result = await capture(command, ["models"], { timeoutMs: MODELS_MS });
-  const text = `${result.stdout}\n${result.stderr}`;
-  if (/not logged in|login required|please log in|sign in/i.test(text)) {
-    return { kind: "unauthenticated", detail: text.trim() };
+  if (allowCache) {
+    const cached = modelsCache.get(command);
+    if (cached !== undefined && Date.now() - cached.at < MODELS_CACHE_MS) {
+      return { kind: "ok", models: cached.models };
+    }
+    const existing = modelsInflight.get(command);
+    if (existing !== undefined) return existing;
   }
-  if (result.code !== 0) {
-    throw new Error(text.trim() || `${COMMAND} models exited ${result.code}`);
+  const run = (async (): Promise<RawModelsResult> => {
+    const result = await capture(command, ["models"], { timeoutMs: MODELS_MS });
+    const text = `${result.stdout}\n${result.stderr}`;
+    if (/not logged in|login required|please log in|sign in/i.test(text)) {
+      modelsCache.delete(command);
+      return { kind: "unauthenticated", detail: text.trim() };
+    }
+    if (result.code !== 0) {
+      throw new Error(text.trim() || `${COMMAND} models exited ${result.code}`);
+    }
+    const models = parseModels(result.stdout);
+    modelsCache.set(command, { models, at: Date.now() });
+    return { kind: "ok", models };
+  })();
+  modelsInflight.set(command, run);
+  try {
+    return await run;
+  } finally {
+    if (modelsInflight.get(command) === run) modelsInflight.delete(command);
   }
-  return { kind: "ok", models: parseModels(result.stdout) };
 }
 
 /**

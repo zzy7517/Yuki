@@ -1,7 +1,7 @@
 // Run on the execution machine. Only this projection may leave it. A context
 // reading is never a charge. Codex input includes cache and output includes reasoning.
 import type { Session, TokenTotals } from "@botiverse/oar";
-import { createReadStream, existsSync } from "node:fs";
+import { createReadStream, existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -16,6 +16,43 @@ export interface NativeUsage {
   at: number;
   model: string | null;
   tokens: TokenTotals;
+}
+
+/** Record types relevant to Codex usage parsing; shared by the fast prefilter and parser dispatch. */
+const CODEX_RECORD_TYPES = {
+  sessionMeta: "session_meta",
+  turnContext: "turn_context",
+  tokenUsageRecord: "token_usage_record",
+  compacted: "compacted",
+  tokenCount: "token_count",
+  taskStarted: "task_started",
+  threadSettingsApplied: "thread_settings_applied",
+} as const;
+
+const CODEX_RECORD_PREFILTER = new RegExp(
+  `"type"\\s*:\\s*"(${Object.values(CODEX_RECORD_TYPES).join("|")})"`,
+);
+
+/** Locate the highest-version Codex SQLite state index (`state_<N>.sqlite`), falling back to `state_5.sqlite`. */
+function codexIndexPath(home: string): string | undefined {
+  try {
+    let bestVersion = -1;
+    let bestName: string | undefined;
+    for (const entry of readdirSync(home)) {
+      const match = /^state_(\d+)\.sqlite$/.exec(entry);
+      if (match === null) continue;
+      const version = Number(match[1]);
+      if (version > bestVersion) {
+        bestVersion = version;
+        bestName = entry;
+      }
+    }
+    if (bestName !== undefined) return join(home, bestName);
+  } catch {
+    /* home unreadable: fall back to direct probe below */
+  }
+  const fallback = join(home, "state_5.sqlite");
+  return existsSync(fallback) ? fallback : undefined;
 }
 
 type Fields = Record<string, unknown>;
@@ -103,12 +140,7 @@ export async function codexRequests(
   for await (const line of lines) {
     // Skip tool output and conversation text before decoding. Both type
     // fields may follow a long payload, and their order is unspecified.
-    if (
-      !/"type"\s*:\s*"(session_meta|turn_context|token_usage_record|compacted|token_count|task_started|thread_settings_applied)"/.test(
-        line,
-      )
-    )
-      continue;
+    if (!CODEX_RECORD_PREFILTER.test(line)) continue;
     let row: Fields;
     try {
       row = fields(JSON.parse(line));
@@ -116,7 +148,7 @@ export async function codexRequests(
       continue;
     }
     const p = fields(row.payload);
-    if (row.type === "session_meta") {
+    if (row.type === CODEX_RECORD_TYPES.sessionMeta) {
       if (p.id !== thread) return [];
       const spawn = fields(fields(fields(p.source).subagent).thread_spawn);
       const declared = name(spawn.parent_thread_id) ?? name(p.parent_thread_id);
@@ -127,9 +159,10 @@ export async function codexRequests(
     }
     if (!owned) continue;
     if (
-      row.type === "turn_context" ||
+      row.type === CODEX_RECORD_TYPES.turnContext ||
       (row.type === "event_msg" &&
-        (p.type === "task_started" || p.type === "thread_settings_applied"))
+        (p.type === CODEX_RECORD_TYPES.taskStarted ||
+          p.type === CODEX_RECORD_TYPES.threadSettingsApplied))
     ) {
       turn = name(p.turn_id) ?? turn;
       model = name(p.model) ?? name(fields(p.settings).model) ?? model;
@@ -138,9 +171,14 @@ export async function codexRequests(
     }
     const at = Date.parse(String(row.timestamp));
     if (!Number.isFinite(at)) continue;
-    if (row.type === "token_usage_record" || row.type === "compacted") {
+    if (
+      row.type === CODEX_RECORD_TYPES.tokenUsageRecord ||
+      row.type === CODEX_RECORD_TYPES.compacted
+    ) {
       const record =
-        row.type === "compacted" ? fields(p.latest_token_usage_record) : p;
+        row.type === CODEX_RECORD_TYPES.compacted
+          ? fields(p.latest_token_usage_record)
+          : p;
       const response = name(record.response_id);
       const tokens = counts(record.usage);
       if (
@@ -152,7 +190,7 @@ export async function codexRequests(
           record.session_id !== sessionId)
       )
         continue;
-      if (row.type === "compacted") {
+      if (row.type === CODEX_RECORD_TYPES.compacted) {
         if (response !== p.compaction_response_id) continue;
         compacted.add(response);
       }
@@ -170,7 +208,8 @@ export async function codexRequests(
       });
       continue;
     }
-    if (row.type !== "event_msg" || p.type !== "token_count") continue;
+    if (row.type !== "event_msg" || p.type !== CODEX_RECORD_TYPES.tokenCount)
+      continue;
     const info = fields(p.info);
     const total = counts(info.total_token_usage);
     const last = counts(info.last_token_usage);
@@ -270,10 +309,10 @@ export async function nativeUsage(
   const edges = session?.graph?.().edges ?? [];
   const file = await session?.nativeSessionFile?.().catch(() => null);
   if (file) paths.set(root, file);
-  const index = join(home, "state_5.sqlite");
+  const index = codexIndexPath(home);
   let db: import("node:sqlite").DatabaseSync | undefined;
   try {
-    if (existsSync(index)) {
+    if (index !== undefined) {
       const { DatabaseSync } = await import("node:sqlite");
       db = new DatabaseSync(index, { readOnly: true });
     }

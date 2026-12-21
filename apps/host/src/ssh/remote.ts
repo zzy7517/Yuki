@@ -21,11 +21,13 @@
  */
 import type { SshRemoteInfo } from "@yuki/client-contracts";
 import {
+  decodeAllFrames,
   encodeFrame,
   encodeJson,
   ErrorCode,
   FrameDecoder,
   FrameType,
+  isJsonFrame,
   KEEPALIVE_MS,
   parseJson,
   PROTOCOL,
@@ -622,8 +624,7 @@ export class RemoteProgram {
   #feed(chunk: Buffer): void {
     let frames;
     try {
-      frames = [...this.#decoder.feed(chunk)];
-      while (this.#decoder.hasPending) frames.push(...this.#decoder.flush());
+      frames = decodeAllFrames(this.#decoder, chunk);
     } catch (error) {
       this.#end({
         why: `what the remote program sent could not be read: ${error instanceof Error ? error.message : String(error)}`,
@@ -636,11 +637,7 @@ export class RemoteProgram {
     this.#lastSeen = Date.now();
     for (const frame of frames) {
       if (frame.type === FrameType.KeepAlive) continue;
-      if (
-        frame.type !== FrameType.Regular &&
-        frame.type !== FrameType.Handshake
-      )
-        continue;
+      if (!isJsonFrame(frame)) continue;
       let message: JsonRpcMessage;
       try {
         message = parseJson(frame.payload);

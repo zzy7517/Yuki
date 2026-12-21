@@ -15,6 +15,7 @@
  * with: `get_task` reads any task's report in full.
  */
 import type { Row, Store } from "../store";
+import { clipTrimmed as clip } from "../text";
 
 /** The most reports one turn is told of. */
 export const MOST_REPORTS = 5;
@@ -51,11 +52,6 @@ interface ReportRow extends Row {
   status: string;
   origin_conversation_id: string | null;
 }
-
-const clip = (text: string, max: number): string => {
-  const plain = text.trim();
-  return plain.length <= max ? plain : `${plain.slice(0, max)}…`;
-};
 
 const ago = (at: number, now: number): string => {
   const minutes = Math.max(0, Math.round((now - at) / 60_000));

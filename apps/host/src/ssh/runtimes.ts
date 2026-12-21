@@ -100,7 +100,12 @@ import {
   type ReplyOf,
   type Started,
 } from "@yuki/remote/protocol";
-import { isLeaderLaunch, rowOf, RUNTIME_UNNAMED } from "@yuki/runtimes";
+import {
+  isLeaderLaunch,
+  rowOf,
+  RUNTIME_UNNAMED,
+  YUKI_MCP_BRIDGE_NAME,
+} from "@yuki/runtimes";
 import { Refusal } from "../wire";
 import { RemoteProgram, RemoteRefusal } from "./remote";
 
@@ -863,7 +868,24 @@ export class RemoteRuntimes {
     for (const bridgeId of this.#bridgesOf.get(sessionId) ?? [])
       this.#bridge.forget(bridgeId);
     this.#bridgesOf.delete(sessionId);
+    this.#rustActivations.delete(sessionId);
     for (const handler of [...this.#closed]) handler(sessionId, reason);
+  }
+
+  /** Detach listeners, bridges, and cached runtime metadata when this host is removed. */
+  dispose(): void {
+    for (const off of this.#offs.splice(0)) off();
+    this.#program = null;
+    this.#bridge.out = null;
+    for (const bridgeIds of this.#bridgesOf.values()) {
+      for (const bridgeId of bridgeIds) this.#bridge.forget(bridgeId);
+    }
+    this.#bridgesOf.clear();
+    this.#rustActivations.clear();
+    this.#closed.clear();
+    this.#rows.clear();
+    this.#tokens.clear();
+    this.#pending.clear();
   }
 
   /** A request answered with its result, its shapes from the protocol's catalog; what oar threw there is rebuilt here as the class it was. */
@@ -1099,7 +1121,8 @@ export class RemoteRuntimes {
         const one = this.#bridge.served(server);
         if (one !== null) named.set(server.name, one);
       }
-      return (await this.resume(open, named.get("yuki"), named)).session;
+      return (await this.resume(open, named.get(YUKI_MCP_BRIDGE_NAME), named))
+        .session;
     }
     // The answer is a new stream, numbered from its first record. Under an id the host kept a
     // stream by already it is one begun again (the CLI on the machine ended, and the conversation

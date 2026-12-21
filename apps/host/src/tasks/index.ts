@@ -42,16 +42,15 @@ import { TASK_ARCHIVED_FILTERS } from "@yuki/client-contracts";
 import {
   DepsTidy,
   depsRoot,
-  gitEnv,
   inspectWorktree,
   leftoverWorktrees,
   removeDeadWorktree,
   takeAwayWorktree,
 } from "@yuki/reposcan";
-import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
-import { promisify } from "node:util";
+import { ASK_MS, runGit } from "../git";
+import { messageOf } from "../store";
 import { type Agents, type AgentSnapshot, scopedModel } from "../agents";
 import { onThisHost } from "../agent-files";
 import { attachmentBytes, DRAFT_ATTACHMENT_TTL } from "../attachments";
@@ -118,8 +117,6 @@ import type { RunSessions } from "./conversation";
 import { gitHere } from "./workspace";
 import { taskTools, TOOLS_SERVER } from "./tools";
 
-const run = promisify(execFile);
-
 const USER: TaskActor = { kind: "user", agentId: null };
 
 /**
@@ -144,15 +141,8 @@ const workspaceSettingsOf = (args: Args): Partial<WorkspaceCleanupSettings> => {
   return patch;
 };
 
-/** What went wrong, in a sentence for the log. */
-const messageOf = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
-
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
-
-/** How long git has to say whether a directory is in a work tree. */
-const ASK_MS = 15_000;
 
 /** The git program the host runs, where nothing says otherwise. */
 const GIT = "git";
@@ -183,11 +173,7 @@ async function isRepository(path: string, git = GIT): Promise<boolean> {
     throw new Error("the machine did not answer", { cause: error });
   }
   try {
-    await run(git, ["rev-parse", "--is-inside-work-tree"], {
-      cwd: path,
-      timeout: ASK_MS,
-      env: gitEnv(process.env),
-    });
+    await runGit(git, ["rev-parse", "--is-inside-work-tree"], path, ASK_MS);
   } catch (error) {
     // A code that is not a number is a process that did not start (there is no git) or one that
     // was killed (the time ran out). A number is git's own answer, and it is no.

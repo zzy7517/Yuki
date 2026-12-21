@@ -13,7 +13,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { PROTOCOL } from "./protocol";
+import {
+  AGENT_PID_NAME,
+  AGENT_SOCKET_NAME,
+  PROTOCOL,
+  REMOTE_ROOT_NAME,
+} from "./protocol";
 
 /** Filled in by the build (`scripts/remote.mjs`, esbuild's `define`); read through, so the sources run alone too. */
 declare const __OAR_VERSION__: string | undefined;
@@ -38,7 +43,7 @@ export interface Paths {
 }
 
 export function paths(overrideRoot?: string): Paths {
-  const root = overrideRoot ?? join(homedir(), ".yuki-remote");
+  const root = overrideRoot ?? join(homedir(), REMOTE_ROOT_NAME);
   return {
     root,
     versions: join(root, "versions"),
@@ -47,8 +52,8 @@ export function paths(overrideRoot?: string): Paths {
     logs: join(root, "logs"),
     worktrees: join(root, "worktrees"),
     rustCargoFork: join(root, "tools", "cargo-fork"),
-    socket: join(root, "run", `agent-${PROTOCOL}.sock`),
-    pidFile: join(root, "run", `agent-${PROTOCOL}.pid`),
+    socket: join(root, "run", AGENT_SOCKET_NAME),
+    pidFile: join(root, "run", AGENT_PID_NAME),
   };
 }
 

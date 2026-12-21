@@ -3,7 +3,7 @@
  * as HTML, in pieces, with its files. The bot token is a path segment, so a
  * failure never quotes the URL.
  */
-import { MAX_ATTACHMENT_BYTES } from "@yuki/client-contracts";
+import { isPictureType, MAX_ATTACHMENT_BYTES } from "@yuki/client-contracts";
 import type { ChannelMark } from "./mark";
 import type { Outbound, OutboundFile } from "./outbound";
 import type { InboundFile } from "./parse";
@@ -177,7 +177,7 @@ async function sendFile(
   quoteId: string | undefined,
   signal: AbortSignal,
 ): Promise<void> {
-  const photo = /^image\/(jpeg|png|gif|webp)$/u.test(file.contentType);
+  const photo = isPictureType(file.contentType);
   const form = new FormData();
   form.append("chat_id", replyTo);
   form.append(

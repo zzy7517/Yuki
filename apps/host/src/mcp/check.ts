@@ -13,6 +13,7 @@
  * not said of it.
  */
 import type { McpHealth, McpToolView } from "@yuki/client-contracts";
+import { clipWords } from "../text";
 import {
   BackendPool,
   type Hello,
@@ -78,20 +79,14 @@ const blank = (key: string): Held => ({
   said: null,
 });
 
-/** A text cut at a word, with an ellipsis where it was cut. */
-function cut(text: string, at: number): string {
-  const line = text.replace(/\s+/g, " ").trim();
-  if (line.length <= at) return line;
-  const head = line.slice(0, at);
-  const space = head.lastIndexOf(" ");
-  return `${space > at / 2 ? head.slice(0, space) : head}…`;
-}
-
 /** A tool's description's first paragraph. */
 const described = (tools: readonly RemoteTool[]): Held["tools"] =>
   tools.map((tool) => ({
     name: tool.name,
-    description: cut(tool.description.split(/\n\s*\n/)[0] ?? "", DESCRIBED),
+    description: clipWords(
+      tool.description.split(/\n\s*\n/)[0] ?? "",
+      DESCRIBED,
+    ),
   }));
 
 /** The first sentence of what a server says of itself, if it says anything. */
@@ -100,7 +95,7 @@ function sentence(instructions: string | null | undefined): string | null {
   const line = instructions.replace(/\s+/g, " ").trim();
   if (line === "") return null;
   const end = line.match(/[.!?。！？](?=\s|$)/)?.index;
-  return cut(end === undefined ? line : line.slice(0, end + 1), SAID);
+  return clipWords(end === undefined ? line : line.slice(0, end + 1), SAID);
 }
 
 /** What a failure to ask a server is, as the view says it. */

@@ -52,16 +52,11 @@ interface Remembered {
 }
 
 /**
- * A name for one folder a call makes (a new project, a clone): the machine's own rule for what a
- * folder may be called (`validName`, as `mkdir` has it: no separator, nothing Windows reserves, no
- * control character), and never git's own `.git`, which would be a repository and no folder.
+ * A name for one folder a call makes (a new project, a clone): delegates to `PathRules.validName`
+ * so `mkdir`, `clone`, and project creation enforce the same rule.
  */
 export function folderNameOk(name: string, rules: PathRules): boolean {
-  return (
-    rules.validName(name) &&
-    !/[\u0000-\u001f\u007f-\u009f]/u.test(name) &&
-    !/^\.git$/i.test(name)
-  );
+  return rules.validName(name);
 }
 
 /** What a directory is to the host: itself, and the project there when there is one. */
