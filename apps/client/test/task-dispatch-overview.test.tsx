@@ -31,8 +31,8 @@ test("navigates from Global Leader right rail into the desktop multi-project dis
   expect(app.shows("label:列表")).toBe(true);
   expect(app.shows("label:计划")).toBe(true);
 
-  // Real sectors and central dispatch hub are present.
-  expect(app.shows("text:调度总枢")).toBe(true);
+  // Only real project sectors remain.
+  expect(app.shows("text:调度总枢")).toBe(false);
   expect(app.shows("id:dispatch-sector-p-setsuna")).toBe(true);
   expect(app.shows("id:dispatch-sector-p-layerfs")).toBe(true);
   expect(app.shows("id:dispatch-sector-p-orca")).toBe(true);
@@ -88,6 +88,9 @@ test("keeps all sectors and long-title workstations free of overlap, distinguish
       expect(app.viewStyle(`id:run-dot:${nonRunning}`)).toBeNull();
     }
 
+    expect(app.shows("id:dispatch-device-vacant-t-193")).toBe(true);
+    expect(app.shows("id:dispatch-device-fault-t-192")).toBe(true);
+    expect(app.shows("id:dispatch-device-fault-t-184")).toBe(true);
     // Runtime marks match assigned executors; unassigned #193 draws none.
     expect(app.shows("id:station-runtime-t-180-codex")).toBe(true);
     expect(app.shows("id:station-runtime-t-182-cursor")).toBe(true);
@@ -161,10 +164,12 @@ test("supports facet filtering, executor hub filtering, zoom/locate/reset, unblo
   });
   await app.waitFor("id:task-dispatch-overview");
 
+  expect(app.shows("id:dispatch-light-t-191")).toBe(false);
   // Zoom in, locate a sector, and reset view back to 100%.
   expect(app.texts()).toContain("100%");
   await app.press("label:Zoom in");
   expect(app.texts()).toContain("112%");
+  await app.drag("id:dispatch-floor-canvas", { x: 32, y: 24 });
   await app.press("id:dispatch-locate-p-orca");
   await app.waitFor("label:Reset view");
   await app.press("label:Reset view");
@@ -272,4 +277,96 @@ test("handles single-task, empty-board, and narrow phone layouts cleanly without
   await noUsage.press("label:Clear selection");
   expect(noUsage.shows("id:dispatch-selected-card")).toBe(false);
   noUsage.dispose();
+});
+
+test("work lights follow execution, with one directional signal per observed event and no replay", async () => {
+  const app = await open(pageFixture, {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    clock: {},
+    urlScheme: "yuki://fixture/?scenario=single&controls=1",
+  });
+  await app.clock?.pause();
+  const lit = () => app.shows("id:dispatch-light-t-101");
+  const flash = (kind: string) =>
+    app.viewStyle(`id:dispatch-${kind}-t-101`) !== null;
+  await app.waitFor("id:dispatch-station-t-101");
+  expect(lit()).toBe(true);
+  expect(app.shows("id:dispatch-device-active-t-101")).toBe(true);
+  expect(flash("start")).toBe(false);
+  const initial = app.layout("id:dispatch-station-t-101");
+  await app.press("label:queued");
+  expect(lit()).toBe(false);
+  expect(app.shows("id:dispatch-device-idle-t-101")).toBe(true);
+  expect(app.shows("label:Active 0")).toBe(true);
+  expect(app.shows("text:Offline")).toBe(true);
+  expect(app.layout("id:dispatch-station-t-101")).toEqual(initial);
+  await app.press("label:running");
+  expect(lit()).toBe(true);
+  expect(flash("start")).toBe(true);
+  await app.clock?.runFor(700);
+  expect(flash("start")).toBe(false);
+  await app.press("label:Tool result");
+  expect(flash("tool")).toBe(true);
+  await app.setLifecycle("background");
+  expect(lit()).toBe(false);
+  expect(flash("tool")).toBe(false);
+  await app.setLifecycle("active");
+  expect(lit()).toBe(true);
+  expect(flash("tool")).toBe(false);
+  expect(flash("start")).toBe(false);
+  await app.press("label:completed");
+  expect(lit()).toBe(false);
+  expect(app.shows("id:dispatch-device-review-t-101")).toBe(true);
+  expect(flash("result")).toBe(true);
+  await app.clock?.runFor(900);
+  expect(flash("result")).toBe(false);
+  expect(lit()).toBe(false);
+  expect(app.layout("id:dispatch-station-t-101")).toEqual(initial);
+});
+
+test("reduced motion retains the run state without lights or event travel", async () => {
+  const app = await open(pageFixture, {
+    width: 1440,
+    height: 900,
+    reducedMotion: true,
+    locale: "zh-CN",
+    urlScheme: "yuki://fixture/?scenario=single&controls=1",
+  });
+  await app.waitFor("id:dispatch-station-t-101");
+  await app.press("label:queued");
+  await app.press("label:running");
+  expect(app.shows("id:run-dot:t-101")).toBe(true);
+  expect(app.shows("id:dispatch-device-active-t-101")).toBe(true);
+  expect(app.shows("id:dispatch-light-t-101")).toBe(false);
+  expect(app.shows("id:dispatch-start-t-101")).toBe(false);
+  await app.press("label:Tool result");
+  expect(app.shows("id:dispatch-tool-t-101")).toBe(false);
+});
+
+test("long Chinese titles keep their footprint with the sidebar and unrelated branches dim", async () => {
+  const app = await open(workspaceFixture, {
+    width: 1440,
+    height: 900,
+    locale: "zh-CN",
+    colorScheme: "light",
+    urlScheme: "yuki://fixture/?scenario=long",
+  });
+  await app.waitFor("id:leader-tasks");
+  await app.press("label:打开任务总览");
+  await app.waitFor("id:dispatch-station-t-182");
+  const station = "id:dispatch-station-t-182";
+  const before = app.layout(station);
+  expect(before).not.toBeNull();
+  await app.press(station);
+  expect(app.layout(station)).toEqual(before);
+  expect(
+    app.shows(
+      "id:dispatch-selected-card >> text:验证多项目并行执行时的跨机器检查点与长中文任务标题不会挤压工位或覆盖状态灯",
+    ),
+  ).toBe(true);
+  expect(
+    app.viewStyle("id:dispatch-station-t-184")?.effectiveOpacity,
+  ).toBeLessThan(1);
 });

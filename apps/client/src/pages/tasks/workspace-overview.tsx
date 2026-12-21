@@ -1,8 +1,9 @@
-import { executorOf } from "@yuki/client-contracts";
+import { executorOf, isExecutingRunStatus } from "@yuki/client-contracts";
 import type {
   BoardTaskStatus,
   BoardTaskView,
   ProjectView,
+  TranscriptSection,
 } from "@yuki/client-contracts";
 import {
   cleanup,
@@ -10,12 +11,18 @@ import {
   createMotion,
   effect,
   Image,
+  lifecycle,
   PanResponder,
   reduceMotion,
   Scroll,
   signal,
   View,
 } from "nsh";
+import activeStation from "../../../assets/workstations/active.webp";
+import faultStation from "../../../assets/workstations/fault.webp";
+import idleStation from "../../../assets/workstations/idle.webp";
+import reviewStation from "../../../assets/workstations/review.webp";
+import vacantStation from "../../../assets/workstations/vacant.webp";
 import type { Layout } from "../../components";
 import {
   ActionItem,
@@ -35,6 +42,7 @@ import { AgentFace } from "../../components/agent-face";
 import { curve, hoverFade, motion } from "../../components/motion";
 import { runtimeHasMark, RuntimeMark } from "../../components/runtime-mark";
 import { StatusDot } from "../../components/status-dot";
+import { media } from "../../components/theme";
 import {
   avatar,
   border,
@@ -49,7 +57,7 @@ import {
 } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
 import { projectsOf } from "../../services/bindings";
-import { clock, useHost } from "../../services/host";
+import { clock, followSession, useHost } from "../../services/host";
 import { runtimeName } from "../../services/machine-refusal";
 import {
   formatCost,
@@ -61,7 +69,6 @@ import {
   dependentsOf,
   isWaiting,
   planLevels,
-  runUnderWay,
   taskExecutorRuntime,
 } from "./facts";
 import {
@@ -82,14 +89,13 @@ type QuickFacet = "all" | "active" | "attention" | "waiting";
 /** Named layout constants, all strictly on the 4px design grid (`design-grid`). */
 const rightPanelWidth = 424;
 const podHudWidth = 164;
-const podHudHeight = 56;
-const agentFigureWidth = 48;
-const agentFigureHeight = 52;
-const sectorBadgeWidth = 176;
+const podHudHeight = 64;
+const agentFigureWidth = 144;
+const agentFigureHeight = 92;
+const stationRise = 128;
+const sectorBadgeWidth = 168;
 const sectorBadgeHeight = 24;
-const nexusBadgeWidth = 148;
-const nexusBadgeHeight = 40;
-const fiberColumnWidth = 36;
+const fiberColumnWidth = 52;
 const hubColumnWidth = 116;
 const hubRowHeight = 48;
 const streamRowHeight = 56;
@@ -97,44 +103,36 @@ const streamRowGap = 8;
 const tokenBarHeight = 8;
 const eventStripHeight = 32;
 const tabletFloorHeight = 440;
-const nexusPulseSize = 84;
 
-/**
- * Asymmetric 2.5D tactical factory deck projection (matching industrial isometric perspective):
- * `u` runs right-and-slightly-up; `v` runs down-and-slightly-right, filling a widescreen viewport
- * with zero wasted corner triangles so left wings, central honeycomb core, and right wings all show at once.
- */
+// Leave a clear channel between adjacent nameplates, even down the oblique axis.
 const DECK_UX = 0.88;
-const DECK_UY = -0.09;
-const DECK_VX = 0.16;
+const DECK_UY = -0.08;
+const DECK_VX = 0.1;
 const DECK_VY = 0.72;
-const SLAB_DEPTH = 16;
-const PAD_DEPTH = 8;
-const PAD_U = 112;
-const PAD_V = 80;
-const STEP_U = 204;
-const STEP_V = 160;
-const SECTOR_PAD_U = 24;
-const SECTOR_TOP_V = 128;
-const SECTOR_BOT_V = 24;
-const SECTOR_GAP_V = 56;
-const SPINE_U = 164;
-const WING_GAP_U = 28;
+const SLAB_DEPTH = 12;
+const PAD_U = 120;
+const PAD_V = 56;
+const STEP_U = 208;
+const STEP_V = 236;
+const SECTOR_PAD_U = 44;
+const SECTOR_TOP_V = 204;
+const SECTOR_BOT_V = 28;
+const SECTOR_GAP_V = 48;
+const WING_GAP_U = 24;
 
 const ZOOM_MIN = 0.56;
 const ZOOM_MAX = 1.72;
 const ZOOM_STEP = 0.12;
 const PAN_DRAG_THRESHOLD = 4;
-const INERTIA_MIN_SPEED = 0.15;
-const INERTIA_FACTOR = 160;
+// PanResponder reports points per second. Bound a fast flick to a quarter viewport.
+const INERTIA_MIN_SPEED = 150;
+const INERTIA_SECONDS = 0.16;
 const CAMERA_GLIDE_MS = 280;
-const NEXUS_PULSE_MS = 2400;
 
 interface IsoSector {
   id: string;
   name: string;
   machineName: string | undefined;
-  project: ProjectView | undefined;
   tasks: BoardTaskView[];
   u: number;
   v: number;
@@ -146,7 +144,6 @@ interface IsoSector {
 
 interface IsoStation {
   task: BoardTaskView;
-  sectorId: string;
   u: number;
   v: number;
   /** Screen-space center of the 3D isometric workstation pad top face. */
@@ -160,8 +157,6 @@ interface IsoScene {
   stationById: Map<string, IsoStation>;
   slabU: number;
   slabV: number;
-  coreU: number;
-  coreV: number;
   originX: number;
   originY: number;
   width: number;
@@ -173,7 +168,7 @@ function isOpenOverviewTask(task: BoardTaskView): boolean {
 }
 
 function isActivelyRunning(task: BoardTaskView): boolean {
-  return task.status === "in_progress" && runUnderWay(task);
+  return task.status === "in_progress" && isExecutingRunStatus(task.runStatus);
 }
 
 function needsIntervention(task: BoardTaskView): boolean {
@@ -220,32 +215,33 @@ function connectedChain(
   tasks: readonly BoardTaskView[],
 ): ReadonlySet<string> {
   if (!focusId) return new Set();
-  const adj = new Map<string, Set<string>>();
-  const link = (a: string, b: string) => {
-    if (!adj.has(a)) adj.set(a, new Set());
-    if (!adj.has(b)) adj.set(b, new Set());
-    adj.get(a)!.add(b);
-    adj.get(b)!.add(a);
-  };
-  const ids = new Set(tasks.map((one) => one.id));
+  // Traverse each direction independently. Walking back down from an ancestor
+  // would also select parallel work that does not depend on the focus.
+  const parents = new Map<string, string[]>();
+  const children = new Map<string, string[]>();
+  const ids = new Set(tasks.map((t) => t.id));
   for (const task of tasks) {
-    if (task.parentId && ids.has(task.parentId)) link(task.parentId, task.id);
-    for (const dep of task.dependsOn ?? []) {
-      if (ids.has(dep.taskId)) link(dep.taskId, task.id);
+    const upstream = (task.dependsOn ?? []).map((edge) => edge.taskId);
+    if (task.parentId) upstream.push(task.parentId);
+    parents.set(
+      task.id,
+      upstream.filter((id) => ids.has(id)),
+    );
+    for (const id of upstream) {
+      const list = children.get(id) ?? [];
+      list.push(task.id);
+      children.set(id, list);
     }
   }
-  const visited = new Set<string>([focusId]);
-  const queue = [focusId];
-  for (let i = 0; i < queue.length; i += 1) {
-    const cur = queue[i]!;
-    for (const next of adj.get(cur) ?? []) {
-      if (!visited.has(next)) {
-        visited.add(next);
-        queue.push(next);
-      }
+  const chain = new Set<string>();
+  for (const edges of [parents, children]) {
+    const reachable = new Set([focusId]);
+    for (const id of reachable) {
+      chain.add(id);
+      for (const next of edges.get(id) ?? []) reachable.add(next);
     }
   }
-  return visited;
+  return chain;
 }
 
 function displayStateLabel(task: BoardTaskView): string {
@@ -253,7 +249,12 @@ function displayStateLabel(task: BoardTaskView): string {
   if (task.status === "in_progress") {
     if (task.runStatus === "failed") return uiText("failed");
     if (task.runStatus === "interrupted") return uiText("taskRunStopped");
-    if (task.runStatus === "queued") return uiText("taskRunQueued");
+    if (task.runStatus === "queued")
+      return uiText(
+        task.queueReason === "machine_offline"
+          ? "machineOffline"
+          : "taskRunQueued",
+      );
     if (task.runStatus === "completed") return uiText("taskRunDone");
   }
   return statusName(task.status);
@@ -265,7 +266,7 @@ function displayStateTone(
   if (isWaiting(task)) return "muted";
   if (task.status === "in_progress") {
     if (task.runStatus === "failed") return "red";
-    if (!runUnderWay(task)) return "muted";
+    if (!isActivelyRunning(task)) return "muted";
     return "blue";
   }
   return tones[task.status];
@@ -287,10 +288,6 @@ function fmtPt(pt: { x: number; y: number }, dy = 0): string {
   return `${pt.x.toFixed(1)},${(pt.y + dy).toFixed(1)}`;
 }
 
-/**
- * Deterministic 2.5D isometric scene builder: arranges project sectors into two angled wings
- * flanking a central Honeycomb Dispatch Reactor spine, projecting every pad onto screen coordinates.
- */
 function buildIsoScene(
   tasks: readonly BoardTaskView[],
   projects: readonly ProjectView[],
@@ -337,7 +334,7 @@ function buildIsoScene(
         ],
       })),
     );
-    // Order by topological level first, then task number, laid out into 2-column honeycomb bays
+    // Order by topological level first, then task number, laid out into two columns
     const ordered = [...raw].sort(
       (a, b) =>
         (levels.get(a.id) ?? 0) - (levels.get(b.id) ?? 0) ||
@@ -347,40 +344,30 @@ function buildIsoScene(
     const rows = Math.max(1, Math.ceil(ordered.length / cols));
     const uSpan = SECTOR_PAD_U * 2 + (cols - 1) * STEP_U + PAD_U;
     const vSpan = SECTOR_TOP_V + SECTOR_BOT_V + (rows - 1) * STEP_V + PAD_V;
-    return { key, ordered, cols, rows, uSpan, vSpan };
+    return { key, ordered, cols, uSpan, vSpan };
   });
 
-  // Split sectors into Left Wing (even indices) and Right Wing (odd indices) around Central Spine
-  const leftDrafts = sectorDrafts.filter((_, idx) => idx % 2 === 0);
-  const rightDrafts = sectorDrafts.filter((_, idx) => idx % 2 === 1);
-
-  const slabInset = 24;
-  const leftWingU =
-    leftDrafts.length > 0 ? Math.max(...leftDrafts.map((d) => d.uSpan)) : 0;
-  const rightWingU =
-    rightDrafts.length > 0 ? Math.max(...rightDrafts.map((d) => d.uSpan)) : 0;
-
-  const spineStartU = slabInset + (leftWingU > 0 ? leftWingU + WING_GAP_U : 0);
-  const rightStartU = spineStartU + SPINE_U + (rightWingU > 0 ? WING_GAP_U : 0);
-
-  let leftCursorV = slabInset;
-  for (const d of leftDrafts) {
-    leftCursorV += d.vSpan + SECTOR_GAP_V;
+  // Pack the taller projects first. Only structural changes move a station.
+  const leftDrafts: typeof sectorDrafts = [];
+  const rightDrafts: typeof sectorDrafts = [];
+  let leftV = 0;
+  let rightV = 0;
+  for (const draft of sectorDrafts.sort((a, b) => b.vSpan - a.vSpan)) {
+    if (leftV <= rightV) {
+      leftDrafts.push(draft);
+      leftV += draft.vSpan + SECTOR_GAP_V;
+    } else {
+      rightDrafts.push(draft);
+      rightV += draft.vSpan + SECTOR_GAP_V;
+    }
   }
-  const leftTotalV = leftDrafts.length > 0 ? leftCursorV - SECTOR_GAP_V : 220;
-
-  let rightCursorV = slabInset;
-  for (const d of rightDrafts) {
-    rightCursorV += d.vSpan + SECTOR_GAP_V;
-  }
-  const rightTotalV = rightDrafts.length > 0 ? rightCursorV - SECTOR_GAP_V : 0;
-
-  const contentV = Math.max(260, leftTotalV, rightTotalV);
-  const slabU =
-    rightWingU > 0
-      ? rightStartU + rightWingU + slabInset
-      : spineStartU + SPINE_U + slabInset;
-  const slabV = contentV + slabInset;
+  const slabInset = 16;
+  const leftWingU = Math.max(0, ...leftDrafts.map((d) => d.uSpan));
+  const rightWingU = Math.max(0, ...rightDrafts.map((d) => d.uSpan));
+  const rightStartU = slabInset + leftWingU + (rightWingU ? WING_GAP_U : 0);
+  const slabU = rightStartU + rightWingU + slabInset;
+  const slabV =
+    2 * slabInset + Math.max(0, Math.max(leftV, rightV) - SECTOR_GAP_V);
 
   // Compute screen bounding box for oblique slab corners:
   // (0,0), (slabU, 0), (0, slabV), (slabU, slabV)
@@ -388,18 +375,10 @@ function buildIsoScene(
   const maxX = slabU * DECK_UX + slabV * DECK_VX;
   const maxY = slabV * DECK_VY;
 
-  const padLeft = 36;
-  const padRight = 44;
-  const padTop = Math.round(topRise) + 72;
-  const padBottom = SLAB_DEPTH + 28;
-
-  const originX = padLeft;
-  const originY = padTop;
-  const width = Math.round(maxX + padLeft + padRight);
-  const height = Math.round(maxY + padTop + padBottom);
-
-  const coreU = spineStartU + SPINE_U / 2;
-  const coreV = slabV * 0.44;
+  const originX = 16;
+  const originY = Math.ceil(topRise) + 20;
+  const width = Math.ceil(maxX + originX * 2);
+  const height = Math.ceil(maxY + originY + SLAB_DEPTH + 16);
 
   const sectors: IsoSector[] = [];
   const stations: IsoStation[] = [];
@@ -433,7 +412,6 @@ function buildIsoScene(
         );
         const st: IsoStation = {
           task,
-          sectorId: d.key,
           u: su,
           v: sv,
           cx: center.x,
@@ -447,7 +425,6 @@ function buildIsoScene(
         id: d.key,
         name: proj?.name ?? uiText("dispatchUnassignedSector"),
         machineName: proj ? machineNameOf(proj.machineId) : undefined,
-        project: proj,
         tasks: d.ordered,
         u: secU,
         v: secV,
@@ -473,8 +450,6 @@ function buildIsoScene(
     stationById,
     slabU,
     slabV,
-    coreU,
-    coreV,
     originX,
     originY,
     width,
@@ -482,598 +457,223 @@ function buildIsoScene(
   };
 }
 
-/** Draws an extruded 3D isometric slab or pad polygon at `(u, v, uSpan, vSpan)` with `depth`. */
-function isoExtrudedBoxSvg(opts: {
-  u: number;
-  v: number;
-  uSpan: number;
-  vSpan: number;
-  depth: number;
-  originX: number;
-  originY: number;
-  topFill: string;
-  topOpacity?: string;
-  leftFill: string;
-  rightFill: string;
-  stroke: string;
-  strokeWidth?: string;
-  edgeLight?: string;
-  specularColor?: string;
-  innerAccent?: string;
-  glowFilter?: boolean;
-  castShadowColor?: string;
-}): string {
-  const { u, v, uSpan, vSpan, depth, originX, originY } = opts;
-  const pTop = projectIso(u, v, originX, originY);
-  const pRight = projectIso(u + uSpan, v, originX, originY);
-  const pBottom = projectIso(u + uSpan, v + vSpan, originX, originY);
-  const pLeft = projectIso(u, v + vSpan, originX, originY);
+type DeckColors = ReturnType<ReturnType<typeof colors>>;
 
-  const leftWall = `${fmtPt(pTop)} ${fmtPt(pLeft)} ${fmtPt(pLeft, depth)} ${fmtPt(pTop, depth)}`;
-  const frontWall = `${fmtPt(pLeft)} ${fmtPt(pBottom)} ${fmtPt(pBottom, depth)} ${fmtPt(pLeft, depth)}`;
-  const rightWall = `${fmtPt(pBottom)} ${fmtPt(pRight)} ${fmtPt(pRight, depth)} ${fmtPt(pBottom, depth)}`;
-  const topFace = `${fmtPt(pTop)} ${fmtPt(pRight)} ${fmtPt(pBottom)} ${fmtPt(pLeft)}`;
+const devices = {
+  active: activeStation,
+  fault: faultStation,
+  review: reviewStation,
+  idle: idleStation,
+  vacant: vacantStation,
+};
 
-  const shadowPoly = opts.castShadowColor
-    ? `<polygon points="${fmtPt(pTop, depth + 4)} ${fmtPt(pRight, depth + 5)} ${fmtPt(pBottom, depth + 7)} ${fmtPt(pLeft, depth + 5)}" fill="${opts.castShadowColor}" fill-opacity="0.28"/>`
-    : "";
+// The tool tip and front rail are anchored in the 144 × 92 station render.
+const toolCenterX = 92;
+const toolCenterY = 52;
+const railCenterX = 76;
+const railCenterY = 80;
 
-  const insetU = Math.min(10, uSpan * 0.14);
-  const insetV = Math.min(8, vSpan * 0.14);
-  const iTop = projectIso(u + insetU, v + insetV, originX, originY);
-  const iRight = projectIso(u + uSpan - insetU, v + insetV, originX, originY);
-  const iBottom = projectIso(
-    u + uSpan - insetU,
-    v + vSpan - insetV,
-    originX,
-    originY,
+function WorkLight(props: { id: string }) {
+  const c = colors();
+  const sweep = createMotion();
+  const beam = createMotion();
+  const glow = computed(
+    () =>
+      `data:image/svg+xml,${encodeURIComponent(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48">
+      <defs>
+        <radialGradient id="arc">
+          <stop stop-color="${media.foreground}"/>
+          <stop offset=".14" stop-color="${c().blue}"/>
+          <stop offset=".4" stop-color="${c().blue}" stop-opacity=".42"/>
+          <stop offset="1" stop-color="${c().blue}" stop-opacity="0"/>
+        </radialGradient>
+      </defs>
+      <circle cx="24" cy="24" r="24" fill="url(#arc)"/>
+      <path d="M4 24L23 23L24 15L25 23L44 24L25 25L24 33L23 25Z" fill="${media.foreground}" opacity=".85"/>
+    </svg>`,
+      )}`,
   );
-  const iLeft = projectIso(u + insetU, v + vSpan - insetV, originX, originY);
-
-  const innerPlate = opts.innerAccent
-    ? `<polygon points="${fmtPt(iTop)} ${fmtPt(iRight)} ${fmtPt(iBottom)} ${fmtPt(iLeft)}" fill="none" stroke="${opts.innerAccent}" stroke-opacity="0.34" stroke-width="0.9"/>`
-    : "";
-
-  const specularRim = opts.specularColor
-    ? `<polyline points="${fmtPt(pLeft)} ${fmtPt(pTop)} ${fmtPt(pRight)}" fill="none" stroke="${opts.specularColor}" stroke-opacity="0.28" stroke-width="1.1" stroke-linecap="round"/>`
-    : "";
-
-  const glowAttr = opts.glowFilter ? ' filter="url(#glow-soft)"' : "";
-  const edgeGlow = opts.edgeLight
-    ? `<polyline points="${fmtPt(pLeft, 1.5)} ${fmtPt(pBottom, 1.5)} ${fmtPt(pRight, 1.5)}" fill="none" stroke="${opts.edgeLight}" stroke-opacity="0.38" stroke-width="4.5" stroke-linecap="round"${glowAttr}/>
-       <polyline points="${fmtPt(pLeft, 1.5)} ${fmtPt(pBottom, 1.5)} ${fmtPt(pRight, 1.5)}" fill="none" stroke="${opts.edgeLight}" stroke-width="2" stroke-linecap="round"/>`
-    : "";
-
-  return `
-    ${shadowPoly}
-    <polygon points="${leftWall}" fill="${opts.leftFill}" stroke="${opts.stroke}" stroke-opacity="0.55" stroke-width="0.8"/>
-    <polygon points="${frontWall}" fill="${opts.leftFill}" stroke="${opts.stroke}" stroke-opacity="0.65" stroke-width="0.8"/>
-    <polygon points="${rightWall}" fill="${opts.rightFill}" stroke="${opts.stroke}" stroke-opacity="0.55" stroke-width="0.8"/>
-    <polygon points="${topFace}" fill="${opts.topFill}" fill-opacity="${opts.topOpacity ?? "1"}" stroke="${opts.stroke}" stroke-width="${opts.strokeWidth ?? "1.1"}"/>
-    ${innerPlate}
-    ${specularRim}
-    ${edgeGlow}
-  `;
+  void sweep.play({
+    keyframes: {
+      translateX: [-28, 28, -28],
+      translateY: [2, -2, 2],
+      opacity: [0.6, 1, 0.6],
+    },
+    duration: motion.workLight,
+    easing: "easeInOut",
+    iterations: "infinite",
+    frameRate: 30,
+  });
+  void beam.play({
+    keyframes: {
+      scale: [0.5, 1, 0.72, 0.86, 0.5],
+      opacity: [0.42, 1, 0.55, 0.88, 0.42],
+    },
+    duration: motion.workLight,
+    easing: "easeInOut",
+    iterations: "infinite",
+    frameRate: 30,
+  });
+  cleanup(() => {
+    sweep.stop();
+    beam.stop();
+  });
+  return (
+    <>
+      <View
+        style={{
+          position: "absolute",
+          left: toolCenterX - space[24],
+          top: toolCenterY - space[24],
+          pointerEvents: "none",
+          ...beam.style,
+        }}
+      >
+        <Image
+          src={glow()}
+          fadeDuration={0}
+          style={{ width: space[48], height: space[48] }}
+        />
+      </View>
+      <View
+        testID={`dispatch-light-${props.id}`}
+        style={{
+          position: "absolute",
+          left: railCenterX - space[12],
+          top: railCenterY - space[4],
+          width: space[24],
+          height: space[8],
+          pointerEvents: "none",
+          ...sweep.style,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <Image
+          src={glow()}
+          fadeDuration={0}
+          style={{ position: "absolute", width: space[24], height: space[24] }}
+        />
+        <View
+          style={{
+            width: space[16],
+            height: space[4],
+            borderRadius: radius.pill,
+            backgroundColor: media.foreground,
+          }}
+        />
+      </View>
+    </>
+  );
 }
 
-/** Draws an extruded 3D isometric hexagon centered at screen `(cx, cy)` with `rx, ry, depth`. */
-function isoHexCellSvg(
-  cx: number,
-  cy: number,
-  rx: number,
-  ry: number,
-  depth: number,
-  topFill: string,
-  sideFill: string,
-  stroke: string,
-  glowColor?: string,
-  specularColor?: string,
-  bloom = false,
-): string {
-  const pts: { x: number; y: number }[] = [];
-  for (let i = 0; i < 6; i += 1) {
-    const a = (Math.PI / 3) * i;
-    pts.push({ x: cx + rx * Math.cos(a), y: cy + ry * Math.sin(a) });
-  }
-  const topPoly = pts.map((p) => fmtPt(p)).join(" ");
-  const skirt = `${fmtPt(pts[0]!)} ${fmtPt(pts[1]!)} ${fmtPt(pts[2]!)} ${fmtPt(pts[3]!)} ${fmtPt(pts[3]!, depth)} ${fmtPt(pts[2]!, depth)} ${fmtPt(pts[1]!, depth)} ${fmtPt(pts[0]!, depth)}`;
-  const innerPoly = pts
-    .map(
-      (p) =>
-        `${(cx + (p.x - cx) * 0.68).toFixed(1)},${(cy + (p.y - cy) * 0.68).toFixed(1)}`,
-    )
-    .join(" ");
-  const topSpec = specularColor
-    ? `<polyline points="${fmtPt(pts[3]!)} ${fmtPt(pts[4]!)} ${fmtPt(pts[5]!)} ${fmtPt(pts[0]!)}" fill="none" stroke="${specularColor}" stroke-opacity="0.26" stroke-width="1"/>`
-    : "";
-  const glowAttr = bloom ? ' filter="url(#glow-soft)"' : "";
-  const glow = glowColor
-    ? `<polyline points="${fmtPt(pts[0]!, 1.5)} ${fmtPt(pts[1]!, 1.5)} ${fmtPt(pts[2]!, 1.5)} ${fmtPt(pts[3]!, 1.5)}" fill="none" stroke="${glowColor}" stroke-opacity="0.45" stroke-width="3.6" stroke-linecap="round"${glowAttr}/>
-       <polyline points="${fmtPt(pts[0]!, 1.5)} ${fmtPt(pts[1]!, 1.5)} ${fmtPt(pts[2]!, 1.5)} ${fmtPt(pts[3]!, 1.5)}" fill="none" stroke="${glowColor}" stroke-width="1.8" stroke-linecap="round"/>`
-    : "";
-  return `
-    <polygon points="${skirt}" fill="${sideFill}" stroke="${stroke}" stroke-opacity="0.6" stroke-width="0.8"/>
-    <polygon points="${topPoly}" fill="${topFill}" stroke="${stroke}" stroke-width="1.2"/>
-    <polygon points="${innerPoly}" fill="none" stroke="${glowColor ?? stroke}" stroke-opacity="0.52" stroke-width="0.9"/>
-    ${topSpec}
-    ${glow}
-  `;
-}
-
-/**
- * Original Setsuna Mini-Mech / Futuristic Agent Unit standing upright on its isometric hex ring.
- * Layered metallic chassis shading, holographic base projection & luminous visor reflect real state.
- */
-function standingAgentSvg(
-  c: ReturnType<ReturnType<typeof colors>>,
-  accent: string,
-  accentFill: string,
-  assigned: boolean,
-  active: boolean,
-  review: boolean,
-  faulted: boolean,
-): string {
-  if (!assigned) {
-    return `<svg xmlns="http://www.w3.org/2000/svg" width="${agentFigureWidth}" height="${agentFigureHeight}" viewBox="0 0 64 84">
-      <ellipse cx="32" cy="70" rx="18" ry="8" fill="none" stroke="${c.faint}" stroke-opacity="0.65" stroke-width="1.1" stroke-dasharray="3 3"/>
-      <polygon points="32,43 42,48 42,58 32,63 22,58 22,48" fill="${c.surface}" fill-opacity="0.58" stroke="${c.faint}" stroke-width="1.1" stroke-dasharray="2 2"/>
-    </svg>`;
-  }
-  const visorColor = faulted
-    ? c.red
-    : review
-      ? c.warning
-      : active
-        ? c.blue
-        : c.mutedInk;
-  const crownHalo = active
-    ? `<ellipse cx="32" cy="13.5" rx="12" ry="4.2" fill="none" stroke="${c.blue}" stroke-opacity="0.45" stroke-width="3"/>
-       <ellipse cx="32" cy="13.5" rx="11" ry="3.8" fill="none" stroke="${c.blue}" stroke-width="1.5"/>
-       <ellipse cx="32" cy="13.5" rx="5.5" ry="1.8" fill="${c.blue}" fill-opacity="0.55"/>`
-    : review
-      ? `<polygon points="32,6 38,13 32,18 26,13" fill="${c.warning}" fill-opacity="0.35"/>
-         <polygon points="32,8 36.5,13 32,16.8 27.5,13" fill="${c.warning}"/>`
-      : faulted
-        ? `<path d="M28,9 L36,17 M36,9 L28,17" stroke="${c.red}" stroke-width="2.2" stroke-linecap="round"/>`
-        : `<circle cx="32" cy="13" r="2.4" fill="${c.faint}"/>`;
-
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${agentFigureWidth}" height="${agentFigureHeight}" viewBox="0 0 64 84">
-    <defs>
-      <radialGradient id="ag-base" cx="50%" cy="50%" r="50%">
-        <stop offset="0%" stop-color="${accent}" stop-opacity="0.45"/>
-        <stop offset="70%" stop-color="${accent}" stop-opacity="0.14"/>
-        <stop offset="100%" stop-color="${accent}" stop-opacity="0"/>
-      </radialGradient>
-      <linearGradient id="ag-body" x1="0%" y1="0%" x2="100%" y2="100%">
-        <stop offset="0%" stop-color="${c.selected}"/>
-        <stop offset="55%" stop-color="${c.surface}"/>
-        <stop offset="100%" stop-color="${c.canvas}"/>
-      </linearGradient>
-      <linearGradient id="ag-head" x1="15%" y1="0%" x2="85%" y2="100%">
-        <stop offset="0%" stop-color="${c.surface}"/>
-        <stop offset="100%" stop-color="${c.canvas}"/>
-      </linearGradient>
-    </defs>
-    <ellipse cx="32" cy="71" rx="24" ry="10.5" fill="url(#ag-base)"/>
-    <ellipse cx="32" cy="71" rx="18.5" ry="8" fill="${accentFill}" fill-opacity="0.72" stroke="${accent}" stroke-width="1.3"/>
-    <ellipse cx="32" cy="71" rx="12" ry="5" fill="none" stroke="${accent}" stroke-opacity="0.6" stroke-width="0.9"/>
-    <ellipse cx="32" cy="68" rx="9" ry="3.5" fill="${c.ink}" fill-opacity="0.22"/>
-    <path d="M22,66 L24,47 C24,44 40,44 40,47 L42,66 C38,69 26,69 22,66 Z" fill="url(#ag-body)" stroke="${c.strong}" stroke-width="1.3" stroke-linejoin="round"/>
-    <path d="M26,53 L38,53 L36,62 L28,62 Z" fill="${accentFill}" stroke="${accent}" stroke-width="1.1"/>
-    <rect x="17" y="21" width="30" height="23" rx="10" fill="url(#ag-head)" stroke="${c.strong}" stroke-width="1.4"/>
-    <path d="M22,23 L42,23" stroke="${c.ink}" stroke-opacity="0.25" stroke-width="1" stroke-linecap="round"/>
-    <rect x="21" y="27" width="22" height="10" rx="5" fill="${c.canvas}" stroke="${accent}" stroke-opacity="0.5" stroke-width="0.9"/>
-    <circle cx="27.5" cy="32" r="3.8" fill="${visorColor}" fill-opacity="0.25"/>
-    <circle cx="36.5" cy="32" r="3.8" fill="${visorColor}" fill-opacity="0.25"/>
-    <circle cx="27.5" cy="32" r="2.3" fill="${visorColor}"/>
-    <circle cx="36.5" cy="32" r="2.3" fill="${visorColor}"/>
-    <line x1="32" y1="16" x2="32" y2="21" stroke="${c.strong}" stroke-width="1.5"/>
-    ${crownHalo}
-  </svg>`;
-}
-
-/**
- * Full 2.5D Isometric Factory Slab + Honeycomb Matrix + Sector Bays + 3D Workstation Pads + Conduits SVG.
- * Uses directional metallic gradients, recessed sector trays, corner L-brackets, and selective Gaussian bloom.
- */
 function renderIsoDeckSvg(
-  c: ReturnType<ReturnType<typeof colors>>,
+  c: DeckColors,
   scene: IsoScene,
   tasks: readonly BoardTaskView[],
   focusId: string,
   chain: ReadonlySet<string>,
   focusedSector: string,
 ): string {
-  const { slabU, slabV, originX, originY, width, height, coreU, coreV } = scene;
-  const hasFocus = chain.size > 0;
-  const corePt = projectIso(coreU, coreV, originX, originY);
-  const anyActive = tasks.some(isActivelyRunning);
-  const anyAlert = tasks.some(needsIntervention);
-  const coreAccent = anyActive ? c.blue : anyAlert ? c.warning : c.strong;
-  const parts: string[] = [];
-
-  // Shared SVG lighting, metallic surface gradients, floating shadow & selective bloom filters
-  parts.push(`
+  const { slabU, slabV, originX, originY, width, height } = scene;
+  const point = (u: number, v: number) => projectIso(u, v, originX, originY);
+  const outline = (u: number, v: number, w: number, h: number) =>
+    [point(u, v), point(u + w, v), point(u + w, v + h), point(u, v + h)]
+      .map((pt) => fmtPt(pt))
+      .join(" ");
+  const slab = outline(0, 0, slabU, slabV);
+  const parts = [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
     <defs>
-      <pattern id="bg-honeycomb" width="56" height="32" patternUnits="userSpaceOnUse">
-        <path d="M9,0 L27,0 L36,16 L27,32 L9,32 L0,16 Z M36,16 L56,16" fill="none" stroke="${c.border}" stroke-opacity="0.3" stroke-width="0.7"/>
-      </pattern>
-      <radialGradient id="deck-ambient" cx="${((corePt.x / Math.max(1, width)) * 100).toFixed(1)}%" cy="${((corePt.y / Math.max(1, height)) * 100).toFixed(1)}%" r="58%">
-        <stop offset="0%" stop-color="${coreAccent}" stop-opacity="${anyActive ? "0.18" : "0.09"}"/>
-        <stop offset="48%" stop-color="${c.blue}" stop-opacity="0.04"/>
-        <stop offset="100%" stop-color="${c.canvas}" stop-opacity="0"/>
+      <linearGradient id="metal" x1="0" y1="0" x2=".7" y2="1">
+        <stop stop-color="${c.selected}"/><stop offset=".6" stop-color="${c.surface}"/><stop offset="1" stop-color="${c.canvas}"/>
+      </linearGradient>
+      <radialGradient id="spill">
+        <stop stop-color="${c.blue}" stop-opacity=".36"/>
+        <stop offset="1" stop-color="${c.blue}" stop-opacity="0"/>
       </radialGradient>
-      <linearGradient id="slab-top-grad" x1="8%" y1="0%" x2="92%" y2="100%">
-        <stop offset="0%" stop-color="${c.selected}" stop-opacity="0.72"/>
-        <stop offset="42%" stop-color="${c.surface}" stop-opacity="0.96"/>
-        <stop offset="100%" stop-color="${c.canvas}" stop-opacity="0.98"/>
-      </linearGradient>
-      <linearGradient id="slab-wall-left" x1="0%" y1="0%" x2="0%" y2="100%">
-        <stop offset="0%" stop-color="${c.selected}"/>
-        <stop offset="100%" stop-color="${c.canvas}"/>
-      </linearGradient>
-      <linearGradient id="slab-wall-right" x1="0%" y1="0%" x2="100%" y2="100%">
-        <stop offset="0%" stop-color="${c.surface}"/>
-        <stop offset="100%" stop-color="${c.canvas}"/>
-      </linearGradient>
-      <linearGradient id="sector-tray-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-        <stop offset="0%" stop-color="${c.canvas}" stop-opacity="0.82"/>
-        <stop offset="100%" stop-color="${c.surface}" stop-opacity="0.56"/>
-      </linearGradient>
-      <radialGradient id="core-energy-grad" cx="50%" cy="50%" r="50%">
-        <stop offset="0%" stop-color="${coreAccent}" stop-opacity="0.52"/>
-        <stop offset="65%" stop-color="${coreAccent}" stop-opacity="0.16"/>
-        <stop offset="100%" stop-color="${coreAccent}" stop-opacity="0"/>
+      <radialGradient id="shadow">
+        <stop stop-color="${media.backdrop}" stop-opacity=".75"/>
+        <stop offset="1" stop-color="${media.backdrop}" stop-opacity="0"/>
       </radialGradient>
-      <filter id="glow-soft" x="-30%" y="-30%" width="160%" height="160%">
-        <feGaussianBlur stdDeviation="3.2" result="blur"/>
-        <feMerge>
-          <feMergeNode in="blur"/>
-          <feMergeNode in="SourceGraphic"/>
-        </feMerge>
-      </filter>
-      <filter id="deck-shadow" x="-10%" y="-10%" width="120%" height="130%">
-        <feGaussianBlur stdDeviation="14"/>
-      </filter>
     </defs>
-    <rect x="0" y="0" width="${width}" height="${height}" fill="url(#bg-honeycomb)"/>
-    <rect x="0" y="0" width="${width}" height="${height}" fill="url(#deck-ambient)"/>
-  `);
-
-  // Soft floating architectural shadow beneath the main isometric chassis
-  const sTop = projectIso(0, 0, originX, originY);
-  const sRight = projectIso(slabU, 0, originX, originY);
-  const sBottom = projectIso(slabU, slabV, originX, originY);
-  const sLeft = projectIso(0, slabV, originX, originY);
-  parts.push(
-    `<polygon points="${fmtPt(sTop, SLAB_DEPTH + 10)} ${fmtPt(sRight, SLAB_DEPTH + 12)} ${fmtPt(sBottom, SLAB_DEPTH + 16)} ${fmtPt(sLeft, SLAB_DEPTH + 12)}" fill="${c.ink}" fill-opacity="0.18" filter="url(#deck-shadow)"/>`,
-  );
-
-  // 1. Main 3D Extruded Machined Isometric Factory Platform Slab
-  parts.push(
-    isoExtrudedBoxSvg({
-      u: 0,
-      v: 0,
-      uSpan: slabU,
-      vSpan: slabV,
-      depth: SLAB_DEPTH,
-      originX,
-      originY,
-      topFill: "url(#slab-top-grad)",
-      leftFill: "url(#slab-wall-left)",
-      rightFill: "url(#slab-wall-right)",
-      stroke: c.strong,
-      strokeWidth: "1.3",
-      specularColor: c.ink,
-    }),
-  );
-
-  // 2. Refined Etched Isometric Coordinate Grid Lines onto the tilted Factory Slab
-  const gridStep = 64;
-  for (let gu = gridStep; gu < slabU; gu += gridStep) {
-    const a = projectIso(gu, 0, originX, originY);
-    const b = projectIso(gu, slabV, originX, originY);
-    parts.push(
-      `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${c.border}" stroke-opacity="0.32" stroke-width="0.7"/>`,
-    );
-  }
-  for (let gv = gridStep; gv < slabV; gv += gridStep) {
-    const a = projectIso(0, gv, originX, originY);
-    const b = projectIso(slabU, gv, originX, originY);
-    parts.push(
-      `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${c.border}" stroke-opacity="0.32" stroke-width="0.7"/>`,
-    );
-  }
-
-  // 3. Recessed Project Sector Isometric Bays with Machined Corner L-Brackets
-  const bracketLen = 18;
+    <polygon points="${slab}" transform="translate(0 ${SLAB_DEPTH})" fill="${c.surface}" stroke="${c.strong}"/>
+    <polygon points="${slab}" transform="translate(0 5)" fill="${c.canvas}" stroke="${c.strong}"/>
+    <polygon points="${slab}" fill="url(#metal)" stroke="${c.strong}"/>`,
+  ];
   for (const sec of scene.sectors) {
     const chosen = focusedSector === sec.id;
-    const secStroke = sec.attentionCount
-      ? c.warning
-      : sec.activeCount
-        ? c.blue
-        : chosen
-          ? c.ink
-          : c.strong;
-    const pTop = projectIso(sec.u, sec.v, originX, originY);
-    const pRight = projectIso(sec.u + sec.uSpan, sec.v, originX, originY);
-    const pBottom = projectIso(
-      sec.u + sec.uSpan,
-      sec.v + sec.vSpan,
-      originX,
-      originY,
-    );
-    const pLeft = projectIso(sec.u, sec.v + sec.vSpan, originX, originY);
-
-    // 4 machined corner brackets
-    const bTopU = projectIso(sec.u + bracketLen, sec.v, originX, originY);
-    const bTopV = projectIso(sec.u, sec.v + bracketLen, originX, originY);
-    const bRightU = projectIso(
-      sec.u + sec.uSpan - bracketLen,
-      sec.v,
-      originX,
-      originY,
-    );
-    const bRightV = projectIso(
-      sec.u + sec.uSpan,
-      sec.v + bracketLen,
-      originX,
-      originY,
-    );
-    const bBotU = projectIso(
-      sec.u + sec.uSpan - bracketLen,
-      sec.v + sec.vSpan,
-      originX,
-      originY,
-    );
-    const bBotV = projectIso(
-      sec.u + sec.uSpan,
-      sec.v + sec.vSpan - bracketLen,
-      originX,
-      originY,
-    );
-    const bLeftU = projectIso(
-      sec.u + bracketLen,
-      sec.v + sec.vSpan,
-      originX,
-      originY,
-    );
-    const bLeftV = projectIso(
-      sec.u,
-      sec.v + sec.vSpan - bracketLen,
-      originX,
-      originY,
-    );
-
-    parts.push(`
-      <polygon points="${fmtPt(pTop)} ${fmtPt(pRight)} ${fmtPt(pBottom)} ${fmtPt(pLeft)}" fill="url(#sector-tray-grad)" stroke="${secStroke}" stroke-opacity="${chosen ? "0.85" : "0.38"}" stroke-width="${chosen ? "1.6" : "1"}"/>
-      <polyline points="${fmtPt(bTopV)} ${fmtPt(pTop)} ${fmtPt(bTopU)}" fill="none" stroke="${secStroke}" stroke-opacity="0.88" stroke-width="1.8" stroke-linecap="round"/>
-      <polyline points="${fmtPt(bRightU)} ${fmtPt(pRight)} ${fmtPt(bRightV)}" fill="none" stroke="${secStroke}" stroke-opacity="0.88" stroke-width="1.8" stroke-linecap="round"/>
-      <polyline points="${fmtPt(bBotU)} ${fmtPt(pBottom)} ${fmtPt(bBotV)}" fill="none" stroke="${secStroke}" stroke-opacity="0.88" stroke-width="1.8" stroke-linecap="round"/>
-      <polyline points="${fmtPt(bLeftV)} ${fmtPt(pLeft)} ${fmtPt(bLeftU)}" fill="none" stroke="${secStroke}" stroke-opacity="0.88" stroke-width="1.8" stroke-linecap="round"/>
-    `);
-  }
-
-  // 4. Central Honeycomb Reactor Core & Dual-Layer Radial Buses to each Sector Bay
-  for (const sec of scene.sectors) {
-    const targetU = sec.u < coreU ? sec.u + sec.uSpan : sec.u;
-    const targetV = sec.v + sec.vSpan / 2;
-    const midPt = projectIso(coreU, targetV, originX, originY);
-    const endPt = projectIso(targetU, targetV, originX, originY);
-    const secActive = sec.activeCount > 0;
-    const secAlert = sec.attentionCount > 0;
-    const busTone = secAlert ? c.warning : secActive ? c.blue : c.strong;
-    const secInFocus = !hasFocus || sec.tasks.some((t) => chain.has(t.id));
-    if ((secActive || secAlert) && secInFocus) {
-      parts.push(
-        `<polyline points="${fmtPt(corePt)} ${fmtPt(midPt)} ${fmtPt(endPt)}" fill="none" stroke="${busTone}" stroke-opacity="0.24" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow-soft)"/>`,
-      );
-    }
-    parts.push(`
-      <polyline points="${fmtPt(corePt)} ${fmtPt(midPt)} ${fmtPt(endPt)}" fill="none" stroke="${busTone}" stroke-opacity="${secInFocus ? "0.78" : "0.16"}" stroke-width="${secActive || secAlert ? "1.8" : "1.1"}" stroke-dasharray="${secActive ? "" : "4 3"}" stroke-linecap="round" stroke-linejoin="round"/>
-      <circle cx="${endPt.x.toFixed(1)}" cy="${endPt.y.toFixed(1)}" r="4.5" fill="${busTone}" fill-opacity="${secInFocus ? "0.24" : "0.08"}"/>
-      <circle cx="${endPt.x.toFixed(1)}" cy="${endPt.y.toFixed(1)}" r="2.4" fill="${busTone}" fill-opacity="${secInFocus ? "0.92" : "0.22"}"/>
-    `);
-  }
-
-  // Surrounding Honeycomb Cell Matrix below/around the Core reflecting open tasks (up to 8)
-  const hexRingOffsets: [number, number][] = [
-    [-46, 48],
-    [0, 56],
-    [46, 48],
-    [-46, 78],
-    [0, 86],
-    [46, 78],
-    [-23, 108],
-    [23, 108],
-  ];
-  hexRingOffsets.forEach(([dx, dy], idx) => {
-    const sample = tasks[idx];
-    const cellTone = !sample
-      ? undefined
-      : needsIntervention(sample)
-        ? c.warning
-        : isActivelyRunning(sample)
-          ? c.blue
-          : undefined;
-    const cellFill = !sample
-      ? c.canvas
-      : needsIntervention(sample)
-        ? c.warningFill
-        : isActivelyRunning(sample)
-          ? c.blueFill
-          : c.surface;
+    const area = outline(sec.u, sec.v, sec.uSpan, sec.vSpan);
     parts.push(
-      isoHexCellSvg(
-        corePt.x + dx,
-        corePt.y + dy,
-        19,
-        10.5,
-        5,
-        cellFill,
-        c.selected,
-        cellTone ?? c.border,
-        cellTone,
-        c.ink,
-        Boolean(cellTone),
-      ),
+      `<polygon points="${area}" fill="${c.selected}" fill-opacity=".36" stroke="${chosen ? c.blue : c.faint}" stroke-opacity="${chosen ? 1 : 0.42}" stroke-width="${chosen ? 2 : 1}"/>`,
     );
-  });
-
-  // Main Elevated 3D Hexagonal Dispatch Reactor Core with Radial Energy Field
+  }
+  const grid = [];
+  for (let u = 24; u < slabU; u += 24)
+    grid.push(`M${fmtPt(point(u, 0))}L${fmtPt(point(u, slabV))}`);
+  for (let v = 24; v < slabV; v += 24)
+    grid.push(`M${fmtPt(point(0, v))}L${fmtPt(point(slabU, v))}`);
   parts.push(
-    `<ellipse cx="${corePt.x.toFixed(1)}" cy="${corePt.y.toFixed(1)}" rx="64" ry="34" fill="url(#core-energy-grad)"/>`,
+    `<path d="${grid.join("")}" stroke="${c.faint}" stroke-opacity=".17" stroke-width=".8"/>`,
   );
-  parts.push(
-    isoHexCellSvg(
-      corePt.x,
-      corePt.y,
-      42,
-      23,
-      10,
-      anyActive ? c.blueFill : c.surface,
-      c.selected,
-      coreAccent,
-      coreAccent,
-      c.ink,
-      anyActive || anyAlert,
-    ),
-  );
-  parts.push(`
-    <ellipse cx="${corePt.x.toFixed(1)}" cy="${corePt.y.toFixed(1)}" rx="20" ry="10.5" fill="${coreAccent}" fill-opacity="0.22" stroke="${coreAccent}" stroke-width="1.2"/>
-    <ellipse cx="${corePt.x.toFixed(1)}" cy="${corePt.y.toFixed(1)}" rx="10" ry="5.2" fill="${coreAccent}" fill-opacity="0.45" filter="url(#glow-soft)"/>
-    <circle cx="${corePt.x.toFixed(1)}" cy="${corePt.y.toFixed(1)}" r="4.2" fill="${coreAccent}"/>
-  `);
 
-  // 5. Dual-Layer Task Relationship Conduits along the Isometric Floor
-  const drawnPairs = new Set<string>();
+  for (const station of scene.stations) {
+    const working = isActivelyRunning(station.task) && executorOf(station.task);
+    const tone = working ? c.blue : c.faint;
+    parts.push(`<g transform="translate(${station.cx} ${station.cy}) rotate(-5)">
+      <ellipse cy="16" rx="78" ry="24" fill="url(#shadow)"/>
+      ${working ? '<ellipse cy="8" rx="84" ry="42" fill="url(#spill)"/>' : ""}
+      <path d="M-66 -9v-12h12 M54 -21h12v12 M-66 14v12h12 M54 26h12V14" fill="none" stroke="${tone}" stroke-opacity=".65" stroke-width="1.5"/>
+    </g>`);
+  }
+
+  // Enter the destination at the side of its base. Route vertical links
+  // through the aisle so that labels cannot hide their direction.
   for (const task of tasks) {
     const to = scene.stationById.get(task.id);
     if (!to) continue;
-
-    for (const dep of task.dependsOn ?? []) {
-      const from = scene.stationById.get(dep.taskId);
-      if (!from || from.task.id === to.task.id) continue;
-      drawnPairs.add(`${from.task.id}->${to.task.id}`);
-      const inChain =
-        hasFocus && chain.has(from.task.id) && chain.has(to.task.id);
-      const dimmed = hasFocus && !inChain;
-      const tone =
-        dep.state === "cancelled"
+    const link = (source: string, color: string, parent: boolean) => {
+      const from = scene.stationById.get(source);
+      if (!from || from === to) return;
+      const highlighted = chain.has(source) && chain.has(task.id);
+      const dim = focusId && !highlighted;
+      const sign = from.u <= to.u ? 1 : -1;
+      const endX = to.cx - sign * 60;
+      const lane =
+        parent && from.v !== to.v && task.dependsOn?.length ? -14 : 0;
+      const endY = to.cy + sign * 5 + lane * DECK_VY;
+      const via =
+        from.v === to.v
+          ? ""
+          : `L${fmtPt(point(to.u + PAD_U / 2 - (sign * STEP_U) / 2, from.v + PAD_V / 2))} L${fmtPt(point(to.u + PAD_U / 2 - (sign * STEP_U) / 2, to.v + PAD_V / 2 + lane))}`;
+      const d = `M${fmtPt({ x: from.cx, y: from.cy })} ${via} L${fmtPt({ x: endX, y: endY })}`;
+      parts.push(`<g opacity="${dim ? 0.14 : highlighted ? 1 : 0.8}">
+        <path d="${d}" fill="none" stroke="${c.canvas}" stroke-width="6" stroke-linejoin="round"/>
+        <path d="${d}" fill="none" stroke="${color}" stroke-width="${highlighted ? 3 : 2}" ${parent ? 'stroke-dasharray="5 4"' : ""} stroke-linejoin="round"/>
+        <path d="M${endX - sign * 12} ${endY - 4}l${sign * 7} 4l${-sign * 7} 5" fill="none" stroke="${color}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></g>`);
+    };
+    for (const edge of task.dependsOn ?? [])
+      link(
+        edge.taskId,
+        edge.state === "cancelled"
           ? c.red
-          : dep.state === "resolved"
+          : edge.state === "resolved"
             ? c.green
-            : c.blue;
-      const stroke = inChain
-        ? tone
-        : dep.state === "cancelled"
-          ? c.red
-          : c.warning;
-      const dash = dep.state === "waiting" ? ' stroke-dasharray="5 3"' : "";
-      const elbow = projectIso(
-        to.u + PAD_U / 2,
-        from.v + PAD_V / 2,
-        originX,
-        originY,
+            : c.warning,
+        false,
       );
-      const polyPts = `${from.cx.toFixed(1)},${from.cy.toFixed(1)} ${elbow.x.toFixed(1)},${elbow.y.toFixed(1)} ${to.cx.toFixed(1)},${to.cy.toFixed(1)}`;
-      if (inChain) {
-        parts.push(
-          `<polyline points="${polyPts}" fill="none" stroke="${tone}" stroke-opacity="0.34" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow-soft)"/>`,
-        );
-      }
-      parts.push(
-        `<polyline points="${polyPts}" fill="none" stroke="${stroke}" stroke-opacity="${dimmed ? "0.14" : inChain ? "0.98" : "0.72"}" stroke-width="${inChain ? "2.2" : "1.4"}"${dash} stroke-linecap="round" stroke-linejoin="round"/>`,
-      );
-      parts.push(
-        `<circle cx="${elbow.x.toFixed(1)}" cy="${elbow.y.toFixed(1)}" r="4" fill="${stroke}" fill-opacity="${dimmed ? "0.08" : "0.22"}"/>`,
-        `<circle cx="${elbow.x.toFixed(1)}" cy="${elbow.y.toFixed(1)}" r="2.2" fill="${stroke}" fill-opacity="${dimmed ? "0.16" : "0.9"}"/>`,
-      );
-    }
-
-    if (task.parentId) {
-      const from = scene.stationById.get(task.parentId);
-      if (from && !drawnPairs.has(`${task.parentId}->${to.task.id}`)) {
-        const inChain =
-          hasFocus && chain.has(from.task.id) && chain.has(to.task.id);
-        const dimmed = hasFocus && !inChain;
-        const stroke = inChain ? c.blue : c.strong;
-        const elbow = projectIso(
-          from.u + PAD_U / 2,
-          to.v + PAD_V / 2,
-          originX,
-          originY,
-        );
-        const polyPts = `${from.cx.toFixed(1)},${from.cy.toFixed(1)} ${elbow.x.toFixed(1)},${elbow.y.toFixed(1)} ${to.cx.toFixed(1)},${to.cy.toFixed(1)}`;
-        if (inChain) {
-          parts.push(
-            `<polyline points="${polyPts}" fill="none" stroke="${c.blue}" stroke-opacity="0.3" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow-soft)"/>`,
-          );
-        }
-        parts.push(
-          `<polyline points="${polyPts}" fill="none" stroke="${stroke}" stroke-opacity="${dimmed ? "0.12" : inChain ? "0.96" : "0.56"}" stroke-width="${inChain ? "2" : "1.2"}" stroke-dasharray="3 3" stroke-linecap="round" stroke-linejoin="round"/>`,
-        );
-      }
-    }
+    if (
+      task.parentId &&
+      !task.dependsOn?.some((edge) => edge.taskId === task.parentId)
+    )
+      link(task.parentId, c.blue, true);
   }
-
-  // 6. 3D Extruded Isometric Workstation Pads (sorted back-to-front with bevel lighting & selective bloom)
-  for (const st of scene.stations) {
-    const t = st.task;
-    const selected = focusId === t.id;
-    const dimmed = hasFocus && !chain.has(t.id);
-    const active = isActivelyRunning(t);
-    const failed =
-      t.status === "blocked" ||
-      (t.status === "in_progress" && t.runStatus === "failed");
-    const review = t.status === "in_review";
-    const accent = failed
-      ? c.red
-      : review
-        ? c.warning
-        : active
-          ? c.blue
-          : c.strong;
-    const topFill = selected
-      ? c.selected
-      : failed
-        ? c.redFill
-        : review
-          ? c.warningFill
-          : active
-            ? c.blueFill
-            : c.canvas;
-    const luminous = selected || active || failed || review;
-    parts.push(
-      `<g opacity="${dimmed ? "0.32" : "1"}">${isoExtrudedBoxSvg({
-        u: st.u,
-        v: st.v,
-        uSpan: PAD_U,
-        vSpan: PAD_V,
-        depth: PAD_DEPTH,
-        originX,
-        originY,
-        topFill,
-        leftFill: c.selected,
-        rightFill: c.surface,
-        stroke: selected ? c.ink : accent,
-        strokeWidth: selected ? "1.8" : "1.2",
-        edgeLight: luminous ? accent : undefined,
-        specularColor: c.ink,
-        innerAccent: accent,
-        glowFilter: luminous,
-        castShadowColor: c.ink,
-      })}</g>`,
-    );
-  }
-
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${parts.join("")}</svg>`;
+  return parts.join("") + "</svg>";
 }
 
 function useTotalLiveRate(tasks: () => readonly BoardTaskView[]) {
   const host = useHost();
-  const resynced = new Set<string>();
   const sessionIds = computed(() => {
     const set = new Set<string>();
     for (const task of tasks()) {
@@ -1083,14 +683,7 @@ function useTotalLiveRate(tasks: () => readonly BoardTaskView[]) {
     }
     return [...set];
   });
-  effect(() => {
-    for (const sid of sessionIds()) {
-      if (resynced.has(sid)) continue;
-      resynced.add(sid);
-      void host.call("sessions", "resync", { session: sid }).catch(() => {});
-    }
-  });
-  return () => {
+  const totalRate = () => {
     let sum = 0;
     let count = 0;
     for (const sid of sessionIds()) {
@@ -1105,14 +698,16 @@ function useTotalLiveRate(tasks: () => readonly BoardTaskView[]) {
     }
     return count > 0 ? Math.round(sum * 10) / 10 : undefined;
   };
+  return { sessionIds, totalRate };
 }
 
 /**
- * Standing Agent Unit + Horizontal Billboard HUD Callout above each 3D Isometric Workstation Pad.
+ * A horizontal task nameplate above a pre-rendered workcell.
  * Preserves crisp horizontal non-tilted text AND exact `TaskRunLine` -> `title` DOM ordering.
  */
 function IsoWorkstationOverlay(props: {
   station: IsoStation;
+  animate: boolean;
   allTasks: readonly BoardTaskView[];
   selected: boolean;
   dimmed: boolean;
@@ -1127,40 +722,7 @@ function IsoWorkstationOverlay(props: {
     task().status === "blocked" ||
     (task().status === "in_progress" && task().runStatus === "failed");
   const review = () => task().status === "in_review";
-  const waiting = () =>
-    isWaiting(task()) ||
-    (task().status === "in_progress" && task().runStatus === "queued");
-
-  const floatAnim = createMotion({ initial: { translateY: 0 } });
-  effect(() => {
-    if (!running() || reduceMotion()) {
-      floatAnim.stop();
-      return;
-    }
-    void floatAnim.play({
-      keyframes: { translateY: [0, -3, 0] },
-      duration: motion.undoSpread,
-      easing: motion.open,
-      iterations: "infinite",
-    });
-  });
-  cleanup(() => floatAnim.stop());
-
-  const accentColor = () => {
-    if (failed()) return c().red;
-    if (review()) return c().warning;
-    if (running()) return c().blue;
-    if (task().status === "done") return c().green;
-    return c().strong;
-  };
-
-  const accentFill = () => {
-    if (failed()) return c().redFill;
-    if (review()) return c().warningFill;
-    if (running()) return c().blueFill;
-    if (task().status === "done") return c().greenFill;
-    return c().surface;
-  };
+  const waiting = () => matchesFacet(task(), "waiting");
 
   const runtimeId = () => {
     const id = taskExecutorRuntime(task(), host.agent);
@@ -1188,18 +750,13 @@ function IsoWorkstationOverlay(props: {
     return statusName(cur.status);
   };
 
-  const figureSrc = () =>
-    `data:image/svg+xml,${encodeURIComponent(
-      standingAgentSvg(
-        c(),
-        accentColor(),
-        accentFill(),
-        Boolean(executorOf(task())),
-        running(),
-        review(),
-        failed(),
-      ),
-    )}`;
+  const pose = computed((): keyof typeof devices => {
+    if (!executorOf(task())) return "vacant";
+    if (running()) return "active";
+    if (failed()) return "fault";
+    if (review()) return "review";
+    return "idle";
+  });
 
   const cx = () => Math.round(props.station.cx);
   const cy = () => Math.round(props.station.cy);
@@ -1211,7 +768,7 @@ function IsoWorkstationOverlay(props: {
       accessibilityLabel={uiText("dispatchStationLabel", {
         number: task().number,
         title: task().title,
-        status: statusName(task().status),
+        status: displayStateLabel(task()),
         executor: executorName(),
       })}
       accessibilityState={{ selected: props.selected }}
@@ -1223,7 +780,7 @@ function IsoWorkstationOverlay(props: {
       style={{
         position: "absolute",
         left: cx() - Math.round(podHudWidth / 2),
-        top: cy() - agentFigureHeight - space[24],
+        top: cy() - stationRise,
         width: podHudWidth,
         alignItems: "center",
         opacity: props.dimmed ? opacity.disabled : 1,
@@ -1237,7 +794,7 @@ function IsoWorkstationOverlay(props: {
             }),
       }}
     >
-      {/* Crisp Horizontal Billboard HUD Pill (never tilted by perspective!) */}
+      {/* Keep the three lines level and stationary above the device. */}
       <View
         hoverStyle={{
           borderColor: c().ink,
@@ -1245,14 +802,18 @@ function IsoWorkstationOverlay(props: {
         }}
         style={{
           width: podHudWidth,
-          minHeight: podHudHeight,
+          height: podHudHeight,
+          justifyContent: "center",
           paddingHorizontal: space[8],
           paddingVertical: space[4],
-          borderRadius: radius.md,
-          borderWidth: props.selected ? border.thick : border.hair,
-          borderColor: props.selected ? c().ink : accentColor(),
-          backgroundColor: props.selected ? c().selected : c().canvas,
-          backgroundImage: sheen,
+          borderRadius: radius.sm,
+          borderWidth: border.hair,
+          borderColor: props.selected
+            ? c().ink
+            : running()
+              ? c().blue
+              : c().strong,
+          backgroundColor: props.selected ? c().selected : c().surface,
           boxShadow: props.selected ? shadow().float : shadow().card,
           gap: space[2],
           ...(reduceMotion()
@@ -1346,21 +907,167 @@ function IsoWorkstationOverlay(props: {
         </Label>
       </View>
 
-      {/* Standing Mini-Mech / Agent Figure planted on the 3D Isometric Pad */}
-      <View
-        style={
-          running() && !reduceMotion()
-            ? { marginTop: -space[4], transform: floatAnim.transform }
-            : { marginTop: -space[4] }
-        }
-      >
+      <View style={{ marginTop: space[4] }}>
         <Image
-          src={figureSrc()}
+          testID={`dispatch-device-${pose()}-${task().id}`}
+          accessibilityElementsHidden
+          src={devices[pose()]}
           fadeDuration={0}
           style={{ width: agentFigureWidth, height: agentFigureHeight }}
         />
+        <If when={pose() === "active" && props.animate}>
+          <WorkLight id={task().id} />
+        </If>
       </View>
     </View>
+  );
+}
+
+interface FiberRoute {
+  task: BoardTaskView;
+  executor: string;
+  sy: number;
+  ey: number;
+  dim: boolean;
+}
+
+type SignalKind = "start" | "tool" | "result";
+
+// Sample the same cubic as the static path once. Only the small light moves.
+function FiberLight(props: { route: FiberRoute; kind: SignalKind }) {
+  const c = colors();
+  const light = createMotion();
+  const { sy, ey } = props.route;
+  const frames = Array.from({ length: 17 }, (_, i) => {
+    const time = (1 - Math.cos((Math.PI * i) / 16)) / 2;
+    const t = props.kind === "start" ? 1 - time : time;
+    return {
+      translateX: fiberColumnWidth * (1.5 * t * (1 - t) + t * t * t),
+      translateY: sy + (ey - sy) * t * t * (3 - 2 * t),
+      scale: Math.min(1, (i + 1) / 3, (17 - i) / 3),
+    };
+  });
+  void light.play({
+    keyframes: frames,
+    duration: motion.dispatchSignal,
+    easing: "linear",
+  });
+  cleanup(() => light.stop());
+  return (
+    <View
+      testID={`dispatch-${props.kind}-${props.route.task.id}`}
+      style={{
+        position: "absolute",
+        left: -space[8],
+        top: -space[8],
+        width: space[16],
+        height: space[16],
+        pointerEvents: "none",
+        borderRadius: radius.pill,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: props.kind === "result" ? c().greenFill : c().blueFill,
+        ...light.style,
+      }}
+    >
+      <View
+        style={{
+          width: space[8],
+          height: space[8],
+          borderRadius: radius.pill,
+          borderWidth: border.thick,
+          borderColor: props.kind === "result" ? c().green : c().blue,
+          backgroundColor: c().ink,
+        }}
+      />
+    </View>
+  );
+}
+
+function FiberEvents(props: { route: FiberRoute; animate: boolean }) {
+  const host = useHost();
+  const flashes = signal<{ kind: SignalKind }[]>([]);
+  let previous:
+    | {
+        executor: string;
+        running: boolean;
+        session: string | null | undefined;
+        seq: number | undefined;
+        sy: number;
+        ey: number;
+      }
+    | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const clear = () => {
+    clearTimeout(timer);
+    flashes.set([]);
+  };
+  cleanup(() => clearTimeout(timer));
+  effect(() => {
+    const { task, executor, sy, ey, dim } = props.route;
+    if (!props.animate || dim || !executor) {
+      previous = undefined;
+      clear();
+      return;
+    }
+    const running = isActivelyRunning(task);
+    // Only the executor's own live session. A parent's aggregate can name a child.
+    const session = running ? task.usage?.liveSessionId : undefined;
+    const messages = session
+      ? host.section<TranscriptSection>(`sessions.${session}`, "transcript")
+          ?.messages
+      : undefined;
+    const seq = messages ? (messages.at(-1)?.seq ?? 0) : undefined;
+    const before = previous;
+    previous = { executor, running, session, seq, sy, ey };
+    if (!before) return;
+    if (
+      before.executor !== executor ||
+      before.sy !== sy ||
+      before.ey !== ey ||
+      before.running !== running
+    )
+      clear();
+    let kind: SignalKind | undefined;
+    if (running && (!before.running || before.executor !== executor))
+      kind = "start";
+    else if (
+      before.executor === executor &&
+      before.running &&
+      task.runStatus === "completed"
+    )
+      kind = "result";
+    else if (
+      session &&
+      session === before.session &&
+      before.seq !== undefined &&
+      seq !== undefined &&
+      seq > before.seq
+    ) {
+      for (let i = (messages?.length ?? 0) - 1; i >= 0; i--) {
+        const entry = messages?.[i];
+        if (!entry || entry.seq <= before.seq) break;
+        const msg = entry.message;
+        if (
+          msg.role === "toolResult" ||
+          (msg.role === "assistant" &&
+            msg.content.some((block) => block.type === "toolCall"))
+        ) {
+          kind = "tool";
+          break;
+        }
+      }
+    }
+    if (kind) {
+      clearTimeout(timer);
+      flashes.set([{ kind }]);
+      timer = setTimeout(clear, motion.dispatchSignal);
+    }
+  });
+  return (
+    <Each of={flashes()}>
+      {(flash) => <FiberLight route={props.route} kind={flash().kind} />}
+    </Each>
   );
 }
 
@@ -1371,6 +1078,8 @@ function IsoWorkstationOverlay(props: {
  * 3. Fiber-Routed Executor Hubs -> Live Task Stream Cards (Bezier fiber links connecting executors to tasks)
  */
 function DispatchTelemetryPanel(props: {
+  animate: boolean;
+  chain: ReadonlySet<string>;
   layout: Layout;
   tasks: readonly BoardTaskView[];
   selectedTask: BoardTaskView | undefined;
@@ -1455,19 +1164,10 @@ function DispatchTelemetryPanel(props: {
       .sort((a, b) => b.updatedAt - a.updatedAt || b.number - a.number),
   );
 
-  // Stream tasks ordered: needs attention first, then actively running, then waiting/todo, then done
-  const streamTasks = computed(() => {
-    const rank = (t: BoardTaskView) => {
-      if (needsIntervention(t)) return 0;
-      if (isActivelyRunning(t)) return 1;
-      if (t.status === "todo" || t.status === "in_progress") return 2;
-      if (t.status === "backlog") return 3;
-      return 4;
-    };
-    return [...props.tasks].sort(
-      (a, b) => rank(a) - rank(b) || b.number - a.number,
-    );
-  });
+  // Keep both ends of a route still when a run changes state.
+  const streamTasks = computed(() =>
+    [...props.tasks].sort((a, b) => a.number - b.number),
+  );
 
   // Executor hubs on the left of the Fiber Routing Graph
   const executorHubs = computed(() => {
@@ -1505,7 +1205,7 @@ function DispatchTelemetryPanel(props: {
   });
 
   // Curved Bezier Fiber SVG connecting Executor Hubs (left) -> Task Stream Cards (right)
-  const fiberSvg = computed(() => {
+  const fibers = computed(() => {
     const hubs = executorHubs();
     const cards = streamTasks();
     const hubPitch = hubRowHeight + streamRowGap;
@@ -1520,13 +1220,28 @@ function DispatchTelemetryPanel(props: {
       hubY.set(h.id, idx * hubPitch + Math.round(hubRowHeight / 2));
     });
 
-    const selId = props.selectedTask?.id ?? "";
-    const paths = cards.map((t, idx) => {
-      const key = executorOf(t) || "__unassigned__";
-      const sy = hubY.get(key) ?? Math.round(hubRowHeight / 2);
-      const ey = idx * cardPitch + Math.round(streamRowHeight / 2);
-      const chosen = selId === t.id;
-      const dim = Boolean(selId) && !chosen;
+    const routes = cards.flatMap((task, idx) => {
+      const executor = executorOf(task);
+      if (!executor) return [];
+      const sy = hubY.get(executor);
+      if (sy === undefined) return [];
+      return [
+        {
+          task,
+          executor,
+          sy,
+          ey: idx * cardPitch + streamRowHeight / 2,
+          dim: props.chain.size > 0 && !props.chain.has(task.id),
+        },
+      ];
+    });
+    return { routes, height: svgHeight };
+  });
+
+  const fiberSvg = computed(() => {
+    const { routes, height: svgHeight } = fibers();
+    const paths = routes.map(({ task: t, sy, ey, dim }) => {
+      const chosen = props.chain.has(t.id);
       const active = isActivelyRunning(t);
       const stroke =
         t.status === "blocked" || t.runStatus === "failed"
@@ -1601,6 +1316,7 @@ function DispatchTelemetryPanel(props: {
         testID="dispatch-inspector"
         style={{
           width: props.layout === "desktop" ? rightPanelWidth : "100%",
+          flex: props.layout === "desktop" ? undefined : 1,
           flexShrink: 0,
           borderLeftWidth: props.layout === "desktop" ? border.hair : 0,
           borderTopWidth: props.layout === "desktop" ? 0 : border.hair,
@@ -2225,6 +1941,11 @@ function DispatchTelemetryPanel(props: {
                       pointerEvents: "none",
                     }}
                   />
+                  <Each of={fibers().routes} key={(route) => route.task.id}>
+                    {(route) => (
+                      <FiberEvents route={route()} animate={props.animate} />
+                    )}
+                  </Each>
                 </View>
 
                 {/* Right Sub-column: Compact Industrial Task Stream Cards */}
@@ -2366,15 +2087,12 @@ function DispatchTelemetryPanel(props: {
   );
 }
 
-/**
- * Global Multi-Project 2.5D Isometric Honeycomb & Industrial Factory Overview.
- * Excludes completed tasks for clean live focus and high performance, and drives
- * pan/zoom/inertia directly on the GPU compositor layer via `createMotion` + `PanResponder`.
- */
+/** Global overview. Only an open task with an executing run powers a station. */
 export function TaskWorkspaceOverview(props: {
   layout: Layout;
   items: BoardTaskView[];
   selected?: string;
+  hidden?: boolean;
   activeExecutor: string;
   onToggleExecutor: (agentId: string) => void;
   onOpen: (id: string) => void;
@@ -2392,13 +2110,16 @@ export function TaskWorkspaceOverview(props: {
   const cameraMotion = createMotion({
     initial: { translateX: 0, translateY: 0, scale: 1 },
   });
-  const nexusPulse = createMotion({
-    initial: { scale: 1, opacity: opacity.disabled },
-  });
-  cleanup(() => {
-    cameraMotion.stop();
-    nexusPulse.stop();
-  });
+  cleanup(() => cameraMotion.stop());
+  const visible = computed(
+    () =>
+      !props.hidden &&
+      !props.selected &&
+      lifecycle() !== "background" &&
+      host.state().status === "open",
+  );
+
+  const animate = computed(() => visible() && !reduceMotion());
 
   let camX = 0;
   let camY = 0;
@@ -2409,81 +2130,40 @@ export function TaskWorkspaceOverview(props: {
   // Exclude completed & cancelled tasks so the live deck stays fast and focused on active work.
   const openItems = computed(() => props.items.filter(isOpenOverviewTask));
 
-  const effectiveFocusId = () => {
-    const candidate = focusedId() || props.selected || "";
-    return openItems().some((one) => one.id === candidate) ? candidate : "";
-  };
-
-  const selectedTask = computed(() =>
-    openItems().find((one) => one.id === effectiveFocusId()),
-  );
-
   const visibleItems = computed(() =>
     openItems().filter((task) => matchesFacet(task, facet())),
   );
 
-  const structureShape = computed(() => {
-    const pKeys = host
-      .projects()
-      .filter((p) => p.kind === "project")
-      .map((p) => `${p.id}:${p.name}:${p.machineId ?? ""}`)
-      .join(",");
-    const tKeys = visibleItems()
-      .map(
-        (t) =>
-          `${t.id}:${t.number}:${projectsOf(t).join("+")}:${t.parentId ?? ""}:${(t.dependsOn ?? []).map((e) => e.taskId).join(".")}`,
-      )
-      .join("|");
-    return `${pKeys}##${tKeys}`;
+  const effectiveFocusId = computed(() => {
+    const candidate = focusedId() || props.selected || "";
+    return visibleItems().some((one) => one.id === candidate) ? candidate : "";
   });
 
-  const scene = computed(() => {
-    structureShape();
-    return buildIsoScene(visibleItems(), host.projects(), (id) =>
+  const selectedTask = computed(() =>
+    visibleItems().find((one) => one.id === effectiveFocusId()),
+  );
+
+  const scene = computed(() =>
+    buildIsoScene(visibleItems(), host.projects(), (id) =>
       id ? host.names.machine?.(id) : undefined,
-    );
-  });
-
-  const liveById = computed(
-    () => new Map(visibleItems().map((one) => [one.id, one])),
+    ),
   );
 
   const chain = computed(() =>
     connectedChain(effectiveFocusId(), visibleItems()),
   );
 
-  const totalRate = useTotalLiveRate(() => openItems());
+  const { sessionIds, totalRate } = useTotalLiveRate(visibleItems);
 
   const counts = computed(() => ({
     all: openItems().length,
     active: openItems().filter(isActivelyRunning).length,
     attention: openItems().filter(needsIntervention).length,
-    waiting: openItems().filter(
-      (t) =>
-        isWaiting(t) ||
-        (t.status === "in_progress" && t.runStatus === "queued"),
-    ).length,
+    waiting: openItems().filter((t) => matchesFacet(t, "waiting")).length,
   }));
 
-  effect(() => {
-    if (counts().active <= 0 || reduceMotion()) {
-      nexusPulse.stop();
-      nexusPulse.reset();
-      return;
-    }
-    void nexusPulse.play({
-      keyframes: {
-        scale: [0.92, 1.18, 0.92],
-        opacity: [0.2, 0.5, 0.2],
-      },
-      duration: NEXUS_PULSE_MS,
-      easing: "easeInOut",
-      iterations: "infinite",
-    });
-  });
-
   const recentEvents = computed(() =>
-    [...openItems()]
+    [...visibleItems()]
       .sort(
         (a, b) =>
           (b.lastActivityAt ?? b.runStartedAt ?? b.updatedAt) -
@@ -2491,12 +2171,6 @@ export function TaskWorkspaceOverview(props: {
       )
       .slice(0, 4),
   );
-
-  const overflowsViewport = computed(() => {
-    const { width, height } = viewport();
-    if (width <= 0 || height <= 0) return false;
-    return scene().width > width || scene().height > height;
-  });
 
   const fitScale = computed(() => {
     const { width, height } = viewport();
@@ -2506,17 +2180,25 @@ export function TaskWorkspaceOverview(props: {
     return Math.min(1, width / sw, height / sh);
   });
 
+  // The fitted overview of a large board may be tiny. Always allow zooming to actual size.
+  const maxZoom = () => Math.max(ZOOM_MAX, 1 / fitScale());
   effect(() => {
     cameraMotion.scale.set(camScale * fitScale());
   });
 
   function clampCamera(x: number, y: number, s: number) {
     const visual = s * fitScale();
-    const maxX = Math.max(240, Math.round(scene().width * visual * 0.65));
-    const maxY = Math.max(240, Math.round(scene().height * visual * 0.65));
+    const clampAxis = (offset: number, size: number, extent: number) => {
+      const inset = (extent - size * fitScale()) / 2;
+      const keep = Math.min(extent / 4, (size * visual) / 2);
+      return Math.max(
+        keep - inset - size * visual,
+        Math.min(extent - inset - keep, offset),
+      );
+    };
     return {
-      x: Math.max(-maxX, Math.min(maxX, x)),
-      y: Math.max(-maxY, Math.min(maxY, y)),
+      x: clampAxis(x, scene().width, viewport().width),
+      y: clampAxis(y, scene().height, viewport().height),
     };
   }
 
@@ -2536,7 +2218,7 @@ export function TaskWorkspaceOverview(props: {
     targetScale: number,
     animate: boolean,
   ) {
-    const ns = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, targetScale));
+    const ns = Math.max(ZOOM_MIN, Math.min(maxZoom(), targetScale));
     const clamped = clampCamera(targetX, targetY, ns);
     const base = fitScale();
     const prevX = camX;
@@ -2566,9 +2248,22 @@ export function TaskWorkspaceOverview(props: {
     }
   }
 
+  function zoomAroundCenter(scale: number, smooth: boolean) {
+    const next = Math.max(ZOOM_MIN, Math.min(maxZoom(), scale));
+    const factor = next / camScale;
+    const cx = (scene().width * fitScale()) / 2;
+    const cy = (scene().height * fitScale()) / 2;
+    applyCamera(
+      cx + (camX - cx) * factor,
+      cy + (camY - cy) * factor,
+      next,
+      smooth,
+    );
+  }
+
   function stepZoom(delta: number) {
     const next = Math.round((camScale + delta) * 100) / 100;
-    applyCamera(camX, camY, next, true);
+    zoomAroundCenter(next, true);
   }
 
   function resetCamera() {
@@ -2590,13 +2285,8 @@ export function TaskWorkspaceOverview(props: {
       scene().originY,
     );
     const visual = camScale * fitScale();
-    const { width: vw, height: vh } = viewport();
-    const centerShiftX = overflowsViewport()
-      ? vw / 2 - pt.x * visual
-      : (scene().width / 2 - pt.x) * visual;
-    const centerShiftY = overflowsViewport()
-      ? vh / 2 - pt.y * visual
-      : (scene().height / 2 - pt.y) * visual;
+    const centerShiftX = (scene().width * fitScale()) / 2 - pt.x * visual;
+    const centerShiftY = (scene().height * fitScale()) / 2 - pt.y * visual;
     applyCamera(centerShiftX, centerShiftY, camScale, true);
   }
 
@@ -2630,9 +2320,13 @@ export function TaskWorkspaceOverview(props: {
       dragging.set(false);
       const speed = Math.hypot(gesture.vx, gesture.vy);
       if (!reduceMotion() && speed > INERTIA_MIN_SPEED) {
+        const seconds = Math.min(
+          INERTIA_SECONDS,
+          Math.min(viewport().width, viewport().height) / (4 * speed),
+        );
         applyCamera(
-          camX + gesture.vx * INERTIA_FACTOR,
-          camY + gesture.vy * INERTIA_FACTOR,
+          camX + gesture.vx * seconds,
+          camY + gesture.vy * seconds,
           camScale,
           true,
         );
@@ -2690,9 +2384,6 @@ export function TaskWorkspaceOverview(props: {
     },
   ];
 
-  const coreScreen = () =>
-    projectIso(scene().coreU, scene().coreV, scene().originX, scene().originY);
-
   return (
     <View
       testID="task-dispatch-overview"
@@ -2701,6 +2392,14 @@ export function TaskWorkspaceOverview(props: {
         backgroundColor: c().canvas,
       }}
     >
+      {/* One subscription per live session supplies rates and tool entries. */}
+      <Each of={visible() ? sessionIds() : []} key={(id) => id}>
+        {(id) => {
+          followSession(id);
+          return <></>;
+        }}
+      </Each>
+
       {/* Top Industrial Status Counters & Sector Camera Bar */}
       <View
         testID="dispatch-telemetry-bar"
@@ -2769,60 +2468,77 @@ export function TaskWorkspaceOverview(props: {
         </View>
 
         {/* Sector Quick-Jump & Zoom / Reset Camera Controls */}
-        <View style={{ ...row, gap: space[4], flexWrap: "wrap" }}>
+        <View
+          style={{
+            ...row,
+            gap: space[4],
+            flex: 1,
+            minWidth: sectorBadgeWidth,
+            justifyContent: "flex-end",
+          }}
+        >
           <If when={scene().sectors.length > 1}>
-            <Each of={scene().sectors} key={(sec) => sec.id}>
-              {(sec) => {
-                const chosen = () => focusedSector() === sec().id;
-                return (
-                  <View
-                    testID={`dispatch-locate-${sec().id}`}
-                    role="button"
-                    accessibilityLabel={uiText("dispatchLocateSector", {
-                      name: sec().name,
-                    })}
-                    accessibilityState={{ selected: chosen() }}
-                    onPress={() => locateSector(sec())}
-                    hoverStyle={{ backgroundColor: c().selectedSoft }}
-                    focusVisibleStyle={focusRing(c(), "inset")}
-                    style={{
-                      ...row,
-                      height: control.sm,
-                      paddingHorizontal: space[8],
-                      gap: space[4],
-                      borderRadius: radius.md,
-                      borderWidth: border.hair,
-                      borderColor: chosen() ? c().ink : c().border,
-                      backgroundColor: chosen() ? c().selected : c().canvas,
-                      backgroundImage: chosen() ? sheen : undefined,
-                      cursor: "pointer",
-                      ...hoverFade(),
-                    }}
-                  >
-                    <StatusDot
-                      color={
-                        sec().attentionCount > 0
-                          ? c().warning
-                          : sec().activeCount > 0
-                            ? c().blue
-                            : c().faint
-                      }
-                      running={sec().activeCount > 0}
-                    />
-                    <Label
-                      variant="caption"
-                      tone={chosen() ? "ink" : "mutedInk"}
-                      weight={chosen() ? weight.strong : weight.regular}
+            <Scroll
+              horizontal
+              scrollbar={false}
+              style={{ flexShrink: 1, minWidth: 0 }}
+              contentStyle={{ ...row, gap: space[4] }}
+            >
+              <Each of={scene().sectors} key={(sec) => sec.id}>
+                {(sec) => {
+                  const chosen = () => focusedSector() === sec().id;
+                  return (
+                    <View
+                      testID={`dispatch-locate-${sec().id}`}
+                      role="button"
+                      accessibilityLabel={uiText("dispatchLocateSector", {
+                        name: sec().name,
+                      })}
+                      accessibilityState={{ selected: chosen() }}
+                      onPress={() => locateSector(sec())}
+                      hoverStyle={{ backgroundColor: c().selectedSoft }}
+                      focusVisibleStyle={focusRing(c(), "inset")}
+                      style={{
+                        ...row,
+                        height: control.sm,
+                        paddingHorizontal: space[8],
+                        gap: space[4],
+                        borderRadius: radius.md,
+                        borderWidth: border.hair,
+                        borderColor: chosen() ? c().ink : c().border,
+                        backgroundColor: chosen() ? c().selected : c().canvas,
+                        backgroundImage: chosen() ? sheen : undefined,
+                        cursor: "pointer",
+                        ...hoverFade(),
+                      }}
                     >
-                      {sec().name}
-                    </Label>
-                    <Label variant="caption" tone="muted" mono>
-                      {String(sec().tasks.length)}
-                    </Label>
-                  </View>
-                );
-              }}
-            </Each>
+                      <StatusDot
+                        color={
+                          sec().attentionCount > 0
+                            ? c().warning
+                            : sec().activeCount > 0
+                              ? c().blue
+                              : c().faint
+                        }
+                        running={sec().activeCount > 0}
+                      />
+                      <Label
+                        variant="caption"
+                        tone={chosen() ? "ink" : "mutedInk"}
+                        weight={chosen() ? weight.strong : weight.regular}
+                        lines={1}
+                        style={{ maxWidth: sectorBadgeWidth }}
+                      >
+                        {sec().name}
+                      </Label>
+                      <Label variant="caption" tone="muted" mono>
+                        {String(sec().tasks.length)}
+                      </Label>
+                    </View>
+                  );
+                }}
+              </Each>
+            </Scroll>
           </If>
 
           <View
@@ -2858,7 +2574,7 @@ export function TaskWorkspaceOverview(props: {
               iconOnly
               tone="ghost"
               size={control.sm}
-              disabled={zoomDisplay() >= Math.round(ZOOM_MAX * 100)}
+              disabled={zoomDisplay() >= Math.round(maxZoom() * 100)}
               onPress={() => stepZoom(ZOOM_STEP)}
             />
           </View>
@@ -2894,7 +2610,7 @@ export function TaskWorkspaceOverview(props: {
           }
         >
           <If
-            when={openItems().length > 0}
+            when={visibleItems().length > 0}
             else={
               <View
                 testID="dispatch-empty-active"
@@ -2926,7 +2642,7 @@ export function TaskWorkspaceOverview(props: {
               onWheel={(event) => {
                 if (event.modifiers.control || event.modifiers.platform) {
                   const factor = Math.exp(-event.delta.y * 0.0025);
-                  applyCamera(camX, camY, camScale * factor, false);
+                  zoomAroundCenter(camScale * factor, false);
                 } else {
                   applyCamera(
                     camX - event.delta.x,
@@ -2939,22 +2655,22 @@ export function TaskWorkspaceOverview(props: {
               style={{
                 ...grow,
                 overflow: "hidden",
-                alignItems: overflowsViewport() ? "flex-start" : "center",
-                justifyContent: overflowsViewport() ? "flex-start" : "center",
                 cursor: dragging() ? "grabbing" : "grab",
               }}
             >
               <View
                 testID="dispatch-floor-canvas"
                 style={{
-                  position: "relative",
+                  position: "absolute",
+                  left: (viewport().width - scene().width * fitScale()) / 2,
+                  top: (viewport().height - scene().height * fitScale()) / 2,
                   width: scene().width,
                   height: scene().height,
-                  transformOrigin: overflowsViewport() ? "top left" : "center",
+                  transformOrigin: "top left",
                   transform: cameraMotion.transform,
                 }}
               >
-                {/* 2.5D Isometric Slab, Honeycomb Matrix, Sector Bays, 3D Pads & Conduits */}
+                {/* Static floor and task relationships */}
                 <Image
                   src={deckSvgSrc()}
                   fadeDuration={0}
@@ -2967,73 +2683,6 @@ export function TaskWorkspaceOverview(props: {
                     pointerEvents: "none",
                   }}
                 />
-
-                {/* GPU-Composited Ambient Reactor Core Pulse Ring */}
-                <If when={counts().active > 0 && !reduceMotion()}>
-                  <View
-                    style={{
-                      position: "absolute",
-                      left:
-                        Math.round(coreScreen().x) -
-                        Math.round(nexusPulseSize / 2),
-                      top:
-                        Math.round(coreScreen().y) -
-                        Math.round(nexusPulseSize / 2),
-                      width: nexusPulseSize,
-                      height: nexusPulseSize,
-                      borderRadius: radius.pill,
-                      borderWidth: border.hair,
-                      borderColor: c().blue,
-                      pointerEvents: "none",
-                      ...nexusPulse.style,
-                    }}
-                  />
-                </If>
-
-                {/* Central Honeycomb Reactor HUD Label */}
-                <View
-                  testID="dispatch-nexus-node"
-                  style={{
-                    position: "absolute",
-                    left:
-                      Math.round(coreScreen().x) -
-                      Math.round(nexusBadgeWidth / 2),
-                    top:
-                      Math.round(coreScreen().y) - nexusBadgeHeight - space[24],
-                    width: nexusBadgeWidth,
-                    minHeight: nexusBadgeHeight,
-                    paddingHorizontal: space[8],
-                    paddingVertical: space[4],
-                    borderRadius: radius.md,
-                    borderWidth: border.hair,
-                    borderColor: counts().active > 0 ? c().blue : c().strong,
-                    backgroundColor: c().canvas,
-                    backgroundImage: sheen,
-                    boxShadow: shadow().float,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    gap: space[2],
-                    pointerEvents: "none",
-                  }}
-                >
-                  <View style={{ ...row, gap: space[4] }}>
-                    <StatusDot
-                      color={counts().active > 0 ? c().blue : c().faint}
-                      running={counts().active > 0}
-                    />
-                    <Label
-                      variant="caption"
-                      weight={weight.strong}
-                      tone="ink"
-                      lines={1}
-                    >
-                      {uiText("dispatchNexus")}
-                    </Label>
-                  </View>
-                  <Label variant="caption" tone="muted" lines={1}>
-                    {`${uiText("dispatchSectorsCount", { count: scene().sectors.length })} · ${uiText("dispatchStationsCount", { count: visibleItems().length })}`}
-                  </Label>
-                </View>
 
                 {/* Horizontal Sector Nameplates cleanly above the top border of each Sector Bay */}
                 <Each of={scene().sectors} key={(sec) => sec.id}>
@@ -3065,7 +2714,10 @@ export function TaskWorkspaceOverview(props: {
                             Math.round(topLeft().y) -
                             sectorBadgeHeight -
                             space[4],
-                          minWidth: sectorBadgeWidth,
+                          width: Math.min(
+                            sec().uSpan * DECK_UX - space[16],
+                            sectorBadgeWidth + space[64],
+                          ),
                           height: sectorBadgeHeight,
                           ...row,
                           justifyContent: "space-between",
@@ -3086,7 +2738,14 @@ export function TaskWorkspaceOverview(props: {
                           ...hoverFade(),
                         }}
                       >
-                        <View style={{ ...row, gap: space[4], minWidth: 0 }}>
+                        <View
+                          style={{
+                            ...row,
+                            gap: space[4],
+                            minWidth: 0,
+                            flex: 1,
+                          }}
+                        >
                           <StatusDot
                             color={
                               sec().attentionCount > 0
@@ -3101,6 +2760,7 @@ export function TaskWorkspaceOverview(props: {
                             variant="caption"
                             weight={weight.strong}
                             lines={1}
+                            style={{ flexShrink: 1, minWidth: 0 }}
                           >
                             {sec().name}
                           </Label>
@@ -3111,6 +2771,7 @@ export function TaskWorkspaceOverview(props: {
                                 tone="muted"
                                 mono
                                 lines={1}
+                                style={{ flexShrink: 1, minWidth: 0 }}
                               >
                                 {mName()}
                               </Label>
@@ -3127,17 +2788,17 @@ export function TaskWorkspaceOverview(props: {
                   }}
                 </Each>
 
-                {/* Standing Agents + Horizontal HUD Callout Pills per Workstation */}
+                {/* Mechanical workstations and task nameplates */}
                 <Each of={scene().stations} key={(st) => st.task.id}>
                   {(st) => {
-                    const live = () =>
-                      liveById().get(st().task.id) ?? st().task;
+                    const live = () => st().task;
                     const isSelected = () => effectiveFocusId() === live().id;
                     const isDimmed = () =>
                       chain().size > 0 && !chain().has(live().id);
                     return (
                       <IsoWorkstationOverlay
-                        station={{ ...st(), task: live() }}
+                        station={st()}
+                        animate={animate()}
                         allTasks={openItems()}
                         selected={isSelected()}
                         dimmed={isDimmed()}
@@ -3224,7 +2885,9 @@ export function TaskWorkspaceOverview(props: {
         {/* Right ~35% Telemetry KPIs + Selected Inspector + Fiber-Routed Stream */}
         <DispatchTelemetryPanel
           layout={props.layout}
-          tasks={openItems()}
+          tasks={visibleItems()}
+          animate={animate()}
+          chain={chain()}
           selectedTask={selectedTask()}
           activeExecutor={props.activeExecutor}
           totalRate={totalRate()}
