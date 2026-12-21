@@ -2131,12 +2131,27 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       notify(client, "daemon.stopping", { why });
       client.socket.end();
     }
-    server.close();
+    if (server.listening) server.close();
     await takeAway();
     // On the disk before the process goes.
     await log("daemon", "stopped", { why });
     ended.resolve({ code: 0, why });
   };
+
+  // Install signal handlers before writing the pid file or binding the socket so a SIGTERM
+  // arriving during startup still runs shutdown() and removes any files this daemon created.
+  process.on("SIGHUP", () =>
+    log(
+      "signal",
+      "SIGHUP received and ignored: sessions are owned here, not by a terminal",
+    ),
+  );
+  for (const name of ["SIGTERM", "SIGINT"] as const) {
+    process.on(name, () => {
+      log("signal", `${name} received: stopping every session and exiting`);
+      void shutdown(`signal ${name}`, false);
+    });
+  }
 
   // The pid file before the socket can be connected to: a relay reads it once, as it connects,
   // and ends when the process it names is gone; one a dead daemon left names that daemon still.
@@ -2153,25 +2168,17 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       await rm(at.pidFile, { force: true }).catch(() => undefined);
     throw error;
   }
+  if (stopping !== null) {
+    if (server.listening) server.close();
+    await takeAway();
+    return ended.promise;
+  }
   await chmod(at.socket, 0o600).catch(() => undefined);
   log("daemon", "listening", {
     socket: at.socket,
     pidFile: at.pidFile,
     startupMs: Date.now() - startedAt,
   });
-
-  process.on("SIGHUP", () =>
-    log(
-      "signal",
-      "SIGHUP received and ignored: sessions are owned here, not by a terminal",
-    ),
-  );
-  for (const name of ["SIGTERM", "SIGINT"] as const) {
-    process.on(name, () => {
-      log("signal", `${name} received: stopping every session and exiting`);
-      void shutdown(`signal ${name}`, false);
-    });
-  }
 
   sweep = setInterval(() => {
     const now = Date.now();

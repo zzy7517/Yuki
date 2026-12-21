@@ -1,9 +1,9 @@
-import { executorOf } from "@eta/client-contracts";
+import { executorOf } from "@yuki/client-contracts";
 import type {
   BoardTaskStatus,
   BoardTaskView,
   ProjectView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   cleanup,
   computed,

@@ -8,7 +8,7 @@ import type {
   MachineView,
   MessageView,
   ProjectView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { ChatWidth } from "../../src/pages/settings/appearance";
 import type { Layout } from "../../src/components";
 import {
