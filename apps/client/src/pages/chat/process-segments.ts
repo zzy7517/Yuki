@@ -111,7 +111,6 @@ export function runFlowPieces(
   inserts: readonly MessageView[],
   progress: readonly MessageView[],
   keepEmptyTail: boolean,
-  inlineNotes = false,
 ): RunFlowPiece[] {
   const events: (
     | { type: "insert"; message: MessageView }
@@ -134,7 +133,8 @@ export function runFlowPieces(
   };
 
   for (const step of steps) {
-    if (inlineNotes && step.type === "text" && step.text.trim()) {
+    if (step.type === "text") {
+      if (!step.text.trim()) continue;
       flushSegment();
       pieces.push({
         type: "segment",

@@ -45,6 +45,12 @@
 3. 任务会话额外挂上主机工具。`finish_task` / `ask_user` 的结果写回任务，不由会话引擎决定任务状态机。
 4. 主机停止时，本机会话收场；SSH 主机上的会话不在这里杀掉，重启后从转录接着读。
 
+## 聊天里的说明和答复
+
+[Fold](../../apps/host/src/sessions/fold.ts)只把根智能体的 `text_delta` 记作助手文本。运行时接受插话时先收住正在输出的消息，插话前后的文字各留在原位。[回复](../../apps/host/src/conversations/reply.ts)把连续的末尾文字合成正文，之前的说明与思考、工具、插话分开保存。[任务历史](../../apps/host/src/conversations/views.ts)默认返回说明和正文，展开过程时才取思考原文和工具详情。汇报后的答复见[任务汇报](../task-reports.md#任务聊天里的汇报和答复)。
+
+所有运行时的任务聊天和普通聊天共用[消息流](../../apps/client/src/pages/chat/message.tsx)。[过程分段](../../apps/client/src/pages/chat/process-segments.ts)让说明按顺序显示在折叠的过程之间。工具结果、子智能体输出和内部提示不会当作说明。验证见[流式回复](../../apps/client/test/live-reply.test.tsx)、[任务追问](../../apps/client/test/task-follow-up.test.tsx)和[插话顺序](../../apps/client/test/task-chat-ordering.test.tsx)。
+
 ## 运行中收到排队消息
 
 [Engine](../../apps/host/src/conversations/engine.ts) 把排队消息的正文、文件说明和运行时支持的图片交给下一轮。插话组装上下文时略过仍在等这个智能体处理的用户消息。任务的输入仍由任务调度器逐条投递。

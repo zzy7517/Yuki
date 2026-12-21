@@ -461,6 +461,9 @@ export class Fold {
 
   /** The run took words the user put into it (a steer). */
   user(text: string, at = this.#stamp()): UserMessage {
+    // A steer cuts the current stream. Otherwise the next delta can join
+    // words from opposite sides of the insert, all committed after it.
+    this.#close("stop");
     const message: UserMessage = { role: "user", content: text, timestamp: at };
     this.#rows.push(message);
     return message;

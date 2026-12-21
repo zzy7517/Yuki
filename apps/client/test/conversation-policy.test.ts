@@ -3,7 +3,7 @@ import { expect, test } from "nsh/test";
 import {
   conversationCapabilities,
   lastUnreadReply,
-  replyAnswer,
+  replyContent,
   retryAction,
 } from "../src/pages/chat/conversation-policy";
 import { conversationQuestions } from "../src/pages/chat/question-row";
@@ -112,9 +112,12 @@ for (const which of ["single", "task"] as const) {
   });
   test(`${which}: stream text only while active and show the saved answer after stopping`, () => {
     const live = { ...reply, status: "working" as const, text: "saved" };
-    expect(replyAnswer(live, "stream")).toBe("stream");
-    expect(replyAnswer({ ...live, status: "stopped" }, "stream")).toBe("saved");
-    expect(replyAnswer(reply, "stream")).toBeUndefined();
+    const stream = [{ type: "text" as const, id: "tail", text: "stream" }];
+    expect(replyContent(live, stream).answer).toBe("stream");
+    expect(replyContent({ ...live, status: "stopped" }, stream).answer).toBe(
+      "saved",
+    );
+    expect(replyContent(reply, stream).answer).toBeUndefined();
     expect(lastUnreadReply([user, reply, { ...live, seq: 3 }], 1)).toBe(2);
     expect(
       lastUnreadReply([user, reply, { ...live, seq: 3 }], 2),
@@ -148,9 +151,13 @@ test("reported answers stay visible while closing and cannot be retried", () => 
     data: { taskRunId: "run", taskReport: true },
     text: "summary",
   };
-  expect(replyAnswer({ ...reported, status: "working" }, "closing")).toBe(
-    "summary",
-  );
+  const working = { ...reported, status: "working" as const };
+  expect(replyContent(working).answer).toBe("summary");
+  const closing = { type: "text" as const, id: "tail", text: "closing" };
+  expect(replyContent(working, [closing])).toMatchObject({
+    steps: [{ type: "text", text: "summary" }],
+    answer: "closing",
+  });
   const capabilities = conversationCapabilities({ ...direct, access: task });
   expect(retryAction(reported, { ...ctx, capabilities })).toBeUndefined();
   expect(retryAction(failed, { ...ctx, capabilities })).toBeUndefined();
@@ -201,4 +208,72 @@ test("route questions once per id and preserve the oldest question for shortcuts
   expect(selected.standalone).toEqual([pending]);
   expect(selected.first).toEqual(pending);
   expect(conversationQuestions([pending], "source").strip).toEqual([pending]);
+});
+
+test("a stored task report and final answer share one row without losing distinct text", () => {
+  const report = "Tests passed. Keep the existing migration.";
+  const message = { ...failed, status: "done" as const, text: report };
+  const saved = (...texts: string[]) =>
+    replyContent({
+      ...message,
+      data: {
+        taskReport: true,
+        process: texts.map((text) => ({ type: "text", text })),
+      },
+    });
+  expect(saved()).toEqual({ steps: [], answer: report });
+  expect(saved(" ")).toEqual({ steps: [], answer: report });
+  expect(saved(report)).toEqual({ steps: [], answer: report });
+  expect(saved(report, "Done.")).toEqual({
+    steps: [],
+    answer: report + "\n\nDone.",
+  });
+  expect(saved("Tests passed.")).toMatchObject({
+    steps: [{ type: "text", text: report }],
+    answer: "Tests passed.",
+  });
+  expect(
+    replyContent({
+      ...message,
+      data: {
+        process: [
+          { type: "text", text: "Earlier note." },
+          { type: "text", text: report },
+        ],
+      },
+    }),
+  ).toMatchObject({
+    steps: [{ type: "text", text: "Earlier note." }],
+    answer: report,
+  });
+});
+
+test("a note repeated by the adjacent finish_task appears once", () => {
+  const text = "Ready for review.";
+  const note = { type: "text", text };
+  const call = { type: "tool", id: "finish" };
+  const saved = (...process: object[]) =>
+    replyContent({
+      ...failed,
+      status: "done",
+      text,
+      data: {
+        taskReport: true,
+        process,
+        activity: [
+          { id: "finish", name: "mcp__yuki__finish_task", status: "completed" },
+        ],
+      },
+    });
+  expect(saved(note, call)).toMatchObject({ steps: [call], answer: text });
+  expect(
+    saved(note, call, { type: "text", text: "Details below." }),
+  ).toMatchObject({
+    steps: [note, call],
+    answer: "Details below.",
+  });
+  expect(saved(note, { type: "steer" }, call)).toMatchObject({
+    steps: [note, { type: "steer" }, call],
+    answer: text,
+  });
 });

@@ -66,7 +66,36 @@ function Fixture() {
   host.address.set({ origin: "http://example.invalid" });
   const cache = createChatCache(host.address()!);
   const deferred = url.includes("deferred");
-  const pi = url.includes("pi-notes");
+  const runtime =
+    ["pi", "grok", "claude", "codex", "vibe"].find((id) =>
+      url.includes(id + "-notes"),
+    ) ?? "claude";
+  const notes = url.includes("-notes");
+  const prompts = url.includes("grok-answer");
+  const markdown =
+    "## Shared constraints\n\n```text\nKeep existing records.\n```\n\nCheck the result.";
+  if (prompts) {
+    rows[1]!.text = "Prepared the prompts.";
+    rows[1]!.data = {
+      taskRunId: "run2",
+      taskReport: true,
+      taskRole: "executor",
+      runFrom: 0,
+      activity: [
+        {
+          id: "post",
+          name: "mcp__yuki__finish_task",
+          input: { summary: rows[1]!.text },
+          status: "completed",
+        },
+      ],
+      process: [
+        { type: "text", text: "Checking references." },
+        { type: "tool", id: "post" },
+        { type: "text", text: markdown },
+      ],
+    };
+  }
   if (url.includes("pi-no-answer")) {
     rows[1]!.status = "failed";
     rows[1]!.text = "Pi returned no answer after one follow-up.";
@@ -76,7 +105,7 @@ function Fixture() {
       taskRole: "executor",
     };
   }
-  if (pi)
+  if (notes)
     rows[1]!.data.process = [
       { type: "text", text: "Checking the configuration." },
       { type: "tool", id: "call" },
@@ -96,7 +125,7 @@ function Fixture() {
   host.chatCache = () => cache;
 
   // Model both old pages that shrink on settlement and new pages with a folded process.
-  function publish(end: number, working = false) {
+  function publish(end: number, working = false, stream?: string) {
     const first = url.includes("reopen")
       ? 6
       : !deferred && end >= 4 && !working
@@ -109,16 +138,29 @@ function Fixture() {
         data: {
           ...rows[1]!.data,
           processDeferred: true,
-          process: pi
+          process: notes
             ? [
                 { type: "text", text: "Checking the configuration." },
                 { type: "tool", id: "call" },
                 { type: "text", text: "The check ran." },
                 { type: "thinking", text: "" },
               ]
-            : [{ type: "tool", id: "call" }],
+            : rows[1]!.data.process,
         },
       };
+    if (stream !== undefined) {
+      messages[1] = {
+        ...rows[1]!,
+        revision: 2,
+        status: "working",
+        data: {
+          taskRunId: "run2",
+          taskReport: true,
+          runFrom: 0,
+          taskRole: "executor",
+        },
+      };
+    }
     if (working)
       messages[messages.length - 1] = {
         ...rows[3]!,
@@ -135,9 +177,69 @@ function Fixture() {
           version: 1,
           revisions: {},
           sections: {
-            list: [{ id: "ada", name: "Ada", runtime: pi ? "pi" : "claude" }],
+            list: [
+              { id: "ada", name: "Ada", runtime: prompts ? "grok" : runtime },
+            ],
           },
         },
+        ...(stream !== undefined
+          ? {
+              "sessions.session": {
+                version: 1,
+                revisions: {},
+                sections: {
+                  transcript: {
+                    messages: [
+                      {
+                        seq: 1,
+                        entryId: "brief",
+                        message: {
+                          role: "user",
+                          content: "Internal briefing.",
+                        },
+                      },
+                      {
+                        seq: 2,
+                        entryId: "opening",
+                        message: {
+                          role: "assistant",
+                          timestamp: 2,
+                          content: [
+                            { type: "text", text: "Checking references." },
+                            {
+                              type: "toolCall",
+                              name: "mcp__yuki__finish_task",
+                              id: "post",
+                              arguments: { summary: rows[1]!.text },
+                            },
+                          ],
+                        },
+                      },
+                      {
+                        seq: 3,
+                        entryId: "result",
+                        message: {
+                          role: "toolResult",
+                          toolCallId: "post",
+                          content: [
+                            { type: "text", text: "Private tool result." },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                  core: {
+                    running: true,
+                    streaming: {
+                      role: "assistant",
+                      timestamp: 4,
+                      content: [{ type: "text", text: stream }],
+                    },
+                  },
+                },
+              },
+            }
+          : {}),
         ...(url.includes("subagents")
           ? {
               "sessions.session": {
@@ -234,16 +336,29 @@ function Fixture() {
         output: "x".repeat(4000),
       }));
       message.data.activity = activity;
-      message.data.process = activity.map(({ id }) => ({ type: "tool", id }));
+      message.data.process = [
+        ...activity.map(({ id }) => ({ type: "tool", id })),
+        ...(message.data.taskReport
+          ? [{ type: "text", text: "Closing." }]
+          : []),
+      ];
     }
   }
-  if (!offline) publish(url.includes("reopen") ? 8 : 2);
+  if (prompts) publish(2, false, "");
+  else if (!offline) publish(url.includes("reopen") ? 8 : 2);
   return (
     <Host.Provider value={host}>
       <Palette.Provider value={() => palette(colorScheme())}>
         <Screen.Provider value={layout}>
           <View style={{ flex: 1 }}>
             <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+              <If when={prompts}>
+                <Button
+                  label="Stream"
+                  onPress={() => publish(2, false, markdown)}
+                />
+                <Button label="Settle" onPress={() => publish(2)} />
+              </If>
               <Button label="Ask" onPress={() => publish(4, true)} />
               <Button label="Finish" onPress={() => publish(4)} />
               <Button label="Next" onPress={() => publish(6)} />

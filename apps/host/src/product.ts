@@ -714,7 +714,6 @@ export function registerProduct(deps: ProductDeps): Product {
   working = (reply, conversation) => channels.working(reply, conversation);
   ended = (reply) => channels.done(reply);
   const views = new Views({
-    agentRuntime: (id) => agents.get(id)?.runtime,
     conversations: engine.conversations,
     timeline: engine.timeline,
     projects,

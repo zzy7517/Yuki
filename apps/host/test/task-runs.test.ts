@@ -737,6 +737,81 @@ describe("one execution flow for single-agent conversations", () => {
 });
 
 describe("a task's execution chat", () => {
+  it.each(["pi", "grok", "codex", "claude", "vibe"])(
+    "keeps public notes and the full answer alongside the task report on %s",
+    async (runtime) => {
+      const summary = "Prepared the prompts.";
+      const answer =
+        "## Shared constraints\n\n```text\nKeep existing records.\n```";
+      const ada = model(async (turn, tools) => {
+        turn.say("Checking first.");
+        turn.think("Private thought.");
+        await turn.tool(
+          "inspect",
+          '{"body":"Private input."}',
+          () => "Private output.",
+        );
+        turn.say("Checked.");
+        await turn.tool(
+          "finish_task",
+          JSON.stringify({ summary }),
+          async () => {
+            const result = await served(tools).call("finish_task", { summary });
+            return result.text;
+          },
+        );
+        turn.say(answer);
+      });
+      const { world, task } = await yard({
+        runtime,
+        runtimes: [runtimeOf(runtime, ada.turn)],
+        plain: true,
+      });
+      try {
+        const made = await task({ title: "Prepare prompts" });
+        const chat = (await page(world, made.id)).executionConversationId!;
+        await world.follow(`conversations.${chat}`);
+        const run = await runIs(world, made.id, "completed");
+        await taskIs(world, made.id, "in_review");
+        const replies = world
+          .timeline(chat)
+          .filter((row) => row.author === "agent");
+        expect(replies).toHaveLength(1);
+        const [reply] = replies;
+        expect(reply).toMatchObject({
+          text: summary,
+          data: {
+            taskReport: true,
+            taskRunId: run.id,
+            processDeferred: true,
+            process: [
+              { type: "text", text: "Checking first." },
+              { type: "thinking", text: "" },
+              { type: "tool" },
+              { type: "text", text: "Checked." },
+              { type: "tool" },
+              { type: "text", text: answer },
+            ],
+          },
+        });
+        expect(JSON.stringify(reply)).not.toContain("Private");
+        expect(
+          logOf(world, made.id).filter((entry) => entry.kind === "comment"),
+        ).toMatchObject([{ body: summary }]);
+        const history = await world.call<HistoryResult>(
+          "conversations",
+          "history",
+          { conversationId: chat },
+        );
+        expect(history.messages.find((row) => row.id === reply?.id)).toEqual(
+          reply,
+        );
+      } finally {
+        await world.stop();
+      }
+    },
+  );
+
   it("shows one task answer when the runtime repeats its finish_task summary", async () => {
     const close = latch();
     const ada = model(async (turn, tools) => {
@@ -744,8 +819,8 @@ describe("a task's execution chat", () => {
       await served(tools).call("finish_task", {
         summary: "No configuration is needed.",
       });
-      await holdsUntil(turn, close);
-      turn.say("You can skip the configuration.");
+      await waitFor(turn, close.wait);
+      turn.say("No configuration is needed.");
     });
     const { world, task, conversation } = await yard({
       runtimes: [claude(ada.turn)],
@@ -778,7 +853,11 @@ describe("a task's execution chat", () => {
       expect(replies[0]).toMatchObject({
         id: active[0]!.id,
         status: "done",
-        data: { taskRunId: run.id, activity: [{ name: "inspect" }] },
+        data: {
+          taskRunId: run.id,
+          activity: [{ name: "inspect" }],
+          process: [{ type: "tool" }],
+        },
       });
       expect(
         world.host.store.value(
@@ -1229,6 +1308,11 @@ describe("a task's execution chat", () => {
       ).toHaveLength(1);
       expect(ada.told[0]!.steered).toEqual([chatInput(made, input.text)]);
       expect(world.timeline(id)[1]?.status).toBe("done");
+      expect(world.timeline(id)[1]?.data.process).toMatchObject([
+        { type: "text", text: "Working." },
+        { type: "steer" },
+        { type: "text" },
+      ]);
       await world.send({ conversationId: id, text: "Keep working." });
       const next = await runIs(world, made.id, "running", 1);
       expect(next.sessionId).toBe(first.sessionId);
@@ -2176,7 +2260,7 @@ describe("a task's run", () => {
       expect(report.revision).toBeGreaterThan(active.revision);
       expect(report.data.processDeferred).toBe(true);
       expect(JSON.stringify(report)).not.toContain("测".repeat(10));
-      expect(JSON.stringify(report)).not.toContain("Closing.");
+      expect(JSON.stringify(report)).toContain("Closing.");
       expect(JSON.stringify(report)).not.toContain("Only in details.");
       expect(JSON.stringify(report)).toContain("config.json");
       const history = (args: object) =>

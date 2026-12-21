@@ -131,3 +131,12 @@ test("the line spells each call out once, in order, and says how many more there
     "Read a.ts · Read b.ts · Ran pnpm test · Read a.ts",
   );
 });
+
+test("a collapsed tool label does not repeat reports or expose arbitrary arguments", () => {
+  expect(
+    callsLine([
+      call("inspect", { token: "private" }),
+      call("mcp__yuki__finish_task", { summary: "submitted" }),
+    ]),
+  ).toBe("inspect · mcp__yuki__finish_task");
+});

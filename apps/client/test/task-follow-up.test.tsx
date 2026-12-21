@@ -21,7 +21,7 @@ function check(app: App, end: number) {
     y = box.y;
   }
   expect(app.count("id:reply-answer")).toBe(Math.floor(end / 2));
-  expect(app.shows("text:Closing.")).toBe(false);
+  expect(app.count("text:Closing.")).toBe(end === 8 ? 2 : 1);
 }
 
 for (const mode of ["light", "dark"] as const) {
@@ -95,7 +95,7 @@ for (const scenario of ["deferred", "deferred-stale"]) {
     await app.press("label:inspect");
     await app.waitFor("text:Configuration verified.");
     expect(app.count("text:" + report)).toBe(1);
-    expect(app.shows("text:Closing.")).toBe(false);
+    expect(app.count("text:Closing.")).toBe(1);
     await app.press("label:What this turn did");
     await app.press("label:What this turn did");
     expect(
@@ -133,28 +133,29 @@ test("an idle task chat exposes its native subagent and its subsequent output", 
 });
 
 for (const width of [1200, 390]) {
-  test(`Pi notes stay in order outside folded task details (${width})`, async () => {
-    const app = await open(fixture, {
-      width,
-      height: 1300,
-      urlScheme: "eta://fixture/deferred-pi-notes",
+  for (const runtime of ["pi", "grok", "claude", "codex", "vibe"])
+    test(`${runtime} notes stay in order outside folded task details (${width})`, async () => {
+      const app = await open(fixture, {
+        width,
+        height: 1300,
+        urlScheme: `eta://fixture/deferred-${runtime}-notes`,
+      });
+      await app.waitFor("text:" + report);
+      expect(app.count("text:Checking the configuration.")).toBe(1);
+      expect(app.count("text:The check ran.")).toBe(1);
+      expect(app.layout("text:Checking the configuration.")!.y).toBeLessThan(
+        app.layout("text:The check ran.")!.y,
+      );
+      expect(app.shows("label:Note")).toBe(false);
+      expect(app.shows("text:Process requests: 0")).toBe(true);
+      expect(app.shows("text:Private task detail.")).toBe(false);
+      expect(app.shows("text:Configuration verified.")).toBe(false);
+      await app.press("text:inspect");
+      await app.waitFor("text:Process requests: 1");
+      expect(app.count("text:Checking the configuration.")).toBe(1);
+      expect(app.count("text:The check ran.")).toBe(1);
+      expect(app.shows("text:Private task detail.")).toBe(false);
     });
-    await app.waitFor("text:" + report);
-    expect(app.count("text:Checking the configuration.")).toBe(1);
-    expect(app.count("text:The check ran.")).toBe(1);
-    expect(app.layout("text:Checking the configuration.")!.y).toBeLessThan(
-      app.layout("text:The check ran.")!.y,
-    );
-    expect(app.shows("label:Note")).toBe(false);
-    expect(app.shows("text:Process requests: 0")).toBe(true);
-    expect(app.shows("text:Private task detail.")).toBe(false);
-    expect(app.shows("text:Configuration verified.")).toBe(false);
-    await app.press("text:inspect");
-    await app.waitFor("text:Process requests: 1");
-    expect(app.count("text:Checking the configuration.")).toBe(1);
-    expect(app.count("text:The check ran.")).toBe(1);
-    expect(app.shows("text:Private task detail.")).toBe(false);
-  });
 }
 
 test("a missing Pi answer explains the follow-up in Chinese", async () => {
@@ -170,4 +171,56 @@ test("a missing Pi answer explains the follow-up in Chinese", async () => {
   expect(app.texts().some((t) => t.includes("Pi returned no answer"))).toBe(
     false,
   );
+});
+
+test("Grok keeps the final Markdown copyable after a short report, through streaming, settlement and reopening", async () => {
+  const options = { width: 1200, height: 1300 };
+  const app = await open(fixture, {
+    ...options,
+    urlScheme: "eta://fixture/grok-answer",
+  });
+  const summary = "text:Prepared the prompts.";
+  await app.waitFor(summary);
+  expect(app.count("id:reply-answer >> " + summary)).toBe(1);
+  const checkAnswer = (view: App) => {
+    expect(view.count("text:Checking references.")).toBe(1);
+    expect(view.count(summary)).toBe(1);
+    expect(view.texts().join(" ").split("Prepared the prompts.").length).toBe(
+      2,
+    );
+    expect(view.count("id:reply-answer")).toBe(1);
+    expect(view.count("text:Shared constraints")).toBe(1);
+    expect(view.count("text:Check the result.")).toBe(1);
+    expect(view.layout(summary)!.y).toBeLessThan(
+      view.layout("text:Shared constraints")!.y,
+    );
+    expect(view.texts().join(" ")).not.toContain("Private tool result.");
+    expect(view.texts().join(" ")).not.toContain("Internal briefing.");
+  };
+  await app.press("label:Stream");
+  await app.waitFor("text:Check the result.");
+  checkAnswer(app);
+  expect(app.count("label:Stop")).toBe(1);
+  await app.press("label:Settle");
+  await app.waitFor("label:Copy");
+  checkAnswer(app);
+  await app.press("label:Copy code");
+  expect(app.clipboard()).toBe("Keep existing records.");
+  await app.press("label:Copy");
+  expect(app.clipboard()).toBe(
+    "## Shared constraints\n\n```text\nKeep existing records.\n```\n\nCheck the result.",
+  );
+  await app.press("label:Switch");
+  await app.press("label:Switch");
+  await app.waitFor(summary);
+  checkAnswer(app);
+  await app.press("label:Save");
+  await app.waitFor("label:Saved");
+  const cached = await open(fixture, {
+    ...options,
+    urlScheme: "eta://fixture/offline",
+    storage: app.storage(),
+  });
+  await cached.waitFor(summary);
+  checkAnswer(cached);
 });

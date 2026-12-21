@@ -1169,6 +1169,11 @@ describe("a conversation", () => {
         "the first reply working",
       );
 
+      const sessionId = await world.session(conversation.id, agent.id);
+      await until(
+        () => world.core(sessionId)?.streaming?.role === "assistant",
+        "the first words before steering",
+      );
       // Omitted mode defaults to steer (ADR-0001).
       const steered = await world.send({
         conversationId: conversation.id,
@@ -1194,15 +1199,20 @@ describe("a conversation", () => {
         .conversations()
         .find((one) => one.id === conversation.id)!.name;
       expect(row.text).toBe(
-        `started and took: [conversation: ${named}]\nthe user says:\nand also this`,
+        ` and took: [conversation: ${named}]\nthe user says:\nand also this`,
       );
-      // Where in the process the words arrived: before the answer, which was still being written.
-      expect(row.data.process).toEqual([{ type: "steer" }]);
-      // The session keeps the words where they arrived, as a user row of their own.
-      const sessionId = await world.session(conversation.id, agent.id);
+      // The original words precede the steer on the same reply.
+      expect(row.data.process).toEqual([
+        { type: "text", text: "started" },
+        { type: "steer" },
+      ]);
+      await until(
+        () => world.core(sessionId)?.running === false,
+        "the session to finish the steered reply",
+      );
       expect(
         world.transcript(sessionId).map((entry) => entry.message.role),
-      ).toEqual(["user", "user", "assistant"]);
+      ).toEqual(["user", "assistant", "user", "assistant"]);
     } finally {
       await world.stop();
     }

@@ -23,8 +23,8 @@ const PAGE_BYTES = 512 * 1024;
 const TASK_PAGE_BYTES = 2 * 1024 * 1024;
 
 /** Page rows are fresh copies. Keep the order, steer boundaries, folded
- * call labels and inline widgets, but leave the process bodies in storage. */
-function foldTaskProcess(row: MessageView, inlineNotes: boolean) {
+ * call labels, public assistant text and inline widgets. Defer private details. */
+function foldTaskProcess(row: MessageView) {
   const { activity, process, taskRunId } = row.data;
   if (!taskRunId || row.author !== "agent") return;
   if (!row.thinking && !Array.isArray(activity) && !Array.isArray(process))
@@ -33,9 +33,7 @@ function foldTaskProcess(row: MessageView, inlineNotes: boolean) {
   if (row.thinking) row.thinking = "…";
   if (Array.isArray(process))
     row.data.process = process.map((step) =>
-      (step?.type === "text" && !inlineNotes) || step?.type === "thinking"
-        ? { type: step.type, text: "" }
-        : step,
+      step?.type === "thinking" ? { type: step.type, text: "" } : step,
     );
   if (Array.isArray(activity))
     row.data.activity = activity.map((call) => {
@@ -68,7 +66,6 @@ function foldTaskProcess(row: MessageView, inlineNotes: boolean) {
 }
 
 interface ViewDeps {
-  agentRuntime?: (id: string) => string | undefined;
   conversations: Conversations;
   timeline: Timeline;
   /** The project each chat is in: what kind of chat it is, and who answers in it. */
@@ -91,7 +88,6 @@ export class Views {
   readonly #conversations: Conversations;
   readonly #timeline: Timeline;
   readonly #projects: Pick<Projects, "get">;
-  readonly #agentRuntime: ViewDeps["agentRuntime"];
   readonly #abilities: ViewDeps["abilities"];
   readonly #held: ViewDeps["held"];
 
@@ -99,7 +95,6 @@ export class Views {
     this.#conversations = deps.conversations;
     this.#timeline = deps.timeline;
     this.#projects = deps.projects;
-    this.#agentRuntime = deps.agentRuntime;
     this.#abilities = deps.abilities;
     this.#held = deps.held;
   }
@@ -255,8 +250,6 @@ export class Views {
       request.includeProcess &&
       request.aroundMessageId !== undefined &&
       request.limit === 1;
-    // Historical task replies also have notes. Resolve each executor once per page.
-    const pi = new Map<string, boolean>();
     let remaining = budget;
     const messages: HistoryResult["messages"] = [];
     const take = (
@@ -270,12 +263,7 @@ export class Views {
         count,
         direction,
         (row) => {
-          if (task && !detail) {
-            const id = row.agentId;
-            if (id && row.data.taskRunId && !pi.has(id))
-              pi.set(id, this.#agentRuntime?.(id) === "pi");
-            foldTaskProcess(row, !!id && pi.get(id) === true);
-          }
+          if (task && !detail) foldTaskProcess(row);
           const first = remaining === budget;
           remaining -= Buffer.byteLength(JSON.stringify(row)) + 1;
           return first || remaining >= 0;

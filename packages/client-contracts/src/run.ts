@@ -71,8 +71,7 @@ export function savedTools(data: Record<string, unknown>): ToolBlock[] {
 /**
  * A finished reply as its process and its answer: the answer is the text at the end, after the
  * last thought or tool call; everything before it — the words between calls included — is the
- * process, in the order it happened. Only for a reply whose run has ended: while it works, every
- * block is process, and nothing is taken for the answer until the run is over.
+ * process, in the order it happened. A live tail can still become a note when a call follows.
  */
 export function splitReply(blocks: readonly RunBlock[]): {
   steps: RunBlock[];
@@ -83,13 +82,8 @@ export function splitReply(blocks: readonly RunBlock[]): {
   return { steps: blocks.slice(0, end), answer: blocks.slice(end) };
 }
 
-/**
- * The process a finished reply kept on its row, as the blocks its run drew: its thoughts, its words
- * and its calls in order (`data.process`, the calls themselves from `data.activity`), without the
- * answer at the end, which is the row's text. A row written before the order was kept has only its
- * last thought and its calls.
- */
-export function savedSteps(message: {
+/** The complete saved process, including any trailing answer on a report row. */
+export function savedBlocks(message: {
   thinking: string;
   data: Record<string, unknown>;
 }): RunBlock[] {
@@ -109,22 +103,27 @@ export function savedSteps(message: {
       ...tools,
     ];
   const byId = new Map(tools.map((tool) => [tool.id, tool]));
-  const blocks = saved.flatMap(
-    (step: Partial<ProcessStep> | null, at): RunBlock[] => {
-      if (step?.type === "tool") {
-        // A step whose call `data.activity` does not hold (malformed, or dropped from it) has
-        // nothing to draw: it is left out on purpose, the rest of the order still stands.
-        const tool = byId.get(String(step.id));
-        return tool === undefined ? [] : [tool];
-      }
-      if (step?.type === "steer") return [{ type: "steer", id: `step${at}` }];
-      return (step?.type === "thinking" || step?.type === "text") &&
-        typeof step.text === "string"
-        ? [{ type: step.type, id: `step${at}`, text: step.text }]
-        : [];
-    },
-  );
-  return splitReply(blocks).steps;
+  return saved.flatMap((step: Partial<ProcessStep> | null, at): RunBlock[] => {
+    if (step?.type === "tool") {
+      // A step whose call `data.activity` does not hold (malformed, or dropped from it) has
+      // nothing to draw: it is left out on purpose, the rest of the order still stands.
+      const tool = byId.get(String(step.id));
+      return tool === undefined ? [] : [tool];
+    }
+    if (step?.type === "steer") return [{ type: "steer", id: `step${at}` }];
+    return (step?.type === "thinking" || step?.type === "text") &&
+      typeof step.text === "string"
+      ? [{ type: step.type, id: `step${at}`, text: step.text }]
+      : [];
+  });
+}
+
+/** The steps alone, without the trailing answer. */
+export function savedSteps(message: {
+  thinking: string;
+  data: Record<string, unknown>;
+}): RunBlock[] {
+  return splitReply(savedBlocks(message)).steps;
 }
 
 /** Where a reply's run starts in its session (`data.runFrom`), when its row says. */
