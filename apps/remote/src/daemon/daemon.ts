@@ -1654,29 +1654,6 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           params.installation,
         ),
       ),
-    "session.sideQuestion": async (client, id, params) => {
-      const runtime = services.registry.get(text(params, "runtimeId"));
-      const installation = await runtime?.installation?.();
-      if (
-        !runtime?.sideQuestion ||
-        installation?.kind !== "available" ||
-        runtime.sessionCapabilities?.(installation).sideQuestion !== true
-      )
-        throw badRequest("This runtime does not support side questions");
-      respond(
-        client,
-        id,
-        await runtime.sideQuestion(installation, {
-          cwd: text(params, "cwd"),
-          sessionId: text(params, "sessionId"),
-          question: text(params, "question"),
-          ...(params.model === undefined
-            ? {}
-            : { model: text(params, "model") }),
-          timeoutMs: 60_000,
-        }),
-      );
-    },
     "session.start": async (client, id, params) => {
       const opened = await startSession(client, params);
       respondAfter(

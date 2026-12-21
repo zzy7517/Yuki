@@ -2543,14 +2543,6 @@ export function registerProduct(deps: ProductDeps): Product {
       : engine.conversations.get(mark.conversationId);
   };
 
-  const globalSource = (source: SessionRecord) => {
-    const door = globalLeader();
-    return (
-      door !== null &&
-      door.conversationId === source.conversationId &&
-      door.agentId === source.agentId
-    );
-  };
   const sourceOf = (args: Args) => {
     const source = sessionOf(args);
     if (
@@ -2655,32 +2647,10 @@ export function registerProduct(deps: ProductDeps): Product {
       "nativeActions",
       async (args) => {
         const { source, agent, chat } = sourceOf(args);
-        const available = (
-          await sessions.nativeActions(source, agent, () =>
-            globalSource(source),
-          )
-        ).available;
+        const available = await sessions.nativeActions(source, agent);
         return chatType(chat, projects.get(chat.projectId)) === "project"
           ? { ...available, fork: false }
           : available;
-      },
-      { unordered: true },
-    ),
-    op(
-      wire,
-      "sessions",
-      "sideQuestion",
-      async (args) => {
-        const { source, agent } = sourceOf(args);
-        const question = args.string("question");
-        if (question.length > 64_000)
-          throw new Refusal("question_too_long", "Question too long");
-        const actions = await sessions.nativeActions(source, agent, () =>
-          globalSource(source),
-        );
-        // Installation discovery may have waited for a remote machine.
-        sourceOf(args);
-        return actions.ask(question);
       },
       { unordered: true },
     ),

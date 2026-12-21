@@ -67,7 +67,8 @@ test("the global Leader keeps questions and approvals actionable below all tabs"
   await app.waitFor(
     'text:Answered q1 {"kind":"selection","selections":["Postgres"]}',
   );
-  await app.press("label:BTW");
+  expect(app.shows("label:BTW")).toBe(false);
+  await app.press("label:Tasks");
   await app.press("id:panel-waiting >> label:Create");
   await app.waitFor("text:Decided op-pending approve");
   expect(app.shows("id:panel-waiting")).toBe(false);

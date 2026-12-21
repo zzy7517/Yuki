@@ -69,7 +69,7 @@ export interface ViewMessageRow {
 }
 
 /**
- * A system row: something the session did that is not a message (goal, ask, btw, a failed
+ * A system row: something the session did that is not a message (goal, ask, a failed
  * run…). A `run_failed` row carries `args.runId` and `args.error`; it is a record for the
  * reader, never part of what the model is sent.
  */
@@ -110,21 +110,6 @@ interface SessionViewQueuedItem {
   images?: { mime: string; dataBase64: string }[] | undefined;
 }
 
-/** One btw thread as the panel sees it. */
-export interface SessionViewBtwThread {
-  id: string;
-  kind: "contextual" | "tangent";
-  exchanges: {
-    question: string;
-    answer: string;
-    at: number;
-    steps?: { tool: string; ok: boolean; at: number }[];
-  }[];
-  saveState: "not-saved" | "queued" | "saved";
-  pending?: { question: string; at: number };
-  error?: string;
-}
-
 export interface SessionViewSubagent {
   id: string;
   status: "queued" | "running" | "done" | "failed" | "stopped";
@@ -149,7 +134,6 @@ export interface SessionViewSections {
   rate: GenerationRate | null;
   goal: GoalState | undefined;
   tasks: StoredTask[];
-  sideThread: SessionViewBtwThread[];
   subagents: SessionViewSubagent[];
   personas: string[];
   model: {

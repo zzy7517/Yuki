@@ -209,7 +209,6 @@ export const OPERATION_ACTIONS = {
     "exportVoyage",
     "nativeActions",
     "fork",
-    "sideQuestion",
     "structuredOutput",
     "setGoal",
     "clearGoal",
@@ -320,11 +319,9 @@ export interface OperationResults extends UnknownResults {
     exportVoyage: { path: string; count: number };
     nativeActions: {
       fork: boolean;
-      sideQuestion: boolean;
       structuredOutput: boolean;
     };
     fork: { conversationId: string; name: string };
-    sideQuestion: { answer: string; usage?: { input: number; output: number } };
     structuredOutput: { json: string };
     /** Whether the session took the goal: the runtime's own answer, and false when it has none. */
     setGoal: { set: boolean };
@@ -688,7 +685,6 @@ export interface SessionArgs {
   exportVoyage: { session: string; confirmed: boolean };
   nativeActions: { session: string };
   fork: { session: string; name: string; messageId?: string };
-  sideQuestion: { session: string; question: string };
   structuredOutput: { session: string; prompt: string; schema: string };
   setGoal: {
     session: string;

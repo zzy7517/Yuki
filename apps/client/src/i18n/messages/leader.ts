@@ -282,10 +282,6 @@ export const leaderMessages = {
     "Ask about progress across projects or what needs your attention.",
     "可以问我各个项目的进度，或有哪些事需要你决定。",
   ],
-  leaderBtw: ["BTW", "BTW"],
-  btwUnavailable: ["This session doesn’t support BTW", "当前会话不支持 BTW"],
-  btwQuestion: ["Ask separately", "临时提问"],
-  btwEmpty: ["Only recent BTW replies carry over", "追问仅参考最近的 BTW 对话"],
   leaderFilesEmpty: [
     "Open a project chat with a working directory first",
     "请先打开有工作目录的项目聊天",
