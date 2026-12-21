@@ -33,6 +33,7 @@ const messages = {
   usage: ["Usage", "用量"],
   workspaces: ["Workspaces", "工作区"],
   routines: ["Routines", "定时任务"],
+  schedules: ["Schedules", "定时任务"],
   plugins: ["Plugins", "插件"],
   pending: ["Inbox", "收件箱"],
   captain: ["Captain", "Captain"],

@@ -53,6 +53,8 @@ import type {
   LayerGuide,
   LayerAction,
   LayerStatus,
+  RemoteScheduleRun,
+  RemoteScheduleSpec,
   RustHostProbe,
   RustSessionActivation,
 } from "@yuki/client-contracts";
@@ -420,6 +422,35 @@ export interface Methods {
     { readonly removeCache?: boolean },
     RustHostProbe,
     typeof ErrorCode.runtime_error
+  >;
+  /** Independent scheduled runs persisted and executed locally on this SSH machine. */
+  readonly "schedules.sync": Method<
+    { readonly schedules: readonly RemoteScheduleSpec[] },
+    { readonly synced: number },
+    typeof ErrorCode.bad_request
+  >;
+  readonly "schedules.upsert": Method<
+    { readonly schedule: RemoteScheduleSpec },
+    { readonly synced: true },
+    typeof ErrorCode.bad_request
+  >;
+  readonly "schedules.delete": Method<
+    { readonly id: string },
+    { readonly deleted: boolean },
+    typeof ErrorCode.bad_request
+  >;
+  readonly "schedules.runNow": Method<
+    { readonly id: string },
+    { readonly run: RemoteScheduleRun },
+    typeof ErrorCode.bad_request | typeof ErrorCode.runtime_error
+  >;
+  readonly "schedules.pullRuns": Method<
+    { readonly ackRunIds?: readonly string[] },
+    {
+      readonly runs: readonly RemoteScheduleRun[];
+      readonly schedules: readonly RemoteScheduleSpec[];
+    },
+    never
   >;
 }
 

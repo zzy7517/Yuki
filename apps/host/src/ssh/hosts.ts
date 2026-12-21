@@ -331,6 +331,7 @@ export class SshHosts {
           "mcp.close",
           "mcp.hostLost",
           "host.note",
+          "schedules.runUpdated",
         ])
           program.on(method, (params) => {
             for (const watcher of this.#watchers.get(hostId) ?? [])

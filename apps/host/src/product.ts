@@ -38,6 +38,7 @@ import {
 import { open as openFile } from "node:fs/promises";
 import releasePackages from "./layerfs-packages.json" with { type: "json" };
 import { createLayerInstallChat } from "./layerfs-chat";
+import { HostSchedules } from "./schedules";
 import { installTask } from "./tasks/layerfs";
 import { sendLayerPackage } from "./ssh/deploy";
 import {
@@ -218,6 +219,8 @@ export interface Product {
   sessions: Sessions;
   /** The task board: what a client reads and moves by hand, and what runs its tasks. */
   tasks: Tasks;
+  /** User-configured recurring independent sessions landing in the Inbox. */
+  schedules: HostSchedules;
   /** Aggregated token and cost ledger (`usage` target + conversation totals). */
   usage: UsageLedger;
   /** End the replies a process that went away left in flight, and say so where they were. */
@@ -3292,7 +3295,29 @@ export function registerProduct(deps: ProductDeps): Product {
     ),
   );
 
-  offs.push(places.register(), tasks.register(), ssh.register());
+  const schedules = new HostSchedules({
+    store,
+    wire,
+    projects,
+    agents,
+    bindings,
+    engine,
+    inbox: tasks.inbox,
+    ssh,
+    primaryMachineId: primary.id,
+    dataDir: deps.dataDir,
+    runtimeOf: (runtimeId) => runtimes.seats.get(runtimeId)?.runtime,
+    now: deps.now,
+    timer: deps.timer,
+    warn: deps.warn,
+  });
+
+  offs.push(
+    places.register(),
+    tasks.register(),
+    ssh.register(),
+    schedules.register(),
+  );
   // A task that moved says so on its project too: how many of them are done, and when one last
   // changed. The list is read again and sent only if that changed it. And on the agents: a run
   // that started or ended is work of an agent's that began or ended (`Agents.statuses`), and the
@@ -3323,9 +3348,11 @@ export function registerProduct(deps: ProductDeps): Product {
     places,
     sessions,
     tasks,
+    schedules,
     usage,
     recover(): void {
       engine.recover();
+      schedules.recover();
     },
     interruptible(): UpgradeBusy[] {
       const onThisMachine = (machineId: string | null): boolean =>

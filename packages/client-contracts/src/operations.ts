@@ -42,6 +42,7 @@ import type {
   RustAccelerationArgs,
   RustAccelerationResults,
 } from "./rust-acceleration";
+import type { ScheduleArgs, ScheduleResults } from "./schedules";
 import type { SkillLibraryArgs, SkillLibraryResults } from "./skill-library";
 import type { TaskWorkspaceArgs, TaskWorkspaceResults } from "./task-workspace";
 import type {
@@ -202,6 +203,15 @@ export const OPERATION_ACTIONS = {
     "rollback",
     "uninstall",
   ],
+  schedules: [
+    "create",
+    "update",
+    "pause",
+    "resume",
+    "delete",
+    "runNow",
+    "runs",
+  ],
   skills: [
     "add",
     "remove",
@@ -338,6 +348,7 @@ export interface OperationResults extends UnknownResults {
   };
   relay: RelayResults;
   rustAcceleration: RustAccelerationResults;
+  schedules: ScheduleResults;
   sessions: {
     subagent: { id: string };
     exportVoyage: { path: string; count: number };
@@ -439,6 +450,7 @@ export interface OperationArgs extends UnknownArgs {
   };
   relay: RelayArgs;
   rustAcceleration: RustAccelerationArgs;
+  schedules: ScheduleArgs;
   sessions: SessionArgs;
   skills: SkillLibraryArgs;
   sshHosts: SshHostArgs;

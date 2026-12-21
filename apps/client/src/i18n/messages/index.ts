@@ -8,6 +8,7 @@ import { mcpMessages } from "./mcp";
 import { onboardingMessages } from "./onboarding";
 import { projectsMessages } from "./projects";
 import { rustAccelerationMessages } from "./rust-acceleration";
+import { schedulesMessages } from "./schedules";
 import { settingsMessages } from "./settings";
 import { sshMessages } from "./ssh";
 import { skillLibraryMessages } from "./skill-library";
@@ -38,6 +39,7 @@ export const messageGroups = [
   onboardingMessages,
   projectsMessages,
   rustAccelerationMessages,
+  schedulesMessages,
   settingsMessages,
   sshMessages,
   skillLibraryMessages,

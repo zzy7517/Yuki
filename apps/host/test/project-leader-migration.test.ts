@@ -249,6 +249,7 @@ describe("the migration that gives a project one Leader and an agent one context
         "0051-worktree-base-sync",
         "0052-native-children",
         "0053-relay-devices-and-mutations",
+        "0054-schedules",
       ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);

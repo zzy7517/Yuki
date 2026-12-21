@@ -72,6 +72,7 @@ const chatListLeast = space[32] + space[48] * 2 + space[24];
 /** Desktop sidebar keeps Projects and Inbox above the always-visible chat list (ADR-0006). */
 const desktopSections: Destination[] = [
   ["projects", "projects", "folder"],
+  ["schedules", "schedules", "routines"],
   ["pending", "pending", "bell"],
 ];
 
@@ -297,6 +298,7 @@ export function DesktopSidebar(
     desktopSections.filter(
       ([page]) =>
         (page === "projects" && features.projects()) ||
+        (page === "schedules" && features.schedules()) ||
         (page === "pending" && features.pending()),
     );
   const locate = signal<{ id: string } | undefined>(undefined);

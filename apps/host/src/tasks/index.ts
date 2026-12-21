@@ -458,6 +458,9 @@ export class Tasks {
   readonly #proposals: TaskProposals;
   readonly #questions: TaskQuestions;
   readonly #inbox: TaskInbox;
+  get inbox(): TaskInbox {
+    return this.#inbox;
+  }
   readonly #cleanup: WorkspaceCleanup;
   readonly #workspacePanel: TaskWorkspace;
   /** The interactive terminals of the workspaces, when this machine can open a PTY. */
@@ -1085,14 +1088,18 @@ export class Tasks {
       now,
     ))
       addInbox(row.project_id, row.kind, Number(row.n));
-    for (const row of store.all<{ project_id: string | null; n: number }>(
-      `SELECT c.project_id, COUNT(*) AS n
+    for (const row of store.all<{
+      project_id: string | null;
+      kind: string;
+      n: number;
+    }>(
+      `SELECT c.project_id, i.kind, COUNT(*) AS n
          FROM inbox_item i JOIN conversation c ON c.id = i.conversation_id
-        WHERE ${live} AND i.kind = 'draft' AND i.task_id IS NULL
-        GROUP BY c.project_id`,
+        WHERE ${live} AND i.kind IN ('draft', 'schedule') AND i.task_id IS NULL
+        GROUP BY c.project_id, i.kind`,
       now,
     ))
-      addInbox(row.project_id, "draft", Number(row.n));
+      addInbox(row.project_id, row.kind, Number(row.n));
 
     const sum = (
       rows: { status: string; run: string; n: number }[],
@@ -1121,6 +1128,7 @@ export class Tasks {
       const inboxSaid = [
         ["question", "question", "questions"],
         ["draft", "draft to confirm", "drafts to confirm"],
+        ["schedule", "scheduled report", "scheduled reports"],
         ["review", "awaiting acceptance", "awaiting acceptance"],
         ["blocked", "blocked", "blocked"],
         ["failed", "failed run to decide about", "failed runs to decide about"],

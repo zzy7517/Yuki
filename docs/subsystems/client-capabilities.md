@@ -28,6 +28,8 @@
 
 主机声明 `taskWorkspace.sessionHistory` 时，顶栏双气泡才显示[跨任务的临时会话列表](../workspace/README.md#找回任务临时会话)。它与各任务自己的 `sessionList`、`sessionCreate` 分开判断。
 
+[定时任务页](../../apps/client/src/pages/schedules/schedules.tsx)和侧栏/手机「更多」里的入口由 `schedules` 目标与 `schedules.*` 操作名单控制，详见[定时任务](schedules.md)。主机未声明 `schedules.*` 时隐藏入口且不渲染该页；收件箱里 `kind: "schedule"` 的条目点击后直接打开其独立会话，验证见[定时任务客户端测试](../../apps/client/test/schedules.test.tsx)。
+
 ## 主要运行路径
 
 1. 套接字连上，第一帧是 hello。`Wire.hello` 记下 `ops` 和当时的 state。

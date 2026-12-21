@@ -43,6 +43,7 @@ import type { WorkspaceOp } from "../workspace-file";
  * asks for the same id and is served on it, until the session's end closes it for good.
  */
 import { machineLibrary } from "./library";
+import { createRemoteSchedules } from "./schedules";
 import { nativeUsage, isLeaderLaunch, SessionWork } from "@yuki/runtimes";
 import { execFile } from "node:child_process";
 import {
@@ -421,6 +422,20 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   const library = machineLibrary(at.root, (message) => {
     void log("library", message);
   });
+  const remoteSchedules = createRemoteSchedules({
+    root: at.root,
+    registry: services.registry,
+    login,
+    log: (event, data) => {
+      void log("schedules", event, data);
+    },
+    onRunUpdated: (run) => {
+      for (const client of hostClients()) {
+        notify(client, "schedules.runUpdated", { run });
+      }
+    },
+  });
+  await remoteSchedules.init();
   const entries = new Map<string, Entry>();
   const bridges = new Map<string, Bridge>();
   const clients = new Set<Client>();
@@ -1598,6 +1613,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         params.ifIdle === true &&
         (startingOrControlling ||
           live.some(underWay) ||
+          remoteSchedules.hasInFlightRuns() ||
           [...entries.values()].some((entry) => entry.dead && unread(entry)))
       )
         throw new Refused(
@@ -1924,6 +1940,36 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         id,
         await services.rustUninstall(params.removeCache === true),
       ),
+    "schedules.sync": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await remoteSchedules.sync(
+          Array.isArray(params.schedules) ? params.schedules : [],
+        ),
+      ),
+    "schedules.upsert": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await remoteSchedules.upsert(params.schedule as never),
+      ),
+    "schedules.delete": async (client, id, params) =>
+      respond(client, id, await remoteSchedules.remove(text(params, "id"))),
+    "schedules.runNow": async (client, id, params) =>
+      respond(client, id, await remoteSchedules.runNow(text(params, "id"))),
+    "schedules.pullRuns": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await remoteSchedules.pullRuns(
+          Array.isArray(params.ackRunIds)
+            ? params.ackRunIds.filter(
+                (entry): entry is string => typeof entry === "string",
+              )
+            : undefined,
+        ),
+      ),
   };
 
   const onRequest = async (
@@ -2142,6 +2188,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       live: liveSessions().length,
     });
     services.closeAdmin();
+    await remoteSchedules.stop();
     await library.stop();
     // Every session is the daemon's: oar's dispose ends the CLI's process group.
     await Promise.allSettled(
@@ -2230,9 +2277,11 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         else if (now - entry.quietSince >= unattendedMs) void letGo(entry);
       }
     }
+    void remoteSchedules.tick(now);
     const busy =
       liveSessions().length > 0 ||
       hostClients().length > 0 ||
+      remoteSchedules.hasActiveWork() ||
       [...entries.values()].some(unread);
     if (busy) idleSince = null;
     else if (idleSince === null) idleSince = now;

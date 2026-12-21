@@ -8,6 +8,7 @@ const LINE = {
   blocked: "inboxLineBlocked",
   failed: "inboxLineFailed",
   created: "inboxLineCreated",
+  schedule: "inboxLineSchedule",
 } as const;
 
 /** The kinds that wait for the person, and so say which chat the task is in when nobody's action is named. */
@@ -34,7 +35,14 @@ export function inboxSecondLine(
   const action =
     item.kind === "comment"
       ? item.detail.trim() || uiText("inboxKindComment")
-      : uiText(LINE[item.kind]);
+      : item.kind === "schedule"
+        ? item.detail.trim() ||
+          uiText(
+            item.status === "failed"
+              ? "inboxLineScheduleFailed"
+              : "inboxLineSchedule",
+          )
+        : uiText(LINE[item.kind]);
   const who = actorName.trim();
   if (who !== "")
     return {
