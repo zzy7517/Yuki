@@ -2,10 +2,12 @@ import type {
   ConversationInfo,
   ConversationResults,
   GlobalLeaderView,
+  MemoryCacheEntry,
+  MemorySearchHit,
   MemorySettings,
 } from "@yuki/client-contracts";
 import { cleanup, type JSX, signal, View } from "nsh";
-import { Button, colors, Label, row } from "../../components";
+import { Button, colors, Field, Label, row } from "../../components";
 import { EmptyState, type EmptyStatus } from "../../components/empty-state";
 import { control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
@@ -26,15 +28,18 @@ export function memoryScope(
   ) {
     return undefined;
   }
-  if (info.type === "project" && info.isMain === true) {
+  const settings = host.section<MemorySettings>("conversations", "memory");
+  if (
+    info.type === "project" &&
+    (info.isMain === true || settings?.provider === "sqlite")
+  ) {
     return "project";
   }
   const leader = host.section<GlobalLeaderView | null>(
     "conversations",
     "globalLeader",
   );
-  return leader?.conversationId === id &&
-    host.section<MemorySettings>("conversations", "memory")?.enabled === true
+  return leader?.conversationId === id && settings?.enabled === true
     ? "personal"
     : undefined;
 }
@@ -110,11 +115,87 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
   const page = signal(1);
   const busy = signal(false);
   const failed = signal(false);
+  const query = signal("");
+  const searching = signal(false);
+  const hits = signal<MemorySearchHit[] | undefined>();
+  const cacheEntries = signal<MemoryCacheEntry[]>([]);
   let closed = false;
   const isClosed = (): boolean => closed;
   cleanup(() => {
     closed = true;
   });
+
+  const activeProvider = () =>
+    result()?.provider ??
+    host.section<MemorySettings>("conversations", "memory")?.provider;
+  const isSqlite = (): boolean => activeProvider() === "sqlite";
+
+  async function loadCache(): Promise<void> {
+    if (
+      isClosed() ||
+      !isSqlite() ||
+      !host.can("conversations.listMemoryCache")
+    ) {
+      return;
+    }
+    try {
+      const answer = await host.call("conversations", "listMemoryCache", {
+        conversationId: props.id,
+      });
+      if (!isClosed()) {
+        cacheEntries.set(answer.entries);
+      }
+    } catch {
+      // Cache listing is auxiliary to the main memory read.
+    }
+  }
+
+  async function runSearch(): Promise<void> {
+    const trimmed = query().trim();
+    if (isClosed() || searching() || !host.can("conversations.searchMemory")) {
+      return;
+    }
+    if (!trimmed) {
+      hits.set(undefined);
+      return;
+    }
+    searching.set(true);
+    try {
+      const answer = await host.call("conversations", "searchMemory", {
+        conversationId: props.id,
+        query: trimmed,
+        limit: 15,
+      });
+      if (!isClosed()) {
+        hits.set(answer.hits);
+      }
+    } catch {
+      if (!isClosed()) {
+        hits.set([]);
+      }
+    } finally {
+      if (!isClosed()) {
+        searching.set(false);
+      }
+    }
+  }
+
+  async function invalidateCache(id: string): Promise<void> {
+    if (isClosed() || !host.can("conversations.invalidateMemoryCache")) {
+      return;
+    }
+    try {
+      await host.call("conversations", "invalidateMemoryCache", {
+        conversationId: props.id,
+        id,
+      });
+      if (!isClosed()) {
+        cacheEntries.set(cacheEntries().filter((entry) => entry.id !== id));
+      }
+    } catch {
+      // Keep existing list on transient error.
+    }
+  }
 
   async function read(number: number): Promise<void> {
     if (isClosed() || busy()) {
@@ -132,6 +213,9 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
       }
       result.set(answer);
       page.set(number);
+      if (answer.provider === "sqlite") {
+        void loadCache();
+      }
     } catch {
       if (!isClosed()) {
         failed.set(true);
@@ -156,11 +240,11 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
       <View style={{ ...row, gap: space[4] }}>
         <Label variant="caption" tone="muted" style={{ flex: 1 }}>
           {uiText(
-            (result()?.provider ??
-              host.section<MemorySettings>("conversations", "memory")
-                ?.provider) === "everos"
-              ? "memoryCloud"
-              : "memoryLocal",
+            activeProvider() === "sqlite"
+              ? "memorySqlite"
+              : activeProvider() === "everos"
+                ? "memoryCloud"
+                : "memoryLocal",
           )}
         </Label>
         <If when={page() > 1 || result()?.hasMore}>
@@ -220,6 +304,75 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
             <Label variant={props.phone ? "body" : "small"}>{text()}</Label>
           </View>
         )}
+      </If>
+      <If when={isSqlite() && cacheEntries().length > 0}>
+        <View style={{ gap: space[4] }}>
+          <Label variant="caption" tone="muted">
+            {uiText("memoryCacheTitle")}
+          </Label>
+          <Each of={cacheEntries()} key={(entry) => entry.id}>
+            {(entry) => (
+              <View style={{ ...row, gap: space[8] }}>
+                <Label
+                  variant={props.phone ? "body" : "small"}
+                  style={{ flex: 1 }}
+                >
+                  {`${entry().key}: ${entry().value}`}
+                </Label>
+                <If when={host.can("conversations.invalidateMemoryCache")}>
+                  <Button
+                    tone="ghost"
+                    size={size()}
+                    label={uiText("memoryCacheInvalidate")}
+                    onPress={() => void invalidateCache(entry().id)}
+                  />
+                </If>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+      <If when={isSqlite() && host.can("conversations.searchMemory")}>
+        <View style={{ gap: space[8] }}>
+          <View style={{ ...row, gap: space[8] }}>
+            <View style={{ flex: 1 }}>
+              <Field
+                label={uiText("memorySearchRun")}
+                placeholder={uiText("memorySearchPlaceholder")}
+                value={query()}
+                onChange={(value) => query.set(value)}
+              />
+            </View>
+            <Button
+              tone="plain"
+              size={size()}
+              label={uiText("memorySearchRun")}
+              busy={searching()}
+              disabled={searching() || !query().trim()}
+              onPress={() => void runSearch()}
+            />
+          </View>
+          <If when={hits() !== undefined}>
+            <If
+              when={(hits()?.length ?? 0) > 0}
+              else={
+                <Label variant="small" tone="muted">
+                  {uiText("memorySearchNoResults")}
+                </Label>
+              }
+            >
+              <View style={{ gap: space[4] }} selectable>
+                <Each of={hits() ?? []} key={(hit) => String(hit.eventId)}>
+                  {(hit) => (
+                    <Label variant="small">
+                      {`[${hit().sessionId}#${hit().seq}] ${hit().snippet}`}
+                    </Label>
+                  )}
+                </Each>
+              </View>
+            </If>
+          </If>
+        </View>
       </If>
     </View>
   );

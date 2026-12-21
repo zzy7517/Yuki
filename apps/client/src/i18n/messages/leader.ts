@@ -21,6 +21,11 @@ export const leaderMessages = {
   memoryPrevious: ["Previous page", "上一页"],
   memoryNext: ["Next page", "下一页"],
   memoryPage: ["Page {{page}}", "第 {{page}} 页"],
+  memorySearchPlaceholder: ["Search raw logs…", "检索原始记忆日志…"],
+  memorySearchRun: ["Search", "搜索"],
+  memorySearchNoResults: ["No matching log entries", "没有找到匹配的日志记录"],
+  memoryCacheTitle: ["Hot cache (L0)", "热缓存（L0）"],
+  memoryCacheInvalidate: ["Invalidate", "失效"],
   projectHistory: ["Chat history", "历史对话"],
   projectHistoryHint: [
     "This conversation is read-only. Open the project or choose an agent to continue.",

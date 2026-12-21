@@ -472,6 +472,11 @@ export const settingsMessages = {
   memoryProvider: ["Memory service", "记忆服务"],
   memoryLocal: ["Mastra · Local storage", "Mastra · 本地存储"],
   memoryCloud: ["EverOS Cloud", "EverOS Cloud"],
+  memorySqlite: ["SQLite · Raw log plugin", "SQLite · 原始日志插件"],
+  memorySqliteHint: [
+    "Stores raw logs locally with FTS5 search, L1 session index, and L0 hot cache. Works without an API key or memory model.",
+    "在本地以 SQLite 完整保留原始日志，并提供 FTS5 检索、L1 会话目录与 L0 热缓存，无需密钥或整理模型即可开启。",
+  ],
   memorySwitch: [
     "Changing services turns memory off. Saved memories stay with the original service. Pending messages do not transfer.",
     "切换服务会关闭记忆。已保存的记忆留在原服务，待整理的消息不会转移。",

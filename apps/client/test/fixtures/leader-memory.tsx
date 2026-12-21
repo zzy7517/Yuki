@@ -24,6 +24,10 @@ function Fixture() {
       status: "open",
       ops: [
         "conversations.readMemory",
+        "conversations.searchMemory",
+        "conversations.listMemoryCache",
+        "conversations.setMemoryCache",
+        "conversations.invalidateMemoryCache",
         "conversations.testMemory",
         "conversations.setMemory",
       ],

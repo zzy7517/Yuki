@@ -1,20 +1,29 @@
-import type { GlobalLeaderView } from "@yuki/client-contracts";
+import type { HostTool } from "@botiverse/oar/mcp";
+import type { GlobalLeaderView, MemorySettings } from "@yuki/client-contracts";
 import type { Agents } from "../agents";
 import type { Engine } from "../conversations/engine";
 import { directRecipient } from "../conversations/scope";
 import type { Wire } from "../pipe/wire-service";
+import { HostPluginManager, type SessionMemoryScope } from "../plugins";
+import {
+  MEMORY_LOG_PLUGIN_ID,
+  MEMORY_LOG_TOOL_INSTRUCTIONS,
+  MemoryLogPlugin,
+} from "../plugins/memory-log";
 import type { Projects } from "../projects";
 import type { Sessions } from "../sessions";
 import type { Settings } from "../settings";
 import type { SshHosts } from "../ssh/hosts";
+import type { Store } from "../store";
 import { op, Refusal } from "../wire";
 import { LeaderMemory, PERSONAL, preferenceText, projectScope } from "./index";
 
 interface MemoryHost {
+  store: Store;
   engine: Pick<Engine, "timeline" | "conversations">;
   globalLeader: () => GlobalLeaderView | null;
   settings: Settings;
-  projects: Pick<Projects, "get" | "requirePrimary">;
+  projects: Pick<Projects, "get" | "list" | "requirePrimary">;
   agents: Pick<Agents, "get" | "require" | "ensureHome">;
   sessions: Pick<Sessions, "oneshot">;
   wire: Wire;
@@ -24,8 +33,14 @@ interface MemoryHost {
   warn: (line: string) => void;
 }
 
-/** Collection, prompt injection and the panel each have their own access rules. */
+export interface SessionMemoryToolResult {
+  tools: readonly HostTool[];
+  instructions?: string;
+}
+
+/** Collection, prompt injection, plugin MCP tools and the panel each have their own access rules. */
 export function productMemory({
+  store,
   engine,
   globalLeader,
   settings,
@@ -39,9 +54,75 @@ export function productMemory({
   warn,
 }: MemoryHost): {
   memory: LeaderMemory;
+  plugins: HostPluginManager;
+  memoryLog: MemoryLogPlugin;
   memoryNote: Engine["memoryNote"];
+  sessionMemoryTools: (context: {
+    agentId: string;
+    conversationId: string | null;
+    projectId?: string;
+    taskId?: string;
+  }) => SessionMemoryToolResult;
   registerMemory: () => (() => void)[];
+  disposeMemory: () => void;
 } {
+  const plugins = new HostPluginManager({ dataDir, warn });
+
+  const allActiveProjectScopes = (): string[] =>
+    projects
+      .list()
+      .filter((p) => p.kind === "project" && !p.archived)
+      .map((p) => projectScope(p.id));
+
+  const memoryLog = new MemoryLogPlugin({
+    dataDir,
+    hostDb: store.db,
+    warn,
+    resolvers: {
+      conversationScope: (row) => {
+        if (
+          row.workspaceTaskId !== null ||
+          row.archived === 1 ||
+          row.deletedAt !== null ||
+          row.projectArchived === 1
+        ) {
+          return undefined;
+        }
+        if (globalLeader()?.conversationId === row.id) {
+          return PERSONAL;
+        }
+        if (row.projectKind === "project") {
+          return projectScope(row.projectId);
+        }
+        return undefined;
+      },
+      taskScope: (row) => {
+        if (
+          row.archived === 1 ||
+          row.projectArchived === 1 ||
+          row.projectKind !== "project"
+        ) {
+          return undefined;
+        }
+        return projectScope(row.projectId);
+      },
+    },
+  });
+  plugins.register(memoryLog);
+
+  const syncPluginActivation = (view: MemorySettings): void => {
+    const shouldEnable = view.enabled && view.provider === "sqlite";
+    if (shouldEnable && !plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)) {
+      void plugins.enable(MEMORY_LOG_PLUGIN_ID).catch((error) => {
+        warn(
+          `[memory] failed to enable sqlite plugin: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+    } else if (!shouldEnable && plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)) {
+      void plugins.disable(MEMORY_LOG_PLUGIN_ID);
+    }
+  };
+
   // This scope is for a human opening the panel. Project chats never expose
   // personal observations, even if the same agent answers both chats.
   const visibleMemoryScope = (id: string): string | undefined => {
@@ -49,13 +130,92 @@ export function productMemory({
       return PERSONAL;
     }
     const chat = engine.conversations.get(id);
-    if (!chat?.main || chat.archived || chat.taskId !== undefined) {
+    if (
+      !chat ||
+      chat.archived ||
+      chat.taskId !== undefined ||
+      chat.workspaceTaskId !== undefined
+    ) {
       return;
     }
     const project = projects.get(chat.projectId);
-    return project?.kind === "project" && !project.archived
-      ? projectScope(project.id)
+    if (project?.kind !== "project" || project.archived) {
+      return;
+    }
+    // Legacy Mastra / EverOS only show project memory on historical main chats;
+    // SQLite log plugin also exposes project memory on ordinary project chats.
+    if (chat.main || memory.view().provider === "sqlite") {
+      return projectScope(project.id);
+    }
+    return undefined;
+  };
+
+  const searchScopesFor = (id: string): string[] | undefined => {
+    const scope = visibleMemoryScope(id);
+    if (scope === undefined) return undefined;
+    if (scope === PERSONAL) {
+      return [PERSONAL, ...allActiveProjectScopes()];
+    }
+    return [scope];
+  };
+
+  const sessionMemoryScope = (context: {
+    agentId: string;
+    conversationId: string | null;
+    projectId?: string;
+    taskId?: string;
+  }): SessionMemoryScope | undefined => {
+    const chat = context.conversationId
+      ? engine.conversations.get(context.conversationId)
       : undefined;
+    if (chat?.workspaceTaskId !== undefined || chat?.archived) {
+      return undefined;
+    }
+    const resolvedProjectId = chat?.projectId ?? context.projectId;
+    const project = resolvedProjectId
+      ? projects.get(resolvedProjectId)
+      : undefined;
+
+    if (context.taskId || chat?.taskId) {
+      if (project?.kind === "project" && !project.archived) {
+        const scope = projectScope(project.id);
+        return { scopes: [scope], writeScope: scope, role: "task_worker" };
+      }
+      return undefined;
+    }
+
+    const door = globalLeader();
+    if (
+      chat &&
+      door?.conversationId === chat.id &&
+      door.agentId === context.agentId
+    ) {
+      return {
+        scopes: [PERSONAL, ...allActiveProjectScopes()],
+        writeScope: PERSONAL,
+        role: "global_leader",
+      };
+    }
+
+    if (project?.kind === "project" && !project.archived) {
+      const scope = projectScope(project.id);
+      if (chat && chat.main && project.leaderAgentId === context.agentId) {
+        return {
+          scopes: [PERSONAL, scope],
+          writeScope: scope,
+          role: "project_chat",
+        };
+      }
+      if (!chat || directRecipient(chat) === context.agentId || chat.main) {
+        return {
+          scopes: [scope],
+          writeScope: scope,
+          role: "project_chat",
+        };
+      }
+    }
+
+    return undefined;
   };
 
   const memory: LeaderMemory = new LeaderMemory({
@@ -124,6 +284,23 @@ export function productMemory({
         return { ...entry, scope: projectScope(project.id) };
       return;
     },
+    sqlite: {
+      test: () => memoryLog.test(),
+      sync: () => {
+        memoryLog.sync();
+      },
+      inspect: (scope, page) => memoryLog.inspect([scope], page),
+      note: (scopes) =>
+        memoryLog.promptNote({
+          scopes,
+          writeScope: scopes[0] ?? PERSONAL,
+          role: scopes.includes(PERSONAL) ? "global_leader" : "project_chat",
+        }),
+      onStateChange: syncPluginActivation,
+      stop: () => {
+        void plugins.stop();
+      },
+    },
   });
 
   async function memoryNote(
@@ -166,6 +343,33 @@ export function productMemory({
       : "";
   }
 
+  function sessionMemoryTools(context: {
+    agentId: string;
+    conversationId: string | null;
+    projectId?: string;
+    taskId?: string;
+  }): SessionMemoryToolResult {
+    if (!plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)) {
+      return { tools: [] };
+    }
+    const memoryScope = sessionMemoryScope(context);
+    if (!memoryScope) return { tools: [] };
+    const tools = plugins.sessionTools({
+      agentId: context.agentId,
+      conversationId: context.conversationId,
+      ...(context.projectId === undefined
+        ? {}
+        : { projectId: context.projectId }),
+      ...(context.taskId === undefined ? {} : { taskId: context.taskId }),
+      memoryScope,
+    });
+    if (tools.length === 0) return { tools: [] };
+    return {
+      tools,
+      instructions: MEMORY_LOG_TOOL_INSTRUCTIONS,
+    };
+  }
+
   const registerMemory = (): (() => void)[] => [
     op(
       wire,
@@ -194,13 +398,90 @@ export function productMemory({
       },
       { unordered: true },
     ),
+    op(
+      wire,
+      "conversations",
+      "searchMemory",
+      (args) => {
+        const id = args.string("conversationId");
+        const query = args.string("query").trim();
+        const limit = args.optionalInteger("limit") ?? 20;
+        const scopes = searchScopesFor(id);
+        if (scopes === undefined) {
+          throw new Refusal("memory_scope", "Open a Leader or project chat.");
+        }
+        if (!query) return { hits: [] };
+        return {
+          hits: memoryLog.search(
+            scopes,
+            query,
+            Math.min(Math.max(limit, 1), 50),
+          ),
+        };
+      },
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "conversations",
+      "listMemoryCache",
+      (args) => {
+        const id = args.string("conversationId");
+        const includeInactive =
+          args.optionalBoolean("includeInactive") ?? false;
+        const scope = visibleMemoryScope(id);
+        if (scope === undefined) {
+          throw new Refusal("memory_scope", "Open a Leader or project chat.");
+        }
+        return {
+          entries: memoryLog.listCache([scope], includeInactive),
+        };
+      },
+      { unordered: true },
+    ),
+    op(wire, "conversations", "setMemoryCache", (args) => {
+      const id = args.string("conversationId");
+      const key = args.string("key");
+      const value = args.string("value");
+      const rawIds = args.raw("sourceEventIds");
+      const sourceEventIds = Array.isArray(rawIds)
+        ? rawIds.filter(
+            (n): n is number =>
+              typeof n === "number" && Number.isSafeInteger(n) && n > 0,
+          )
+        : [];
+      const expiresAt = args.nullableInteger("expiresAt");
+      const scope = visibleMemoryScope(id);
+      if (scope === undefined) {
+        throw new Refusal("memory_scope", "Open a Leader or project chat.");
+      }
+      const entry = memoryLog.setCache(scope, {
+        key,
+        value,
+        sourceEventIds,
+        ...(expiresAt === undefined ? {} : { expiresAt }),
+      });
+      return { entry };
+    }),
+    op(wire, "conversations", "invalidateMemoryCache", (args) => {
+      const id = args.string("conversationId");
+      const cacheId = args.string("id");
+      const scope = visibleMemoryScope(id);
+      if (scope === undefined) {
+        throw new Refusal("memory_scope", "Open a Leader or project chat.");
+      }
+      return {
+        invalidated: memoryLog.invalidateCache([scope], cacheId),
+      };
+    }),
     op(wire, "conversations", "setMemory", (args) => {
       const enabled = args.optionalBoolean("enabled");
       const provider = args.optionalString("provider");
       if (
         provider !== undefined &&
         provider !== "mastra" &&
-        provider !== "everos"
+        provider !== "everos" &&
+        provider !== "sqlite"
       )
         throw new Error("Unknown memory provider");
       const agentId = args.nullableString("agentId");
@@ -228,5 +509,18 @@ export function productMemory({
       { unordered: true },
     ),
   ];
-  return { memory, memoryNote, registerMemory };
+
+  const disposeMemory = (): void => {
+    memory.stop();
+  };
+
+  return {
+    memory,
+    plugins,
+    memoryLog,
+    memoryNote,
+    sessionMemoryTools,
+    registerMemory,
+    disposeMemory,
+  };
 }

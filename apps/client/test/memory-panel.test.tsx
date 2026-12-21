@@ -171,3 +171,18 @@ test("on phones the Leader memory opens from Conversation info", async () => {
   await app.press("label:Personal memory");
   await app.waitFor("text:Memory of free-ada");
 });
+
+test("SQLite raw log plugin shows project memory on direct chats, lists L0 cache, invalidates entries, and searches L2 logs", async () => {
+  const app = await show("sqlite");
+  await app.waitFor("label:Project memory");
+  await app.press("label:Project memory");
+  await app.waitFor("text:SQLite · Raw log plugin");
+  await app.waitFor("text:merge_policy: Use squash merge");
+  await app.press("label:Invalidate");
+  expect(app.shows("text:merge_policy: Use squash merge")).toBe(false);
+  await app.type("label:Search", "repro");
+  await app.press("label:Search");
+  await app.waitFor(
+    "text:[conv:alpha#7] cargo test --release --test leak_repro",
+  );
+});

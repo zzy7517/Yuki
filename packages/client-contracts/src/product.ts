@@ -591,7 +591,7 @@ export interface ConversationSections {
   timeline: TimelineSection;
 }
 
-export type MemoryProvider = "mastra" | "everos";
+export type MemoryProvider = "mastra" | "everos" | "sqlite";
 export interface MemorySettings {
   /** Changes when another client saves the configuration, including a replacement key. */
   revision?: number;
@@ -601,6 +601,31 @@ export interface MemorySettings {
   hasKey: boolean;
   pending: number;
   status: "idle" | "working" | "offline" | "failed";
+}
+export interface MemorySearchHit {
+  eventId: number;
+  sessionId: string;
+  scope: string;
+  seq: number;
+  ts: number;
+  role: string;
+  kind: string;
+  toolName: string | null;
+  sessionTitle: string;
+  snippet: string;
+}
+export interface MemoryCacheEntry {
+  id: string;
+  scope: string;
+  key: string;
+  value: string;
+  sourceEventIds: number[];
+  hitCount: number;
+  status: "active" | "superseded" | "invalidated";
+  supersededBy: string | null;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number | null;
 }
 /** The API key is write-only. An empty string removes it from the host. */
 export interface MemoryChange {
@@ -1812,6 +1837,20 @@ export interface ConversationArgs {
   regenerateName: { conversationId: string };
   /** Inspect the saved observations for the current Leader chat, one page at a time. */
   readMemory: { conversationId: string; page?: number };
+  /** Search L2 raw memory logs scoped to the given conversation. */
+  searchMemory: { conversationId: string; query: string; limit?: number };
+  /** List L0 hot cache entries scoped to the given conversation. */
+  listMemoryCache: { conversationId: string; includeInactive?: boolean };
+  /** Create or update an L0 hot cache entry scoped to the given conversation. */
+  setMemoryCache: {
+    conversationId: string;
+    key: string;
+    value: string;
+    sourceEventIds?: number[];
+    expiresAt?: number | null;
+  };
+  /** Mark an L0 hot cache entry as invalidated. */
+  invalidateMemoryCache: { conversationId: string; id: string };
   setMemory: MemoryChange;
   testMemory: { provider: MemoryProvider; agentId?: string; apiKey?: string };
   /**
@@ -1918,6 +1957,18 @@ export interface ConversationResults {
     enabled: boolean;
     text: string;
     hasMore: boolean;
+  };
+  searchMemory: {
+    hits: MemorySearchHit[];
+  };
+  listMemoryCache: {
+    entries: MemoryCacheEntry[];
+  };
+  setMemoryCache: {
+    entry: MemoryCacheEntry;
+  };
+  invalidateMemoryCache: {
+    invalidated: boolean;
   };
   setMemory: { memory: MemorySettings };
   testMemory: { ok: boolean };

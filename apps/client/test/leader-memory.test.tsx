@@ -37,3 +37,23 @@ test("a phone switches to the key form in Chinese", async () => {
   await app.waitFor("label:获取密钥");
   expect(app.shows("label:保存密钥")).toBe(true);
 });
+
+test("SQLite raw log plugin can be tested and enabled without a model or API key", async () => {
+  const app = await open(fixture, {
+    width: 1050,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+  });
+  await app.waitFor("label:Memory service");
+  await app.press("label:Memory service");
+  await app.waitFor("label:SQLite · Raw log plugin");
+  await app.press("label:SQLite · Raw log plugin");
+  expect(app.shows("label:Memory model")).toBe(false);
+  expect(app.shows("label:Get a key")).toBe(false);
+  expect(app.enabled("label:Test connection")).toBe(true);
+  await app.press("label:Test connection");
+  await app.waitFor("text:Connected");
+  expect(app.enabled("label:Long-term memory")).toBe(true);
+  await app.press("label:Long-term memory");
+});
