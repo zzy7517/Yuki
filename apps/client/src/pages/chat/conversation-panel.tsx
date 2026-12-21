@@ -101,6 +101,7 @@ export function ConversationPanel(props: {
   onInvite: () => void;
   onRemove: (agentId: string) => void;
   onTask: (id: string) => void;
+  onOpenOverview?: (() => void) | undefined;
   onRelatedTask: (id: string) => void;
   onCloseTask: () => void;
   onCloseDrawer: () => void;
@@ -240,7 +241,13 @@ export function ConversationPanel(props: {
           >
             <SmoothScroll style={grow} scrollbar={false}>
               <If when={props.global}>
-                <LeaderTasks id={props.id} onTask={props.onTask} />
+                <LeaderTasks
+                  id={props.id}
+                  onTask={props.onTask}
+                  onOpenOverview={
+                    features.tasks() ? props.onOpenOverview : undefined
+                  }
+                />
                 <If when={memory()}>
                   {(scope) => (
                     <MemoryPanel

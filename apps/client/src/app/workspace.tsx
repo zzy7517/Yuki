@@ -1033,6 +1033,9 @@ export function Workspace(props: {
             attachExpandList={attachListToggle}
             onPending={() => navigate("pending")}
             onTask={openTask}
+            onOpenTasksOverview={
+              features.tasks() ? () => navigate("tasks") : undefined
+            }
             onTaskPage={page() === "chat" ? openChatTask : undefined}
             onAccessLost={leaveUnavailableChat}
             onRelatedTask={openRelatedTask}

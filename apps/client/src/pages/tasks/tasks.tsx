@@ -35,14 +35,17 @@ import { taskDropZones } from "./drag";
 import { PhoneTaskList, TabletTaskList } from "./list";
 import { FilterTrigger, TaskMenu, TaskMenuItem, TaskMenuRule } from "./menu";
 import { Segmented } from "./segmented";
+import { StatusDot } from "../../components/status-dot";
 import { TaskListSkeleton } from "./skeleton";
 import { TaskGlyph } from "./status";
 import { ViewMenu } from "./view-menu";
 import { type ActiveFilter, FilterBar } from "../../ui/filter-bar";
 import { TaskWorkspaceBoard } from "./workspace-board";
 import { TaskWorkspaceList } from "./workspace-list";
+import { PhoneSectorStrip, TaskWorkspaceOverview } from "./workspace-overview";
 
 const taskViews = {
+  Overview: "overviewView",
   Board: "boardView",
   List: "listView",
   Plan: "plan",
@@ -90,7 +93,12 @@ export function Tasks(props: {
       );
     }
   });
-  const view = signal<keyof typeof taskViews>("Board");
+  const hasOverview = () => !props.projectId && !props.condensed;
+  const view = signal<keyof typeof taskViews>(
+    !props.projectId && !props.condensed ? "Overview" : "Board",
+  );
+  const shownView = (): keyof typeof taskViews =>
+    !hasOverview() && view() === "Overview" ? "Board" : view();
   const listGrouping = signal<"Part of" | "Status">("Part of");
   const foldedParents = signal<string[]>([]);
   const query = signal("");
@@ -154,7 +162,7 @@ export function Tasks(props: {
     );
   });
   const groupByParent = () =>
-    view() === "List" &&
+    shownView() === "List" &&
     !archive() &&
     (props.layout !== "desktop" || listGrouping() === "Part of");
   const collapse = (status: string) => {
@@ -499,12 +507,14 @@ export function Tasks(props: {
                   archive.set(!archive());
                 }}
               />
-              <If when={!archive()}>
+              <If when={!archive() && shownView() !== "Overview"}>
                 <ViewMenu tablet={tablet()} />
               </If>
               <If
                 when={
-                  props.layout === "desktop" && view() === "List" && !archive()
+                  props.layout === "desktop" &&
+                  shownView() === "List" &&
+                  !archive()
                 }
               >
                 <ActionMenu
@@ -531,13 +541,16 @@ export function Tasks(props: {
               </If>
               <If when={!archive()}>
                 <Segmented
-                  options={(["Board", "List", "Plan"] as const).map((mode) => ({
+                  options={(hasOverview()
+                    ? (["Overview", "Board", "List", "Plan"] as const)
+                    : (["Board", "List", "Plan"] as const)
+                  ).map((mode) => ({
                     value: mode,
                     label: uiText(taskViews[mode]),
                   }))}
-                  value={view()}
+                  value={shownView()}
                   strong={tablet()}
-                  paddingHorizontal={tablet() ? 8 : undefined}
+                  paddingHorizontal={tablet() ? space[8] : undefined}
                   onChange={view.set}
                 />
               </If>
@@ -623,7 +636,28 @@ export function Tasks(props: {
                   <If
                     when={props.condensed}
                     else={
-                      <PhoneTaskList tasks={filtered()} onOpen={props.onOpen} />
+                      <View style={grow}>
+                        <If
+                          when={
+                            !own() &&
+                            !archive() &&
+                            projectsWithTasks().length > 0
+                          }
+                        >
+                          <PhoneSectorStrip
+                            projects={projectsWithTasks()}
+                            tasks={shown()}
+                            selectedProject={project()}
+                            onSelectProject={(id) =>
+                              project.set(project() === id ? "" : id)
+                            }
+                          />
+                        </If>
+                        <PhoneTaskList
+                          tasks={filtered()}
+                          onOpen={props.onOpen}
+                        />
+                      </View>
                     }
                   >
                     <TabletTaskList
@@ -635,34 +669,50 @@ export function Tasks(props: {
                 }
               >
                 <If
-                  when={view() === "Board" && !archive()}
+                  when={shownView() === "Overview" && !archive()}
                   else={
-                    <TaskWorkspaceList
-                      layout={props.layout}
-                      view={view()}
-                      items={filtered()}
-                      groupByParent={groupByParent()}
-                      foldedParents={foldedParents}
-                      expanded={expanded()}
-                      onFoldStatus={collapse}
-                      onOpen={props.onOpen}
-                    />
+                    <If
+                      when={shownView() === "Board" && !archive()}
+                      else={
+                        <TaskWorkspaceList
+                          layout={props.layout}
+                          view={shownView()}
+                          items={filtered()}
+                          groupByParent={groupByParent()}
+                          foldedParents={foldedParents}
+                          expanded={expanded()}
+                          onFoldStatus={collapse}
+                          onOpen={props.onOpen}
+                        />
+                      }
+                    >
+                      <TaskWorkspaceBoard
+                        folded={foldedColumns()}
+                        onToggle={(status) => {
+                          foldNext();
+                          foldedColumns.update((cols) =>
+                            cols.includes(status)
+                              ? cols.filter((id) => id !== status)
+                              : [...cols, status],
+                          );
+                        }}
+                        selected={props.selected}
+                        items={filtered()}
+                        drag={boardDrag}
+                        layout={props.layout}
+                        onOpen={props.onOpen}
+                      />
+                    </If>
                   }
                 >
-                  <TaskWorkspaceBoard
-                    folded={foldedColumns()}
-                    onToggle={(status) => {
-                      foldNext();
-                      foldedColumns.update((cols) =>
-                        cols.includes(status)
-                          ? cols.filter((id) => id !== status)
-                          : [...cols, status],
-                      );
-                    }}
-                    selected={props.selected}
-                    items={filtered()}
-                    drag={boardDrag}
+                  <TaskWorkspaceOverview
                     layout={props.layout}
+                    items={filtered()}
+                    selected={props.selected}
+                    activeExecutor={executor()}
+                    onToggleExecutor={(agentId) =>
+                      executor.set(executor() === agentId ? "" : agentId)
+                    }
                     onOpen={props.onOpen}
                   />
                 </If>
