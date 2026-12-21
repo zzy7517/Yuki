@@ -1,14 +1,6 @@
 import type { ConversationInfo, MemberView } from "@eta/client-contracts";
-import { Scroll, signal, View } from "nsh";
-import {
-  Button,
-  colors,
-  focusRing,
-  Icon,
-  Label,
-  Modal,
-  row,
-} from "../../components";
+import { effect, keymap, platform, Scroll, signal, View } from "nsh";
+import { Button, colors, focusRing, Icon, Label, row } from "../../components";
 import { FocusAreas } from "../../app/focus-areas";
 import { AgentFace } from "../../components/agent-face";
 import { canHover, touchSlop } from "../../components/menu";
@@ -24,9 +16,9 @@ import {
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { logProblem, problemText } from "../../services/problem-text";
 import { ConfirmDialog, hint } from "../../ui";
 import { createRovingFocus } from "../../ui/behaviors";
+import { overlayShowing } from "../../ui/behaviors/dismissable";
 import { activeReply } from "./member-status";
 
 import {
@@ -36,7 +28,6 @@ import {
   type CenterFileTab,
   type CenterTab,
   type CenterTabsController,
-  type CenterTerminalTab,
 } from "./center-tabs-state";
 
 /** Cap each tab pill's width so several tabs stay legible on one horizontal row. */
@@ -53,10 +44,6 @@ export function CenterTabBar(props: {
   const c = colors();
   const banner = props.controller.banner;
   const closingFile = signal<CenterFileTab | undefined>(undefined);
-  const closingTerminal = signal<CenterTerminalTab | undefined>(undefined);
-  const endingTerminal = signal(false);
-  const closeTerminalError = signal("");
-
   const allTabIds = () => [
     MAIN_TAB_ID,
     ...props.controller.tabs().map((one) => one.id),
@@ -92,40 +79,29 @@ export function CenterTabBar(props: {
       return;
     }
     if (tab.kind === "terminal") {
-      const running =
-        props.controller.hooks.isTerminalRunning.get(tab.id)?.() ?? false;
-      if (running) {
-        closeTerminalError.set("");
-        closingTerminal.set(tab);
-        return;
-      }
-      props.controller.remove(tab.id);
+      void props.controller.closeTerminal(tab);
       return;
     }
-    // Closing a temporary session tab closes only the view: never deletes messages or stops a run.
+    // Closing a temporary session tab closes only the view.
     props.controller.remove(tab.id);
   }
 
-  async function endAndCloseTerminal(tab: CenterTerminalTab) {
-    if (endingTerminal()) return;
-    endingTerminal.set(true);
-    closeTerminalError.set("");
-    try {
-      await host.call("taskWorkspace", "terminalClose", {
-        ...tab.target,
-        terminalId: tab.terminalId,
-      });
-      closingTerminal.set(undefined);
-      props.controller.remove(tab.id);
-    } catch (error) {
-      logProblem(error);
-      closeTerminalError.set(
-        problemText(error, host.names) || uiText("centerTerminalCloseFailed"),
-      );
-    } finally {
-      endingTerminal.set(false);
-    }
-  }
+  // AppKit checks nsh bindings before the window's Close menu item. Leave
+  // the command unbound on the main chat and temporary sessions.
+  effect(() => {
+    if (platform.os !== "macos" && platform.os !== "web") return;
+    const { activeId, tabs } = props.controller;
+    const tab = tabs().find((item) => item.id === activeId());
+    if (!tab || tab.kind === "session") return;
+    return keymap.bind(
+      "cmd+w",
+      () => {
+        if (activeId() !== tab.id || overlayShowing()) return;
+        requestClose(tab);
+      },
+      { when: "always", overFocused: true },
+    );
+  });
 
   const sessionRunning = (conversationId: string) => {
     const members =
@@ -480,87 +456,6 @@ export function CenterTabBar(props: {
               props.controller.remove(current.id);
             }}
           />
-        )}
-      </If>
-
-      <If when={closingTerminal()}>
-        {(tab) => (
-          <Modal
-            title={uiText("centerCloseTerminalTitle")}
-            phone={props.phone}
-            sheet={props.phone}
-            plainSheetHeader={props.phone}
-            overPhoneNavigation
-            hideHeader={props.phone}
-            compact={!props.phone}
-            titleWeight={weight.regular}
-            dismissible={!endingTerminal()}
-            onClose={() => closingTerminal.set(undefined)}
-          >
-            <View
-              style={{
-                paddingTop: space[8],
-                paddingHorizontal: props.phone ? space[16] : 0,
-                gap: space[8],
-              }}
-            >
-              <If when={props.phone}>
-                <Label weight={weight.strong}>
-                  {uiText("centerCloseTerminalTitle")}
-                </Label>
-              </If>
-              <Label variant="small" tone="muted">
-                {uiText("centerCloseTerminalBody")}
-              </Label>
-              <If when={closeTerminalError() !== ""}>
-                <Label variant="small" tone="red">
-                  {closeTerminalError()}
-                </Label>
-              </If>
-              <View
-                style={
-                  props.phone
-                    ? {
-                        paddingVertical: space[12],
-                        gap: space[8],
-                        flexDirection: "column-reverse",
-                      }
-                    : {
-                        ...row,
-                        gap: space[8],
-                        justifyContent: "flex-end",
-                        paddingTop: space[12],
-                      }
-                }
-              >
-                <Button
-                  label={uiText("cancel")}
-                  size={props.phone ? control.touch : control.md}
-                  exit
-                  disabled={endingTerminal()}
-                  onPress={() => closingTerminal.set(undefined)}
-                />
-                <Button
-                  label={uiText("centerCloseTabOnly")}
-                  tone="plain"
-                  size={props.phone ? control.touch : control.md}
-                  disabled={endingTerminal()}
-                  onPress={() => {
-                    const current = tab();
-                    closingTerminal.set(undefined);
-                    props.controller.remove(current.id);
-                  }}
-                />
-                <Button
-                  label={uiText("centerEndTerminal")}
-                  tone="danger"
-                  size={props.phone ? control.touch : control.md}
-                  busy={endingTerminal()}
-                  onPress={() => void endAndCloseTerminal(tab())}
-                />
-              </View>
-            </View>
-          </Modal>
         )}
       </If>
     </View>

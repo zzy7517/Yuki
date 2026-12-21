@@ -39,13 +39,16 @@ for (const scenario of ["terminal", "group-terminal"]) {
       sent(app).includes("taskWorkspace.terminalAttach"),
     );
     const said = sent(app);
-    expect(said).toContain("taskWorkspace.terminalList");
+    expect(said).not.toContain("taskWorkspace.terminalList");
     expect(said).toContain("taskWorkspace.terminalOpen");
     expect(said).toContain("taskWorkspace.terminalAttach");
     // The calls name the panel's binding, never a path: the host resolves the directory.
     expect(said).not.toContain("/w/task-2");
     // The attach replay drew the kept prompt into the terminal.
     await app.waitUntil(() => app.texts().join(" ").includes("$"));
+    await app.keyboard.press("cmd+w");
+    expect(sent(app)).toContain("taskWorkspace.terminalClose");
+    expect(app.shows("id:center-tab-bar")).toBe(false);
   });
 }
 

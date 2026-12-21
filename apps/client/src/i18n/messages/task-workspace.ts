@@ -305,10 +305,6 @@ export const taskWorkspaceMessages = {
   centerTabAdd: ["New tab", "新建标签"],
   centerAddTerminal: ["Terminal", "终端"],
   centerAddTempSession: ["Temporary session", "临时会话"],
-  centerExistingTerminal: [
-    "Connect terminal {{index}}",
-    "连接已有终端 {{index}}",
-  ],
   centerReopenTempSession: ["Open {{name}}", "打开 {{name}}"],
   centerTempSessionName: ["Temporary session {{index}}", "临时会话 {{index}}"],
   centerTerminalName: ["Terminal {{index}}", "终端 {{index}}"],
@@ -332,13 +328,9 @@ export const taskWorkspaceMessages = {
     "{{path}} 有未保存的修改，关闭标签页将放弃这些修改。",
   ],
   centerDiscardAndClose: ["Discard and close", "放弃修改并关闭"],
-  centerCloseTerminalTitle: ["Close running terminal?", "关闭运行中的终端？"],
-  centerCloseTerminalBody: [
-    "Closing only the tab keeps this terminal running in the background so you can reconnect later. Ending the terminal stops its process.",
-    "仅关闭标签页会让终端继续在后台运行，之后可重新连接；结束终端会终止当前进程。",
+  centerTerminalCloseFailed: [
+    "Could not end terminal {{index}}",
+    "无法结束终端 {{index}}",
   ],
-  centerCloseTabOnly: ["Close tab only", "仅关闭标签页"],
-  centerEndTerminal: ["End terminal", "结束终端"],
-  centerTerminalCloseFailed: ["Could not end the terminal", "无法结束该终端"],
   centerFileCloseTab: ["Close tab", "关闭标签页"],
 };

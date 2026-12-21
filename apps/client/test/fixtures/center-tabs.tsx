@@ -170,6 +170,8 @@ function Fixture(props: { capture: boolean; skin?: string }) {
   const sent = signal<string[]>([]);
   const activeTask = signal<"t2" | "t3">("t2");
   let broken = false;
+  let pauseTerminal = false;
+  let releaseTerminal: (() => void) | undefined;
   const restartState = signal("");
 
   const record = (entry: string) => {
@@ -226,7 +228,7 @@ function Fixture(props: { capture: boolean; skin?: string }) {
     ],
   ]);
 
-  // Seed terminals: one pre-existing open terminal on t2 so "connect existing terminal" works.
+  // An earlier client left a terminal running. It must never be closed by a different tab.
   let terminalSeq = 1;
   const terminals = new Map<
     string,
@@ -602,9 +604,24 @@ function Fixture(props: { capture: boolean; skin?: string }) {
     }
 
     if (target === "taskWorkspace") {
-      if (broken && (action === "terminalOpen" || action === "sessionCreate")) {
+      if (
+        broken &&
+        (action === "terminalOpen" ||
+          action === "terminalAttach" ||
+          action === "terminalClose" ||
+          action === "sessionCreate")
+      ) {
         throw new WireError("server", "This workspace is unavailable", {
           code: "no_workspace",
+        });
+      }
+      if (
+        pauseTerminal &&
+        (action === "terminalOpen" || action === "terminalClose")
+      ) {
+        pauseTerminal = false;
+        await new Promise<void>((resolve) => {
+          releaseTerminal = resolve;
         });
       }
       if (action === "status") {
@@ -692,6 +709,7 @@ function Fixture(props: { capture: boolean; skin?: string }) {
         const term = terminals.get(id);
         if (!term) return { ok: false };
         const chunk = String(args.data ?? "");
+        if (chunk === "\x17") record("Ctrl+W");
         if ((term.output + chunk).endsWith("exit\r")) {
           term.info.open = false;
           term.info.code = 0;
@@ -709,12 +727,11 @@ function Fixture(props: { capture: boolean; skin?: string }) {
       if (action === "terminalClose") {
         const id = String(args.terminalId);
         const term = terminals.get(id);
-        if (term) {
-          term.info.open = false;
-          term.info.code = 0;
-          terminals.delete(id);
+        if (!term || term.taskId !== taskId) {
+          throw new WireError("server", "No terminal", { code: "no_terminal" });
         }
-        return { closed: Boolean(term) };
+        terminals.delete(id);
+        return { closed: true };
       }
       if (action === "sessionCreate") {
         sessionSeq += 1;
@@ -801,6 +818,16 @@ function Fixture(props: { capture: boolean; skin?: string }) {
                   onPress={() => {
                     broken = !broken;
                   }}
+                />
+                <Button
+                  label="Pause terminal"
+                  onPress={() => {
+                    pauseTerminal = true;
+                  }}
+                />
+                <Button
+                  label="Resume terminal"
+                  onPress={() => releaseTerminal?.()}
                 />
                 <Button
                   label="Check drafts"

@@ -122,7 +122,11 @@ test("path abbreviation, label disambiguation, and task scope isolation", () => 
     joinDisplayPath("/Users/alice/test/Setsuna/", "apps/host/package.json"),
   ).toBe("/Users/alice/test/Setsuna/apps/host/package.json");
 
-  const host = {};
+  const host = {
+    call: async (): Promise<never> => {
+      throw new Error("Unexpected host call");
+    },
+  };
   const taskA = createCenterTabsController(host, "task:A");
   const taskB = createCenterTabsController(host, "task:B");
   taskA.openFile({ target: { taskId: "A" }, path: "apps/host/package.json" });

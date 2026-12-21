@@ -1,3 +1,4 @@
+import { trackPopup } from "./behaviors/dismissable";
 import type { JSX, ViewStyle } from "nsh";
 import type { DialogProps } from "nsh/base";
 import { cleanup, computed, Overlay, signal, View, windowSize } from "nsh";
@@ -42,6 +43,7 @@ const headerHeight = { sheet: 40, plainSheet: 44, step: 48 } as const;
 export function NativeDialog(
   props: DialogProps & { leaving?: boolean; phone?: boolean },
 ) {
+  trackPopup(() => props.open !== false);
   const parentDepth = NotificationDepth();
   const depth = () => parentDepth() + 1;
   // Memoize children so sibling NotificationHost overlay updates never re-evaluate or remount the dialog body.

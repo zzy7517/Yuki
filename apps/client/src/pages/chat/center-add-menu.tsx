@@ -1,7 +1,6 @@
 import type {
   WorkspaceSessionInfo,
   WorkspaceTarget,
-  WorkspaceTerminalInfo,
 } from "@eta/client-contracts";
 import { signal, View } from "nsh";
 import { colors, focusRing, Icon, Label, row } from "../../components";
@@ -24,9 +23,7 @@ import { workspaceProblem } from "./workspace-policy";
 import {
   targetKey,
   numberForSession,
-  numberForTerminal,
   type CenterTabsController,
-  type CenterTerminalTab,
 } from "./center-tabs-state";
 
 /** Anchored popup width for the `+` menu. */
@@ -46,7 +43,6 @@ export function CenterAddMenu(props: {
   const addOpen = signal(false);
   const creating = signal(false);
   const banner = props.controller.banner;
-  const backgroundTerminals = signal<WorkspaceTerminalInfo[]>([]);
   const backgroundSessions = signal<WorkspaceSessionInfo[]>([]);
 
   const canTerminal = () =>
@@ -63,19 +59,9 @@ export function CenterAddMenu(props: {
   let generation = 0;
   async function refreshAddMenu() {
     const request = ++generation;
-    backgroundTerminals.set([]);
     backgroundSessions.set([]);
     const target = props.target();
     listedScope.set(target ? targetKey(target) : "");
-    if (target && canTerminal() && host.can("taskWorkspace.terminalList")) {
-      try {
-        const listed = await host.call("taskWorkspace", "terminalList", target);
-        if (request !== generation) return;
-        backgroundTerminals.set(listed.terminals.filter((one) => one.open));
-      } catch {
-        if (request !== generation) return;
-      }
-    }
     if (
       props.taskId &&
       canTempSession() &&
@@ -133,17 +119,6 @@ export function CenterAddMenu(props: {
       creating.set(false);
     }
   }
-
-  const detachedTerminals = () => {
-    if (!sameScope() || !canTerminal()) return [];
-    const openIds = new Set(
-      props.controller
-        .tabs()
-        .filter((one): one is CenterTerminalTab => one.kind === "terminal")
-        .map((one) => one.terminalId),
-    );
-    return backgroundTerminals().filter((one) => !openIds.has(one.terminalId));
-  };
 
   const detachedSessions = () => {
     if (!sameScope() || !canTempSession()) return [];
@@ -238,40 +213,6 @@ export function CenterAddMenu(props: {
               {uiText("centerAddTempSession")}
             </Label>
           </MenuRow>
-        </If>
-        <If when={detachedTerminals().length > 0}>
-          <MenuRule style={{ height: 1, backgroundColor: c().border }} />
-          <Each of={detachedTerminals()} key={(item) => item.terminalId}>
-            {(item) => {
-              const num = numberForTerminal(
-                props.controller.record,
-                item().terminalId,
-              );
-              const text = uiText("centerExistingTerminal", {
-                index: num,
-              });
-              return (
-                <MenuRow
-                  label={text}
-                  style={menuRowStyle()}
-                  onSelect={() => {
-                    const target = props.target();
-                    if (!target) return;
-                    props.controller.openTerminal({
-                      target,
-                      terminalId: item().terminalId,
-                      rootPath: props.rootPath(),
-                    });
-                  }}
-                >
-                  <Icon name="terminal" size={icon.sm} tone="muted" />
-                  <Label variant="small" lines={1} style={{ flex: 1 }}>
-                    {text}
-                  </Label>
-                </MenuRow>
-              );
-            }}
-          </Each>
         </If>
         <If when={detachedSessions().length > 0}>
           <MenuRule style={{ height: 1, backgroundColor: c().border }} />
