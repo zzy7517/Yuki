@@ -82,9 +82,11 @@ export {
 export {
   checkpointWorkspace,
   createLayerGuard,
+  LAYERFS_VERSION,
   layerGuide,
   layerPackageDir,
   layerPackages,
+  linuxBundleArch,
   manageLayer,
   manageLayerDetailed,
   managedLayerBin,

@@ -3,6 +3,7 @@ import type {
   LayerGuide,
   OperationArgs,
 } from "@yuki/client-contracts";
+import { LAYERFS_VERSION, linuxBundleArch } from "@yuki/reposcan";
 import type { AgentSnapshot, Agents } from "./agents";
 import type { ConversationRecord } from "./conversations/store";
 import type { Engine } from "./conversations/engine";
@@ -11,8 +12,7 @@ import type { Settings } from "./settings";
 import { type Args, Refusal } from "./wire";
 
 const INSTALL_CHATS_KEY = "layerfs.installChats";
-const UPSTREAM_GUIDE_URL =
-  "https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/install/README.md";
+const UPSTREAM_GUIDE_URL = `https://github.com/Ephemeral-AI-Lab/layerfs/blob/${LAYERFS_VERSION}/docs/install/README.md`;
 
 export interface LayerInstallPromptInput {
   locale: "en" | "zh";
@@ -89,10 +89,6 @@ export function machineForInstallChat(
   return undefined;
 }
 
-function linuxArchName(arch: string): string {
-  return arch === "x64" ? "x86_64" : arch === "arm64" ? "aarch64" : arch;
-}
-
 function fuseSummary(
   checks: LayerGuide["checks"],
   locale: "en" | "zh",
@@ -144,23 +140,23 @@ export function buildLayerInstallPrompt(
   if (locale === "zh") {
     if (isMac) {
       return [
-        `请在这台机器（${machineName}，${systemLabel} ${arch}）上安装 LayerFS v2.0.0。`,
+        `请在这台机器（${machineName}，${systemLabel} ${arch}）上安装 LayerFS ${LAYERFS_VERSION}。`,
         "",
         "使用以下固定目录，**不要向我询问构建目录或安装目录**：",
         `- 临时构建目录：\`${buildDir}\`（安装完成后删除）`,
         `- 持久安装目录：\`${installDir}\`（Yuki 会自动检测 \`${installDir}/bin/layerfs\`，无需修改 PATH）`,
         "",
         "执行要求：",
-        `1. 检查 git、cargo / Rust 1.85.1 和可用磁盘空间；条件满足就直接按官方指南 ${UPSTREAM_GUIDE_URL}（标签 v2.0.0）编译 release 版的 \`layerfs-cli\` 与 \`layerfs-daemon\`。`,
+        `1. 检查 git、cargo / Rust 1.85.1 和可用磁盘空间；条件满足就直接按官方指南 ${UPSTREAM_GUIDE_URL}（标签 ${LAYERFS_VERSION}）编译 release 版的 \`layerfs-cli\` 与 \`layerfs-daemon\`。`,
         `2. 将 \`layerfs\` 和 \`layerfs-daemon\` 安装到 \`${installDir}/bin/\` 并确保可执行，运行 \`${installDir}/bin/layerfs --version\` 验证，再清理 \`${buildDir}\`。`,
         "3. 仅在确实需要 sudo、安装缺失的系统工具（如 Xcode CLT / rustup）或遇到阻塞问题时再问我；拒绝即停。",
         "4. 你回复完成后，Yuki 会自动检测程序、执行试挂载验证并启用 LayerFS；若验证失败会在本会话给出具体原因。",
       ].join("\n");
     }
-    const linuxArch = linuxArchName(arch);
+    const linuxArch = linuxBundleArch(arch);
     const fuseLines = fuseSummary(checks, "zh");
     return [
-      `请在这台机器（${machineName}，${systemLabel} ${arch}）上完成 LayerFS v2.0.0 的环境配置${alreadyInstalled ? "" : "与源码安装"}。`,
+      `请在这台机器（${machineName}，${systemLabel} ${arch}）上完成 LayerFS ${LAYERFS_VERSION} 的环境配置${alreadyInstalled ? "" : "与源码安装"}。`,
       ...(fuseLines.length ? ["", "已检测到的环境状态：", ...fuseLines] : []),
       ...(alreadyInstalled
         ? [
@@ -180,7 +176,7 @@ export function buildLayerInstallPrompt(
             "1. 检查 FUSE 3 和 /dev/fuse 状态，在征得我同意后再执行 sudo 或安装系统包；拒绝即停。不要修改 /dev/fuse 或 fusermount3 的权限。",
           ]
         : [
-            `1. 检查 FUSE 3、git、Rust 1.85.1、Docker 和磁盘空间；按官方指南 ${UPSTREAM_GUIDE_URL}（标签 v2.0.0）在 \`${buildDir}\` 构建并封装 Linux bundle。`,
+            `1. 检查 FUSE 3、git、Rust 1.85.1、Docker 和磁盘空间；按官方指南 ${UPSTREAM_GUIDE_URL}（标签 ${LAYERFS_VERSION}）在 \`${buildDir}\` 构建并封装 Linux bundle。`,
             `2. 将 \`layerfs\` 和 \`layerfs-daemon\` 放入 \`${installDir}/bin/\`，将密封后的 Linux bundle 放入 \`${installDir}/bundle/linux-${linuxArch}/\`（包含 \`layerfs\`、\`layerfs-daemon\`、\`layerfs-sandbox-helper\`、\`bundle.json\`、\`sandbox-image.tar\`），运行 \`${installDir}/bin/layerfs --version\` 验证，再清理 \`${buildDir}\`。`,
             "3. 每次使用 sudo、安装系统包或拉取镜像前先征得我同意，拒绝即停；不要修改 /dev/fuse 或 fusermount3 的权限。",
           ]),
@@ -190,24 +186,24 @@ export function buildLayerInstallPrompt(
 
   if (isMac) {
     return [
-      `Install LayerFS v2.0.0 on this machine (${machineName}, ${systemLabel} ${arch}).`,
+      `Install LayerFS ${LAYERFS_VERSION} on this machine (${machineName}, ${systemLabel} ${arch}).`,
       "",
       "Use these fixed directories—do NOT ask me where to build or install:",
       `- Temporary build directory: \`${buildDir}\` (remove after installation)`,
       `- Permanent install directory: \`${installDir}\` (Yuki detects \`${installDir}/bin/layerfs\` automatically without changing PATH)`,
       "",
       "Steps:",
-      `1. Inspect git, cargo / Rust 1.85.1, and free disk space. If prerequisites are ready, follow ${UPSTREAM_GUIDE_URL} at tag v2.0.0 to build release \`layerfs-cli\` and \`layerfs-daemon\` directly without unnecessary questions.`,
+      `1. Inspect git, cargo / Rust 1.85.1, and free disk space. If prerequisites are ready, follow ${UPSTREAM_GUIDE_URL} at tag ${LAYERFS_VERSION} to build release \`layerfs-cli\` and \`layerfs-daemon\` directly without unnecessary questions.`,
       `2. Place \`layerfs\` and \`layerfs-daemon\` in \`${installDir}/bin/\` (executable), verify with \`${installDir}/bin/layerfs --version\`, and clean up \`${buildDir}\`.`,
       "3. Ask for approval only when sudo, installing missing system tools (such as Xcode CLT or rustup), or resolving a blocker is needed. Stop on refusal.",
       "4. After you finish replying, Yuki automatically detects the binary, runs mount verification, and enables LayerFS (or posts the exact error here if verification fails).",
     ].join("\n");
   }
 
-  const linuxArch = linuxArchName(arch);
+  const linuxArch = linuxBundleArch(arch);
   const fuseLines = fuseSummary(checks, "en");
   return [
-    `${alreadyInstalled ? "Configure FUSE for" : "Set up and install"} LayerFS v2.0.0 on this machine (${machineName}, ${systemLabel} ${arch}).`,
+    `${alreadyInstalled ? "Configure FUSE for" : "Set up and install"} LayerFS ${LAYERFS_VERSION} on this machine (${machineName}, ${systemLabel} ${arch}).`,
     ...(fuseLines.length ? ["", "Detected environment:", ...fuseLines] : []),
     ...(alreadyInstalled
       ? [
@@ -227,7 +223,7 @@ export function buildLayerInstallPrompt(
           "1. Inspect FUSE 3 and /dev/fuse. Ask for approval before any sudo command or system package install; stop on refusal. Never change /dev/fuse or fusermount3 permissions.",
         ]
       : [
-          `1. Inspect FUSE 3, git, Rust 1.85.1, Docker, and free disk space. Follow ${UPSTREAM_GUIDE_URL} at tag v2.0.0 to build and seal the Linux bundle in \`${buildDir}\`.`,
+          `1. Inspect FUSE 3, git, Rust 1.85.1, Docker, and free disk space. Follow ${UPSTREAM_GUIDE_URL} at tag ${LAYERFS_VERSION} to build and seal the Linux bundle in \`${buildDir}\`.`,
           `2. Place \`layerfs\` and \`layerfs-daemon\` in \`${installDir}/bin/\` and the sealed bundle in \`${installDir}/bundle/linux-${linuxArch}/\` (\`layerfs\`, \`layerfs-daemon\`, \`layerfs-sandbox-helper\`, \`bundle.json\`, \`sandbox-image.tar\`), verify with \`${installDir}/bin/layerfs --version\`, and clean up \`${buildDir}\`.`,
           "3. Ask for approval before each sudo command, system package install, or Docker image pull; stop on refusal. Never change /dev/fuse or fusermount3 permissions.",
         ]),

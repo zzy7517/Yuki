@@ -55,19 +55,10 @@ import {
 } from "./workspace-diff";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { openedFailure, workspaceProblem } from "./workspace-policy";
-import { baseName, countsOf } from "./workspace-tree";
+import { baseName, changeLetter, countsOf } from "./workspace-tree";
 
 const MAX_CONCURRENT_DIFFS = 4;
 const estimated = space[20];
-
-const marks = {
-  modified: "M",
-  added: "A",
-  renamed: "R",
-  deleted: "D",
-  untracked: "?",
-  conflicted: "U",
-} as const;
 
 function fileKeyOf(item: Pick<WorkspaceChangeView, "path" | "from">): string {
   return JSON.stringify([item.path, item.from]);
@@ -714,7 +705,7 @@ export function CenterChangesTabView(props: {
                 const key = () => fileKeyOf(item());
                 const selected = () => activeFileKey() === key();
                 const counts = () => countsOf(item());
-                const mark = () => marks[item().change];
+                const mark = () => changeLetter(item().change);
                 return (
                   <View
                     role="button"
@@ -839,7 +830,7 @@ export function CenterChangesTabView(props: {
                     const item = () => header().item;
                     const isClosed = () => collapsed().has(header().fileKey);
                     const counts = () => countsOf(item());
-                    const mark = () => marks[item().change];
+                    const mark = () => changeLetter(item().change);
                     const isDeleted = () => item().change === "deleted";
                     const stage = () =>
                       isCommitted()

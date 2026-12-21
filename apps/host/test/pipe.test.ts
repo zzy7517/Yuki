@@ -360,4 +360,21 @@ describe("state", () => {
       revisions: { error: expect.any(String) },
     });
   });
+
+  it("respects warnOnMissingState when a client subscribes to an unregistered target", () => {
+    const quietWarnings: string[] = [];
+    const quietWire = createWire({
+      warn: (message) => quietWarnings.push(message),
+      warnOnMissingState: false,
+    });
+    quietWire.subscribe(1, "optional.missing");
+    expect(quietWarnings).toEqual([]);
+
+    const loudWarnings: string[] = [];
+    const loudWire = createWire({
+      warn: (message) => loudWarnings.push(message),
+    });
+    loudWire.subscribe(1, "optional.missing");
+    expect(loudWarnings).toHaveLength(1);
+  });
 });

@@ -6,6 +6,8 @@ export {
   takeLayer,
 } from "./workspace";
 export {
+  LAYERFS_VERSION,
+  linuxBundleArch,
   managedLayerBin,
   managedLayerBuildDir,
   managedLayerDir,

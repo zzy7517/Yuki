@@ -325,11 +325,7 @@ function PlanGraph(props: {
                 cursor: "pointer",
               }}
             >
-              <Icon
-                name="plus"
-                size={isTablet(props.variant) ? icon.sm : icon.sm}
-                tone="mutedInk"
-              />
+              <Icon name="plus" size={icon.sm} tone="mutedInk" />
               <Label variant="caption" tone="mutedInk">
                 {uiText("addAStepAtTheEnd")}
               </Label>
@@ -449,7 +445,7 @@ function PlanCard(props: {
         top: props.top,
         width: size().cardWidth,
         height: size().cardHeight,
-        paddingVertical: isTablet(props.variant) ? space[8] : space[8],
+        paddingVertical: space[8],
         paddingHorizontal: size().padding,
         gap: isTablet(props.variant) ? space[2] : space[4],
         borderWidth: props.critical ? size().criticalBorder : 1,
@@ -460,10 +456,7 @@ function PlanCard(props: {
       }}
     >
       <View style={{ ...row, gap: space[4] }}>
-        <TaskGlyph
-          status={props.task.status}
-          size={isTablet(props.variant) ? icon.sm : icon.sm}
-        />
+        <TaskGlyph status={props.task.status} size={icon.sm} />
         <Label
           variant={size().titleVariant}
           weight={

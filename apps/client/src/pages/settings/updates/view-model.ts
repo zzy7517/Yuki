@@ -186,3 +186,30 @@ export function completionText(status: UpgradeStatusView): string {
     ? uiText("updateUpToDate")
     : uiText("updateUnconfirmed");
 }
+
+/** Shared Standing-to-copy helper used by Settings › Update and the Settings overview row. */
+export function standingWord(
+  standing: Standing,
+  view: UpgradeCheckView | undefined,
+  options: { compact?: boolean; say?: Say } = {},
+): string {
+  const say = options.say ?? uiText;
+  switch (standing) {
+    case "checking":
+      return options.compact ? "" : say("updateChecking");
+    case "never":
+      return options.compact ? "" : say("updateNeverChecked");
+    case "up-to-date":
+      return say("updateUpToDate");
+    case "behind": {
+      const behind = view?.behind ?? 0;
+      return behind === 1
+        ? say("updateBehindOne")
+        : say("updateBehindCount", { count: behind });
+    }
+    case "failed":
+      return say("updateCheckFailed");
+    case "blocked":
+      return options.compact ? say("updateCannotHere") : blockedWord(view, say);
+  }
+}

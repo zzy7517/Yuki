@@ -23,7 +23,6 @@ import { UpdateConfirm } from "./confirm";
 import {
   appVersion,
   blockText,
-  blockedWord,
   completionText,
   nativeUpdateNote,
   checkoutName,
@@ -31,6 +30,7 @@ import {
   shortCommit,
   shownCommits,
   standingOf,
+  standingWord,
   type Standing,
 } from "./view-model";
 
@@ -61,32 +61,6 @@ function Note(props: { text: string; mono?: boolean; testID?: string }) {
       </Label>
     </SettingCell>
   );
-}
-
-/** The word for how the checkout stands. */
-function standingWord(
-  standing: Standing,
-  view: UpgradeCheckView | undefined,
-): string {
-  switch (standing) {
-    case "checking":
-      return uiText("updateChecking");
-    case "never":
-      return uiText("updateNeverChecked");
-    case "up-to-date":
-      return uiText("updateUpToDate");
-    case "behind": {
-      const behind = view?.behind ?? 0;
-      return behind === 1
-        ? uiText("updateBehindOne")
-        : uiText("updateBehindCount", { count: behind });
-    }
-    case "failed":
-      return uiText("updateCheckFailed");
-    case "blocked":
-      // Said by the block itself: not from here, or only not for now.
-      return blockedWord(view, uiText);
-  }
 }
 
 /**

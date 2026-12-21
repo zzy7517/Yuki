@@ -7,6 +7,7 @@
  */
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import { isExecutingRunStatus, type TaskRunView } from "@yuki/client-contracts";
+import { PathRules } from "@yuki/places";
 import type { ProjectRecord } from "../projects";
 import type { SessionRecord } from "../sessions";
 import type { TaskBoard } from "./board";
@@ -76,13 +77,9 @@ function storageKindOf(runtime: string): StorageKind {
 
 function displayPathOf(path: string, home: string | null): string {
   if (home === null || home === "") return path;
-  const trimmed = home.replace(/[/\\]+$/, "");
-  if (trimmed === "") return path;
-  if (path === trimmed) return "~";
-  if (path.startsWith(`${trimmed}/`)) return `~${path.slice(trimmed.length)}`;
-  if (path.startsWith(`${trimmed}\\`))
-    return `~${path.slice(trimmed.length).replaceAll("\\", "/")}`;
-  return path;
+  const isWin = /^[a-zA-Z]:[/\\]|^\\\\/.test(home);
+  const shown = new PathRules(isWin ? "win32" : "posix", home).display(path);
+  return isWin && shown.startsWith("~\\") ? shown.replaceAll("\\", "/") : shown;
 }
 
 function formatRunSummary(

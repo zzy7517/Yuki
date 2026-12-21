@@ -29,6 +29,11 @@ interface StateSenderOptions {
   snapshot: (target: string) => StateSnapshot | undefined;
   /** Diagnostics: a push for a target nobody has. */
   warn?: (message: string) => void;
+  /**
+   * Whether subscribing to a target with no state emits a warning (default true).
+   * Hosts that intentionally let clients probe optional targets set this to false.
+   */
+  warnOnMissingState?: boolean;
 }
 
 /** One frame, and the socket it is for. The sender decides; the pipe delivers. */
@@ -118,7 +123,10 @@ export function createStateSender(options: StateSenderOptions): StateSender {
       held.set(target, baseline);
       const snapshot = options.snapshot(target);
       if (snapshot === undefined) {
-        options.warn?.(`[pipe] subscribe to a target with no state: ${target}`);
+        if (options.warnOnMissingState !== false)
+          options.warn?.(
+            `[pipe] subscribe to a target with no state: ${target}`,
+          );
         return [];
       }
       const addressed = frameFor(socketId, target, 1, snapshot, baseline);

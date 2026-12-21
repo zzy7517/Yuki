@@ -213,15 +213,7 @@ export async function taskBranchExists(
   cwd: string,
   branch: string,
 ): Promise<boolean> {
-  const ref = `refs/heads/${branch}`;
-  const result = await runner.ask(
-    ["show-ref", "--verify", "--quiet", ref],
-    cwd,
-    `could not read ${ref} (show-ref --verify --quiet)`,
-  );
-  if (result.ok) return true;
-  if (result.why === "refused" && result.exitCode === 1) return false;
-  throw failed(runner, result);
+  return refExists(runner, cwd, `refs/heads/${branch}`);
 }
 
 /** The failure of a question git did not answer as asked, in the sentence of its kind. */

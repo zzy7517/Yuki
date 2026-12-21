@@ -43,6 +43,8 @@ type FrameSink = (addressed: {
 export interface WireOptions {
   /** Diagnostics. */
   warn?: ((message: string) => void) | undefined;
+  /** Whether subscribing to a target with no registered state warns (default true). */
+  warnOnMissingState?: boolean | undefined;
   /** The wire budget, in bytes per second. A frame of N bytes buys `N / this` ms of quiet. */
   targetBytesPerSecond?: number | undefined;
   /** The floor between frames for a target. */
@@ -107,6 +109,9 @@ export function createWire(options: WireOptions = {}): Wire {
   const state = createStateSender({
     snapshot: (target) => registry.snapshot(target),
     warn,
+    ...(options.warnOnMissingState === undefined
+      ? {}
+      : { warnOnMissingState: options.warnOnMissingState }),
   });
   let sink: FrameSink | undefined;
   /** One ring per target: the events it sent, so a late subscriber can catch up. */

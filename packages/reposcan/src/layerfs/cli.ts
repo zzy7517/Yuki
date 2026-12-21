@@ -79,6 +79,16 @@ export async function layerRequirements(
   return layerIssue(await layerChecks(root));
 }
 
+/** Shipped LayerFS upstream release tag used by managed bundles and install prompts. */
+export const LAYERFS_VERSION = "v2.0.0";
+
+/** Map Node `process.arch` names (`x64` / `arm64`) to LayerFS Linux bundle architecture names. */
+export function linuxBundleArch(arch: string): string {
+  if (arch === "x64") return "x86_64";
+  if (arch === "arm64") return "aarch64";
+  return arch;
+}
+
 export async function completeLayerBinary(
   cli: string,
   existing = false,
@@ -87,7 +97,7 @@ export async function completeLayerBinary(
   const folder = dirname(await realpath(cli));
   if (process.platform === "darwin")
     return executable(join(folder, "layerfs-daemon"));
-  const arch = process.arch === "x64" ? "x86_64" : "aarch64";
+  const arch = linuxBundleArch(process.arch);
   const bundle = join(folder, "..", "bundle", "linux-" + arch);
   // Existing tasks retain the earlier lookup contract even if other bundle
   // components have disappeared. Only new installs and tasks require all files.

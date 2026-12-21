@@ -211,13 +211,6 @@ export async function startHost(options: HostOptions): Promise<Host> {
       body: JSON.stringify({ pid: process.pid }),
       signal: AbortSignal.timeout(5_000),
     }).catch(() => undefined);
-  // A client may follow a target this host does not have: it is answered that the target is
-  // missing, which is how it learns what not to draw. Not a fault, so not a line in the log.
-  const pipeWarn = (message: string): void => {
-    if (message.includes("subscribe to a target with no state")) return;
-    warn(message);
-  };
-
   // What it keeps. The directory is the user's alone: it holds the token too.
   const dataDir = resolve(options.dataDir);
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -258,7 +251,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
   // The machine, and what a client can reach it through.
   const machines = new Machines(store);
   const primary = machines.seed();
-  const wire = createWire({ warn: pipeWarn });
+  // A client may follow a target this host does not have: it is answered that the target is
+  // missing, which is how it learns what not to draw. Not a fault, so not a line in the log.
+  const wire = createWire({ warn, warnOnMissingState: false });
 
   // The product.
   const runtimes = offered({
@@ -546,7 +541,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
   let pipe: PipeServer;
   try {
     pipe = await servePipe(
-      { wire, mounted: () => [], warn: pipeWarn },
+      { wire, mounted: () => [], warn },
       {
         port: options.port ?? DEFAULT_PORT,
         hostname,

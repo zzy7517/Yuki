@@ -16,7 +16,7 @@ import { computed, effect, signal } from "nsh";
 import { agentsOnMachine } from "../../services/agent-machine";
 import { uiText, useText } from "../../i18n";
 import { useFeatures } from "../../services/features";
-import { standingOf } from "./updates/view-model";
+import { standingOf, standingWord } from "./updates/view-model";
 import { follow, useHost } from "../../services/host";
 import { createRuntimeListing } from "./runtimes/listing";
 import { type Given, inConflict } from "./skills/library";
@@ -94,24 +94,11 @@ export function updateSummary(
   status?: UpgradeStatusView | undefined,
 ): { text: string; tone?: "warning" | "red" } {
   const standing = standingOf(view, false, status);
-  switch (standing) {
-    case "behind":
-      return {
-        text:
-          view?.behind === 1
-            ? uiText("updateBehindOne")
-            : uiText("updateBehindCount", { count: view?.behind ?? 0 }),
-      };
-    case "up-to-date":
-      return { text: uiText("updateUpToDate") };
-    // A failure and a block are for the person to settle (§9), not only to look at.
-    case "failed":
-      return { text: uiText("updateCheckFailed"), tone: "red" };
-    case "blocked":
-      return { text: uiText("updateCannotHere"), tone: "red" };
-    default:
-      return { text: "" };
-  }
+  const text = standingWord(standing, view, { compact: true });
+  // A failure and a block are for the person to settle (§9), not only to look at.
+  if (standing === "failed" || standing === "blocked")
+    return { text, tone: "red" };
+  return { text };
 }
 
 export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {

@@ -24,6 +24,7 @@ const QUIET_ENV = {
   GIT_TERMINAL_PROMPT: "0",
   GIT_ASKPASS: "",
   SSH_ASKPASS: "",
+  SSH_ASKPASS_REQUIRE: "never",
   GCM_INTERACTIVE: "never",
   GIT_SSH_COMMAND: "ssh -o BatchMode=yes",
 };
