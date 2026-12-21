@@ -27,6 +27,7 @@ import type {
   TaskActor,
   TaskArchivedFilter,
   TaskBaseBranch,
+  TaskBaseSyncView,
   TaskDependencyView,
   TaskRefView,
   TaskUsageBrief,
@@ -1026,8 +1027,9 @@ export class TaskBoard {
     directoryId: string,
     path: string,
     branch: string,
+    baseSync?: TaskBaseSyncView,
   ): void {
-    this.#deps.tasks.setWorktree(id, directoryId, path, branch);
+    this.#deps.tasks.setWorktree(id, directoryId, path, branch, baseSync);
     this.#commit(id, "changed", () => undefined);
   }
 
@@ -1568,6 +1570,7 @@ export class TaskBoard {
         ? baseBranch
         : this.baseFor(task, at).base;
     const executionConversationId = this.#deps.chats.id(task.id);
+    const first = workspaces[0];
     return {
       ...viewOf(task, graph),
       ...(executionConversationId ? { executionConversationId } : {}),
@@ -1580,6 +1583,11 @@ export class TaskBoard {
       workspace: {
         mode: workspaceMode,
         base: baseBranch ?? this.baseFor(task).base,
+        ...(first?.baseRef !== undefined ? { baseRef: first.baseRef } : {}),
+        ...(first?.baseCommit !== undefined
+          ? { baseCommit: first.baseCommit }
+          : {}),
+        ...(first?.baseSync !== undefined ? { baseSync: first.baseSync } : {}),
         path: worktreePath,
         branch: worktreeBranch,
       },
@@ -1592,6 +1600,11 @@ export class TaskBoard {
               directoryId: one.directoryId,
               mode: workspaceMode,
               base: baseIn(one.directoryId),
+              ...(one.baseRef !== undefined ? { baseRef: one.baseRef } : {}),
+              ...(one.baseCommit !== undefined
+                ? { baseCommit: one.baseCommit }
+                : {}),
+              ...(one.baseSync !== undefined ? { baseSync: one.baseSync } : {}),
               path: one.path,
               branch: one.branch,
             })),

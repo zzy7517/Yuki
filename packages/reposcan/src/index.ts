@@ -47,6 +47,8 @@ export {
   listWorktrees,
   prepareWorktree,
   type Worktree,
+  type WorktreeBaseSync,
+  type WorktreeBaseSyncStatus,
   type WorktreeInput,
   WorktreeFailure,
 } from "./worktree";

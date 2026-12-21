@@ -1055,11 +1055,25 @@ esac
         number: 3,
       });
       const path = join(lab.home, ".yuki-remote", "worktrees", "task-3");
+      const head = execFileSync(
+        "git",
+        ["-C", join(lab.home, "repo"), "rev-parse", "HEAD"],
+        {
+          encoding: "utf8",
+        },
+      ).trim();
       expect(made).toEqual({
         path,
         cwd: path,
         branch: "yuki/task-3",
         created: true,
+        baseSync: {
+          status: "no_upstream",
+          baseRef: "main",
+          localBranch: "main",
+          startCommit: head,
+          note: "Local branch main has no upstream tracking branch; started from local commit.",
+        },
       });
       expect(existsSync(join(path, "README.md"))).toBe(true);
       expect(

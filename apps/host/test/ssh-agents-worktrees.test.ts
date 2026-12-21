@@ -4,12 +4,22 @@
  * Vitest execution.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
-import type { ProjectResults, TaskResults } from "@yuki/client-contracts";
+import type {
+  ProjectResults,
+  TaskResults,
+  TaskWorkspaceResults,
+} from "@yuki/client-contracts";
 import { describe, expect, it } from "vitest";
 import { reads } from "./sentence";
-import { farAgent, runIs } from "./ssh-agents-helpers";
+import { farAgent, runIs, textOf } from "./ssh-agents-helpers";
 import { repository, usual, yard } from "./sshyard";
 import { until } from "./world";
 
@@ -318,6 +328,171 @@ describe("SSH agent worktrees", { timeout: 180_000 }, () => {
         30_000,
       );
       expect(pathOf()).toBeNull();
+    } finally {
+      await close();
+    }
+  });
+
+  it("auto-fetches and fast-forwards the tracked base branch on an SSH host so the first turn reads the latest file, aligns start records and diff comparison, skips re-fetch on rerun, and surfaces diverged failures cleanly", async () => {
+    const WHO = [
+      "-c",
+      "user.name=Tests",
+      "-c",
+      "user.email=tests@example.invalid",
+    ];
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync("git", ["-C", cwd, ...WHO, ...args], {
+        encoding: "utf8",
+      }).trim();
+    const lab = await yard({ runs: true }, (home) => {
+      const bare = join(home, "upstream.git");
+      const repo = join(home, "repo");
+      const peer = join(home, "peer");
+      execFileSync("git", ["init", "--bare", "--quiet", "-b", "develop", bare]);
+      execFileSync("git", ["init", "--quiet", "-b", "develop", repo]);
+      writeFileSync(join(repo, "app.txt"), "local-v1\n");
+      writeFileSync(
+        join(repo, ".yuki-script-cli.json"),
+        JSON.stringify({ MODEL: "local-v1", TICK_MS: 80, COUNT: 2 }),
+      );
+      git(repo, "add", ".");
+      git(repo, "commit", "--quiet", "-m", "Initial");
+      git(repo, "remote", "add", "upstream", bare);
+      git(repo, "push", "--quiet", "-u", "upstream", "develop");
+      execFileSync("git", [
+        "clone",
+        "--quiet",
+        "--branch",
+        "develop",
+        bare,
+        peer,
+      ]);
+      // Advance remote ahead of the SSH host's local checkout.
+      writeFileSync(join(peer, "app.txt"), "remote-v2\n");
+      writeFileSync(
+        join(peer, ".yuki-script-cli.json"),
+        JSON.stringify({ MODEL: "remote-v2", TICK_MS: 80, COUNT: 5 }),
+      );
+      git(peer, "add", ".");
+      git(peer, "commit", "--quiet", "-m", "Remote v2");
+      git(peer, "push", "--quiet", "origin", "develop");
+      // Leave dirty and untracked files in the SSH host's project checkout.
+      writeFileSync(join(repo, "app.txt"), "dirty-on-ssh\n");
+      writeFileSync(join(repo, "untracked.txt"), "keep-me\n");
+    });
+    const { world, addProject, close } = lab;
+    try {
+      const repo = join(lab.home, "repo");
+      const peer = join(lab.home, "peer");
+      const localSha = git(repo, "rev-parse", "HEAD");
+      const remoteSha = git(peer, "rev-parse", "HEAD");
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const { project } = await addProject(host.machineId, "~/repo");
+      const far = await farAgent(world, host.machineId);
+
+      // 1. New task on SSH host: auto-fetches upstream/develop and starts at remoteSha.
+      const created = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            { title: "SSH sync", description: "Greet.", assignee: far.id },
+          ],
+        },
+      );
+      const task = created.tasks[0]!;
+      const run = await runIs(world, task.id, "completed");
+      expect(run).toMatchObject({ error: null, reported: 1 });
+      const worktree = join(lab.home, ".yuki-remote", "worktrees", "task-1");
+
+      // The remote Worker's first turn actually read `.yuki-script-cli.json` (COUNT=5) from the fast-forwarded worktree!
+      world.client.wire.subscribe(`sessions.${run.session_id!}`);
+      await until(
+        () => textOf(world, run.session_id!).includes("piece 5/5"),
+        "remote first-turn transcript reflecting remote-v2 file",
+      );
+      expect(readFileSync(join(worktree, "app.txt"), "utf8")).toBe(
+        "remote-v2\n",
+      );
+      expect(git(worktree, "rev-parse", "HEAD")).toBe(remoteSha);
+
+      // Start-point record and diff comparison over SSH align on upstream/develop.
+      const detail = world.host.product.tasks.board.detail(task.id)!;
+      expect(detail.workspace).toMatchObject({
+        baseRef: "upstream/develop",
+        baseCommit: remoteSha,
+        baseSync: {
+          status: "fast_forwarded",
+          localBranch: "develop",
+          upstream: "upstream/develop",
+          startCommit: remoteSha,
+          previousCommit: localSha,
+        },
+      });
+      const compared = await world.call<TaskWorkspaceResults["status"]>(
+        "taskWorkspace",
+        "status",
+        { taskId: task.id },
+      );
+      expect(compared.comparison).toMatchObject({
+        target: "upstream/develop",
+        targetOid: remoteSha,
+        state: "merged",
+        committed: { changes: [] },
+      });
+
+      // Original SSH repo checkout, dirty files, and tracking config are untouched.
+      expect(git(repo, "rev-parse", "HEAD")).toBe(localSha);
+      expect(readFileSync(join(repo, "app.txt"), "utf8")).toBe(
+        "dirty-on-ssh\n",
+      );
+      expect(readFileSync(join(repo, "untracked.txt"), "utf8")).toBe(
+        "keep-me\n",
+      );
+      expect(git(repo, "config", "--get", "branch.develop.remote")).toBe(
+        "upstream",
+      );
+
+      // 2. Rerun existing worktree on SSH does NOT re-fetch even if remote URL breaks.
+      git(repo, "remote", "set-url", "upstream", join(lab.home, "broken.git"));
+      await world.call("tasks", "rerun", { taskId: task.id });
+      const rerun = await runIs(world, task.id, "completed");
+      expect(rerun.error).toBeNull();
+      expect(git(worktree, "rev-parse", "HEAD")).toBe(remoteSha);
+
+      // 3. Diverged branch on SSH fails clearly with a readable sentence and details in SSH host Details.
+      git(
+        repo,
+        "remote",
+        "set-url",
+        "upstream",
+        join(lab.home, "upstream.git"),
+      );
+      writeFileSync(join(repo, "local-diverge.txt"), "local\n");
+      git(repo, "add", "local-diverge.txt");
+      git(repo, "commit", "--quiet", "-m", "Local diverge");
+      const diverged = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            { title: "SSH diverged", description: "Greet.", assignee: far.id },
+          ],
+        },
+      );
+      const failed = await runIs(world, diverged.tasks[0]!.id, "failed");
+      expect(failed.error).toBe(
+        "Cannot fast-forward develop from upstream/develop because local and remote commits diverged. Reconcile the branch or pick an explicit base, then retry.",
+      );
+      expect(reads(failed.error!)).toBe(true);
+      expect((await lab.details(host.id)).log).toContain("have diverged");
+      expect(
+        existsSync(join(lab.home, ".yuki-remote", "worktrees", "task-2")),
+      ).toBe(false);
     } finally {
       await close();
     }

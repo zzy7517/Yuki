@@ -44,6 +44,11 @@ interface TaskWithWorkspaces {
   workspaces: readonly {
     directoryId: string;
     path: string | null;
+    baseRef?: string | null;
+    baseCommit?: string | null;
+    baseSync?: {
+      upstream?: string | undefined;
+    } | null;
   }[];
 }
 
@@ -399,7 +404,9 @@ export class TaskWorkspace {
         !same(holder, id)
       )
         throw unavailable();
-      if (id === first) base = task.baseBranch ?? null;
+      if (bound?.baseSync?.upstream) base = bound.baseSync.upstream;
+      else if (bound?.baseRef) base = bound.baseRef;
+      else if (id === first) base = task.baseBranch ?? null;
       project = holder;
       directory = found;
       const agent = executorOf(task);

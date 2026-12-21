@@ -37,7 +37,9 @@
 
 [执行器](../../apps/host/src/tasks/runner.ts)逐个准备目录。中途停止时，保留正在准备的目录完成后的记录，下次运行可以复用，不再开始后续目录。本机与 SSH 重跑时，即使路径没变，也会按工作树返回的分支更新任务详情和依赖任务的起点。[任务记录](../../apps/host/src/tasks/store.ts)按目录记住分支是否变过。[清理](../../apps/host/src/tasks/cleanup.ts)只允许删除符合任务命名规则、没有记录到分支变更且清理前核对一致的分支。旧记录从升级时的分支开始跟踪。
 
-[准备工作树](../../packages/reposcan/src/worktree.ts)时，只有 Git 确认任务分支不存在才允许回退到项目当前提交。分支查询超时或失败会停止创建。[清理](../../packages/reposcan/src/cleanup.ts)时，起点无法确认就保留分支。普通 Git worktree 删除分支前，若提交不在基线历史中，还需要证明模拟合并不改变基线树，或在分叉后的基线历史中找到完全相同的文件树。历史比较最多检查最近 256 个提交，更早合入后又改过的分支可能保留。
+[准备工作树](../../packages/reposcan/src/worktree.ts)时，只有 Git 确认任务分支不存在才允许回退到项目当前提交。分支查询超时或失败会停止创建。首次新建任务 worktree（不涉及复用已有工作树、续跑、重开已有任务分支或 `local` 模式）时，本机与 SSH 远端共用 [`prepareWorktree`](../../packages/reposcan/src/worktree.ts) 在 Worker 开工前按实际选定的基准分支及其跟踪关系非交互式 `git fetch` 对应上游分支到 `refs/remotes/...`（不写死 `origin/main`，不改项目原检出、工作区脏文件、本地分支指针或分支跟踪设置），并按 `pull --ff-only` 等效规则解析任务起点：远端领先时直接从快进后的远端提交创建任务分支（`--no-track`），已最新或本地领先时保留本地提交，无上游或分离 HEAD 时保留本地起点并记录明确说明；显式指定的提交、标签或 `#任务` 依赖作为固定基线不拉取。遇到分叉、超时或鉴权失败时中止创建并给出可读可恢复的提示（不生成合并提交、rebase、强制重置或冒充同步成功），Git 原始输出写入主机日志或 SSH 主机详情。创建后的起点引用、提交哈希与同步结果保存在[任务记录](../../apps/host/src/tasks/store.ts)的 `task_workspace` 与 `run_started` 事件中，供[工作区差异比较](../../apps/host/src/tasks/task-workspace.ts)与[清理](../../apps/host/src/tasks/cleanup.ts)按同一基准对齐。
+
+[清理](../../packages/reposcan/src/cleanup.ts)时，起点无法确认就保留分支。普通 Git worktree 删除分支前，若提交不在基线历史中，还需要证明模拟合并不改变基线树，或在分叉后的基线历史中找到完全相同的文件树。历史比较最多检查最近 256 个提交，更早合入后又改过的分支可能保留。
 
 本机和 SSH 主机用同一套规则检查 Git 忽略的文件。清理时会跳过可重新生成的目录，包括 Umi 的 `.umi-production/` 和 Husky 的 `.husky/_/`。这些目录里的忽略文件会随工作树删除。`.husky/pre-commit` 等自定义钩子和其他位置的 `_/` 仍按原规则检查。已暂存、未暂存或未跟踪的改动都会阻止自动清理。
 
@@ -61,7 +63,7 @@
 - 选择引擎见 [layerfs/cli.ts](../../packages/reposcan/src/layerfs/cli.ts)。新任务在普通用户的 Linux 执行机上检查本地任务盘（ext4、XFS、Btrfs），并查找 [LayerFS 2.0](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/install/README.md)、配套 daemon 和 Linux bundle、setuid fusermount3 及可读写的 /dev/fuse。缺少条件时沿用 Git。macOS 默认沿用 Git。执行机可用环境变量 `YUKI_LAYERFS_BIN` 指向实验 CLI 的绝对路径，空值禁用 CLI，连已有 LayerFS 任务也无法打开。已有 LayerFS 记录必须用原引擎恢复，无法打开时保留现场，禁止改用空检出。
 - [按机器安装和停用](../layerfs-install.md)由 [manageLayer](../../packages/reposcan/src/layerfs/install.ts) 处理。主机或远端程序在自己的任务盘上试挂载和保存，成功才写入 `worktrees/.layerfs/settings.json`。设置页的停用只改变后续新建，已有任务仍可用原引擎保存、重开和清理。macOS 可以在验证后启用。安装包不随 Git 仓库传播。已有完整程序或管理员禁用时不读取安装包。主机按执行机平台选择[管理员或随版本固定的包](../layerfs-release.md)，安装前复检，已启用时直接返回。
 - [prepareLayer](../../packages/reposcan/src/layerfs/workspace.ts) 在执行机的 `worktrees/.layerfs/` 保管任务记录和私有 Store。按目录、Git 提交、origin 和远端跟踪引用选择基础快照。从本地 Git 对象检出跟踪文件，仅复用已完成的锁文件依赖缓存。冷安装仍在任务目录中进行。主目录的脏文件、忽略文件和 Git 配置不会整目录导入。含凭据的 HTTPS origin 会被拒绝。
-- 从基础快照 fork 并挂载后创建独立 Git 分支。每个目录有自己的 HEAD、index、refs 和对象库。面板在该目录执行 Git。依赖任务可从同目录上游任务已提交的本地分支开始，已卸载时从快照导出读取。项目仓库不会自动收到 Worker 的提交，向远端交付仍需获授权的 push 和 PR。新任务默认跟随项目检出 HEAD，合并远端 PR 不会自动更新本地 HEAD。
+- 从基础快照 fork 并挂载后创建独立 Git 分支。每个目录有自己的 HEAD、index、refs 和对象库。面板在该目录执行 Git。依赖任务可从同目录上游任务已提交的本地分支开始，已卸载时从快照导出读取。项目仓库不会自动收到 Worker 的提交，向远端交付仍需获授权的 push 和 PR。首次新建任务时与普通 Git worktree 共用基准分支上游快进解析（仍不修改项目本地 HEAD）。
 - 运行中每分钟、结束时、面板提交后和正常卸载前尝试保存文件系统快照。**保存范围含任务中新写入的忽略文件**，勿把凭据写入任务目录。工作区保存和 Git 提交彼此独立。守护进程崩溃时只能恢复最近成功保存的内容。主机离线期间不会调度远端定时保存。
 - [清理](../../packages/reposcan/src/cleanup.ts)先按原规则检查。保存失败或挂载忙时停止，不强制卸载。正常清理卸载目录，保留快照供重开。请求删除分支时还需确认项目仓库已包含该提交且任务没有其他本地分支、标签或 stash。无法证明合入就保留。卸载目录不代表 Store 物理空间已释放，不应手动递归删除挂载目录。
 
@@ -76,7 +78,7 @@
 
 ## 现有验证命令
 
-- `pnpm test` 里的 `apps/host/test/task-runs.test.ts`、`tasks.test.ts`、`worktree.test.ts`、`cleanup.test.ts`、`cleanup-run.test.ts`、`workspaces.test.ts`。
+- `pnpm test` 里的 `apps/host/test/task-runs.test.ts`、`tasks.test.ts`、`worktree.test.ts`、`worktree-sync.test.ts`、`ssh-agents-worktrees.test.ts`、`cleanup.test.ts`、`cleanup-run.test.ts`、`workspaces.test.ts`。
 - 规则本身：`packages/reposcan/test/worktree.test.ts`、`packages/reposcan/test/cleanup.test.ts`。
 - LayerFS 离线验证用临时目录、真实 Git 和模拟 v2 CLI。运行 `pnpm exec vitest run packages/reposcan/test/layerfs.test.ts apps/host/test/task-runs.test.ts apps/remote/test/daemon.test.ts`。这组测试没有调用内核挂载。
 - 真挂载验收需在已准备好的 Linux 上单独运行 `YUKI_TEST_LAYERFS_NATIVE=1 pnpm exec vitest run packages/reposcan/test/layerfs.test.ts -t "native LayerFS"`。它在临时目录创建合成仓库，并行挂载两个任务，分别暂存、提交、卸载和重开。指定的临时盘也要满足 Store 要求。结束后会打印并保留测试目录，确认挂载解除且 daemon 退出后再清理。断连挂载若仍报 I/O 错误则停止，保留记录供人工检查。

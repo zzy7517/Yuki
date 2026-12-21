@@ -333,6 +333,24 @@ interface TaskArtifactRef {
   version: number;
 }
 
+export type TaskBaseSyncStatus =
+  | "fast_forwarded"
+  | "up_to_date"
+  | "local_ahead"
+  | "no_upstream"
+  | "fixed";
+
+/** How a newly created worktree's starting commit was resolved and synced with its upstream. */
+export interface TaskBaseSyncView {
+  status: TaskBaseSyncStatus;
+  baseRef: string | null;
+  localBranch?: string | undefined;
+  upstream?: string | undefined;
+  startCommit: string;
+  previousCommit?: string | undefined;
+  note: string;
+}
+
 /**
  * Where a task's runs work: the project's directory, or a git worktree of it. A run whose agent is
  * pinned to another machine than the project's has neither there and works in that machine's home
@@ -342,6 +360,12 @@ export interface TaskWorkspace {
   mode: TaskWorkspaceMode;
   /** Where the worktree starts: a branch or commit the proposer named; null is the project checkout's HEAD. */
   base: TaskBaseBranch;
+  /** The resolved base ref recorded when the worktree was created (e.g. `upstream/develop`). */
+  baseRef?: string | null;
+  /** The exact commit SHA the worktree HEAD started from when created. */
+  baseCommit?: string | null;
+  /** How the starting commit was synced or kept when the worktree was first created. */
+  baseSync?: TaskBaseSyncView | null;
   /** The worktree's directory, once a run has made it; kept after the run. */
   path: string | null;
   /**

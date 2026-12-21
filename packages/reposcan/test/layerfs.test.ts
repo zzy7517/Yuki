@@ -272,7 +272,11 @@ it.skipIf(process.platform === "win32")(
     vi.stubEnv("YUKI_LAYERFS_BIN", "");
     const original = await make(7);
     vi.stubEnv("YUKI_LAYERFS_BIN", join(dir, "layerfs"));
-    expect(await make(7)).toEqual({ ...original, created: false });
+    expect(await make(7)).toEqual({
+      ...original,
+      created: false,
+      baseSync: undefined,
+    });
     git(
       project(),
       "remote",

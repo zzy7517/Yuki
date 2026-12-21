@@ -207,17 +207,28 @@ describe("a task's worktree", () => {
       projectId: "p1",
       number: 7,
     });
+    const head = execFileSync("git", ["-C", project, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    const noUpstream = {
+      status: "no_upstream" as const,
+      baseRef: "main",
+      localBranch: "main",
+      startCommit: head,
+      note: "Local branch main has no upstream tracking branch; started from local commit.",
+    };
     expect(made).toEqual({
       path: join(dir, "worktrees", "task-7"),
       cwd: join(dir, "worktrees", "task-7"),
       branch: "yuki/task-7",
       created: true,
+      baseSync: noUpstream,
     });
     expect(readFileSync(join(made.path, "README.md"), "utf8")).toBe("Repo\n");
     // Still there: used as it is, on whatever branch it was made on.
     expect(
       await prepareWorktree(runner, { ...input, projectId: "p1", number: 7 }),
-    ).toEqual({ ...made, created: false });
+    ).toEqual({ ...made, created: false, baseSync: undefined });
     expect(await listWorktrees(runner, project)).toEqual([project, made.path]);
     // The same number of another project: the first name is taken, so the next, with its mark.
     expect(
@@ -232,6 +243,7 @@ describe("a task's worktree", () => {
       cwd: join(dir, "worktrees", `task-7-${projectMark("p2")}`),
       branch: `yuki/task-7-${projectMark("p2")}`,
       created: true,
+      baseSync: noUpstream,
     });
     // A project that is a directory of the repository: the worktree has the same one.
     mkdirSync(join(project, "sub"));
@@ -427,12 +439,22 @@ describe("a task's worktree", () => {
       number: 3,
       base: "yuki/task-2",
     });
+    const head = execFileSync("git", ["-C", project, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
     expect(made).toEqual({
       path: join(dir, "worktrees", "task-3"),
       cwd: join(dir, "worktrees", "task-3"),
       branch: "yuki/task-3",
       created: true,
       baseGone: true,
+      baseSync: {
+        status: "no_upstream",
+        baseRef: "main",
+        localBranch: "main",
+        startCommit: head,
+        note: "Local branch main has no upstream tracking branch; started from local commit.",
+      },
     });
     // At the checkout's HEAD, which is the later commit.
     expect(existsSync(join(made.path, "later.txt"))).toBe(true);
@@ -440,11 +462,7 @@ describe("a task's worktree", () => {
       execFileSync("git", ["-C", made.path, "rev-parse", "HEAD"], {
         encoding: "utf8",
       }).trim(),
-    ).toBe(
-      execFileSync("git", ["-C", project, "rev-parse", "HEAD"], {
-        encoding: "utf8",
-      }).trim(),
-    );
+    ).toBe(head);
     // A base that names no task and is not there is refused, naming it, as it always was.
     expect(
       await sentenceOf(
@@ -467,7 +485,7 @@ describe("a task's worktree", () => {
         base: "yuki/task-2",
         known: "yuki/task-3",
       }),
-    ).toEqual({ ...made, baseGone: undefined });
+    ).toEqual({ ...made, baseGone: undefined, baseSync: undefined });
   });
 
   it("is said by the host as the remote program says it, and read the same way", async () => {
@@ -572,5 +590,392 @@ describe("a task's worktree", () => {
     expect(parseWorktreeDir("task-7-p2")).toEqual({ number: 7 });
     expect(parseWorktreeDir("task-12-0a1b2c3d")).toEqual({ number: 12 });
     expect(parseWorktreeDir("not-a-task")).toBeUndefined();
+  });
+});
+
+describe("base branch upstream sync on first-time worktree creation", () => {
+  const gitOut = (cwd: string, ...args: string[]): string =>
+    execFileSync("git", ["-C", cwd, ...WHO, ...args], {
+      encoding: "utf8",
+    }).trim();
+
+  function commitFile(
+    cwd: string,
+    file: string,
+    content: string,
+    message: string,
+  ): string {
+    writeFileSync(join(cwd, file), content);
+    gitOut(cwd, "add", file);
+    gitOut(cwd, "commit", "--quiet", "-m", message);
+    return gitOut(cwd, "rev-parse", "HEAD");
+  }
+
+  /** Create a bare remote, a local checkout tracking a custom remote/branch, and a peer clone to push remote updates. */
+  function trackedPair(branch = "develop", remoteName = "upstream") {
+    const dir = scratch();
+    const bare = join(dir, "remote.git");
+    const project = join(dir, "project");
+    const peer = join(dir, "peer");
+    const root = join(dir, "worktrees");
+    execFileSync("git", ["init", "--bare", "--quiet", "-b", branch, bare]);
+    execFileSync("git", ["init", "--quiet", "-b", branch, project]);
+    const initial = commitFile(project, "app.txt", "v1\n", "Initial");
+    gitOut(project, "remote", "add", remoteName, bare);
+    gitOut(project, "push", "--quiet", "-u", remoteName, branch);
+    execFileSync("git", ["clone", "--quiet", "--branch", branch, bare, peer]);
+    return { dir, bare, project, peer, root, initial };
+  }
+
+  it("fast-forwards the worktree start on a non-main branch and custom remote without touching the project checkout, dirty files, or tracking config", async () => {
+    const { project, peer, root, initial } = trackedPair("develop", "upstream");
+    // Advance remote via peer clone.
+    const remoteTip = commitFile(
+      peer,
+      "app.txt",
+      "v2-from-remote\n",
+      "Remote v2",
+    );
+    gitOut(peer, "push", "--quiet", "origin", "develop");
+    // Leave dirty tracked, staged, and untracked changes in the user's checkout.
+    writeFileSync(join(project, "app.txt"), "local-dirty\n");
+    writeFileSync(join(project, "staged.txt"), "staged\n");
+    gitOut(project, "add", "staged.txt");
+    writeFileSync(join(project, "untracked.txt"), "untracked\n");
+
+    const made = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 1,
+      root,
+    });
+    expect(made.created).toBe(true);
+    expect(made.branch).toBe("yuki/task-1");
+    expect(made.baseSync).toEqual({
+      status: "fast_forwarded",
+      baseRef: "upstream/develop",
+      localBranch: "develop",
+      upstream: "upstream/develop",
+      startCommit: remoteTip,
+      previousCommit: initial,
+      note: "Fast-forwarded worktree start from develop to upstream/develop.",
+    });
+    // New worktree starts at remote tip and reads the latest file.
+    expect(gitOut(made.path, "rev-parse", "HEAD")).toBe(remoteTip);
+    expect(readFileSync(join(made.path, "app.txt"), "utf8")).toBe(
+      "v2-from-remote\n",
+    );
+    // Remote-tracking ref is updated for diff comparisons.
+    expect(gitOut(project, "rev-parse", "refs/remotes/upstream/develop")).toBe(
+      remoteTip,
+    );
+    // Original checkout HEAD, dirty files, and tracking config are untouched.
+    expect(gitOut(project, "symbolic-ref", "--short", "HEAD")).toBe("develop");
+    expect(gitOut(project, "rev-parse", "HEAD")).toBe(initial);
+    expect(readFileSync(join(project, "app.txt"), "utf8")).toBe(
+      "local-dirty\n",
+    );
+    expect(readFileSync(join(project, "staged.txt"), "utf8")).toBe("staged\n");
+    expect(readFileSync(join(project, "untracked.txt"), "utf8")).toBe(
+      "untracked\n",
+    );
+    expect(gitOut(project, "config", "--get", "branch.develop.remote")).toBe(
+      "upstream",
+    );
+    expect(gitOut(project, "config", "--get", "branch.develop.merge")).toBe(
+      "refs/heads/develop",
+    );
+    // Task branch has no upstream tracking configured.
+    expect(() =>
+      gitOut(made.path, "config", "--get", "branch.yuki/task-1.remote"),
+    ).toThrow();
+  });
+
+  it("handles up-to-date, local-ahead, detached HEAD, and no-upstream branches without losing local commits", async () => {
+    const { project, root, initial } = trackedPair("release/v2", "corp");
+    // 1. Already up to date.
+    const upToDate = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 1,
+      root,
+    });
+    expect(upToDate.baseSync).toEqual({
+      status: "up_to_date",
+      baseRef: "corp/release/v2",
+      localBranch: "release/v2",
+      upstream: "corp/release/v2",
+      startCommit: initial,
+      note: "Base branch release/v2 is already up to date with corp/release/v2.",
+    });
+    expect(gitOut(upToDate.path, "rev-parse", "HEAD")).toBe(initial);
+
+    // 2. Local ahead: keeps local commit without resetting or merging.
+    const localAheadTip = commitFile(
+      project,
+      "local-only.txt",
+      "ahead\n",
+      "Local ahead",
+    );
+    const ahead = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 2,
+      root,
+    });
+    expect(ahead.baseSync).toEqual({
+      status: "local_ahead",
+      baseRef: "release/v2",
+      localBranch: "release/v2",
+      upstream: "corp/release/v2",
+      startCommit: localAheadTip,
+      note: "Local branch release/v2 is ahead of corp/release/v2; kept local commit.",
+    });
+    expect(gitOut(ahead.path, "rev-parse", "HEAD")).toBe(localAheadTip);
+    expect(readFileSync(join(ahead.path, "local-only.txt"), "utf8")).toBe(
+      "ahead\n",
+    );
+    expect(gitOut(project, "rev-parse", "HEAD")).toBe(localAheadTip);
+
+    // 3. Detached HEAD: keeps local start point with explicit no-upstream explanation.
+    gitOut(project, "checkout", "--quiet", "--detach", initial);
+    const detached = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 3,
+      root,
+    });
+    expect(detached.baseSync).toEqual({
+      status: "no_upstream",
+      baseRef: null,
+      startCommit: initial,
+      note: "Project checkout is on a detached HEAD with no upstream; started from local commit.",
+    });
+    expect(gitOut(detached.path, "rev-parse", "HEAD")).toBe(initial);
+  });
+
+  it("refuses diverged local and remote branches with a clear recoverable failure and creates nothing", async () => {
+    const { project, peer, root } = trackedPair("develop", "upstream");
+    const localTip = commitFile(project, "local.txt", "local\n", "Local work");
+    const remoteTip = commitFile(peer, "remote.txt", "remote\n", "Remote work");
+    gitOut(peer, "push", "--quiet", "origin", "develop");
+
+    const failed = await failureOf(
+      prepareWorktree(runnerOf("host"), {
+        projectPath: project,
+        projectId: "p1",
+        number: 1,
+        root,
+      }),
+    );
+    expect(failed.message).toBe(
+      "Cannot fast-forward develop from upstream/develop because local and remote commits diverged. Reconcile the branch or pick an explicit base, then retry.",
+    );
+    expect(failed.said).toContain(localTip);
+    expect(failed.said).toContain(remoteTip);
+    // No worktree, no task branch, no merge commit, local HEAD untouched.
+    expect(existsSync(join(root, "task-1"))).toBe(false);
+    expect(worktreesOf(project)).toEqual([project]);
+    expect(gitOut(project, "branch", "--list", "yuki/task-1")).toBe("");
+    expect(gitOut(project, "rev-parse", "HEAD")).toBe(localTip);
+  });
+
+  it("preserves fixed baselines (commit, tag, #task branch) and skips fetching on reuse or known branch", async () => {
+    const { project, peer, root, initial } = trackedPair("develop", "upstream");
+    gitOut(project, "tag", "v1.0", initial);
+    const remoteTip = commitFile(peer, "app.txt", "v2\n", "Remote v2");
+    gitOut(peer, "push", "--quiet", "origin", "develop");
+    // Create a prior task branch at initial.
+    gitOut(project, "branch", "yuki/task-1", initial);
+    // Point remote at an unreachable path: any unexpected fetch would fail.
+    gitOut(
+      project,
+      "remote",
+      "set-url",
+      "upstream",
+      join(root, "unreachable.git"),
+    );
+
+    // 1. Explicit commit SHA.
+    const bySha = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 2,
+      root,
+      base: initial.slice(0, 12),
+    });
+    expect(bySha.baseSync?.status).toBe("fixed");
+    expect(gitOut(bySha.path, "rev-parse", "HEAD")).toBe(initial);
+
+    // 2. Explicit tag (short and full ref).
+    const byTag = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 3,
+      root,
+      base: "v1.0",
+    });
+    expect(byTag.baseSync?.status).toBe("fixed");
+    expect(gitOut(byTag.path, "rev-parse", "HEAD")).toBe(initial);
+
+    const byFullTag = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 4,
+      root,
+      base: "refs/tags/v1.0",
+    });
+    expect(byFullTag.baseSync?.status).toBe("fixed");
+    expect(gitOut(byFullTag.path, "rev-parse", "HEAD")).toBe(initial);
+
+    // 3. Explicit #task dependency branch.
+    const byTask = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 5,
+      root,
+      base: "yuki/task-1",
+    });
+    expect(byTask.baseSync?.status).toBe("fixed");
+    expect(gitOut(byTask.path, "rev-parse", "HEAD")).toBe(initial);
+
+    // 4. Reusing existing checkout does not fetch.
+    const reused = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 2,
+      root,
+    });
+    expect(reused.created).toBe(false);
+    expect(reused.baseSync).toBeUndefined();
+
+    // 5. Recreating a removed worktree on a known task branch does not fetch.
+    expect(
+      await removeWorktree(runnerOf("host"), {
+        projectPath: project,
+        path: bySha.path,
+      }),
+    ).toBe("removed");
+    const recreated = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 2,
+      root,
+      known: "yuki/task-2",
+    });
+    expect(recreated.created).toBe(true);
+    expect(recreated.baseSync).toBeUndefined();
+    expect(gitOut(recreated.path, "rev-parse", "HEAD")).toBe(initial);
+    expect(remoteTip).not.toBe(initial);
+  });
+
+  it("syncs an explicit local branch or remote-tracking branch when specified as base", async () => {
+    const { project, peer, root, initial } = trackedPair("develop", "upstream");
+    // Switch project checkout to an unrelated local branch so develop is not HEAD.
+    gitOut(project, "checkout", "--quiet", "-b", "other");
+    const remoteTip = commitFile(peer, "app.txt", "v2-explicit\n", "Remote v2");
+    gitOut(peer, "push", "--quiet", "origin", "develop");
+
+    // Explicit local branch `develop` tracks `upstream/develop`.
+    const fromLocal = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 1,
+      root,
+      base: "develop",
+    });
+    expect(fromLocal.baseSync?.status).toBe("fast_forwarded");
+    expect(fromLocal.baseSync?.baseRef).toBe("upstream/develop");
+    expect(gitOut(fromLocal.path, "rev-parse", "HEAD")).toBe(remoteTip);
+    expect(gitOut(project, "rev-parse", "refs/heads/develop")).toBe(initial);
+    expect(gitOut(project, "symbolic-ref", "--short", "HEAD")).toBe("other");
+
+    // Advance remote again and target explicit remote-tracking branch `upstream/develop`.
+    const remoteTip3 = commitFile(
+      peer,
+      "app.txt",
+      "v3-explicit\n",
+      "Remote v3",
+    );
+    gitOut(peer, "push", "--quiet", "origin", "develop");
+    const fromRemote = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 2,
+      root,
+      base: "upstream/develop",
+    });
+    expect(fromRemote.baseSync?.status).toBe("fast_forwarded");
+    expect(fromRemote.baseSync?.baseRef).toBe("upstream/develop");
+    expect(gitOut(fromRemote.path, "rev-parse", "HEAD")).toBe(remoteTip3);
+  });
+
+  it("reports clear recoverable errors on authentication failure and timeout for both host and remote builds", async () => {
+    const { dir, project, root } = trackedPair("develop", "upstream");
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    // Scripted git that simulates a non-interactive auth failure on fetch.
+    const authGit = join(dir, "auth-git");
+    writeFileSync(
+      authGit,
+      `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "fetch" ]; then
+    echo "fatal: could not read Username for 'https://example.invalid': terminal prompts disabled" >&2
+    exit 128
+  fi
+done
+exec "${realGit}" "$@"
+`,
+    );
+    chmodSync(authGit, 0o755);
+
+    for (const build of ["host", "remote"] as const) {
+      const authErr = await failureOf(
+        prepareWorktree(runnerOf(build, { program: authGit }), {
+          projectPath: project,
+          projectId: "p1",
+          number: 1,
+          root,
+        }),
+      );
+      expect(authErr.message).toBe(
+        `Authentication failed while syncing develop from upstream/develop. Refresh your Git credentials or SSH agent and retry. Git's own words are in the ${build === "host" ? "host's log" : "SSH host's Details"}.`,
+      );
+      expect(authErr.said).toContain("terminal prompts disabled");
+    }
+
+    // Scripted git that stalls on fetch so timeout handling fires without waiting for a real network.
+    const slowFetchGit = join(dir, "slow-fetch-git");
+    writeFileSync(
+      slowFetchGit,
+      `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "fetch" ]; then
+    sleep 30
+  fi
+done
+exec "${realGit}" "$@"
+`,
+    );
+    chmodSync(slowFetchGit, 0o755);
+
+    for (const build of ["host", "remote"] as const) {
+      const timeoutErr = await failureOf(
+        prepareWorktree(
+          runnerOf(build, { program: slowFetchGit, limitMs: 400 }),
+          {
+            projectPath: project,
+            projectId: "p1",
+            number: 2,
+            root,
+          },
+        ),
+      );
+      expect(timeoutErr.message).toBe(
+        `Syncing develop from upstream/develop did not finish in time. Check remote access and retry. Git's own words are in the ${build === "host" ? "host's log" : "SSH host's Details"}.`,
+      );
+    }
+    expect(existsSync(join(root, "task-1"))).toBe(false);
+    expect(existsSync(join(root, "task-2"))).toBe(false);
   });
 });
