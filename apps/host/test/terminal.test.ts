@@ -465,6 +465,26 @@ describe("a real PTY on this machine", () => {
   );
 
   realPty(
+    "close kills a background job in its own process group even when it ignores SIGHUP",
+    async () => {
+      const info = set.open({ tag: "a", spawn: shellSpawn(root) });
+      await untilSaid("$ ");
+      set.input(
+        info.terminalId,
+        "(trap '' HUP; exec sleep 100) & echo HUP-$!\n",
+      );
+      await expect.poll(said, { timeout: 10000 }).toMatch(/HUP-\d+/);
+      const child = Number(/HUP-(\d+)/.exec(said())?.[1]);
+      expect(alive(child)).toBe(true);
+      // Let the background job settle into its own process group and install the HUP trap.
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      set.close(info.terminalId);
+      await expectGone(child);
+    },
+    30000,
+  );
+
+  realPty(
     "closing one busy PTY ends its shell and foreground job while its neighbor stays interactive",
     async () => {
       async function busy() {

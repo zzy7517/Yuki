@@ -173,7 +173,7 @@ function openNodePty(input: OpenPty, spawn1: NodePtySpawn): LivePty {
  * a word on `/dev/tty` (ssh with a password) is answered in the terminal itself.
  */
 export const PYTHON_HELPER = String.raw`
-import fcntl, json, os, pty, select, signal, struct, sys, termios
+import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios
 
 POLL = 65536
 
@@ -229,20 +229,80 @@ def main():
             if not block:
                 return
 
+    def session_pids():
+        me = os.getpid()
+        found = []
+        if os.path.isdir("/proc"):
+            try:
+                entries = os.listdir("/proc")
+            except OSError:
+                entries = []
+            for name in entries:
+                if not name.isdigit():
+                    continue
+                p = int(name)
+                if p == me:
+                    continue
+                try:
+                    with open("/proc/%d/stat" % p, "rb") as fh:
+                        raw = fh.read()
+                except OSError:
+                    continue
+                end = raw.rfind(b")")
+                if end < 0:
+                    continue
+                fields = raw[end + 2:].split()
+                if len(fields) < 4 or fields[0] == b"Z":
+                    continue
+                if int(fields[3]) == pid:
+                    found.append(p)
+            return found
+        try:
+            out = subprocess.check_output(
+                ["ps", "-axo", "pid=,stat="],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2,
+            )
+        except Exception:
+            return found
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 2 or not parts[0].isdigit() or "Z" in parts[1]:
+                continue
+            p = int(parts[0])
+            if p == me:
+                continue
+            try:
+                if os.getsid(p) == pid:
+                    found.append(p)
+            except OSError:
+                continue
+        return found
+
+    def signal_session(sig):
+        try:
+            os.killpg(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        for p in session_pids():
+            try:
+                os.kill(p, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+
     def shutdown():
         try:
             os.close(master)
         except OSError:
             pass
+        signal_session(signal.SIGHUP)
         for _ in range(20):
             reap(False)
-            if status is not None:
+            if status is not None and not session_pids():
                 return
             select.select([], [], [], 0.05)
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        signal_session(signal.SIGKILL)
         reap(True)
 
     try:

@@ -222,8 +222,8 @@ test("slash commands, IME composition guard, and multi-line drafts continue work
   await app.waitFor("label:/clear");
   await app.press("label:/clear");
   expect(app.value(input)).toContain("/clear");
-  await app.keyboard.press("ctrl+end");
-  for (const _ of "/clear ") await app.keyboard.press("backspace");
+  await app.clear(input);
+  expect(app.value(input)).toBe("");
 
   // IME composing Enter does not send; Shift+Enter adds a newline.
   await app.type(input, "第一行");

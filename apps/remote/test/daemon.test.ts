@@ -511,7 +511,10 @@ describe("the daemon", { timeout: 90_000 }, () => {
 
   it("is one to a socket: a second leaves the first to it, and a pid file naming the living one is refused", async () => {
     const one = await daemon();
-    const second = await startDaemon({ root: one.paths.root });
+    const second = await startDaemon({
+      root: one.paths.root,
+      waitForTakeover: false,
+    });
     daemons.push(second);
     // The second found the first's socket answered and went, touching nothing of the first's.
     const gone = await Promise.race([
@@ -571,6 +574,18 @@ describe("the daemon", { timeout: 90_000 }, () => {
     daemons.push(fourth);
     expect(readFileSync(join(other, "run", "agent-1.pid"), "utf8")).toMatch(
       new RegExp(`^${fourth.child.pid} `),
+    );
+    // Even if a previous daemon crashed and left a stale socket alongside a dead pid file,
+    // startDaemon waits until the new daemon has taken over the pid file and socket.
+    await fourth.stop("SIGKILL");
+    writeFileSync(
+      join(other, "run", "agent-1.pid"),
+      `${dead.pid} 1 ${"0".repeat(64)}\n`,
+    );
+    const fifth = await startDaemon({ root: other });
+    daemons.push(fifth);
+    expect(readFileSync(join(other, "run", "agent-1.pid"), "utf8")).toMatch(
+      new RegExp(`^${fifth.child.pid} `),
     );
   });
 
