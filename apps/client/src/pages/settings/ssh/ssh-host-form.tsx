@@ -3,7 +3,7 @@ import type {
   SshConfigHostView,
   SshHostResults,
   SshHostView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { JSX, ViewStyle } from "nsh";
 import { cleanup, effect, signal, View } from "nsh";
 import {

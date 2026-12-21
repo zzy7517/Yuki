@@ -1,4 +1,4 @@
-import type { UsageHourBucket } from "@eta/client-contracts";
+import type { UsageHourBucket } from "@yuki/client-contracts";
 import { computed } from "nsh";
 import { agentsOnMachine } from "../../services/agent-machine";
 import { useHost } from "../../services/host";

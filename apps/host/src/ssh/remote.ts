@@ -19,7 +19,7 @@
  *
  * It owns nothing on the machine: when the ssh under it ends, the daemon and every session stay.
  */
-import type { SshRemoteInfo } from "@eta/client-contracts";
+import type { SshRemoteInfo } from "@yuki/client-contracts";
 import {
   encodeFrame,
   encodeJson,

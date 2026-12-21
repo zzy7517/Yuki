@@ -3,7 +3,7 @@ import type {
   BoardTaskDetail,
   BoardTaskView,
   TaskResults,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Accessor, JSX } from "nsh";
 import type { TextVariant } from "../../components";
 import type { StandalonePlanChain } from "./facts";

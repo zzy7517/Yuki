@@ -6,9 +6,8 @@
  * (`replyToId`). A reply takes its place in the timeline (`seq`) when it is queued and keeps it
  * while its text arrives, so `revision` grows and `seq` does not.
  *
- * The table shape and the reading rules are eta's (`apps/eta/src/conversations/store.ts` and
- * `timeline.ts`, 0xfe-project/eta, MIT; see `scripts/vendor/`): what counts as unread, where a member
- * stands, and how a reply a dead process left in flight ends.
+ * The table shape and the reading rules say what counts as unread, where a member stands, and
+ * how a reply a dead process left in flight ends.
  */
 import type {
   ChatNameSource,
@@ -18,7 +17,7 @@ import type {
   MemberStatus,
   MemberView,
   OccupancyView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { AgentSnapshot } from "../agents";
 import type { DirectoryRecord, ProjectRecord } from "../projects";
 import { type Row, type Store, newId } from "../store";
@@ -193,9 +192,8 @@ interface NewConversation {
 }
 
 /**
- * The conversations: who is in them and what they are called. The rules of making one are eta's
- * (`groups.ts`): at least one member, a steward who is one of them, and the project's name when
- * nobody named it.
+ * The conversations: who is in them and what they are called. Making one needs at least one
+ * member, a steward who is one of them, and the project's name when nobody named it.
  */
 export class Conversations {
   readonly #store: Store;

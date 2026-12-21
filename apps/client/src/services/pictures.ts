@@ -1,8 +1,8 @@
-import type { AttachmentView } from "@eta/client-contracts";
+import type { AttachmentView } from "@yuki/client-contracts";
 import type { Signal } from "nsh";
 import type { ViewedPicture } from "../components/picture-viewer";
 import type { HostAddress } from "./host";
-import { attachmentPicturePath, isPictureType } from "@eta/client-contracts";
+import { attachmentPicturePath, isPictureType } from "@yuki/client-contracts";
 import { platform, signal } from "nsh";
 import { authedGet } from "./authed-fetch";
 import { useHost } from "./host";

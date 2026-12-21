@@ -26,7 +26,7 @@
 import type {
   WorkspaceTerminalInfo,
   WorkspaceTerminalReplay,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { homedir } from "node:os";
 import process from "node:process";
 import type { Wire } from "../pipe/wire-service";

@@ -3,7 +3,7 @@ import type {
   PlaceRef,
   ProjectResults,
   SshHostView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import type { IconName } from "../../../components/icons";
 import type { Layout } from "../../../components";

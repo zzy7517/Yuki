@@ -12,7 +12,7 @@
  * - User custom price overrides take precedence over the models.dev catalog.
  * - Provider-reported cost takes precedence when positive and finite.
  */
-import type { CustomModelPrice } from "@eta/client-contracts";
+import type { CustomModelPrice } from "@yuki/client-contracts";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";

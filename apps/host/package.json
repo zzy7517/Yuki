@@ -14,9 +14,9 @@
   },
   "dependencies": {
     "@botiverse/oar": "0.155.0",
-    "@eta/client-contracts": "*",
-    "@eta/client-wire-proto": "*",
-    "@eta/places": "*",
+    "@yuki/client-contracts": "*",
+    "@yuki/client-wire-proto": "*",
+    "@yuki/places": "*",
     "@mastra/core": "1.91.0",
     "@mastra/libsql": "1.35.1",
     "@mastra/memory": "1.45.0",

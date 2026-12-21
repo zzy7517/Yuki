@@ -4,7 +4,7 @@ import type {
   RuntimeAdminRequest,
   RuntimeAdminResult,
   RuntimeAction,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { cleanup, openUrl, signal, View } from "nsh";
 import { Button, Field, Label, row } from "../../../components";
 import { space, control } from "../../../components/tokens";

@@ -5,7 +5,7 @@
 import type { CredentialProblem, FailureClass, Runtime } from "@botiverse/oar";
 import { SessionNotFoundError } from "@botiverse/oar";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
-import type { AgentResults, ConversationResults } from "@eta/client-contracts";
+import type { AgentResults, ConversationResults } from "@yuki/client-contracts";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";

@@ -2,7 +2,7 @@ import {
   workspaceImageSource,
   type WorkspaceFileView,
   type WorkspaceImage,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { Lightbox } from "../../components/picture-viewer";
 import { Image, keymap, signal, View } from "nsh";
 import { Button, grow, Label, row, Screen } from "../../components";

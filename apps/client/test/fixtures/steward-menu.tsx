@@ -2,7 +2,7 @@ import type {
   ConversationSummary,
   MemberView,
   MessageView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   colorScheme,
   mount,

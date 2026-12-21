@@ -1,4 +1,4 @@
-import type { AgentResults } from "@eta/client-contracts";
+import type { AgentResults } from "@yuki/client-contracts";
 import {
   AnimatedValue,
   effect,

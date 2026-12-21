@@ -25,7 +25,7 @@ import type {
   WorkspaceDiffHunk,
   WorkspaceDiffView,
   WorkspaceStatusView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { NO_AUTHOR } from "../git";
 import type { Machine } from "../machine-work";
 import { Refusal } from "../wire";

@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
 
-const input = "id:eta-editor";
+const input = "id:editor";
 const fixture = (width = 720, options: { clipboard?: string } = {}) =>
   open("./composer-fixture.tsx", {
     platform: "macos",
@@ -242,7 +242,7 @@ test("reconnecting drains a saved message even when another chat is open, and an
     width: 720,
     height: 600,
     storage: {
-      'eta.composer.v1.["http://example.invalid","beta"]': JSON.stringify({
+      'yuki.composer.v1.["http://example.invalid","beta"]': JSON.stringify({
         text: "draft in beta",
         attachments: [],
         prefix: [{ type: "paste", id: "p", text: "1\n2\n3\n4" }],

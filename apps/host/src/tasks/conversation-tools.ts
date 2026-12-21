@@ -2,10 +2,8 @@
  * The tools a chat session is opened with: what a bot talking in a conversation can ask of the
  * board, and how it hands work to another agent.
  *
- * Ported in spirit from eta's `conversationTools` (`apps/eta/src/tasks/tools.ts`, 0xfe-project/eta,
- * MIT; see `scripts/vendor/`), which this host did not have: a task was made from the page, or from a
- * draft an executor proposed. Yuki's own is what the chatting bot needs to dispatch work the way
- * the user asks for it (Multica's chat flow): look first (`list_agents`, `list_tasks`, `get_task`),
+ * A chatting bot dispatches work the way the user asks for it (Multica's chat flow): look first
+ * (`list_agents`, `list_tasks`, `get_task`),
  * then propose (`draft_task`), then follow up (`comment_task`).
  *
  * What is here and what is not:
@@ -28,7 +26,7 @@
  *   `list_agents` and `list_projects` say which project each is the default runtime of and where
  *   each is working. The tools for asking another agent are `../collab/`.
  *
- * The words the model reads are where the discipline is, as in eta: a model that is told only when
+ * The words the model reads are where the discipline is: a model that is told only when
  * the user asked, and what a draft means, does not announce a task that nobody confirmed.
  *
  * Guidance across the tools goes in the MCP server's `instructions` (`serveMcpTools`), which the
@@ -45,14 +43,14 @@ import type {
   BoardTaskView,
   TaskDraftData,
   TaskWorkspaceMode,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   askedDelivery,
   COMMENT_DELIVERIES,
   INBOX_ITEM_KINDS,
   isExecutingRunStatus,
   TASK_STATUSES,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import type { Agents } from "../agents";
 import type { ConversationRecord, Conversations } from "../conversations/store";

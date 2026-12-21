@@ -21,7 +21,7 @@ import type {
   SshCredentialPrompt,
   SshFailureKind,
   SshHostResults,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,

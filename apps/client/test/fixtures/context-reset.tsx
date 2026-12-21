@@ -2,7 +2,7 @@ import type {
   ConversationSummary,
   MemberView,
   MessageView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Layout } from "../../src/components";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { Button, Screen } from "../../src/components";
@@ -43,7 +43,7 @@ function row(
 
 function Fixture() {
   const host = createHost();
-  const scenario = UrlScheme.url()?.replace("eta://fixture/", "") ?? "idle";
+  const scenario = UrlScheme.url()?.replace("yuki://fixture/", "") ?? "idle";
   const initialMessages = (): MessageView[] => {
     if (scenario === "running")
       return [

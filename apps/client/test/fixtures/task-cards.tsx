@@ -2,7 +2,7 @@ import type {
   BoardTaskView,
   MessageView,
   TaskWaitView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, Text, View, windowSize } from "nsh";
 import { ConversationTimeline } from "../../src/pages/chat/conversation-timeline";
 import { createHost, Host } from "../../src/services/host";

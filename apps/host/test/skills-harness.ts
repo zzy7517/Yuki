@@ -9,7 +9,7 @@
  * The calls go through a connection, as a client's do, and what a test reads is the frame the
  * client would read: a refusal is the `problem` on the reply, not the error thrown inside.
  */
-import type { ServerFrame, StateSnapshot } from "@eta/client-wire-proto";
+import type { ServerFrame, StateSnapshot } from "@yuki/client-wire-proto";
 import { execFileSync } from "node:child_process";
 import {
   mkdirSync,

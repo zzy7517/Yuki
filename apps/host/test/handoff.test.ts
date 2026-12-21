@@ -1,4 +1,4 @@
-import type { MessageView } from "@eta/client-contracts";
+import type { MessageView } from "@yuki/client-contracts";
 import { describe, expect, it } from "vitest";
 import { messageHandoff, projectHandoff } from "../src/conversations/handoff";
 

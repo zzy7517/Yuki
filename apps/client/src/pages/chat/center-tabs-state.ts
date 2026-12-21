@@ -6,7 +6,7 @@
 import type {
   WorkspaceSessionInfo,
   WorkspaceTarget,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { signal, type Signal } from "nsh";
 import { uiText } from "../../i18n";
 import type { useHost } from "../../services/host";

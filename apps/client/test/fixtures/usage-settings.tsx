@@ -2,7 +2,7 @@ import type {
   CustomModelPrice,
   UsageHourBucket,
   UsagePricingStatus,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, UrlScheme, View, windowSize } from "nsh";
 import type { Layout } from "../../src/components";
 import { Screen } from "../../src/components";

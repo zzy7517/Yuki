@@ -1,14 +1,12 @@
 /*
- * Ported from eta (`apps/eta/src/tasks/archiver.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`,
- * under the MIT license. Changed: the settings are kept through this host's `Settings`
- * (`settings.ts`); the four writes that keep the settings are one transaction; and the timer can
- * be left off for a test, which then hands in the time (`now`).
+ * The board settings live in `settings.ts`; the four writes that keep the settings are one
+ * transaction; and the timer can be left off for a test, which then hands in the time (`now`).
  */
 /**
  * The host's own tidying of the board: done and cancelled tasks that have been quiet for a while
  * are archived (`TaskBoard.archiveStale` says which), once when the host starts, every hour after,
  * and as soon as the setting changes (a shorter wait may have made tasks due now; `index.ts` calls
- * `sweep()` for that, as eta's `settingsChanged` does). How long "a while" is, or never, is the
+ * `sweep()` for that). How long "a while" is, or never, is the
  * user's setting, kept with the host's others.
  *
  * The board's other settings are kept here too, as the page reads and writes them all together.
@@ -20,7 +18,7 @@ import type {
   TaskArchiveDays,
   TaskBoardSettings,
   TaskDraftTimeout,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Settings } from "../settings";
 import type { DepsTidy } from "@yuki/reposcan";
 import type { TaskBoard } from "./board";
@@ -30,7 +28,7 @@ import {
   TASK_ARCHIVE_DAYS,
   TASK_DRAFT_TIMEOUT_ACTIONS,
   TASK_DRAFT_TIMEOUT_MINUTES,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 
 /** The setting's key: a number of days from `TASK_ARCHIVE_DAYS`, or null for never. */
 const ARCHIVE_AFTER_SETTING = "tasks.archiveAfterDays";
@@ -146,8 +144,7 @@ export function createTasksDirectly(settings: Pick<Settings, "get">): boolean {
 
 /**
  * Check and keep what a caller asked for; a value the setting does not offer is refused. The
- * writes are one transaction, so a failure halfway leaves all four as they were (eta writes them
- * one by one).
+ * writes are one transaction, so a failure halfway leaves all four as they were.
  */
 export function saveBoardSettings(
   settings: Pick<Settings, "get" | "set" | "transaction">,

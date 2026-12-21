@@ -5,7 +5,7 @@ import type {
   ConversationUsage,
   MemberView,
   MessageView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { useDesktopPanel } from "../../src/app/desktop-panel";
 import type { Layout } from "../../src/components";

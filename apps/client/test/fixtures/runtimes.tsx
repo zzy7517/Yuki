@@ -4,7 +4,7 @@ import type {
   AgentView,
   MachineView,
   ProviderUsage,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { AgentEditor } from "../../src/pages/settings/agents/editor";
 import { Settings } from "../../src/pages/settings/settings";

@@ -14,7 +14,7 @@ import type {
   ProjectResults,
   TaskResults,
   TaskWorkspaceResults,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { assert, it, expect, vi } from "vitest";
 import { LeaderMemory, PERSONAL, preferenceText } from "../src/memory";
 import { Settings } from "../src/settings";

@@ -32,7 +32,7 @@ async function page(
     width,
     height: width < 600 ? 844 : 900,
     locale: options.locale ?? "en-US",
-    urlScheme: `eta://fixture/${options.variant ?? "full"}`,
+    urlScheme: `yuki://fixture/${options.variant ?? "full"}`,
   });
   await app.waitFor(
     options.locale === "zh-CN" ? "label:添加技能" : "label:Add skill",

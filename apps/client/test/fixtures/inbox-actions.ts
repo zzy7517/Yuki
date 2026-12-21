@@ -1,5 +1,5 @@
 import type { App } from "nsh/test";
-import type { InboxItemView } from "@eta/client-contracts";
+import type { InboxItemView } from "@yuki/client-contracts";
 import { createHost } from "../../src/services/host";
 
 /**

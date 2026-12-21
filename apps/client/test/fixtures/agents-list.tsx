@@ -2,7 +2,7 @@ import type {
   AgentRuntimeInfo,
   AgentView,
   MachineView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, Storage, Text, View } from "nsh";
 import { NotificationHost } from "../../src/components/notifications";
 import { Screen } from "../../src/components/theme";

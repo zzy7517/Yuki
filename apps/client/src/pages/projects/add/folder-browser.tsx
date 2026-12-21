@@ -5,7 +5,7 @@ import type {
   PlaceRef,
   PlaceResolved,
   PlacesResults,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { IconName } from "../../../components/icons";
 import { keymap } from "nsh";
 import { cleanup, effect, signal, untracked, View } from "nsh";

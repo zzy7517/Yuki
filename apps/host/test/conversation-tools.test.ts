@@ -9,7 +9,7 @@ import type {
   BoardTaskDetail,
   BoardTaskView,
   TaskDraftData,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { HostTool } from "@botiverse/oar";
 import { describe, expect, it } from "vitest";
 import type { AgentRecord } from "../src/agents";

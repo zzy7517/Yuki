@@ -1,11 +1,11 @@
-import type { DocNode } from "@eta/client-contracts/composer-doc";
-import type { EtaEditorHandle } from "../editor";
+import type { DocNode } from "@yuki/client-contracts/composer-doc";
+import type { EditorHandle } from "../editor";
 import type { TextTheme } from "../look";
 import type { TextPlugin } from "../plugin";
 import {
   lineCount,
   normalizeNewlines,
-} from "@eta/client-contracts/composer-doc";
+} from "@yuki/client-contracts/composer-doc";
 import { Clipboard, Text, View } from "nsh";
 import {
   defineExtension,
@@ -126,7 +126,7 @@ function foldStyles(theme: TextTheme) {
 /** A code block where the text is shown: the editor's box, its language and Copy over the code. */
 /** Over each code block: its language and what the keys do (Copy where it is only shown), and the
  * fold's bar. Placed by the blocks' boxes, in the text's own layer, so it scrolls with them. */
-function CodeBlockChrome(props: { editor: EtaEditorHandle }) {
+function CodeBlockChrome(props: { editor: EditorHandle }) {
   const c = colors();
   const type = textFaces();
   const editor = props.editor;

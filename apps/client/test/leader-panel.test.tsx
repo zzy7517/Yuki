@@ -13,7 +13,7 @@ const show = (
     height: 900,
     locale: "en-US",
     urlScheme:
-      "eta://fixture/direct-project-single-leader-global-home-bound-leader-panel-" +
+      "yuki://fixture/direct-project-single-leader-global-home-bound-leader-panel-" +
       mode +
       "/",
   });
@@ -38,7 +38,7 @@ test("global tasks use proposal origin across projects and workers, update and o
       app.layout(tasks + "text:Prepare release notes")!.y >
       app.layout(tasks + "text:Review API schema")!.y,
   );
-  await app.type("id:eta-editor", "main draft");
+  await app.type("id:editor", "main draft");
   await app.press(tasks + "text:Prepare release notes");
   await app.waitFor("text:Prepare the release");
   await app.press("label:Back");
@@ -119,7 +119,7 @@ for (const scheme of ["light", "dark"] as const) {
 test("BTW keeps two turns and its own draft across tabs without sending a chat message", async () => {
   const app = await show();
   await app.waitFor("label:BTW");
-  await app.type("id:eta-editor", "main draft");
+  await app.type("id:editor", "main draft");
   await app.press("label:BTW");
   await app.waitFor(btw);
   await app.type(btw, "Which color?");

@@ -1,6 +1,6 @@
-import type { BoardTaskStatus } from "@eta/client-contracts";
+import type { BoardTaskStatus } from "@yuki/client-contracts";
 import type { JSX, ViewStyle } from "nsh";
-import { TASK_STATUSES } from "@eta/client-contracts";
+import { TASK_STATUSES } from "@yuki/client-contracts";
 import { View } from "nsh";
 import { Caption, colors, Icon, Label, row } from "../../components";
 import {

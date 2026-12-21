@@ -1,4 +1,4 @@
-import type { TaskActor } from "@eta/client-contracts";
+import type { TaskActor } from "@yuki/client-contracts";
 import { uiText } from "../../i18n";
 import { PRODUCT } from "../../product";
 
@@ -8,7 +8,7 @@ type AgentLookup = (
 
 /**
  * Who an actor is: me, an agent by name (or as deleted once the host no longer knows it), or the
- * app, for what the host wrote itself. (eta says its own name there; this client says its.)
+ * app, for what the host wrote itself.
  */
 export function actorLabel(actor: TaskActor, agent: AgentLookup) {
   if (actor.kind === "user") return uiText("taskMe");

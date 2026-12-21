@@ -9,8 +9,8 @@ import type {
   AgentMessage,
   AssistantMessage,
   MessageView,
-} from "@eta/client-contracts";
-import { runBlocks, splitReply } from "@eta/client-contracts";
+} from "@yuki/client-contracts";
+import { runBlocks, splitReply } from "@yuki/client-contracts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";

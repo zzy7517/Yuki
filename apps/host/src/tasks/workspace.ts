@@ -1,12 +1,10 @@
 /*
- * Ported from eta (`apps/eta/src/tasks/workspace.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`, under the MIT license. Changed: not one shell script over a machine's transport but
  * git run in a child process here (`execFile`), since this host has the one machine the task's
- * project is on; the branch is `yuki/task-<number>`, where eta's is `eta/task-<number>`, or
- * the next of the task's names when another task of the repository has that one; and what a
- * failure says is a sentence for a task's timeline (`WorktreeFailure`), where eta's is a line for
- * its shell: the project's path and git's own words are for the host's log, since a page shows a
- * failure only when it is a sentence (the client's `services/problem-text.ts`). A git that is not
- * there is said to be that; eta's one sentence takes it for a project that is no repository.
+ * project is on; the branch is `yuki/task-<number>`, or the next of the task's names when
+ * another task of the repository has that one; and what a failure says is a sentence for a
+ * task's timeline (`WorktreeFailure`): the project's path and git's own words are for the host's
+ * log, since a page shows a failure only when it is a sentence (the client's
+ * `services/problem-text.ts`). A git that is not there is said to be that.
  *
  * Those rules are `@yuki/reposcan`'s now (`worktree.ts`, `branches.ts` there): the remote
  * program applies the same on a machine reached over ssh, where it had a copy of its own, and the

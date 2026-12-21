@@ -4,7 +4,7 @@ import type {
   CaptainIdentitySection,
   ConversationSummary,
   ProjectView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Page } from "../../src/navigation/routes";
 import { mount, signal, View } from "nsh";
 import { row } from "../../src/components";

@@ -8,7 +8,7 @@ import { opacity } from "../src/components/tokens";
 
 const fixture = "./fixtures/group-sections-list.tsx";
 /** How the device keeps which sections are folded. */
-const foldKey = "eta.groups-folded.v1";
+const foldKey = "yuki.groups-folded.v1";
 
 async function sidebar(
   storage: Record<string, string> = {},
@@ -123,7 +123,7 @@ test("drag saves manual order and recent can override it without losing it", asy
   expect(reads(app, ["api", "Launch", "site", "Sketch", "Docs"])).toBe(true);
   const key = "yuki.sidebar.project-order.v1";
   expect(JSON.parse(app.storage()[key]!)).toEqual(["p-api", "p-site"]);
-  expect(app.storage()["eta.groups-sort.v1"]).toBe("manual");
+  expect(app.storage()["yuki.groups-sort.v1"]).toBe("manual");
   const again = await sidebar(app.storage());
   await again.waitUntil(() => reads(again, ["api", "site"]));
   await again.press("label:Sort chats");
@@ -209,7 +209,7 @@ test("a search reads the matching rows flat, under no heading, and a drag there 
   await phone.dragAndHold("label:Docs", { y: 80 });
   expect(phone.viewStyle("label:Docs")?.opacity ?? 1).toBe(1);
   await phone.drop();
-  expect(phone.storage()["eta.groups-order.v1"]).toBeUndefined();
+  expect(phone.storage()["yuki.groups-order.v1"]).toBeUndefined();
 });
 
 test("manual drag is constrained to one project and includes running chats", async () => {

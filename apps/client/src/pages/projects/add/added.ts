@@ -3,7 +3,7 @@ import type {
   PlaceRef,
   ProjectResults,
   ProjectView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { untracked } from "nsh";
 import { showToast } from "../../../components/toast";
 import { uiText } from "../../../i18n";

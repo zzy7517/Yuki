@@ -1,7 +1,7 @@
 import type {
   RustAccelerationResults,
   RustHostStatusView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { cleanup, effect, signal, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
 import { showToast } from "../../components/toast";

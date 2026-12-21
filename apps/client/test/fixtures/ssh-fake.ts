@@ -10,8 +10,8 @@ import type {
   SshFailure,
   SshHostView,
   SshRemoteSession,
-} from "@eta/client-contracts";
-import { WireError } from "@eta/client-contracts/wire";
+} from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
 import { signal, type Signal } from "nsh";
 import { createHost } from "../../src/services/host";
 
@@ -336,7 +336,7 @@ const opsOf = (variant: string) =>
  *   ending one fails; "sessions-gone": the one ended from here is gone from the machine already;
  * - "phase2": the host of the second phase, which reaches its hosts for a command at a time
  *   (no `connect`): the rows fall back to the last test;
- * - "plain": a host without the section's op at all, as eta's host is;
+ * - "plain": a host without the section's op at all;
  * - "empty": no host; "single": one host; "many": more than a count can list; "slow": a test
  *   takes a moment to read; "connect-slow": a connection takes a moment to come up, long
  *   enough to be said to be being brought up; "self-reconnect": `lab`'s connection drops by

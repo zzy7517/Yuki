@@ -1,4 +1,4 @@
-import type { SkillView } from "@eta/client-contracts";
+import type { SkillView } from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import { signal, View } from "nsh";
 import { colors, row } from "../../../components";

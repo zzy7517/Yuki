@@ -7,9 +7,8 @@
  * plain character: the composer has no commands, each of those lives where its thing is.
  *
  * - members of this group, first, because in a group "who" is the question the message answers.
- *   eta-old had only files here; a group needs people, and putting them below a file list would
- *   bury the more likely answer.
- * - project files, scored by the same fuzzy rule eta-old used: a run of matching characters
+ *   A group needs people, and putting them below a file list would bury the more likely answer.
+ * - project files, scored by a fuzzy rule: a run of matching characters
  *   counts more than scattered ones, and a match at a word boundary counts more than one in the
  *   middle.
  *
@@ -67,7 +66,7 @@ const MAX_FILES = 8;
 const MAX_TASKS = 8;
 
 /**
- * eta-old's scoring, kept as it was: consecutive hits and word boundaries are what make one
+ * Consecutive hits and word boundaries are what make one
  * candidate obviously right, and a candidate that misses any character scores -1.
  */
 function fuzzyScore(query: string, target: string): number {

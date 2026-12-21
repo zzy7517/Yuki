@@ -1,4 +1,4 @@
-import type { ConversationResults } from "@eta/client-contracts";
+import type { ConversationResults } from "@yuki/client-contracts";
 import { Scroll, signal, View } from "nsh";
 import { Button, colors, Icon, Label, row } from "../../components";
 import { AgentFace } from "../../components/agent-face";

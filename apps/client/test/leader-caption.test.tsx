@@ -3,7 +3,7 @@ import type { App } from "nsh/test";
 
 const fixture = "./fixtures/leader-caption.tsx";
 const workspaceFixture = "./fixtures/leader-workspace.tsx";
-const input = "id:eta-editor";
+const input = "id:editor";
 const side = "id:desktop-sidebar >> ";
 
 /** What the host was asked, in order. */
@@ -117,7 +117,7 @@ test("a named Leader chat still shows the agent name in the composer", async () 
     height: 900,
     locale: "en-US",
     urlScheme:
-      "eta://fixture/leader-direct-project-switchable-single-leader-global-home-bound-first-picker-runtime-mode/?conversation=main-site",
+      "yuki://fixture/leader-direct-project-switchable-single-leader-global-home-bound-first-picker-runtime-mode/?conversation=main-site",
   });
   await app.waitFor("id:composer-agent-name >> text:Ada");
   expect(app.shows("id:runtime-picker")).toBe(false);
@@ -134,7 +134,7 @@ test("switching a runtime Leader keeps the draft and updates the composer mark",
     height: 900,
     locale: "en-US",
     urlScheme:
-      "eta://fixture/leader-direct-project-switchable-single-leader-global-home-bound-first-picker-runtime-mode-runtime-ada/?conversation=main-site",
+      "yuki://fixture/leader-direct-project-switchable-single-leader-global-home-bound-first-picker-runtime-mode-runtime-ada/?conversation=main-site",
   });
   await app.waitFor("text:Looking at it now.");
   await app.waitFor("id:runtime-picker-mark");

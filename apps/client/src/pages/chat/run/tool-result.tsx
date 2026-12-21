@@ -1,6 +1,6 @@
-import type { ToolBlock } from "@eta/client-contracts";
-import { fullOutputOf } from "@eta/client-contracts/tool-shape";
-import { commandOf } from "@eta/client-contracts";
+import type { ToolBlock } from "@yuki/client-contracts";
+import { fullOutputOf } from "@yuki/client-contracts/tool-shape";
+import { commandOf } from "@yuki/client-contracts";
 import { computed, openUrl, Scroll, View } from "nsh";
 import { colors, focusRing, Icon, Label, row } from "../../../components";
 import { control, icon, space, weight } from "../../../components/tokens";

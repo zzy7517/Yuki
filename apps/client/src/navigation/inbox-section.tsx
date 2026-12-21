@@ -1,4 +1,4 @@
-import type { BoardTaskStatus, InboxItemView } from "@eta/client-contracts";
+import type { BoardTaskStatus, InboxItemView } from "@yuki/client-contracts";
 import { signal, View } from "nsh";
 import {
   Button,

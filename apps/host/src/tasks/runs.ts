@@ -1,8 +1,6 @@
 /*
- * Ported from eta (`apps/eta/src/tasks/runs.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`,
- * under the MIT license. Changed: the rows go through this host's `Store` (`store.ts`), not
- * bun:sqlite; there is no `sessionKey` (a session is a row of this host's, `sessions/index.ts`,
- * not a file kept under a key) and no `usageCounted` (no usage is counted by run).
+ * The rows go through this host's `Store` (`store.ts`). A session is a row of this host's
+ * (`sessions/index.ts`), not a file kept under a key, and no usage is counted by run.
  */
 import {
   ACTIVE_RUN_STATUSES,
@@ -11,7 +9,7 @@ import {
   type TaskQueueReason,
   type TaskRunStatus,
   type TaskRunView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 /**
  * The runs of tasks: the rows, and nothing that decides.
  *
@@ -32,8 +30,7 @@ export interface RunRecord extends TaskRunView {
   errorCode: string | null;
   retryable: boolean | null;
   /**
-   * The last time the run itself moved. eta moves it with every entry of the run's transcript, for
-   * its Captain's watch on a hung run; nothing watches one here.
+   * The last time the run itself moved. Nothing watches a hung run here.
    */
   lastEventAt: number | null;
   /**

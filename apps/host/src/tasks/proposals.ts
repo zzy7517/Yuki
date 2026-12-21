@@ -25,14 +25,14 @@ import type {
   MessageView,
   TaskActor,
   TaskDraftData,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { DependencyInput, NewTaskInput, TaskBoard } from "./board";
 import type { TaskDrafts } from "./drafts";
 import { finished } from "./status";
 import { landingStatus } from "./drafts";
 
 /**
- * The body a proposal shows, in eta's three parts: what it is for, what the work already knows, and
+ * The body a proposal shows, in three parts: what it is for, what the work already knows, and
  * what makes it done. A reader who knows nothing else decides from these, so the goal and the
  * acceptance are not optional. The same words a task's executor and a chat's bot write, since a
  * person reads both.

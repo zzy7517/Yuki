@@ -3,7 +3,7 @@
  * what is rejected, and how long it waits. Both kinds of socket: one that reports its handshake
  * (the page's and the TUI's WebSocket) and one that does not (the phone's).
  */
-import type { ClientFrame } from "@eta/client-wire-proto";
+import type { ClientFrame } from "@yuki/client-wire-proto";
 import type { WireSocketEvents, WireState } from "../src/wire";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {

@@ -1,4 +1,4 @@
-import type { SkillProbeView, SkillView } from "@eta/client-contracts";
+import type { SkillProbeView, SkillView } from "@yuki/client-contracts";
 import type { TextStyle } from "nsh";
 import { signal, View, windowSize } from "nsh";
 import {

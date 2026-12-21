@@ -1,4 +1,4 @@
-import type { ConversationSummary, MemberView } from "@eta/client-contracts";
+import type { ConversationSummary, MemberView } from "@yuki/client-contracts";
 import { Button } from "../../src/components";
 import { mount, signal, View, windowSize } from "nsh";
 import { Conversation } from "../../src/pages/chat/conversation";

@@ -2,7 +2,7 @@ import type {
   ConversationResults,
   ConversationSummary,
   ProjectView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { signal } from "nsh";
 import { ConfirmDialog } from "../../ui";
 import { uiText } from "../../i18n";

@@ -6,7 +6,7 @@ import type {
   SkillMarketView,
   SkillRootsView,
   SkillView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import type { Layout } from "../../../components";
 import { effect, signal, untracked, View } from "nsh";

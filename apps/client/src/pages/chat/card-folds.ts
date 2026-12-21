@@ -1,4 +1,5 @@
 import { signal, Storage } from "nsh";
+import { readStored } from "../../services/stored";
 
 /**
  * Which transcript cards the reader opened or folded, kept by the row they were drawn from.
@@ -8,7 +9,7 @@ import { signal, Storage } from "nsh";
  * device rather than on the host, because how much of a conversation was open is a habit of a
  * screen, not of the conversation.
  */
-const key = "eta.card-folds.v1";
+const key = "yuki.card-folds.v1";
 /** Past a few hundred, the choices kept are ones no reader looks for again. */
 const keep = 500;
 
@@ -18,7 +19,7 @@ let loaded = false;
 function load() {
   if (loaded) return;
   loaded = true;
-  void Storage.getItem(key)
+  void readStored(key)
     .then((raw) => {
       if (!raw) return;
       const read: unknown = JSON.parse(raw);

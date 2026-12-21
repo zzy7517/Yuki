@@ -1,4 +1,4 @@
-import type { ConversationSummary } from "@eta/client-contracts";
+import type { ConversationSummary } from "@yuki/client-contracts";
 
 /**
  * The order the sidebar's groups are in: raft's three ways (its channels sort the same), one list

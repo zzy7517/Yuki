@@ -1,4 +1,4 @@
-import type { MessageView } from "@eta/client-contracts";
+import type { MessageView } from "@yuki/client-contracts";
 import type { ViewRef } from "nsh";
 import { cleanup, List, mount, signal, Text, View } from "nsh";
 import { Button } from "../../src/components";

@@ -42,8 +42,8 @@ import type {
   SshFailure,
   SshHostView,
   SshRemoteSession,
-} from "@eta/client-contracts";
-import { PathRules } from "@eta/places";
+} from "@yuki/client-contracts";
+import { PathRules } from "@yuki/places";
 import type { WorkspaceOp, WorkspaceReply } from "@yuki/remote/workspace-file";
 import type { ProjectFilesOp } from "@yuki/remote/project-files";
 import {
@@ -172,7 +172,7 @@ process.once("exit", () => {
 
 /** The most a name may be long. */
 const MAX_LABEL = 200;
-/** The most a directory may list, as `@eta/places` lists of this machine. */
+/** The most a directory may list, as `@yuki/places` lists of this machine. */
 const MAX_LISTED = 1000;
 /** The most folders, and the most files, a listing reads of a host, and the most entries it looks at for them: past any, the host says there is more. */
 const MAX_READ = 2001;
@@ -688,7 +688,7 @@ export class SshHosts {
 
   /**
    * One of a machine's place ops (`MachinePlaceOp`), answered there by the same code as this
-   * machine answers with (`@eta/places`, in the remote program). What git says of a clone comes
+   * machine answers with (`@yuki/places`, in the remote program). What git says of a clone comes
    * to `emit` as it does; a signal stops it there. The machine's answer is the reply whole, a
    * failure being the machine's and not a thrown error, as on this machine.
    */
@@ -725,7 +725,7 @@ export class SshHosts {
   /**
    * One of a machine's place ops answered, or refused as this machine's own would refuse it: for
    * the ops that do not stream. How the machine is asked is decided here, and nowhere else: by
-   * its remote program where one runs (the same `@eta/places` as this machine's,
+   * its remote program where one runs (the same `@yuki/places` as this machine's,
    * `places.serve`), and where none can, by `sh -c` alone for what a script can answer
    * (`#walked`); an op that needs the program is refused as `requireProgram` refuses it. What a
    * machine answers is the machine's own, as the contracts have it (`places.ts` adds what is the
@@ -1860,7 +1860,7 @@ export class SshHosts {
 
   /**
    * One level of a directory on the host, its home when none is named: the folders, each said
-   * to hold a `.git` or not, as this machine's are (`@eta/places`); with `files`, what is beside
+   * to hold a `.git` or not, as this machine's are (`@yuki/places`); with `files`, what is beside
    * them that is not a folder too, after them, under the same cap. A name with a newline in it
    * is not listed as itself. Past the cap the ones not hidden come first, as they do here
    * (`Places.list`): what is left out is what the list does not show by default.
@@ -2831,7 +2831,7 @@ function afterFence(stdout: string): string[] {
   return at === -1 ? [] : lines.slice(at + 1).filter((line) => line !== "");
 }
 
-/** Whatever the case, the order a person reads; the raw name settles a tie (as `@eta/places`). */
+/** Whatever the case, the order a person reads; the raw name settles a tie (as `@yuki/places`). */
 function byName(left: { name: string }, right: { name: string }): number {
   const a = left.name.toLowerCase();
   const b = right.name.toLowerCase();

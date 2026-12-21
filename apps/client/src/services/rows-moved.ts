@@ -1,4 +1,4 @@
-import type { WireState } from "@eta/client-contracts/wire";
+import type { WireState } from "@yuki/client-contracts/wire";
 
 /**
  * A target that is a collection of its own (`tasks`, `inbox`, `conversations`): what a screen

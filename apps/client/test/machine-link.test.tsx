@@ -5,7 +5,7 @@ test("a conversation whose project is on an SSH machine says the same over its t
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture/machine-link",
+    urlScheme: "yuki://fixture/machine-link",
   });
   await app.waitFor(
     "text:The connection to relay dropped; getting it back. Its agents go on working there; what they say arrives once it is back.",

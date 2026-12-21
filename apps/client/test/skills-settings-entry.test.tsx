@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 
 // Settings lists Skills where the host has the library, and does not list Plugins: the library's
-// ops are `skills.add` to `skills.removeFromProject`, and such ops are what once turned eta's
+// ops are `skills.add` to `skills.removeFromProject`, and such ops are what once turned
 // plugin pages and their market on (`services/features.ts`). The plugin pages follow a `plugins`
 // target alone now, and the market is not this host's. Every layout is held to it, and the
 // features themselves are read too, so that a `skills.*` op cannot quietly bring them back.
@@ -37,7 +37,7 @@ async function start(width: number, height: number) {
     width,
     height,
     locale: "en-US",
-    urlScheme: "eta://fixture/workspace",
+    urlScheme: "yuki://fixture/workspace",
   });
   await app.waitFor("text:Features: skills on");
   return app;

@@ -2,7 +2,7 @@
  * The library's rows: a skill, what the user chose to leave where it is placed, and the skills
  * a project is given. Where a skill is placed is not here (see `place.ts`).
  */
-import type { SkillUpdate } from "@eta/client-contracts";
+import type { SkillUpdate } from "@yuki/client-contracts";
 import type { Row, Store } from "../store";
 import { newId } from "../store";
 import { jsonStrings } from "../json-columns";

@@ -1,5 +1,5 @@
-import { executorOf, isExecutingRunStatus } from "@eta/client-contracts";
-import type { BoardTaskView } from "@eta/client-contracts";
+import { executorOf, isExecutingRunStatus } from "@yuki/client-contracts";
+import type { BoardTaskView } from "@yuki/client-contracts";
 import { uiText } from "../../i18n";
 import type { createHost } from "../../services/host";
 import { runStateText } from "./run-state";

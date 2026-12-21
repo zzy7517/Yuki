@@ -1,17 +1,17 @@
 import type {
   DocNode,
   SerializedDraft,
-} from "@eta/client-contracts/composer-doc";
-import type { PasteRange } from "@eta/client-contracts/composer-draft";
-import type { MentionRef } from "@eta/client-contracts/composer-markdown";
+} from "@yuki/client-contracts/composer-doc";
+import type { PasteRange } from "@yuki/client-contracts/composer-draft";
+import type { MentionRef } from "@yuki/client-contracts/composer-markdown";
 import type { RichNodeJSON, RichSchema } from "nsh/base";
-import { DOC_NODES } from "@eta/client-contracts/composer-doc";
+import { DOC_NODES } from "@yuki/client-contracts/composer-doc";
 import {
   docToMarkdown,
   markdownSource,
   restoreDoc,
   sameDoc,
-} from "@eta/client-contracts/composer-markdown";
+} from "@yuki/client-contracts/composer-markdown";
 import { starterSchema } from "nsh/base";
 
 // Markdown in and out of the editor's document, with nsh's Markdown reader (CommonMark and

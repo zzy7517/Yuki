@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "@botiverse/oar": "0.155.0",
-    "@eta/client-contracts": "*"
+    "@yuki/client-contracts": "*"
   },
   "devDependencies": {
     "@types/node": "22.19.19",

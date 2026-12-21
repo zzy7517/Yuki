@@ -1,4 +1,4 @@
-import type { BoardTaskView } from "@eta/client-contracts";
+import type { BoardTaskView } from "@yuki/client-contracts";
 import { mount, View } from "nsh";
 import { Compact } from "../../src/components";
 import { ConversationMembers } from "../../src/pages/chat/member-list";

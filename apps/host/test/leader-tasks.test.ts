@@ -20,7 +20,7 @@ import type {
   ProjectView,
   TaskArgs,
   TaskResults,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

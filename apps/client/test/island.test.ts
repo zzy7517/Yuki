@@ -1,4 +1,7 @@
-import type { ConversationSummary, InboxItemView } from "@eta/client-contracts";
+import type {
+  ConversationSummary,
+  InboxItemView,
+} from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import {
   islandRowCap,

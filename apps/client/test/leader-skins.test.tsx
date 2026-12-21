@@ -23,7 +23,7 @@ const openOn = (
     height: 900,
     locale: "en-US",
     storage: { layout, ...themeStorage(skin) },
-    urlScheme: `eta://fixture/leader/${address}`,
+    urlScheme: `yuki://fixture/leader/${address}`,
   });
 /** Fails naming the skin and the row, where a row is missing (or still listed). */
 function row(app: Opened, selector: string, skin: string, there: boolean) {

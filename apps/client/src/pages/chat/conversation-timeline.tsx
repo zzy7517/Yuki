@@ -2,13 +2,13 @@ import type {
   GlobalLeaderView,
   MemberView,
   MessageView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { JSX, ListRef, ViewRef } from "nsh";
 import type { ReadingPosition } from "../../services/chat-cache";
 import type { DeliveryActions } from "./composer-delivery";
 import type { TaskRoleContext } from "./task-role";
 import type { OpenReference } from "./workspace-links";
-import { isCaptainOutcome } from "@eta/client-contracts";
+import { isCaptainOutcome } from "@yuki/client-contracts";
 import {
   cleanup,
   computed,

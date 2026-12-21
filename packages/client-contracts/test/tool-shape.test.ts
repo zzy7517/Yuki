@@ -38,7 +38,7 @@ describe("what a tool call was", () => {
     expect(shape.files[0]?.patch.startsWith("@@")).toBe(true);
   });
 
-  it("is the patch eta's own edit kept", () => {
+  it("is the patch an edit kept", () => {
     const patch = "--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y\n+z";
     const shape = shapeOf(
       block(

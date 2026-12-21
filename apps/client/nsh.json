@@ -11,7 +11,7 @@
     "android": "assets/Yuki-Logo.png",
     "web": "assets/Yuki-Logo.png"
   },
-  "schemes": ["eta"],
+  "schemes": ["yuki"],
   "web": {
     "base": "/",
     "host": "web-host.js"
@@ -22,7 +22,7 @@
       "hosts": ["*"]
     },
     "webview": {
-      "hosts": ["*", "eta-camera.invalid", "eta-export.invalid"],
+      "hosts": ["*", "yuki-camera.invalid", "yuki-export.invalid"],
       "media": ["camera"]
     },
     "clipboard": true,
@@ -44,8 +44,8 @@
     },
     "statusBar": true,
     "process": {
-      "execute": ["eta-host", "eta-host.exe", "env", "cmd.exe"],
-      "env": ["XDG_DATA_HOME", "ETA_HOST_ORIGIN", "FLATPAK_ID"]
+      "execute": ["env", "cmd.exe"],
+      "env": ["XDG_DATA_HOME", "YUKI_HOST_ORIGIN", "FLATPAK_ID"]
     },
     "application": true
   },

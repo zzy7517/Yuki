@@ -1,4 +1,4 @@
-import type { TaskRunStatus } from "@eta/client-contracts";
+import type { TaskRunStatus } from "@yuki/client-contracts";
 import { uiText } from "../../i18n";
 
 /** A message key naming a state. */

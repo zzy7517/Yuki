@@ -35,8 +35,8 @@ import type {
   UpgradeCheckView,
   UpgradeRemoteView,
   UpgradeStatusView,
-} from "@eta/client-contracts";
-import type { SshProgram } from "@eta/client-contracts";
+} from "@yuki/client-contracts";
+import type { SshProgram } from "@yuki/client-contracts";
 import { randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, rmSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";

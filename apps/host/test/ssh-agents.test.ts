@@ -34,7 +34,7 @@ import type {
   ProjectResults,
   SshHostResults,
   TaskResults,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { offered } from "@yuki/runtimes";
 import {
   CLAUDE,

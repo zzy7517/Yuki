@@ -27,7 +27,7 @@
  * git process for each would be the whole cost"; the directory asked of is in a repository by
  * `markerRoot`, which walks up as git would. No `.gitignore` is read: orca skips what one in a
  * folder it opened names, and a rule (`build`, `*`) would hide repositories nobody meant to
- * hide. The macOS `Library` is passed over, as the search passes over it (`@eta/places`); orca's
+ * hide. The macOS `Library` is passed over, as the search passes over it (`@yuki/places`); orca's
  * scan does not. And the walk says so when its depth stopped it (`truncated`: a directory was
  * left unopened), which orca's says only of its count; the count is orca's rule, that it stopped
  * with something left unopened. The order within a folder is this host's (`byName`: whatever the
@@ -37,7 +37,7 @@
  * on its own machine (`projects.scanNested`), and the remote program on a machine reached over
  * ssh (`apps/remote`, `repos.scan`).
  */
-import type { NestedRepository, NestedScan } from "@eta/client-contracts";
+import type { NestedRepository, NestedScan } from "@yuki/client-contracts";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { markerRoot, markedRepository } from "./markers";
@@ -134,7 +134,7 @@ export async function scanNested(
   return { itself: false, repositories, truncated };
 }
 
-/** Whatever the case, the order a person reads; the raw name settles a tie (as `@eta/places`). */
+/** Whatever the case, the order a person reads; the raw name settles a tie (as `@yuki/places`). */
 function byName(left: string, right: string): number {
   const a = left.toLowerCase();
   const b = right.toLowerCase();

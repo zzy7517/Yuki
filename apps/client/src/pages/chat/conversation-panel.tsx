@@ -2,7 +2,7 @@ import type {
   CaptainOperationView,
   ConversationInfo,
   MemberView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { JSX, Signal, ViewRef } from "nsh";
 import type { Layout } from "../../components";
 import { signal, View } from "nsh";

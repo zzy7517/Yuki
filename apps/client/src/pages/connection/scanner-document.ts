@@ -3,7 +3,7 @@ export function scannerDocument(source: string): string {
 <html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src blob:">
-<title>Scan an Eta code</title>
+<title>Scan a Yuki code</title>
 <style>
 * { box-sizing: border-box }
 body { margin: 0; color: white; background: #0a0b0c; font: 14px/18px "Inter Variable", Inter, system-ui, sans-serif }

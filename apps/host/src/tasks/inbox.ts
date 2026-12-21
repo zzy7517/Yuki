@@ -12,12 +12,12 @@
  * run or a new question brings it back early. Accepting, cancelling, or archiving the task
  * archives the row. A later event opens a new unread row. Nothing is deleted.
  */
-import type { InboxItemKind, InboxItemView } from "@eta/client-contracts";
+import type { InboxItemKind, InboxItemView } from "@yuki/client-contracts";
 import {
   commentEntry,
   commentForExecutor,
   statusEntry,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Row, Store } from "../store";
 import { finished, FINISHED_SQL, workable } from "./status";
 

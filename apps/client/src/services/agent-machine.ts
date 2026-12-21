@@ -1,4 +1,4 @@
-import type { AgentRuntime, MachineView } from "@eta/client-contracts";
+import type { AgentRuntime, MachineView } from "@yuki/client-contracts";
 import { localizedText } from "../i18n";
 
 /** Minimal agent shape accepted by pickers and test fixtures alike. */

@@ -1,7 +1,7 @@
-import type { AttachmentView } from "@eta/client-contracts";
+import type { AttachmentView } from "@yuki/client-contracts";
 import type { JSX } from "nsh";
-import type { UploadState } from "@eta/client-contracts/composer-doc";
-import { DOC_NODES } from "@eta/client-contracts/composer-doc";
+import type { UploadState } from "@yuki/client-contracts/composer-doc";
+import { DOC_NODES } from "@yuki/client-contracts/composer-doc";
 import { mount, Scroll, Text, View, windowSize } from "nsh";
 import { colors, Screen } from "../../src/components";
 import {
@@ -9,7 +9,7 @@ import {
   chatText,
   mention,
   shownFiles,
-} from "../../src/components/eta-editor";
+} from "../../src/components/editor";
 import { createHost, Host } from "../../src/services/host";
 import { rememberPicture } from "../../src/services/pictures";
 

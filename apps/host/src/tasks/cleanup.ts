@@ -32,13 +32,13 @@ import type {
   WorkspaceSections,
   WorkspaceView,
   WorkspaceVerdict,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   DEFAULT_WORKSPACE_CLEANUP_SETTINGS,
   IDLE_DAYS,
   MERGED_DAYS,
   RUNS_KEPT,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { finished } from "./status";
 import {
   branchNames,

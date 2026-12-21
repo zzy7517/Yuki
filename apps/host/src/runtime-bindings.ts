@@ -1,4 +1,4 @@
-import type { AgentFields, AgentView } from "@eta/client-contracts";
+import type { AgentFields, AgentView } from "@yuki/client-contracts";
 import type { Agents } from "./agents";
 import type { MachineOf } from "./machine-work";
 import type { Settings } from "./settings";

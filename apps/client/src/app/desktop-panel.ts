@@ -1,4 +1,5 @@
 import { signal, Storage } from "nsh";
+import { readStored } from "../services/stored";
 
 function preference(key: string, initial: boolean) {
   const open = signal(initial);
@@ -8,7 +9,7 @@ function preference(key: string, initial: boolean) {
     open() {
       if (!loaded) {
         loaded = true;
-        void Storage.getItem(key)
+        void readStored(key)
           .then((value) => {
             if (!edited && value !== null) open.set(value === "true");
           })
@@ -24,7 +25,7 @@ function preference(key: string, initial: boolean) {
   };
 }
 
-const panel = preference("eta.panel.open", true);
+const panel = preference("yuki.panel.open", true);
 
 export function useDesktopPanel() {
   return panel;

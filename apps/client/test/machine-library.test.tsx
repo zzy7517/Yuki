@@ -6,7 +6,7 @@ test("MCP opens the chosen machine and ticks runtime ids instead of people", asy
     width: 1200,
     height: 800,
     locale: "en-US",
-    urlScheme: "eta://fixture/machines",
+    urlScheme: "yuki://fixture/machines",
   });
   await app.press("label:Settings");
   await app.press("label:MCP servers");
@@ -51,7 +51,7 @@ test("skills use the remote roots and installed runtime even without an agent th
     width: 1200,
     height: 800,
     locale: "en-US",
-    urlScheme: "eta://fixture/machines",
+    urlScheme: "yuki://fixture/machines",
   });
   await app.press("label:Settings");
   await app.press("label:Skills");
@@ -84,7 +84,7 @@ test("the phone header switches host without leaving the MCP page", async () => 
     width: 390,
     height: 870,
     locale: "en-US",
-    urlScheme: "eta://fixture/machines",
+    urlScheme: "yuki://fixture/machines",
   });
   await app.press("label:More");
   await app.press("label:Settings");
@@ -102,7 +102,7 @@ test("an offline library host stays selectable without connecting or loading its
     width: 320,
     height: 640,
     locale: "en-US",
-    urlScheme: "eta://fixture/offline",
+    urlScheme: "yuki://fixture/offline",
   });
   await app.press("label:More");
   await app.press("label:Settings");
@@ -124,7 +124,7 @@ test("switching hosts isolates selection and detail state without mixing data", 
     width: 1200,
     height: 800,
     locale: "en-US",
-    urlScheme: "eta://fixture/machines",
+    urlScheme: "yuki://fixture/machines",
   });
   await app.press("label:Settings");
   await app.press("label:MCP servers");
@@ -154,7 +154,7 @@ test("a single library host opens directly", async () => {
     width: 1200,
     height: 800,
     locale: "en-US",
-    urlScheme: "eta://fixture/single",
+    urlScheme: "yuki://fixture/single",
   });
   await app.press("label:Settings");
   await app.press("label:MCP servers");

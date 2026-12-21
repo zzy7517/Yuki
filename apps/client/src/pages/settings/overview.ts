@@ -7,7 +7,7 @@ import type {
   UpgradeCheckView,
   UpgradeStatusView,
   WorkspaceSections,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { IconName } from "../../components/icons";
 import type { Message } from "../../i18n";
 import type { Features } from "../../services/features";

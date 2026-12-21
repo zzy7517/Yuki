@@ -3,7 +3,7 @@ import type {
   MessageView,
   SshHostView,
   TimelineSection,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Layout } from "../../src/components";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { Button } from "../../src/components";
@@ -126,7 +126,7 @@ function captainReviewTimeline(): TimelineSection {
 
 /**
  * The conversation page in one of its states, picked by the opening URL:
- * eta://fixture/loading (no timeline yet), /empty, /short, /offline (a phone
+ * yuki://fixture/loading (no timeline yet), /empty, /short, /offline (a phone
  * that lost the host before any message arrived), /held (Ada busy, one message
  * waiting for her, with the reply the host queued for it; "Deliver" hands it
  * to her lane as the host does), /captain-review (Captain replying to a
@@ -135,7 +135,7 @@ function captainReviewTimeline(): TimelineSection {
 function Fixture() {
   const host = createHost();
   const lastSend = signal("");
-  const scenario = UrlScheme.url()?.replace("eta://fixture/", "") ?? "";
+  const scenario = UrlScheme.url()?.replace("yuki://fixture/", "") ?? "";
   const conversationId = scenario === "captain-review" ? "captain" : "group";
   const timeline: TimelineSection | undefined =
     scenario === "empty"

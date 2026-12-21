@@ -3,7 +3,7 @@ import {
   type AgentView,
   type MachineView,
   type ProjectView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   Button,
   colors,

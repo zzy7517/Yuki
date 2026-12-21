@@ -6,13 +6,13 @@ import type {
   AgentView,
   MachineView,
   ThinkingLevel,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   AGENT_RUNTIMES,
   agentThinking,
   isAgentRuntime,
   keptLevel,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { cleanup, computed, effect, signal, untracked } from "nsh";
 import { colors, textFaces } from "../../../components";
 import { space } from "../../../components/tokens";

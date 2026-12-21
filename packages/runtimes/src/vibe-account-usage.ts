@@ -11,7 +11,7 @@ import {
   type AccountUsageSnapshot,
   utcInstantFromDate,
 } from "@botiverse/oar";
-import { usedRatioFromPercent } from "@eta/client-contracts";
+import { usedRatioFromPercent } from "@yuki/client-contracts";
 import {
   AccountUsageError,
   type AccountUsageFailureReason,

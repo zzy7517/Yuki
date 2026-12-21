@@ -3,8 +3,8 @@ import type {
   WorkspaceView,
   WorkspacesRemoveInput,
   WorkspacesRemoveResult,
-} from "@eta/client-contracts";
-import type { Wire } from "@eta/client-contracts/wire";
+} from "@yuki/client-contracts";
+import type { Wire } from "@yuki/client-contracts/wire";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { WorkspaceSettings } from "../../src/pages/settings/workspaces";
 import { createHost, Host } from "../../src/services/host";

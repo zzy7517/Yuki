@@ -5,10 +5,10 @@ import type {
   ServerFrame,
   SessionViewBtwThread,
   SessionViewSubagent,
-} from "@eta/client-contracts";
-import type { CallFrame } from "@eta/client-wire-proto";
-import { OPERATION_ACTIONS } from "@eta/client-contracts";
-import { encodeFrame, stateDiff } from "@eta/client-wire-proto";
+} from "@yuki/client-contracts";
+import type { CallFrame } from "@yuki/client-wire-proto";
+import { OPERATION_ACTIONS } from "@yuki/client-contracts";
+import { encodeFrame, stateDiff } from "@yuki/client-wire-proto";
 
 const create: OperationCall<"tasks"> = {
   op: "call",
@@ -74,7 +74,7 @@ const message: AgentMessage = {
 };
 void [bad, runtime, message];
 
-const provider: import("@eta/client-contracts").ProviderCall = {
+const provider: import("@yuki/client-contracts").ProviderCall = {
   op: "call",
   target: "providers",
   action: "save",

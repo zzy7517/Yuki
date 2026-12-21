@@ -1,4 +1,4 @@
-import type { LayerGuide, LayerStatus } from "@eta/client-contracts";
+import type { LayerGuide, LayerStatus } from "@yuki/client-contracts";
 import { openUrl, View } from "nsh";
 import { Button, Label, row } from "../../components";
 import { control, space } from "../../components/tokens";

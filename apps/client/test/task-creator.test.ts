@@ -43,7 +43,7 @@ test("a deleted agent is named as deleted, never as me", () => {
 
 test("what the host wrote itself reads as the app's doing, by its own name", () => {
   expect(actorLabel(system, known)).toBe(PRODUCT);
-  // Never as the user, never as whoever is looked up by the same (empty) id, and never as eta.
+  // Never as the user, never as whoever is looked up by the same (empty) id, and never as another product.
   expect(actorLabel(system, known)).not.toBe(uiText("taskMe"));
   expect(actorLabel(system, () => ({ name: "Ada" }))).toBe(PRODUCT);
   expect(actorLabel(system, known)).not.toBe("Eta");

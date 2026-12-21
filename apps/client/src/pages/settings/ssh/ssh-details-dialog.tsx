@@ -2,7 +2,7 @@ import type {
   SshHostResults,
   SshHostView,
   SshRemoteSession,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { cleanup, effect, signal, View } from "nsh";
 import {
   Button,

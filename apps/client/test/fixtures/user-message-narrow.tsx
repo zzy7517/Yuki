@@ -1,4 +1,4 @@
-import type { MessageView } from "@eta/client-contracts";
+import type { MessageView } from "@yuki/client-contracts";
 import { mount, View } from "nsh";
 import { Message } from "../../src/pages/chat/message";
 import { createHost, Host } from "../../src/services/host";

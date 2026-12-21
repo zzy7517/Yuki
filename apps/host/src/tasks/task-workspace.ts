@@ -11,8 +11,8 @@ import type {
   WorkspaceDiffView,
   WorkspaceFileView,
   WorkspaceStatusView,
-} from "@eta/client-contracts";
-import { executorOf } from "@eta/client-contracts";
+} from "@yuki/client-contracts";
+import { executorOf } from "@yuki/client-contracts";
 import type { Settings } from "../settings";
 import {
   compareCheckout,

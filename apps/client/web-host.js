@@ -11,7 +11,7 @@ function confirmEmptyInput(player) {
       target.value !== "" ||
       target._known !== "" ||
       !target._count ||
-      !target.closest('[data-testid="eta-editor"]')
+      !target.closest('[data-testid="editor"]')
     )
       return;
     const view = player.viewOf(target);

@@ -24,14 +24,14 @@ import type {
   PlaceSearchResult,
   RepoChoice,
   ReposResult,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { FsEntry, PlaceFs, PlaceRunner } from "./system";
 import {
   compareMatchScores,
   isOpenablePath,
   scoreMatch,
   scorePathMatch,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { fdir as Fdir } from "fdir";
 import { LRUCache } from "lru-cache";
 import { clone } from "./clone";

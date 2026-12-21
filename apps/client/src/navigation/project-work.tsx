@@ -2,8 +2,8 @@ import type {
   BoardTaskView,
   ConversationSummary,
   ProjectView,
-} from "@eta/client-contracts";
-import { executorOf, isExecutingRunStatus } from "@eta/client-contracts";
+} from "@yuki/client-contracts";
+import { executorOf, isExecutingRunStatus } from "@yuki/client-contracts";
 import { computed, View } from "nsh";
 import {
   ActionItem,

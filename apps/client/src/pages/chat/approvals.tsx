@@ -8,7 +8,7 @@ import type {
   CaptainOperationView,
   InboxResponse,
   InteractionView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { effect, signal, View } from "nsh";
 import {
   Button,

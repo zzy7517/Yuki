@@ -14,7 +14,7 @@ const openAt = (scenario: string, width = 1440, locale = "en-US") =>
     height: 1000,
     locale,
     platform: "web",
-    urlScheme: `eta://fixture/${scenario}`,
+    urlScheme: `yuki://fixture/${scenario}`,
   });
 
 test("the panel opens on the group's state, with no task list and what waits at the bottom", async () => {
@@ -93,11 +93,11 @@ test("with the panel closed the transcript's card takes the keys; open, the pane
     height: 1000,
     locale: "en-US",
     platform: "web",
-    urlScheme: "eta://fixture/onreply",
+    urlScheme: "yuki://fixture/onreply",
   } as const;
   const closed = await open(fixture, {
     ...options,
-    storage: { "eta.panel.open": "false" },
+    storage: { "yuki.panel.open": "false" },
   });
   await closed.waitFor(question);
   expect(closed.shows("id:panel-waiting")).toBe(false);
@@ -123,8 +123,8 @@ test("a question with no reply in the transcript is pointed at by the strip only
     height: 1000,
     locale: "en-US",
     platform: "web",
-    storage: { "eta.panel.open": "false" },
-    urlScheme: "eta://fixture/single",
+    storage: { "yuki.panel.open": "false" },
+    urlScheme: "yuki://fixture/single",
   });
   await closed.waitFor("label:Jump to question");
   await closed.press("label:Jump to question");
@@ -167,7 +167,7 @@ test("Esc goes to an open dialog first, and the question keeps waiting", async (
 test("the keys wait while the composer has the focus", async () => {
   const app = await openAt("single");
   await app.waitFor(question);
-  await app.type("id:eta-editor", "1");
+  await app.type("id:editor", "1");
   await app.wait(100);
   expect(app.shows("text:Nothing answered")).toBe(true);
   await app.keyboard.press("enter");
@@ -222,8 +222,8 @@ test("with the panel closed the transcript's proposal card takes the keys", asyn
     height: 1000,
     locale: "en-US",
     platform: "web",
-    storage: { "eta.panel.open": "false" },
-    urlScheme: "eta://fixture/proposalonly",
+    storage: { "yuki.panel.open": "false" },
+    urlScheme: "yuki://fixture/proposalonly",
   });
   await app.waitFor("id:proposal-status:op-pending");
   expect(app.count("id:proposal-status:op-pending")).toBe(1);
@@ -257,7 +257,7 @@ test("the desktop header switch folds and expands the panel", async () => {
     height: 1000,
     locale: "en-US",
     platform: "web",
-    urlScheme: "eta://fixture/single",
+    urlScheme: "yuki://fixture/single",
   } as const;
   const app = await open(fixture, options);
   await app.waitFor("id:panel-header-toggle");
@@ -274,7 +274,7 @@ test("the desktop header switch folds and expands the panel", async () => {
   expect(app.shows("id:group-status")).toBe(false);
   expect(app.shows("label:Resize panel")).toBe(false);
   expect(app.accessibility("label:Show panel")?.expanded).toBe(false);
-  expect(app.storage()["eta.panel.open"]).toBe("false");
+  expect(app.storage()["yuki.panel.open"]).toBe("false");
   await app.press("label:Show panel");
   await app.waitFor("id:group-status");
   expect(app.accessibility("label:Hide panel")?.expanded).toBe(true);
@@ -287,7 +287,7 @@ test("the desktop header switch folds and expands the panel", async () => {
   expect(again.shows("id:group-status")).toBe(false);
   await again.press("label:Show panel");
   await again.waitFor("id:group-status");
-  expect(again.storage()["eta.panel.open"]).toBe("true");
+  expect(again.storage()["yuki.panel.open"]).toBe("true");
 });
 
 test("in Chinese the header switch reads 收起面板", async () => {

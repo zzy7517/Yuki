@@ -3,13 +3,13 @@ import type {
   LogBlock,
   RunImage,
   SessionImage,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Signal } from "nsh";
 import type { ShownPicture } from "../../../components/picture-cards";
-import { fileSize } from "@eta/client-contracts/composer-draft";
+import { fileSize } from "@yuki/client-contracts/composer-draft";
 import { computed, signal, View } from "nsh";
 import { Caption, colors, Label, Markdown, row } from "../../../components";
-import { SavedFileChip } from "../../../components/eta-editor/plugins/attachment";
+import { SavedFileChip } from "../../../components/editor/plugins/attachment";
 import { PictureCards, PictureChip } from "../../../components/picture-cards";
 import { Lightbox } from "../../../components/picture-viewer";
 import { space } from "../../../components/tokens";

@@ -10,8 +10,8 @@ const desktop = "./fixtures/group-sort.tsx";
 const phone = "./fixtures/group-sort-phone.tsx";
 
 /** How the device keeps the mode, and the arrangement manual mode keeps. */
-const modeKey = "eta.groups-sort.v1";
-const orderKey = "eta.groups-order.v1";
+const modeKey = "yuki.groups-sort.v1";
+const orderKey = "yuki.groups-order.v1";
 
 async function sidebar(storage: Record<string, string> = {}) {
   const app = await open(desktop, {

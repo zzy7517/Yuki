@@ -1,4 +1,4 @@
-import type { ProjectView, ProjectDirectoryView } from "@eta/client-contracts";
+import type { ProjectView, ProjectDirectoryView } from "@yuki/client-contracts";
 import { signal, View } from "nsh";
 import {
   ActionMenu,

@@ -1,4 +1,4 @@
-import type { MachineResults, MachineView } from "@eta/client-contracts";
+import type { MachineResults, MachineView } from "@yuki/client-contracts";
 import { cleanup, signal, View } from "nsh";
 import {
   Button,

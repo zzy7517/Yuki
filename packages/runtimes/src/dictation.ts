@@ -1,9 +1,9 @@
 import type { Runtime } from "@botiverse/oar";
-import type { DictationInput, DictationReply } from "@eta/client-contracts";
+import type { DictationInput, DictationReply } from "@yuki/client-contracts";
 import {
   base64EncodedLength,
   MAX_DICTATION_BYTES,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 
 /** A single mono PCM16 WAV, bounded before base64 transport across SSH. */
 export function validRecording(data: string) {

@@ -44,7 +44,7 @@ test("guides a phone through a missing helper, device access and package setup b
     width: 390,
     height: 890,
     locale: "zh-CN",
-    urlScheme: "eta://fixture/guide",
+    urlScheme: "yuki://fixture/guide",
   });
   await app.waitFor("label:查看命令");
   expect(app.shows("text:Ubuntu 24.04")).toBe(false);
@@ -74,7 +74,7 @@ test("keeps setup failures visible after inspection and retries on the same mach
     width: 1024,
     height: 920,
     locale: "en-US",
-    urlScheme: "eta://fixture/retry",
+    urlScheme: "yuki://fixture/retry",
   });
   await app.waitFor("label:Install and enable");
   await app.press("label:Install and enable");
@@ -97,7 +97,7 @@ test("opens the returned installation task without interrupting a chat", async (
     width: 1024,
     height: 850,
     locale: "en-US",
-    urlScheme: "eta://fixture/ask",
+    urlScheme: "yuki://fixture/ask",
   });
   await app.waitFor("label:Ask the agent to install");
   expect(app.shows("label:Ask the agent to install >> nth=1")).toBe(false);
@@ -136,7 +136,7 @@ test("keeps the project on a phone and recovers after a failed request", async (
     width: 390,
     height: 890,
     locale: "zh-CN",
-    urlScheme: "eta://fixture/ask-project-fail",
+    urlScheme: "yuki://fixture/ask-project-fail",
   });
   await app.waitFor("label:让智能体来安装");
   await app.press("label:让智能体来安装");
@@ -158,7 +158,7 @@ for (const action of ["switch", "leave"]) {
         width: 1024,
         height: 900,
         locale: "en-US",
-        urlScheme: "eta://fixture/ask-slow",
+        urlScheme: "yuki://fixture/ask-slow",
       });
       const button = "label:Ask the agent to install";
       await app.waitFor(button);
@@ -184,7 +184,7 @@ test("an older host keeps the package instructions without a chat fallback", asy
     width: 390,
     height: 890,
     locale: "zh-CN",
-    urlScheme: "eta://fixture/ask-old",
+    urlScheme: "yuki://fixture/ask-old",
   });
   await app.waitFor("text:暂无适用的安装包，请联系 Yuki 管理员提供离线包");
   expect(app.shows("label:让智能体来安装")).toBe(false);
@@ -195,7 +195,7 @@ test("offers the host's project choices before asking for a local Worker", async
     width: 390,
     height: 890,
     locale: "zh-CN",
-    urlScheme: "eta://fixture/ask-choose-worker",
+    urlScheme: "yuki://fixture/ask-choose-worker",
   });
   await app.waitFor("label:让智能体来安装");
   await app.press("label:让智能体来安装");
@@ -220,8 +220,8 @@ for (const width of [1440, 390]) {
       });
       await app.waitFor("text:Core team");
       if (phone) await app.press("text:Core team");
-      await app.waitFor("id:eta-editor");
-      await app.type("id:eta-editor", "keep this draft");
+      await app.waitFor("id:editor");
+      await app.type("id:editor", "keep this draft");
       if (phone) {
         await app.press("label:Back");
         await app.press("label:More");
@@ -244,9 +244,7 @@ for (const width of [1440, 390]) {
         await app.press("label:Chat");
         await app.press("text:Core team");
       }
-      await app.waitUntil(
-        () => app.value("id:eta-editor") === "keep this draft",
-      );
+      await app.waitUntil(() => app.value("id:editor") === "keep this draft");
     },
   );
 }

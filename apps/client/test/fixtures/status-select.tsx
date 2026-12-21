@@ -1,4 +1,4 @@
-import type { BoardTaskDetail, BoardTaskStatus } from "@eta/client-contracts";
+import type { BoardTaskDetail, BoardTaskStatus } from "@yuki/client-contracts";
 import type { Layout } from "../../src/components";
 import { mount, signal, Storage, Text, View, windowSize } from "nsh";
 import { PanelTask } from "../../src/pages/chat/panel-task";

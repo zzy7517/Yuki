@@ -1,4 +1,4 @@
-import type { AgentView, ConversationSummary } from "@eta/client-contracts";
+import type { AgentView, ConversationSummary } from "@yuki/client-contracts";
 import { memberSnapshot } from "../../../../test/fixtures/member-context";
 import type { Layout } from "../../src/components";
 import { mount, Storage, View, windowSize } from "nsh";

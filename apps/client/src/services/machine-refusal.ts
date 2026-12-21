@@ -1,4 +1,4 @@
-import { WireError } from "@eta/client-contracts/wire";
+import { WireError } from "@yuki/client-contracts/wire";
 import { localizedText, uiText } from "../i18n";
 
 /**

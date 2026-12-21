@@ -4,7 +4,7 @@ import type {
   GlobalLeaderView,
   InboxItemView,
   MachineView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { ViewRef } from "nsh";
 import type { PaletteCommand } from "../components/command-palette";
 import type { Layout } from "../components";
@@ -575,7 +575,7 @@ export function Workspace(props: {
   }
   /** The template gallery, open on a template id ("" for none in particular). */
   const templateGallery = signal<string | undefined>(undefined);
-  // A template link (`eta://template?id=…`, `?template=…`) opens the gallery on it.
+  // A template link (`yuki://template?id=…`, `?template=…`) opens the gallery on it.
   effect(() => {
     const id = requestedTemplate();
     if (!id) return;

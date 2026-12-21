@@ -1,5 +1,5 @@
 import type { Event } from "@botiverse/oar";
-import type { NativeChildView } from "@eta/client-contracts";
+import type { NativeChildView } from "@yuki/client-contracts";
 
 interface Entry {
   task: NativeChildView;

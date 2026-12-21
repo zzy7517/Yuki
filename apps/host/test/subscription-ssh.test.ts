@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { SubscriptionMachine } from "@eta/client-contracts";
+import type { SubscriptionMachine } from "@yuki/client-contracts";
 import { expect, it } from "vitest";
 import { yard, usual } from "./sshyard";
 

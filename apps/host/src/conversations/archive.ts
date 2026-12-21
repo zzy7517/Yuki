@@ -3,7 +3,7 @@ import {
   DEFAULT_CHAT_RETENTION_DAYS,
   type ChatArchiveSettings,
   type ChatRetentionDays,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Wire } from "../pipe/wire-service";
 import type { Settings } from "../settings";
 import { messageOf } from "../store";

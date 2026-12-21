@@ -16,7 +16,7 @@ import { scriptedRuntime } from "@botiverse/oar/testing";
 import type {
   ConversationResults,
   InteractionView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

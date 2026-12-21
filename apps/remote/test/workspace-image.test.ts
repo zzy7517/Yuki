@@ -1,6 +1,6 @@
 import { crc32 } from "node:zlib";
 import { expect, it } from "vitest";
-import { WORKSPACE_IMAGE_BYTES } from "@eta/client-contracts";
+import { WORKSPACE_IMAGE_BYTES } from "@yuki/client-contracts";
 import { workspaceImage } from "../src/workspace-image";
 
 // Two red pixels, encoded in each static format.

@@ -4,7 +4,7 @@ import type {
   ConversationSummary,
   InteractionView,
   ProjectView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Layout } from "../../src/components";
 import { colorScheme, mount, signal, Storage, View } from "nsh";
 import { storedPalette } from "../../src/app/appearance-preferences";
@@ -19,7 +19,7 @@ import { answerArchives, list } from "./group-sort-groups";
 // one is archived. Waiting and a check no longer take a heading of their own. Storage `layout`
 // is `phone`, `tablet`, or `desktop` (default `desktop`). Storage `selected` is the group that
 // is open (none by default), `unread` the groups with unread rows (comma-separated ids), and
-// `eta.appearance.palette` picks the skin (default `default`).
+// `yuki.appearance.palette` picks the skin (default `default`).
 
 const now = 1_700_000_000_000;
 const minutes = (count: number) => now - count * 60_000;
@@ -184,7 +184,7 @@ void Promise.all([
   Storage.getItem("layout"),
   Storage.getItem("selected"),
   Storage.getItem("unread"),
-  Storage.getItem("eta.appearance.palette"),
+  Storage.getItem("yuki.appearance.palette"),
   Storage.getItem("homes"),
   Storage.getItem("runs"),
 ]).then(([storedLayout, selected, unread, storedSkin, homes, runs]) => {

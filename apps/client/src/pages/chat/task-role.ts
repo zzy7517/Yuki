@@ -1,4 +1,4 @@
-import type { MessageView } from "@eta/client-contracts";
+import type { MessageView } from "@yuki/client-contracts";
 import { uiText } from "../../i18n";
 
 export type TaskMessageRole = "leader" | "executor";

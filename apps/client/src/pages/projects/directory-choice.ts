@@ -1,4 +1,4 @@
-import type { ProjectView } from "@eta/client-contracts";
+import type { ProjectView } from "@yuki/client-contracts";
 import { signal } from "nsh";
 
 /** The first selected directory is the cwd. Chat tasks inherit the chat's exact order. */

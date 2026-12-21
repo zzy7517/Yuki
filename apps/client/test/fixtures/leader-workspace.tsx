@@ -11,8 +11,8 @@ import type {
   MemberView,
   MessageView,
   ProjectView,
-} from "@eta/client-contracts";
-import { WireError } from "@eta/client-contracts/wire";
+} from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
 import type { Layout } from "../../src/components";
 import type { JSX } from "nsh";
 import {
@@ -1752,7 +1752,7 @@ function Fixture(props: { skin: PaletteId }) {
       </If>
     </Host.Provider>
   );
-  // The skin storage names (`eta.appearance.palette`), as the app wears it. The default is what
+  // The skin storage names (`yuki.appearance.palette`), as the app wears it. The default is what
   // the app reads without a provider of its own. The tree is made where it is put: a provider is
   // found through the place its children were made in.
   return skin() === "default" && !withUsage && !panel ? (
@@ -1764,6 +1764,6 @@ function Fixture(props: { skin: PaletteId }) {
   );
 }
 
-void Storage.getItem("eta.appearance.palette")
+void Storage.getItem("yuki.appearance.palette")
   .catch(() => null)
   .then((raw) => mount(() => <Fixture skin={storedPalette(raw)} />));

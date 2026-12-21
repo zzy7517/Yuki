@@ -4,7 +4,7 @@ import type {
   SkillPlacementView,
   SkillRootsView,
   SkillView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { signal, View, windowSize } from "nsh";
 import {
   Button,

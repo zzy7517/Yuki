@@ -510,7 +510,7 @@ for (const width of [1440, 390]) {
     const app = await open("./fixtures/live-reply.tsx", {
       width,
       height: 1150,
-      urlScheme: "eta://fixture/pi-task",
+      urlScheme: "yuki://fixture/pi-task",
     });
     expect(app.shows(note)).toBe(true);
     expect(app.shows("label:Note")).toBe(false);

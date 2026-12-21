@@ -1,4 +1,4 @@
-import type { LlmModel, ProvidersView } from "@eta/client-contracts";
+import type { LlmModel, ProvidersView } from "@yuki/client-contracts";
 import type { TextStyle, ViewStyle } from "nsh";
 import type { SelectItem, SelectProps } from "nsh/base";
 import { safeArea, signal, View } from "nsh";

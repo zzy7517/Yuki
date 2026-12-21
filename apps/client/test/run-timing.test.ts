@@ -1,4 +1,4 @@
-import type { AgentMessage, ViewMessageRow } from "@eta/client-contracts";
+import type { AgentMessage, ViewMessageRow } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import { replyRun, transcriptTiming } from "../src/pages/chat/run/run-timing";
 

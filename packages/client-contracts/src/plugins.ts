@@ -48,11 +48,11 @@ export interface PluginServerView {
   command?: string[];
   /** Where it connects. */
   url?: string;
-  /** The environment variables eta sets from the configuration. */
+  /** The environment variables set from the configuration. */
   env: string[];
   /** The names of the variables the plugin fixes on a stdio server: shown, not editable. Absent from an older host. */
   lockedEnv?: string[];
-  /** The names of the headers the plugin sets itself or eta adds from the configuration; never values. */
+  /** The names of the headers the plugin sets itself or the host adds from the configuration; never values. */
   headers: string[];
   /** Plain http to a host that is not this machine: the user's headers go there only once confirmed. */
   plainHttp: boolean;
@@ -255,7 +255,7 @@ export interface MarketEntry {
   requires: string[];
   /** Whether a plugin of this name is installed already, and from where. */
   installed: "no" | "this" | "other";
-  /** Why eta cannot install it (a source it does not read); null when it can. */
+  /** Why it cannot be installed (a source that is not read); null when it can. */
   unsupported: string | null;
   /** The source (its catalog address) it was listed by, and its display name. */
   source: string;
@@ -329,7 +329,7 @@ export interface PluginToolkitView extends ComposioPluginView {
   provider: string;
 }
 
-/** How a toolkit signs in, from the schemes Composio lists: `unknown` for one eta does not know. */
+/** How a toolkit signs in, from the schemes Composio lists: `unknown` for one that is not known. */
 export type ComposioAuth = "api_key" | "oauth" | "none" | "unknown";
 
 /**
@@ -369,7 +369,7 @@ export const COMPOSIO_AUTH_CONFIGS_URL =
 
 /**
  * The scheme of an auth config that can be made for a toolkit Composio has no sign-in of its own
- * for, with no credentials from eta: a key the user types on Composio's page, or dynamic client
+ * for, with no credentials from the host: a key the user types on Composio's page, or dynamic client
  * registration, which needs none. A key comes first. Undefined for a toolkit that has a managed
  * sign-in, and for one whose schemes need an OAuth app of the user's own (or are not known): a
  * config for those is not made here.

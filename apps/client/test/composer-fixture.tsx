@@ -1,5 +1,5 @@
-import type { MemberView, MessageView } from "@eta/client-contracts";
-import { WireError } from "@eta/client-contracts/wire";
+import type { MemberView, MessageView } from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
 import {
   computed,
   mount,

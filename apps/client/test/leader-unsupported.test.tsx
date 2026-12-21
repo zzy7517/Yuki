@@ -17,7 +17,7 @@ async function page(address: string, width = 1440, height = 900) {
     width,
     height,
     locale: "en-US",
-    urlScheme: `eta://fixture/${address}`,
+    urlScheme: `yuki://fixture/${address}`,
   });
   return app;
 }

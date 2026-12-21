@@ -2,7 +2,7 @@
 import type {
   HelloFrame as WireHelloFrame,
   ServerFrame as WireServerFrame,
-} from "@eta/client-wire-proto";
+} from "@yuki/client-wire-proto";
 import type { MountedPlugin, ViewDiagnostics } from "./types";
 
 export * from "./ask";

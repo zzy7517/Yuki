@@ -19,7 +19,7 @@
  * says which file has the old key, as OpenSSH's own warning tells of it. And a connection that
  * was up and ended is told apart from one that never was (`failureOfDrop`).
  */
-import type { SshFailure, SshFailureKind } from "@eta/client-contracts";
+import type { SshFailure, SshFailureKind } from "@yuki/client-contracts";
 import { Refusal } from "../wire";
 
 /**

@@ -11,8 +11,8 @@
  * (`deriveFromFiles`: the name of the first file that is not a picture), or only pictures and
  * space (no title at all, which leaves the chat with the name it has).
  */
-import { isPictureType } from "@eta/client-contracts";
-import type { AttachmentView } from "@eta/client-contracts";
+import { isPictureType } from "@yuki/client-contracts";
+import type { AttachmentView } from "@yuki/client-contracts";
 
 /** How many code points a title taken from the first message keeps before one `…` (Multica's 30). */
 export const DERIVED_TITLE_MAX = 30;

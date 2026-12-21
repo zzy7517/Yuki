@@ -1,4 +1,4 @@
-import type { UsageHourBucket } from "@eta/client-contracts";
+import type { UsageHourBucket } from "@yuki/client-contracts";
 import { describe, expect, test } from "nsh/test";
 import {
   buildUsageDashboard,

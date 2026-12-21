@@ -11,7 +11,7 @@ test("a task can narrow the group to its second directory without offering other
     width: 1280,
     height: 800,
     locale: "en-US",
-    urlScheme: "eta://fixture/multi-dir",
+    urlScheme: "yuki://fixture/multi-dir",
   });
   await app.waitFor("label:In");
   await app.press("label:In");
@@ -64,7 +64,7 @@ test("a chat of one member is not a place a task can be filed, even when it is o
     width: 1280,
     height: 800,
     locale: "en-US",
-    urlScheme: "eta://fixture/from-solo",
+    urlScheme: "yuki://fixture/from-solo",
   });
   await app.waitFor("label:In >> text:Not set");
   await app.press("label:In");
@@ -85,7 +85,7 @@ test("In is cleared from its menu, and on a phone the rows sit above Create", as
     width: 390,
     height: 844,
     locale: "en-US",
-    urlScheme: "eta://fixture/phone",
+    urlScheme: "yuki://fixture/phone",
   });
   await app.waitFor("label:In >> text:Not set");
   await app.press("label:In");
@@ -139,7 +139,7 @@ test("a free chat keeps the bound agent and source when choosing a code project"
     width: 1280,
     height: 800,
     locale: "en-US",
-    urlScheme: "eta://fixture/free",
+    urlScheme: "yuki://fixture/free",
   });
   await app.waitFor("label:Executor >> text:Lin");
   await app.press("label:Project");

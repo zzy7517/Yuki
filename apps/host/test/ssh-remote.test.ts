@@ -42,7 +42,7 @@ import type {
   ReposResult,
   SshConnection,
   SshHostResults,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { section, until } from "./world";
 import { reads } from "./sentence";
 import { anotherBuild, FENCE, repository, usual, yard } from "./sshyard";

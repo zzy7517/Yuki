@@ -1,4 +1,4 @@
-import type { MessageView } from "@eta/client-contracts";
+import type { MessageView } from "@yuki/client-contracts";
 import { mount, signal, Text, View, windowSize } from "nsh";
 import { Button, Label } from "../../src/components";
 import { Message } from "../../src/pages/chat/message";

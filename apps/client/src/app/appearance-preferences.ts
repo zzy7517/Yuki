@@ -3,9 +3,10 @@ import type { ChatWidth, Theme } from "../pages/settings/appearance";
 import { effect, setColorScheme, signal, Storage } from "nsh";
 import { onlyMode } from "../components/palettes";
 import { isLocalId } from "../components/local-themes";
-const themeKey = "eta.appearance";
+import { readStored } from "../services/stored";
+const themeKey = "yuki.appearance";
 
-const chatWidthKey = "eta.chat.width";
+const chatWidthKey = "yuki.chat.width";
 
 /** The chat width, shared so the task page's column follows the same setting. */
 export const chatWidthPreference = signal<ChatWidth>("standard");
@@ -24,7 +25,7 @@ let chatWidthLoaded = false;
 export function ensureChatWidth(): void {
   if (chatWidthLoaded) return;
   chatWidthLoaded = true;
-  void Storage.getItem(chatWidthKey)
+  void readStored(chatWidthKey)
     .then((stored) => {
       const width = storedChatWidth(stored);
       if (width) chatWidthPreference.set(width);
@@ -32,11 +33,11 @@ export function ensureChatWidth(): void {
     .catch(() => {});
 }
 
-const chatRailKey = "eta.chat.rail";
+const chatRailKey = "yuki.chat.rail";
 
-const fontsKey = "eta.appearance.fonts";
+const fontsKey = "yuki.appearance.fonts";
 
-const paletteKey = "eta.appearance.palette";
+const paletteKey = "yuki.appearance.palette";
 
 /** Resolve retired candidates on read, without rewriting the user's original preference. */
 export function storedPalette(stored: string | null): PaletteId {
@@ -49,7 +50,7 @@ export function createAppearancePreferences() {
   const paletteId = signal<PaletteId>("default");
   // Apply single-mode themes to native controls too, without replacing the saved preference.
   effect(() => setColorScheme(onlyMode(paletteId()) ?? theme()));
-  void Storage.getItem(paletteKey)
+  void readStored(paletteKey)
     .then((stored) => paletteId.set(storedPalette(stored)))
     .catch(() => {});
   function changePalette(next: PaletteId) {
@@ -57,10 +58,10 @@ export function createAppearancePreferences() {
     void Storage.setItem(paletteKey, next).catch(() => {});
   }
   const fonts = signal({ interface: "", mono: "" });
-  void Storage.getItem(chatRailKey)
+  void readStored(chatRailKey)
     .then((value) => chatRail.set(value === "true"))
     .catch(() => {});
-  void Storage.getItem(fontsKey)
+  void readStored(fontsKey)
     .then((value) => {
       if (!value) return;
       const saved = JSON.parse(value);
@@ -88,7 +89,7 @@ export function createAppearancePreferences() {
     chatWidthPreference.set(width);
     void Storage.setItem(chatWidthKey, width).catch(() => {});
   }
-  void Storage.getItem(themeKey)
+  void readStored(themeKey)
     .then((stored) => {
       if (stored === "dark" || stored === "light") theme.set(stored);
     })

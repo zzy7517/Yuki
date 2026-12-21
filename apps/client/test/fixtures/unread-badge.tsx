@@ -2,7 +2,7 @@ import type {
   AgentView,
   ConversationSummary,
   ProjectView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Layout } from "../../src/components";
 import { colorScheme, mount, Storage, View } from "nsh";
 import { palette, Palette } from "../../src/components";

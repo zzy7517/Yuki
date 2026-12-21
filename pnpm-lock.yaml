@@ -237,7 +237,7 @@ importers:
       '@botiverse/oar':
         specifier: 0.155.0
         version: 0.155.0(patch_hash=c310f9d2abd50b2402f38cacb83e1b8cfc0a5dbfa2bc35de88e64f1b1bcfb2aa)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
-      '@eta/client-contracts':
+      '@yuki/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts
       diff:
@@ -268,13 +268,13 @@ importers:
       '@botiverse/oar':
         specifier: 0.155.0
         version: 0.155.0(patch_hash=c310f9d2abd50b2402f38cacb83e1b8cfc0a5dbfa2bc35de88e64f1b1bcfb2aa)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
-      '@eta/client-contracts':
+      '@yuki/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts
-      '@eta/client-wire-proto':
+      '@yuki/client-wire-proto':
         specifier: '*'
         version: link:../../packages/client-wire-proto
-      '@eta/places':
+      '@yuki/places':
         specifier: '*'
         version: link:../../packages/places
       '@mastra/core':
@@ -314,10 +314,10 @@ importers:
       '@botiverse/oar':
         specifier: 0.155.0
         version: 0.155.0(patch_hash=c310f9d2abd50b2402f38cacb83e1b8cfc0a5dbfa2bc35de88e64f1b1bcfb2aa)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
-      '@eta/client-contracts':
+      '@yuki/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts
-      '@eta/places':
+      '@yuki/places':
         specifier: '*'
         version: link:../../packages/places
       '@yuki/reposcan':
@@ -333,7 +333,7 @@ importers:
 
   packages/client-contracts:
     dependencies:
-      '@eta/client-wire-proto':
+      '@yuki/client-wire-proto':
         specifier: '*'
         version: link:../client-wire-proto
       diff:
@@ -373,7 +373,7 @@ importers:
 
   packages/places:
     dependencies:
-      '@eta/client-contracts':
+      '@yuki/client-contracts':
         specifier: '*'
         version: link:../client-contracts
       '@simple-git/argv-parser':
@@ -407,7 +407,7 @@ importers:
 
   packages/reposcan:
     dependencies:
-      '@eta/client-contracts':
+      '@yuki/client-contracts':
         specifier: '*'
         version: link:../client-contracts
     devDependencies:
@@ -426,7 +426,7 @@ importers:
       '@botiverse/oar':
         specifier: 0.155.0
         version: 0.155.0(patch_hash=c310f9d2abd50b2402f38cacb83e1b8cfc0a5dbfa2bc35de88e64f1b1bcfb2aa)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
-      '@eta/client-contracts':
+      '@yuki/client-contracts':
         specifier: '*'
         version: link:../client-contracts
     devDependencies:

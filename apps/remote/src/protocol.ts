@@ -55,7 +55,7 @@ import type {
   LayerStatus,
   RustHostProbe,
   RustSessionActivation,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type {
   Leftover,
   ProjectWorkspace,
@@ -81,7 +81,7 @@ export const HEADER = 13;
 export const FrameType = { Regular: 1, Handshake: 2, KeepAlive: 9 } as const;
 /**
  * The most one frame's payload may hold (orca's relay allowed 16 MiB; records are far smaller).
- * Kept as a literal so `relay` takes no runtime import from `@eta/client-contracts`;
+ * Kept as a literal so `relay` takes no runtime import from `@yuki/client-contracts`;
  * `protocol.test.ts` checks it equals `REMOTE_MAX_FRAME_BYTES`.
  */
 export const MAX_FRAME = 4 * 1024 * 1024;
@@ -175,9 +175,9 @@ export interface Methods {
     {
       runtimeId: string;
       cwd: string;
-      input: import("@eta/client-contracts").DictationInput;
+      input: import("@yuki/client-contracts").DictationInput;
     },
-    import("@eta/client-contracts").DictationReply,
+    import("@yuki/client-contracts").DictationReply,
     typeof ErrorCode.unknown_runtime
   >;
   readonly "runtime.tools": Method<
@@ -200,15 +200,15 @@ export interface Methods {
     typeof ErrorCode.unknown_runtime
   >;
   readonly "runtime.library": Method<
-    import("@eta/client-contracts").LibraryRequest,
-    import("@eta/client-contracts").LibraryReply
+    import("@yuki/client-contracts").LibraryRequest,
+    import("@yuki/client-contracts").LibraryReply
   >;
   readonly "runtime.admin": Method<
     {
       readonly runtimeId: string;
-      readonly request: import("@eta/client-contracts").RuntimeAdminRequest;
+      readonly request: import("@yuki/client-contracts").RuntimeAdminRequest;
     },
-    import("@eta/client-contracts").RuntimeAdminResult,
+    import("@yuki/client-contracts").RuntimeAdminResult,
     typeof ErrorCode.unknown_runtime
   >;
   /** Detect Magpie and optionally read only saved, redacted subscription windows. */
@@ -290,7 +290,7 @@ export interface Methods {
     { readonly sessionId: string; readonly records: readonly RawEvent[] },
     typeof ErrorCode.unknown_session
   >;
-  /** One of a machine's place ops (`@eta/places`, and the host's own `files`), answered there. */
+  /** One of a machine's place ops (`@yuki/places`, and the host's own `files`), answered there. */
   readonly "places.serve": Method<
     {
       readonly callId: string;

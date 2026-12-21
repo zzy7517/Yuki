@@ -12,12 +12,12 @@ import type {
   WorkspaceCleanupSettings,
   WorkspaceSections,
   WorkspaceView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   DEFAULT_WORKSPACE_CLEANUP_SETTINGS,
   IDLE_DAYS,
   MERGED_DAYS,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { signal, View } from "nsh";
 import {
   ActionItem,

@@ -2,7 +2,7 @@ import type {
   ChatArchiveSettings,
   ConversationArgs,
   ConversationSummary,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   colorScheme,
   mount,

@@ -1,4 +1,7 @@
-import type { ConversationSummary, InboxItemView } from "@eta/client-contracts";
+import type {
+  ConversationSummary,
+  InboxItemView,
+} from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { Island } from "../../src/components/island";
 import {
@@ -8,10 +11,10 @@ import {
 
 /*
  * The island (docs/DESIGN.md §17), drawn from data as the host sends it, picked by the opening URL:
- * eta://fixture/busy   one unread task and one unread group chat;
- * eta://fixture/one    one unread group chat and nothing else;
- * eta://fixture/phone  the same as busy, on a phone;
- * eta://fixture/quiet  nothing unread.
+ * yuki://fixture/busy   one unread task and one unread group chat;
+ * yuki://fixture/one    one unread group chat and nothing else;
+ * yuki://fixture/phone  the same as busy, on a phone;
+ * yuki://fixture/quiet  nothing unread.
  *
  * Pressing writes what it opened under the line.
  */
@@ -54,7 +57,7 @@ const group: ConversationSummary = {
   updatedAt: now - 500,
 };
 
-const scenario = UrlScheme.url()?.replace("eta://fixture/", "") ?? "";
+const scenario = UrlScheme.url()?.replace("yuki://fixture/", "") ?? "";
 const quiet = scenario === "quiet";
 const alone = scenario === "one";
 

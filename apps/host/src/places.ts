@@ -1,11 +1,11 @@
 /*
  * Places: the machine's directories, answered on the machine. What a path is (`~`, a drive, what
- * is hidden, how it is shortened) is `@eta/places`'s, lifted from eta (MIT; see `scripts/vendor/`); what
- * is the host's is added here: which directories are projects, and which were used lately.
+ * is hidden, how it is shortened) is `@yuki/places`'s; what is the host's is added here: which
+ * directories are projects, and which were used lately.
  *
- * This host has one machine of its own, so every op is answered by it: what a daemon would answer
- * over a link in eta is the same code, in this process. A machine that is an SSH host
- * (`ssh/hosts.ts`) is answered over `ssh` by the same code there, in Yuki's remote program
+ * This host has one machine of its own, so every op is answered by it, in this process. A machine
+ * that is an SSH host (`ssh/hosts.ts`) is answered over `ssh` by the same code there, in Yuki's
+ * remote program
  * (`ssh/remote.ts`), once the host is connected: its folders are walked, a path resolved, a folder
  * made, a repository searched for and cloned. A host that is not connected, or a machine that
  * cannot run the program, is walked with `sh -c` alone (`ssh/hosts.ts`), and does nothing else
@@ -29,9 +29,9 @@ import type {
   PlaceSearchResult,
   RecentPlace,
   ReposResult,
-} from "@eta/client-contracts";
-import { isCloneable, repoName } from "@eta/client-contracts";
-import { PathRules, PlaceError, Places as MachinePlaces } from "@eta/places";
+} from "@yuki/client-contracts";
+import { isCloneable, repoName } from "@yuki/client-contracts";
+import { PathRules, PlaceError, Places as MachinePlaces } from "@yuki/places";
 import type { Wire } from "./pipe/wire-service";
 import type { ProjectRecord, Projects } from "./projects";
 import type { SshHosts } from "./ssh/hosts";
@@ -313,7 +313,7 @@ export class Places {
 
   /**
    * One place op of the machine `machineId` names, and answered as that machine's own value: this
-   * machine's, from `@eta/places` here, or an SSH host's (`ssh/hosts.ts`: by its remote program
+   * machine's, from `@yuki/places` here, or an SSH host's (`ssh/hosts.ts`: by its remote program
    * where one runs, by `sh -c` alone where none can). A failure of the place is thrown as this
    * machine throws one (`PlaceError`), so a page is told the same of any machine. `T` is the
    * answer the contracts say the op has (`PlacesResults`), which the machine's own value is taken

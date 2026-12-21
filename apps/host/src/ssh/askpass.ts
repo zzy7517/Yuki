@@ -18,7 +18,7 @@
  * is declined ssh is stopped (`declined`), so that it asks for nothing more: a key it could not
  * unlock would be followed by a password it asks for next.
  */
-import type { SshCredentialPrompt } from "@eta/client-contracts";
+import type { SshCredentialPrompt } from "@yuki/client-contracts";
 import { randomBytes } from "node:crypto";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";

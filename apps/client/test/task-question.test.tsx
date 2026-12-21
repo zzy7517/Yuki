@@ -8,7 +8,7 @@ const places = [
   ["the desktop page", 1440, 900, undefined],
   ["the tablet page", 1024, 768, undefined],
   ["the phone page", 390, 844, undefined],
-  ["the chat's task panel", 1440, 900, "eta://fixture/panel"],
+  ["the chat's task panel", 1440, 900, "yuki://fixture/panel"],
 ] as const;
 
 for (const [name, width, height, urlScheme] of places)
@@ -38,7 +38,7 @@ test("a native task question uses its reply only and answers the runtime", async
     height: 900,
     locale: "en-US",
     platform: "web",
-    urlScheme: "eta://fixture/native",
+    urlScheme: "yuki://fixture/native",
   });
   await app.waitFor("id:ask-reply");
   expect(app.shows("id:question-ask:reply")).toBe(false);
@@ -59,8 +59,8 @@ test("task input does not advertise or load unsupported slash commands", async (
     locale: "en-US",
     platform: "web",
   });
-  await app.waitFor("id:eta-editor");
-  await app.type("id:eta-editor", "/clear");
+  await app.waitFor("id:editor");
+  await app.type("id:editor", "/clear");
   expect(app.texts().join(" ")).not.toContain("/clear and /new");
   expect(app.shows("text:Sent commands")).toBe(false);
 });
@@ -71,7 +71,7 @@ test("a finished task retains its history and has no composer", async () => {
     height: 844,
     locale: "en-US",
     platform: "web",
-    urlScheme: "eta://fixture/readonly",
+    urlScheme: "yuki://fixture/readonly",
   });
   await app.waitFor("text:Created the branch.");
   expect(app.shows("id:conversation-composer")).toBe(false);
@@ -84,14 +84,16 @@ test("a restored draft does not take a waiting task question's keys", async () =
     platform: "web",
     locale: "en-US",
     storage: {
-      'eta.composer.v2.["http://example.invalid","execution"]': JSON.stringify({
-        doc: {
-          type: "doc",
-          content: [
-            { type: "paragraph", content: [{ type: "text", text: "saved" }] },
-          ],
+      'yuki.composer.v2.["http://example.invalid","execution"]': JSON.stringify(
+        {
+          doc: {
+            type: "doc",
+            content: [
+              { type: "paragraph", content: [{ type: "text", text: "saved" }] },
+            ],
+          },
         },
-      }),
+      ),
     },
   });
   await app.waitFor("text:Which branch should I cut?");

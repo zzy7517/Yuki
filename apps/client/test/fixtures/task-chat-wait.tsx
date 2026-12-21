@@ -1,4 +1,4 @@
-import type { MessageView, ViewMessageRow } from "@eta/client-contracts";
+import type { MessageView, ViewMessageRow } from "@yuki/client-contracts";
 import { mount, signal, UrlScheme, View } from "nsh";
 import { Button, Label } from "../../src/components";
 import { TaskDetail } from "../../src/pages/tasks/task-detail";

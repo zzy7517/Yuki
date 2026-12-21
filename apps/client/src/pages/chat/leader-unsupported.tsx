@@ -5,7 +5,7 @@
  * that Leader would answer says what is wrong, with the way to choose another.
  */
 import { RuntimeButton } from "../settings/agents/runtime";
-import type { AgentView, GlobalLeaderView } from "@eta/client-contracts";
+import type { AgentView, GlobalLeaderView } from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import { signal, View } from "nsh";
 import { Label } from "../../components";

@@ -1,4 +1,4 @@
-import type { McpServerView } from "@eta/client-contracts";
+import type { McpServerView } from "@yuki/client-contracts";
 import type { JSX, TextStyle } from "nsh";
 import { openUrl, signal, View, windowSize } from "nsh";
 import { SmoothScroll } from "../../../components/smooth-scroll";

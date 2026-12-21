@@ -3,13 +3,13 @@ import type {
   ChatArchiveSettings,
   ConversationSummary,
   TaskBoardSettings,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   CHAT_RETENTION_DAYS,
   DEFAULT_CHAT_RETENTION_DAYS,
   DEFAULT_TASK_ARCHIVE_DAYS,
   TASK_ARCHIVE_DAYS,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { computed, signal, View } from "nsh";
 import {
   ActionItem,

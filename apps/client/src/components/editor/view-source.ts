@@ -1,4 +1,4 @@
-import type { Stand } from "@eta/client-contracts/composer-markdown";
+import type { Stand } from "@yuki/client-contracts/composer-markdown";
 import type {
   MarkdownExtension,
   TextViewBlock,
@@ -7,13 +7,13 @@ import type {
   TextViewInline,
 } from "nsh/base";
 import type { StoredText } from "./markdown";
-import { DOC_NODES } from "@eta/client-contracts/composer-doc";
+import { DOC_NODES } from "@yuki/client-contracts/composer-doc";
 import {
   markdownSource,
   standText,
   TOKEN_BASE,
   TOKEN_END,
-} from "@eta/client-contracts/composer-markdown";
+} from "@yuki/client-contracts/composer-markdown";
 
 // Text as kept, ready for nsh's TextView. The kept Markdown is read as the editor reads it
 // (`markdownToDoc`), so what is shown is what was written:

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { LLM_CODES } from "../src/index";
 
-// What each code means and which params it carries: apps/eta/src/llm/problems.ts.
+// What each code means and which params it carries.
 describe("llm problem codes", () => {
   it("are lowercase snake_case and unique", () => {
     expect(new Set(LLM_CODES).size).toBe(LLM_CODES.length);

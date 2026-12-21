@@ -7,7 +7,7 @@ const page = (mode: string, phone = false) =>
     platform: "web",
     locale: phone ? "zh-CN" : "en-US",
     colorScheme: phone ? "dark" : "light",
-    urlScheme: `eta://archive/${mode}`,
+    urlScheme: `yuki://archive/${mode}`,
   });
 const calls = (app: Awaited<ReturnType<typeof open>>) =>
   app.texts().find((line) => line.startsWith("Calls:")) ?? "";

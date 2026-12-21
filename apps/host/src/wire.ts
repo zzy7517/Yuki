@@ -1,15 +1,14 @@
 /*
  * What the host's modules share about the wire: publishing a target's state, and reading a
- * call's arguments. Ported from eta's `apps/eta/src/wire.ts` (MIT; see `scripts/vendor/`), without
  * cordis: there is no plugin loader here, a module is a function that registers and returns.
  */
-import type { CallFrame } from "@eta/client-wire-proto";
+import type { CallFrame } from "@yuki/client-wire-proto";
 import type {
   OperationActions,
   OperationArgsOf,
   OperationResultOf,
   OperationTarget,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { OpMeta } from "./pipe/types";
 import type { Wire } from "./pipe/wire-service";
 import { createHash } from "node:crypto";
@@ -71,7 +70,7 @@ type ArgKey<A, V> = [keyof A] extends [never]
  * JSON, so nothing is assumed: a missing or mistyped field is an error naming the call and the
  * field.
  *
- * `A` is what the catalog (`@eta/client-contracts`) says this call's args are: with one, a field
+ * `A` is what the catalog (`@yuki/client-contracts`) says this call's args are: with one, a field
  * it does not name, or one read as the wrong type, does not compile. Without one, every field
  * name is allowed and each is checked at runtime, as it comes.
  */
@@ -186,7 +185,7 @@ export class Args<A = unknown> {
  * Register an action whose whole answer is what `run` returns; what it throws is the call's
  * error (`Refusal` for one a client can act on).
  *
- * The action has to be one the catalog (`@eta/client-contracts`) knows, and a target whose answer
+ * The action has to be one the catalog (`@yuki/client-contracts`) knows, and a target whose answer
  * the catalog writes down has to be answered with that shape: the names and the results the two
  * ends agree on are declared once, there.
  */

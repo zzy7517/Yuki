@@ -33,7 +33,7 @@ export function richText(): TextPlugin {
           history: { depth: 100, newGroupDelay: 500 },
         }),
       ],
-      // Pastes go through the editor's rules (`eta-paste`), which read Markdown themselves.
+      // Pastes go through the editor's rules (`yuki-paste`), which read Markdown themselves.
       plugins: [markdown({ paste: false })],
     },
     // The view reads Markdown itself (nsh `TextView`): nothing to add but the look.
@@ -53,8 +53,8 @@ const heading = (
 });
 
 /**
- * The one look of formatted text, in the editor and where it is shown (Paper "Eta · Text",
- * Components › Prose): headings on the type scale (title, subtitle, body; semibold), quotes behind
+ * The one look of formatted text, in the editor and where it is shown: headings on the type
+ * scale (title, subtitle, body; semibold), quotes behind
  * a 2-wide rule in muted ink, code in the monospace face on the selected fill, code blocks square
  * on the surface with a border, links blue and underlined, rules one border wide.
  */

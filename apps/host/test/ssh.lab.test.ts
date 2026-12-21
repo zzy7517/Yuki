@@ -30,7 +30,7 @@ import type {
   SshCredentialPrompt,
   SshHostResults,
   SshHostView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,

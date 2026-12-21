@@ -13,7 +13,7 @@ import {
   readServers,
   suggestName,
 } from "../src/pages/settings/mcp/model";
-import type { McpHealth, McpServerView, McpWhy } from "@eta/client-contracts";
+import type { McpHealth, McpServerView, McpWhy } from "@yuki/client-contracts";
 import { detailOf, statusOf } from "../src/pages/settings/mcp/health";
 import { control } from "../src/components/tokens";
 import { testThemes, themeStorage } from "./theme-storage";
@@ -48,7 +48,7 @@ async function page(
     width,
     height: width < 600 ? 844 : 900,
     locale: options.locale ?? "en-US",
-    urlScheme: `eta://fixture/${options.variant ?? "full"}`,
+    urlScheme: `yuki://fixture/${options.variant ?? "full"}`,
   });
   await app.waitFor(
     options.locale === "zh-CN" ? "label:添加服务器" : "label:Add server",
@@ -924,7 +924,7 @@ test("a configuration file the host could not read to the end is said under what
       width: 1280,
       height: 900,
       locale: "en-US",
-      urlScheme: "eta://fixture/unread",
+      urlScheme: "yuki://fixture/unread",
       storage: themeStorage(skin),
     });
     await app.waitFor("id:mcp-unread");

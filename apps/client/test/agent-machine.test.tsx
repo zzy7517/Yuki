@@ -4,7 +4,7 @@ const fixture = "./fixtures/agent-machine.tsx";
 
 /** The agent creator, where a host keeps connections to its SSH hosts (`fixtures/agent-machine.tsx`). */
 async function creator(
-  urlScheme = "eta://fixture/agent",
+  urlScheme = "yuki://fixture/agent",
   locale: "en-US" | "zh-CN" = "en-US",
 ) {
   const app = await open(fixture, {
@@ -37,7 +37,7 @@ test("a new agent runs on this computer, or on an SSH host's machine, connected 
 });
 
 test("a machine that is not connected, chosen for a new agent, says so under the choice with the way to connect it", async () => {
-  const app = await creator("eta://fixture/agent-box-down");
+  const app = await creator("yuki://fixture/agent-box-down");
   await app.press("label:Runs on");
   await app.waitFor("label:box");
   await app.press("label:box");
@@ -48,7 +48,7 @@ test("a machine that is not connected, chosen for a new agent, says so under the
   await app.waitUntil(() =>
     app.texts().includes('sshHosts.connect {"hostId":"s-box"}'),
   );
-  const zh = await creator("eta://fixture/agent-box-down", "zh-CN");
+  const zh = await creator("yuki://fixture/agent-box-down", "zh-CN");
   await zh.press("label:运行机器");
   await zh.waitFor("label:box");
   expect(zh.texts()).toContain("未连接");
@@ -59,12 +59,12 @@ test("a machine that is not connected, chosen for a new agent, says so under the
 });
 
 test("a saved agent's machine stays by its name while its link is down, said as not connected, with the way to connect it", async () => {
-  const up = await creator("eta://fixture/edit-lab");
+  const up = await creator("yuki://fixture/edit-lab");
   await up.waitFor("label:lab");
   expect(up.enabled("label:lab")).toBe(false);
   expect(up.texts()).toContain("Connected - SSH");
   expect(up.shows("label:Unavailable machine")).toBe(false);
-  const down = await creator("eta://fixture/edit-lab-lab-down");
+  const down = await creator("yuki://fixture/edit-lab-lab-down");
   await down.waitFor("label:lab");
   // The agent is whole: its machine is named, and said to be away.
   expect(down.shows("label:Unavailable machine")).toBe(false);
@@ -79,7 +79,7 @@ test("a saved agent's machine stays by its name while its link is down, said as 
 });
 
 test("on a host that reaches its hosts for a command at a time, an agent runs on this computer alone", async () => {
-  const app = await creator("eta://fixture/agent-phase2");
+  const app = await creator("yuki://fixture/agent-phase2");
   await app.press("label:Runs on");
   await app.waitFor("label:studio");
   expect(app.shows("label:lab")).toBe(false);
@@ -87,7 +87,7 @@ test("on a host that reaches its hosts for a command at a time, an agent runs on
 });
 
 test("when the machine asked for its runtimes is not connected, that is said by its name", async () => {
-  const app = await creator("eta://fixture/refuse-agent-runtime");
+  const app = await creator("yuki://fixture/refuse-agent-runtime");
   await app.press("label:Runs on");
   await app.press("label:lab");
   await app.waitUntil(() => app.shows("text:lab"));
@@ -121,7 +121,7 @@ async function runtimeMenu(
 
 test("what the machine says it has is what can be picked: an id this page cannot draw is left out, and what it leaves out is not installed", async () => {
   // Kimi is now a supported runtime. An unregistered id stays hidden.
-  const odd = await runtimeMenu("eta://fixture/agent-runtimes-odd");
+  const odd = await runtimeMenu("yuki://fixture/agent-runtimes-odd");
   expect(odd.enabled("label:Kimi")).toBe(true);
   expect(odd.shows("label:Scripted")).toBe(false);
   expect(odd.enabled("label:Claude Code")).toBe(false);
@@ -130,17 +130,17 @@ test("what the machine says it has is what can be picked: an id this page cannot
   expect(
     odd.texts().some((text) => text.startsWith("Nothing that can run")),
   ).toBe(false);
-  const claude = await runtimeMenu("eta://fixture/agent-runtimes-claude");
+  const claude = await runtimeMenu("yuki://fixture/agent-runtimes-claude");
   expect(claude.enabled("label:Claude Code")).toBe(true);
   expect(claude.enabled("label:Kimi")).toBe(true);
   // Nothing at all: said so, and the usual names are not offered as if they were there.
-  const none = await runtimeMenu("eta://fixture/agent-runtimes-none");
+  const none = await runtimeMenu("yuki://fixture/agent-runtimes-none");
   expect(none.enabled("label:Codex")).toBe(false);
   expect(none.texts()).toContain(
     "Nothing that can run an agent is installed on this machine. Install one in a terminal there, then retry.",
   );
   // On an SSH host, the host is named.
-  const there = await runtimeMenu("eta://fixture/agent-runtimes-none");
+  const there = await runtimeMenu("yuki://fixture/agent-runtimes-none");
   await there.keyboard.press("escape");
   await there.press("label:Runs on");
   await there.waitFor("label:lab");
@@ -152,7 +152,7 @@ test("what the machine says it has is what can be picked: an id this page cannot
         "Nothing that can run an agent is installed on lab. Install one in a terminal there, then retry.",
       ),
   );
-  const zh = await runtimeMenu("eta://fixture/agent-runtimes-none", "zh-CN");
+  const zh = await runtimeMenu("yuki://fixture/agent-runtimes-none", "zh-CN");
   expect(zh.texts()).toContain(
     "这台机器上还没有安装能跑智能体的运行方式。在那台机器的终端里装一个，再点重试。",
   );

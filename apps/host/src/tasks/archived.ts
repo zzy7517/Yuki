@@ -1,7 +1,3 @@
-/*
- * Ported from eta (`apps/eta/src/tasks/archived.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`, under the MIT license. Changed: nothing but this notice and the type the board's
- * `find` gives (`TaskRecord`, which has what this reads).
- */
 /**
  * What an agent is told about a task that is archived, before and after it touches one.
  *
@@ -12,8 +8,8 @@
  * so the agent tells the user. The reading tools say a task is archived, by whom and when, so the
  * agent knows before it tries.
  */
-import type { BoardTaskView, TaskActivityView } from "@eta/client-contracts";
-import { archivedEntry } from "@eta/client-contracts";
+import type { BoardTaskView, TaskActivityView } from "@yuki/client-contracts";
+import { archivedEntry } from "@yuki/client-contracts";
 import type { TaskBoard } from "./board";
 
 /** A time as a model reads it at a glance: `2026-11-24 01:38 UTC`. */

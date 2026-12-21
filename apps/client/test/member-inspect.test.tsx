@@ -66,7 +66,7 @@ test(`a prompt block and a tool open onto their whole text, which copies on phon
   );
 });
 
-test("a member on another runtime says it has no breakdown instead of eta's side of it", async () => {
+test("a member on another runtime says it has no breakdown instead of a built-in loop's", async () => {
   const app = await inspect("Cody");
   await app.press(tab("Context"));
   expect(app.texts()).toContain(

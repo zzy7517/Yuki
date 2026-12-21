@@ -6,7 +6,7 @@
  * but a Node to run them:
  *
  * - `yuki-remote.cjs`, the program, with everything the daemon needs in it —
- *   `@botiverse/oar`, `@eta/places`, `@yuki/reposcan`, `@yuki/runtimes` and the
+ *   `@botiverse/oar`, `@yuki/places`, `@yuki/reposcan`, `@yuki/runtimes` and the
  *   packages they pull in. The host sends it as it is and names the build by its sha256
  *   (`apps/host/src/ssh/deploy.ts`), and the daemon says the same hash of itself in `hello`.
  * - `yuki-remote-relay.cjs`, the relay alone (`relay-main.ts`): a few kilobytes, run by the
@@ -111,7 +111,7 @@ const shims = [
 ];
 const banner = [
   `/*! yuki-remote ${appPackage.version}: Yuki's remote program (Apache-2.0; the repository's LICENSE).`,
-  ` * Bundles @botiverse/oar ${oarPackage.version} (Apache-2.0) and the packages it depends on, @eta/places (MIT), @yuki/reposcan and @yuki/runtimes (Apache-2.0) and their packages;`,
+  ` * Bundles @botiverse/oar ${oarPackage.version} (Apache-2.0) and the packages it depends on, @yuki/places (MIT), @yuki/reposcan and @yuki/runtimes (Apache-2.0) and their packages;`,
   ` * the notice of each is printed by: node yuki-remote.cjs licenses`,
   ` * A single CommonJS file so that a machine needs nothing but Node to run it; do not edit: built by scripts/remote.mjs. */`,
   ...shims,
@@ -208,7 +208,7 @@ async function licensesOf(result) {
         path,
       );
     // A workspace package is linked, not stored: its files are under `packages/<dir>/` in this
-    // repository, and its name is the one its manifest gives (`@eta/places` for `places`).
+    // repository, and its name is the one its manifest gives (`@yuki/places` for `places`).
     const workspace = /^packages\/([^/]+)\//.exec(path);
     if (match === null && workspace === null) continue;
     const spec = match === null ? "" : match[1].replace(/_.*$/, "");

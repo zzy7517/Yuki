@@ -1,4 +1,4 @@
-import type { ProjectView, RustHostStatusView } from "@eta/client-contracts";
+import type { ProjectView, RustHostStatusView } from "@yuki/client-contracts";
 import { mount, signal, Text, View } from "nsh";
 import { RustAccelerationPanel } from "../../src/pages/settings/rust-acceleration-panel";
 import { ProjectDetail } from "../../src/pages/projects/project-detail";

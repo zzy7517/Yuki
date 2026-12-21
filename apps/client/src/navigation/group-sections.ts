@@ -1,11 +1,11 @@
-import { isActiveRunStatus } from "@eta/client-contracts";
+import { isActiveRunStatus } from "@yuki/client-contracts";
 import type {
   BoardTaskView,
   CaptainOperationView,
   ConversationSummary,
   InteractionView,
   MemberStatus,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { taskNeedsAttention } from "../pages/tasks/status";
 import { activityOf, arrangeGroups, compareGroupNames } from "./group-sort";
 import type { GroupSortMode } from "./group-sort";

@@ -12,7 +12,7 @@ import type {
   MessageView,
   ProjectView,
   WorkspaceTarget,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { JSX, ViewRef } from "nsh";
 import type { Layout } from "../../components";
 import type { PanelTab } from "./conversation-panel";
@@ -73,7 +73,7 @@ import { hasProjectChats } from "../../services/project-chats";
 import { follow, useHost } from "../../services/host";
 import { useSshHosts } from "../../services/ssh-hosts";
 import { MachineLinkNote, machineLinkOf } from "../../components/machine-link";
-import { isActiveRunStatus } from "@eta/client-contracts";
+import { isActiveRunStatus } from "@yuki/client-contracts";
 import { flashQuestion } from "./question-card";
 import { Question, PendingStrip, pendingStripHeight } from "./approvals";
 import { CardKeys, type CardRef } from "./card-keys";

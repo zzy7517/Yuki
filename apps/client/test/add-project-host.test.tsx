@@ -26,7 +26,7 @@ async function page(
     width,
     height: 1000,
     locale: "en-US",
-    urlScheme: urlScheme ?? "eta://fixture/host",
+    urlScheme: urlScheme ?? "yuki://fixture/host",
     ...(options.clock ? { clock: options.clock } : {}),
   });
   await app.waitFor("label:Add project");
@@ -48,7 +48,7 @@ async function enter(app: App, name: string) {
 }
 
 test("a host that is not up is connected where it is chosen, and how that goes is drawn under the picker until it is up", async () => {
-  const app = await start("eta://fixture/host-prompt");
+  const app = await start("yuki://fixture/host-prompt");
   await app.press("label:box");
   await app.waitUntil(() => count(app, "sshHosts.connect") === 1);
   expect(args(app, "sshHosts.connect")).toEqual({ hostId: "s-box" });
@@ -97,7 +97,7 @@ test("a host that is not up is connected where it is chosen, and how that goes i
 });
 
 test("the connection is said to be being brought up only once it has lasted a moment; until then the panel is as it stood, its button closed", async () => {
-  const app = await page("eta://fixture/host-nas-connect-slow", 1440, {
+  const app = await page("yuki://fixture/host-nas-connect-slow", 1440, {
     clock: {},
   });
   await app.press("label:Add a project");
@@ -155,7 +155,7 @@ test("a host whose key changed offers its Details here too", async () => {
 });
 
 test("on a host that reaches its hosts for a command at a time, an SSH host is ready as it is chosen", async () => {
-  const app = await start("eta://fixture/host-phase2");
+  const app = await start("yuki://fixture/host-phase2");
   await app.press("label:box");
   await app.waitUntil(() => !app.shows("label:lab"));
   expect(count(app, "sshHosts.connect")).toBe(0);
@@ -239,7 +239,7 @@ test("cloning and creating on an SSH host say the host, and go where that machin
 });
 
 test("on a phone the host is chosen in a sheet, the connection is drawn as a page would, and no card is the Enter key's", async () => {
-  const app = await start("eta://fixture/host-prompt", 390);
+  const app = await start("yuki://fixture/host-prompt", 390);
   await app.waitFor("text:Add remote host");
   await app.press("label:box");
   await app.waitUntil(() => count(app, "sshHosts.connect") === 1);
@@ -262,7 +262,7 @@ test("in Chinese the connection is drawn in the host's words too", async () => {
     width: 1440,
     height: 1000,
     locale: "zh-CN",
-    urlScheme: "eta://fixture/host-prompt",
+    urlScheme: "yuki://fixture/host-prompt",
   });
   await app.waitFor("label:添加项目");
   await app.press("label:Add a project");
@@ -281,7 +281,7 @@ test("in Chinese the connection is drawn in the host's words too", async () => {
 test("a way the menu opened on a host that is not up waits for the connection on the start, then goes on to the way by itself", async () => {
   // A host whose connection takes a while and asks nothing, on the test's own clock: a step
   // settles what the app is doing (nsh 0.9), so only the clock says when the connection is up.
-  const app = await page("eta://fixture/host-connect-slow", 1440, {
+  const app = await page("yuki://fixture/host-connect-slow", 1440, {
     clock: {},
   });
   await app.press("label:Add project");
@@ -320,7 +320,7 @@ test("a way the menu opened on a host that is up goes straight to the way, and C
 });
 
 test("a host disconnected while the panel is on it offers the way to connect it, there in the panel", async () => {
-  const app = await page("eta://fixture/drops");
+  const app = await page("yuki://fixture/drops");
   await app.press("label:Add a project");
   await app.waitFor("text:Add a project");
   await app.press("label:Host");
@@ -341,7 +341,7 @@ test("a host disconnected while the panel is on it offers the way to connect it,
 });
 
 test("when a host's connection comes back, a folder that could not be listed is listed again", async () => {
-  const app = await page("eta://fixture/drops");
+  const app = await page("yuki://fixture/drops");
   await app.press("label:Add a project");
   await app.waitFor("text:Add a project");
   await app.press("label:Host");

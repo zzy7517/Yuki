@@ -1,9 +1,9 @@
-import { executorOf } from "@eta/client-contracts";
+import { executorOf } from "@yuki/client-contracts";
 import type {
   AgentView,
   BoardTaskStatus,
   BoardTaskView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { JSX, Signal } from "nsh";
 import type { Layout } from "../../components";
 import type { EmptyAction } from "../../components/empty-state";

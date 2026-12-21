@@ -4,12 +4,12 @@
  * sent back; what a server is for, said to the models that reach it; the servers the runtimes
  * keep of their own, read and brought in; the sign-in's own way back; and Discover.
  */
-import type { CallFrame } from "@eta/client-wire-proto";
+import type { CallFrame } from "@yuki/client-wire-proto";
 import type {
   McpMarketView,
   McpServerView,
   McpToolView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { McpServer } from "@botiverse/oar";
 import { PassThrough } from "node:stream";
 import {

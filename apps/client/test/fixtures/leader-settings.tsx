@@ -2,7 +2,7 @@ import type {
   AgentView,
   MachineView,
   ProjectView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { Button } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";

@@ -2,7 +2,6 @@
  * A channel reads one platform account. Each authorized sender gets a free chat with
  * its agent. Legacy channels keep their fixed destination. Only marked replies go back.
  *
- * The loop is the one eta's channels use (0xfe-project/eta, MIT): poll, decide who is heard,
  * remember the read position, and back off when the platform fails. A pushing platform waits
  * inside `poll` the same way Telegram's long poll does.
  */
@@ -11,7 +10,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   type ChannelPlatform,
   type ChannelView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { filesOfRow } from "../conversations/briefing";
 import type { ConversationRecord, MessageRecord } from "../conversations/store";
 import { messageOf } from "../store";

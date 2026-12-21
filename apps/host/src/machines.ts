@@ -1,9 +1,8 @@
 /*
  * The machine the host runs on. There is exactly one, the primary, made at startup; the table
- * and its view are eta's (`MachineView`), so a client lifted from eta draws it as it expects, and
  * other machines are a later step that changes nothing that names a machine.
  */
-import type { MachineView } from "@eta/client-contracts";
+import type { MachineView } from "@yuki/client-contracts";
 import { hostname, homedir } from "node:os";
 import process from "node:process";
 import type { Row, Store } from "./store";

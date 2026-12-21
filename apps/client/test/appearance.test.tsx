@@ -1,4 +1,4 @@
-import type { ThemeColors } from "@eta/client-contracts/themes";
+import type { ThemeColors } from "@yuki/client-contracts/themes";
 import { expect, open, test } from "nsh/test";
 
 // Settings › Appearance: the color mode and the themes as previews,
@@ -7,7 +7,7 @@ import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/appearance.tsx";
 /** How the device keeps the user's themes. */
-const storeKey = "eta.appearance.local-themes.v1";
+const storeKey = "yuki.appearance.local-themes.v1";
 
 const set = (fill: string) =>
   Object.fromEntries(
@@ -53,7 +53,7 @@ async function page(
     height: 800,
     locale,
     clock: {},
-    storage: { "eta.appearance": "dark", ...storage },
+    storage: { "yuki.appearance": "dark", ...storage },
   });
   await app.waitFor("text:Chosen: dark default");
   return app;
@@ -131,11 +131,11 @@ for (const id of ["win98", "xp"]) {
   for (const mode of ["system", "light", "dark"]) {
     test(`saved ${id} falls back to Mono on startup and reload in ${mode} mode`, async () => {
       let storage: Record<string, string> = {
-        "eta.appearance.palette": id,
-        "eta.appearance": mode,
-        "eta.chat.width": "compact",
-        "eta.chat.rail": "true",
-        "eta.appearance.fonts": JSON.stringify({
+        "yuki.appearance.palette": id,
+        "yuki.appearance": mode,
+        "yuki.chat.width": "compact",
+        "yuki.chat.rail": "true",
+        "yuki.appearance.fonts": JSON.stringify({
           interface: "Arial",
           mono: "Menlo",
         }),
@@ -180,7 +180,7 @@ test("a dark-only local theme temporarily overrides a light preference", async (
   expect(app.texts()).toContain("Dark only");
   await app.press("label:Mono");
   await app.waitFor("text:Scheme: light");
-  expect(app.storage()["eta.appearance"]).toBe("light");
+  expect(app.storage()["yuki.appearance"]).toBe("light");
 });
 
 test("a theme of the user's own comes after the built-in ones, and is chosen by its id", async () => {

@@ -1,4 +1,4 @@
-import type { ConversationInfo, MemberView } from "@eta/client-contracts";
+import type { ConversationInfo, MemberView } from "@yuki/client-contracts";
 import { effect, keymap, platform, Scroll, signal, View } from "nsh";
 import { Button, colors, focusRing, Icon, Label, row } from "../../components";
 import { FocusAreas } from "../../app/focus-areas";

@@ -1,4 +1,4 @@
-import type { LayerTaskResult, OperationArgs } from "@eta/client-contracts";
+import type { LayerTaskResult, OperationArgs } from "@yuki/client-contracts";
 import { access, constants, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Agents } from "../agents";

@@ -1,4 +1,4 @@
-import type { TaskBoardSettings } from "@eta/client-contracts";
+import type { TaskBoardSettings } from "@yuki/client-contracts";
 import { mount, signal, Text, View } from "nsh";
 import { TaskSettings } from "../../src/pages/settings/tasks";
 import { createHost, Host } from "../../src/services/host";

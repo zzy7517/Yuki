@@ -7,7 +7,7 @@ import type {
   InteractionView,
   MessageView,
   TaskActivityView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { Modal } from "../../src/components";
 import { Conversation } from "../../src/pages/chat/conversation";
@@ -16,15 +16,15 @@ import { createHost, Host } from "../../src/services/host";
 /*
  * A group with a past and a question waiting, for its panel (docs/DESIGN.md §2): the state line,
  * the Context tab, and the question answered where it waits. Picked by the opening URL:
- * eta://fixture/single a question with one answer (the default);
- * eta://fixture/multi  a question several options may answer;
- * eta://fixture/quiet  no question, no task to check: the line says who is working;
- * eta://fixture/onreply  a question with one answer, asked in the last reply on screen, so the
+ * yuki://fixture/single a question with one answer (the default);
+ * yuki://fixture/multi  a question several options may answer;
+ * yuki://fixture/quiet  no question, no task to check: the line says who is working;
+ * yuki://fixture/onreply  a question with one answer, asked in the last reply on screen, so the
  *                     transcript carries its card too;
- * eta://fixture/proposal  the question, and a proposal of Captain's waiting for approval, its
+ * yuki://fixture/proposal  the question, and a proposal of Captain's waiting for approval, its
  *                     card in the transcript;
- * eta://fixture/proposalonly  that proposal and no question;
- * eta://fixture/crowded  five questions and six tasks to check: more than the panel's bottom
+ * yuki://fixture/proposalonly  that proposal and no question;
+ * yuki://fixture/crowded  five questions and six tasks to check: more than the panel's bottom
  *                     holds.
  */
 const summary: ConversationSummary = {
@@ -166,8 +166,8 @@ const proposalRow: MessageView = {
 };
 
 function fixtureRequest() {
-  const rest = (UrlScheme.url() ?? "eta://fixture/single").replace(
-    "eta://fixture/",
+  const rest = (UrlScheme.url() ?? "yuki://fixture/single").replace(
+    "yuki://fixture/",
     "",
   );
   return rest.split("?")[0] || "single";

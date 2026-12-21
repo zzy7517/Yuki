@@ -49,7 +49,7 @@ test("saving a voyage requires a separate confirmation and displays the path on 
 
 test("native goal controls are discoverable even without a CLI command catalog", async () => {
   const app = await open(fixture, phone);
-  await app.type("id:eta-editor", "/go");
+  await app.type("id:editor", "/go");
   await app.waitFor("label:/goal");
   await app.press("label:/goal");
   expect(app.texts().join(" ")).toContain("--tokens");
@@ -61,7 +61,7 @@ test("goal controls act on the current session without adding another message", 
     height: 900,
     locale: "en-US",
   });
-  await app.type("id:eta-editor", "/goal pause");
+  await app.type("id:editor", "/goal pause");
   await app.keyboard.press("enter");
   await app.waitUntil(() =>
     app.texts().join(" ").includes("sessions.setGoal first paused"),

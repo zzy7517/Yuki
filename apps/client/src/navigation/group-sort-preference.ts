@@ -1,6 +1,7 @@
 import { signal, Storage } from "nsh";
 import { groupSortModes } from "./group-sort";
 import type { GroupSortMode } from "./group-sort";
+import { readStored } from "../services/stored";
 
 /**
  * How the sidebar's groups are put in order, and the arrangement manual mode keeps.
@@ -9,9 +10,9 @@ import type { GroupSortMode } from "./group-sort";
  * screen, not of a group. The mode starts at `recent`, which is the order the list had before it
  * could be arranged.
  */
-const modeKey = "eta.groups-sort.v1";
+const modeKey = "yuki.groups-sort.v1";
 
-const orderKey = "eta.groups-order.v1";
+const orderKey = "yuki.groups-order.v1";
 
 const mode = signal<GroupSortMode>("recent");
 
@@ -24,7 +25,7 @@ let orderChosen = false;
 function load() {
   if (loaded) return;
   loaded = true;
-  void Storage.getItem(modeKey)
+  void readStored(modeKey)
     .then((raw) => {
       // A choice made before storage answered is newer than what it held.
       if (modeChosen) return;
@@ -32,7 +33,7 @@ function load() {
       if (held) mode.set(held);
     })
     .catch(() => {});
-  void Storage.getItem(orderKey)
+  void readStored(orderKey)
     .then((raw) => {
       if (orderChosen || !raw) return;
       order.set(idsIn(raw));
@@ -84,7 +85,7 @@ function projectPreference(key: string) {
   function read() {
     if (requested) return;
     requested = true;
-    void Storage.getItem(key)
+    void readStored(key)
       .then((raw) => {
         if (!ready() && raw) ids.set(idsIn(raw));
       })

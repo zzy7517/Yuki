@@ -1,9 +1,9 @@
-import type { GenerationRate } from "@eta/client-contracts";
-import { MAX_ATTACHMENTS } from "@eta/client-contracts";
+import type { GenerationRate } from "@yuki/client-contracts";
+import { MAX_ATTACHMENTS } from "@yuki/client-contracts";
 import { type JSX, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
 import { hint } from "../../ui/button";
-import type { EtaEditorHandle } from "../../components/eta-editor/editor";
+import type { EditorHandle } from "../../components/editor/editor";
 import { RollingNumber } from "../../components/rolling-number";
 import { control, icon, radius, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
@@ -185,7 +185,7 @@ export function PromptComposerActions(props: {
 /** Secondary telemetry and controls for the current session. */
 export function ComposerStatusBar(props: {
   details: SessionDetails;
-  editor?: EtaEditorHandle;
+  editor?: EditorHandle;
   rateSessionId?: string | undefined;
   narrow: boolean;
   expandedDetail: SessionPillKind | null;

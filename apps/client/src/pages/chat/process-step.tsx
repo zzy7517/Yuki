@@ -1,4 +1,4 @@
-import type { RunBlock } from "@eta/client-contracts";
+import type { RunBlock } from "@yuki/client-contracts";
 import type { JSX, ScrollRef } from "nsh";
 import { signal, View } from "nsh";
 import { Caption, colors, Label, SmoothScroll } from "../../components";

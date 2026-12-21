@@ -1,7 +1,7 @@
 import type {
   SshCredentialPrompt,
   SshHostResults,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { effect, signal, View } from "nsh";
 import {
   Button,

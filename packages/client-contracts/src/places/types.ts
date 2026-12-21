@@ -2,7 +2,7 @@
  * Places: the directories of a machine, as the machine itself sees them.
  *
  * Everything about a path (what `~` means, whether `C:\` is a root, what is hidden, how it is
- * shortened for display) is answered on the machine that has it, by `@eta/places`: in the host's
+ * shortened for display) is answered on the machine that has it, by `@yuki/places`: in the host's
  * own process for the primary, in the daemon for a daemon machine. A client draws what it is
  * given and never takes a path apart itself.
  */
@@ -81,7 +81,7 @@ export interface PlaceCapabilities {
   cloneParent: PlaceRef;
 }
 
-/** A path, and how the machine writes it for a person (`~/Developer/eta`). */
+/** A path, and how the machine writes it for a person (`~/Developer/yuki`). */
 export interface PlaceRef {
   path: string;
   display: string;
@@ -203,7 +203,7 @@ export interface PlacesResults {
 }
 
 /**
- * What the host asks of the machine that has the places (`@eta/places`): the primary's own
+ * What the host asks of the machine that has the places (`@yuki/places`): the primary's own
  * process, or a daemon over the link (`DaemonServiceParams.places`). Projects and recent use are
  * the host's, so nothing here knows them.
  */

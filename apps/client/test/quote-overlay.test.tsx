@@ -1,4 +1,4 @@
-import type { MessageView } from "@eta/client-contracts";
+import type { MessageView } from "@yuki/client-contracts";
 import type { ViewRef } from "nsh";
 import { expect, open, test } from "nsh/test";
 import { createQuoteSelection } from "../src/pages/chat/quote-selection";

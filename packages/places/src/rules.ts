@@ -13,7 +13,7 @@ import type {
   PathFlavor,
   PlaceCrumb,
   PlaceFailure,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { posix, win32 } from "node:path";
 import isValidFilename from "valid-filename";
 
@@ -87,7 +87,7 @@ export class PathRules {
     return rest.startsWith("..") || this.#p.isAbsolute(rest) ? undefined : rest;
   }
 
-  /** `~/Developer/eta` (Windows: `~\Developer\eta`) under the home; the path itself elsewhere. */
+  /** `~/Developer/yuki` (Windows: `~\Developer\yuki`) under the home; the path itself elsewhere. */
   display(path: string): string {
     const rest = this.#inHome(path);
     if (rest === undefined) return path;

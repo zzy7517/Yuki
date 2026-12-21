@@ -1,7 +1,7 @@
 import type {
   BoardTaskView,
   WorkspaceSessionInfo,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { cleanup, computed, signal, View } from "nsh";
 import {
   Field,

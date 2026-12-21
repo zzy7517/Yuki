@@ -1,4 +1,4 @@
-import type { UpgradeCheckView } from "@eta/client-contracts";
+import type { UpgradeCheckView } from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import { signal, View } from "nsh";
 import { showToast } from "../../../components/toast";

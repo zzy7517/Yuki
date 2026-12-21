@@ -86,7 +86,7 @@ import {
 import type {
   AgentRuntimeInfo,
   RustSessionActivation,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   ErrorCode,
   type Attached,

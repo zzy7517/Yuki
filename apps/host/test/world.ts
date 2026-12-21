@@ -1,6 +1,6 @@
 /*
  * A host under test: started on a scratch directory, with one real client on it (the client Wire
- * eta's clients hold, over a real WebSocket) and runtimes whose model is a script (oar's
+ * the clients hold, over a real WebSocket) and runtimes whose model is a script (oar's
  * `scriptedRuntime`: the same records and control semantics as a vendor's, with no binary and no
  * login). What a page reads from the host is what the tests read through this.
  */
@@ -28,7 +28,7 @@ import type {
   TranscriptSection,
   ViewCore,
   ViewMessageRow,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

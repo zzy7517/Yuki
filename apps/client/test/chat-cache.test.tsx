@@ -2,7 +2,7 @@ import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/chat-cache.tsx";
 const start = (scenario: string, storage: Record<string, string> = {}) =>
-  open(fixture, { storage, urlScheme: "eta://cache/" + scenario });
+  open(fixture, { storage, urlScheme: "yuki://cache/" + scenario });
 
 test("recent messages, reading position and summaries survive restart only for the same machine", async () => {
   const first = await start("write");

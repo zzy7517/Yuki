@@ -1,5 +1,5 @@
 import type { LocalTheme } from "../../components/local-themes";
-import type { ThemeColors } from "@eta/client-contracts/themes";
+import type { ThemeColors } from "@yuki/client-contracts/themes";
 import { Picker } from "nsh";
 import { parseThemeFile } from "../../components/local-themes";
 

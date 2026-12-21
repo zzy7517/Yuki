@@ -1,7 +1,7 @@
 import type {
   SessionViewSections,
   ViewDiagnostics,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { Clipboard, signal, View } from "nsh";
 import {
   Button,

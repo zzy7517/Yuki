@@ -1,4 +1,4 @@
-import type { ThemeColors } from "@eta/client-contracts/themes";
+import type { ThemeColors } from "@yuki/client-contracts/themes";
 import type { light } from "./theme";
 import { localTheme } from "./local-themes";
 

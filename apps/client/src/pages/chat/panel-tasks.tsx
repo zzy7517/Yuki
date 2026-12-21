@@ -1,5 +1,5 @@
-import { executorOf } from "@eta/client-contracts";
-import type { BoardTaskStatus, BoardTaskView } from "@eta/client-contracts";
+import { executorOf } from "@yuki/client-contracts";
+import type { BoardTaskStatus, BoardTaskView } from "@yuki/client-contracts";
 import { computed, signal, View } from "nsh";
 import { colors, Icon, Label, row, Screen } from "../../components";
 import { EmptyState } from "../../components/empty-state";
@@ -423,7 +423,7 @@ export function TasksTab(props: {
   );
 }
 
-/** The live rate of a task's run going on eta's own loop, before its running time. */
+/** The live rate of a task's run going, before its running time. */
 function PanelRate(props: { task: BoardTaskView }) {
   const rate = useLiveRate(() =>
     usageShown() ? props.task.usage?.liveSessionId : undefined,

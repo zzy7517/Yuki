@@ -1,4 +1,4 @@
-import type { DocNode } from "@eta/client-contracts/composer-doc";
+import type { DocNode } from "@yuki/client-contracts/composer-doc";
 import { expect, test } from "nsh/test";
 import { addressedIn } from "../src/pages/chat/addressing";
 

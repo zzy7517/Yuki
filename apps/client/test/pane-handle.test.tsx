@@ -14,7 +14,7 @@ for (const [name, width, height, handle] of [
       width,
       height,
       locale: "en-US",
-      urlScheme: "eta://fixture/short",
+      urlScheme: "yuki://fixture/short",
     });
     expect(app.shows("text:Pong.")).toBe(true);
     expect(app.shows("label:Resize panel")).toBe(handle);

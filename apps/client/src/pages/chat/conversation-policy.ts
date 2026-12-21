@@ -4,7 +4,7 @@ import {
   type ChatAbilities,
   type MessageView,
   type RunBlock,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { WorkspaceDraft } from "./center-tabs-state";
 import { activeReply } from "./member-status";
 

@@ -1,5 +1,5 @@
-import type { ConversationSummary } from "@eta/client-contracts";
-import type { WireSocketEvents } from "@eta/client-contracts/wire";
+import type { ConversationSummary } from "@yuki/client-contracts";
+import type { WireSocketEvents } from "@yuki/client-contracts/wire";
 import { mount, signal, Text, View } from "nsh";
 import { Button } from "../../src/components";
 import { Conversation } from "../../src/pages/chat/conversation";

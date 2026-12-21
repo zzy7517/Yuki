@@ -40,7 +40,7 @@
 
 每两个 chip 的起点只差 13–17 点，chip 自己有 80–128 宽，所以后一个压在前一个身上，手指点不到被压着的那些。
 
-- 位置：chip 是正文里的行内节点，各由自己那一个插件画：图片在 `apps/client/src/components/eta-editor/plugins/picture.tsx`（`renderCustom` 里的 `PictureChip`），不是图片的文件在同目录 `attachment.tsx` 的 `renderCustom`。留多宽是 nsh 的富文本排版定的。
+- 位置：chip 是正文里的行内节点，各由自己那一个插件画：图片在 `apps/client/src/components/editor/plugins/picture.tsx`（`renderCustom` 里的 `PictureChip`），不是图片的文件在同目录 `attachment.tsx` 的 `renderCustom`。留多宽是 nsh 的富文本排版定的。
 - 改法（已做，2026-12-12）：「紧凑」不再把 chip 放进正文。图片和普通文件按发送顺序排成会换行的一行，放在文字下面；「展开」仍是图片卡片在下面，普通文件留在正文里。编辑器里的 chip 不动。
 - 怎么验：`pictures.test.tsx` 读三个 chip 的 `app.layout`，任意两个的范围不相交，并且点 chip 的中心打开的是它自己。真窗口里再点每条 chip 的任何一处，打开的都是它自己。
 

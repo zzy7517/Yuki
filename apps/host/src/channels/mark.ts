@@ -2,7 +2,7 @@
  * What a message a channel wrote carries in `data.channel`. The reply that answers it is sent
  * back to `replyTo`, which is the platform's address for that direct chat.
  */
-import type { ChannelPlatform } from "@eta/client-contracts";
+import type { ChannelPlatform } from "@yuki/client-contracts";
 
 export interface ChannelMark {
   channelId: string;

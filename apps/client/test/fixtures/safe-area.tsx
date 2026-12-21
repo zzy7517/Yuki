@@ -2,7 +2,7 @@ import type {
   ConversationSummary,
   MessageView,
   TimelineSection,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { ViewRef } from "nsh";
 import type { Layout } from "../../src/components";
 import {
@@ -107,14 +107,14 @@ function Where(props: { name: string; view: () => ViewRef | undefined }) {
 
 /**
  * The app's root safe area around one surface, picked by the opening URL:
- * eta://fixture/conversation (the conversation page: its header, messages
+ * yuki://fixture/conversation (the conversation page: its header, messages
  * and composer), /drawer (a side drawer over the whole screen, as the
  * conversation's Panel off phones), /sheet (a phone sheet over the tab bar,
  * as Conversation info).
  */
 function Fixture() {
   const host = createHost();
-  const scenario = UrlScheme.url()?.replace("eta://fixture/", "") ?? "";
+  const scenario = UrlScheme.url()?.replace("yuki://fixture/", "") ?? "";
   host.state.update((s) => ({
     ...s,
     status: "open",

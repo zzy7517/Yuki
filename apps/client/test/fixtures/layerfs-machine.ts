@@ -1,4 +1,4 @@
-import type { LayerGuide, LayerStatus } from "@eta/client-contracts";
+import type { LayerGuide, LayerStatus } from "@yuki/client-contracts";
 
 export const layerOps = [
   "layerfs.status",

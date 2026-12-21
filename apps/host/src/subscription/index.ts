@@ -2,7 +2,7 @@
  * The `subscription` target: what each machine's own clients say is left of their plans, kept here
  * so a page never asks a vendor on a repaint.
  *
- * Five sources (`subscription-usage.ts` in `@eta/client-contracts`): Antigravity, Cursor, Codex,
+ * Five sources (`subscription-usage.ts` in `@yuki/client-contracts`): Antigravity, Cursor, Codex,
  * Claude Code and Mistral Vibe. Each is read on the machine that holds its sign-in — this host's own, or the remote
  * program's on an SSH host — so neither machine's credentials are ever used for the other, and a
  * reading of one machine is never served for another (the cache is keyed by both).
@@ -36,7 +36,7 @@ import {
   type SubscriptionMachine,
   type SubscriptionReading,
   type SubscriptionSource,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { AccountRead, MagpieCards, MagpieUnread } from "@yuki/runtimes";
 import type { Wire } from "../pipe/wire-service";
 import { op, publish, Refusal } from "../wire";

@@ -7,7 +7,7 @@ import type {
   InboxItemView,
   ProjectView,
   RoutineSummary,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Page } from "../../src/navigation/routes";
 import { colorScheme, mount, signal, Storage, UrlScheme, View } from "nsh";
 import { storedPalette } from "../../src/app/appearance-preferences";
@@ -22,7 +22,7 @@ import { answerInbox } from "./inbox-actions";
 // A desktop window with the sidebar expanded and the inbox page beside it: the rows are the
 // sidebar's section and the page asks which one to open. Opened on `…/many` the inbox has thirty
 // rows instead of three, to see what the section does to the rest of the sidebar. Storage
-// `eta.appearance.palette` picks the skin (default `default`). Nothing here waits for a host:
+// `yuki.appearance.palette` picks the skin (default `default`). Nothing here waits for a host:
 // both draw from the state they were given, and inbox actions update that state in place.
 
 const now = Date.now();
@@ -205,7 +205,7 @@ const routine: RoutineSummary = {
   runs: [],
 };
 
-void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
+void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
   const paletteId = signal(storedPalette(storedSkin));
   const fonts = signal({ interface: "", mono: "" });
 

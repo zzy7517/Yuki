@@ -9,7 +9,7 @@ import type {
   MachinePlaceResults,
   PlacesResults,
   RecentPlace,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,

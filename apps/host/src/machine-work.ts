@@ -16,9 +16,9 @@ import {
   type WorkspaceOp,
   type WorkspaceReply,
 } from "@yuki/remote/workspace-file";
-import type { MachinePlaceOp } from "@eta/client-contracts";
-import type { PathRules } from "@eta/places";
-import type { NestedScan } from "@eta/client-contracts";
+import type { MachinePlaceOp } from "@yuki/client-contracts";
+import type { PathRules } from "@yuki/places";
+import type { NestedScan } from "@yuki/client-contracts";
 import {
   checkpointWorkspace,
   depsRoot,
@@ -152,7 +152,7 @@ export function machineAt(machineId: string, deps: MachineDeps): Machine {
   return there(deps.ssh, deps.ssh.requireMachine(machineId), deps);
 }
 
-/** This machine: its directories answered here (`@eta/places`), its git in a child process. */
+/** This machine: its directories answered here (`@yuki/places`), its git in a child process. */
 function here(deps: MachineDeps): Machine {
   return {
     rules: async () => deps.places.rules,

@@ -4,7 +4,7 @@ import type {
   ProjectView,
   SkillRootsView,
   SkillView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { cleanup, effect, signal, untracked, View } from "nsh";
 import { colors, row } from "../../../components";
 import { StatusDot } from "../../../components/status-dot";

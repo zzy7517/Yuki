@@ -20,7 +20,7 @@ import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import type { Runtime } from "@botiverse/oar";
-import type { UpgradeBusy, UpgradeRemoteView } from "@eta/client-contracts";
+import type { UpgradeBusy, UpgradeRemoteView } from "@yuki/client-contracts";
 import { createAccess } from "./access";
 import { Agents } from "./agents";
 import { applyMigrations, type DB, loadMigrations, openDatabase } from "./db";
@@ -60,7 +60,7 @@ import { messageOf, Store } from "./store";
 
 export const VERSION = "0.1.0";
 
-/** The port the host listens on when none is given (eta's clients look for `8787`). */
+/** The port the host listens on when none is given. */
 export const DEFAULT_PORT = 8788;
 
 /**
@@ -211,13 +211,11 @@ export async function startHost(options: HostOptions): Promise<Host> {
       body: JSON.stringify({ pid: process.pid }),
       signal: AbortSignal.timeout(5_000),
     }).catch(() => undefined);
-  // What the pipe has to say. It is eta's, and says so: here it is this host's own. And a client
-  // may follow a target this host does not have (a client lifted from eta follows Captain's, the
-  // tasks' and the providers' before it knows): it is answered that the target is missing, which
-  // is how it learns what not to draw. Not a fault, so not a line in the log.
+  // A client may follow a target this host does not have: it is answered that the target is
+  // missing, which is how it learns what not to draw. Not a fault, so not a line in the log.
   const pipeWarn = (message: string): void => {
     if (message.includes("subscribe to a target with no state")) return;
-    warn(message.replace("[eta-server]", "[pipe]"));
+    warn(message);
   };
 
   // What it keeps. The directory is the user's alone: it holds the token too.

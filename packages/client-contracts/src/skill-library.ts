@@ -9,7 +9,7 @@
  * the placement says so, and the user chooses.
  *
  * The target is `skills`. The client's `plugins` flag used to turn on for any `skills.*` op, and
- * eta's plugin pages with their market came with it; it now follows only a `plugins` target
+ * plugin pages with their market came with it; it now follows only a `plugins` target
  * (`services/features.ts`), so this library brings neither with it.
  */
 

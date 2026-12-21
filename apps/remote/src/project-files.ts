@@ -42,7 +42,7 @@ const SKIPPED: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The op of `places.serve` that is the host's own and not `@eta/places`'s: a project's files,
+ * The op of `places.serve` that is the host's own and not `@yuki/places`'s: a project's files,
  * walked on the machine as the host walks its own. Not a `MachinePlaceOp` of the contracts: the
  * wire between the host and the program is the host's to extend.
  */

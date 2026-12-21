@@ -3,7 +3,7 @@ import type {
   McpMarketView,
   McpServerView,
   McpTransport,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 
 /**
  * What the editor of a server holds, between what is on a row and what is sent to the host.

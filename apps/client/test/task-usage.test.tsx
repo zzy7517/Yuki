@@ -40,13 +40,13 @@ test("on from the View menu: totals, the main model, with subtasks, and no data"
 });
 
 test("the setting is kept: on from storage, the rows say their usage", async () => {
-  const app = await openWith({ "eta.tasks.usage": "true" });
+  const app = await openWith({ "yuki.tasks.usage": "true" });
   await app.waitFor("text:4.8M tok · with subtasks");
   expect(app.texts()).toContain("No token data");
 });
 
 test("hiding usage removes both totals and missing-data notices, keeping the tasks", async () => {
-  const app = await openWith({ "eta.tasks.usage": "true" });
+  const app = await openWith({ "yuki.tasks.usage": "true" });
   await app.waitFor("text:4.8M tok · with subtasks");
   await app.waitFor("text:No token data");
   await app.press("label:View");

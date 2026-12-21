@@ -1,7 +1,7 @@
-import type { AttachmentView } from "@eta/client-contracts";
+import type { AttachmentView } from "@yuki/client-contracts";
 import type { useHost } from "./host";
 import { authedGet } from "./authed-fetch";
-import { attachmentPicturePath } from "@eta/client-contracts";
+import { attachmentPicturePath } from "@yuki/client-contracts";
 import { Clipboard, context, signal } from "nsh";
 import { startProgress } from "../components/progress-notification";
 import { showToast } from "../components/toast";

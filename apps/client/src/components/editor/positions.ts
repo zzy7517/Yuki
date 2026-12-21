@@ -1,5 +1,5 @@
-import type { DocNode } from "@eta/client-contracts/composer-doc";
-import { DOC_NODES } from "@eta/client-contracts/composer-doc";
+import type { DocNode } from "@yuki/client-contracts/composer-doc";
+import { DOC_NODES } from "@yuki/client-contracts/composer-doc";
 
 const LEAVES = new Set<string>([
   DOC_NODES.paste,

@@ -5,9 +5,9 @@ import type {
   SessionViewSections,
   TranscriptSection,
   ViewCore,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { JSX, ViewRef } from "nsh";
-import { logBlocks, runFromOf, savedTools } from "@eta/client-contracts";
+import { logBlocks, runFromOf, savedTools } from "@yuki/client-contracts";
 import { cleanup, computed, effect, signal, View } from "nsh";
 import {
   Button,

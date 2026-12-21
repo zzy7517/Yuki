@@ -196,7 +196,7 @@ test("cleanup history moves between recorded runs without requesting a cleanup",
     height: 1600,
     locale: "en-US",
     platform: "web",
-    urlScheme: "eta://fixture/history",
+    urlScheme: "yuki://fixture/history",
   });
   await app.waitFor("label:View history");
   await app.press("label:View history");
@@ -220,7 +220,7 @@ test("a single host keeps per-worktree actions and hides shared cleanup controls
     width: 1024,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture/remote",
+    urlScheme: "yuki://fixture/remote",
   });
   await app.waitFor("label:Remove #15 Remote fix");
   expect(app.texts()).not.toContain("Fix the leak");

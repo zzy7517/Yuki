@@ -5,7 +5,7 @@ import type {
   PluginView,
   RoutineInfo,
   RoutineSummary,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, Storage, View } from "nsh";
 import { Button, colors, Label, row } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";

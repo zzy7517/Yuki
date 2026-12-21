@@ -49,7 +49,7 @@ for (const [setting, expectedWidth] of [
       width: 1920,
       height: 1000,
       locale: "en-US",
-      urlScheme: `eta://fixture?width=${setting}&theme=light`,
+      urlScheme: `yuki://fixture?width=${setting}&theme=light`,
     });
     await app.waitFor("label:Task draft");
     assertAligned(app, taskCardLabel, expectedWidth);
@@ -74,7 +74,7 @@ test("draft and task cards stay aligned when chat width changes in Settings", as
     width: 1920,
     height: 1000,
     locale: "en-US",
-    urlScheme: "eta://fixture?width=standard&theme=light",
+    urlScheme: "yuki://fixture?width=standard&theme=light",
   });
   await app.waitFor("label:Task draft");
   assertAligned(app, taskCardLabel, 1040);
@@ -104,7 +104,7 @@ test("the status line hangs centered under the top bar, and its text is not cut"
     width: 1920,
     height: 1000,
     locale: "zh-CN",
-    urlScheme: "eta://fixture?width=standard&theme=light",
+    urlScheme: "yuki://fixture?width=standard&theme=light",
   });
   await app.waitFor("id:island-capsule");
   await app.waitFor("text:eta");
@@ -127,14 +127,14 @@ test("switching themes preserves settings navigation, the chat draft and card wi
     width: 1280,
     height: 800,
     locale: "en-US",
-    urlScheme: "eta://fixture?width=standard&theme=light",
+    urlScheme: "yuki://fixture?width=standard&theme=light",
   });
   await app.waitFor("label:Task draft");
   await app.press("label:Settings");
   await app.press("text:Appearance");
   await app.waitFor("label:Harbor");
   await app.press("label:Harbor");
-  expect(app.storage()["eta.appearance.palette"]).toBe("local:local-harbor");
+  expect(app.storage()["yuki.appearance.palette"]).toBe("local:local-harbor");
   expect(app.count("id:window-caption")).toBe(0);
   const current = "id:settings-page >> label:Appearance";
   const other = "id:settings-page >> label:Notifications";
@@ -148,22 +148,22 @@ test("switching themes preserves settings navigation, the chat draft and card wi
   expect(app.shows("label:Hide panel")).toBe(true);
   await app.press("label:Hide panel");
   await app.waitFor("label:Show panel");
-  expect(app.storage()["eta.panel.open"]).toBe("false");
+  expect(app.storage()["yuki.panel.open"]).toBe("false");
   await app.press("label:Show panel");
   await app.waitFor("label:Hide panel");
-  const editor = app.layout("id:eta-editor")!;
-  await app.type("id:eta-editor", "Keep this draft");
-  expect(app.layout("id:eta-editor")).toEqual(editor);
+  const editor = app.layout("id:editor")!;
+  await app.type("id:editor", "Keep this draft");
+  expect(app.layout("id:editor")).toEqual(editor);
   await app.press("label:Settings");
   await app.press("text:Appearance");
   await app.waitFor("label:Mono");
   await app.press("label:Mono");
-  expect(app.storage()["eta.appearance.palette"]).toBe("default");
+  expect(app.storage()["yuki.appearance.palette"]).toBe("default");
   await app.waitUntil(() => app.count("id:window-caption") === 0);
   await app.press("id:settings-page >> label:Back");
   await app.waitFor("label:Task draft");
   expect(app.shows("label:Hide panel")).toBe(true);
-  expect(app.shows("id:eta-editor >> text:Keep this draft")).toBe(true);
+  expect(app.shows("id:editor >> text:Keep this draft")).toBe(true);
   app.dispose();
 });
 
@@ -200,7 +200,7 @@ for (const mode of ["normal", "maximized", "fullScreen"] as const) {
       width: 1440,
       height: 900,
       locale: "en-US",
-      urlScheme: `eta://fixture?mode=${mode}`,
+      urlScheme: `yuki://fixture?mode=${mode}`,
     });
     await app.waitFor(wordmark);
     expect(app.window("main").state()?.mode).toBe(mode);
@@ -236,7 +236,7 @@ for (const platform of ["macos", "linux", "windows"] as const) {
       height: 800,
       locale: "en-US",
       storage: themeStorage("local:local-harbor"),
-      urlScheme: "eta://fixture?folders=1",
+      urlScheme: "yuki://fixture?folders=1",
     });
     await app.waitFor(wordmark);
     for (const action of ["minimize", "maximize", "close"]) {
@@ -278,7 +278,7 @@ test("the caption does not repeat the sidebar's name", async () => {
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture?width=standard&theme=light",
+    urlScheme: "yuki://fixture?width=standard&theme=light",
   });
   await app.waitFor(wordmark);
   const bar = app.layout("id:window-caption")!;
@@ -300,7 +300,7 @@ test("the caption does not repeat the sidebar's name", async () => {
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture?width=standard&theme=light",
+    urlScheme: "yuki://fixture?width=standard&theme=light",
   });
   await webApp.waitFor(wordmark);
   expect(webApp.count("id:window-caption")).toBe(0);
@@ -312,7 +312,7 @@ test("phone keeps draft and task cards full column width", async () => {
     width: 390,
     height: 844,
     locale: "en-US",
-    urlScheme: "eta://fixture?width=standard&theme=light",
+    urlScheme: "yuki://fixture?width=standard&theme=light",
   });
   await app.waitFor("id:unread-group");
   await app.press("id:unread-group");

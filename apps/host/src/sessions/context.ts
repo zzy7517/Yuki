@@ -11,12 +11,9 @@
  * 512k window). So when the report that ends a turn carries no reading, the turn's own result
  * frame is read instead: one model call's input, and the window the runtime names for the model.
  *
- * Ported from eta's session context (`packages/eta-server/src/session-context.ts`, the usage and
- * turn-end cases of `packages/eta-runtime-oar/src/translate.ts`, and
- * `packages/eta-runtime-oar/src/claude-context.ts`; 0xfe-project/eta, MIT; see `scripts/vendor/`): what
- * is taken, what is refused, and the reasons. eta's journal is the session's row here.
+ * What is taken, what is refused, and the reasons are kept on the session's row.
  */
-import { contextReason, type ContextReading } from "@eta/client-contracts";
+import { contextReason, type ContextReading } from "@yuki/client-contracts";
 import type { ContextUsage, RawEvent } from "@botiverse/oar";
 
 type Reason = NonNullable<ContextReading["reason"]>;

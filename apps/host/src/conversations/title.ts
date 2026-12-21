@@ -14,8 +14,11 @@
  * chat a name" is not something the chat's agent should remember, and the chat's own turn is the
  * one that must not wait.
  */
-import type { ChatNamingMode, ChatNamingSettings } from "@eta/client-contracts";
-import { CHAT_NAMING_MODES } from "@eta/client-contracts";
+import type {
+  ChatNamingMode,
+  ChatNamingSettings,
+} from "@yuki/client-contracts";
+import { CHAT_NAMING_MODES } from "@yuki/client-contracts";
 import type { AgentSnapshot, Agents } from "../agents";
 import type { Projects } from "../projects";
 import type { SessionRecord, Sessions } from "../sessions";

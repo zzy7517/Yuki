@@ -2,7 +2,7 @@ import type {
   AgentMessage,
   MessageView,
   ViewMessageRow,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { Button, palette, Palette } from "../../src/components";
 import { MemberRun } from "../../src/pages/chat/run/member-run";
 import { createHost, Host } from "../../src/services/host";

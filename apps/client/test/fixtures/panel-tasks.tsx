@@ -1,4 +1,4 @@
-import type { BoardTaskView } from "@eta/client-contracts";
+import type { BoardTaskView } from "@yuki/client-contracts";
 import { mount, View, windowSize } from "nsh";
 import { TasksTab } from "../../src/pages/chat/panel-tasks";
 import { createHost, Host } from "../../src/services/host";

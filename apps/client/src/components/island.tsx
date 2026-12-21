@@ -1,4 +1,7 @@
-import type { ConversationSummary, InboxItemView } from "@eta/client-contracts";
+import type {
+  ConversationSummary,
+  InboxItemView,
+} from "@yuki/client-contracts";
 import type { Accessor } from "nsh";
 import { signal, View, windowSize } from "nsh";
 import { uiText } from "../i18n";

@@ -27,7 +27,7 @@ import type {
   OccupancyView,
   ProjectResults,
   TaskResults,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

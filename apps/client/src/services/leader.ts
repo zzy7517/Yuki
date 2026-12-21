@@ -1,4 +1,4 @@
-import type { AgentView } from "@eta/client-contracts";
+import type { AgentView } from "@yuki/client-contracts";
 import { agentsForMachine } from "./agent-machine";
 
 /**

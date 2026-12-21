@@ -67,7 +67,7 @@ import type {
 import type {
   MachinePlaceOp,
   RustSessionActivation,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { ProjectFilesOp } from "../project-files";
 import {
   resolveRustSessionEnv,
@@ -715,7 +715,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
 
   const dictationInput = (
     raw: unknown,
-  ): import("@eta/client-contracts").DictationInput => {
+  ): import("@yuki/client-contracts").DictationInput => {
     if (typeof raw !== "object" || raw === null || Array.isArray(raw))
       throw badRequest("input must be an object");
     const input = raw as Record<string, unknown>;
@@ -1625,7 +1625,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         client,
         id,
         await library.request(
-          params as unknown as import("@eta/client-contracts").LibraryRequest,
+          params as unknown as import("@yuki/client-contracts").LibraryRequest,
         ),
       ),
     "runtime.admin": async (client, id, params) =>

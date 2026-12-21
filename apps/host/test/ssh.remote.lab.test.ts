@@ -45,7 +45,7 @@ import type {
   SshHostResults,
   SshHostView,
   TaskResults,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { describe, expect, it } from "vitest";
 import { bundleOf, type RemoteBundle } from "../src/ssh/deploy";
 import { NODE_BUILDS, NODE_VERSION, sha256Of } from "../src/ssh/node-runtime";

@@ -11,7 +11,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { WorkspaceTerminalInfo } from "@eta/client-contracts";
+import type { WorkspaceTerminalInfo } from "@yuki/client-contracts";
 import { ptyBackend } from "../src/terminal/pty";
 import { registryOf, runtimeOf, until, World } from "./world";
 

@@ -3,7 +3,7 @@ import type {
   MachineView,
   MemorySettings,
   MemoryChange,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, View } from "nsh";
 import { MemoryPage } from "../../src/pages/settings/memory";
 import { createHost, Host } from "../../src/services/host";

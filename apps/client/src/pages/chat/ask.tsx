@@ -2,7 +2,7 @@ import type {
   ChatAnswer,
   ChatAsk,
   ChatAskQuestion,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { effect, signal, View } from "nsh";
 import { Field, Label, row, textFaces, textStyle } from "../../components";
 import { control, space } from "../../components/tokens";

@@ -1,11 +1,11 @@
-import type { DesktopHostCommand } from "@eta/client-contracts/host-launcher";
+import type { DesktopHostCommand } from "@yuki/client-contracts/host-launcher";
 import type { ChildProcess } from "process";
 import type { HostAddress } from "../../services/host";
-import { run, spawn } from "process";
+import { spawn } from "process";
 import {
   bootstrapExitKind,
   desktopHostLauncherCommand,
-} from "@eta/client-contracts/host-launcher";
+} from "@yuki/client-contracts/host-launcher";
 import { appInfo, platform, signal } from "nsh";
 import { packagedHostBootstrap } from "../../../packaged-host-bootstrap";
 import { isFlatpak } from "../../services/flatpak";
@@ -30,6 +30,7 @@ export class LocalHostError extends Error {
 }
 
 let pending: Promise<HostAddress> | undefined;
+const localOrigin = "http://127.0.0.1:8788";
 
 function missing(error: unknown): boolean {
   return Boolean(
@@ -59,14 +60,25 @@ function bootstrap(): DesktopHostCommand[] {
   return command ? [command] : [];
 }
 
+async function runningLocalHost(): Promise<HostAddress | undefined> {
+  try {
+    const up = await fetch(`${localOrigin}/up`);
+    if (!up.ok) return undefined;
+    const version = await fetch(`${localOrigin}/version`);
+    if (!version.ok) return undefined;
+    const body = (await version.json()) as { name?: string };
+    if (body?.name !== "yuki") return undefined;
+    return { origin: addressFrom(localOrigin) };
+  } catch {
+    return undefined;
+  }
+}
+
 async function prepare(): Promise<HostAddress> {
   if (isFlatpak) {
     throw new LocalHostError("sandbox", uiText("localHostFlatpak"));
   }
   for (const launch of bootstrap()) {
-    // Only a launcher that was not found is skipped so the installed host is
-    // tried next; a launcher that was found but failed to start reports its
-    // own error instead of being masked by a retry.
     const result = await spawnHost(launch, true).catch((cause: unknown) => {
       if (
         missing(cause) ||
@@ -78,35 +90,8 @@ async function prepare(): Promise<HostAddress> {
     });
     if (result) return result;
   }
-  const name = platform.os === "windows" ? "eta-host.exe" : "eta-host";
-  let result;
-  try {
-    result = await run(name, ["running", "--connection"], {
-      timeoutMs: 12_000,
-    });
-  } catch (error) {
-    if (!missing(error)) throw error;
-  }
-  if (result) {
-    if (result.code !== 0) throw new Error(uiText("localHostCheckFailed"));
-    const running = JSON.parse(result.stdout) as {
-      address: string;
-      token?: string;
-      tokenFile?: string;
-    } | null;
-    if (running) {
-      if (running.tokenFile && !running.token)
-        throw new Error(uiText("localHostTokenFile"));
-      return { origin: addressFrom(running.address), token: running.token };
-    }
-    return spawnHost(
-      {
-        command: name,
-        args: ["--host", "127.0.0.1", "--port", "0"],
-      },
-      false,
-    );
-  }
+  const running = await runningLocalHost();
+  if (running) return running;
   throw new Error(uiText("localHostInstallFirst"));
 }
 

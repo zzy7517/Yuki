@@ -10,7 +10,7 @@ async function island(shape: "busy" | "quiet" | "one" = "busy") {
     width: 1024,
     height: 700,
     locale: "en-US",
-    urlScheme: `eta://fixture/${shape}`,
+    urlScheme: `yuki://fixture/${shape}`,
   });
   return app;
 }
@@ -88,7 +88,7 @@ test("the device's switch keeps the line away", async () => {
     width: 1024,
     height: 700,
     locale: "en-US",
-    urlScheme: "eta://fixture/busy",
+    urlScheme: "yuki://fixture/busy",
     storage: { "yuki.notifications.v1": JSON.stringify({ island: false }) },
   });
   await app.waitFor("text:island off");
@@ -100,7 +100,7 @@ test("a phone keeps the line under its top bar, off the field a reply is typed i
     width: 390,
     height: 844,
     locale: "en-US",
-    urlScheme: "eta://fixture/phone",
+    urlScheme: "yuki://fixture/phone",
   });
   await app.waitFor("id:island-capsule");
   expect(app.layout("id:island-capsule")!.y).toBeLessThan(200);

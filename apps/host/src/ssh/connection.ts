@@ -40,7 +40,7 @@ import type {
   SshFailure,
   SshProgram,
   SshRemoteInfo,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { rmSync } from "node:fs";
 import { messageOf, type Row, type Store } from "../store";
 import type { Channel } from "./askpass";

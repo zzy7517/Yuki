@@ -1,11 +1,11 @@
-import type { AttachmentView } from "@eta/client-contracts";
-import type { EtaEditorHandle } from "../../components/eta-editor/editor";
-import type { TextPlugin, Uploads } from "../../components/eta-editor";
-import { attachmentPicturePath, MAX_ATTACHMENTS } from "@eta/client-contracts";
-import { docText } from "@eta/client-contracts/composer-doc";
+import type { AttachmentView } from "@yuki/client-contracts";
+import type { EditorHandle } from "../../components/editor/editor";
+import type { TextPlugin, Uploads } from "../../components/editor";
+import { attachmentPicturePath, MAX_ATTACHMENTS } from "@yuki/client-contracts";
+import { docText } from "@yuki/client-contracts/composer-doc";
 import { setMeta } from "nsh/base";
 import { uiText } from "../../i18n";
-import { fileInput, refusal } from "../../components/eta-editor/file-input";
+import { fileInput, refusal } from "../../components/editor/file-input";
 import { showToast } from "../../components/toast";
 import { attachmentIdOfSrc } from "../../services/pictures";
 
@@ -46,7 +46,7 @@ export function descriptionImages(options: {
   used: () => number;
   blocked?: () => boolean;
 }): TextPlugin & {
-  pick: (editor: EtaEditorHandle) => Promise<void>;
+  pick: (editor: EditorHandle) => Promise<void>;
   /** Attachment views the current Markdown still names. */
   ofMarkdown: (text: string) => AttachmentView[];
 } {
@@ -63,7 +63,7 @@ export function descriptionImages(options: {
     });
   }
   const { insert, pick } = fileInput(place, options.blocked);
-  function place(files: File[], editor: EtaEditorHandle) {
+  function place(files: File[], editor: EditorHandle) {
     let room = MAX_ATTACHMENTS - options.used();
     const parts: string[] = [];
     for (const file of files) {

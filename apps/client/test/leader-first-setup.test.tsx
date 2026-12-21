@@ -20,7 +20,7 @@ async function home(address: string, width = 1440, height = 900) {
     width,
     height,
     locale: "en-US",
-    urlScheme: `eta://fixture/leader${address}/`,
+    urlScheme: `yuki://fixture/leader${address}/`,
   });
   await app.waitFor("text:Choose a Leader");
   return app;

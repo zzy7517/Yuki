@@ -1,4 +1,7 @@
-import type { ConversationSummary, HistoryResult } from "@eta/client-contracts";
+import type {
+  ConversationSummary,
+  HistoryResult,
+} from "@yuki/client-contracts";
 import { expect, it } from "vitest";
 import { connect, section, until } from "./client";
 import { CLAUDE, registryOf, World } from "./world";

@@ -22,8 +22,8 @@ import type {
   SshHostResults,
   SshHostView,
   TaskResults,
-} from "@eta/client-contracts";
-import { WireError } from "@eta/client-contracts/wire";
+} from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
 import {
   chmodSync,
   existsSync,

@@ -14,8 +14,8 @@ const openAt = (scenario: string) =>
     height: 900,
     locale: "en-US",
     platform: "web",
-    storage: { "eta.panel.open": "false" },
-    urlScheme: `eta://fixture/${scenario}`,
+    storage: { "yuki.panel.open": "false" },
+    urlScheme: `yuki://fixture/${scenario}`,
   });
 
 test("a question on screen has no strip above the transcript", async () => {

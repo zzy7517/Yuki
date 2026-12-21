@@ -5,7 +5,7 @@ import { expect, open, test } from "nsh/test";
 // queue), the host's own row in its place once taken, and a failed one where it was with Retry,
 // Edit and Discard.
 
-const input = "id:eta-editor";
+const input = "id:editor";
 const fixture = (width = 1280) =>
   open("./fixtures/outbox.tsx", {
     platform: "macos",

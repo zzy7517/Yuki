@@ -44,28 +44,28 @@ export const connectionMessages = {
   downloadingTheHost: ["Downloading the host", "正在下载主机"],
   findingARelease: ["Finding a release…", "正在查找版本…"],
   flatpakLocalHostFooter: [
-    "Running inside Flatpak. Install eta-host on your host OS so agents can reach your projects and tools.",
-    "当前运行于 Flatpak 沙箱。请在宿主机安装 eta-host，以便智能体访问你的项目和本地工具。",
+    "Running inside Flatpak. Start the Yuki host on your host OS so agents can reach your projects and tools.",
+    "当前运行于 Flatpak 沙箱。请在宿主机启动 Yuki 主机，以便智能体访问你的项目和本地工具。",
   ],
   flatpakLocalHostUnavailable: [
-    "Unavailable inside Flatpak. Install eta-host on your system and connect to it below (e.g. http://127.0.0.1:8787).",
-    "Flatpak 沙箱内无法启动本机主机。请在宿主机安装 eta-host 并在下方连接（如 http://127.0.0.1:8787）。",
+    "Unavailable inside Flatpak. Start the Yuki host on your system and connect to it below (e.g. http://127.0.0.1:8788).",
+    "Flatpak 沙箱内无法启动本机主机。请在宿主机启动 Yuki 主机并在下方连接（如 http://127.0.0.1:8788）。",
   ],
   getANewLinkFromThe: [
     "Get a new link from the host: Settings → Machines → Connect a phone",
     "从主机获取新链接：设置 → 机器 → 连接手机",
   ],
-  hostAddressOrEtaLink: ["Host address or Yuki link", "主机地址或 Yuki 链接"],
+  hostAddressOrLink: ["Host address or Yuki link", "主机地址或 Yuki 链接"],
   hostToken: ["Host token", "主机令牌"],
   hostUpdateInProgress: ["Host update in progress", "主机正在更新"],
   lastOnline: [
     " · Last online {{toLocaleTimeString}}",
     " · 上次在线 {{toLocaleTimeString}}",
   ],
-  loadingEta: ["Loading Yuki", "正在加载 Yuki"],
+  loadingYuki: ["Loading Yuki", "正在加载 Yuki"],
   localHostCheckFailed: [
-    "Couldn't check the installed Eta host.",
-    "无法检查已安装的 Eta 主机。",
+    "Couldn't check the local Yuki host.",
+    "无法检查本机 Yuki 主机。",
   ],
   localHostCouldNotStart: ["The host couldn't start.", "主机无法启动。"],
   localHostExitedEarly: [
@@ -73,12 +73,12 @@ export const connectionMessages = {
     "主机在就绪前就退出了。",
   ],
   localHostFlatpak: [
-    "Install eta-host on your system and connect to it instead of starting a host inside Flatpak.",
-    "请在系统上安装 eta-host 并连接它，不要在 Flatpak 里启动主机。",
+    "Start the Yuki host on your system and connect to it instead of starting a host inside Flatpak.",
+    "请在系统上启动 Yuki 主机并连接它，不要在 Flatpak 里启动主机。",
   ],
   localHostInstallFirst: [
-    "Install the Eta host for this computer, then retry.",
-    "请先在这台电脑上安装 Eta 主机，然后重试。",
+    "Couldn't start the Yuki host on this computer.",
+    "没能在这台电脑上启动 Yuki 主机。",
   ],
   localHostStartTimeout: [
     "The host didn't start in time.",
@@ -111,7 +111,7 @@ export const connectionMessages = {
   ],
   updatingTheHost: ["Updating the host", "正在更新主机"],
   useAnotherHost: ["Use another host", "使用其他主机"],
-  whereShouldEtaRun: ["Where should the host run?", "主机在哪里运行？"],
+  whereShouldHostRun: ["Where should the host run?", "主机在哪里运行？"],
   yourMachinesInYourPocket: [
     "Your machines, in your pocket",
     "随身访问你的机器",

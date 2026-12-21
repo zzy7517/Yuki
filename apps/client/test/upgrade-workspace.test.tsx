@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 test("defer browser reload if workspace contains a local unsaved file", async () => {
   const app = await open("./fixtures/task-workspace.tsx", {
-    urlScheme: "eta://fixture/?reviewUpgrade=1",
+    urlScheme: "yuki://fixture/?reviewUpgrade=1",
     width: 1440,
     height: 900,
     locale: "en-US",

@@ -12,7 +12,7 @@ import type {
   RustHostEffectiveStatus,
   RustHostProbe,
   RustHostStatusView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   detectRustAcceleration,
   installRustAcceleration,

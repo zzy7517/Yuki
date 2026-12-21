@@ -3,7 +3,7 @@ import type {
   ConversationResults,
   GlobalLeaderView,
   MemorySettings,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { cleanup, type JSX, signal, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
 import { EmptyState, type EmptyStatus } from "../../components/empty-state";

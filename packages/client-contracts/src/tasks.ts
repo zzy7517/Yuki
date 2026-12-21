@@ -147,7 +147,7 @@ export interface TaskActor {
 
 /**
  * The agent that executes a task: the assignee when one was named (a draft can be written on
- * someone else's behalf), else the maker. (eta's `executorOf`, MIT.)
+ * someone else's behalf), else the maker.
  */
 export function executorOf(task: {
   assigneeAgentId?: string | null;
@@ -275,7 +275,7 @@ export interface TaskUsageBrief {
   runsWithoutData: number;
   /**
    * The session of a run going now, where its live rate is (`sessions.<id>.metrics`); null when
-   * none is. Only eta's own loop measures one.
+   * none is.
    */
   liveSessionId: string | null;
 }

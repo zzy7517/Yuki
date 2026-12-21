@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { LibraryRequest, LibraryReply } from "@eta/client-contracts";
+import type { LibraryRequest, LibraryReply } from "@yuki/client-contracts";
 import { Store } from "../../../host/src/store";
 import { createWire } from "../../../host/src/pipe/wire-service";
 import { startMcp } from "../../../host/src/mcp";

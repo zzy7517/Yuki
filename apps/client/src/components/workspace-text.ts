@@ -11,8 +11,8 @@ import type {
   WorkspaceRule,
   WorkspaceView,
   WorkspaceVerdict,
-} from "@eta/client-contracts";
-import { fileSize } from "@eta/client-contracts/composer-draft";
+} from "@yuki/client-contracts";
+import { fileSize } from "@yuki/client-contracts/composer-draft";
 import { uiText } from "../i18n";
 
 /** The rule that takes a worktree away, in a sentence. */

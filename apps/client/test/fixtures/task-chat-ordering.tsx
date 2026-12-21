@@ -8,7 +8,7 @@ import type {
   TimelineSection,
   TranscriptSection,
   ViewMessageRow,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, UrlScheme, View, windowSize } from "nsh";
 import { Button, Label } from "../../src/components";
 import { ConversationTimeline } from "../../src/pages/chat/conversation-timeline";
@@ -111,7 +111,7 @@ const USER_RUN_2 = "顺便补一条监控告警阈值建议。";
 const RUN_2_PROGRESS = "第二轮进度：正在核对告警规则配置。";
 
 function scenarioOf(): string {
-  return UrlScheme.url()?.replace(/^eta:\/\/fixture\//, "") || "same-id-live";
+  return UrlScheme.url()?.replace(/^yuki:\/\/fixture\//, "") || "same-id-live";
 }
 
 function buildScenario(scenario: string) {

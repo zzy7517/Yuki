@@ -1,4 +1,4 @@
-import type { MessageView, RunBlock } from "@eta/client-contracts";
+import type { MessageView, RunBlock } from "@yuki/client-contracts";
 
 /** One thinking process of a reply: the steps since it began, or since the last insert or progress note. */
 export interface ProcessSegment {

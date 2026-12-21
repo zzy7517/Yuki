@@ -5,13 +5,13 @@
  * A repository chosen from `gh`'s list is cloned over the protocol gh is set to
  * (`gh config get git_protocol`), and over HTTPS with gh as git's credential helper
  * (`gh auth git-credential`, what `gh auth setup-git` configures): the user's gh login, and no
- * token kept by eta. Nothing may stop to ask a question nobody will see: prompts for a password
+ * token kept by the host. Nothing may stop to ask a question nobody will see: prompts for a password
  * or a host key fail instead.
  */
-import type { CloneProgress } from "@eta/client-contracts";
+import type { CloneProgress } from "@yuki/client-contracts";
 import type { PlaceFs, PlaceRunner } from "./system";
 import process from "node:process";
-import { cloneUrlOf, isCloneable, isGitRemote } from "@eta/client-contracts";
+import { cloneUrlOf, isCloneable, isGitRemote } from "@yuki/client-contracts";
 import { isGuardedEnvKey } from "@simple-git/argv-parser";
 import { GitPluginError, simpleGit } from "simple-git";
 import { classifyNetwork, PlaceError } from "./system";

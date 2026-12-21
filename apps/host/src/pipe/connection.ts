@@ -1,7 +1,4 @@
 /*
- * The connection rules, with no socket library involved. Ported from eta's `createConnection`
- * (`packages/eta-server/src/transport.ts`, MIT; see `scripts/vendor/`); the Node binding is `serve.ts`.
- *
  * The pipe knows four words — call, subscribe, unsubscribe, native — and no feature. What a
  * client *can* call is whatever is registered, which is what `hello` says.
  *
@@ -24,9 +21,9 @@ import type {
   ErrorProblem,
   PingFrame,
   ServerFrame,
-} from "@eta/client-wire-proto";
+} from "@yuki/client-wire-proto";
 import type { Wire } from "./wire-service";
-import { decodeClientFrame } from "@eta/client-wire-proto";
+import { decodeClientFrame } from "@yuki/client-wire-proto";
 
 /** What one connected client looks like to this file. */
 export interface Socket {

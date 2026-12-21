@@ -122,7 +122,7 @@ for (const scenario of ["reopen", "reopen-legacy"] as const) {
       width: 1200,
       height: 900,
       locale: "en-US",
-      urlScheme: `eta://fixture/${scenario}`,
+      urlScheme: `yuki://fixture/${scenario}`,
       network: okNetwork,
     });
     await app.waitFor("text:All sidebar updates are complete.");
@@ -149,7 +149,7 @@ test("failed image load in a pure-image insert shows explicit error feedback in 
     width: 1200,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture/failed-image",
+    urlScheme: "yuki://fixture/failed-image",
     network: {
       [`GET http://example.invalid/attachments/${IMG_1}`]: { status: 404 },
       [`GET http://example.invalid/attachments/${IMG_2}`]: PNG,

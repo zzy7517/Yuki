@@ -28,7 +28,7 @@ async function picker(
     width: options.width ?? 1440,
     height: 900,
     locale: options.locale ?? "en-US",
-    urlScheme: options.urlScheme ?? "eta://fixture/picker",
+    urlScheme: options.urlScheme ?? "yuki://fixture/picker",
     ...(options.clock ? { clock: options.clock } : {}),
   });
   await app.waitFor(zh ? "text:本机" : "text:This computer");
@@ -113,7 +113,7 @@ test("picking this computer, or a host that is up, names it on the trigger and c
 
 test("choosing a host that is not up picks it and brings its connection up on the spot; Connect beside it does the same", async () => {
   // With "settled" in the URL the page is told what came of the connection it started.
-  const app = await picker({ urlScheme: "eta://fixture/picker-settled" });
+  const app = await picker({ urlScheme: "yuki://fixture/picker-settled" });
   await openList(app);
   await app.press("label:box");
   await app.waitUntil(() => count(app, "sshHosts.connect") === 1);
@@ -145,7 +145,7 @@ test("choosing a host that is not up picks it and brings its connection up on th
 
 test("a connection that drops while the list is open is said to be coming back only once that has lasted a moment", async () => {
   const app = await picker({
-    urlScheme: "eta://fixture/self-reconnect",
+    urlScheme: "yuki://fixture/self-reconnect",
     clock: {},
   });
   await openList(app);
@@ -189,7 +189,7 @@ test("a connection brought up from the picker that fails says why in a toast, un
 });
 
 test("the word ssh waits for is asked while the connection is made, and answered sends it on", async () => {
-  const app = await picker({ urlScheme: "eta://fixture/picker-prompt" });
+  const app = await picker({ urlScheme: "yuki://fixture/picker-prompt" });
   await openList(app);
   await app.press("label:box");
   await app.waitFor("text:SSH key passphrase");
@@ -208,7 +208,7 @@ test("the word ssh waits for is asked while the connection is made, and answered
 });
 
 test("on a host that reaches its hosts for a command at a time, every host is picked as it is", async () => {
-  const app = await picker({ urlScheme: "eta://fixture/phase2" });
+  const app = await picker({ urlScheme: "yuki://fixture/phase2" });
   await openList(app);
   const shown = app.texts().join("\n");
   expect(shown).toContain("Connected - SSH");
@@ -222,7 +222,7 @@ test("on a host that reaches its hosts for a command at a time, every host is pi
 
 test("a host that is up but whose remote program is not running, or waits to be swapped, says so under its name, and is picked as any host that is up", async () => {
   const app = await picker({
-    urlScheme: "eta://fixture/picker-program-failed",
+    urlScheme: "yuki://fixture/picker-program-failed",
   });
   await openList(app);
   expect(app.texts()).toContain("Connected · Remote program not running");
@@ -233,12 +233,12 @@ test("a host that is up but whose remote program is not running, or waits to be 
   expect(app.texts()).toContain("lab");
   expect(count(app, "sshHosts.connect")).toBe(0);
   const update = await picker({
-    urlScheme: "eta://fixture/picker-program-update",
+    urlScheme: "yuki://fixture/picker-program-update",
   });
   await openList(update);
   expect(update.texts()).toContain("Connected · Update pending");
   const zh = await picker({
-    urlScheme: "eta://fixture/picker-program-failed",
+    urlScheme: "yuki://fixture/picker-program-failed",
     locale: "zh-CN",
   });
   await openList(zh, true);
@@ -271,7 +271,7 @@ test("Add remote host opens the form where the picker is; what it adds is in the
 });
 
 test("a host without the section's op lists this computer alone, with no way to add a host", async () => {
-  const app = await picker({ urlScheme: "eta://fixture/plain" });
+  const app = await picker({ urlScheme: "yuki://fixture/plain" });
   await app.press(trigger());
   await app.waitFor("text:Project host");
   expect(app.texts()).toContain("This computer");

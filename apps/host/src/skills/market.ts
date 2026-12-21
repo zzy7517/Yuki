@@ -12,7 +12,7 @@ import { setGlobalProxyFromEnv } from "node:http";
 import type {
   SkillLibraryResults,
   SkillMarketView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { SkillRow } from "./catalog";
 import { repositoryName } from "./git-source";
 import { said } from "./place";

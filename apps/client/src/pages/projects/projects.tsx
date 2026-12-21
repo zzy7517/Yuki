@@ -1,5 +1,5 @@
 import { projectLocation } from "./directories";
-import type { AgentView, ProjectView } from "@eta/client-contracts";
+import type { AgentView, ProjectView } from "@yuki/client-contracts";
 import type { JSX, Signal, ViewStyle } from "nsh";
 import type { Layout } from "../../components";
 import type { EmptyAction } from "../../components/empty-state";
@@ -53,7 +53,7 @@ type ViewMode = "list" | "board";
 
 /**
  * What a project is to the list: its tasks and its last change. A host that says nothing of
- * them (eta's) leaves a project with no tasks and its last change at its own.
+ * them leaves a project with no tasks and its last change at its own.
  */
 const doneOf = (project: ProjectView) => project.tasks?.done ?? 0;
 const totalOf = (project: ProjectView) => project.tasks?.total ?? 0;

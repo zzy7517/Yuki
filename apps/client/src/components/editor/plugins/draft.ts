@@ -1,10 +1,10 @@
-import type { DocNode } from "@eta/client-contracts/composer-doc";
+import type { DocNode } from "@yuki/client-contracts/composer-doc";
 import type { TextPlugin } from "../plugin";
 
 /**
  * Keeps the document where the place keeps its draft (each chat, each task, each popover its
  * own), on every change: the draft comes back after switching away, closing the app or a crash.
- * The place opens the editor with the saved document (`createEtaEditor({ doc })`), so a restored
+ * The place opens the editor with the saved document (`createEditor({ doc })`), so a restored
  * draft is not an undo step. Reading the old composer's drafts once is the store's job
  * (`legacyDraftToDoc`).
  */

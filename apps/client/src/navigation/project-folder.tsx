@@ -1,4 +1,4 @@
-import type { BoardTaskView } from "@eta/client-contracts";
+import type { BoardTaskView } from "@yuki/client-contracts";
 import { ProjectWorkSummary } from "./project-work";
 import { projectChatLocation } from "../services/project-chats";
 import type { ChatFolder } from "./project-tree";

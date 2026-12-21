@@ -1,7 +1,7 @@
 import type {
   SubscriptionMachine,
   SubscriptionPool,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 
 export function allowances(
   machineId: string,

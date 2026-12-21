@@ -1,5 +1,5 @@
-import type { MessageView } from "@eta/client-contracts";
-import { captainProposalOf, systemNoticeOf } from "@eta/client-contracts";
+import type { MessageView } from "@yuki/client-contracts";
+import { captainProposalOf, systemNoticeOf } from "@yuki/client-contracts";
 import { View } from "nsh";
 import { AgentFace } from "../../components/agent-face";
 import { colors, Label, row, Screen } from "../../components";

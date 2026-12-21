@@ -1,4 +1,7 @@
-import type { ConversationSummary, InboxItemView } from "@eta/client-contracts";
+import type {
+  ConversationSummary,
+  InboxItemView,
+} from "@yuki/client-contracts";
 import { selectOpenRows } from "./inbox/order";
 
 // The island (docs/DESIGN.md §17): one line for what the person has not read yet. It keeps

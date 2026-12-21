@@ -1,5 +1,5 @@
-import type { EtaEditorHandle } from "./editor";
-import { MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES } from "@eta/client-contracts";
+import type { EditorHandle } from "./editor";
+import { MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES } from "@yuki/client-contracts";
 import { Picker } from "nsh";
 import { uiText } from "../../i18n";
 import { problemText } from "../../services/problem-text";
@@ -38,10 +38,10 @@ export function refusal(
 /** Both file chips and Markdown pictures accept picks, drops and clipboard images.
  * Editing can become unavailable while the picker or a BMP conversion is pending. */
 export function fileInput(
-  place: (files: File[], editor: EtaEditorHandle) => boolean,
+  place: (files: File[], editor: EditorHandle) => boolean,
   blocked?: () => boolean,
 ) {
-  function insert(files: File[], editor: EtaEditorHandle) {
+  function insert(files: File[], editor: EditorHandle) {
     if (blocked?.()) return true;
     if (!files.some(isBmp)) return place(files, editor);
     void Promise.all(
@@ -56,7 +56,7 @@ export function fileInput(
     return true;
   }
 
-  async function pick(editor: EtaEditorHandle) {
+  async function pick(editor: EditorHandle) {
     if (blocked?.()) return;
     const chosen = await Picker.pickFiles({
       multiple: true,

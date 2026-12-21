@@ -1,4 +1,4 @@
-import type { InboxItemView } from "@eta/client-contracts";
+import type { InboxItemView } from "@yuki/client-contracts";
 import { signal } from "nsh";
 import { isOpenInboxRow } from "./inbox/order";
 

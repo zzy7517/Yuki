@@ -1,7 +1,7 @@
 import type {
   ConversationSummary,
   TimelineSection,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { Storage } from "nsh";
 import type { HostAddress } from "./host";
 import { hostStorageKey } from "./host-storage-key";

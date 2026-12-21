@@ -1,4 +1,4 @@
-import type { ProjectView } from "@eta/client-contracts";
+import type { ProjectView } from "@yuki/client-contracts";
 import { mount, signal, Text, View, windowSize } from "nsh";
 import { Button } from "../../src/components";
 import { Projects } from "../../src/pages/projects/projects";

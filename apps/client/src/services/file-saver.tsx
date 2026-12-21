@@ -126,7 +126,7 @@ function FileTransfer(props: { job: Transfer }) {
   return (
     <WebView
       html={transferPage}
-      baseUrl="https://eta-export.invalid/"
+      baseUrl="https://yuki-export.invalid/"
       incognito
       ref={(ref) => {
         page = ref;

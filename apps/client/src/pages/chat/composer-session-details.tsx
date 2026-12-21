@@ -8,7 +8,7 @@ import {
   row,
   SmoothScroll,
 } from "../../components";
-import type { EtaEditorHandle } from "../../components/eta-editor/editor";
+import type { EditorHandle } from "../../components/editor/editor";
 import { motion } from "../../components/motion";
 import {
   control,
@@ -44,7 +44,7 @@ const icons = {
 /** Hovering over usage must not collapse an open steps, subagents or goal tray. */
 export function ComposerUsageCard(props: {
   details: SessionDetails;
-  editor?: EtaEditorHandle;
+  editor?: EditorHandle;
   narrow: boolean;
 }) {
   const open = signal(false);

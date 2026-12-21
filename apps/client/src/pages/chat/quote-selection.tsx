@@ -1,6 +1,6 @@
-import type { MessageView } from "@eta/client-contracts";
+import type { MessageView } from "@yuki/client-contracts";
 import type { Bounds, ViewRef } from "nsh";
-import type { TextSelection } from "../../components/eta-editor";
+import type { TextSelection } from "../../components/editor";
 import { Overlay, signal } from "nsh";
 import { Button, colors } from "../../components";
 import { control, shadow, space } from "../../components/tokens";

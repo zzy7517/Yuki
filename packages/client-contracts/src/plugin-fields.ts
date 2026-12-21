@@ -1,5 +1,5 @@
 /**
- * What a plugin asks the user for: the `config` of `extensions["tech.0xfe.eta"]`.
+ * What a plugin asks the user for: the `config` of a plugin extension.
  *
  * The schema is closed and small on purpose (it is not JSON Schema): every key it has can be
  * drawn as a form. The settings page and the host's plugin view share these types.

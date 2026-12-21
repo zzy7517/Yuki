@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { quoteMarkdown } from "../src/components/eta-editor/plugins/quote";
+import { quoteMarkdown } from "../src/components/editor/plugins/quote";
 
 test("a selection becomes a Markdown quote on lines of its own", () => {
   expect(quoteMarkdown("one\ntwo")).toBe("> one\n> two");

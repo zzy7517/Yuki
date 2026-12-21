@@ -1,4 +1,4 @@
-import type { MessageView } from "@eta/client-contracts";
+import type { MessageView } from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { Button } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
@@ -38,7 +38,7 @@ function Fixture() {
   }));
   const sample = { ...draft };
   const scenario = UrlScheme.url();
-  if (scenario === "eta://fixture/rich")
+  if (scenario === "yuki://fixture/rich")
     sample.data = {
       title: "Exhibit labels",
       description:
@@ -58,7 +58,7 @@ function Fixture() {
     };
   // A description as agents and the old plain box wrote it: `*` bullets, `1)`, a table,
   // snake_case, a hard tab.
-  if (scenario === "eta://fixture/legacy")
+  if (scenario === "yuki://fixture/legacy")
     sample.data = {
       title: "Login page",
       description:
@@ -67,7 +67,7 @@ function Fixture() {
     };
   // A draft that names another agent than the one proposing it, on a project of a machine of its
   // own: what the form's executor and workspace pickers are chosen from.
-  if (scenario === "eta://fixture/pick")
+  if (scenario === "yuki://fixture/pick")
     sample.data = {
       title: "Legacy title",
       description: "## Scope\n\nKeep the order.",
@@ -75,7 +75,7 @@ function Fixture() {
       workspace: "worktree",
       status: "todo",
     };
-  if (scenario === "eta://fixture/cross-project")
+  if (scenario === "yuki://fixture/cross-project")
     sample.data = {
       title: "Train model",
       description: "## Scope\n\nRun training on GPU.",
@@ -84,19 +84,19 @@ function Fixture() {
       workspace: "worktree",
       status: "todo",
     };
-  if (scenario === "eta://fixture/discarded")
+  if (scenario === "yuki://fixture/discarded")
     sample.data = { ...sample.data, discarded: true };
-  if (scenario === "eta://fixture/empty") {
+  if (scenario === "yuki://fixture/empty") {
     sample.data = {};
     sample.agentId = null;
     sample.text = "";
   }
   // Ada and Lin run here. Only Bo runs on the machine hosting GPU Repo.
   if (
-    scenario === "eta://fixture/pick" ||
-    scenario === "eta://fixture/cross-project"
+    scenario === "yuki://fixture/pick" ||
+    scenario === "yuki://fixture/cross-project"
   ) {
-    const cross = scenario === "eta://fixture/cross-project";
+    const cross = scenario === "yuki://fixture/cross-project";
     host.state.update((state) => ({
       ...state,
       targets: {
@@ -180,9 +180,9 @@ function Fixture() {
   const rows = signal<MessageView[]>([sample]);
   // What the page says of where the group works: two projects it is bound to, or the one.
   const projectNames =
-    scenario === "eta://fixture/two-projects"
+    scenario === "yuki://fixture/two-projects"
       ? ["Notes", "Site"]
-      : scenario === "eta://fixture/one-project"
+      : scenario === "yuki://fixture/one-project"
         ? ["Notes"]
         : undefined;
   // The host's reply to a confirmation, held until "Reply" is pressed: as over
@@ -194,7 +194,7 @@ function Fixture() {
       `${target}.${action} ${JSON.stringify(args)}`,
     ]);
     if (action !== "confirmDraft") return undefined as T;
-    if (scenario === "eta://fixture/refused")
+    if (scenario === "yuki://fixture/refused")
       throw new Error("no such task: base");
     const edits = (args as { edits: { title: string; status: string } }).edits;
     rows.set([

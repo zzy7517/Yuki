@@ -1,7 +1,7 @@
 import type { TextViewInline } from "nsh/base";
 import { computed, openUrl, signal } from "nsh";
-import type { TextPlugin } from "../../components/eta-editor";
-import { swapInline } from "../../components/eta-editor/view-source";
+import type { TextPlugin } from "../../components/editor";
+import { swapInline } from "../../components/editor/view-source";
 import { showToast } from "../../components/toast";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";

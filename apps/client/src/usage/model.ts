@@ -15,7 +15,7 @@ import type {
   ProviderUsage,
   UsageHourBucket,
   UsageTotals,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { hitRateValue } from "./format";
 
 export const USAGE_RANGES = ["today", "7d", "14d", "30d"] as const;

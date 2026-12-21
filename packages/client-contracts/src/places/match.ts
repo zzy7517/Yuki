@@ -113,8 +113,8 @@ function compact(value: string): Compact {
 
 /**
  * Match a query against a whole displayed path, separators and all. When the text does not
- * match as typed, it is tried again with only letters and digits on both sides, so `eta web`
- * still finds `eta/apps/web`.
+ * match as typed, it is tried again with only letters and digits on both sides, so `yuki web`
+ * still finds `yuki/apps/web`.
  */
 export function scorePathMatch(query: string, path: string): MatchScore | null {
   const direct = scoreMatch(query, path);

@@ -1,5 +1,5 @@
-import type { RunBlock, ToolBlock } from "@eta/client-contracts";
-import { shapeOf } from "@eta/client-contracts/tool-shape";
+import type { RunBlock, ToolBlock } from "@yuki/client-contracts";
+import { shapeOf } from "@yuki/client-contracts/tool-shape";
 import { uiText } from "../../../i18n";
 
 /*

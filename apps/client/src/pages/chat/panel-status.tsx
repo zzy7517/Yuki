@@ -1,4 +1,4 @@
-import type { MemberView } from "@eta/client-contracts";
+import type { MemberView } from "@yuki/client-contracts";
 import { View } from "nsh";
 import { colors, Label, row } from "../../components";
 import { StatusDot } from "../../components/status-dot";

@@ -1,4 +1,4 @@
-import type { ToolBlock } from "@eta/client-contracts";
+import type { ToolBlock } from "@yuki/client-contracts";
 import { computed, type JSX, View } from "nsh";
 import { Badge } from "../../../ui/badge";
 import { ToolPayload, ToolResult, toolIcon } from "./tool-result";

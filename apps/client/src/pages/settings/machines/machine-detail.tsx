@@ -1,9 +1,9 @@
-import { executorOf, isExecutingRunStatus } from "@eta/client-contracts";
+import { executorOf, isExecutingRunStatus } from "@yuki/client-contracts";
 import type {
   BoardTaskDetail,
   BoardTaskView,
   MachineView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { signal, View } from "nsh";
 import {
   Button,

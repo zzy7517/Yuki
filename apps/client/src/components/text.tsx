@@ -1,7 +1,7 @@
 import type { TextViewDocument, TextViewSelectionEvent } from "nsh/base";
 import type { TextVariant } from "./theme";
 import { TextView } from "nsh/base";
-import { selectShown, takeShownCopies } from "./eta-editor/shown-selection";
+import { selectShown, takeShownCopies } from "./editor/shown-selection";
 import {
   colors,
   fontFamily,
@@ -44,7 +44,7 @@ export function Markdown(props: {
   const fonts = Fonts();
   const type = textFaces();
   const compact = inCompact();
-  // Its selection, for an editor that keeps the focus meanwhile (eta-editor/shown-selection).
+  // Its selection, for an editor that keeps the focus meanwhile (editor/shown-selection).
   const self = {};
   takeShownCopies(self);
   const code = () => ({ fontFamily: monoFontFamily(fonts()) });

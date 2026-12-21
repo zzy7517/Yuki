@@ -1,7 +1,7 @@
-import type { MessageView } from "@eta/client-contracts";
+import type { MessageView } from "@yuki/client-contracts";
 import { mount, signal, View } from "nsh";
 import { Label } from "../../src/components";
-import { chatText } from "../../src/components/eta-editor";
+import { chatText } from "../../src/components/editor";
 import { AttachmentFiles } from "../../src/services/attachment-files";
 import { Appearance } from "../../src/pages/settings/appearance";
 import { Message } from "../../src/pages/chat/message";

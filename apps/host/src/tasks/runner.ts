@@ -1,8 +1,4 @@
 /*
- * Ported from eta (`apps/eta/src/tasks/runner.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`,
- * under the MIT license.
- *
- * Changed from eta:
  * - A run's session is this host's (`sessions/index.ts`): a row owned by the execution chat,
  *   opened on the agent's runtime through oar, its transcript the run's log. It is told the agent's
  *   standing instructions as a conversation's session is. The host's tools come to it over MCP
@@ -17,37 +13,39 @@
  * - Left out, with what they belong to: the hooks of the features around a run (`beforeRun`,
  *   `afterRun`), usage by run, the
  *   multi-machine kinds of failure (`LinkError`), and the watching of a session's activity
- *   (`#watchActivity`), which eta's Captain reads to catch a hung run and nothing here reads. A
+ *   (`#watchActivity`), which nothing here reads. A
  *   run's `lastEventAt` moves when the run itself moves, not with every entry of its transcript.
  * - TaskBriefing prepares the project and worktree instructions and files.
  *   TaskConversation handles one scheduled run, including its follow-up turns.
- * - A failure that says "the server" in eta says "the host" here (`RUN_RESTART_TEXT`), as every
- *   sentence of this host's does.
+ * - A failure says "the host" (`RUN_RESTART_TEXT`), as every sentence of this host's does.
  * - Every sentence a run ends with is one a page shows (the client's `services/problem-text.ts`):
  *   what git or the runtime said is in the host's log, never on a timeline, and on an SSH machine
- *   in that host's Details too, where the user looks. eta's sentences are kept where they pass,
- *   and the one that names the project's path is without the path.
+ *   in that host's Details too, where the user looks. Sentences are kept where they pass, and the
+ *   one that names the project's path is without the path.
  * - A run that is going when its task is made done, cancelled or archived is stopped with the
- *   reason on its timeline ("The task is cancelled."); eta writes "Stopped by the user." of each.
+ *   reason on its timeline ("The task is cancelled.").
  * - What a run's tools say once the run was stopped is not written, though the run's last turn is
- *   still going for a moment (eta takes a late `finish_task`). And an agent is not changed under a
+ *   still going for a moment. And an agent is not changed under a
  *   run: the edit is refused while the agent works (`agents.update`), and the sessions leave a
  *   run's session to the run (`sessions/index.ts`).
  * - `detach` waits no longer than a grace, as the engine's shutdown does.
  * - A finished task's worktree, whose removal was asked while its machine was away, is asked for
- *   again as the machine is linked (`#lookAtWorktrees`): eta's one machine is never away.
+ *   again as the machine is linked (`#lookAtWorktrees`).
  */
-import { isActiveRunStatus, isExecutingRunStatus } from "@eta/client-contracts";
+import {
+  isActiveRunStatus,
+  isExecutingRunStatus,
+} from "@yuki/client-contracts";
 import type { TaskChats } from "./chats";
 import type { TaskLane as Lane } from "../conversations/queue";
-import { commentEntry } from "@eta/client-contracts";
+import { commentEntry } from "@yuki/client-contracts";
 import type {
   BoardTaskDetail,
   CommentDelivery,
   TaskActor,
   MessageView,
   TaskQueueReason,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   type RunSessions,
   TaskConversation,
@@ -199,8 +197,8 @@ interface TaskRunnerDeps extends ReportDelivery {
 }
 
 /**
- * Running tasks: the executor's runs, from the queue to the end. The rules are eta's; what the
- * file's head lists is what is not.
+ * Running tasks: the executor's runs, from the queue to the end. What the file's head lists is
+ * what is not.
  *
  * - **A run is a row, and the table is the queue.** A run starts when the task's previous run of
  *   its lane has ended; until then it says which it waits for. `pump` looks at the queue and is

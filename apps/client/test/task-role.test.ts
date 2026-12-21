@@ -1,4 +1,4 @@
-import type { MessageView } from "@eta/client-contracts";
+import type { MessageView } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import {
   resolveTaskMessageRole,

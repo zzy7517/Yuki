@@ -3,7 +3,7 @@ import type {
   LayerGuide,
   LayerStatus,
   LayerTaskResult,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { cleanup, computed, effect, signal, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
 import { control, space, weight } from "../../components/tokens";

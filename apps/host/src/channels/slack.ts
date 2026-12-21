@@ -5,7 +5,7 @@
  * Slack's Web API has no typing method, so the visible signal is one eyes reaction, taken off
  * when the reply is done.
  */
-import { MAX_ATTACHMENT_BYTES } from "@eta/client-contracts";
+import { MAX_ATTACHMENT_BYTES } from "@yuki/client-contracts";
 import type { ChannelMark } from "./mark";
 import type { Outbound, OutboundFile } from "./outbound";
 import type { InboundFile } from "./parse";

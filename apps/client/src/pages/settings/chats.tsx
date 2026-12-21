@@ -5,8 +5,8 @@ import type {
   ChatNamingSettings,
   ConversationResults,
   MachineView,
-} from "@eta/client-contracts";
-import { CHAT_NAMING_MODES } from "@eta/client-contracts";
+} from "@yuki/client-contracts";
+import { CHAT_NAMING_MODES } from "@yuki/client-contracts";
 import { signal, View } from "nsh";
 import {
   ActionItem,

@@ -1,9 +1,9 @@
-import type { ConversationResults, MessageView } from "@eta/client-contracts";
+import type { ConversationResults, MessageView } from "@yuki/client-contracts";
 import {
   captainOutcomeOperationId,
   captainProposalOf,
   isCaptainOutcome,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { effect, signal, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
 import {
@@ -13,7 +13,7 @@ import {
   openDocDraft,
   serialize,
   submitKeys,
-} from "../../components/eta-editor";
+} from "../../components/editor";
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
@@ -580,7 +580,7 @@ export function InsertMessage(props: {
 }) {
   const host = useHost();
   const store = openDocDraft(
-    `eta.insert.v1.${JSON.stringify([
+    `yuki.insert.v1.${JSON.stringify([
       host.address()?.origin,
       props.message.conversationId,
       props.message.id,

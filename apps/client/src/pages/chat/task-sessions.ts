@@ -1,4 +1,4 @@
-import type { WorkspaceSessionInfo } from "@eta/client-contracts";
+import type { WorkspaceSessionInfo } from "@yuki/client-contracts";
 import { uiText } from "../../i18n";
 import type { useHost } from "../../services/host";
 import {

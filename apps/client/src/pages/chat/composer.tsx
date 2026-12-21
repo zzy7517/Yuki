@@ -17,17 +17,17 @@ import type {
   MessageView,
   ProjectResults,
   ProjectView,
-} from "@eta/client-contracts";
-import type { DocNode } from "@eta/client-contracts/composer-doc";
-import type { MenuItem } from "@eta/client-contracts/composer-menu";
+} from "@yuki/client-contracts";
+import type { DocNode } from "@yuki/client-contracts/composer-doc";
+import type { MenuItem } from "@yuki/client-contracts/composer-menu";
 import type { Outgoing } from "./composer-draft";
-import { MAX_ATTACHMENTS } from "@eta/client-contracts";
-import { DOC_NODES, isBlankDoc } from "@eta/client-contracts/composer-doc";
+import { MAX_ATTACHMENTS } from "@yuki/client-contracts";
+import { DOC_NODES, isBlankDoc } from "@yuki/client-contracts/composer-doc";
 import {
   composerTarget,
   mentionLabel,
-} from "@eta/client-contracts/composer-target";
-import { routeMessage } from "@eta/client-contracts/routing";
+} from "@yuki/client-contracts/composer-target";
+import { routeMessage } from "@yuki/client-contracts/routing";
 import { isPendingMainChat } from "../../services/conversation-kind";
 import {
   computed,
@@ -64,7 +64,7 @@ import {
   quote,
   serialize,
   submitKeys,
-} from "../../components/eta-editor";
+} from "../../components/editor";
 import { showToast } from "../../components/toast";
 import {
   border,

@@ -1,7 +1,7 @@
-import type { TextPlugin } from "../../src/components/eta-editor";
+import type { TextPlugin } from "../../src/components/editor";
 import { mount, signal, Text, View } from "nsh";
-import { createTextSystem } from "../../src/components/eta-editor";
-import { richText } from "../../src/components/eta-editor/plugins/rich-text";
+import { createTextSystem } from "../../src/components/editor";
+import { richText } from "../../src/components/editor/plugins/rich-text";
 
 // A plugin with both halves: in the editor it counts the editors made with it and its style passes,
 // where the text is shown it draws `#12` as a ticket and stays distinct from another plugin of the

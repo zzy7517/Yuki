@@ -5,7 +5,7 @@ import type {
   MessageView,
   ProjectView,
   TimelineSection,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Layout } from "../../src/components";
 import { createAppearancePreferences } from "../../src/app/appearance-preferences";
 import type { ChatWidth } from "../../src/pages/settings/appearance";
@@ -160,7 +160,7 @@ const messages: MessageView[] = [
 
 function Fixture() {
   const parsed = new URL(
-    UrlScheme.url() ?? "eta://fixture?width=standard&theme=light",
+    UrlScheme.url() ?? "yuki://fixture?width=standard&theme=light",
   );
   const initialWidth = (parsed.searchParams.get("width") ??
     "standard") as ChatWidth;

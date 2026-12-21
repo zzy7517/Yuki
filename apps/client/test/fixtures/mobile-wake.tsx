@@ -1,4 +1,4 @@
-import type { WireSocketEvents } from "@eta/client-contracts/wire";
+import type { WireSocketEvents } from "@yuki/client-contracts/wire";
 import { mount, signal, Text, View } from "nsh";
 import { Button } from "../../src/components";
 import { showsWorkspace } from "../../src/app/workspace-gate";

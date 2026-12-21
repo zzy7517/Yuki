@@ -1,7 +1,7 @@
-import type { DocNode } from "@eta/client-contracts/composer-doc";
-import type { EtaEditorHandle } from "../editor";
+import type { DocNode } from "@yuki/client-contracts/composer-doc";
+import type { EditorHandle } from "../editor";
 import type { TextPlugin } from "../plugin";
-import { DOC_NODES, textToNodes } from "@eta/client-contracts/composer-doc";
+import { DOC_NODES, textToNodes } from "@yuki/client-contracts/composer-doc";
 import { chain, focus, insertContentAt, scrollIntoView } from "nsh/base";
 import { nodeSize } from "../positions";
 import { oneStep } from "../step";
@@ -28,7 +28,7 @@ const empty: DocNode = { type: DOC_NODES.paragraph };
 export function quote(): TextPlugin & {
   append: (selected: string) => boolean;
 } {
-  let editor: EtaEditorHandle | undefined;
+  let editor: EditorHandle | undefined;
   return {
     name: "quote",
     editor: {

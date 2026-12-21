@@ -1,6 +1,6 @@
-import type { MemberView, MessageView } from "@eta/client-contracts";
+import type { MemberView, MessageView } from "@yuki/client-contracts";
 import type { Landed, Outgoing } from "./composer-draft";
-import { heldFor, routeMessage } from "@eta/client-contracts/routing";
+import { heldFor, routeMessage } from "@yuki/client-contracts/routing";
 import { activeReply } from "./member-status";
 
 /**

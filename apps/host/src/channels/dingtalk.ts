@@ -4,7 +4,7 @@
  * markdown message and cannot quote, send a file, or show typing. A picture or a file the
  * person sent is downloaded when the robot API allows it, and otherwise left as a line of text.
  */
-import { MAX_ATTACHMENT_BYTES } from "@eta/client-contracts";
+import { MAX_ATTACHMENT_BYTES } from "@yuki/client-contracts";
 import type { Outbound, OutboundFile } from "./outbound";
 import type { InboundFile } from "./parse";
 import { dingtalkTitle } from "./render";

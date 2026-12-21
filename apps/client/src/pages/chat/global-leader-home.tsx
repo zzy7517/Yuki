@@ -3,7 +3,7 @@ import type {
   AgentView,
   ConversationInfo,
   GlobalLeaderView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { showToast } from "../../components/toast";
 import type { ViewRef } from "nsh";
 import type { Layout } from "../../components";

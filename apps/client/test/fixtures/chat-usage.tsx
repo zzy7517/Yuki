@@ -2,7 +2,7 @@ import type {
   ConversationInfo,
   ConversationUsage,
   MemberView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, View, windowSize } from "nsh";
 import type { Layout } from "../../src/components";
 import { Button, Screen } from "../../src/components";

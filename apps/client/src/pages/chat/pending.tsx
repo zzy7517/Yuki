@@ -4,7 +4,7 @@ import type {
   InboxItemView,
   InteractionView,
   RoutineSummary,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Layout } from "../../components";
 import type { Point } from "nsh";
 import { signal, View } from "nsh";

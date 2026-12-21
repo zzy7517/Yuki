@@ -1,4 +1,4 @@
-import type { BoardTaskView } from "@eta/client-contracts";
+import type { BoardTaskView } from "@yuki/client-contracts";
 import type { Layout } from "../../components";
 import { signal, View } from "nsh";
 import { Disclosure } from "../../ui";
@@ -309,7 +309,7 @@ export function PhoneTaskList(props: {
 
 /**
  * The end of a phone's (or a narrow tablet list's) row: its time, and under it what it used while
- * the setting is on. A run of eta's own loop that is going says tokens over its live rate instead.
+ * the setting is on. A run that is going says tokens over its live rate instead.
  */
 function PhoneRowEnd(props: { task: BoardTaskView; time: string }) {
   const usage = () => (usageShown() ? cardUsage(props.task) : undefined);

@@ -1,4 +1,4 @@
-import type { ProjectView } from "@eta/client-contracts";
+import type { ProjectView } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import {
   conversationProjectNames,

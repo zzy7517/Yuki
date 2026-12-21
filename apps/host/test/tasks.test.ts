@@ -1,5 +1,5 @@
 /*
- * The task board over the wire (`tasks/`): eta's board, with tasks made, moved, linked, commented
+ * The task board over the wire (`tasks/`): tasks made, moved, linked, commented
  * on and put away by hand. The host here is started with runs off, so nothing starts one: runs are
  * `task-runs.test.ts`.
  */
@@ -13,7 +13,7 @@ import type {
   TaskDetailSections,
   TaskListSections,
   TaskResults,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
@@ -1900,7 +1900,7 @@ describe("the task board", () => {
       await expect(where(world, {})).rejects.toThrow(
         /needs a parent or a conversationId/,
       );
-      // What a call asks for is kept as said, as in eta: a worktree asked for in a folder with no
+      // What a call asks for is kept as said: a worktree asked for in a folder with no
       // repository is a task made, which a run would find wrong. (The form sends no workspace:
       // what it sends is the host's choice.) A workspace that is neither is not a workspace.
       const [asAsked] = (
@@ -2029,7 +2029,7 @@ describe("the task board", () => {
       expect(await where(real, { conversationId: await group(plain) })).toEqual(
         { mode: "local" },
       );
-      // The project's directory gone is a project with no repository in it, as in eta: the task
+      // The project's directory gone is a project with no repository in it: the task
       // is made for the directory itself.
       const gone = join(real.dataDir, "gone");
       mkdirSync(gone, { recursive: true });
@@ -2515,8 +2515,7 @@ describe("the task board", () => {
       await statusOf(world, stage!.id, "in_progress");
 
       // The other step under way leaves the stage where it is, under way. Its page shows the
-      // step all the same, and is sent again for it (eta told of a parent only when its status
-      // moved).
+      // step all the same, and is sent again for it.
       const stagePage = held(world, stage!.id);
       await update(world, two!.id, { status: "in_progress" });
       await sent(stage!.id, stagePage, "the stage's page to be sent again");

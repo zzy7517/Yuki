@@ -13,7 +13,7 @@ export const testThemes = [...paletteIds, "local:local-harbor"] as const;
 
 export function themeStorage(id: string) {
   return {
-    "eta.appearance.palette": id,
-    "eta.appearance.local-themes.v1": JSON.stringify([harbor]),
+    "yuki.appearance.palette": id,
+    "yuki.appearance.local-themes.v1": JSON.stringify([harbor]),
   };
 }

@@ -110,8 +110,8 @@ ssh -N -L 127.0.0.1:8788:127.0.0.1:8788 user@host
 ## 客户端与已知限制
 
 - **网页**由主机直接提供，电脑和手机浏览器都可打开。主机按单用户设计。普通聊天和任务可带附件，单条最多 10 个、每个 20 MiB。支持图片的运行方式每轮最多接收前 4 张受支持的图片。SSH 任务会将附件传到远端。
-- **macOS** 有独立[打包、签名和更新流程](docs/mac-updates.md)。若维护者已发布，从指定下载仓库的 Releases 获取 `Yuki-<版本>-universal.zip`。应用仍需连接主机。仅更新主机不会替换应用。带更新源的发行版可选「更新应用和主机」，目标提交须与主机上游最新提交或正在运行的提交一致。普通构建默认没有更新源。
-- **其他原生端**共用 [nsh 客户端](apps/client/)。iOS、Android、Windows 和 Linux 有图标等平台配置，本文未验证这些平台的原生打包和安装。部分原生引导仍引用 eta 的主机程序，手机和平板原生端暂不能保存消息附件。Windows 主机不支持保持 SSH 主连接。运行方式和设置入口以所连主机提供的能力为准。
+- **macOS** 有独立[打包、签名和更新流程](docs/mac-updates.md)。若维护者已发布，从指定下载仓库的 Releases 获取 `Yuki-<版本>-universal.zip`。正式包带着 Node 24 和 Yuki 主机，打开应用即可在本机运行。仅更新主机不会替换应用。带更新源的发行版可选「更新应用和主机」，目标提交须与主机上游最新提交或正在运行的提交一致。普通构建默认没有更新源。
+- **其他原生端**共用 [nsh 客户端](apps/client/)。iOS、Android、Windows 和 Linux 有图标等平台配置，本文未验证这些平台的原生打包和安装。手机和平板原生端暂不能保存消息附件。Windows 主机不支持保持 SSH 主连接。运行方式和设置入口以所连主机提供的能力为准。
 
 ## 开发与检查
 
@@ -122,7 +122,7 @@ pnpm dev --allow-origin http://127.0.0.1:3000
 pnpm dev:client
 ```
 
-Mac 上用 `pnpm --filter @yuki/client dev:native` 开发，可用 `ETA_HOST_ORIGIN` 指定开发版连接的主机。用 `pnpm --filter @yuki/client package --target macos` 打包。更多见[开发说明](docs/development.md)和[子系统设计参考](docs/subsystems/README.md)。
+Mac 上用 `pnpm --filter @yuki/client dev:native` 开发，可用 `YUKI_HOST_ORIGIN` 指定开发版连接的主机。正式 Mac 包由 `scripts/mac-release.mjs` 打出，里面带着 Node 和主机。更多见[开发说明](docs/development.md)和[子系统设计参考](docs/subsystems/README.md)。
 
 `pnpm run check` 依次运行类型检查、`pnpm format:check`、`pnpm lint:client`、`pnpm test` 和 `pnpm test:client`。`pnpm lint` 单独运行。真实 SSH 和挂载测试需要另备实验环境。
 

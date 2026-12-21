@@ -12,7 +12,7 @@ import type {
   TaskRunUsage,
   TaskUsageBrief,
   TaskUsageView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Row, Store } from "../store";
 import {
   evaluateUsageRow,

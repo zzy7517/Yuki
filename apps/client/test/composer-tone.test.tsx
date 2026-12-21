@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/composer-tone.tsx";
-const input = "id:eta-editor";
+const input = "id:editor";
 const composer = "id:conversation-composer";
 
 test("desktop with right sidebar closed shows agent switcher, speed, current-agent usage, cache hit and context ring, and right panel does not duplicate agent cards", async () => {
@@ -10,7 +10,7 @@ test("desktop with right sidebar closed shows agent switcher, speed, current-age
     height: 820,
     locale: "zh-CN",
     platform: "web",
-    urlScheme: "eta://fixture/idle",
+    urlScheme: "yuki://fixture/idle",
   });
   await app.waitFor("id:composer-status-bar");
 
@@ -42,7 +42,7 @@ test("switching agent resets in-chat usage and metrics to the new agent without 
     height: 820,
     locale: "zh-CN",
     platform: "web",
-    urlScheme: "eta://fixture/idle",
+    urlScheme: "yuki://fixture/idle",
   });
   await app.waitFor("id:composer-metric-usage");
   expect(app.texts()).toContain("114.2M tok · $1.285 · 缓存命中 98%");
@@ -80,7 +80,7 @@ test("active session steps, subagents, and native goal expand from the composer 
     height: 820,
     locale: "en-US",
     platform: "web",
-    urlScheme: "eta://fixture/details",
+    urlScheme: "yuki://fixture/details",
   });
   await app.waitFor("id:composer-status-bar");
 
@@ -108,7 +108,7 @@ test("running state shows primary stop on empty draft, inline stop plus send whi
     height: 820,
     locale: "zh-CN",
     platform: "web",
-    urlScheme: "eta://fixture/running",
+    urlScheme: "yuki://fixture/running",
   });
   await app.waitFor("id:composer-status-bar");
 
@@ -148,7 +148,7 @@ test("missing metrics hide the status bar instead of fabricating zeros", async (
     height: 820,
     locale: "en-US",
     platform: "web",
-    urlScheme: "eta://fixture/empty-metrics",
+    urlScheme: "yuki://fixture/empty-metrics",
   });
   await app.waitFor(composer);
   expect(app.shows("id:composer-status-bar")).toBe(false);
@@ -163,7 +163,7 @@ test("switching conversations updates drafts, active agent and metrics cleanly",
     height: 820,
     locale: "zh-CN",
     platform: "web",
-    urlScheme: "eta://fixture/idle",
+    urlScheme: "yuki://fixture/idle",
   });
   await app.waitFor("id:composer-metric-context >> text:64%");
   await app.type(input, "草稿 A");
@@ -187,7 +187,7 @@ test("narrow phone viewport folds secondary cache and cost details and keeps all
       height: 844,
       locale: "zh-CN",
       platform: "web",
-      urlScheme: `eta://fixture/${variant}`,
+      urlScheme: `yuki://fixture/${variant}`,
     });
     await app.waitFor("id:composer-status-bar");
     // Narrow width folds cache hit rate and cost, keeping total tokens and context %.
@@ -213,7 +213,7 @@ test("slash commands, IME composition guard, and multi-line drafts continue work
     height: 820,
     locale: "zh-CN",
     platform: "web",
-    urlScheme: "eta://fixture/idle",
+    urlScheme: "yuki://fixture/idle",
   });
   await app.waitFor(input);
 
@@ -245,7 +245,7 @@ test("context sources are requested explicitly and can be filtered without mixin
     height: 820,
     locale: "en-US",
     platform: "macos",
-    urlScheme: "eta://fixture/details",
+    urlScheme: "yuki://fixture/details",
   });
   await app.waitFor("id:composer-token-meter");
   await app.hover("id:composer-metric-context");
@@ -276,7 +276,7 @@ test("unavailable context sources retain the live reading and totals", async () 
     height: 844,
     locale: "en-US",
     platform: "ios",
-    urlScheme: "eta://fixture/details-empty",
+    urlScheme: "yuki://fixture/details-empty",
   });
   await app.waitFor("id:composer-token-meter");
   await app.press("id:composer-token-meter");
@@ -292,7 +292,7 @@ test("hovering usage or context opens one interactive tray without moving the ed
     height: 820,
     locale: "en-US",
     platform: "macos",
-    urlScheme: "eta://fixture/details",
+    urlScheme: "yuki://fixture/details",
   });
   const tray = "id:composer-tray-usage";
   await app.waitFor("id:composer-token-meter");
@@ -330,7 +330,7 @@ test("touch toggles the same usage tray and switching chats clears it", async ()
     height: 844,
     locale: "en-US",
     platform: "ios",
-    urlScheme: "eta://fixture/idle",
+    urlScheme: "yuki://fixture/idle",
   });
   const meter = "id:composer-token-meter";
   const tray = "id:composer-tray-usage";

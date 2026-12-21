@@ -19,7 +19,7 @@ import type {
   SkillFrom,
   SkillLibraryResults,
   SkillView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
 import type { NewSkill, SkillRow } from "./catalog";

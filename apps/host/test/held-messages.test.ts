@@ -1,6 +1,6 @@
 import { assert, expect, it, vi } from "vitest";
 import { World, runtimeOf, registryOf } from "./world";
-import type { ConversationResults } from "@eta/client-contracts";
+import type { ConversationResults } from "@yuki/client-contracts";
 
 function replyId(message: ConversationResults["send"]): string {
   const reply = message.replies[0];

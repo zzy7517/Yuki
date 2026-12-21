@@ -1,4 +1,4 @@
-import type { ChannelView, ConversationSummary } from "@eta/client-contracts";
+import type { ChannelView, ConversationSummary } from "@yuki/client-contracts";
 import { mount, signal, Text, View, windowSize } from "nsh";
 import { Button } from "../../src/components";
 import { ChannelsSettings } from "../../src/pages/settings/channels/channels";

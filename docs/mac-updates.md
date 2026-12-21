@@ -2,6 +2,8 @@
 
 使用步骤见 [README 的更新说明](../README.md#更新)。此页供制作、验证和托管发行包的人使用。仓库不提供默认更新站点或签名身份。首次启用需要给 Mac 安装一次带更新源的发行包，并让所连主机具备[双端更新能力](subsystems/client-capabilities.md#mac-双端更新)。
 
+正式包在 `Yuki.app/Contents/Resources` 里带着 Node 24.22.3 和一份可运行的 Yuki 主机。客户端启动 `nsh/yuki-bootstrap`，由它复用或拉起本机 `127.0.0.1:8788` 上的主机。打包步骤在 `scripts/mac-desktop-host.mjs`，由 `scripts/mac-release.mjs` 在签名前写入应用包。
+
 ## 临时签名的通用试用包
 
 在 **Actions → Mac release → Run workflow** 选择分支，填入版本号（默认 `0.0.1`）。完成后从该次运行的 Artifacts 下载 `Yuki-macOS-adhoc`，解开外层归档即可取得通用 ZIP。此操作不发布 Release。要运行原有的清单签名测试，选 `main` 并清空版本号。

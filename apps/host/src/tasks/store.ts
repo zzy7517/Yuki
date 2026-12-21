@@ -1,10 +1,8 @@
 /*
- * Ported from eta (`apps/eta/src/tasks/store.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`,
- * under the MIT license. Changed: the rows are read and written through this host's `Store`
- * (`store.ts`), not bun:sqlite; Captain's two columns are gone; the executor's newest run is read
- * with the task (`SELECT_TASK`) as in eta, from this host's `task_run` (`runs.ts`); what only a
+ * The rows are read and written through this host's `Store` (`store.ts`). The executor's newest
+ * run is read with the task (`SELECT_TASK`) from this host's `task_run` (`runs.ts`). What only a
  * conversation's task card reads (`lastComment`) and writes (`annotate`) is left out with the
- * cards; and a column that was written as JSON and does not read back is shown as empty, with a
+ * cards. A column that was written as JSON and does not read back is shown as empty, with a
  * line in the log (`warn`).
  */
 import type {
@@ -17,8 +15,12 @@ import type {
   TaskQueueReason,
   TaskRunStatus,
   TaskWorkspaceMode,
-} from "@eta/client-contracts";
-import { conversationData, statusData, titleData } from "@eta/client-contracts";
+} from "@yuki/client-contracts";
+import {
+  conversationData,
+  statusData,
+  titleData,
+} from "@yuki/client-contracts";
 /**
  * The task board's rows.
  *
@@ -330,7 +332,7 @@ const SELECT_TASK = `
            AS run_queue_reason
     FROM task t`;
 
-export { executorOf } from "@eta/client-contracts";
+export { executorOf } from "@yuki/client-contracts";
 
 /** The kinds that put a task away and bring it back: the only entries that do not bring it back. */
 const ARCHIVE_KINDS: readonly TaskActivityKind[] = ["archived", "unarchived"];

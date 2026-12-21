@@ -53,7 +53,7 @@ test("desktop task input preserves rapid keys and complete IME commits", async (
     return route.fulfill({ path });
   });
   const cdp = await page.context().newCDPSession(page);
-  const editor = page.getByTestId("eta-editor");
+  const editor = page.getByTestId("editor");
   const open = (name) =>
     page.getByRole("button", { name, exact: true }).click();
   const press = (key) => page.keyboard.press(key);

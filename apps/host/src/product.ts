@@ -1,15 +1,13 @@
 /*
- * The product on the wire: what a client lifted from eta can ask for and watch.
- *
  * The lists (`agents`, `machines`, `projects`, `conversations`, and the task board as `tasks`)
  * are sent to a client with its `hello`, and every conversation, session and task is a target of
  * its own. A module registers what its target can be asked to do and what it shows, and says when
  * its state moved; which sections really changed, and when they go out, is the pipe's (`pipe/`).
  *
- * The vocabulary is the clients' (`@eta/client-contracts`): every action here is one the client
+ * The vocabulary is the clients' (`@yuki/client-contracts`): every action here is one the client
  * already calls. What this host does not have, it does not register, and the client leaves the
- * place for it empty: plugins, routines, Captain, providers, and everything of eta's own agent
- * loop. The task board is here (`tasks/`): read and moved by hand, and its tasks are run
+ * place for it empty: plugins, routines, Captain, providers, and an agent loop of this host's
+ * own. The task board is here (`tasks/`): read and moved by hand, and its tasks are run
  * (`tasks/runner.ts`) in sessions of their own, which this file opens the host's tools for.
  *
  * Projects are added from a page too (`projects.add`, `projects.createFresh`), as orca adds
@@ -30,12 +28,12 @@ import type {
   PlaceResolved,
   ProjectView,
   ThinkingLevel,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   isSubscriptionSource,
   isThinkingLevel,
   parseChatAnswer,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import releasePackages from "./layerfs-packages.json" with { type: "json" };
 import { installTask } from "./tasks/layerfs";
 import { sendLayerPackage } from "./ssh/deploy";
@@ -46,7 +44,7 @@ import {
   layerPackages,
   manageLayer,
 } from "@yuki/reposcan";
-import { PlaceError } from "@eta/places";
+import { PlaceError } from "@yuki/places";
 import { basename, dirname, join } from "node:path";
 import { Agents, scopedModel, type AgentSnapshot } from "./agents";
 import { attachmentBytes, Attachments } from "./attachments";
@@ -56,12 +54,12 @@ import {
   registerChatArchive,
 } from "./conversations/archive";
 import { type Engine, Engine as EngineClass } from "./conversations/engine";
-import type { AgentRequestEnd, AgentRequestView } from "@eta/client-contracts";
+import type { AgentRequestEnd, AgentRequestView } from "@yuki/client-contracts";
 import { AgentCollaboration, type AgentRequest } from "./collab";
 import type { ConversationRecord } from "./conversations/store";
 import { dictate, validRecording } from "@yuki/runtimes";
 import { ThinRuntime } from "./ssh/runtimes";
-import type { DictationInput, UpgradeBusy } from "@eta/client-contracts";
+import type { DictationInput, UpgradeBusy } from "@yuki/client-contracts";
 import { readList, readSlash } from "./conversations/inventory";
 import {
   ChatTitles,
@@ -1002,7 +1000,7 @@ export function registerProduct(deps: ProductDeps): Product {
   ) => {
     const request = adminRequest(raw);
     const after = (
-      result: import("@eta/client-contracts").RuntimeAdminResult,
+      result: import("@yuki/client-contracts").RuntimeAdminResult,
     ) => {
       if (
         isSubscriptionSource(runtimeId) &&

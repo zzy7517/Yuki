@@ -3,7 +3,7 @@ import type {
   ConversationArgs,
   ConversationResults,
   MemorySettings,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, Storage, View } from "nsh";
 import { Button, Label } from "../../src/components";
 import { PhoneConversationInfo } from "../../src/pages/chat/conversation-info";

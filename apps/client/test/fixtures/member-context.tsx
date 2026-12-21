@@ -1,4 +1,4 @@
-import type { AgentView, ConversationSummary } from "@eta/client-contracts";
+import type { AgentView, ConversationSummary } from "@yuki/client-contracts";
 import {
   memberReadings,
   memberSnapshot,

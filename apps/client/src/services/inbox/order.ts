@@ -1,4 +1,4 @@
-import type { InboxItemView } from "@eta/client-contracts";
+import type { InboxItemView } from "@yuki/client-contracts";
 
 /** When the row should sort: the host's `surfacedAt`, or `at` on a host that does not send it. */
 export function rowTime(item: InboxItemView): number {

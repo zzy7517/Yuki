@@ -20,7 +20,7 @@ test("where a task cannot be made there, the + is disabled and says why, as the 
     width: 390,
     height: 844,
     locale: "en-US",
-    urlScheme: "eta://fixture/cant",
+    urlScheme: "yuki://fixture/cant",
   });
   await app.waitFor("text:Write the notes");
   expect(app.shows("label:New")).toBe(true);

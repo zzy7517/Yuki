@@ -1,9 +1,9 @@
 import type { TextPlugin } from "../plugin";
-import { docText } from "@eta/client-contracts/composer-doc";
+import { docText } from "@yuki/client-contracts/composer-doc";
 import {
   charCount,
   MAX_MESSAGE_CHARS,
-} from "@eta/client-contracts/composer-draft";
+} from "@yuki/client-contracts/composer-draft";
 import { signal } from "nsh";
 import { characterCount } from "nsh/base";
 

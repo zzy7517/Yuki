@@ -2,17 +2,17 @@ import type {
   AttachmentView,
   ConversationResults,
   MemberView,
-} from "@eta/client-contracts";
-import type { DocNode, UploadState } from "@eta/client-contracts/composer-doc";
-import type { PasteRange } from "@eta/client-contracts/composer-draft";
-import type { StickyTarget } from "@eta/client-contracts/composer-target";
-import type { Uploads } from "../../components/eta-editor";
+} from "@yuki/client-contracts";
+import type { DocNode, UploadState } from "@yuki/client-contracts/composer-doc";
+import type { PasteRange } from "@yuki/client-contracts/composer-draft";
+import type { StickyTarget } from "@yuki/client-contracts/composer-target";
+import type { Uploads } from "../../components/editor";
 import type { useHost } from "../../services/host";
 import {
   legacyDraftToDoc,
   isBlankDoc,
-} from "@eta/client-contracts/composer-doc";
-import { WireError } from "@eta/client-contracts/wire";
+} from "@yuki/client-contracts/composer-doc";
+import { WireError } from "@yuki/client-contracts/wire";
 import { cleanup, computed, effect, signal, Storage } from "nsh";
 import { showToast } from "../../components/toast";
 import { localizedText, uiText } from "../../i18n";
@@ -26,6 +26,7 @@ import {
   conversationUploads,
   createUploadQueue,
 } from "../../services/upload-queue";
+import { readStored, storedKeys } from "../../services/stored";
 
 export interface Outgoing {
   /** The `clientId` it is sent with, which the host makes the row's id. */
@@ -181,7 +182,7 @@ function createDraft(
     ready.set(true);
   }
   const loading = index;
-  const read = initial ? Promise.resolve(null) : Storage.getItem(key);
+  const read = initial ? Promise.resolve(null) : readStored(key);
   const loaded = read
     .then(async (raw) => {
       if (initial) return;
@@ -202,7 +203,7 @@ function createDraft(
         return;
       }
       // The composer before the editor kept `{ text, prefix, attachments }`: read it once.
-      const old = await Storage.getItem(legacyKey);
+      const old = await readStored(legacyKey);
       if (!old) return;
       const saved = JSON.parse(old) as Record<string, unknown>;
       const { doc, uploads } = legacyDraftToDoc(saved);
@@ -415,8 +416,8 @@ function unplaced(message: Outgoing): Outgoing {
   return rest;
 }
 
-const storagePrefix = "eta.composer.v2.";
-const legacyPrefix = "eta.composer.v1.";
+const storagePrefix = "yuki.composer.v2.";
+const legacyPrefix = "yuki.composer.v1.";
 function getDraft(name: string, opening = false, workspace?: WorkspaceDraft) {
   const key = storagePrefix + name;
   let draft = opened.get(key);
@@ -668,7 +669,7 @@ export function resumeComposerOutbox(host: Host) {
       off();
       invalidate();
     });
-    void Storage.keys()
+    void storedKeys()
       .then(async (keys) => {
         const names = new Set<string>();
         for (const key of [...keys, ...opened.keys()])

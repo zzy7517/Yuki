@@ -12,7 +12,7 @@ import type {
   RustAccelerationResults,
   TaskDetailSections,
   TaskResults,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { section } from "./client";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";

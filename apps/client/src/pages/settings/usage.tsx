@@ -18,7 +18,7 @@ import type {
   ModelUsage,
   ProviderUsage,
   UsagePricingStatus,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { computed, effect, signal, View } from "nsh";
 import {
   Button,

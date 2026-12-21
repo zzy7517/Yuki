@@ -91,7 +91,7 @@ for (const width of [1440, 834, 390]) {
       width,
       height: 900,
       locale: "en-US",
-      urlScheme: "eta://fixture/machines",
+      urlScheme: "yuki://fixture/machines",
     });
     await app.waitFor("text:220.0k");
     expect(app.shows("label:Host")).toBe(true);
@@ -128,7 +128,7 @@ test("a legacy usage total is never attributed to a single host", async () => {
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture/machines-legacy",
+    urlScheme: "yuki://fixture/machines-legacy",
   });
   await app.waitFor("text:110.0k");
   await app.press("label:Host");
@@ -142,7 +142,7 @@ test("Leader settings stay global when usage is filtered by host", async () => {
     width: 390,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture/machines-runtime-mode",
+    urlScheme: "yuki://fixture/machines-runtime-mode",
   });
   await app.press("label:Host");
   await app.press("label:devbox");

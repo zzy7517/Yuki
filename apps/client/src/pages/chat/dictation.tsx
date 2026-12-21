@@ -1,7 +1,7 @@
 import {
   MAX_DICTATION_BYTES,
   type DictationReply,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { Picker, signal, View, effect } from "nsh";
 import { Button, Label, row } from "../../components";
 import { control, space } from "../../components/tokens";

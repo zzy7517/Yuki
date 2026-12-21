@@ -13,7 +13,7 @@ const openAt = (width = 1440, locale: "zh-CN" | "en-US" = "zh-CN") =>
 const sent = (app: Awaited<ReturnType<typeof openAt>>) =>
   (app.texts().find((one) => one.startsWith("Sent:")) ?? "Sent:").trim();
 
-const composerInput = "id:eta-editor";
+const composerInput = "id:editor";
 
 test("full central tab workflow: main session, file edit, diff, new terminal, + temp session, return to main", async () => {
   const app = await openAt(1440, "zh-CN");

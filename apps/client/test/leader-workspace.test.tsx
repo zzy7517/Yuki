@@ -13,7 +13,7 @@ import { sizes } from "../src/components/tokens";
 const fixture = "./fixtures/leader-workspace.tsx";
 /** The sidebar's own rows, apart from whatever the chat beside it names the same. */
 const side = "id:desktop-sidebar >> ";
-const input = "id:eta-editor";
+const input = "id:editor";
 
 async function workspace(
   options: {
@@ -32,7 +32,7 @@ async function workspace(
     width: options.width ?? 1440,
     height: options.height ?? 900,
     locale: options.locale ?? "en-US",
-    urlScheme: `eta://fixture/leader${options.address ?? ""}/${conversation}`,
+    urlScheme: `yuki://fixture/leader${options.address ?? ""}/${conversation}`,
   });
   await app.waitFor(`${side}label:site`);
   return app;
@@ -474,7 +474,7 @@ test("on a phone the projects are folders with their chats under them; a chat ma
     width: 390,
     height: 844,
     locale: "en-US",
-    urlScheme: "eta://fixture/leadersingle-leader-runtime-mode/",
+    urlScheme: "yuki://fixture/leadersingle-leader-runtime-mode/",
   });
   await app.waitFor("label:site");
   // The project is a folder on a phone too, folded by the arrow beside its name.
@@ -1004,7 +1004,7 @@ test("on a phone home opens once, then Back reveals the pinned chat and the proj
     width: 390,
     height: 844,
     locale: "en-US",
-    urlScheme: "eta://fixture/global-home-bound/",
+    urlScheme: "yuki://fixture/global-home-bound/",
   });
   await app.waitFor("text:Hi.");
   await app.waitFor("label:Switch Leader agent");
@@ -1062,7 +1062,7 @@ test("tablet home stays reachable after switching to a project", async () => {
     width: 1024,
     height: 768,
     locale: "en-US",
-    urlScheme: "eta://fixture/global-home-bound/",
+    urlScheme: "yuki://fixture/global-home-bound/",
   });
   await app.waitFor("text:Hi.");
   await app.press("label:Expand site");
@@ -1216,7 +1216,7 @@ test("direct projects on a phone expose Workers under each project and retain Ba
     width: 390,
     height: 844,
     locale: "en-US",
-    urlScheme: "eta://fixture/direct-project/",
+    urlScheme: "yuki://fixture/direct-project/",
   });
   await app.waitFor("label:site");
   await app.press("label:Expand site");
@@ -1441,7 +1441,7 @@ test("single Leader on a phone opens the project chat and exposes active tasks",
     width: 390,
     height: 844,
     locale: "en-US",
-    urlScheme: "eta://fixture/direct-project-single-leader/",
+    urlScheme: "yuki://fixture/direct-project-single-leader/",
   });
   await app.waitFor("label:Expand site");
   await app.press("label:Expand site");
@@ -1690,7 +1690,7 @@ test("free chats work with no project context and survive refresh to continue th
     height: 900,
     locale: "en-US",
     urlScheme:
-      "eta://fixture/leader-direct-project-single-leader-global-home-bound-no-projects/",
+      "yuki://fixture/leader-direct-project-single-leader-global-home-bound-no-projects/",
   });
   await fresh.waitFor("text:Hi.");
   expect(fresh.shows(side + "label:site")).toBe(false);
@@ -1719,7 +1719,7 @@ test("free chats work with no project context and survive refresh to continue th
     height: 900,
     locale: "en-US",
     urlScheme:
-      "eta://fixture/leader-direct-project-single-leader-global-home-bound-no-projects-saved-free/?conversation=saved-free",
+      "yuki://fixture/leader-direct-project-single-leader-global-home-bound-no-projects-saved-free/?conversation=saved-free",
   });
   await reloaded.waitFor("text:Saved reply.");
   expect(selected(reloaded, side + "label:Free chats")).toBe(true);
@@ -1738,7 +1738,7 @@ test("single Leader tablet and phone expose a single Free chats header button", 
     width: 1024,
     height: 768,
     locale: "en-US",
-    urlScheme: "eta://fixture/direct-project-single-leader-global-home-bound/",
+    urlScheme: "yuki://fixture/direct-project-single-leader-global-home-bound/",
   });
   await tablet.waitFor("text:Hi.");
   expect(tablet.count("label:Free chats")).toBe(1);
@@ -1760,7 +1760,7 @@ test("single Leader tablet and phone expose a single Free chats header button", 
     width: 390,
     height: 844,
     locale: "en-US",
-    urlScheme: "eta://fixture/direct-project-single-leader-global-home-bound/",
+    urlScheme: "yuki://fixture/direct-project-single-leader-global-home-bound/",
   });
   await phone.waitFor("text:Hi.");
   await phone.press("label:Back");
@@ -1781,7 +1781,7 @@ test("phone keeps free chats in the header sheet and still finds them via search
     height: 844,
     locale: "en-US",
     urlScheme:
-      "eta://fixture/direct-project-single-leader-global-home-bound-long-list/",
+      "yuki://fixture/direct-project-single-leader-global-home-bound-long-list/",
   });
   await app.waitFor("text:Hi.");
   await app.press("label:Back");
@@ -2098,7 +2098,7 @@ test("the global chat button opens an archived task's session after worktree cle
       width,
       height: 844,
       locale: "en-US",
-      urlScheme: "eta://fixture/leader-panel-task-history/",
+      urlScheme: "yuki://fixture/leader-panel-task-history/",
     });
     await app.waitFor("id:free-chats-trigger");
     await app.press("label:Free chats and temporary sessions");
