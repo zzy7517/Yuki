@@ -15,7 +15,7 @@ import {
 import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { RELEASES, VERSION, installArchiveToCache } from "./nsh.mjs";
-import { releaseConfig } from "./mac-release-config.mjs";
+import { releaseConfig, stableVersion } from "./mac-release-config.mjs";
 import { writeAssets } from "./client-assets.mjs";
 
 const root = resolve(import.meta.dirname, "..");
@@ -85,24 +85,36 @@ export async function stage(dir, commit, config) {
   const file = join(app, "nsh.json");
   const original = JSON.parse(readFileSync(file, "utf8"));
   writeFileSync(file, JSON.stringify({ ...original, ...config }));
-  writeFileSync(
-    join(app, "src/services/mac-release.ts"),
-    `export const macCommit = "${commit}";\n`,
-  );
+  if (config.updater) {
+    writeFileSync(
+      join(app, "src/services/mac-release.ts"),
+      `export const macCommit = "${commit}";\n`,
+    );
+  }
   await writeAssets(dir);
   return app;
 }
 
-async function main() {
-  if (process.platform !== "darwin") {
-    throw new Error("Build and notarize on a Mac");
+export function adhocConfig(version, build) {
+  if (
+    typeof version !== "string" ||
+    !stableVersion.test(version) ||
+    !Number.isSafeInteger(build) ||
+    build < 1 ||
+    build > 2_147_483_647
+  ) {
+    throw new Error("Expected a stable version and positive build number");
   }
-  const git = (...args) =>
-    execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
-  if (git("status", "--porcelain")) {
-    throw new Error("Use a clean release checkout");
+  return {
+    config: { version, build },
+    zip: `Yuki-${version}-universal-adhoc.zip`,
+  };
+}
+
+function options(commit) {
+  if (process.argv[2] === "--adhoc") {
+    return adhocConfig(process.env.VERSION, Number(process.env.BUILD));
   }
-  const commit = git("rev-parse", "HEAD");
   const temp = required("RUNNER_TEMP");
   const key = realpathSync(join(temp, "yuki.secret"));
   if (key.startsWith(root + sep)) {
@@ -117,13 +129,33 @@ async function main() {
   if (identity && !identity.startsWith("Developer ID Application: ")) {
     throw new Error("Use a Developer ID Application identity");
   }
-  const { tag, assets, config, archives, zip } = releaseConfig({
-    version: process.env.VERSION,
-    build: Number(process.env.BUILD),
-    commit,
-    repository: process.env.YUKI_MAC_RELEASE_REPO,
-    publicKey,
-  });
+  return {
+    temp,
+    key,
+    identity,
+    smoke,
+    ...releaseConfig({
+      version: process.env.VERSION,
+      build: Number(process.env.BUILD),
+      commit,
+      repository: process.env.YUKI_MAC_RELEASE_REPO,
+      publicKey,
+    }),
+  };
+}
+
+async function main() {
+  if (process.platform !== "darwin") {
+    throw new Error("Build and notarize on a Mac");
+  }
+  const git = (...args) =>
+    execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+  if (git("status", "--porcelain")) {
+    throw new Error("Use a clean release checkout");
+  }
+  const commit = git("rev-parse", "HEAD");
+  const { tag, assets, config, archives, zip, identity, temp, key, smoke } =
+    options(commit);
   const out = join(root, "apps/client/dist-macos");
   mkdirSync(out, { recursive: true });
   const dir = mkdtempSync(join(out, ".stage-"));
@@ -139,7 +171,8 @@ async function main() {
       "macos",
       "--arch",
       "universal",
-      ...(identity ? ["--sign", identity] : []),
+      "--sign",
+      identity ?? "-",
       "--out",
       build,
     );
@@ -172,6 +205,13 @@ async function main() {
     const dist = join(dir, "release");
     mkdirSync(dist);
     run("ditto", "-c", "-k", "--keepParent", bundle, join(dist, zip));
+    if (!key) {
+      if (git("rev-parse", "HEAD") !== commit || git("status", "--porcelain")) {
+        throw new Error("Checkout changed while packaging");
+      }
+      renameSync(join(dist, zip), join(out, zip));
+      return;
+    }
     const files = archives.map(({ name }) => join(dist, name));
     run("tar", "-czf", files[0], "-C", build, "Yuki.app");
     copyFileSync(files[0], files[1]);

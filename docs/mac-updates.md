@@ -2,7 +2,15 @@
 
 使用步骤见 [README 的更新说明](../README.md#更新)。此页供制作、验证和托管发行包的人使用。仓库不提供默认更新站点或签名身份。首次启用需要给 Mac 安装一次带更新源的发行包，并让所连主机具备[双端更新能力](subsystems/client-capabilities.md#mac-双端更新)。
 
-## 用 GitHub Actions 制作发行包
+## 临时签名的通用试用包
+
+在 **Actions → Mac release → Run workflow** 选择分支，填入版本号（默认 `0.0.1`）。完成后从该次运行的 Artifacts 下载 `Yuki-macOS-adhoc`，解开外层归档即可取得通用 ZIP。此操作不发布 Release。要运行原有的清单签名测试，选 `main` 并清空版本号。
+
+自动发布试用包需要在源码仓库的 Actions **Repository variables** 设置 `MAC_RELEASE_MODE=adhoc`，再向已包含此流程的 `main` 历史提交推送新的正式版本标签。工作流会使用内置令牌在源码仓库创建预发布版，沿用仓库可见性。仅发布任务需要 Contents 写权限。删除该变量即可恢复下方的公证发布流程。两种模式不要复用标签。
+
+临时签名无需 Apple 会员或发布密钥。包支持 Apple Silicon 和 Intel，未经 Apple 公证，可能被 macOS 拦截。没有内置应用更新源，升级需手动下载。GitHub 托管构建机的用量按仓库套餐计费。
+
+## 用 GitHub Actions 制作公证发行包
 
 完成首次配置后，向**源码仓库**推送一个新的正式版本标签，[工作流](../.github/workflows/mac-release.yml)就会在 GitHub 的 macOS 构建机上打包、签名、公证，自动发布到独立的下载仓库。用户无需安装 Xcode。
 
@@ -19,7 +27,7 @@ git push origin refs/tags/v1.2.0
 
 - 应用版本自动取标签中的 `1.2.0`，构建号取 [GitHub Actions 运行序号](https://docs.github.com/en/actions/reference/workflows-and-actions/variables)。重跑同一次工作流保留构建号。多个发布按[工作流队列](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#example-queueing-multiple-pending-runs)串行处理，发布时仍拒绝重发或降级。
 - [标签检查](../scripts/mac-release-source.mjs)支持轻量标签和附注标签，只接受已进入 `main` 历史的提交。普通分支推送、合入 PR、预发布标签、移动或删除标签都不会发布。构建固定在推送时的提交。主机仍从自己的上游取代码，若上游已前进到其他提交，双端更新会拒绝不匹配的版本。可让主机跟踪与发行版同步的稳定分支。
-- 只想试打包时，在 **Actions → Mac release → Run workflow** 选择 `main`。手动运行固定使用 `0.0.0` 和临时密钥，验证通用包与清单后清除产物，不提交 Apple 公证，也不发布。
+- 只想试打包时，在 **Actions → Mac release → Run workflow** 选择 `main` 并清空版本号。此时运行固定使用 `0.0.0` 和临时密钥，验证通用包与清单后清除产物，不提交 Apple 公证，也不发布。
 
 ### 首次配置
 
