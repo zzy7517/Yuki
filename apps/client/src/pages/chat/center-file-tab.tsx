@@ -41,6 +41,18 @@ export function CenterFileTabView(props: {
   });
 
   function openRequested(tab: CenterFileTab) {
+    const opened = state.opened();
+    // Toolbar actions may have changed the mode since the tab was opened.
+    if (!state.openedFailure() && opened && tab.line === undefined) {
+      if (
+        tab.mode === "diff" &&
+        opened.mode === "diff" &&
+        opened.committed === tab.committed &&
+        opened.from === (tab.from ?? null)
+      )
+        return;
+      if (tab.mode === "file" && opened.mode === "edit") return;
+    }
     if (tab.mode === "diff") {
       void state.showDiff(tab.path, tab.from ?? null, tab.committed);
       return;
@@ -51,6 +63,8 @@ export function CenterFileTabView(props: {
 
   // Initial load and subsequent mode switches / line jumps for the same open file tab.
   effect(() => {
+    // Resolve the checkout before looking up its drafts and scroll positions.
+    if (!state.status() && state.reading()) return;
     const seq = props.tab.jumpSeq;
     if (seq === lastJumpSeq) return;
     lastJumpSeq = seq;
@@ -59,11 +73,16 @@ export function CenterFileTabView(props: {
   });
 
   // Register dirty & discard hooks with the central tabs controller.
-  props.controller.hooks.isFileDirty.set(props.tab.id, state.dirty);
+  props.controller.hooks.refreshFile.set(props.tab.id, state.refresh);
+  props.controller.hooks.isFileDirty.set(
+    props.tab.id,
+    () => state.dirty() || state.drafts().includes(props.tab.path),
+  );
   props.controller.hooks.discardFileDraft.set(props.tab.id, () =>
     state.discardDraft(props.tab.path),
   );
   cleanup(() => {
+    props.controller.hooks.refreshFile.delete(props.tab.id);
     props.controller.hooks.isFileDirty.delete(props.tab.id);
     props.controller.hooks.discardFileDraft.delete(props.tab.id);
   });

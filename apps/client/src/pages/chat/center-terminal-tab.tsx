@@ -46,10 +46,9 @@ export function CenterTerminalTabView(props: {
   const host = useHost();
   const fonts = Fonts();
   const c = colors();
-  const terminalId = signal(props.tab.terminalId);
+  const terminalId = props.tab.terminalId;
   const problem = signal("");
   const ended = signal<TerminalEnded | undefined>(undefined);
-  const title = signal("");
   const reopening = signal(false);
 
   let term: TerminalRef | undefined;
@@ -73,34 +72,33 @@ export function CenterTerminalTabView(props: {
     shown = sliced.nextShown;
   };
 
-  const pushResize = (id: string) => {
+  const pushResize = () => {
     if (cols < 1 || rows < 1) return;
     if (cols === sentCols && rows === sentRows) return;
     sentCols = cols;
     sentRows = rows;
     void host.call("taskWorkspace", "terminalResize", {
       ...props.tab.target,
-      terminalId: id,
+      terminalId,
       cols,
       rows,
     });
   };
 
-  const attach = (id: string) => {
+  const attach = () => {
     const mine = ++attaches;
     held ??= [];
     problem.set("");
     void host
       .call("taskWorkspace", "terminalAttach", {
         ...props.tab.target,
-        terminalId: id,
+        terminalId,
       })
       .then((replay) => {
-        if (mine !== attaches || untracked(terminalId) !== id) return;
+        if (mine !== attaches) return;
         const waiting = held ?? [];
         held = undefined;
         term?.reset();
-        title.set("");
         shown = 0;
         replayedAt = Date.now();
         draw({ text: replay.text, end: replay.end });
@@ -111,11 +109,11 @@ export function CenterTerminalTabView(props: {
         if (replay.open && untracked(props.active) && cols >= 1 && rows >= 1) {
           sentCols = 0;
           sentRows = 0;
-          pushResize(id);
+          pushResize();
         }
       })
       .catch((error: unknown) => {
-        if (mine !== attaches || untracked(terminalId) !== id) return;
+        if (mine !== attaches) return;
         held = undefined;
         const refused =
           error instanceof WireError ? error.problem?.code : undefined;
@@ -130,8 +128,7 @@ export function CenterTerminalTabView(props: {
 
   // Register listener before subscribing via `follow`.
   effect(() => {
-    const id = terminalId();
-    return host.onEvent(`taskWorkspace.terminals.${id}`, (event) => {
+    return host.onEvent(`taskWorkspace.terminals.${terminalId}`, (event) => {
       if (event.name === "data") {
         if (!isTerminalData(event.data)) return;
         if (held !== undefined) held.push(event.data);
@@ -143,42 +140,31 @@ export function CenterTerminalTabView(props: {
     });
   });
 
-  follow(() => `taskWorkspace.terminals.${terminalId()}`);
+  follow(() => `taskWorkspace.terminals.${terminalId}`);
 
-  // Initial attach & re-attach when `terminalId` changes (e.g. after reopen).
+  // The view is keyed by terminal id. Only attach once per live connection.
+  let connected = false;
   effect(() => {
-    const id = terminalId();
-    if (!untracked(online) || !untracked(supported)) return;
-    untracked(() => attach(id));
-  });
-
-  // Re-attach cleanly after a host connection drop.
-  let wasOpen = untracked(online);
-  effect(() => {
-    const isOpen = online();
-    const back = isOpen && !wasOpen;
-    wasOpen = isOpen;
-    if (back && untracked(supported)) {
-      untracked(() => attach(untracked(terminalId)));
-    }
+    const ready = online() && supported();
+    if (ready && !connected) untracked(() => attach());
+    connected = ready;
   });
 
   // Focus and sync resize when this tab becomes visible.
   effect(() => {
-    if (!props.active()) return;
+    if (!props.active() || !online() || !supported()) return;
     term?.focus();
-    const id = untracked(terminalId);
     if (untracked(ended) === undefined && cols >= 1 && rows >= 1) {
-      pushResize(id);
+      pushResize();
     }
   });
 
   function send(data: string) {
-    if (untracked(ended) !== undefined) return;
+    if (!online() || !supported() || untracked(ended) !== undefined) return;
     if (isReplayAnswer(data, replayedAt)) return;
     void host.call("taskWorkspace", "terminalInput", {
       ...props.tab.target,
-      terminalId: untracked(terminalId),
+      terminalId,
       data,
     });
   }
@@ -196,7 +182,7 @@ export function CenterTerminalTabView(props: {
         !untracked(online)
       )
         return;
-      pushResize(untracked(terminalId));
+      pushResize();
     }, 100);
   }
 
@@ -209,10 +195,13 @@ export function CenterTerminalTabView(props: {
         ...props.tab.target,
         ...sizeParams(cols, rows),
       });
-      ended.set(undefined);
-      sentCols = 0;
-      sentRows = 0;
-      terminalId.set(opened.terminalId);
+      // The tab key and close/reconnect actions must follow the new PTY too.
+      props.controller.openTerminal({
+        target: props.tab.target,
+        terminalId: opened.terminalId,
+        rootPath: props.tab.rootPath,
+      });
+      props.controller.remove(props.tab.id);
     } catch (error) {
       logProblem(error);
       problem.set(problemText(error));
@@ -283,28 +272,6 @@ export function CenterTerminalTabView(props: {
             when={problem()}
             else={
               <View style={grow}>
-                <If when={title() || props.tab.rootPath}>
-                  <View
-                    style={{
-                      ...row,
-                      paddingHorizontal: space[12],
-                      paddingVertical: space[8],
-                      borderBottomWidth: 1,
-                      borderColor: c().border,
-                      flexShrink: 0,
-                    }}
-                  >
-                    <Label
-                      variant="small"
-                      mono
-                      tone="muted"
-                      lines={1}
-                      style={{ flex: 1 }}
-                    >
-                      {title() || props.tab.rootPath}
-                    </Label>
-                  </View>
-                </If>
                 <View
                   style={{
                     ...grow,
@@ -323,7 +290,6 @@ export function CenterTerminalTabView(props: {
                     scrollback={5000}
                     cursorStyle={{ backgroundColor: c().ink }}
                     onData={({ data }) => send(data)}
-                    onTitleChange={({ title: next }) => title.set(next)}
                     onResize={({ cols: nextCols, rows: nextRows }) =>
                       resize(nextCols, nextRows)
                     }
@@ -374,7 +340,7 @@ export function CenterTerminalTabView(props: {
               error={{
                 title: uiText("terminalFailed"),
                 description: problem(),
-                retry: () => attach(terminalId()),
+                retry: () => attach(),
               }}
               empty={{ title: uiText("terminalFailed") }}
             />

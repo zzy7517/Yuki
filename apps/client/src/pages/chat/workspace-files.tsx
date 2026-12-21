@@ -4,17 +4,9 @@
  * and each opens on its words (`workspace-state.ts`'s `open`).
  */
 import { View } from "nsh";
-import {
-  Button,
-  colors,
-  focusRing,
-  grow,
-  Icon,
-  Label,
-  row,
-} from "../../components";
+import { colors, focusRing, grow, Icon, Label, row } from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { control, icon, space } from "../../components/tokens";
+import { icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { baseName } from "./workspace-tree";
 import { type ListState, WorkspaceList } from "./workspace-list";
@@ -39,7 +31,6 @@ function PathRow(props: {
   path: string;
   depth: number;
   onOpen: (path: string) => void;
-  onOpenCenter?: ((path: string) => void) | undefined;
 }) {
   const c = colors();
   return (
@@ -75,18 +66,6 @@ function PathRow(props: {
           {baseName(props.path)}
         </Label>
       </View>
-      <If when={Boolean(props.onOpenCenter)}>
-        <Button
-          label={uiText("centerOpenFileInTab", { path: props.path })}
-          tooltip={uiText("centerOpenInTab")}
-          icon="external"
-          iconOnly
-          tone="ghost"
-          size={control.sm}
-          iconSize={icon.sm}
-          onPress={() => props.onOpenCenter?.(props.path)}
-        />
-      </If>
     </View>
   );
 }
@@ -164,8 +143,9 @@ export function FilesPane(props: {
             <PathRow
               path={node.path}
               depth={depth}
-              onOpen={(path) => void state.open(path, null)}
-              onOpenCenter={props.onOpenCenter}
+              onOpen={
+                props.onOpenCenter ?? ((path) => void state.open(path, null))
+              }
             />
           )}
         />

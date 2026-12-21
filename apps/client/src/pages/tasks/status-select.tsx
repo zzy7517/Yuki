@@ -158,7 +158,7 @@ export function StatusSelect(props: {
           />
         </TaskMenu>
       </If>
-      <If when={statusError()}>
+      <If when={!props.compact && statusError()}>
         {(message) => (
           <View style={{ ...row, gap: space[4], maxWidth: menuWidth }}>
             <Label

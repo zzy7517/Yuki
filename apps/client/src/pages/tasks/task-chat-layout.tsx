@@ -4,10 +4,19 @@ import type { TaskDetailState } from "./task-detail-state";
 import type { Layout } from "../../components";
 import { computed, signal, View } from "nsh";
 import { workspacesOf } from "../../services/bindings";
-import { Button, colors, grow, Label, row } from "../../components";
-import { AgentFace } from "../../components/agent-face";
+import {
+  Button,
+  colors,
+  focusRing,
+  grow,
+  Header,
+  Label,
+  row,
+} from "../../components";
+import { hint, Popover } from "../../ui";
+import { CenterAddMenu } from "../chat/center-add-menu";
 import { showToast } from "../../components/toast";
-import { control, icon, space } from "../../components/tokens";
+import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { CenterTabBar } from "../chat/center-tab-bar";
@@ -36,6 +45,7 @@ export interface TaskCenterSlot {
     ) => JSX.Element,
   ) => JSX.Element;
   active: () => boolean;
+  hasTabs: () => boolean;
   openFileInCenter: () => OpenReference | undefined;
 }
 
@@ -45,6 +55,8 @@ export function TaskChatLayout(props: {
   state: TaskDetailState;
   layout: Layout;
   docked?: boolean;
+  onBack: () => void;
+  unread?: (() => JSX.Element) | undefined;
   children: (
     header: () => JSX.Element,
     open: () => OpenReference | undefined,
@@ -62,13 +74,28 @@ export function TaskChatLayout(props: {
     const item = state.task();
     return item?.workspace ? workspaceOf(item) : undefined;
   };
-  const ids = () => {
+  const bindings = computed(() => {
     const item = state.task();
     if (!item?.workspace) return [];
     return workspacesOf(item)
       .filter((one) => one.mode === "local" || one.path !== null)
-      .map((one) => one.directoryId ?? one.projectId);
-  };
+      .map((one) => {
+        const id = one.directoryId ?? one.projectId;
+        const target: WorkspaceTarget = item.directoryIds
+          ? { taskId: props.id, directoryId: id }
+          : { taskId: props.id, projectId: id };
+        const project = host.projects().find((p) => p.id === one.projectId);
+        const directory = one.directoryId
+          ? project?.directories?.find((d) => d.id === one.directoryId)
+          : project?.directories?.[0];
+        const path =
+          one.path ??
+          (one.mode === "local"
+            ? (directory?.path ?? project?.path)
+            : undefined);
+        return { id, target, path };
+      });
+  });
   const canBrowse = () => !props.docked && workspaceToRead() !== undefined;
   const workspaceShown = () => workspaceOpen() && canBrowse();
   const links = createWorkspaceLinks(canBrowse, () =>
@@ -78,98 +105,41 @@ export function TaskChatLayout(props: {
     host,
     JSON.stringify([host.address()?.origin, "task", props.id]),
   );
-  const primaryTarget = (): WorkspaceTarget | undefined => {
-    const firstId = ids()[0];
-    if (!firstId) return undefined;
-    return state.task()?.directoryIds
-      ? { taskId: props.id, directoryId: firstId }
-      : { taskId: props.id, projectId: firstId };
-  };
-  const primaryRootPath = (): string | undefined => {
-    const target = primaryTarget();
-    const remembered = target
-      ? centerController.knownRootPath(target)
-      : undefined;
-    if (remembered) return remembered;
-    const item = state.task();
-    if (!item?.workspace) return undefined;
-    const first = workspacesOf(item).find(
-      (one) => one.mode === "local" || one.path !== null,
-    );
-    if (first?.path) return first.path;
-    if (first?.mode === "local") {
-      const project = host.projects().find((p) => p.id === item.projectId);
-      const dir = first.directoryId
-        ? project?.directories?.find((d) => d.id === first.directoryId)
-        : project?.directories?.[0];
-      return dir?.path ?? project?.path;
-    }
-    return undefined;
-  };
+  const chosen = signal("");
+  const selected = () =>
+    bindings().find((one) => one.id === chosen()) ?? bindings()[0];
+  const rootPath = (entry: {
+    target: WorkspaceTarget;
+    path: string | undefined;
+  }) => centerController.knownRootPath(entry.target) ?? entry.path;
   const openFileInCenter = (): OpenReference | undefined => {
-    if (!canBrowse() || !host.can("taskWorkspace.file")) return undefined;
-    const target = primaryTarget();
-    if (!target) return undefined;
+    if (!links.open() || !bindings().length) return undefined;
     return (file) => {
-      const item = state.task();
-      const entries = item ? workspacesOf(item) : [];
-      const roots = entries.map((one) => {
-        const entryTarget: WorkspaceTarget = item?.directoryIds
-          ? { taskId: props.id, directoryId: one.directoryId ?? one.projectId }
-          : { taskId: props.id, projectId: one.projectId };
-        return (
-          centerController.knownRootPath(entryTarget) ??
-          one.path ??
-          (one.mode === "local"
-            ? host.projects().find((p) => p.id === one.projectId)?.path
-            : undefined)
-        );
-      });
-      const match = inWorkspace(
-        file,
-        roots.length ? roots : [primaryRootPath()],
-      );
-      if (!match) {
+      // Relative references in the task transcript belong to the first checkout.
+      const entries = bindings();
+      const match = inWorkspace(file, entries.map(rootPath));
+      const entry = match && entries[match.index];
+      if (!match || !entry) {
         showToast({ title: uiText("workspaceBadPath"), tone: "red" });
         return;
       }
-      const matchedEntry = entries[match.index];
-      const matchedTarget: WorkspaceTarget = matchedEntry
-        ? item?.directoryIds
-          ? {
-              taskId: props.id,
-              directoryId: matchedEntry.directoryId ?? matchedEntry.projectId,
-            }
-          : { taskId: props.id, projectId: matchedEntry.projectId }
-        : target;
       centerController.openFile({
-        target: matchedTarget,
+        target: entry.target,
         path: match.path,
-        rootPath: roots[match.index] ?? primaryRootPath(),
+        rootPath: rootPath(entry),
         line: file.line,
         mode: "file",
       });
     };
   };
-  const showCenterBar = () =>
-    !props.docked &&
-    (canBrowse() || centerController.tabs().length > 0) &&
-    (centerController.tabs().length > 0 ||
-      host.can("taskWorkspace.terminalOpen") ||
-      host.can("taskWorkspace.sessionCreate"));
-  const workspace = computed(() => {
+  const workspace = () => {
     const item = state.task();
-    if (!item?.workspace) return { label: "", mono: false };
-    if (item.workspace.branch != null)
-      return { label: item.workspace.branch, mono: true };
-    if (item.workspace.mode === "worktree")
-      return { label: uiText("draftWorktree"), mono: false };
+    if (!item?.workspace) return "";
+    if (item.workspace.branch != null) return item.workspace.branch;
+    if (item.workspace.mode === "worktree") return uiText("draftWorktree");
     const project = host.projects().find((p) => p.id === item.projectId);
-    return {
-      label: project?.name || project?.path || "",
-      mono: !project?.name,
-    };
-  });
+    return project?.name || project?.path || "";
+  };
   // A cancelled task has no composer. Let the user pick who will run it before reopening.
   const cancelledProject = () => {
     const task = state.task();
@@ -190,89 +160,139 @@ export function TaskChatLayout(props: {
   const sessionTitle = () =>
     state.task()?.runs.findLast((run) => run.agentId === null)?.sessionTitle;
   const actionSize = () => (state.phone() ? control.touch : control.md);
+  const details = signal(false);
+  const title = () => `#${state.task()?.number} ${state.task()?.title}`;
+  const context = () =>
+    [
+      state.executor()?.name,
+      sessionTitle() !== state.task()?.title ? sessionTitle() : "",
+      workspace(),
+      !workspaceToRead() ? uiText("workspaceUnmade") : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  const compact = () => state.phone() || props.docked;
   const header = () => (
-    <View
-      testID="task-chat-context"
-      style={{
-        ...row,
-        gap: state.phone() ? space[4] : space[8],
-        paddingHorizontal: space[16],
-        paddingVertical: state.phone() ? space[4] : space[8],
-        borderBottomWidth: 1,
-        borderColor: c().border,
-      }}
-    >
-      <View
-        style={{
-          flex: 1,
-          minWidth: 0,
-          ...(state.phone() ? {} : { ...row, gap: space[8] }),
-        }}
-      >
-        <View
-          style={{
-            ...row,
-            gap: state.phone() ? space[4] : space[8],
-            flexShrink: 1,
-            minWidth: 0,
-          }}
-        >
-          <If
-            when={cancelledProject()}
-            else={
-              <>
-                <If when={state.executor()}>
-                  {(agent) => <AgentFace id={agent().id} size={icon.md} />}
-                </If>
-                <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
-                  {state.executor()?.name}
-                  <If when={sessionTitle()}>{(title) => ` · ${title()}`}</If>
+    <View testID="task-chat-context" style={{ flexShrink: 0 }}>
+      <Header
+        title={title()}
+        layout={props.layout}
+        onBack={props.onBack}
+        compact={state.phone()}
+        inset={state.phone() ? undefined : space[12]}
+        end={space[8]}
+        gap={compact() ? 0 : space[8]}
+        titleSlot={
+          <Popover
+            open={details()}
+            onOpenChange={details.set}
+            trigger={
+              <View
+                role="button"
+                accessibilityLabel={uiText("taskDetails")}
+                accessibilityState={{ expanded: details() }}
+                desktop={{ windowDrag: false }}
+                tooltip={hint(
+                  [title(), context()].filter(Boolean).join("\n"),
+                  c,
+                )}
+                focusVisibleStyle={focusRing(c(), "inset")}
+                style={{
+                  ...row,
+                  minWidth: 0,
+                  height: actionSize(),
+                  cursor: "pointer",
+                }}
+              >
+                <Label
+                  lines={1}
+                  weight={weight.strong}
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
+                  {title()}
                 </Label>
-              </>
+              </View>
             }
           >
-            {(project) => (
-              <StewardMenu
-                appearance="composer"
-                phone={state.phone()}
-                conversationId={state.task()?.executionConversationId ?? ""}
-                current={state.executor()?.id}
-                members={[]}
-                taskProject={project()}
-                modelOverride={state.task()?.modelOverride}
-              />
-            )}
-          </If>
-        </View>
-        <Label
-          variant="caption"
-          mono={workspace().mono}
-          tone="muted"
-          lines={1}
-          style={state.phone() ? undefined : { flex: 1, minWidth: 0 }}
-        >
-          {workspace().label}
-        </Label>
-        <If when={!workspaceToRead()}>
-          <Label
-            variant="caption"
-            tone="muted"
-            lines={1}
-            style={{ flexShrink: 1 }}
-          >
-            {uiText("workspaceUnmade")}
-          </Label>
+            <View style={{ padding: space[12], gap: space[8] }}>
+              <Label weight={weight.strong}>{title()}</Label>
+              <Label variant="small" tone="muted">
+                {context()}
+              </Label>
+              <If when={cancelledProject()}>
+                {(project) => (
+                  <StewardMenu
+                    appearance="composer"
+                    phone={state.phone()}
+                    conversationId={state.task()?.executionConversationId ?? ""}
+                    current={state.executor()?.id}
+                    members={[]}
+                    taskProject={project()}
+                    modelOverride={state.task()?.modelOverride}
+                  />
+                )}
+              </If>
+              <If when={compact() && !state.task()?.archivedAt}>
+                <Button
+                  label={uiText("archive")}
+                  icon="archive"
+                  tone="ghost"
+                  size={actionSize()}
+                  onPress={() => {
+                    details.set(false);
+                    state.archive.set(true);
+                  }}
+                />
+              </If>
+            </View>
+          </Popover>
+        }
+      >
+        <If when={!state.phone()}>
+          <View style={{ flex: 1 }} />
         </If>
-      </View>
-      <If when={state.task()}>
-        {(item) => (
-          <If
-            when={item().archivedAt}
-            else={
+        <View
+          desktop={{ windowDrag: false }}
+          style={{ ...row, gap: compact() ? 0 : space[4], flexShrink: 0 }}
+        >
+          {props.unread?.()}
+          <If when={state.task()}>
+            {(item) => (
               <>
+                <If
+                  when={!item().archivedAt}
+                  else={
+                    <Button
+                      label={uiText("unarchive")}
+                      size={actionSize()}
+                      onPress={() =>
+                        void host.action(() =>
+                          host.call("tasks", "unarchive", { taskId: props.id }),
+                        )
+                      }
+                    />
+                  }
+                >
+                  <StatusSelect
+                    item={item()}
+                    state={state}
+                    compact
+                    align="end"
+                  />
+                </If>
                 <If when={canBrowse()}>
+                  <CenterAddMenu
+                    controller={centerController}
+                    target={() => selected()?.target}
+                    rootPath={() => {
+                      const entry = selected();
+                      return entry && rootPath(entry);
+                    }}
+                    taskId={props.id}
+                  />
                   <Button
                     label={uiText("workspacePanel")}
+                    tooltip={uiText("workspacePanel")}
                     icon="sidebar"
                     iconOnly
                     tone="ghost"
@@ -283,54 +303,49 @@ export function TaskChatLayout(props: {
                     onPress={() => workspaceChosen.set(!workspaceOpen())}
                   />
                 </If>
-                <StatusSelect item={item()} state={state} compact align="end" />
-                <Button
-                  label={uiText("archive")}
-                  icon="archive"
-                  iconOnly
-                  tone="ghost"
-                  size={actionSize()}
-                  onPress={() => state.archive.set(true)}
-                />
+                <If when={!compact() && !item().archivedAt}>
+                  <Button
+                    label={uiText("archive")}
+                    tooltip={uiText("archive")}
+                    icon="archive"
+                    iconOnly
+                    tone="ghost"
+                    size={actionSize()}
+                    onPress={() => state.archive.set(true)}
+                  />
+                </If>
               </>
-            }
-          >
-            <Button
-              label={uiText("unarchive")}
-              size={actionSize()}
-              onPress={() =>
-                void host.action(() =>
-                  host.call("tasks", "unarchive", { taskId: props.id }),
-                )
-              }
-            />
+            )}
           </If>
-        )}
+        </View>
+      </Header>
+      <If when={state.statusError()}>
+        <View style={{ ...row, gap: space[4], paddingHorizontal: space[12] }}>
+          <Label variant="caption" tone="red" style={{ flex: 1 }}>
+            {state.statusError()}
+          </Label>
+          <Button
+            label={uiText("retry")}
+            tone="ghost"
+            labelTone="red"
+            size={control.sm}
+            onPress={state.retryStatus}
+          />
+        </View>
       </If>
     </View>
   );
 
-  const mainTabLabel = () => {
-    const title = sessionTitle();
-    if (title) return title;
-    const item = state.task();
-    return item ? `#${item.number} ${item.title}` : uiText("centerMainSession");
-  };
   const centerSlot: TaskCenterSlot | undefined = props.docked
     ? undefined
     : {
         tabBar: () => (
-          <If when={showCenterBar()}>
-            <CenterTabBar
-              controller={centerController}
-              mainLabel={mainTabLabel()}
-              mainAgentId={state.executor()?.id}
-              target={primaryTarget}
-              rootPath={primaryRootPath}
-              taskId={props.id}
-              phone={state.phone()}
-            />
-          </If>
+          <CenterTabBar
+            controller={centerController}
+            task
+            mainLabel={uiText("centerTaskChat")}
+            phone={state.phone()}
+          />
         ),
         tabBody: (renderSession) => (
           <CenterTabBody
@@ -338,6 +353,7 @@ export function TaskChatLayout(props: {
             renderSession={renderSession}
           />
         ),
+        hasTabs: () => centerController.tabs().length > 0,
         active: () => centerController.activeId() !== MAIN_TAB_ID,
         openFileInCenter,
       };
@@ -359,8 +375,15 @@ export function TaskChatLayout(props: {
           pending={links.pending}
           owner={{ taskId: props.id }}
           byDirectory={!!state.task()?.directoryIds}
-          ids={ids()}
-          center={centerController.actions}
+          ids={bindings().map((entry) => entry.id)}
+          chosen={chosen}
+          center={{
+            ...centerController.actions,
+            openFile: (input) => {
+              centerController.openFile(input);
+              if (props.layout !== "desktop") workspaceChosen.set(false);
+            },
+          }}
           close={() => workspaceChosen.set(false)}
         />
       </If>

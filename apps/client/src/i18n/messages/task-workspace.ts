@@ -280,7 +280,6 @@ export const taskWorkspaceMessages = {
     "This parent task tracks subtasks. Send feedback in a subtask",
     "父任务按子任务汇总，请在对应子任务中发送批注",
   ],
-  workspaceTerminalTab: ["Terminal", "终端"],
   terminalLabel: ["Terminal", "终端"],
   terminalUnsupported: [
     "This machine cannot open a terminal",
@@ -301,6 +300,7 @@ export const taskWorkspaceMessages = {
   terminalReopen: ["Open a fresh terminal", "重新打开终端"],
   terminalFailed: ["The terminal could not be opened", "终端无法打开"],
   centerTabsLabel: ["Workspace tabs", "工作区标签栏"],
+  centerTaskChat: ["Back to task conversation", "回到任务对话"],
   centerMainSession: ["Main session", "主会话"],
   centerTabAdd: ["New tab", "新建标签"],
   centerAddTerminal: ["Terminal", "终端"],

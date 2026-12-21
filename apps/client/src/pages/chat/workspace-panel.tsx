@@ -13,7 +13,6 @@ import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { FilesPane } from "./workspace-files";
 import { inWorkspace, type FileReference } from "./workspace-links";
 import { OpenedFile } from "./workspace-opened";
-import { WorkspaceTerminal } from "./workspace-terminal";
 import {
   branchWords,
   commitShown,
@@ -120,7 +119,10 @@ export function WorkspacePanel(props: {
           iconSize={icon.md}
           iconTestID="workspace-refresh"
           busy={state.reading()}
-          onPress={() => state.refresh()}
+          onPress={() => {
+            void state.refresh();
+            props.center?.refreshActive(props.target);
+          }}
         />
       </View>
     );
@@ -176,13 +178,18 @@ export function WorkspacePanel(props: {
     );
   }
 
-  /** The two lists with their tabs, the terminal, and the file opened over them. */
+  const canOpenCenter = () => props.center && host.can("taskWorkspace.file");
+  const openFile = (path: string) =>
+    props.center?.openFile({
+      target: props.target,
+      path,
+      rootPath: state.status()?.path,
+      mode: "file",
+    });
+
+  /** The two lists with their tabs, and the file opened over them. */
   function Body() {
-    // The terminal tab exists only where the host declared the terminal ops: a host that
-    // cannot open a PTY declares nothing, and the tab is not drawn.
-    const terminalShown = () => host.can("taskWorkspace.terminalOpen");
-    const tab = () =>
-      state.tab() === "terminal" && !terminalShown() ? "changes" : state.tab();
+    const tab = state.tab;
     return (
       <View style={{ ...grow, minHeight: 0 }}>
         <If when={state.listShown()}>
@@ -195,19 +202,21 @@ export function WorkspacePanel(props: {
                       label={uiText("workspaceResume", { path: path() })}
                       tone="plain"
                       size={control.md}
-                      onPress={() => void state.edit(path(), 1)}
+                      onPress={() =>
+                        canOpenCenter()
+                          ? openFile(path())
+                          : void state.edit(path(), 1)
+                      }
                     />
                   )}
                 </Each>
               </Scroll>
             </If>
             <Segmented
-              options={workspaceTabs
-                .filter((one) => one.value !== "terminal" || terminalShown())
-                .map((one) => ({
-                  value: one.value,
-                  label: uiText(one.label),
-                }))}
+              options={workspaceTabs.map((one) => ({
+                value: one.value,
+                label: uiText(one.label),
+              }))}
               value={tab()}
               onChange={(value) => state.tab.set(value)}
             />
@@ -217,7 +226,7 @@ export function WorkspacePanel(props: {
           <ChangesPane
             state={state}
             onOpenCenter={
-              props.center
+              canOpenCenter()
                 ? (change) =>
                     props.center?.openFile({
                       target: change.target,
@@ -241,40 +250,14 @@ export function WorkspacePanel(props: {
         <If when={state.listShown() && tab() === "files"}>
           <FilesPane
             state={state}
-            onOpenCenter={
-              props.center
-                ? (path) =>
-                    props.center?.openFile({
-                      target: props.target,
-                      path,
-                      rootPath: state.status()?.path,
-                      mode: "file",
-                    })
-                : undefined
-            }
-          />
-        </If>
-        <If when={state.listShown() && tab() === "terminal"}>
-          <WorkspaceTerminal
-            target={state.openedTarget()}
-            onOpenCenter={
-              props.center
-                ? (terminalId) =>
-                    props.center?.openTerminal({
-                      target: state.openedTarget(),
-                      terminalId,
-                      rootPath:
-                        state.activeStatus()?.path ?? state.status()?.path,
-                    })
-                : undefined
-            }
+            onOpenCenter={canOpenCenter() ? openFile : undefined}
           />
         </If>
         <If when={!state.listShown()}>
           <OpenedFile
             state={state}
             onOpenCenter={
-              props.center
+              canOpenCenter()
                 ? () => {
                     const at = state.opened();
                     if (!at) return;

@@ -11,6 +11,7 @@ import type {
   InteractionView,
   MessageView,
   ProjectView,
+  WorkspaceTarget,
 } from "@eta/client-contracts";
 import type { JSX, ViewRef } from "nsh";
 import type { Layout } from "../../components";
@@ -52,10 +53,16 @@ import { uiText, useText } from "../../i18n";
 import { RailButton } from "../../navigation/rail-controls";
 import { Notice } from "./chat-notice";
 import { createBtwThread, type BtwThread } from "./leader-btw";
+import { CenterAddMenu } from "./center-add-menu";
 import { CenterTabBar } from "./center-tab-bar";
 import { CenterTabBody } from "./center-tab-body";
 import { createCenterTabsController, MAIN_TAB_ID } from "./center-tabs-state";
-import { ChatFiles, LeaderFiles, WorkspaceDock } from "./workspace-dock";
+import {
+  ChatFiles,
+  leaderDirectories,
+  LeaderFiles,
+  WorkspaceDock,
+} from "./workspace-dock";
 import {
   createWorkspaceLinks,
   inWorkspace,
@@ -187,6 +194,7 @@ export function Conversation(props: {
   access?: ConversationAccess;
   taskRunStarts?: ReadonlyMap<string, number>;
   focusComposer?: boolean;
+  taskHeader?: () => JSX.Element;
   contextTitle?: string;
   contextHeader?: () => JSX.Element;
   /** Embedded inside a central temporary-session tab: hides outer page Header. */
@@ -196,6 +204,7 @@ export function Conversation(props: {
   /** Parent-provided central tab bar, body, and active-tab predicate (e.g. from TaskChatLayout). */
   centerTabBar?: () => JSX.Element;
   centerTabBody?: () => JSX.Element;
+  hasTaskTabs?: () => boolean;
   centerActive?: () => boolean;
   /** A parent-owned workspace can disable links without falling back to the chat dock. */
   fileOpener?: () => OpenReference | undefined;
@@ -255,50 +264,8 @@ export function Conversation(props: {
     host,
     JSON.stringify([host.address()?.origin, "chat", props.id]),
   );
-  const ownCenterTarget = () => {
-    if (!canBrowse()) return undefined;
-    const chat = info() ?? summary();
-    const dirIds = chat?.directoryIds;
-    if (dirIds?.length)
-      return {
-        conversationId: props.id,
-        directoryId: dirIds[0],
-      };
-    const projIds = projectsOf(chat ?? { projectId: "", projectIds: [] });
-    if (projIds.length)
-      return {
-        conversationId: props.id,
-        projectId: projIds[0],
-      };
-    return undefined;
-  };
   const ownCenterEnabled = () =>
     !props.centerTabBar && !props.embedded && canBrowse();
-  const ownCenterVisible = () =>
-    ownCenterEnabled() && ownCenter.tabs().length > 0;
-  const centerShowingOther = () =>
-    (props.centerActive?.() ?? false) ||
-    (ownCenterVisible() && ownCenter.activeId() !== MAIN_TAB_ID);
-  const ownOpenFileInCenter = (): OpenReference | undefined => {
-    if (!ownCenterEnabled()) return undefined;
-    const target = ownCenterTarget();
-    if (!target || !host.can("taskWorkspace.file")) return undefined;
-    return (file) => {
-      const root = ownCenter.knownRootPath(target);
-      const match = inWorkspace(file, [root]);
-      if (!match) {
-        showToast({ title: uiText("workspaceBadPath"), tone: "red" });
-        return;
-      }
-      ownCenter.openFile({
-        target,
-        path: match.path,
-        rootPath: root,
-        line: file.line,
-        mode: "file",
-      });
-    };
-  };
   let thread: { key: string; value: BtwThread } | undefined;
   function btw() {
     const agent = host.section<GlobalLeaderView | null>(
@@ -425,6 +392,85 @@ export function Conversation(props: {
       info() ?? summary() ?? { projectId: "" },
       new Map(host.projects().map((one) => [one.id, one])),
     );
+  const choices = leaderDirectories(props.id, globalHome);
+  // The picker and the header must agree even when the drawer is closed.
+  const bindings = computed(() => {
+    const bound: { target: WorkspaceTarget; path?: string | undefined }[] = [];
+    if (!ownCenterEnabled()) return bound;
+    if (globalHome()) {
+      for (const [directoryId, entry] of choices()) {
+        bound.push({
+          target: { conversationId: entry.conversationId, directoryId },
+          path: entry.path,
+        });
+      }
+    } else {
+      const chat = info() ?? summary();
+      if (!chat) return bound;
+      const projects = host.projects();
+      if (chat.directoryIds) {
+        const dirs = projects.flatMap((p) => p.directories ?? []);
+        for (const directoryId of chat.directoryIds)
+          bound.push({
+            target: { conversationId: props.id, directoryId },
+            path: dirs.find((dir) => dir.id === directoryId)?.path,
+          });
+      } else {
+        for (const projectId of projectsOf(chat))
+          bound.push({
+            target: { conversationId: props.id, projectId },
+            path: projects.find((p) => p.id === projectId)?.path,
+          });
+      }
+    }
+    const current =
+      bound.find(
+        ({ target }) =>
+          (target.directoryId ?? target.projectId) === chosenDirectory(),
+      ) ?? bound.find(({ target }) => target.conversationId === props.id);
+    return current
+      ? [current, ...bound.filter((entry) => entry !== current)]
+      : bound;
+  });
+  const ownCenterTarget = () => bindings()[0]?.target;
+  const centerShowingOther = () =>
+    (props.centerActive?.() ?? false) ||
+    (ownCenterEnabled() && ownCenter.activeId() !== MAIN_TAB_ID);
+  const ownOpenFileInCenter = (): OpenReference | undefined => {
+    if (!ownCenterTarget() || !links.open()) return undefined;
+    return (file) => {
+      const entries = bindings();
+      const roots = entries.map(
+        ({ target, path }) => ownCenter.knownRootPath(target) ?? path,
+      );
+      const match = inWorkspace(file, roots);
+      const entry = match && entries[match.index];
+      if (!entry || !match) {
+        showToast({ title: uiText("workspaceBadPath"), tone: "red" });
+        return;
+      }
+      ownCenter.openFile({
+        target: entry.target,
+        path: match.path,
+        rootPath: roots[match.index],
+        line: file.line,
+        mode: "file",
+      });
+    };
+  };
+  const centerFiles = () =>
+    ownCenterEnabled()
+      ? {
+          ...ownCenter.actions,
+          openFile: (input: Parameters<typeof ownCenter.openFile>[0]) => {
+            ownCenter.openFile(input);
+            if (props.layout !== "desktop") {
+              workspace.set(false);
+              drawer.set(false);
+            }
+          },
+        }
+      : undefined;
   const isMain = () => (info()?.isMain ?? summary()?.isMain) === true;
   const taskContext = computed((): TaskRoleContext | undefined => {
     if (!props.access) return undefined;
@@ -740,19 +786,21 @@ export function Conversation(props: {
           globalHome() ? (
             <LeaderFiles
               id={props.id}
+              choices={choices}
               layout={props.layout}
               pending={links.pending}
               chosen={chosenDirectory}
               available={canBrowse()}
-              center={ownCenterEnabled() ? ownCenter.actions : undefined}
+              center={centerFiles()}
             />
           ) : (
             <ChatFiles
+              chosen={chosenDirectory}
               layout={props.layout}
               pending={links.pending}
               owner={{ conversationId: props.id }}
               byDirectory={!!(info() ?? summary())?.directoryIds}
-              center={ownCenterEnabled() ? ownCenter.actions : undefined}
+              center={centerFiles()}
               ids={
                 (info() ?? summary())?.directoryIds ??
                 projectsOf(
@@ -942,7 +990,8 @@ export function Conversation(props: {
     <CardKeys.Provider value={keysTaker}>
       <View style={{ ...row, ...grow, alignItems: "stretch" }}>
         <View style={{ ...grow, backgroundColor: c().canvas }}>
-          <If when={!props.embedded}>
+          {props.taskHeader?.()}
+          <If when={!props.embedded && !props.taskHeader}>
             <Header
               title={title()}
               layout={props.layout}
@@ -974,6 +1023,19 @@ export function Conversation(props: {
                 </Label>
               </If>
               {tools()}
+              <If when={ownCenterEnabled()}>
+                <CenterAddMenu
+                  controller={ownCenter}
+                  target={ownCenterTarget}
+                  rootPath={() => {
+                    const entry = bindings()[0];
+                    return (
+                      entry &&
+                      (ownCenter.knownRootPath(entry.target) ?? entry.path)
+                    );
+                  }}
+                />
+              </If>
             </Header>
           </If>
           <If when={props.embedded}>
@@ -1020,21 +1082,16 @@ export function Conversation(props: {
           {props.phoneStatus?.()}
           {props.contextHeader?.()}
           {props.centerTabBar?.()}
-          <If when={ownCenterVisible()}>
+          <If when={ownCenterEnabled()}>
             <CenterTabBar
               controller={ownCenter}
               mainLabel={title()}
               mainAgentId={leaderId()}
-              target={ownCenterTarget}
-              rootPath={() => {
-                const target = ownCenterTarget();
-                return target ? ownCenter.knownRootPath(target) : undefined;
-              }}
               phone={phone()}
             />
           </If>
           {props.centerTabBody?.()}
-          <If when={ownCenterVisible()}>
+          <If when={ownCenterEnabled()}>
             <CenterTabBody controller={ownCenter} />
           </If>
           <View
@@ -1173,7 +1230,10 @@ export function Conversation(props: {
               <View testID="conversation-messages" style={grow}>
                 <ConversationTimeline
                   globalLeader={globalHome()}
-                  onOpenFile={(props.fileOpener ?? links.open)()}
+                  onOpenFile={
+                    (props.fileOpenerInCenter ?? ownOpenFileInCenter)() ??
+                    (props.fileOpener ?? links.open)()
+                  }
                   onOpenFileInCenter={(
                     props.fileOpenerInCenter ?? ownOpenFileInCenter
                   )()}
@@ -1337,6 +1397,7 @@ export function Conversation(props: {
               <If when={capabilities().compose}>
                 <Composer
                   draft={outbox}
+                  hasTaskTabs={props.hasTaskTabs}
                   autoFocus={
                     props.focusComposer &&
                     !centerShowingOther() &&
@@ -1434,11 +1495,12 @@ export function Conversation(props: {
         </View>
         <If when={browsing()}>
           <WorkspaceDock
+            chosen={chosenDirectory}
             layout={props.layout}
             pending={links.pending}
             owner={{ conversationId: props.id }}
             byDirectory={!!(info() ?? summary())?.directoryIds}
-            center={ownCenterEnabled() ? ownCenter.actions : undefined}
+            center={centerFiles()}
             ids={
               (info() ?? summary())?.directoryIds ??
               projectsOf(

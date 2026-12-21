@@ -691,6 +691,12 @@ function Fixture(props: { capture: boolean; skin?: string }) {
         const term = terminals.get(id);
         if (!term) return { ok: false };
         const chunk = String(args.data ?? "");
+        if ((term.output + chunk).endsWith("exit\r")) {
+          term.info.open = false;
+          term.info.code = 0;
+          emit(`taskWorkspace.terminals.${id}`, "exit", { code: 0 });
+          return { ok: true };
+        }
         term.output += chunk;
         emit(`taskWorkspace.terminals.${id}`, "data", {
           text: chunk,

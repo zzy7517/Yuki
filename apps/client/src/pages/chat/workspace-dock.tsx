@@ -1,4 +1,4 @@
-import { cleanup, computed, signal, type Signal, View } from "nsh";
+import { cleanup, computed, type Signal, View } from "nsh";
 import {
   colors,
   Compact,
@@ -28,6 +28,7 @@ import { inWorkspace, type FileReference } from "./workspace-links";
 type DockProps = {
   owner: { taskId: string } | { conversationId: string };
   ids: string[];
+  chosen: Signal<string>;
   byDirectory?: boolean;
   layout: Layout;
   pending: Signal<FileReference | undefined>;
@@ -39,6 +40,7 @@ type DockProps = {
 export function ChatFiles(props: {
   owner: { conversationId: string };
   ids: string[];
+  chosen: Signal<string>;
   byDirectory?: boolean;
   layout: Layout;
   pending: Signal<FileReference | undefined>;
@@ -48,6 +50,7 @@ export function ChatFiles(props: {
   return (
     <Compact>
       <Projects
+        chosen={props.chosen}
         owner={props.owner}
         ids={props.ids}
         byDirectory={props.byDirectory}
@@ -67,6 +70,7 @@ export function WorkspaceDock(props: DockProps) {
   const content = () => (
     <Compact>
       <Projects
+        chosen={props.chosen}
         owner={props.owner}
         ids={props.ids}
         byDirectory={props.byDirectory}
@@ -116,7 +120,7 @@ export function WorkspaceDock(props: DockProps) {
 
 function Projects(props: DockProps) {
   const host = useHost();
-  const chosen = signal("");
+  const chosen = props.chosen;
   const id = () => (props.ids.includes(chosen()) ? chosen() : props.ids[0]);
   const name = (key: string) => {
     if (props.byDirectory) {
@@ -243,22 +247,15 @@ function WorkspacePicker(props: {
 }
 
 /** Use only existing chat bindings. A project row by itself grants no file access. */
-export function LeaderFiles(props: {
-  id: string;
-  layout: Layout;
-  pending: Signal<FileReference | undefined>;
-  chosen: Signal<string>;
-  available: boolean;
-  center?: CenterOpenActions | undefined;
-}) {
+export function leaderDirectories(id: string, enabled: () => boolean) {
   const host = useHost();
-  cleanup(() => props.pending.set(undefined));
-  const choices = computed(() => {
-    const projects = new Map(host.projects().map((p) => [p.id, p]));
+  return computed(() => {
     const options = new Map<
       string,
       { conversationId: string; path: string; label: string }
     >();
+    if (!enabled()) return options;
+    const projects = new Map(host.projects().map((p) => [p.id, p]));
     const chats = host
       .conversations()
       .filter(
@@ -277,7 +274,7 @@ export function LeaderFiles(props: {
       if (
         !project ||
         project.archived ||
-        (project.kind === "agent_home" && chat.id !== props.id)
+        (project.kind === "agent_home" && chat.id !== id)
       )
         continue;
       const dirs = project.directories ?? [];
@@ -310,6 +307,19 @@ export function LeaderFiles(props: {
     }
     return options;
   });
+}
+export function LeaderFiles(props: {
+  choices: ReturnType<typeof leaderDirectories>;
+  id: string;
+  layout: Layout;
+  pending: Signal<FileReference | undefined>;
+  chosen: Signal<string>;
+  available: boolean;
+  center?: CenterOpenActions | undefined;
+}) {
+  const host = useHost();
+  cleanup(() => props.pending.set(undefined));
+  const choices = props.choices;
   const ids = () => [...choices().keys()];
   const current = () => {
     const selected = props.chosen();

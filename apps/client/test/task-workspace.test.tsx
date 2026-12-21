@@ -24,10 +24,12 @@ const sent = (app: Awaited<ReturnType<typeof openAt>>) =>
 
 const panel = "id:workspace-panel";
 
-test("the executor shows its latest session name alongside the task title", async () => {
+test("the title opens details with the executor’s latest session", async () => {
   const app = await openAt("named");
   await app.waitFor("id:task-chat-context");
-  expect(app.texts().some((text) => text.includes("Login handler"))).toBe(true);
+  expect(app.texts().join(" ")).not.toContain("Login handler");
+  await app.press("label:Task details");
+  await app.waitUntil(() => app.texts().join(" ").includes("Login handler"));
   expect(app.texts().some((text) => text.includes("Build the login API"))).toBe(
     true,
   );
@@ -769,6 +771,7 @@ test("a closed workspace with an unsaved draft prevents app restart until saved"
 test("the task agent picker hands off to a same-machine agent without starting a run", async () => {
   for (const scenario of ["handoff", "cancelled"]) {
     const app = await openAt(scenario, scenario === "handoff" ? 1440 : 390);
+    if (scenario === "cancelled") await app.press("label:Task details");
     await app.waitFor("id:composer-agent-picker");
     await app.press("id:composer-agent-picker");
     await app.waitFor("label:Ben");
