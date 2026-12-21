@@ -8,7 +8,15 @@
 
 - 指定 `assignee`（名称或 ID）保留具名智能体身份和专属提示词。可附带同一运行时的 `model`，只覆盖本任务。不能再指定 `runtime` 或 `thinkingLevel`。
 - 直接指定 `runtime` 可附带 `model` 和 `thinkingLevel`。更换运行时时，未指定的模型和思考等级回到运行时默认值。更换模型时也会重置未指定的思考等级。
-- Leader 省略选择时使用项目默认执行者。项目默认使用具名智能体时，Worker 未点名的子任务仍由该 Worker 执行。机器由项目决定，跨机器派活须选用项目机器上的智能体或运行方式。等待机器响应后，工具重新确认项目和调用者状态。两条路径的 `skills` 都只是任务要求中列出的技能名，沿用已有的安装和授权范围。
+- Leader 省略选择时使用项目默认执行者。同项目内默认使用具名智能体时，Worker 未点名的子任务仍由该 Worker 执行；跨项目派活（传 `project`）时，未点名则按目标项目的默认执行者或运行时解析，并按目标项目的 `machineId` 校验（本地智能体按主机器 ID 归一化，跨机不匹配时直接拒绝，绝不静默替换）。机器由目标项目决定，跨机器派活须选用目标项目所在机器上的智能体或运行方式。等待机器响应后，工具重新确认项目和调用者状态。两条路径的 `skills` 都只是任务要求中列出的技能名，沿用已有的安装和授权范围。
+
+## 跨项目与跨 Host Worker 协同
+
+Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与聊天工具共用只读发现逻辑（[`discovery.ts`](../../apps/host/src/tasks/discovery.ts)），支持跨项目、跨 SSH 主机只读发现、消息互通与派单，不在单 Worker 会话内直连另一台机器执行命令或暴露 SSH 凭据：
+
+- **只读发现**：`list_projects` 列出所有未归档代码项目（含路径、所在机器、在线状态、默认配置及在线机器上的可用 Worker 运行时）；`list_agents`（可选 `project`）列出具名智能体及其与目标项目机器的兼容性与可用运行时；`list_tasks`（可选 `project`）列出所有未归档项目的在办 Worker（附项目名与机器标识），不返回已归档项目、已关闭、待安排或仅汇总的计划任务。`get_task` 允许读取未归档代码项目中的未归档任务，已归档项目仍拒绝。
+- **跨项目 / 跨 Host 通信**：`message_worker` 允许向所有未归档项目中在办且有执行者的 Worker 发消息（归档、已完成、已取消、待安排、无执行者、计划任务和自发仍拒绝）。默认走非打断的 `queue` 投递（避免默认 `steer` 打断对方运行中的轮次），消息头标明来源任务号、来源项目、来源机器以及非用户指令标识。主机侧通过 [`WorkerMessageGuard`](../../apps/host/src/tasks/worker-messages.ts) 统一执行重复消息、单目标/总发消息频控和双边乒乓防循环护栏。
+- **跨项目 / 跨 Host 派单**：`create_subtask` 与 `draft_task` 支持可选 `project` 参数（可指向另一台 SSH 主机上的未归档项目）。显式指定目标项目时，[`TaskBoard.whereTheyWork`](../../apps/host/src/tasks/board.ts) 优先采用目标项目及其目录（未指定时仍继承父任务项目与目录），保留父子任务关系与 `tasks.createTasksDirectly` 规则（草稿透传 `projectId`、确认时按同一机器规则复检）。跨仓库（不同 `directoryId`）时 [`TaskGraph.derivedBase`](../../apps/host/src/tasks/graph.ts) 不继承父任务或上游分支；目标 SSH 主机离线时任务按 `machine_offline` 排队，重连后自动启动。验证见 [`cross-host-workers.test.ts`](../../apps/host/test/cross-host-workers.test.ts)。
 
 按 [ADR-0009](../adr/0009-agent-and-runtime-selection.md)，普通任务的输入框可以直接切换运行方式。具名 Worker 只显示头像和名称，预设在设置里修改。工具和旧客户端仍可传入临时模型。草稿保存执行者和临时模型，确认时更换执行者不会继承上一人的临时模型。修改 Leader 不会重定向已有任务。任务聊天沿用 `switchTaskAgent` 的空闲检查和交接流程，保留任务、聊天、工作目录和已有汇报。只改当前 Worker 的 `modelOverride` 时下一轮使用新模型，传 `null` 恢复预设。验证见[任务界面](../../apps/client/test/task-workspace.test.tsx)和[实际启动参数](../../apps/host/test/leader-roles.test.ts)。
 
@@ -32,7 +40,7 @@
 
 1. 任务有了执行者，又处在能做的状态，`Tasks` 排一次运行。
 2. 本机：`workspace.ts` 在数据目录的 `worktrees/` 下准备任务目录，分支从 `gitEnv` 洗净的环境里问 git。SSH 主机上的活由远端程序按同一套 `@yuki/reposcan` 规则建在 `~/.yuki-remote/worktrees/`（见 [SSH 主机](ssh-hosts.md)）。
-3. 执行者的会话只属于这个任务。它调用 `get_task`、`update_task`、`comment_task`、`ask_user`、`finish_task`（以及草稿和子任务那两个）。`finish_task` 把任务送进待验收。
+3. 执行者的会话只属于这个任务。它调用 `get_task`、`list_projects`、`list_agents`、`list_tasks`、`message_worker`、`update_task`、`comment_task`、`ask_user`、`finish_task`（以及草稿和子任务那两个）。`finish_task` 把任务送进待验收。
 4. 完成、取消或归档时停运行。worktree 删不删由 `cleanup.ts` 的规则决定，不在删除过程中往同一个 worktree 里开新运行。
 
 [执行器](../../apps/host/src/tasks/runner.ts)逐个准备目录。中途停止时，保留正在准备的目录完成后的记录，下次运行可以复用，不再开始后续目录。本机与 SSH 重跑时，即使路径没变，也会按工作树返回的分支更新任务详情和依赖任务的起点。[任务记录](../../apps/host/src/tasks/store.ts)按目录记住分支是否变过。[清理](../../apps/host/src/tasks/cleanup.ts)只允许删除符合任务命名规则、没有记录到分支变更且清理前核对一致的分支。旧记录从升级时的分支开始跟踪。
@@ -78,7 +86,7 @@
 
 ## 现有验证命令
 
-- `pnpm test` 里的 `apps/host/test/task-runs.test.ts`、`tasks.test.ts`、`worktree.test.ts`、`worktree-sync.test.ts`、`ssh-agents-worktrees.test.ts`、`cleanup.test.ts`、`cleanup-run.test.ts`、`workspaces.test.ts`。
+- `pnpm test` 里的 `apps/host/test/task-runs.test.ts`、`cross-host-workers.test.ts`、`tasks.test.ts`、`worktree.test.ts`、`worktree-sync.test.ts`、`ssh-agents-worktrees.test.ts`、`cleanup.test.ts`、`cleanup-run.test.ts`、`workspaces.test.ts`。
 - 规则本身：`packages/reposcan/test/worktree.test.ts`、`packages/reposcan/test/cleanup.test.ts`。
 - LayerFS 离线验证用临时目录、真实 Git 和模拟 v2 CLI。运行 `pnpm exec vitest run packages/reposcan/test/layerfs.test.ts apps/host/test/task-runs.test.ts apps/remote/test/daemon.test.ts`。这组测试没有调用内核挂载。
 - 真挂载验收需在已准备好的 Linux 上单独运行 `YUKI_TEST_LAYERFS_NATIVE=1 pnpm exec vitest run packages/reposcan/test/layerfs.test.ts -t "native LayerFS"`。它在临时目录创建合成仓库，并行挂载两个任务，分别暂存、提交、卸载和重开。指定的临时盘也要满足 Store 要求。结束后会打印并保留测试目录，确认挂载解除且 daemon 退出后再清理。断连挂载若仍报 I/O 错误则停止，保留记录供人工检查。

@@ -1,0 +1,1081 @@
+/*
+ * Cross-project and cross-host Worker discovery, messaging (`message_worker`), and delegation
+ * (`create_subtask` / `draft_task`), including host-level anti-loop guardrails, `queue` default
+ * delivery, machine mismatch refusals, offline SSH host queuing -> reconnect startup, and
+ * cross-repository `derivedBase` protection.
+ */
+import type { ScriptedTurn } from "@botiverse/oar/testing";
+import type {
+  BoardTaskDetail,
+  TaskActivityView,
+  TaskResults,
+  TaskRunView,
+} from "@yuki/client-contracts";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { TaskGraph } from "../src/tasks/graph";
+import {
+  WORKER_MESSAGE_BURST_WINDOW_MS,
+  WORKER_MESSAGE_MAX_PAIR_EXCHANGES,
+  WORKER_MESSAGE_MAX_PER_SENDER,
+  WORKER_MESSAGE_MAX_PER_TARGET,
+  WORKER_MESSAGE_PAIR_WINDOW_MS,
+  WorkerMessageGuard,
+} from "../src/tasks/worker-messages";
+import { farAgent, runIs as sshRunIs } from "./ssh-agents-helpers";
+import { repository, usual, yard as sshYard } from "./sshyard";
+import { toolsOf, type Tools } from "./tools";
+import { refused, registryOf, runtimeOf, section, until, World } from "./world";
+
+interface ToolReply {
+  text: string;
+  refused: boolean;
+}
+
+function latch() {
+  let open!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { wait, open };
+}
+
+function initGitRepo(dir: string, fileName = "README.md"): void {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, fileName), "# repo\n");
+  for (const args of [
+    ["init", "--quiet", "-b", "main"],
+    ["add", "."],
+    ["commit", "--quiet", "-m", "Initial"],
+  ])
+    execFileSync(
+      "git",
+      [
+        "-C",
+        dir,
+        "-c",
+        "user.name=Tests",
+        "-c",
+        "user.email=tests@example.invalid",
+        ...args,
+      ],
+      { encoding: "utf8" },
+    );
+}
+
+const taskDetail = (
+  world: World,
+  taskId: string,
+): BoardTaskDetail | undefined =>
+  section<BoardTaskDetail | undefined>(world.client, `tasks.${taskId}`, "task");
+
+const taskActivity = (world: World, taskId: string): TaskActivityView[] =>
+  section<TaskActivityView[]>(world.client, `tasks.${taskId}`, "activity") ??
+  [];
+
+const taskRuns = (world: World, taskId: string): TaskRunView[] =>
+  taskDetail(world, taskId)?.runs ?? [];
+
+async function followTask(
+  world: World,
+  taskId: string,
+): Promise<BoardTaskDetail> {
+  await world.follow(`tasks.${taskId}`);
+  return taskDetail(world, taskId)!;
+}
+
+async function waitRun(
+  world: World,
+  taskId: string,
+  status: TaskRunView["status"],
+  index = 0,
+): Promise<TaskRunView> {
+  await until(
+    () => taskRuns(world, taskId)[index]?.status === status,
+    `run #${index} of ${taskId} to be ${status} (is ${taskRuns(world, taskId)[index]?.status ?? "none"})`,
+    20_000,
+  );
+  return taskRuns(world, taskId)[index]!;
+}
+
+/* ---------------------------------------------------------------- unit: guardrails & graph */
+
+describe("WorkerMessageGuard", () => {
+  it("deterministically refuses duplicates, per-target bursts, per-sender bursts, and ping-pong loops, then resets after window expiry", () => {
+    let clock = 1_000_000;
+    const guard = new WorkerMessageGuard(() => clock);
+
+    // 1. Duplicate message (whitespace-normalized) is refused immediately.
+    const rollback = guard.claim("task-a", "task-b", "Check  API   schema", 2);
+    expect(() =>
+      guard.claim("task-a", "task-b", "Check API schema", 2),
+    ).toThrow(/Duplicate message/);
+
+    // Rollback releases quota so a failed post does not burn a slot.
+    rollback();
+    guard.claim("task-a", "task-b", "Check API schema", 2);
+
+    // 2. Per-target burst limit: allows up to WORKER_MESSAGE_MAX_PER_TARGET, refuses next.
+    for (let i = 2; i <= WORKER_MESSAGE_MAX_PER_TARGET; i += 1) {
+      guard.claim("task-a", "task-b", `Message ${i}`, 2);
+    }
+    expect(() =>
+      guard.claim("task-a", "task-b", "One too many to B", 2),
+    ).toThrow(/Rate limit reached: too many messages sent to #2/);
+
+    // 3. Per-sender total burst limit across targets.
+    for (
+      let i = WORKER_MESSAGE_MAX_PER_TARGET + 1;
+      i <= WORKER_MESSAGE_MAX_PER_SENDER;
+      i += 1
+    ) {
+      guard.claim("task-a", `task-other-${i}`, `Broadcast ${i}`, i);
+    }
+    expect(() =>
+      guard.claim("task-a", "task-other-99", "Over sender quota", 99),
+    ).toThrow(/Rate limit reached: too many Worker messages/);
+
+    // 4. Advance past burst window (but still inside pair window) to test ping-pong pair limit.
+    clock += WORKER_MESSAGE_BURST_WINDOW_MS + 1;
+    guard.claim("task-x", "task-y", "Ping 1", 20);
+    guard.claim("task-y", "task-x", "Pong 1", 10);
+    guard.claim("task-x", "task-y", "Ping 2", 20);
+    guard.claim("task-y", "task-x", "Pong 2", 10);
+    expect(WORKER_MESSAGE_MAX_PAIR_EXCHANGES).toBe(4);
+    expect(() => guard.claim("task-x", "task-y", "Ping 3", 20)).toThrow(
+      /Ping-pong limit reached/,
+    );
+    expect(() => guard.claim("task-y", "task-x", "Pong 3", 10)).toThrow(
+      /Ping-pong limit reached/,
+    );
+
+    // 5. Advance past pair window: pair can exchange messages again.
+    clock += WORKER_MESSAGE_PAIR_WINDOW_MS + 1;
+    expect(() =>
+      guard.claim("task-x", "task-y", "Fresh after cooldown", 20),
+    ).not.toThrow();
+  });
+});
+
+describe("cross-repository TaskGraph.derivedBase", () => {
+  it("never inherits an upstream branch across different directories/repositories, while keeping same-directory derivation", () => {
+    const graph = new TaskGraph(
+      [
+        {
+          id: "t1",
+          number: 1,
+          title: "Upstream on Repo A",
+          status: "in_review",
+          projectId: "proj-a",
+          workspaceMode: "worktree",
+          parentId: null,
+          runsWithChildren: true,
+          branch: "yuki/task-1",
+          workspaces: [{ directoryId: "dir-a", branch: "yuki/task-1" }],
+        },
+        {
+          id: "t2",
+          number: 2,
+          title: "Child in Repo B (different host/repo)",
+          status: "todo",
+          projectId: "proj-b",
+          workspaceMode: "worktree",
+          parentId: "t1",
+          workspaces: [{ directoryId: "dir-b", branch: null }],
+        },
+        {
+          id: "t3",
+          number: 3,
+          title: "Follower in Repo A (same repo)",
+          status: "todo",
+          projectId: "proj-a",
+          workspaceMode: "worktree",
+          parentId: null,
+          workspaces: [{ directoryId: "dir-a", branch: null }],
+        },
+      ],
+      [
+        { taskId: "t2", dependsOnId: "t1", requireDone: false },
+        { taskId: "t3", dependsOnId: "t1", requireDone: false },
+      ],
+    );
+
+    // Different directoryId -> NEVER inherits t1's branch.
+    expect(graph.derivedBase("t2", "dir-b")).toEqual({ kind: "none" });
+    expect(graph.derivedBase("t2")).toEqual({ kind: "none" });
+    // Same directoryId -> derives t1's branch as usual.
+    expect(graph.derivedBase("t3", "dir-a")).toMatchObject({
+      kind: "branch",
+      branch: "yuki/task-1",
+    });
+  });
+});
+
+/* ---------------------------------------------------------------- multi-project host integration */
+
+describe("cross-project Worker discovery, messaging and delegation", () => {
+  it("discovers active projects/agents/open Workers, queues cross-project messages without interrupting running turns, and stops ping-pong loops", async () => {
+    const p2TurnHolding = latch();
+    const p2TurnStarted = latch();
+    const p2Prompts: string[] = [];
+    const replies: Record<string, ToolReply> = {};
+    let p2TaskNumber = 0;
+    let p1TaskNumber = 0;
+    let doneTaskNumber = 0;
+    let cancelledTaskNumber = 0;
+    let backlogTaskNumber = 0;
+    let archivedTaskNumber = 0;
+    let archivedProjectTaskNumber = 0;
+    let planTaskNumber = 0;
+    let pingPongStep = 0;
+
+    const turn = async (said: ScriptedTurn) => {
+      const tools = (await toolsOf(said)) as Tools;
+      const input = said.input;
+
+      // Target Worker on Project P2: first turn stays busy until latch opens, proving queue does not steer/interrupt it.
+      if (
+        input.includes("TARGET-P2-WORKER") ||
+        input.includes("Need API contract from P2") ||
+        input.includes("Follow-up question 2")
+      ) {
+        p2Prompts.push(input);
+        if (p2Prompts.length === 1) {
+          said.say("Working on P2...");
+          p2TurnStarted.open();
+          await p2TurnHolding.wait;
+          await tools.call("finish_task", { summary: "P2 first turn done." });
+          said.say("P2 turn 1 complete.");
+          return;
+        }
+        // Continuation turn woken by queued message from P1: reply back (ping-pong test).
+        pingPongStep += 1;
+        replies[`pong${pingPongStep}`] = await tools.call("message_worker", {
+          task: `#${p1TaskNumber}`,
+          body: `Pong ${pingPongStep} from P2`,
+        });
+        await tools.call("finish_task", {
+          summary: `P2 answered ping ${pingPongStep}.`,
+        });
+        said.say(`P2 answered ping ${pingPongStep}.`);
+        return;
+      }
+
+      // Source Worker on Project P1: discovers everything, messages P2 while P2 is busy, checks refusals & ping-pong.
+      if (
+        input.includes("SOURCE-P1-WORKER") ||
+        input.includes("Pong 1 from P2") ||
+        input.includes("Pong 2 from P2")
+      ) {
+        if (pingPongStep === 0) {
+          replies.projects = await tools.call("list_projects", {});
+          replies.agentsAll = await tools.call("list_agents", {});
+          replies.agentsP2 = await tools.call("list_agents", {
+            project: "beta-repo",
+          });
+          replies.tasksAll = await tools.call("list_tasks", {});
+          replies.tasksP2 = await tools.call("list_tasks", {
+            project: "beta-repo",
+          });
+
+          // Refusals: self, empty, done, cancelled, backlog, archived task, archived project, plan.
+          replies.selfMsg = await tools.call("message_worker", {
+            task: `#${p1TaskNumber}`,
+            body: "Self",
+          });
+          replies.emptyMsg = await tools.call("message_worker", {
+            task: `#${p2TaskNumber}`,
+            body: "   ",
+          });
+          replies.doneMsg = await tools.call("message_worker", {
+            task: `#${doneTaskNumber}`,
+            body: "To done",
+          });
+          replies.cancelledMsg = await tools.call("message_worker", {
+            task: `#${cancelledTaskNumber}`,
+            body: "To cancelled",
+          });
+          replies.backlogMsg = await tools.call("message_worker", {
+            task: `#${backlogTaskNumber}`,
+            body: "To backlog",
+          });
+          replies.archivedTaskMsg = await tools.call("message_worker", {
+            task: `#${archivedTaskNumber}`,
+            body: "To archived task",
+          });
+          replies.archivedProjectMsg = await tools.call("message_worker", {
+            task: `#${archivedProjectTaskNumber}`,
+            body: "To archived project",
+          });
+          replies.planMsg = await tools.call("message_worker", {
+            task: `#${planTaskNumber}`,
+            body: "To plan",
+          });
+          replies.archivedProjectGet = await tools.call("get_task", {
+            task: `#${archivedProjectTaskNumber}`,
+          });
+
+          // Send cross-project message while P2 is actively running -> defaults to queue (no steer).
+          replies.ping1 = await tools.call("message_worker", {
+            task: `#${p2TaskNumber}`,
+            body: "Need API contract from P2",
+          });
+          // Duplicate immediately refused.
+          replies.dup = await tools.call("message_worker", {
+            task: `#${p2TaskNumber}`,
+            body: "Need  API  contract  from  P2",
+          });
+
+          await tools.call("finish_task", { summary: "P1 sent ping 1." });
+          said.say("P1 sent ping 1.");
+          return;
+        }
+        if (pingPongStep === 1) {
+          // 3rd exchange in pair (A->B, B->A, now A->B) succeeds.
+          replies.ping2 = await tools.call("message_worker", {
+            task: `#${p2TaskNumber}`,
+            body: "Follow-up question 2",
+          });
+          await tools.call("finish_task", { summary: "P1 sent ping 2." });
+          said.say("P1 sent ping 2.");
+          return;
+        }
+        // 5th exchange in pair (A->B, B->A, A->B, B->A already done) -> MUST be refused!
+        replies.ping3Blocked = await tools.call("message_worker", {
+          task: `#${p2TaskNumber}`,
+          body: "Third ping should hit guardrail",
+        });
+        await tools.call("finish_task", { summary: "Guardrail hit." });
+        said.say("Guardrail hit.");
+        return;
+      }
+
+      // Helper for done/archived setup tasks.
+      await tools.call("finish_task", { summary: "Finished helper." });
+      said.say("Done.");
+    };
+
+    const runtime = runtimeOf("claude", turn);
+    const world = await World.start({
+      runtimes: registryOf(runtime),
+      taskRuns: true,
+    });
+    try {
+      const dirA = join(world.dataDir, "alpha-repo");
+      const dirB = join(world.dataDir, "beta-repo");
+      const dirArchived = join(world.dataDir, "gamma-archived");
+      initGitRepo(dirA);
+      initGitRepo(dirB);
+      initGitRepo(dirArchived);
+
+      const { project: projA } = await world.project(dirA);
+      const { project: projB } = await world.project(dirB);
+      const { project: projArchived } = await world.project(dirArchived);
+      const ada = await world.agent("Ada");
+      const lin = await world.agent("Lin");
+      await world.setRuntime(projA.id, ada.id);
+      await world.setRuntime(projB.id, lin.id);
+
+      // Prepare edge-case tasks in P2 and archived project.
+      const createdHelpers = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: projB.id,
+          status: "backlog",
+          tasks: [
+            { title: "Done task", assignee: lin.id },
+            { title: "Cancelled task", assignee: lin.id },
+            { title: "Backlog task", assignee: lin.id },
+            { title: "Archived task", assignee: lin.id },
+            { title: "Manual plan", assignee: lin.id },
+            { title: "Plan child", assignee: lin.id, under: 4 },
+          ],
+        },
+      );
+      const [doneT, cancelT, backlogT, archT, planT] = createdHelpers.tasks;
+      doneTaskNumber = doneT!.number;
+      cancelledTaskNumber = cancelT!.number;
+      backlogTaskNumber = backlogT!.number;
+      archivedTaskNumber = archT!.number;
+      planTaskNumber = planT!.number;
+      await world.call("tasks", "update", {
+        taskId: doneT!.id,
+        status: "done",
+      });
+      await world.call("tasks", "update", {
+        taskId: cancelT!.id,
+        status: "cancelled",
+      });
+      await world.call("tasks", "archive", { taskId: archT!.id });
+
+      const archProjTask = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: projArchived.id,
+          status: "backlog",
+          tasks: [{ title: "Archived project work", assignee: lin.id }],
+        })
+      ).tasks[0]!;
+      archivedProjectTaskNumber = archProjTask.number;
+      await world.call("projects", "update", {
+        projectId: projArchived.id,
+        archived: true,
+      });
+
+      // Start P2 Worker and hold it mid-turn.
+      const p2Task = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: projB.id,
+          tasks: [
+            {
+              title: "Build Beta API",
+              description: "TARGET-P2-WORKER",
+              assignee: lin.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      p2TaskNumber = p2Task.number;
+      await followTask(world, p2Task.id);
+      await p2TurnStarted.wait;
+
+      // Start P1 Worker while P2 Worker is actively running.
+      const p1Task = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: projA.id,
+          tasks: [
+            {
+              title: "Integrate Alpha UI",
+              description: "SOURCE-P1-WORKER",
+              assignee: ada.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      p1TaskNumber = p1Task.number;
+      await followTask(world, p1Task.id);
+      await waitRun(world, p1Task.id, "completed", 0);
+
+      // Verify P2 was NOT steered/interrupted while running and message is recorded as queued.
+      expect(taskRuns(world, p2Task.id)[0]?.status).toBe("running");
+      expect(p2Prompts).toHaveLength(1);
+      const queuedMsgRow = world.host.store.get<{ data: string }>(
+        `SELECT m.data FROM message m
+           JOIN conversation c ON c.id = m.conversation_id
+          WHERE c.task_id = ? AND m.text LIKE '%Need API contract from P2%'
+          ORDER BY m.seq DESC LIMIT 1`,
+        p2Task.id,
+      );
+      expect(queuedMsgRow).toBeDefined();
+      const queuedData = JSON.parse(queuedMsgRow!.data) as Record<
+        string,
+        unknown
+      >;
+      expect(queuedData.delivery).toBe("queue");
+      expect(queuedData.joined).toBeUndefined();
+
+      // Release P2's turn 1 -> P2 finishes turn 1, then automatically runs turn 2 with queued message.
+      p2TurnHolding.open();
+      await waitRun(world, p2Task.id, "completed", 0);
+      await waitRun(world, p2Task.id, "completed", 1);
+      // P2's pong 1 wakes P1 turn 2 -> P1 sends ping 2 -> wakes P2 turn 3 -> P2 sends pong 2 -> wakes P1 turn 3 -> ping 3 blocked!
+      await waitRun(world, p1Task.id, "completed", 1);
+      await waitRun(world, p2Task.id, "completed", 2);
+      await waitRun(world, p1Task.id, "completed", 2);
+
+      // 1. Discovery checks.
+      expect(replies.projects?.refused).toBe(false);
+      expect(replies.projects?.text).toContain("alpha-repo");
+      expect(replies.projects?.text).toContain("beta-repo");
+      expect(replies.projects?.text).toContain("Worker runtimes: claude");
+      expect(replies.projects?.text).not.toContain("gamma-archived");
+
+      expect(replies.agentsP2?.refused).toBe(false);
+      expect(replies.agentsP2?.text).toContain("Lin");
+      expect(replies.agentsP2?.text).toContain('can work in "beta-repo"');
+      expect(replies.agentsP2?.text).toContain("Worker runtimes: claude");
+
+      expect(replies.tasksAll?.refused).toBe(false);
+      expect(replies.tasksAll?.text).toContain("Build Beta API");
+      expect(replies.tasksAll?.text).toContain('project "beta-repo" on');
+      expect(replies.tasksAll?.text).not.toContain("Done task");
+      expect(replies.tasksAll?.text).not.toContain("Cancelled task");
+      expect(replies.tasksAll?.text).not.toContain("Backlog task");
+      expect(replies.tasksAll?.text).not.toContain("Archived task");
+      expect(replies.tasksAll?.text).not.toContain("Archived project work");
+      expect(replies.tasksAll?.text).not.toContain("Manual plan");
+
+      expect(replies.tasksP2?.text).toContain("Build Beta API");
+      expect(replies.tasksP2?.text).not.toContain("Integrate Alpha UI");
+
+      // 2. Provenance header & delivery: "queue".
+      expect(replies.ping1).toEqual({
+        text: `Message posted to #${p2TaskNumber} (queued).`,
+        refused: false,
+      });
+      const p2Comments = taskActivity(world, p2Task.id).filter(
+        (entry) => entry.kind === "comment",
+      );
+      const delivered = p2Comments.find((entry) =>
+        entry.body?.includes("Need API contract from P2"),
+      );
+      expect(delivered).toBeDefined();
+      expect(delivered?.body).toContain(
+        `[Worker #${p1TaskNumber} (alpha-repo on `,
+      );
+      expect(delivered?.body).toContain(
+        `→ #${p2TaskNumber}, not a user instruction]`,
+      );
+      expect(p2Prompts[1]).toContain("Need API contract from P2");
+
+      // 3. All refusals & guardrails.
+      expect(replies.selfMsg?.refused).toBe(true);
+      expect(replies.emptyMsg?.refused).toBe(true);
+      expect(replies.doneMsg?.refused).toBe(true);
+      expect(replies.cancelledMsg?.refused).toBe(true);
+      expect(replies.backlogMsg?.refused).toBe(true);
+      expect(replies.archivedTaskMsg?.refused).toBe(true);
+      expect(replies.archivedProjectMsg?.refused).toBe(true);
+      expect(replies.planMsg?.refused).toBe(true);
+      expect(replies.archivedProjectGet?.refused).toBe(true);
+      expect(replies.dup?.refused).toBe(true);
+      expect(replies.dup?.text).toMatch(/Duplicate message/);
+      expect(replies.pong1?.refused).toBe(false);
+      expect(replies.ping2?.refused).toBe(false);
+      expect(replies.pong2?.refused).toBe(false);
+      expect(replies.ping3Blocked?.refused).toBe(true);
+      expect(replies.ping3Blocked?.text).toMatch(/Ping-pong limit reached/);
+    } finally {
+      p2TurnHolding.open();
+      await world.stop();
+    }
+  }, 30_000);
+
+  it("supports cross-project create_subtask and draft_task in both draft and direct modes without inheriting parent projectId or branch", async () => {
+    const toolResults: Record<string, ToolReply> = {};
+    let projBId = "";
+    const turn = async (said: ScriptedTurn) => {
+      const tools = (await toolsOf(said)) as Tools;
+      if (said.input.includes("DELEGATE-DIRECT")) {
+        toolResults.directSub = await tools.call("create_subtask", {
+          title: "Backend migration",
+          project: projBId,
+          goal: "Run migration in beta-repo.",
+          acceptance: "Migration passes.",
+        });
+        await tools.call("finish_task", { summary: "Delegated direct." });
+        said.say("Delegated direct.");
+        return;
+      }
+      if (said.input.includes("DELEGATE-DRAFT")) {
+        toolResults.draftSub = await tools.call("create_subtask", {
+          title: "Backend draft subtask",
+          project: projBId,
+          goal: "Draft subtask in beta-repo.",
+          acceptance: "Subtask passes.",
+        });
+        toolResults.draftTop = await tools.call("draft_task", {
+          title: "Backend standalone task",
+          project: projBId,
+          goal: "Standalone work in beta-repo.",
+          acceptance: "Tests pass.",
+        });
+        await tools.call("finish_task", { summary: "Drafted both." });
+        said.say("Drafted both.");
+        return;
+      }
+      await tools.call("finish_task", { summary: "Child completed in beta." });
+      said.say("Child completed.");
+    };
+
+    const world = await World.start({
+      runtimes: registryOf(runtimeOf("claude", turn)),
+      taskRuns: true,
+    });
+    try {
+      const dirA = join(world.dataDir, "alpha-repo");
+      const dirB = join(world.dataDir, "beta-repo");
+      initGitRepo(dirA, "alpha.txt");
+      initGitRepo(dirB, "beta.txt");
+      const { project: projA } = await world.project(dirA);
+      const { project: projB } = await world.project(dirB);
+      projBId = projB.id;
+      const ada = await world.agent("Ada");
+      const lin = await world.agent("Lin");
+      await world.setRuntime(projA.id, ada.id);
+      await world.setRuntime(projB.id, lin.id);
+
+      // 1. Direct mode (`createTasksDirectly: true`).
+      await world.call("tasks", "setSettings", { createTasksDirectly: true });
+      const parentDirect = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: projA.id,
+          tasks: [
+            {
+              title: "Alpha parent direct",
+              description: "DELEGATE-DIRECT",
+              assignee: ada.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      await followTask(world, parentDirect.id);
+      await waitRun(world, parentDirect.id, "completed");
+      expect(toolResults.directSub?.refused).toBe(false);
+
+      const above = await followTask(world, parentDirect.id);
+      expect(above.runsWithChildren).toBe(true);
+      expect(above.children).toHaveLength(1);
+      const childDirectInitial = await followTask(
+        world,
+        above.children![0]!.taskId,
+      );
+      await waitRun(world, childDirectInitial.id, "completed");
+      const childDirect = taskDetail(world, childDirectInitial.id)!;
+
+      expect(childDirect.parentId).toBe(parentDirect.id);
+      expect(childDirect.projectId).toBe(projB.id);
+      expect(childDirect.assigneeAgentId).toBe(lin.id); // Resolved target project B's default executor.
+      expect(childDirect.workspaces?.[0]?.directoryId).toBe(
+        projB.primaryDirectoryId,
+      );
+      expect(childDirect.workspace.base).toBeNull();
+      // Child worktree lives in beta-repo (has beta.txt, NOT alpha.txt).
+      expect(existsSync(join(childDirect.workspace.path!, "beta.txt"))).toBe(
+        true,
+      );
+      expect(existsSync(join(childDirect.workspace.path!, "alpha.txt"))).toBe(
+        false,
+      );
+
+      // 2. Draft mode (`createTasksDirectly: false`).
+      await world.call("tasks", "setSettings", { createTasksDirectly: false });
+      const parentDraft = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: projA.id,
+          tasks: [
+            {
+              title: "Alpha parent draft",
+              description: "DELEGATE-DRAFT",
+              assignee: ada.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      const parentDraftPage = await followTask(world, parentDraft.id);
+      await waitRun(world, parentDraft.id, "completed");
+      expect(toolResults.draftSub?.refused).toBe(false);
+      expect(toolResults.draftTop?.refused).toBe(false);
+
+      const execChatId = parentDraftPage.executionConversationId!;
+      await world.follow(`conversations.${execChatId}`);
+      const drafts = world
+        .timeline(execChatId)
+        .filter((row) => row.kind === "task_draft");
+      expect(drafts).toHaveLength(2);
+      expect(drafts[0]!.data).toMatchObject({
+        title: "Backend draft subtask",
+        projectId: projB.id,
+        parentId: parentDraft.id,
+        delegated: true,
+        assignee: lin.id,
+      });
+      expect(drafts[1]!.data).toMatchObject({
+        title: "Backend standalone task",
+        projectId: projB.id,
+        assignee: lin.id,
+      });
+      expect(drafts[1]!.data.parentId).toBeUndefined();
+
+      const confirmedSub = await world.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        { conversationId: execChatId, messageId: drafts[0]!.id },
+      );
+      expect(confirmedSub.task).toMatchObject({
+        parentId: parentDraft.id,
+        projectId: projB.id,
+        assigneeAgentId: lin.id,
+      });
+      await followTask(world, confirmedSub.task.id);
+      await waitRun(world, confirmedSub.task.id, "completed");
+
+      const confirmedTop = await world.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        { conversationId: execChatId, messageId: drafts[1]!.id },
+      );
+      expect(confirmedTop.task).toMatchObject({
+        parentId: null,
+        projectId: projB.id,
+        assigneeAgentId: lin.id,
+      });
+      await followTask(world, confirmedTop.task.id);
+      await waitRun(world, confirmedTop.task.id, "completed");
+    } finally {
+      await world.stop();
+    }
+  }, 30_000);
+});
+
+/* ---------------------------------------------------------------- real SSH cross-host integration */
+
+describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
+  it("discovers SSH projects/agents, sends cross-host message_worker, delegates cross-host subtasks/drafts, and refuses machine mismatches", async () => {
+    const replies: Record<string, ToolReply> = {};
+    let remoteProjectName = "";
+    let remoteProjectId = "";
+    let remoteTaskNumber = 0;
+    let remoteAgentName = "";
+    let localAgentName = "";
+
+    const localTurn = async (said: ScriptedTurn) => {
+      const tools = (await toolsOf(said)) as Tools;
+      if (said.input.includes("SSH-COORDINATE-DIRECT")) {
+        replies.projects = await tools.call("list_projects", {});
+        replies.agentsRemote = await tools.call("list_agents", {
+          project: remoteProjectName,
+        });
+        replies.tasks = await tools.call("list_tasks", {});
+        replies.msgRemote = await tools.call("message_worker", {
+          task: `#${remoteTaskNumber}`,
+          body: "Hello from Host A local Worker",
+        });
+
+        // Machine mismatch 1: explicit local assignee for remote project -> refused.
+        replies.wrongAssignee = await tools.call("create_subtask", {
+          title: "Wrong machine assignee",
+          project: remoteProjectId,
+          assignee: localAgentName,
+          goal: "Must be refused.",
+          acceptance: "Refused.",
+        });
+
+        // Machine mismatch 2: model override without runtime when remote project has no compatible default -> refused (never silently borrows local runtime).
+        replies.wrongModelDefault = await tools.call("create_subtask", {
+          title: "Wrong machine implicit runtime",
+          project: remoteProjectId,
+          model: "review",
+          goal: "Must not silently substitute local runtime on remote host.",
+          acceptance: "Refused.",
+        });
+
+        // Valid cross-host create_subtask with explicit remote assignee -> runs natively on SSH Host B!
+        replies.remoteSubtask = await tools.call("create_subtask", {
+          title: "Remote build on SSH host",
+          project: remoteProjectId,
+          assignee: remoteAgentName,
+          goal: "Run natively on SSH Host B.",
+          acceptance: "Completes on SSH Host B.",
+        });
+
+        await tools.call("finish_task", {
+          summary: "Coordinated across hosts.",
+        });
+        said.say("Coordinated across hosts.");
+        return;
+      }
+
+      if (said.input.includes("SSH-DRAFT-CHECK")) {
+        // Remote project now has remoteAgent as default -> omit assignee, resolves remote default.
+        replies.remoteDraft = await tools.call("draft_task", {
+          title: "Remote draft via default executor",
+          project: remoteProjectId,
+          goal: "Confirm and execute on SSH Host B.",
+          acceptance: "Runs on SSH Host B.",
+        });
+        await tools.call("finish_task", { summary: "Drafted remote task." });
+        said.say("Drafted remote task.");
+        return;
+      }
+
+      await tools.call("finish_task", { summary: "Local done." });
+      said.say("Local done.");
+    };
+
+    const lab = await sshYard(
+      { runs: true, runtimes: registryOf(runtimeOf("claude", localTurn)) },
+      (home) => {
+        usual(home);
+        repository(join(home, "remote-svc"));
+      },
+    );
+    const { world, addProject, close } = lab;
+    try {
+      const { host } = await lab.lab({ name: "gpu-box" });
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+
+      const localRepo = join(world.dataDir, "local-web");
+      initGitRepo(localRepo, "local.txt");
+      const { project: localProject } = await world.project(localRepo);
+      const { project: remoteProject } = await addProject(
+        host.machineId,
+        "~/remote-svc",
+        "remote-svc",
+      );
+      remoteProjectName = remoteProject.name;
+      remoteProjectId = remoteProject.id;
+
+      const ada = await world.agent("Ada");
+      localAgentName = ada.name;
+      const far = await farAgent(world, host.machineId);
+      remoteAgentName = far.name;
+
+      // Start an open Worker on SSH Host B first so Host A can discover and message it.
+      const remoteExisting = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: remoteProject.id,
+          tasks: [
+            {
+              title: "Remote service daemon",
+              description: "Run on SSH host.",
+              assignee: far.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      remoteTaskNumber = remoteExisting.number;
+      await sshRunIs(world, remoteExisting.id, "completed");
+
+      // Direct mode: Host A Worker discovers, messages, hits mismatch guardrails, and delegates subtask to Host B.
+      await world.call("tasks", "setSettings", { createTasksDirectly: true });
+      const localParent = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: localProject.id,
+          tasks: [
+            {
+              title: "Local coordinator",
+              description: "SSH-COORDINATE-DIRECT",
+              assignee: ada.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      await followTask(world, localParent.id);
+      await waitRun(world, localParent.id, "completed");
+
+      // 1. Cross-host discovery assertions.
+      expect(replies.projects?.refused).toBe(false);
+      expect(replies.projects?.text).toMatch(
+        /remote-svc.*on gpu-box \(online\).*Worker runtimes:.*scripted/,
+      );
+
+      expect(replies.agentsRemote?.refused).toBe(false);
+      expect(replies.agentsRemote?.text).toContain(
+        `cannot work in "remote-svc"`,
+      );
+      expect(replies.agentsRemote?.text).toContain(
+        `can work in "remote-svc" on gpu-box`,
+      );
+      expect(replies.agentsRemote?.text).toMatch(/Worker runtimes:.*scripted/);
+
+      expect(replies.tasks?.refused).toBe(false);
+      expect(replies.tasks?.text).toContain("Remote service daemon");
+      expect(replies.tasks?.text).toContain('project "remote-svc" on gpu-box');
+
+      // 2. Cross-host message_worker delivered with provenance & queue, waking remote Worker.
+      expect(replies.msgRemote?.refused).toBe(false);
+      expect(replies.msgRemote?.text).toContain("(queued)");
+      await until(
+        () =>
+          world.host.store
+            .all<{ text: string }>(
+              "SELECT m.text FROM message m JOIN conversation c ON c.id = m.conversation_id WHERE c.task_id = ?",
+              remoteExisting.id,
+            )
+            .some(
+              (row) =>
+                row.text.includes(
+                  `Worker #${localParent.number} (local-web on `,
+                ) &&
+                row.text.includes(
+                  `→ #${remoteTaskNumber}, not a user instruction`,
+                ) &&
+                row.text.includes("Hello from Host A local Worker"),
+            ),
+        "cross-host message_worker delivered to remote task timeline",
+      );
+
+      // 3. Machine mismatch refusals (no silent cross-machine substitution).
+      expect(replies.wrongAssignee?.refused).toBe(true);
+      expect(replies.wrongAssignee?.text).toContain("another machine");
+      expect(replies.wrongModelDefault?.refused).toBe(true);
+      expect(replies.wrongModelDefault?.text).toContain(
+        "Choose a runtime on the project's machine",
+      );
+
+      // 4. Cross-host create_subtask created & executed natively on SSH Host B with parentId preserved!
+      expect(replies.remoteSubtask?.refused).toBe(false);
+      const localParentDetail = await followTask(world, localParent.id);
+      expect(localParentDetail.runsWithChildren).toBe(true);
+      expect(localParentDetail.children).toHaveLength(1);
+      const remoteChildId = localParentDetail.children![0]!.taskId;
+      const remoteChildRun = await sshRunIs(world, remoteChildId, "completed");
+      expect(remoteChildRun).toMatchObject({ error: null, reported: 1 });
+      const remoteChildDetail = await followTask(world, remoteChildId);
+      expect(remoteChildDetail.parentId).toBe(localParent.id);
+      expect(remoteChildDetail.projectId).toBe(remoteProject.id);
+      expect(remoteChildDetail.assigneeAgentId).toBe(far.id);
+      expect(remoteChildDetail.workspace.path).toContain(
+        join(lab.home, ".yuki-remote", "worktrees"),
+      );
+      expect(existsSync(remoteChildDetail.workspace.path!)).toBe(true);
+
+      // 5. Draft mode (`createTasksDirectly: false`) with remote project default executor.
+      await world.setRuntime(remoteProject.id, far.id);
+      await world.call("tasks", "setSettings", { createTasksDirectly: false });
+      const draftParent = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: localProject.id,
+          tasks: [
+            {
+              title: "Local drafter",
+              description: "SSH-DRAFT-CHECK",
+              assignee: ada.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      const draftParentPage = await followTask(world, draftParent.id);
+      await waitRun(world, draftParent.id, "completed");
+      expect(replies.remoteDraft?.refused).toBe(false);
+
+      const execChatId = draftParentPage.executionConversationId!;
+      await world.follow(`conversations.${execChatId}`);
+      const draftRow = world
+        .timeline(execChatId)
+        .find((row) => row.kind === "task_draft");
+      expect(draftRow).toBeDefined();
+      expect(draftRow!.data).toMatchObject({
+        title: "Remote draft via default executor",
+        projectId: remoteProject.id,
+        assignee: far.id,
+      });
+
+      // Confirming with wrong-machine assignee edit is refused.
+      await refused(
+        world.call("tasks", "confirmDraft", {
+          conversationId: execChatId,
+          messageId: draftRow!.id,
+          edits: { assignee: ada.id },
+        }),
+        "agent_other_machine",
+      );
+
+      // Confirming as-is starts and completes natively on SSH Host B.
+      const confirmed = await world.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        { conversationId: execChatId, messageId: draftRow!.id },
+      );
+      expect(confirmed.task.projectId).toBe(remoteProject.id);
+      expect(confirmed.task.assigneeAgentId).toBe(far.id);
+      const confirmedRun = await sshRunIs(
+        world,
+        confirmed.task.id,
+        "completed",
+      );
+      expect(confirmedRun).toMatchObject({ error: null, reported: 1 });
+    } finally {
+      await close();
+    }
+  });
+
+  it("queues a cross-host subtask with machine_offline when the SSH host is disconnected and starts it on reconnect", async () => {
+    let remoteProjectId = "";
+    let remoteAgentName = "";
+    const localTurn = async (said: ScriptedTurn) => {
+      const tools = (await toolsOf(said)) as Tools;
+      await tools.call("create_subtask", {
+        title: "Deferred remote subtask",
+        project: remoteProjectId,
+        assignee: remoteAgentName,
+        status: "backlog",
+        goal: "Queue while offline, start on reconnect.",
+        acceptance: "Runs on SSH Host B after reconnect.",
+      });
+      await tools.call("finish_task", { summary: "Queued backlog child." });
+      said.say("Done.");
+    };
+
+    const lab = await sshYard(
+      { runs: true, runtimes: registryOf(runtimeOf("claude", localTurn)) },
+      usual,
+    );
+    const { world, addProject, close } = lab;
+    try {
+      const { host } = await lab.lab({ name: "offline-box" });
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+
+      const localRepo = join(world.dataDir, "local-app");
+      initGitRepo(localRepo);
+      const { project: localProject } = await world.project(localRepo);
+      const { project: remoteProject } = await addProject(
+        host.machineId,
+        "~/repo",
+        "remote-repo",
+      );
+      remoteProjectId = remoteProject.id;
+
+      const ada = await world.agent("Ada");
+      const far = await farAgent(world, host.machineId);
+      remoteAgentName = far.name;
+
+      await world.call("tasks", "setSettings", { createTasksDirectly: true });
+      const parent = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: localProject.id,
+          tasks: [
+            {
+              title: "Local parent",
+              description: "Create backlog child on remote.",
+              assignee: ada.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      await followTask(world, parent.id);
+      await waitRun(world, parent.id, "completed");
+      const parentDetail = await followTask(world, parent.id);
+      const childId = parentDetail.children![0]!.taskId;
+      const childPage = await followTask(world, childId);
+      expect(childPage).toMatchObject({
+        parentId: parent.id,
+        projectId: remoteProject.id,
+        status: "backlog",
+      });
+
+      // Disconnect SSH host, then move child to todo -> queues with machine_offline.
+      await lab.disconnect(host.id);
+      await lab.standing(host.id, "disconnected");
+      await world.call("tasks", "update", { taskId: childId, status: "todo" });
+
+      await until(
+        () =>
+          world.host.store.value<string | null>(
+            "SELECT queue_reason FROM task_run WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
+            childId,
+          ) === "machine_offline",
+        "cross-host subtask run to queue with machine_offline",
+        15_000,
+      );
+
+      // Reconnect SSH host -> queued run starts automatically and completes on SSH Host B!
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const completed = await sshRunIs(world, childId, "completed");
+      expect(completed).toMatchObject({ error: null, reported: 1 });
+      const after = await followTask(world, childId);
+      expect(after.workspace.path).toContain(
+        join(lab.home, ".yuki-remote", "worktrees"),
+      );
+      expect(existsSync(after.workspace.path!)).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+});

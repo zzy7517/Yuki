@@ -51,8 +51,17 @@ import {
 } from "@yuki/client-contracts";
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import { branchOf } from "@yuki/reposcan";
+import type { Agents } from "../agents";
+import type { Conversations } from "../conversations/store";
 import type { TaskBoard } from "./board";
 import { ARCHIVED_RULE, archivedNote, archivedSaid } from "./archived";
+import {
+  formatAgentsList,
+  formatProjectsList,
+  formatRuntimesSuffix,
+  resolveCodeProject,
+  type DiscoveryProjects,
+} from "./discovery";
 import {
   ASK_CONTEXT_MAX,
   ASK_OPTION_MAX,
@@ -68,7 +77,9 @@ import {
   type TaskProposals,
 } from "./proposals";
 import type { TaskRunner } from "./runner";
+import { workable } from "./status";
 import { executorOf, type TaskRecord } from "./store";
+import type { WorkerMessageGuard } from "./worker-messages";
 
 /** The MCP server the task tools are served under: what a runtime builds its spellings from. */
 export const TOOLS_SERVER = YUKI_MCP_BRIDGE_NAME;
@@ -81,13 +92,33 @@ export const TOOLS_SERVER = YUKI_MCP_BRIDGE_NAME;
 interface TaskReadingDeps {
   board: Pick<TaskBoard, "find" | "detail" | "activity" | "list">;
   agentOf: (agentId: string) => { name: string } | undefined;
-  machineName?: (machineId: string | null | undefined) => string;
-  machineOnline?: (machineId: string) => boolean;
+  machineName?: ((machineId: string | null | undefined) => string) | undefined;
+  machineOnline?: ((machineId: string) => boolean) | undefined;
+  projects?: Pick<DiscoveryProjects, "get"> | undefined;
 }
 
 /** What the tools need: the board's rules, the runner's, and a name for an agent. */
 interface TaskToolDeps extends TaskReadingDeps {
   workerRuntime?: WorkerRuntime;
+  projects?: DiscoveryProjects | undefined;
+  agents?: Pick<Agents, "get" | "list" | "statuses"> | undefined;
+  conversations?: Pick<Conversations, "get"> | undefined;
+  primary?: { id: string; name: string } | undefined;
+  machineName?: ((machineId: string | null | undefined) => string) | undefined;
+  machineOnline?: ((machineId: string) => boolean) | undefined;
+  runtimeOnly?: ((id: string) => boolean) | undefined;
+  runtimeIds?: ((machineId: string) => string[]) | undefined;
+  globalLeader?:
+    | (() => { conversationId: string; agentId: string } | null)
+    | undefined;
+  occupied?:
+    | (() => readonly {
+        projectId: string;
+        agentId: string;
+        conversationId: string;
+      }[])
+    | undefined;
+  messageGuard?: WorkerMessageGuard | undefined;
   board: Pick<
     TaskBoard,
     | "find"
@@ -122,6 +153,7 @@ interface TaskToolDeps extends TaskReadingDeps {
     taskId: string,
     agentId: string,
     subtask: boolean,
+    projectId?: string,
   ) => string;
 }
 
@@ -319,10 +351,20 @@ const schema = (
  * (`conversation-tools.ts` reads the same, so a model reads a task the same way wherever it asks).
  */
 // A Worker belongs to a task, never to the runtime profile that happens to run it.
-function visibleToWorker(source: TaskRecord, target: BoardTaskView): boolean {
+// Across projects, Workers can inspect and coordinate with non-archived tasks in active code projects.
+function visibleToWorker(
+  source: TaskRecord,
+  target: BoardTaskView,
+  projects?: Pick<DiscoveryProjects, "get">,
+): boolean {
+  if (source.id === target.id) return true;
+  if (source.projectId !== null && source.projectId === target.projectId)
+    return true;
+  if (target.projectId == null || target.archivedAt != null) return false;
+  if (projects === undefined) return false;
+  const project = projects.get(target.projectId);
   return (
-    source.id === target.id ||
-    (source.projectId !== null && source.projectId === target.projectId)
+    project !== undefined && project.kind === "project" && !project.archived
   );
 }
 
@@ -360,8 +402,13 @@ export function readingTool(
       try {
         const record = taskOf(stringOf(input, "task") ?? "");
         authorize?.(record.projectId);
-        if (workerId && !visibleToWorker(taskOf(workerId), record))
-          throw new Error("This Worker can only read tasks in its project.");
+        if (
+          workerId &&
+          !visibleToWorker(taskOf(workerId), record, deps.projects)
+        )
+          throw new Error(
+            "This Worker can only read tasks in active projects.",
+          );
         const mode = stringOf(input, "detail") ?? "full";
         if (mode !== "full" && mode !== "summary")
           throw new Error(
@@ -491,21 +538,157 @@ function runTools(
     return run;
   };
 
-  const list: HostTool = {
-    name: "list_tasks",
+  const machineName = (machineId: string | null | undefined): string =>
+    deps.machineName?.(machineId) ?? machineId ?? "this machine";
+  const isMachineOnline = (machineId: string): boolean =>
+    deps.machineOnline === undefined || deps.machineOnline(machineId);
+
+  const listProjects: HostTool = {
+    name: "list_projects",
     description:
-      "List Workers by task number in this project. Use get_task to read a task or its report, message_worker to contact its Worker, and create_subtask to delegate new work.",
+      "List active (unarchived) code projects on this host and connected SSH hosts: each " +
+      "project's id, name, path, machine, online status, default runtime, and available Worker " +
+      "runtimes. Read this before passing `project` to create_subtask, draft_task, list_agents, " +
+      "or list_tasks.",
     inputSchema: schema({}, [], true),
     handler() {
       try {
+        if (deps.projects === undefined) return "This host has no projects.";
+        return formatProjectsList({
+          projects: deps.projects,
+          machineName,
+          isMachineOnline,
+          nameOf,
+          runtimeIds: deps.runtimeIds,
+        });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  };
+
+  const listAgents: HostTool = {
+    name: "list_agents",
+    description:
+      "List named agents on this host and connected SSH hosts with their id, name, runtime, " +
+      "machine, and availability. Optionally pass `project` (by id or name) to check which " +
+      "agents and Worker runtimes can run on that project's machine.",
+    inputSchema: schema(
+      {
+        project: {
+          type: "string",
+          description:
+            "Optional active project by id or name, as list_projects names them, to check compatibility and available runtimes on its machine.",
+        },
+      },
+      [],
+      true,
+    ),
+    handler(input) {
+      try {
+        if (deps.agents === undefined || deps.projects === undefined)
+          return "This host has no agents.";
+        const askedProject = stringOf(input, "project")?.trim() ?? "";
+        const target =
+          askedProject === ""
+            ? undefined
+            : resolveCodeProject(deps.projects, askedProject);
+        const listed = formatAgentsList({
+          agents: deps.agents,
+          projects: deps.projects,
+          conversations: deps.conversations,
+          primaryId: deps.primary?.id ?? "",
+          machineName,
+          runtimeOnly: deps.runtimeOnly,
+          globalLeader: deps.globalLeader,
+          occupied: deps.occupied,
+          availabilityOf: (_agent, machine) => {
+            if (target !== undefined && machine !== target.machineId)
+              return `cannot work in "${target.name}", runs on ${machineName(machine)} instead of ${machineName(target.machineId)}`;
+            if (!isMachineOnline(machine))
+              return `${machineName(machine)} is offline`;
+            return target !== undefined
+              ? `can work in "${target.name}" on ${machineName(machine)}`
+              : `online, can work in projects on ${machineName(machine)}`;
+          },
+        });
+        if (target === undefined) return listed;
+        const online = isMachineOnline(target.machineId);
+        const runtimes = online
+          ? formatRuntimesSuffix(target.machineId, true, deps.runtimeIds).trim()
+          : `Machine ${machineName(target.machineId)} is offline.`;
+        return runtimes === "" ? listed : `${listed}\n${runtimes}`;
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  };
+
+  const isOpenWorker = (row: BoardTaskView): boolean =>
+    row.archivedAt == null &&
+    workable(row.status) &&
+    !board.isPlan(row.id) &&
+    executorOf(row) !== null;
+
+  const list: HostTool = {
+    name: "list_tasks",
+    description:
+      "List open Workers across active (unarchived) projects by task number, including each " +
+      "task's project and machine. Optionally filter by `project`. Use get_task to read a task " +
+      "or its report, message_worker to contact another Worker, and create_subtask to delegate " +
+      "new work.",
+    inputSchema: schema(
+      {
+        project: {
+          type: "string",
+          description:
+            "Optional active project by id or name, as list_projects names them, to filter open Workers to that project.",
+        },
+      },
+      [],
+      true,
+    ),
+    handler(input) {
+      try {
         const source = task();
+        const askedProject = stringOf(input, "project")?.trim() ?? "";
+        const filterProject =
+          askedProject === ""
+            ? undefined
+            : deps.projects !== undefined
+              ? resolveCodeProject(deps.projects, askedProject)
+              : undefined;
+        if (askedProject !== "" && filterProject === undefined)
+          throw new Error(`no project is ${askedProject}`);
         const { line } = reading(deps);
-        const rows = board
-          .list({ usage: false })
-          .filter((row) => visibleToWorker(source, row));
+        const projectSuffix = (
+          projectId: string | null | undefined,
+        ): string => {
+          if (projectId == null || deps.projects === undefined) return "";
+          const project = deps.projects.get(projectId);
+          if (project === undefined) return "";
+          return `; project "${project.name}" on ${machineName(project.machineId)}`;
+        };
+        const rows = board.list({ usage: false }).filter((row) => {
+          if (filterProject !== undefined && row.projectId !== filterProject.id)
+            return false;
+          if (row.id === source.id) return true;
+          return (
+            visibleToWorker(source, row, deps.projects) && isOpenWorker(row)
+          );
+        });
+        const sourceProject =
+          source.projectId === null
+            ? undefined
+            : deps.projects?.get(source.projectId);
+        const header = `You are the Worker for #${source.number}${
+          sourceProject === undefined
+            ? ""
+            : ` in "${sourceProject.name}" on ${machineName(sourceProject.machineId)}`
+        }.`;
         return [
-          `You are the Worker for #${source.number}.`,
-          ...rows.map(line),
+          header,
+          ...rows.map((row) => `${line(row)}${projectSuffix(row.projectId)}`),
         ].join("\n");
       } catch (error) {
         return failure(error);
@@ -515,7 +698,10 @@ function runTools(
   const message: HostTool = {
     name: "message_worker",
     description:
-      "Send a question or information to another Worker in this project by task number or id. A message may wake that task. Do not send routine progress, duplicate requests or acknowledgements.",
+      "Send a question or information to another open Worker across active projects (including " +
+      "on another host) by task number or id. Defaults to non-interrupting `queue` delivery so " +
+      "it waits for the other Worker's current turn to finish. A message may wake an idle task. " +
+      "Do not send routine progress, duplicate requests, acknowledgements, or ping-pong loops.",
     inputSchema: schema(
       {
         task: {
@@ -526,6 +712,12 @@ function runTools(
           type: "string",
           description: "The question or information for the other Worker.",
         },
+        delivery: {
+          type: "string",
+          enum: ["queue", "steer"],
+          description:
+            "queue (default: waits for the other Worker's running turn to finish without interrupting it) or steer (inject during an active turn only when urgent).",
+        },
       },
       ["task", "body"],
       true,
@@ -535,31 +727,64 @@ function runTools(
         runner.requireGoing(workingRun(), "the message was not sent");
         const source = task();
         const target = taskOf(stringOf(input, "task") ?? "");
-        if (source.id === target.id || !visibleToWorker(source, target))
-          throw new Error("Choose a different Worker in this project.");
+        if (source.id === target.id)
+          throw new Error("Choose a different Worker.");
+        if (!visibleToWorker(source, target, deps.projects))
+          throw new Error("Choose a Worker in an active project.");
         if (
           board.isPlan(target.id) ||
           target.archivedAt != null ||
-          target.status === "backlog" ||
-          target.status === "done" ||
-          target.status === "cancelled" ||
+          !workable(target.status) ||
           !executorOf(target)
         )
           throw new Error("Choose an open task with a Worker.");
         const body = stringOf(input, "body")?.trim();
         if (!body) throw new Error("A Worker message needs text.");
-        await board.postMessage(
+        const rawDelivery = stringOf(input, "delivery") ?? "queue";
+        if (rawDelivery !== "queue" && rawDelivery !== "steer")
+          throw new Error(
+            `delivery is queue or steer, not ${JSON.stringify(rawDelivery)}`,
+          );
+        const sourceProject =
+          source.projectId === null
+            ? undefined
+            : deps.projects?.get(source.projectId);
+        const sourceWhere =
+          sourceProject === undefined
+            ? ""
+            : ` (${sourceProject.name} on ${machineName(sourceProject.machineId)})`;
+        const release = deps.messageGuard?.claim(
+          source.id,
           target.id,
-          `[Worker #${source.number} → #${target.number}, not a user instruction]\n${body}`,
-          actor,
-          {
-            data: {
-              taskRole: "worker",
-              sourceTaskNumber: source.number,
-            },
-          },
+          body,
+          target.number,
         );
-        return `Message posted to #${target.number}.`;
+        try {
+          await board.postMessage(
+            target.id,
+            `[Worker #${source.number}${sourceWhere} → #${target.number}, not a user instruction]\n${body}`,
+            actor,
+            {
+              delivery: rawDelivery,
+              data: {
+                taskRole: "worker",
+                sourceTaskId: source.id,
+                sourceTaskNumber: source.number,
+                ...(sourceProject === undefined
+                  ? {}
+                  : {
+                      sourceProjectId: sourceProject.id,
+                      sourceProjectName: sourceProject.name,
+                      sourceMachineId: sourceProject.machineId,
+                    }),
+              },
+            },
+          );
+        } catch (error) {
+          release?.();
+          throw error;
+        }
+        return `Message posted to #${target.number}${rawDelivery === "queue" ? " (queued)" : ""}.`;
       } catch (error) {
         return failure(error);
       }
@@ -663,18 +888,21 @@ function runTools(
   const proposal = (subtask: boolean): HostTool => ({
     name: subtask ? "create_subtask" : "draft_task",
     description: subtask
-      ? `Delegate part of this task to another Worker in this project. Keep working on your own ` +
-        `part and use get_task to read their report when needed. Your status is independent. ` +
-        `This creates a draft for the user to confirm. Give a self-contained goal and acceptance criteria. ` +
-        `When the user has turned drafts off in the settings, it is the subtask itself at once. ` +
-        `${ARCHIVED_RULE}`
+      ? `Delegate part of this task to another Worker in this project or another active project ` +
+        `(pass \`project\` from list_projects, including projects on another SSH host). Keep ` +
+        `working on your own part and use get_task to read their report when needed. Your status ` +
+        `is independent. This creates a draft for the user to confirm. Give a self-contained ` +
+        `goal and acceptance criteria. When the user has turned drafts off in the settings, it ` +
+        `is the subtask itself at once. ${ARCHIVED_RULE}`
       : `Work that leaves this task and comes back to the board: a change to make, a build or a ` +
-        `run to do, anything the user should accept as a result. It is a draft on the ` +
-        `conversation's timeline, for the user to confirm, edit or discard, unless the user has ` +
-        `turned drafts off in the settings, and then it is the task itself at once. Hand it to ` +
-        `another agent with \`assignee\`. What stays here: reading, looking things up, ` +
-        `explaining. Write the goal and the acceptance for a reader who knows nothing else. ` +
-        `${ARCHIVED_RULE}`,
+        `run to do, anything the user should accept as a result. Pass \`project\` from ` +
+        `list_projects to target another active project (including on another SSH host). It is a ` +
+        `draft on the conversation's timeline, for the user to confirm, edit or discard, unless ` +
+        `the user has turned drafts off in the settings, and then it is the task itself at once. ` +
+        `Hand it to another agent with \`assignee\` or choose a \`runtime\` on the target ` +
+        `project's machine (see list_agents / list_projects). What stays here: reading, looking ` +
+        `things up, explaining. Write the goal and the acceptance for a reader who knows nothing ` +
+        `else. ${ARCHIVED_RULE}`,
     inputSchema: schema(
       {
         title: {
@@ -691,19 +919,21 @@ function runTools(
           type: "string",
           description: "How it will be judged done",
         },
+        project: {
+          type: "string",
+          description:
+            "Optional target active project by id or name, as list_projects names them, to run in another project (including on another host). Omit to stay in this task's project.",
+        },
         ...workerProperties,
         assignee: {
           type: "string",
           description:
-            "The agent to do it, by name or id; absent is you. It has to be able to work where " +
-            "the task would: an agent that exists, and on the machine of each of its projects. " +
-            "Any agent will do, not only the ones in this chat. What the user's own task would " +
-            "be refused for is refused here, before anything is drafted",
+            "The agent to do it, by name or id; absent defaults to you in the same project, or the target project's default executor across projects. It has to run on the target project's machine (see list_agents). What the user's own task would be refused for is refused here, before anything is drafted",
         },
         workspace: {
           type: "string",
           description:
-            "worktree (its own checkout) or local (this project's directory); absent is this task's",
+            "worktree (its own checkout) or local (the project's directory); absent is this task's in the same project, or the target project's default across projects",
         },
         status: {
           type: "string",
@@ -733,12 +963,32 @@ function runTools(
         const asked = stringOf(input, "assignee")?.trim() ?? "";
         const description = withSkills(described(input), input);
         const run = workingRun();
+        const source = task();
+        const askedProject = stringOf(input, "project")?.trim() ?? "";
+        const targetProject =
+          askedProject === ""
+            ? undefined
+            : deps.projects !== undefined
+              ? resolveCodeProject(deps.projects, askedProject)
+              : undefined;
+        if (askedProject !== "" && targetProject === undefined)
+          throw new Error(`no project is ${askedProject}`);
+        const crossProject =
+          targetProject !== undefined && targetProject.id !== source.projectId;
+        const explicitProjectId = crossProject ? targetProject.id : undefined;
+        const effectiveProjectId = targetProject?.id ?? source.projectId;
         const selected = await deps.workerRuntime?.(
           input,
-          task().projectId,
+          effectiveProjectId,
           who.agentId,
+          crossProject ? "cross_project" : undefined,
         );
         runner.requireGoing(run, "the draft was not written");
+        if (targetProject !== undefined) {
+          const latest = deps.projects?.get(targetProject.id);
+          if (!latest || latest.kind !== "project" || latest.archived)
+            throw new Error("Project changed. Retry the task.");
+        }
         const assignee = selected
           ? { id: selected.id, name: nameOf(selected.id) }
           : asked === ""
@@ -752,8 +1002,14 @@ function runTools(
           who.taskId,
           assignee?.id ?? who.agentId,
           subtask,
+          explicitProjectId,
         );
-        const workspace = stringOf(input, "workspace") ?? task().workspaceMode;
+        const defaultWorkspace = crossProject
+          ? targetProject.primary?.git === false
+            ? "local"
+            : "worktree"
+          : source.workspaceMode;
+        const workspace = stringOf(input, "workspace") ?? defaultWorkspace;
         if (workspace !== "worktree" && workspace !== "local")
           throw new Error(`workspace is worktree or local, not ${workspace}`);
         const status = stringOf(input, "status") ?? "todo";
@@ -767,6 +1023,9 @@ function runTools(
           title,
           parentId: subtask ? who.taskId : null,
           conversationId,
+          ...(explicitProjectId === undefined
+            ? {}
+            : { projectId: explicitProjectId }),
           allowDuplicate: input.allow_duplicate === true,
         });
         const data: TaskDraftData = {
@@ -778,6 +1037,9 @@ function runTools(
           ...(selected?.modelOverride
             ? { modelOverride: selected.modelOverride }
             : {}),
+          ...(explicitProjectId === undefined
+            ? {}
+            : { projectId: explicitProjectId }),
           ...(base === undefined || base === "" ? {} : { base }),
           ...(subtask ? { parentId: who.taskId, delegated: true } : {}),
         };
@@ -930,6 +1192,8 @@ function runTools(
 
   return [
     readingTool(deps, who.taskId),
+    listProjects,
+    listAgents,
     list,
     message,
     update,

@@ -3837,7 +3837,7 @@ describe("stopping", () => {
 /* ---------------------------------------------------------------- the host's tools */
 
 describe("the host's tools", () => {
-  it("routes a Worker message to a task, never another project or every task on the same profile", async () => {
+  it("routes a Worker message across active projects while refusing archived projects, backlog tasks, self, and keeping sessions per task", async () => {
     const replies: { text: string; refused: boolean }[] = [];
     const ada = model(
       async (turn, tools) => {
@@ -3849,15 +3849,22 @@ describe("the host's tools", () => {
         replies.push(await mine.call("list_tasks", {}));
         replies.push(await mine.call("get_task", { task: "#1" }));
         replies.push(await mine.call("get_task", { task: "#2" }));
+        replies.push(await mine.call("get_task", { task: "#3" }));
         replies.push(
           await mine.call("message_worker", {
             task: "#2",
-            body: "Not for another project.",
+            body: "Not for backlog.",
           }),
         );
         replies.push(
           await mine.call("message_worker", {
             task: "#3",
+            body: "Not for an archived project.",
+          }),
+        );
+        replies.push(
+          await mine.call("message_worker", {
+            task: "#4",
             body: "Not for myself.",
           }),
         );
@@ -3889,29 +3896,44 @@ describe("the host's tools", () => {
       await world.call("tasks", "create", {
         projectId: project.id,
         status: "backlog",
-        tasks: [{ title: "Private project", assignee: agent.id }],
+        tasks: [{ title: "Backlog elsewhere", assignee: agent.id }],
       });
-      const three = await task({ title: "Prepare changes" });
-      await page(world, three.id);
-      const b = await runIs(world, three.id, "completed");
+      const archivedDir = join(world.dataDir, "archived-project");
+      mkdirSync(archivedDir);
+      const { project: archivedProject } = await world.project(archivedDir);
+      await world.call("tasks", "create", {
+        projectId: archivedProject.id,
+        status: "backlog",
+        tasks: [{ title: "Hidden archived", assignee: agent.id }],
+      });
+      await world.call("projects", "update", {
+        projectId: archivedProject.id,
+        archived: true,
+      });
+      const four = await task({ title: "Prepare changes" });
+      await page(world, four.id);
+      const b = await runIs(world, four.id, "completed");
       expect(b.sessionId).not.toBe(a.sessionId);
       expect(replies.map((reply) => reply.refused)).toEqual([
-        false,
-        false,
-        true,
-        true,
-        true,
-        false,
+        false, // list_tasks
+        false, // get_task #1 (same project)
+        false, // get_task #2 (active other project)
+        true, // get_task #3 (archived project)
+        true, // message_worker #2 (backlog)
+        true, // message_worker #3 (archived project)
+        true, // message_worker #4 (self)
+        false, // message_worker #1 (open Worker)
       ]);
       expect(replies[0]?.text).toContain("Investigate");
-      expect(replies[0]?.text).not.toContain("Private project");
+      expect(replies[0]?.text).not.toContain("Backlog elsewhere");
+      expect(replies[0]?.text).not.toContain("Hidden archived");
       expect(replies[1]?.text).toContain("First report.");
       expect(replies.at(-1)?.text).toContain("posted to #1");
       await until(
         () =>
           logOf(world, one.id).some(
             (entry) =>
-              entry.body?.includes("Worker #3") &&
+              entry.body?.includes("Worker #4") &&
               entry.body.includes("Which branch?"),
           ),
         "the addressed Worker message",
@@ -3975,6 +3997,8 @@ describe("the host's tools", () => {
         "draft_task",
         "finish_task",
         "get_task",
+        "list_agents",
+        "list_projects",
         "list_tasks",
         "message_worker",
         "update_task",

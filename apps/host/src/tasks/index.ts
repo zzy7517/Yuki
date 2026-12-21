@@ -117,6 +117,7 @@ import { TaskRunner } from "./runner";
 import type { RunSessions } from "./conversation";
 import { gitHere } from "./workspace";
 import { taskTools, TOOLS_SERVER } from "./tools";
+import { WorkerMessageGuard } from "./worker-messages";
 
 const USER: TaskActor = { kind: "user", agentId: null };
 
@@ -476,6 +477,8 @@ export class Tasks {
   readonly #attachments: Attachments;
   /** Idempotent deduplication for mutating task RPCs (`clientMutationId`). */
   readonly #dedup: MutationDedup;
+  /** Host-level rate and ping-pong loop guardrails for Worker-to-Worker messages. */
+  readonly #messageGuard: WorkerMessageGuard;
 
   constructor(deps: TasksDeps) {
     this.#deps = deps;
@@ -484,6 +487,7 @@ export class Tasks {
       ...(deps.now === undefined ? {} : { now: deps.now }),
     });
     this.#dedup.sweep();
+    this.#messageGuard = new WorkerMessageGuard(deps.now);
     const git = deps.git ?? GIT;
     this.#isRepository =
       deps.isRepository ?? ((path) => isRepository(path, git));
@@ -904,11 +908,12 @@ export class Tasks {
     return found === undefined ? undefined : { id: found.id, name: found.name };
   }
 
-  /** Validate a Worker proposal on its project's machine and return the timeline for its draft. */
+  /** Validate a Worker proposal on its target project's machine and return the timeline for its draft. */
   #proposalConversation(
     taskId: string,
     agentId: string,
     subtask: boolean,
+    targetProjectId?: string,
   ): string {
     const task = this.board.find(taskId);
     if (task === undefined) throw new Error(`no such task: ${taskId}`);
@@ -927,6 +932,7 @@ export class Tasks {
     const { projectId } = this.board.whereTheyWork({
       ...(subtask ? { parent: taskId } : {}),
       conversationId,
+      ...(targetProjectId === undefined ? {} : { projectId: targetProjectId }),
     });
     this.#executorOn(agentId, projectId);
     return conversationId;
@@ -1232,10 +1238,28 @@ export class Tasks {
         this.#deps.bindings,
         this.#deps.agents,
         this.#deps.projects,
+        this.#deps.primary.id,
       ),
       board: this.board,
+      agents: this.#deps.agents,
+      projects: this.#deps.projects,
+      conversations: this.#deps.conversations,
+      primary: this.#deps.primary,
+      machineName: (machineId: string | null | undefined) =>
+        this.#machineName(machineId),
+      machineOnline: (machineId: string) =>
+        this.#onThisHost(machineId) ||
+        this.#deps.ssh?.standing(machineId) === "online",
+      runtimeOnly: (id: string) => this.#deps.bindings.has(id),
+      runtimeIds: this.#deps.runtimeIds,
       agentOf: (id: string) => this.#deps.agents.get(id),
       proposals: this.#proposals,
+      ...(this.#deps.globalLeader === undefined
+        ? {}
+        : { globalLeader: this.#deps.globalLeader }),
+      ...(this.#deps.occupied === undefined
+        ? {}
+        : { occupied: this.#deps.occupied }),
     };
     const taskId = conversation?.taskId;
     const tools = taskId
@@ -1244,26 +1268,17 @@ export class Tasks {
             ...shared,
             runner: this.#runner,
             questions: this.#questions,
+            messageGuard: this.#messageGuard,
             agentNamed: (name) => this.#agentNamed(name),
-            proposalConversation: (id, agent, subtask) =>
-              this.#proposalConversation(id, agent, subtask),
+            proposalConversation: (id, agent, subtask, projectId) =>
+              this.#proposalConversation(id, agent, subtask, projectId),
           },
           { agentId, taskId },
         )
       : conversationTools(
           {
             ...shared,
-            agents: this.#deps.agents,
-            runtimeOnly: (id) => this.#deps.bindings.has(id),
-            runtimeIds: this.#deps.runtimeIds,
             machineOf: this.#deps.machineOf,
-            projects: this.#deps.projects,
-            conversations: this.#deps.conversations,
-            primary: this.#deps.primary,
-            machineName: (machineId) => this.#machineName(machineId),
-            machineOnline: (machineId) =>
-              this.#onThisHost(machineId) ||
-              this.#deps.ssh?.standing(machineId) === "online",
             sessionLocator: {
               machineHome: (machineId) =>
                 this.#deps.store.value<string | null>(
@@ -1290,12 +1305,6 @@ export class Tasks {
               ),
             inbox: this.#inbox,
             waitingOnUser: (taskIds) => this.waitingOnUser(taskIds),
-            ...(this.#deps.globalLeader === undefined
-              ? {}
-              : { globalLeader: this.#deps.globalLeader }),
-            ...(this.#deps.occupied === undefined
-              ? {}
-              : { occupied: this.#deps.occupied }),
             ...(this.#deps.turnOf === undefined
               ? {}
               : { turnOf: this.#deps.turnOf }),
@@ -1338,7 +1347,14 @@ export class Tasks {
   #machineName(machineId: string | null | undefined): string {
     if (machineId === null || machineId === undefined) return "another machine";
     if (this.#onThisHost(machineId)) return this.#deps.primary.name;
-    return this.#deps.ssh?.byMachine(machineId)?.label ?? machineId;
+    const record = this.#deps.ssh?.byMachine(machineId);
+    if (record === undefined) return machineId;
+    return (
+      record.label.trim() ||
+      this.#deps.ssh?.machineView(record).name ||
+      record.host ||
+      machineId
+    );
   }
 
   /**
