@@ -20,10 +20,10 @@ import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { hint } from "../../ui";
 import { logProblem } from "../../services/problem-text";
+import { taskSessionLabel } from "./task-sessions";
 import { workspaceProblem } from "./workspace-policy";
 import {
   targetKey,
-  numberForSession,
   numberForTerminal,
   type CenterTabsController,
   type CenterTerminalTab,
@@ -289,25 +289,19 @@ export function CenterAddMenu(props: {
           <MenuRule style={{ height: 1, backgroundColor: c().border }} />
           <Each of={detachedSessions()} key={(item) => item.conversationId}>
             {(item) => {
-              const num = numberForSession(
-                props.controller.record,
-                item().conversationId,
-              );
-              const displayName = uiText("centerTempSessionName", {
-                index: num,
-              });
-              const text = uiText("centerReopenTempSession", {
-                name: displayName,
-              });
+              const text = () =>
+                uiText("centerReopenTempSession", {
+                  name: taskSessionLabel(host, item()),
+                });
               return (
                 <MenuRow
-                  label={text}
+                  label={text()}
                   style={menuRowStyle()}
                   onSelect={() => props.controller.openSession(item())}
                 >
                   <Icon name="chat" size={icon.sm} tone="muted" />
                   <Label variant="small" lines={1} style={{ flex: 1 }}>
-                    {text}
+                    {text()}
                   </Label>
                 </MenuRow>
               );

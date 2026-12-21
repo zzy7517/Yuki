@@ -846,6 +846,7 @@ export function ChatList(
                 }
               >
                 <FreeChatsControl
+                  onOpenTask={props.onOpenTask}
                   layout="phone"
                   selected={props.selected}
                   onConversation={props.onConversation}
@@ -856,6 +857,7 @@ export function ChatList(
             </If>
             <If when={!phone()}>
               <FreeChatsControl
+                onOpenTask={props.onOpenTask}
                 layout="tablet"
                 selected={props.selected}
                 onConversation={props.onConversation}
@@ -902,6 +904,7 @@ export function ChatList(
                 <>
                   <If when={props.layout === "desktop" && !props.inSidebar}>
                     <FreeChatsControl
+                      onOpenTask={props.onOpenTask}
                       layout="desktop"
                       align="start"
                       selected={props.selected}
@@ -941,6 +944,7 @@ export function ChatList(
               }
             >
               <FreeChatsControl
+                onOpenTask={props.onOpenTask}
                 layout="desktop"
                 collapsed
                 selected={props.selected}

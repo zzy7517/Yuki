@@ -1,3 +1,5 @@
+import type { ChatNameSource } from "./product";
+
 /** How one file changed in a task's workspace. */
 export type WorkspaceChangeKind =
   | "modified"
@@ -224,6 +226,7 @@ export interface WorkspaceTerminalInfo {
 export interface WorkspaceSessionInfo {
   /** Unsaved until conversations.send accepts a message. Older hosts save immediately. */
   draft?: true;
+  nameSource?: ChatNameSource;
   conversationId: string;
   taskId: string;
   directoryId: string;
@@ -315,6 +318,8 @@ export interface TaskWorkspaceArgs {
   };
   /** Release only an in-memory draft. A saved conversation is never removed. */
   sessionDiscard: { taskId: string; conversationId: string };
+  /** Saved task sessions across the board, including archived tasks. */
+  sessionHistory: Record<string, never>;
   sessionList: {
     taskId: string;
     directoryId?: string;
@@ -339,5 +344,6 @@ export interface TaskWorkspaceResults {
   terminalClose: { closed: boolean };
   sessionCreate: { session: WorkspaceSessionInfo };
   sessionDiscard: { discarded: boolean };
+  sessionHistory: { sessions: WorkspaceSessionInfo[] };
   sessionList: { sessions: WorkspaceSessionInfo[] };
 }

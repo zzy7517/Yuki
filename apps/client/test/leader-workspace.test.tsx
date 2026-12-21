@@ -396,6 +396,7 @@ test("a free chat keeps its agent switch, offers nobody to `@`, and says whether
   await app.waitFor("text:Looking at it now.");
   await app.press(`${side}label:Free chats`);
   await app.waitFor("id:free-chats-popover >> label:Ada free");
+  expect(app.shows("role:tab[Temporary sessions]")).toBe(false);
   await app.press("id:free-chats-popover >> label:Ada free");
   await app.waitFor("text:Hi.");
   await app.waitUntil(() => !app.shows("id:free-chats-popover"));
@@ -2085,3 +2086,29 @@ for (const leader of [false, true])
     });
     expect(app.texts()).toContain("x");
   });
+
+test("the global chat button opens an archived task's session after worktree cleanup across layouts", async () => {
+  for (const width of [1440, 940, 390]) {
+    const app = await open(fixture, {
+      platform: "web",
+      width,
+      height: 844,
+      locale: "en-US",
+      urlScheme: "eta://fixture/leader-panel-task-history/",
+    });
+    await app.waitFor("id:free-chats-trigger");
+    await app.press("label:Free chats and temporary sessions");
+    await app.press("role:tab[Temporary sessions]");
+    await app.waitFor("id:task-session-saved");
+    expect(app.shows("id:task-session-saved >> text:#411 Past release")).toBe(
+      true,
+    );
+    await app.press("id:task-session-saved");
+    await app.waitFor("text:Keep the original build logs.");
+    expect(app.shows("role:tab[Build notes]")).toBe(true);
+    expect(app.shows("id:center-tab-add")).toBe(false);
+    expect(called(app, "call:tasks.unarchive")).toBe(false);
+    expect(called(app, "call:taskWorkspace.sessionCreate")).toBe(false);
+    app.dispose();
+  }
+});

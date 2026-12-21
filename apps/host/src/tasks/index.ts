@@ -78,7 +78,7 @@ import {
 import type { Sessions, TaskToolServer } from "../sessions";
 import type { Settings } from "../settings";
 import type { SshHosts } from "../ssh/hosts";
-import type { Store } from "../store";
+import type { Row, Store } from "../store";
 import type { PriceCatalog } from "../usage/pricing";
 import { Args, op, publish, Refusal } from "../wire";
 import {
@@ -1423,6 +1423,7 @@ export class Tasks {
         directory?.machineId ?? project?.machineId ?? this.#deps.primary.id,
       agentId: chat.stewardId,
       name: chat.name,
+      nameSource: chat.nameSource,
       createdAt: chat.createdAt,
       updatedAt: chat.updatedAt,
     };
@@ -2533,6 +2534,27 @@ export class Tasks {
           args.string("conversationId"),
         ),
       })),
+      // One read on demand, independent of the active board and worktree lifetime.
+      // A legacy session created before its first send may have no user message.
+      op(
+        wire,
+        "taskWorkspace",
+        "sessionHistory",
+        (): TaskWorkspaceResults["sessionHistory"] => ({
+          sessions: this.#deps.store.all<WorkspaceSessionInfo & Row>(
+            `SELECT c.id AS conversationId, c.workspace_task_id AS taskId,
+                  d.id AS directoryId, d.machine_id AS machineId, c.steward_id AS agentId,
+                  c.name, c.name_source AS nameSource, c.created_at AS createdAt,
+                  c.updated_at AS updatedAt
+             FROM conversation c
+             JOIN conversation_directory cd ON cd.conversation_id = c.id AND cd.position = 0
+             JOIN directory d ON d.id = cd.directory_id
+            WHERE c.workspace_task_id IS NOT NULL AND c.archived = 0
+              AND EXISTS (SELECT 1 FROM message m WHERE m.conversation_id = c.id AND m.author = 'user')
+            ORDER BY c.updated_at DESC, c.rowid DESC`,
+          ),
+        }),
+      ),
       op(
         wire,
         "taskWorkspace",

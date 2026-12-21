@@ -275,6 +275,7 @@ export const OPERATION_ACTIONS = {
     "sessionCreate",
     "sessionDiscard",
     "sessionList",
+    "sessionHistory",
   ],
   /** The checkout the host runs from (`product.ts`): checked, brought forward, and ended. */
   upgrade: ["check", "start", "cancel"],

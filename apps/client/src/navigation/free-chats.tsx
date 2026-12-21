@@ -36,8 +36,10 @@ import { uiText, useText } from "../i18n";
 import { useHost } from "../services/host";
 import { singleLeader } from "../services/project-chats";
 import { chatUnreadTotal, formatUnread } from "../services/unread";
-import { Empty, hint, Popover, UnreadPill } from "../ui";
+import { Empty, hint, Popover, Tabs, UnreadPill } from "../ui";
 import { createDismissable } from "../ui/behaviors";
+import { taskTabs } from "../pages/chat/task-sessions";
+import { TaskSessionHistory } from "./task-session-history";
 import { GroupRow } from "./chat-list-rows";
 import {
   ArchiveGroup,
@@ -70,6 +72,7 @@ export function FreeChatsControl(props: {
   align?: "start" | "center" | "end";
   style?: ViewStyle;
   onConversation: (id: string) => void;
+  onOpenTask?: ((id: string) => void) | undefined;
   onCreate: CreateChat;
   onArchived: (id: string) => void;
 }) {
@@ -77,6 +80,10 @@ export function FreeChatsControl(props: {
   const text = useText();
   const host = useHost();
   const open = signal(false);
+  const section = signal<"free" | "tasks">("free");
+  const hasHistory = () =>
+    !!props.onOpenTask && host.can("taskWorkspace.sessionHistory");
+  const history = () => open() && hasHistory() && section() === "tasks";
   const menu = signal<{ id: string; at: Point } | undefined>(undefined);
   const renaming = signal("");
   const resetting = signal("");
@@ -140,6 +147,7 @@ export function FreeChatsControl(props: {
 
   function show(next: boolean) {
     if (!next) menu.set(undefined);
+    if (next) section.set("free");
     open.set(next);
   }
 
@@ -174,11 +182,13 @@ export function FreeChatsControl(props: {
   const highlighted = () => active() || open();
   const slop = () => touchSlop(buttonSize());
 
+  const triggerLabel = () =>
+    uiText(hasHistory() ? "chatAndTaskSessions" : "chatFreeFolder");
   const trigger = () => (
     <View
       testID="free-chats-trigger"
       role="button"
-      accessibilityLabel={uiText("chatFreeFolder")}
+      accessibilityLabel={triggerLabel()}
       accessibilityHint={statusNote()}
       accessibilityState={{
         selected: active(),
@@ -187,12 +197,7 @@ export function FreeChatsControl(props: {
       hitSlop={slop()}
       tooltip={
         !phone() && !open()
-          ? hint(
-              [uiText("chatFreeFolder"), statusNote()]
-                .filter(Boolean)
-                .join(" · "),
-              c,
-            )
+          ? hint([triggerLabel(), statusNote()].filter(Boolean).join(" · "), c)
           : undefined
       }
       onPress={() => show(!open())}
@@ -279,25 +284,51 @@ export function FreeChatsControl(props: {
         flexShrink: 0,
       }}
     >
-      <Label
-        variant={phone() ? "body" : "small"}
-        weight={weight.strong}
-        lines={1}
-        style={grow}
+      <If
+        when={hasHistory()}
+        else={
+          <Label
+            variant={phone() ? "body" : "small"}
+            weight={weight.strong}
+            lines={1}
+            style={grow}
+          >
+            {uiText("chatFreeFolder")}
+          </Label>
+        }
       >
-        {uiText("chatFreeFolder")}
-      </Label>
-      <Button
-        iconTestID="free-chats-new"
-        label={createLabel()}
-        tooltip={phone() ? undefined : createLabel()}
-        icon="plus"
-        iconOnly
-        tone="ghost"
-        size={phone() ? control.touch : control.sm}
-        iconSize={phone() ? icon.md : icon.sm}
-        onPress={startNew}
-      />
+        <Tabs
+          options={
+            [
+              { value: "free", label: uiText("chatFreeFolder") },
+              { value: "tasks", label: uiText("taskSessionHistory") },
+            ] as const
+          }
+          value={section()}
+          labelVariant={phone() ? "body" : "small"}
+          boldActive
+          style={{
+            flex: 1,
+            height: "100%",
+            paddingHorizontal: 0,
+            borderBottomWidth: 0,
+          }}
+          onChange={(value) => section.set(value)}
+        />
+      </If>
+      <If when={!history()}>
+        <Button
+          iconTestID="free-chats-new"
+          label={createLabel()}
+          tooltip={phone() ? undefined : createLabel()}
+          icon="plus"
+          iconOnly
+          tone="ghost"
+          size={phone() ? control.touch : control.sm}
+          iconSize={phone() ? icon.md : icon.sm}
+          onPress={startNew}
+        />
+      </If>
     </View>
   );
 
@@ -349,41 +380,60 @@ export function FreeChatsControl(props: {
     </Each>
   );
 
+  const freeList = () => (
+    <If
+      when={chats().length > 0}
+      else={
+        <Empty
+          testID="free-chats-empty"
+          title={text("noConversations")}
+          style={{
+            paddingHorizontal: space[16],
+            paddingVertical: space[24],
+          }}
+        >
+          <Button
+            label={createLabel()}
+            icon="plus"
+            tone="plain"
+            size={phone() ? control.touch : control.sm}
+            onPress={startNew}
+          />
+        </Empty>
+      }
+    >
+      <SmoothScroll
+        testID="free-chats-list"
+        style={{
+          flexShrink: 1,
+          maxHeight: phone() ? undefined : popupListMaxHeight,
+          paddingVertical: phone() ? 0 : space[4],
+        }}
+        scrollbar={false}
+      >
+        {rows()}
+      </SmoothScroll>
+    </If>
+  );
+
   const body = () => (
     <Compact when={!phone()}>
       {header()}
-      <If
-        when={chats().length > 0}
-        else={
-          <Empty
-            testID="free-chats-empty"
-            title={text("noConversations")}
-            style={{
-              paddingHorizontal: space[16],
-              paddingVertical: space[24],
-            }}
-          >
-            <Button
-              label={createLabel()}
-              icon="plus"
-              tone="plain"
-              size={phone() ? control.touch : control.sm}
-              onPress={startNew}
+      <If when={history()} else={freeList()}>
+        <Each of={[host.address()?.origin]}>
+          {() => (
+            <TaskSessionHistory
+              maxHeight={phone() ? undefined : popupListMaxHeight}
+              onPick={(session) => {
+                const navigate = props.onOpenTask;
+                if (!navigate || !hasHistory()) return;
+                show(false);
+                taskTabs(host, session.taskId).openSession(session);
+                navigate(session.taskId);
+              }}
             />
-          </Empty>
-        }
-      >
-        <SmoothScroll
-          testID="free-chats-list"
-          style={{
-            flexShrink: 1,
-            maxHeight: phone() ? undefined : popupListMaxHeight,
-            paddingVertical: phone() ? 0 : space[4],
-          }}
-          scrollbar={false}
-        >
-          {rows()}
-        </SmoothScroll>
+          )}
+        </Each>
       </If>
     </Compact>
   );

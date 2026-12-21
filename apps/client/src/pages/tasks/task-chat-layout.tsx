@@ -22,11 +22,8 @@ import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { CenterTabBar } from "../chat/center-tab-bar";
 import { CenterTabBody } from "../chat/center-tab-body";
-import {
-  createCenterTabsController,
-  MAIN_TAB_ID,
-  type CenterSessionTab,
-} from "../chat/center-tabs-state";
+import { taskTabs } from "../chat/task-sessions";
+import { MAIN_TAB_ID, type CenterSessionTab } from "../chat/center-tabs-state";
 import { StewardMenu } from "../chat/members";
 import { WorkspaceDock } from "../chat/workspace-dock";
 import {
@@ -102,10 +99,7 @@ export function TaskChatLayout(props: {
   const links = createWorkspaceLinks(canBrowse, () =>
     workspaceChosen.set(true),
   );
-  const centerController = createCenterTabsController(
-    host,
-    JSON.stringify([host.address()?.origin, "task", props.id]),
-  );
+  const centerController = taskTabs(host, props.id);
   // Leaving the task ends unsent tabs. Tab selection only changes visibility.
   cleanup(() => {
     for (const tab of centerController.tabs())

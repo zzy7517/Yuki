@@ -96,6 +96,7 @@ describe("task temporary sessions", () => {
       const ops = world.client.state().ops;
       expect(ops).toContain("taskWorkspace.sessionCreate");
       expect(ops).toContain("taskWorkspace.sessionList");
+      expect(ops).toContain("taskWorkspace.sessionHistory");
       expect(ops).toContain("taskWorkspace.sessionDiscard");
       const draft = async () =>
         (
@@ -113,6 +114,14 @@ describe("task temporary sessions", () => {
             { taskId },
           )
         ).sessions.map((one) => one.conversationId);
+      const history = async () =>
+        (
+          await world.call<TaskWorkspaceResults["sessionHistory"]>(
+            "taskWorkspace",
+            "sessionHistory",
+            {},
+          )
+        ).sessions;
       const stored = () =>
         world.host.store.all(
           "SELECT id FROM conversation WHERE workspace_task_id = ?",
@@ -122,6 +131,7 @@ describe("task temporary sessions", () => {
       const conversationId = await draft();
       expect(stored()).toEqual([]);
       expect(await list()).toEqual([]);
+      expect(await history()).toEqual([]);
       const discard = (id: string) =>
         world.call("taskWorkspace", "sessionDiscard", {
           taskId,
@@ -179,11 +189,32 @@ describe("task temporary sessions", () => {
           conversationId,
         );
       expect(userRows()).toEqual([{ text: "accepted" }]);
+      expect(await history()).toMatchObject([
+        { conversationId, taskId, name: "accepted" },
+      ]);
+      await world.call("tasks", "archive", { taskId });
+      const archived = await history();
+      expect(archived).toHaveLength(1);
+      expect(archived).toEqual(
+        (
+          await world.call<TaskWorkspaceResults["sessionList"]>(
+            "taskWorkspace",
+            "sessionList",
+            { taskId },
+          )
+        ).sessions,
+      );
       const lost = await draft();
       await world.halt();
       world = await World.start({ ...options, dataDir: world.dataDir });
       expect(await list()).toEqual([conversationId]);
       expect(stored()).toEqual([{ id: conversationId }]);
+      expect(await history()).toMatchObject([
+        { conversationId, taskId, name: "accepted" },
+      ]);
+      expect(
+        world.host.product.tasks.board.find(taskId)?.archivedAt,
+      ).toBeTruthy();
       const resume = (resumeId: string) =>
         world.call<TaskWorkspaceResults["sessionCreate"]>(
           "taskWorkspace",
@@ -209,6 +240,18 @@ describe("task temporary sessions", () => {
           "timeline",
         )?.messages[0]?.text,
       ).toBe("accepted");
+      // Older hosts persisted empty sessions on create. Keep the row, omit it from global history.
+      const conversations = world.host.product.engine.conversations;
+      conversations.insertWorkspaceDraft({
+        ...conversations.require(conversationId),
+        id: "legacy-empty",
+        lastSeq: 0,
+        readSeq: 0,
+      });
+      expect(await list()).toContain("legacy-empty");
+      expect((await history()).map((one) => one.conversationId)).toEqual([
+        conversationId,
+      ]);
     } finally {
       await world.stop();
     }

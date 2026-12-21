@@ -527,3 +527,64 @@ test("a restarted host can revalidate an open draft without losing its first inp
   );
   expect(sent(app)).toContain("conversations.send temp-t2-1");
 });
+
+test("task menu and global bubble reopen a named session even after archiving the task", async () => {
+  const app = await scenarioApp("history");
+  await openTemp(app);
+  await app.type(composerInput, "检查构建缓存");
+  await app.keyboard.press("enter");
+  await app.waitFor(
+    "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：检查构建缓存",
+  );
+  await app.waitFor("role:tab[检查构建缓存]");
+  await app.press("id:center-tab-close-session:temp-t2-1");
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[打开 检查构建缓存]");
+  await app.waitFor("id:temp-session-bar");
+  await app.press("id:center-tab-close-session:temp-t2-1");
+  await app.press("label:Switch task");
+  await openTemp(app);
+  await app.type(composerInput, "另一个目录的会话");
+  await app.keyboard.press("enter");
+  await app.waitFor("role:tab[另一个目录的会话]");
+  await openTemp(app);
+  await app.type(composerInput, "还没发");
+  await app.press("id:free-chats-trigger");
+  expect(sent(app)).not.toContain("sessionHistory");
+  await app.press("role:tab[临时会话]");
+  await app.waitFor("id:task-session-temp-t2-1");
+  expect(app.shows("id:task-session-temp-t3-3")).toBe(false);
+  expect(app.shows("id:task-session-temp-t3-2")).toBe(true);
+  await app.type("label:搜索标题、编号", "175");
+  expect(app.shows("id:task-session-temp-t3-2")).toBe(false);
+  expect(app.shows("id:task-session-temp-t2-1 >> text:检查构建缓存")).toBe(
+    true,
+  );
+  expect(app.texts().join(" ")).toContain("#175 重新拉取构建。");
+  expect(app.texts().join(" ")).toContain("已归档");
+  await app.press("id:task-session-temp-t2-1");
+  await app.waitFor(
+    "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：检查构建缓存",
+  );
+  expect(app.count("id:center-tab-session:temp-t2-1")).toBe(1);
+  expect(sent(app)).not.toContain("tasks.unarchive");
+  expect(sent(app).split("taskWorkspace.sessionCreate").length).toBe(4);
+  await app.press("id:free-chats-trigger");
+  await app.press("role:tab[临时会话]");
+  await app.type("label:搜索标题、编号", "构建缓存");
+  await app.press("id:task-session-temp-t2-1");
+  expect(app.count("id:center-tab-session:temp-t2-1")).toBe(1);
+});
+test("the temporary session directory retries a failed load and keeps creation in the task", async () => {
+  const app = await scenarioApp("history");
+  await app.press("label:Break workspace");
+  await app.press("id:free-chats-trigger");
+  await app.press("role:tab[临时会话]");
+  await app.waitFor("label:重试");
+  await app.press("label:重试");
+  await app.waitFor("text:还没有临时会话");
+  expect(app.shows("id:free-chats-new")).toBe(false);
+  await app.press("role:tab[自由聊天]");
+  expect(app.shows("id:free-chats-new")).toBe(true);
+  expect(sent(app)).not.toContain("sessionCreate");
+});

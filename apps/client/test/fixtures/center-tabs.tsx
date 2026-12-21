@@ -30,6 +30,7 @@ import { storedPalette } from "../../src/app/appearance-preferences";
 import { palette, Palette, Screen, type Layout } from "../../src/components";
 import { hasWorkspaceDrafts } from "../../src/pages/chat/workspace-state";
 import { FocusAreas, createFocusAreas } from "../../src/app/focus-areas";
+import { FreeChatsControl } from "../../src/navigation/free-chats";
 import { TaskDetail } from "../../src/pages/tasks/task-detail";
 import { createHost, Host } from "../../src/services/host";
 import { Button } from "../../src/ui";
@@ -491,6 +492,15 @@ function Fixture(props: {
       })),
     };
   }
+  if (props.scenario === "history") {
+    ops.push("taskWorkspace.sessionHistory");
+    const archived = { ...makeTask("t2"), archivedAt: now };
+    Object.assign(targets.tasks.sections, {
+      list: [makeTask("t3")],
+      archived: [archived],
+    });
+    targets["tasks.t2"].sections.task = archived;
+  }
   let hostStatus: "open" | "reconnecting" = "open";
   const pushState = (status: "open" | "reconnecting" = hostStatus) => {
     hostStatus = status;
@@ -602,7 +612,14 @@ function Fixture(props: {
         };
         convTimelines.set(cid, [...list, userMsg, replyMsg]);
         const session = tempSessions.get(cid);
-        if (session) delete session.draft;
+        if (session) {
+          delete session.draft;
+          if (props.scenario === "history" && seq1 === 1) {
+            session.name = String(args.text);
+            const info = convInfos.get(cid);
+            if (info) convInfos.set(cid, { ...info, name: session.name });
+          }
+        }
         pushState();
         return { message: userMsg };
       }
@@ -809,6 +826,15 @@ function Fixture(props: {
         pushState();
         return { discarded: true };
       }
+      if (action === "sessionHistory") {
+        if (broken) {
+          broken = false;
+          throw new WireError("server", "History unavailable");
+        }
+        return {
+          sessions: [...tempSessions.values()].filter((one) => !one.draft),
+        };
+      }
       if (action === "sessionList") {
         const list = [...tempSessions.values()].filter(
           (one) => one.taskId === taskId && !one.draft,
@@ -831,6 +857,18 @@ function Fixture(props: {
             <If when={!props.capture}>
               <View style={{ flexDirection: "row", gap: 8, padding: 4 }}>
                 <Text style={{ flex: 1 }}>{`Sent: ${sent().join(", ")}`}</Text>
+                <If when={props.scenario === "history"}>
+                  <FreeChatsControl
+                    layout={layout()}
+                    selected=""
+                    onConversation={() => undefined}
+                    onCreate={() => undefined}
+                    onArchived={() => undefined}
+                    onOpenTask={(id) =>
+                      activeTask.set(id === "t2" ? "t2" : "t3")
+                    }
+                  />
+                </If>
                 <Button
                   label="Switch task"
                   onPress={() =>

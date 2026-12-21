@@ -408,6 +408,7 @@ export function DesktopSidebar(
             </View>
             <View style={{ ...row, alignItems: "center", gap: space[4] }}>
               <FreeChatsControl
+                onOpenTask={props.onOpenTask}
                 layout="desktop"
                 selected={selectedChat()}
                 onConversation={props.onConversation}

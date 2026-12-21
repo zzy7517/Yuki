@@ -42,6 +42,7 @@ export interface WorkspaceDraft {
 }
 
 export interface CenterSessionTab {
+  nameSource?: WorkspaceSessionInfo["nameSource"];
   draft?: WorkspaceDraft;
   kind: "session";
   id: string;
@@ -246,6 +247,7 @@ export function upsertSessionTab(
     directoryId: input.directoryId,
     machineId: input.machineId,
     name: input.name,
+    nameSource: input.nameSource,
     number: input.number,
   };
   return { tabs: [...tabs, next], activeId: id, existed: false };

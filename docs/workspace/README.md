@@ -104,7 +104,15 @@ Paseo 的终端（`packages/server/src/terminal/`）走的是另一条路线，�
 
 [会话引擎](../../apps/host/src/conversations/engine.ts)在接受首条用户消息的事务里写入会话、成员、附件归属、消息和待回复记录。只有附件也可以发送。拒收时一起回滚，留在标签里可以重试，重试沿用消息 ID。在途关闭不撤销投递，也不因迟到的回执重开标签。主机重启后，仍打开的草稿可按原 ID 和绑定重新校验，未发送的附件可能需要重新添加。
 
-保存后的会话带 [`workspace_task_id`](../../apps/host/src/migrations/0048-task-temp-sessions.sql)，不进入侧栏。关闭标签只关闭视图，不删除消息或中断运行。可从「＋」通过 `sessionList` 重新打开，既有历史原样保留。没有返回草稿标记的旧主机仍沿用打开即保存的行为。
+保存后的会话带 [`workspace_task_id`](../../apps/host/src/migrations/0048-task-temp-sessions.sql)，不进入侧栏主列表。关闭标签只关闭视图，不删除消息或中断运行。没有返回草稿标记的旧主机仍沿用打开即保存的行为。
+
+### 找回任务临时会话
+
+- 在原任务标题栏点「＋」，从 `sessionList` 中选择已关闭的会话。菜单、标签和全局列表[共用会话名称](../../apps/client/src/pages/chat/task-sessions.ts)，只有未命名的会话才显示「临时会话 1」等编号。主机给出 `nameSource` 时，和项目同名的正式标题也照常显示。
+- 也可以点[顶栏双气泡](../../apps/client/src/navigation/free-chats.tsx) →「临时会话」。切到该页时才调用 `taskWorkspace.sessionHistory`，按最近更新排序，只列出已有用户消息的会话。[列表](../../apps/client/src/navigation/task-session-history.tsx)按任务 ID 从在办和已归档两份列表读取任务名、编号和归档状态。搜索会话名、任务名或编号均在客户端完成。加载失败可重试。未提供此操作的主机仍可使用原任务入口。
+- 选择一项会打开原任务并定位到同一个会话标签。打开历史不会恢复已归档的任务，也不会重建工作树。工作树清理后仍可读历史，继续发送仍要通过原有目录和机器校验。删除任务时原有的级联删除规则不变。
+
+![双气泡中的临时会话列表，示例为已归档任务的模拟数据](task-session-history.png)
 
 每轮回复的工作目录由主机按任务绑定解析，支持真实 worktree、本机目录与 SSH。目录被清理、无权限或机器离线时拒绝，不接受客户端指定路径，也不回落到项目根目录或其他机器。临时会话独立运行，不挂载任务或 Leader MCP 工具，不读取或整理长期记忆，不接收项目共享汇报，不向主任务插话或改变其状态。
 
@@ -112,7 +120,7 @@ Paseo 的终端（`packages/server/src/terminal/`）走的是另一条路线，�
 
 - 主机端到端与 SSH/权限/隔离：`pnpm exec vitest run apps/host/test/task-temp-sessions.test.ts apps/host/test/leader-memory.test.ts apps/host/test/shared-reports.test.ts`
 - 契约检查：`pnpm exec vitest run packages/client-contracts/test/operations.test.ts`
-- 客户端状态与交互：`pnpm --filter @yuki/client test test/center-tabs-state.test.ts`、`pnpm --filter @yuki/client test test/center-tabs.test.tsx`
+- 客户端状态与交互：`pnpm --filter @yuki/client test test/center-tabs-state.test.ts`、`pnpm --filter @yuki/client test test/center-tabs.test.tsx`、`pnpm --filter @yuki/client test test/leader-workspace.test.tsx`
 
 ## 界面示例
 

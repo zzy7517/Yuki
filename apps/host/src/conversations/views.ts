@@ -219,6 +219,9 @@ export class Views {
       directoryIds: conversation.directoryIds,
       kind: conversation.kind,
       name: conversation.name,
+      ...(conversation.workspaceTaskId
+        ? { nameSource: conversation.nameSource }
+        : {}),
       goal: conversation.goal,
       decided: conversation.decided,
       archived: conversation.archived,
