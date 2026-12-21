@@ -13,6 +13,7 @@ import type {
   ConversationResults,
   ProjectResults,
   TaskResults,
+  TaskWorkspaceResults,
 } from "@eta/client-contracts";
 import { assert, it, expect, vi } from "vitest";
 import { LeaderMemory, PERSONAL, preferenceText } from "../src/memory";
@@ -156,6 +157,19 @@ it.each(["claude", "codex"])(
       );
       expect(brief).toContain("A prefers squash");
       expect(brief).not.toContain("user prefers Chinese");
+      const { session } = await world.call<
+        TaskWorkspaceResults["sessionCreate"]
+      >("taskWorkspace", "sessionCreate", {
+        taskId: task.id,
+        agentId: agent.id,
+      });
+      await world.follow("conversations." + session.conversationId);
+      const before = memory.view().pending;
+      await ask(session.conversationId, "Temporary session preferences");
+      expect(calls.at(-1)).not.toContain("A prefers squash");
+      expect(calls.at(-1)).not.toContain("user prefers Chinese");
+      expect(memory.view().pending).toBe(before);
+      await refused(inspect(session.conversationId), "memory_scope");
       const taskChat = world.host.product.tasks.board.detail(
         task.id,
       )?.executionConversationId;

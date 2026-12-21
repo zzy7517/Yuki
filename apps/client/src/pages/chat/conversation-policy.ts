@@ -1,4 +1,5 @@
 import type { ChatAbilities, MessageView } from "@eta/client-contracts";
+import type { WorkspaceDraft } from "./center-tabs-state";
 import { activeReply } from "./member-status";
 
 /** An execution chat has its own id. Older notes only have a read-only task timeline.
@@ -6,7 +7,11 @@ import { activeReply } from "./member-status";
 export type ConversationAccess =
   | { kind: "task"; writable: boolean }
   | { kind: "snapshot"; target: string }
-  | { kind: "temp"; machineId?: string | undefined };
+  | {
+      kind: "temp";
+      machineId?: string | undefined;
+      draft?: WorkspaceDraft | undefined;
+    };
 
 export function conversationCapabilities(input: {
   access?: ConversationAccess | undefined;

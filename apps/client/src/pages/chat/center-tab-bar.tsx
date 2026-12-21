@@ -27,6 +27,7 @@ import { useHost } from "../../services/host";
 import { logProblem, problemText } from "../../services/problem-text";
 import { ConfirmDialog, hint } from "../../ui";
 import { createRovingFocus } from "../../ui/behaviors";
+import { taskSessionLabel } from "./task-sessions";
 import { activeReply } from "./member-status";
 
 import {
@@ -141,14 +142,10 @@ export function CenterTabBar(props: {
       `conversations.${tab.conversationId}`,
       "info",
     );
-    const liveName = info?.name?.trim();
-    const project = info?.projectId
-      ? host.projects().find((one) => one.id === info.projectId)
-      : undefined;
-    // Use the numbered temporary-session label until the conversation has a distinct title.
-    if (liveName && liveName !== project?.name) return liveName;
-    if (tab.name && tab.name !== project?.name) return tab.name;
-    return uiText("centerTempSessionName", { index: tab.number });
+    return taskSessionLabel(
+      host,
+      info ? { ...tab, name: info.name, nameSource: info.nameSource } : tab,
+    );
   };
 
   const sessionAgentId = (tab: Extract<CenterTab, { kind: "session" }>) => {

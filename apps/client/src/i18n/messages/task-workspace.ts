@@ -304,6 +304,16 @@ export const taskWorkspaceMessages = {
   centerMainSession: ["Main session", "主会话"],
   centerTabAdd: ["New tab", "新建标签"],
   centerAddTerminal: ["Terminal", "终端"],
+  chatAndTaskSessions: [
+    "Free chats and temporary sessions",
+    "自由聊天与临时会话",
+  ],
+  taskSessionHistory: ["Temporary sessions", "临时会话"],
+  taskSessionEmpty: ["No temporary sessions yet", "还没有临时会话"],
+  taskSessionStart: [
+    "Use + in a task to start a temporary session.",
+    "在任务标题栏点「＋」新建临时会话。",
+  ],
   centerAddTempSession: ["Temporary session", "临时会话"],
   centerExistingTerminal: [
     "Connect terminal {{index}}",

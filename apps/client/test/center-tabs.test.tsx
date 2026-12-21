@@ -391,3 +391,200 @@ test("pressing a session tab gives the keyboard only to its visible composer", a
   await app.keyboard.press("d");
   expect(app.texts()).toContain("abcd");
 });
+
+const scenarioApp = (scenario: string) =>
+  open(fixture, {
+    width: 1080,
+    height: 800,
+    locale: "zh-CN",
+    platform: "web",
+    storage: { scenario, "eta.panel.width": "720" },
+  });
+
+test("a wide saved workspace panel cannot cover the only task add button", async () => {
+  const app = await scenarioApp("widePanes");
+  await app.waitFor("id:workspace-panel");
+  const button = app.layout("id:center-tab-add")!;
+  const panel = app.layout("id:workspace-panel")!;
+  expect(button.x + button.width).toBeLessThanOrEqual(panel.x);
+  expect(app.shows("id:center-tab-bar")).toBe(false);
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[临时会话]");
+  await app.waitFor("id:temp-session-bar");
+});
+
+test("task header respects workspace, layout and independent session and terminal capabilities", async () => {
+  for (const scenario of [
+    "none",
+    "unmade",
+    "docked",
+    "sessionOnly",
+    "terminalOnly",
+    "local",
+  ]) {
+    const app = await scenarioApp(scenario);
+    await app.waitFor("id:task-chat-context");
+    expect(app.shows("id:center-tab-bar")).toBe(false);
+    const visible = ["sessionOnly", "terminalOnly", "local"].includes(scenario);
+    expect(app.shows("id:center-tab-add")).toBe(visible);
+    if (visible) {
+      await app.press("id:center-tab-add");
+      expect(app.shows("role:menuitem[临时会话]")).toBe(
+        scenario !== "terminalOnly",
+      );
+      expect(app.shows("role:menuitem[终端]")).toBe(scenario !== "sessionOnly");
+    }
+    app.dispose();
+  }
+});
+
+async function openTemp(app: Awaited<ReturnType<typeof openAt>>) {
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[临时会话]");
+  await app.waitFor("id:temp-session-bar");
+}
+
+test("empty and typed workspace tabs disappear on close or leaving the task, without local history", async () => {
+  const app = await openAt();
+  await openTemp(app);
+  await app.press("id:center-tab-close-session:temp-t2-1");
+  expect(sent(app)).toContain("taskWorkspace.sessionDiscard");
+  await openTemp(app);
+  await app.type(composerInput, "未发的文字");
+  await app.press("id:center-tab-main");
+  await openTemp(app);
+  await app.type(composerInput, "另一个草稿");
+  await app.press("id:center-tab-session:temp-t2-2");
+  expect(app.texts()).toContain("未发的文字");
+  await app.press("label:Toggle offline");
+  await app.press("label:Toggle offline");
+  expect(app.texts()).toContain("未发的文字");
+  expect(JSON.stringify(app.storage())).not.toContain("temp-t2-");
+  await app.press("id:center-tab-close-session:temp-t2-2");
+  expect(app.texts()).toContain("另一个草稿");
+  await app.press("label:Switch task");
+  await app.press("label:Switch task");
+  expect(app.shows("id:center-tab-bar")).toBe(false);
+  await app.press("id:center-tab-add");
+  await app.waitFor("role:menuitem[连接已有终端 1]");
+  expect(app.texts().join(" ")).not.toContain("打开 临时会话");
+  expect(sent(app)).not.toContain("conversations.send");
+  expect(sent(app).split("taskWorkspace.sessionDiscard").length).toBe(4);
+  expect(JSON.stringify(app.storage())).not.toContain("temp-t2-");
+});
+
+test("a failed first delivery stays retryable and only the accepted conversation can be reopened", async () => {
+  const app = await openAt();
+  await openTemp(app);
+  await app.press("label:Break workspace");
+  await app.type(composerInput, "试一下");
+  await app.keyboard.press("enter");
+  await app.waitFor("label:重试");
+  expect(JSON.stringify(app.storage())).not.toContain("temp-t2-");
+  await app.press("label:Break workspace");
+  await app.press("label:重试");
+  await app.waitFor(
+    "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：试一下",
+  );
+  await app.press("id:center-tab-close-session:temp-t2-1");
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[打开 临时会话 1]");
+  expect(app.count("text:试一下")).toBe(1);
+  expect(sent(app)).not.toContain("taskWorkspace.sessionDiscard");
+});
+
+test("closing while the first send is pending never stops or reopens it", async () => {
+  const app = await scenarioApp("sending");
+  await openTemp(app);
+  await app.type(composerInput, "在途");
+  await app.keyboard.press("enter");
+  await app.keyboard.press("enter");
+  await app.waitUntil(() => sent(app).includes("conversations.send temp-t2-1"));
+  await app.press("id:center-tab-close-session:temp-t2-1");
+  await app.press("label:Accept send");
+  expect(app.shows("id:center-tab-bar")).toBe(false);
+  expect(sent(app)).not.toContain("sessionDiscard");
+  expect(sent(app)).not.toContain("conversations.stop");
+  expect(sent(app).split("conversations.send").length).toBe(2);
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[打开 临时会话 1]");
+  await app.waitFor("text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：在途");
+});
+
+test("a restarted host can revalidate an open draft without losing its first input", async () => {
+  const app = await scenarioApp("restart");
+  await openTemp(app);
+  await app.type(composerInput, "重连前");
+  await app.press("label:Restart host");
+  await app.waitUntil(
+    () => sent(app).split("taskWorkspace.sessionCreate").length === 3,
+  );
+  expect(app.texts()).toContain("重连前");
+  await app.press("id:center-tab-session:temp-t2-1");
+  await app.keyboard.press("enter");
+  await app.waitFor(
+    "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：重连前",
+  );
+  expect(sent(app)).toContain("conversations.send temp-t2-1");
+});
+
+test("task menu and global bubble reopen a named session even after archiving the task", async () => {
+  const app = await scenarioApp("history");
+  await openTemp(app);
+  await app.type(composerInput, "检查构建缓存");
+  await app.keyboard.press("enter");
+  await app.waitFor(
+    "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：检查构建缓存",
+  );
+  await app.waitFor("role:tab[检查构建缓存]");
+  await app.press("id:center-tab-close-session:temp-t2-1");
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[打开 检查构建缓存]");
+  await app.waitFor("id:temp-session-bar");
+  await app.press("id:center-tab-close-session:temp-t2-1");
+  await app.press("label:Switch task");
+  await openTemp(app);
+  await app.type(composerInput, "另一个目录的会话");
+  await app.keyboard.press("enter");
+  await app.waitFor("role:tab[另一个目录的会话]");
+  await openTemp(app);
+  await app.type(composerInput, "还没发");
+  await app.press("id:free-chats-trigger");
+  expect(sent(app)).not.toContain("sessionHistory");
+  await app.press("role:tab[临时会话]");
+  await app.waitFor("id:task-session-temp-t2-1");
+  expect(app.shows("id:task-session-temp-t3-3")).toBe(false);
+  expect(app.shows("id:task-session-temp-t3-2")).toBe(true);
+  await app.type("label:搜索标题、编号", "175");
+  expect(app.shows("id:task-session-temp-t3-2")).toBe(false);
+  expect(app.shows("id:task-session-temp-t2-1 >> text:检查构建缓存")).toBe(
+    true,
+  );
+  expect(app.texts().join(" ")).toContain("#175 重新拉取构建。");
+  expect(app.texts().join(" ")).toContain("已归档");
+  await app.press("id:task-session-temp-t2-1");
+  await app.waitFor(
+    "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：检查构建缓存",
+  );
+  expect(app.count("id:center-tab-session:temp-t2-1")).toBe(1);
+  expect(sent(app)).not.toContain("tasks.unarchive");
+  expect(sent(app).split("taskWorkspace.sessionCreate").length).toBe(4);
+  await app.press("id:free-chats-trigger");
+  await app.press("role:tab[临时会话]");
+  await app.type("label:搜索标题、编号", "构建缓存");
+  await app.press("id:task-session-temp-t2-1");
+  expect(app.count("id:center-tab-session:temp-t2-1")).toBe(1);
+});
+test("the temporary session directory retries a failed load and keeps creation in the task", async () => {
+  const app = await scenarioApp("history");
+  await app.press("label:Break workspace");
+  await app.press("id:free-chats-trigger");
+  await app.press("role:tab[临时会话]");
+  await app.waitFor("label:重试");
+  await app.press("label:重试");
+  await app.waitFor("text:还没有临时会话");
+  expect(app.shows("id:free-chats-new")).toBe(false);
+  await app.press("role:tab[自由聊天]");
+  expect(app.shows("id:free-chats-new")).toBe(true);
+  expect(sent(app)).not.toContain("sessionCreate");
+});

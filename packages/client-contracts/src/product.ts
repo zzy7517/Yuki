@@ -426,6 +426,7 @@ export interface ConversationInfo {
   directoryIds?: string[];
   kind: ConversationKind;
   name: string;
+  nameSource?: ChatNameSource;
   goal: string;
   decided: string;
   archived: boolean;

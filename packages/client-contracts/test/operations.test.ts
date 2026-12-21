@@ -112,7 +112,9 @@ it("addresses either workspace for saving, keeping project commits task-only", (
 it("keeps task temporary session ops bound to taskId without client paths", () => {
   type Args = import("../src/index").TaskWorkspaceArgs;
   expect(OPERATION_ACTIONS.taskWorkspace).toContain("sessionCreate");
+  expect(OPERATION_ACTIONS.taskWorkspace).toContain("sessionDiscard");
   expect(OPERATION_ACTIONS.taskWorkspace).toContain("sessionList");
+  expect(OPERATION_ACTIONS.taskWorkspace).toContain("sessionHistory");
   const create: Args["sessionCreate"] = {
     taskId: "t1",
     directoryId: "d1",

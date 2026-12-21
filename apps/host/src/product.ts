@@ -24,6 +24,7 @@ import type {
   LayerGuide,
   LayerAction,
   MachineView,
+  MemberView,
   PlaceListing,
   PlaceRef,
   PlaceResolved,
@@ -1111,16 +1112,33 @@ export function registerProduct(deps: ProductDeps): Product {
 
   /** A conversation is a target of its own, from startup or from its creation. */
   const shown = new Map<string, () => void>();
+  const draftMember = (agentId: string): MemberView => ({
+    agentId,
+    sessionId: null,
+    lastSeq: 0,
+    status: "idle",
+  });
   const showConversation = (id: string): void => {
     if (shown.has(id)) return;
     shown.set(
       id,
       publish(wire, `conversations.${id}`, {
         info: () => {
+          const draft = tasks.workspaceDraft(id);
+          if (draft) {
+            const info = views.info(draft.chat);
+            return {
+              ...info,
+              abilities: { ...info.abilities, reset: "none" as const },
+            };
+          }
           const conversation = engine.conversations.get(id);
           return conversation === undefined ? null : views.info(conversation);
         },
-        members: () => views.membersOf(id),
+        members: () => {
+          const agentId = tasks.workspaceDraft(id)?.chat.stewardId;
+          return agentId ? [draftMember(agentId)] : views.membersOf(id);
+        },
         timeline: () => views.timeline(id),
         usage: () => usage.conversation(id),
       }),
@@ -1730,7 +1748,8 @@ export function registerProduct(deps: ProductDeps): Product {
       });
     const blocks = args.raw("blocks");
     const targetId = args.string("conversationId");
-    const conv = engine.conversations.get(targetId);
+    const initial = tasks.workspaceDraft(targetId);
+    const conv = initial?.chat ?? engine.conversations.get(targetId);
     if (conv?.workspaceTaskId !== undefined) {
       const steward = conv.stewardId ? agents.get(conv.stewardId) : undefined;
       if (!steward)
@@ -1741,18 +1760,26 @@ export function registerProduct(deps: ProductDeps): Product {
         steward,
       );
     }
-    return await engine.send({
-      expectedAgentId: args.optionalString("expectedAgentId"),
-      conversationId: args.string("conversationId"),
-      text: (args.optionalString("text") ?? "").trim(),
-      mentions: args.strings("mentions"),
-      ...(mode === undefined ? {} : { mode }),
-      clientId: args.optionalString("clientId"),
-      blocks: Array.isArray(blocks)
-        ? (blocks as [number, number][])
-        : undefined,
-      attachments: args.strings("attachments"),
-    });
+    // A concurrent send may have saved the draft during the directory check.
+    // Never use that check for a replacement draft with the same id.
+    const pending = tasks.workspaceDraft(targetId);
+    if (pending && pending !== initial)
+      throw new Refusal("no_workspace", "This workspace is unavailable");
+    return await engine.send(
+      {
+        expectedAgentId: args.optionalString("expectedAgentId"),
+        conversationId: args.string("conversationId"),
+        text: (args.optionalString("text") ?? "").trim(),
+        mentions: args.strings("mentions"),
+        ...(mode === undefined ? {} : { mode }),
+        clientId: args.optionalString("clientId"),
+        blocks: Array.isArray(blocks)
+          ? (blocks as [number, number][])
+          : undefined,
+        attachments: args.strings("attachments"),
+      },
+      pending,
+    );
   };
 
   offs.push(
@@ -2041,7 +2068,8 @@ export function registerProduct(deps: ProductDeps): Product {
     }),
     op(wire, "conversations", "setSteward", async (args) => {
       const id = editableChat(args.string("conversationId"));
-      const asked = engine.conversations.require(id);
+      const draft = tasks.workspaceDraft(id);
+      const asked = draft?.chat ?? engine.conversations.require(id);
       // Legacy clients cannot supply the previous recipient required for a handoff.
       if (chatType(asked, projects.get(asked.projectId)) === "project")
         throw new Refusal(
@@ -2066,6 +2094,22 @@ export function registerProduct(deps: ProductDeps): Product {
           asked.directoryIds[0],
           next,
         );
+        if (draft && tasks.workspaceDraft(id) === draft) {
+          const project = projects.require(asked.projectId);
+          if (project.kind === "agent_home" && project.ownerAgentId !== agentId)
+            throw new Refusal(
+              "not_your_home",
+              "Choose the owner of this directory.",
+            );
+          asked.stewardId = agentId;
+          wire.pushNow(`conversations.${id}`);
+          return {
+            conversation: {
+              ...views.summary(asked),
+              participants: [draftMember(agentId)],
+            },
+          };
+        }
       } else if (agentId !== null) {
         // Same machine check as an invite, before the seat changes hands.
         const conversation = engine.conversations.require(id);
@@ -2391,7 +2435,9 @@ export function registerProduct(deps: ProductDeps): Product {
      */
     op(wire, "conversations", "attach", async (args) => {
       const conversationId = args.string("conversationId");
-      const conversation = engine.conversations.require(conversationId);
+      const draft = tasks.workspaceDraft(conversationId);
+      const conversation =
+        draft?.chat ?? engine.conversations.require(conversationId);
       return {
         attachment: await attachments.put(
           engine.attachmentOwner(conversation),
@@ -2403,17 +2449,22 @@ export function registerProduct(deps: ProductDeps): Product {
             last: args.optionalBoolean("last"),
             data: args.string("data"),
           },
+          draft?.uploads,
         ),
       };
     }),
     op(wire, "conversations", "unattach", async (args) => {
       const conversationId = args.string("conversationId");
-      const conversation = engine.conversations.require(conversationId);
+      const draft = tasks.workspaceDraft(conversationId);
+      const conversation =
+        draft?.chat ?? engine.conversations.require(conversationId);
       return {
-        removed: await attachments.drop(
-          engine.attachmentOwner(conversation),
-          args.string("attachmentId"),
-        ),
+        removed: draft
+          ? draft.uploads.delete(args.string("attachmentId"))
+          : await attachments.drop(
+              engine.attachmentOwner(conversation),
+              args.string("attachmentId"),
+            ),
       };
     }),
     op(

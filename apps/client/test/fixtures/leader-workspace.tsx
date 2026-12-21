@@ -48,6 +48,7 @@ const now = Date.now();
 const primary = "m-local";
 const address = UrlScheme.url() ?? "";
 const panel = address.includes("leader-panel");
+const history = address.includes("task-history");
 const direct = address.includes("direct-project");
 /**
  * "legacy-host": a host from before project chats — no `conversations.openProjectChat`, so a
@@ -686,7 +687,15 @@ const tasks: BoardTaskView[] = [
 ];
 
 const withUsage = address.includes("quota");
+const pastTask = {
+  ...task("old", 411, "Past release", "free-ada", "site"),
+  status: "done",
+  archivedAt: now,
+  assigneeAgentId: "ben",
+  lastActivityAt: now - 7 * 86_400_000,
+};
 const ops = [
+  ...(history ? ["taskWorkspace.sessionHistory"] : []),
   ...(address.includes("runtime-mode")
     ? [
         "agents.resolveRuntime",
@@ -1020,18 +1029,38 @@ function Fixture(props: { skin: PaletteId }) {
         ),
         tasks: target({
           list: work(),
-          archived: panel
-            ? [
-                {
-                  ...task("old", 411, "Past release", "free-ada", "site"),
-                  status: "done",
-                  archivedAt: now,
-                  assigneeAgentId: "ben",
-                  lastActivityAt: now - 7 * 86_400_000,
-                },
-              ]
-            : [],
+          archived: panel ? [pastTask] : [],
         }),
+        ...(history
+          ? {
+              "tasks.old": target({
+                task: {
+                  ...pastTask,
+                  workspace: { mode: "worktree", path: null, branch: null },
+                  description: "",
+                  artifacts: [],
+                  runs: [],
+                },
+                activity: [],
+                timeline: { messages: [], hasMore: false, held: [] },
+              }),
+              "conversations.saved": target(
+                sections(
+                  info("saved", "site", "Build notes", freeAbilities, "free"),
+                  [member("ada")],
+                  [
+                    message(
+                      "saved",
+                      1,
+                      "user",
+                      null,
+                      "Keep the original build logs.",
+                    ),
+                  ],
+                ),
+              ),
+            }
+          : {}),
         ...(panel
           ? {
               "tasks.deploy": target({
@@ -1131,6 +1160,22 @@ function Fixture(props: { skin: PaletteId }) {
           : "Use cobalt.",
       } as T;
     }
+    if (target === "taskWorkspace" && action === "sessionHistory" && history)
+      return {
+        sessions: [
+          {
+            conversationId: "saved",
+            taskId: "old",
+            directoryId: "dir-site",
+            machineId: primary,
+            agentId: "ada",
+            name: "Build notes",
+            nameSource: "derived",
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+      } as T;
     if (target === "taskWorkspace" && panel) {
       const path =
         args.directoryId === "dir-site"

@@ -3,7 +3,7 @@ import type {
   WorkspaceTarget,
   WorkspaceTerminalInfo,
 } from "@eta/client-contracts";
-import { signal, View } from "nsh";
+import { cleanup, signal, View } from "nsh";
 import { colors, focusRing, Icon, Label, row } from "../../components";
 import {
   canHover,
@@ -20,10 +20,10 @@ import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { hint } from "../../ui";
 import { logProblem } from "../../services/problem-text";
+import { taskSessionLabel } from "./task-sessions";
 import { workspaceProblem } from "./workspace-policy";
 import {
   targetKey,
-  numberForSession,
   numberForTerminal,
   type CenterTabsController,
   type CenterTerminalTab,
@@ -39,9 +39,12 @@ export function CenterAddMenu(props: {
   controller: CenterTabsController;
   target: () => WorkspaceTarget | undefined;
   rootPath: () => string | undefined;
-  taskId?: string | undefined;
 }) {
   const host = useHost();
+  let disposed = false;
+  cleanup(() => {
+    disposed = true;
+  });
   const c = colors();
   const addOpen = signal(false);
   const creating = signal(false);
@@ -52,7 +55,7 @@ export function CenterAddMenu(props: {
   const canTerminal = () =>
     Boolean(props.target()) && host.can("taskWorkspace.terminalOpen");
   const canTempSession = () =>
-    Boolean(props.taskId) && host.can("taskWorkspace.sessionCreate");
+    Boolean(props.target()?.taskId) && host.can("taskWorkspace.sessionCreate");
   const showAddMenu = () => canTerminal() || canTempSession();
 
   const listedScope = signal("");
@@ -77,15 +80,12 @@ export function CenterAddMenu(props: {
       }
     }
     if (
-      props.taskId &&
+      target?.taskId &&
       canTempSession() &&
       host.can("taskWorkspace.sessionList")
     ) {
       try {
-        const listed = await host.call("taskWorkspace", "sessionList", {
-          taskId: props.taskId,
-          ...(target?.directoryId ? { directoryId: target.directoryId } : {}),
-        });
+        const listed = await host.call("taskWorkspace", "sessionList", target);
         if (request !== generation) return;
         backgroundSessions.set(listed.sessions);
       } catch {
@@ -116,15 +116,27 @@ export function CenterAddMenu(props: {
   }
 
   async function openNewTempSession() {
-    if (!props.taskId || !canTempSession() || creating()) return;
     const target = props.target();
+    if (!target?.taskId || !canTempSession() || creating()) return;
+    const origin = host.address()?.origin;
     creating.set(true);
     banner.set("");
     try {
-      const created = await host.call("taskWorkspace", "sessionCreate", {
-        taskId: props.taskId,
-        ...(target?.directoryId ? { directoryId: target.directoryId } : {}),
-      });
+      const created = await host.call("taskWorkspace", "sessionCreate", target);
+      if (host.address()?.origin !== origin) return;
+      const current = !disposed && props.target();
+      if (
+        !current ||
+        targetKey(target) !== targetKey(current) ||
+        !canTempSession()
+      ) {
+        if (created.session.draft && host.can("taskWorkspace.sessionDiscard"))
+          await host.call("taskWorkspace", "sessionDiscard", {
+            taskId: created.session.taskId,
+            conversationId: created.session.conversationId,
+          });
+        return;
+      }
       props.controller.openSession(created.session);
     } catch (error) {
       logProblem(error);
@@ -277,25 +289,19 @@ export function CenterAddMenu(props: {
           <MenuRule style={{ height: 1, backgroundColor: c().border }} />
           <Each of={detachedSessions()} key={(item) => item.conversationId}>
             {(item) => {
-              const num = numberForSession(
-                props.controller.record,
-                item().conversationId,
-              );
-              const displayName = uiText("centerTempSessionName", {
-                index: num,
-              });
-              const text = uiText("centerReopenTempSession", {
-                name: displayName,
-              });
+              const text = () =>
+                uiText("centerReopenTempSession", {
+                  name: taskSessionLabel(host, item()),
+                });
               return (
                 <MenuRow
-                  label={text}
+                  label={text()}
                   style={menuRowStyle()}
                   onSelect={() => props.controller.openSession(item())}
                 >
                   <Icon name="chat" size={icon.sm} tone="muted" />
                   <Label variant="small" lines={1} style={{ flex: 1 }}>
-                    {text}
+                    {text()}
                   </Label>
                 </MenuRow>
               );

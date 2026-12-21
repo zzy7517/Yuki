@@ -18,6 +18,7 @@ import { showToast } from "../../components/toast";
 import { localizedText, uiText } from "../../i18n";
 import { openChat } from "../../services/chat-opener";
 import { busyTitle, leaderRefusal } from "../../services/leader-refusal";
+import type { WorkspaceDraft } from "./center-tabs-state";
 import { waitsForOf } from "./outbox";
 import { forgetPicture } from "../../services/pictures";
 import { problemText } from "../../services/problem-text";
@@ -102,7 +103,12 @@ function cachedDraft(key: string) {
   return index.entries.has(key) ? index.entries.get(key) : empty();
 }
 
-function createDraft(key: string, legacyKey: string, initial?: Draft) {
+function createDraft(
+  key: string,
+  legacyKey: string,
+  initial?: Draft,
+  workspace?: WorkspaceDraft,
+) {
   const value = signal<Draft>(empty());
   const ready = signal(false);
   /** Messages the host took whose row has not come yet: they stay where they were shown. */
@@ -142,7 +148,7 @@ function createDraft(key: string, legacyKey: string, initial?: Draft) {
     !busy() &&
     !uploading() &&
     // A failed upload keeps its bytes here for a retry, in this chat, while the app runs.
-    !queue.failed() &&
+    (!queue.failed() || (workspace !== undefined && !workspace.accepted)) &&
     ready() &&
     !value().outgoing.some((item) => !item.failure);
   function release() {
@@ -225,6 +231,8 @@ function createDraft(key: string, legacyKey: string, initial?: Draft) {
   function edit(patch: Partial<Draft>) {
     const next = { ...value(), ...patch };
     value.set(next);
+    // Unsent workspace drafts, including failed attempts, live only in this tab.
+    if (workspace && !workspace.accepted) return writes;
     // Coalesce queued keystrokes while preserving the order of writes on native storage.
     writes = writes
       .then(async () => {
@@ -261,6 +269,7 @@ function createDraft(key: string, legacyKey: string, initial?: Draft) {
     return queue.uploads(host, conversationUploads(host, conversationId));
   }
   const entry = {
+    workspace,
     value,
     landed,
     editing,
@@ -276,15 +285,25 @@ function createDraft(key: string, legacyKey: string, initial?: Draft) {
     uploads,
     release,
     flushed: () => writes,
-    safeToRestart: () =>
-      !failedWrite &&
-      ready() &&
-      !busy() &&
-      !uploading() &&
-      !queue.failed() &&
-      !editing() &&
-      !retracting() &&
-      !rewinding(),
+    safeToRestart: () => {
+      const { doc, outgoing } = value();
+      if (
+        workspace &&
+        !workspace.accepted &&
+        ((doc && !isBlankDoc(doc)) || outgoing.length)
+      )
+        return false;
+      return (
+        !failedWrite &&
+        ready() &&
+        !busy() &&
+        !uploading() &&
+        !queue.failed() &&
+        !editing() &&
+        !retracting() &&
+        !rewinding()
+      );
+    },
     forwardFailures: undefined as (() => Promise<void>) | undefined,
     retain() {
       users++;
@@ -398,7 +417,7 @@ function unplaced(message: Outgoing): Outgoing {
 
 const storagePrefix = "eta.composer.v2.";
 const legacyPrefix = "eta.composer.v1.";
-function getDraft(name: string, opening = false) {
+function getDraft(name: string, opening = false, workspace?: WorkspaceDraft) {
   const key = storagePrefix + name;
   let draft = opened.get(key);
   if (!draft) {
@@ -406,15 +425,28 @@ function getDraft(name: string, opening = false) {
     draft = createDraft(
       key,
       legacyPrefix + name,
-      opening ? cachedDraft(key) : undefined,
+      workspace && !workspace.accepted
+        ? empty()
+        : opening
+          ? cachedDraft(key)
+          : undefined,
+      workspace,
     );
     opened.set(key, draft);
   }
   return draft;
 }
 
-export function openComposerDraft(origin: string, conversationId: string) {
-  const draft = getDraft(JSON.stringify([origin, conversationId]), true);
+export function openComposerDraft(
+  origin: string,
+  conversationId: string,
+  workspace?: WorkspaceDraft,
+) {
+  const draft = getDraft(
+    JSON.stringify([origin, conversationId]),
+    true,
+    workspace,
+  );
   draft.retain();
   return draft;
 }
@@ -477,6 +509,7 @@ export async function drainOutbox(
             attachments: message.attachments.map((file) => file.id),
           },
         );
+        if (store.workspace) store.workspace.accepted = true;
         // Shown where the host put it until its row comes (it may have come already).
         store.landed.update((all) => ({
           ...all,

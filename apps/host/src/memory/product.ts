@@ -109,7 +109,7 @@ export function productMemory({
       )
         return;
       const chat = engine.conversations.get(row.conversationId);
-      if (!chat || chat.taskId || chat.archived) return;
+      if (!chat || chat.taskId || chat.workspaceTaskId || chat.archived) return;
       const entry = { id, text: row.text, at: row.createdAt };
       if (globalLeader()?.conversationId === chat.id)
         return { ...entry, scope: PERSONAL };
@@ -133,7 +133,7 @@ export function productMemory({
   ): Promise<string> {
     if (!memory.view().enabled) return "";
     const chat = engine.conversations.get(conversationId);
-    if (!chat || chat.archived) return "";
+    if (!chat || chat.workspaceTaskId || chat.archived) return "";
     const project = projects.get(chat.projectId);
     if (!project || project.archived) return "";
     const row = messageId ? engine.timeline.get(messageId) : undefined;

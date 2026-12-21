@@ -22,6 +22,7 @@ import type {
   BoardTaskDetail,
   ProjectView,
   TaskResults,
+  TaskWorkspaceResults,
 } from "@eta/client-contracts";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -48,8 +49,8 @@ const HEADER = "[task reports in this project, from other agents";
 function brain() {
   const prompts: { run: boolean; input: string }[] = [];
   const turn = async (said: ScriptedTurn) => {
-    const tools = (await toolsOf(said))!;
-    if ((await tools.names()).includes("finish_task")) {
+    const tools = await toolsOf(said);
+    if (tools && (await tools.names()).includes("finish_task")) {
       prompts.push({ run: true, input: said.input });
       const asked = /REPORT (in_review|blocked) (.+)/.exec(said.input);
       if (asked === null) throw new Error("a run's prompt says no REPORT line");
@@ -236,6 +237,17 @@ describe("what a project shares of its agents' task reports", () => {
     // digest is the very front of the turn: no carried context or location comes before it.)
     const second = await make(cal, "R2 fixed the flaky test");
     await done(second.id);
+    // A temporary chat must neither see the digest nor consume Ada's project cursor.
+    const { session } = await world.call<TaskWorkspaceResults["sessionCreate"]>(
+      "taskWorkspace",
+      "sessionCreate",
+      { taskId: second.id, agentId: ada },
+    );
+    await world.follow("conversations." + session.conversationId);
+    expect(await askIn(world, session.conversationId, "RAW")).not.toContain(
+      HEADER,
+    );
+    expect(cursorOf(world, project.id, ada)).toBeUndefined();
     const told = await askIn(world, main, "RAW");
     const at = told.indexOf(HEADER);
     expect(at).toBeGreaterThanOrEqual(0);
