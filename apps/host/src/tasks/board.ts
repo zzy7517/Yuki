@@ -426,22 +426,22 @@ export class TaskBoard {
   /* ---------------------------------------------------------------- changes */
 
   /**
-   * The directories a task of a call works in, the first first, and the project it belongs to: its
-   * parent's, for a subtask works where its parent does; else the project the call names, with the
-   * directories it picked out of that project's (its primary one alone when it names none, as a
-   * task made from a project's page, and as a draft a chat of one project dispatches to another);
-   * else the conversation's, all of them or the ones the call picked out of those. Asked by the
-   * caller to check the executors and the machines before anything is written, and by `make`, so
-   * the rule is written once.
+   * The directories a task of a call works in, the first first, and the project it belongs to: the
+   * project the call names explicitly, with the directories it picked out of that project's (its
+   * primary one alone when it names none, as a task made from a project's page, a draft a chat
+   * dispatches to another project, or a cross-project subtask); else its parent's, for a subtask
+   * without an explicit project works where its parent does; else the conversation's, all of them
+   * or the ones the call picked out of those. Asked by the caller to check the executors and the
+   * machines before anything is written, and by `make`, so the rule is written once.
    */
   whereTheyWork(input: {
     parent?: string | undefined;
     conversationId?: string | undefined;
-    /** Explicit project to work in when there is no parent (a project-page task, or a cross-project dispatch). */
+    /** Explicit project to work in (a project-page task, a cross-project dispatch, or a cross-project subtask). */
     projectId?: string | undefined;
     /**
-     * Some of the directories to work in, out of the ones the project above has; read when there is
-     * no parent.
+     * Some of the directories to work in, out of the ones the project above has; read when
+     * `projectId` is given or there is no parent.
      */
     directoryIds?: readonly string[] | undefined;
   }): { projectId: string; directoryIds: string[] } {
@@ -449,15 +449,6 @@ export class TaskBoard {
       input.parent === undefined || input.parent.trim() === ""
         ? undefined
         : this.#named(input.parent);
-    if (
-      parent !== undefined &&
-      parent.projectId !== null &&
-      parent.workspaces.length > 0
-    )
-      return {
-        projectId: parent.projectId,
-        directoryIds: parent.workspaces.map((one) => one.directoryId),
-      };
     if (input.projectId !== undefined) {
       const project = this.#deps.projects.get(input.projectId);
       if (project === undefined)
@@ -488,6 +479,15 @@ export class TaskBoard {
           );
       return { projectId: project.id, directoryIds: asked };
     }
+    if (
+      parent !== undefined &&
+      parent.projectId !== null &&
+      parent.workspaces.length > 0
+    )
+      return {
+        projectId: parent.projectId,
+        directoryIds: parent.workspaces.map((one) => one.directoryId),
+      };
     const conversationId =
       this.#conversation(input.conversationId) ??
       parent?.conversationId ??

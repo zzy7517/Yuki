@@ -439,6 +439,8 @@ export async function yard(
     unattendedMs?: number;
     /** How the Node brought to a machine is fetched and kept; a test scripts it. */
     node?: NodeOptions;
+    /** Custom local runtimes for the host; defaults to `CLAUDE`. */
+    runtimes?: WorldOptions["runtimes"];
     /** What is sent as the program: left out, the build of this checkout; a test gives another build. */
     bundle?: () => Promise<RemoteBundle>;
   } = {},
@@ -456,7 +458,7 @@ export async function yard(
     "Host included\n  HostName inc.example\n  Port 2200\n",
   );
   const starting: WorldOptions = {
-    runtimes: registryOf(CLAUDE),
+    runtimes: options.runtimes ?? registryOf(CLAUDE),
     taskRuns: options.runs ?? false,
     ssh: {
       program: ssh.program,

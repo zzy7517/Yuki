@@ -9,7 +9,7 @@ export type WorkerRuntime = (
   input: Input,
   projectId: string | null,
   proposer: string,
-  leaderRole?: "global" | undefined,
+  leaderRole?: "global" | "cross_project" | undefined,
 ) => Promise<{ id: string; modelOverride?: string | undefined } | undefined>;
 export const workerProperties = {
   runtime: {
@@ -53,7 +53,10 @@ export function workerRuntime(
   bindings: RuntimeBindings,
   agents: Agents,
   projects: Pick<Projects, "get">,
+  primaryMachineId?: string | undefined,
 ): WorkerRuntime {
+  const machineOf = (agent: { machineId: string | null }): string | null =>
+    agent.machineId ?? primaryMachineId ?? null;
   return async (input, projectId, proposer, leaderRole) => {
     const override = ["runtime", "model", "thinkingLevel"].some(
       (key) => input[key] !== undefined,
@@ -80,16 +83,18 @@ export function workerRuntime(
     }
     const project = projectId ? projects.get(projectId) : undefined;
     const base = project?.leaderAgentId ?? proposer;
-    // The global Leader dispatches to the project's default. A named Worker keeps
-    // its own child unless it explicitly delegates or requests a runtime.
+    // The global Leader and cross-project Worker dispatches default to the target project's
+    // configured executor. A same-project named Worker keeps its own child unless it explicitly
+    // delegates or requests a runtime.
     if (!override && !bindings.has(base))
       return leaderRole ? { id: base } : undefined;
     if (!project || project.kind !== "project" || project.archived)
       throw new Error("Choose an active project for the Worker.");
     const defaults = agents.require(base);
+    const defaultMachine = machineOf(defaults);
     if (
-      defaults.machineId &&
-      defaults.machineId !== project.machineId &&
+      defaultMachine !== null &&
+      defaultMachine !== project.machineId &&
       input.runtime === undefined
     )
       throw new Error(
@@ -105,7 +110,7 @@ export function workerRuntime(
     const runtime = read("runtime") ?? defaults.runtime;
     if (!isAgentRuntime(runtime)) throw new Error("Unknown runtime");
     const useDefault =
-      runtime === defaults.runtime && defaults.machineId === project.machineId;
+      runtime === defaults.runtime && defaultMachine === project.machineId;
     const raw = read("model");
     const model = raw
       ? raw.includes(":")

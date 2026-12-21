@@ -78,6 +78,12 @@ import {
   type Standing,
 } from "./standing";
 import type { MachineOf } from "../machine-work";
+import {
+  activeCodeProjects,
+  formatAgentsList,
+  formatProjectsList,
+  resolveCodeProject,
+} from "./discovery";
 import { inspectRepository } from "./inspect-repository";
 import {
   locateTaskSessionTool,
@@ -370,10 +376,7 @@ export function conversationTools(
     return project !== undefined && project.kind === "agent_home";
   };
   /** All active code projects on this host (non-`agent_home`, non-archived). */
-  const codeProjects = (): ProjectRecord[] =>
-    deps.projects
-      .list()
-      .filter((one) => one.kind !== "agent_home" && !one.archived);
+  const codeProjects = (): ProjectRecord[] => activeCodeProjects(deps.projects);
   /** Where an agent runs: the machine it is pinned to, or this one. */
   const machineOf = (agent: { machineId: string | null }): string =>
     agent.machineId ?? deps.primary.id;
@@ -384,39 +387,8 @@ export function conversationTools(
    * Resolve a project named by id or case-insensitive name. Refuses `agent_home`, archived
    * projects, missing projects, and ambiguous names (listing every candidate with its id).
    */
-  const resolveProject = (asked: string): ProjectRecord => {
-    const wanted = asked.trim();
-    const byId =
-      deps.projects.get(wanted) ??
-      deps.projects.list().find((one) => one.id === wanted);
-    if (byId !== undefined) {
-      if (byId.kind === "agent_home")
-        throw new Error(
-          "cannot create a task in an agent home directory; call list_projects and pass a code project",
-        );
-      if (byId.archived)
-        throw new Error(
-          `project "${byId.name}" (${byId.id}) is archived; call list_projects to choose an active project`,
-        );
-      return byId;
-    }
-    const lower = wanted.toLowerCase();
-    const matches = codeProjects().filter(
-      (one) => one.name.toLowerCase() === lower,
-    );
-    if (matches.length === 1) return matches[0]!;
-    if (matches.length > 1) {
-      const candidates = matches
-        .map((one) => `${one.name} (${one.id}, ${one.primary?.path ?? ""})`)
-        .join("; ");
-      throw new Error(
-        `project "${wanted}" is ambiguous; pass the project id instead: ${candidates}`,
-      );
-    }
-    throw new Error(
-      `no project is ${wanted}; call list_projects to see available projects`,
-    );
-  };
+  const resolveProject = (asked: string): ProjectRecord =>
+    resolveCodeProject(deps.projects, asked);
 
   /**
    * Why an agent cannot take work here, or undefined when it can: it has to run on the machine of
@@ -481,34 +453,18 @@ export function conversationTools(
     handler() {
       try {
         place();
-        const all = codeProjects();
-        if (all.length === 0) return "This host has no projects.";
         const led = ledProjects();
-        const runtimes = (project: ProjectRecord) => {
-          if (
-            !deps.runtimeIds ||
-            !isMachineOnline(project.machineId) ||
-            !led?.some((one) => one.id === project.id)
-          )
-            return "";
-          try {
-            return (
-              " Worker runtimes: " +
-              deps.runtimeIds(project.machineId).join(", ")
-            );
-          } catch {
-            return " Runtime list unavailable.";
-          }
-        };
-        const lines = all.map(
-          (one) =>
-            `- ${one.name} (${one.id}), ${one.primary?.path ?? "no directory"}, on ${deps.machineName(one.machineId)} (${isMachineOnline(one.machineId) ? "online" : "offline"}), ${
-              one.leaderAgentId === null
-                ? "no default runtime yet"
-                : `default runtime ${nameOf(one.leaderAgentId)} (${one.leaderAgentId})`
-            }${led?.some((item) => item.id === one.id) ? "; directories: " + one.directories.map((dir) => dir.id + " " + dir.path).join(", ") : ""}${runtimes(one)}`,
-        );
-        return `Projects of this host:\n${lines.join("\n")}`;
+        const inLed = (project: ProjectRecord): boolean =>
+          led?.some((item) => item.id === project.id) === true;
+        return formatProjectsList({
+          projects: deps.projects,
+          machineName: deps.machineName,
+          isMachineOnline,
+          nameOf,
+          runtimeIds: deps.runtimeIds,
+          showDirectories: inLed,
+          showRuntimes: inLed,
+        });
       } catch (error) {
         return failure(error);
       }
@@ -530,76 +486,24 @@ export function conversationTools(
       try {
         place();
         const general = isGeneralChat();
-        const statuses = agents.statuses();
-        const projects = deps.projects.list();
-        const door = deps.globalLeader?.() ?? null;
-        const atWork = new Map<string, string[]>();
-        for (const one of deps.occupied?.() ?? []) {
-          const chat =
-            deps.conversations.get(one.conversationId)?.name ?? "another chat";
-          const project =
-            projects.find((it) => it.id === one.projectId)?.name ?? "";
-          const listed = atWork.get(one.agentId) ?? [];
-          listed.push(
-            `working in the chat "${chat}"${project === "" ? "" : ` of "${project}"`} now`,
-          );
-          atWork.set(one.agentId, listed);
-        }
-        const lines = agents
-          .list()
-          .filter(
-            (agent) =>
-              !deps.runtimeOnly?.(agent.id) ||
-              agent.id === door?.agentId ||
-              atWork.has(agent.id) ||
-              projects.some(
-                (project) =>
-                  project.kind === "project" &&
-                  project.leaderAgentId === agent.id,
-              ),
-          )
-          .map((agent) => {
+        return formatAgentsList({
+          agents,
+          projects: deps.projects,
+          conversations: deps.conversations,
+          primaryId: deps.primary.id,
+          machineName: deps.machineName,
+          runtimeOnly: deps.runtimeOnly,
+          globalLeader: deps.globalLeader,
+          occupied: deps.occupied,
+          availabilityOf: (agent, machine) => {
             const why = whyNotEligible(agent);
-            const machine = machineOf(agent);
-            const status = statuses.get(agent.id) ?? "idle";
-            const configures = projects
-              .filter(
-                (one) =>
-                  one.kind === "project" && one.leaderAgentId === agent.id,
-              )
-              .map((one) => `"${one.name}"`);
-            const role = [
-              ...(configures.length === 0
-                ? []
-                : [`default runtime of ${configures.join(", ")}`]),
-              ...(door !== null && door.agentId === agent.id
-                ? ["global Leader, in the free chat that is its door"]
-                : []),
-            ].join(" and ");
-            const busy =
-              status === "working"
-                ? "working on something"
-                : status === "waiting_for_input"
-                  ? "waiting for the user"
-                  : "idle";
-            const availability =
-              why !== undefined
-                ? `cannot take it here, ${why}`
-                : general
-                  ? `online, can take work in projects on ${deps.machineName(machine)} (assignee must be on the same machine as the target project)`
-                  : "can take work in this chat";
-            return (
-              `- ${agent.name} (${agent.id}), ${agent.runtime} on ${deps.machineName(machine)}` +
-              `${role === "" ? "" : `, ${role}`}, ${busy}${
-                (atWork.get(agent.id) ?? []).length === 0
-                  ? ""
-                  : ` (${(atWork.get(agent.id) ?? []).join("; ")})`
-              }: ${availability}`
-            );
-          });
-        return lines.length === 0
-          ? "This host has no agents."
-          : `Agents of this host:\n${lines.join("\n")}`;
+            return why !== undefined
+              ? `cannot take it here, ${why}`
+              : general
+                ? `online, can take work in projects on ${deps.machineName(machine)} (assignee must be on the same machine as the target project)`
+                : "can take work in this chat";
+          },
+        });
       } catch (error) {
         return failure(error);
       }
