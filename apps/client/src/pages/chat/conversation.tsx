@@ -350,17 +350,8 @@ export function Conversation(props: {
   };
   const directAgent = () =>
     props.access ? undefined : (info() ?? summary())?.directAgentId;
-  const contactTitle = () => {
-    const id = directAgent();
-    if (!id || historical()) return undefined;
-    const name = host.agent(id)?.name ?? uiText("agent");
-    const title = project()?.name;
-    if (!title) return name;
-    return uiText("projectChatWith", { project: title, name });
-  };
   const title = () =>
     props.contextTitle ??
-    contactTitle() ??
     (globalHome() ? uiText("globalLeader") : undefined) ??
     info()?.name ??
     summary()?.name ??

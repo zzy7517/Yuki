@@ -27,7 +27,6 @@ export const leaderMessages = {
     "这条历史对话仅供查阅。打开项目或选择智能体即可继续交流。",
   ],
   projectAgent: ["Agent", "智能体"],
-  projectChatWith: ["{{project}} · {{name}}", "{{project}} · {{name}}"],
   projectNoChats: ["No conversations yet", "还没有对话"],
   leaderUnset: ["No Leader yet", "待指定 Leader"],
   leaderPick: ["Leader", "Leader"],

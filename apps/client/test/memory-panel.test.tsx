@@ -146,10 +146,10 @@ test("the real desktop workspace reaches both Leader scopes, and a chat made fro
   await app.waitFor("text:Hi.");
   await app.press("label:Personal memory");
   await app.waitFor("text:Memory of free-ada");
-  // The project's historical main chat is a row under the project, named by who answers it.
+  // The project's historical main chat is a row under the project, titled by its own name.
   await app.press("id:desktop-sidebar >> label:Expand site");
-  await app.waitFor("id:desktop-sidebar >> label:Ada");
-  await app.press("id:desktop-sidebar >> label:Ada");
+  await app.waitFor("id:desktop-sidebar >> label:site main");
+  await app.press("id:desktop-sidebar >> label:site main");
   await app.waitFor("label:Project memory");
   expect(app.shows("text:Memory of free-ada")).toBe(false);
   await app.press("label:Project memory");

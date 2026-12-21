@@ -55,7 +55,6 @@ import {
   hasProjectChats,
   singleLeader,
   projectContacts,
-  projectChatTitle,
   projectHistory,
 } from "../../services/project-chats";
 import { problemText } from "../../services/problem-text";
@@ -1142,7 +1141,7 @@ function ProjectGroups(props: {
           {(one, index) => (
             <View
               role="button"
-              accessibilityLabel={projectChatTitle(host, one())}
+              accessibilityLabel={one().name}
               accessibilityDescription={one().preview}
               accessibilityState={{ disabled: one().archived }}
               onPress={() => props.onOpen(one().id)}
@@ -1164,7 +1163,7 @@ function ProjectGroups(props: {
               <Icon name="folder" size={icon.md} tone="muted" />
               <View style={{ ...grow, minWidth: 0, gap: space[2] }}>
                 <Label weight={weight.strong} lines={1}>
-                  {projectChatTitle(host, one())}
+                  {one().name}
                 </Label>
                 <Label variant="small" tone="muted" lines={1}>
                   {one().preview || uiText("projectGroupsNoMessages")}

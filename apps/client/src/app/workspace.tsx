@@ -49,11 +49,7 @@ import { CommandPalette } from "../components/command-palette";
 import { useModels } from "../components/model-select";
 import { fade, motion, passing, pushed } from "../components/motion";
 import { projectsOf } from "../services/bindings";
-import {
-  hasProjectChats,
-  projectChatTitle,
-  singleLeader,
-} from "../services/project-chats";
+import { hasProjectChats, singleLeader } from "../services/project-chats";
 import { ChatList } from "../navigation/chat-list";
 import { setChatOpener } from "../services/chat-opener";
 import {
@@ -1573,7 +1569,7 @@ export function Workspace(props: {
                   )
                   .map((one) => ({
                     id: one.id,
-                    name: projectChatTitle(host, one),
+                    name: one.name,
                     projects: projectsOf(one).map((id) => names.get(id) ?? ""),
                     unread: one.archived ? 0 : one.unread,
                   }));

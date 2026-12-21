@@ -140,22 +140,22 @@ test("every skin's sidebar, folded to its rail, lists the projects' chats as row
     const app = await openOn(skin, "desktop", 1440, "?conversation=main-site");
     await app.waitFor("text:Looking at it now.");
     await app.press("label:Collapse sidebar");
-    const siteMain = `${side}label:Ada >> nth=0`;
+    const siteMain = `${side}label:site main`;
     await app.waitUntil(() => app.accessibility(siteMain)?.selected === true);
-    // The chats of the projects, each a row of its own and named by who answers them; a
-    // project with no chat keeps a row of its own name in the rail. Free chats sit behind the
-    // single Free chats button instead of inline rows.
+    // The chats of the projects, each a row of its own under its own name, as a free chat's
+    // row is; a project with no chat keeps a row of its own name in the rail. Free chats sit
+    // behind the single Free chats button instead of inline rows.
     for (const name of [
       "Pricing page",
       "On B only",
-      "Zed",
+      "Loose thread",
       "Free chats",
       "api",
       "bare",
     ])
       row(app, `${side}label:${name}`, skin, true);
     row(app, `${side}label:Ada free`, skin, false);
-    row(app, `${side}label:site main`, skin, false);
+    row(app, `${side}label:Ada`, skin, false);
     // A chat's row's menu is the chat's own: the project's settings are not offered from it.
     await app.rightClick(siteMain);
     await app.waitFor("label:Clear context…");

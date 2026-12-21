@@ -68,11 +68,6 @@ export function projectContacts(
   }));
 }
 
-export function projectChatTitle(host: Host, chat: ConversationSummary) {
-  if (!chat.directAgentId) return chat.name;
-  return host.agent(chat.directAgentId)?.name ?? chat.name;
-}
-
 /** A chat with no bound agent, or whose agent is gone, stays read-only.
  * A Leader or Worker chat stays writable after the home Leader changes. */
 export function projectHistory(
