@@ -8,7 +8,10 @@ import { Settings } from "../src/settings";
 import { Store } from "../src/store";
 import type { Machine } from "../src/machine-work";
 import { TaskWorkspace } from "../src/tasks/task-workspace";
-import { compareCheckout } from "../src/tasks/workspace-comparison";
+import {
+  compareCheckout,
+  isValidBranchRef,
+} from "../src/tasks/workspace-comparison";
 import { gitHere } from "../src/tasks/workspace";
 
 const git = (cwd: string, ...args: string[]) =>
@@ -341,4 +344,15 @@ it("says in the log why the branches could not be compared", async () => {
   expect(said).toEqual([
     "[taskWorkspace] comparing branches, fetching: fetch: fatal: unable to access 'origin': Could not resolve host",
   ]);
+});
+
+it("rejects unsafe branch names before refspec interpolation", () => {
+  expect(isValidBranchRef("main")).toBe(true);
+  expect(isValidBranchRef("feature/foo-1.2")).toBe(true);
+  expect(isValidBranchRef("foo:refs/heads/bar")).toBe(false);
+  expect(isValidBranchRef("--upload-pack=evil")).toBe(false);
+  expect(isValidBranchRef("a..b")).toBe(false);
+  expect(isValidBranchRef("a@{0}")).toBe(false);
+  expect(isValidBranchRef("bad branch")).toBe(false);
+  expect(isValidBranchRef("")).toBe(false);
 });

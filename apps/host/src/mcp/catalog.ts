@@ -11,6 +11,7 @@ import type {
 import type { Row, Store } from "../store";
 import { newId } from "../store";
 import { jsonRecord, jsonStrings } from "../json-columns";
+import { clipWords } from "../text";
 
 const RESERVED = new Set([
   "yuki",
@@ -283,12 +284,8 @@ function merged(
 export const ABOUT_MAX = 200;
 
 function aboutOf(about: string | null | undefined): string | null {
-  const line = (about ?? "").replace(/\s+/g, " ").trim();
-  if (line === "") return null;
-  if (line.length <= ABOUT_MAX) return line;
-  const cut = line.slice(0, ABOUT_MAX);
-  const at = cut.lastIndexOf(" ");
-  return `${at > ABOUT_MAX / 2 ? cut.slice(0, at) : cut}…`;
+  const line = clipWords(about ?? "", ABOUT_MAX);
+  return line === "" ? null : line;
 }
 
 /**

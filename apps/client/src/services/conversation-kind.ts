@@ -7,7 +7,7 @@ import type {
 } from "@yuki/client-contracts";
 import type { AgentView } from "@yuki/client-contracts";
 import type { useHost } from "./host";
-import { agentsOnMachine } from "./agent-machine";
+import { agentsOnMachine, compareByName } from "./agent-machine";
 import { projectsOf } from "./bindings";
 
 /*
@@ -99,7 +99,7 @@ export function addressableAgents(
     agents.filter((agent) => !agent.systemRole),
     machineId,
     primaryId,
-  ).sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  ).sort(compareByName);
 }
 
 /** Occupation is project-wide. A hidden topic still counts, without exposing a link. */

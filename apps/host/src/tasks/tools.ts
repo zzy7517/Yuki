@@ -26,6 +26,7 @@
  *   through a supported runtime and continue the same turn. Reviewers cannot ask.
  * - Nothing is said of published artifacts, in a description or on a timeline: this host has none.
  */
+import { YUKI_MCP_BRIDGE_NAME } from "@yuki/runtimes";
 import {
   workerProperties,
   withSkills,
@@ -70,7 +71,7 @@ import type { TaskRunner } from "./runner";
 import { executorOf, type TaskRecord } from "./store";
 
 /** The MCP server the task tools are served under: what a runtime builds its spellings from. */
-export const TOOLS_SERVER = "yuki";
+export const TOOLS_SERVER = YUKI_MCP_BRIDGE_NAME;
 
 /**
  * What the tools that read the board need: the board's rules, and a name for an agent. Kept apart

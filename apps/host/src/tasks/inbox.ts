@@ -19,6 +19,7 @@ import {
   statusEntry,
 } from "@yuki/client-contracts";
 import type { Row, Store } from "../store";
+import { isQuestionComment } from "./questions";
 import { finished, FINISHED_SQL, workable } from "./status";
 
 export type InboxKind = InboxItemKind;
@@ -76,8 +77,6 @@ type InboxDecision =
   | { type: "archive" }
   | { type: "note"; note: InboxNote };
 
-const askPrefix = "Question for the user:";
-
 const isExecutorRunStart = (activity: InboxActivity): boolean =>
   activity.actor === "system" &&
   (activity.kind === "run_queued" || activity.kind === "run_started");
@@ -124,11 +123,7 @@ function clearsEarlierEvents(
 ): boolean {
   if (task.question !== null) return false;
   if (isExecutorRunStart(activity)) return true;
-  if (
-    activity.kind === "comment" &&
-    (activity.body ?? "").startsWith(askPrefix)
-  )
-    return true;
+  if (isQuestionComment(activity)) return true;
   if (
     activity.kind === "comment" &&
     activity.actor === "user" &&
@@ -199,7 +194,7 @@ function noteOf(
   if (
     activity.kind === "comment" &&
     activity.actor === "agent" &&
-    !(activity.body ?? "").startsWith(askPrefix)
+    !isQuestionComment(activity)
   ) {
     return {
       ...base,
@@ -208,11 +203,7 @@ function noteOf(
       detail: activity.body?.trim() || "A new comment",
     };
   }
-  if (
-    activity.kind === "comment" &&
-    (activity.body ?? "").startsWith(askPrefix) &&
-    task.question
-  ) {
+  if (isQuestionComment(activity) && task.question) {
     return {
       ...base,
       kind: "question",

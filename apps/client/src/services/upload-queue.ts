@@ -47,6 +47,43 @@ export const taskUploads = (host: Host, taskId: string): UploadTarget => ({
 });
 
 /**
+ * Send one file's bytes in `ATTACH_CHUNK_BYTES` chunks to `target`, optionally checking a guard
+ * before each chunk and reporting progress after each chunk.
+ */
+async function sendFileInChunks(options: {
+  target: UploadTarget;
+  uploadId: string;
+  file: File;
+  beforeChunk?: () => void;
+  onProgress?: (fraction: number) => void;
+}): Promise<{ data: Uint8Array; attachment: AttachmentView | null }> {
+  const { target, uploadId, file, beforeChunk, onProgress } = options;
+  const data = new Uint8Array(await file.arrayBuffer());
+  let attachment: AttachmentView | null = null;
+  for (
+    let offset = 0, index = 0;
+    offset < data.length || index === 0;
+    offset += ATTACH_CHUNK_BYTES, index++
+  ) {
+    beforeChunk?.();
+    const chunk = data.subarray(offset, offset + ATTACH_CHUNK_BYTES);
+    const result = await target.attach({
+      uploadId,
+      name: file.name,
+      contentType: file.type || undefined,
+      index,
+      last: offset + ATTACH_CHUNK_BYTES >= data.length,
+      data: Buffer.from(chunk).toString("base64"),
+    });
+    onProgress?.(
+      data.length > 0 ? Math.min(1, (offset + chunk.length) / data.length) : 1,
+    );
+    if (result.attachment) attachment = result.attachment;
+  }
+  return { data, attachment };
+}
+
+/**
  * Upload files that were pasted into a new task's description before the task existed: same ids
  * the editor already used, so a following `tasks.update` can claim them onto the description.
  *
@@ -63,24 +100,11 @@ export async function uploadTaskFiles(
   let failed = 0;
   for (const { id, file } of files) {
     try {
-      const data = new Uint8Array(await file.arrayBuffer());
-      let attachment: AttachmentView | null = null;
-      for (
-        let offset = 0, index = 0;
-        offset < data.length || index === 0;
-        offset += ATTACH_CHUNK_BYTES, index++
-      ) {
-        const chunk = data.subarray(offset, offset + ATTACH_CHUNK_BYTES);
-        const result = await target.attach({
-          uploadId: id,
-          name: file.name,
-          contentType: file.type || undefined,
-          index,
-          last: offset + ATTACH_CHUNK_BYTES >= data.length,
-          data: Buffer.from(chunk).toString("base64"),
-        });
-        if (result.attachment) attachment = result.attachment;
-      }
+      const { attachment } = await sendFileInChunks({
+        target,
+        uploadId: id,
+        file,
+      });
       if (attachment) uploaded.push(attachment);
       else failed += 1;
     } catch {
@@ -161,41 +185,28 @@ export function createUploadQueue(
     setState(id, { state: "uploading" });
     const job = async () => {
       try {
-        const data = new Uint8Array(await file.arrayBuffer());
-        for (
-          let offset = 0, index = 0;
-          offset < data.length || index === 0;
-          offset += ATTACH_CHUNK_BYTES, index++
-        ) {
-          if (host.address()?.origin !== origin)
-            throw new Error(uiText("connectionLostReconnecting"));
-          const chunk = data.subarray(offset, offset + ATTACH_CHUNK_BYTES);
-          const result = await target.attach({
-            uploadId: id,
-            name: file.name,
-            contentType: file.type || undefined,
-            index,
-            last: offset + ATTACH_CHUNK_BYTES >= data.length,
-            data: Buffer.from(chunk).toString("base64"),
-          });
-          progresses.update((all) => ({
-            ...all,
-            [id]:
-              data.length > 0
-                ? Math.min(1, (offset + chunk.length) / data.length)
-                : 1,
-          }));
-          if (result.attachment) {
-            // The draft shows the picture from the bytes it sent, not the host's copy (#735).
-            if (origin)
-              rememberPicture(
-                origin,
-                result.attachment.id,
-                data,
-                result.attachment.contentType,
-              );
-            setState(id, { state: "done", attachment: result.attachment });
-          }
+        const { data, attachment } = await sendFileInChunks({
+          target,
+          uploadId: id,
+          file,
+          beforeChunk: () => {
+            if (host.address()?.origin !== origin)
+              throw new Error(uiText("connectionLostReconnecting"));
+          },
+          onProgress: (fraction) => {
+            progresses.update((all) => ({ ...all, [id]: fraction }));
+          },
+        });
+        if (attachment) {
+          // The draft shows the picture from the bytes it sent, not the host's copy (#735).
+          if (origin)
+            rememberPicture(
+              origin,
+              attachment.id,
+              data,
+              attachment.contentType,
+            );
+          setState(id, { state: "done", attachment });
         }
       } catch (error) {
         if (host.address()?.origin === origin)

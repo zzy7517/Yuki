@@ -55,7 +55,12 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { promisify } from "node:util";
-import { taskNumberIn } from "./branches";
+import {
+  parseLegacyWorktreeDir,
+  parseWorktreeDir,
+  taskNumberIn,
+} from "./branches";
+import { byName } from "./scan";
 import {
   failed,
   type GitRunner,
@@ -588,7 +593,7 @@ async function atRiskFiles(
     (left, right) =>
       Number(env.test(left) === false) - Number(env.test(right) === false) ||
       left.split("/").length - right.split("/").length ||
-      left.localeCompare(right),
+      byName(left, right),
   );
   return {
     count: atRisk.length,
@@ -856,9 +861,6 @@ export async function removeWorktree(
 
 /* -------------------------------------------------------------------- leftovers */
 
-/** `task-<N>` or `task-<N>-<eight marks>`, the names a worktree's directory takes. */
-const WORKTREE_DIR = /^task-(\d+)(?:-[0-9a-f]{8})?$/;
-
 /** A worktree directory under the worktrees' root that no task's path names. */
 export interface Leftover {
   readonly path: string;
@@ -901,22 +903,22 @@ export async function leftoverWorktrees(
   const taken = new Set([...claimed].map((one) => resolve(one)));
   const out: Leftover[] = [];
   for (const name of await directoriesIn(root)) {
-    const flat = WORKTREE_DIR.exec(name);
-    if (flat !== null) {
+    const flat = parseWorktreeDir(name);
+    if (flat !== undefined) {
       const path = join(root, name);
       if (!taken.has(resolve(path)))
-        out.push({ path, projectId: "", number: Number(flat[1]) });
+        out.push({ path, projectId: "", number: flat.number });
       continue;
     }
     for (const child of await directoriesIn(join(root, name))) {
-      const number = /^task-(\d+)$/.exec(child)?.[1];
-      if (number === undefined) continue;
+      const legacy = parseLegacyWorktreeDir(child);
+      if (legacy === undefined) continue;
       const path = join(root, name, child);
       if (taken.has(resolve(path))) continue;
-      out.push({ path, projectId: name, number: Number(number) });
+      out.push({ path, projectId: name, number: legacy.number });
     }
   }
-  return out.sort((left, right) => left.path.localeCompare(right.path));
+  return out.sort((left, right) => byName(left.path, right.path));
 }
 
 /**
@@ -932,8 +934,9 @@ export async function removeDeadWorktree(
   const base = resolve(root);
   const name = basename(within);
   const parent = dirname(within);
-  const flat = parent === base && WORKTREE_DIR.test(name);
-  const nested = dirname(parent) === base && /^task-\d+$/.test(name);
+  const flat = parent === base && parseWorktreeDir(name) !== undefined;
+  const nested =
+    dirname(parent) === base && parseLegacyWorktreeDir(name) !== undefined;
   if (!flat && !nested) throw new Error(`not a worktree of ${root}: ${path}`);
   if (await hasLayer(within))
     throw new Error("A mounted workspace cannot be removed as plain files");

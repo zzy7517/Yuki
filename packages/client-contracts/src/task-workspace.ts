@@ -36,8 +36,9 @@ export interface WorkspaceStatusView {
    * Whether the workspace is inside a Git repository. Where it is not (a plain folder a `local`
    * task works in) there is no branch and nothing changed, and the panel keeps to its files,
    * which need no Git (`tree`, `file`); a diff and a commit are refused (`not_a_repository`).
+   * Omitted when unknown (older hosts or a failed status read).
    */
-  isGit: boolean;
+  isGit?: boolean;
   /** The branch checked out there; null where none is to name (not a repository, a detached HEAD). */
   branch: string | null;
   /** The workspace's directory, as its machine writes it. */

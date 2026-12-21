@@ -946,7 +946,7 @@ test("the config's aliases are a page of their own: one fills the form in, or al
   await app.waitFor("text:Choose from ~/.ssh/config");
   await app.waitFor("label:Choose from ~/.ssh/config >> label:edge");
   const shown = app.texts();
-  expect(shown).toContain("root@edge.example:22");
+  expect(shown).toContain("root@edge.example");
   expect(shown).toContain("/home/dev/.ssh/id_edge");
   expect(shown).toContain("Added");
   expect(app.shows("label:Fill from ~/.ssh/config…")).toBe(false);

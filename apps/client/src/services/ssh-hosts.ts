@@ -339,7 +339,11 @@ export function parseSshTarget(raw: string): SshTarget | null {
 export const DEFAULT_PORT = 22;
 
 /** `user@host:port`, the port left out when it is the usual one. */
-export function sshAddress(host: SshHostView): string {
+export function sshAddress(host: {
+  host: string;
+  port: number;
+  username?: string | null;
+}): string {
   const who = host.username ? `${host.username}@` : "";
   return `${who}${host.host}${host.port === DEFAULT_PORT ? "" : `:${host.port}`}`;
 }

@@ -25,11 +25,7 @@ import type {
 import type { EventRing } from "./ring";
 import type { StateSender } from "./state-sender";
 import { TARGET_MISSING } from "@yuki/client-wire-proto";
-import {
-  BACKGROUND_INTERVAL_MS,
-  FOCUSED_INTERVAL_MS,
-  FramePacer,
-} from "./pacer";
+import { BACKGROUND_INTERVAL_MS, FramePacer } from "./pacer";
 import { createTargetRegistry } from "./registry";
 import { createEventRing, matchesFilter } from "./ring";
 import { createStateSender } from "./state-sender";
@@ -49,10 +45,8 @@ export interface WireOptions {
   warn?: ((message: string) => void) | undefined;
   /** The wire budget, in bytes per second. A frame of N bytes buys `N / this` ms of quiet. */
   targetBytesPerSecond?: number | undefined;
-  /** The floor between frames for a target nobody is looking at. */
+  /** The floor between frames for a target. */
   backgroundIntervalMs?: number | undefined;
-  /** The floor for a target somebody is looking at. */
-  focusedIntervalMs?: number | undefined;
   /** The clock and the timers the frame budget runs on; a test passes its own. */
   now?: (() => number) | undefined;
   schedule?:
@@ -77,8 +71,6 @@ export interface Wire {
   push: (target: string) => void;
   /** Say that a target's state moved because someone just did something: the frame goes now. */
   pushNow: (target: string) => void;
-  /** Say which targets someone is looking at: those stream tightly, the rest settle. */
-  focus: (targets: readonly string[]) => void;
   /** An event on a target. `retain` false keeps it out of the target's ring: a high-volume
       event whose catch-up another path already answers (a terminal's output, which attach
       replays) must not pin megabytes per target and re-send them to every subscriber. */
@@ -117,7 +109,6 @@ export function createWire(options: WireOptions = {}): Wire {
     warn,
   });
   let sink: FrameSink | undefined;
-  const focused = new Set<string>();
   /** One ring per target: the events it sent, so a late subscriber can catch up. */
   const rings = new Map<string, EventRing>();
   const ringFor = (target: string): EventRing => {
@@ -131,16 +122,14 @@ export function createWire(options: WireOptions = {}): Wire {
   const pacers = new Map<string, FramePacer>();
   const pacerKey = (socketId: number, target: string): string =>
     `${socketId}\u0000${target}`;
-  const floorFor = (target: string): number =>
-    focused.has(target)
-      ? (options.focusedIntervalMs ?? FOCUSED_INTERVAL_MS)
-      : (options.backgroundIntervalMs ?? BACKGROUND_INTERVAL_MS);
+  const floorFor = (): number =>
+    options.backgroundIntervalMs ?? BACKGROUND_INTERVAL_MS;
   const pacerFor = (socketId: number, target: string): FramePacer => {
     const key = pacerKey(socketId, target);
     const existing = pacers.get(key);
     if (existing !== undefined) return existing;
     const pacer = new FramePacer({
-      minIntervalMs: () => floorFor(target),
+      minIntervalMs: () => floorFor(),
       ...(options.now === undefined ? {} : { now: options.now }),
       ...(options.schedule === undefined ? {} : { schedule: options.schedule }),
       ...(options.unschedule === undefined
@@ -208,14 +197,6 @@ export function createWire(options: WireOptions = {}): Wire {
     pushNow: (target) => {
       for (const watcher of state.watchersOf(target))
         pacerFor(watcher.socketId, target).flush();
-    },
-    focus: (targets) => {
-      focused.clear();
-      for (const target of targets) focused.add(target);
-      // A target that just came into focus should not wait out a background floor.
-      for (const target of targets)
-        for (const watcher of state.watchersOf(target))
-          pacerFor(watcher.socketId, target).relax();
     },
     event: (target, name, data, retain = true) => {
       // Strictly increasing per target: the time, or one past the last when two come in a

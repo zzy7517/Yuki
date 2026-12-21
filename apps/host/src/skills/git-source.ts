@@ -44,12 +44,14 @@ const WITH_PASSWORD =
 /** What no address, ref or folder may hold: what git would read as the end of its own line. */
 const CONTROL = /[\u0000-\u001f\u007f]/;
 
-/** A folder in a repository as the disk writes it: no empty part, none that climbs out. */
+/** A folder in a repository as the disk writes it: no backslash, NUL, empty part, `.`, or `..`. */
 function folderOf(path: string): string | null {
+  if (path.includes("\\") || path.includes("\0"))
+    throw refused(`a folder in a repository does not climb out of it: ${path}`);
   const parts: string[] = [];
   for (const part of path.split("/")) {
-    if (part === "" || part === ".") continue;
-    if (part === "..")
+    if (part === "") continue;
+    if (part === "." || part === "..")
       throw refused(
         `a folder in a repository does not climb out of it: ${path}`,
       );

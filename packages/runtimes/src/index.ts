@@ -26,7 +26,12 @@ export { nativeUsage, type NativeUsage } from "./native-usage";
 export { dictate, validRecording } from "./dictation";
 
 export { RuntimeAdmin, adminRequest } from "./admin";
-export { isLeaderLaunch, leaderOptions, leaderRefusal } from "./leader";
+export {
+  isLeaderLaunch,
+  leaderOptions,
+  leaderRefusal,
+  YUKI_MCP_BRIDGE_NAME,
+} from "./leader";
 export {
   magpieCards,
   type MagpieCards,

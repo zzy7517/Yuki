@@ -16,7 +16,11 @@ import { basename, dirname, join, resolve } from "node:path";
 import { LayerCli, layerBinary } from "./cli";
 import { serializeLayer } from "./serialize";
 import { depsRoot, prepareDeps } from "../deps";
-import { projectMark } from "../branches";
+import {
+  parseWorktreeDir,
+  taskNumberFromBranch,
+  worktreeDirName,
+} from "../branches";
 import type { GitRunner, Worktree, WorktreeInput } from "../worktree";
 import type { TakingInput, WorktreeTaking } from "../cleanup";
 
@@ -185,8 +189,10 @@ export async function layerPaths(
   );
   const paths: string[] = [];
   for (const file of entries) {
-    if (!/^task-\d+(?:-[a-zA-Z0-9]+)?\.json$/.test(file)) continue;
-    const path = join(root, basename(file, ".json"));
+    if (!file.endsWith(".json")) continue;
+    const dirName = basename(file, ".json");
+    if (parseWorktreeDir(dirName) === undefined) continue;
+    const path = join(root, dirName);
     const layer = await read(path);
     if (layer?.ready && layer.source === source && (await mounted(path))) {
       await owned(path, layer);
@@ -203,12 +209,11 @@ async function fromTask<T>(
   cli: LayerCli,
   use: (source: string) => Promise<T>,
 ): Promise<T | undefined> {
-  const number = /^yuki\/task-(\d+)(?:-|$)/.exec(base)?.[1];
-  if (!number || Number(number) === input.number) return undefined;
-  const name = "task-" + number;
+  const number = taskNumberFromBranch(base);
+  if (number === undefined || number === input.number) return undefined;
   for (const path of [
-    join(input.root, name),
-    join(input.root, name + "-" + projectMark(input.projectId)),
+    join(input.root, worktreeDirName(number, input.projectId, true)),
+    join(input.root, worktreeDirName(number, input.projectId, false)),
   ]) {
     const record = await read(path);
     if (

@@ -178,16 +178,10 @@ export interface ModelCapabilities {
 }
 
 /**
- * The effort levels a model's reasoning can be asked for. Declared once here; `data.ts`'s
- * `ThinkingLevel` is the wider set a chat's thinking setting may pick from (`ultra` included).
+ * The effort levels a model's reasoning can be asked for: derived from `ThinkingLevel` (`data.ts`)
+ * minus `"off"` and `"ultra"`, so the two stay one vocabulary.
  */
-export type ReasoningEffort =
-  | "minimal"
-  | "low"
-  | "medium"
-  | "high"
-  | "xhigh"
-  | "max";
+export type ReasoningEffort = Exclude<ThinkingLevel, "off" | "ultra">;
 
 /**
  * The wire protocol one model is served over, when its provider mixes them (OpenCode serves some

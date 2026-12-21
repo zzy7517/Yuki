@@ -100,7 +100,7 @@ test("files a file manager copied or dropped are read from their file: URLs and 
   const uri = (path: string) =>
     `file://${new URL(path, import.meta.url).pathname}`;
   await app.paste(input, { uris: [uri("fixtures/pixel.png")] });
-  await app.waitFor("label:View picture pixel.png · 0.0 KB");
+  await app.waitFor("label:View picture pixel.png · 1 B");
   await app.dropFiles(input, [uri("composer-fixture.tsx")]);
   await app.waitFor("label:File composer-fixture.tsx");
   expect(screen(app)).not.toContain("can't attach");
@@ -205,7 +205,7 @@ test("an interrupted upload shows on its block and can be retried in its chat", 
   expect(app.shows("label:Retry uploading onboard.jpg")).toBe(false);
   await app.press("label:Switch");
   await app.press("label:Retry uploading onboard.jpg");
-  await app.waitFor("label:View picture onboard.jpg · 0.0 KB");
+  await app.waitFor("label:View picture onboard.jpg · 1 B");
   await app.keyboard.press("enter");
   await app.waitFor("text:attachments onboard.jpg");
   expect(screen(app)).not.toContain("Attachments 1 / 10");
@@ -316,7 +316,7 @@ test("a paste is an undo step of its own, even right after typing", async () => 
 test("a pasted BMP screenshot goes in as a PNG and other images keep their name", async () => {
   const app = await fixture();
   await app.paste(input, { files: ["test/paste-pixel.bmp"] });
-  await app.waitFor("label:View picture paste-pixel.png · 0.0 KB");
+  await app.waitFor("label:View picture paste-pixel.png · 1 B");
   expect(app.shows("label:Image paste-pixel.bmp")).toBe(false);
   // The fixture fails a first upload of onboard.jpg: its block still has its own name.
   await app.paste(input, { files: ["assets/onboard.jpg"] });
@@ -326,13 +326,13 @@ test("a pasted BMP screenshot goes in as a PNG and other images keep their name"
 test("an uploaded picture previews on hover and opens from its block, from its own bytes", async () => {
   const app = await fixture();
   await app.paste(input, { files: ["test/fixtures/pixel.png"] });
-  const block = "label:View picture pixel.png · 0.0 KB";
+  const block = "label:View picture pixel.png · 1 B";
   await app.waitFor(block);
   await app.hover(block);
   await app.wait(300);
-  expect(app.shows("label:pixel.png · 0.0 KB")).toBe(true);
+  expect(app.shows("label:pixel.png · 1 B")).toBe(true);
   await app.press(block);
-  await app.waitFor("text:pixel.png · 0.0 KB");
+  await app.waitFor("text:pixel.png · 1 B");
   expect(app.shows("id:picture-stage")).toBe(true);
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("id:picture-stage"));

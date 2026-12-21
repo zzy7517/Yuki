@@ -21,6 +21,8 @@ import {
 } from "@botiverse/oar";
 import { createVibeRuntime } from "@botiverse/oar/community";
 import { AGENT_RUNTIMES, type AgentRuntimeInfo } from "@yuki/client-contracts";
+
+type BuiltinRuntime = (typeof AGENT_RUNTIMES)[number];
 import { vibeUsageReader } from "./vibe-account-usage";
 import { cursorRuntime } from "./cursor-cli";
 import { leaderRefusal } from "./leader";
@@ -39,10 +41,19 @@ export type Build = "host" | "remote";
  * remote program's bundle leaves its SDK out (a single file with it is 20 MB), so a session on it
  * there would only fail. One entry is `<id> <reason>`.
  */
-const BUILDS: Readonly<Record<Build, Readonly<Record<string, string>>>> = {
+const BUILDS: Readonly<
+  Record<Build, Readonly<Partial<Record<BuiltinRuntime, string>>>>
+> = {
   host: {},
   remote: { pi: "is not in this build of the remote program" },
 };
+
+function lackReason(
+  lacks: Readonly<Partial<Record<BuiltinRuntime, string>>>,
+  id: string,
+): string | undefined {
+  return (lacks as Readonly<Record<string, string | undefined>>)[id];
+}
 
 /** The ids a page can draw, in the order it draws them: the contract's. */
 const DRAWN: readonly string[] = AGENT_RUNTIMES;
@@ -105,7 +116,7 @@ export function offered(options: OfferOptions = {}): Offering {
   const extra = options.extra ?? [];
   const own = defaultRuntimes
     .list()
-    .filter((runtime) => lacks[runtime.id] === undefined);
+    .filter((runtime) => lackReason(lacks, runtime.id) === undefined);
   const registry: Registry =
     options.registry ??
     createRuntimeRegistry([
@@ -335,5 +346,12 @@ export async function rowOf(
 }
 
 function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  if (error instanceof Error) {
+    const cause =
+      "cause" in error && error.cause instanceof Error
+        ? `: ${error.cause.message}`
+        : "";
+    return error.message + cause;
+  }
+  return typeof error === "string" ? error : String(error);
 }

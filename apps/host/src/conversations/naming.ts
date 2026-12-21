@@ -13,6 +13,7 @@
  */
 import { isPictureType } from "@yuki/client-contracts";
 import type { AttachmentView } from "@yuki/client-contracts";
+import { stripChannelMark } from "../channels/mark";
 
 /** How many code points a title taken from the first message keeps before one `…` (Multica's 30). */
 export const DERIVED_TITLE_MAX = 30;
@@ -117,14 +118,7 @@ export function messageWords(message: {
   data: Record<string, unknown>;
 }): string {
   if (message.data.channel === undefined) return message.text;
-  const nl = message.text.indexOf("\n");
-  if (nl === -1) return "";
-  // The words come quoted, a line each (`> `), as the timeline shows them.
-  return message.text
-    .slice(nl + 1)
-    .split("\n")
-    .map((line) => line.replace(/^> ?/, ""))
-    .join("\n");
+  return stripChannelMark(message.text);
 }
 
 /** What a chat's first message gives it: its words when it has them, else a file's name. */

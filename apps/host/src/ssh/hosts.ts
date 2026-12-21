@@ -48,6 +48,7 @@ import type { WorkspaceOp, WorkspaceReply } from "@yuki/remote/workspace-file";
 import type { ProjectFilesOp } from "@yuki/remote/project-files";
 import {
   ErrorCode,
+  REMOTE_ROOT_NAME,
   type ParamsOf,
   type ReplyOf,
   type WorktreeMethod,
@@ -611,7 +612,7 @@ export class SshHosts {
   async agentHome(machineId: string, agentId: string): Promise<PlaceRef> {
     this.requireRuntimes(machineId);
     const home = this.requireProgram(machineId).hello.home;
-    const root = posix.join(home, ".yuki-remote");
+    const root = posix.join(home, REMOTE_ROOT_NAME);
     const make = async (parent: string, name: string): Promise<PlaceRef> => {
       const made = await this.serve(machineId, { op: "mkdir", parent, name });
       if (made.ok) return made.value as PlaceRef;
@@ -1314,6 +1315,9 @@ export class SshHosts {
     this.#machines.delete(id);
     this.#links.forget(id);
     this.#kept.delete(id);
+    this.#watchers.delete(id);
+    this.#runtimes.get(record.machineId)?.dispose();
+    this.#runtimes.delete(record.machineId);
     return { hostId: id, machineId: record.machineId, projects };
   }
 

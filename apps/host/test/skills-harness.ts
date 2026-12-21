@@ -234,7 +234,6 @@ export interface WorldOptions {
 const fastWire = (): Wire =>
   createWire({
     backgroundIntervalMs: 0,
-    focusedIntervalMs: 0,
     targetBytesPerSecond: 1e12,
   });
 
