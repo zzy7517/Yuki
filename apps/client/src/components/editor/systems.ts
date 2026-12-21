@@ -1,4 +1,5 @@
 import { bareCode, codeBlock } from "./plugins/code-block";
+import { mermaid } from "./plugins/mermaid";
 import { pasteBlock } from "./plugins/paste-block";
 import { pictures } from "./plugins/picture";
 import { richText } from "./plugins/rich-text";
@@ -13,6 +14,7 @@ import { createTextSystem } from "./text-system";
 export const chatText = createTextSystem([
   richText(),
   codeBlock(),
+  mermaid(),
   pasteBlock(),
   pictures(),
 ]);
@@ -23,7 +25,11 @@ export const chatText = createTextSystem([
  * Pictures are Multica-style inline Markdown (`![…](/attachments/<id>)`); the place adds
  * `descriptionImages` when `tasks.attach` is on. Shown, `chatText.View` + `pictures()` draws them.
  */
-export const descriptionText = createTextSystem([richText(), codeBlock()]);
+export const descriptionText = createTextSystem([
+  richText(),
+  codeBlock(),
+  mermaid(),
+]);
 
 /**
  * Code shown on its own (a tool call's input): one fenced block, highlighted as the chat's code

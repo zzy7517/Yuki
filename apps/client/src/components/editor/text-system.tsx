@@ -178,6 +178,9 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
         get variant() {
           return props.variant ?? "body";
         },
+        get streaming() {
+          return props.streaming;
+        },
       };
       // Each plugin's part in this text, made once, here (where contexts can be read).
       const shown = own.plugins.flatMap((plugin) => {
@@ -224,7 +227,9 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
       const document = computed(() => {
         if (direct()) return undefined;
         let doc = read();
-        for (const part of shown) if (part.document) doc = part.document(doc);
+        const current = source();
+        for (const part of shown)
+          if (part.document) doc = part.document(doc, current);
         return doc;
       });
       function readSelection(text: string) {

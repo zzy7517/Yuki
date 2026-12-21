@@ -1,7 +1,16 @@
 import type { TextViewDocument, TextViewSelectionEvent } from "nsh/base";
 import type { TextVariant } from "./theme";
+import { computed, Text } from "nsh";
 import { TextView } from "nsh/base";
 import { selectShown, takeShownCopies } from "./editor/shown-selection";
+import {
+  documentHasMermaid,
+  hasMermaidFence,
+  hasUnclosedMermaidFence,
+  MERMAID_NODE,
+  MermaidBlock,
+  transformMermaidDocument,
+} from "./mermaid";
 import {
   colors,
   fontFamily,
@@ -69,10 +78,26 @@ export function Markdown(props: {
     };
   };
   const headings = () => props.compactHeadings || props.dense || compact();
+  const mermaidDoc = computed(() => {
+    if (props.document) {
+      return documentHasMermaid(props.document)
+        ? transformMermaidDocument(props.document)
+        : undefined;
+    }
+    if (!props.value || !hasMermaidFence(props.value)) return undefined;
+    const parsed = TextView.parse(props.value, {
+      html: false,
+      streaming: props.streaming,
+    });
+    return transformMermaidDocument(parsed, {
+      incompleteLast:
+        props.streaming === true && hasUnclosedMermaidFence(props.value),
+    });
+  });
   return (
     <TextView
-      markdown={props.value}
-      document={props.document}
+      markdown={mermaidDoc() ? undefined : props.value}
+      document={mermaidDoc() ?? props.document}
       options={{ html: false, streaming: props.streaming }}
       selectable
       onSelectionChange={(event) => {
@@ -80,6 +105,16 @@ export function Markdown(props: {
         props.onSelectionChange?.(event);
       }}
       links="open"
+      renderCustom={(node) =>
+        node.name === MERMAID_NODE ? (
+          <MermaidBlock
+            code={node.text ?? ""}
+            incomplete={node.attributes?.incomplete === "true"}
+          />
+        ) : (
+          <Text>{node.text ?? ""}</Text>
+        )
+      }
       styles={{
         root: {
           fontFamily: fontFamily(fonts().interface),
