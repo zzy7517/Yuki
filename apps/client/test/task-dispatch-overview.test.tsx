@@ -19,7 +19,7 @@ test("navigates from Global Leader right rail into the desktop multi-project dis
     height: 900,
     locale: "zh-CN",
     colorScheme: "dark",
-    urlScheme: "eta://fixture/?controls=1",
+    urlScheme: "yuki://fixture/?controls=1",
   });
   await app.waitFor("id:leader-tasks");
   await app.press("label:打开任务总览");
@@ -153,7 +153,7 @@ test("supports facet filtering, executor hub filtering, zoom/locate/reset, unblo
     height: 900,
     locale: "en-US",
     reducedMotion: true,
-    urlScheme: "eta://fixture/?tasksOnly=1&controls=1",
+    urlScheme: "yuki://fixture/?tasksOnly=1&controls=1",
   });
   await app.waitFor("id:task-dispatch-overview");
 
@@ -209,7 +209,7 @@ test("handles single-task, empty-board, and narrow phone layouts cleanly without
     width: 1280,
     height: 800,
     locale: "en-US",
-    urlScheme: "eta://fixture/?tasksOnly=1&scenario=single",
+    urlScheme: "yuki://fixture/?tasksOnly=1&scenario=single",
   });
   await single.waitFor("id:dispatch-station-t-101");
   expect(single.shows("id:dispatch-kpi-panel")).toBe(true);
@@ -221,7 +221,7 @@ test("handles single-task, empty-board, and narrow phone layouts cleanly without
     width: 1280,
     height: 800,
     locale: "en-US",
-    urlScheme: "eta://fixture/?tasksOnly=1&scenario=empty",
+    urlScheme: "yuki://fixture/?tasksOnly=1&scenario=empty",
   });
   await empty.waitFor("text:No tasks yet");
   expect(empty.shows("label:New task")).toBe(true);
