@@ -405,7 +405,14 @@ interface TasksDeps {
   now?: (() => number) | undefined;
   /** The sessions runs work in: the host's, each owned by its task (`sessions/index.ts`). */
   sessions: RunSessions &
-    Pick<Sessions, "refusedOf" | "forgetTask" | "letGoTask" | "takesImages">;
+    Pick<
+      Sessions,
+      | "refusedOf"
+      | "forgetTask"
+      | "letGoTask"
+      | "takesImages"
+      | "probeNativeFile"
+    >;
   runtimeLabel(id: string, machineId?: string | null): string;
   /** This machine, the primary: where a run of a project on it works. */
   primary: MachineRecord;
@@ -1181,7 +1188,7 @@ export class Tasks {
         .join(
           " | ",
         )}${lines.length > shown.length ? ` | and ${lines.length - shown.length} more projects with open tasks` : ""}${loose > 0 ? ` | ${loose} open with no project` : ""}${lines.length === 0 && loose === 0 ? "nothing is open anywhere" : `. In all: ${totals} open, ${running} running; the person's inbox holds ${inboxTotal} row${inboxTotal === 1 ? "" : "s"} that wait${inboxTotal === 1 ? "s" : ""} on them`}]`,
-      'These are counts. Asked what is going on or what needs them, call list_tasks with view "open" and scope "leading" (every project, grouped; it pages: pass the cursor it ends with), then get_task for one.',
+      'These are summary counts only; task lists, run histories, timelines, and native agent session locations are not loaded here. Drill down only as needed: call list_tasks with view "open" and scope "leading" (every project, grouped; it pages: pass the cursor it ends with), get_task for one task (detail "summary" for compact run index), and locate_task_session for a specific task/run\'s native session location (metadata only, no transcript). Never treat unloaded data as non-existent; distinguish unloaded, not_found, forbidden, and unavailable.',
     ].join("\n");
   }
 
@@ -1249,6 +1256,23 @@ export class Tasks {
             machineOnline: (machineId) =>
               this.#onThisHost(machineId) ||
               this.#deps.ssh?.standing(machineId) === "online",
+            sessionLocator: {
+              machineHome: (machineId) =>
+                this.#deps.store.value<string | null>(
+                  "SELECT home FROM machine WHERE id = ?",
+                  machineId,
+                ) ?? null,
+              sessionOf: (sessionId) => this.#deps.sessions.get(sessionId),
+              probeNativeFile: (sessionId) =>
+                this.#deps.sessions.probeNativeFile(sessionId),
+              tempSessionCount: (id) =>
+                Number(
+                  this.#deps.store.value(
+                    "SELECT COUNT(*) FROM conversation WHERE workspace_task_id = ?",
+                    id,
+                  ) ?? 0,
+                ),
+            },
             assigneeFits: (conversationId, agentId, parentId, projectId) =>
               this.#conversationAssigneeFits(
                 conversationId,

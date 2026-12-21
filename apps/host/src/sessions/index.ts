@@ -167,6 +167,10 @@ export interface SessionRecord {
   runtime: string;
   /** What the runtime calls it; null until it opens. */
   nativeId: string | null;
+  /** Last runtime-verified native session file path on its execution machine, when known. */
+  nativeSessionFile?: string | null;
+  /** Epoch milliseconds when `nativeSessionFile` was last verified by the runtime. */
+  nativeFileVerifiedAt?: number | null;
   cwd: string;
   /**
    * The id the next launch passes to the CLI. A display name the runtime
@@ -209,7 +213,7 @@ export interface SessionRecord {
 const COLUMNS = `id, agent_id, conversation_id, project_id,
    CASE WHEN conversation_id IS NULL THEN task_id
      ELSE (SELECT c.task_id FROM conversation c WHERE c.id = session.conversation_id) END AS task_id,
-   purpose, runtime, native_id, cwd, model, model_override, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage, usage_seq`;
+   purpose, runtime, native_id, native_session_file, native_file_verified_at, cwd, model, model_override, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage, usage_seq`;
 
 /** The host's tools of one task session, served over MCP: what a runtime session is opened with, and how to stop serving them. */
 export interface TaskToolServer {
@@ -284,6 +288,15 @@ function recordOf(row: Row): SessionRecord {
     purpose: row.purpose as SessionPurpose,
     runtime: row.runtime as string,
     nativeId: (row.native_id as string | null) ?? null,
+    nativeSessionFile:
+      typeof row.native_session_file === "string"
+        ? row.native_session_file
+        : null,
+    nativeFileVerifiedAt:
+      row.native_file_verified_at === null ||
+      row.native_file_verified_at === undefined
+        ? null
+        : Number(row.native_file_verified_at),
     cwd: row.cwd as string,
     model: (row.model as string | null) ?? null,
     ...(typeof row.model_override === "string"
@@ -3137,6 +3150,7 @@ export class Sessions {
       images: declaredImages(runtime),
     });
     this.#registerLive(live);
+    if (!taken.dead) void this.#captureNativeFile(live);
     // The replay was at the taking up: what the turn said is in the transcript. The session is
     // over there, and says so here as one ended under a host does.
     if (taken.dead) live.closed(over);
@@ -3328,7 +3342,57 @@ export class Sessions {
   async nativeFile(recordId: string): Promise<string | null> {
     const live = this.#live.get(recordId);
     if (live === undefined) return null;
-    return await live.nativeFile();
+    const expectedNativeId = live.record.nativeId;
+    const path = await live.nativeFile();
+    if (path !== null && path !== "" && !path.includes("\0"))
+      this.#saveNativeFile(live.record, path, expectedNativeId);
+    return path;
+  }
+
+  /**
+   * Probe an already-open session for its runtime-verified native session file without ever
+   * opening or waking a closed runtime process.
+   */
+  async probeNativeFile(
+    recordId: string,
+    timeoutMs = 5_000,
+  ): Promise<
+    | { kind: "not_live" }
+    | { kind: "unsupported" }
+    | { kind: "verified"; path: string; verifiedAt: number }
+    | { kind: "missing" }
+    | { kind: "failed"; reason: string }
+  > {
+    const live = this.#live.get(recordId);
+    if (live === undefined || live.gone) return { kind: "not_live" };
+    const reader = live.session.nativeSessionFile;
+    if (reader === undefined) return { kind: "unsupported" };
+    const expectedNativeId = live.record.nativeId;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const path = await Promise.race([
+        reader.call(live.session),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("timed out querying native session file")),
+            timeoutMs,
+          );
+          timer.unref();
+        }),
+      ]);
+      if (typeof path !== "string" || path === "" || path.includes("\0"))
+        return { kind: "missing" };
+      const verifiedAt = this.#saveNativeFile(
+        live.record,
+        path,
+        expectedNativeId,
+      );
+      return { kind: "verified", path, verifiedAt };
+    } catch (error) {
+      return { kind: "failed", reason: messageOf(error) };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   /** Stop the turn of this session, when one is under way. */
@@ -3954,16 +4018,25 @@ export class Sessions {
       ...(onAsk === undefined ? {} : { onAsk }),
     });
     // What the runtime calls it is how the conversation is continued next time.
+    const nativeChanged =
+      record.nativeId !== null && record.nativeId !== session.id;
     record.nativeId = session.id;
+    if (nativeChanged) {
+      record.nativeSessionFile = null;
+      record.nativeFileVerifiedAt = null;
+    }
     record.updatedAt = this.#now();
     this.#store.run(
-      "UPDATE session SET native_id = ?, updated_at = ?, usage_seq=NULL, charged_usage=CASE WHEN runtime='codex' THEN NULL ELSE charged_usage END WHERE id = ?",
+      "UPDATE session SET native_id = ?, native_session_file = CASE WHEN ? THEN NULL ELSE native_session_file END, native_file_verified_at = CASE WHEN ? THEN NULL ELSE native_file_verified_at END, updated_at = ?, usage_seq=NULL, charged_usage=CASE WHEN runtime='codex' THEN NULL ELSE charged_usage END WHERE id = ?",
       session.id,
+      nativeChanged ? 1 : 0,
+      nativeChanged ? 1 : 0,
       record.updatedAt,
       record.id,
     );
     this.#rustActivations.set(record.id, started.rustActivation);
     this.#registerLive(live);
+    void this.#captureNativeFile(live);
     if (live.resumed) await this.reconcile(record, null, remote, session);
     // A resumed session may already have a goal. The report arrives as `goal_changed`.
     if (session.goal !== undefined)
@@ -4362,6 +4435,8 @@ export class Sessions {
       // What the runtime's new conversation will be told, and for which chat, is not yet known.
       spokeIn: null,
       nativeId: null,
+      nativeSessionFile: null,
+      nativeFileVerifiedAt: null,
       retired: false,
       createdAt: now,
       updatedAt: now,
@@ -4473,6 +4548,41 @@ export class Sessions {
     this.#changed(live.record.id);
   }
 
+  #saveNativeFile(
+    record: SessionRecord,
+    path: string,
+    expectedNativeId: string | null = record.nativeId,
+  ): number {
+    const verifiedAt = this.#now();
+    if (expectedNativeId === null || record.nativeId !== expectedNativeId)
+      return verifiedAt;
+    const changed = this.#store.run(
+      "UPDATE session SET native_session_file = ?, native_file_verified_at = ? WHERE id = ? AND native_id = ?",
+      path,
+      verifiedAt,
+      record.id,
+      expectedNativeId,
+    ).changes;
+    if (changed > 0) {
+      record.nativeSessionFile = path;
+      record.nativeFileVerifiedAt = verifiedAt;
+    }
+    return verifiedAt;
+  }
+
+  async #captureNativeFile(live: Live): Promise<void> {
+    if (live.session.nativeSessionFile === undefined) return;
+    const expectedNativeId = live.record.nativeId;
+    if (expectedNativeId === null) return;
+    const path = await live.nativeFile();
+    if (path === null || path === "" || path.includes("\0")) return;
+    try {
+      this.#saveNativeFile(live.record, path, expectedNativeId);
+    } catch {
+      // Host may have closed while the background probe was in flight.
+    }
+  }
+
   #accounting(record: SessionRecord, remote: RemoteRuntimes | null) {
     return {
       onCommit: (
@@ -4509,6 +4619,7 @@ export class Sessions {
               this.#warn(`[naming] fallback failed: ${messageOf(error)}`),
             );
         }
+        await this.#captureNativeFile(live);
         await this.reconcile(record, turn.taskRunId, remote, live.session);
       },
     };

@@ -245,6 +245,7 @@ describe("the migration that gives a project one Leader and an agent one context
         "0047-frozen-main-chat",
         "0048-task-temp-sessions",
         "0049-chat-archive",
+        "0050-session-native-file",
       ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);
