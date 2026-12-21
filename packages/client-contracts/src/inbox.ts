@@ -72,6 +72,7 @@ export const INBOX_ITEM_KINDS = [
   "failed",
   "comment",
   "created",
+  "schedule",
 ] as const;
 export type InboxItemKind = (typeof INBOX_ITEM_KINDS)[number];
 

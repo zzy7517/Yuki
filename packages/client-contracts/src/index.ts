@@ -26,6 +26,7 @@ export * from "./routines";
 export * from "./run";
 export * from "./runtime-inventory";
 export * from "./rust-acceleration";
+export * from "./schedules";
 export * from "./skill-files";
 export * from "./skill-library";
 export * from "./subscription-usage";

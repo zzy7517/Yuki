@@ -5,19 +5,32 @@ import { colors, grow, Header, Icon, Label, row } from "../components";
 import { icon, space } from "../components/tokens";
 import { uiText, useText } from "../i18n";
 import { CornerMark } from "../components/corner-mark";
+import { useFeatures } from "../services/features";
 import { useHost } from "../services/host";
 
 const rowHeight = 56;
 
-export function More(props: { layout: Layout; onSettings: () => void }) {
+export function More(props: {
+  layout: Layout;
+  onSettings: () => void;
+  onSchedules?: () => void;
+}) {
   const text = useText();
   const c = colors();
   const host = useHost();
+  const features = useFeatures();
   /** An update to bring, as the last check said: the mark on the way to Settings. */
   const updateWaiting = () => host.upgradeCheck()?.available === true;
   return (
     <View style={{ ...grow, backgroundColor: c().canvas }}>
       <Header title={text("more")} layout={props.layout} />
+      <If when={features.schedules() && props.onSchedules !== undefined}>
+        <MoreRow
+          title={text("schedules")}
+          icon="routines"
+          onPress={() => props.onSchedules?.()}
+        />
+      </If>
       <MoreRow
         title={text("settings")}
         icon="settings"

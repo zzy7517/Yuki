@@ -65,3 +65,7 @@
 [守护进程](../../apps/remote/src/daemon/daemon.ts) 按会话和智能体路径跟踪运行时报告的原生任务。即使主回复已经结束，未结束的子智能体和后台命令仍会阻止无人连接时的空闲回收与自动换版。部署只请求 `daemon.stop { ifIdle: true }`，守护进程在停止前再次核对在途请求、会话状态和未读结果。旧守护进程不认识该参数，有存活会话时会拒绝停止，主机保留它并暂存新版本。用户明确停止会话的操作仍然有效。
 
 重新连接时，任务调度器恢复正在运行的任务。已经结束回复、仍有原生任务的会话由 [Sessions.rejoinBackground](../../apps/host/src/sessions/index.ts) 核对主机记录、运行时、工作目录和权限后接回。只恢复观察与工具连接，不为旧回复再建一轮。新版守护进程还会返回会话启动时的附加目录和 Rust 加速配置标识，供主机判断配置是否变化，旧版缺少这两个字段时沿用既有默认值。若启动记录已超出日志窗口，守护进程会随连接返回仍在运行的任务信息，供主机恢复列表，不重复写入聊天记录。旧版守护进程没有后台任务标志，不能主动接回这类会话。验证见 [SSH 重启测试](../../apps/host/test/ssh-agents.test.ts) 和 [守护进程测试](../../apps/remote/test/daemon.test.ts)。
+
+## 定时任务常驻与同步
+
+绑定 SSH 机器项目的用户定时任务通过 `schedules.sync` / `schedules.upsert` / `schedules.delete` / `schedules.runNow` / `schedules.pullRuns` 同步到[远端调度器](../../apps/remote/src/daemon/schedules.ts)，状态原子写入远端根目录的 `schedules/state.json`。只要远端仍有 `active` 定时任务、在途执行或尚未被主机确认（ack）的执行记录，[守护进程](../../apps/remote/src/daemon/daemon.ts)就不会在无连接时自动空闲退出，从而在本地主机休眠或 SSH 断线期间也能独立按 cron 触发；主机重连后幂等拉回执行结果并写入独立会话与收件箱，详见[定时任务](schedules.md)。验证见 `apps/remote/test/schedules.test.ts` 与 `apps/host/test/schedules.test.ts`。

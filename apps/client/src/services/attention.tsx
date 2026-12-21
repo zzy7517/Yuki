@@ -90,7 +90,10 @@ export function Attention(props: {
           .list<InboxItemView>("inbox", "items")
           .find((row) => row.id === id.slice("inbox:".length));
         if (!item) return;
-        if (item.kind === "draft" && item.conversationId) {
+        if (
+          (item.kind === "draft" || item.kind === "schedule") &&
+          item.conversationId
+        ) {
           if (item.messageId)
             rowFocus.set({
               conversationId: item.conversationId,

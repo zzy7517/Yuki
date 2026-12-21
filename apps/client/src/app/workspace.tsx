@@ -84,6 +84,7 @@ import { TopicDirectoriesDialog } from "../pages/chat/topic-directories";
 import { Onboard } from "../pages/onboarding";
 import { PhoneHostSetup } from "../pages/onboarding/phone-host-setup";
 import { Projects } from "../pages/projects/projects";
+import { Schedules } from "../pages/schedules/schedules";
 import { RuntimePicker } from "../pages/settings/agents/runtime";
 import { AgentEditor } from "../pages/settings/agents/editor";
 import { Settings } from "../pages/settings/settings";
@@ -1261,6 +1262,9 @@ export function Workspace(props: {
                     }}
                   />
                 </If>
+                <If when={page() === "schedules" && features.schedules()}>
+                  <Schedules layout={props.layout} onOpenConversation={open} />
+                </If>
                 <If when={page() === "pending"}>
                   <View
                     style={{
@@ -1314,6 +1318,7 @@ export function Workspace(props: {
                   <More
                     layout={props.layout}
                     onSettings={() => showSettings()}
+                    onSchedules={() => navigate("schedules")}
                   />
                 </If>
               </View>

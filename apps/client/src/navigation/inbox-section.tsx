@@ -80,7 +80,10 @@ export function InboxSection(props: {
       void host
         .call("inbox", "markRead", { ids: [item.id], unread: false })
         .catch(() => {});
-    if (item.kind === "draft" && item.conversationId) {
+    if (
+      (item.kind === "draft" || item.kind === "schedule") &&
+      item.conversationId
+    ) {
       if (item.messageId)
         rowFocus.set({
           conversationId: item.conversationId,
@@ -241,13 +244,30 @@ export function InboxSection(props: {
                             flexShrink: 0,
                           }}
                         >
-                          <If when={item().status}>
+                          <If when={item().kind === "schedule"}>
+                            <Icon
+                              name="routines"
+                              size={icon.sm}
+                              tone={
+                                item().status === "failed" ? "red" : "muted"
+                              }
+                            />
+                          </If>
+                          <If
+                            when={item().kind !== "schedule" && item().status}
+                          >
                             <TaskGlyph
                               status={item().status as BoardTaskStatus}
                               size={icon.sm}
                             />
                           </If>
-                          <If when={!item().status && item().actorAgentId}>
+                          <If
+                            when={
+                              item().kind !== "schedule" &&
+                              !item().status &&
+                              item().actorAgentId
+                            }
+                          >
                             <AgentFace
                               id={item().actorAgentId ?? undefined}
                               size={icon.md}

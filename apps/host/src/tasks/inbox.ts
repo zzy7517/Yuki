@@ -501,6 +501,40 @@ export class TaskInbox {
     );
   }
 
+  /** A scheduled run that completed or failed in its own standalone conversation. */
+  schedule(
+    input: {
+      runId: string;
+      conversationId: string | null;
+      messageId?: string | null;
+      title: string;
+      detail: string;
+      status: "succeeded" | "failed";
+      actorAgentId: string | null;
+      at: number;
+    },
+    now = this.#now(),
+  ): void {
+    const id = `schedule:${input.runId}`;
+    this.note(
+      {
+        id,
+        taskId: null,
+        kind: "schedule",
+        sourceId: id,
+        title: input.title,
+        number: null,
+        detail: input.detail,
+        status: input.status,
+        actorAgentId: input.actorAgentId,
+        conversationId: input.conversationId,
+        messageId: input.messageId ?? null,
+        at: input.at,
+      },
+      now,
+    );
+  }
+
   markRead(
     ids: readonly string[],
     unread: boolean,

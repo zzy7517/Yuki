@@ -20,6 +20,8 @@ export interface Features {
   workspaces: () => boolean;
   /** Questions and approvals waiting for the user (the inbox, Captain's proposals, tasks'). */
   pending: () => boolean;
+  /** User-configured recurring schedules (`schedules` target). */
+  schedules: () => boolean;
   /** The host's own library of skills, each a folder with a `SKILL.md` (the `skills` target). */
   skills: () => boolean;
   mcp: () => boolean;
@@ -60,6 +62,7 @@ export function useFeatures(): Features {
     // A board of tasks does not bring the inbox with it: each follows its own calls, and a host
     // whose tasks never ask has no such place.
     pending: served("inbox"),
+    schedules: () => has("schedules"),
     skills: served("skills"),
     mcp: served("mcp"),
     attachments: () =>

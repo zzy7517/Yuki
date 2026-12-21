@@ -630,6 +630,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       // waiting on it.
       product.memory.stop();
       product.channels.stop();
+      product.schedules.stop();
       ssh.halt();
       await relay
         ?.stop()

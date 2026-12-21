@@ -16,6 +16,7 @@
 | 主机用到的 oar 能力                        | [oar 接入](../oar-coverage.md)        |
 | 产品与主机行为上的硬约束                   | [架构决策](../adr/README.md)          |
 | 任务的排队、执行、汇报和 worktree          | [任务](tasks.md)                      |
+| 定时任务：独立会话、收件箱与远端独立触发   | [定时任务](schedules.md)              |
 | SSH 主机：连接、远端程序、在那台机器上跑   | [SSH 主机](ssh-hosts.md)              |
 | 会话引擎：一轮对话怎么跑在 oar 上          | [会话引擎](sessions.md)               |
 | 客户端只画主机提供的能力                   | [客户端能力](client-capabilities.md)  |

@@ -1,0 +1,400 @@
+import type {
+  MachineView,
+  ScheduleIsolation,
+  ScheduleView,
+} from "@yuki/client-contracts";
+import {
+  SCHEDULE_CRON_PRESETS,
+  validateCronExpression,
+  validateScheduleTimezone,
+} from "@yuki/client-contracts";
+import type { Layout } from "../../components";
+import { signal, View } from "nsh";
+import {
+  Button,
+  colors,
+  dialogWidth,
+  Field,
+  Label,
+  Modal,
+  row,
+  SmoothScroll,
+} from "../../components";
+import { LayoutSelect } from "../../components/select";
+import { showToast } from "../../components/toast";
+import { ToggleSwitch } from "../../components/toggle-switch";
+import { radius, space, weight } from "../../components/tokens";
+import { uiText } from "../../i18n";
+import { useHost } from "../../services/host";
+import { Segmented } from "../../ui/tabs";
+
+const modalHeight = 620;
+const selectMenuWidth = 300;
+const CUSTOM_PRESET = "custom";
+
+const PRESET_LABELS = {
+  everyMinute: "schedulesPresetEveryMinute",
+  everyHour: "schedulesPresetEveryHour",
+  dailyAtNine: "schedulesPresetDailyAtNine",
+  weekdaysAtNine: "schedulesPresetWeekdaysAtNine",
+  mondaysAtNine: "schedulesPresetMondaysAtNine",
+} as const;
+
+function defaultTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
+function presetForCron(cron: string): string {
+  const trimmed = cron.trim();
+  const hit = SCHEDULE_CRON_PRESETS.find((entry) => entry.cron === trimmed);
+  return hit ? hit.id : CUSTOM_PRESET;
+}
+
+export function ScheduleFormModal(props: {
+  layout: Layout;
+  editing?: ScheduleView | undefined;
+  onClose: () => void;
+}) {
+  const host = useHost();
+  const c = colors();
+  const phone = () => props.layout === "phone";
+  const initial = props.editing;
+
+  const activeProjects = () =>
+    host
+      .projects()
+      .filter((entry) => entry.kind === "project" && !entry.archived);
+  const machines = () => host.list<MachineView>("machines");
+
+  const name = signal(initial?.name ?? "");
+  const prompt = signal(initial?.prompt ?? "");
+  const projectId = signal(initial?.projectId ?? activeProjects()[0]?.id ?? "");
+  const agentId = signal(initial?.agentId ?? "");
+  const cron = signal(initial?.cron ?? "0 9 * * *");
+  const timezone = signal(initial?.timezone ?? defaultTimezone());
+  const isolation = signal<ScheduleIsolation>(initial?.isolation ?? "local");
+  const archiveOnFinish = signal(initial?.archiveOnFinish ?? true);
+  const maxRunsText = signal(
+    initial?.maxRuns != null ? String(initial.maxRuns) : "",
+  );
+  const saving = signal(false);
+  const formError = signal("");
+
+  const selectedProject = () =>
+    activeProjects().find((entry) => entry.id === projectId());
+
+  const machineAgents = () => {
+    const proj = selectedProject();
+    const machineId = proj?.machineId;
+    return host.agents().filter((agent) => {
+      if (agent.runtimeOnly) return false;
+      if (!machineId) return true;
+      return !agent.machineId || agent.machineId === machineId;
+    });
+  };
+
+  const machineLabel = (machineId: string): string => {
+    const found = machines().find((entry) => entry.id === machineId);
+    return found?.name ?? machineId;
+  };
+
+  const projectItems = () =>
+    activeProjects().map((proj) => ({
+      value: proj.id,
+      title:
+        proj.machineId && machines().length > 1
+          ? `${proj.name} · ${machineLabel(proj.machineId)}`
+          : proj.name,
+    }));
+
+  const agentItems = () => [
+    { value: "", title: uiText("schedulesFieldAgentDefault") },
+    ...machineAgents().map((agent) => ({
+      value: agent.id,
+      title: agent.name,
+    })),
+  ];
+
+  const presetItems = () => [
+    ...SCHEDULE_CRON_PRESETS.map((entry) => ({
+      value: entry.id,
+      title: uiText(
+        PRESET_LABELS[entry.id as keyof typeof PRESET_LABELS] ??
+          "schedulesPresetCustom",
+      ),
+    })),
+    { value: CUSTOM_PRESET, title: uiText("schedulesPresetCustom") },
+  ];
+
+  const cronError = () => validateCronExpression(cron());
+  const tzError = () => validateScheduleTimezone(timezone());
+
+  async function submit() {
+    if (saving()) return;
+    const trimmedPrompt = prompt().trim();
+    if (trimmedPrompt === "") {
+      formError.set(uiText("schedulesErrorPromptRequired"));
+      return;
+    }
+    const chosenProject = projectId().trim();
+    if (chosenProject === "") {
+      formError.set(uiText("schedulesErrorProjectRequired"));
+      return;
+    }
+    const cErr = cronError();
+    if (cErr !== null) {
+      formError.set(cErr);
+      return;
+    }
+    const tErr = tzError();
+    if (tErr !== null) {
+      formError.set(tErr);
+      return;
+    }
+    let parsedMaxRuns: number | null = null;
+    const maxRaw = maxRunsText().trim();
+    if (maxRaw !== "") {
+      const value = Number(maxRaw);
+      if (!Number.isInteger(value) || value <= 0) {
+        formError.set(uiText("schedulesErrorMaxRuns"));
+        return;
+      }
+      parsedMaxRuns = value;
+    }
+
+    formError.set("");
+    saving.set(true);
+    try {
+      const chosenAgent = agentId().trim();
+      const payload = {
+        name: name().trim(),
+        prompt: trimmedPrompt,
+        projectId: chosenProject,
+        agentId: chosenAgent === "" ? null : chosenAgent,
+        cron: cron().trim(),
+        timezone: timezone().trim(),
+        isolation: isolation(),
+        archiveOnFinish: archiveOnFinish(),
+        maxRuns: parsedMaxRuns,
+      };
+      const result = initial
+        ? await host.action(() =>
+            host.call("schedules", "update", { id: initial.id, ...payload }),
+          )
+        : await host.action(() => host.call("schedules", "create", payload));
+      if (result) {
+        showToast({
+          title: uiText(
+            initial ? "schedulesToastUpdated" : "schedulesToastCreated",
+          ),
+        });
+        props.onClose();
+      }
+    } finally {
+      saving.set(false);
+    }
+  }
+
+  return (
+    <Modal
+      title={uiText(initial ? "schedulesEdit" : "schedulesNew")}
+      width={dialogWidth.md}
+      height={modalHeight}
+      phone={phone()}
+      sheet={phone()}
+      onClose={props.onClose}
+    >
+      <View style={{ flex: 1, minHeight: 0 }}>
+        <SmoothScroll style={{ flex: 1 }}>
+          <View style={{ padding: space[16], gap: space[12] }}>
+            <Field
+              label={uiText("schedulesFieldName")}
+              value={name()}
+              placeholder={uiText("schedulesFieldNameHint")}
+              onChange={(value) => name.set(value)}
+            />
+
+            <Field
+              label={uiText("schedulesFieldPrompt")}
+              value={prompt()}
+              placeholder={uiText("schedulesFieldPromptHint")}
+              multiline
+              onChange={(value) => prompt.set(value)}
+            />
+
+            <View style={{ gap: space[4] }}>
+              <Label variant="small" weight={weight.medium}>
+                {uiText("schedulesFieldProject")}
+              </Label>
+              <LayoutSelect
+                accessibilityLabel={uiText("schedulesFieldProject")}
+                value={projectId()}
+                placeholder={uiText("schedulesFieldProjectPick")}
+                items={projectItems()}
+                menuWidth={selectMenuWidth}
+                onChange={({ value }) => {
+                  const next = value ?? "";
+                  projectId.set(next);
+                  const proj = activeProjects().find((p) => p.id === next);
+                  const validAgent = host
+                    .agents()
+                    .find(
+                      (a) =>
+                        a.id === agentId() &&
+                        (!proj?.machineId ||
+                          !a.machineId ||
+                          a.machineId === proj.machineId),
+                    );
+                  if (!validAgent) agentId.set("");
+                }}
+              />
+            </View>
+
+            <View style={{ gap: space[4] }}>
+              <Label variant="small" weight={weight.medium}>
+                {uiText("schedulesFieldAgent")}
+              </Label>
+              <LayoutSelect
+                accessibilityLabel={uiText("schedulesFieldAgent")}
+                value={agentId()}
+                items={agentItems()}
+                menuWidth={selectMenuWidth}
+                onChange={({ value }) => agentId.set(value ?? "")}
+              />
+            </View>
+
+            <View style={{ gap: space[4] }}>
+              <Label variant="small" weight={weight.medium}>
+                {uiText("schedulesFieldCadence")}
+              </Label>
+              <LayoutSelect
+                accessibilityLabel={uiText("schedulesFieldCadence")}
+                value={presetForCron(cron())}
+                items={presetItems()}
+                menuWidth={selectMenuWidth}
+                onChange={({ value }) => {
+                  const found = SCHEDULE_CRON_PRESETS.find(
+                    (entry) => entry.id === value,
+                  );
+                  if (found) cron.set(found.cron);
+                }}
+              />
+            </View>
+
+            <View style={{ gap: space[4] }}>
+              <Field
+                label={uiText("schedulesFieldCron")}
+                value={cron()}
+                placeholder={uiText("schedulesFieldCronHint")}
+                invalid={cronError() !== null}
+                onChange={(value) => cron.set(value)}
+              />
+              <If when={cronError() !== null}>
+                <Label variant="caption" tone="red">
+                  {cronError() ?? ""}
+                </Label>
+              </If>
+            </View>
+
+            <View style={{ gap: space[4] }}>
+              <Field
+                label={uiText("schedulesFieldTimezone")}
+                value={timezone()}
+                placeholder={uiText("schedulesFieldTimezoneHint")}
+                invalid={tzError() !== null}
+                onChange={(value) => timezone.set(value)}
+              />
+              <If when={tzError() !== null}>
+                <Label variant="caption" tone="red">
+                  {tzError() ?? ""}
+                </Label>
+              </If>
+            </View>
+
+            <View style={{ gap: space[4] }}>
+              <Label variant="small" weight={weight.medium}>
+                {uiText("schedulesFieldIsolation")}
+              </Label>
+              <Segmented<ScheduleIsolation>
+                value={isolation()}
+                options={[
+                  { value: "local", label: uiText("schedulesIsolationLocal") },
+                  {
+                    value: "worktree",
+                    label: uiText("schedulesIsolationWorktree"),
+                  },
+                ]}
+                onChange={(next) => isolation.set(next)}
+              />
+            </View>
+
+            <View
+              style={{
+                ...row,
+                justifyContent: "space-between",
+                paddingVertical: space[4],
+              }}
+            >
+              <Label variant="small" weight={weight.medium}>
+                {uiText("schedulesFieldArchive")}
+              </Label>
+              <ToggleSwitch
+                label={uiText("schedulesFieldArchive")}
+                checked={archiveOnFinish()}
+                onChange={(next) => archiveOnFinish.set(next)}
+              />
+            </View>
+
+            <Field
+              label={uiText("schedulesFieldMaxRuns")}
+              value={maxRunsText()}
+              placeholder={uiText("schedulesFieldMaxRunsHint")}
+              onChange={(value) => maxRunsText.set(value)}
+            />
+
+            <If when={formError() !== ""}>
+              <View
+                style={{
+                  padding: space[8],
+                  borderRadius: radius.md,
+                  backgroundColor: c().redFill,
+                }}
+              >
+                <Label variant="caption" tone="red">
+                  {formError()}
+                </Label>
+              </View>
+            </If>
+          </View>
+        </SmoothScroll>
+
+        <View
+          style={{
+            ...row,
+            justifyContent: "flex-end",
+            gap: space[8],
+            padding: space[12],
+            borderTopWidth: 1,
+            borderColor: c().border,
+          }}
+        >
+          <Button
+            label={uiText("cancel")}
+            tone="ghost"
+            onPress={props.onClose}
+          />
+          <Button
+            label={uiText(initial ? "schedulesSave" : "schedulesCreate")}
+            tone="primary"
+            disabled={saving()}
+            onPress={() => void submit()}
+          />
+        </View>
+      </View>
+    </Modal>
+  );
+}
