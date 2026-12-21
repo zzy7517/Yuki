@@ -39,7 +39,6 @@ export function CenterAddMenu(props: {
   controller: CenterTabsController;
   target: () => WorkspaceTarget | undefined;
   rootPath: () => string | undefined;
-  taskId?: string | undefined;
 }) {
   const host = useHost();
   const c = colors();
@@ -52,7 +51,7 @@ export function CenterAddMenu(props: {
   const canTerminal = () =>
     Boolean(props.target()) && host.can("taskWorkspace.terminalOpen");
   const canTempSession = () =>
-    Boolean(props.taskId) && host.can("taskWorkspace.sessionCreate");
+    Boolean(props.target()?.taskId) && host.can("taskWorkspace.sessionCreate");
   const showAddMenu = () => canTerminal() || canTempSession();
 
   const listedScope = signal("");
@@ -77,15 +76,12 @@ export function CenterAddMenu(props: {
       }
     }
     if (
-      props.taskId &&
+      target?.taskId &&
       canTempSession() &&
       host.can("taskWorkspace.sessionList")
     ) {
       try {
-        const listed = await host.call("taskWorkspace", "sessionList", {
-          taskId: props.taskId,
-          ...(target?.directoryId ? { directoryId: target.directoryId } : {}),
-        });
+        const listed = await host.call("taskWorkspace", "sessionList", target);
         if (request !== generation) return;
         backgroundSessions.set(listed.sessions);
       } catch {
@@ -116,15 +112,12 @@ export function CenterAddMenu(props: {
   }
 
   async function openNewTempSession() {
-    if (!props.taskId || !canTempSession() || creating()) return;
     const target = props.target();
+    if (!target?.taskId || !canTempSession() || creating()) return;
     creating.set(true);
     banner.set("");
     try {
-      const created = await host.call("taskWorkspace", "sessionCreate", {
-        taskId: props.taskId,
-        ...(target?.directoryId ? { directoryId: target.directoryId } : {}),
-      });
+      const created = await host.call("taskWorkspace", "sessionCreate", target);
       props.controller.openSession(created.session);
     } catch (error) {
       logProblem(error);

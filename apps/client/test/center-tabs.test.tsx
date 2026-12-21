@@ -391,3 +391,49 @@ test("pressing a session tab gives the keyboard only to its visible composer", a
   await app.keyboard.press("d");
   expect(app.texts()).toContain("abcd");
 });
+
+const scenarioApp = (scenario: string) =>
+  open(fixture, {
+    width: 1080,
+    height: 800,
+    locale: "zh-CN",
+    platform: "web",
+    storage: { scenario, "eta.panel.width": "720" },
+  });
+
+test("a wide saved workspace panel cannot cover the only task add button", async () => {
+  const app = await scenarioApp("widePanes");
+  await app.waitFor("id:workspace-panel");
+  const button = app.layout("id:center-tab-add")!;
+  const panel = app.layout("id:workspace-panel")!;
+  expect(button.x + button.width).toBeLessThanOrEqual(panel.x);
+  expect(app.shows("id:center-tab-bar")).toBe(false);
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[临时会话]");
+  await app.waitFor("id:temp-session-bar");
+});
+
+test("task header respects workspace, layout and independent session and terminal capabilities", async () => {
+  for (const scenario of [
+    "none",
+    "unmade",
+    "docked",
+    "sessionOnly",
+    "terminalOnly",
+    "local",
+  ]) {
+    const app = await scenarioApp(scenario);
+    await app.waitFor("id:task-chat-context");
+    expect(app.shows("id:center-tab-bar")).toBe(false);
+    const visible = ["sessionOnly", "terminalOnly", "local"].includes(scenario);
+    expect(app.shows("id:center-tab-add")).toBe(visible);
+    if (visible) {
+      await app.press("id:center-tab-add");
+      expect(app.shows("role:menuitem[临时会话]")).toBe(
+        scenario !== "terminalOnly",
+      );
+      expect(app.shows("role:menuitem[终端]")).toBe(scenario !== "sessionOnly");
+    }
+    app.dispose();
+  }
+});

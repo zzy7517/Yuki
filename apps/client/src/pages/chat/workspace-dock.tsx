@@ -105,7 +105,7 @@ export function WorkspaceDock(props: DockProps) {
           width: paneWidth("panel"),
           borderLeftWidth: 1,
           borderColor: c().border,
-          flexShrink: 0,
+          flexShrink: "taskId" in props.owner ? 1 : 0,
           backgroundColor: chromeSurface(c()),
         }}
       >

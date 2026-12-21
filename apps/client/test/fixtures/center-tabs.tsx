@@ -164,7 +164,11 @@ function makeTask(id: "t2" | "t3", english = false): BoardTaskDetail {
   } as unknown as BoardTaskDetail;
 }
 
-function Fixture(props: { capture: boolean; skin?: string }) {
+function Fixture(props: {
+  capture: boolean;
+  skin?: string;
+  scenario?: string;
+}) {
   const host = createHost();
   const log: string[] = [];
   const sent = signal<string[]>([]);
@@ -468,6 +472,23 @@ function Fixture(props: { capture: boolean; skin?: string }) {
     "taskWorkspace.sessionList",
   ];
 
+  if (props.scenario === "sessionOnly" || props.scenario === "none")
+    ops.splice(ops.indexOf("taskWorkspace.terminalOpen"), 1);
+  if (props.scenario === "terminalOnly" || props.scenario === "none")
+    ops.splice(ops.indexOf("taskWorkspace.sessionCreate"), 1);
+  const detail = makeTask("t2");
+  if (props.scenario === "unmade" || props.scenario === "local") {
+    const mode = props.scenario === "local" ? "local" : "worktree";
+    targets["tasks.t2"].sections.task = {
+      ...detail,
+      workspace: { ...detail.workspace, mode, path: null },
+      workspaces: detail.workspaces?.map((one) => ({
+        ...one,
+        mode,
+        path: null,
+      })),
+    };
+  }
   let hostStatus: "open" | "reconnecting" = "open";
   const pushState = (status: "open" | "reconnecting" = hostStatus) => {
     hostStatus = status;
@@ -814,12 +835,18 @@ function Fixture(props: { capture: boolean; skin?: string }) {
               </View>
             </If>
             <FocusAreas.Provider value={createFocusAreas()}>
-              <TaskDetail
-                id={activeTask()}
-                layout={layout()}
-                onClose={() => undefined}
-                onTask={() => undefined}
-              />
+              <View style={{ flex: 1, flexDirection: "row" }}>
+                <If when={props.scenario === "widePanes"}>
+                  <View style={{ width: 420, flexShrink: 0 }} />
+                </If>
+                <TaskDetail
+                  docked={props.scenario === "docked"}
+                  id={activeTask()}
+                  layout={layout()}
+                  onClose={() => undefined}
+                  onTask={() => undefined}
+                />
+              </View>
             </FocusAreas.Provider>
           </View>
         </Palette.Provider>
@@ -835,6 +862,7 @@ async function startFixture() {
   const skin = storedPalette(
     url.get("skin") ?? (await Storage.getItem("skin")),
   );
-  mount(() => <Fixture capture={capture} skin={skin} />);
+  const scenario = (await Storage.getItem("scenario")) ?? "";
+  mount(() => <Fixture capture={capture} skin={skin} scenario={scenario} />);
 }
 void startFixture();
