@@ -77,6 +77,16 @@ export interface ChildView {
   report?: { turn: number; text: string; outcome: string; shared: boolean };
 }
 
+/** How much detail a runtime reports for a native subagent. */
+export type NativeChildCapability = "live_stream" | "summary_only";
+
+/** Why a native subagent's captured public timeline is incomplete. */
+export type NativeChildTruncationReason =
+  | "prefix_evicted"
+  | "session_gap"
+  | "step_limit"
+  | "size_limit";
+
 /** A task reported by the runtime itself, independent of host-created subagents. */
 export interface NativeChildView {
   id: string;
@@ -86,4 +96,74 @@ export interface NativeChildView {
   model?: string;
   output?: string;
   summary?: string;
+  /** Owning parent native child key when this subagent is nested under another child. */
+  parentId?: string;
+  /** Nesting depth (0 for direct children of the root session). */
+  depth?: number;
+  /** Whether the runtime streams live text/tool events or only start/summary metadata. */
+  capability?: NativeChildCapability;
+  /** True when the runtime does not forward child turn completion (e.g. Mistral Vibe ACP). */
+  noTerminalEvent?: boolean;
+  /** Runtime id that reported this native child. */
+  runtime?: string;
+  /** Number of execution rounds accumulated under this stable child key. */
+  rounds?: number;
+  /** Number of captured public steps available via `sessions.nativeChildDetail`. */
+  stepCount?: number;
+  /** True when earlier records or excess output were dropped/truncated. */
+  truncated?: boolean;
+  truncationReasons?: NativeChildTruncationReason[];
+  startedAt?: number;
+  updatedAt?: number;
+}
+
+/** One sanitized, bounded public step in a native subagent's timeline. */
+export type NativeChildStep =
+  | {
+      seq: number;
+      round: number;
+      at: number;
+      kind: "text";
+      text: string;
+      truncated?: boolean;
+    }
+  | {
+      seq: number;
+      round: number;
+      at: number;
+      kind: "tool";
+      callId: string;
+      name: string;
+      input?: unknown;
+      status: "running" | "completed" | "failed";
+      output?: string;
+      outputTruncated?: boolean;
+      exitCode?: number | null;
+    }
+  | {
+      seq: number;
+      round: number;
+      at: number;
+      kind: "status";
+      status: NativeChildView["status"];
+      summary?: string;
+      model?: string;
+    };
+
+/** Metadata section published on an on-demand native child detail stream target. */
+export interface NativeChildDetailMeta {
+  sessionId: string;
+  childKey: string;
+  child: NativeChildView;
+  seq: number;
+  live: boolean;
+  truncated: boolean;
+  truncationReasons: NativeChildTruncationReason[];
+}
+
+/** On-demand snapshot returned by `sessions.nativeChildDetail`. */
+export interface NativeChildDetail extends NativeChildDetailMeta {
+  steps: NativeChildStep[];
+  /** Wire state target the client subscribes to for paced live updates while viewing. */
+  streamTarget: string;
 }

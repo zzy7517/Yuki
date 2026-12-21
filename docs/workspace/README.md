@@ -96,7 +96,8 @@ Paseo 的终端（`packages/server/src/terminal/`）走的是另一条路线，�
 
 - **打开文件与查看全部**。单击「更改」的一行打开单文件差异，点分组上的「查看全部」在[中央变更总览标签](../../apps/client/src/pages/chat/center-changes-tab.tsx)中以瀑布流展示该分组全部文件的差异对比，单击「文件」树中的文件打开正文，键盘聚焦后按 Enter 也可以打开。目录只展开或收起。右栏保留列表。未提供中央标签的布局仍可在面板中查看文件。同一工作区同一路径复用一个文件标签，同一工作区的未提交/已提交分组各自复用一个变更总览标签。标签按主机和任务或聊天分别保存在[中央标签状态](../../apps/client/src/pages/chat/center-tabs-state.ts)中。
 - **文件与文件更改**：[中央文件标签](../../apps/client/src/pages/chat/center-file-tab.tsx)直接复用 `createWorkspaceState`、`WorkspaceDiff` 和 `WorkspaceEditor`，与右栏共享同一份内存草稿、滚动位置、外部修改冲突比对、行内批注和升级草稿保护，并可在标签内直接切「差异」/「文件」。
-- **关闭标签**。点标签上的 × 关闭该项。Mac 上按 ⌘W 关闭当前文件、差异或终端，焦点在编辑器和终端里也生效。主对话和临时会话不使用这个标签快捷键。关闭有未保存修改的文件或差异时，可以取消或放弃修改。最后一个附加标签关闭后回到主对话。浏览器可能会保留 ⌘W 并关闭网页，请用标签上的 ×。
+- **只读子智能体标签**：主机声明 `sessions.nativeChildDetail` 时，从任务页「子智能体」列表（含任务进入 `done`、`cancelled`、`archived` 只读态后的底部轻量入口 `ReadOnlySubagentsBar`）点击任意原生子智能体，可在中央标签栏按 `(sessionId, childKey)` 去重打开纯只读页签（[CenterSubagentTabView](../../apps/client/src/pages/chat/center-subagent-tab.tsx)）。同名并发项自动附加 `#1`、`#2` 序号消歧；`CenterTabBody` 以 `display: "none"` 保持滚动位置与 `ToolCallCard` 折叠态；页签内无输入框与停止按钮，不调用 `taskWorkspace.sessionCreate`、`conversations.send`、`sessions.stopTask` 或 `conversations.stop`，关闭仅移除视图并退订明细流，不中断后台执行且可随时重开。仅上报摘要或不转发结束事件的运行时（如 Mistral Vibe）以及重连截断/日志缺口均在页签内显式提示。原生子智能体不与看板子任务或临时会话混用。
+- **关闭标签**。点标签上的 × 关闭该项。Mac 上按 ⌘W 关闭当前文件、差异、终端或只读子智能体页签，焦点在编辑器和终端里也生效。主对话和临时会话不使用这个标签快捷键。关闭有未保存修改的文件或差异时，可以取消或放弃修改。最后一个附加标签关闭后回到主对话。浏览器可能会保留 ⌘W 并关闭网页，请用标签上的 ×。
 - **结束终端**。关闭[中央终端标签](../../apps/client/src/pages/chat/center-terminal-tab.tsx)会直接结束其中的程序，不再确认。Ctrl+W 仍交给终端。标签栏按该标签的工作区绑定和当前 `terminalId` 调用 [`taskWorkspace.terminalClose`](../../apps/host/src/tasks/terminal.ts)，同一终端关闭期间不重复请求。主机移除该终端后无法再连接，进程退出可能稍晚。已退出的终端可直接移除，重新打开会使用新 ID。结束失败时保留标签并显示提示，可再次点 ×。
 
 ### 任务临时会话何时保存
@@ -121,7 +122,7 @@ Paseo 的终端（`packages/server/src/terminal/`）走的是另一条路线，�
 
 - 主机端到端与 SSH/权限/隔离：`pnpm exec vitest run apps/host/test/task-temp-sessions.test.ts apps/host/test/leader-memory.test.ts apps/host/test/shared-reports.test.ts`
 - 契约检查：`pnpm exec vitest run packages/client-contracts/test/operations.test.ts`
-- 客户端状态与交互：`pnpm --filter @yuki/client test test/center-tabs-state.test.ts`、`pnpm --filter @yuki/client test test/center-tabs.test.tsx`、`pnpm --filter @yuki/client test test/leader-workspace.test.tsx`
+- 客户端状态与交互：`pnpm --filter @yuki/client test test/center-tabs-state.test.ts`、`pnpm --filter @yuki/client test test/center-tabs.test.tsx`、`pnpm --filter @yuki/client test test/center-subagent-tabs.test.tsx`、`pnpm --filter @yuki/client test test/leader-workspace.test.tsx`
 - 在 Mac 上用隔离的 AppKit 测试实例验证快捷键，窗口保持隐藏，主机使用测试数据。运行 `pnpm --filter @yuki/client test test/center-tabs.test.tsx --filter Command --target macos --headless --release`。将目标改为 `web` 可用无头 Chromium 检查网页收到按键后的行为。
 
 ## 界面示例

@@ -1,4 +1,8 @@
-import type { ConversationInfo, MemberView } from "@yuki/client-contracts";
+import type {
+  ConversationInfo,
+  MemberView,
+  NativeChildView,
+} from "@yuki/client-contracts";
 import { effect, keymap, platform, Scroll, signal, View } from "nsh";
 import { Button, colors, focusRing, Icon, Label, row } from "../../components";
 import { FocusAreas } from "../../app/focus-areas";
@@ -27,7 +31,9 @@ import {
   fileTabLabel,
   joinDisplayPath,
   MAIN_TAB_ID,
+  subagentTabLabel,
   type CenterFileTab,
+  type CenterSubagentTab,
   type CenterTab,
   type CenterTabsController,
 } from "./center-tabs-state";
@@ -84,7 +90,7 @@ export function CenterTabBar(props: {
       void props.controller.closeTerminal(tab);
       return;
     }
-    // Closing a temporary session tab closes only the view.
+    // Closing a temporary session or read-only subagent tab closes only the view.
     props.controller.remove(tab.id);
   }
 
@@ -133,12 +139,31 @@ export function CenterTabBar(props: {
     return info?.stewardId ?? info?.leaderId ?? undefined;
   };
 
+  const subagentView = (tab: CenterSubagentTab) => {
+    const list =
+      host.section<NativeChildView[]>(
+        `sessions.${tab.sessionId}`,
+        "nativeChildren",
+      ) ?? [];
+    return list.find((item) => item.id === tab.childKey);
+  };
+
+  const subagentDisplayName = (tab: CenterSubagentTab) =>
+    subagentView(tab)?.name ?? tab.name;
+
   const tabLabel = (tab: CenterTab) => {
     if (tab.kind === "file") return fileTabLabel(tab, props.controller.tabs());
     if (tab.kind === "changes")
       return changesTabLabel(tab, props.controller.tabs());
     if (tab.kind === "terminal")
       return uiText("centerTerminalName", { index: tab.number });
+    if (tab.kind === "subagent") {
+      return subagentTabLabel(
+        tab,
+        props.controller.tabs(),
+        subagentDisplayName,
+      );
+    }
     return sessionDisplayName(tab);
   };
 
@@ -271,6 +296,11 @@ export function CenterTabBar(props: {
                       sessionRunning(current.conversationId)
                     );
                   };
+                  const subagentStatus = () => {
+                    const current = tab();
+                    if (current.kind !== "subagent") return undefined;
+                    return subagentView(current)?.status;
+                  };
                   return (
                     <View
                       style={{
@@ -336,6 +366,13 @@ export function CenterTabBar(props: {
                             tone={active() ? "ink" : "muted"}
                           />
                         </If>
+                        <If when={tab().kind === "subagent"}>
+                          <Icon
+                            name="gitBranch"
+                            size={icon.sm}
+                            tone={active() ? "ink" : "muted"}
+                          />
+                        </If>
                         <If when={tab().kind === "session"}>
                           {() => {
                             const current = tab() as Extract<
@@ -382,6 +419,20 @@ export function CenterTabBar(props: {
                               backgroundColor: c().blue,
                               flexShrink: 0,
                             }}
+                          />
+                        </If>
+                        <If
+                          when={
+                            subagentStatus() === "running" ||
+                            subagentStatus() === "failed"
+                          }
+                        >
+                          <StatusDot
+                            running={subagentStatus() === "running"}
+                            failed={subagentStatus() === "failed"}
+                            color={
+                              subagentStatus() === "failed" ? c().red : c().blue
+                            }
                           />
                         </If>
                       </View>

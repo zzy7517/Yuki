@@ -2858,6 +2858,51 @@ export function registerProduct(deps: ProductDeps): Product {
       },
       { unordered: true },
     ),
+    op(
+      wire,
+      "sessions",
+      "nativeChildDetail",
+      (args) => {
+        const sessionId = args.string("session");
+        const record = sessions.get(sessionId);
+        if (record === undefined || record.retired) {
+          throw new Refusal("not_found", "Session not found");
+        }
+        const taskId = args.optionalString("taskId");
+        if (taskId !== undefined && record.taskId !== taskId) {
+          throw new Refusal(
+            "forbidden",
+            "Session does not belong to this task",
+          );
+        }
+        const conversationId = args.optionalString("conversationId");
+        if (conversationId !== undefined) {
+          const ownsConversation =
+            record.conversationId === conversationId ||
+            (record.projectId !== null &&
+              engine.conversations.participant(conversationId, record.agentId)
+                ?.sessionId === record.id);
+          if (!ownsConversation) {
+            throw new Refusal(
+              "forbidden",
+              "Session does not belong to this conversation",
+            );
+          }
+        }
+        const childKey = args.string("childKey");
+        const afterSeq = args.optionalInteger("afterSeq");
+        const detail = sessions.nativeChildDetail(
+          record.id,
+          childKey,
+          afterSeq,
+        );
+        if (detail === undefined) {
+          throw new Refusal("not_found", "Subagent not found");
+        }
+        return detail;
+      },
+      { unordered: true },
+    ),
   );
 
   // The client selects a machine, never a binary, a download origin or a path.

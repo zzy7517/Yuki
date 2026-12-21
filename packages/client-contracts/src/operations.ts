@@ -51,6 +51,7 @@ import type {
   TaskWorkspaceMode,
 } from "./tasks";
 import type { SessionHistoryResult, SessionImage } from "./types";
+import type { NativeChildDetail } from "./runtime-inventory";
 import type { CustomModelPrice } from "./usage";
 import type {
   SubscriptionMachine,
@@ -226,6 +227,7 @@ export const OPERATION_ACTIONS = {
     "resync",
     "history",
     "image",
+    "nativeChildDetail",
   ],
   sshHosts: [
     "add",
@@ -345,6 +347,7 @@ export interface OperationResults extends UnknownResults {
     resync: { session: string };
     history: SessionHistoryResult;
     image: SessionImage;
+    nativeChildDetail: NativeChildDetail;
   };
   skills: SkillLibraryResults;
   sshHosts: SshHostResults;
@@ -719,6 +722,14 @@ export interface SessionArgs {
   history: { session: string; beforeSeq?: number; limit?: number };
   /** One picture of a message's, by index (`-1`: the first). */
   image: { session: string; entryId: string; index?: number };
+  /** Read-only public detail snapshot and on-demand stream target for one native subagent. */
+  nativeChildDetail: {
+    session: string;
+    childKey: string;
+    taskId?: string;
+    conversationId?: string;
+    afterSeq?: number;
+  };
 }
 
 /* ------------------------------------------------------------------ workspaces */

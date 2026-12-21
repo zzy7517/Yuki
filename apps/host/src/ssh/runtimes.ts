@@ -693,6 +693,8 @@ export interface Taken {
   readonly additionalDirectories: Attached["additionalDirectories"];
   readonly rustSignature: Attached["rustSignature"];
   readonly nativeWorkPrefix?: Attached["nativeWorkPrefix"];
+  /** Earliest record seq present in the remote replay window (`attached.fromSeq + 1`). */
+  readonly replayFromSeq?: number | undefined;
   readonly session: Session;
   /** The machine's session is over: nothing can run in it again. */
   readonly dead: boolean;
@@ -759,6 +761,8 @@ export class RemoteRuntimes {
   readonly #warn: (message: string) => void;
   /** Told when the machine says a session is over there. */
   readonly #closed = new Set<(sessionId: string, reason: string) => void>();
+  /** Told when the remote daemon reports `session.gap` for a session. */
+  readonly #gapped = new Set<(sessionId: string) => void>();
   /** One runtime's row, kept a minute. A page reads one without waiting for the rest. */
   readonly #rows = new Map<string, { at: number; info: AgentRuntimeInfo }>();
   /** A `fresh` ask bumps this so an older probe cannot write over the new one. */
@@ -820,6 +824,14 @@ export class RemoteRuntimes {
     };
   }
 
+  /** Told when the remote daemon notifies `session.gap` for a session. */
+  onGap(handler: (sessionId: string) => void): () => void {
+    this.#gapped.add(handler);
+    return () => {
+      this.#gapped.delete(handler);
+    };
+  }
+
   /** A new client of the daemon is joined: the runtimes, the mirrors and the bridges speak over it from now on. Before it is attached again, so that the first record replayed is fed too. */
   joinedBy(program: RemoteProgram): void {
     for (const off of this.#offs.splice(0)) off();
@@ -835,12 +847,11 @@ export class RemoteRuntimes {
           String(params.reason ?? "closed"),
         ),
       ),
-      program.on("session.gap", (params) =>
-        this.#ended(
-          String(params.sessionId),
-          "what the machine kept of it was lost",
-        ),
-      ),
+      program.on("session.gap", (params) => {
+        const sessionId = String(params.sessionId);
+        for (const handler of [...this.#gapped]) handler(sessionId);
+        this.#ended(sessionId, "what the machine kept of it was lost");
+      }),
       program.on(
         "mcp.write",
         (params) =>
@@ -1238,6 +1249,7 @@ export class RemoteRuntimes {
     return {
       session,
       nativeWorkPrefix: attached.nativeWorkPrefix,
+      replayFromSeq: attached.fromSeq + 1,
       additionalDirectories: attached.additionalDirectories,
       rustSignature: attached.rustSignature,
       dead: attached.dead,

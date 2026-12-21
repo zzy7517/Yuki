@@ -8,9 +8,11 @@ import {
   joinDisplayPath,
   MAIN_TAB_ID,
   neighborTabId,
+  subagentTabLabel,
   upsertChangesTab,
   upsertFileTab,
   upsertSessionTab,
+  upsertSubagentTab,
   upsertTerminalTab,
 } from "../src/pages/chat/center-tabs-state";
 import { replyFileReferences } from "../src/pages/chat/workspace-links";
@@ -260,4 +262,63 @@ test("upsertChangesTab deduplicates per (target, working/committed), disambiguat
   controller.actions.refreshActive(web);
   controller.actions.refreshActive(api);
   expect(refreshed).toBe(1);
+});
+
+test("upsertSubagentTab deduplicates by (sessionId, childKey) and disambiguates duplicate names", () => {
+  const first = upsertSubagentTab([], {
+    sessionId: "sess-1",
+    childKey: "child-1",
+    name: "Explore",
+    taskId: "t1",
+    number: 1,
+  });
+  expect(first.tabs).toHaveLength(1);
+  expect(first.existed).toBe(false);
+  expect(subagentTabLabel(first.tabs[0] as never, first.tabs)).toBe("Explore");
+
+  // Second concurrent subagent with the exact same name gets #1 / #2 disambiguation.
+  const second = upsertSubagentTab(first.tabs, {
+    sessionId: "sess-1",
+    childKey: "child-2",
+    name: "Explore",
+    taskId: "t1",
+    number: 2,
+  });
+  expect(second.tabs).toHaveLength(2);
+  expect(subagentTabLabel(second.tabs[0] as never, second.tabs)).toBe(
+    "Explore #1",
+  );
+  expect(subagentTabLabel(second.tabs[1] as never, second.tabs)).toBe(
+    "Explore #2",
+  );
+
+  // Reopening child-1 deduplicates and focuses it instead of opening a third tab.
+  const again = upsertSubagentTab(second.tabs, {
+    sessionId: "sess-1",
+    childKey: "child-1",
+    name: "Explore",
+    taskId: "t1",
+    number: 1,
+  });
+  expect(again.tabs).toHaveLength(2);
+  expect(again.existed).toBe(true);
+  expect(again.activeId).toBe(first.activeId);
+
+  // Closing child-2 reverts child-1 back to plain name; closing child-1 returns to main.
+  const afterClose2 = closeCenterTab(
+    again.tabs,
+    second.activeId,
+    second.activeId,
+  );
+  expect(afterClose2.tabs).toHaveLength(1);
+  expect(subagentTabLabel(afterClose2.tabs[0] as never, afterClose2.tabs)).toBe(
+    "Explore",
+  );
+  const afterClose1 = closeCenterTab(
+    afterClose2.tabs,
+    first.activeId,
+    first.activeId,
+  );
+  expect(afterClose1.tabs).toHaveLength(0);
+  expect(afterClose1.activeId).toBe(MAIN_TAB_ID);
 });
