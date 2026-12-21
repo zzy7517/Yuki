@@ -53,6 +53,7 @@ import {
   type ListDrag,
   ProjectHeading,
 } from "./project-folder";
+import { FreeChatsControl } from "./free-chats";
 import { ProjectWork } from "./project-work";
 import { GlobalLeaderRow } from "./global-leader-row";
 import { GroupRow } from "./chat-list-rows";
@@ -96,8 +97,6 @@ import { RailButton } from "./rail-controls";
 const sectionHeight = 36;
 /** A section's heading in the sidebar and the tablet's list. */
 const headingHeight = space[32];
-/** Leave at least half the space below the heading for projects and archives. */
-const freeHistoryMaxHeight = "50%";
 /** Negative right margin to align a centered icon-only button's glyph with `space[16]`. */
 const toolbarButtonRightInset = -(control.sm - icon.sm) / 2;
 
@@ -168,6 +167,8 @@ export function ChatList(
     width?: number;
     selectedTask?: string;
     collapsed?: boolean;
+    /** Mounted inside `DesktopSidebar`, whose top bar already renders the Free chats button. */
+    inSidebar?: boolean;
     /** A tablet's list folds away: the button that does it, in the list's header. */
     onFold?: () => void;
     attachFold?: (node: ViewRef | null) => void;
@@ -216,6 +217,7 @@ export function ChatList(
     if (direct() && !expandedContacts.loaded()) return;
     if ((!phone() || direct()) && !foldedProjects.loaded()) return;
     const folder = chatFolderId(item, projects());
+    if (folder === freeChats) return;
     const mark = JSON.stringify([id, folder]);
     if (mark === followed && lastJump === jump) return;
     followed = mark;
@@ -294,7 +296,6 @@ export function ChatList(
     );
   });
   const folders = () => tree().projects;
-  const free = () => tree().free;
   const projectIds = () => folders().map((folder) => folder.id);
   const projectDrag = groupRowsDrag(projectIds, (id, to) => {
     const listed = projectIds();
@@ -341,7 +342,7 @@ export function ChatList(
     !!folder.project;
   const hasWork = (folder: ChatFolder) => projectTasks().has(folder.id);
   const foldable = computed(() =>
-    [free(), ...folders()].filter(
+    folders().filter(
       (folder) =>
         folder.chats.length > 0 ||
         contacts(folder).length > 0 ||
@@ -631,30 +632,6 @@ export function ChatList(
       </>
     );
   };
-  const pinnedFree = () => !phone() && !props.collapsed && !searchingNow();
-  const freeIds = () => free().chats.map((chat) => chat.id);
-  const freeDrag = groupRowsDrag(freeIds, (id, to) =>
-    setGroupsOrder(arrangeAfterDrop(groupsOrder(), freeIds(), id, to)),
-  );
-  const freeHeading = () => (
-    <ProjectHeading
-      folder={free()}
-      open={folderOpen(freeChats)}
-      selected={free().chats.some((chat) => chat.id === props.selected)}
-      phone={phone()}
-      hasTopics={free().chats.length > 0}
-      running={free().chats.filter(running).length}
-      unread={chatUnreadTotal(free().chats)}
-      drag={projectDrag}
-      onCreate={create}
-      freeCreateLabel={createLabel()}
-    />
-  );
-  const freeRows = () => (
-    <Each of={free().chats} key={(chat) => chat.id}>
-      {(chat) => rowOf(chat, true, true, freeDrag)}
-    </Each>
-  );
   /** A project's tree: the heading, its tasks and the chats under it. */
   const projectTree = () => (
     <Each of={folders()} key={(folder) => folder.id}>
@@ -786,10 +763,6 @@ export function ChatList(
   };
   const sectionsView = () => (
     <>
-      <If when={phone() && direct() && free().chats.length > 0}>
-        {freeHeading()}
-        <If when={folderOpen(freeChats)}>{freeRows()}</If>
-      </If>
       <If when={phone() && !direct()} else={projectTree()}>
         <If when={working().length}>
           <SectionHeading
@@ -860,6 +833,7 @@ export function ChatList(
             background={phone() ? "canvas" : "none"}
             inset={phone() ? space[16] : space[12]}
             end={phone() ? space[4] : undefined}
+            gap={space[4]}
           >
             <View style={{ flex: 1 }} />
             <If when={phone()}>
@@ -874,14 +848,36 @@ export function ChatList(
                 onPress={() => searching.set(!searching())}
               />
               <View>{sortMenu()}</View>
-              <Button
-                label={createLabel()}
-                icon="plus"
-                iconOnly
-                tone="ghost"
-                size={control.touch}
-                iconSize={icon.md}
-                onPress={create}
+              <If
+                when={direct()}
+                else={
+                  <Button
+                    label={createLabel()}
+                    icon="plus"
+                    iconOnly
+                    tone="ghost"
+                    size={control.touch}
+                    iconSize={icon.md}
+                    onPress={create}
+                  />
+                }
+              >
+                <FreeChatsControl
+                  layout="phone"
+                  selected={props.selected}
+                  onConversation={props.onConversation}
+                  onCreate={props.onCreate}
+                  onArchived={props.onArchived}
+                />
+              </If>
+            </If>
+            <If when={!phone()}>
+              <FreeChatsControl
+                layout="tablet"
+                selected={props.selected}
+                onConversation={props.onConversation}
+                onCreate={props.onCreate}
+                onArchived={props.onArchived}
               />
             </If>
             <If when={props.onFold}>
@@ -920,35 +916,55 @@ export function ChatList(
             <If
               when={props.collapsed}
               else={
-                <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
-                  <If when={foldable().length > 0}>
+                <>
+                  <If when={props.layout === "desktop" && !props.inSidebar}>
+                    <FreeChatsControl
+                      layout="desktop"
+                      align="start"
+                      selected={props.selected}
+                      onConversation={props.onConversation}
+                      onCreate={props.onCreate}
+                      onArchived={props.onArchived}
+                    />
+                    <View style={grow} />
+                  </If>
+                  <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
+                    <If when={foldable().length > 0}>
+                      <Button
+                        label={foldLabel()}
+                        tooltip={foldLabel()}
+                        icon={canFold() ? "collapseAll" : "expandAll"}
+                        iconOnly
+                        tone="ghost"
+                        size={control.sm}
+                        iconSize={icon.sm}
+                        onPress={toggleFolders}
+                      />
+                    </If>
+                    {sortMenu()}
                     <Button
-                      label={foldLabel()}
-                      tooltip={foldLabel()}
-                      icon={canFold() ? "collapseAll" : "expandAll"}
+                      label={uiText("paletteOpen")}
+                      icon="search"
                       iconOnly
                       tone="ghost"
                       size={control.sm}
                       iconSize={icon.sm}
-                      onPress={toggleFolders}
+                      iconTestID="sidebar-palette-icon"
+                      onPress={() => props.onPalette()}
+                      style={{ marginRight: toolbarButtonRightInset }}
                     />
-                  </If>
-                  {sortMenu()}
-                  <Button
-                    label={uiText("paletteOpen")}
-                    icon="search"
-                    iconOnly
-                    tone="ghost"
-                    size={control.sm}
-                    iconSize={icon.sm}
-                    iconTestID="sidebar-palette-icon"
-                    onPress={() => props.onPalette()}
-                    style={{ marginRight: toolbarButtonRightInset }}
-                  />
-                </View>
+                  </View>
+                </>
               }
             >
-              <RailButton label={createLabel()} icon="plus" onPress={create} />
+              <FreeChatsControl
+                layout="desktop"
+                collapsed
+                selected={props.selected}
+                onConversation={props.onConversation}
+                onCreate={props.onCreate}
+                onArchived={props.onArchived}
+              />
             </If>
           </If>
         </View>
@@ -990,27 +1006,7 @@ export function ChatList(
             </If>
           </View>
         </If>
-        <If when={pinnedFree()}>{freeHeading()}</If>
         <View style={grow}>
-          {/* Share the remaining space with projects, even under a tall inbox. */}
-          <If
-            when={
-              pinnedFree() && folderOpen(freeChats) && free().chats.length > 0
-            }
-          >
-            <SmoothScroll
-              style={{
-                flexShrink: 1,
-                maxHeight:
-                  folders().length || archivedCount()
-                    ? freeHistoryMaxHeight
-                    : "100%",
-              }}
-              scrollbar={false}
-            >
-              {freeRows()}
-            </SmoothScroll>
-          </If>
           <SmoothScroll style={grow} scrollbar={false}>
             {/* Phone search and the collapsed rail read flat. The full list includes archived chats. */}
             <If when={searchingNow()}>
@@ -1041,16 +1037,20 @@ export function ChatList(
               </If>
             </If>
             <If when={!searchingNow() && props.collapsed}>
-              <Each of={free().chats} key={(chat) => chat.id}>
-                {(chat) => rowOf(chat, false)}
-              </Each>
               <Each of={folders()} key={(folder) => folder.id}>
                 {(folder) => railFolder(folder())}
               </Each>
             </If>
             <If when={!searchingNow() && !props.collapsed}>
               {sectionsView()}
-              <If when={live().length === 0 && !home()}>
+              <If
+                when={
+                  (phone() && !direct()
+                    ? live().length === 0
+                    : folders().length === 0 && archivedCount() === 0) &&
+                  !home()
+                }
+              >
                 <EmptyState
                   size="row"
                   status={load.shown()}
@@ -1062,9 +1062,10 @@ export function ChatList(
                   }}
                   empty={{
                     title: text("noConversations"),
-                    actions: phone()
-                      ? [{ label: createLabel(), onPress: create }]
-                      : [],
+                    actions:
+                      phone() && !direct()
+                        ? [{ label: createLabel(), onPress: create }]
+                        : [],
                   }}
                   style={{
                     paddingHorizontal: space[16],
