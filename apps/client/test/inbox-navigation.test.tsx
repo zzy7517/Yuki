@@ -316,17 +316,34 @@ test("unread tasks leave the phone list and the task's status control clear", as
   await app.press("text:Row B");
   await app.waitFor("id:task-chat-context");
   await app.wait(300);
-  above("label:Change status");
+  const unread = app.layout("id:island-capsule")!;
+  expect(unread.x + unread.width).toBeLessThanOrEqual(
+    app.layout("label:Change status")!.x,
+  );
   const status = app.layout("label:Change status")!;
   expect(status.height).toBeGreaterThanOrEqual(control.touch);
   expect(status.clipped).toBe(false);
-  expect(status.x + status.width).toBeLessThanOrEqual(
-    app.layout("label:Archive")!.x,
-  );
+  expect(status.x + status.width).toBeLessThanOrEqual(360);
+  await app.press("label:Task details");
+  await app.waitFor("label:Archive");
+  await app.keyboard.press("Escape");
   await app.press("label:Change status");
   await app.waitFor("text:In progress");
   await app.keyboard.press("Escape");
   await app.press("label:Back");
   await app.waitUntil(() => taskList(app));
   above("text:Needs you");
+});
+
+test("the compact unread count navigates from a task to another task", async () => {
+  const app = await window(360, 820, "default", "ios", true);
+  await app.press("label:Tasks");
+  await app.waitUntil(() => taskList(app));
+  await app.press("text:Row B");
+  await app.waitFor("id:task-chat-context");
+  await app.press("id:island-capsule");
+  await app.waitFor("id:island-card >> label:Row A");
+  await app.press("id:island-card >> label:Row A");
+  await app.waitFor("text:#481 Row A");
+  expect(app.shows("id:island-card")).toBe(false);
 });

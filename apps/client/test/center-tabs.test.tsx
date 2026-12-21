@@ -17,13 +17,12 @@ const composerInput = "id:eta-editor";
 
 test("full central tab workflow: main session, file edit, diff, existing terminal, + new terminal, + temp session, return to main", async () => {
   const app = await openAt(1440, "zh-CN");
-  await app.waitFor("id:center-tab-bar");
-  await app.waitFor("id:center-tab-main");
   await app.waitFor("id:center-tab-add");
+  expect(app.shows("id:center-tab-main")).toBe(false);
 
   // 1. Open a file change (diff) in the central tab bar from the right Changes list.
-  await app.waitFor("id:workspace-panel >> label:在中央标签打开 src/login.ts");
-  await app.press("id:workspace-panel >> label:在中央标签打开 src/login.ts");
+  await app.waitFor("id:workspace-panel >> label:src/login.ts");
+  await app.press("id:workspace-panel >> label:src/login.ts");
   await app.waitFor("id:center-file-path");
   await app.waitFor("text:const user = await check(req.body.user);");
   expect(app.texts()).toContain(
@@ -38,12 +37,8 @@ test("full central tab workflow: main session, file edit, diff, existing termina
 
   // 2. Open package.json from the right Files tree into a second central file tab and edit it.
   await app.press("id:workspace-panel >> label:文件");
-  await app.waitFor(
-    "id:workspace-panel >> label:在中央标签打开 apps/host/package.json",
-  );
-  await app.press(
-    "id:workspace-panel >> label:在中央标签打开 apps/host/package.json",
-  );
+  await app.waitFor("id:workspace-panel >> label:apps/host/package.json");
+  await app.press("id:workspace-panel >> label:apps/host/package.json");
   await app.waitUntil(() =>
     app
       .texts()
@@ -54,20 +49,15 @@ test("full central tab workflow: main session, file edit, diff, existing termina
   expect(app.texts()).toContain("未保存");
   // Re-opening package.json deduplicates instead of creating a second tab.
   const tabCountBefore = app.count("id:center-tab-bar >> role:tab");
-  await app.press(
-    "id:workspace-panel >> label:在中央标签打开 apps/host/package.json",
-  );
+  await app.press("id:workspace-panel >> label:apps/host/package.json");
   expect(app.count("id:center-tab-bar >> role:tab")).toBe(tabCountBefore);
 
-  // 3. Connect an existing terminal from the right panel into a central tab.
-  await app.press("id:workspace-panel >> label:终端");
-  await app.waitFor("id:terminal-open-in-center");
-  await app.press("id:terminal-open-in-center");
+  // Existing terminals are listed without starting another process.
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[连接已有终端 1]");
   await app.waitFor("id:center-terminal-term-1");
-  await app.waitUntil(() => app.texts().includes("~/test/Setsuna"));
-  // Clicking again deduplicates and does not spawn another terminal.
-  await app.press("id:terminal-open-in-center");
-  expect(app.shows("id:center-terminal-term-1")).toBe(true);
+  expect(app.texts()).toContain("终端 1");
+  expect(sent(app)).not.toContain("taskWorkspace.terminalOpen");
 
   // 4. Open `+` menu -> create a SECOND terminal.
   await app.press("id:center-tab-add");
@@ -125,15 +115,13 @@ test("full central tab workflow: main session, file edit, diff, existing termina
   expect(app.texts().join(" ")).not.toContain("第二个临时会话的消息");
 
   // 7. Return to Main Session tab -> original main chat intact and untouched by temp sessions,
-  // and clicking the chat reply's direct "Open in center tab" focuses the existing package.json tab.
+  // and clicking the chat reply's file link focuses the existing package.json tab.
   const tabCountAll = app.count("id:center-tab-bar >> role:tab");
   await app.press("id:center-tab-main");
   await app.waitFor("text:请查看 package.json 并核对依赖。");
   expect(app.texts().join(" ")).not.toContain("第一轮问题");
   expect(app.texts().join(" ")).not.toContain("第二个临时会话的消息");
-  await app.press(
-    "id:conversation-messages >> label:在中央标签打开 apps/host/package.json",
-  );
+  await app.press("id:conversation-messages >> text:package.json");
   await app.waitFor("label:文件内容");
   expect(app.value("label:文件内容")).toContain("// edited");
   expect(app.count("id:center-tab-bar >> role:tab")).toBe(tabCountAll);
@@ -141,16 +129,12 @@ test("full central tab workflow: main session, file edit, diff, existing termina
 
 test("close confirmation semantics: unsaved file, running terminal (tab only vs terminate), and non-destructive temp session close", async () => {
   const app = await openAt(1440, "zh-CN");
-  await app.waitFor("id:center-tab-bar");
+  await app.waitFor("id:center-tab-add");
 
   // Open package.json and make it dirty.
   await app.press("id:workspace-panel >> label:文件");
-  await app.waitFor(
-    "id:workspace-panel >> label:在中央标签打开 apps/host/package.json",
-  );
-  await app.press(
-    "id:workspace-panel >> label:在中央标签打开 apps/host/package.json",
-  );
+  await app.waitFor("id:workspace-panel >> label:apps/host/package.json");
+  await app.press("id:workspace-panel >> label:apps/host/package.json");
   await app.waitFor("label:文件内容");
   await app.type("label:文件内容", "dirty");
   // Check upgrade draft protection sees center-tab edits.
@@ -232,10 +216,10 @@ test("close confirmation semantics: unsaved file, running terminal (tab only vs 
 
 test("task switching isolates tabs, workspace errors surface clearly, reconnect reattaches, and narrow screen works", async () => {
   const app = await openAt(1440, "zh-CN");
-  await app.waitFor("id:center-tab-bar");
+  await app.waitFor("id:center-tab-add");
 
   // Open a file and a terminal in Task 175.
-  await app.press("id:workspace-panel >> label:在中央标签打开 src/login.ts");
+  await app.press("id:workspace-panel >> label:src/login.ts");
   await app.waitFor("id:center-file-path");
   await app.press("id:center-tab-add");
   await app.press("role:menuitem[终端]");
@@ -283,10 +267,108 @@ test("task switching isolates tabs, workspace errors surface clearly, reconnect 
 
   // Narrow phone layout (390px) keeps central tab bar and `+` menu usable.
   const phone = await openAt(390, "zh-CN");
-  await phone.waitFor("id:center-tab-bar");
   await phone.waitFor("id:center-tab-add");
+  expect(phone.shows("id:center-tab-bar")).toBe(false);
   await phone.press("id:center-tab-add");
   await phone.waitFor("role:menuitem[临时会话]");
   await phone.press("role:menuitem[临时会话]");
   await phone.waitFor("id:temp-session-bar");
+});
+
+test("a task starts with just one add button and opens a change directly", async () => {
+  const app = await openAt();
+  await app.waitFor("label:src/login.ts");
+  expect(app.count("id:center-tab-add")).toBe(1);
+  expect(app.shows("id:center-tab-bar")).toBe(false);
+  expect(app.shows("id:workspace-panel >> label:终端")).toBe(false);
+  await app.press("label:src/login.ts");
+  await app.waitFor("id:center-file-view-src/login.ts");
+  expect(app.shows("role:tab[回到任务对话]")).toBe(true);
+  expect(app.shows("id:workspace-panel >> label:src/login.ts")).toBe(true);
+  await app.press("label:关闭 login.ts");
+  await app.waitUntil(() => !app.shows("id:center-tab-bar"));
+  expect(app.count("id:center-tab-add")).toBe(1);
+});
+
+test("one file tab follows Changes and Files while preserving edits, keyboard focus and the main draft", async () => {
+  const app = await openAt(1440, "en-US");
+  await app.waitFor(composerInput);
+  await app.type(composerInput, "draft");
+  const add = app.layout("id:center-tab-add")!;
+  const path = "id:workspace-panel >> label:src/login.ts";
+  await app.press("id:workspace-panel >> label:Files");
+  await app.press(path);
+  await app.waitFor("label:File contents");
+  await app.type("label:File contents", "edited");
+  await app.press("id:workspace-panel >> label:Changes");
+  await app.press(path);
+  await app.waitFor("text:const user = await check(req.body.user);");
+  expect(app.count("id:center-tab-bar >> role:tab")).toBe(2);
+  await app.press("label:Close login.ts");
+  await app.waitFor("label:Cancel");
+  await app.press("label:Cancel");
+  await app.press("id:workspace-panel >> label:Files");
+  await app.press(path);
+  await app.waitFor("label:File contents");
+  expect(app.value("label:File contents")).toContain("edited");
+  expect(app.layout("id:center-tab-add")!.x).toBe(add.x);
+  await app.press("id:center-tab-main");
+  expect(app.texts()).toContain("draft");
+  await app.press("role:tab[login.ts]");
+  await app.press("label:Save");
+  await app.waitUntil(() => sent(app).includes("taskWorkspace.save"));
+  await app.press("label:Close login.ts");
+  await app.waitUntil(() => !app.shows("id:center-tab-bar"));
+  await app.keyboard.press("s");
+  expect(app.texts()).toContain("drafts");
+});
+
+test("reopening an exited shell retires its id and ending targets only the replacement", async () => {
+  const app = await openAt(1440, "en-US");
+  await app.waitFor("id:center-tab-add");
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[Terminal]");
+  await app.waitFor("id:center-terminal-term-2");
+  await app.type("id:center-terminal-term-2", "exit\n");
+  await app.waitFor("label:Open a fresh terminal");
+  await app.press("label:Open a fresh terminal");
+  await app.waitFor("id:center-terminal-term-3");
+  expect(app.shows("id:center-tab-terminal:term-2")).toBe(false);
+  await app.press("id:task-workspace-toggle");
+  await app.press("id:center-tab-main");
+  await app.press("id:task-workspace-toggle");
+  expect(sent(app)).not.toContain("taskWorkspace.terminalClose");
+  await app.press("id:center-tab-close-terminal:term-3");
+  await app.press("label:End terminal");
+  await app.waitUntil(() =>
+    sent(app).includes("taskWorkspace.terminalClose term-3"),
+  );
+  expect(sent(app)).not.toContain("taskWorkspace.terminalClose term-2");
+  expect(app.shows("id:center-tab-bar")).toBe(false);
+});
+
+test("Enter on a filtered file opens the editor and the fixed tab returns to the task", async () => {
+  const app = await openAt(1440, "en-US");
+  await app.waitFor("id:workspace-panel >> label:Files");
+  await app.press("id:workspace-panel >> label:Files");
+  await app.waitFor("label:Filter files");
+  await app.type("label:Filter files", "login");
+  await app.waitFor("label:src/login.ts");
+  // Tab through the expanded src directory to its only matching file.
+  await app.keyboard.press("tab");
+  await app.keyboard.press("tab");
+  await app.keyboard.press("enter");
+  await app.waitFor("label:File contents");
+  await app.press("id:center-tab-main");
+  await app.waitFor(composerInput);
+});
+
+test("task archive is available from the title on a phone", async () => {
+  const app = await openAt(390, "en-US");
+  await app.waitFor("label:Task details");
+  await app.press("label:Task details");
+  await app.press("label:Archive");
+  await app.waitFor("text:Archive task?");
+  await app.press("label:Archive");
+  await app.waitFor("text:Back to tasks");
 });

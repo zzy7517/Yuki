@@ -96,6 +96,7 @@ import { addressedIn, type Addressing } from "./addressing";
 
 interface ComposerProps {
   autoFocus?: boolean;
+  hasTaskTabs?: (() => boolean) | undefined;
   agentPicker?: "leader" | "project" | "task" | "chat" | undefined;
   taskProject?: ProjectView | undefined;
   modelOverride?: string | undefined;
@@ -372,6 +373,20 @@ function ComposerBody(
   const startWriting = props.autoFocus && !blocked();
   if (startWriting && resume) editor.session.run(focus("end"));
 
+  // Closing the last extra tab removes its focus target. Preserve roving focus
+  // while any tabs remain and never summon the phone keyboard on return.
+  if (props.hasTaskTabs) {
+    let hadTabs = props.hasTaskTabs();
+    effect(() => {
+      const open = Boolean(props.hasTaskTabs?.());
+      if (hadTabs && !open)
+        queueMicrotask(() => {
+          if (!props.hasTaskTabs?.() && props.autoFocus && !blocked())
+            editor.focus();
+        });
+      hadTabs = open;
+    });
+  }
   const text = computed(() => {
     editor.revision();
     return out.text();

@@ -44,7 +44,6 @@ export type ChangesState = Pick<
 function ChangeRow(props: {
   change: ListedChange;
   onOpen: (change: ListedChange) => void;
-  onOpenCenter?: ((change: ListedChange) => void) | undefined;
 }) {
   const c = colors();
   const change = props.change;
@@ -159,18 +158,6 @@ function ChangeRow(props: {
           {mark}
         </Label>
       </View>
-      <If when={Boolean(props.onOpenCenter)}>
-        <Button
-          label={uiText("centerOpenFileInTab", { path: change.path })}
-          tooltip={uiText("centerOpenInTab")}
-          icon="external"
-          iconOnly
-          tone="ghost"
-          size={control.sm}
-          iconSize={icon.sm}
-          onPress={() => props.onOpenCenter?.(change)}
-        />
-      </If>
     </View>
   );
 }
@@ -357,8 +344,7 @@ function Group(props: {
           {(change) => (
             <ChangeRow
               change={change()}
-              onOpen={state.openChange}
-              onOpenCenter={props.onOpenCenter}
+              onOpen={props.onOpenCenter ?? state.openChange}
             />
           )}
         </Each>

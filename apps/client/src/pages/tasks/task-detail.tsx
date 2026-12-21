@@ -42,18 +42,23 @@ export function TaskDetail(props: TaskDetailProps) {
       }
     >
       {(chatId) => (
-        <Each of={[chatId()]} key={(id) => id}>
+        <Each
+          of={[{ taskId: props.id, chatId: chatId() }]}
+          key={(entry) => JSON.stringify(entry)}
+        >
           {(id) => (
             <TaskChatLayout
               id={props.id}
               layout={props.layout}
               state={state}
+              onBack={props.onClose}
+              unread={props.unread}
               docked={props.docked}
             >
               {(header, open, center) => (
                 <>
                   <Conversation
-                    id={id()}
+                    id={id().chatId}
                     layout={props.layout}
                     onBack={props.onClose}
                     onTask={props.onTask}
@@ -61,13 +66,8 @@ export function TaskDetail(props: TaskDetailProps) {
                     onRelatedTask={props.onTask}
                     onAccessLost={props.onClose}
                     onCloseTask={props.onClose}
-                    contextTitle={`#${state.task()?.number} ${state.task()?.title}`}
-                    contextHeader={() => (
-                      <>
-                        {props.unread?.()}
-                        {header()}
-                      </>
-                    )}
+                    contextTitle={`#${state.task()?.number}`}
+                    taskHeader={header}
                     centerTabBar={center?.tabBar}
                     centerTabBody={
                       center
@@ -98,6 +98,7 @@ export function TaskDetail(props: TaskDetailProps) {
                             ))
                         : undefined
                     }
+                    hasTaskTabs={center?.hasTabs}
                     centerActive={center?.active}
                     fileOpener={open}
                     fileOpenerInCenter={center?.openFileInCenter}

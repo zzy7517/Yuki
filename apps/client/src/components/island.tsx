@@ -17,9 +17,9 @@ import { Popover } from "../ui/popover";
 import { NotificationPreferences } from "../services/notification-preferences";
 import { screenInsets } from "./safe-area";
 import { StatusDot } from "./status-dot";
-import { Caption, Label } from "./text";
+import { Caption, Icon, Label } from "./text";
 import { colors, focusRing, row, textFaces } from "./theme";
-import { border, layer, radius, shadow, space, weight } from "./tokens";
+import { border, icon, layer, radius, shadow, space, weight } from "./tokens";
 
 // The island (docs/DESIGN.md §17): one line for unread tasks and unread group chats, and — pressed
 // — the few newest of those, each a press away from where it lives. One unread thing is named;
@@ -149,6 +149,7 @@ function IslandCard(props: {
 export function Island(props: {
   phone: boolean;
   inline?: boolean;
+  compact?: boolean;
   conversations: () => readonly ConversationSummary[];
   inbox: () => readonly InboxItemView[];
   onOpenConversation: (id: string) => void;
@@ -203,8 +204,8 @@ export function Island(props: {
             ? {
                 alignItems: "center",
                 flexShrink: 0,
-                paddingVertical: view() ? space[4] : 0,
-                backgroundColor: c().canvas,
+                paddingVertical: view() && !props.compact ? space[4] : 0,
+                backgroundColor: props.compact ? undefined : c().canvas,
               }
             : {
                 position: "absolute",
@@ -246,34 +247,56 @@ export function Island(props: {
                         : undefined,
                     height: floatHeight(),
                     paddingVertical: space[4],
-                    paddingHorizontal: space[12],
+                    paddingHorizontal: props.compact ? space[8] : space[12],
                     overflow: "visible",
                     borderWidth: border.hair,
                     borderColor: c().border,
                     borderRadius: radius.pill,
                     backgroundColor: c().canvas,
-                    boxShadow: shadow().float,
+                    boxShadow: props.compact ? undefined : shadow().float,
                     cursor: "pointer",
                   }}
                 >
-                  <StatusDot testID="island-mark" color={c().brand} />
-                  <Label
-                    variant="small"
-                    weight={weight.medium}
-                    lines={1}
-                    style={{ flexShrink: 1, minWidth: 0 }}
+                  <If
+                    when={props.compact}
+                    else={
+                      <>
+                        <StatusDot testID="island-mark" color={c().brand} />
+                        <Label
+                          variant="small"
+                          weight={weight.medium}
+                          lines={1}
+                          style={{ flexShrink: 1, minWidth: 0 }}
+                        >
+                          {lead()}
+                        </Label>
+                        <If when={rest()}>
+                          <Label
+                            variant="small"
+                            tone="muted"
+                            lines={1}
+                            style={{ flexShrink: 1 }}
+                          >
+                            {rest()}
+                          </Label>
+                        </If>
+                      </>
+                    }
                   >
-                    {lead()}
-                  </Label>
-                  <If when={rest()}>
-                    <Label
-                      variant="small"
-                      tone="muted"
-                      lines={1}
-                      style={{ flexShrink: 1 }}
-                    >
-                      {rest()}
-                    </Label>
+                    <Each of={said().groups} key={(group) => group.phase}>
+                      {(group) => (
+                        <View style={{ ...row, gap: space[4] }}>
+                          <Icon
+                            name={group().phase === "tasks" ? "tasks" : "chat"}
+                            size={icon.sm}
+                            tone="mutedInk"
+                          />
+                          <Label variant="small" weight={weight.medium}>
+                            {group().count}
+                          </Label>
+                        </View>
+                      )}
+                    </Each>
                   </If>
                 </View>
               }

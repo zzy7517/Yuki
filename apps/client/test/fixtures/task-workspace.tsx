@@ -340,7 +340,7 @@ function Fixture(props: {
     scenario === "offline" ||
     scenario === "conflict" ||
     scenario === "changing" ||
-    scenario === "terminal";
+    scenario.endsWith("terminal");
   const choices = new Map<string, string>();
   let saved = "";
   let conflict = false;
@@ -387,8 +387,8 @@ function Fixture(props: {
           : modern && scenario !== "old"
             ? ["taskWorkspace.save"]
             : []),
-      // The terminal tab is drawn only where the host declared its ops.
-      ...(scenario === "terminal"
+      // The terminal action is drawn only where the host declared its ops.
+      ...(scenario.endsWith("terminal")
         ? [
             "taskWorkspace.terminalOpen",
             "taskWorkspace.terminalList",
@@ -541,7 +541,7 @@ function Fixture(props: {
       return { taskId: task.id };
     }
     if (target !== "taskWorkspace") return undefined;
-    if (scenario === "terminal") {
+    if (scenario.endsWith("terminal")) {
       // The terminal ops answer as a host with one fresh shell would: nothing listed, an open
       // gives an id, an attach replays a prompt, input and resize are taken, close ends it.
       if (action === "terminalList") return { terminals: [] };

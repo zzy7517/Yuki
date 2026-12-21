@@ -59,11 +59,7 @@ export interface CenterOpenActions {
     from?: string | null | undefined;
     committed?: string | undefined;
   }) => void;
-  openTerminal: (input: {
-    target: WorkspaceTarget;
-    terminalId: string;
-    rootPath?: string | undefined;
-  }) => void;
+  refreshActive: (target: WorkspaceTarget) => void;
   onRootPath?: ((target: WorkspaceTarget, path: string) => void) | undefined;
 }
 
@@ -99,15 +95,6 @@ export function terminalTabId(terminalId: string): string {
 
 export function sessionTabId(conversationId: string): string {
   return `session:${conversationId}`;
-}
-
-/** Shorten `/Users/<name>/...` or `/home/<name>/...` to `~/...` for terminal tab labels. */
-export function abbreviatePath(path: string | undefined): string {
-  if (!path) return "";
-  const normalized = path.replaceAll("\\", "/");
-  const unixHome = /^\/(?:Users|home)\/[^/]+(\/.*)?$/.exec(normalized);
-  if (unixHome) return `~${unixHome[1] ?? ""}`;
-  return normalized;
 }
 
 /** Full display path for the file tab's header bar. */
@@ -146,21 +133,6 @@ export function fileTabLabel(
   return duplicate ? tab.path : short;
 }
 
-/** Label for a terminal tab: abbreviated directory path, disambiguated when multiple share a path. */
-export function terminalTabLabel(
-  tab: CenterTerminalTab,
-  allTabs: readonly CenterTab[],
-  fallback: string,
-): string {
-  const short = abbreviatePath(tab.rootPath);
-  if (!short) return fallback;
-  const samePath = allTabs.filter(
-    (other) =>
-      other.kind === "terminal" && abbreviatePath(other.rootPath) === short,
-  );
-  return samePath.length > 1 ? `${short} · ${tab.number}` : short;
-}
-
 /** Pure upsert for opening a file tab: deduplicates by canonical (target, path). */
 export function upsertFileTab(
   tabs: readonly CenterTab[],
@@ -177,11 +149,6 @@ export function upsertFileTab(
   const id = fileTabId(input.target, input.path);
   const existing = tabs.find((one) => one.id === id);
   if (existing && existing.kind === "file") {
-    const modeChanged =
-      input.mode !== undefined &&
-      (input.mode !== existing.mode ||
-        input.committed !== existing.committed ||
-        input.from !== existing.from);
     const updated: CenterFileTab = {
       ...existing,
       ...(input.rootPath ? { rootPath: input.rootPath } : {}),
@@ -192,7 +159,7 @@ export function upsertFileTab(
         : input.mode === "diff"
           ? { committed: undefined }
           : {}),
-      ...(input.line !== undefined || modeChanged
+      ...(input.line !== undefined || input.mode !== undefined
         ? {
             line: input.line,
             jumpSeq: existing.jumpSeq + 1,
@@ -341,19 +308,19 @@ export function numberForSession(
 }
 
 export interface CenterTabRuntimeHooks {
+  refreshFile: Map<string, () => void>;
   isFileDirty: Map<string, () => boolean>;
   discardFileDraft: Map<string, () => void>;
   isTerminalRunning: Map<string, () => boolean>;
-  replaceTerminalId: Map<string, (nextId: string) => void>;
 }
 
 export function createCenterTabsController(host: object, scopeKey: string) {
   const record = getCenterTabsRecord(host, scopeKey);
   const hooks: CenterTabRuntimeHooks = {
+    refreshFile: new Map(),
     isFileDirty: new Map(),
     discardFileDraft: new Map(),
     isTerminalRunning: new Map(),
-    replaceTerminalId: new Map(),
   };
 
   function rememberRootPath(target: WorkspaceTarget, path: string | undefined) {
@@ -438,6 +405,7 @@ export function createCenterTabsController(host: object, scopeKey: string) {
 
   return {
     record,
+    banner: signal(""),
     tabs: record.tabs,
     activeId: record.activeId,
     hooks,
@@ -450,7 +418,11 @@ export function createCenterTabsController(host: object, scopeKey: string) {
     remove,
     actions: {
       openFile,
-      openTerminal,
+      refreshActive(target) {
+        const tab = record.tabs().find((item) => item.id === record.activeId());
+        if (tab?.kind === "file" && targetKey(tab.target) === targetKey(target))
+          hooks.refreshFile.get(tab.id)?.();
+      },
       onRootPath: rememberRootPath,
     } satisfies CenterOpenActions,
   };

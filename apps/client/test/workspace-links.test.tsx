@@ -31,7 +31,9 @@ test("an agent's file link opens the named project in the chat workspace", async
   await app.press("text:Server source");
   await app.waitFor("id:workspace-file");
   expect(app.texts()).toContain("Server file");
-  expect(app.texts()).toContain("src/login.ts");
+  expect(app.texts()).toContain("/server/src/login.ts");
+  expect(app.shows("id:workspace-panel")).toBe(false);
+  await app.press("id:center-tab-main");
   expect(app.openedUrls()).toEqual([]);
   await app.press("text:Docs");
   expect(app.openedUrls()).toEqual(["https://example.org/guide"]);
@@ -56,7 +58,8 @@ test("links in lists and inline code open in the task checkout even after viewin
   await app.waitFor("text:API");
   await app.press("text:API");
   await app.waitFor("id:workspace-file");
-  expect(app.texts()).toContain("/w/api");
+  expect(app.texts()).toContain("/w/api/src/login.ts");
+  await app.press("id:center-tab-main");
   expect(app.texts().join(" ")).toContain(
     "taskWorkspace.file api src/login.ts",
   );
@@ -64,7 +67,8 @@ test("links in lists and inline code open in the task checkout even after viewin
   await app.waitUntil(() =>
     app.texts().join(" ").includes("taskWorkspace.file web src/login.ts"),
   );
-  expect(app.texts()).toContain("/w/web");
+  expect(app.texts()).toContain("/w/web/src/login.ts");
+  await app.press("id:center-tab-main");
   await app.press("text:README.md");
   await app.waitUntil(() =>
     app.texts().join(" ").includes("taskWorkspace.file web README.md"),
@@ -81,10 +85,12 @@ test("another link to the open file moves the preview and closing consumes the j
   await app.press("text:Start");
   await app.waitFor("id:workspace-file");
   await app.waitUntil(() => lineInView(app, "file line 1"));
+  await app.press("id:center-tab-main");
   await app.press("text:Later");
+  expect(app.count("id:center-tab-bar >> role:tab")).toBe(2);
   await app.waitUntil(() => lineInView(app, "file line 128"));
   expect(app.shows("label:File contents")).toBe(false);
-  await app.press("id:workspace-back");
+  await app.press("label:Close login.ts");
   await app.waitFor("label:src/login.ts");
   await app.press("id:workspace-refresh");
   expect(app.shows("id:workspace-file")).toBe(false);
@@ -98,11 +104,13 @@ test("a second link preserves the unsaved words of the first file", async () => 
   await app.waitFor("text:Login");
   await app.press("text:Login");
   await app.waitFor("id:workspace-file");
-  await app.press("id:workspace-panel >> label:Edit");
+  expect(app.shows("id:center-file-view-src/login.ts")).toBe(true);
   await app.waitFor("label:File contents");
   await app.type("label:File contents", "Draft only");
+  await app.press("id:center-tab-main");
   await app.press("text:Notes");
-  await app.waitFor("text:docs/hello world.md");
+  await app.waitFor("id:center-file-view-docs/hello world.md");
+  await app.press("id:center-tab-main");
   await app.press("text:Login");
   await app.waitFor("label:File contents");
   expect(app.value("label:File contents")).toContain("Draft only");
@@ -133,7 +141,7 @@ test("a path in Chinese prose opens on a tablet and code examples stay plain", a
   expect(app.spanStyle("text:src/example.ts").underline).toBe(false);
   await app.press("text:src/设置.ts:2");
   await app.waitFor("id:workspace-file");
-  expect(app.texts()).toContain("src/设置.ts");
+  expect(app.shows("id:center-file-view-src/设置.ts")).toBe(true);
 });
 
 test("hosts without workspace calls keep inline paths as code and external links work", async () => {
@@ -200,7 +208,7 @@ test("refresh keeps a reference in edit mode even before typing", async () => {
   await app.waitFor("text:Login");
   await app.press("text:Login");
   await app.waitFor("id:workspace-file");
-  await app.press("id:workspace-panel >> label:Edit");
+  expect(app.shows("id:center-file-view-src/login.ts")).toBe(true);
   await app.waitFor("label:File contents");
   await app.press("id:workspace-refresh");
   await app.waitUntil(
@@ -249,7 +257,7 @@ test("a task screenshot opens from Markdown and Files even with a Git change", a
   await app.waitFor("id:picture-stage");
   await app.press("id:picture-stage");
   await app.press("label:Close");
-  await app.press("id:workspace-back");
+  await app.press("label:Close picker.png");
   await app.press("label:Files");
   await app.waitFor("label:picker.png");
   await app.press("label:picker.png");
@@ -265,19 +273,21 @@ test("a late image cannot replace another file or a draft", async () => {
   await app.waitFor("text:Note");
   await app.press("text:Note");
   await app.waitFor("id:workspace-file");
-  await app.press("id:workspace-panel >> label:Edit");
+  expect(app.shows("id:center-file-view-note.md")).toBe(true);
   await app.type("label:File contents", "Keep me");
+  await app.press("id:center-tab-main");
   await app.press("text:Slow");
   await app.waitUntil(() =>
     app.texts().join(" ").includes("taskWorkspace.file slow.png"),
   );
+  await app.press("id:center-tab-main");
   await app.press("text:old.png");
   await app.waitFor("text:Binary file");
   await app.press("label:Release image");
   await app.waitUntil(() => app.texts().join(" ").includes("slow answered"));
   expect(app.texts()).toContain("Binary file");
   expect(app.shows("id:workspace-image")).toBe(false);
-  await app.press("text:Note");
+  await app.press("role:tab[note.md]");
   await app.waitFor("label:File contents");
   expect(app.value("label:File contents")).toContain("Keep me");
 });
@@ -297,4 +307,17 @@ test("a second task does not show a late picture at the same path", async () => 
   await app.waitUntil(() => app.texts().join(" ").includes("slow answered"));
   expect(app.texts()).toContain("Binary file");
   expect(app.shows("id:workspace-image")).toBe(false);
+});
+
+test("one central diff switches between the selected branch snapshot and working changes", async () => {
+  const app = await chat("compare", "Review");
+  await app.waitFor("label:Committed · web/src/login.ts");
+  await app.press("label:Committed · web/src/login.ts");
+  await app.waitFor("text:web@origin/main src/login.ts");
+  await app.press("label:web/src/login.ts");
+  await app.waitFor("text:const user = await check(req.body.user);");
+  expect(app.count("id:center-tab-bar >> role:tab")).toBe(2);
+  await app.press("label:Committed · web/src/login.ts");
+  await app.waitFor("text:web@origin/main src/login.ts");
+  expect(app.count("id:center-tab-bar >> role:tab")).toBe(2);
 });

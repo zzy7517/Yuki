@@ -1046,6 +1046,7 @@ export function Workspace(props: {
     <Island
       phone={phone()}
       inline={inlineStatus()}
+      compact={taskStatus() && Boolean(task())}
       conversations={() => {
         const chats = host.conversations();
         // Keep unread counts intact. The open chat already has its own unread marker.

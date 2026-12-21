@@ -1,19 +1,4 @@
-/**
- * What the workspace's terminal tab needs from the wire, with nothing drawn and nothing asked:
- * joining a replay to the live events without drawing twice, telling an emulator's own answers
- * apart from the person's keys, and picking which terminal to show.
- *
- * Each is a function of what it is given, so each is tried on its own
- * (`terminal-session.test.ts`).
- */
 import type { WorkspaceTerminalData } from "@eta/client-contracts";
-
-/**
- * The terminal this app last showed for each binding, so leaving the tab and coming back
- * attaches to the same one. A new run of the app has none and takes the binding's newest open
- * terminal.
- */
-export const shownTerminals = new Map<string, string>();
 
 export type TerminalEnded =
   | { reason: "exit"; code: number | null }
@@ -40,22 +25,6 @@ export function isReplayAnswer(
   now = Date.now(),
 ): boolean {
   return now - replayedAt < REPLAY_ANSWERS_MS && EMULATOR_ANSWER.test(data);
-}
-
-/**
- * Pick an open terminal from a list, preferring `preferredId` when it is still open. Ended
- * terminals are ignored so a fresh one can be opened instead.
- */
-export function pickOpenTerminal(
-  terminals: readonly { terminalId: string; open: boolean }[],
-  preferredId?: string,
-): string | undefined {
-  const open = terminals.filter((each) => each.open);
-  if (preferredId !== undefined) {
-    const preferred = open.find((each) => each.terminalId === preferredId);
-    if (preferred !== undefined) return preferred.terminalId;
-  }
-  return open[0]?.terminalId;
 }
 
 /**

@@ -32,7 +32,7 @@
 
 ## 交互式终端
 
-工作区面板的「终端」页签在 SSH 机器上走的是**本机 PTY 里跑 `ssh -tt`** 的路径（[工作区](workspace/README.md)），不是守护进程的路径：远端不需要安装任何东西。路由、身份文件、主机密钥校验和可复用的 control socket 来自 [`SshHosts.terminal`](../../apps/host/src/ssh/hosts.ts) 给出的种子，参数由 [`terminalArgs`](../../apps/host/src/ssh/run.ts) 拼（`-tt` 代替 `-T`，不开 BatchMode，口令在终端里直接回答，不经页面的 askpass）；远端命令先 `cd` 到绑定目录再 exec 那边的登录 shell，逐字引号，带空格的路径也对。SSH 一侧起不来就拒绝（`no_terminal`），**绝不退回本机 shell**。这条会话不保证断线后常驻：连接或远端 shell 结束，面板显示「已退出」并可重新打开。
+从[工作区](../workspace/README.md)标题栏的「＋」打开或重连 SSH 终端，终端显示在[中央标签](../../apps/client/src/pages/chat/center-terminal-tab.tsx)。主机在本机 PTY 里运行 `ssh -tt`，远端无需为终端安装守护进程。路由、身份文件、主机密钥校验和可复用的 control socket 来自 [`SshHosts.terminal`](../../apps/host/src/ssh/hosts.ts) 给出的种子，参数由 [`terminalArgs`](../../apps/host/src/ssh/run.ts) 拼（`-tt` 代替 `-T`，不开 BatchMode，口令在终端里直接回答，不经页面的 askpass）；远端命令先 `cd` 到绑定目录再 exec 那边的登录 shell，逐字引号，带空格的路径也对。SSH 一侧起不来就拒绝（`no_terminal`），**绝不退回本机 shell**。这条会话不保证断线后常驻：连接或远端 shell 结束，中央标签显示「已退出」并可重新打开。
 
 验证：`apps/host/test/terminal-ssh.test.ts`（临时回环 sshd、临时密钥、隔离目录，真实 SSH；没有 `sshd` 的机器跳过）。
 

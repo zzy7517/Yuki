@@ -2,15 +2,13 @@ import { expect, test } from "nsh/test";
 import {
   isReplayAnswer,
   isTerminalData,
-  pickOpenTerminal,
   REPLAY_ANSWERS_MS,
   sizeParams,
   unseenSlice,
 } from "../src/pages/chat/terminal-session";
 
 // The terminal tab's pure decisions: joining a replay to live events without drawing twice,
-// telling an emulator's own answers apart from the person's keys, and picking which terminal
-// to show. Each is a function of what it is given.
+// telling an emulator's own answers apart from the person's keys. Each is a function of what it is given.
 
 test("unseenSlice draws only what is past what the screen has", () => {
   // A chunk that ends where the screen already is: a replayed event, drawn once already.
@@ -44,22 +42,6 @@ test("isReplayAnswer catches an emulator's own answer only just after a replay",
   // Ordinary typing is never an answer.
   expect(isReplayAnswer(plain, at, at + 100)).toBe(false);
   expect(isReplayAnswer("a\x1b[?62;22c", at, at + 100)).toBe(false);
-});
-
-test("pickOpenTerminal prefers the remembered one and skips ended terminals", () => {
-  const terminals = [
-    { terminalId: "ended", open: false },
-    { terminalId: "open-1", open: true },
-    { terminalId: "open-2", open: true },
-  ];
-  expect(pickOpenTerminal(terminals, "open-2")).toBe("open-2");
-  // A remembered terminal that has ended is not picked: a fresh one is opened instead.
-  expect(pickOpenTerminal(terminals, "ended")).toBe("open-1");
-  expect(pickOpenTerminal(terminals)).toBe("open-1");
-  expect(
-    pickOpenTerminal([{ terminalId: "ended", open: false }]),
-  ).toBeUndefined();
-  expect(pickOpenTerminal([])).toBeUndefined();
 });
 
 test("sizeParams sends a size only when both dimensions are positive", () => {

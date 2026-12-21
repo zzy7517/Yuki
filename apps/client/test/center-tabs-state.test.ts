@@ -1,13 +1,11 @@
 import { expect, test } from "nsh/test";
 import {
-  abbreviatePath,
   closeCenterTab,
   createCenterTabsController,
   fileTabLabel,
   joinDisplayPath,
   MAIN_TAB_ID,
   neighborTabId,
-  terminalTabLabel,
   upsertFileTab,
   upsertSessionTab,
   upsertTerminalTab,
@@ -120,8 +118,6 @@ test("closeCenterTab never closes main and picks right neighbor, then left, then
 });
 
 test("path abbreviation, label disambiguation, and task scope isolation", () => {
-  expect(abbreviatePath("/Users/alice/test/Setsuna")).toBe("~/test/Setsuna");
-  expect(abbreviatePath("/home/dev/project")).toBe("~/project");
   expect(
     joinDisplayPath("/Users/alice/test/Setsuna/", "apps/host/package.json"),
   ).toBe("/Users/alice/test/Setsuna/apps/host/package.json");
@@ -142,18 +138,15 @@ test("path abbreviation, label disambiguation, and task scope isolation", () => 
     rootPath: "/Users/alice/test/Setsuna",
   });
 
-  // Duplicate file basenames show full relative path; duplicate terminal paths add number suffix.
+  // Duplicate file basenames show full relative path; terminals sharing a root have distinct numbers.
   const tabsA = taskA.tabs();
   expect(fileTabLabel(tabsA[0] as never, tabsA)).toBe("apps/host/package.json");
   expect(fileTabLabel(tabsA[1] as never, tabsA)).toBe(
     "apps/client/package.json",
   );
-  expect(terminalTabLabel(tabsA[2] as never, tabsA, "Terminal 1")).toBe(
-    "~/test/Setsuna · 1",
-  );
-  expect(terminalTabLabel(tabsA[3] as never, tabsA, "Terminal 2")).toBe(
-    "~/test/Setsuna · 2",
-  );
+  expect(
+    tabsA.slice(2).map((tab) => tab.kind === "terminal" && tab.number),
+  ).toEqual([1, 2]);
 
   // Task B stays completely isolated from Task A.
   expect(taskB.tabs()).toHaveLength(0);
