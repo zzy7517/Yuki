@@ -80,6 +80,8 @@ export const TOOLS_SERVER = "yuki";
 interface TaskReadingDeps {
   board: Pick<TaskBoard, "find" | "detail" | "activity" | "list">;
   agentOf: (agentId: string) => { name: string } | undefined;
+  machineName?: (machineId: string | null | undefined) => string;
+  machineOnline?: (machineId: string) => boolean;
 }
 
 /** What the tools need: the board's rules, the runner's, and a name for an agent. */
@@ -327,18 +329,30 @@ export function readingTool(
   deps: TaskReadingDeps,
   workerId?: string,
   authorize?: (projectId: string | null) => void,
+  options?: { canLocateSession?: boolean | undefined },
 ): HostTool {
   const { board } = deps;
-  const { taskOf, archived, line, entry } = reading(deps);
+  const { taskOf, nameOf, archived, line, entry } = reading(deps);
+  const canLocate = options?.canLocateSession === true;
   const get: HostTool = {
     name: "get_task",
     description:
-      "One task in full: its description, where it is worked on, its runs and its timeline " +
-      "(comments, status changes), and whether it is archived, by whom and when.",
+      "Read one task: its description, workspace, runs, and timeline (comments, status changes), " +
+      'and archive status. Pass detail "summary" to omit the full description and timeline and ' +
+      "read only compact metadata plus the indexed run list." +
+      (canLocate
+        ? " Native agent session storage locations are not loaded here; call locate_task_session when needed."
+        : ""),
     inputSchema: schema({
       task: {
         type: "string",
         description: "The task's number (12 or #12) or id",
+      },
+      detail: {
+        type: "string",
+        enum: ["full", "summary"],
+        description:
+          "full (default): complete description, runs, and timeline. summary: compact metadata and indexed runs without full description or timeline.",
       },
     }),
     handler(input) {
@@ -347,8 +361,13 @@ export function readingTool(
         authorize?.(record.projectId);
         if (workerId && !visibleToWorker(taskOf(workerId), record))
           throw new Error("This Worker can only read tasks in its project.");
+        const mode = stringOf(input, "detail") ?? "full";
+        if (mode !== "full" && mode !== "summary")
+          throw new Error(
+            `detail is "full" or "summary", not ${JSON.stringify(mode)}`,
+          );
         const detail = board.detail(record.id)!;
-        const timeline = board.activity(detail.id).map(entry).join("\n");
+        const activities = board.activity(detail.id);
         // Where it works, a project at a time: a task that works in several has a line each.
         const isAt = (one: typeof detail.workspace): string =>
           one.mode === "worktree"
@@ -359,12 +378,37 @@ export function readingTool(
           places.length <= 1
             ? isAt(places[0] ?? detail.workspace)
             : `a worktree or a directory of its own in each of ${places.length} projects:\n${places.map((one) => `- ${isAt(one)}`).join("\n")}`;
-        const runs = detail.runs
-          .map(
-            (run) =>
-              `${new Date(run.createdAt).toISOString()} ${run.status}${run.error === null ? "" : ` (${run.error})`}`,
-          )
-          .join("\n");
+        const indexedRun = (
+          run: (typeof detail.runs)[number],
+          index: number,
+        ): string => {
+          const lane =
+            run.agentId === null
+              ? "executor"
+              : `reviewer:${nameOf(run.agentId)}`;
+          const machine =
+            run.machineId === null
+              ? ""
+              : deps.machineName === undefined
+                ? ` | machine:${run.machineId}`
+                : ` | ${deps.machineName(run.machineId)}${deps.machineOnline === undefined ? "" : deps.machineOnline(run.machineId) ? " (online)" : " (offline)"}`;
+          const cont =
+            run.continuesRunId === null
+              ? ""
+              : ` | continues:${run.continuesRunId}`;
+          const session =
+            run.sessionId === null ? "session:none" : "session:yes";
+          return `#${index + 1} ${run.id} [${lane}${machine}] ${new Date(run.createdAt).toISOString()} ${run.status} (${session}${cont})${run.error === null ? "" : ` (${run.error})`}`;
+        };
+        const runs =
+          mode === "summary" || canLocate
+            ? detail.runs.map(indexedRun).join("\n")
+            : detail.runs
+                .map(
+                  (run) =>
+                    `${new Date(run.createdAt).toISOString()} ${run.status}${run.error === null ? "" : ` (${run.error})`}`,
+                )
+                .join("\n");
         const graph = [
           (detail.ancestors ?? []).length === 0
             ? undefined
@@ -384,7 +428,34 @@ export function readingTool(
           away === undefined
             ? ""
             : `\nArchived: ${away}. Changing or commenting on it brings it back onto the board.`;
-        return `${line(detail)}${archivedPart}\nWorks in ${where}.\n\n${detail.description}\n\n${graph.length === 0 ? "" : `${graph.join("\n\n")}\n\n`}Runs:\n${runs === "" ? "(none)" : runs}\n\nTimeline:\n${timeline}`;
+        if (mode === "summary") {
+          const unloaded = [
+            detail.description.trim() === ""
+              ? null
+              : `description (${detail.description.length} chars)`,
+            `timeline (${activities.length} entries)`,
+            ...(canLocate ? ["native session storage locations"] : []),
+          ].filter((item): item is string => item !== null);
+          const next = [
+            ...(canLocate
+              ? [
+                  `locate_task_session(task="#${detail.number}", run="<run_id>") for native session location metadata`,
+                ]
+              : []),
+            `get_task(task="#${detail.number}", detail="full") for full description and timeline`,
+          ];
+          return (
+            `${line(detail)}${archivedPart}\nWorks in ${where}.\n\n` +
+            `${graph.length === 0 ? "" : `${graph.join("\n\n")}\n\n`}` +
+            `Runs (${detail.runs.length} total, oldest first):\n${runs === "" ? "(none)" : runs}\n\n` +
+            `[layer: task_summary | unloaded: ${unloaded.join(", ")}. Next: ${next.join("; ")}.]`
+          );
+        }
+        const timeline = activities.map(entry).join("\n");
+        const locateFooter = canLocate
+          ? `\n\n[layer: task_full | unloaded: native session storage locations. Next: call locate_task_session(task="#${detail.number}", run="<run_id>") when you need where a run's native session is stored.]`
+          : "";
+        return `${line(detail)}${archivedPart}\nWorks in ${where}.\n\n${detail.description}\n\n${graph.length === 0 ? "" : `${graph.join("\n\n")}\n\n`}Runs:\n${runs === "" ? "(none)" : runs}\n\nTimeline:\n${timeline}${locateFooter}`;
       } catch (error) {
         return failure(error);
       }

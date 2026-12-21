@@ -32,6 +32,10 @@
 
 [任务临时会话](../workspace/README.md#任务临时会话何时保存)在首条消息被接受时保存，后续由聊天引擎在任务当前工作目录中独立运行。
 
+## 原生会话路径持久化
+
+[迁移 0050](../../apps/host/src/migrations/0050-session-native-file.sql) 在 `session` 表上记录 `native_session_file` 与 `native_file_verified_at`。[Sessions](../../apps/host/src/sessions/index.ts) 在打开、SSH 接回与单轮结束时，对支持 OAR `nativeSessionFile()` 的运行时记录经脱敏和文件校验的路径；会话更换 `native_id` 或退休替换（`#replace`）时清零。[Sessions.probeNativeFile](../../apps/host/src/sessions/index.ts) 只查询已存活进程，从不为查路径唤醒或重启已关闭的 CLI。验证见 [task-session-locate.test.ts](../../apps/host/test/task-session-locate.test.ts)。
+
 ## 主要运行路径
 
 1. 聊天或任务需要一个执行者时，`Sessions` 按智能体的运行时和机器打开会话。本机用装在这台机器上的 CLI；SSH 主机用 `ThinRuntime`，进程在那边。
