@@ -10,6 +10,7 @@ import type {
   GlobalLeaderView,
   InteractionView,
   MessageView,
+  NativeChildView,
   ProjectView,
   WorkspaceTarget,
 } from "@yuki/client-contracts";
@@ -77,6 +78,7 @@ import { flashQuestion } from "./question-card";
 import { Question, PendingStrip, pendingStripHeight } from "./approvals";
 import { CardKeys, type CardRef } from "./card-keys";
 import { Composer, type AddressableAgent } from "./composer";
+import { ReadOnlySubagentsBar } from "./composer-session-details";
 import { PhoneConversationInfo, PhoneSession } from "./conversation-info";
 import {
   ConversationPanel,
@@ -209,6 +211,10 @@ export function Conversation(props: {
   fileOpener?: () => OpenReference | undefined;
   /** Direct center-tab opener for file references mentioned in chat replies. */
   fileOpenerInCenter?: () => OpenReference | undefined;
+  /** Opens a runtime-native subagent in a read-only central tab (e.g. from TaskChatLayout). */
+  onOpenSubagent?:
+    | ((child: NativeChildView, sessionId: string) => void)
+    | undefined;
   questionRuns?: readonly { sessionId: string | null }[];
   captain?: boolean;
   phoneStatus?: (() => JSX.Element) | undefined;
@@ -1384,6 +1390,18 @@ export function Conversation(props: {
               </If>
               <If when={capabilities().compose}>
                 <Composer
+                  onOpenSubagent={
+                    props.onOpenSubagent ??
+                    (ownCenterEnabled()
+                      ? (child, sessionId) =>
+                          ownCenter.openSubagent({
+                            sessionId,
+                            childKey: child.id,
+                            name: child.name,
+                            conversationId: props.id,
+                          })
+                      : undefined)
+                  }
                   draft={outbox}
                   hasTaskTabs={
                     props.hasTaskTabs ??
@@ -1478,6 +1496,29 @@ export function Conversation(props: {
                           }
                         }
                       : undefined
+                  }
+                />
+              </If>
+              <If when={!capabilities().compose}>
+                <ReadOnlySubagentsBar
+                  sessionId={() =>
+                    members().find((member) => member.sessionId)?.sessionId ??
+                    props.questionRuns?.findLast((run) => run.sessionId)
+                      ?.sessionId ??
+                    undefined
+                  }
+                  phone={phone()}
+                  onOpenSubagent={
+                    props.onOpenSubagent ??
+                    (ownCenterEnabled()
+                      ? (child, sessionId) =>
+                          ownCenter.openSubagent({
+                            sessionId,
+                            childKey: child.id,
+                            name: child.name,
+                            conversationId: props.id,
+                          })
+                      : undefined)
                   }
                 />
               </If>

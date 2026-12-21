@@ -1,4 +1,4 @@
-import type { WorkspaceTarget } from "@yuki/client-contracts";
+import type { NativeChildView, WorkspaceTarget } from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import type { TaskDetailState } from "./task-detail-state";
 import type { Layout } from "../../components";
@@ -45,6 +45,7 @@ export interface TaskCenterSlot {
   active: () => boolean;
   hasTabs: () => boolean;
   openFileInCenter: () => OpenReference | undefined;
+  openSubagent: (child: NativeChildView, sessionId: string) => void;
 }
 
 /** Keyed by conversation so a different task starts with its own workspace and panel state. */
@@ -356,6 +357,15 @@ export function TaskChatLayout(props: {
         hasTabs: () => centerController.tabs().length > 0,
         active: () => centerController.activeId() !== MAIN_TAB_ID,
         openFileInCenter,
+        openSubagent: (child, sessionId) => {
+          centerController.openSubagent({
+            sessionId,
+            childKey: child.id,
+            name: child.name,
+            taskId: props.id,
+            conversationId: state.task()?.executionConversationId ?? undefined,
+          });
+        },
       };
 
   return (

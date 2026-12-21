@@ -14,6 +14,7 @@ import type {
   ConversationType,
   MemberView,
   MessageView,
+  NativeChildView,
   ProjectResults,
   ProjectView,
 } from "@yuki/client-contracts";
@@ -157,6 +158,10 @@ interface ComposerProps {
    */
   onSent?: (conversationId: string) => void;
   canAttach?: boolean;
+  /** Opens a runtime-native subagent in a read-only central tab when available. */
+  onOpenSubagent?:
+    | ((child: NativeChildView, sessionId: string) => void)
+    | undefined;
 }
 
 /** An agent `@` can name in a chat, and where else it is working just now, if it is. */
@@ -1278,6 +1283,7 @@ function ComposerBody(
         kind={expandedDetail()}
         archived={props.blocked === "archived"}
         onClose={() => expandedDetail.set(null)}
+        onOpenSubagent={props.onOpenSubagent}
       />
       <View
         accessibilityState={{ disabled: offline() }}

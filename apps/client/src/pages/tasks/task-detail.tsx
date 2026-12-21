@@ -103,6 +103,7 @@ export function TaskDetail(props: TaskDetailProps) {
                     centerActive={center?.active}
                     fileOpener={open}
                     fileOpenerInCenter={center?.openFileInCenter}
+                    onOpenSubagent={center?.openSubagent}
                     access={state.access()}
                     taskModel={state.task()?.modelOverride}
                     focusComposer={props.layout === "desktop" && !props.docked}

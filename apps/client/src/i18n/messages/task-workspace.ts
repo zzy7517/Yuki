@@ -345,4 +345,63 @@ export const taskWorkspaceMessages = {
     "无法结束终端 {{index}}",
   ],
   centerFileCloseTab: ["Close tab", "关闭标签页"],
+  centerSubagentDisambiguated: ["{{name}} #{{index}}", "{{name}} #{{index}}"],
+  centerSubagentReadOnly: ["Read-only", "只读"],
+  centerSubagentOpen: ["Open {{name}} in tab", "在页签查看 {{name}}"],
+  centerSubagentOpenHint: ["View process", "查看过程"],
+  centerSubagentRound: ["Round {{round}}", "第 {{round}} 轮"],
+  centerSubagentRounds: ["{{count}} rounds", "{{count}} 轮"],
+  centerSubagentLoading: ["Loading subagent process…", "正在加载子智能体过程…"],
+  centerSubagentFailed: [
+    "Could not load subagent process",
+    "无法加载子智能体过程",
+  ],
+  centerSubagentUnsupported: [
+    "Subagent details are unavailable on this host",
+    "当前主机不支持查看子智能体明细",
+  ],
+  centerSubagentEmpty: ["No public steps recorded yet", "暂无公开步骤记录"],
+  centerSubagentWaiting: [
+    "Waiting for public output from this subagent",
+    "正在等待子智能体输出公开过程",
+  ],
+  centerSubagentSummaryOnly: [
+    "This runtime reports summary information only",
+    "当前运行时仅上报状态与摘要",
+  ],
+  centerSubagentNoTerminalEvent: [
+    "This runtime reports summary information only and does not forward subagent completion events",
+    "当前运行时仅上报摘要，且不转发子回合结束事件",
+  ],
+  centerSubagentPrefixEvicted: [
+    "Earlier steps were evicted before reconnect and may be incomplete",
+    "重连前部分早期过程已从缓存淘汰，历史可能不完整",
+  ],
+  centerSubagentSessionGap: [
+    "A remote log gap occurred; some steps were not captured",
+    "远端日志出现缺口，部分过程未能捕获",
+  ],
+  centerSubagentTruncated: [
+    "Output or step count reached the retention limit; some content was truncated",
+    "输出或步骤数已达保留上限，部分内容已截断",
+  ],
+  centerSubagentOffline: [
+    "Disconnected from host; showing cached steps until reconnected",
+    "与主机断开连接，当前显示已缓存过程，重连后自动恢复",
+  ],
+  centerSubagentParentLink: ["Parent: {{name}}", "上级：{{name}}"],
+  centerSubagentChildrenHeading: ["Nested subagents", "嵌套子智能体"],
+  centerSubagentStatusRunning: ["Running", "运行中"],
+  centerSubagentStatusPending: ["Waiting", "等待中"],
+  centerSubagentStatusPaused: ["Paused", "已暂停"],
+  centerSubagentStatusCompleted: ["Completed", "已完成"],
+  centerSubagentStatusFailed: ["Failed", "失败"],
+  centerSubagentStatusStopped: ["Stopped", "已停止"],
+  centerSubagentBackground: ["Background", "后台"],
+  centerSubagentHistory: ["Saved history", "本地历史"],
+  centerSubagentLive: ["Live", "实时"],
+  centerSubagentStepTruncated: [
+    "Text truncated at retention limit",
+    "文本已按保留上限截断",
+  ],
 };

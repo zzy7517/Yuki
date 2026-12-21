@@ -70,11 +70,23 @@ export interface CenterSessionTab {
   number: number;
 }
 
+export interface CenterSubagentTab {
+  kind: "subagent";
+  id: string;
+  sessionId: string;
+  childKey: string;
+  name: string;
+  taskId?: string | undefined;
+  conversationId?: string | undefined;
+  number: number;
+}
+
 export type CenterTab =
   | CenterFileTab
   | CenterChangesTab
   | CenterTerminalTab
-  | CenterSessionTab;
+  | CenterSessionTab
+  | CenterSubagentTab;
 
 export interface CenterOpenActions {
   openFile: (input: {
@@ -106,6 +118,8 @@ export interface CenterTabsStoreRecord {
   everTerminals: number;
   sessionNumbers: Map<string, number>;
   everSessions: number;
+  subagentNumbers: Map<string, number>;
+  everSubagents: number;
   rootPaths: Map<string, string>;
 }
 
@@ -138,6 +152,10 @@ export function terminalTabId(terminalId: string): string {
 
 export function sessionTabId(conversationId: string): string {
   return `session:${conversationId}`;
+}
+
+export function subagentTabId(sessionId: string, childKey: string): string {
+  return `subagent:${JSON.stringify([sessionId, childKey])}`;
 }
 
 /** Full display path for the file tab's header bar. */
@@ -191,6 +209,27 @@ export function changesTabLabel(
       Boolean(other.committed) === Boolean(tab.committed),
   );
   return duplicate && tab.repoLabel ? `${tab.repoLabel} · ${base}` : base;
+}
+
+/** Label for a read-only subagent tab, appending an ordinal suffix when names collide. */
+export function subagentTabLabel(
+  tab: CenterSubagentTab,
+  allTabs: readonly CenterTab[],
+  nameOf?: (item: CenterSubagentTab) => string,
+): string {
+  const resolve = (item: CenterSubagentTab) =>
+    (nameOf ? nameOf(item) : item.name).trim() || item.childKey;
+  const label = resolve(tab);
+  const same = allTabs.filter(
+    (other): other is CenterSubagentTab =>
+      other.kind === "subagent" && resolve(other) === label,
+  );
+  if (same.length <= 1) return label;
+  const pos = same.findIndex((other) => other.id === tab.id);
+  return uiText("centerSubagentDisambiguated", {
+    name: label,
+    index: pos >= 0 ? pos + 1 : tab.number,
+  });
 }
 
 /** Pure upsert for opening a file tab: deduplicates by canonical (target, path). */
@@ -347,6 +386,47 @@ export function upsertSessionTab(
   return { tabs: [...tabs, next], activeId: id, existed: false };
 }
 
+/** Pure upsert for opening or focusing a read-only subagent tab by `(sessionId, childKey)`. */
+export function upsertSubagentTab(
+  tabs: readonly CenterTab[],
+  input: {
+    sessionId: string;
+    childKey: string;
+    name: string;
+    taskId?: string | undefined;
+    conversationId?: string | undefined;
+    number: number;
+  },
+): { tabs: CenterTab[]; activeId: string; existed: boolean } {
+  const id = subagentTabId(input.sessionId, input.childKey);
+  const existing = tabs.find((one) => one.id === id);
+  if (existing && existing.kind === "subagent") {
+    const nextName = input.name.trim() || existing.name;
+    if (nextName === existing.name) {
+      return { tabs: [...tabs], activeId: id, existed: true };
+    }
+    const updated: CenterSubagentTab = { ...existing, name: nextName };
+    return {
+      tabs: tabs.map((one) => (one.id === id ? updated : one)),
+      activeId: id,
+      existed: true,
+    };
+  }
+  const next: CenterSubagentTab = {
+    kind: "subagent",
+    id,
+    sessionId: input.sessionId,
+    childKey: input.childKey,
+    name: input.name.trim() || input.childKey,
+    ...(input.taskId === undefined ? {} : { taskId: input.taskId }),
+    ...(input.conversationId === undefined
+      ? {}
+      : { conversationId: input.conversationId }),
+    number: input.number,
+  };
+  return { tabs: [...tabs, next], activeId: id, existed: false };
+}
+
 /** Remove one tab (never main) and compute the next active tab id. */
 export function closeCenterTab(
   tabs: readonly CenterTab[],
@@ -383,6 +463,8 @@ export function getCenterTabsRecord(
       everTerminals: 0,
       sessionNumbers: new Map(),
       everSessions: 0,
+      subagentNumbers: new Map(),
+      everSubagents: 0,
       rootPaths: new Map(),
     };
     hostMap.set(scopeKey, record);
@@ -410,6 +492,19 @@ export function numberForSession(
   record.everSessions += 1;
   record.sessionNumbers.set(conversationId, record.everSessions);
   return record.everSessions;
+}
+
+export function numberForSubagent(
+  record: CenterTabsStoreRecord,
+  sessionId: string,
+  childKey: string,
+): number {
+  const key = subagentTabId(sessionId, childKey);
+  const existing = record.subagentNumbers.get(key);
+  if (existing !== undefined) return existing;
+  record.everSubagents += 1;
+  record.subagentNumbers.set(key, record.everSubagents);
+  return record.everSubagents;
 }
 
 export interface CenterTabRuntimeHooks {
@@ -554,6 +649,20 @@ export function createCenterTabsController(
     return next.activeId;
   }
 
+  function openSubagent(input: {
+    sessionId: string;
+    childKey: string;
+    name: string;
+    taskId?: string | undefined;
+    conversationId?: string | undefined;
+  }) {
+    const number = numberForSubagent(record, input.sessionId, input.childKey);
+    const next = upsertSubagentTab(record.tabs(), { ...input, number });
+    record.tabs.set(next.tabs);
+    record.activeId.set(next.activeId);
+    return next.activeId;
+  }
+
   function select(id: string) {
     if (id === MAIN_TAB_ID || record.tabs().some((one) => one.id === id)) {
       record.activeId.set(id);
@@ -579,6 +688,7 @@ export function createCenterTabsController(
     openTerminal,
     closeTerminal,
     openSession,
+    openSubagent,
     select,
     remove,
     actions: {

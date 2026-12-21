@@ -183,3 +183,16 @@ it("matches InboxResults keys to the declared inbox actions", () => {
     [...OPERATION_ACTIONS.inbox].sort(),
   );
 });
+
+it("exposes sessions.nativeChildDetail with session + childKey ownership scope", () => {
+  type SessionOps = import("../src/operations").SessionArgs;
+  expect(OPERATION_ACTIONS.sessions).toContain("nativeChildDetail");
+  const args: SessionOps["nativeChildDetail"] = {
+    session: "sess-1",
+    childKey: '["root","child-1"]',
+    taskId: "task-1",
+    afterSeq: 0,
+  };
+  expect(args.session).toBe("sess-1");
+  expect(args.childKey).toBe('["root","child-1"]');
+});

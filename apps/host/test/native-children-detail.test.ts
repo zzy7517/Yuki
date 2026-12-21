@@ -1,0 +1,1264 @@
+/*
+ * Native subagent routing, bounded SQLite persistence, sanitization, authorization,
+ * on-demand streaming, and SSH reconnect (Ring replay, nativeWorkPrefix eviction, session.gap).
+ */
+import type {
+  AgentMessage,
+  AgentResults,
+  NativeChildDetail,
+  NativeChildDetailMeta,
+  NativeChildStep,
+  NativeChildView,
+  TaskResults,
+} from "@yuki/client-contracts";
+import { vibeTaskViews } from "@botiverse/oar/community";
+import { join } from "node:path";
+import { assert, describe, expect, it } from "vitest";
+import { section, until } from "./client";
+import { Live, type SessionRecord } from "../src/sessions";
+import {
+  MAX_CHILD_STEPS,
+  MAX_CHILD_TOTAL_BYTES,
+  MAX_TOOL_OUTPUT_CHARS,
+  NativeChildren,
+  loadNativeChildRecord,
+  loadNativeChildViews,
+} from "../src/sessions/native-children";
+import { puppet, registryOf, type Say, World } from "./world";
+import { fakeClaude, longTurns, standing } from "./ssh-agents-helpers";
+import { anotherBuild, usual, yard } from "./sshyard";
+
+const end = (emit: (body: Say) => void) =>
+  emit({ kind: "turn_ended", outcome: { kind: "completed" } });
+
+function openLive(
+  p: ReturnType<typeof puppet>,
+  runtime: string,
+  extra: Partial<ConstructorParameters<typeof Live>[0]> = {},
+) {
+  const record: SessionRecord = {
+    id: "sess-1",
+    agentId: "agent-1",
+    conversationId: "conv-1",
+    projectId: null,
+    taskId: "task-1",
+    purpose: "chat",
+    runtime,
+    nativeId: "native-1",
+    cwd: "/tmp",
+    model: null,
+    retired: false,
+    createdAt: 0,
+    updatedAt: 0,
+    lastSeq: 0,
+    context: null,
+    remoteSeq: null,
+  };
+  const commits: AgentMessage[] = [];
+  const live = new Live({
+    record,
+    session: p.session,
+    resumed: false,
+    instructed: false,
+    warn: () => undefined,
+    onCommit: (_live, rows) => commits.push(...rows),
+    onChange: () => undefined,
+    onIdle: () => undefined,
+    onContext: () => undefined,
+    ...extra,
+  });
+  return { live, commits, record };
+}
+
+describe("native subagent routing across runtimes", () => {
+  it("routes two concurrent Codex subthreads independently without polluting parent transcript or usage, and appends rounds on reopen", async () => {
+    const p = puppet("codex");
+    const { live, commits } = openLive(p, "codex");
+    let say: (body: Say) => void = () => undefined;
+    p.play((emit) => {
+      say = emit;
+      emit({
+        kind: "text_delta",
+        text: "Parent orchestrating.",
+        messageId: "p1",
+      });
+      emit({
+        kind: "usage",
+        usage: { tokens: { input: 100, output: 20 } },
+      });
+      // Two concurrent Codex child threads
+      emit({
+        kind: "task_started",
+        taskId: "thread-a",
+        childSessionId: "thread-a",
+        taskType: "agent",
+        description: "Worker Alpha",
+        background: true,
+      });
+      emit({
+        kind: "task_started",
+        taskId: "thread-b",
+        childSessionId: "thread-b",
+        taskType: "agent",
+        description: "Worker Beta",
+        background: true,
+      });
+      emit({
+        kind: "model",
+        sessionId: "thread-a",
+        model: "gpt-5-codex-a",
+      });
+      emit({
+        kind: "text_delta",
+        sessionId: "thread-a",
+        text: "Alpha round 1 text",
+        messageId: "a-m1",
+      });
+      emit({
+        kind: "tool_call_started",
+        sessionId: "thread-a",
+        callId: "a-call-1",
+        tool: "shell",
+        input: '{"cmd":"ls alpha"}',
+      });
+      emit({
+        kind: "tool_call_ended",
+        sessionId: "thread-a",
+        callId: "a-call-1",
+        content: [{ type: "text", text: "alpha.ts" }],
+        result: "ok",
+        exitCode: 0,
+      });
+      emit({
+        kind: "model",
+        sessionId: "thread-b",
+        model: "gpt-5-codex-b",
+      });
+      emit({
+        kind: "text_delta",
+        sessionId: "thread-b",
+        text: "Beta exclusive text",
+        messageId: "b-m1",
+      });
+      emit({
+        kind: "tool_call_started",
+        sessionId: "thread-b",
+        callId: "b-call-1",
+        tool: "read_file",
+        input: '{"path":"beta.ts"}',
+      });
+      emit({
+        kind: "tool_call_ended",
+        sessionId: "thread-b",
+        callId: "b-call-1",
+        content: [{ type: "text", text: "export const beta = 1;" }],
+        result: "ok",
+      });
+      emit({
+        kind: "task_ended",
+        taskId: "thread-a",
+        status: "completed",
+        summary: "Alpha round 1 done",
+      });
+      emit({
+        kind: "task_ended",
+        taskId: "thread-b",
+        status: "completed",
+        summary: "Beta done",
+      });
+      end(emit);
+    });
+
+    try {
+      await live.prompt("run two codex subthreads");
+
+      // Parent transcript must contain only parent prose, never child text or child tool calls.
+      const parentAssistantText = commits
+        .filter((row) => row.role === "assistant")
+        .flatMap((row) =>
+          row.content.flatMap((block) =>
+            block.type === "text" ? [block.text] : [],
+          ),
+        )
+        .join("");
+      expect(parentAssistantText).toBe("Parent orchestrating.");
+      expect(parentAssistantText).not.toContain("Alpha");
+      expect(parentAssistantText).not.toContain("Beta");
+      expect(commits.some((row) => row.role === "toolResult")).toBe(false);
+
+      // Verify both children are isolated and distinct.
+      const views = live.nativeChildren.view();
+      expect(views).toHaveLength(2);
+      const alpha = views.find((item) => item.name === "Worker Alpha")!;
+      const beta = views.find((item) => item.name === "Worker Beta")!;
+      expect(alpha.model).toBe("gpt-5-codex-a");
+      expect(beta.model).toBe("gpt-5-codex-b");
+
+      const alphaDetail1 = live.nativeChildren.detail(
+        "sess-1",
+        alpha.id,
+        "stream-a",
+        true,
+      )!;
+      const betaDetail = live.nativeChildren.detail(
+        "sess-1",
+        beta.id,
+        "stream-b",
+        true,
+      )!;
+      expect(
+        alphaDetail1.steps.some(
+          (step) => step.kind === "text" && step.text.includes("Alpha round 1"),
+        ),
+      ).toBe(true);
+      expect(
+        alphaDetail1.steps.some(
+          (step) => step.kind === "tool" && step.callId === "a-call-1",
+        ),
+      ).toBe(true);
+      expect(JSON.stringify(alphaDetail1.steps)).not.toContain("Beta");
+      expect(
+        betaDetail.steps.some(
+          (step) =>
+            step.kind === "text" && step.text.includes("Beta exclusive"),
+        ),
+      ).toBe(true);
+      expect(
+        betaDetail.steps.some(
+          (step) => step.kind === "tool" && step.callId === "b-call-1",
+        ),
+      ).toBe(true);
+      expect(JSON.stringify(betaDetail.steps)).not.toContain("Alpha");
+
+      // Reopen Alpha across rounds: completed -> running -> completed, reusing same childKey!
+      say({
+        kind: "task_updated",
+        sessionId: "thread-a",
+        taskId: "thread-a",
+        status: "running",
+      });
+      say({
+        kind: "text_delta",
+        sessionId: "thread-a",
+        text: "Alpha round 2 text",
+        messageId: "a-m2",
+      });
+      say({
+        kind: "tool_call_started",
+        sessionId: "thread-a",
+        callId: "a-call-2",
+        tool: "shell",
+        input: '{"cmd":"pnpm test"}',
+      });
+      say({
+        kind: "tool_call_ended",
+        sessionId: "thread-a",
+        callId: "a-call-2",
+        content: [{ type: "text", text: "all green" }],
+        result: "ok",
+        exitCode: 0,
+      });
+      say({
+        kind: "task_ended",
+        taskId: "thread-a",
+        status: "completed",
+        summary: "Alpha round 2 done",
+      });
+
+      const viewsAfter = live.nativeChildren.view();
+      expect(viewsAfter).toHaveLength(2);
+      const alphaAfter = viewsAfter.find((item) => item.id === alpha.id)!;
+      expect(alphaAfter.rounds).toBe(2);
+      expect(alphaAfter.status).toBe("completed");
+      const alphaDetail2 = live.nativeChildren.detail(
+        "sess-1",
+        alpha.id,
+        "stream-a",
+        true,
+      )!;
+      expect(
+        alphaDetail2.steps.some(
+          (step) =>
+            step.round === 1 &&
+            step.kind === "text" &&
+            step.text.includes("Alpha round 1"),
+        ),
+      ).toBe(true);
+      expect(
+        alphaDetail2.steps.some(
+          (step) =>
+            step.round === 1 &&
+            step.kind === "tool" &&
+            step.callId === "a-call-1",
+        ),
+      ).toBe(true);
+      expect(
+        alphaDetail2.steps.some(
+          (step) =>
+            step.round === 2 &&
+            step.kind === "text" &&
+            step.text.includes("Alpha round 2"),
+        ),
+      ).toBe(true);
+      expect(
+        alphaDetail2.steps.some(
+          (step) =>
+            step.round === 2 &&
+            step.kind === "tool" &&
+            step.callId === "a-call-2",
+        ),
+      ).toBe(true);
+    } finally {
+      await live.release();
+    }
+  });
+
+  it("streams Claude foreground, post-turn background, and nested grandchild subagents without flattening", async () => {
+    const p = puppet("claude");
+    const { live } = openLive(p, "claude");
+    let say: (body: Say) => void = () => undefined;
+    p.play((emit) => {
+      say = emit;
+      // Foreground child
+      emit({
+        kind: "tool_call_started",
+        callId: "call-fg",
+        tool: "Agent",
+      });
+      emit({
+        kind: "task_started",
+        taskId: "task-fg",
+        toolCallId: "call-fg",
+        taskType: "agent",
+        description: "Foreground Reviewer",
+        background: false,
+      });
+      // Nested grandchild under foreground child
+      emit({
+        kind: "tool_call_started",
+        agentPath: ["call-fg"],
+        callId: "call-grand",
+        tool: "Agent",
+      });
+      emit({
+        kind: "task_started",
+        agentPath: ["call-fg"],
+        taskId: "task-grand",
+        toolCallId: "call-grand",
+        taskType: "agent",
+        description: "Grandchild Inspector",
+        background: false,
+      });
+      emit({
+        kind: "text_delta",
+        agentPath: ["call-fg"],
+        text: "Foreground parent note",
+        messageId: "fg-1",
+      });
+      emit({
+        kind: "text_delta",
+        agentPath: ["call-fg", "call-grand"],
+        text: "Grandchild deep finding",
+        messageId: "gr-1",
+      });
+      emit({
+        kind: "tool_call_started",
+        agentPath: ["call-fg", "call-grand"],
+        callId: "gr-read",
+        tool: "Read",
+        input: '{"file":"auth.ts"}',
+      });
+      emit({
+        kind: "tool_call_ended",
+        agentPath: ["call-fg", "call-grand"],
+        callId: "gr-read",
+        content: [{ type: "text", text: "ok" }],
+        result: "ok",
+      });
+      emit({
+        kind: "task_ended",
+        agentPath: ["call-fg"],
+        taskId: "task-grand",
+        status: "completed",
+      });
+      emit({
+        kind: "tool_call_ended",
+        agentPath: ["call-fg"],
+        callId: "call-grand",
+        content: [{ type: "text", text: "grandchild done" }],
+        result: "ok",
+      });
+      emit({
+        kind: "task_ended",
+        taskId: "task-fg",
+        status: "completed",
+      });
+      emit({
+        kind: "tool_call_ended",
+        callId: "call-fg",
+        content: [{ type: "text", text: "fg done" }],
+        result: "ok",
+      });
+
+      // Background child that continues running after parent turn finishes
+      emit({
+        kind: "tool_call_started",
+        callId: "call-bg",
+        tool: "Agent",
+      });
+      emit({
+        kind: "task_started",
+        taskId: "task-bg",
+        toolCallId: "call-bg",
+        taskType: "agent",
+        description: "Background Runner",
+        background: true,
+      });
+      emit({
+        kind: "tool_call_ended",
+        callId: "call-bg",
+        content: [{ type: "text", text: "started in background" }],
+        result: "ok",
+      });
+      end(emit);
+    });
+
+    try {
+      await live.prompt("spawn foreground + grandchild + background");
+      expect(live.running).toBe(false);
+      expect(live.hasWork).toBe(true);
+
+      // Post-turn background child emits streaming text and tool calls
+      say({
+        kind: "text_delta",
+        agentPath: ["call-bg"],
+        text: "Background streaming update",
+        messageId: "bg-1",
+      });
+      say({
+        kind: "tool_call_started",
+        agentPath: ["call-bg"],
+        callId: "bg-bash",
+        tool: "Bash",
+        input: '{"command":"pnpm test"}',
+      });
+      say({
+        kind: "tool_call_ended",
+        agentPath: ["call-bg"],
+        callId: "bg-bash",
+        content: [{ type: "text", text: "12 passed" }],
+        result: "ok",
+        exitCode: 0,
+      });
+      say({
+        kind: "task_ended",
+        taskId: "task-bg",
+        status: "completed",
+        summary: "Background done",
+      });
+      expect(live.hasWork).toBe(false);
+
+      const views = live.nativeChildren.view();
+      expect(views).toHaveLength(3);
+      const fg = views.find((item) => item.name === "Foreground Reviewer")!;
+      const grand = views.find((item) => item.name === "Grandchild Inspector")!;
+      const bg = views.find((item) => item.name === "Background Runner")!;
+
+      expect(fg.depth).toBe(0);
+      expect(fg.parentId).toBeUndefined();
+      expect(grand.depth).toBe(1);
+      expect(grand.parentId).toBe(fg.id);
+      expect(bg.depth).toBe(0);
+      expect(bg.background).toBe(true);
+
+      const fgDetail = live.nativeChildren.detail(
+        "sess-1",
+        fg.id,
+        "s-fg",
+        true,
+      )!;
+      const grandDetail = live.nativeChildren.detail(
+        "sess-1",
+        grand.id,
+        "s-gr",
+        true,
+      )!;
+      const bgDetail = live.nativeChildren.detail(
+        "sess-1",
+        bg.id,
+        "s-bg",
+        true,
+      )!;
+
+      expect(JSON.stringify(fgDetail.steps)).toContain(
+        "Foreground parent note",
+      );
+      expect(JSON.stringify(fgDetail.steps)).not.toContain(
+        "Grandchild deep finding",
+      );
+      expect(JSON.stringify(fgDetail.steps)).not.toContain("gr-read");
+
+      expect(JSON.stringify(grandDetail.steps)).toContain(
+        "Grandchild deep finding",
+      );
+      expect(
+        grandDetail.steps.some(
+          (step) => step.kind === "tool" && step.callId === "gr-read",
+        ),
+      ).toBe(true);
+
+      expect(JSON.stringify(bgDetail.steps)).toContain(
+        "Background streaming update",
+      );
+      expect(
+        bgDetail.steps.some(
+          (step) =>
+            step.kind === "tool" &&
+            step.callId === "bg-bash" &&
+            step.output === "12 passed",
+        ),
+      ).toBe(true);
+    } finally {
+      await live.release();
+    }
+  });
+
+  it("marks Mistral Vibe agents.spawn as summary_only with noTerminalEvent, ignoring agents.list and failed spawns", async () => {
+    const listEvents = vibeTaskViews({
+      sessionUpdate: "tool_call",
+      toolCallId: "list-1",
+      _meta: { tool_name: "agents.list" },
+    });
+    const failedSpawnEvents = vibeTaskViews({
+      sessionUpdate: "tool_call",
+      toolCallId: "spawn-fail",
+      status: "failed",
+      _meta: { tool_name: "agents.spawn" },
+    });
+    const okSpawnEvents = vibeTaskViews({
+      sessionUpdate: "tool_call",
+      toolCallId: "spawn-ok",
+      _meta: {
+        tool_name: "agents.spawn",
+        effect_kind: "subagent",
+        agent: "explore",
+        task: "Check routes",
+        child_session_id: "vibe-child-1",
+      },
+    });
+    expect(listEvents).toEqual([]);
+    expect(failedSpawnEvents).toEqual([]);
+    expect(okSpawnEvents).toHaveLength(1);
+
+    const p = puppet("vibe");
+    const { live } = openLive(p, "vibe");
+    p.play((emit) => {
+      for (const body of [
+        ...listEvents,
+        ...failedSpawnEvents,
+        ...okSpawnEvents,
+      ]) {
+        emit(body);
+      }
+      end(emit);
+    });
+    try {
+      await live.prompt("delegate in vibe");
+      const views = live.nativeChildren.view();
+      expect(views).toHaveLength(1);
+      expect(views[0]).toMatchObject({
+        name: "Check routes",
+        status: "running",
+        background: true,
+        capability: "summary_only",
+        noTerminalEvent: true,
+        runtime: "vibe",
+      });
+    } finally {
+      await live.release();
+    }
+  });
+
+  it("enforces output truncation, step/byte caps, and redacts sensitive fields without leaking raw frames", () => {
+    const tracker = new NativeChildren("claude", {
+      limits: {
+        maxSteps: 10,
+        maxToolOutputChars: 120,
+        maxTotalBytes: 2048,
+      },
+    });
+    tracker.see(
+      {
+        kind: "task_started",
+        taskId: "t-sec",
+        taskType: "agent",
+        toolCallId: "c-sec",
+        description: "Audit with sk-secret1234567890abcdef",
+        sessionId: "root",
+        agentPath: [],
+        seq: 1,
+        receivedAt: 1000,
+      },
+      "root",
+    );
+    const id = tracker.view()[0]!.id;
+    tracker.see(
+      {
+        kind: "tool_call_started",
+        callId: "tc-1",
+        tool: "http",
+        input: JSON.stringify({
+          url: "https://example.com",
+          authorization: "Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload",
+          apiKey: "sk-1234567890abcdefghij",
+          password: "my-password",
+        }),
+        sessionId: "root",
+        agentPath: ["c-sec"],
+        seq: 2,
+        receivedAt: 1001,
+      },
+      "root",
+    );
+    tracker.see(
+      {
+        kind: "tool_call_ended",
+        callId: "tc-1",
+        content: [
+          {
+            type: "text",
+            text: `Token: ghp_123456789012345678901234567890 ${"x".repeat(500)}`,
+          },
+        ],
+        result: "ok",
+        sessionId: "root",
+        agentPath: ["c-sec"],
+        seq: 3,
+        receivedAt: 1002,
+      },
+      "root",
+    );
+
+    const detail = tracker.detail("sess-1", id, "stream-1", true)!;
+    const serialized = JSON.stringify(detail);
+    expect(serialized).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+    expect(serialized).not.toContain("sk-1234567890abcdefghij");
+    expect(serialized).not.toContain("sk-secret1234567890abcdef");
+    expect(serialized).not.toContain("ghp_123456789012345678901234567890");
+    expect(serialized).not.toContain("my-password");
+    expect(serialized).toContain("[REDACTED]");
+
+    const toolStep = detail.steps.find(
+      (step): step is Extract<NativeChildStep, { kind: "tool" }> =>
+        step.kind === "tool",
+    )!;
+    expect(toolStep.outputTruncated).toBe(true);
+    expect((toolStep.output ?? "").length).toBeLessThanOrEqual(120);
+    expect(detail.truncated).toBe(true);
+    expect(detail.truncationReasons).toContain("size_limit");
+
+    // Push many more steps to verify step_limit + byte cap enforcement
+    for (let i = 0; i < 20; i++) {
+      tracker.see(
+        {
+          kind: "tool_call_started",
+          callId: `tc-extra-${i}`,
+          tool: "shell",
+          input: JSON.stringify({ cmd: `echo ${"y".repeat(200)}` }),
+          sessionId: "root",
+          agentPath: ["c-sec"],
+          seq: 10 + i,
+          receivedAt: 1010 + i,
+        },
+        "root",
+      );
+    }
+    const capped = tracker.detail("sess-1", id, "stream-1", true)!;
+    expect(capped.steps.length).toBeLessThanOrEqual(10);
+    expect(
+      Buffer.byteLength(JSON.stringify(capped.steps), "utf8"),
+    ).toBeLessThanOrEqual(2048 + 512);
+    expect(MAX_CHILD_STEPS).toBe(200);
+    expect(MAX_TOOL_OUTPUT_CHARS).toBe(4000);
+    expect(MAX_CHILD_TOTAL_BYTES).toBe(128 * 1024);
+  });
+});
+
+describe("SQLite persistence, restart/idle/letGoTask recovery, cascade delete, and authorization", () => {
+  it("persists subagent history across letGoTask & host restart, blocks cross-task/invalid requests, streams on-demand, and cascades on task delete", async () => {
+    const p = puppet("claude");
+    p.play((emit) => {
+      emit({
+        kind: "tool_call_started",
+        callId: "call-sub-1",
+        tool: "Agent",
+      });
+      emit({
+        kind: "task_started",
+        taskId: "sub-1",
+        toolCallId: "call-sub-1",
+        taskType: "agent",
+        description: "Inspect database",
+        background: false,
+      });
+      emit({
+        kind: "text_delta",
+        agentPath: ["call-sub-1"],
+        text: "Found schema table",
+        messageId: "sub-m1",
+      });
+      emit({
+        kind: "tool_call_started",
+        agentPath: ["call-sub-1"],
+        callId: "sub-tool-1",
+        tool: "Read",
+        input: '{"path":"schema.sql"}',
+      });
+      emit({
+        kind: "tool_call_ended",
+        agentPath: ["call-sub-1"],
+        callId: "sub-tool-1",
+        content: [{ type: "text", text: "CREATE TABLE ..." }],
+        result: "ok",
+      });
+      emit({
+        kind: "task_ended",
+        taskId: "sub-1",
+        status: "completed",
+        summary: "Schema verified",
+      });
+      emit({
+        kind: "tool_call_ended",
+        callId: "call-sub-1",
+        content: [{ type: "text", text: "Schema verified" }],
+        result: "ok",
+      });
+      emit({ kind: "text_delta", text: "Main task done", messageId: "m-main" });
+      end(emit);
+    });
+
+    let world = await World.start({
+      timer: false,
+      taskRuns: true,
+      runtimes: registryOf(p.runtime),
+    });
+    try {
+      const { project } = await world.project();
+      const worker = await world.agent("Worker");
+      const createdA = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          workspace: "local",
+          tasks: [
+            { title: "Task A", description: "Check DB", assignee: worker.id },
+          ],
+        },
+      );
+      const createdB = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          workspace: "local",
+          status: "backlog",
+          tasks: [
+            { title: "Task B", description: "Other task", assignee: worker.id },
+          ],
+        },
+      );
+      const taskA = createdA.tasks[0]!;
+      const taskB = createdB.tasks[0]!;
+
+      await until(
+        () =>
+          world.host.store.value<string>(
+            "SELECT status FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+            taskA.id,
+          ) === "completed",
+        "Task A run completed",
+        8000,
+      );
+      const sessionId = world.host.store.value<string>(
+        "SELECT session_id FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+        taskA.id,
+      );
+      assert.isDefined(sessionId);
+
+      // Verify sessions.nativeChildDetail is advertised in hello.ops
+      expect(world.client.state().ops).toContain("sessions.nativeChildDetail");
+
+      // Subscribe to sessions.<id> and check lightweight nativeChildren summary (no steps field!)
+      await world.follow(`sessions.${sessionId}`);
+      const summaryList = section<NativeChildView[]>(
+        world.client,
+        `sessions.${sessionId}`,
+        "nativeChildren",
+      );
+      assert.isDefined(summaryList);
+      expect(summaryList).toHaveLength(1);
+      expect(summaryList[0]).toMatchObject({
+        name: "Inspect database",
+        status: "completed",
+        summary: "Schema verified",
+      });
+      expect(
+        "steps" in (summaryList[0] as unknown as Record<string, unknown>),
+      ).toBe(false);
+
+      const childKey = summaryList[0]!.id;
+
+      // Cross-task & invalid sessionId & invalid childKey requests MUST be rejected
+      await expect(
+        world.call("sessions", "nativeChildDetail", {
+          session: "nonexistent-session",
+          childKey,
+        }),
+      ).rejects.toThrow(/not found/i);
+      await expect(
+        world.call("sessions", "nativeChildDetail", {
+          session: sessionId,
+          taskId: taskB.id,
+          childKey,
+        }),
+      ).rejects.toThrow(/does not belong/i);
+      await expect(
+        world.call("sessions", "nativeChildDetail", {
+          session: sessionId,
+          taskId: taskA.id,
+          childKey: "wrong-child-key",
+        }),
+      ).rejects.toThrow(/not found/i);
+
+      // Valid request returns detail snapshot + streamTarget and allows subscribing
+      const detail = await world.call<NativeChildDetail>(
+        "sessions",
+        "nativeChildDetail",
+        {
+          session: sessionId,
+          taskId: taskA.id,
+          childKey,
+        },
+      );
+      expect(detail.child.name).toBe("Inspect database");
+      expect(detail.steps.some((step) => step.kind === "text")).toBe(true);
+      expect(detail.steps.some((step) => step.kind === "tool")).toBe(true);
+      await world.follow(detail.streamTarget);
+      const streamMeta = section<NativeChildDetailMeta>(
+        world.client,
+        detail.streamTarget,
+        "meta",
+      );
+      expect(streamMeta?.childKey).toBe(childKey);
+
+      // Release live process via letGoTask (simulating worktree cleanup / idle release)
+      world.host.product.sessions.letGoTask(taskA.id);
+      await until(
+        () => world.host.product.sessions.live(sessionId) === undefined,
+        "session released by letGoTask",
+      );
+
+      // Still readable after process release without reopening a process!
+      const afterLetGo = await world.call<NativeChildDetail>(
+        "sessions",
+        "nativeChildDetail",
+        {
+          session: sessionId,
+          taskId: taskA.id,
+          childKey,
+        },
+      );
+      expect(afterLetGo.live).toBe(false);
+      expect(afterLetGo.steps).toEqual(detail.steps);
+      expect(world.host.product.sessions.live(sessionId)).toBeUndefined();
+
+      // Restart the entire host and verify SQLite history survives!
+      const dataDir = world.dataDir;
+      await world.halt();
+      world = await World.start({
+        dataDir,
+        timer: false,
+        taskRuns: true,
+        runtimes: registryOf(p.runtime),
+      });
+      await world.call("sessions", "resync", { session: sessionId });
+      await world.follow(`sessions.${sessionId}`);
+      const afterRestartList = section<NativeChildView[]>(
+        world.client,
+        `sessions.${sessionId}`,
+        "nativeChildren",
+      );
+      expect(afterRestartList).toMatchObject([
+        { id: childKey, name: "Inspect database", status: "completed" },
+      ]);
+      const afterRestartDetail = await world.call<NativeChildDetail>(
+        "sessions",
+        "nativeChildDetail",
+        {
+          session: sessionId,
+          taskId: taskA.id,
+          childKey,
+        },
+      );
+      expect(afterRestartDetail.live).toBe(false);
+      expect(afterRestartDetail.steps).toEqual(detail.steps);
+      expect(world.host.product.sessions.live(sessionId)).toBeUndefined();
+
+      // Verify persisted rows exist, then delete Task A and verify cascade cleanup!
+      expect(loadNativeChildViews(world.host.store, sessionId)).toHaveLength(1);
+      expect(
+        loadNativeChildRecord(world.host.store, sessionId, childKey),
+      ).toBeDefined();
+      await world.call("tasks", "delete", { taskId: taskA.id });
+      expect(loadNativeChildViews(world.host.store, sessionId)).toEqual([]);
+      expect(
+        loadNativeChildRecord(world.host.store, sessionId, childKey),
+      ).toBeUndefined();
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("streams live incremental patches on streamTarget and unsubscribing does not stop background subagent execution", async () => {
+    const p = puppet("claude");
+    let say: (body: Say) => void = () => undefined;
+    p.play((emit) => {
+      say = emit;
+      emit({
+        kind: "tool_call_started",
+        callId: "call-live",
+        tool: "Agent",
+      });
+      emit({
+        kind: "task_started",
+        taskId: "sub-live",
+        toolCallId: "call-live",
+        taskType: "agent",
+        description: "Streaming worker",
+        background: true,
+      });
+      emit({
+        kind: "tool_call_ended",
+        callId: "call-live",
+        content: [{ type: "text", text: "running in background" }],
+        result: "ok",
+      });
+      emit({
+        kind: "text_delta",
+        text: "Started background worker.",
+        messageId: "p-live",
+      });
+      end(emit);
+    });
+
+    const world = await World.start({
+      timer: false,
+      taskRuns: true,
+      runtimes: registryOf(p.runtime),
+    });
+    try {
+      const { project } = await world.project();
+      const worker = await world.agent("Worker");
+      const created = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          workspace: "local",
+          tasks: [
+            {
+              title: "Stream Task",
+              description: "Stream",
+              assignee: worker.id,
+            },
+          ],
+        },
+      );
+      const task = created.tasks[0]!;
+      await until(
+        () =>
+          world.host.store.value<string>(
+            "SELECT status FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+            task.id,
+          ) === "completed",
+        "stream task parent turn completed",
+      );
+      const sessionId = world.host.store.value<string>(
+        "SELECT session_id FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+        task.id,
+      )!;
+      await world.follow(`sessions.${sessionId}`);
+      const list = section<NativeChildView[]>(
+        world.client,
+        `sessions.${sessionId}`,
+        "nativeChildren",
+      )!;
+      const childKey = list[0]!.id;
+
+      const detail = await world.call<NativeChildDetail>(
+        "sessions",
+        "nativeChildDetail",
+        { session: sessionId, taskId: task.id, childKey },
+      );
+      expect(detail.live).toBe(true);
+      const unsub = world.client.wire.subscribe(detail.streamTarget);
+      await until(
+        () =>
+          section<NativeChildDetailMeta>(
+            world.client,
+            detail.streamTarget,
+            "meta",
+          )?.childKey === childKey,
+        "streamTarget initial snapshot",
+      );
+
+      say({
+        kind: "text_delta",
+        agentPath: ["call-live"],
+        text: "Chunk one ",
+        messageId: "m-live-1",
+      });
+      say({
+        kind: "text_delta",
+        agentPath: ["call-live"],
+        text: "Chunk two",
+        messageId: "m-live-1",
+      });
+      await until(() => {
+        const committed =
+          section<NativeChildStep[]>(
+            world.client,
+            detail.streamTarget,
+            "committed",
+          ) ?? [];
+        const tail =
+          section<NativeChildStep[]>(
+            world.client,
+            detail.streamTarget,
+            "tail",
+          ) ?? [];
+        return [...committed, ...tail].some(
+          (step) =>
+            step.kind === "text" && step.text.includes("Chunk one Chunk two"),
+        );
+      }, "live streaming text patch delivered");
+
+      // Unsubscribe (simulating closing the read-only tab): background child continues running!
+      unsub();
+      expect(world.host.product.sessions.live(sessionId)?.hasWork).toBe(true);
+
+      say({
+        kind: "text_delta",
+        agentPath: ["call-live"],
+        text: " after close",
+        messageId: "m-live-1",
+      });
+      say({
+        kind: "task_ended",
+        taskId: "sub-live",
+        status: "completed",
+        summary: "Finished after tab close",
+      });
+
+      // Re-opening later restores the full history including progress made while closed!
+      const reopened = await world.call<NativeChildDetail>(
+        "sessions",
+        "nativeChildDetail",
+        { session: sessionId, taskId: task.id, childKey },
+      );
+      expect(reopened.child.status).toBe("completed");
+      expect(
+        reopened.steps.some(
+          (step) =>
+            step.kind === "text" &&
+            step.text.includes("Chunk one Chunk two after close"),
+        ),
+      ).toBe(true);
+    } finally {
+      await world.stop();
+    }
+  });
+});
+
+describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap", {
+  timeout: 120_000,
+}, () => {
+  it("recovers two concurrent background subagents via rejoinBackground & nativeWorkPrefix with explicit prefix_evicted truncation", async () => {
+    const builds = await anotherBuild();
+    const lab = await yard(
+      { runs: true, retainBytes: 4500, bundle: builds.bundle },
+      usual,
+    );
+    let world = lab.world;
+    try {
+      fakeClaude(lab);
+      // Enough pieces so early task_started records are evicted from the 4500-byte ring
+      longTurns(join(lab.home, "repo"), 16, {
+        BACKGROUND: true,
+        BACKGROUND_CONCURRENT: true,
+      });
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const { project } = await lab.addProject(host.machineId, "~/repo");
+      const { agent } = await world.call<AgentResults["create"]>(
+        "agents",
+        "create",
+        { name: "Far", runtime: "claude", machineId: host.machineId },
+      );
+      const { tasks } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "SSH Concurrent Subagents",
+              description: "Run two background subagents.",
+              assignee: agent.id,
+            },
+          ],
+        },
+      );
+      const task = tasks[0]!;
+      await until(
+        () =>
+          world.host.store.value<string>(
+            "SELECT status FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+            task.id,
+          ) === "completed",
+        "initial SSH run completed",
+        15_000,
+      );
+      const session = world.host.store.value<string>(
+        "SELECT session_id FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+        task.id,
+      )!;
+      const target = `sessions.${session}`;
+      await world.follow(target);
+      const list = () =>
+        section<NativeChildView[]>(world.client, target, "nativeChildren") ??
+        [];
+      await until(
+        () => list().length === 2,
+        "two concurrent subagents visible before restart",
+        8000,
+      );
+      expect(list().map((item) => item.status)).toEqual(["running", "running"]);
+
+      // Simulate missing local history for one child (as if it started while host was offline
+      // and fell out of the daemon's ring buffer before host reconnected)
+      const secondKey = list()[1]!.id;
+      world.host.store.run(
+        "DELETE FROM session_native_child WHERE session_id = ? AND child_key = ?",
+        session,
+        secondKey,
+      );
+
+      // Restart host -> rejoinBackground attaches to remote daemon, restoring via Ring + nativeWorkPrefix
+      await world.halt();
+      world = await lab.again();
+      await standing(world, host.id, "connected");
+      await world.follow(target);
+      await until(
+        () =>
+          list().length === 2 &&
+          list().every((item) => item.status === "running"),
+        "both concurrent subagents restored after SSH rejoin",
+        10_000,
+      );
+
+      // The child whose start fell out of the Ring must explicitly report prefix_evicted truncation
+      const restoredSecond = list().find((item) => item.id === secondKey)!;
+      expect(restoredSecond.truncated).toBe(true);
+      expect(restoredSecond.truncationReasons).toContain("prefix_evicted");
+
+      const restoredDetail = await world.call<NativeChildDetail>(
+        "sessions",
+        "nativeChildDetail",
+        {
+          session,
+          taskId: task.id,
+          childKey: secondKey,
+        },
+      );
+      expect(restoredDetail.truncated).toBe(true);
+      expect(restoredDetail.truncationReasons).toContain("prefix_evicted");
+
+      // Finish both background subagents and verify completion updates arrive cleanly
+      await world.sendTask(task.id, { text: "finish background work" });
+      await until(
+        () => list().every((item) => item.status === "completed"),
+        "both concurrent subagents completed after rejoin",
+        15_000,
+      );
+      const finalDetail = await world.call<NativeChildDetail>(
+        "sessions",
+        "nativeChildDetail",
+        {
+          session,
+          taskId: task.id,
+          childKey: secondKey,
+        },
+      );
+      expect(finalDetail.child.status).toBe("completed");
+      expect(
+        finalDetail.steps.some(
+          (step) =>
+            step.kind === "text" && step.text.includes("Final from bg-agent-2"),
+        ),
+      ).toBe(true);
+    } finally {
+      await lab.close();
+      builds.close();
+    }
+  });
+
+  it("explicitly marks session_gap truncation when the remote daemon reports session.gap", async () => {
+    const p = puppet("claude");
+    let triggerGap: ((sessionId: string) => void) | undefined;
+    const { live } = openLive(p, "claude", {
+      remote: true,
+      gapped: (handler) => {
+        triggerGap = handler;
+        return () => {
+          triggerGap = undefined;
+        };
+      },
+    });
+    p.play((emit) => {
+      emit({
+        kind: "task_started",
+        taskId: "bg-gap",
+        toolCallId: "call-gap",
+        taskType: "agent",
+        description: "Gap test worker",
+        background: true,
+      });
+      end(emit);
+    });
+    try {
+      await live.prompt("start");
+      const childKey = live.nativeChildren.view()[0]!.id;
+      expect(live.nativeChildren.view()[0]!.truncated).toBeUndefined();
+
+      // Remote daemon emits session.gap for this session
+      triggerGap?.(live.session.id);
+
+      const afterGap = live.nativeChildren.view()[0]!;
+      expect(afterGap.truncated).toBe(true);
+      expect(afterGap.truncationReasons).toContain("session_gap");
+      const detail = live.nativeChildren.detail(
+        "sess-1",
+        childKey,
+        "stream-gap",
+        false,
+      )!;
+      expect(detail.truncated).toBe(true);
+      expect(detail.truncationReasons).toContain("session_gap");
+    } finally {
+      await live.release();
+    }
+  });
+});

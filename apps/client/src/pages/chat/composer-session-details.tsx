@@ -1,4 +1,5 @@
-import { effect, signal, View, windowSize } from "nsh";
+import type { NativeChildView } from "@yuki/client-contracts";
+import { computed, effect, signal, View, windowSize } from "nsh";
 import { HoverCard } from "nsh/base";
 import {
   Button,
@@ -19,7 +20,7 @@ import {
   weight,
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { useHost } from "../../services/host";
+import { followSession, useHost } from "../../services/host";
 import { createDismissable } from "../../ui/behaviors";
 import { dialogWidth } from "../../ui/dialog";
 import { AgentTree } from "./children";
@@ -139,6 +140,9 @@ export function ComposerSessionTray(props: {
   kind: SessionDetailKind | null;
   archived: boolean;
   onClose: () => void;
+  onOpenSubagent?:
+    | ((child: NativeChildView, sessionId: string) => void)
+    | undefined;
 }) {
   const host = useHost();
   const c = colors();
@@ -227,7 +231,17 @@ export function ComposerSessionTray(props: {
                 )}
               </If>
               <If when={kind() === "subagents"}>
-                <AgentTree nodes={details.children()} />
+                <AgentTree
+                  nodes={details.children()}
+                  onOpen={
+                    props.onOpenSubagent && details.session()
+                      ? (child) => {
+                          props.onOpenSubagent!(child, details.session()!);
+                          props.onClose();
+                        }
+                      : undefined
+                  }
+                />
               </If>
               <If when={props.kind === "goal" ? details.goal() : undefined}>
                 {(current) => (
@@ -282,6 +296,156 @@ export function ComposerSessionTray(props: {
           </SmoothScroll>
         </View>
       )}
+    </If>
+  );
+}
+
+/**
+ * Lightweight subagent history entry shown when a task is read-only (done, cancelled,
+ * archived, or backlog) and its Composer is hidden. Never renders inputs or stop controls.
+ */
+export function ReadOnlySubagentsBar(props: {
+  sessionId: () => string | undefined;
+  phone: boolean;
+  onOpenSubagent?:
+    | ((child: NativeChildView, sessionId: string) => void)
+    | undefined;
+}) {
+  const host = useHost();
+  const c = colors();
+  followSession(props.sessionId);
+  const open = signal(false);
+
+  let lastSession: string | undefined;
+  effect(() => {
+    const id = props.sessionId();
+    if (id !== lastSession) open.set(false);
+    lastSession = id;
+  });
+
+  const children = computed(() => {
+    const id = props.sessionId();
+    if (!id) return [];
+    return (
+      host.section<NativeChildView[]>(`sessions.${id}`, "nativeChildren") ?? []
+    );
+  });
+
+  const running = computed(
+    () => children().filter((child) => child.status === "running").length,
+  );
+
+  const title = () =>
+    running() && !props.phone
+      ? uiText("composerSubagentsRunningPill", {
+          count: children().length,
+          running: running(),
+        })
+      : uiText("composerSubagentsPill", { count: children().length });
+
+  return (
+    <If when={children().length > 0}>
+      <View
+        testID="readonly-subagents-bar"
+        style={{
+          flexShrink: 0,
+          gap: space[8],
+          paddingHorizontal: props.phone ? space[12] : space[16],
+          paddingVertical: space[8],
+          borderTopWidth: 1,
+          borderColor: c().border,
+          backgroundColor: c().canvas,
+        }}
+      >
+        <If when={open()}>
+          <View
+            testID="readonly-subagents-tray"
+            style={{
+              borderWidth: 1,
+              borderColor: c().border,
+              borderRadius: radius.lg,
+              backgroundColor: c().surface,
+              overflow: "hidden",
+            }}
+          >
+            <View
+              style={{
+                ...row,
+                paddingLeft: space[12],
+                paddingRight: space[4],
+                gap: space[8],
+                minHeight: control.lg,
+              }}
+            >
+              <Icon name="gitBranch" size={icon.md} tone="muted" />
+              <Label
+                variant="small"
+                weight={weight.medium}
+                lines={1}
+                style={{ flex: 1, minWidth: 0 }}
+              >
+                {title()}
+              </Label>
+              <Button
+                label={uiText("close")}
+                icon="close"
+                iconOnly
+                tone="ghost"
+                size={control.md}
+                labelTone="muted"
+                exit
+                onPress={() => open.set(false)}
+              />
+            </View>
+            <SmoothScroll
+              style={{ maxHeight: trayMaxHeight }}
+              scrollbar={false}
+            >
+              <View
+                style={{
+                  paddingHorizontal: space[12],
+                  paddingTop: space[4],
+                  paddingBottom: space[12],
+                }}
+              >
+                <AgentTree
+                  nodes={children()}
+                  onOpen={
+                    props.onOpenSubagent && props.sessionId()
+                      ? (child) => {
+                          props.onOpenSubagent!(child, props.sessionId()!);
+                          open.set(false);
+                        }
+                      : undefined
+                  }
+                />
+              </View>
+            </SmoothScroll>
+          </View>
+        </If>
+        <View
+          testID="readonly-subagents-pill"
+          style={{
+            ...row,
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
+          <Button
+            label={title()}
+            icon="gitBranch"
+            iconSize={icon.sm}
+            tone="ghost"
+            size={props.phone ? control.touch : control.sm}
+            labelVariant="caption"
+            labelTone={open() ? "ink" : "muted"}
+            hoverTone="ink"
+            selected={open()}
+            expanded={open()}
+            onPress={() => open.set(!open())}
+          />
+        </View>
+      </View>
     </If>
   );
 }

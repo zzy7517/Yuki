@@ -1,0 +1,167 @@
+import { expect, open, test } from "nsh/test";
+
+const fixture = "./fixtures/center-subagent-tabs.tsx";
+
+const openAt = (width = 1440, locale: "zh-CN" | "en-US" = "zh-CN") =>
+  open(fixture, {
+    width,
+    height: 900,
+    locale,
+    platform: "web",
+  });
+
+const sent = (app: Awaited<ReturnType<typeof openAt>>) =>
+  (app.texts().find((one) => one.startsWith("Sent:")) ?? "Sent:").trim();
+
+const subs = (app: Awaited<ReturnType<typeof openAt>>) =>
+  (app.texts().find((one) => one.startsWith("Subs:")) ?? "Subs:").trim();
+
+test("opens two concurrent same-named subagents as read-only tabs, keeps tool folding alive, streams live, and closes non-destructively", async () => {
+  const app = await openAt(1440, "zh-CN");
+  await app.waitFor("text:Main task conversation message.");
+  expect(app.shows("id:center-tab-bar")).toBe(false);
+
+  // Open the subagents tray from Composer status bar.
+  await app.waitFor("role:button[子智能体 · 3 · 2 个运行中]");
+  await app.press("role:button[子智能体 · 3 · 2 个运行中]");
+  await app.waitFor("id:composer-tray-subagents");
+
+  // Open first "Explore" subagent -> opens read-only central tab.
+  await app.press('id:native-child-open-["native-208","child-1"]');
+  await app.waitFor("id:center-tab-bar");
+  await app.waitFor("text:Inspecting authentication handlers.");
+  expect(app.shows("text:只读")).toBe(true);
+  expect(app.shows("role:tab[Explore]")).toBe(true);
+
+  // Strictly read-only redlines: no composer input, no stop button, no sessionCreate or send!
+  expect(app.shows("id:editor")).toBe(false);
+  expect(app.shows("label:停止回复")).toBe(false);
+  expect(sent(app)).not.toContain("taskWorkspace.sessionCreate");
+  expect(sent(app)).not.toContain("conversations.send");
+
+  // Expand the Read tool call card inside subagent 1.
+  await app.press("text:Read");
+  await app.waitFor("text:export function verifyToken() {}");
+
+  // Push a live update while subagent 1 is open -> appears immediately!
+  await app.press("label:Push live");
+  await app.waitFor("text:Live streamed update from subagent 1.");
+
+  // Return to main conversation and open the SECOND "Explore" subagent (same name -> #1 / #2!).
+  await app.press("id:center-tab-main");
+  await app.waitFor("text:Main task conversation message.");
+  await app.press("role:button[子智能体 · 3 · 2 个运行中]");
+  await app.waitFor("id:composer-tray-subagents");
+  await app.press('id:native-child-open-["native-208","child-2"]');
+  await app.waitFor("text:Round two follow-up checks passed.");
+
+  // Verify same-name disambiguation, multi-round dividers, and prefix_evicted truncation notice!
+  expect(app.shows("role:tab[Explore #1]")).toBe(true);
+  expect(app.shows("role:tab[Explore #2]")).toBe(true);
+  expect(app.shows("text:第 1 轮")).toBe(true);
+  expect(app.shows("text:第 2 轮")).toBe(true);
+  expect(app.texts().join(" ")).toContain("部分早期过程已从缓存淘汰");
+  expect(app.shows("id:editor")).toBe(false);
+
+  // Switch back to subagent 1 -> expanded ToolCallCard state is preserved via display:none keep-alive!
+  await app.press("role:tab[Explore #1]");
+  await app.waitFor("text:export function verifyToken() {}");
+  await app.waitFor("text:Live streamed update from subagent 1.");
+
+  // Verify both stream targets are actively subscribed.
+  expect(subs(app)).toContain("nativeChild.");
+
+  // Close subagent 1 tab -> unsubscribes its streamTarget without calling stopTask or conversations.stop!
+  await app.press(
+    'id:center-tab-close-subagent:["sess-208","[\\"native-208\\",\\"child-1\\"]"]',
+  );
+  await app.waitUntil(() => !app.shows("role:tab[Explore #1]"));
+  expect(subs(app)).not.toContain("child-1");
+  expect(sent(app)).not.toContain("sessions.stopTask");
+  expect(sent(app)).not.toContain("conversations.stop");
+
+  // Close subagent 2 (last extra tab) -> returns to main conversation and hides center-tab-bar!
+  await app.press(
+    'id:center-tab-close-subagent:["sess-208","[\\"native-208\\",\\"child-2\\"]"]',
+  );
+  await app.waitUntil(() => !app.shows("id:center-tab-bar"));
+  await app.waitFor("text:Main task conversation message.");
+  expect(subs(app)).not.toContain("child-2");
+
+  // Reopen subagent 1 -> reuses childKey and restores full history (including live update).
+  await app.press("role:button[子智能体 · 3 · 2 个运行中]");
+  await app.waitFor("id:composer-tray-subagents");
+  await app.press('id:native-child-open-["native-208","child-1"]');
+  await app.waitFor("text:Live streamed update from subagent 1.");
+  expect(sent(app)).not.toContain("taskWorkspace.sessionCreate");
+  expect(sent(app)).not.toContain("conversations.send");
+});
+
+test("shows summary_only / noTerminalEvent limitation for Mistral Vibe and respects host capability gating", async () => {
+  const app = await openAt(1440, "zh-CN");
+  await app.waitFor("role:button[子智能体 · 3 · 2 个运行中]");
+  await app.press("role:button[子智能体 · 3 · 2 个运行中]");
+  await app.waitFor("id:composer-tray-subagents");
+
+  // Open Mistral Vibe summary_only subagent.
+  await app.press('id:native-child-open-["native-208","child-vibe"]');
+  await app.waitFor("text:Running Vibe background scout");
+  expect(app.texts().join(" ")).toContain("仅上报摘要");
+  expect(app.texts().join(" ")).toContain("不转发子回合结束事件");
+  expect(app.shows("id:editor")).toBe(false);
+
+  // Close tab, disable host capability (`sessions.nativeChildDetail` absent) -> no tab button rendered!
+  await app.press(
+    'id:center-tab-close-subagent:["sess-208","[\\"native-208\\",\\"child-vibe\\"]"]',
+  );
+  await app.waitUntil(() => !app.shows("id:center-tab-bar"));
+  await app.press("label:Toggle cap");
+  await app.press("role:button[子智能体 · 3 · 2 个运行中]");
+  await app.waitFor("id:composer-tray-subagents");
+  expect(app.shows('id:native-child-open-["native-208","child-1"]')).toBe(
+    false,
+  );
+  expect(app.shows("text:Scanning auth module")).toBe(true);
+});
+
+test("preserves read-only subagent history entry when parent task is done, cancelled, or archived on wide and narrow screens", async () => {
+  // Desktop wide screen (1440px)
+  const desktop = await openAt(1440, "zh-CN");
+  await desktop.waitFor("text:Main task conversation message.");
+
+  for (const label of ["Set done", "Set cancelled", "Set archived"]) {
+    await desktop.press(`label:${label}`);
+    // Composer is hidden in read-only task states, but read-only subagent entry remains reachable!
+    await desktop.waitUntil(() => !desktop.shows("id:conversation-composer"));
+    await desktop.waitFor("id:readonly-subagents-bar");
+    await desktop.press("id:readonly-subagents-pill >> role:button");
+    await desktop.waitFor("id:readonly-subagents-tray");
+    await desktop.press('id:native-child-open-["native-208","child-2"]');
+    await desktop.waitFor("text:Round two follow-up checks passed.");
+    expect(desktop.shows("id:editor")).toBe(false);
+    await desktop.press(
+      'id:center-tab-close-subagent:["sess-208","[\\"native-208\\",\\"child-2\\"]"]',
+    );
+    await desktop.waitUntil(() => !desktop.shows("id:center-tab-bar"));
+  }
+
+  // Phone narrow screen (390px) — read-only entry works and header actions are not occluded!
+  const phone = await openAt(390, "zh-CN");
+  await phone.waitFor("text:Main task conversation message.");
+  await phone.press("label:Set done");
+  await phone.waitUntil(() => !phone.shows("id:conversation-composer"));
+  await phone.waitFor("id:readonly-subagents-bar");
+
+  // Header stays within viewport width and its controls are visible without overlap.
+  const headerBox = phone.layout("id:task-chat-context");
+  expect(headerBox).not.toBeNull();
+  expect(headerBox!.width).toBeLessThanOrEqual(390);
+
+  await phone.press("id:readonly-subagents-pill >> role:button");
+  await phone.waitFor("id:readonly-subagents-tray");
+  await phone.press('id:native-child-open-["native-208","child-1"]');
+  await phone.waitFor("text:Inspecting authentication handlers.");
+  expect(phone.shows("id:editor")).toBe(false);
+  expect(sent(phone)).not.toContain("taskWorkspace.sessionCreate");
+  expect(sent(phone)).not.toContain("conversations.send");
+});

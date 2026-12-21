@@ -60,6 +60,8 @@ import type {
   ContextReading,
   GenerationRate,
   MemberSpend,
+  NativeChildDetail,
+  NativeChildView,
   RustSessionActivation,
   ThinkingLevel,
   TranscriptSection,
@@ -87,7 +89,17 @@ import { messageOf, newId, type Row, type Store } from "../store";
 import { publish } from "../wire";
 import { aggregateSessionUsage } from "../usage/aggregate";
 import { PriceCatalog } from "../usage/pricing";
-import { NativeChildren } from "./native-children";
+import {
+  detailFromPersisted,
+  loadNativeChildRecord,
+  loadNativeChildRecords,
+  loadNativeChildViews,
+  NativeChildren,
+  saveNativeChildRecord,
+  splitNativeChildSteps,
+  type NativeChildChange,
+  type PersistedNativeChild,
+} from "./native-children";
 import { Children } from "./children";
 import { cleanSessionTitle } from "../conversations/naming";
 import { sessionTitle } from "./title";
@@ -642,6 +654,8 @@ export interface TurnOptions extends Omit<TurnOpen, "onAsk"> {
 
 interface LiveStart {
   nativeWorkPrefix?: Taken["nativeWorkPrefix"];
+  replayFromSeq?: number | undefined;
+  persistedNativeChildren?: readonly PersistedNativeChild[] | undefined;
   session: Session;
   resumed: boolean;
   leader?: boolean;
@@ -675,6 +689,9 @@ interface LiveOptions extends LiveStart {
     taskRunId: string | null,
   ) => void;
   onChange: (live: Live) => void;
+  onNativeChildChange?:
+    | ((live: Live, change: NativeChildChange) => void)
+    | undefined;
   onEnd?: (live: Live, turn: Turn, end: RunEnd) => Promise<void>;
   onSpan?: (thread: string, span: string, run: string) => void;
   onIdle: (live: Live) => void;
@@ -686,6 +703,7 @@ interface LiveOptions extends LiveStart {
   closed?:
     | ((handler: (sessionId: string, reason: string) => void) => () => void)
     | undefined;
+  gapped?: ((handler: (sessionId: string) => void) => () => void) | undefined;
 }
 
 /**
@@ -704,7 +722,7 @@ export class Live {
   readonly rustSignature: string;
   /** Actual Rust acceleration status observed when this session process opened. */
   readonly rustActivation: RustSessionActivation;
-  readonly nativeChildren = new NativeChildren();
+  readonly nativeChildren: NativeChildren;
   readonly #work: SessionWork;
 
   /** Native turns and children may be working after our reply has settled. */
@@ -735,6 +753,9 @@ export class Live {
     taskRunId: string | null,
   ) => void;
   readonly #onChange: (live: Live) => void;
+  readonly #onNativeChildChange:
+    | ((live: Live, change: NativeChildChange) => void)
+    | undefined;
   readonly #onEnd:
     | ((live: Live, turn: Turn, end: RunEnd) => Promise<void>)
     | undefined;
@@ -768,6 +789,7 @@ export class Live {
   /** The session is an SSH machine's (`ssh/runtimes.ts`): the host does not end it when it stops. */
   readonly remote: boolean;
   readonly #offClosed: (() => void) | undefined;
+  readonly #offGap: (() => void) | undefined;
   #turn: Turn | undefined;
   /** The turn whose stop was asked (`abort`): it is stopped, not failed, however the machine ends it. */
   #stopping: Turn | undefined;
@@ -823,6 +845,13 @@ export class Live {
   constructor(options: LiveOptions) {
     this.record = options.record;
     this.#work = new SessionWork(options.record.runtime);
+    this.nativeChildren = new NativeChildren(options.record.runtime, {
+      reattaching: options.skipBefore !== undefined,
+      replayFromSeq: options.replayFromSeq,
+    });
+    if (options.persistedNativeChildren?.length) {
+      this.nativeChildren.hydrate(options.persistedNativeChildren);
+    }
     this.directories = [...(options.directories ?? [])];
     this.rustSignature = options.rustSignature ?? "off";
     this.rustActivation = options.rustActivation ?? { status: "off" };
@@ -851,6 +880,9 @@ export class Live {
     this.#offClosed = options.closed?.((sessionId, reason) => {
       if (sessionId === options.session.id) this.closed(reason);
     });
+    this.#offGap = options.gapped?.((sessionId) => {
+      if (sessionId === options.session.id) this.noteGap();
+    });
     this.#warn = options.warn;
     this.#chargedUnknown =
       this.#charged === undefined &&
@@ -865,6 +897,7 @@ export class Live {
     this.#replayedUsage =
       options.skipBefore === undefined ? -1 : (options.record.usageSeq ?? -1);
     this.#onChange = options.onChange;
+    this.#onNativeChildChange = options.onNativeChildChange;
     this.#onIdle = options.onIdle;
     const record = options.record;
     this.#model = record.model;
@@ -918,7 +951,7 @@ export class Live {
           }, frameCursor)
         : undefined;
     for (const event of options.nativeWorkPrefix ?? [])
-      this.#observeWork(event);
+      this.#observeWorkPrefix(event);
     this.#off = promptEvents(
       options.session,
       record.runtime,
@@ -1464,6 +1497,7 @@ export class Live {
     this.#offFrames?.();
     this.#off();
     this.#offClosed?.();
+    this.#offGap?.();
     if (turn !== undefined && this.#turn === turn) {
       turn.fold.end({ status: "aborted" });
       turn.settle({ status: "aborted" });
@@ -1529,6 +1563,7 @@ export class Live {
     this.#offFrames?.();
     this.#off();
     this.#offClosed?.();
+    this.#offGap?.();
     // The host's shutdown sequence says what it could not do; a session's own teardown does too.
     await this.session
       .dispose()
@@ -1542,10 +1577,30 @@ export class Live {
       );
   }
 
+  noteGap(): void {
+    const changes = this.nativeChildren.markGap();
+    for (const change of changes) {
+      this.#onNativeChildChange?.(this, change);
+    }
+    if (changes.length > 0) this.#onChange(this);
+  }
+
+  #observeWorkPrefix(event: Event): void {
+    const observed = this.#work.see(event);
+    const change = this.nativeChildren.seePrefix(observed, this.session.id);
+    if (change !== null) {
+      this.#onNativeChildChange?.(this, change);
+      if (change.summaryChanged) this.#onChange(this);
+    }
+  }
+
   #observeWork(event: Event): void {
     const observed = this.#work.see(event);
-    if (this.nativeChildren.see(observed, this.session.id))
-      this.#onChange(this);
+    const change = this.nativeChildren.observe(observed, this.session.id);
+    if (change !== null) {
+      this.#onNativeChildChange?.(this, change);
+      if (change.summaryChanged) this.#onChange(this);
+    }
   }
 
   #see(event: Event): void {
@@ -1936,6 +1991,19 @@ export class Sessions {
   readonly #shown = new Map<string, () => void>();
   /** The tasks of the sessions shown, by session: what `forgetTask` takes away. */
   readonly #tasksOf = new Map<string, string>();
+  /** On-demand wire targets streaming one native subagent's public detail. */
+  readonly #childStreams = new Map<
+    string,
+    {
+      readonly sessionId: string;
+      readonly childKey: string;
+      readonly target: string;
+      readonly off: () => void;
+    }
+  >();
+  /** Debounced SQLite persistence timers for streaming native child deltas. */
+  readonly #childFlushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  readonly #childDirty = new Map<string, Set<string>>();
   /**
    * What a task's session is owed once the run working in it is over, by session: its agent's
    * model or runtime changed under the run (`remodel`, `retireAgent`).
@@ -3136,6 +3204,7 @@ export class Sessions {
     const live = this.#makeLive(record, remote, {
       session: taken.session,
       nativeWorkPrefix: taken.nativeWorkPrefix,
+      replayFromSeq: taken.replayFromSeq,
       directories: taken.additionalDirectories,
       rustSignature: taken.rustSignature,
       leader: this.isLeader(record),
@@ -3638,6 +3707,7 @@ export class Sessions {
   }
 
   async closeAll(): Promise<void> {
+    this.#flushAllNativeChildren();
     for (const [sessionId, owed] of [...this.#owed]) {
       this.#owed.delete(sessionId);
       owed();
@@ -3646,13 +3716,18 @@ export class Sessions {
     await Promise.all(
       [...this.#live.values()].map((live) => this.#letGo(live)),
     );
+    this.#flushAllNativeChildren();
+    for (const stream of [...this.#childStreams.values()]) stream.off();
+    this.#childStreams.clear();
   }
 
   /** Let go of a session of an SSH machine as the host stops: nothing is asked of the machine. */
   #detach(live: Live): void {
+    this.#flushNativeChildren(live);
     if (!this.#live.delete(live.record.id)) return;
     live.detach();
     this.#changed(live.record.id);
+    this.#pushChildStreams(live.record.id);
   }
 
   /**
@@ -4484,6 +4559,7 @@ export class Sessions {
   }
 
   async #letGo(live: Live): Promise<void> {
+    this.#flushNativeChildren(live);
     if (!this.#live.delete(live.record.id)) return;
     const letting = live
       .release()
@@ -4492,9 +4568,13 @@ export class Sessions {
           `[sessions] letting a runtime go failed: ${messageOf(error)}`,
         ),
       )
-      .finally(() => this.#lettingGo.delete(live.record.id));
+      .finally(() => {
+        this.#flushNativeChildren(live);
+        this.#lettingGo.delete(live.record.id);
+      });
     this.#lettingGo.set(live.record.id, letting);
     this.#changed(live.record.id);
+    this.#pushChildStreams(live.record.id);
     await letting;
   }
 
@@ -4527,19 +4607,28 @@ export class Sessions {
     remote: RemoteRuntimes | null,
     options: LiveStart,
   ): Live {
+    const persistedNativeChildren =
+      options.persistedNativeChildren ??
+      loadNativeChildRecords(this.#store, record.id);
     return new Live({
       ...options,
+      persistedNativeChildren,
       record,
       remote: remote !== null,
       warn: this.#warn,
       ...this.#accounting(record, remote),
       onChange: (open) => this.#changed(open.record.id),
+      onNativeChildChange: (open, change) =>
+        this.#onNativeChildChange(open, change),
       onIdle: (open) => void this.#letGo(open),
       onContext: (open, saved) => this.#saveContext(open.record, saved),
       onTitle: this.#onTitle,
       ...(remote === null
         ? {}
-        : { closed: (handler) => remote.onClosed(handler) }),
+        : {
+            closed: (handler) => remote.onClosed(handler),
+            gapped: (handler) => remote.onGap(handler),
+          }),
     });
   }
 
@@ -4811,8 +4900,7 @@ export class Sessions {
         // How fast the model writes, while a runtime session is open to be asked.
         rate: () => this.#live.get(record.id)?.rate() ?? null,
         tasks: () => this.#live.get(record.id)?.tasks() ?? [],
-        nativeChildren: () =>
-          this.#live.get(record.id)?.nativeChildren.view() ?? [],
+        nativeChildren: () => this.nativeChildrenView(record.id),
         subagents: () => this.#live.get(record.id)?.children.view() ?? [],
         nativeGoal: () => this.#live.get(record.id)?.nativeGoal() ?? null,
         ledger: () => this.#live.get(record.id)?.ledger() ?? null,
@@ -4831,9 +4919,197 @@ export class Sessions {
   }
 
   #hide(sessionId: string): void {
+    this.#clearChildFlushTimer(sessionId);
+    this.#childDirty.delete(sessionId);
+    for (const [key, stream] of [...this.#childStreams]) {
+      if (stream.sessionId !== sessionId) continue;
+      stream.off();
+      this.#childStreams.delete(key);
+    }
     this.#shown.get(sessionId)?.();
     this.#shown.delete(sessionId);
     this.#tasksOf.delete(sessionId);
+  }
+
+  /** Lightweight summary list for `sessions.<id>.nativeChildren`, live or persisted. */
+  nativeChildrenView(sessionId: string): NativeChildView[] {
+    const live = this.#live.get(sessionId);
+    if (live !== undefined) return live.nativeChildren.view();
+    return loadNativeChildViews(this.#store, sessionId);
+  }
+
+  /** On-demand public detail snapshot and stream target for one native subagent. */
+  nativeChildDetail(
+    sessionId: string,
+    childKey: string,
+    afterSeq?: number,
+  ): NativeChildDetail | undefined {
+    const live = this.#live.get(sessionId);
+    if (live !== undefined && live.nativeChildren.has(childKey)) {
+      const target = this.#ensureChildStream(sessionId, childKey);
+      return live.nativeChildren.detail(
+        sessionId,
+        childKey,
+        target,
+        !live.gone && !live.detached,
+        afterSeq,
+      );
+    }
+    const persisted = loadNativeChildRecord(this.#store, sessionId, childKey);
+    if (persisted === undefined) return undefined;
+    const target = this.#ensureChildStream(sessionId, childKey);
+    return detailFromPersisted(sessionId, persisted, target, false, afterSeq);
+  }
+
+  #childStreamKey(sessionId: string, childKey: string): string {
+    return `${sessionId}\u0000${childKey}`;
+  }
+
+  #ensureChildStream(sessionId: string, childKey: string): string {
+    const key = this.#childStreamKey(sessionId, childKey);
+    const existing = this.#childStreams.get(key);
+    if (existing !== undefined) return existing.target;
+    const target = `sessions.${sessionId}.nativeChild.${newId()}`;
+    const off = this.#wire.stateOf(target, {
+      project: () => {
+        const live = this.#live.get(sessionId);
+        const isLive = live !== undefined && !live.gone && !live.detached;
+        let detail: NativeChildDetail | undefined;
+        if (live !== undefined && live.nativeChildren.has(childKey)) {
+          detail = live.nativeChildren.detail(
+            sessionId,
+            childKey,
+            target,
+            isLive,
+          );
+        } else {
+          const persisted = loadNativeChildRecord(
+            this.#store,
+            sessionId,
+            childKey,
+          );
+          if (persisted !== undefined) {
+            detail = detailFromPersisted(sessionId, persisted, target, false);
+          }
+        }
+        if (detail === undefined) {
+          return { sections: {}, revisions: {} };
+        }
+        const meta = {
+          sessionId: detail.sessionId,
+          childKey: detail.childKey,
+          child: detail.child,
+          seq: detail.seq,
+          live: detail.live,
+          truncated: detail.truncated,
+          truncationReasons: detail.truncationReasons,
+        };
+        const { committed, tail } = splitNativeChildSteps(
+          detail.steps,
+          detail.live,
+          detail.child.status,
+        );
+        const committedRev =
+          committed.length === 0
+            ? "0"
+            : `${committed.length}:${committed[committed.length - 1]!.seq}`;
+        const tailRev =
+          tail.length === 0
+            ? "0"
+            : `${tail.length}:${tail[tail.length - 1]!.seq}`;
+        const metaRev = `${detail.seq}:${detail.live ? 1 : 0}:${detail.child.status}:${detail.truncated ? 1 : 0}:${detail.truncationReasons.join(",")}`;
+        return {
+          sections: { meta, committed, tail },
+          revisions: {
+            meta: metaRev,
+            committed: committedRev,
+            tail: tailRev,
+          },
+        };
+      },
+    });
+    this.#childStreams.set(key, { sessionId, childKey, target, off });
+    return target;
+  }
+
+  #pushChildStreams(sessionId: string): void {
+    for (const stream of this.#childStreams.values()) {
+      if (stream.sessionId === sessionId) this.#wire.push(stream.target);
+    }
+  }
+
+  #onNativeChildChange(live: Live, change: NativeChildChange): void {
+    const sessionId = live.record.id;
+    const key = this.#childStreamKey(sessionId, change.childKey);
+    const stream = this.#childStreams.get(key);
+    if (stream !== undefined && change.detailChanged) {
+      this.#wire.push(stream.target);
+    }
+    if (change.structural) {
+      this.#persistNativeChild(live, change.childKey);
+      this.#childDirty.get(sessionId)?.delete(change.childKey);
+      return;
+    }
+    let dirty = this.#childDirty.get(sessionId);
+    if (dirty === undefined) {
+      dirty = new Set();
+      this.#childDirty.set(sessionId, dirty);
+    }
+    dirty.add(change.childKey);
+    if (!this.#childFlushTimers.has(sessionId)) {
+      const timer = setTimeout(() => {
+        this.#childFlushTimers.delete(sessionId);
+        const current = this.#live.get(sessionId);
+        if (current !== undefined) this.#flushNativeChildren(current);
+        else this.#childDirty.delete(sessionId);
+      }, 250);
+      timer.unref();
+      this.#childFlushTimers.set(sessionId, timer);
+    }
+  }
+
+  #persistNativeChild(live: Live, childKey: string): void {
+    const persisted = live.nativeChildren.persisted(childKey);
+    if (persisted === undefined) return;
+    if (this.get(live.record.id) === undefined) return;
+    try {
+      saveNativeChildRecord(this.#store, live.record.id, persisted);
+    } catch (error) {
+      this.#warn(`[sessions] saving native child failed: ${messageOf(error)}`);
+    }
+  }
+
+  #clearChildFlushTimer(sessionId: string): void {
+    const timer = this.#childFlushTimers.get(sessionId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.#childFlushTimers.delete(sessionId);
+    }
+  }
+
+  #flushNativeChildren(live: Live): void {
+    const sessionId = live.record.id;
+    this.#clearChildFlushTimer(sessionId);
+    const dirty = this.#childDirty.get(sessionId);
+    this.#childDirty.delete(sessionId);
+    if (dirty === undefined || dirty.size === 0) return;
+    for (const childKey of dirty) {
+      this.#persistNativeChild(live, childKey);
+    }
+  }
+
+  #flushAllNativeChildren(): void {
+    for (const sessionId of [...this.#childFlushTimers.keys()]) {
+      this.#clearChildFlushTimer(sessionId);
+    }
+    for (const [sessionId, dirty] of [...this.#childDirty]) {
+      this.#childDirty.delete(sessionId);
+      const live = this.#live.get(sessionId);
+      if (live === undefined) continue;
+      for (const childKey of dirty) {
+        this.#persistNativeChild(live, childKey);
+      }
+    }
   }
 
   // Task runs can share a session. Keep its name on that session, never on the task.

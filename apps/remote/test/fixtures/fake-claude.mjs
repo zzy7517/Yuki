@@ -199,23 +199,81 @@ async function runTurn(text) {
     text === "start background work" ||
     (knob("BACKGROUND", false) && mine.serial === 1);
   if (startWork || text.includes("finish background work")) {
-    for (const task_type of ["local_agent", "local_bash"]) {
-      const task = {
-        type: "system",
-        session_id: sessionId,
-        task_id: task_type,
-        task_type,
-      };
-      say(
-        startWork
-          ? { ...task, subtype: "task_started", is_backgrounded: true }
-          : {
-              ...task,
-              subtype: "task_notification",
-              status: "completed",
-              summary: "Done",
+    const concurrent = knob("BACKGROUND_CONCURRENT", false);
+    if (concurrent) {
+      for (const id of ["bg-agent-1", "bg-agent-2"]) {
+        const callId = `call_${id}`;
+        if (startWork) {
+          say({
+            type: "system",
+            session_id: sessionId,
+            subtype: "task_started",
+            task_id: id,
+            tool_use_id: callId,
+            task_type: "local_agent",
+            description: `Worker ${id}`,
+            is_backgrounded: true,
+          });
+          say({
+            type: "assistant",
+            uuid: `assistant-${id}-start`,
+            session_id: sessionId,
+            parent_tool_use_id: callId,
+            message: {
+              id: `msg_${id}_1`,
+              type: "message",
+              role: "assistant",
+              model,
+              content: [{ type: "text", text: `Progress from ${id}` }],
+              stop_reason: "end_turn",
             },
-      );
+          });
+        } else {
+          say({
+            type: "assistant",
+            uuid: `assistant-${id}-done`,
+            session_id: sessionId,
+            parent_tool_use_id: callId,
+            message: {
+              id: `msg_${id}_2`,
+              type: "message",
+              role: "assistant",
+              model,
+              content: [{ type: "text", text: `Final from ${id}` }],
+              stop_reason: "end_turn",
+            },
+          });
+          say({
+            type: "system",
+            session_id: sessionId,
+            subtype: "task_notification",
+            task_id: id,
+            task_type: "local_agent",
+            status: "completed",
+            summary: `Completed ${id}`,
+            output: `Final from ${id}`,
+          });
+        }
+      }
+    } else {
+      for (const task_type of ["local_agent", "local_bash"]) {
+        const task = {
+          type: "system",
+          session_id: sessionId,
+          task_id: task_type,
+          task_type,
+        };
+        say(
+          startWork
+            ? { ...task, subtype: "task_started", is_backgrounded: true }
+            : {
+                ...task,
+                subtype: "task_notification",
+                status: "completed",
+                summary: "Done",
+              },
+        );
+      }
     }
   }
   for (let piece = 1; piece <= count && !mine.interrupted; piece += 1) {
