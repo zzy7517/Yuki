@@ -28,12 +28,13 @@
  * directory is in a work tree the same way, and both are one now. Of the build is where a page
  * reads git's own words (`WORDS`) alone.
  */
-import { layerPaths, prepareLayer } from "./layerfs";
+import { hasLayer, layerPaths, prepareLayer } from "./layerfs";
 import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   branchNames,
   branchOf,
+  taskNumberFromBranch,
   taskNumberIn,
   worktreeDirName,
 } from "./branches";
@@ -80,6 +81,13 @@ const TAKEN = /is already used by worktree at/;
 /** What git says of a base that is not in the repository. */
 const NO_BASE =
   /not a valid object name|unknown revision|invalid reference|not a tree|bad revision|unknown commit/;
+/** What git or ssh says when fetching fails for missing or rejected credentials. */
+const AUTH_FAILURE =
+  /authentication failed|could not read username|could not read password|permission denied|publickey|host key verification failed|terminal prompts disabled|invalid username or password|returned error: 40[13]|access denied|authorization failed|not authorized|could not authenticate|bad credentials|passphrase/i;
+/** Control characters that must never appear in a ref or remote argument. */
+const CONTROL = /[\u0000-\u001f\u007f]/;
+/** Whether a configured core.sshCommand invokes ssh directly and accepts -o BatchMode=yes. */
+const IS_SSH_COMMAND = /^(?:\S*\/)?ssh(?:\s|$)/;
 
 /**
  * Why the worktree could not be made or taken away. `message` is a sentence for a task's
@@ -152,6 +160,33 @@ export interface WorktreeInput {
   readonly known?: string | null | undefined;
 }
 
+export type WorktreeBaseSyncStatus =
+  | "fast_forwarded"
+  | "up_to_date"
+  | "local_ahead"
+  | "no_upstream"
+  | "fixed";
+
+/**
+ * Result of resolving and fast-forward-checking the base branch when creating a new task worktree.
+ * Only produced on first-time worktree creation, never when reusing an existing checkout or branch.
+ */
+export interface WorktreeBaseSync {
+  readonly status: WorktreeBaseSyncStatus;
+  /** The resolved base ref (e.g. `upstream/develop`, `develop`, `v1.0`), or null on detached HEAD. */
+  readonly baseRef: string | null;
+  /** Local branch name when starting from a local branch. */
+  readonly localBranch?: string | undefined;
+  /** Tracked remote branch (`<remote>/<branch>`) when an upstream was consulted. */
+  readonly upstream?: string | undefined;
+  /** The commit OID the new worktree HEAD starts from. */
+  readonly startCommit: string;
+  /** The commit OID before fast-forwarding, when `status === "fast_forwarded"`. */
+  readonly previousCommit?: string | undefined;
+  /** Clear explanation of how the starting commit was chosen. */
+  readonly note: string;
+}
+
 export interface Worktree {
   /** The worktree's root: the path the task shows and the next run finds. */
   readonly path: string;
@@ -168,6 +203,8 @@ export interface Worktree {
    * is now. Said so the task's timeline can say it; any other base that is not there is refused.
    */
   readonly baseGone?: true | undefined;
+  /** How the starting commit was resolved and synced on first-time creation. */
+  readonly baseSync?: WorktreeBaseSync | undefined;
 }
 
 /** Only show-ref's explicit negative answer means a task branch is gone. */
@@ -243,6 +280,494 @@ function worktreePath(
   primary: boolean,
 ): string {
   return join(root, worktreeDirName(number, projectId, primary));
+}
+
+interface ResolvedBase {
+  readonly start: string;
+  readonly sync: WorktreeBaseSync;
+}
+
+/** Check whether a full ref name exists in the repository; only exit 1 means absent. */
+async function refExists(
+  runner: GitRunner,
+  cwd: string,
+  ref: string,
+): Promise<boolean> {
+  const result = await runner.ask(
+    ["show-ref", "--verify", "--quiet", ref],
+    cwd,
+    `could not read ${ref} (show-ref --verify --quiet)`,
+  );
+  if (result.ok) return true;
+  if (result.why === "refused" && result.exitCode === 1) return false;
+  throw failed(runner, result);
+}
+
+/** Resolve a ref or revision expression to a commit OID; undefined if it does not resolve to one. */
+async function resolveCommit(
+  runner: GitRunner,
+  cwd: string,
+  spec: string,
+): Promise<string | undefined> {
+  const result = await runner.ask(
+    [
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      "--end-of-options",
+      `${spec}^{commit}`,
+    ],
+    cwd,
+    `could not resolve ${spec} (rev-parse --verify)`,
+  );
+  if (result.ok) {
+    const oid = result.stdout.trim();
+    return oid === "" ? undefined : oid;
+  }
+  if (result.why === "refused" && result.exitCode === 1) return undefined;
+  throw failed(runner, result);
+}
+
+/** Read a single git config value; undefined when the key is unset. */
+async function configGet(
+  runner: GitRunner,
+  cwd: string,
+  key: string,
+): Promise<string | undefined> {
+  const result = await runner.ask(
+    ["config", "--get", "--", key],
+    cwd,
+    `could not read git config ${key}`,
+  );
+  if (result.ok) {
+    const value = result.stdout.trim();
+    return value === "" ? undefined : value;
+  }
+  if (result.why === "refused" && result.exitCode === 1) return undefined;
+  throw failed(runner, result);
+}
+
+/** Non-interactive ssh flags for `git fetch`, preserving user GIT_SSH_COMMAND / core.sshCommand. */
+async function sshFetchArgs(runner: GitRunner, cwd: string): Promise<string[]> {
+  const configured = await configGet(runner, cwd, "core.sshCommand");
+  if (configured === undefined)
+    return ["-c", "core.sshCommand=ssh -o BatchMode=yes"];
+  if (IS_SSH_COMMAND.test(configured) && !/BatchMode\s*=/.test(configured))
+    return ["-c", `core.sshCommand=${configured} -o BatchMode=yes`];
+  return [];
+}
+
+/** Whether `ancestor` is an ancestor of `descendant` (equal commits also count). */
+async function isAncestor(
+  runner: GitRunner,
+  cwd: string,
+  ancestor: string,
+  descendant: string,
+): Promise<boolean> {
+  const result = await runner.ask(
+    ["merge-base", "--is-ancestor", ancestor, descendant],
+    cwd,
+    `could not compare ${ancestor} and ${descendant} (merge-base --is-ancestor)`,
+  );
+  if (result.ok) return true;
+  if (result.why === "refused" && result.exitCode === 1) return false;
+  throw failed(runner, result);
+}
+
+/**
+ * Fetch a single remote branch directly into its `refs/remotes/...` tracking ref without touching
+ * local heads, HEAD, working tree files, FETCH_HEAD, or branch tracking settings.
+ */
+async function fetchRemoteBranch(
+  runner: GitRunner,
+  cwd: string,
+  remote: string,
+  remoteBranch: string,
+  trackingRef: string,
+  branchLabel: string,
+  upstreamLabel: string,
+): Promise<void> {
+  const words = WORDS[runner.build];
+  if (
+    remote === "" ||
+    remote.startsWith("-") ||
+    CONTROL.test(remote) ||
+    remoteBranch === "" ||
+    CONTROL.test(remoteBranch) ||
+    !trackingRef.startsWith("refs/remotes/") ||
+    trackingRef.includes("..") ||
+    CONTROL.test(trackingRef)
+  ) {
+    throw new WorktreeFailure(
+      `Could not sync ${branchLabel} from ${upstreamLabel} before making the worktree. Check the remote and retry. ${words}`,
+      `invalid remote refspec: remote=${remote} branch=${remoteBranch} tracking=${trackingRef}`,
+    );
+  }
+  const sshArgs = await sshFetchArgs(runner, cwd);
+  const answer = await runner.ask(
+    [
+      ...sshArgs,
+      "-c",
+      "credential.interactive=never",
+      "fetch",
+      "--no-tags",
+      "--no-prune",
+      "--no-write-fetch-head",
+      "--no-recurse-submodules",
+      "--refmap=",
+      "--",
+      remote,
+      `+refs/heads/${remoteBranch}:${trackingRef}`,
+    ],
+    cwd,
+    `could not sync ${branchLabel} from ${upstreamLabel}`,
+  );
+  if (answer.ok) return;
+  if (answer.why === "missing") throw failed(runner, answer);
+  if (answer.why === "timeout") {
+    throw new WorktreeFailure(
+      `Syncing ${branchLabel} from ${upstreamLabel} did not finish in time. Check remote access and retry. ${words}`,
+      answer.said,
+    );
+  }
+  if (AUTH_FAILURE.test(answer.said)) {
+    throw new WorktreeFailure(
+      `Authentication failed while syncing ${branchLabel} from ${upstreamLabel}. Refresh your Git credentials or SSH agent and retry. ${words}`,
+      answer.said,
+    );
+  }
+  throw new WorktreeFailure(
+    `Could not sync ${branchLabel} from ${upstreamLabel} before making the worktree. Check the remote and retry. ${words}`,
+    answer.said,
+  );
+}
+
+/** Resolve the remote-tracking ref (`refs/remotes/...`) for a local branch's configured upstream. */
+async function trackingRefOf(
+  runner: GitRunner,
+  cwd: string,
+  localBranch: string,
+  remote: string,
+  remoteBranch: string,
+): Promise<string> {
+  const fullHead = `refs/heads/${localBranch}`;
+  const answer = await runner.ask(
+    ["for-each-ref", "--format=%(refname)\t%(upstream)", fullHead],
+    cwd,
+    `could not read upstream ref for ${localBranch}`,
+  );
+  if (answer.ok) {
+    for (const line of answer.stdout.split("\n")) {
+      const [name, upstream] = line.split("\t");
+      if (name === fullHead && upstream && upstream.startsWith("refs/remotes/"))
+        return upstream;
+    }
+  }
+  return `refs/remotes/${remote}/${remoteBranch}`;
+}
+
+/**
+ * Sync a local base branch with its configured upstream using `pull --ff-only` equivalence,
+ * without modifying the local branch, project checkout, working tree, or tracking config.
+ */
+async function syncLocalBranch(
+  runner: GitRunner,
+  cwd: string,
+  localBranch: string,
+): Promise<ResolvedBase | undefined> {
+  const localOid = await resolveCommit(
+    runner,
+    cwd,
+    `refs/heads/${localBranch}`,
+  );
+  if (localOid === undefined) return undefined;
+  const remote = await configGet(runner, cwd, `branch.${localBranch}.remote`);
+  const merge = await configGet(runner, cwd, `branch.${localBranch}.merge`);
+  if (
+    remote === undefined ||
+    merge === undefined ||
+    remote === "." ||
+    !merge.startsWith("refs/heads/")
+  ) {
+    return {
+      start: localOid,
+      sync: {
+        status: "no_upstream",
+        baseRef: localBranch,
+        localBranch,
+        startCommit: localOid,
+        note: `Local branch ${localBranch} has no upstream tracking branch; started from local commit.`,
+      },
+    };
+  }
+  const remoteBranch = merge.slice("refs/heads/".length);
+  const trackingRef = await trackingRefOf(
+    runner,
+    cwd,
+    localBranch,
+    remote,
+    remoteBranch,
+  );
+  const upstreamLabel = trackingRef.slice("refs/remotes/".length);
+  await fetchRemoteBranch(
+    runner,
+    cwd,
+    remote,
+    remoteBranch,
+    trackingRef,
+    localBranch,
+    upstreamLabel,
+  );
+  const remoteOid = await resolveCommit(runner, cwd, trackingRef);
+  if (remoteOid === undefined) {
+    throw new WorktreeFailure(
+      `Could not sync ${localBranch} from ${upstreamLabel} before making the worktree. Check the remote and retry. ${WORDS[runner.build]}`,
+      `tracking ref ${trackingRef} did not resolve to a commit after fetch`,
+    );
+  }
+  if (localOid === remoteOid) {
+    return {
+      start: localOid,
+      sync: {
+        status: "up_to_date",
+        baseRef: upstreamLabel,
+        localBranch,
+        upstream: upstreamLabel,
+        startCommit: localOid,
+        note: `Base branch ${localBranch} is already up to date with ${upstreamLabel}.`,
+      },
+    };
+  }
+  if (await isAncestor(runner, cwd, localOid, remoteOid)) {
+    return {
+      start: remoteOid,
+      sync: {
+        status: "fast_forwarded",
+        baseRef: upstreamLabel,
+        localBranch,
+        upstream: upstreamLabel,
+        startCommit: remoteOid,
+        previousCommit: localOid,
+        note: `Fast-forwarded worktree start from ${localBranch} to ${upstreamLabel}.`,
+      },
+    };
+  }
+  if (await isAncestor(runner, cwd, remoteOid, localOid)) {
+    return {
+      start: localOid,
+      sync: {
+        status: "local_ahead",
+        baseRef: localBranch,
+        localBranch,
+        upstream: upstreamLabel,
+        startCommit: localOid,
+        note: `Local branch ${localBranch} is ahead of ${upstreamLabel}; kept local commit.`,
+      },
+    };
+  }
+  throw new WorktreeFailure(
+    `Cannot fast-forward ${localBranch} from ${upstreamLabel} because local and remote commits diverged. Reconcile the branch or pick an explicit base, then retry.`,
+    `local branch ${localBranch} (${localOid}) and ${upstreamLabel} (${remoteOid}) have diverged`,
+  );
+}
+
+/** Sync an explicit remote-tracking base ref (`refs/remotes/<remote>/<branch>`). */
+async function syncRemoteRef(
+  runner: GitRunner,
+  cwd: string,
+  ref: string,
+): Promise<ResolvedBase | undefined> {
+  let trackingRef = ref;
+  const sym = await runner.ask(
+    ["symbolic-ref", "--quiet", trackingRef],
+    cwd,
+    `could not read symbolic ref ${trackingRef}`,
+  );
+  if (sym.ok && sym.stdout.trim().startsWith("refs/remotes/"))
+    trackingRef = sym.stdout.trim();
+  const shortName = trackingRef.slice("refs/remotes/".length);
+  const remotesResult = await runner.ask(
+    ["remote"],
+    cwd,
+    "could not list git remotes",
+  );
+  if (!remotesResult.ok) throw failed(runner, remotesResult);
+  const remotes = remotesResult.stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "")
+    .sort((left, right) => right.length - left.length);
+  const remote = remotes.find((name) => shortName.startsWith(`${name}/`));
+  const remoteBranch =
+    remote === undefined ? "" : shortName.slice(remote.length + 1);
+  if (remote === undefined || remoteBranch === "" || remoteBranch === "HEAD") {
+    const oid = await resolveCommit(runner, cwd, trackingRef);
+    if (oid === undefined) return undefined;
+    return {
+      start: oid,
+      sync: {
+        status: "fixed",
+        baseRef: shortName,
+        startCommit: oid,
+        note: `Using fixed base ${shortName} without remote sync.`,
+      },
+    };
+  }
+  const beforeOid = await resolveCommit(runner, cwd, trackingRef);
+  await fetchRemoteBranch(
+    runner,
+    cwd,
+    remote,
+    remoteBranch,
+    trackingRef,
+    shortName,
+    shortName,
+  );
+  const afterOid = await resolveCommit(runner, cwd, trackingRef);
+  if (afterOid === undefined) {
+    throw new WorktreeFailure(
+      `Could not sync ${shortName} from ${shortName} before making the worktree. Check the remote and retry. ${WORDS[runner.build]}`,
+      `tracking ref ${trackingRef} did not resolve to a commit after fetch`,
+    );
+  }
+  if (beforeOid !== undefined && beforeOid !== afterOid) {
+    return {
+      start: afterOid,
+      sync: {
+        status: "fast_forwarded",
+        baseRef: shortName,
+        upstream: shortName,
+        startCommit: afterOid,
+        previousCommit: beforeOid,
+        note: `Fetched latest ${shortName} for worktree start.`,
+      },
+    };
+  }
+  return {
+    start: afterOid,
+    sync: {
+      status: "up_to_date",
+      baseRef: shortName,
+      upstream: shortName,
+      startCommit: afterOid,
+      note: `Remote base ${shortName} is already up to date.`,
+    },
+  };
+}
+
+/**
+ * Determine the worktree's starting commit on first-time creation: sync tracked branches with
+ * `pull --ff-only` equivalence, preserve fixed baselines (commits, tags, `#N` task branches),
+ * and keep local starts with an explicit explanation when no upstream is configured.
+ */
+async function resolveBaseSync(
+  runner: GitRunner,
+  cwd: string,
+  from: string | undefined,
+): Promise<ResolvedBase | undefined> {
+  if (from === undefined || from === "") {
+    const head = await runner.ask(
+      ["symbolic-ref", "--quiet", "HEAD"],
+      cwd,
+      "could not read project HEAD (symbolic-ref --quiet HEAD)",
+    );
+    if (head.ok) {
+      const ref = head.stdout.trim();
+      if (ref.startsWith("refs/heads/"))
+        return await syncLocalBranch(
+          runner,
+          cwd,
+          ref.slice("refs/heads/".length),
+        );
+    } else if (!(head.why === "refused" && head.exitCode === 1)) {
+      throw failed(runner, head);
+    }
+    const headOid = await resolveCommit(runner, cwd, "HEAD");
+    if (headOid === undefined) return undefined;
+    return {
+      start: headOid,
+      sync: {
+        status: "no_upstream",
+        baseRef: null,
+        startCommit: headOid,
+        note: "Project checkout is on a detached HEAD with no upstream; started from local commit.",
+      },
+    };
+  }
+  if (taskNumberFromBranch(from) !== undefined) {
+    const oid = await resolveCommit(runner, cwd, from);
+    if (oid === undefined) return undefined;
+    return {
+      start: from,
+      sync: {
+        status: "fixed",
+        baseRef: from,
+        startCommit: oid,
+        note: `Using fixed task base ${from} without remote sync.`,
+      },
+    };
+  }
+  if (from.startsWith("refs/tags/")) {
+    const oid = await resolveCommit(runner, cwd, from);
+    if (oid === undefined) return undefined;
+    return {
+      start: from,
+      sync: {
+        status: "fixed",
+        baseRef: from,
+        startCommit: oid,
+        note: `Using fixed base ${from} without remote sync.`,
+      },
+    };
+  }
+  if (from.startsWith("refs/heads/")) {
+    if (await refExists(runner, cwd, from))
+      return await syncLocalBranch(
+        runner,
+        cwd,
+        from.slice("refs/heads/".length),
+      );
+    return undefined;
+  }
+  if (from.startsWith("refs/remotes/")) {
+    if (await refExists(runner, cwd, from))
+      return await syncRemoteRef(runner, cwd, from);
+    return undefined;
+  }
+  if (await refExists(runner, cwd, `refs/heads/${from}`))
+    return await syncLocalBranch(runner, cwd, from);
+  if (
+    from.includes("/") &&
+    (await refExists(runner, cwd, `refs/remotes/${from}`))
+  )
+    return await syncRemoteRef(runner, cwd, `refs/remotes/${from}`);
+  const oid = await resolveCommit(runner, cwd, from);
+  if (oid === undefined) return undefined;
+  return {
+    start: from,
+    sync: {
+      status: "fixed",
+      baseRef: from,
+      startCommit: oid,
+      note: `Using fixed base ${from} without remote sync.`,
+    },
+  };
+}
+
+/** Whether a dependency task branch lives in LayerFS rather than the project's git refs. */
+async function hasLayerDependency(
+  input: WorktreeInput,
+  base: string,
+): Promise<boolean> {
+  const number = taskNumberIn(base);
+  if (number === undefined || number === input.number) return false;
+  for (const candidate of [
+    join(input.root, worktreeDirName(number, input.projectId, true)),
+    join(input.root, worktreeDirName(number, input.projectId, false)),
+  ]) {
+    if (await hasLayer(candidate).catch(() => false)) return true;
+  }
+  return false;
 }
 
 /**
@@ -325,9 +850,23 @@ export async function prepareWorktree(
       ? remembered
       : allocated;
   const cwd = prefix === "" ? path : join(path, prefix);
-  const layer = async (branch?: string, start?: string, gone?: true) => {
+  const layer = async (
+    branch?: string,
+    start?: string,
+    gone?: true,
+    resolvedStart?: string,
+  ) => {
     try {
-      return await prepareLayer(runner, input, path, cwd, branch, start, gone);
+      return await prepareLayer(
+        runner,
+        input,
+        path,
+        cwd,
+        branch,
+        start,
+        gone,
+        resolvedStart,
+      );
     } catch (error) {
       throw new WorktreeFailure(
         "The task workspace could not be opened. " + WORDS[build],
@@ -391,18 +930,42 @@ export async function prepareWorktree(
         baseGone = true;
       }
     }
-    const mounted = await layer(branch, exists ? branch : base, baseGone);
-    if (mounted) return mounted;
+    // Only on first-time creation (never on reuse, rerun of a known branch, or LayerFS task
+    // dependency): sync the selected base branch with its upstream using pull --ff-only semantics.
+    const resolved =
+      !exists &&
+      known === undefined &&
+      !(
+        baseGone === true &&
+        base !== undefined &&
+        (await hasLayerDependency(input, base))
+      )
+        ? await resolveBaseSync(runner, input.projectPath, from)
+        : undefined;
+    const startRef = resolved?.start ?? from;
+    const mounted = await layer(
+      branch,
+      exists ? branch : base,
+      baseGone,
+      resolved?.start,
+    );
+    if (mounted) {
+      return {
+        ...mounted,
+        ...(resolved === undefined ? {} : { baseSync: resolved.sync }),
+      };
+    }
     const made = await runner.ask(
       exists
         ? ["worktree", "add", path, branch]
         : [
             "worktree",
             "add",
+            "--no-track",
             "-b",
             branch,
             path,
-            ...(from === undefined || from === "" ? [] : [from]),
+            ...(startRef === undefined || startRef === "" ? [] : [startRef]),
           ],
       input.projectPath,
       `could not make the worktree (worktree add ${branch})`,
@@ -414,6 +977,7 @@ export async function prepareWorktree(
       branch,
       created: true,
       ...(baseGone === undefined ? {} : { baseGone }),
+      ...(resolved === undefined ? {} : { baseSync: resolved.sync }),
     };
   }
   throw new WorktreeFailure(

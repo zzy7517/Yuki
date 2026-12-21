@@ -494,7 +494,7 @@ export class WorkspaceCleanup {
           path: workspace.path,
           branch: workspace.branch,
           branchChanged: workspace.branchChanged === true,
-          base: task.baseBranch,
+          base: workspace.baseRef ?? workspace.baseCommit ?? task.baseBranch,
         });
       }
     }

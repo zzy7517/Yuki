@@ -453,6 +453,7 @@ export async function prepareLayer(
   branch?: string,
   base?: string,
   baseGone?: true,
+  resolvedStart?: string,
 ): Promise<Worktree | undefined> {
   return serializeLayer(fileOf(path), async () => {
     let layer = await read(path);
@@ -488,7 +489,7 @@ export async function prepareLayer(
           cli,
           input,
           input.projectPath,
-          baseGone ? "HEAD" : base || "HEAD",
+          resolvedStart || (baseGone ? "HEAD" : base || "HEAD"),
           branch,
         ));
       await cli.call("branch", "fork", layer.project, layer.id, "main");

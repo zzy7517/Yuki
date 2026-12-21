@@ -1102,11 +1102,21 @@ describe("the daemon", { timeout: 90_000 }, () => {
       number: 7,
     });
     const made = join(one.paths.root, "worktrees", "task-7");
+    const head = execFileSync("git", ["-C", project, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
     expect(first).toEqual({
       path: made,
       cwd: made,
       branch: "yuki/task-7",
       created: true,
+      baseSync: {
+        status: "no_upstream",
+        baseRef: "main",
+        localBranch: "main",
+        startCommit: head,
+        note: "Local branch main has no upstream tracking branch; started from local commit.",
+      },
     });
     expect(readFileSync(join(first.path, "README.md"), "utf8")).toContain(
       "Repo",
@@ -1117,7 +1127,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
         projectId: "p1",
         number: 7,
       }),
-    ).toEqual({ ...first, created: false });
+    ).toEqual({ ...first, created: false, baseSync: undefined });
     expect(await client.ask("worktree.list", { projectPath: project })).toEqual(
       { worktrees: expect.arrayContaining([project, made]) },
     );
@@ -1263,11 +1273,25 @@ describe("the daemon", { timeout: 90_000 }, () => {
       projectId: "p1",
       number: 7,
     });
+    const projectHead = execFileSync(
+      "git",
+      ["-C", project, "rev-parse", "HEAD"],
+      {
+        encoding: "utf8",
+      },
+    ).trim();
     expect(made).toEqual({
       path: join(one.paths.root, "worktrees", "task-7"),
       cwd: join(one.paths.root, "worktrees", "task-7"),
       branch: "yuki/task-7",
       created: true,
+      baseSync: {
+        status: "no_upstream",
+        baseRef: "main",
+        localBranch: "main",
+        startCommit: projectHead,
+        note: "Local branch main has no upstream tracking branch; started from local commit.",
+      },
     });
     expect(readFileSync(join(made.path, "README.md"), "utf8")).toContain(
       "Repo",

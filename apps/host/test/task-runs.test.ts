@@ -3518,10 +3518,20 @@ describe("the worktree", () => {
       // The name with the project's mark in it; the worktree where it always is.
       const marked = `yuki/task-1-${project.primaryDirectoryId!.replaceAll("-", "").slice(0, 8)}`;
       const path = join(world.dataDir, "worktrees", "task-1");
+      const startHead = git(repo, "rev-parse", "HEAD");
       await runIs(world, first.id, "completed");
       expect(heldTask(world, first.id)!.workspace).toEqual({
         mode: "worktree",
         base: null,
+        baseRef: "main",
+        baseCommit: startHead,
+        baseSync: {
+          status: "no_upstream",
+          baseRef: "main",
+          localBranch: "main",
+          startCommit: startHead,
+          note: "Local branch main has no upstream tracking branch; started from local commit.",
+        },
         path,
         branch: marked,
       });
@@ -3659,8 +3669,9 @@ describe("the worktree", () => {
           (run) => run.workspace!,
         );
         const asked = readFileSync(calls, "utf8").trim().split("\n");
+        const head = git(notedWorld.repo, "rev-parse", "HEAD");
         expect(asked.at(-1)).toBe(
-          `-C ${notedWorld.repo} worktree add -b yuki/task-1 ${path}`,
+          `-C ${notedWorld.repo} worktree add --no-track -b yuki/task-1 ${path} ${head}`,
         );
         // Asked before the worktree is, as the board chose where the task works. (The project
         // itself is asked of git first, when it is made.)
@@ -6065,6 +6076,10 @@ describe("how a run says it ended", () => {
       GIT_TIMED_OUT,
       "The project's directory is not there, so the task's worktree could not be made.",
       "The worktree could not be made: it starts at yuki/task-12, the branch of #12 \"A title with, a comma\", the one task it depends on, which is not done. Git's own words are in the host's log.",
+      "Cannot fast-forward develop from upstream/develop because local and remote commits diverged. Reconcile the branch or pick an explicit base, then retry.",
+      "Syncing develop from upstream/develop did not finish in time. Check remote access and retry. Git's own words are in the host's log.",
+      "Authentication failed while syncing develop from upstream/develop. Refresh your Git credentials or SSH agent and retry. Git's own words are in the SSH host's Details.",
+      "Could not sync develop from upstream/develop before making the worktree. Check the remote and retry. Git's own words are in the host's log.",
       NOT_INSTALLED,
       NOT_OPENED,
       "The run could not be carried out. Its own words are in the host's log.",
@@ -6237,6 +6252,15 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
       // Each directory's worktree is on the task, in the project's order, and the task belongs to
       // the one project however many of its directories it works in.
       const detail = heldTask(world, made.id)!;
+      const webHead = git(web.path, "rev-parse", "HEAD");
+      const apiHead = git(api.path, "rev-parse", "HEAD");
+      const noUpstream = (commit: string) => ({
+        status: "no_upstream",
+        baseRef: "main",
+        localBranch: "main",
+        startCommit: commit,
+        note: "Local branch main has no upstream tracking branch; started from local commit.",
+      });
       expect(detail.projectIds).toEqual([web.id]);
       expect(detail.directoryIds).toEqual([webDirectoryId, api.id]);
       expect(detail.workspaces).toEqual([
@@ -6245,6 +6269,9 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
           directoryId: webDirectoryId,
           mode: "worktree",
           base: null,
+          baseRef: "main",
+          baseCommit: webHead,
+          baseSync: noUpstream(webHead),
           path: webAt,
           branch: "yuki/task-1",
         },
@@ -6253,6 +6280,9 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
           directoryId: api.id,
           mode: "worktree",
           base: null,
+          baseRef: "main",
+          baseCommit: apiHead,
+          baseSync: noUpstream(apiHead),
           path: apiAt,
           branch: "yuki/task-1",
         },
@@ -6261,6 +6291,9 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
       expect(detail.workspace).toEqual({
         mode: "worktree",
         base: null,
+        baseRef: "main",
+        baseCommit: webHead,
+        baseSync: noUpstream(webHead),
         path: webAt,
         branch: "yuki/task-1",
       });

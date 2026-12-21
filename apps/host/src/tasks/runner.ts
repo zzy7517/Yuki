@@ -43,6 +43,7 @@ import type {
   BoardTaskDetail,
   CommentDelivery,
   TaskActor,
+  TaskBaseSyncView,
   MessageView,
   TaskQueueReason,
 } from "@yuki/client-contracts";
@@ -1118,6 +1119,10 @@ export class TaskRunner implements TaskRuns {
       );
     }
     const layers: string[] = [];
+    const baseSyncs: (TaskBaseSyncView & {
+      directoryId: string;
+      name: string;
+    })[] = [];
 
     // Every directory it works in, the first first: each has to be there, and on the machine this
     // run works on, since one session has one machine under it. Built here, and filled with the
@@ -1268,10 +1273,26 @@ export class TaskRunner implements TaskRuns {
           layers.push(made.path);
           one.independent = true;
         }
+        if (made.baseSync !== undefined)
+          baseSyncs.push({
+            directoryId: one.directoryId,
+            name: one.name,
+            ...made.baseSync,
+          });
         one.cwd = made.cwd;
         one.branch = made.branch;
-        if (before?.path !== made.path || before.branch !== made.branch)
-          board.setWorktree(task.id, one.directoryId, made.path, made.branch);
+        if (
+          before?.path !== made.path ||
+          before.branch !== made.branch ||
+          made.baseSync !== undefined
+        )
+          board.setWorktree(
+            task.id,
+            one.directoryId,
+            made.path,
+            made.branch,
+            made.baseSync,
+          );
       }
       if (live.stopped !== undefined)
         return { ended: { status: "interrupted" } };
@@ -1305,7 +1326,10 @@ export class TaskRunner implements TaskRuns {
           board.runEvent(task.id, {
             kind: "run_started",
             runId: run.id,
-            data: { workspace: cwd },
+            data: {
+              workspace: cwd,
+              ...(baseSyncs.length === 0 ? {} : { baseSync: baseSyncs }),
+            },
             ...(actorOf(run) === undefined ? {} : { actor: actorOf(run) }),
           });
         },

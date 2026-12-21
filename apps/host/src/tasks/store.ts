@@ -12,6 +12,8 @@ import type {
   TaskActivityKind,
   TaskActivityView,
   TaskActor,
+  TaskBaseSyncStatus,
+  TaskBaseSyncView,
   TaskQueueReason,
   TaskRunStatus,
   TaskWorkspaceMode,
@@ -45,6 +47,12 @@ interface TaskWorkspaceRecord {
   /** `yuki/task-<number>`, or a name of its own; null until made, and in `local`. */
   branch: string | null;
   branchChanged?: true;
+  /** The resolved base ref recorded when this directory's worktree was first created. */
+  baseRef?: string | null;
+  /** The commit SHA this directory's worktree HEAD started from when first created. */
+  baseCommit?: string | null;
+  /** The upstream sync summary recorded when this directory's worktree was first created. */
+  baseSync?: TaskBaseSyncView | null;
 }
 
 /** A task as stored: the view, and the description only its own page shows. */
@@ -210,6 +218,61 @@ function attachmentsOf(
       `${parsed.length - files.length} of ${parsed.length} entries are not whole files`,
     );
   return files;
+}
+
+const BASE_SYNC_STATUSES: readonly TaskBaseSyncStatus[] = [
+  "fast_forwarded",
+  "up_to_date",
+  "local_ahead",
+  "no_upstream",
+  "fixed",
+];
+
+/** Read a workspace's stored base sync summary; malformed JSON degrades to undefined and warns once. */
+function baseSyncOf(
+  raw: unknown,
+  unreadable: (how: string) => void = () => undefined,
+): TaskBaseSyncView | undefined {
+  if (raw === null || raw === undefined || raw === "") return undefined;
+  if (typeof raw !== "string") {
+    unreadable("not a string");
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    unreadable("not JSON");
+    return undefined;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    unreadable("not an object");
+    return undefined;
+  }
+  const at = parsed as Record<string, unknown>;
+  if (
+    typeof at.status !== "string" ||
+    !(BASE_SYNC_STATUSES as readonly string[]).includes(at.status) ||
+    typeof at.startCommit !== "string" ||
+    typeof at.note !== "string" ||
+    (at.baseRef !== null && typeof at.baseRef !== "string")
+  ) {
+    unreadable("missing required fields");
+    return undefined;
+  }
+  return {
+    status: at.status as TaskBaseSyncStatus,
+    baseRef: at.baseRef,
+    ...(typeof at.localBranch === "string"
+      ? { localBranch: at.localBranch }
+      : {}),
+    ...(typeof at.upstream === "string" ? { upstream: at.upstream } : {}),
+    startCommit: at.startCommit,
+    ...(typeof at.previousCommit === "string"
+      ? { previousCommit: at.previousCommit }
+      : {}),
+    note: at.note,
+  };
 }
 
 /** Said where a row's own column holds what it should not. */
@@ -462,15 +525,10 @@ export class TaskStore {
   #workspacesByTask(): Map<string, TaskWorkspaceRecord[]> {
     const out = new Map<string, TaskWorkspaceRecord[]>();
     for (const row of this.#store.all<Row>(
-      "SELECT task_id, directory_id, path, branch, branch_changed FROM task_workspace ORDER BY task_id, position",
+      "SELECT task_id, directory_id, path, branch, branch_changed, base_ref, base_commit, base_sync FROM task_workspace ORDER BY task_id, position",
     )) {
       const taskId = row.task_id as string;
-      const one: TaskWorkspaceRecord = {
-        directoryId: row.directory_id as string,
-        path: (row.path as string | null) ?? null,
-        branch: (row.branch as string | null) ?? null,
-        ...(row.branch_changed === 1 ? { branchChanged: true as const } : {}),
-      };
+      const one = this.#workspaceRow(taskId, row);
       const known = out.get(taskId);
       if (known === undefined) out.set(taskId, [one]);
       else known.push(one);
@@ -482,15 +540,30 @@ export class TaskStore {
   #workspacesOf(taskId: string): TaskWorkspaceRecord[] {
     return this.#store
       .all<Row>(
-        "SELECT directory_id, path, branch, branch_changed FROM task_workspace WHERE task_id = ? ORDER BY position",
+        "SELECT directory_id, path, branch, branch_changed, base_ref, base_commit, base_sync FROM task_workspace WHERE task_id = ? ORDER BY position",
         taskId,
       )
-      .map((row) => ({
-        directoryId: row.directory_id as string,
-        path: (row.path as string | null) ?? null,
-        branch: (row.branch as string | null) ?? null,
-        ...(row.branch_changed === 1 ? { branchChanged: true as const } : {}),
-      }));
+      .map((row) => this.#workspaceRow(taskId, row));
+  }
+
+  #workspaceRow(taskId: string, row: Row): TaskWorkspaceRecord {
+    const directoryId = row.directory_id as string;
+    const baseRef = (row.base_ref as string | null) ?? null;
+    const baseCommit = (row.base_commit as string | null) ?? null;
+    const baseSync = baseSyncOf(row.base_sync, (how) =>
+      this.#unreadableOf(`ws:${taskId}:${directoryId}`)(
+        `the base sync record of task ${taskId}'s workspace ${directoryId} (${how})`,
+      ),
+    );
+    return {
+      directoryId,
+      path: (row.path as string | null) ?? null,
+      branch: (row.branch as string | null) ?? null,
+      ...(row.branch_changed === 1 ? { branchChanged: true as const } : {}),
+      ...(baseRef !== null ? { baseRef } : {}),
+      ...(baseCommit !== null ? { baseCommit } : {}),
+      ...(baseSync !== undefined ? { baseSync } : {}),
+    };
   }
 
   /**
@@ -651,18 +724,35 @@ export class TaskStore {
     directoryId: string,
     path: string,
     branch: string,
+    baseSync?: TaskBaseSyncView,
   ): void {
     const now = Date.now();
     this.#store.transaction(() => {
-      this.#store.run(
-        `UPDATE task_workspace SET branch_changed = branch_changed OR (branch IS NOT NULL AND branch <> ?),
-          path = ?, branch = ? WHERE task_id = ? AND directory_id = ?`,
-        branch,
-        path,
-        branch,
-        id,
-        directoryId,
-      );
+      if (baseSync !== undefined) {
+        this.#store.run(
+          `UPDATE task_workspace SET branch_changed = branch_changed OR (branch IS NOT NULL AND branch <> ?),
+            path = ?, branch = ?, base_ref = ?, base_commit = ?, base_sync = ?
+            WHERE task_id = ? AND directory_id = ?`,
+          branch,
+          path,
+          branch,
+          baseSync.baseRef,
+          baseSync.startCommit,
+          JSON.stringify(baseSync),
+          id,
+          directoryId,
+        );
+      } else {
+        this.#store.run(
+          `UPDATE task_workspace SET branch_changed = branch_changed OR (branch IS NOT NULL AND branch <> ?),
+            path = ?, branch = ? WHERE task_id = ? AND directory_id = ?`,
+          branch,
+          path,
+          branch,
+          id,
+          directoryId,
+        );
+      }
       this.#store.run(
         `UPDATE task SET worktree_path = ?, worktree_branch = ?, updated_at = ?
           WHERE id = ? AND EXISTS (
