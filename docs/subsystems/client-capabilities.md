@@ -48,6 +48,8 @@
 
 ## Mac 双端更新
 
+[临时签名试用包](../mac-updates.md)不写入更新源或发行提交，沿用普通构建的能力判断。只有公证发行流程提供下述双端更新。
+
 [发行包](../mac-updates.md)内置更新地址、公钥和源码提交。[Mac 发布工作流](../../.github/workflows/mac-release.yml)在源码仓库新推送正式版本标签时触发。[预检](../../scripts/mac-release-source.mjs)核对标签提交已进入 `main`，随后按该提交构建并发布到独立的公开下载仓库。手动运行只试打包。nsh 从 Latest 读签名清单，归档地址固定到带源码提交的下载标签。应用还需从 hello 获得 `upgrade.check`、`upgrade.start`，且检查结果的 `releasePin` 为真才提供一起更新。旧主机会忽略额外参数，因此只给它显示原来的主机更新入口。[Upgrader.start](../../apps/host/src/upgrade/index.ts) 将可选的 `release` 与主机自己拉取的上游最新提交比较，等待结束再次拉取后还要一致。调用方不能指定任意历史版本。未传时沿用原流程。
 
 [createMacUpdate](../../apps/client/src/services/mac-update.ts) 只接受本机用户确认。先让 nsh 验证更新清单和归档，再读取主机状态。主机已在目标提交时跳过主机更新，否则等待本次 ID 的已验证终态和重连后的检查。主机错误保留完整结果界面。应用已经是发布版时用它内置的提交核对主机。切换主机、取消本机安装或等待超时都会解除自动重开的请求。
