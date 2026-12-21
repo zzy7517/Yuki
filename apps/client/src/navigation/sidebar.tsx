@@ -45,6 +45,7 @@ import {
 } from "../ui/desktop-frame";
 import { InboxSection } from "./inbox-section";
 import { ChatList } from "./chat-list";
+import { FreeChatsControl } from "./free-chats";
 import { RailButton } from "./rail-controls";
 import { YukiMark } from "./yuki-mark";
 
@@ -65,11 +66,11 @@ const collapseButtonRightInset = -(control.md - icon.md) / 2;
 /** The portrait beside the name. A face does not read at the old ring's 12px. */
 const markSize = space[24];
 /**
- * Reserve the toolbar, Free chats heading and space for both lists. What is
- * above it gives way first: the navigation's own items are fixed, and the inbox section among
- * them is the one part that shrinks (`InboxSection`), its rows scrolling inside what is left.
+ * Reserve the toolbar and at least two rows of the chat list. What is above it gives way
+ * first: the navigation's own items are fixed, and the inbox section among them is the one
+ * part that shrinks (`InboxSection`), its rows scrolling inside what is left.
  */
-const chatListLeast = space[32] * 2 + space[48] * 2 + space[16];
+const chatListLeast = space[32] + space[48] * 2 + space[24];
 
 /** Desktop sidebar keeps Projects and Inbox above the always-visible chat list (ADR-0006). */
 const desktopSections: Destination[] = [
@@ -405,17 +406,26 @@ export function DesktopSidebar(
                 {PRODUCT}
               </Label>
             </View>
-            <RailButton
-              label={text("collapseSidebar")}
-              icon="sidebar"
-              size={control.md}
-              iconSize={icon.md}
-              iconTestID="sidebar-collapse-icon"
-              expanded
-              style={{ marginRight: collapseButtonRightInset }}
-              attach={attachToggle}
-              onPress={toggleSidebar}
-            />
+            <View style={{ ...row, alignItems: "center", gap: space[4] }}>
+              <FreeChatsControl
+                layout="desktop"
+                selected={selectedChat()}
+                onConversation={props.onConversation}
+                onCreate={props.onCreate}
+                onArchived={props.onArchived}
+              />
+              <RailButton
+                label={text("collapseSidebar")}
+                icon="sidebar"
+                size={control.md}
+                iconSize={icon.md}
+                iconTestID="sidebar-collapse-icon"
+                expanded
+                style={{ marginRight: collapseButtonRightInset }}
+                attach={attachToggle}
+                onPress={toggleSidebar}
+              />
+            </View>
           </View>
         </If>
       </View>
@@ -500,6 +510,7 @@ export function DesktopSidebar(
       >
         <ChatList
           layout="desktop"
+          inSidebar
           width={sidebarWidth()}
           collapsed={props.collapsed}
           selected={selectedChat()}

@@ -290,27 +290,34 @@ test("creating from a project's row makes a topic of it at once, with no menu to
   await app.waitUntil(() => app.storage().created === "topic:p-site");
 });
 
-test("all chats groups agent homes together above named projects", async () => {
+test("agent home free chats stay in the Free chats popover instead of the project list", async () => {
   const app = await open(fixture, {
     platform: "linux",
     width: 1024,
     height: 800,
     locale: "en-US",
-    storage: { homes: "yes" },
+    storage: { homes: "yes", layout: "tablet" },
   });
   await app.waitFor("label:Standup");
-  expect(reads(app, ["Free chats", "Notes", "Scratch", "site", "api"])).toBe(
-    true,
-  );
+  expect(reads(app, ["site", "api"])).toBe(true);
+  expect(app.shows("label:Notes")).toBe(false);
+  expect(app.shows("label:Scratch")).toBe(false);
   expect(app.count("label:Free chats")).toBe(1);
   expect(app.shows("text:private directory")).toBe(false);
+  await app.press("label:Free chats");
+  await app.waitFor("id:free-chats-popover");
+  expect(reads(app, ["Notes", "Scratch"])).toBe(true);
   await app.press("label:New chat");
   await app.waitUntil(() => app.storage().created === "topic:");
+  await app.waitUntil(() => !app.shows("id:free-chats-popover"));
   expect(app.shows("label:Standup")).toBe(true);
 });
 
-test("archived free chats leave the pinned history and restore to it once", async () => {
+test("archived free chats leave the Free chats popover and restore back into it", async () => {
   const app = await sidebar({ homes: "yes" });
+  expect(app.shows("label:Notes")).toBe(false);
+  await app.press("label:Free chats");
+  await app.waitFor("label:Notes");
   await app.rightClick("label:Notes");
   await app.press("label:Archive");
   await app.waitFor("label:Archived 2");
@@ -319,6 +326,24 @@ test("archived free chats leave the pinned history and restore to it once", asyn
   expect(top(app, "Notes")).toBeGreaterThan(top(app, "Archived"));
   await app.press("label:Restore chat >> nth=0");
   await app.waitFor("text:Restored “Notes”");
+  expect(app.shows("label:Notes")).toBe(false);
+  await app.press("label:Free chats");
+  await app.waitFor("label:Notes");
   expect(app.count("label:Notes")).toBe(1);
-  expect(reads(app, ["Free chats", "Notes", "Scratch", "site"])).toBe(true);
+  expect(reads(app, ["Notes", "Scratch"])).toBe(true);
+});
+
+test("the Free chats button shows running ring when busy and prioritizes unread count", async () => {
+  const busy = await sidebar({ homes: "running" });
+  expect(busy.shows("id:free-chats-running")).toBe(true);
+  expect(busy.shows("id:free-chats-unread")).toBe(false);
+  await busy.dispose();
+
+  const unreadAndBusy = await sidebar({
+    homes: "running",
+    unread: "chat-home-0",
+  });
+  expect(unreadAndBusy.shows("id:free-chats-unread >> text:2")).toBe(true);
+  expect(unreadAndBusy.shows("id:free-chats-running")).toBe(false);
+  await unreadAndBusy.dispose();
 });

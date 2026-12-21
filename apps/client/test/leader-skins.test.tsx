@@ -143,16 +143,18 @@ test("every skin's sidebar, folded to its rail, lists the projects' chats as row
     const siteMain = `${side}label:Ada >> nth=0`;
     await app.waitUntil(() => app.accessibility(siteMain)?.selected === true);
     // The chats of the projects, each a row of its own and named by who answers them; a
-    // project with no chat keeps a row of its own name in the rail.
+    // project with no chat keeps a row of its own name in the rail. Free chats sit behind the
+    // single Free chats button instead of inline rows.
     for (const name of [
       "Pricing page",
       "On B only",
       "Zed",
-      "Ada free",
+      "Free chats",
       "api",
       "bare",
     ])
       row(app, `${side}label:${name}`, skin, true);
+    row(app, `${side}label:Ada free`, skin, false);
     row(app, `${side}label:site main`, skin, false);
     // A chat's row's menu is the chat's own: the project's settings are not offered from it.
     await app.rightClick(siteMain);

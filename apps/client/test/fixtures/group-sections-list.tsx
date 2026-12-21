@@ -218,6 +218,18 @@ void Promise.all([
       conversations.push(
         group("chat-" + id, name, {
           projectId: id,
+          ...(homes === "running" && index === 0
+            ? {
+                participants: [
+                  {
+                    agentId: "ada",
+                    sessionId: "s-free",
+                    lastSeq: 1,
+                    status: "working",
+                  },
+                ],
+              }
+            : {}),
           lastMessageAt: minutes(index),
           updatedAt: minutes(index),
         }),

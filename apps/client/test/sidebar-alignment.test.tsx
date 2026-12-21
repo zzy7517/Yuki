@@ -34,15 +34,19 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   expect(app.shows("text:SETSUNA")).toBe(false);
 
   const collapseIcon = app.layout("id:sidebar-collapse-icon")!;
+  const freeChatsButton = app.layout("id:free-chats-trigger")!;
   expect(app.shows("label:Captain")).toBe(false);
   expect(app.shows("label:Tasks >> text:1")).toBe(false);
-  const newGroupIcon = app.layout("id:sidebar-new-group-icon")!;
+  expect(app.shows("id:desktop-sidebar >> text:Free chats")).toBe(false);
+  const paletteIcon = app.layout("id:sidebar-palette-icon")!;
+  const newTopicIcon = app.layout("id:sidebar-new-topic-project")!;
   const groupTimeNow = app.layout("text:now")!;
   const groupTimeMinutes = app.layout("text:29m")!;
 
   const trailingBoxes = [
     collapseIcon,
-    newGroupIcon,
+    paletteIcon,
+    newTopicIcon,
     groupTimeNow,
     groupTimeMinutes,
   ];
@@ -51,7 +55,8 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
     expect(Math.abs(rightEdge(box) - rightGuide)).toBeLessThanOrEqual(1);
   }
   expect(collapseIcon.width).toBe(icon.md);
-  expect(newGroupIcon.width).toBe(icon.sm);
+  expect(paletteIcon.width).toBe(icon.sm);
+  expect(newTopicIcon.width).toBe(icon.sm);
 
   const rightEdges = trailingBoxes.map(rightEdge);
   expect(Math.max(...rightEdges) - Math.min(...rightEdges)).toBeLessThanOrEqual(
@@ -60,13 +65,17 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
 
   // Full hit targets stay intact and clear of the sidebar border / PaneHandle grip.
   const collapseButton = app.layout("label:Collapse sidebar")!;
-  const newGroupButton = app.layout("label:New chat")!;
+  const newTopicButton = app.layout("label:New topic in eta")!;
   expect(collapseButton.width).toBe(control.md);
   expect(collapseButton.height).toBe(control.md);
-  expect(newGroupButton.width).toBe(control.sm);
-  expect(newGroupButton.height).toBe(control.sm);
+  expect(freeChatsButton.width).toBe(control.md);
+  expect(freeChatsButton.height).toBe(control.md);
+  expect(freeChatsButton.x).toBeLessThan(collapseButton.x);
+  expect(Math.abs(freeChatsButton.y - collapseButton.y)).toBeLessThanOrEqual(1);
+  expect(newTopicButton.width).toBe(control.sm);
+  expect(newTopicButton.height).toBe(control.sm);
   expect(innerRight - rightEdge(collapseButton)).toBeGreaterThanOrEqual(8);
-  expect(innerRight - rightEdge(newGroupButton)).toBeGreaterThanOrEqual(8);
+  expect(innerRight - rightEdge(newTopicButton)).toBeGreaterThanOrEqual(8);
 
   // Left edge alignment across the wordmark's dot, compact section nav icons, and Settings
   // (the name beside the dot follows it, 20 along; group rows no longer show a second
@@ -129,7 +138,8 @@ test("desktop sidebar keeps trailing controls aligned in zh-CN locale", async ()
 
   const trailingBoxes = [
     app.layout("id:sidebar-collapse-icon")!,
-    app.layout("id:sidebar-new-group-icon")!,
+    app.layout("id:sidebar-palette-icon")!,
+    app.layout("id:sidebar-new-topic-project")!,
     app.layout("text:刚刚")!,
     app.layout("text:29 分钟")!,
   ];
