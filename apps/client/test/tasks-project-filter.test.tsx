@@ -134,6 +134,7 @@ test("a board column folds independently and the project chip removes only that 
     locale: "en-US",
   });
   await app.waitFor("text:Write the notes");
+  await app.press("label:Board");
   const column = "label:To do · 4";
   await app.press(column);
   expect(app.shows("text:Write the notes")).toBe(false);

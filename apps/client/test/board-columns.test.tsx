@@ -20,6 +20,8 @@ test("the board's columns are all of one width, backlog and cancelled included",
     height: 900,
     locale: "en-US",
   });
+  await app.waitFor("label:Board");
+  await app.press("label:Board");
   await app.waitFor("text:Backlog");
   await app.wait(300);
   const heads = statuses.map((name) => {

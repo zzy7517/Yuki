@@ -218,6 +218,8 @@ export function Conversation(props: {
   onExpandList?: () => void;
   attachExpandList?: (node: ViewRef | null) => void;
   onTask: (id: string) => void;
+  /** Opens the global Tasks overview page from the Leader panel. */
+  onOpenTasksOverview?: (() => void) | undefined;
   /** A task linked in the transcript opens on the board, independently of the panel. */
   onTaskPage?: (id: string) => void;
   onRelatedTask: (id: string) => void;
@@ -829,6 +831,14 @@ export function Conversation(props: {
           drawer.set(false);
           openTask(id);
         }}
+        onOpenOverview={
+          props.onOpenTasksOverview
+            ? () => {
+                drawer.set(false);
+                props.onOpenTasksOverview?.();
+              }
+            : undefined
+        }
         onRelatedTask={props.onRelatedTask}
         onCloseTask={props.onCloseTask}
         onCloseDrawer={() => drawer.set(false)}

@@ -10,6 +10,7 @@ import { runtimeName } from "../../services/machine-refusal";
 import { Disclosure, ListRow } from "../../ui";
 import { taskExecutorRuntime } from "../tasks/facts";
 import { statusName, TaskGlyph, tones } from "../tasks/status";
+import { SectionHeading, ViewAll } from "./section-heading";
 
 function ended(task: BoardTaskView): number {
   return Number(task.status === "done" || task.status === "cancelled");
@@ -32,6 +33,7 @@ function elapsed(task: BoardTaskView, now: number): string {
 export function LeaderTasks(props: {
   id: string;
   onTask: (id: string) => void;
+  onOpenOverview?: (() => void) | undefined;
 }) {
   const host = useHost();
   const now = signal(Date.now());
@@ -56,6 +58,19 @@ export function LeaderTasks(props: {
   );
   return (
     <View testID="leader-tasks">
+      <If when={props.onOpenOverview}>
+        {(openOverview) => (
+          <SectionHeading
+            label={uiText("overviewView")}
+            count={host.tasks().length}
+          >
+            <ViewAll
+              label={uiText("openTaskOverview")}
+              onPress={openOverview()}
+            />
+          </SectionHeading>
+        )}
+      </If>
       <If when={!tasks().length && !archived().length}>
         <Label variant="small" tone="muted" style={{ padding: space[12] }}>
           {uiText("noTasksInThisGroupYet")}
