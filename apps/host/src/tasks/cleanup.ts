@@ -2,7 +2,7 @@
  * The worktrees' cleanup: what each one holds, which of the user's rules it meets, and taking away
  * the ones that meet one.
  *
- * The model is orca's workspace cleanup (`stablyai/orca`, MIT, at the commit in `VENDORED.md`, and
+ * The model is orca's workspace cleanup (`stablyai/orca`, MIT, at the commit in ``scripts/vendor/``, and
  * `src/shared/workspace-cleanup/` there): a list that says why each worktree is kept, rules that
  * are off until asked for, a report of every run, and manual removal that reads each one again
  * before it goes. What is read and taken of a worktree is `@yuki/reposcan`'s (`cleanup.ts`

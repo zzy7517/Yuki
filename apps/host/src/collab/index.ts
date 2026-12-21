@@ -18,7 +18,7 @@ import type { Agents } from "../agents";
 import type { Engine } from "../conversations/engine";
 import type { ProjectRecord } from "../projects";
 import { type Store, messageOf } from "../store";
-import { AgentRequests, type AgentRequest } from "./requests";
+import { AgentRequests, clip, type AgentRequest } from "./requests";
 import { collaborationTools, type CollaborationDeps } from "./tools";
 
 export { hasPendingRequestFrom, type AgentRequest } from "./requests";
@@ -46,9 +46,6 @@ export interface CollaborationDepsOfHost {
   /** Told whenever a request is written, for the clients that list them. */
   changed: () => void;
 }
-
-const clip = (text: string, max = 240): string =>
-  text.length <= max ? text : `${text.slice(0, max)}…`;
 
 export class AgentCollaboration {
   readonly requests: AgentRequests;

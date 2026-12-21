@@ -1,7 +1,7 @@
 /*
  * What a reply keeps once its run is over: its answer, what it thought, the steps it took and the
  * tool calls it made, read from the rows the run committed. The rules are the clients'
- * (`runBlocks`, `splitReply` and `savedTools` in `@eta/client-contracts`, MIT; see VENDORED.md):
+ * (`runBlocks`, `splitReply` and `savedTools` in `@eta/client-contracts`, MIT; see `scripts/vendor/`):
  * the reply is drawn from these while it runs, and from what is kept here after, and the two must
  * read the same.
  *

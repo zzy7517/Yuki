@@ -1,5 +1,5 @@
 /*
- * Ported from eta (`apps/eta/src/tasks/store.ts`), 0xfe-project/eta at the commit in VENDORED.md,
+ * Ported from eta (`apps/eta/src/tasks/store.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`,
  * under the MIT license. Changed: the rows are read and written through this host's `Store`
  * (`store.ts`), not bun:sqlite; Captain's two columns are gone; the executor's newest run is read
  * with the task (`SELECT_TASK`) as in eta, from this host's `task_run` (`runs.ts`); what only a

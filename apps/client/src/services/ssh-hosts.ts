@@ -294,7 +294,7 @@ interface SshTarget {
  * brackets: the host, the user when one is said, the port when one is said. Null when nothing
  * is typed or no port that is one came with it; what was typed is then sent as it is, for the
  * host to refuse in its own words. After orca's `parseSshHostInput` and
- * `applyParsedSshHostInput` (MIT; see VENDORED.md): a user and a port typed with the host fill
+ * `applyParsedSshHostInput` (MIT; see `scripts/vendor/`): a user and a port typed with the host fill
  * the fields that were left as they were.
  */
 export function parseSshTarget(raw: string): SshTarget | null {
@@ -336,10 +336,13 @@ export function parseSshTarget(raw: string): SshTarget | null {
   };
 }
 
+/** The port ssh connects on when none is said. */
+export const DEFAULT_PORT = 22;
+
 /** `user@host:port`, the port left out when it is the usual one. */
 export function sshAddress(host: SshHostView): string {
   const who = host.username ? `${host.username}@` : "";
-  return `${who}${host.host}${host.port === 22 ? "" : `:${host.port}`}`;
+  return `${who}${host.host}${host.port === DEFAULT_PORT ? "" : `:${host.port}`}`;
 }
 
 /** The host a machine is, when it is one of these (a project's or a place's `machineId`). */

@@ -12,7 +12,7 @@
  *   rows as it happens.
  *
  * Ported in its decisions from eta's oar delegate (`packages/eta-runtime-oar/src/delegate.ts`,
- * 0xfe-project/eta, MIT; see VENDORED.md): what a session opens with, the effort asked for a
+ * 0xfe-project/eta, MIT; see `scripts/vendor/`): what a session opens with, the effort asked for a
  * thinking level, resuming, and letting an idle process go.
  *
  * Each member session belongs to its conversation. The execution chat of a
@@ -1516,8 +1516,17 @@ export class Live {
     this.#offFrames?.();
     this.#off();
     this.#offClosed?.();
-    await this.session.dispose().catch(() => undefined);
-    await this.#tools?.close().catch(() => undefined);
+    // The host's shutdown sequence says what it could not do; a session's own teardown does too.
+    await this.session
+      .dispose()
+      .catch((error: unknown) =>
+        this.#warn(`[sessions] session dispose failed: ${messageOf(error)}`),
+      );
+    await this.#tools
+      ?.close()
+      .catch((error: unknown) =>
+        this.#warn(`[sessions] tools close failed: ${messageOf(error)}`),
+      );
   }
 
   #observeWork(event: Event): void {

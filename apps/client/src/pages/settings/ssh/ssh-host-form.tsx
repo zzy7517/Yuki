@@ -33,6 +33,7 @@ import {
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import {
+  DEFAULT_PORT,
   parseSshTarget,
   sshFailure,
   useSshConnections,
@@ -44,8 +45,6 @@ import {
   FormField,
 } from "../../../ui";
 
-/** The port ssh connects on when none is said. */
-const DEFAULT_PORT = 22;
 /** The dialog's height off phones: the form, Advanced or the alias picker scroll within. */
 const dialogHeight = 520;
 /** The footer bar with the form's buttons. */

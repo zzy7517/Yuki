@@ -202,7 +202,7 @@ export function offered(options: OfferOptions = {}): Offering {
  * default. `efforts` is what the runtime lists for the model, or undefined when that is not known,
  * and then the level is passed on as asked.
  *
- * Ported from eta's `packages/eta-runtime-oar/src/models.ts` (MIT; see VENDORED.md).
+ * Ported from eta's `packages/eta-runtime-oar/src/models.ts` (MIT; see `scripts/vendor/`).
  */
 export function effortFor(
   level: string | null,

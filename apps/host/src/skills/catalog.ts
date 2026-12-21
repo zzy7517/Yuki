@@ -5,6 +5,7 @@
 import type { SkillUpdate } from "@eta/client-contracts";
 import type { Row, Store } from "../store";
 import { newId } from "../store";
+import { jsonStrings } from "../json-columns";
 import { Refusal } from "../wire";
 import type { Address } from "./git-source";
 
@@ -72,14 +73,6 @@ interface SqlRow extends Row {
 const COLUMNS =
   "id, name, description, source_kind, source, ref, sub_path, commit_id, hash, frontmatter, agents, update_state, update_note, created_at, updated_at";
 
-/** A JSON array of strings, or none when the column holds anything else. */
-function stringsOf(text: string): string[] {
-  const parsed: unknown = JSON.parse(text);
-  return Array.isArray(parsed)
-    ? parsed.filter((item): item is string => typeof item === "string")
-    : [];
-}
-
 function read(row: Row): SkillRow {
   const sql = row as SqlRow;
   const state = sql.update_state;
@@ -94,7 +87,7 @@ function read(row: Row): SkillRow {
     commit: sql.commit_id ?? null,
     hash: sql.hash,
     frontmatter: sql.frontmatter === "unreadable" ? "unreadable" : "ok",
-    agents: stringsOf(sql.agents),
+    agents: jsonStrings(sql.agents),
     update:
       state === "current" ||
       state === "available" ||

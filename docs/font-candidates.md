@@ -101,7 +101,7 @@ woff2，去掉 hinting。首屏基数是不带字体时的 2.92 MB；nsh 的打�
 1. **只带拉丁的候选**：把发行包里的 `<家族>-Regular.woff2`、`<家族>-Bold.woff2` 和它的许可全文放进 `apps/client/assets/`。原样分发，不用改名。
 2. **中英文一体的候选**：用 fontTools 裁到常用字或国标，转成 woff2，放进 `apps/client/assets/`，随附上游的许可全文。有保留名的要改名（见上面的许可一节）。
 3. 在 `apps/client/src/components/theme.ts` 里 `import` 这两个文件。nsh 按文件里的家族名和字重登记；把该家族排到 `systemFont` 最前面。
-4. 在 `VENDORED.md` 里记下来源、版本和许可，更新 README「界面字体」那一段，重测一次首屏体积。
+4. 在 `scripts/vendor/` 里记下来源、版本和许可，更新 README「界面字体」那一段，重测一次首屏体积。
 
 ## 没解决的问题
 

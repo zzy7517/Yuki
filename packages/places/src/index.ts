@@ -1,4 +1,3 @@
-export { classifyCloneFailure } from "./clone";
 export {
   MAX_LISTED,
   Places,

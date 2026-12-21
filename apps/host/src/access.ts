@@ -1,5 +1,5 @@
 /*
- * Who may reach the host. Ported from eta's `access.ts` (0xfe-project/eta, MIT; see VENDORED.md):
+ * Who may reach the host. Ported from eta's `access.ts` (0xfe-project/eta, MIT; see `scripts/vendor/`):
  * two independent checks, both run before any route and before the WebSocket upgrade — the pipe
  * runs commands and reads files as this user, so it is the one thing that must never be
  * reachable by accident.

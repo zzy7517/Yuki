@@ -19,8 +19,7 @@
  * `cleanup.ts` now, with what else is read of a worktree and asked of its taking away. A task in
  * `local` mode works in the project's directory itself, and is not here.
  *
- * Ported from eta (`apps/eta/src/tasks/workspace.ts`, 0xfe-project/eta at the commit in
- * VENDORED.md, MIT; see VENDORED.md). Changed: not one shell script over a machine's transport
+ * Ported from eta (`apps/eta/src/tasks/workspace.ts`, 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`, MIT; see `scripts/vendor/eta-LICENSE`). Changed: not one shell script over a machine's transport
  * but git in a child process; the branch is `yuki/task-<number>`, where eta's is
  * `eta/task-<number>`, or the next of the task's names; and what a failure says is a sentence for
  * a task's timeline, where eta's is a line for its shell: the project's path and git's own words

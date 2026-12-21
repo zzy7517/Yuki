@@ -7,7 +7,7 @@
  * while its text arrives, so `revision` grows and `seq` does not.
  *
  * The table shape and the reading rules are eta's (`apps/eta/src/conversations/store.ts` and
- * `timeline.ts`, 0xfe-project/eta, MIT; see VENDORED.md): what counts as unread, where a member
+ * `timeline.ts`, 0xfe-project/eta, MIT; see `scripts/vendor/`): what counts as unread, where a member
  * stands, and how a reply a dead process left in flight ends.
  */
 import type {

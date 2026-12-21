@@ -13,6 +13,7 @@ import type {
   MemorySettings,
 } from "@eta/client-contracts";
 import type { Settings } from "../settings";
+import { messageOf } from "../store";
 import {
   type Entry,
   type Provider,
@@ -54,6 +55,9 @@ const SETTINGS = "leader.memory";
 const PENDING = "leader.memory.pending";
 /** Said to the user when the service key is there and cannot be read. */
 const KEY_NOT_READ = "The service key could not be read";
+
+/** The key's own state, said once by this module until the state changes: never per failure. */
+class KeyUnavailable extends Error {}
 
 /** The service key as its file keeps it: read, or why not. No file is no key given; one that is there and cannot be read is not that. */
 type KeptKey = { key: string } | "absent" | "unreadable";
@@ -302,8 +306,9 @@ export class LeaderMemory {
       this.#saveQueue([...this.#queue, { id, scope: entry.scope }]);
       this.#schedule();
       this.#deps.changed();
-    } catch {
+    } catch (error) {
       this.#status = "failed";
+      this.#deps.warn(`[memory] queueing ${id} failed: ${messageOf(error)}`);
     }
   }
 
@@ -335,7 +340,7 @@ export class LeaderMemory {
    */
   #serviceKey(): string {
     if (this.#key) return this.#key;
-    if (!this.#keyUnreadable) throw new Error("Memory unavailable");
+    if (!this.#keyUnreadable) throw new KeyUnavailable("Memory unavailable");
     const file = this.#config.keyFile;
     const kept =
       file === null ? "absent" : keptSecret(join(this.#deps.dir, file));
@@ -362,7 +367,7 @@ export class LeaderMemory {
       this.#config.enabled = false;
       this.#deps.changed();
     }
-    throw new Error(gone ? "Memory unavailable" : KEY_NOT_READ);
+    throw new KeyUnavailable(gone ? "Memory unavailable" : KEY_NOT_READ);
   }
 
   async #open(): Promise<Provider> {
@@ -580,11 +585,18 @@ export class LeaderMemory {
       this.#saveQueue(this.#queue.filter((item) => !batch.includes(item)));
       this.#status = "idle";
       this.#failures = 0;
-    } catch {
+    } catch (error) {
       if (signal.aborted) {
         return;
       }
       this.#status = "failed";
+      // The key's own state is said once for as long as it is the state (see #serviceKey);
+      // every other failure says its own reason here, once per failed attempt.
+      if (!(error instanceof KeyUnavailable)) {
+        this.#deps.warn(
+          `[memory] writing ${this.#queue.length} failed: ${messageOf(error)}`,
+        );
+      }
       delay = Math.min(900_000, 30_000 * 2 ** this.#failures++);
     } finally {
       this.#writing = false;

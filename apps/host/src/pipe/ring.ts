@@ -1,6 +1,5 @@
 /*
- * Ported from eta (`packages/eta-server/src/ring.ts`), 0xfe-project/eta at the commit in
- * VENDORED.md, under the MIT license. Changed: nothing but this notice and the import paths.
+ * Ported from eta (`packages/eta-server/src/ring.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`, under the MIT license. Changed: nothing but this notice and the import paths.
  */
 /**
  * The event ring: the last N events a target sent, so a client that attaches late can still

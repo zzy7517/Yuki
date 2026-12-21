@@ -1,5 +1,5 @@
 /*
- * Ported from eta (`apps/eta/src/tasks/status.ts`), 0xfe-project/eta at the commit in VENDORED.md,
+ * Ported from eta (`apps/eta/src/tasks/status.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`,
  * under the MIT license. Changed: dropped `isActive` and the `active` column; nothing read them.
  */
 import type { BoardTaskStatus } from "@eta/client-contracts";

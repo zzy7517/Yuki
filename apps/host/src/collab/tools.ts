@@ -28,6 +28,7 @@ import { Refusal } from "../wire";
 import {
   type AgentRequest,
   type AgentRequests,
+  clip,
   DEEPEST,
   MOST_PER_TURN,
 } from "./requests";
@@ -104,8 +105,6 @@ const stringOf = (
 
 /** The most of a request kept whole. */
 const MOST_TEXT = 8_000;
-const clip = (text: string, max = 240): string =>
-  text.length <= max ? text : `${text.slice(0, max)}…`;
 
 export function collaborationTools(
   deps: CollaborationDeps,

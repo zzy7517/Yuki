@@ -3,8 +3,8 @@
  * sidebar and on the connection page, and the author of what the host writes on a task's timeline
  * by itself. (The catalogue's own sentences say it in their own words.)
  *
- * This client is eta's (`0xfe-project/eta`, MIT; see VENDORED.md), kept as it is wherever a host
- * has what it draws. What Yuki changes is listed in VENDORED.md; the most of it is
+ * This client is eta's (`0xfe-project/eta`, MIT; see `scripts/vendor/eta-LICENSE`), kept as it is wherever a host
+ * has what it draws. What Yuki changes stays listed in each vendored file's header; the most of it is
  * `services/features.ts`, which leaves out what a host does not have.
  */
 export const PRODUCT = "Yuki";

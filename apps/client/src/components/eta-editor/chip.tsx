@@ -13,6 +13,7 @@ import {
   textFaces,
 } from "../theme";
 import { icon, opacity, radius, space } from "../tokens";
+import { uiText } from "../../i18n";
 import { LineRoom } from "./room";
 
 export const chipMaxWidth = 280;
@@ -152,7 +153,7 @@ export function Chip(props: {
       <If when={removable()}>
         <View
           role="button"
-          accessibilityLabel={props.removeLabel ?? "Remove"}
+          accessibilityLabel={props.removeLabel ?? uiText("remove2")}
           onPress={props.onRemove}
           hoverStyle={{ backgroundColor: c().border }}
           focusVisibleStyle={focusRing(c(), "inset")}

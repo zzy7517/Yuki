@@ -482,6 +482,8 @@ export const tasksMessages = {
   runLog: ["Run log", "运行日志"],
   saveTask: ["Save task", "保存任务"],
   searchTasks: ["Search tasks", "搜索任务"],
+  selectPrerequisite: ["Select prerequisite", "选择前置任务"],
+  selectTask: ["Select task", "选择任务"],
   seeWhyWasCancelled: [
     "See why #{{number}} was cancelled",
     "去看 #{{number}} 为什么被取消",

@@ -12,7 +12,7 @@
  * row carries is what the client already reads, so a host that writes drafts and a client that has
  * drawn them since before this host could say one are not two formats.
  *
- * Ported rules: eta's `apps/eta/src/tasks/drafts.ts` (0xfe-project/eta, MIT; see VENDORED.md),
+ * Ported rules: eta's `apps/eta/src/tasks/drafts.ts` (0xfe-project/eta, MIT; see `scripts/vendor/`),
  * which keeps the same row and the same two decisions. Changed: a draft is written here by a task's
  * executor (`draft_task`, `tools.ts`) and by a conversation's agent (`conversation-tools.ts`),
  * where eta's also came from Captain; there is no draft timeout yet (`archiver.ts` says the setting
@@ -48,7 +48,6 @@ const cardDataOf = (
   turnMessageId: string | undefined,
 ): Record<string, unknown> => ({
   taskId: task.id,
-  number: task.number,
   taskNumber: task.number,
   title: task.title,
   status: task.status,

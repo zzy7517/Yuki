@@ -14,7 +14,7 @@
  * Every agent also gets a directory of its own, which is a project too (`agent_home`): a chat with
  * it alone lives there.
  *
- * Adding a directory follows orca (stablyai/orca, MIT; see VENDORED.md), its
+ * Adding a directory follows orca (stablyai/orca, MIT; see `scripts/vendor/`), its
  * `addLocalRepoFromPath`: the directory is asked of git, a work tree's root stands in for a
  * directory inside it, and four passes find the directory that is there already (`add`).
  *

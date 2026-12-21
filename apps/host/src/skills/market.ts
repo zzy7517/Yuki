@@ -15,6 +15,7 @@ import type {
 } from "@eta/client-contracts";
 import type { SkillRow } from "./catalog";
 import { repositoryName } from "./git-source";
+import { said } from "./place";
 
 /** Where skills.sh is. */
 const BASE = "https://www.skills.sh";
@@ -44,9 +45,6 @@ interface Answer {
   items: Listed[];
   error: string | null;
 }
-
-const said = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
 
 const table = (value: unknown): Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)

@@ -1,7 +1,7 @@
 /*
  * Asking the user for a word ssh needs: a key's passphrase, an account's password, or what a
  * server asks for its own reasons (a verification code). After orca's connection model (MIT; see
- * VENDORED.md): a sign-in may need a word of the user's, it is asked of them while the connection
+ * `scripts/vendor/`): a sign-in may need a word of the user's, it is asked of them while the connection
  * is being made, one at a time, and it is declined when nobody answers in time (orca's
  * `SSH_CREDENTIAL_TIMEOUT_MS`, two minutes); nothing is kept of it.
  *

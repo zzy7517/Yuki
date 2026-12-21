@@ -4,6 +4,7 @@ import type { ViewedPicture } from "../components/picture-viewer";
 import type { HostAddress } from "./host";
 import { attachmentPicturePath, isPictureType } from "@eta/client-contracts";
 import { platform, signal } from "nsh";
+import { authedGet } from "./authed-fetch";
 import { useHost } from "./host";
 
 /** A Markdown image whose `src` is a host attachment (`/attachments/<id>`). */
@@ -85,13 +86,7 @@ function load(address: HostAddress, id: string) {
   const entry = entryOf(key);
   if (entry.request) return;
   const path = attachmentPicturePath(id);
-  const request = fetch(new URL(path, address.origin), {
-    credentials: "same-origin",
-    // The token must not follow a redirect away from the host.
-    redirect: "error",
-    headers: address.token
-      ? { Authorization: `Bearer ${address.token}` }
-      : undefined,
+  const request = authedGet(address, path, {
     signal: AbortSignal.timeout(60_000),
   }).then(async (response) => {
     if (!response.ok) throw new Error(`${path}: ${response.status}`);

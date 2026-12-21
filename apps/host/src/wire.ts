@@ -1,6 +1,6 @@
 /*
  * What the host's modules share about the wire: publishing a target's state, and reading a
- * call's arguments. Ported from eta's `apps/eta/src/wire.ts` (MIT; see VENDORED.md), without
+ * call's arguments. Ported from eta's `apps/eta/src/wire.ts` (MIT; see `scripts/vendor/`), without
  * cordis: there is no plugin loader here, a module is a function that registers and returns.
  */
 import type { CallFrame } from "@eta/client-wire-proto";

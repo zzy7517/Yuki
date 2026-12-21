@@ -19,9 +19,11 @@ interface ComposerTarget {
   sticky: StickyTarget | undefined;
 }
 const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// The same boundaries the menu's `mentionAt` knows: fullwidth `；：` too, so a mention the menu
+// offered routes the same when the message is sent.
 const written = (text: string, label: string) =>
   new RegExp(
-    `(?:^|[\\s，。！？、,:;!?])@${escaped(label)}(?=\\s|[，。！？、,:;!?]|$)`,
+    `(?:^|[\\s，。！？、；：,:;!?])@${escaped(label)}(?=\\s|[，。！？、；：,:;!?]|$)`,
     "u",
   ).exec(text);
 // Both aliases remain valid in saved drafts after switching language.

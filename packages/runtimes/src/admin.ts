@@ -19,7 +19,7 @@ import type {
   RuntimeProvider,
 } from "@eta/client-contracts";
 
-type Request = RuntimeAdminRequest | { action: "account" };
+type Request = RuntimeAdminRequest;
 type Pending = Extract<RuntimeAdminResult, { kind: "pending" }>;
 const duration = 600_000;
 const failure = (reason: string): RuntimeAdminResult => ({

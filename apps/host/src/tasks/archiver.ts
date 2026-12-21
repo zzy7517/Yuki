@@ -1,5 +1,5 @@
 /*
- * Ported from eta (`apps/eta/src/tasks/archiver.ts`), 0xfe-project/eta at the commit in VENDORED.md,
+ * Ported from eta (`apps/eta/src/tasks/archiver.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`,
  * under the MIT license. Changed: the settings are kept through this host's `Settings`
  * (`settings.ts`); the four writes that keep the settings are one transaction; and the timer can
  * be left off for a test, which then hands in the time (`now`).
@@ -268,7 +268,16 @@ export class TaskArchiver {
     // The dependencies kept for the tasks after this one go the same way, and are asked of every
     // sweep: a tree nothing asks for is not a thing the setting about archiving says anything of.
     if (this.#deps.keptDeps !== undefined) {
-      void this.#deps.keptDeps.evict(now).catch(() => {});
+      // A sweep that cannot ask about kept dependencies says so, as its own operations do.
+      void this.#deps.keptDeps
+        .evict(now)
+        .catch((error: unknown) =>
+          this.#deps.warn?.(
+            `[tasks] evicting kept dependencies failed: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          ),
+        );
     }
     const { archiveAfterDays } = boardSettings(this.#deps.settings);
     if (archiveAfterDays === null) return [];

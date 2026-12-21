@@ -1,5 +1,5 @@
 /*
- * Ported from eta (`apps/eta/src/tasks/runner.ts`), 0xfe-project/eta at the commit in VENDORED.md,
+ * Ported from eta (`apps/eta/src/tasks/runner.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`,
  * under the MIT license.
  *
  * Changed from eta:

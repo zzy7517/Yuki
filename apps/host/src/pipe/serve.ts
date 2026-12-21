@@ -1,7 +1,7 @@
 /*
  * The Node binding of the pipe: one HTTP port, one WebSocket endpoint (`/ws`), one connection
  * object per client. Ported in shape from eta's `serveWire`
- * (`packages/eta-server/src/transport.ts`, MIT; see VENDORED.md), which is Bun's.
+ * (`packages/eta-server/src/transport.ts`, MIT; see `scripts/vendor/`), which is Bun's.
  *
  * Plumbing only — the upgrade, id assignment, the socket table, the fan-out. The rules live in
  * `connection.ts`, so they are tested without a port.

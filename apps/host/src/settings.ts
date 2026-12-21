@@ -1,7 +1,7 @@
 /*
  * The host's settings: what it remembers that is not a row of anything. A key and a JSON value.
  *
- * Ported from eta's `SettingStore` (`apps/eta/src/settings/store.ts`, MIT; see VENDORED.md): this
+ * Ported from eta's `SettingStore` (`apps/eta/src/settings/store.ts`, MIT; see `scripts/vendor/`): this
  * only keeps a value; what a setting means is the feature's business. The recent places
  * (`places.ts`) are kept in the same table, the same way. Changed: several settings can be kept
  * as one write (`transaction`), which the task board's settings need.

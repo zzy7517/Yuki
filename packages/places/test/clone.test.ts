@@ -20,7 +20,8 @@ import { join } from "node:path";
 import process from "node:process";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
-import { classifyCloneFailure, nodeFs, Places } from "../src";
+import { classifyCloneFailure } from "../src/clone";
+import { nodeFs, Places } from "../src";
 import { fakeFs } from "./fake-fs";
 
 const exec = promisify(execFile);

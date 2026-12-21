@@ -189,22 +189,21 @@ export interface ModelCapabilities {
   input?: ("text" | "image")[];
   reasoning?: boolean;
   thinkingMode?: "only" | "both" | "no";
-  reasoningEfforts?: (
-    | "minimal"
-    | "low"
-    | "medium"
-    | "high"
-    | "xhigh"
-    | "max"
-  )[];
-  providerDefaultEffort?:
-    | "minimal"
-    | "low"
-    | "medium"
-    | "high"
-    | "xhigh"
-    | "max";
+  reasoningEfforts?: ReasoningEffort[];
+  providerDefaultEffort?: ReasoningEffort;
 }
+
+/**
+ * The effort levels a model's reasoning can be asked for. Declared once here; `data.ts`'s
+ * `ThinkingLevel` is the wider set a chat's thinking setting may pick from (`ultra` included).
+ */
+export type ReasoningEffort =
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
 
 /**
  * The wire protocol one model is served over, when its provider mixes them (OpenCode serves some
@@ -220,14 +219,7 @@ export interface EtaModelConfig extends ModelCapabilities {
   deprecated?: boolean;
   /** The provider's catalog no longer lists it; a refresh keeps it so nothing fails silently. */
   delisted?: boolean;
-  defaultThinking?:
-    | "off"
-    | "minimal"
-    | "low"
-    | "medium"
-    | "high"
-    | "xhigh"
-    | "max";
+  defaultThinking?: "off" | ReasoningEffort;
   overrides?: ModelCapabilities;
 }
 
@@ -308,6 +300,3 @@ export interface ProvidersView {
 }
 
 /* ------------------------------------------------------------------ service discovery */
-
-/** Bumped when a client and a running backend can no longer understand each other. */
-export const SERVICE_PROTOCOL = 1;

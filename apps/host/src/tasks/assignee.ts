@@ -1,5 +1,5 @@
 /*
- * Ported from eta (`apps/eta/src/tasks/assignee.ts`), 0xfe-project/eta at the commit in VENDORED.md,
+ * Ported from eta (`apps/eta/src/tasks/assignee.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`,
  * under the MIT license. Changed: this host has no Captain, so what refused Captain as an executor
  * is gone with it, and so is the group a task was proposed in limiting who may take it; and it
  * reads the agents through this host's class.

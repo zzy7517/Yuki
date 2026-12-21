@@ -1,6 +1,6 @@
 /*
  * The wire: what a module needs to exist for the clients. Ported from eta's `WireService`
- * (`packages/eta-server/src/wire-service.ts`, MIT; see VENDORED.md) without cordis: a plain
+ * (`packages/eta-server/src/wire-service.ts`, MIT; see `scripts/vendor/`) without cordis: a plain
  * object instead of a service, the same rules.
  *
  * A module registers what its target can be asked to do and what it shows, pushes its state

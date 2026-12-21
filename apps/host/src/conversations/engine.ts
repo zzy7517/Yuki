@@ -2,7 +2,7 @@
  * The engine: who a message wakes, and how a reply runs.
  *
  * The rules are eta's (`apps/eta/src/conversations/engine.ts`, 0xfe-project/eta, MIT; see
- * VENDORED.md), on this host's parts: a reply is a turn of the member's runtime session
+ * `scripts/vendor/`), on this host's parts: a reply is a turn of the member's runtime session
  * (`sessions`), told with a briefing of what it has not seen (`briefing.ts`); what the turn said
  * is folded into rows on the way (`sessions/fold.ts`) and kept on the reply's row (`reply.ts`)
  * when it ends.

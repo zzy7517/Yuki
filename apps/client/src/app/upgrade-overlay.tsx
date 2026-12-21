@@ -170,7 +170,8 @@ function HostUpgradeOverlay(props: { layout: Layout }) {
         ? uiText("updateScreenRollingBack", { commit: from() })
         : uiText("updateScreenTitle");
     const result = at();
-    switch (result?.state) {
+    if (result === undefined) return "";
+    switch (result.state) {
       case "done":
         return completionText(result);
       case "failed":
@@ -183,13 +184,16 @@ function HostUpgradeOverlay(props: { layout: Layout }) {
         return uiText("updateLostTitle");
       case "broken":
         return uiText("updateBrokenTitle");
-      default:
+      // Answered above when the status says the upgrade is running; `about` saying it too is
+      // not a headline of its own, and a state added to the contract fails to compile here.
+      case "running":
         return "";
     }
   };
   const body = (): string => {
     const result = at();
-    switch (result?.state) {
+    if (result === undefined) return "";
+    switch (result.state) {
       case "done":
         if (!verifiedUpdate(result))
           return result.to && result.to === result.from
@@ -210,7 +214,7 @@ function HostUpgradeOverlay(props: { layout: Layout }) {
         return uiText("updateLostBody");
       case "broken":
         return `${uiText("updateBrokenBody", { to: to(), from: from() })} ${uiText("updateBrokenNext")}`;
-      default:
+      case "running":
         return "";
     }
   };

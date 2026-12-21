@@ -3,7 +3,7 @@
  * board, and how it hands work to another agent.
  *
  * Ported in spirit from eta's `conversationTools` (`apps/eta/src/tasks/tools.ts`, 0xfe-project/eta,
- * MIT; see VENDORED.md), which this host did not have: a task was made from the page, or from a
+ * MIT; see `scripts/vendor/`), which this host did not have: a task was made from the page, or from a
  * draft an executor proposed. Yuki's own is what the chatting bot needs to dispatch work the way
  * the user asks for it (Multica's chat flow): look first (`list_agents`, `list_tasks`, `get_task`),
  * then propose (`draft_task`), then follow up (`comment_task`).

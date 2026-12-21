@@ -10,6 +10,7 @@ import type {
 } from "@eta/client-contracts";
 import type { Row, Store } from "../store";
 import { newId } from "../store";
+import { jsonRecord, jsonStrings } from "../json-columns";
 
 const RESERVED = new Set([
   "yuki",
@@ -91,24 +92,6 @@ interface SqlRow {
   about: string | null;
   created_at: number;
   updated_at: number;
-}
-
-function jsonRecord(text: string): Record<string, string> {
-  const parsed: unknown = JSON.parse(text);
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
-    return {};
-  const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(parsed)) {
-    if (typeof value === "string") out[key] = value;
-  }
-  return out;
-}
-
-function jsonStrings(text: string): string[] {
-  const parsed: unknown = JSON.parse(text);
-  return Array.isArray(parsed)
-    ? parsed.filter((item): item is string => typeof item === "string")
-    : [];
 }
 
 function parseAuth(text: string | null): OAuthTokens | null {

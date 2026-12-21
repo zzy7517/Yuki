@@ -1,6 +1,5 @@
 /*
- * Ported from eta (`apps/eta/src/tasks/archived.ts`), 0xfe-project/eta at the commit in
- * VENDORED.md, under the MIT license. Changed: nothing but this notice and the type the board's
+ * Ported from eta (`apps/eta/src/tasks/archived.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`, under the MIT license. Changed: nothing but this notice and the type the board's
  * `find` gives (`TaskRecord`, which has what this reads).
  */
 /**

@@ -7,7 +7,7 @@
  * program's on an SSH host — so neither machine's credentials are ever used for the other, and a
  * reading of one machine is never served for another (the cache is keyed by both).
  *
- * Reading is bounded five ways:
+ * Reading is bounded six ways:
  *
  * - A reading stands `SUBSCRIPTION_STANDS_MS`; an unforced refresh inside it answers from the cache
  *   without asking anything.
@@ -20,10 +20,11 @@
  * - A failed ask keeps the pools of the last one, and says why it did not move (`SubscriptionReading`
  *   in the contract): a bar does not empty for a transient failure, and `sampledAt` says how old it
  *   is. A source that has nothing to read (`unavailable`) keeps nothing.
- * - Magpie's saved cards, asked the same way: a reading of them that fails is not kept. What was
- *   read before stands where it is, and the next refresh asks again. When the machine says the cards
- *   are there and could not be read, that is said (`magpieUnread`); a machine that cannot be asked
- *   at all says nothing, for it was not asked.
+ * - Magpie's saved cards, asked the same way within `MAGPIE_CARDS_MS` — a sidebar's refresh waits
+ *   seconds, not the half-minute a full source reading is given — and a reading of them that fails
+ *   is not kept. What was read before stands where it is, and the next refresh asks again. When the
+ *   machine says the cards are there and could not be read, that is said (`magpieUnread`); a machine
+ *   that cannot be asked at all says nothing, for it was not asked.
  */
 import {
   isSubscriptionSource,
@@ -45,6 +46,8 @@ import { subscriptionReadingOf } from "./reading";
 export const READ_TIMEOUT_MS = 30_000;
 /** The most grace past it: the ask is over whatever the reader is still doing. */
 const TIMEOUT_GRACE_MS = 2_000;
+/** What a read of Magpie's saved cards is given: a sidebar's refresh, not a full source reading. */
+const MAGPIE_CARDS_MS = 3_000;
 
 /** A failure a route names, so the reading says why without carrying any runtime's text. */
 export class SourceFailure extends Error {
@@ -182,7 +185,7 @@ export class SubscriptionUsage {
     const enabled = magpie.enabled(id);
     const pending =
       this.#loading.get(id) ??
-      within(magpie.read(id, enabled), 3000).then(
+      within(magpie.read(id, enabled), MAGPIE_CARDS_MS).then(
         (answer) => ({ answer }),
         // The machine could not be asked (not connected, or it did not answer in time): that is
         // not its saying the cards could not be read.

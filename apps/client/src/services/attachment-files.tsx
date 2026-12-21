@@ -1,5 +1,6 @@
 import type { AttachmentView } from "@eta/client-contracts";
 import type { useHost } from "./host";
+import { authedGet } from "./authed-fetch";
 import { attachmentPicturePath } from "@eta/client-contracts";
 import { Clipboard, context, signal } from "nsh";
 import { startProgress } from "../components/progress-notification";
@@ -76,12 +77,7 @@ export function createAttachmentFiles(host: ReturnType<typeof useHost>) {
     });
     try {
       const path = attachmentPicturePath(file.id);
-      const response = await fetch(new URL(path, address.origin), {
-        credentials: "same-origin",
-        redirect: "error",
-        headers: address.token
-          ? { Authorization: `Bearer ${address.token}` }
-          : undefined,
+      const response = await authedGet(address, path, {
         signal: controller.signal,
       });
       if (!response.ok) throw new Error(`${file.name}: ${response.status}`);

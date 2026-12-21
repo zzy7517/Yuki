@@ -206,9 +206,7 @@ export interface Methods {
   readonly "runtime.admin": Method<
     {
       readonly runtimeId: string;
-      readonly request:
-        | import("@eta/client-contracts").RuntimeAdminRequest
-        | { action: "account" };
+      readonly request: import("@eta/client-contracts").RuntimeAdminRequest;
     },
     import("@eta/client-contracts").RuntimeAdminResult,
     typeof ErrorCode.unknown_runtime

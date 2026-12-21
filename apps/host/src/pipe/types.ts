@@ -2,7 +2,7 @@
  * What a handler is given besides the call, and what it may answer: the pipe's whole vocabulary.
  * It knows no feature (no session, no task); each module that registers an action brings its own.
  *
- * The same contracts eta's `@eta/plugin-sdk` had (0xfe-project/eta, MIT; see VENDORED.md).
+ * The same contracts eta's `@eta/plugin-sdk` had (0xfe-project/eta, MIT; see `scripts/vendor/`).
  */
 import type {
   CallFrame,

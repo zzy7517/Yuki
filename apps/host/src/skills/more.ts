@@ -25,7 +25,7 @@ import { Refusal } from "../wire";
 import type { NewSkill, SkillRow } from "./catalog";
 import { identityOf } from "./frontmatter";
 import { skillFile, withHome } from "./files";
-import { MARKER } from "./place";
+import { MARKER, said } from "./place";
 import type { Library } from "./index";
 
 /** How deep inside what was pointed at skills are looked for. */
@@ -42,10 +42,6 @@ const FILE_MAX = 256 * 1024;
 
 /** How many repositories are asked at once when every one is looked at. */
 const AT_ONCE = 3;
-
-/** The system's words for a failure. */
-const said = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
 
 const NO_SKILL =
   "has no SKILL.md, and no folder in it, to a depth of three, has one";

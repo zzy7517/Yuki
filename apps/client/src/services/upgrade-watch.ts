@@ -4,6 +4,7 @@ import {
   type UpgradeStatusView,
 } from "@eta/client-contracts";
 import type { HostAddress } from "./host";
+import { authedGet } from "./authed-fetch";
 import { hostStorageKey } from "./host-storage-key";
 import { signal, Storage, untracked } from "nsh";
 
@@ -63,14 +64,9 @@ async function readUpgradeStatus(
   signal: AbortSignal,
 ): Promise<{ status: UpgradeStatusView | null } | "unavailable" | "unknown"> {
   try {
-    const response = await fetch(new URL("/upgrade/status", address.origin), {
-      cache: "no-store",
-      credentials: "same-origin",
-      headers: address.token
-        ? { Authorization: `Bearer ${address.token}` }
-        : undefined,
-      redirect: "error",
+    const response = await authedGet(address, "/upgrade/status", {
       signal,
+      cache: "no-store",
     });
     if (response.status === 204) return { status: null };
     if (!response.ok) return response.status >= 500 ? "unavailable" : "unknown";

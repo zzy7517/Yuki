@@ -633,7 +633,7 @@ function createPlanEditing(owner: (parent: string) => string | undefined) {
                   label={uiText("taskThatWaits")}
                   value={
                     target().tasks.find((task) => task.id === dependent())
-                      ?.title ?? "Select task"
+                      ?.title ?? uiText("selectTask")
                   }
                 >
                   <Each of={target().tasks} key={(task) => task.id}>
@@ -654,7 +654,7 @@ function createPlanEditing(owner: (parent: string) => string | undefined) {
                   label={uiText("prerequisite")}
                   value={
                     target().tasks.find((task) => task.id === prerequisite())
-                      ?.title ?? "Select prerequisite"
+                      ?.title ?? uiText("selectPrerequisite")
                   }
                 >
                   <Each

@@ -1,7 +1,6 @@
 /*
  * The task board on the wire. Ported from eta's tasks plugin (`apps/eta/src/tasks/plugin.ts`) and
- * its `workspaceChooser` (`apps/eta/src/tasks/workspace.ts`), 0xfe-project/eta at the commit in
- * VENDORED.md, under the MIT license.
+ * its `workspaceChooser` (`apps/eta/src/tasks/workspace.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`, under the MIT license.
  *
  * `tasks` is eager, the whole board as one list; every task is a target of its own (`tasks.<id>`)
  * with its detail and its activity, made when the task is and taken away when it is deleted. What

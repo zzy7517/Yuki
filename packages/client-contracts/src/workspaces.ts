@@ -14,7 +14,7 @@
  * is the host's to say (`verdict`), by one function that both the page's preview and the run itself
  * go through, so what a page says is about to happen cannot disagree with what happened.
  *
- * The model is orca's (`stablyai/orca`, MIT, at the commit in `VENDORED.md`): manual removal from a
+ * The model is orca's (`stablyai/orca`, MIT, at the commit in ``scripts/vendor/``): manual removal from a
  * table that says why each one is kept, automatic rules that are off until asked for, a report per
  * run, and never discarding uncommitted work or the ignored files a checkout has no copy of.
  */

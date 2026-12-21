@@ -28,6 +28,7 @@ import {
   FrameType,
   KEEPALIVE_MS,
   parseJson,
+  PROTOCOL,
   SENTINEL_MS,
   SentinelReader,
   TIMEOUT_MS,
@@ -336,7 +337,7 @@ export class RemoteProgram {
       throw error;
     }
     if (
-      hello.protocol !== 1 ||
+      hello.protocol !== PROTOCOL ||
       typeof hello.sha256 !== "string" ||
       !/^[0-9a-f]{64}$/.test(hello.sha256)
     ) {

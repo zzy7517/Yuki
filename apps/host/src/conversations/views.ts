@@ -2,7 +2,7 @@
  * Conversations as the wire shows them: a row of the list, the conversation's own facts, its
  * members, and its timeline. Each is a read of the database at the moment it is asked for.
  *
- * Ported from eta (`apps/eta/src/conversations/views.ts`, MIT; see VENDORED.md).
+ * Ported from eta (`apps/eta/src/conversations/views.ts`, MIT; see `scripts/vendor/`).
  */
 import type {
   ChatAbilities,

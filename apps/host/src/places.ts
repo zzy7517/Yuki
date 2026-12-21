@@ -1,6 +1,6 @@
 /*
  * Places: the machine's directories, answered on the machine. What a path is (`~`, a drive, what
- * is hidden, how it is shortened) is `@eta/places`'s, lifted from eta (MIT; see VENDORED.md); what
+ * is hidden, how it is shortened) is `@eta/places`'s, lifted from eta (MIT; see `scripts/vendor/`); what
  * is the host's is added here: which directories are projects, and which were used lately.
  *
  * This host has one machine of its own, so every op is answered by it: what a daemon would answer
@@ -30,7 +30,7 @@ import type {
   RecentPlace,
   ReposResult,
 } from "@eta/client-contracts";
-import { isCloneable } from "@eta/client-contracts";
+import { isCloneable, repoName } from "@eta/client-contracts";
 import { PathRules, PlaceError, Places as MachinePlaces } from "@eta/places";
 import type { Wire } from "./pipe/wire-service";
 import type { ProjectRecord, Projects } from "./projects";
@@ -548,14 +548,4 @@ export class Places {
     for (const [id, view] of this.#clones)
       if (view.status === "running") this.#cancelClone(id);
   }
-}
-
-/** A repository's own name, as the directory a clone of it goes into. */
-function repoName(url: string): string {
-  const tail =
-    url
-      .replace(/[\\/]+$/, "")
-      .split(/[/:]/)
-      .at(-1) ?? "repo";
-  return tail.replace(/\.git$/i, "") || "repo";
 }

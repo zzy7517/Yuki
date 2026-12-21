@@ -5,7 +5,7 @@
  * (`worktree.ts`), whose one rule of a finished task's worktree (`removeWorktree` there) is these
  * with nothing asked for.
  *
- * The model is orca's workspace cleanup (stablyai/orca, MIT, at the commit in VENDORED.md;
+ * The model is orca's workspace cleanup (stablyai/orca, MIT, at the commit in `scripts/vendor/ETA_COMMIT`;
  * `src/shared/workspace-cleanup/`, and `worktree-at-risk-local-files.ts` and
  * `worktree-branch-removal.ts` under `src/main/git/worktrees/removal/` there): a worktree is
  * asked what it holds before anything is done to it (`WorktreeFacts`), and what would be lost

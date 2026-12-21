@@ -63,6 +63,31 @@ export const connectionMessages = {
     " · 上次在线 {{toLocaleTimeString}}",
   ],
   loadingEta: ["Loading Yuki", "正在加载 Yuki"],
+  localHostCheckFailed: [
+    "Couldn't check the installed Eta host.",
+    "无法检查已安装的 Eta 主机。",
+  ],
+  localHostCouldNotStart: ["The host couldn't start.", "主机无法启动。"],
+  localHostExitedEarly: [
+    "The host exited before it was ready.",
+    "主机在就绪前就退出了。",
+  ],
+  localHostFlatpak: [
+    "Install eta-host on your system and connect to it instead of starting a host inside Flatpak.",
+    "请在系统上安装 eta-host 并连接它，不要在 Flatpak 里启动主机。",
+  ],
+  localHostInstallFirst: [
+    "Install the Eta host for this computer, then retry.",
+    "请先在这台电脑上安装 Eta 主机，然后重试。",
+  ],
+  localHostStartTimeout: [
+    "The host didn't start in time.",
+    "主机未在时限内启动。",
+  ],
+  localHostTokenFile: [
+    "Enter the local host's token under Change connection.",
+    "请在「更改连接」里填写本机主机的令牌。",
+  ],
   onlyTheFirstTimeAfterThis: [
     "Only the first time. After this the host updates on its own from Settings",
     "仅首次需要下载。之后可在设置中更新主机",

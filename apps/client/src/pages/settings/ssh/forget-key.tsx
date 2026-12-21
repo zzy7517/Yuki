@@ -1,4 +1,5 @@
 import type { SshHostView } from "@eta/client-contracts";
+import { DEFAULT_PORT } from "../../../services/ssh-hosts";
 import { CodeBlock } from "../../../ui/code-block";
 import { uiText } from "../../../i18n";
 
@@ -12,7 +13,9 @@ export function forgetKeyCommand(
   host: Pick<SshHostView, "host" | "port">,
 ): string {
   const target =
-    host.port && host.port !== 22 ? `[${host.host}]:${host.port}` : host.host;
+    host.port && host.port !== DEFAULT_PORT
+      ? `[${host.host}]:${host.port}`
+      : host.host;
   const word = /[\s'[\]]/.test(target)
     ? `'${target.replaceAll("'", `'\\''`)}'`
     : target;

@@ -172,8 +172,6 @@ export function outcomeText(status: UpgradeStatusView): string {
       return uiText("updateBrokenStatus");
     case "running":
       return uiText("updateRunningNow");
-    default:
-      return "";
   }
 }
 

@@ -2,7 +2,7 @@
  * What a woken agent is told.
  *
  * Ported from eta (`apps/eta/src/conversations/briefing.ts`, 0xfe-project/eta, MIT; see
- * VENDORED.md). Changed: the files a row carries — eta said how many a row had, and here
+ * `scripts/vendor/`). Changed: the files a row carries — eta said how many a row had, and here
  * `filesOf` says of each one where it is, or that it could not be handed over (`Attachments.tell`)
  * — and that a row saying the context was cleared is the boundary of the agents it cleared only
  * (`clearsContext`): in a project's chat the same row is in every agent's timeline.

@@ -6,7 +6,7 @@ import kimi from "../../assets/agent-icons/kimi.png";
 import vibe from "../../assets/agent-icons/mistral-vibe.png";
 import qwen from "../../assets/agent-icons/qwen-code.png";
 
-// Orca's desktop AgentIcon assets and SVGs. See VENDORED.md for the source and licences.
+// Orca's desktop AgentIcon assets and SVGs. See `scripts/vendor/` (ORCA_COMMIT, orca-LICENSE) for the source and licences.
 const LOGOS: Readonly<Record<string, string | ImageAsset>> = {
   amp,
   antigravity,

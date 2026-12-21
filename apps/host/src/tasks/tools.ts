@@ -3,7 +3,7 @@
  * works on a task says how it is going and that it is done.
  *
  * Ported from eta (`apps/eta/src/tasks/tools.ts`, the executor's `runTools` and the reading they
- * share, under the MIT license; see VENDORED.md) and from the serving of them
+ * share, under the MIT license; see `scripts/vendor/`) and from the serving of them
  * (`packages/eta-runtime-kit/src/host-tools.ts`). The words a model reads are eta's: the
  * descriptions carry the discipline, and the rules are the board's (`board.ts`), not these's.
  *

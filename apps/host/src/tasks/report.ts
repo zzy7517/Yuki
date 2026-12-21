@@ -1,4 +1,4 @@
-// Task result delivery, adapted from eta (MIT, see VENDORED.md).
+// Task result delivery, adapted from eta (MIT, see `scripts/vendor/`).
 import { messageOf } from "../store";
 import type { TaskRecord } from "./store";
 
@@ -14,7 +14,7 @@ export interface ReportDelivery {
   /** Only a free chat still receives a copy on `finish_task` and can opt into follow-up. */
   isFreeChat: (conversationId: string) => boolean;
   /** Whether a `task_result` for this task was already delivered to `conversationId`. */
-  alreadyDelivered?: (conversationId: string, taskId: string) => boolean;
+  alreadyDelivered: (conversationId: string, taskId: string) => boolean;
   post: (input: {
     conversationId: string;
     agentId: string;
@@ -37,7 +37,7 @@ export function deliverReport(
 ) {
   const conversationId = task.originConversationId;
   if (conversationId === null || !deps.isFreeChat(conversationId)) return;
-  if (deps.alreadyDelivered?.(conversationId, task.id)) return;
+  if (deps.alreadyDelivered(conversationId, task.id)) return;
   try {
     deps.post({
       conversationId,

@@ -105,6 +105,10 @@ export const MOST_PER_TURN = 5;
 /** A chain of answers asking again is cut here: the third link is refused. */
 export const DEEPEST = 2;
 
+/** The most of a request's text the host says back anywhere it is named. */
+export const clip = (text: string, max = 240): string =>
+  text.length <= max ? text : `${text.slice(0, max)}…`;
+
 export class AgentRequests {
   constructor(
     private readonly store: Store,

@@ -1,6 +1,5 @@
 /*
- * Ported from eta (`packages/eta-server/src/registry.ts`), 0xfe-project/eta at the commit in
- * VENDORED.md, under the MIT license. Changed: nothing but this notice and the import paths.
+ * Ported from eta (`packages/eta-server/src/registry.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`, under the MIT license. Changed: nothing but this notice and the import paths.
  */
 /**
  * The target registry: what can be asked, and what can be watched (SERVER-REFACTOR.md §3/§4).

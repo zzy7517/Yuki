@@ -1,6 +1,5 @@
 /*
- * Ported from eta (`apps/eta/src/tasks/workspace.ts`), 0xfe-project/eta at the commit in
- * VENDORED.md, under the MIT license. Changed: not one shell script over a machine's transport but
+ * Ported from eta (`apps/eta/src/tasks/workspace.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`, under the MIT license. Changed: not one shell script over a machine's transport but
  * git run in a child process here (`execFile`), since this host has the one machine the task's
  * project is on; the branch is `yuki/task-<number>`, where eta's is `eta/task-<number>`, or
  * the next of the task's names when another task of the repository has that one; and what a

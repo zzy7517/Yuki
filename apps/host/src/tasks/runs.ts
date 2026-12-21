@@ -1,5 +1,5 @@
 /*
- * Ported from eta (`apps/eta/src/tasks/runs.ts`), 0xfe-project/eta at the commit in VENDORED.md,
+ * Ported from eta (`apps/eta/src/tasks/runs.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`,
  * under the MIT license. Changed: the rows go through this host's `Store` (`store.ts`), not
  * bun:sqlite; there is no `sessionKey` (a session is a row of this host's, `sessions/index.ts`,
  * not a file kept under a key) and no `usageCounted` (no usage is counted by run).

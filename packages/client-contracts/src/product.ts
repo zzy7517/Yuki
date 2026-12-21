@@ -738,7 +738,7 @@ export type RuntimeAction =
   | "logout"
   | "providers";
 export interface RuntimeAdminRequest {
-  action: RuntimeAction | "poll" | "answer" | "cancel";
+  action: RuntimeAction | "account" | "poll" | "answer" | "cancel";
   line?: string;
   provider?: string;
   method?: "api_key" | "oauth";

@@ -10,6 +10,7 @@ import { appInfo, platform, signal } from "nsh";
 import { packagedHostBootstrap } from "../../../packaged-host-bootstrap";
 import { isFlatpak } from "../../services/flatpak";
 import { addressFrom } from "../../services/host";
+import { uiText } from "../../i18n";
 
 export const isDesktopPlatform = ["macos", "linux", "windows"].includes(
   platform.os,
@@ -60,10 +61,7 @@ function bootstrap(): DesktopHostCommand[] {
 
 async function prepare(): Promise<HostAddress> {
   if (isFlatpak) {
-    throw new LocalHostError(
-      "sandbox",
-      "Install eta-host on your system and connect to it instead of starting a host inside Flatpak.",
-    );
+    throw new LocalHostError("sandbox", uiText("localHostFlatpak"));
   }
   for (const launch of bootstrap()) {
     // Only a launcher that was not found is skipped so the installed host is
@@ -90,8 +88,7 @@ async function prepare(): Promise<HostAddress> {
     if (!missing(error)) throw error;
   }
   if (result) {
-    if (result.code !== 0)
-      throw new Error("Couldn't check the installed Eta host.");
+    if (result.code !== 0) throw new Error(uiText("localHostCheckFailed"));
     const running = JSON.parse(result.stdout) as {
       address: string;
       token?: string;
@@ -99,9 +96,7 @@ async function prepare(): Promise<HostAddress> {
     } | null;
     if (running) {
       if (running.tokenFile && !running.token)
-        throw new Error(
-          "Enter the local host's token under Change connection.",
-        );
+        throw new Error(uiText("localHostTokenFile"));
       return { origin: addressFrom(running.address), token: running.token };
     }
     return spawnHost(
@@ -112,7 +107,7 @@ async function prepare(): Promise<HostAddress> {
       false,
     );
   }
-  throw new Error("Install the Eta host for this computer, then retry.");
+  throw new Error(uiText("localHostInstallFirst"));
 }
 
 interface HostLine {
@@ -142,7 +137,7 @@ function spawnHost(
       clearTimeout(timer);
       timer = setTimeout(() => {
         owned.kill();
-        reject(new Error("The host didn't start in time."));
+        reject(new Error(uiText("localHostStartTimeout")));
       }, ms);
     }
     function ready(address: HostAddress) {
@@ -173,7 +168,7 @@ function spawnHost(
         reject(
           new LocalHostError(
             frame.failure,
-            frame.detail ?? "The host couldn't start.",
+            frame.detail ?? uiText("localHostCouldNotStart"),
           ),
         );
       } else if (frame?.address) {
@@ -192,7 +187,7 @@ function spawnHost(
       reject(
         new LocalHostError(
           bootstrap ? bootstrapExitKind(platform.os, result.code) : "start",
-          detail || "The host exited before it was ready.",
+          detail || uiText("localHostExitedEarly"),
         ),
       );
     });

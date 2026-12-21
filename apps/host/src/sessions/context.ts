@@ -13,7 +13,7 @@
  *
  * Ported from eta's session context (`packages/eta-server/src/session-context.ts`, the usage and
  * turn-end cases of `packages/eta-runtime-oar/src/translate.ts`, and
- * `packages/eta-runtime-oar/src/claude-context.ts`; 0xfe-project/eta, MIT; see VENDORED.md): what
+ * `packages/eta-runtime-oar/src/claude-context.ts`; 0xfe-project/eta, MIT; see `scripts/vendor/`): what
  * is taken, what is refused, and the reasons. eta's journal is the session's row here.
  */
 import { contextReason, type ContextReading } from "@eta/client-contracts";
