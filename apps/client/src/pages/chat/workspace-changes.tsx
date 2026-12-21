@@ -195,6 +195,12 @@ function comparisonWord(
 
 type Section = ReturnType<WorkspaceState["sections"]>[number];
 
+export type ChangesGroupOpen = {
+  section: Section;
+  committed: boolean;
+  items: ListedChange[];
+};
+
 function Baseline(props: {
   section: Section;
   comparison: WorkspaceComparison;
@@ -287,6 +293,7 @@ function Group(props: {
   section: Section;
   committed: boolean;
   onOpenCenter?: ((change: ListedChange) => void) | undefined;
+  onOpenAllCenter?: ((group: ChangesGroupOpen) => void) | undefined;
 }) {
   const { state, section, committed } = props;
   const items = committed ? section.committed : section.working;
@@ -334,7 +341,9 @@ function Group(props: {
             tone="ghost"
             size={control.sm}
             onPress={() =>
-              void state.openChange(items[0]!, { items, index: 0 })
+              props.onOpenAllCenter
+                ? props.onOpenAllCenter({ section, committed, items })
+                : void state.openChange(items[0]!, { items, index: 0 })
             }
           />
         </If>
@@ -362,6 +371,7 @@ function Repository(props: {
   state: ChangesState;
   section: Section;
   onOpenCenter?: ((change: ListedChange) => void) | undefined;
+  onOpenAllCenter?: ((group: ChangesGroupOpen) => void) | undefined;
 }) {
   const { section, state } = props;
   const c = colors();
@@ -408,6 +418,7 @@ function Repository(props: {
           section={section}
           committed={false}
           onOpenCenter={props.onOpenCenter}
+          onOpenAllCenter={props.onOpenAllCenter}
         />
         <If when={info?.committed}>
           <Group
@@ -415,6 +426,7 @@ function Repository(props: {
             section={section}
             committed
             onOpenCenter={props.onOpenCenter}
+            onOpenAllCenter={props.onOpenAllCenter}
           />
         </If>
       </If>
@@ -425,6 +437,7 @@ function Repository(props: {
 export function ChangesPane(props: {
   state: ChangesState;
   onOpenCenter?: ((change: ListedChange) => void) | undefined;
+  onOpenAllCenter?: ((group: ChangesGroupOpen) => void) | undefined;
 }) {
   const state = props.state;
   return (
@@ -469,6 +482,7 @@ export function ChangesPane(props: {
                 state={state}
                 section={section()}
                 onOpenCenter={props.onOpenCenter}
+                onOpenAllCenter={props.onOpenAllCenter}
               />
             )}
           </Each>

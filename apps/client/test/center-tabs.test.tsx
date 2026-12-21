@@ -721,3 +721,97 @@ test("close during reopen ends the replacement without stealing the new selectio
   expect(app.shows("id:center-file-path")).toBe(true);
   expect(app.count("id:center-tab-bar >> role:tab")).toBe(2);
 });
+
+test("View all opens a central waterfall diff tab showing all modified files side-by-side without covering the right panel", async () => {
+  const app = await openAt(1440, "zh-CN");
+  await app.waitFor("id:workspace-panel >> label:查看全部");
+
+  // Clicking View all opens a central changes tab while keeping the right panel list intact.
+  await app.press("id:workspace-panel >> label:查看全部");
+  await app.waitFor("id:center-changes-view");
+  await app.waitFor("text:const user = await check(req.body.user);");
+  await app.waitFor('text:"test": "vitest run"');
+  expect(app.shows("id:workspace-panel >> label:src/login.ts")).toBe(true);
+  expect(app.shows("id:workspace-back")).toBe(false);
+  expect(app.shows("id:center-changes-nav")).toBe(true);
+
+  // Wide desktop defaults to side-by-side split view and toggles cleanly to unified.
+  await app.waitFor("id:center-changes-left-src/login.ts-1");
+  await app.waitFor("id:center-changes-right-src/login.ts-1");
+  await app.press("id:center-changes-header >> label:统一");
+  await app.waitFor("id:center-changes-line-src/login.ts-1");
+  expect(app.shows("id:center-changes-left-src/login.ts-1")).toBe(false);
+  await app.press("id:center-changes-header >> label:并排");
+  await app.waitFor("id:center-changes-left-src/login.ts-1");
+
+  // Collapsing one file hides only its diff while keeping the other file visible.
+  await app.press("id:center-changes-toggle-src/login.ts");
+  await app.waitUntil(
+    () => !app.shows("id:center-changes-left-src/login.ts-1"),
+  );
+  expect(app.shows('text:"test": "vitest run"')).toBe(true);
+
+  // Collapse all / expand all controls toggle the entire waterfall.
+  await app.press("id:center-changes-toggle-all");
+  await app.waitUntil(() => !app.shows('text:"test": "vitest run"'));
+  await app.press("id:center-changes-jump-apps/host/package.json");
+  await app.waitFor('text:"test": "vitest run"');
+  await app.press("id:center-changes-toggle-all");
+  await app.waitUntil(() => !app.shows('text:"test": "vitest run"'));
+  await app.press("id:center-changes-toggle-all");
+  await app.waitFor("id:center-changes-left-src/login.ts-1");
+
+  // Re-clicking View all deduplicates the central tab instead of opening a second one.
+  const tabsBefore = app.count("id:center-tab-bar >> role:tab");
+  await app.press("id:workspace-panel >> label:查看全部");
+  await app.waitFor("id:center-changes-left-src/login.ts-1");
+  expect(app.count("id:center-tab-bar >> role:tab")).toBe(tabsBefore);
+
+  // Opening a file from its card header jumps into a central file editor tab.
+  await app.press(
+    "id:center-changes-file-apps/host/package.json >> label:文件",
+  );
+  await app.waitFor("id:workspace-file");
+  expect(app.count("id:center-tab-bar >> role:tab")).toBe(tabsBefore + 1);
+
+  // Returning to the changes tab and pressing Command+W closes only that tab.
+  await app.press("id:center-tab-bar >> role:tab[未提交]");
+  await app.waitFor("id:center-changes-view");
+  await app.keyboard.press("cmd+w");
+  await app.waitUntil(() => !app.shows("id:center-changes-view"));
+  expect(app.count("id:center-tab-bar >> role:tab")).toBe(tabsBefore);
+});
+
+test("View all isolates per-file diff failures with retry, separates committed vs uncommitted tabs, and closes the phone workspace modal", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 900,
+    locale: "zh-CN",
+    platform: "web",
+    storage: { scenario: "changesCompare" },
+  });
+  await app.waitFor("id:workspace-panel >> label:查看全部 >> nth=0");
+
+  // Uncommitted View all: first file succeeds while second file fails once and recovers on Retry.
+  await app.press("id:workspace-panel >> label:查看全部 >> nth=0");
+  await app.waitFor("id:center-changes-view");
+  await app.waitFor("text:const user = await check(req.body.user);");
+  await app.waitFor("id:center-changes-list >> label:重试");
+  await app.press("id:center-changes-list >> label:重试");
+  await app.waitFor('text:"test": "vitest run"');
+
+  // Committed View all opens a second, independent central changes tab for the comparison branch.
+  await app.press("id:workspace-panel >> label:查看全部 >> nth=1");
+  await app.waitFor("text:export function handler(req) {");
+  expect(app.count("id:center-tab-bar >> role:tab")).toBe(3);
+
+  // On phone layout, clicking View all closes the workspace modal and shows unified diffs in the center.
+  const phone = await openAt(390, "zh-CN");
+  await phone.waitFor("id:center-tab-add");
+  await phone.press("label:工作区");
+  await phone.waitFor("id:workspace-panel >> label:查看全部");
+  await phone.press("id:workspace-panel >> label:查看全部");
+  await phone.waitFor("id:center-changes-view");
+  await phone.waitFor("id:center-changes-line-src/login.ts-1");
+  expect(phone.shows("id:workspace-panel")).toBe(false);
+});

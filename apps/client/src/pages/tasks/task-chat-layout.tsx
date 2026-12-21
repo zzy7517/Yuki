@@ -394,6 +394,10 @@ export function TaskChatLayout(props: {
               centerController.openFile(input);
               if (props.layout !== "desktop") workspaceChosen.set(false);
             },
+            openChanges: (input) => {
+              centerController.openChanges(input);
+              if (props.layout !== "desktop") workspaceChosen.set(false);
+            },
           }}
           close={() => workspaceChosen.set(false)}
         />

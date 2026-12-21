@@ -1,0 +1,1174 @@
+/**
+ * Multi-file waterfall Git diff review opened in a central tab when clicking "View all" on an
+ * Uncommitted or Committed changes group. Loads file diffs with bounded concurrency and flattens
+ * all file cards and diff lines into one virtualized list so large change sets stay responsive.
+ */
+import type {
+  WorkspaceChangeView,
+  WorkspaceDiffView,
+  WorkspaceStatusView,
+} from "@yuki/client-contracts";
+import {
+  cleanup,
+  computed,
+  effect,
+  List,
+  type ListRef,
+  Scroll,
+  signal,
+  untracked,
+  View,
+} from "nsh";
+import { onWindows } from "../../app/platform";
+import {
+  Button,
+  colors,
+  focusRing,
+  grow,
+  Icon,
+  Label,
+  row,
+} from "../../components";
+import { EmptyState } from "../../components/empty-state";
+import { wheelScroll } from "../../components/scroll-follow";
+import {
+  border,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../components/tokens";
+import { uiText } from "../../i18n";
+import { useHost } from "../../services/host";
+import { Segmented } from "../../ui/tabs";
+import { hint } from "../../ui/tooltip";
+import type {
+  CenterChangesTab,
+  CenterTabsController,
+} from "./center-tabs-state";
+import {
+  diffDrawingOf,
+  DiffLine,
+  type DiffPair,
+  splitAt,
+} from "./workspace-diff";
+import { FailureLine, failedWords, readingWords } from "./workspace-failure";
+import { openedFailure, workspaceProblem } from "./workspace-policy";
+import { baseName, countsOf } from "./workspace-tree";
+
+const MAX_CONCURRENT_DIFFS = 4;
+const estimated = space[20];
+
+const marks = {
+  modified: "M",
+  added: "A",
+  renamed: "R",
+  deleted: "D",
+  untracked: "?",
+  conflicted: "U",
+} as const;
+
+function fileKeyOf(item: Pick<WorkspaceChangeView, "path" | "from">): string {
+  return JSON.stringify([item.path, item.from]);
+}
+
+type WaterfallRow =
+  | {
+      key: string;
+      kind: "file-header";
+      fileKey: string;
+      item: WorkspaceChangeView;
+      collapsed: boolean;
+    }
+  | {
+      key: string;
+      kind: "file-loading";
+      fileKey: string;
+    }
+  | {
+      key: string;
+      kind: "file-error";
+      fileKey: string;
+      item: WorkspaceChangeView;
+      error: unknown;
+    }
+  | {
+      key: string;
+      kind: "file-notice";
+      fileKey: string;
+      text: string;
+    }
+  | {
+      key: string;
+      kind: "diff-heading";
+      fileKey: string;
+      heading: string;
+    }
+  | {
+      key: string;
+      kind: "diff-fold";
+      fileKey: string;
+      foldKey: string;
+      hidden: number;
+    }
+  | {
+      key: string;
+      kind: "diff-pair";
+      fileKey: string;
+      item: WorkspaceChangeView;
+      pair: DiffPair;
+      deleted: boolean;
+      binary: boolean;
+      split: boolean;
+    }
+  | {
+      key: string;
+      kind: "file-spacer";
+      fileKey: string;
+    }
+  | {
+      key: string;
+      kind: "truncated";
+    };
+
+export function CenterChangesTabView(props: {
+  tab: CenterChangesTab;
+  controller: CenterTabsController;
+  active: () => boolean;
+}) {
+  const host = useHost();
+  const c = colors();
+  const status = signal<WorkspaceStatusView | undefined>(undefined);
+  const statusFailure = signal<unknown>(undefined);
+  const readingStatus = signal(false);
+  const items = signal<WorkspaceChangeView[]>([]);
+  const truncated = signal(false);
+  const snapshot = signal<string | undefined>(props.tab.committed);
+  const baseline = signal<string | undefined>(props.tab.baseline);
+  const diffs = signal<Map<string, WorkspaceDiffView>>(new Map());
+  const diffErrors = signal<Map<string, unknown>>(new Map());
+  const loadingDiffs = signal<Set<string>>(new Set());
+  const collapsed = signal<Set<string>>(new Set());
+  const folded = signal(false);
+  const expandedFolds = signal<Set<string>>(new Set());
+  const width = signal(0);
+  const preferSplit = signal(true);
+  const activeFileKey = signal<string | undefined>(undefined);
+
+  let listNode: ListRef | undefined;
+  const glide = wheelScroll((offset, animated) =>
+    listNode?.scrollToOffset({ offset, animated }),
+  );
+
+  let alive = true;
+  let generation = 0;
+  let activeWorkers = 0;
+  const inFlight = new Set<string>();
+  const pendingQueue: WorkspaceChangeView[] = [];
+
+  cleanup(() => {
+    alive = false;
+    ++generation;
+    inFlight.clear();
+    pendingQueue.length = 0;
+  });
+
+  const isCommitted = () => Boolean(props.tab.committed);
+  const wide = () => width() >= splitAt;
+  const split = () => wide() && preferSplit();
+  const resolvedRoot = () => status()?.path ?? props.tab.rootPath;
+
+  function pump(gen: number, committedSnapshot: string | undefined) {
+    while (
+      activeWorkers < MAX_CONCURRENT_DIFFS &&
+      pendingQueue.length > 0 &&
+      gen === generation &&
+      alive
+    ) {
+      const item = pendingQueue.shift()!;
+      const key = fileKeyOf(item);
+      activeWorkers++;
+      void host
+        .call("taskWorkspace", "diff", {
+          ...props.tab.target,
+          path: item.path,
+          ...(committedSnapshot ? { committed: committedSnapshot } : {}),
+          ...(item.from ? { from: item.from } : {}),
+        })
+        .then((view) => {
+          if (gen !== generation || !alive) return;
+          diffs.update((map) => new Map(map).set(key, view));
+          diffErrors.update((map) => {
+            if (!map.has(key)) return map;
+            const next = new Map(map);
+            next.delete(key);
+            return next;
+          });
+        })
+        .catch((error) => {
+          if (gen !== generation || !alive) return;
+          diffErrors.update((map) => new Map(map).set(key, error));
+        })
+        .finally(() => {
+          if (gen !== generation) return;
+          inFlight.delete(key);
+          loadingDiffs.update((set) => {
+            if (!set.has(key)) return set;
+            const next = new Set(set);
+            next.delete(key);
+            return next;
+          });
+          activeWorkers--;
+          pump(gen, committedSnapshot);
+        });
+    }
+  }
+
+  function enqueueDiff(
+    item: WorkspaceChangeView,
+    gen: number,
+    committedSnapshot: string | undefined,
+  ) {
+    if (gen !== generation || !alive) return;
+    const key = fileKeyOf(item);
+    if (diffs().has(key) || inFlight.has(key)) return;
+    inFlight.add(key);
+    loadingDiffs.update((set) => new Set(set).add(key));
+    diffErrors.update((map) => {
+      if (!map.has(key)) return map;
+      const next = new Map(map);
+      next.delete(key);
+      return next;
+    });
+    pendingQueue.push(item);
+    pump(gen, committedSnapshot);
+  }
+
+  async function loadAll() {
+    const gen = ++generation;
+    inFlight.clear();
+    pendingQueue.length = 0;
+    activeWorkers = 0;
+    readingStatus.set(true);
+    statusFailure.set(undefined);
+    try {
+      const answer = await host.call(
+        "taskWorkspace",
+        "status",
+        props.tab.target,
+      );
+      if (gen !== generation || !alive) return;
+      if (!Array.isArray(answer?.changes))
+        throw new Error(uiText("workspaceFailed"));
+      status.set(answer);
+      if (answer.path)
+        props.controller.rememberRootPath(props.tab.target, answer.path);
+      const committedInfo = answer.comparison?.committed;
+      const nextItems = isCommitted()
+        ? (committedInfo?.changes ?? [])
+        : answer.changes;
+      const nextTruncated = isCommitted()
+        ? Boolean(committedInfo?.truncated)
+        : answer.truncated;
+      const nextSnapshot = isCommitted()
+        ? (committedInfo?.snapshot ?? props.tab.committed)
+        : undefined;
+      const nextBaseline = isCommitted()
+        ? (answer.comparison?.target ?? props.tab.baseline)
+        : undefined;
+      items.set(nextItems);
+      truncated.set(nextTruncated);
+      snapshot.set(nextSnapshot);
+      baseline.set(nextBaseline);
+      diffs.set(new Map());
+      diffErrors.set(new Map());
+      loadingDiffs.set(new Set());
+      expandedFolds.set(new Set());
+      const closed = collapsed();
+      for (const item of nextItems) {
+        if (!closed.has(fileKeyOf(item))) enqueueDiff(item, gen, nextSnapshot);
+      }
+    } catch (error) {
+      if (gen !== generation || !alive) return;
+      statusFailure.set(error);
+    } finally {
+      if (gen === generation && alive) readingStatus.set(false);
+    }
+  }
+
+  let lastRefreshSeq = 0;
+  effect(() => {
+    const seq = props.tab.refreshSeq;
+    if (seq === lastRefreshSeq) return;
+    lastRefreshSeq = seq;
+    untracked(() => void loadAll());
+  });
+
+  props.controller.hooks.refreshFile.set(props.tab.id, () => {
+    void loadAll();
+  });
+  cleanup(() => {
+    props.controller.hooks.refreshFile.delete(props.tab.id);
+  });
+
+  const totals = computed(() => {
+    let plus = 0;
+    let minus = 0;
+    for (const item of items()) {
+      if (item.plus > 0) plus += item.plus;
+      if (item.minus > 0) minus += item.minus;
+    }
+    return { plus, minus };
+  });
+
+  const allCollapsed = computed(
+    () =>
+      items().length > 0 &&
+      items().every((item) => collapsed().has(fileKeyOf(item))),
+  );
+
+  const hasAnyFolds = computed(() => {
+    const isSplit = split();
+    for (const view of diffs().values()) {
+      if (diffDrawingOf(view, isSplit).folds.size > 0) return true;
+    }
+    return false;
+  });
+
+  function toggleFile(item: WorkspaceChangeView) {
+    const key = fileKeyOf(item);
+    const wasCollapsed = collapsed().has(key);
+    collapsed.update((set) => {
+      const next = new Set(set);
+      if (wasCollapsed) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+    if (wasCollapsed) enqueueDiff(item, generation, snapshot());
+  }
+
+  function toggleAllFiles() {
+    if (allCollapsed()) {
+      collapsed.set(new Set());
+      const currentSnapshot = snapshot();
+      for (const item of items())
+        enqueueDiff(item, generation, currentSnapshot);
+    } else {
+      collapsed.set(new Set(items().map(fileKeyOf)));
+    }
+  }
+
+  function retryFile(item: WorkspaceChangeView) {
+    enqueueDiff(item, generation, snapshot());
+  }
+
+  function openInFileTab(item: WorkspaceChangeView, line?: number) {
+    props.controller.openFile({
+      target: props.tab.target,
+      path: item.path,
+      rootPath: resolvedRoot(),
+      mode: "file",
+      ...(line !== undefined ? { line } : {}),
+    });
+  }
+
+  function openInDiffTab(item: WorkspaceChangeView) {
+    props.controller.openFile({
+      target: props.tab.target,
+      path: item.path,
+      rootPath: resolvedRoot(),
+      mode: "diff",
+      from: item.from,
+      committed: snapshot(),
+    });
+  }
+
+  const rows = computed((): WaterfallRow[] => {
+    const list: WaterfallRow[] = [];
+    const currentItems = items();
+    const currentDiffs = diffs();
+    const currentErrors = diffErrors();
+    const currentLoading = loadingDiffs();
+    const currentCollapsed = collapsed();
+    const isFolded = folded();
+    const currentExpandedFolds = expandedFolds();
+    const isSplit = split();
+    const committedGroup = isCommitted();
+
+    for (let fileIndex = 0; fileIndex < currentItems.length; fileIndex++) {
+      const item = currentItems[fileIndex]!;
+      const fileKey = fileKeyOf(item);
+      const isClosed = currentCollapsed.has(fileKey);
+      list.push({
+        key: `header:${fileKey}`,
+        kind: "file-header",
+        fileKey,
+        item,
+        collapsed: isClosed,
+      });
+
+      if (!isClosed) {
+        const view = currentDiffs.get(fileKey);
+        const error = currentErrors.get(fileKey);
+        if (error !== undefined) {
+          list.push({
+            key: `error:${fileKey}`,
+            kind: "file-error",
+            fileKey,
+            item,
+            error,
+          });
+        } else if (!view) {
+          if (currentLoading.has(fileKey) || readingStatus()) {
+            list.push({
+              key: `loading:${fileKey}`,
+              kind: "file-loading",
+              fileKey,
+            });
+          }
+        } else {
+          const isDeleted =
+            view.change === "deleted" || item.change === "deleted";
+          if (view.binary) {
+            list.push({
+              key: `notice:${fileKey}:binary`,
+              kind: "file-notice",
+              fileKey,
+              text: uiText("workspaceFileBinary"),
+            });
+          }
+          if (isDeleted) {
+            list.push({
+              key: `notice:${fileKey}:deleted`,
+              kind: "file-notice",
+              fileKey,
+              text: uiText("workspaceDeleted"),
+            });
+          }
+          if (view.truncated) {
+            list.push({
+              key: `notice:${fileKey}:truncated`,
+              kind: "file-notice",
+              fileKey,
+              text: uiText("workspaceDiffTooBig"),
+            });
+          }
+          if (!view.binary) {
+            const drawing = diffDrawingOf(view, isSplit);
+            if (
+              !drawing.count &&
+              !isDeleted &&
+              !view.truncated &&
+              drawing.rows.length === 0
+            ) {
+              list.push({
+                key: `notice:${fileKey}:empty`,
+                kind: "file-notice",
+                fileKey,
+                text: uiText(
+                  committedGroup ? "workspaceMetadata" : "workspaceNoChange",
+                ),
+              });
+            }
+            for (let i = 0; i < drawing.rows.length; ) {
+              const entry = drawing.rows[i]!;
+              const hidden = isFolded ? drawing.folds.get(i) : undefined;
+              const foldKey = `${fileKey}:fold-${entry.key}`;
+              if (hidden && !currentExpandedFolds.has(foldKey)) {
+                list.push({
+                  key: `fold:${foldKey}`,
+                  kind: "diff-fold",
+                  fileKey,
+                  foldKey,
+                  hidden,
+                });
+                i += hidden;
+                continue;
+              }
+              if (entry.heading !== undefined) {
+                list.push({
+                  key: `heading:${fileKey}:${entry.key}`,
+                  kind: "diff-heading",
+                  fileKey,
+                  heading: entry.heading,
+                });
+              } else if (entry.pair) {
+                list.push({
+                  key: `pair:${fileKey}:${entry.key}:${isSplit ? "s" : "u"}`,
+                  kind: "diff-pair",
+                  fileKey,
+                  item,
+                  pair: entry.pair,
+                  deleted: isDeleted,
+                  binary: view.binary,
+                  split: isSplit,
+                });
+              }
+              i++;
+            }
+          }
+        }
+      }
+
+      if (fileIndex < currentItems.length - 1) {
+        list.push({
+          key: `spacer:${fileKey}`,
+          kind: "file-spacer",
+          fileKey,
+        });
+      }
+    }
+
+    if (truncated()) {
+      list.push({
+        key: "truncated",
+        kind: "truncated",
+      });
+    }
+
+    return list;
+  });
+
+  function jumpToFile(item: WorkspaceChangeView) {
+    const key = fileKeyOf(item);
+    activeFileKey.set(key);
+    if (collapsed().has(key)) {
+      collapsed.update((set) => {
+        const next = new Set(set);
+        next.delete(key);
+        return next;
+      });
+      enqueueDiff(item, generation, snapshot());
+    }
+    const index = rows().findIndex(
+      (entry) => entry.kind === "file-header" && entry.fileKey === key,
+    );
+    if (index >= 0) {
+      listNode?.scrollToIndex({ index, viewPosition: 0, animated: false });
+    }
+  }
+
+  const headerTitle = () => {
+    const base = uiText(
+      isCommitted() ? "workspaceBranchChanges" : "workspaceWorking",
+    );
+    const parts = [
+      ...(props.tab.repoLabel ? [props.tab.repoLabel] : []),
+      base,
+      ...(isCommitted() && baseline() ? [baseline()!] : []),
+    ];
+    return parts.join(" · ");
+  };
+
+  const navLabel = (item: WorkspaceChangeView) => {
+    const short = baseName(item.path);
+    const dup = items().some(
+      (other) => other !== item && baseName(other.path) === short,
+    );
+    return dup ? item.path : short;
+  };
+
+  return (
+    <View
+      testID="center-changes-view"
+      onLayout={(event) => width.set(event.bounds.size.width)}
+      style={{ ...grow, minHeight: 0, backgroundColor: c().canvas }}
+    >
+      <View
+        testID="center-changes-header"
+        style={{
+          ...row,
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: space[8],
+          paddingHorizontal: space[12],
+          paddingVertical: space[8],
+          borderBottomWidth: border.hair,
+          borderColor: c().border,
+          flexShrink: 0,
+        }}
+      >
+        <Icon name="gitDiff" size={icon.md} tone="muted" />
+        <Label
+          variant="small"
+          weight={weight.strong}
+          lines={1}
+          style={{ flexShrink: 1, minWidth: 0 }}
+        >
+          {headerTitle()}
+        </Label>
+        <If when={status() !== undefined}>
+          <Label variant="caption" mono tone="muted" style={{ flexShrink: 0 }}>
+            {String(items().length) + (truncated() ? "+" : "")}
+          </Label>
+          <If when={totals().plus > 0}>
+            <Label
+              variant="caption"
+              mono
+              weight={weight.strong}
+              tone="green"
+              style={{ flexShrink: 0 }}
+            >
+              {`+${totals().plus}`}
+            </Label>
+          </If>
+          <If when={totals().minus > 0}>
+            <Label
+              variant="caption"
+              mono
+              weight={weight.strong}
+              tone="red"
+              style={{ flexShrink: 0 }}
+            >
+              {`−${totals().minus}`}
+            </Label>
+          </If>
+        </If>
+        <View style={{ flex: 1 }} />
+        <If when={items().length > 1}>
+          <Button
+            label={uiText(
+              allCollapsed()
+                ? "workspaceExpandAllFiles"
+                : "workspaceCollapseAllFiles",
+            )}
+            tooltip={uiText(
+              allCollapsed()
+                ? "workspaceExpandAllFiles"
+                : "workspaceCollapseAllFiles",
+            )}
+            icon={allCollapsed() ? "expandAll" : "collapseAll"}
+            iconOnly
+            tone="ghost"
+            size={control.md}
+            iconTestID="center-changes-toggle-all"
+            onPress={toggleAllFiles}
+          />
+        </If>
+        <If when={hasAnyFolds()}>
+          <Button
+            label={uiText(
+              folded() ? "workspaceShowContext" : "workspaceFoldContext",
+            )}
+            tooltip={uiText(
+              folded() ? "workspaceShowContext" : "workspaceFoldContext",
+            )}
+            icon={folded() ? "expandAll" : "collapseAll"}
+            tone="ghost"
+            size={control.sm}
+            onPress={() => folded.set(!folded())}
+          />
+        </If>
+        <If when={wide() && items().length > 0}>
+          <Segmented
+            options={[
+              { value: "unified", label: uiText("workspaceUnified") },
+              { value: "split", label: uiText("workspaceSplit") },
+            ]}
+            value={split() ? "split" : "unified"}
+            onChange={(value) => preferSplit.set(value === "split")}
+            height={control.md}
+            labelVariant="caption"
+            subtle
+            boldActive
+          />
+        </If>
+        <Button
+          label={uiText("workspaceRefresh")}
+          tooltip={uiText("workspaceRefresh")}
+          icon="refresh"
+          iconOnly
+          tone="ghost"
+          size={control.md}
+          iconSize={icon.md}
+          iconTestID="center-changes-refresh"
+          busy={readingStatus()}
+          onPress={() => void loadAll()}
+        />
+      </View>
+
+      <If when={items().length > 1}>
+        <View
+          testID="center-changes-nav"
+          style={{
+            borderBottomWidth: border.hair,
+            borderColor: c().border,
+            paddingHorizontal: space[8],
+            paddingVertical: space[4],
+            flexShrink: 0,
+            backgroundColor: c().surface,
+          }}
+        >
+          <Scroll
+            horizontal
+            scrollbar={false}
+            contentStyle={{
+              ...row,
+              alignItems: "center",
+              gap: space[4],
+            }}
+          >
+            <Each of={items()} key={(item) => fileKeyOf(item)}>
+              {(item) => {
+                const key = () => fileKeyOf(item());
+                const selected = () => activeFileKey() === key();
+                const counts = () => countsOf(item());
+                const mark = () => marks[item().change];
+                return (
+                  <View
+                    role="button"
+                    testID={`center-changes-jump-${item().path}`}
+                    accessibilityLabel={item().path}
+                    tooltip={hint(
+                      (item().from ? `${item().from} → ` : "") + item().path,
+                      c,
+                    )}
+                    onPress={() => jumpToFile(item())}
+                    hoverStyle={{ backgroundColor: c().selectedSoft }}
+                    focusVisibleStyle={focusRing(c(), "inset")}
+                    style={{
+                      ...row,
+                      alignItems: "center",
+                      gap: space[4],
+                      height: control.sm,
+                      paddingHorizontal: space[8],
+                      borderRadius: radius.sm,
+                      backgroundColor: selected()
+                        ? c().selected
+                        : "transparent",
+                      cursor: "pointer",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Label
+                      variant="caption"
+                      mono
+                      tone={
+                        mark() === "D"
+                          ? "red"
+                          : mark() === "A"
+                            ? "green"
+                            : "warning"
+                      }
+                    >
+                      {mark()}
+                    </Label>
+                    <Label
+                      variant="caption"
+                      mono
+                      weight={selected() ? weight.strong : weight.regular}
+                      lines={1}
+                    >
+                      {navLabel(item())}
+                    </Label>
+                    <If when={item().plus > 0}>
+                      <Label variant="caption" mono tone="green">
+                        {`+${counts().plus}`}
+                      </Label>
+                    </If>
+                    <If when={item().minus > 0}>
+                      <Label variant="caption" mono tone="red">
+                        {`−${counts().minus}`}
+                      </Label>
+                    </If>
+                  </View>
+                );
+              }}
+            </Each>
+          </Scroll>
+        </View>
+      </If>
+
+      <If when={status() !== undefined && statusFailure() !== undefined}>
+        <FailureLine
+          text={workspaceProblem(statusFailure())}
+          retry={() => void loadAll()}
+        />
+      </If>
+
+      <If when={status() === undefined}>
+        <EmptyState
+          size="page"
+          status={statusFailure() === undefined ? "loading" : "error"}
+          loading={readingWords()}
+          error={{
+            title: failedWords(),
+            retry: () => void loadAll(),
+            retrying: readingStatus(),
+            problem: statusFailure(),
+          }}
+          empty={{ title: failedWords() }}
+        />
+      </If>
+
+      <If when={status() !== undefined && items().length === 0}>
+        <EmptyState
+          size="page"
+          status="empty"
+          loading={null}
+          error={null}
+          empty={{
+            title: uiText("workspaceNoChanges"),
+            description: uiText("workspaceNoChangesHint"),
+          }}
+        />
+      </If>
+
+      <If when={status() !== undefined && items().length > 0}>
+        <List
+          each={rows()}
+          keyExtractor={(entry) => entry.key}
+          estimatedItemSize={estimated}
+          testID="center-changes-list"
+          ref={(node) => {
+            listNode = node;
+          }}
+          scrollEventThrottle={onWindows ? 16 : undefined}
+          onScroll={onWindows ? glide.onScroll : undefined}
+          style={{ ...grow, minHeight: 0 }}
+          contentStyle={{ paddingVertical: space[4] }}
+        >
+          {(entry) => {
+            const rowView = (
+              <>
+                <If when={entry().kind === "file-header"}>
+                  {() => {
+                    const header = () =>
+                      entry() as Extract<WaterfallRow, { kind: "file-header" }>;
+                    const item = () => header().item;
+                    const isClosed = () => collapsed().has(header().fileKey);
+                    const counts = () => countsOf(item());
+                    const mark = () => marks[item().change];
+                    const isDeleted = () => item().change === "deleted";
+                    const stage = () =>
+                      isCommitted()
+                        ? uiText("workspaceBranchChanges")
+                        : uiText(
+                            item().change === "untracked"
+                              ? "workspaceNew"
+                              : item().change === "conflicted"
+                                ? "workspaceConflict"
+                                : item().staged
+                                  ? item().unstaged
+                                    ? "workspaceBoth"
+                                    : "workspaceStaged"
+                                  : "workspaceUnstaged",
+                          );
+                    return (
+                      <View
+                        testID={`center-changes-file-${item().path}`}
+                        style={{
+                          ...row,
+                          alignItems: "center",
+                          gap: space[8],
+                          minHeight: space[32],
+                          paddingHorizontal: space[12],
+                          paddingVertical: space[4],
+                          backgroundColor: c().surface,
+                          borderTopWidth: border.hair,
+                          borderBottomWidth: border.hair,
+                          borderColor: c().border,
+                        }}
+                      >
+                        <View
+                          role="button"
+                          testID={`center-changes-toggle-${item().path}`}
+                          accessibilityLabel={item().path}
+                          accessibilityState={{ expanded: !isClosed() }}
+                          onPress={() => toggleFile(item())}
+                          hoverStyle={{ backgroundColor: c().selectedSoft }}
+                          focusVisibleStyle={focusRing(c(), "inset")}
+                          style={{
+                            ...row,
+                            alignItems: "center",
+                            flex: 1,
+                            minWidth: 0,
+                            gap: space[8],
+                            paddingVertical: space[2],
+                            borderRadius: radius.sm,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <Icon
+                            name={isClosed() ? "right" : "down"}
+                            size={icon.sm}
+                            tone="muted"
+                          />
+                          <Label
+                            mono
+                            variant="caption"
+                            weight={weight.strong}
+                            tone={
+                              mark() === "D"
+                                ? "red"
+                                : mark() === "A"
+                                  ? "green"
+                                  : "warning"
+                            }
+                          >
+                            {mark()}
+                          </Label>
+                          <Label
+                            variant="small"
+                            mono
+                            weight={weight.strong}
+                            lines={1}
+                            style={{ flex: 1, minWidth: 0 }}
+                          >
+                            {(item().from ? `${item().from} → ` : "") +
+                              item().path}
+                          </Label>
+                          <If when={item().staged}>
+                            <Label variant="caption" tone="muted">
+                              {stage()}
+                            </Label>
+                          </If>
+                        </View>
+                        <If when={item().plus > 0}>
+                          <Label
+                            variant="caption"
+                            mono
+                            weight={weight.strong}
+                            tone="green"
+                            style={{ flexShrink: 0 }}
+                          >
+                            {`+${counts().plus}`}
+                          </Label>
+                        </If>
+                        <If when={item().minus > 0}>
+                          <Label
+                            variant="caption"
+                            mono
+                            weight={weight.strong}
+                            tone="red"
+                            style={{ flexShrink: 0 }}
+                          >
+                            {`−${counts().minus}`}
+                          </Label>
+                        </If>
+                        <Button
+                          label={uiText("workspaceReview")}
+                          tone="ghost"
+                          size={control.sm}
+                          onPress={() => openInDiffTab(item())}
+                        />
+                        <If when={!isDeleted()}>
+                          <Button
+                            label={uiText("workspaceFilesTab")}
+                            icon="file"
+                            tone="ghost"
+                            size={control.sm}
+                            onPress={() => openInFileTab(item())}
+                          />
+                        </If>
+                      </View>
+                    );
+                  }}
+                </If>
+                <If when={entry().kind === "file-loading"}>
+                  <Label
+                    variant="caption"
+                    tone="muted"
+                    style={{
+                      paddingHorizontal: space[12],
+                      paddingVertical: space[8],
+                    }}
+                  >
+                    {uiText("workspaceLoading")}
+                  </Label>
+                </If>
+                <If when={entry().kind === "file-error"}>
+                  {() => {
+                    const failed = () =>
+                      entry() as Extract<WaterfallRow, { kind: "file-error" }>;
+                    return (
+                      <FailureLine
+                        text={openedFailure(failed().error)}
+                        retry={() => retryFile(failed().item)}
+                      />
+                    );
+                  }}
+                </If>
+                <If when={entry().kind === "file-notice"}>
+                  {() => {
+                    const notice = () =>
+                      entry() as Extract<WaterfallRow, { kind: "file-notice" }>;
+                    return (
+                      <Label
+                        variant="caption"
+                        tone="muted"
+                        style={{
+                          paddingHorizontal: space[12],
+                          paddingVertical: space[8],
+                        }}
+                      >
+                        {notice().text}
+                      </Label>
+                    );
+                  }}
+                </If>
+                <If when={entry().kind === "diff-heading"}>
+                  {() => {
+                    const heading = () =>
+                      entry() as Extract<
+                        WaterfallRow,
+                        { kind: "diff-heading" }
+                      >;
+                    return (
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          backgroundColor: c().surface,
+                          width: "100%",
+                        }}
+                      >
+                        <Label
+                          variant="caption"
+                          mono
+                          tone="muted"
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            paddingHorizontal: space[8],
+                            paddingVertical: space[2],
+                          }}
+                        >
+                          {heading().heading}
+                        </Label>
+                      </View>
+                    );
+                  }}
+                </If>
+                <If when={entry().kind === "diff-fold"}>
+                  {() => {
+                    const fold = () =>
+                      entry() as Extract<WaterfallRow, { kind: "diff-fold" }>;
+                    return (
+                      <Button
+                        label={uiText("workspaceExpandLines", {
+                          count: fold().hidden,
+                        })}
+                        icon="expandAll"
+                        size={control.md}
+                        tone="ghost"
+                        labelVariant="caption"
+                        onPress={() =>
+                          expandedFolds.update((set) =>
+                            new Set(set).add(fold().foldKey),
+                          )
+                        }
+                      />
+                    );
+                  }}
+                </If>
+                <If when={entry().kind === "diff-pair"}>
+                  {() => {
+                    const current = () =>
+                      entry() as Extract<WaterfallRow, { kind: "diff-pair" }>;
+                    const canEdit = () =>
+                      !current().deleted && !current().binary;
+                    const pair = () => current().pair;
+                    const openAt = (lineNumber: number) => {
+                      if (!canEdit()) return;
+                      openInFileTab(current().item, lineNumber);
+                    };
+                    return (
+                      <View
+                        style={{
+                          ...row,
+                          alignItems: "stretch",
+                          width: "100%",
+                        }}
+                      >
+                        <If
+                          when={current().split}
+                          else={
+                            <If when={pair().left}>
+                              {(left) => (
+                                <DiffLine
+                                  line={left()}
+                                  wrap
+                                  testID={`center-changes-line-${current().item.path}-${pair().index}`}
+                                  onEdit={
+                                    canEdit()
+                                      ? () => openAt(pair().target)
+                                      : undefined
+                                  }
+                                />
+                              )}
+                            </If>
+                          }
+                        >
+                          <View
+                            style={{
+                              flex: 1,
+                              minWidth: 0,
+                              borderRightWidth: border.hair,
+                              borderColor: c().border,
+                            }}
+                          >
+                            <If when={pair().left}>
+                              {(left) => (
+                                <DiffLine
+                                  line={left()}
+                                  side="old"
+                                  wrap
+                                  testID={`center-changes-left-${current().item.path}-${pair().index}`}
+                                  onEdit={
+                                    canEdit()
+                                      ? () => openAt(pair().target)
+                                      : undefined
+                                  }
+                                />
+                              )}
+                            </If>
+                          </View>
+                          <View style={{ flex: 1, minWidth: 0 }}>
+                            <If when={pair().right}>
+                              {(right) => (
+                                <DiffLine
+                                  line={right()}
+                                  side="new"
+                                  wrap
+                                  testID={`center-changes-right-${current().item.path}-${pair().index}`}
+                                  onEdit={
+                                    canEdit()
+                                      ? () =>
+                                          openAt(right().new ?? pair().target)
+                                      : undefined
+                                  }
+                                />
+                              )}
+                            </If>
+                          </View>
+                        </If>
+                      </View>
+                    );
+                  }}
+                </If>
+                <If when={entry().kind === "file-spacer"}>
+                  <View style={{ height: space[12] }} />
+                </If>
+                <If when={entry().kind === "truncated"}>
+                  <Label
+                    variant="caption"
+                    tone="muted"
+                    style={{ padding: space[12] }}
+                  >
+                    {uiText("workspaceMoreChanges")}
+                  </Label>
+                </If>
+              </>
+            );
+            return onWindows ? (
+              <View onWheel={glide.onWheel}>{rowView}</View>
+            ) : (
+              rowView
+            );
+          }}
+        </List>
+      </If>
+    </View>
+  );
+}
