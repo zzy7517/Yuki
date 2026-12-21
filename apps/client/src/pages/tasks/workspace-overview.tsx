@@ -1258,7 +1258,8 @@ function IsoWorkstationOverlay(props: {
           ...(reduceMotion()
             ? {}
             : {
-                transitionProperty: "background-color, border-color, box-shadow",
+                transitionProperty:
+                  "background-color, border-color, box-shadow",
                 transitionDuration: motion.hover,
                 transitionTimingFunction: curve(motion.open),
               }),
@@ -2383,6 +2384,7 @@ export function TaskWorkspaceOverview(props: {
   const facet = signal<QuickFacet>("all");
   const focusedId = signal("");
   const focusedSector = signal("");
+  const viewport = signal({ width: 0, height: 0 });
   const zoomDisplay = signal(100);
   const cameraMoved = signal(false);
   const dragging = signal(false);
@@ -2490,9 +2492,28 @@ export function TaskWorkspaceOverview(props: {
       .slice(0, 4),
   );
 
+  const overflowsViewport = computed(() => {
+    const { width, height } = viewport();
+    if (width <= 0 || height <= 0) return false;
+    return scene().width > width || scene().height > height;
+  });
+
+  const fitScale = computed(() => {
+    const { width, height } = viewport();
+    const sw = scene().width;
+    const sh = scene().height;
+    if (width <= 0 || height <= 0 || sw <= 0 || sh <= 0) return 1;
+    return Math.min(1, width / sw, height / sh);
+  });
+
+  effect(() => {
+    cameraMotion.scale.set(camScale * fitScale());
+  });
+
   function clampCamera(x: number, y: number, s: number) {
-    const maxX = Math.max(240, Math.round(scene().width * s * 0.65));
-    const maxY = Math.max(240, Math.round(scene().height * s * 0.65));
+    const visual = s * fitScale();
+    const maxX = Math.max(240, Math.round(scene().width * visual * 0.65));
+    const maxY = Math.max(240, Math.round(scene().height * visual * 0.65));
     return {
       x: Math.max(-maxX, Math.min(maxX, x)),
       y: Math.max(-maxY, Math.min(maxY, y)),
@@ -2517,12 +2538,14 @@ export function TaskWorkspaceOverview(props: {
   ) {
     const ns = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, targetScale));
     const clamped = clampCamera(targetX, targetY, ns);
+    const base = fitScale();
     const prevX = camX;
     const prevY = camY;
-    const prevScale = camScale;
+    const prevScale = camScale * base;
     camX = clamped.x;
     camY = clamped.y;
     camScale = ns;
+    const nextScale = camScale * base;
     syncCameraFlags();
 
     if (animate && !reduceMotion()) {
@@ -2530,7 +2553,7 @@ export function TaskWorkspaceOverview(props: {
         keyframes: {
           translateX: [prevX, camX],
           translateY: [prevY, camY],
-          scale: [prevScale, camScale],
+          scale: [prevScale, nextScale],
         },
         duration: CAMERA_GLIDE_MS,
         easing: motion.open,
@@ -2539,7 +2562,7 @@ export function TaskWorkspaceOverview(props: {
       cameraMotion.stop();
       cameraMotion.translateX.set(camX);
       cameraMotion.translateY.set(camY);
-      cameraMotion.scale.set(camScale);
+      cameraMotion.scale.set(nextScale);
     }
   }
 
@@ -2566,8 +2589,14 @@ export function TaskWorkspaceOverview(props: {
       scene().originX,
       scene().originY,
     );
-    const centerShiftX = (scene().width / 2 - pt.x) * camScale;
-    const centerShiftY = (scene().height / 2 - pt.y) * camScale;
+    const visual = camScale * fitScale();
+    const { width: vw, height: vh } = viewport();
+    const centerShiftX = overflowsViewport()
+      ? vw / 2 - pt.x * visual
+      : (scene().width / 2 - pt.x) * visual;
+    const centerShiftY = overflowsViewport()
+      ? vh / 2 - pt.y * visual
+      : (scene().height / 2 - pt.y) * visual;
     applyCamera(centerShiftX, centerShiftY, camScale, true);
   }
 
@@ -2884,6 +2913,16 @@ export function TaskWorkspaceOverview(props: {
           >
             <View
               {...panResponder.panHandlers}
+              onLayout={({ bounds }) => {
+                const { width, height } = bounds.size;
+                const prev = viewport();
+                if (
+                  Math.abs(prev.width - width) > 1 ||
+                  Math.abs(prev.height - height) > 1
+                ) {
+                  viewport.set({ width, height });
+                }
+              }}
               onWheel={(event) => {
                 if (event.modifiers.control || event.modifiers.platform) {
                   const factor = Math.exp(-event.delta.y * 0.0025);
@@ -2900,8 +2939,8 @@ export function TaskWorkspaceOverview(props: {
               style={{
                 ...grow,
                 overflow: "hidden",
-                alignItems: "center",
-                justifyContent: "center",
+                alignItems: overflowsViewport() ? "flex-start" : "center",
+                justifyContent: overflowsViewport() ? "flex-start" : "center",
                 cursor: dragging() ? "grabbing" : "grab",
               }}
             >
@@ -2911,7 +2950,7 @@ export function TaskWorkspaceOverview(props: {
                   position: "relative",
                   width: scene().width,
                   height: scene().height,
-                  transformOrigin: "center",
+                  transformOrigin: overflowsViewport() ? "top left" : "center",
                   transform: cameraMotion.transform,
                 }}
               >
@@ -2960,9 +2999,7 @@ export function TaskWorkspaceOverview(props: {
                       Math.round(coreScreen().x) -
                       Math.round(nexusBadgeWidth / 2),
                     top:
-                      Math.round(coreScreen().y) -
-                      nexusBadgeHeight -
-                      space[24],
+                      Math.round(coreScreen().y) - nexusBadgeHeight - space[24],
                     width: nexusBadgeWidth,
                     minHeight: nexusBadgeHeight,
                     paddingHorizontal: space[8],
