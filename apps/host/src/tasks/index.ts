@@ -640,6 +640,9 @@ export class Tasks {
             },
           }),
     });
+    this.#inbox = new TaskInbox(deps.store, deps.now, () =>
+      deps.wire.pushNow("inbox"),
+    );
     // The questions tasks ask their user (`questions.ts`): the table, the rules that keep one
     // waiting, and what a page reads.
     this.#questions = new TaskQuestions({
@@ -648,11 +651,11 @@ export class Tasks {
       runner: this.#runner,
       warn: deps.warn,
       ...(deps.now === undefined ? {} : { now: deps.now }),
-      onChange: () => deps.wire.pushNow("inbox"),
+      onChange: (taskId) => {
+        if (taskId !== undefined) this.#syncInbox(taskId);
+        deps.wire.pushNow("inbox");
+      },
     });
-    this.#inbox = new TaskInbox(deps.store, deps.now, () =>
-      deps.wire.pushNow("inbox"),
-    );
     deps.drafts.listen((event) => this.#inbox.draft(event));
     this.#archiver = new TaskArchiver({
       board: this.board,
@@ -939,10 +942,12 @@ export class Tasks {
       status: task.status,
       archived: task.archivedAt != null,
       conversationId: task.conversationId,
+      executorAgentId: executorOf(task),
       question: waiting,
       activities: this.board.activity(taskId).map((entry) => ({
         id: entry.id,
         kind: entry.kind,
+        runId: entry.runId,
         actor: entry.actor.kind,
         agentId: entry.actor.agentId,
         body: entry.body,

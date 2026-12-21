@@ -256,3 +256,22 @@ test("on a short window the section gives way: the chat list keeps its room, and
   expect(room(app, 584).chatList).toBeGreaterThanOrEqual(150);
   expect(room(app, 584).bottom).toBeLessThanOrEqual(584);
 });
+
+test("archiving a handled row keeps sidebar unread count and page count consistent while remaining rows still open", async () => {
+  const app = await window();
+  // Fold sidebar section to archive Row 1 from the inbox page (mirroring a handled task leaving the open inbox).
+  await app.press("label:Collapse");
+  expect(app.shows("label:1 waiting for you")).toBe(true);
+  await app.rightClick(firstRow);
+  await app.waitFor("label:Archive");
+  await app.press("label:Archive");
+  await app.waitUntil(() => where(app, firstRow) === "gone");
+  expect(app.shows("label:0 waiting for you")).toBe(true);
+  // Expand sidebar section again: Row 1 stays gone, unread badge stays 0, and Row 2 stays openable.
+  await app.press("label:Expand");
+  expect(where(app, firstRow)).toBe("gone");
+  expect(where(app, "label:#481 Row 2")).toBe("sidebar");
+  expect(app.shows("label:0 waiting for you")).toBe(true);
+  await app.press("label:#481 Row 2");
+  await app.waitFor("text:Tasks page");
+});
