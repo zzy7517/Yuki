@@ -29,9 +29,9 @@ const ticket: TextPlugin = {
     extensions: [{ name: "ticket", pattern: "#(\\d+)" }],
     renderCustom: {
       ticket: (node) => (
-        <Text accessibilityLabel={`Ticket ${node.attributes?.["1"] ?? ""}`}>
-          {node.text ?? ""}
-        </Text>
+        <View accessibilityLabel={`Ticket ${node.attributes?.["1"] ?? ""}`}>
+          <Text>{node.text ?? ""}</Text>
+        </View>
       ),
     },
   },

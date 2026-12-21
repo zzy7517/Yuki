@@ -767,6 +767,9 @@ export function sshFakeHost(variant: string): {
         jumpHost: "",
       } satisfies SshConfigHostResolved as T;
     if (target === "sshHosts" && action === "connect") {
+      // As on the wire, the first connection update follows the selection
+      // that triggered it, outside the host picker's press handler.
+      await Promise.resolve();
       // A host up already, or being brought up, is left as it is.
       const current = hosts.find((one) => one.id === input.hostId)?.connection
         ?.status;

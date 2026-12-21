@@ -90,7 +90,19 @@ export async function composerReadyToRestart(): Promise<boolean> {
   );
 }
 
-function createDraft(key: string, legacyKey: string) {
+// The outbox scan already reads this host's drafts. Let a selected chat
+// mount its editor in the same render, without a second trip to storage.
+// An absent key is empty. A listed but unread key still needs the normal load.
+let index:
+  | { prefix: string; entries: Map<string, Draft | undefined> }
+  | undefined;
+
+function cachedDraft(key: string) {
+  if (!index || !key.startsWith(index.prefix)) return undefined;
+  return index.entries.has(key) ? index.entries.get(key) : empty();
+}
+
+function createDraft(key: string, legacyKey: string, initial?: Draft) {
   const value = signal<Draft>(empty());
   const ready = signal(false);
   /** Messages the host took whose row has not come yet: they stay where they were shown. */
@@ -158,8 +170,15 @@ function createDraft(key: string, legacyKey: string) {
    * its document once, as it mounts.
    */
   let handed: Promise<void> | undefined;
-  const loaded = Storage.getItem(key)
+  if (initial) {
+    adopt({ ...initial, outgoing: initial.outgoing.map(unplaced) });
+    ready.set(true);
+  }
+  const loading = index;
+  const read = initial ? Promise.resolve(null) : Storage.getItem(key);
+  const loaded = read
     .then(async (raw) => {
+      if (initial) return;
       if (raw) {
         const saved = JSON.parse(raw) as Partial<Draft>;
         adopt({
@@ -172,6 +191,8 @@ function createDraft(key: string, legacyKey: string) {
             ? saved.outgoing.map(unplaced)
             : [],
         });
+        if (loading && loading === index && key.startsWith(loading.prefix))
+          loading.entries.set(key, value());
         return;
       }
       // The composer before the editor kept `{ text, prefix, attachments }`: read it once.
@@ -220,9 +241,14 @@ function createDraft(key: string, legacyKey: string) {
           next.pendingAgentId ||
           next.pendingModel ||
           next.outgoing.length
-        )
+        ) {
           await Storage.setItem(key, JSON.stringify(next));
-        else await Storage.removeItem(key);
+          if (index && key.startsWith(index.prefix))
+            index.entries.set(key, next);
+        } else {
+          await Storage.removeItem(key);
+          if (index && key.startsWith(index.prefix)) index.entries.delete(key);
+        }
         failedWrite = false;
       })
       .catch(() => {
@@ -372,18 +398,23 @@ function unplaced(message: Outgoing): Outgoing {
 
 const storagePrefix = "eta.composer.v2.";
 const legacyPrefix = "eta.composer.v1.";
-function getDraft(name: string) {
+function getDraft(name: string, opening = false) {
   const key = storagePrefix + name;
   let draft = opened.get(key);
   if (!draft) {
-    draft = createDraft(key, legacyPrefix + name);
+    // A handoff must still wait for takeFrom before mounting its document.
+    draft = createDraft(
+      key,
+      legacyPrefix + name,
+      opening ? cachedDraft(key) : undefined,
+    );
     opened.set(key, draft);
   }
   return draft;
 }
 
 export function openComposerDraft(origin: string, conversationId: string) {
-  const draft = getDraft(JSON.stringify([origin, conversationId]));
+  const draft = getDraft(JSON.stringify([origin, conversationId]), true);
   draft.retain();
   return draft;
 }
@@ -585,6 +616,25 @@ export function resumeComposerOutbox(host: Host) {
     const origin = connected();
     if (!origin) return;
     const scope = `${JSON.stringify([origin]).slice(0, -1)},`;
+    let current = true;
+    // Another window can change storage without going through edit(). Fall
+    // back to ordered reads if our snapshot no longer describes this host.
+    const invalidate = () => {
+      current = false;
+      index = undefined;
+    };
+    const off = Storage.on("change", ({ key }) => {
+      if (
+        !key ||
+        key.startsWith(storagePrefix + scope) ||
+        key.startsWith(legacyPrefix + scope)
+      )
+        invalidate();
+    });
+    cleanup(() => {
+      off();
+      invalidate();
+    });
     void Storage.keys()
       .then(async (keys) => {
         const names = new Set<string>();
@@ -592,6 +642,13 @@ export function resumeComposerOutbox(host: Host) {
           for (const prefix of [storagePrefix, legacyPrefix])
             if (key.startsWith(prefix + scope))
               names.add(key.slice(prefix.length));
+        if (current)
+          index = {
+            prefix: storagePrefix + scope,
+            entries: new Map(
+              [...names].map((name) => [storagePrefix + name, undefined]),
+            ),
+          };
         for (const name of names) {
           if (host.address()?.origin !== origin) continue;
           let id: unknown;

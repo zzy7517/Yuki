@@ -222,19 +222,20 @@ test("slash commands, IME composition guard, and multi-line drafts continue work
   await app.waitFor("label:/clear");
   await app.press("label:/clear");
   expect(app.value(input)).toContain("/clear");
-  await app.clear(input);
+  await app.keyboard.press("ctrl+end");
+  for (const _ of "/clear ") await app.keyboard.press("backspace");
 
   // IME composing Enter does not send; Shift+Enter adds a newline.
   await app.type(input, "第一行");
-  await app.compose(input, "zhongwen");
+  await app.compose(input, "中文");
   await app.keyboard.press("enter");
   expect(app.texts().join("\n")).not.toContain("conversations.send");
-  await app.compose(input, "");
+  expect(app.texts()).toContain("第一行中文");
   await app.keyboard.press("shift+enter");
   await app.type(input, "第二行");
   await app.keyboard.press("enter");
   await app.waitUntil(() =>
-    app.texts().join("\n").includes('"text":"第一行\\n第二行"'),
+    app.texts().join("\n").includes('"text":"第一行中文\\n第二行"'),
   );
 });
 

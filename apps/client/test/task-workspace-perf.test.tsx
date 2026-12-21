@@ -8,7 +8,7 @@ import { expect, open, test, type WorkCounts } from "nsh/test";
 // whatever the file is: the big ones' numbers are that floor plus what their size adds.
 //
 // A file's words are in nsh's `Editor`, which keeps its own scroll: the headless steps cannot
-// drag it, so a test gives it the focus with a key (one the read-only editor does not take)
+// drag it, so a test presses the first line to focus it
 // and moves through the file with the keyboard. A line of the file is on screen where its row
 // lies inside the editor's box (`lineInView`); the editor reports every line's text whether or
 // not it is drawn, and keeps a row it has drawn for a while after it leaves the box.
@@ -91,8 +91,10 @@ function linesInView(app: App, count: number) {
   if (!box) return undefined;
   let first = -1;
   let last = -1;
-  // One reading a line: a test reads this once, where it has come to rest.
+  // Only mounted lines have bounds. Avoid thousands of layout queries for virtual rows.
+  const drawn = new Set(app.texts());
   for (let at = 0; at < count; at++) {
+    if (!drawn.has(line(at))) continue;
     const row = app.layout(`text:${line(at)}`);
     if (!row || row.y < box.top || row.y + row.height > box.bottom) continue;
     if (first === -1) first = at;
@@ -101,13 +103,9 @@ function linesInView(app: App, count: number) {
   return first === -1 ? undefined : { first, last };
 }
 
-/** Gives the editor the focus with a key, taking it back where the editor writes. */
+/** A line can be pressed in both writable and read-only files. */
 async function focusEditor(app: App) {
-  const selector = app.shows("label:File contents")
-    ? "label:File contents"
-    : "id:workspace-file";
-  await app.type(selector, "x");
-  if (app.shows("label:File contents")) await app.keyboard.press("backspace");
+  await app.press(`text:${firstLine}`);
   await app.wait(40);
 }
 

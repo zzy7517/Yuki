@@ -36,7 +36,7 @@ pnpm start
 ### 启动和构建排错
 
 - [package.json](package.json) 要求 Node.js ≥ 24，pnpm 安装时按 `devEngines.runtime` 准备 24.22.3。用 `pnpm exec node -v` 核对项目版本。这个设置不会替你安装 pnpm。
-- [构建脚本](scripts/nsh.mjs)在 Linux x64 和 macOS x64、arm64 下载并校验 nsh 0.9.0，优先使用共享缓存（可设 `YUKI_NSH_CACHE_DIR`），兼容旧的 `.tools/`。其他平台可用 `NSH` 指定可运行的 nsh 路径。
+- [构建脚本](scripts/nsh.mjs)在 Linux x64 和 macOS x64、arm64 下载并校验 nsh 0.10.1，优先使用共享缓存（可设 `YUKI_NSH_CACHE_DIR`），兼容旧的 `.tools/`。其他平台可用 `NSH` 指定可运行的 nsh 路径。
 - Linux 的预编译 nsh 需要 glibc 2.35。无法直接运行时脚本会尝试 Docker。若首次构建安装 web 组件时报只读错误，仓库外的工具缓存可能被只读挂载。安装依赖后，在仓库根目录运行 `export YUKI_NSH_CACHE_DIR="$PWD/node_modules/.yuki-nsh"`，再运行 `pnpm build:web`。在同一环境启动主机，便于以后更新。
 - 网页输出到 `apps/client/dist/Yuki/`。主机已启动但网页打不开时，先核对构建结果和终端打印的地址。端口被占用可用 `pnpm start --port 0` 让系统分配。
 

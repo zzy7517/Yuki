@@ -1,85 +1,29 @@
-# 任务输入框首字回归（#135，#157）
+# 桌面输入框首字回归（#135、#157、#180）
 
-`inbox-navigation.test.tsx` 用未指定目标的按键检查焦点。`nsh test` 的 `compose` 会先聚焦，并且空串表示取消。下面用 Chromium 的输入法协议检查真正的预编辑和提交。只打开本地假主机夹具，使用全新浏览器上下文。
+三种测试都从仓库根目录运行，使用独立测试引擎或全新浏览器上下文、假主机和合成文本。不要连接已有窗口。普通测试覆盖切换和键盘归属，平台测试覆盖模拟引擎没有的输入事件。
 
-从仓库根目录执行。入口放在 `nsh.json` 旁，保证加载生产用的 `web-host.js`。直接运行子目录里的夹具会跳过它。若 Linux 的 Docker 只读挂载了尚未安装 Web 组件的共享工具链，可先设置 `export YUKI_NSH_CACHE_DIR="$PWD/.tools/nsh-web"`，让脚本在工作树里安装。
+## 客户端自动测试
 
-```sh
-(
-  entry=$(mktemp apps/client/ImeXXXXXX.tsx) || exit 1
-  trap 'rm -f "$entry"' EXIT
-  echo 'import "./test/fixtures/inbox-navigation";' > "$entry"
-  node scripts/nsh.mjs run "${entry##*/}" --target web --release --port 3137
-)
-```
+`pnpm test:client` 包括以下对照。
 
-在另一个终端用已有的 Playwright Core 和 Chromium 执行。Node 需能解析 `playwright-core`，浏览器路径由 `CHROMIUM` 指定，或使用 Playwright 默认的 Chromium。
+- [任务](inbox-navigation.test.tsx)的首键、重复点当前行和切换后续写。慢读取用例让两条测试任务的单键读取一直等着，发件箱扫描已经确认没有草稿。输入时没有等编辑器或主动聚焦。切回已有草稿时检查追加位置，发送后立刻输入，检查存储的文档和待发消息。
+- [自由聊天和 Leader](leader-workspace.test.tsx)、[中央标签](center-tabs.test.tsx)使用无目标按键。文件、终端、临时会话和主会话各自保留内容。[待答问题](task-question.test.tsx)和[消息刷新](outbox.test.tsx)覆盖恢复草稿时的键盘归属和发送期间的下一条草稿。
+
+## Mac 原生
 
 ```sh
-node --input-type=commonjs <<'JS'
-const assert = require("node:assert/strict");
-const { chromium } = require("playwright-core");
-(async () => {
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM });
-  try {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-    const cdp = await page.context().newCDPSession(page);
-    await page.goto("http://127.0.0.1:3137/");
-    const editor = page.getByTestId("eta-editor");
-    const open = async name => {
-      await page.getByRole("button", { name, exact: true }).click();
-      await editor.waitFor();
-    };
-    const compose = text => cdp.send("Input.imeSetComposition", {
-      text, selectionStart: text.length, selectionEnd: text.length,
-    });
-    const commit = text => cdp.send("Input.insertText", { text });
-    const check = async text => assert.equal(await editor.innerText(), text);
-    await open("#481 Row A");
-    await compose("ni");
-    await commit("你");
-    await check("你");
-    await page.keyboard.press("Backspace");
-    await compose("你h");
-    await commit("你好");
-    await check("你好");
-    await compose("shi");
-    await commit("世");
-    await check("你好世");
-    await open("#482 Row B");
-    await compose("ta");
-    await commit("他");
-    await check("他");
-    await open("#481 Row A");
-    await compose("jie");
-    await commit("界");
-    await check("你好世界");
-    await page.keyboard.press("ArrowLeft");
-    await compose("zhong");
-    await cdp.send("Input.dispatchKeyEvent", {
-      type: "rawKeyDown", key: "Enter", windowsVirtualKeyCode: 229,
-    });
-    await commit("中");
-    await cdp.send("Input.dispatchKeyEvent", {
-      type: "keyUp", key: "Enter", windowsVirtualKeyCode: 13,
-    });
-    await check("你好世中界");
-    await page.keyboard.press("Enter");
-    // This fixture has no send endpoint. The outbox keeps the attempted send.
-    await page.waitForFunction(() => Object.entries(localStorage).some(
-      ([key, value]) => key.includes("eta.composer.v2.") && key.includes("chat-task-a")
-        && JSON.parse(value).outgoing.length === 1
-        && JSON.parse(value).outgoing[0].text === "你好世中界",
-    ));
-  } finally {
-    await browser.close();
-  }
-})();
-JS
+pnpm --filter @yuki/client test:ime:macos
+node scripts/nsh.mjs test test/inbox-navigation.test.tsx --filter 'desktop task input' --target macos --release
 ```
 
-修复前，打开任务后焦点在页面上，第一处检查只看到占位文字。在第一次 `open` 后加一行 `await editor.click();` 可单测第二处。预编辑从已转换的「你」开始时，浏览器提交「你好」，编辑器与草稿只剩「好」。改成从纯拼音 `nihao` 开始则能通过这一处。这个对照区分了旧前缀被扣除与一般的拼音输入。
+[原生用例](.native/composer-ime.test.tsx)单独运行。无界面的 `compose` 没有 AppKit 标记范围的起点。nsh 0.9.0 下，发送或退格清空「你」「你好」后预编辑「你好啊」，回车确认再按 b，只看到「好啊b」「啊b」。0.10.1 的 [RichEditor](https://github.com/longbridge/nsh/blob/v0.10.1/crates/nsh-base/src/rich_editor/view/controller.rs) 在组合开始时根据标记起点排除不可能仍在输入框里的前缀。这里通过 AppKit 合成标记文本，未操作系统输入法或候选窗。
 
-## 再按当前任务的行（#157）
+## Chromium 输入法协议
 
-#135 的自动聚焦只在输入框挂载时触发。Web 主机在 `mousedown` 落到非输入区域时让当前字段失焦；再按侧栏里当前任务的行不换任务，`<Each>` 的键不变，输入框不重新挂载，自动聚焦不重触发，下一键就丢在页面上。`inbox-navigation.test.tsx` 的「desktop task input keeps the keyboard when its own row is pressed again」用 `nsh test` 的 press 复现这一步（press 走同样的焦点路径）；修复在 `workspace.tsx` 的 `changeTask` 里，任务未变时把键盘交还给输入框。用上面的浏览器脚本验证：`open("#481 Row A")` 后再 `open("#481 Row A")`（同行），不点输入框直接 `page.keyboard.press("a")`，编辑器应显示「a」；修复前此键丢失。
+[浏览器测试](task-ime.cjs)自动打包假主机入口和生产用的 [web-host.js](../web-host.js)。Playwright 直接拦截请求返回打包文件，无需启动服务器。用 `CHROMIUM` 指定本机 Chromium 或 Chrome 可执行文件，例如在 Mac 上运行以下命令。
+
+```sh
+CHROMIUM="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" pnpm --filter @yuki/client test:ime:web
+```
+
+Web 不报告 AppKit 的标记起点。#135 在 `compositionstart` 前确认已清空的隐藏输入框，能保护重新选词。直接提交可能只触发 `beforeinput` / `input`，原先收到完整三字却只显示、保存「啊」。测试同时走预编辑和直接提交，核对光标中间插入、确认不误发、刷新及两条任务各自的草稿。只有最后一组清空重输会显式点击编辑器。

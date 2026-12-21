@@ -1389,12 +1389,12 @@ export function Conversation(props: {
                 <Composer
                   draft={outbox}
                   hasTaskTabs={props.hasTaskTabs}
-                  autoFocus={
-                    props.focusComposer &&
+                  active={
                     !centerShowingOther() &&
-                    !firstAsk() &&
-                    !firstProposal()
+                    (!props.embedded || !!props.focusComposer)
                   }
+                  autoFocus={props.focusComposer}
+                  deferFocus={!!firstAsk() || !!firstProposal()}
                   agentPicker={agentPicker()}
                   workspaceMachineId={
                     props.access?.kind === "temp"

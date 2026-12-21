@@ -47,11 +47,9 @@ async function openFile(app: App, path: string) {
   await app.waitFor(file);
 }
 
-/** Gives the editor the focus, as a reader who starts typing gives it, typing nothing: the key
- * takes back the one that gave it. */
+/** The last tab stop on the panel, including when the file is read-only. */
 async function focusEditor(app: App) {
-  await app.type(file, "x");
-  await app.keyboard.press("backspace");
+  await app.keyboard.press("shift+tab");
   await app.wait(40);
 }
 
@@ -83,10 +81,13 @@ test("a file the host will not write shows with its line numbers, and nothing ch
   expect(app.shows(`${panel} >> label:Edit`)).toBe(false);
   expect(app.shows(`${panel} >> label:Save`)).toBe(false);
   // Typing, keys, pasting and undo leave the file as it is on disk.
-  await app.type(file, "typed");
+  await focusEditor(app);
+  for (const key of "typed") await app.keyboard.press(key);
   await app.keyboard.press("enter");
   await app.keyboard.press("backspace");
-  await app.paste(file, { text: "pasted" });
+  await expect(app.paste(file, { text: "pasted" })).rejects.toThrow(
+    "not editable",
+  );
   await app.keyboard.press("mod+z");
   expect(app.value(file)).toBe("sealed line one\nsealed line two");
   expect(app.texts()).not.toContain("Unsaved");
@@ -104,7 +105,8 @@ test("a file a chat cited is a preview until the reader presses Edit, and then t
   await app.waitFor(file);
   expect(app.value(file)).toBe(appText());
   // Writable on disk, but a preview: nothing typed goes in, and nothing is unsaved.
-  await app.type(file, "not yet");
+  await focusEditor(app);
+  for (const key of "notyet") await app.keyboard.press(key);
   await app.keyboard.press("enter");
   expect(app.value(file)).toBe(appText());
   expect(app.texts()).not.toContain("Unsaved");

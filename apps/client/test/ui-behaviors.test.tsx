@@ -10,7 +10,9 @@ test("createPressable guards disabled and busy presses", async () => {
   expect(app.shows("text:press:1")).toBe(true);
 
   await app.press("text:Toggle disabled");
-  await app.press("id:pressable");
+  await expect(app.press("id:pressable")).rejects.toMatchObject({
+    code: "ERR_NSH_TEST_DISABLED",
+  });
   expect(app.shows("text:press:1")).toBe(true);
   await app.press("text:Toggle disabled");
 
