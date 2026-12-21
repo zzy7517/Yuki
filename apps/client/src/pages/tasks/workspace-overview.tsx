@@ -18,6 +18,11 @@ import {
   signal,
   View,
 } from "nsh";
+import activeStation from "../../../assets/workstations/active.webp";
+import faultStation from "../../../assets/workstations/fault.webp";
+import idleStation from "../../../assets/workstations/idle.webp";
+import reviewStation from "../../../assets/workstations/review.webp";
+import vacantStation from "../../../assets/workstations/vacant.webp";
 import type { Layout } from "../../components";
 import {
   ActionItem,
@@ -37,6 +42,7 @@ import { AgentFace } from "../../components/agent-face";
 import { curve, hoverFade, motion } from "../../components/motion";
 import { runtimeHasMark, RuntimeMark } from "../../components/runtime-mark";
 import { StatusDot } from "../../components/status-dot";
+import { media } from "../../components/theme";
 import {
   avatar,
   border,
@@ -453,113 +459,112 @@ function buildIsoScene(
 
 type DeckColors = ReturnType<ReturnType<typeof colors>>;
 
-/** The robot's feet and the light rail share one origin with the floor port. */
-function standingAgentSvg(
-  c: DeckColors,
-  accent: string,
-  assigned: boolean,
-  active: boolean,
-  faulted: boolean,
-): string {
-  const lamp = active || faulted ? accent : c.muted;
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="92" viewBox="0 0 144 92">
-    <defs>
-      <linearGradient id="plate" x2="0.3" y2="1">
-        <stop stop-color="${c.faint}"/><stop offset="0.14" stop-color="${c.strong}"/>
-        <stop offset="1" stop-color="${c.surface}"/>
-      </linearGradient>
-      <linearGradient id="shell" x1="0.2" y1="0" x2="0.7" y2="1">
-        <stop stop-color="${c.input}"/><stop offset="0.12" stop-color="${c.mutedInk}"/>
-        <stop offset="0.55" stop-color="${c.muted}"/><stop offset="1" stop-color="${c.faint}"/>
-      </linearGradient>
-      <radialGradient id="spill"><stop stop-color="${accent}" stop-opacity=".55"/><stop offset="1" stop-color="${accent}" stop-opacity="0"/></radialGradient>
-    </defs>
-    <ellipse cx="73" cy="73" rx="70" ry="19" fill="${c.canvas}" opacity=".68"/>
-    <path d="M12 51L124 47L135 68V78L126 85L32 91L19 84L12 62Z" fill="${c.canvas}" stroke="${c.strong}"/>
-    <path d="M12 51L22 44L113 38L125 43L135 68L126 75L32 81L20 76Z" fill="url(#plate)" stroke="${c.faint}"/>
-    <path d="M16 53L24 47L112 41L122 45L131 67L123 72L33 78L23 74Z" fill="${c.surface}" stroke="${c.strong}"/>
-    <path d="M23 56L28 50L108 45L118 49L125 65L118 69L35 74L28 71Z" fill="url(#plate)" stroke="${accent}" stroke-opacity=".6"/>
-    <path d="M40 84L115 79" stroke="${accent}" stroke-width="3" stroke-linecap="round"/>
-    <path d="M21 55l5 14m94 -18l5 13" stroke="${accent}" stroke-width="2"/>
-    <path d="M31 56l4 11m1 -11l4 11m65 -16l4 11m1 -11l4 11" stroke="${c.canvas}" stroke-width="2"/>
-    <ellipse cx="72" cy="60" rx="34" ry="13" fill="${c.canvas}" stroke="${c.faint}"/>
-    <ellipse cx="72" cy="60" rx="31" ry="11" fill="url(#spill)" stroke="${accent}" stroke-dasharray="8 3"/>
-    ${
-      assigned
-        ? `
-    <ellipse cx="75" cy="61" rx="24" ry="7" fill="${c.canvas}" opacity=".8"/>
-    <g stroke="${c.canvas}" stroke-width="1.5" fill="url(#shell)">
-      <rect x="55" y="50" width="15" height="14" rx="5"/>
-      <rect x="74" y="49" width="15" height="14" rx="5"/>
-      <rect x="56" y="32" width="32" height="24" rx="8"/>
-      <rect x="45" y="35" width="11" height="19" rx="5" transform="rotate(14 50 44)"/>
-      <rect x="88" y="34" width="11" height="19" rx="5" transform="rotate(-14 93 43)"/>
-      <rect x="44" y="15" width="56" height="15" rx="6"/>
-      <rect x="48" y="3" width="48" height="35" rx="14"/>
-    </g>
-    <path d="M53 12Q57 5 66 6H80" fill="none" stroke="${c.ink}" stroke-opacity=".65" stroke-width="2"/>
-    <rect x="52" y="12" width="38" height="21" rx="10" fill="${c.canvas}" stroke="${c.strong}"/>
-    <path d="M56 20Q58 15 64 15H78" fill="none" stroke="${c.faint}" stroke-opacity=".6"/>
-    <path d="${faulted ? "M61 21l5 5m0 -5l-5 5m15 -5l5 5m0 -5l-5 5" : "M64 21v5m14 -5v5"}" stroke="${lamp}" stroke-width="3.5" stroke-linecap="round"/>
-    <rect x="63" y="41" width="18" height="9" rx="3" fill="${c.canvas}"/>
-    <path d="M67 45h10" stroke="${accent}" stroke-width="3" stroke-linecap="round"/>`
-        : ""
-    }
-  </svg>`;
-}
+const devices = {
+  active: activeStation,
+  fault: faultStation,
+  review: reviewStation,
+  idle: idleStation,
+  vacant: vacantStation,
+};
+
+// The tool tip and front rail are anchored in the 144 × 92 station render.
+const toolCenterX = 92;
+const toolCenterY = 52;
+const railCenterX = 76;
+const railCenterY = 80;
 
 function WorkLight(props: { id: string }) {
   const c = colors();
   const sweep = createMotion();
+  const beam = createMotion();
+  const glow = computed(
+    () =>
+      `data:image/svg+xml,${encodeURIComponent(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48">
+      <defs>
+        <radialGradient id="arc">
+          <stop stop-color="${media.foreground}"/>
+          <stop offset=".14" stop-color="${c().blue}"/>
+          <stop offset=".4" stop-color="${c().blue}" stop-opacity=".42"/>
+          <stop offset="1" stop-color="${c().blue}" stop-opacity="0"/>
+        </radialGradient>
+      </defs>
+      <circle cx="24" cy="24" r="24" fill="url(#arc)"/>
+      <path d="M4 24L23 23L24 15L25 23L44 24L25 25L24 33L23 25Z" fill="${media.foreground}" opacity=".85"/>
+    </svg>`,
+      )}`,
+  );
   void sweep.play({
     keyframes: {
       translateX: [-28, 28, -28],
       translateY: [2, -2, 2],
-      opacity: [0.65, 1, 0.65],
+      opacity: [0.6, 1, 0.6],
     },
     duration: motion.workLight,
     easing: "easeInOut",
     iterations: "infinite",
     frameRate: 30,
   });
-  cleanup(() => sweep.stop());
+  void beam.play({
+    keyframes: {
+      scale: [0.5, 1, 0.72, 0.86, 0.5],
+      opacity: [0.42, 1, 0.55, 0.88, 0.42],
+    },
+    duration: motion.workLight,
+    easing: "easeInOut",
+    iterations: "infinite",
+    frameRate: 30,
+  });
+  cleanup(() => {
+    sweep.stop();
+    beam.stop();
+  });
   return (
-    <View
-      testID={`dispatch-light-${props.id}`}
-      style={{
-        position: "absolute",
-        left: space[64],
-        top: space[64] + space[12],
-        width: space[24],
-        height: space[12],
-        borderRadius: radius.pill,
-        backgroundColor: c().blueFill,
-        alignItems: "center",
-        justifyContent: "center",
-        pointerEvents: "none",
-        ...sweep.style,
-      }}
-    >
+    <>
       <View
         style={{
-          width: space[20],
+          position: "absolute",
+          left: toolCenterX - space[24],
+          top: toolCenterY - space[24],
+          pointerEvents: "none",
+          ...beam.style,
+        }}
+      >
+        <Image
+          src={glow()}
+          fadeDuration={0}
+          style={{ width: space[48], height: space[48] }}
+        />
+      </View>
+      <View
+        testID={`dispatch-light-${props.id}`}
+        style={{
+          position: "absolute",
+          left: railCenterX - space[12],
+          top: railCenterY - space[4],
+          width: space[24],
           height: space[8],
-          borderRadius: radius.pill,
-          backgroundColor: c().blue,
+          pointerEvents: "none",
+          ...sweep.style,
           alignItems: "center",
           justifyContent: "center",
         }}
       >
+        <Image
+          src={glow()}
+          fadeDuration={0}
+          style={{ position: "absolute", width: space[24], height: space[24] }}
+        />
         <View
           style={{
-            width: space[12],
+            width: space[16],
             height: space[4],
-            backgroundColor: c().ink,
             borderRadius: radius.pill,
+            backgroundColor: media.foreground,
           }}
         />
       </View>
-    </View>
+    </>
   );
 }
 
@@ -582,17 +587,26 @@ function renderIsoDeckSvg(
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
     <defs>
       <linearGradient id="metal" x1="0" y1="0" x2=".7" y2="1">
-        <stop stop-color="${c.strong}"/><stop offset=".35" stop-color="${c.selected}"/><stop offset="1" stop-color="${c.surface}"/>
+        <stop stop-color="${c.selected}"/><stop offset=".6" stop-color="${c.surface}"/><stop offset="1" stop-color="${c.canvas}"/>
       </linearGradient>
+      <radialGradient id="spill">
+        <stop stop-color="${c.blue}" stop-opacity=".36"/>
+        <stop offset="1" stop-color="${c.blue}" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="shadow">
+        <stop stop-color="${media.backdrop}" stop-opacity=".75"/>
+        <stop offset="1" stop-color="${media.backdrop}" stop-opacity="0"/>
+      </radialGradient>
     </defs>
     <polygon points="${slab}" transform="translate(0 ${SLAB_DEPTH})" fill="${c.surface}" stroke="${c.strong}"/>
     <polygon points="${slab}" transform="translate(0 5)" fill="${c.canvas}" stroke="${c.strong}"/>
-    <polygon points="${slab}" fill="url(#metal)" stroke="${c.faint}"/>`,
+    <polygon points="${slab}" fill="url(#metal)" stroke="${c.strong}"/>`,
   ];
   for (const sec of scene.sectors) {
     const chosen = focusedSector === sec.id;
+    const area = outline(sec.u, sec.v, sec.uSpan, sec.vSpan);
     parts.push(
-      `<polygon points="${outline(sec.u, sec.v, sec.uSpan, sec.vSpan)}" fill="${c.canvas}" fill-opacity=".42" stroke="${chosen ? c.blue : c.faint}" stroke-opacity="${chosen ? 1 : 0.48}" stroke-width="${chosen ? 2 : 1}"/>`,
+      `<polygon points="${area}" fill="${c.selected}" fill-opacity=".36" stroke="${chosen ? c.blue : c.faint}" stroke-opacity="${chosen ? 1 : 0.42}" stroke-width="${chosen ? 2 : 1}"/>`,
     );
   }
   const grid = [];
@@ -603,6 +617,16 @@ function renderIsoDeckSvg(
   parts.push(
     `<path d="${grid.join("")}" stroke="${c.faint}" stroke-opacity=".17" stroke-width=".8"/>`,
   );
+
+  for (const station of scene.stations) {
+    const working = isActivelyRunning(station.task) && executorOf(station.task);
+    const tone = working ? c.blue : c.faint;
+    parts.push(`<g transform="translate(${station.cx} ${station.cy}) rotate(-5)">
+      <ellipse cy="16" rx="78" ry="24" fill="url(#shadow)"/>
+      ${working ? '<ellipse cy="8" rx="84" ry="42" fill="url(#spill)"/>' : ""}
+      <path d="M-66 -9v-12h12 M54 -21h12v12 M-66 14v12h12 M54 26h12V14" fill="none" stroke="${tone}" stroke-opacity=".65" stroke-width="1.5"/>
+    </g>`);
+  }
 
   // Enter the destination at the side of its base. Route vertical links
   // through the aisle so that labels cannot hide their direction.
@@ -678,7 +702,7 @@ function useTotalLiveRate(tasks: () => readonly BoardTaskView[]) {
 }
 
 /**
- * Standing Agent Unit + Horizontal Billboard HUD Callout above each 3D Isometric Workstation Pad.
+ * A horizontal task nameplate above a pre-rendered workcell.
  * Preserves crisp horizontal non-tilted text AND exact `TaskRunLine` -> `title` DOM ordering.
  */
 function IsoWorkstationOverlay(props: {
@@ -699,13 +723,6 @@ function IsoWorkstationOverlay(props: {
     (task().status === "in_progress" && task().runStatus === "failed");
   const review = () => task().status === "in_review";
   const waiting = () => matchesFacet(task(), "waiting");
-
-  const accentColor = () => {
-    if (failed()) return c().red;
-    if (review()) return c().warning;
-    if (running()) return c().blue;
-    return c().strong;
-  };
 
   const runtimeId = () => {
     const id = taskExecutorRuntime(task(), host.agent);
@@ -733,16 +750,13 @@ function IsoWorkstationOverlay(props: {
     return statusName(cur.status);
   };
 
-  const figureSrc = () =>
-    `data:image/svg+xml,${encodeURIComponent(
-      standingAgentSvg(
-        c(),
-        accentColor(),
-        Boolean(executorOf(task())),
-        running(),
-        failed(),
-      ),
-    )}`;
+  const pose = computed((): keyof typeof devices => {
+    if (!executorOf(task())) return "vacant";
+    if (running()) return "active";
+    if (failed()) return "fault";
+    if (review()) return "review";
+    return "idle";
+  });
 
   const cx = () => Math.round(props.station.cx);
   const cy = () => Math.round(props.station.cy);
@@ -780,7 +794,7 @@ function IsoWorkstationOverlay(props: {
             }),
       }}
     >
-      {/* Crisp Horizontal Billboard HUD Pill (never tilted by perspective!) */}
+      {/* Keep the three lines level and stationary above the device. */}
       <View
         hoverStyle={{
           borderColor: c().ink,
@@ -794,9 +808,12 @@ function IsoWorkstationOverlay(props: {
           paddingVertical: space[4],
           borderRadius: radius.sm,
           borderWidth: border.hair,
-          borderColor: props.selected ? c().ink : accentColor(),
-          backgroundColor: props.selected ? c().selected : c().canvas,
-          backgroundImage: sheen,
+          borderColor: props.selected
+            ? c().ink
+            : running()
+              ? c().blue
+              : c().strong,
+          backgroundColor: props.selected ? c().selected : c().surface,
           boxShadow: props.selected ? shadow().float : shadow().card,
           gap: space[2],
           ...(reduceMotion()
@@ -892,11 +909,13 @@ function IsoWorkstationOverlay(props: {
 
       <View style={{ marginTop: space[4] }}>
         <Image
-          src={figureSrc()}
+          testID={`dispatch-device-${pose()}-${task().id}`}
+          accessibilityElementsHidden
+          src={devices[pose()]}
           fadeDuration={0}
           style={{ width: agentFigureWidth, height: agentFigureHeight }}
         />
-        <If when={running() && props.animate}>
+        <If when={pose() === "active" && props.animate}>
           <WorkLight id={task().id} />
         </If>
       </View>
@@ -2769,7 +2788,7 @@ export function TaskWorkspaceOverview(props: {
                   }}
                 </Each>
 
-                {/* Standing Agents + Horizontal HUD Callout Pills per Workstation */}
+                {/* Mechanical workstations and task nameplates */}
                 <Each of={scene().stations} key={(st) => st.task.id}>
                   {(st) => {
                     const live = () => st().task;

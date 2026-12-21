@@ -88,6 +88,9 @@ test("keeps all sectors and long-title workstations free of overlap, distinguish
       expect(app.viewStyle(`id:run-dot:${nonRunning}`)).toBeNull();
     }
 
+    expect(app.shows("id:dispatch-device-vacant-t-193")).toBe(true);
+    expect(app.shows("id:dispatch-device-fault-t-192")).toBe(true);
+    expect(app.shows("id:dispatch-device-fault-t-184")).toBe(true);
     // Runtime marks match assigned executors; unassigned #193 draws none.
     expect(app.shows("id:station-runtime-t-180-codex")).toBe(true);
     expect(app.shows("id:station-runtime-t-182-cursor")).toBe(true);
@@ -290,10 +293,12 @@ test("work lights follow execution, with one directional signal per observed eve
     app.viewStyle(`id:dispatch-${kind}-t-101`) !== null;
   await app.waitFor("id:dispatch-station-t-101");
   expect(lit()).toBe(true);
+  expect(app.shows("id:dispatch-device-active-t-101")).toBe(true);
   expect(flash("start")).toBe(false);
   const initial = app.layout("id:dispatch-station-t-101");
   await app.press("label:queued");
   expect(lit()).toBe(false);
+  expect(app.shows("id:dispatch-device-idle-t-101")).toBe(true);
   expect(app.shows("label:Active 0")).toBe(true);
   expect(app.shows("text:Offline")).toBe(true);
   expect(app.layout("id:dispatch-station-t-101")).toEqual(initial);
@@ -313,6 +318,7 @@ test("work lights follow execution, with one directional signal per observed eve
   expect(flash("start")).toBe(false);
   await app.press("label:completed");
   expect(lit()).toBe(false);
+  expect(app.shows("id:dispatch-device-review-t-101")).toBe(true);
   expect(flash("result")).toBe(true);
   await app.clock?.runFor(900);
   expect(flash("result")).toBe(false);
@@ -332,6 +338,7 @@ test("reduced motion retains the run state without lights or event travel", asyn
   await app.press("label:queued");
   await app.press("label:running");
   expect(app.shows("id:run-dot:t-101")).toBe(true);
+  expect(app.shows("id:dispatch-device-active-t-101")).toBe(true);
   expect(app.shows("id:dispatch-light-t-101")).toBe(false);
   expect(app.shows("id:dispatch-start-t-101")).toBe(false);
   await app.press("label:Tool result");
