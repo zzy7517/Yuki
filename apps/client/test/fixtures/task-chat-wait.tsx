@@ -52,6 +52,7 @@ function message(
   };
 }
 
+const progress = ["开始核对入口。", "再检查设置。", "最后确认移除结果。"];
 const calls = ["check-entry", "check-settings", "check-removal"].map((cmd) => ({
   id: cmd,
   name: "commandExecution",
@@ -73,6 +74,7 @@ function transcript(stream: boolean): ViewMessageRow[] {
       role: "assistant",
       timestamp: time,
       content: [
+        { type: "text", text: progress[i] },
         {
           type: "toolCall",
           id: call.id,
@@ -136,6 +138,7 @@ function Fixture() {
               processDeferred: true,
               process: calls.flatMap(({ id }, i) => [
                 ...(i ? [{ type: "steer" }] : []),
+                { type: "text", text: progress[i] },
                 { type: "tool", id },
               ]),
             }

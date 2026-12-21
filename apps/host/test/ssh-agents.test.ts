@@ -842,7 +842,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         status: "done",
         data: { runFrom: reply.data.runFrom },
       });
-      // The task page folds process text. Read the same details the client opens.
+      // The folded page and the full log must both retain all public text.
       expect(replies[0]!.data.processDeferred).toBe(true);
       const details = await next.call<HistoryResult>(
         "conversations",
@@ -855,12 +855,14 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         },
       );
       const full = details.messages.find((one) => one.id === reply.id)!;
-      const transcript = JSON.stringify([full.data.process, full.text]);
-      expect(
-        [...transcript.matchAll(/piece (\d+)\/100/g)].map((match) =>
-          Number(match[1]),
-        ),
-      ).toEqual(read);
+      for (const row of [replies[0]!, full]) {
+        const transcript = JSON.stringify([row.data.process, row.text]);
+        expect(
+          [...transcript.matchAll(/piece (\d+)\/100/g)].map((match) =>
+            Number(match[1]),
+          ),
+        ).toEqual(read);
+      }
 
       await until(
         () =>

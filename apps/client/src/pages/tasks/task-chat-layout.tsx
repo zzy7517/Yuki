@@ -2,7 +2,8 @@ import type { WorkspaceTarget } from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import type { TaskDetailState } from "./task-detail-state";
 import type { Layout } from "../../components";
-import { computed, signal, View } from "nsh";
+import { cleanup, computed, signal, View } from "nsh";
+import { paneLimits } from "../../app/pane-width";
 import { workspacesOf } from "../../services/bindings";
 import {
   Button,
@@ -21,11 +22,8 @@ import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { CenterTabBar } from "../chat/center-tab-bar";
 import { CenterTabBody } from "../chat/center-tab-body";
-import {
-  createCenterTabsController,
-  MAIN_TAB_ID,
-  type CenterSessionTab,
-} from "../chat/center-tabs-state";
+import { taskTabs } from "../chat/task-sessions";
+import { MAIN_TAB_ID, type CenterSessionTab } from "../chat/center-tabs-state";
 import { StewardMenu } from "../chat/members";
 import { WorkspaceDock } from "../chat/workspace-dock";
 import {
@@ -101,10 +99,13 @@ export function TaskChatLayout(props: {
   const links = createWorkspaceLinks(canBrowse, () =>
     workspaceChosen.set(true),
   );
-  const centerController = createCenterTabsController(
-    host,
-    JSON.stringify([host.address()?.origin, "task", props.id]),
-  );
+  const centerController = taskTabs(host, props.id);
+  // Leaving the task ends unsent tabs. Tab selection only changes visibility.
+  cleanup(() => {
+    for (const tab of centerController.tabs())
+      if (tab.kind === "session" && tab.draft && !tab.draft.accepted)
+        centerController.remove(tab.id);
+  });
   const chosen = signal("");
   const selected = () =>
     bindings().find((one) => one.id === chosen()) ?? bindings()[0];
@@ -288,7 +289,6 @@ export function TaskChatLayout(props: {
                       const entry = selected();
                       return entry && rootPath(entry);
                     }}
-                    taskId={props.id}
                   />
                   <Button
                     label={uiText("workspacePanel")}
@@ -368,7 +368,18 @@ export function TaskChatLayout(props: {
         backgroundColor: c().canvas,
       }}
     >
-      <View style={grow}>{props.children(header, links.open, centerSlot)}</View>
+      {/* A wide saved dock must leave the title actions (including +) reachable. */}
+      <View
+        style={{
+          ...grow,
+          minWidth:
+            props.layout === "desktop" && workspaceShown()
+              ? paneLimits.panel.min
+              : 0,
+        }}
+      >
+        {props.children(header, links.open, centerSlot)}
+      </View>
       <If when={workspaceShown()}>
         <WorkspaceDock
           layout={props.layout}

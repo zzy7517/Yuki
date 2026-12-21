@@ -8,6 +8,7 @@
  * Everything runs in temporary directories; nothing reads or writes the live data directory.
  * The real-PTY cases skip with a said reason where there is no python3 to open one.
  */
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -417,32 +418,91 @@ describe("a real PTY on this machine", () => {
     30_000,
   );
 
+  function alive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ESRCH")
+        return false;
+      throw error;
+    }
+  }
+
+  // The wire forgets a closed terminal synchronously. Hangup and reaping
+  // follow asynchronously. Include group and zombie state on timeout (#206).
+  async function expectGone(pid: number): Promise<void> {
+    await expect
+      .poll(
+        () => {
+          if (!alive(pid)) return undefined;
+          const ps = spawnSync(
+            "ps",
+            ["-o", "pid,ppid,pgid,stat,comm", "-p", String(pid)],
+            { encoding: "utf8" },
+          );
+          return ps.stdout?.trim() || String(pid);
+        },
+        { timeout: 2500, interval: 100 },
+      )
+      .toBeUndefined();
+  }
+
   realPty(
     "close hangs up the shell and leaves no process behind",
     async () => {
-      const info = await set.open({ tag: "a", spawn: shellSpawn(root) });
-      const send = (data: string) => set.input(info.terminalId, data);
+      const info = set.open({ tag: "a", spawn: shellSpawn(root) });
       await untilSaid("$ ");
-      send("sleep 100 & echo BG-$!\n");
-      const said1 = await untilSaid("BG-");
-      const match = /BG-(\d+)/.exec(said1);
-      expect(match).not.toBeNull();
-      const child = Number(match![1]);
-
+      set.input(info.terminalId, "sleep 100 & echo BG-$!\n");
+      // The echo of the command itself contains BG- but no numeric pid.
+      await expect.poll(said, { timeout: 10000 }).toMatch(/BG-\d+/);
+      const child = Number(/BG-(\d+)/.exec(said())?.[1]);
+      expect(alive(child)).toBe(true);
       set.close(info.terminalId);
-      // The hangup and the kill land within the close's grace.
-      await new Promise((resolve) => setTimeout(resolve, 2_500));
-      const alive = (pid: number): boolean => {
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch {
-          return false;
-        }
-      };
-      expect(alive(child)).toBe(false);
+      await expectGone(child);
     },
-    20_000,
+    30000,
+  );
+
+  realPty(
+    "closing one busy PTY ends its shell and foreground job while its neighbor stays interactive",
+    async () => {
+      async function busy() {
+        const { terminalId } = set.open({ tag: "a", spawn: shellSpawn(root) });
+        const output = () => set.attach(terminalId)?.text ?? "";
+        await expect.poll(output, { timeout: 10000 }).toContain("$ ");
+        set.input(
+          terminalId,
+          "echo SHELL-$$; sh -c 'echo JOB-$$; exec sleep 60'\n",
+        );
+        await expect
+          .poll(output, { timeout: 10000 })
+          .toMatch(/SHELL-\d+.*JOB-\d+/s);
+        const shell = Number(/SHELL-(\d+)/.exec(output())?.[1]);
+        const job = Number(/JOB-(\d+)/.exec(output())?.[1]);
+        expect(alive(shell)).toBe(true);
+        expect(alive(job)).toBe(true);
+        return { terminalId, shell, job, output };
+      }
+      const first = await busy();
+      const second = await busy();
+      expect(set.close(first.terminalId)).toEqual({ closed: true });
+      expect(set.close(first.terminalId)).toEqual({ closed: false });
+      expect(set.attach(first.terminalId)).toBeUndefined();
+      expect(set.list("a").map((one) => one.terminalId)).toEqual([
+        second.terminalId,
+      ]);
+      await Promise.all([expectGone(first.shell), expectGone(first.job)]);
+      expect(alive(second.shell)).toBe(true);
+      expect(alive(second.job)).toBe(true);
+      set.input(second.terminalId, "\x03");
+      await expectGone(second.job);
+      set.input(second.terminalId, "echo OK-$((20+22))\n");
+      await expect.poll(second.output, { timeout: 10000 }).toContain("OK-42");
+      set.close(second.terminalId);
+      await expectGone(second.shell);
+    },
+    60000,
   );
 
   realPty(

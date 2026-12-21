@@ -19,6 +19,7 @@ import {
   Sheet,
   Submenu,
 } from "nsh/base";
+import { trackPopup } from "../ui/behaviors/dismissable";
 import { uiText } from "../i18n";
 import { Compact } from "./density";
 import { EmptyState } from "./empty-state";
@@ -180,6 +181,8 @@ export function MenuFrame(props: {
   /** Drawn under the sheet's grabber, such as a title row. */
   sheetHeader?: JSX.Element;
   align?: "start" | "end";
+  /** Open beside a vertical rail. Use Menu's keyboard navigation on the web too. */
+  sideMenu?: boolean;
   offset?: number;
   margin?: number;
   /** Open (controlled), with `onOpenChange`; else it keeps its own state. */
@@ -200,6 +203,7 @@ export function MenuFrame(props: {
   const layout = Screen();
   const sheet = () => menuPresentation(layout()) === "sheet";
   const engine = () => {
+    if (props.sideMenu && !sheet()) return "menu";
     const drawn = menuEngine(menuPresentation(layout()));
     return props.scroll && drawn === "menu" ? "popover" : drawn;
   };
@@ -216,6 +220,7 @@ export function MenuFrame(props: {
   const page = signal<string | undefined>(undefined);
   const pages = new Map<string, MenuPage>();
   const back = () => (page() ? page.set(undefined) : close());
+  trackPopup(opened);
   // A menu that closed is at its root next time.
   effect(() => {
     if (!opened()) page.set(undefined);
@@ -312,7 +317,7 @@ export function MenuFrame(props: {
   );
   const viaMenu = () => (
     <Menu
-      placement="bottom"
+      placement={props.sideMenu ? "right" : "bottom"}
       align={props.align ?? "start"}
       offset={props.offset ?? 3}
       margin={props.margin}

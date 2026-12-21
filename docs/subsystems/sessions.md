@@ -36,12 +36,20 @@
 
 [Sessions](../../apps/host/src/sessions/index.ts) 按会话保存任务执行名称。续跑共享名称，重跑从空名称开始。任务详情的 `runs[].sessionTitle` 可缺省，界面只显示最近一次执行者的会话名。审阅会话不触发取名请求。验证见 `session-title.test.ts`、`chat-title.test.ts` 和 `task-runs.test.ts`。
 
+[任务临时会话](../workspace/README.md#任务临时会话何时保存)在首条消息被接受时保存，后续由聊天引擎在任务当前工作目录中独立运行。
+
 ## 主要运行路径
 
 1. 聊天或任务需要一个执行者时，`Sessions` 按智能体的运行时和机器打开会话。本机用装在这台机器上的 CLI；SSH 主机用 `ThinRuntime`，进程在那边。
 2. `Live` 把用户输入交给 oar，把运行时事件交给 `fold.ts`。运行中再来的输入按已接受的 steering 规则送（见 [ADR-0001](../adr/0001-default-steer-while-running.md)）。
 3. 任务会话额外挂上主机工具。`finish_task` / `ask_user` 的结果写回任务，不由会话引擎决定任务状态机。
 4. 主机停止时，本机会话收场；SSH 主机上的会话不在这里杀掉，重启后从转录接着读。
+
+## 聊天里的说明和答复
+
+[Fold](../../apps/host/src/sessions/fold.ts)只把根智能体的 `text_delta` 记作助手文本。运行时接受插话时先收住正在输出的消息，插话前后的文字各留在原位。[回复](../../apps/host/src/conversations/reply.ts)把连续的末尾文字合成正文，之前的说明与思考、工具、插话分开保存。[任务历史](../../apps/host/src/conversations/views.ts)默认返回说明和正文，展开过程时才取思考原文和工具详情。汇报后的答复见[任务汇报](../task-reports.md#任务聊天里的汇报和答复)。
+
+所有运行时的任务聊天和普通聊天共用[消息流](../../apps/client/src/pages/chat/message.tsx)。[过程分段](../../apps/client/src/pages/chat/process-segments.ts)让说明按顺序显示在折叠的过程之间。工具结果、子智能体输出和内部提示不会当作说明。验证见[流式回复](../../apps/client/test/live-reply.test.tsx)、[任务追问](../../apps/client/test/task-follow-up.test.tsx)和[插话顺序](../../apps/client/test/task-chat-ordering.test.tsx)。
 
 ## 运行中收到排队消息
 

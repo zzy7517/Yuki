@@ -51,7 +51,6 @@ export function CenterTabBody(props: {
                     tab={current}
                     controller={props.controller}
                     active={active}
-                    onCloseTab={() => props.controller.remove(current.id)}
                   />
                 );
               }}

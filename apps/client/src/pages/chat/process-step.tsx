@@ -1,14 +1,8 @@
 import type { RunBlock } from "@yuki/client-contracts";
 import type { JSX, ScrollRef } from "nsh";
 import { signal, View } from "nsh";
-import {
-  Caption,
-  colors,
-  Label,
-  Markdown,
-  SmoothScroll,
-} from "../../components";
-import { space, weight } from "../../components/tokens";
+import { Caption, colors, Label, SmoothScroll } from "../../components";
+import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { Disclosure } from "../../ui";
 import { ToolCallCard } from "./run/tool-trace-step";
@@ -24,17 +18,8 @@ export function ProcessStep(props: { value: RunBlock }) {
     <If
       when={tool()}
       else={
-        // An insert starts the next thinking process; it is not a step of this one.
-        <If when={props.value.type !== "steer"}>
-          <TextStep
-            id={props.value.id}
-            kind={props.value.type === "thinking" ? "thinking" : "note"}
-            text={
-              props.value.type === "thinking" || props.value.type === "text"
-                ? props.value.text
-                : ""
-            }
-          />
+        <If when={props.value.type === "thinking" ? props.value : undefined}>
+          {(step) => <Thought id={step().id} text={step().text} />}
         </If>
       }
     >
@@ -50,23 +35,13 @@ export function ProcessStep(props: { value: RunBlock }) {
   );
 }
 
-/**
- * A thought or something the agent said on the way: a small title that opens
- * to it. A thought starts folded, words start open, in small type.
- */
-function TextStep(props: {
-  id: string;
-  kind: "thinking" | "note";
-  text: string;
-}) {
+/** Public assistant text is rendered by ProcessFlow, outside these folds. */
+function Thought(props: { id: string; text: string }) {
   const c = colors();
-  // Toggled away from how it starts, for the step it was toggled on.
-  const toggled = signal<string | undefined>(undefined);
-  const open = () => (props.kind === "note") !== (toggled() === props.id);
-  const setOpen = (next: boolean) =>
-    toggled.set(next === (props.kind === "note") ? undefined : props.id);
-  const label = () =>
-    uiText(props.kind === "thinking" ? "runThinking" : "processNote");
+  const opened = signal<string | undefined>(undefined);
+  const open = () => opened() === props.id;
+  const setOpen = (next: boolean) => opened.set(next ? props.id : undefined);
+  const label = () => uiText("runThinking");
   return (
     <View style={{ borderBottomWidth: 1, borderColor: c().border }}>
       <Disclosure.Root open={open} onOpenChange={setOpen}>
@@ -79,26 +54,9 @@ function TextStep(props: {
         <Disclosure.Content
           style={{ paddingHorizontal: space[12], paddingBottom: space[8] }}
         >
-          <If
-            when={props.kind === "note"}
-            else={
-              <Label variant="small" tone="muted">
-                {props.text}
-              </Label>
-            }
-          >
-            <Markdown
-              value={props.text}
-              dense
-              heading={{
-                variant: "small",
-                weight: weight.strong,
-                space: 4,
-                after: 2,
-              }}
-              streaming
-            />
-          </If>
+          <Label variant="small" tone="muted">
+            {props.text}
+          </Label>
         </Disclosure.Content>
       </Disclosure.Root>
     </View>

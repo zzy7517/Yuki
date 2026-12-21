@@ -4,6 +4,11 @@ on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Ad hoc ZIP version (leave empty for the original smoke test on main)"
+        type: string
+        default: "0.0.1"
 
 permissions:
   contents: read
@@ -16,7 +21,7 @@ jobs:
   source:
     if: >-
       (github.event_name == 'push' && github.event.created && !github.event.deleted && !github.event.forced) ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.version)
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.source.outputs.version }}
@@ -32,6 +37,7 @@ jobs:
         run: node scripts/mac-release-source.mjs >> "$GITHUB_OUTPUT"
 
   mac:
+    if: github.event_name == 'workflow_dispatch' || vars.MAC_RELEASE_MODE != 'adhoc'
     needs: source
     environment: mac-release
     runs-on: macos-15
@@ -110,3 +116,58 @@ jobs:
           RELEASE_COMMIT: ${{ needs.source.outputs.commit }}
           YUKI_MAC_RELEASE_TOKEN: ${{ secrets.YUKI_MAC_RELEASE_TOKEN }}
         run: node scripts/mac-publish.mjs
+
+  adhoc:
+    needs: source
+    if: >-
+      !cancelled() && (
+        (github.event_name == 'workflow_dispatch' && inputs.version != '' && github.ref_type == 'branch') ||
+        (github.event_name == 'push' && needs.source.result == 'success' && vars.MAC_RELEASE_MODE == 'adhoc'))
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.source.outputs.version || inputs.version }}
+      BUILD: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.source.outputs.commit || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: node --test scripts/mac-*.test.mjs
+      - run: node scripts/mac-release.mjs --adhoc
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Yuki-macOS-adhoc
+          path: apps/client/dist-macos/Yuki-*-universal-adhoc.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  publish-adhoc:
+    needs: [source, adhoc]
+    if: github.event_name == 'push' && vars.MAC_RELEASE_MODE == 'adhoc'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: Yuki-macOS-adhoc
+      - name: Publish the verified tag as a prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.source.outputs.version }}
+          COMMIT: ${{ needs.source.outputs.commit }}
+        run: |
+          set -euo pipefail
+          actual=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+          test "$actual" = "$COMMIT"
+          gh release create "$GITHUB_REF_NAME" "Yuki-$VERSION-universal-adhoc.zip" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "Yuki $VERSION (macOS, ad hoc)" \
+            --notes "Apple Silicon 和 Intel 通用包。仅临时签名，未经 Apple 公证，macOS 可能阻止打开。请手动下载后续版本。"

@@ -101,7 +101,7 @@ interface TaskQuestionDeps {
   >;
   runner: Pick<TaskRunner, "asked" | "answered" | "tell" | "workingRunOf">;
   /** Told when a question is asked, answered or cancelled: what the inbox shows moved. */
-  onChange?: (() => void) | undefined;
+  onChange?: ((taskId?: string) => void) | undefined;
   /** The time the rows are kept by; the machine's unless a test sets it. */
   now?: (() => number) | undefined;
   warn?: ((message: string) => void) | undefined;
@@ -234,8 +234,8 @@ export class TaskQuestions {
     return this.#deps.now?.() ?? Date.now();
   }
 
-  #changed(): void {
-    this.#deps.onChange?.();
+  #changed(taskId?: string): void {
+    this.#deps.onChange?.(taskId);
   }
 
   /**
@@ -308,7 +308,7 @@ export class TaskQuestions {
       throw error;
     }
     runner.asked(input.runId);
-    this.#changed();
+    this.#changed(task.id);
     return viewOf(this.#row(id)!);
   }
 
@@ -334,7 +334,7 @@ export class TaskQuestions {
       if (!this.#settle(row, "canceled", response, now))
         return { interaction: viewOf(this.#row(id)!), answered: false };
       if (row.run_id !== null) runner.answered(row.run_id);
-      this.#changed();
+      this.#changed(row.task_id);
       const task = board.find(row.task_id);
       if (task === undefined)
         return { interaction: viewOf(this.#row(id)!), answered: true };
@@ -374,7 +374,7 @@ export class TaskQuestions {
     if (!this.#settle(row, "answered", response, now))
       return { interaction: viewOf(this.#row(id)!), answered: false };
     if (row.run_id !== null) runner.answered(row.run_id);
-    this.#changed();
+    this.#changed(row.task_id);
     const task = board.find(row.task_id);
     if (task === undefined)
       return { interaction: viewOf(this.#row(id)!), answered: true };
@@ -427,7 +427,7 @@ export class TaskQuestions {
     this.#deps.warn?.(
       `[tasks] the question on task ${taskId} was cancelled: ${why}`,
     );
-    this.#changed();
+    this.#changed(taskId);
     return changed;
   }
 
@@ -467,7 +467,7 @@ export class TaskQuestions {
     if (pending === undefined) {
       // The question went with its task (the rows cascade), and the inbox has not been told.
       this.#pending.delete(taskId);
-      this.#changed();
+      this.#changed(taskId);
       return;
     }
     const task = this.#deps.board.find(taskId);

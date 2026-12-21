@@ -113,3 +113,119 @@ for (const scheme of ["light", "dark"] as const) {
     expect(row.height).toBe(space[32]);
   });
 }
+
+const worker = (id: string) => side + "id:rail-worker-" + id;
+const logo = (id: string, runtime: string) =>
+  side + "id:rail-runtime-" + id + "-" + runtime;
+
+test("the folded rail tracks execution, reassignment and an empty list without placeholders", async () => {
+  const app = await sidebar();
+  await app.press("label:Collapse sidebar");
+  await app.waitFor("label:Expand sidebar");
+  expect(app.shows(side + "text:Idle project")).toBe(false);
+  expect(app.shows(side + "text:Ada")).toBe(false);
+  expect(app.shows(logo("ada", "codex"))).toBe(true);
+  await app.press("label:Reassign Codex task");
+  await app.waitFor(logo("mira", "claude"));
+  expect(app.shows(worker("ada"))).toBe(false);
+  await app.press(worker("mira"));
+  expect(app.shows("id:opened-task >> text:task-codex")).toBe(true);
+  await app.press("label:Stop work");
+  await app.waitUntil(() => !app.shows(worker("mira")));
+  // Expand, projects, inbox, free chats, Leader and settings are the only buttons.
+  expect(app.count(side + "role:button")).toBe(6);
+  await app.press("label:Start work");
+  await app.waitFor(logo("rex", "cursor"));
+  await app.press(worker("rex"));
+  expect(app.shows("id:opened-task >> text:chat-mirror")).toBe(true);
+  await app.press("label:Stop work");
+  expect(app.count(side + "role:button")).toBe(6);
+});
+
+test("same-name projects share one chooser per agent and distinct agents keep identical marks", async () => {
+  const app = await sidebar();
+  await app.press("label:Start work");
+  await app.press("label:Collapse sidebar");
+  await app.waitFor("label:Expand sidebar");
+  expect(app.count(logo("ada", "codex"))).toBe(1);
+  expect(app.count(logo("mira", "claude"))).toBe(1);
+  expect(app.count(logo("bind-claude", "claude"))).toBe(1);
+  expect(app.count(logo("rex", "cursor"))).toBe(1);
+  expect(app.shows(side + "text:Setsuna")).toBe(false);
+  expect(app.shows(side + "text:Review")).toBe(false);
+  await app.hover(worker("ada"));
+  await app.press(worker("ada"));
+  await app.waitFor("text:Setsuna · ~/workspace/site · #150 Codex row");
+  await app.press("text:Setsuna · ~/workspace/mirror · #151 Deploy");
+  await app.waitFor("id:opened-task >> text:second");
+  await app.press(worker("ada"));
+  await app.press("text:Setsuna · ~/workspace/site · #150 Codex row");
+  await app.waitFor("id:opened-task >> text:task-codex");
+  // A handoff leaves one task for Ada and a task plus a chat for Rex.
+  await app.press("label:Assign to Rex");
+  await app.press(worker("ada"));
+  await app.waitFor("id:opened-task >> text:second");
+  await app.press(worker("rex"));
+  await app.press("text:Setsuna · ~/workspace/mirror · Review");
+  await app.waitFor("id:opened-task >> text:chat-mirror");
+  await app.press(worker("rex"));
+  await app.press("text:Setsuna · ~/workspace/site · #150 Codex row");
+  await app.waitFor("id:opened-task >> text:task-codex");
+  await app.press("label:Expand sidebar");
+  await app.waitFor(side + "label:#150 Codex row");
+  expect(app.shows(mark("task-codex", "cursor"))).toBe(true);
+  expect(app.shows(side + "label:Idle project")).toBe(true);
+  expect(app.shows(worker("ada"))).toBe(false);
+});
+
+for (const scheme of ["light", "dark"] as const) {
+  test(`folded marks stay centered and scroll independently (${scheme})`, async () => {
+    const app = await sidebar({ scheme });
+    await app.press("label:Many workers");
+    await app.press("label:Collapse sidebar");
+    await app.waitFor("label:Expand sidebar");
+    const leader = app.layout("id:global-leader-avatar")!;
+    const first = app.layout(logo("worker-0", "codex"))!;
+    expect(first.width).toBe(avatar.sm);
+    expect(
+      Math.abs(first.x + first.width / 2 - leader.x - leader.width / 2),
+    ).toBeLessThanOrEqual(1);
+    const last = logo("worker-23", "codex");
+    expect(app.layout(last)!.clipped).toBe(true);
+    await app.scroll(worker("worker-0"), 1500);
+    expect(app.layout(last)!.clipped).toBe(false);
+    expect(app.layout("id:global-leader-avatar")!.y).toBe(leader.y);
+    await app.press(worker("worker-23"));
+    expect(app.shows("id:opened-task >> text:job-23")).toBe(true);
+  });
+}
+
+test("keyboard opens a running task from the rail without creating a chat", async () => {
+  const app = await sidebar();
+  await app.press("label:Collapse sidebar");
+  await app.waitFor("label:Expand sidebar");
+  // Focus returns to Expand. Tab past Projects, Inbox, Free chats and Leader.
+  for (let step = 0; step < 5; step++) await app.keyboard.press("tab");
+  await app.keyboard.press("enter");
+  expect(app.shows("id:opened-task >> text:task-codex")).toBe(true);
+});
+
+test("the work chooser opens and selects a task by keyboard", async () => {
+  const app = await sidebar();
+  await app.press("label:Start work");
+  await app.press("label:Collapse sidebar");
+  await app.waitFor("label:Expand sidebar");
+  for (let step = 0; step < 5; step++) await app.keyboard.press("tab");
+  await app.keyboard.press("enter");
+  expect(app.shows("text:Setsuna · ~/workspace/site · #150 Codex row")).toBe(
+    true,
+  );
+  await app.keyboard.press("escape");
+  await app.waitUntil(
+    () => !app.shows("text:Setsuna · ~/workspace/site · #150 Codex row"),
+  );
+  await app.keyboard.press("enter");
+  await app.keyboard.press("down");
+  await app.keyboard.press("enter");
+  expect(app.shows("id:opened-task >> text:second")).toBe(true);
+});

@@ -1,4 +1,4 @@
-import { cleanup, keymap, signal } from "nsh";
+import { cleanup, effect, keymap, signal } from "nsh";
 
 // Centralized Escape-key dismissal stack for overlays (Modal, Sheet, Popover, Menu).
 // Only the topmost dismissable receives Escape; non-dismissable entries remain on top and
@@ -91,4 +91,21 @@ export function dismissTop(): boolean {
 /** Current depth of the dismissable stack (useful for tests and layering guards). */
 export function dismissStackSize() {
   return stack().length;
+}
+
+// Native menus, popovers and dialogs can own Escape themselves. Track their
+// lifetime without taking Escape away from them or changing the back stack.
+let popups = 0;
+export function trackPopup(open: () => boolean): void {
+  effect(() => {
+    if (!open()) return;
+    popups++;
+    return () => {
+      popups--;
+    };
+  });
+}
+
+export function overlayShowing(): boolean {
+  return popups > 0 || dismissStackSize() > 0;
 }

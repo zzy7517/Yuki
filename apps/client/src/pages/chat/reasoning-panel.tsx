@@ -10,8 +10,7 @@ import { ProcessStep, ProcessWindow } from "./process-step";
 const processWindowHeight = 176;
 
 /**
- * One thinking process of a reply at work. The latest keeps Stop and reserves its window; one an
- * insert left behind starts closed, and opens to the steps it already took.
+ * Each process starts closed. The latest keeps Stop even when closed.
  */
 export function ReasoningPanel(props: {
   steps: () => RunBlock[];

@@ -12,24 +12,30 @@ for (const width of [1440, 390]) {
     const app = await open("./fixtures/live-reply.tsx", { width, height: 900 });
     // At work: collapsible process window for steps + live streaming answer with caret.
     expect(app.shows("id:process-window")).toBe(true);
-    expect(app.shows("Process · 3 steps")).toBe(true);
+    expect(app.count("text:Process · 1 step")).toBe(2);
     expect(app.enabled("Stop")).toBe(true);
     expect(app.shows("label:Retry")).toBe(false);
-    expect(app.count("label:Note")).toBe(1);
+    expect(app.count("label:Note")).toBe(0);
     expect(app.shows(note)).toBe(true);
+    expect(app.shows("label:Thinking")).toBe(false);
+    expect(app.shows("id:step-check")).toBe(false);
+    expect(app.shows("baseUrl: https://example.invalid")).toBe(false);
+    await app.press("id:process-earlier >> label:Thinking process");
     expect(app.shows("label:Thinking")).toBe(true);
     // A thought starts folded; its words open on a press.
     expect(app.shows("Look at the provider config.")).toBe(false);
+    await app.press("id:process-earlier >> label:Thinking process");
     // Streaming answer is visible directly in reply-answer with 2px accent caret.
     expect(app.shows("id:reply-answer")).toBe(true);
     expect(app.shows("id:streaming-caret")).toBe(true);
     expect(app.shows(answer)).toBe(true);
-    // Completed tool step renders check icon instead of text badge.
+    // The other segment opens independently of the thought.
+    await app.press("id:process-window >> label:Thinking process");
     expect(app.shows("id:step-check")).toBe(true);
 
     // Collapsing the live process window hides the step rows while keeping Stop & streaming answer.
-    await app.press("label:Thinking process");
-    expect(app.shows(note)).toBe(false);
+    await app.press("id:process-window >> label:Thinking process");
+    expect(app.count("text:" + note)).toBe(1);
     expect(app.shows("id:reply-answer")).toBe(true);
     expect(app.enabled("Stop")).toBe(true);
 
@@ -41,7 +47,7 @@ for (const width of [1440, 390]) {
     expect(app.shows("text:Read config.json")).toBe(true);
     expect(app.shows("id:reply-answer")).toBe(true);
     expect(app.shows(answer)).toBe(true);
-    expect(app.shows(note)).toBe(false);
+    expect(app.count("text:" + note)).toBe(1);
     expect(app.shows("label:Copy")).toBe(true);
     expect(app.shows("label:Retry")).toBe(false);
     const finished = app.texts();
@@ -58,10 +64,12 @@ test("running tool step shows spinner turning into check when completed", async 
     height: 900,
   });
   await app.press("Running tool");
+  await app.press("id:process-window >> label:Thinking process");
   expect(app.shows("id:step-spinner")).toBe(true);
   expect(app.shows("id:step-check")).toBe(false);
 
   await app.press("Complete tool");
+  await app.press("id:process-window >> label:Thinking process");
   expect(app.shows("id:step-spinner")).toBe(false);
   expect(app.shows("id:step-check")).toBe(true);
 });
@@ -157,7 +165,7 @@ for (const width of [1440, 390]) {
   test(`an insert sits between the two processes, with its own time (${width}px)`, async () => {
     const app = await open("./fixtures/live-reply.tsx", {
       width,
-      height: 900,
+      height: 1200,
     });
     await app.press("Insert arrived");
     // The original bubble keeps only the original words.
@@ -172,9 +180,14 @@ for (const width of [1440, 390]) {
       true,
     );
     expect(app.shows("id:steered-insert-time")).toBe(true);
-    expect(app.shows("Process · 3 steps")).toBe(true);
+    expect(app.count("text:Process · 1 step")).toBe(2);
     expect(app.shows("Process · 2 steps")).toBe(true);
-    const earlier = app.layout("id:process-earlier")!;
+    const earlier = app.layout("id:process-earlier >> nth=1")!;
+    const noteBox = app.layout("text:" + note)!;
+    expect(noteBox.y).toBeGreaterThan(
+      app.layout("id:process-earlier >> nth=0")!.y,
+    );
+    expect(earlier.y).toBeGreaterThan(noteBox.y);
     const inserted = app.layout("id:steered-insert")!;
     const live = app.layout("id:process-window")!;
     const time = app.layout("id:steered-insert-time")!;
@@ -192,16 +205,17 @@ for (const width of [1440, 390]) {
     expect(app.count("label:Stop")).toBe(1);
     expect(app.shows("id:process-window >> label:Stop")).toBe(true);
     expect(app.shows("id:process-earlier >> label:Stop")).toBe(false);
+    expect(app.texts().some((text) => text.includes(".env"))).toBe(false);
+    await app.press("id:process-window >> label:Thinking process");
     expect(app.texts().some((text) => text.includes(".env"))).toBe(true);
-    expect(app.shows(note)).toBe(false);
-    expect(app.texts().some((text) => text.includes("config.json"))).toBe(
-      false,
-    );
+    expect(app.count("text:" + note)).toBe(1);
+    expect(app.shows("read · config.json")).toBe(false);
     expect(app.shows("Check the key next.")).toBe(false);
 
-    await app.press("id:process-earlier >> label:Thinking process");
-    expect(app.shows(note)).toBe(true);
-    expect(app.texts().some((text) => text.includes("config.json"))).toBe(true);
+    await app.press("id:process-window >> label:Thinking process");
+    await app.press("id:process-earlier >> nth=1 >> label:Thinking process");
+    expect(app.count("text:" + note)).toBe(1);
+    expect(app.shows("read · config.json")).toBe(true);
     expect(app.count("label:Stop")).toBe(1);
 
     await app.press("Finish");
@@ -229,9 +243,10 @@ test("a second insert sits at its own boundary", async () => {
   const texts = app.texts();
   const first = texts.indexOf("Also check the key.");
   const second = texts.indexOf("And the timeout.");
-  expect(first).toBeGreaterThan(texts.indexOf("Process · 3 steps"));
+  expect(first).toBeGreaterThan(texts.indexOf(note));
+  expect(texts.indexOf(note)).toBeGreaterThan(-1);
   expect(second).toBeGreaterThan(first);
-  expect(texts.indexOf("Process · 1 step")).toBeGreaterThan(second);
+  expect(texts.lastIndexOf("Process · 1 step")).toBeGreaterThan(second);
   expect(app.count("label:Stop")).toBe(1);
   expect(app.shows("收到你插入的消息")).toBe(false);
 
@@ -302,7 +317,7 @@ for (const [ending, status] of [
     expect(app.shows("text:Read config.json")).toBe(true);
     expect(app.texts().some((text) => text.includes(status))).toBe(true);
     expect(app.shows("id:reply-answer")).toBe(false);
-    expect(app.shows(note)).toBe(false);
+    expect(app.count("text:" + note)).toBe(1);
   });
 
 /** The run panel a task's "View process" opens, here opened from a reply. */
@@ -320,7 +335,7 @@ for (const [width, height] of [
     await app.press("label:View more");
     expect(app.shows(panel)).toBe(true);
     // The window under it is as it was: nothing opened in place.
-    expect(app.shows("Process · 3 steps")).toBe(true);
+    expect(app.count("text:Process · 1 step")).toBe(2);
     // The panel's timing strip and the whole process.
     expect(app.shows("label:Generation")).toBe(true);
     expect(app.count(`text:${note}`)).toBe(2);
@@ -334,7 +349,7 @@ for (const [width, height] of [
     const app = await open("./fixtures/live-reply.tsx", { width, height });
     await app.press("Finish");
     // The folded line opens to the turn's steps, and from there to the whole run.
-    await app.press("label:What this turn did");
+    await app.press("label:What this turn did >> nth=0");
     expect(app.shows(note)).toBe(true);
     await app.press("label:View more");
     expect(app.shows(panel)).toBe(true);
@@ -386,8 +401,9 @@ for (const width of [1440, 1024, 390]) {
       width,
       height: 900,
     });
-    // Start right after send: 0 steps, header says "Working…".
+    // Reserve the expanded process height even before its first step.
     await app.press("Start waiting");
+    await app.press("label:Thinking process");
     expect(app.shows("Working…")).toBe(true);
     const waitingWindow = app.layout("id:process-window")!;
     const waitingBelow = app.layout("id:below-message")!;
@@ -450,10 +466,10 @@ async function assertStopButtonFlush(
     expect(app.viewStyle("label:Stop")?.backgroundColor).toBe(
       rgba(palette(scheme).selected),
     );
-    await app.hover("label:Thinking process");
+    await app.hover("id:process-window >> label:Thinking process");
   }
 
-  await app.press("label:Thinking process");
+  await app.press("id:process-window >> label:Thinking process");
   const collapsedWindow = app.layout("id:process-window")!;
   const collapsedStop = app.layout("label:Stop")!;
   expect(collapsedWindow.height).toBe(26);
@@ -475,9 +491,10 @@ for (const width of [1440, 1024, 390]) {
       colorScheme: "light",
     });
 
+    await app.press("id:process-window >> label:Thinking process");
     await assertStopButtonFlush(app, width, "light");
 
-    await app.press("label:Thinking process");
+    await app.press("id:process-window >> label:Thinking process");
     await app.setColorScheme("dark");
     await assertStopButtonFlush(app, width, "dark");
 
@@ -498,6 +515,7 @@ for (const width of [1440, 390]) {
     expect(app.shows(note)).toBe(true);
     expect(app.shows("label:Note")).toBe(false);
     expect(app.count("label:Stop")).toBe(1);
+    await app.press("id:process-window >> label:Thinking process");
     await app.press("id:process-window >> label:Thinking process");
     expect(app.shows(note)).toBe(true);
     expect(app.shows(answer)).toBe(true);

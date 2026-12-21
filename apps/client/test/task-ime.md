@@ -13,10 +13,10 @@
 
 ```sh
 pnpm --filter @yuki/client test:ime:macos
-node scripts/nsh.mjs test test/inbox-navigation.test.tsx --filter 'desktop task input' --target macos --release
+node scripts/nsh.mjs test test/inbox-navigation.test.tsx --filter 'desktop task input' --target macos --headless --release
 ```
 
-[原生用例](.native/composer-ime.test.tsx)单独运行。无界面的 `compose` 没有 AppKit 标记范围的起点。nsh 0.9.0 下，发送或退格清空「你」「你好」后预编辑「你好啊」，回车确认再按 b，只看到「好啊b」「啊b」。0.10.1 的 [RichEditor](https://github.com/longbridge/nsh/blob/v0.10.1/crates/nsh-base/src/rich_editor/view/controller.rs) 在组合开始时根据标记起点排除不可能仍在输入框里的前缀。这里通过 AppKit 合成标记文本，未操作系统输入法或候选窗。
+[原生用例](.native/composer-ime.test.tsx)单独运行。`--headless` 让 AppKit 窗口留在桌面壁纸层下方，不弹到用户屏幕上。无界面的 `compose` 没有 AppKit 标记范围的起点。nsh 0.9.0 下，发送或退格清空「你」「你好」后预编辑「你好啊」，回车确认再按 b，只看到「好啊b」「啊b」。0.10.1 的 [RichEditor](https://github.com/longbridge/nsh/blob/v0.10.1/crates/nsh-base/src/rich_editor/view/controller.rs) 在组合开始时根据标记起点排除不可能仍在输入框里的前缀。这里通过 AppKit 合成标记文本，未操作系统输入法或候选窗。
 
 ## Chromium 输入法协议
 

@@ -3,9 +3,7 @@
  *
  * Bound to one concrete `terminalId`: attaches with replay deduplication (`unseenSlice`),
  * suppresses emulator auto-answers during replay (`isReplayAnswer`), debounces resize, and
- * automatically re-attaches after a dropped host connection. Leaving the tab leaves the host
- * process running; closing only the tab keeps it running, while ending the terminal calls
- * `terminalClose` for this id alone.
+ * automatically re-attaches after a dropped host connection. Only an explicit close ends the host process.
  */
 import type { WorkspaceTerminalData } from "@yuki/client-contracts";
 import { WireError } from "@yuki/client-contracts/wire";
@@ -41,7 +39,6 @@ export function CenterTerminalTabView(props: {
   tab: CenterTerminalTab;
   controller: CenterTabsController;
   active: () => boolean;
-  onCloseTab: () => void;
 }) {
   const host = useHost();
   const fonts = Fonts();
@@ -103,10 +100,9 @@ export function CenterTerminalTabView(props: {
         replayedAt = Date.now();
         draw({ text: replay.text, end: replay.end });
         for (const chunk of waiting) draw(chunk);
-        ended.set(
-          replay.open ? undefined : { reason: "exit", code: replay.code },
-        );
-        if (replay.open && untracked(props.active) && cols >= 1 && rows >= 1) {
+        // An exit event can arrive before an earlier attach reply.
+        if (!replay.open) ended.set({ reason: "exit", code: replay.code });
+        if (!ended() && untracked(props.active) && cols >= 1 && rows >= 1) {
           sentCols = 0;
           sentRows = 0;
           pushResize();
@@ -187,39 +183,53 @@ export function CenterTerminalTabView(props: {
   }
 
   async function reopen() {
-    if (reopening()) return;
+    const { controller, tab } = props;
+    const { terminalActions } = controller.record;
+    if (terminalActions.has(tab.id)) return;
+    terminalActions.set(tab.id, "reopening");
     reopening.set(true);
     problem.set("");
+    const closeRequested = () =>
+      terminalActions.get(tab.id) === "closeAfterReopen";
     try {
       const opened = await host.call("taskWorkspace", "terminalOpen", {
-        ...props.tab.target,
+        ...tab.target,
         ...sizeParams(cols, rows),
       });
-      // The tab key and close/reconnect actions must follow the new PTY too.
-      props.controller.openTerminal({
-        target: props.tab.target,
-        terminalId: opened.terminalId,
-        rootPath: props.tab.rootPath,
-      });
-      props.controller.remove(props.tab.id);
+      // A close while terminalOpen was in flight belongs to the new PTY.
+      // Mount its tab first so a failed close still has a retry target.
+      const id = controller.openTerminal(
+        {
+          target: tab.target,
+          terminalId: opened.terminalId,
+          rootPath: tab.rootPath,
+        },
+        tab.id,
+      );
+      if (closeRequested()) {
+        const next = controller.tabs().find((one) => one.id === id);
+        if (next?.kind === "terminal") void controller.closeTerminal(next);
+      }
     } catch (error) {
       logProblem(error);
-      problem.set(problemText(error));
+      if (closeRequested()) controller.remove(tab.id);
+      else problem.set(problemText(error));
     } finally {
+      terminalActions.delete(tab.id);
       reopening.set(false);
     }
   }
 
-  // Tell the central tab bar whether closing this tab requires termination confirmation.
-  props.controller.hooks.isTerminalRunning.set(
+  // An attach error alone does not mean the shell has exited.
+  props.controller.hooks.terminalEnded.set(
     props.tab.id,
-    () => ended() === undefined && !problem(),
+    () => ended() !== undefined,
   );
   cleanup(() => {
     attaches += 1;
     held = undefined;
     if (resizeTimer !== undefined) clearTimeout(resizeTimer);
-    props.controller.hooks.isTerminalRunning.delete(props.tab.id);
+    props.controller.hooks.terminalEnded.delete(props.tab.id);
   });
 
   const endedText = () => {
@@ -317,7 +327,9 @@ export function CenterTerminalTabView(props: {
                         label={uiText("centerFileCloseTab")}
                         tone="ghost"
                         size={control.md}
-                        onPress={props.onCloseTab}
+                        onPress={() =>
+                          void props.controller.closeTerminal(props.tab)
+                        }
                       />
                       <Button
                         label={uiText("terminalReopen")}

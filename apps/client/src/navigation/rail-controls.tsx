@@ -1,18 +1,13 @@
 import type { JSX, Point, ViewRef, ViewStyle } from "nsh";
 import type { IconName } from "../components/icons";
 import { View } from "nsh";
-import { colors, focusRing, Icon, Label } from "../components";
+import { colors, focusRing, Icon } from "../components";
 import { hoverFade } from "../components/motion";
-import { dotSize } from "../components/status-dot";
 import { CornerMark } from "../components/corner-mark";
 import { uiText } from "../i18n";
 import { control, icon, radius, space } from "../components/tokens";
 import { formatUnread } from "../services/unread";
-import { UnreadPill } from "../ui";
-
-/** A rail destination: its icon over its caption. */
-const buttonHeight = 40;
-const labelWidth = 48;
+import { hint, UnreadPill } from "../ui";
 
 export function RailButton(props: {
   label: string;
@@ -103,40 +98,32 @@ export function RailButton(props: {
 }
 
 export function RailEntry(props: {
+  testID: string;
   label: string;
-  selected?: boolean;
-  /** One of its members is at work. */
-  active?: boolean;
-  /** Unread replies, drawn on the icon. Archived rows pass 0. */
-  count?: number;
-  onPress: () => void;
-  onContextMenu?: (event: { position: Point }) => void;
-  onLongPress?: (event: { position: Point }) => void;
+  selected: boolean;
+  onPress?: () => void;
   children: JSX.Element;
 }) {
   const c = colors();
   return (
     <View
+      testID={props.testID}
       role="button"
       accessibilityLabel={props.label}
+      tooltip={hint(props.label, c)}
       accessibilityState={{ selected: props.selected }}
       onPress={props.onPress}
-      onContextMenu={props.onContextMenu}
-      onLongPress={props.onLongPress}
       hoverStyle={{
         backgroundColor: props.selected ? c().selected : c().selectedSoft,
       }}
       focusVisibleStyle={focusRing(c(), "inset")}
       style={{
-        position: "relative",
-        height: buttonHeight,
+        height: space[40],
         flexShrink: 0,
         alignItems: "center",
+        justifyContent: "center",
         marginHorizontal: space[4],
         marginVertical: space[2],
-        paddingTop: space[4],
-        paddingHorizontal: space[4],
-        gap: space[2],
         borderRadius: radius.md,
         backgroundColor: props.selected ? c().selected : "transparent",
         cursor: "pointer",
@@ -144,33 +131,6 @@ export function RailEntry(props: {
       }}
     >
       {props.children}
-      <Label
-        variant="caption"
-        tone={props.selected ? "ink" : "mutedInk"}
-        lines={1}
-        style={{ maxWidth: labelWidth, textAlign: "center" }}
-      >
-        {props.label}
-      </Label>
-      <If when={props.active}>
-        <View
-          style={{
-            position: "absolute",
-            top: space[2],
-            left: space[2],
-            width: dotSize,
-            height: dotSize,
-            borderRadius: radius.pill,
-            backgroundColor: c().green,
-          }}
-        />
-      </If>
-      <If when={(props.count ?? 0) > 0}>
-        <UnreadPill
-          count={props.count ?? 0}
-          style={{ position: "absolute", top: 0, right: 0 }}
-        />
-      </If>
     </View>
   );
 }

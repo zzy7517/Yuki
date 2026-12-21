@@ -33,12 +33,14 @@ import {
   computed,
   effect,
   keyboardFrame,
+  platform,
   signal,
   untracked,
   View,
   windowSize,
 } from "nsh";
 import { focus } from "nsh/base";
+import { overlayShowing } from "../../ui/behaviors/dismissable";
 import { useFocusArea } from "../../app/focus-areas";
 
 import {
@@ -392,12 +394,25 @@ function ComposerBody(
     let hadTabs = props.hasTaskTabs();
     effect(() => {
       const open = Boolean(props.hasTaskTabs?.());
-      if (hadTabs && !open)
-        queueMicrotask(() => {
-          if (!props.hasTaskTabs?.() && props.autoFocus && canFocus())
-            editor.focus();
-        });
+      const returning = hadTabs && !open;
       hadTabs = open;
+      if (!returning) return;
+      const restore = () => {
+        if (
+          !props.hasTaskTabs?.() &&
+          props.autoFocus &&
+          canFocus() &&
+          !overlayShowing()
+        )
+          editor.focus();
+      };
+      // In a browser the editor cannot take focus until the display change
+      // has reached the DOM. Cancel a pending handoff on navigation.
+      if (platform.os === "web") {
+        const timer = setTimeout(restore, 0);
+        return () => clearTimeout(timer);
+      }
+      queueMicrotask(restore);
     });
   }
   const text = computed(() => {

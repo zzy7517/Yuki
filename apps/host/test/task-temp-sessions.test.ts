@@ -13,6 +13,7 @@
  */
 import type {
   BoardTaskDetail,
+  TaskWorkspaceResults,
   ConversationSummary,
   MemberView,
   MessageView,
@@ -32,7 +33,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { assert, describe, expect, it } from "vitest";
+import { connect } from "./client";
 import { ptyBackend } from "../src/terminal/pty";
 import { registryOf, runtimeOf, section, until, World } from "./world";
 import { repository as sshRepository, usual, yard } from "./sshyard";
@@ -64,6 +66,197 @@ interface ObservedTurn {
 }
 
 describe("task temporary sessions", () => {
+  it("only commits the first accepted message, even across retries, discard and restart", async () => {
+    const options = {
+      timer: false,
+      taskRuns: false,
+      runtimes: registryOf(
+        runtimeOf("claude", (turn) => {
+          turn.say("ok");
+        }),
+      ),
+    };
+    let world = await World.start(options);
+    try {
+      const { project } = await world.project();
+      const worker = await world.agent("Worker");
+      const { tasks } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          workspace: "local",
+          tasks: [
+            { title: "Local", description: "Local test", assignee: worker.id },
+          ],
+        },
+      );
+      const taskId = tasks[0]?.id;
+      assert.isDefined(taskId);
+      const ops = world.client.state().ops;
+      expect(ops).toContain("taskWorkspace.sessionCreate");
+      expect(ops).toContain("taskWorkspace.sessionList");
+      expect(ops).toContain("taskWorkspace.sessionHistory");
+      expect(ops).toContain("taskWorkspace.sessionDiscard");
+      const draft = async () =>
+        (
+          await world.call<TaskWorkspaceResults["sessionCreate"]>(
+            "taskWorkspace",
+            "sessionCreate",
+            { taskId },
+          )
+        ).session.conversationId;
+      const list = async () =>
+        (
+          await world.call<TaskWorkspaceResults["sessionList"]>(
+            "taskWorkspace",
+            "sessionList",
+            { taskId },
+          )
+        ).sessions.map((one) => one.conversationId);
+      const history = async () =>
+        (
+          await world.call<TaskWorkspaceResults["sessionHistory"]>(
+            "taskWorkspace",
+            "sessionHistory",
+            {},
+          )
+        ).sessions;
+      const stored = () =>
+        world.host.store.all(
+          "SELECT id FROM conversation WHERE workspace_task_id = ?",
+          taskId,
+        );
+      const abandoned = await draft();
+      const conversationId = await draft();
+      expect(stored()).toEqual([]);
+      expect(await list()).toEqual([]);
+      expect(await history()).toEqual([]);
+      const discard = (id: string) =>
+        world.call("taskWorkspace", "sessionDiscard", {
+          taskId,
+          conversationId: id,
+        });
+      expect(await discard(abandoned)).toEqual({ discarded: true });
+      await expect(
+        world.send({ conversationId: abandoned, text: "late" }),
+      ).rejects.toMatchObject({ problem: { code: "unknown_conversation" } });
+      const send = (text: string, attachments: string[] = []) =>
+        world.call("conversations", "send", {
+          conversationId,
+          text,
+          attachments,
+          clientId: "same-input",
+        });
+      await expect(send("   ")).rejects.toMatchObject({
+        problem: { code: "empty" },
+      });
+      await expect(send("failed", ["missing"])).rejects.toMatchObject({
+        problem: { code: "unknown_attachment" },
+      });
+      expect(stored()).toEqual([]);
+      expect(await list()).toEqual([]);
+      await world.call("conversations", "attach", {
+        conversationId,
+        uploadId: "sample-file",
+        name: "a.txt",
+        index: 0,
+        data: "YQ==",
+        last: true,
+      });
+      expect(stored()).toEqual([]);
+      const other = connect(world.host.url.replace("http://", "ws://") + "/ws");
+      try {
+        await other.greeted;
+        await Promise.all([
+          send("accepted", ["sample-file"]),
+          other.wire.call("conversations", "send", {
+            conversationId,
+            text: "accepted",
+            attachments: ["sample-file"],
+            clientId: "same-input",
+          }),
+        ]);
+      } finally {
+        other.close();
+      }
+      expect(await discard(conversationId)).toEqual({ discarded: false });
+      expect(await list()).toEqual([conversationId]);
+      expect(stored()).toEqual([{ id: conversationId }]);
+      const userRows = () =>
+        world.host.store.all(
+          "SELECT text FROM message WHERE conversation_id = ? AND author = 'user'",
+          conversationId,
+        );
+      expect(userRows()).toEqual([{ text: "accepted" }]);
+      expect(await history()).toMatchObject([
+        { conversationId, taskId, name: "accepted" },
+      ]);
+      await world.call("tasks", "archive", { taskId });
+      const archived = await history();
+      expect(archived).toHaveLength(1);
+      expect(archived).toEqual(
+        (
+          await world.call<TaskWorkspaceResults["sessionList"]>(
+            "taskWorkspace",
+            "sessionList",
+            { taskId },
+          )
+        ).sessions,
+      );
+      const lost = await draft();
+      await world.halt();
+      world = await World.start({ ...options, dataDir: world.dataDir });
+      expect(await list()).toEqual([conversationId]);
+      expect(stored()).toEqual([{ id: conversationId }]);
+      expect(await history()).toMatchObject([
+        { conversationId, taskId, name: "accepted" },
+      ]);
+      expect(
+        world.host.product.tasks.board.find(taskId)?.archivedAt,
+      ).toBeTruthy();
+      const resume = (resumeId: string) =>
+        world.call<TaskWorkspaceResults["sessionCreate"]>(
+          "taskWorkspace",
+          "sessionCreate",
+          { taskId, resumeId },
+        );
+      expect((await resume(conversationId)).session.draft).toBeUndefined();
+      expect((await resume(lost)).session).toMatchObject({
+        conversationId: lost,
+        draft: true,
+      });
+      await expect(resume("../invalid")).rejects.toMatchObject({
+        problem: { code: "bad_args" },
+      });
+      expect(await list()).toEqual([conversationId]);
+      await send("accepted", ["sample-file"]);
+      expect(userRows()).toEqual([{ text: "accepted" }]);
+      await world.follow("conversations." + conversationId);
+      expect(
+        section<TimelineSection>(
+          world.client,
+          "conversations." + conversationId,
+          "timeline",
+        )?.messages[0]?.text,
+      ).toBe("accepted");
+      // Older hosts persisted empty sessions on create. Keep the row, omit it from global history.
+      const conversations = world.host.product.engine.conversations;
+      conversations.insertWorkspaceDraft({
+        ...conversations.require(conversationId),
+        id: "legacy-empty",
+        lastSeq: 0,
+        readSeq: 0,
+      });
+      expect(await list()).toContain("legacy-empty");
+      expect((await history()).map((one) => one.conversationId)).toEqual([
+        conversationId,
+      ]);
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("runs temporary sessions and terminals in the exact same task worktree, distinct from the main repo, isolated from the main task", async () => {
     const root = mkdtempSync(join(tmpdir(), "yuki-temp-sessions-"));
     const repo = join(root, "main-repo");
@@ -405,9 +598,7 @@ describe("task temporary sessions", () => {
         s1.conversationId,
         s2.conversationId,
       ]);
-      expect(list2.sessions.map((s) => s.conversationId)).toEqual([
-        t2Session.conversationId,
-      ]);
+      expect(list2.sessions).toEqual([]);
 
       world.client.wire.subscribe(`conversations.${t2Session.conversationId}`);
       await world.call("conversations", "send", {

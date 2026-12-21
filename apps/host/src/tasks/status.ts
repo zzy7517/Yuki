@@ -31,8 +31,10 @@ export const reviewedOrDone = (status: BoardTaskStatus): boolean =>
  * backlog is not claimed yet, and one that is done or cancelled has nothing more to do with it:
  * those comments are recorded and read by whoever looks. (`runner.ts` is what answers.)
  */
-export const workable = (status: BoardTaskStatus): boolean =>
-  MEANING[status].workable;
+export const workable = (status: BoardTaskStatus | string): boolean =>
+  Object.entries(MEANING).some(
+    ([name, meaning]) => name === status && meaning.workable,
+  );
 
 /** Done or cancelled: the statuses a task can be archived in by itself. */
 export const FINISHED_STATUSES = [

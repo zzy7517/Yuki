@@ -148,6 +148,25 @@ const initialTasks: BoardTaskView[] = [
   ),
 ];
 
+const mirror = {
+  ...project,
+  id: "mirror",
+  path: "/workspace/mirror",
+  display: "~/workspace/mirror",
+};
+const reply = (
+  status: ConversationSummary["participants"][number]["status"],
+): ConversationSummary => ({
+  ...conversation,
+  id: "chat-mirror",
+  projectId: mirror.id,
+  name: "Review",
+  participants: [
+    { agentId: "ada", sessionId: null, lastSeq: 1, status: "idle" },
+    { agentId: "rex", sessionId: "session", lastSeq: 1, status },
+  ],
+});
+
 function Fixture() {
   const host = createHost();
   const list = <T,>(items: T[]) => ({
@@ -157,6 +176,7 @@ function Fixture() {
   });
   const people = signal(agents);
   const work = signal(initialTasks);
+  const chats = signal([conversation]);
   const opened = signal("");
   const page = signal<Page>("chat");
   const selected = signal("main-site");
@@ -169,6 +189,7 @@ function Fixture() {
       status: "open",
       ops: [
         "projects.add",
+        "conversations.ensureGlobalLeader",
         "conversations.openProjectChat",
         "agents.resolveRuntime",
       ],
@@ -176,11 +197,19 @@ function Fixture() {
         ...state.targets,
         agents: list(people()),
         projects: {
-          sections: { list: [project], singleLeader: true },
+          sections: {
+            list: [
+              project,
+              mirror,
+              { ...project, id: "quiet", name: "Idle project" },
+            ],
+            singleLeader: true,
+          },
           revisions: {},
           version: 0,
         },
-        conversations: list([conversation]),
+        conversations: list(chats()),
+        inbox: list([]),
         tasks: list(work()),
       },
     }));
@@ -188,10 +217,80 @@ function Fixture() {
   host.address.set({ origin: "http://example.invalid" });
   host.call = async <T,>() => undefined as T;
 
-  const reassign = () => {
+  const reassign = (assigneeAgentId: string) => {
     work.update((tasks) =>
       tasks.map((item) =>
-        item.id === "task-codex" ? { ...item, assigneeAgentId: "mira" } : item,
+        item.id === "task-codex" ? { ...item, assigneeAgentId } : item,
+      ),
+    );
+    sync();
+  };
+  const start = () => {
+    people.set(agents.map((person) => ({ ...person, avatarSeed: null })));
+    work.set([
+      ...initialTasks,
+      task("second", 151, "Deploy", {
+        projectId: mirror.id,
+        conversationId: null,
+        status: "in_progress",
+        runStatus: "starting",
+      }),
+      task("third", 152, "Publish", {
+        projectId: mirror.id,
+        status: "in_progress",
+        runStatus: "running",
+        assigneeAgentId: "mira",
+      }),
+      task("binding", 153, "Build", {
+        status: "in_progress",
+        runStatus: "running",
+        assigneeAgentId: "bind-claude",
+      }),
+    ]);
+    chats.set([conversation, reply("working")]);
+    sync();
+  };
+  const stop = () => {
+    work.set([
+      ...initialTasks.map(
+        (item): BoardTaskView =>
+          item.id === "task-codex"
+            ? { ...item, runStatus: "interrupted" }
+            : item,
+      ),
+      task("queued", 151, "Queued", {
+        status: "in_progress",
+        runStatus: "queued",
+      }),
+      task("review", 152, "Finished", {
+        status: "in_review",
+        runStatus: "completed",
+      }),
+      task("unknown", 153, "Unknown", {
+        status: "in_progress",
+        runStatus: "running",
+        assigneeAgentId: "gem",
+      }),
+    ]);
+    chats.set([
+      conversation,
+      reply("queued"),
+      { ...reply("working"), id: "free", type: "free" },
+    ]);
+    sync();
+  };
+  const many = () => {
+    const crowd = Array.from({ length: 24 }, (_, i) =>
+      agent("worker-" + i, "Worker " + i),
+    );
+    people.set(crowd);
+    work.set(
+      crowd.map((person, i) =>
+        task("job-" + i, 200 + i, "Job", {
+          status: "in_progress",
+          runStatus: "running",
+          assigneeAgentId: person.id,
+        }),
       ),
     );
     sync();
@@ -204,34 +303,42 @@ function Fixture() {
   return (
     <Palette.Provider value={() => palette(colorScheme())}>
       <Host.Provider value={host}>
-        <View style={{ flex: 1 }}>
-          <View style={{ ...row, gap: 8, padding: 8, flexShrink: 0 }}>
-            <Button label="Reassign Codex task" onPress={reassign} />
-            <Button label="Drop agents" onPress={dropAgents} />
-          </View>
-          <View testID="opened-task">
-            <Button label={opened() || "none"} onPress={() => {}} />
-          </View>
-          <View style={{ ...row, flex: 1, alignItems: "stretch" }}>
-            <DesktopSidebar
-              page={page()}
-              onNavigate={page.set}
-              selected={page() === "chat" ? selected() : ""}
-              onConversation={selected.set}
-              onCreate={() => {}}
-              onArchived={() => {}}
-              onPalette={() => {}}
-              collapsed={collapsed()}
-              onToggle={() => collapsed.set(!collapsed())}
-              taskId={taskId()}
-              onOpenInboxTask={() => {}}
-              onOpenTask={(id) => {
-                opened.set(id);
-                taskId.set(id);
-                page.set("tasks");
-              }}
+        <View style={{ ...row, flex: 1, alignItems: "stretch" }}>
+          <DesktopSidebar
+            page={page()}
+            onNavigate={page.set}
+            selected={page() === "chat" ? selected() : ""}
+            onConversation={(id) => {
+              selected.set(id);
+              page.set("chat");
+              opened.set(id);
+            }}
+            onCreate={() => opened.set("created")}
+            onArchived={() => {}}
+            onPalette={() => {}}
+            collapsed={collapsed()}
+            onToggle={() => collapsed.set(!collapsed())}
+            taskId={taskId()}
+            onOpenInboxTask={() => {}}
+            onOpenTask={(id) => {
+              opened.set(id);
+              taskId.set(id);
+              page.set("tasks");
+            }}
+          />
+          <View style={{ flex: 1, alignItems: "flex-start" }}>
+            <Button
+              label="Reassign Codex task"
+              onPress={() => reassign("mira")}
             />
-            <View style={{ flex: 1 }} />
+            <Button label="Assign to Rex" onPress={() => reassign("rex")} />
+            <Button label="Drop agents" onPress={dropAgents} />
+            <Button label="Start work" onPress={start} />
+            <Button label="Stop work" onPress={stop} />
+            <Button label="Many workers" onPress={many} />
+            <View testID="opened-task">
+              <Button label={opened() || "none"} onPress={() => {}} />
+            </View>
           </View>
         </View>
       </Host.Provider>

@@ -911,8 +911,16 @@ export class Engine {
    * draft's words are left behind, and nothing waits in that other chat without the person
    * knowing. The same `clientId` sent again is the same message before any of that is asked.
    */
-  async send(input: SendInput): Promise<SendResult> {
-    const conversation = this.#conversations.require(input.conversationId!);
+  async send(
+    input: SendInput,
+    draft?: {
+      chat: ConversationRecord;
+      uploads: Map<string, () => void>;
+      accepted: () => void;
+    },
+  ): Promise<SendResult> {
+    const conversation =
+      draft?.chat ?? this.#conversations.require(input.conversationId!);
     const files = input.attachments ?? [];
     // Absent and blank are the same complaint: there is nothing to say. Files alone are something
     // to say, though: a screenshot with no words is a message.
@@ -960,9 +968,12 @@ export class Engine {
       solo &&
       project !== undefined &&
       chatType(conversation, project) === "project";
-    const members = this.#conversations
-      .participants(conversation.id)
-      .map((one) => one.agentId);
+    const members =
+      draft && conversation.stewardId
+        ? [conversation.stewardId]
+        : this.#conversations
+            .participants(conversation.id)
+            .map((one) => one.agentId);
     if (
       input.expectedAgentId !== undefined &&
       ((inProject &&
@@ -991,6 +1002,12 @@ export class Engine {
           : undefined,
     }));
     const write = () => {
+      // Same transaction as claim, the user row and the queued reply. On refusal the
+      // draft (including staged uploads) stays available for another attempt.
+      if (draft) {
+        this.#conversations.insertWorkspaceDraft(conversation);
+        for (const register of draft.uploads.values()) register();
+      }
       const carried = this.#attachments.claim(
         this.attachmentOwner(conversation),
         files,
@@ -1066,6 +1083,7 @@ export class Engine {
             ? this.#claimInProject(project, conversation.id, planned, taken)
             : taken();
         });
+    draft?.accepted();
     const joined: string[] = [];
     const joinedReplies: Record<string, string> = {};
     for (const { agentId, join: running } of planned) {
@@ -2464,7 +2482,7 @@ export class Engine {
       // What the project shares of other agents' task reports, for a turn that is told its words
       // here: never for a slash command, which reaches the runtime as it was written.
       const reports =
-        this.#reports === undefined || verbatim
+        this.#reports === undefined || verbatim || workspaceTaskId !== undefined
           ? undefined
           : this.#reports.for(project, agent.id, {
               conversationId: conversation.id,
@@ -3037,8 +3055,8 @@ export class Engine {
     const kept = replyOf(outcome.rows);
     if (outcome.controlText !== undefined) kept.text = outcome.controlText;
     const reported = scheduler?.reported(current);
-    // The executor may add a closing sentence after finish_task. Keep it
-    // in the process along with the calls, never as another chat answer.
+    // Activity and Leader reads use the original report in row.text. The same
+    // reply carries the assistant's final Markdown at the end of its process.
     if (reported && kept.text && kept.text !== current.text)
       kept.process.push({ type: "text", text: kept.text });
     const activity = {

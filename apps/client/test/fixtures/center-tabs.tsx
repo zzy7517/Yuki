@@ -30,6 +30,7 @@ import { storedPalette } from "../../src/app/appearance-preferences";
 import { palette, Palette, Screen, type Layout } from "../../src/components";
 import { hasWorkspaceDrafts } from "../../src/pages/chat/workspace-state";
 import { FocusAreas, createFocusAreas } from "../../src/app/focus-areas";
+import { FreeChatsControl } from "../../src/navigation/free-chats";
 import { TaskDetail } from "../../src/pages/tasks/task-detail";
 import { createHost, Host } from "../../src/services/host";
 import { Button } from "../../src/ui";
@@ -164,12 +165,18 @@ function makeTask(id: "t2" | "t3", english = false): BoardTaskDetail {
   } as unknown as BoardTaskDetail;
 }
 
-function Fixture(props: { capture: boolean; skin?: string }) {
+function Fixture(props: {
+  capture: boolean;
+  skin?: string;
+  scenario?: string;
+}) {
   const host = createHost();
   const log: string[] = [];
   const sent = signal<string[]>([]);
   const activeTask = signal<"t2" | "t3">("t2");
   let broken = false;
+  let pauseTerminal = false;
+  let releaseTerminal: (() => void) | undefined;
   const restartState = signal("");
 
   const record = (entry: string) => {
@@ -226,7 +233,7 @@ function Fixture(props: { capture: boolean; skin?: string }) {
     ],
   ]);
 
-  // Seed terminals: one pre-existing open terminal on t2 so "connect existing terminal" works.
+  // An earlier client left a terminal running. It must never be closed by a different tab.
   let terminalSeq = 1;
   const terminals = new Map<
     string,
@@ -255,6 +262,7 @@ function Fixture(props: { capture: boolean; skin?: string }) {
 
   // Seed temporary sessions store.
   let sessionSeq = 0;
+  let finishSend: (() => void) | undefined;
   const tempSessions = new Map<string, WorkspaceSessionInfo>();
   const convTimelines = new Map<string, MessageView[]>([
     [
@@ -465,9 +473,36 @@ function Fixture(props: { capture: boolean; skin?: string }) {
     "taskWorkspace.terminalResize",
     "taskWorkspace.terminalClose",
     "taskWorkspace.sessionCreate",
+    "taskWorkspace.sessionDiscard",
     "taskWorkspace.sessionList",
   ];
 
+  if (props.scenario === "sessionOnly" || props.scenario === "none")
+    ops.splice(ops.indexOf("taskWorkspace.terminalOpen"), 1);
+  if (props.scenario === "terminalOnly" || props.scenario === "none")
+    ops.splice(ops.indexOf("taskWorkspace.sessionCreate"), 1);
+  const detail = makeTask("t2");
+  if (props.scenario === "unmade" || props.scenario === "local") {
+    const mode = props.scenario === "local" ? "local" : "worktree";
+    targets["tasks.t2"].sections.task = {
+      ...detail,
+      workspace: { ...detail.workspace, mode, path: null },
+      workspaces: detail.workspaces?.map((one) => ({
+        ...one,
+        mode,
+        path: null,
+      })),
+    };
+  }
+  if (props.scenario === "history") {
+    ops.push("taskWorkspace.sessionHistory");
+    const archived = { ...makeTask("t2"), archivedAt: now };
+    Object.assign(targets.tasks.sections, {
+      list: [makeTask("t3")],
+      archived: [archived],
+    });
+    targets["tasks.t2"].sections.task = archived;
+  }
   let hostStatus: "open" | "reconnecting" = "open";
   const pushState = (status: "open" | "reconnecting" = hostStatus) => {
     hostStatus = status;
@@ -524,12 +559,18 @@ function Fixture(props: { capture: boolean; skin?: string }) {
             code: "no_workspace",
           });
         }
+        if (props.scenario === "sending")
+          await new Promise<void>((done) => {
+            finishSend = done;
+          });
         const list = convTimelines.get(cid) ?? [];
         const seq1 = list.length + 1;
         const clientId =
           typeof args.clientId === "string" && args.clientId
             ? args.clientId
             : undefined;
+        const prior = list.find((one) => one.id === clientId);
+        if (prior) return { message: prior };
         const msgId = clientId ?? `u-${cid}-${seq1}`;
         const userMsg: MessageView = {
           id: msgId,
@@ -572,6 +613,15 @@ function Fixture(props: { capture: boolean; skin?: string }) {
           updatedAt: now + seq2,
         };
         convTimelines.set(cid, [...list, userMsg, replyMsg]);
+        const session = tempSessions.get(cid);
+        if (session) {
+          delete session.draft;
+          if (props.scenario === "history" && seq1 === 1) {
+            session.name = String(args.text);
+            const info = convInfos.get(cid);
+            if (info) convInfos.set(cid, { ...info, name: session.name });
+          }
+        }
         pushState();
         return { message: userMsg };
       }
@@ -602,9 +652,24 @@ function Fixture(props: { capture: boolean; skin?: string }) {
     }
 
     if (target === "taskWorkspace") {
-      if (broken && (action === "terminalOpen" || action === "sessionCreate")) {
+      if (
+        broken &&
+        (action === "terminalOpen" ||
+          action === "terminalAttach" ||
+          action === "terminalClose" ||
+          action === "sessionCreate")
+      ) {
         throw new WireError("server", "This workspace is unavailable", {
           code: "no_workspace",
+        });
+      }
+      if (
+        pauseTerminal &&
+        (action === "terminalOpen" || action === "terminalClose")
+      ) {
+        pauseTerminal = false;
+        await new Promise<void>((resolve) => {
+          releaseTerminal = resolve;
         });
       }
       if (action === "status") {
@@ -692,6 +757,7 @@ function Fixture(props: { capture: boolean; skin?: string }) {
         const term = terminals.get(id);
         if (!term) return { ok: false };
         const chunk = String(args.data ?? "");
+        if (chunk === "\x17") record("Ctrl+W");
         if ((term.output + chunk).endsWith("exit\r")) {
           term.info.open = false;
           term.info.code = 0;
@@ -709,17 +775,20 @@ function Fixture(props: { capture: boolean; skin?: string }) {
       if (action === "terminalClose") {
         const id = String(args.terminalId);
         const term = terminals.get(id);
-        if (term) {
-          term.info.open = false;
-          term.info.code = 0;
-          terminals.delete(id);
+        if (!term || term.taskId !== taskId) {
+          throw new WireError("server", "No terminal", { code: "no_terminal" });
         }
-        return { closed: Boolean(term) };
+        terminals.delete(id);
+        return { closed: true };
       }
       if (action === "sessionCreate") {
         sessionSeq += 1;
-        const cid = `temp-${taskId}-${sessionSeq}`;
+        const cid =
+          typeof args.resumeId === "string"
+            ? args.resumeId
+            : `temp-${taskId}-${sessionSeq}`;
         const info: WorkspaceSessionInfo = {
+          draft: true,
           conversationId: cid,
           taskId,
           directoryId: taskId === "t3" ? "d2" : "d1",
@@ -760,11 +829,32 @@ function Fixture(props: { capture: boolean; skin?: string }) {
         ]);
         convTimelines.set(cid, []);
         pushState();
-        return { session: info };
+        return { session: { ...info } };
+      }
+      if (action === "sessionDiscard") {
+        const id = String(args.conversationId);
+        const pending = tempSessions.get(id);
+        if (!pending?.draft || pending.taskId !== taskId)
+          return { discarded: false };
+        tempSessions.delete(id);
+        convInfos.delete(id);
+        convMembers.delete(id);
+        convTimelines.delete(id);
+        pushState();
+        return { discarded: true };
+      }
+      if (action === "sessionHistory") {
+        if (broken) {
+          broken = false;
+          throw new WireError("server", "History unavailable");
+        }
+        return {
+          sessions: [...tempSessions.values()].filter((one) => !one.draft),
+        };
       }
       if (action === "sessionList") {
         const list = [...tempSessions.values()].filter(
-          (one) => one.taskId === taskId,
+          (one) => one.taskId === taskId && !one.draft,
         );
         return { sessions: list };
       }
@@ -784,6 +874,18 @@ function Fixture(props: { capture: boolean; skin?: string }) {
             <If when={!props.capture}>
               <View style={{ flexDirection: "row", gap: 8, padding: 4 }}>
                 <Text style={{ flex: 1 }}>{`Sent: ${sent().join(", ")}`}</Text>
+                <If when={props.scenario === "history"}>
+                  <FreeChatsControl
+                    layout={layout()}
+                    selected=""
+                    onConversation={() => undefined}
+                    onCreate={() => undefined}
+                    onArchived={() => undefined}
+                    onOpenTask={(id) =>
+                      activeTask.set(id === "t2" ? "t2" : "t3")
+                    }
+                  />
+                </If>
                 <Button
                   label="Switch task"
                   onPress={() =>
@@ -803,6 +905,16 @@ function Fixture(props: { capture: boolean; skin?: string }) {
                   }}
                 />
                 <Button
+                  label="Pause terminal"
+                  onPress={() => {
+                    pauseTerminal = true;
+                  }}
+                />
+                <Button
+                  label="Resume terminal"
+                  onPress={() => releaseTerminal?.()}
+                />
+                <Button
                   label="Check drafts"
                   onPress={() =>
                     restartState.set(
@@ -810,16 +922,42 @@ function Fixture(props: { capture: boolean; skin?: string }) {
                     )
                   }
                 />
+                <If when={props.scenario === "restart"}>
+                  <Button
+                    label="Restart host"
+                    onPress={() => {
+                      const missing: Record<string, true> = {};
+                      for (const [id, session] of tempSessions) {
+                        if (!session.draft) continue;
+                        missing["conversations." + id] = true;
+                        tempSessions.delete(id);
+                        convInfos.delete(id);
+                        convMembers.delete(id);
+                        convTimelines.delete(id);
+                      }
+                      host.state.update((state) => ({ ...state, missing }));
+                    }}
+                  />
+                </If>
+                <If when={props.scenario === "sending"}>
+                  <Button label="Accept send" onPress={() => finishSend?.()} />
+                </If>
                 <Text>{restartState()}</Text>
               </View>
             </If>
             <FocusAreas.Provider value={createFocusAreas()}>
-              <TaskDetail
-                id={activeTask()}
-                layout={layout()}
-                onClose={() => undefined}
-                onTask={() => undefined}
-              />
+              <View style={{ flex: 1, flexDirection: "row" }}>
+                <If when={props.scenario === "widePanes"}>
+                  <View style={{ width: 420, flexShrink: 0 }} />
+                </If>
+                <TaskDetail
+                  docked={props.scenario === "docked"}
+                  id={activeTask()}
+                  layout={layout()}
+                  onClose={() => undefined}
+                  onTask={() => undefined}
+                />
+              </View>
             </FocusAreas.Provider>
           </View>
         </Palette.Provider>
@@ -835,6 +973,7 @@ async function startFixture() {
   const skin = storedPalette(
     url.get("skin") ?? (await Storage.getItem("skin")),
   );
-  mount(() => <Fixture capture={capture} skin={skin} />);
+  const scenario = (await Storage.getItem("scenario")) ?? "";
+  mount(() => <Fixture capture={capture} skin={skin} scenario={scenario} />);
 }
 void startFixture();

@@ -11,6 +11,7 @@ import {
   Label,
   Modal,
   row,
+  SmoothScroll,
 } from "../../../components";
 import { ListSkeleton } from "../../../components/loading-skeleton";
 import { control, space, weight } from "../../../components/tokens";
@@ -378,9 +379,7 @@ export function SshDetailsDialog(props: {
       modalFocus={!phone()}
       onClose={props.onClose}
     >
-      {/* Sized by what it holds: the facts, and the log up to its own bound (a dialog that
-          always stood 440 tall would be mostly empty for a host with nothing in its log). */}
-      <View>
+      <SmoothScroll style={{ flexShrink: 1 }}>
         <View
           style={{
             padding: space[16],
@@ -546,7 +545,7 @@ export function SshDetailsDialog(props: {
           online={sshUp(props.item)}
           phone={phone()}
         />
-      </View>
+      </SmoothScroll>
     </Modal>
   );
 }

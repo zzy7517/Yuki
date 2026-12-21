@@ -135,33 +135,27 @@ test("on a phone every skin's list is folders with their chats under them, and t
   }
 });
 
-test("every skin's sidebar, folded to its rail, lists the projects' chats as rows of their own", async () => {
+test("every skin's rail shows only the working member, without project or chat titles", async () => {
   for (const skin of testThemes) {
     const app = await openOn(skin, "desktop", 1440, "?conversation=main-site");
     await app.waitFor("text:Looking at it now.");
     await app.press("label:Collapse sidebar");
-    const siteMain = `${side}label:site main`;
-    await app.waitUntil(() => app.accessibility(siteMain)?.selected === true);
-    // The chats of the projects, each a row of its own under its own name, as a free chat's
-    // row is; a project with no chat keeps a row of its own name in the rail. Free chats sit
-    // behind the single Free chats button instead of inline rows.
+    await app.waitFor("label:Expand sidebar");
+    row(app, side + "label:Free chats", skin, true);
+    row(app, side + "id:rail-runtime-ben-codex", skin, true);
     for (const name of [
+      "site main",
       "Pricing page",
       "On B only",
       "Loose thread",
-      "Free chats",
       "api",
       "bare",
-    ])
-      row(app, `${side}label:${name}`, skin, true);
-    row(app, `${side}label:Ada free`, skin, false);
-    row(app, `${side}label:Ada`, skin, false);
-    // A chat's row's menu is the chat's own: the project's settings are not offered from it.
-    await app.rightClick(siteMain);
-    await app.waitFor("label:Clear context…");
-    row(app, "label:Project settings…", skin, false);
-    await app.keyboard.press("escape");
-    await app.waitUntil(() => !app.shows("label:Clear context…"));
+      "Ada free",
+      "Ada",
+    ]) {
+      row(app, side + "label:" + name, skin, false);
+      row(app, side + "text:" + name, skin, false);
+    }
     app.dispose();
   }
 });

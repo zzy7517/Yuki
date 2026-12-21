@@ -22,7 +22,6 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
-  readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -335,33 +334,46 @@ real("the SSH terminal against a loopback sshd", () => {
   }, 60_000);
 
   it("close leaves no ssh process behind", async () => {
-    const info = await set.open({ tag: "a", spawn: sshSpawn() });
+    // exec keeps the PID. Track exactly our ssh client even on macOS,
+    // where there is no /proc and ps may truncate long argument lists.
+    const client = sshSpawn();
+    const info = set.open({
+      tag: "a",
+      spawn: {
+        ...client,
+        file: "/bin/sh",
+        args: [
+          "-c",
+          'echo $$ > ssh.pid; exec "$@"',
+          "sh",
+          client.file,
+          ...client.args,
+        ],
+      },
+    });
     const send = (data: string) => set.input(info.terminalId, data);
     send("pwd\n");
     // The remote shell must have answered before anything is checked: a connection that
     // never came up fails here, with its own message, not as a missing process later.
     expect(await untilSaid(workspace, 20_000)).toContain(workspace);
-    // The ssh of this test, named by its own key file: unique to this run. Read straight from
-    // /proc — `ps` truncates long command lines to its column width, which cuts the key path
-    // off under a loaded machine's narrow columns.
-    const keyFile = join(root, "client_key");
-    const jobsOf = () => {
-      const jobs: string[] = [];
-      for (const entry of readdirSync("/proc")) {
-        if (!/^\d+$/.test(entry)) continue;
-        try {
-          const cmdline = readFileSync(join("/proc", entry, "cmdline"), "utf8");
-          if (cmdline.includes(keyFile)) jobs.push(entry);
-        } catch {
-          // Gone between the listing and the read.
-        }
-      }
-      return jobs;
-    };
-    expect(jobsOf().length).toBeGreaterThan(0);
-
+    const pid = Number(readFileSync(join(root, "ssh.pid"), "utf8"));
+    expect(pid).toBeGreaterThan(0);
+    expect(process.kill(pid, 0)).toBe(true);
     set.close(info.terminalId);
-    await new Promise((resolve) => setTimeout(resolve, 3_000));
-    expect(jobsOf()).toEqual([]);
+    await expect
+      .poll(
+        () => {
+          try {
+            process.kill(pid, 0);
+            return "alive";
+          } catch (error) {
+            return error instanceof Error && "code" in error
+              ? error.code
+              : String(error);
+          }
+        },
+        { timeout: 3000 },
+      )
+      .toBe("ESRCH");
   }, 40_000);
 });

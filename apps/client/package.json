@@ -11,7 +11,7 @@
     "client:check": "node ../../scripts/nsh.mjs check",
     "client:lint": "node scripts/check-design-values.ts",
     "client:test": "node ../../scripts/nsh.mjs test",
-    "test:ime:macos": "node ../../scripts/nsh.mjs test test/.native/composer-ime.test.tsx --target macos --release",
+    "test:ime:macos": "node ../../scripts/nsh.mjs test test/.native/composer-ime.test.tsx --target macos --headless --release",
     "test:ime:web": "node test/task-ime.cjs",
     "typecheck": "node ../../scripts/nsh.mjs check",
     "test": "node ../../scripts/nsh.mjs test"

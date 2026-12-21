@@ -86,6 +86,7 @@ test("Task #105 live sequence (same name & same agent ID): strict chronological 
   assertChronologicalLive();
 
   // Streaming more steps keeps the live process below 14:11 report without moving earlier items.
+  await app.press("id:process-window >> label:思考过程");
   await app.press("label:Stream more");
   await app.waitFor("text:commandExecution · ops-cli verify cocome-index");
   assertChronologicalLive();
@@ -272,15 +273,18 @@ for (const phase of ["waiting", "done"]) {
     const first = "text:请核对项目入口";
     const second = "text:目标是去掉单独的项目leader哈。";
     const notes = [1, 2, 3, 4, 5].map((i) => `text:评审留言 ${i}`);
-    const order = (live: boolean) => {
+    const order = (live: boolean, streamed = false) => {
       const segment = live ? "id:process-earlier" : "label:这一轮做了什么";
       const selectors = [
         "text:等待依赖后评审",
         ...notes,
+        "text:开始核对入口。",
         `${segment} >> nth=0`,
         first,
+        "text:再检查设置。",
         `${segment} >> nth=1`,
         second,
+        ...(!live || streamed ? ["text:最后确认移除结果。"] : []),
         ...(live
           ? ["id:process-window"]
           : [`${segment} >> nth=2`, "text:评审完成", "text:验收留言"]),
@@ -315,10 +319,13 @@ for (const phase of ["waiting", "done"]) {
       for (const reconnect of [false, true]) {
         if (reconnect) await app.press("label:Disconnect");
         await app.press("label:Stream");
+        await app.waitFor("id:process-window >> label:思考过程");
+        await app.press("id:process-window >> label:思考过程");
         await app.waitFor(
           "id:process-window >> text:commandExecution · check-removal",
         );
-        order(true);
+        order(true, true);
+        await app.press("id:process-window >> label:思考过程");
       }
       await app.press("id:process-window >> label:停止");
       await app.waitFor(

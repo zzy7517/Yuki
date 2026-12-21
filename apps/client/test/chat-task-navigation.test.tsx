@@ -141,7 +141,10 @@ for (const width of [1440, 1024, 390])
     await app.waitFor("id:task-chat");
     await app.waitFor("text:Make all avatars round");
     await app.waitFor("text:Updated all avatars");
-    expect(app.shows("text:The avatars have been updated.")).toBe(false);
+    const answer = "text:The avatars have been updated.";
+    expect(app.count("text:Updated all avatars")).toBe(1);
+    expect(app.count(answer)).toBe(1);
+    expect(app.count("id:reply-answer >> " + answer)).toBe(1);
     expect(app.shows("id:conversation-composer")).toBe(true);
     expect(app.shows("label:Steward")).toBe(false);
     await app.waitUntil(() => !!app.storage().readChat);

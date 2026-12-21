@@ -102,7 +102,7 @@ import { machineRefusalText } from "../services/machine-refusal";
 import { problemText } from "../services/problem-text";
 import { follow, useHost } from "../services/host";
 import { dismissTop, topDismissable } from "../ui/behaviors";
-import { bindEscapeStack } from "../ui/behaviors/dismissable";
+import { bindEscapeStack, trackPopup } from "../ui/behaviors/dismissable";
 import { backAction } from "./back";
 
 /** The conversation list on a narrow tablet. */
@@ -594,6 +594,8 @@ export function Workspace(props: {
   const areas = createFocusAreas();
   // Bind in the workspace scope so closing the first modal keeps Escape available.
   bindEscapeStack();
+  // Settings keeps the previous page mounted, including its tab shortcuts.
+  trackPopup(() => Boolean(settings()));
   keymap.bind("mod+k", () => palette.set(true), { when: "always" });
   // Plain F6 for the app, with `mod` for a browser whose toolbar takes the plain one.
   keymap.bind({

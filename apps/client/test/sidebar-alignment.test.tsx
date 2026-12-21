@@ -2,7 +2,7 @@ import { expect, open, test } from "nsh/test";
 import { border, control, icon, sizes, space } from "../src/components/tokens";
 import { PRODUCT } from "../src/product";
 
-/** The wordmark the sidebar draws (`src/product.ts`): the name as it is written, beside its dot. */
+/** The wordmark the sidebar draws (`src/product.ts`): the name as it is written, alone. */
 const WORDMARK = PRODUCT;
 
 const fixture = "./fixtures/sidebar-alignment.tsx";
@@ -26,11 +26,8 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   const rightGuide = innerRight - space[16];
   const leftGuide = sidebar.x + space[16];
 
-  // The wordmark's dot starts on the left guide; the name follows it.
-  const mark = app.layout("id:sidebar-mark")!;
   const name = app.layout(`text:${WORDMARK}`)!;
-  expect(Math.abs(mark.x - leftGuide)).toBeLessThanOrEqual(1);
-  expect(name.x).toBeGreaterThan(mark.x);
+  expect(app.shows("id:sidebar-mark")).toBe(false);
   expect(app.shows("text:SETSUNA")).toBe(false);
 
   const collapseIcon = app.layout("id:sidebar-collapse-icon")!;
@@ -77,11 +74,7 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   expect(innerRight - rightEdge(collapseButton)).toBeGreaterThanOrEqual(8);
   expect(innerRight - rightEdge(newTopicButton)).toBeGreaterThanOrEqual(8);
 
-  // Left edge alignment across the wordmark's dot, compact section nav icons, and Settings
-  // (the name beside the dot follows it, 20 along; group rows no longer show a second
-  // project-path line after PR #58). The list's heading has nothing at its left any more: the
-  // chat-or-group tabs that stood there are gone with the two lists, and its tools all end on
-  // the right guide (above).
+  // The name, compact navigation icons and Settings start on the same guide.
   expect(app.shows("id:sidebar-nav-icon-chat")).toBe(false);
   const inboxIcon = app.layout("id:sidebar-nav-icon-pending")!;
   expect(app.shows("id:sidebar-nav-icon-tasks")).toBe(false);
@@ -94,7 +87,7 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   const settingsIcon = app.layout("id:sidebar-nav-icon-settings")!;
 
   for (const box of [
-    mark,
+    name,
     app.layout("id:sidebar-nav-icon-projects")!,
     inboxIcon,
     settingsIcon,
@@ -152,7 +145,7 @@ test("desktop sidebar keeps trailing controls aligned in zh-CN locale", async ()
   expect(app.shows("id:sidebar-nav-icon-chat")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-tasks")).toBe(false);
   for (const box of [
-    app.layout("id:sidebar-mark")!,
+    app.layout(`text:${WORDMARK}`)!,
     app.layout("id:sidebar-nav-icon-projects")!,
     app.layout("id:sidebar-nav-icon-pending")!,
     app.layout("id:sidebar-nav-icon-settings")!,

@@ -1,18 +1,25 @@
 /*
  * The inbox: one row per task (a draft is a row of its own), kept on the host.
  *
- * A person's own actions never open a row. Several things happening to one task fold into the
- * row, which shows the latest event. The row's title, number and status follow the task as it
- * is now, even when that change is not a new event: starting a run, renaming, or continuing
- * after review. That refresh does not mark the row unread, move it, or wake a snooze. Snooze
- * hides it and holds the count; a failed run or a new question brings it back early. Accepting,
- * cancelling, or archiving the task archives the row, and so does a failed run once the task is
- * in review or done. A later event opens a new unread row. Nothing is deleted.
+ * A person's own actions never open a row. Newly created tasks that start right away (`todo`) do
+ * not open a row, and starting or resuming an executor run (or continuing after review, answering
+ * a question, or steering an active run) archives the handled row without resurrecting older
+ * events. Still-pending questions, failures, reviews, unaddressed comments, and separate draft
+ * rows stay open. Several things happening to one task fold into the row, which shows the latest
+ * event. The row's title, number and status follow the task as it is now, even when that change
+ * is not a new event (such as renaming or moving a failed task to blocked). That refresh does not
+ * mark the row unread, move it, or wake a snooze. Snooze hides it and holds the count; a failed
+ * run or a new question brings it back early. Accepting, cancelling, or archiving the task
+ * archives the row. A later event opens a new unread row. Nothing is deleted.
  */
 import type { InboxItemKind, InboxItemView } from "@yuki/client-contracts";
-import { statusEntry } from "@yuki/client-contracts";
+import {
+  commentEntry,
+  commentForExecutor,
+  statusEntry,
+} from "@yuki/client-contracts";
 import type { Row, Store } from "../store";
-import { finished, FINISHED_SQL } from "./status";
+import { finished, FINISHED_SQL, workable } from "./status";
 
 export type InboxKind = InboxItemKind;
 
@@ -23,6 +30,8 @@ export type { InboxItemView };
 export interface InboxActivity {
   id: string;
   kind: string;
+  /** The run the entry is about, for `run_*` activities. */
+  runId?: string | null | undefined;
   actor: "user" | "agent" | "system";
   /** The agent, when the actor is one. It may have been deleted since. */
   agentId: string | null;
@@ -39,6 +48,8 @@ export interface InboxTaskFacts {
   status: string;
   archived: boolean;
   conversationId: string | null;
+  /** The task's current executor agent id, when it has one. */
+  executorAgentId?: string | null | undefined;
   /** The question still waiting, when one is. */
   question: { id: string; prompt: string } | null;
   activities: readonly InboxActivity[];
@@ -67,18 +78,96 @@ type InboxDecision =
 
 const askPrefix = "Question for the user:";
 
+const isExecutorRunStart = (activity: InboxActivity): boolean =>
+  activity.actor === "system" &&
+  (activity.kind === "run_queued" || activity.kind === "run_started");
+
+const isExecutorRunEnd = (activity: InboxActivity): boolean =>
+  activity.actor === "system" &&
+  (activity.kind === "run_completed" ||
+    activity.kind === "run_failed" ||
+    activity.kind === "run_interrupted");
+
 /**
- * What the task's latest relevant activity means for its row. The person's own actions are
- * skipped. Done, cancelled and archived tasks leave. A question that is no longer waiting is
- * not an event; the caller archives a row that was only that question.
+ * Whether an executor run is already open at each activity index. Distinguishes a user reply
+ * steered into an active run from a comment left while idle whose follow-up run failed to queue.
+ */
+function executorRunActiveAt(activities: readonly InboxActivity[]): boolean[] {
+  const active = new Array<boolean>(activities.length);
+  const openRuns = new Set<string>();
+  let anonOpen = false;
+  for (let index = 0; index < activities.length; index++) {
+    const entry = activities[index]!;
+    if (isExecutorRunStart(entry)) {
+      if (entry.runId) openRuns.add(entry.runId);
+      else anonOpen = true;
+    } else if (isExecutorRunEnd(entry)) {
+      if (entry.runId) openRuns.delete(entry.runId);
+      else {
+        anonOpen = false;
+        openRuns.clear();
+      }
+    }
+    active[index] = openRuns.size > 0 || anonOpen;
+  }
+  return active;
+}
+
+/**
+ * Whether an activity settles earlier inbox items on this task so they should be archived rather
+ * than kept open or resurrected. Never clears a task while an `ask_user` question is still waiting.
+ */
+function clearsEarlierEvents(
+  task: InboxTaskFacts,
+  activity: InboxActivity,
+  activeRun: boolean,
+): boolean {
+  if (task.question !== null) return false;
+  if (isExecutorRunStart(activity)) return true;
+  if (
+    activity.kind === "comment" &&
+    (activity.body ?? "").startsWith(askPrefix)
+  )
+    return true;
+  if (
+    activity.kind === "comment" &&
+    activity.actor === "user" &&
+    activeRun &&
+    workable(task.status) &&
+    commentForExecutor(
+      commentEntry(activity.data),
+      task.executorAgentId ?? null,
+    )
+  )
+    return true;
+  if (activity.kind === "status") {
+    const move = statusEntry(activity.data);
+    if (
+      move?.from === "in_review" &&
+      (move.to === "in_progress" || move.to === "todo")
+    )
+      return true;
+  }
+  return false;
+}
+
+/**
+ * What the task's latest relevant activity means for its row. The person's own actions never open
+ * a row. Done, cancelled and archived tasks leave. Once an executor run starts or resumes (or a
+ * question is settled, an active run is steered by the user, or a review is moved back to work)
+ * with no question still waiting, earlier handled items are archived instead of staying open.
  */
 export function eventFromTask(task: InboxTaskFacts): InboxDecision {
   if (task.archived || finished(task.status)) return { type: "archive" };
+  const activeRun = executorRunActiveAt(task.activities);
   for (let index = task.activities.length - 1; index >= 0; index--) {
     const activity = task.activities[index]!;
-    if (activity.actor === "user") continue;
-    const note = noteOf(task, activity);
-    if (note) return { type: "note", note };
+    if (activity.actor !== "user") {
+      const note = noteOf(task, activity);
+      if (note) return { type: "note", note };
+    }
+    if (clearsEarlierEvents(task, activity, activeRun[index]!))
+      return { type: "archive" };
   }
   return { type: "none" };
 }
@@ -162,6 +251,11 @@ function noteOf(
     }
   }
   if (activity.kind === "created" && activity.actor === "agent") {
+    const createdStatus =
+      typeof activity.data.status === "string"
+        ? activity.data.status
+        : task.status;
+    if (createdStatus !== "backlog") return null;
     return {
       ...base,
       kind: "created",
@@ -375,8 +469,8 @@ export class TaskInbox {
     if (
       row &&
       row.archived === 0 &&
-      row.kind === "question" &&
-      task.question === null
+      ((row.kind === "question" && task.question === null) ||
+        row.kind === "created")
     )
       this.archive([task.id], now);
   }

@@ -26,6 +26,8 @@
 
 请求期间禁用重复点击。切机、切项目、离开面板或重新检查后，旧回执不再跳转。任务列表推送即使先于创建回执到达也不作废请求。验证见[面板和工作区测试](../../apps/client/test/layerfs.test.tsx)。
 
+主机声明 `taskWorkspace.sessionHistory` 时，顶栏双气泡才显示[跨任务的临时会话列表](../workspace/README.md#找回任务临时会话)。它与各任务自己的 `sessionList`、`sessionCreate` 分开判断。
+
 ## 主要运行路径
 
 1. 套接字连上，第一帧是 hello。`Wire.hello` 记下 `ops` 和当时的 state。
@@ -47,6 +49,8 @@
 [UpgradeOverlay](../../apps/client/src/app/upgrade-overlay.tsx) 和设置共用[结果判定](../../apps/client/src/pages/settings/updates/view-model.ts)。提交相同表示没有新提交。只有主机在验证阶段报告完成且提交确实变化时，网页才请求自动刷新。单独更新主机时，原生应用不重载。
 
 ## Mac 双端更新
+
+[临时签名试用包](../mac-updates.md)不写入更新源或发行提交，沿用普通构建的能力判断。只有公证发行流程提供下述双端更新。
 
 [发行包](../mac-updates.md)内置更新地址、公钥和源码提交。[Mac 发布工作流](../../.github/workflows/mac-release.yml)在源码仓库新推送正式版本标签时触发。[预检](../../scripts/mac-release-source.mjs)核对标签提交已进入 `main`，随后按该提交构建并发布到独立的公开下载仓库。手动运行只试打包。nsh 从 Latest 读签名清单，归档地址固定到带源码提交的下载标签。应用还需从 hello 获得 `upgrade.check`、`upgrade.start`，且检查结果的 `releasePin` 为真才提供一起更新。旧主机会忽略额外参数，因此只给它显示原来的主机更新入口。[Upgrader.start](../../apps/host/src/upgrade/index.ts) 将可选的 `release` 与主机自己拉取的上游最新提交比较，等待结束再次拉取后还要一致。调用方不能指定任意历史版本。未传时沿用原流程。
 

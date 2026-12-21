@@ -47,7 +47,6 @@ import { InboxSection } from "./inbox-section";
 import { ChatList } from "./chat-list";
 import { FreeChatsControl } from "./free-chats";
 import { RailButton } from "./rail-controls";
-import { YukiMark } from "./yuki-mark";
 
 /** A destination: a row in the wide sidebar, a cell in the tablet rail, a tab on a phone (the
  * tab bar's height inside its top border). */
@@ -63,8 +62,6 @@ const phoneItemWidth = "20%";
 const footerHeight = 36;
 /** Negative right margin to align a centered icon-only button's glyph with `space[16]`. */
 const collapseButtonRightInset = -(control.md - icon.md) / 2;
-/** The portrait beside the name. A face does not read at the old ring's 12px. */
-const markSize = space[24];
 /**
  * Reserve the toolbar and at least two rows of the chat list. What is above it gives way
  * first: the navigation's own items are fixed, and the inbox section among them is the one
@@ -395,19 +392,12 @@ export function DesktopSidebar(
               justifyContent: "space-between",
             }}
           >
-            {/* Yuki's own wordmark (DESIGN §17): its mark and the name as it is written, not a
-                small-caps shout. */}
-            <View
-              accessibilityLabel={PRODUCT}
-              style={{ ...row, alignItems: "center", gap: space[8] }}
-            >
-              <YukiMark size={markSize} testID="sidebar-mark" />
-              <Label variant="subtitle" weight={weight.strong} tone="ink">
-                {PRODUCT}
-              </Label>
-            </View>
+            <Label variant="subtitle" weight={weight.strong} tone="ink">
+              {PRODUCT}
+            </Label>
             <View style={{ ...row, alignItems: "center", gap: space[4] }}>
               <FreeChatsControl
+                onOpenTask={props.onOpenTask}
                 layout="desktop"
                 selected={selectedChat()}
                 onConversation={props.onConversation}

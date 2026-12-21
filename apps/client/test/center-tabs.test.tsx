@@ -15,7 +15,7 @@ const sent = (app: Awaited<ReturnType<typeof openAt>>) =>
 
 const composerInput = "id:editor";
 
-test("full central tab workflow: main session, file edit, diff, existing terminal, + new terminal, + temp session, return to main", async () => {
+test("full central tab workflow: main session, file edit, diff, new terminal, + temp session, return to main", async () => {
   const app = await openAt(1440, "zh-CN");
   await app.waitFor("id:center-tab-add");
   expect(app.shows("id:center-tab-main")).toBe(false);
@@ -52,15 +52,9 @@ test("full central tab workflow: main session, file edit, diff, existing termina
   await app.press("id:workspace-panel >> label:apps/host/package.json");
   expect(app.count("id:center-tab-bar >> role:tab")).toBe(tabCountBefore);
 
-  // Existing terminals are listed without starting another process.
+  // The menu no longer lists detached terminals, including the historical term-1.
   await app.press("id:center-tab-add");
-  await app.press("role:menuitem[连接已有终端 1]");
-  await app.waitFor("id:center-terminal-term-1");
-  expect(app.texts()).toContain("终端 1");
-  expect(sent(app)).not.toContain("taskWorkspace.terminalOpen");
-
-  // 4. Open `+` menu -> create a SECOND terminal.
-  await app.press("id:center-tab-add");
+  expect(app.shows("role:menuitem[连接已有终端 1]")).toBe(false);
   await app.waitFor("role:menuitem[终端]");
   await app.waitFor("role:menuitem[临时会话]");
   await app.press("role:menuitem[终端]");
@@ -127,7 +121,7 @@ test("full central tab workflow: main session, file edit, diff, existing termina
   expect(app.count("id:center-tab-bar >> role:tab")).toBe(tabCountAll);
 });
 
-test("close confirmation semantics: unsaved file, running terminal (tab only vs terminate), and non-destructive temp session close", async () => {
+test("close confirmation semantics: unsaved file, direct terminal close, and non-destructive temp session close", async () => {
   const app = await openAt(1440, "zh-CN");
   await app.waitFor("id:center-tab-add");
 
@@ -164,35 +158,17 @@ test("close confirmation semantics: unsaved file, running terminal (tab only vs 
   await app.press("role:menuitem[终端]");
   await app.waitFor("id:center-terminal-term-3");
 
-  // Close term-2 -> Cancel does nothing.
+  // The inactive tab's close button targets only that tab.
   await app.press("id:center-tab-close-terminal:term-2");
-  await app.waitFor("text:关闭运行中的终端？");
-  await app.press("label:取消");
-  await app.waitUntil(() => !app.shows("text:关闭运行中的终端？"));
-  expect(app.shows("id:center-tab-terminal:term-2")).toBe(true);
-
-  // Close term-2 -> "仅关闭标签页" removes tab WITHOUT calling terminalClose!
-  await app.press("id:center-tab-close-terminal:term-2");
-  await app.waitFor("text:关闭运行中的终端？");
-  await app.press("label:仅关闭标签页");
-  await app.waitUntil(() => !app.shows("id:center-tab-terminal:term-2"));
-  expect(sent(app)).not.toContain("taskWorkspace.terminalClose term-2");
-
-  // term-2 is still running in background and reconnectable from `+` menu (term-1 was pre-existing #1, term-2 is #2).
-  await app.press("id:center-tab-add");
-  await app.waitFor("role:menuitem[连接已有终端 2]");
-  await app.press("role:menuitem[连接已有终端 2]");
-  await app.waitFor("id:center-tab-terminal:term-2");
-
-  // Close term-3 -> "结束终端" calls terminalClose ONLY for term-3, leaving term-2 alive!
-  await app.press("id:center-tab-close-terminal:term-3");
-  await app.waitFor("text:关闭运行中的终端？");
-  await app.press("label:结束终端");
-  await app.waitUntil(() =>
-    sent(app).includes("taskWorkspace.terminalClose term-3"),
-  );
-  expect(sent(app)).not.toContain("taskWorkspace.terminalClose term-2");
-  expect(app.shows("id:center-tab-terminal:term-2")).toBe(true);
+  expect(app.shows("text:关闭运行中的终端？")).toBe(false);
+  expect(app.shows("id:center-tab-terminal:term-2")).toBe(false);
+  expect(sent(app)).toContain("taskWorkspace.terminalClose term-2");
+  expect(sent(app)).not.toContain("taskWorkspace.terminalClose term-3");
+  expect(app.shows("id:center-terminal-term-3")).toBe(true);
+  await app.keyboard.press("cmd+w");
+  expect(sent(app)).toContain("taskWorkspace.terminalClose term-3");
+  expect(sent(app)).not.toContain("taskWorkspace.terminalClose term-1");
+  expect(app.shows("id:center-tab-bar")).toBe(false);
 
   // Create temp session, send a message, close tab -> does NOT stop or delete; reopen from `+` keeps messages.
   await app.press("id:center-tab-add");
@@ -248,9 +224,13 @@ test("task switching isolates tabs, workspace errors surface clearly, reconnect 
       attachesBefore,
   );
 
+  expect(sent(app)).not.toContain("terminalClose");
+
   // Switch to Task 3 -> Task 175's tabs do NOT leak into Task 3.
   await app.press("label:Switch task");
   await app.waitFor("text:这是任务 3 的主会话。");
+  await app.keyboard.press("cmd+w");
+  expect(sent(app)).not.toContain("terminalClose");
   expect(app.shows("id:center-tab-terminal:term-2")).toBe(false);
   expect(app.shows("text:login.ts")).toBe(false);
 
@@ -304,7 +284,7 @@ test("one file tab follows Changes and Files while preserving edits, keyboard fo
   await app.press(path);
   await app.waitFor("text:const user = await check(req.body.user);");
   expect(app.count("id:center-tab-bar >> role:tab")).toBe(2);
-  await app.press("label:Close login.ts");
+  await app.keyboard.press("cmd+w");
   await app.waitFor("label:Cancel");
   await app.press("label:Cancel");
   await app.press("id:workspace-panel >> label:Files");
@@ -339,7 +319,6 @@ test("reopening an exited shell retires its id and ending targets only the repla
   await app.press("id:task-workspace-toggle");
   expect(sent(app)).not.toContain("taskWorkspace.terminalClose");
   await app.press("id:center-tab-close-terminal:term-3");
-  await app.press("label:End terminal");
   await app.waitUntil(() =>
     sent(app).includes("taskWorkspace.terminalClose term-3"),
   );
@@ -390,4 +369,355 @@ test("pressing a session tab gives the keyboard only to its visible composer", a
   await app.press("id:center-tab-main");
   await app.keyboard.press("d");
   expect(app.texts()).toContain("abcd");
+});
+
+const scenarioApp = (scenario: string) =>
+  open(fixture, {
+    width: 1080,
+    height: 800,
+    locale: "zh-CN",
+    platform: "web",
+    storage: { scenario, "eta.panel.width": "720" },
+  });
+
+test("a wide saved workspace panel cannot cover the only task add button", async () => {
+  const app = await scenarioApp("widePanes");
+  await app.waitFor("id:workspace-panel");
+  const button = app.layout("id:center-tab-add")!;
+  const panel = app.layout("id:workspace-panel")!;
+  expect(button.x + button.width).toBeLessThanOrEqual(panel.x);
+  expect(app.shows("id:center-tab-bar")).toBe(false);
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[临时会话]");
+  await app.waitFor("id:temp-session-bar");
+});
+
+test("task header respects workspace, layout and independent session and terminal capabilities", async () => {
+  for (const scenario of [
+    "none",
+    "unmade",
+    "docked",
+    "sessionOnly",
+    "terminalOnly",
+    "local",
+  ]) {
+    const app = await scenarioApp(scenario);
+    await app.waitFor("id:task-chat-context");
+    expect(app.shows("id:center-tab-bar")).toBe(false);
+    const visible = ["sessionOnly", "terminalOnly", "local"].includes(scenario);
+    expect(app.shows("id:center-tab-add")).toBe(visible);
+    if (visible) {
+      await app.press("id:center-tab-add");
+      expect(app.shows("role:menuitem[临时会话]")).toBe(
+        scenario !== "terminalOnly",
+      );
+      expect(app.shows("role:menuitem[终端]")).toBe(scenario !== "sessionOnly");
+    }
+    app.dispose();
+  }
+});
+
+async function openTemp(app: Awaited<ReturnType<typeof openAt>>) {
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[临时会话]");
+  await app.waitFor("id:temp-session-bar");
+}
+
+test("empty and typed workspace tabs disappear on close or leaving the task, without local history", async () => {
+  const app = await openAt();
+  await openTemp(app);
+  await app.press("id:center-tab-close-session:temp-t2-1");
+  expect(sent(app)).toContain("taskWorkspace.sessionDiscard");
+  await openTemp(app);
+  await app.type(composerInput, "未发的文字");
+  await app.press("id:center-tab-main");
+  await openTemp(app);
+  await app.type(composerInput, "另一个草稿");
+  await app.press("id:center-tab-session:temp-t2-2");
+  expect(app.texts()).toContain("未发的文字");
+  await app.press("label:Toggle offline");
+  await app.press("label:Toggle offline");
+  expect(app.texts()).toContain("未发的文字");
+  expect(JSON.stringify(app.storage())).not.toContain("temp-t2-");
+  await app.press("id:center-tab-close-session:temp-t2-2");
+  expect(app.texts()).toContain("另一个草稿");
+  await app.press("label:Switch task");
+  await app.press("label:Switch task");
+  expect(app.shows("id:center-tab-bar")).toBe(false);
+  await app.press("id:center-tab-add");
+  await app.waitFor("role:menuitem[临时会话]");
+  expect(app.shows("role:menuitem[连接已有终端 1]")).toBe(false);
+  expect(app.texts().join(" ")).not.toContain("打开 临时会话");
+  expect(sent(app)).not.toContain("conversations.send");
+  expect(sent(app).split("taskWorkspace.sessionDiscard").length).toBe(4);
+  expect(JSON.stringify(app.storage())).not.toContain("temp-t2-");
+});
+
+test("a failed first delivery stays retryable and only the accepted conversation can be reopened", async () => {
+  const app = await openAt();
+  await openTemp(app);
+  await app.press("label:Break workspace");
+  await app.type(composerInput, "试一下");
+  await app.keyboard.press("enter");
+  await app.waitFor("label:重试");
+  expect(JSON.stringify(app.storage())).not.toContain("temp-t2-");
+  await app.press("label:Break workspace");
+  await app.press("label:重试");
+  await app.waitFor(
+    "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：试一下",
+  );
+  await app.press("id:center-tab-close-session:temp-t2-1");
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[打开 临时会话 1]");
+  expect(app.count("text:试一下")).toBe(1);
+  expect(sent(app)).not.toContain("taskWorkspace.sessionDiscard");
+});
+
+test("closing while the first send is pending never stops or reopens it", async () => {
+  const app = await scenarioApp("sending");
+  await openTemp(app);
+  await app.type(composerInput, "在途");
+  await app.keyboard.press("enter");
+  await app.keyboard.press("enter");
+  await app.waitUntil(() => sent(app).includes("conversations.send temp-t2-1"));
+  await app.press("id:center-tab-close-session:temp-t2-1");
+  await app.press("label:Accept send");
+  expect(app.shows("id:center-tab-bar")).toBe(false);
+  expect(sent(app)).not.toContain("sessionDiscard");
+  expect(sent(app)).not.toContain("conversations.stop");
+  expect(sent(app).split("conversations.send").length).toBe(2);
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[打开 临时会话 1]");
+  await app.waitFor("text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：在途");
+});
+
+test("a restarted host can revalidate an open draft without losing its first input", async () => {
+  const app = await scenarioApp("restart");
+  await openTemp(app);
+  await app.type(composerInput, "重连前");
+  await app.press("label:Restart host");
+  await app.waitUntil(
+    () => sent(app).split("taskWorkspace.sessionCreate").length === 3,
+  );
+  expect(app.texts()).toContain("重连前");
+  await app.press("id:center-tab-session:temp-t2-1");
+  await app.keyboard.press("enter");
+  await app.waitFor(
+    "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：重连前",
+  );
+  expect(sent(app)).toContain("conversations.send temp-t2-1");
+});
+
+test("task menu and global bubble reopen a named session even after archiving the task", async () => {
+  const app = await scenarioApp("history");
+  await openTemp(app);
+  await app.type(composerInput, "检查构建缓存");
+  await app.keyboard.press("enter");
+  await app.waitFor(
+    "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：检查构建缓存",
+  );
+  await app.waitFor("role:tab[检查构建缓存]");
+  await app.press("id:center-tab-close-session:temp-t2-1");
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[打开 检查构建缓存]");
+  await app.waitFor("id:temp-session-bar");
+  await app.press("id:center-tab-close-session:temp-t2-1");
+  await app.press("label:Switch task");
+  await openTemp(app);
+  await app.type(composerInput, "另一个目录的会话");
+  await app.keyboard.press("enter");
+  await app.waitFor("role:tab[另一个目录的会话]");
+  await openTemp(app);
+  await app.type(composerInput, "还没发");
+  await app.press("id:free-chats-trigger");
+  expect(sent(app)).not.toContain("sessionHistory");
+  await app.press("role:tab[临时会话]");
+  await app.waitFor("id:task-session-temp-t2-1");
+  expect(app.shows("id:task-session-temp-t3-3")).toBe(false);
+  expect(app.shows("id:task-session-temp-t3-2")).toBe(true);
+  await app.type("label:搜索标题、编号", "175");
+  expect(app.shows("id:task-session-temp-t3-2")).toBe(false);
+  expect(app.shows("id:task-session-temp-t2-1 >> text:检查构建缓存")).toBe(
+    true,
+  );
+  expect(app.texts().join(" ")).toContain("#175 重新拉取构建。");
+  expect(app.texts().join(" ")).toContain("已归档");
+  await app.press("id:task-session-temp-t2-1");
+  await app.waitFor(
+    "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：检查构建缓存",
+  );
+  expect(app.count("id:center-tab-session:temp-t2-1")).toBe(1);
+  expect(sent(app)).not.toContain("tasks.unarchive");
+  expect(sent(app).split("taskWorkspace.sessionCreate").length).toBe(4);
+  await app.press("id:free-chats-trigger");
+  await app.press("role:tab[临时会话]");
+  await app.type("label:搜索标题、编号", "构建缓存");
+  await app.press("id:task-session-temp-t2-1");
+  expect(app.count("id:center-tab-session:temp-t2-1")).toBe(1);
+});
+test("the temporary session directory retries a failed load and keeps creation in the task", async () => {
+  const app = await scenarioApp("history");
+  await app.press("label:Break workspace");
+  await app.press("id:free-chats-trigger");
+  await app.press("role:tab[临时会话]");
+  await app.waitFor("label:重试");
+  await app.press("label:重试");
+  await app.waitFor("text:还没有临时会话");
+  expect(app.shows("id:free-chats-new")).toBe(false);
+  await app.press("role:tab[自由聊天]");
+  expect(app.shows("id:free-chats-new")).toBe(true);
+  expect(sent(app)).not.toContain("sessionCreate");
+});
+
+test("Command+W closes the focused terminal without typing into it and returns to the composer", async () => {
+  const app = await open(fixture, {
+    platform: "macos",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  await app.waitFor("id:center-tab-add");
+  await app.press("id:center-tab-add");
+  await app.press(
+    app.shows("text:终端") ? "role:menuitem[终端]" : "role:menuitem[Terminal]",
+  );
+  await app.waitFor("id:center-terminal-term-2");
+  await app.press("id:center-terminal-term-2");
+  await app.keyboard.press("ctrl+w");
+  await app.waitUntil(() => sent(app).includes("Ctrl+W"));
+  const inputs = () => sent(app).split("terminalInput term-2").length;
+  const before = inputs();
+  await app.keyboard.press("cmd+w");
+  expect(app.shows("id:center-tab-bar")).toBe(false);
+  expect(sent(app)).toContain("terminalClose term-2");
+  expect(inputs()).toBe(before);
+  await app.keyboard.press("x");
+  expect(app.texts()).toContain("x");
+});
+
+test("Command+W protects the focused editor and closes clean files and diffs", async () => {
+  const app = await open(fixture, {
+    platform: "macos",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  const path = "id:workspace-panel >> label:src/login.ts";
+  await app.waitFor(path);
+  await app.press(path);
+  await app.waitFor("id:center-file-path");
+  await app.keyboard.press("cmd+w");
+  expect(app.shows("id:center-tab-bar")).toBe(false);
+  const zh = app.shows("text:文件");
+  const editor = zh ? "label:文件内容" : "label:File contents";
+  const cancel = zh ? "label:取消" : "label:Cancel";
+  await app.press(
+    zh
+      ? "id:workspace-panel >> label:文件"
+      : "id:workspace-panel >> label:Files",
+  );
+  await app.press(path);
+  await app.waitFor(editor);
+  await app.type(editor, "edited");
+  await app.keyboard.press("cmd+w");
+  await app.waitFor(cancel);
+  await app.keyboard.press("cmd+w");
+  await app.press(cancel);
+  expect(app.value(editor)).toContain("edited");
+  await app.keyboard.press("cmd+s");
+  await app.waitUntil(() => sent(app).includes("taskWorkspace.save"));
+  await app.keyboard.press("cmd+w");
+  await app.waitUntil(() => !app.shows("id:center-tab-bar"));
+});
+
+test("a close in flight belongs to one terminal across tab and task switches", async () => {
+  const app = await openAt();
+  await app.waitFor("id:center-tab-add");
+  for (const n of [2, 3]) {
+    await app.press("id:center-tab-add");
+    await app.press("role:menuitem[终端]");
+    await app.waitFor(`id:center-terminal-term-${n}`);
+  }
+  await app.press("label:Pause terminal");
+  await app.keyboard.press("cmd+w");
+  await app.press("id:center-tab-close-terminal:term-3");
+  await app.press("label:Switch task");
+  await app.press("label:Switch task");
+  await app.waitFor("id:center-terminal-term-3");
+  await app.keyboard.press("cmd+w");
+  expect(sent(app).split("terminalClose term-3").length).toBe(2);
+  await app.press("id:center-tab-terminal:term-2");
+  await app.keyboard.press("cmd+w");
+  expect(app.shows("id:center-tab-terminal:term-2")).toBe(false);
+  await app.press("id:center-tab-main");
+  await app.press("label:Resume terminal");
+  await app.waitUntil(() => !app.shows("id:center-tab-bar"));
+});
+
+test("a failed attach and close leave a retryable tab, an exited shell needs no close", async () => {
+  const app = await openAt();
+  await app.waitFor("id:center-tab-add");
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[终端]");
+  await app.waitFor("id:center-terminal-term-2");
+  await app.press("label:Toggle offline");
+  await app.press("label:Break workspace");
+  await app.press("label:Toggle offline");
+  await app.keyboard.press("cmd+w");
+  await app.waitFor("text:无法结束终端 1");
+  expect(app.shows("id:center-tab-terminal:term-2")).toBe(true);
+  await app.press("label:Break workspace");
+  await app.press("id:center-tab-close-terminal:term-2");
+  expect(sent(app).split("terminalClose term-2").length).toBe(3);
+  expect(app.shows("id:center-tab-error")).toBe(false);
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[终端]");
+  await app.waitFor("id:center-terminal-term-3");
+  await app.type("id:center-terminal-term-3", "exit\n");
+  await app.keyboard.press("cmd+w");
+  expect(sent(app)).not.toContain("terminalClose term-3");
+  expect(app.shows("id:center-tab-bar")).toBe(false);
+});
+
+test("a menu, the main conversation and a temporary session keep their keys", async () => {
+  const app = await openAt();
+  await app.waitFor("id:center-tab-add");
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[终端]");
+  await app.waitFor("id:center-terminal-term-2");
+  await app.press("label:任务详情");
+  await app.keyboard.press("cmd+w");
+  expect(app.shows("id:center-tab-terminal:term-2")).toBe(true);
+  await app.keyboard.press("escape");
+  await app.press("id:center-tab-add");
+  await app.waitFor("role:menuitem[临时会话]");
+  await app.keyboard.press("cmd+w");
+  await app.press("role:menuitem[临时会话]");
+  await app.waitFor("id:temp-session-bar");
+  await app.keyboard.press("cmd+w");
+  expect(app.shows("id:temp-session-bar")).toBe(true);
+  await app.press("id:center-tab-main");
+  await app.keyboard.press("cmd+w");
+  expect(app.count("id:center-tab-bar >> role:tab")).toBe(3);
+  expect(sent(app)).not.toContain("terminalClose");
+});
+
+test("close during reopen ends the replacement without stealing the new selection", async () => {
+  const app = await openAt();
+  await app.waitFor("id:center-tab-add");
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[终端]");
+  await app.waitFor("id:center-terminal-term-2");
+  await app.type("id:center-terminal-term-2", "exit\n");
+  await app.waitFor("label:重新打开终端");
+  await app.press("label:Pause terminal");
+  await app.press("label:重新打开终端");
+  await app.keyboard.press("cmd+w");
+  await app.press("id:workspace-panel >> label:src/login.ts");
+  await app.waitFor("id:center-file-path");
+  await app.press("label:Resume terminal");
+  await app.waitUntil(() => sent(app).includes("terminalClose term-3"));
+  expect(sent(app)).not.toContain("terminalClose term-2");
+  expect(app.shows("id:center-file-path")).toBe(true);
+  expect(app.count("id:center-tab-bar >> role:tab")).toBe(2);
 });

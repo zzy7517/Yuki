@@ -248,6 +248,7 @@ export class Attachments {
   async put(
     owner: AttachmentOwner,
     chunk: AttachmentChunk,
+    draft?: Map<string, () => void>,
   ): Promise<AttachmentView | null> {
     if (!ID.test(chunk.uploadId))
       throw new Refusal(
@@ -341,7 +342,12 @@ export class Attachments {
     }
     await rm(staging, { recursive: true, force: true });
     const view: AttachmentView = { id, name, contentType, size };
-    this.#store.transaction(() => {
+    const digest = hash.digest("hex");
+    const register = () => {
+      // A staged id may have been claimed elsewhere while its draft was open.
+      if (draft && this.#row(id))
+        throw new Refusal("already_sent", "This upload id is already in use");
+
       this.#store.run(
         "INSERT INTO attachment (id, conversation_id, task_id, name, content_type, size, sha256, sent, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name, content_type = excluded.content_type, size = excluded.size, sha256 = excluded.sha256",
         id,
@@ -350,10 +356,16 @@ export class Attachments {
         name,
         contentType,
         size,
-        hash.digest("hex"),
+        digest,
         this.#now(),
       );
-    });
+    };
+    if (
+      draft &&
+      !this.#store.value("SELECT 1 FROM conversation WHERE id = ?", owner.id)
+    )
+      draft.set(id, register);
+    else this.#store.transaction(register);
     return view;
   }
 

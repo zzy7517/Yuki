@@ -9,19 +9,40 @@ import type {
   TaskDetailSections,
   TaskResults,
 } from "@yuki/client-contracts";
+import {
+  Wire,
+  fromWebSocket,
+  initialWireState,
+  type WebSocketLike,
+  type WireState,
+} from "@yuki/client-contracts/wire";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import WebSocket from "ws";
 import { section, until } from "./client";
 import { World, registryOf, runtimeOf, type Turn } from "./world";
 
 const items = (world: World): InboxItemView[] =>
   section<InboxItemView[]>(world.client, "inbox", "items") ?? [];
 
+const openItems = (world: World): InboxItemView[] =>
+  items(world).filter(
+    (row) =>
+      !row.archived &&
+      (row.snoozeUntil === null || row.snoozeUntil <= Date.now()),
+  );
+
+const openUnread = (world: World): number =>
+  openItems(world).filter((row) => row.unread).length;
+
 const rowOf = (world: World, taskId: string): InboxItemView | undefined =>
   items(world).find((row) => row.taskId === taskId);
+
+const openRowOf = (world: World, taskId: string): InboxItemView | undefined =>
+  openItems(world).find((row) => row.taskId === taskId);
 
 const detail = (world: World, id: string): BoardTaskDetail | undefined =>
   section<TaskDetailSections["task"]>(world.client, `tasks.${id}`, "task");
@@ -239,7 +260,7 @@ describe("inbox rows follow the task they open", () => {
     }
   }, 30_000);
 
-  it("shows a started run, a later review, a continued run, and a failure", async () => {
+  it("hides newly started tasks and continued reviews, and surfaces review, failure, and restart state", async () => {
     let releaseHold = (): void => undefined;
     const held = new Promise<void>((resolve) => {
       releaseHold = resolve;
@@ -296,61 +317,551 @@ describe("inbox rows follow the task they open", () => {
         () => detail(world, made.id)?.status === "in_progress",
         "the task to start",
       );
+      // Confirming a draft with status todo archives the draft and never creates an open task row.
       await until(
-        () =>
-          rowOf(world, made.id)?.status === "in_progress" &&
-          rowOf(world, made.id)?.kind === "created",
-        "the inbox row to show the run without a new event",
+        () => openItems(world).length === 0,
+        "draft to leave and started task to stay out of inbox",
       );
-      expect(rowOf(world, made.id)).toMatchObject({
-        taskId: made.id,
-        number: made.number,
-        title: "Run then review",
-      });
+      expect(rowOf(world, made.id)).toBeUndefined();
+      expect(openUnread(world)).toBe(0);
 
       phase = "finish";
       releaseHold();
       await until(
-        () => rowOf(world, made.id)?.kind === "review",
+        () => openRowOf(world, made.id)?.kind === "review",
         "the review row",
       );
-      expect(rowOf(world, made.id)).toMatchObject({
+      expect(openRowOf(world, made.id)).toMatchObject({
         status: "in_review",
         taskId: made.id,
+        unread: true,
       });
-      await world.call("inbox", "markRead", {
-        ids: [made.id],
-        unread: false,
-      });
+      expect(openUnread(world)).toBe(1);
+
+      // Moving from review back to in_progress archives the handled review without resurrecting report comment.
       await world.call("tasks", "update", {
         taskId: made.id,
         status: "in_progress",
       });
       await until(
-        () =>
-          rowOf(world, made.id)?.status === "in_progress" &&
-          rowOf(world, made.id)?.kind === "review",
-        "the continued task to stay the review event",
+        () => openRowOf(world, made.id) === undefined,
+        "the continued review row to leave open inbox",
       );
-      expect(rowOf(world, made.id)?.unread).toBe(false);
+      expect(rowOf(world, made.id)?.archived).toBe(true);
+      expect(openUnread(world)).toBe(0);
 
       phase = "fail";
       await world.call("tasks", "rerun", { taskId: made.id });
       await until(
-        () => rowOf(world, made.id)?.kind === "failed",
+        () => openRowOf(world, made.id)?.kind === "failed",
         "the failed run's row",
       );
       const failedPage = await page(world, made.id);
-      expect(rowOf(world, made.id)).toMatchObject({
+      expect(openRowOf(world, made.id)).toMatchObject({
         taskId: failedPage.id,
         number: failedPage.number,
         title: failedPage.title,
         status: failedPage.status,
         kind: "failed",
+        unread: true,
       });
+      expect(openUnread(world)).toBe(1);
     } finally {
       releaseHold();
       await world.stop();
     }
   }, 40_000);
+
+  it("clears handled review and question on user reply, keeps pending drafts and failed replies, and persists across restart", async () => {
+    let releaseContinue = (): void => undefined;
+    let holdContinue = new Promise<void>((resolve) => {
+      releaseContinue = resolve;
+    });
+    const resetHold = () => {
+      holdContinue = new Promise<void>((resolve) => {
+        releaseContinue = resolve;
+      });
+    };
+    let step:
+      | "first_review"
+      | "hold_then_ask"
+      | "hold_then_second_review"
+      | "fail_start" = "first_review";
+
+    const turn: Turn = async (scripted) => {
+      const tools = await toolsOf(scripted);
+      const names = await tools.names();
+      if (names.includes("finish_task")) {
+        if (step === "fail_start")
+          throw new Error("startup environment exploded");
+        if (step === "first_review") {
+          const said = await tools.call("finish_task", {
+            summary: "First pass ready.",
+          });
+          scripted.say(said.text);
+          return;
+        }
+        if (step === "hold_then_ask") {
+          scripted.say("Continuing after review.");
+          await Promise.race([
+            holdContinue,
+            new Promise<void>((resolve) =>
+              scripted.signal.addEventListener("abort", () => resolve(), {
+                once: true,
+              }),
+            ),
+          ]);
+          await tools.call("draft_task", {
+            title: "Follow-up subtask draft",
+            goal: "Track a side item.",
+            acceptance: "Draft stays in inbox until confirmed.",
+          });
+          const asked = await tools.call("ask_user", {
+            question: "Which target should we deploy?",
+            options: ["staging", "prod"],
+          });
+          scripted.say(asked.text);
+          return;
+        }
+        if (step === "hold_then_second_review") {
+          scripted.say("Applying your answer.");
+          await Promise.race([
+            holdContinue,
+            new Promise<void>((resolve) =>
+              scripted.signal.addEventListener("abort", () => resolve(), {
+                once: true,
+              }),
+            ),
+          ]);
+          const said = await tools.call("finish_task", {
+            summary: "Second pass ready.",
+          });
+          scripted.say(said.text);
+          return;
+        }
+        return;
+      }
+      const said = await tools.call("draft_task", {
+        title: "Direct start task",
+        goal: "Start directly without inbox flash.",
+        acceptance: "Never flashes on startup.",
+      });
+      scripted.say(said.text);
+    };
+
+    const world = await World.start({
+      runtimes: registryOf(runtimeOf("claude", turn, "Claude Code")),
+    });
+    try {
+      const agent = await world.agent("Ada");
+      const otherAgent = await world.agent("Bo");
+      const dir = join(world.dataDir, "repo");
+      repository(dir);
+      const { project } = await world.project(dir);
+      const conversation = await world.conversation(project.id, [agent.id]);
+      await world.follow("inbox");
+
+      // Turn on direct task creation: agent-created todo task starts immediately with zero inbox flash.
+      await world.call("tasks", "setSettings", { createTasksDirectly: true });
+      const { replies } = await world.send({
+        conversationId: conversation.id,
+        text: "Create the direct task",
+      });
+      await world.settled(conversation.id, replies[0]!.id, "done");
+      await world.follow("tasks");
+      const directTask = (
+        section<{ id: string; title: string }[]>(
+          world.client,
+          "tasks",
+          "list",
+        ) ?? []
+      ).find((one) => one.title === "Direct start task");
+      expect(directTask).toBeDefined();
+      const taskPage = await page(world, directTask!.id);
+      const execChatId = taskPage.executionConversationId!;
+
+      // Wait for first review to land.
+      await until(
+        () => openRowOf(world, directTask!.id)?.kind === "review",
+        "first review notification",
+      );
+      expect(openUnread(world)).toBe(1);
+
+      // A failed user reply (wrong expectedAgentId) must NOT mis-clear the open review row.
+      await expect(
+        world.call("conversations", "send", {
+          conversationId: execChatId,
+          text: "Should fail",
+          expectedAgentId: otherAgent.id,
+        }),
+      ).rejects.toThrow(/recipient changed/i);
+      expect(openRowOf(world, directTask!.id)?.kind).toBe("review");
+      expect(openUnread(world)).toBe(1);
+
+      // Valid user reply in task chat while in_review queues and resumes: review row leaves open inbox.
+      step = "hold_then_ask";
+      await world.call("conversations", "send", {
+        conversationId: execChatId,
+        text: "Please continue and also check deployment target.",
+      });
+      await until(
+        () =>
+          detail(world, directTask!.id)?.status === "in_progress" &&
+          openRowOf(world, directTask!.id) === undefined,
+        "continued task to run and clear review from inbox",
+      );
+      expect(openUnread(world)).toBe(0);
+
+      // Release continued run: worker drafts a separate task AND asks a question.
+      // Turn off direct creation so draft_task creates a waiting draft row in inbox.
+      await world.call("tasks", "setSettings", { createTasksDirectly: false });
+      releaseContinue();
+      await until(
+        () =>
+          openRowOf(world, directTask!.id)?.kind === "question" &&
+          openItems(world).some((row) => row.kind === "draft"),
+        "both new question and separate draft row in inbox",
+      );
+      const questionRow = openRowOf(world, directTask!.id)!;
+      const draftRow = openItems(world).find((row) => row.kind === "draft")!;
+      expect(questionRow.unread).toBe(true);
+      expect(draftRow.unread).toBe(true);
+      expect(openUnread(world)).toBe(2);
+
+      // Invalid answer (unoffered option) fails and MUST NOT clear the pending question.
+      await expect(
+        world.call("inbox", "answer", {
+          id: questionRow.messageId!,
+          response: { kind: "selection", selections: ["invalid-env"] },
+        }),
+      ).rejects.toThrow(/not offered/i);
+      expect(openRowOf(world, directTask!.id)?.kind).toBe("question");
+      expect(openUnread(world)).toBe(2);
+
+      // Valid answer settles question and resumes task: task row leaves inbox, while separate draft STAYS open.
+      resetHold();
+      step = "hold_then_second_review";
+      await world.call("inbox", "answer", {
+        id: questionRow.messageId!,
+        response: { kind: "selection", selections: ["staging"] },
+      });
+      await until(
+        () =>
+          detail(world, directTask!.id)?.status === "in_progress" &&
+          openRowOf(world, directTask!.id) === undefined,
+        "answered question to clear while task resumes",
+      );
+      expect(openItems(world).map((row) => row.id)).toEqual([draftRow.id]);
+      expect(openUnread(world)).toBe(1);
+
+      // Release continued run -> finishes again -> new unread review appears alongside the draft.
+      releaseContinue();
+      await until(
+        () => openRowOf(world, directTask!.id)?.kind === "review",
+        "second review notification after continuation",
+      );
+      expect(openRowOf(world, directTask!.id)?.unread).toBe(true);
+      expect(openUnread(world)).toBe(2);
+
+      // Create another task whose startup fails immediately -> appears as failed in inbox.
+      step = "fail_start";
+      const { tasks: failedBatch } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [{ title: "Startup fails", assignee: agent.id }],
+        },
+      );
+      const startupFail = failedBatch[0]!;
+      await until(
+        () => openRowOf(world, startupFail.id)?.kind === "failed",
+        "startup failure notification",
+      );
+      expect(openUnread(world)).toBe(3);
+
+      // Continue the first task again so it is archived before restart, and verify restart does not revive it.
+      resetHold();
+      step = "hold_then_second_review";
+      await world.call("tasks", "update", {
+        taskId: directTask!.id,
+        status: "in_progress",
+      });
+      await until(
+        () => openRowOf(world, directTask!.id) === undefined,
+        "second review to archive when moved back to in_progress",
+      );
+      expect(openUnread(world)).toBe(2);
+
+      const dataDir = world.dataDir;
+      await world.halt();
+      const again = await World.start({
+        dataDir,
+        runtimes: registryOf(runtimeOf("claude", turn, "Claude Code")),
+        taskRuns: false,
+      });
+      try {
+        await again.follow("inbox");
+        await until(
+          () => openRowOf(again, startupFail.id)?.kind === "failed",
+          "unresolved items after host restart",
+        );
+        // Continued task did not revive; startup failure and unconfirmed draft stay open.
+        expect(openRowOf(again, directTask!.id)).toBeUndefined();
+        expect(rowOf(again, directTask!.id)?.archived).toBe(true);
+        expect(
+          openItems(again)
+            .map((row) => row.kind)
+            .sort(),
+        ).toEqual(["draft", "failed"]);
+        expect(openUnread(again)).toBe(2);
+      } finally {
+        await again.halt();
+      }
+    } finally {
+      releaseContinue();
+      await world.stop();
+    }
+  }, 45_000);
+
+  it("never flashes on queued startup or chat-answered question, and clears failed run on reply", async () => {
+    let releaseBlocker = (): void => undefined;
+    const blockerHeld = new Promise<void>((resolve) => {
+      releaseBlocker = resolve;
+    });
+    let markBlockerEntered = (): void => undefined;
+    const blockerEntered = new Promise<void>((resolve) => {
+      markBlockerEntered = resolve;
+    });
+    let releaseFollowUp = (): void => undefined;
+    let followUpHeld = new Promise<void>((resolve) => {
+      releaseFollowUp = resolve;
+    });
+    const resetFollowUp = () => {
+      followUpHeld = new Promise<void>((resolve) => {
+        releaseFollowUp = resolve;
+      });
+    };
+    let mode: "blocker" | "comment_then_ask" | "fail_once" | "hold_finish" =
+      "blocker";
+
+    const turn: Turn = async (scripted) => {
+      const tools = await toolsOf(scripted);
+      const names = await tools.names();
+      if (!names.includes("finish_task")) {
+        const said = await tools.call("draft_task", {
+          title: "No flash direct",
+          goal: "Verify no flash on direct creation.",
+          acceptance: "Zero transient inbox items.",
+        });
+        scripted.say(said.text);
+        return;
+      }
+      if (mode === "blocker") {
+        markBlockerEntered();
+        scripted.say("Holding upstream task.");
+        await Promise.race([
+          blockerHeld,
+          new Promise<void>((resolve) =>
+            scripted.signal.addEventListener("abort", () => resolve(), {
+              once: true,
+            }),
+          ),
+        ]);
+        await tools.call("finish_task", { summary: "Upstream done." });
+        return;
+      }
+      if (mode === "comment_then_ask") {
+        await tools.call("comment_task", { body: "Intermediate note" });
+        const asked = await tools.call("ask_user", {
+          question: "Continue with default config?",
+        });
+        scripted.say(asked.text);
+        return;
+      }
+      if (mode === "fail_once") {
+        mode = "hold_finish";
+        throw new Error("transient runner error");
+      }
+      scripted.say("Resumed after reply.");
+      await Promise.race([
+        followUpHeld,
+        new Promise<void>((resolve) =>
+          scripted.signal.addEventListener("abort", () => resolve(), {
+            once: true,
+          }),
+        ),
+      ]);
+      await tools.call("finish_task", { summary: "Finished cleanly." });
+    };
+
+    const world = await World.start({
+      runtimes: registryOf(runtimeOf("claude", turn, "Claude Code")),
+    });
+    try {
+      const agent = await world.agent("Ada");
+      const dir = join(world.dataDir, "repo");
+      repository(dir);
+      const { project } = await world.project(dir);
+      const conversation = await world.conversation(project.id, [agent.id]);
+      await world.follow("inbox");
+
+      // Record every inbox snapshot delivered over WebSocket so any transient flash is caught.
+      const snapshots: InboxItemView[][] = [];
+      let watcherState = initialWireState();
+      let watcherReady = (): void => undefined;
+      const greeted = new Promise<void>((resolve) => {
+        watcherReady = resolve;
+      });
+      const watcher = new Wire({
+        open: (events) =>
+          fromWebSocket(
+            new WebSocket(
+              `${world.host.url.replace("http://", "ws://")}/ws`,
+            ) as unknown as WebSocketLike,
+            events,
+          ),
+        store: {
+          getState: () => watcherState,
+          setState: (
+            update:
+              | Partial<WireState>
+              | ((current: WireState) => Partial<WireState>),
+          ) => {
+            const before = watcherState.targets.inbox?.sections.items;
+            watcherState = {
+              ...watcherState,
+              ...(typeof update === "function" ? update(watcherState) : update),
+            };
+            const after = watcherState.targets.inbox?.sections.items as
+              | InboxItemView[]
+              | undefined;
+            if (after !== undefined && after !== before) {
+              snapshots.push(after.map((one) => ({ ...one })));
+            }
+          },
+        },
+        observer: { hello: watcherReady },
+      });
+      watcher.connect();
+      try {
+        await greeted;
+        watcher.subscribe("inbox");
+        await until(
+          () => (watcherState.targets.inbox?.version ?? 0) > 0,
+          "inbox watcher to subscribe",
+        );
+
+        // 1. Create an upstream blocker task and a dependent task that queues (`waiting_deps`).
+        const { tasks: batch } = await world.call<TaskResults["create"]>(
+          "tasks",
+          "create",
+          {
+            projectId: project.id,
+            tasks: [
+              { title: "Upstream task", assignee: agent.id },
+              { title: "Queued dependent", assignee: agent.id, after: [0] },
+            ],
+          },
+        );
+        const upstream = batch[0]!;
+        const dependent = batch[1]!;
+        await page(world, upstream.id);
+        await page(world, dependent.id);
+        await blockerEntered;
+        await until(
+          () =>
+            detail(world, upstream.id)?.status === "in_progress" &&
+            detail(world, dependent.id)?.runStatus === "queued" &&
+            detail(world, dependent.id)?.queueReason === "waiting_deps",
+          "upstream to run and dependent task to queue on upstream",
+        );
+        expect(openRowOf(world, upstream.id)).toBeUndefined();
+        expect(openRowOf(world, dependent.id)).toBeUndefined();
+        expect(openUnread(world)).toBe(0);
+
+        // 2. Direct agent task creation must never flash an open inbox row while starting.
+        snapshots.length = 0;
+        mode = "comment_then_ask";
+        await world.call("tasks", "setSettings", { createTasksDirectly: true });
+        const { replies } = await world.send({
+          conversationId: conversation.id,
+          text: "Start directly",
+        });
+        await world.settled(conversation.id, replies[0]!.id, "done");
+        await world.follow("tasks");
+        const direct = (
+          section<{ id: string; title: string }[]>(
+            world.client,
+            "tasks",
+            "list",
+          ) ?? []
+        ).find((one) => one.title === "No flash direct")!;
+        await until(
+          () => openRowOf(world, direct.id)?.kind === "question",
+          "question row after comment_task + ask_user",
+        );
+        // No WebSocket snapshot ever showed kind="created" for the directly started todo task.
+        expect(
+          snapshots.some((snap) =>
+            snap.some(
+              (r) =>
+                r.taskId === direct.id && !r.archived && r.kind === "created",
+            ),
+          ),
+        ).toBe(false);
+
+        // 3. Replying in chat cancels the question and queues a follow-up that fails once:
+        // must NEVER flash back the earlier "Intermediate note" comment.
+        snapshots.length = 0;
+        mode = "fail_once";
+        const directPage = await page(world, direct.id);
+        await world.call("conversations", "send", {
+          conversationId: directPage.executionConversationId!,
+          text: "Yes, use the default config.",
+        });
+        await until(
+          () => openRowOf(world, direct.id)?.kind === "failed",
+          "failed run notification after reply",
+        );
+        expect(
+          snapshots.some((snap) =>
+            snap.some(
+              (r) =>
+                r.taskId === direct.id && !r.archived && r.kind === "comment",
+            ),
+          ),
+        ).toBe(false);
+        expect(openUnread(world)).toBe(1);
+
+        // 4. Replying in chat after failure queues & resumes -> clears the failed row while running.
+        resetFollowUp();
+        await world.call("conversations", "send", {
+          conversationId: directPage.executionConversationId!,
+          text: "Retry now, the environment is fixed.",
+        });
+        await until(
+          () =>
+            detail(world, direct.id)?.runStatus === "running" &&
+            openRowOf(world, direct.id) === undefined,
+          "failed row to clear once follow-up run resumes",
+        );
+        expect(openUnread(world)).toBe(0);
+
+        // Finish the resumed run -> surfaces review cleanly.
+        releaseFollowUp();
+        await until(
+          () => openRowOf(world, direct.id)?.kind === "review",
+          "review after recovered run finishes",
+        );
+        expect(openUnread(world)).toBe(1);
+      } finally {
+        watcher.close();
+      }
+    } finally {
+      releaseBlocker();
+      releaseFollowUp();
+      await world.stop();
+    }
+  }, 45_000);
 });

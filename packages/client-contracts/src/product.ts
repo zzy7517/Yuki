@@ -247,6 +247,15 @@ export const CHAT_NAMING_MODES = [
 ] as const;
 export type ChatNamingMode = (typeof CHAT_NAMING_MODES)[number];
 
+export const CHAT_RETENTION_DAYS = [7, 30, 90] as const;
+export type ChatRetentionDays = (typeof CHAT_RETENTION_DAYS)[number];
+export const DEFAULT_CHAT_RETENTION_DAYS: ChatRetentionDays = 7;
+
+export interface ChatArchiveSettings {
+  /** Days since archiving before hiding a chat in Yuki. Null keeps it until manually removed. */
+  deleteAfterDays: ChatRetentionDays | null;
+}
+
 /**
  * How a chat is named after what is said in it, on `conversations`. A chat that was renamed by
  * hand keeps that name whatever this says.
@@ -382,6 +391,8 @@ export interface ConversationSummary {
    */
   nameSource?: ChatNameSource;
   archived: boolean;
+  /** Start of the current archive period in milliseconds, absent on older hosts. */
+  archivedAt?: number;
   /** Default recipient for older clients. See `leaderId`. */
   stewardId: string | null;
   modelOverride?: string;
@@ -426,6 +437,7 @@ export interface ConversationInfo {
   directoryIds?: string[];
   kind: ConversationKind;
   name: string;
+  nameSource?: ChatNameSource;
   goal: string;
   decided: string;
   archived: boolean;
@@ -545,8 +557,10 @@ export interface MessageView {
    * `process` they were steps of (`ProcessStep[]`, absent from rows written before it); a
    * `task_draft` row has `TaskDraftData` and a `task_card` row has `TaskCardData`. A reply
    * the runtime has asked the person about (`waiting_for_input`) has `ask` (`ChatAsk`).
-   * With `processDeferred`, the page carries just the folded process outline. Fetch this
-   * revision through `history` with `includeProcess` before showing the steps.
+   * With `processDeferred`, the outline includes public assistant text. Fetch this
+   * revision through `history` with `includeProcess` for thought and tool details.
+   * On a `taskReport` row, `text` is the submitted report. A distinct final
+   * answer follows the last step as trailing `process` text.
    * Completed replies may carry `forkSession` and the runtime's `forkAnchor`.
    * To branch, send the message id. Only the host resolves the stored anchor.
    */
@@ -602,6 +616,7 @@ export interface ConversationListSections {
   memory?: MemorySettings;
   list: ConversationSummary[];
   archiveCounts: { chat: number; group: number };
+  archiveSettings?: ChatArchiveSettings;
   settings: ChatNamingSettings;
   /** The free chat that is the global Leader's door, or none. Absent from an older host. */
   globalLeader?: GlobalLeaderView | null;
@@ -1724,6 +1739,9 @@ export interface ConversationArgs {
     agentId?: string | null;
     model?: string | null;
   };
+  setArchiveSettings: ChatArchiveSettings;
+  /** Hide only the selected chats that are still archived and idle. */
+  deleteArchived: { conversationIds: string[] };
   /**
    * Name a chat from what is said in it again, as its row's menu offers: the title is derived
    * again from its first message, and tidied again once when an agent was chosen for it.
@@ -1811,6 +1829,8 @@ export interface ConversationResults {
   openProjectChat: { conversation: ConversationSummary };
   create: { conversation: ConversationSummary };
   setSettings: { settings: ChatNamingSettings };
+  setArchiveSettings: { settings: ChatArchiveSettings };
+  deleteArchived: { deleted: string[] };
   regenerateName: { conversation: ConversationSummary };
   readMemory: {
     provider: MemoryProvider;
