@@ -3,7 +3,7 @@ import type {
   WorkspaceTarget,
   WorkspaceTerminalInfo,
 } from "@eta/client-contracts";
-import { signal, View } from "nsh";
+import { cleanup, signal, View } from "nsh";
 import { colors, focusRing, Icon, Label, row } from "../../components";
 import {
   canHover,
@@ -41,6 +41,10 @@ export function CenterAddMenu(props: {
   rootPath: () => string | undefined;
 }) {
   const host = useHost();
+  let disposed = false;
+  cleanup(() => {
+    disposed = true;
+  });
   const c = colors();
   const addOpen = signal(false);
   const creating = signal(false);
@@ -114,10 +118,25 @@ export function CenterAddMenu(props: {
   async function openNewTempSession() {
     const target = props.target();
     if (!target?.taskId || !canTempSession() || creating()) return;
+    const origin = host.address()?.origin;
     creating.set(true);
     banner.set("");
     try {
       const created = await host.call("taskWorkspace", "sessionCreate", target);
+      if (host.address()?.origin !== origin) return;
+      const current = !disposed && props.target();
+      if (
+        !current ||
+        targetKey(target) !== targetKey(current) ||
+        !canTempSession()
+      ) {
+        if (created.session.draft && host.can("taskWorkspace.sessionDiscard"))
+          await host.call("taskWorkspace", "sessionDiscard", {
+            taskId: created.session.taskId,
+            conversationId: created.session.conversationId,
+          });
+        return;
+      }
       props.controller.openSession(created.session);
     } catch (error) {
       logProblem(error);

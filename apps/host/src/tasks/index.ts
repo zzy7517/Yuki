@@ -58,7 +58,7 @@ import { access } from "node:fs/promises";
 import { promisify } from "node:util";
 import { type Agents, type AgentSnapshot, scopedModel } from "../agents";
 import { onThisHost } from "../agent-files";
-import { attachmentBytes } from "../attachments";
+import { attachmentBytes, DRAFT_ATTACHMENT_TTL } from "../attachments";
 import type { Attachments } from "../attachments";
 import type { Engine } from "../conversations/engine";
 import { TaskChats } from "./chats";
@@ -1428,11 +1428,36 @@ export class Tasks {
     };
   }
 
+  // Only these unpublished drafts can be discarded. Persistent rows are never
+  // removed on tab close, regardless of the current length of their timeline.
+  readonly #workspaceDrafts = new Map<
+    string,
+    {
+      chat: ConversationRecord;
+      uploads: Map<string, () => void>;
+      close: () => void;
+      accepted: () => void;
+    }
+  >();
+
+  workspaceDraft(id: string) {
+    return this.#workspaceDrafts.get(id);
+  }
+
+  #discardWorkspaceDraft(taskId: string, id: string): boolean {
+    const draft = this.#workspaceDrafts.get(id);
+    if (!draft || draft.chat.workspaceTaskId !== taskId) return false;
+    this.#workspaceDrafts.delete(id);
+    draft.close();
+    return true;
+  }
+
   async #createWorkspaceSession(
     taskId: string,
     directoryId: string | undefined,
     requestedAgentId: string | undefined,
     requestedName: string | undefined,
+    resumeId: string | undefined,
   ): Promise<WorkspaceSessionInfo> {
     const where = await this.#workspacePanel.where(taskId, directoryId);
     const task = this.board.find(taskId);
@@ -1497,23 +1522,43 @@ export class Tasks {
       (cleanName.length > 160 || cleanName.includes("\0"))
     )
       throw new Refusal("invalid_name", "Use a name of up to 160 characters");
-    const chat = this.#deps.engine.conversations.create(
-      {
-        ...(cleanName ? { name: cleanName } : {}),
-        directoryIds: [directory.id],
-        agentIds: [agent.id],
-        stewardId: agent.id,
-        ownContext: true,
-      },
-      {
-        workspaceTaskId: task.id,
-        project,
-        directories: [directory],
-        agentOf: (id) => this.#deps.agents.get(id),
-      },
-    );
-    this.#deps.showChat(chat.id);
-    return this.#workspaceSessionView(chat, task.id);
+    const conversations = this.#deps.engine.conversations;
+    if (resumeId !== undefined) {
+      if (
+        !/^workspace-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(
+          resumeId,
+        )
+      )
+        throw new Refusal("bad_args", "Invalid workspace draft id");
+      const pending = this.workspaceDraft(resumeId);
+      const existing = pending?.chat ?? conversations.get(resumeId);
+      if (existing) {
+        if (
+          existing.workspaceTaskId !== task.id ||
+          existing.directoryIds[0] !== directory.id
+        )
+          throw new Refusal("no_workspace", "This workspace is unavailable");
+        return {
+          ...this.#workspaceSessionView(existing, task.id),
+          ...(pending ? { draft: true } : {}),
+        };
+      }
+    }
+    const chat = conversations.workspaceDraft({
+      taskId: task.id,
+      project,
+      directory,
+      agent,
+      ...(cleanName ? { name: cleanName } : {}),
+    });
+    chat.id = resumeId ?? `workspace-${chat.id}`;
+    this.#workspaceDrafts.set(chat.id, {
+      chat,
+      uploads: new Map(),
+      close: this.#deps.showChat(chat.id),
+      accepted: () => this.#workspaceDrafts.delete(chat.id),
+    });
+    return { ...this.#workspaceSessionView(chat, task.id), draft: true };
   }
 
   #listWorkspaceSessions(
@@ -1631,6 +1676,16 @@ export class Tasks {
       });
       hourly = setInterval(
         () => {
+          // A crashed client cannot release its in-memory targets.
+          const cutoff =
+            (this.#deps.now?.() ?? Date.now()) - DRAFT_ATTACHMENT_TTL;
+          for (const { chat } of this.#workspaceDrafts.values())
+            if (
+              chat.workspaceTaskId &&
+              chat.createdAt < cutoff &&
+              wire.state.watcherCount(`conversations.${chat.id}`) === 0
+            )
+              this.#discardWorkspaceDraft(chat.workspaceTaskId, chat.id);
           if (!anyRuleOn(this.#cleanup.settings())) return;
           void this.#cleanup.run("hourly").catch((error: unknown) => {
             this.#deps.warn(
@@ -1702,6 +1757,8 @@ export class Tasks {
       board.onChange(({ taskId, kind }) => {
         if (kind === "created") show(taskId, "new");
         if (kind === "removed") {
+          for (const id of this.#workspaceDrafts.keys())
+            this.#discardWorkspaceDraft(taskId, id);
           shown.get(taskId)?.();
           shown.delete(taskId);
           this.#inbox.archive([taskId]);
@@ -2466,9 +2523,16 @@ export class Tasks {
             panelDirectory(args),
             args.optionalString("agentId"),
             args.optionalString("name"),
+            args.optionalString("resumeId"),
           ),
         }),
       ),
+      op(wire, "taskWorkspace", "sessionDiscard", (args) => ({
+        discarded: this.#discardWorkspaceDraft(
+          args.string("taskId"),
+          args.string("conversationId"),
+        ),
+      })),
       op(
         wire,
         "taskWorkspace",
@@ -2541,6 +2605,8 @@ export class Tasks {
     return () => {
       if (hourly !== undefined) clearInterval(hourly);
       if (inboxClock !== undefined) clearInterval(inboxClock);
+      for (const draft of this.#workspaceDrafts.values()) draft.close();
+      this.#workspaceDrafts.clear();
       this.#terminals.dispose();
       this.#cleanup.stop();
       this.#archiver.stop();

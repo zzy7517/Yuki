@@ -36,6 +36,8 @@
 
 [Sessions](../../apps/host/src/sessions/index.ts) 按会话保存任务执行名称。续跑共享名称，重跑从空名称开始。任务详情的 `runs[].sessionTitle` 可缺省，界面只显示最近一次执行者的会话名。审阅会话不触发取名请求。验证见 `session-title.test.ts`、`chat-title.test.ts` 和 `task-runs.test.ts`。
 
+[任务临时会话](../workspace/README.md#任务临时会话何时保存)在首条消息被接受时保存，后续由聊天引擎在任务当前工作目录中独立运行。
+
 ## 主要运行路径
 
 1. 聊天或任务需要一个执行者时，`Sessions` 按智能体的运行时和机器打开会话。本机用装在这台机器上的 CLI；SSH 主机用 `ThinRuntime`，进程在那边。

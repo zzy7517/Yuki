@@ -7,6 +7,7 @@ import type {
   TimelineSection,
 } from "@eta/client-contracts";
 import { cleanup, computed, effect, lifecycle, signal, untracked } from "nsh";
+import { logProblem } from "../../services/problem-text";
 import { follow, useHost } from "../../services/host";
 import { hasProjectChats, projectHistory } from "../../services/project-chats";
 import { leaderOf } from "../../services/conversation-kind";
@@ -73,7 +74,9 @@ export function createConversationState(props: {
     props.access?.kind === "snapshot"
       ? props.access.target
       : `conversations.${props.id}`;
-  follow(target);
+  const workspace =
+    props.access?.kind === "temp" ? props.access.draft : undefined;
+  const refresh = follow(target);
   const info = () => host.section<ConversationInfo>(target(), "info");
   const summary = () => host.conversation(props.id);
   const previewingList = () =>
@@ -199,7 +202,79 @@ export function createConversationState(props: {
    * the transcript under the id the host will give it, so the host's row takes its place without
    * the list moving; one that will wait is in the queue above the composer.
    */
-  const outbox = openComposerDraft(host.address()!.origin, props.id);
+  const origin = host.address()!.origin;
+  const outbox = openComposerDraft(origin, props.id, workspace);
+  if (workspace && !workspace.accepted) {
+    const { taskId, conversationId, directoryId } = workspace.session;
+    let closed = false;
+    let restoring = false;
+    const discard = () => {
+      if (
+        workspace.accepted ||
+        host.address()?.origin !== origin ||
+        !host.can("taskWorkspace.sessionDiscard")
+      )
+        return;
+      void host
+        .call("taskWorkspace", "sessionDiscard", { taskId, conversationId })
+        .catch(logProblem);
+    };
+    cleanup(() => {
+      closed = true;
+      // A queued or in-flight send owns the draft until the host answers.
+      if (
+        !outbox.busy() &&
+        !outbox.value().outgoing.some((one) => !one.failure)
+      )
+        discard();
+    });
+    effect(() => {
+      if (workspace.accepted) return;
+      const current = info();
+      if (current?.stewardId) workspace.session.agentId = current.stewardId;
+      if (
+        current?.lastSeq ||
+        timeline()?.messages.some((row) => row.author === "user")
+      ) {
+        workspace.accepted = true;
+        return;
+      }
+      if (
+        !host.state().missing[target()] ||
+        restoring ||
+        closed ||
+        host.state().status !== "open" ||
+        host.address()?.origin !== origin ||
+        !host.can("taskWorkspace.sessionDiscard") ||
+        !host.can("taskWorkspace.sessionCreate")
+      )
+        return;
+      // A restarted host lost the draft target. Revalidate the original binding.
+      restoring = true;
+      const agentId = workspace.session.agentId;
+      void host
+        .call("taskWorkspace", "sessionCreate", {
+          taskId,
+          directoryId,
+          resumeId: conversationId,
+          ...(agentId ? { agentId } : {}),
+        })
+        .then(({ session }) => {
+          if (
+            session.conversationId !== conversationId ||
+            host.address()?.origin !== origin
+          )
+            return;
+          if (!session.draft) workspace.accepted = true;
+          if (closed) discard();
+          else refresh();
+        })
+        .catch(logProblem)
+        .finally(() => {
+          restoring = false;
+        });
+    });
+  }
   const shownIds = computed(
     () =>
       new Set(
@@ -513,7 +588,12 @@ export function createConversationState(props: {
   const maxBackfillPages = 4;
   const preview = computed(() => {
     const live = timeline();
-    if (!live || props.access?.kind === "snapshot") return;
+    if (
+      !live ||
+      props.access?.kind === "snapshot" ||
+      (workspace && !live.messages.length)
+    )
+      return;
     if (props.access?.kind !== "task" || detached() || !older().length)
       return live;
     const rows = [...older().slice(-previewSize), ...live.messages];

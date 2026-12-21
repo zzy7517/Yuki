@@ -259,6 +259,7 @@ function Fixture(props: {
 
   // Seed temporary sessions store.
   let sessionSeq = 0;
+  let finishSend: (() => void) | undefined;
   const tempSessions = new Map<string, WorkspaceSessionInfo>();
   const convTimelines = new Map<string, MessageView[]>([
     [
@@ -469,6 +470,7 @@ function Fixture(props: {
     "taskWorkspace.terminalResize",
     "taskWorkspace.terminalClose",
     "taskWorkspace.sessionCreate",
+    "taskWorkspace.sessionDiscard",
     "taskWorkspace.sessionList",
   ];
 
@@ -545,12 +547,18 @@ function Fixture(props: {
             code: "no_workspace",
           });
         }
+        if (props.scenario === "sending")
+          await new Promise<void>((done) => {
+            finishSend = done;
+          });
         const list = convTimelines.get(cid) ?? [];
         const seq1 = list.length + 1;
         const clientId =
           typeof args.clientId === "string" && args.clientId
             ? args.clientId
             : undefined;
+        const prior = list.find((one) => one.id === clientId);
+        if (prior) return { message: prior };
         const msgId = clientId ?? `u-${cid}-${seq1}`;
         const userMsg: MessageView = {
           id: msgId,
@@ -593,6 +601,8 @@ function Fixture(props: {
           updatedAt: now + seq2,
         };
         convTimelines.set(cid, [...list, userMsg, replyMsg]);
+        const session = tempSessions.get(cid);
+        if (session) delete session.draft;
         pushState();
         return { message: userMsg };
       }
@@ -739,8 +749,12 @@ function Fixture(props: {
       }
       if (action === "sessionCreate") {
         sessionSeq += 1;
-        const cid = `temp-${taskId}-${sessionSeq}`;
+        const cid =
+          typeof args.resumeId === "string"
+            ? args.resumeId
+            : `temp-${taskId}-${sessionSeq}`;
         const info: WorkspaceSessionInfo = {
+          draft: true,
           conversationId: cid,
           taskId,
           directoryId: taskId === "t3" ? "d2" : "d1",
@@ -781,11 +795,23 @@ function Fixture(props: {
         ]);
         convTimelines.set(cid, []);
         pushState();
-        return { session: info };
+        return { session: { ...info } };
+      }
+      if (action === "sessionDiscard") {
+        const id = String(args.conversationId);
+        const pending = tempSessions.get(id);
+        if (!pending?.draft || pending.taskId !== taskId)
+          return { discarded: false };
+        tempSessions.delete(id);
+        convInfos.delete(id);
+        convMembers.delete(id);
+        convTimelines.delete(id);
+        pushState();
+        return { discarded: true };
       }
       if (action === "sessionList") {
         const list = [...tempSessions.values()].filter(
-          (one) => one.taskId === taskId,
+          (one) => one.taskId === taskId && !one.draft,
         );
         return { sessions: list };
       }
@@ -831,6 +857,26 @@ function Fixture(props: {
                     )
                   }
                 />
+                <If when={props.scenario === "restart"}>
+                  <Button
+                    label="Restart host"
+                    onPress={() => {
+                      const missing: Record<string, true> = {};
+                      for (const [id, session] of tempSessions) {
+                        if (!session.draft) continue;
+                        missing["conversations." + id] = true;
+                        tempSessions.delete(id);
+                        convInfos.delete(id);
+                        convMembers.delete(id);
+                        convTimelines.delete(id);
+                      }
+                      host.state.update((state) => ({ ...state, missing }));
+                    }}
+                  />
+                </If>
+                <If when={props.scenario === "sending"}>
+                  <Button label="Accept send" onPress={() => finishSend?.()} />
+                </If>
                 <Text>{restartState()}</Text>
               </View>
             </If>

@@ -437,3 +437,93 @@ test("task header respects workspace, layout and independent session and termina
     app.dispose();
   }
 });
+
+async function openTemp(app: Awaited<ReturnType<typeof openAt>>) {
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[临时会话]");
+  await app.waitFor("id:temp-session-bar");
+}
+
+test("empty and typed workspace tabs disappear on close or leaving the task, without local history", async () => {
+  const app = await openAt();
+  await openTemp(app);
+  await app.press("id:center-tab-close-session:temp-t2-1");
+  expect(sent(app)).toContain("taskWorkspace.sessionDiscard");
+  await openTemp(app);
+  await app.type(composerInput, "未发的文字");
+  await app.press("id:center-tab-main");
+  await openTemp(app);
+  await app.type(composerInput, "另一个草稿");
+  await app.press("id:center-tab-session:temp-t2-2");
+  expect(app.texts()).toContain("未发的文字");
+  await app.press("label:Toggle offline");
+  await app.press("label:Toggle offline");
+  expect(app.texts()).toContain("未发的文字");
+  expect(JSON.stringify(app.storage())).not.toContain("temp-t2-");
+  await app.press("id:center-tab-close-session:temp-t2-2");
+  expect(app.texts()).toContain("另一个草稿");
+  await app.press("label:Switch task");
+  await app.press("label:Switch task");
+  expect(app.shows("id:center-tab-bar")).toBe(false);
+  await app.press("id:center-tab-add");
+  await app.waitFor("role:menuitem[连接已有终端 1]");
+  expect(app.texts().join(" ")).not.toContain("打开 临时会话");
+  expect(sent(app)).not.toContain("conversations.send");
+  expect(sent(app).split("taskWorkspace.sessionDiscard").length).toBe(4);
+  expect(JSON.stringify(app.storage())).not.toContain("temp-t2-");
+});
+
+test("a failed first delivery stays retryable and only the accepted conversation can be reopened", async () => {
+  const app = await openAt();
+  await openTemp(app);
+  await app.press("label:Break workspace");
+  await app.type(composerInput, "试一下");
+  await app.keyboard.press("enter");
+  await app.waitFor("label:重试");
+  expect(JSON.stringify(app.storage())).not.toContain("temp-t2-");
+  await app.press("label:Break workspace");
+  await app.press("label:重试");
+  await app.waitFor(
+    "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：试一下",
+  );
+  await app.press("id:center-tab-close-session:temp-t2-1");
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[打开 临时会话 1]");
+  expect(app.count("text:试一下")).toBe(1);
+  expect(sent(app)).not.toContain("taskWorkspace.sessionDiscard");
+});
+
+test("closing while the first send is pending never stops or reopens it", async () => {
+  const app = await scenarioApp("sending");
+  await openTemp(app);
+  await app.type(composerInput, "在途");
+  await app.keyboard.press("enter");
+  await app.keyboard.press("enter");
+  await app.waitUntil(() => sent(app).includes("conversations.send temp-t2-1"));
+  await app.press("id:center-tab-close-session:temp-t2-1");
+  await app.press("label:Accept send");
+  expect(app.shows("id:center-tab-bar")).toBe(false);
+  expect(sent(app)).not.toContain("sessionDiscard");
+  expect(sent(app)).not.toContain("conversations.stop");
+  expect(sent(app).split("conversations.send").length).toBe(2);
+  await app.press("id:center-tab-add");
+  await app.press("role:menuitem[打开 临时会话 1]");
+  await app.waitFor("text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：在途");
+});
+
+test("a restarted host can revalidate an open draft without losing its first input", async () => {
+  const app = await scenarioApp("restart");
+  await openTemp(app);
+  await app.type(composerInput, "重连前");
+  await app.press("label:Restart host");
+  await app.waitUntil(
+    () => sent(app).split("taskWorkspace.sessionCreate").length === 3,
+  );
+  expect(app.texts()).toContain("重连前");
+  await app.press("id:center-tab-session:temp-t2-1");
+  await app.keyboard.press("enter");
+  await app.waitFor(
+    "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：重连前",
+  );
+  expect(sent(app)).toContain("conversations.send temp-t2-1");
+});

@@ -82,6 +82,7 @@ export function TaskDetail(props: TaskDetailProps) {
                                 }
                                 access={{
                                   kind: "temp",
+                                  draft: tab.draft,
                                   machineId: tab.machineId,
                                 }}
                                 focusComposer={

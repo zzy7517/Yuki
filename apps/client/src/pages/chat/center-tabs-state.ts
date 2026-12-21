@@ -36,7 +36,13 @@ export interface CenterTerminalTab {
   number: number;
 }
 
+export interface WorkspaceDraft {
+  session: WorkspaceSessionInfo;
+  accepted: boolean;
+}
+
 export interface CenterSessionTab {
+  draft?: WorkspaceDraft;
   kind: "session";
   id: string;
   conversationId: string;
@@ -233,6 +239,7 @@ export function upsertSessionTab(
   }
   const next: CenterSessionTab = {
     kind: "session",
+    ...(input.draft ? { draft: { session: input, accepted: false } } : {}),
     id,
     conversationId: input.conversationId,
     taskId: input.taskId,
@@ -386,8 +393,9 @@ export function createCenterTabsController(host: object, scopeKey: string) {
   function openSession(info: WorkspaceSessionInfo) {
     const number = numberForSession(record, info.conversationId);
     const next = upsertSessionTab(record.tabs(), { ...info, number });
-    record.tabs.set(next.tabs);
+    // An in-memory editor mounts synchronously and reads its initial focus once.
     record.activeId.set(next.activeId);
+    record.tabs.set(next.tabs);
     return next.activeId;
   }
 

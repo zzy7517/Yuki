@@ -2,7 +2,7 @@ import type { WorkspaceTarget } from "@eta/client-contracts";
 import type { JSX } from "nsh";
 import type { TaskDetailState } from "./task-detail-state";
 import type { Layout } from "../../components";
-import { computed, signal, View } from "nsh";
+import { cleanup, computed, signal, View } from "nsh";
 import { paneLimits } from "../../app/pane-width";
 import { workspacesOf } from "../../services/bindings";
 import {
@@ -106,6 +106,12 @@ export function TaskChatLayout(props: {
     host,
     JSON.stringify([host.address()?.origin, "task", props.id]),
   );
+  // Leaving the task ends unsent tabs. Tab selection only changes visibility.
+  cleanup(() => {
+    for (const tab of centerController.tabs())
+      if (tab.kind === "session" && tab.draft && !tab.draft.accepted)
+        centerController.remove(tab.id);
+  });
   const chosen = signal("");
   const selected = () =>
     bindings().find((one) => one.id === chosen()) ?? bindings()[0];

@@ -393,8 +393,37 @@ export class Conversations {
     },
   ): ConversationRecord {
     const record = this.#draft(input, deps);
-    this.#insert(record, deps, [...new Set(input.agentIds)]);
+    this.#insert(record, [...new Set(input.agentIds)]);
     return record;
+  }
+
+  /** A workspace draft has no rows until the user message and reply are reserved. */
+  workspaceDraft(input: {
+    taskId: string;
+    project: ProjectRecord;
+    directory: DirectoryRecord;
+    agent: AgentSnapshot;
+    name?: string;
+  }): ConversationRecord {
+    return this.#draft(
+      {
+        name: input.name,
+        directoryIds: [input.directory.id],
+        agentIds: [input.agent.id],
+      },
+      {
+        workspaceTaskId: input.taskId,
+        project: input.project,
+        directories: [input.directory],
+        agentOf: () => input.agent,
+      },
+    );
+  }
+
+  insertWorkspaceDraft(chat: ConversationRecord): void {
+    if (!chat.workspaceTaskId || !chat.stewardId)
+      throw new Refusal("no_workspace", "This workspace is unavailable");
+    this.#insert(chat, [chat.stewardId]);
   }
 
   /** The conversation as it will be written, with everything refused that cannot be. */
@@ -486,12 +515,7 @@ export class Conversations {
   }
 
   /** Write a conversation and what it opens with. */
-  #insert(
-    record: ConversationRecord,
-    deps: { project: ProjectRecord },
-    agents: readonly string[],
-  ): void {
-    const project = deps.project;
+  #insert(record: ConversationRecord, agents: readonly string[]): void {
     const now = record.createdAt;
     this.#store.transaction(() => {
       this.#store.run(
@@ -513,7 +537,7 @@ export class Conversations {
       this.#store.run(
         "INSERT INTO conversation_project (conversation_id, project_id, position) VALUES (?, ?, 0)",
         record.id,
-        project.id,
+        record.projectId,
       );
       if (record.directAgentId) return;
       record.directoryIds.forEach((directoryId, position) =>

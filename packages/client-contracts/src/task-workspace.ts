@@ -222,6 +222,8 @@ export interface WorkspaceTerminalInfo {
 
 /** One temporary session opened in a task's real working directory. */
 export interface WorkspaceSessionInfo {
+  /** Unsaved until conversations.send accepts a message. Older hosts save immediately. */
+  draft?: true;
   conversationId: string;
   taskId: string;
   directoryId: string;
@@ -308,7 +310,11 @@ export interface TaskWorkspaceArgs {
     projectId?: string;
     agentId?: string;
     name?: string;
+    /** Reestablish a lost draft after a host restart, under its original host-issued UUID. */
+    resumeId?: string;
   };
+  /** Release only an in-memory draft. A saved conversation is never removed. */
+  sessionDiscard: { taskId: string; conversationId: string };
   sessionList: {
     taskId: string;
     directoryId?: string;
@@ -332,5 +338,6 @@ export interface TaskWorkspaceResults {
   terminalResize: { ok: boolean };
   terminalClose: { closed: boolean };
   sessionCreate: { session: WorkspaceSessionInfo };
+  sessionDiscard: { discarded: boolean };
   sessionList: { sessions: WorkspaceSessionInfo[] };
 }
