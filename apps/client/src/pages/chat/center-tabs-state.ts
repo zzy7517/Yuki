@@ -30,6 +30,19 @@ export interface CenterFileTab {
   jumpSeq: number;
 }
 
+export interface CenterChangesTab {
+  kind: "changes";
+  id: string;
+  target: WorkspaceTarget;
+  /** Snapshot identifier for committed comparison changes; undefined for uncommitted working changes. */
+  committed?: string | undefined;
+  baseline?: string | undefined;
+  rootPath?: string | undefined;
+  repoLabel?: string | undefined;
+  /** Bumped when re-clicking "View all" so an already-open tab reloads its changes. */
+  refreshSeq: number;
+}
+
 export interface CenterTerminalTab {
   kind: "terminal";
   id: string;
@@ -57,7 +70,11 @@ export interface CenterSessionTab {
   number: number;
 }
 
-export type CenterTab = CenterFileTab | CenterTerminalTab | CenterSessionTab;
+export type CenterTab =
+  | CenterFileTab
+  | CenterChangesTab
+  | CenterTerminalTab
+  | CenterSessionTab;
 
 export interface CenterOpenActions {
   openFile: (input: {
@@ -68,6 +85,13 @@ export interface CenterOpenActions {
     mode?: "file" | "diff" | undefined;
     from?: string | null | undefined;
     committed?: string | undefined;
+  }) => void;
+  openChanges: (input: {
+    target: WorkspaceTarget;
+    committed?: string | undefined;
+    baseline?: string | undefined;
+    rootPath?: string | undefined;
+    repoLabel?: string | undefined;
   }) => void;
   refreshActive: (target: WorkspaceTarget) => void;
   onRootPath?: ((target: WorkspaceTarget, path: string) => void) | undefined;
@@ -99,6 +123,13 @@ export function targetKey(target: WorkspaceTarget): string {
 
 export function fileTabId(target: WorkspaceTarget, path: string): string {
   return `file:${targetKey(target)}:${path}`;
+}
+
+export function changesTabId(
+  target: WorkspaceTarget,
+  committed: boolean,
+): string {
+  return `changes:${targetKey(target)}:${committed ? "committed" : "working"}`;
 }
 
 export function terminalTabId(terminalId: string): string {
@@ -143,6 +174,23 @@ export function fileTabLabel(
       baseName(other.path) === short,
   );
   return duplicate ? tab.path : short;
+}
+
+/** Label for a changes-review tab, disambiguating by repo when several are open. */
+export function changesTabLabel(
+  tab: CenterChangesTab,
+  allTabs: readonly CenterTab[],
+): string {
+  const base = uiText(
+    tab.committed ? "workspaceBranchChanges" : "workspaceWorking",
+  );
+  const duplicate = allTabs.some(
+    (other) =>
+      other.kind === "changes" &&
+      other.id !== tab.id &&
+      Boolean(other.committed) === Boolean(tab.committed),
+  );
+  return duplicate && tab.repoLabel ? `${tab.repoLabel} · ${base}` : base;
 }
 
 /** Pure upsert for opening a file tab: deduplicates by canonical (target, path). */
@@ -195,6 +243,47 @@ export function upsertFileTab(
     ...(input.from !== undefined ? { from: input.from } : {}),
     ...(input.committed !== undefined ? { committed: input.committed } : {}),
     jumpSeq: 1,
+  };
+  return { tabs: [...tabs, next], activeId: id, existed: false };
+}
+
+/** Pure upsert for opening or refreshing a multi-file changes tab by (target, committed/working). */
+export function upsertChangesTab(
+  tabs: readonly CenterTab[],
+  input: {
+    target: WorkspaceTarget;
+    committed?: string | undefined;
+    baseline?: string | undefined;
+    rootPath?: string | undefined;
+    repoLabel?: string | undefined;
+  },
+): { tabs: CenterTab[]; activeId: string; existed: boolean } {
+  const id = changesTabId(input.target, Boolean(input.committed));
+  const existing = tabs.find((one) => one.id === id);
+  if (existing && existing.kind === "changes") {
+    const updated: CenterChangesTab = {
+      ...existing,
+      committed: input.committed,
+      baseline: input.baseline,
+      ...(input.rootPath ? { rootPath: input.rootPath } : {}),
+      ...(input.repoLabel !== undefined ? { repoLabel: input.repoLabel } : {}),
+      refreshSeq: existing.refreshSeq + 1,
+    };
+    return {
+      tabs: tabs.map((one) => (one.id === id ? updated : one)),
+      activeId: id,
+      existed: true,
+    };
+  }
+  const next: CenterChangesTab = {
+    kind: "changes",
+    id,
+    target: input.target,
+    ...(input.committed ? { committed: input.committed } : {}),
+    ...(input.baseline ? { baseline: input.baseline } : {}),
+    ...(input.rootPath ? { rootPath: input.rootPath } : {}),
+    ...(input.repoLabel ? { repoLabel: input.repoLabel } : {}),
+    refreshSeq: 1,
   };
   return { tabs: [...tabs, next], activeId: id, existed: false };
 }
@@ -351,7 +440,9 @@ export function createCenterTabsController(
     let changed = false;
     const updated = current.map((tab) => {
       if (
-        (tab.kind === "file" || tab.kind === "terminal") &&
+        (tab.kind === "file" ||
+          tab.kind === "changes" ||
+          tab.kind === "terminal") &&
         targetKey(tab.target) === key &&
         tab.rootPath !== path
       ) {
@@ -379,6 +470,21 @@ export function createCenterTabsController(
     const rootPath = input.rootPath ?? knownRootPath(input.target);
     if (rootPath) record.rootPaths.set(targetKey(input.target), rootPath);
     const next = upsertFileTab(record.tabs(), { ...input, rootPath });
+    record.tabs.set(next.tabs);
+    record.activeId.set(next.activeId);
+    return next.activeId;
+  }
+
+  function openChanges(input: {
+    target: WorkspaceTarget;
+    committed?: string | undefined;
+    baseline?: string | undefined;
+    rootPath?: string | undefined;
+    repoLabel?: string | undefined;
+  }) {
+    const rootPath = input.rootPath ?? knownRootPath(input.target);
+    if (rootPath) record.rootPaths.set(targetKey(input.target), rootPath);
+    const next = upsertChangesTab(record.tabs(), { ...input, rootPath });
     record.tabs.set(next.tabs);
     record.activeId.set(next.activeId);
     return next.activeId;
@@ -469,6 +575,7 @@ export function createCenterTabsController(
     rememberRootPath,
     knownRootPath,
     openFile,
+    openChanges,
     openTerminal,
     closeTerminal,
     openSession,
@@ -476,9 +583,13 @@ export function createCenterTabsController(
     remove,
     actions: {
       openFile,
+      openChanges,
       refreshActive(target) {
         const tab = record.tabs().find((item) => item.id === record.activeId());
-        if (tab?.kind === "file" && targetKey(tab.target) === targetKey(target))
+        if (
+          (tab?.kind === "file" || tab?.kind === "changes") &&
+          targetKey(tab.target) === targetKey(target)
+        )
           hooks.refreshFile.get(tab.id)?.();
       },
       onRootPath: rememberRootPath,

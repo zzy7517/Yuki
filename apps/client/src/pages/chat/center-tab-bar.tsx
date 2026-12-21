@@ -23,6 +23,7 @@ import { overlayShowing } from "../../ui/behaviors/dismissable";
 import { activeReply } from "./member-status";
 
 import {
+  changesTabLabel,
   fileTabLabel,
   joinDisplayPath,
   MAIN_TAB_ID,
@@ -134,6 +135,8 @@ export function CenterTabBar(props: {
 
   const tabLabel = (tab: CenterTab) => {
     if (tab.kind === "file") return fileTabLabel(tab, props.controller.tabs());
+    if (tab.kind === "changes")
+      return changesTabLabel(tab, props.controller.tabs());
     if (tab.kind === "terminal")
       return uiText("centerTerminalName", { index: tab.number });
     return sessionDisplayName(tab);
@@ -251,6 +254,10 @@ export function CenterTabBar(props: {
                     const item = tab();
                     if (item.kind === "file")
                       return joinDisplayPath(item.rootPath, item.path);
+                    if (item.kind === "changes")
+                      return [label(), item.baseline, item.rootPath]
+                        .filter(Boolean)
+                        .join(" · ");
                     return item.kind === "terminal" ? item.rootPath : label();
                   };
                   const dirty = () =>
@@ -311,6 +318,13 @@ export function CenterTabBar(props: {
                         <If when={tab().kind === "file"}>
                           <Icon
                             name="file"
+                            size={icon.sm}
+                            tone={active() ? "ink" : "muted"}
+                          />
+                        </If>
+                        <If when={tab().kind === "changes"}>
+                          <Icon
+                            name="gitDiff"
                             size={icon.sm}
                             tone={active() ? "ink" : "muted"}
                           />

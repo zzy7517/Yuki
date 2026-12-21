@@ -40,6 +40,8 @@ export const taskWorkspaceMessages = {
     "展开隐藏的 {{count}} 行",
   ],
   workspaceViewAll: ["View all", "查看全部"],
+  workspaceCollapseAllFiles: ["Collapse all files", "折叠全部文件"],
+  workspaceExpandAllFiles: ["Expand all files", "展开全部文件"],
   workspacePrevFile: ["Previous file", "上一个文件"],
   workspaceNextFile: ["Next file", "下一个文件"],
   workspaceBaseline: ["Comparison branch", "比较分支"],

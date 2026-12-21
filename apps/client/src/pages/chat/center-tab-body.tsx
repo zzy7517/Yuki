@@ -6,6 +6,7 @@
 import type { JSX } from "nsh";
 import { View } from "nsh";
 import { grow } from "../../components";
+import { CenterChangesTabView } from "./center-changes-tab";
 import { CenterFileTabView } from "./center-file-tab";
 import { CenterTerminalTabView } from "./center-terminal-tab";
 import type {
@@ -34,6 +35,20 @@ export function CenterTabBody(props: {
                 <CenterFileTabView
                   tab={
                     tab() as Extract<ReturnType<typeof tab>, { kind: "file" }>
+                  }
+                  controller={props.controller}
+                  active={active}
+                />
+              )}
+            </If>
+            <If when={tab().kind === "changes"}>
+              {() => (
+                <CenterChangesTabView
+                  tab={
+                    tab() as Extract<
+                      ReturnType<typeof tab>,
+                      { kind: "changes" }
+                    >
                   }
                   controller={props.controller}
                   active={active}

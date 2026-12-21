@@ -443,6 +443,13 @@ export function Conversation(props: {
               drawer.set(false);
             }
           },
+          openChanges: (input: Parameters<typeof ownCenter.openChanges>[0]) => {
+            ownCenter.openChanges(input);
+            if (props.layout !== "desktop") {
+              workspace.set(false);
+              drawer.set(false);
+            }
+          },
         }
       : undefined;
   const isMain = () => (info()?.isMain ?? summary()?.isMain) === true;
