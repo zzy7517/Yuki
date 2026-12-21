@@ -46,7 +46,7 @@
 
 ## 现有验证命令
 
-- 不起真 ssh 的：`apps/host/test/ssh.test.ts`、`ssh-connection.test.ts`、`ssh-agents.test.ts`、`ssh-remote.test.ts`、`ssh-replay.test.ts`（`pnpm test` 会跑到）。
+- 不起真 ssh 的：`apps/host/test/ssh.test.ts`、`ssh-connection.test.ts`、`ssh-agents.test.ts`、`ssh-agents-restart.test.ts`、`ssh-agents-streams.test.ts`、`ssh-agents-worktrees.test.ts`、`ssh-remote.test.ts`、`ssh-replay.test.ts`（`pnpm test` 会跑到）。
 - 对着实验 sshd 的：`apps/host/test/ssh.lab.test.ts`、`ssh.remote.lab.test.ts`。没有 `YUKI_SSH_LAB` / `YUKI_REMOTE_LAB` 时跳过。
 - 远端程序自己：`apps/remote/test/`。
 
