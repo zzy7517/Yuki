@@ -145,10 +145,10 @@ test("switching themes preserves settings navigation, the chat draft and card wi
   await app.waitFor("label:Task draft");
   assertAligned(app, taskCardLabel);
   expect(app.shows("label:Hide panel")).toBe(true);
-  await app.press("id:panel-edge");
+  await app.press("label:Hide panel");
   await app.waitFor("label:Show panel");
   expect(app.storage()["eta.panel.open"]).toBe("false");
-  await app.press("id:panel-edge");
+  await app.press("label:Show panel");
   await app.waitFor("label:Hide panel");
   const editor = app.layout("id:eta-editor")!;
   await app.type("id:eta-editor", "Keep this draft");

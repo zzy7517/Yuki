@@ -476,6 +476,36 @@ describe("the daemon", { timeout: 90_000 }, () => {
       { sessionId: "s", afterSeq: "one" },
       ErrorCode.bad_request,
     );
+    await client.refuse(
+      "runtime.dictation",
+      { runtimeId: "scripted", cwd: "/tmp", input: { kind: "bogus" } },
+      ErrorCode.bad_request,
+    );
+    await client.refuse(
+      "runtime.dictation",
+      {
+        runtimeId: "scripted",
+        cwd: "/tmp",
+        input: {
+          kind: "transcribe",
+          id: "rec",
+          location: "anywhere",
+          data: "AAAA",
+        },
+      },
+      ErrorCode.bad_request,
+    );
+    await client.refuse(
+      "session.start",
+      {
+        hostId: "h-bad-rust",
+        runtimeId: "scripted",
+        installation: { kind: "available", via: "executable", command: "cli" },
+        options: { cwd: "/tmp" },
+        rustAcceleration: { enabled: "yes" },
+      },
+      ErrorCode.bad_request,
+    );
     client.end();
   });
 

@@ -11,6 +11,7 @@
 import { isExecutingRunStatus } from "@eta/client-contracts";
 import type { BoardTaskStatus, TaskRunStatus } from "@eta/client-contracts";
 import type { ProjectRecord } from "../projects";
+import { finished } from "./status";
 
 /** The standings, in the order a list shows them: the work moving first, the pile last. */
 export const STANDINGS = [
@@ -62,7 +63,7 @@ export interface StandingOf {
  * under way, whatever its last run did.
  */
 export function standingOf(task: StandingOf): Standing | undefined {
-  if (task.status === "done" || task.status === "cancelled") return undefined;
+  if (finished(task.status)) return undefined;
   if (isExecutingRunStatus(task.runStatus)) return "running";
   if (task.runStatus === "queued") return "queued";
   if (task.status === "blocked" || (task.waitingOn?.length ?? 0) > 0)

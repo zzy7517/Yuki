@@ -87,6 +87,13 @@ describe("what a process offers", () => {
         command: "vibe-acp",
       }).steer,
     ).toBe(false);
+    expect(
+      host.seats.get("vibe")?.runtime.sessionCapabilities?.({
+        kind: "available",
+        via: "executable",
+        command: "vibe-acp",
+      }).taskEventTypes,
+    ).toEqual(["agent"]);
   });
 
   // The one rule the two builds differ by, and the sentence a refusal gives for it.

@@ -85,7 +85,7 @@ test("a project's runtime creator is not a Leader's form: it opens on Mistral Vi
 test("the creator of any other agent opens as it did: on Mistral Vibe, which it offers", async () => {
   const app = await workspace("-no-custom-vibe-rows");
   await app.waitFor("text:Looking at it now.");
-  await app.press(`${side}label:New chat in Free chats`);
+  await app.press(`${side}label:New chat`);
   await app.waitFor("text:Name and model");
   await app.waitFor("text:Mistral Vibe");
   expect(app.shows("text:Later runtime")).toBe(false);

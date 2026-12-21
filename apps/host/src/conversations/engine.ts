@@ -57,6 +57,7 @@ import { basename } from "node:path";
 import type { Attachments } from "../attachments";
 import { AgentFiles } from "../agent-files";
 import { Agents, type AgentSnapshot } from "../agents";
+import { hasPendingRequestFrom } from "../collab";
 import {
   agentOtherMachine,
   type DirectoryRecord,
@@ -314,7 +315,7 @@ const ENDED: ReadonlySet<MessageStatus> = new Set([
 
 /** Standing role guidance given to the global Leader in its home door chat. */
 const GLOBAL_LEADER_ROLE = [
-  "You are the global Leader across projects. Use inspect_repository for read-only checks. Never edit or run commands in this chat, even on request. Use request_agent with project to consult or delegate directly to its Workers or Leader.",
+  "You are the global Leader across projects. Use inspect_repository for read-only checks. Never edit or run commands in this chat, even on request. Use request_agent with project to consult or delegate directly to an agent working there.",
   "Use list_projects and list_agents to pick the target project and a Worker on that project's machine, check list_tasks to avoid duplicates, and dispatch code changes, bug fixes, tests, or deep investigation via draft_task. If it is unclear which project a request belongs to, ask one short question first.",
 ].join("\n");
 
@@ -2107,10 +2108,7 @@ export class Engine {
     if (
       this.#timeline.active(id).length ||
       this.occupancies().some((one) => one.conversationId === id) ||
-      this.#store.value(
-        "SELECT 1 FROM agent_request WHERE from_conversation_id = ? AND brought_at IS NULL AND status IN ('queued', 'working') LIMIT 1",
-        id,
-      ) ||
+      hasPendingRequestFrom(this.#store, id) ||
       [...this.#answering.values()].some((one) => one.conversationId === id)
     )
       throw new Refusal(

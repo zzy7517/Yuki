@@ -30,8 +30,30 @@ type DockProps = {
   byDirectory?: boolean;
   layout: Layout;
   pending: Signal<FileReference | undefined>;
-  close: () => void;
+  close?: () => void;
 };
+
+/** Files of one chat, drawn inside the conversation panel rather than as a second column. */
+export function ChatFiles(props: {
+  owner: { conversationId: string };
+  ids: string[];
+  byDirectory?: boolean;
+  layout: Layout;
+  pending: Signal<FileReference | undefined>;
+}) {
+  cleanup(() => props.pending.set(undefined));
+  return (
+    <Compact>
+      <Projects
+        owner={props.owner}
+        ids={props.ids}
+        byDirectory={props.byDirectory}
+        layout={props.layout}
+        pending={props.pending}
+      />
+    </Compact>
+  );
+}
 
 /** Only the right pane changes. The timeline, its history cursor and composer stay mounted. */
 export function WorkspaceDock(props: DockProps) {
@@ -62,7 +84,7 @@ export function WorkspaceDock(props: DockProps) {
           overPhoneNavigation
           width={dialogWidth.lg}
           height="100%"
-          onClose={props.close}
+          onClose={() => props.close?.()}
         >
           {content()}
         </Modal>

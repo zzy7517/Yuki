@@ -2,6 +2,7 @@
  * The framing of the host's connection to the remote program: a 13-byte header and a payload,
  * read as it comes, and the sentinel the relay prints first.
  */
+import { REMOTE_MAX_FRAME_BYTES } from "@eta/client-contracts";
 import { describe, expect, it } from "vitest";
 import {
   encodeFrame,
@@ -170,5 +171,9 @@ describe("the sentinel", () => {
     expect(
       lines.feed(Buffer.from(`${"line\n".repeat(MAX_PREAMBLE / 5 + 1)}`)),
     ).toMatchObject({ kind: "refused" });
+  });
+
+  it("matches the client-contracts remote frame byte ceiling", () => {
+    expect(MAX_FRAME).toBe(REMOTE_MAX_FRAME_BYTES);
   });
 });

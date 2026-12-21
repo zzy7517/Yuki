@@ -77,6 +77,8 @@ describe("a slash command", () => {
           { name: "broken", enabled: false },
           { name: "new" },
           { name: "bad name" },
+          { name: "bad\nname" },
+          { name: "-leading-dash" },
         ],
       ),
     ).toEqual([{ name: "plugin:review" }, { name: "Review" }]);

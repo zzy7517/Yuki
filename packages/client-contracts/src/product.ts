@@ -1190,7 +1190,7 @@ export interface SshHostResults {
  * and so do the web client and the remote program it serves. Until `stopping` the host goes on
  * serving.
  */
-const UPGRADE_PHASES = [
+export const UPGRADE_PHASES = [
   /** For work going on this machine that the restart would end (skipped with `force`). */
   "waiting",
   /** `git fetch`, then the branch is fast-forwarded to its upstream. */
@@ -1212,7 +1212,7 @@ export type UpgradePhase = (typeof UPGRADE_PHASES)[number];
  * and the host needs a person, `cancelled` before the stop, `lost` when the process doing it
  * died.
  */
-const UPGRADE_STATES = [
+export const UPGRADE_STATES = [
   "running",
   "done",
   "failed",

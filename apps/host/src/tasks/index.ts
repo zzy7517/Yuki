@@ -114,6 +114,7 @@ import { TaskTerminals } from "./terminal";
 import { ptyBackend } from "../terminal/pty";
 import { TaskInbox } from "./inbox";
 import { TaskQuestions } from "./questions";
+import { FINISHED_SQL } from "./status";
 import { executorOf, type TaskRecord, TaskStore } from "./store";
 import { TaskRunStore, viewOf as runViewOf } from "./runs";
 import { TaskRunner } from "./runner";
@@ -1049,7 +1050,7 @@ export class Tasks {
                 ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1) AS run_status,
               COUNT(*) AS n
          FROM task t
-        WHERE t.archived_at IS NULL AND t.status NOT IN ('done', 'cancelled')
+        WHERE t.archived_at IS NULL AND t.status NOT IN (${FINISHED_SQL})
         GROUP BY t.project_id, t.status, run_status`,
     )) {
       const list = open.get(row.project_id ?? "") ?? [];

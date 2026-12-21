@@ -16,6 +16,7 @@ import { ChannelsStore } from "../src/channels/store";
 import type { Inbound, InboundFile } from "../src/channels/parse";
 import type { OutboundFile } from "../src/channels/outbound";
 import type { ChannelSession } from "../src/channels/telegram";
+import { openTelegram } from "../src/channels/telegram";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { messageOf, Store } from "../src/store";
 import { fileURLToPath } from "node:url";
@@ -664,6 +665,80 @@ describe("channels", () => {
       true,
     );
     service.stop();
+  });
+
+  it("aborts Telegram getUpdates on either the per-poll signal or session.close()", async () => {
+    const channelSignal = new AbortController();
+    const calls: string[] = [];
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.endsWith("/getMe"))
+          return Response.json({ ok: true, result: { id: 42 } });
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("aborted", "AbortError")),
+            { once: true },
+          );
+        });
+      });
+    try {
+      const session = await openTelegram(
+        {
+          id: "ch-tg",
+          platform: "telegram",
+          name: "Bot",
+          conversationId: "",
+          agentId: "ada",
+          token: "tg-token",
+          appKey: null,
+          allowedSenders: [],
+          mirror: false,
+          enabled: true,
+          status: "connecting",
+          lastError: null,
+          lastMessageAt: null,
+          droppedCount: 0,
+          cursor: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+        channelSignal.signal,
+      );
+      const pollAbort = new AbortController();
+      const firstPoll = session.poll(null, pollAbort.signal);
+      pollAbort.abort();
+      await expect(
+        Promise.race([
+          firstPoll,
+          new Promise((_, reject) =>
+            setTimeout(
+              () => reject(new Error("poll ignored per-call signal")),
+              150,
+            ),
+          ),
+        ]),
+      ).rejects.toThrow(/aborted/i);
+
+      const secondPoll = session.poll("10", new AbortController().signal);
+      session.close();
+      await expect(
+        Promise.race([
+          secondPoll,
+          new Promise((_, reject) =>
+            setTimeout(
+              () => reject(new Error("poll ignored session.close")),
+              150,
+            ),
+          ),
+        ]),
+      ).rejects.toThrow(/aborted/i);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });
 

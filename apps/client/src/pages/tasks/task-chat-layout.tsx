@@ -133,6 +133,7 @@ export function TaskChatLayout(props: {
                 current={state.executor()?.id}
                 members={[]}
                 taskProject={project()}
+                modelOverride={state.task()?.modelOverride}
               />
             )}
           </If>

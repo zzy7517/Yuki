@@ -7,6 +7,7 @@ import type { Sessions } from "../sessions";
 import type { Store } from "../store";
 import { type Args, Refusal } from "../wire";
 import type { TaskBoard } from "./board";
+import { FINISHED_SQL } from "./status";
 
 export function layerTaskDirectory(dataDir: string, taskId: string): string {
   return join(dataDir, "layerfs-tasks", taskId);
@@ -84,7 +85,7 @@ export async function installTask(
       project_id: string;
       assignee_agent: string;
     }>(
-      "SELECT id,project_id,assignee_agent FROM task WHERE layerfs_machine_id=? AND archived_at IS NULL AND status NOT IN ('done','cancelled') ORDER BY number DESC LIMIT 1",
+      `SELECT id,project_id,assignee_agent FROM task WHERE layerfs_machine_id=? AND archived_at IS NULL AND status NOT IN (${FINISHED_SQL}) ORDER BY number DESC LIMIT 1`,
       machineId,
     );
     if (!row) return;

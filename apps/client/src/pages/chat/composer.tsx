@@ -98,6 +98,7 @@ interface ComposerProps {
   autoFocus?: boolean;
   agentPicker?: "leader" | "project" | "task" | "chat" | undefined;
   taskProject?: ProjectView | undefined;
+  modelOverride?: string | undefined;
   draft?: ReturnType<typeof openComposerDraft>;
   id: string;
   name: string;
@@ -1326,6 +1327,7 @@ function ComposerBody(
                 leader={props.agentPicker === "leader"}
                 projectChat={props.agentPicker === "project"}
                 taskProject={props.taskProject}
+                modelOverride={props.modelOverride}
                 disabled={
                   blocked() ||
                   switching() ||

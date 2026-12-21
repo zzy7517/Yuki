@@ -96,8 +96,10 @@ import { RailButton } from "./rail-controls";
 const sectionHeight = 36;
 /** A section's heading in the sidebar and the tablet's list. */
 const headingHeight = space[32];
+/** Leave at least half the space below the heading for projects and archives. */
+const freeHistoryMaxHeight = "50%";
 /** Negative right margin to align a centered icon-only button's glyph with `space[16]`. */
-const newGroupButtonRightInset = -(control.sm - icon.sm) / 2;
+const toolbarButtonRightInset = -(control.sm - icon.sm) / 2;
 
 const sectionLabels: Record<GroupSectionName, Parameters<typeof uiText>[0]> = {
   working: "groupSectionWorking",
@@ -226,8 +228,6 @@ export function ChatList(
   const create = () => props.onCreate();
   const createLabel = () =>
     singleLeader(host) ? uiText("newFreeChat") : text("newGroup");
-  const headerCreateLabel = () => createLabel();
-  const listCreateLabel = () => createLabel();
   /** The live groups (`kind` is `group`: Captain's own row is elsewhere). */
   const live = () =>
     host
@@ -278,7 +278,7 @@ export function ChatList(
             (project) => !project.archived && project.kind !== "agent_home",
           )
       : [];
-  const folders = computed(() => {
+  const tree = computed(() => {
     const mode = groupsSortMode();
     return chatFolders(
       arrangeGroups(live(), mode, groupsOrder(), recentAt),
@@ -293,10 +293,9 @@ export function ChatList(
         : undefined,
     );
   });
-  const projectIds = () =>
-    folders()
-      .map((folder) => folder.id)
-      .filter((id) => id !== freeChats);
+  const folders = () => tree().projects;
+  const free = () => tree().free;
+  const projectIds = () => folders().map((folder) => folder.id);
   const projectDrag = groupRowsDrag(projectIds, (id, to) => {
     const listed = projectIds();
     if (listed.indexOf(id) === to) return;
@@ -342,7 +341,7 @@ export function ChatList(
     !!folder.project;
   const hasWork = (folder: ChatFolder) => projectTasks().has(folder.id);
   const foldable = computed(() =>
-    folders().filter(
+    [free(), ...folders()].filter(
       (folder) =>
         folder.chats.length > 0 ||
         contacts(folder).length > 0 ||
@@ -632,6 +631,30 @@ export function ChatList(
       </>
     );
   };
+  const pinnedFree = () => !phone() && !props.collapsed && !searchingNow();
+  const freeIds = () => free().chats.map((chat) => chat.id);
+  const freeDrag = groupRowsDrag(freeIds, (id, to) =>
+    setGroupsOrder(arrangeAfterDrop(groupsOrder(), freeIds(), id, to)),
+  );
+  const freeHeading = () => (
+    <ProjectHeading
+      folder={free()}
+      open={folderOpen(freeChats)}
+      selected={free().chats.some((chat) => chat.id === props.selected)}
+      phone={phone()}
+      hasTopics={free().chats.length > 0}
+      running={free().chats.filter(running).length}
+      unread={chatUnreadTotal(free().chats)}
+      drag={projectDrag}
+      onCreate={create}
+      freeCreateLabel={createLabel()}
+    />
+  );
+  const freeRows = () => (
+    <Each of={free().chats} key={(chat) => chat.id}>
+      {(chat) => rowOf(chat, true, true, freeDrag)}
+    </Each>
+  );
   /** A project's tree: the heading, its tasks and the chats under it. */
   const projectTree = () => (
     <Each of={folders()} key={(folder) => folder.id}>
@@ -763,6 +786,10 @@ export function ChatList(
   };
   const sectionsView = () => (
     <>
+      <If when={phone() && direct() && free().chats.length > 0}>
+        {freeHeading()}
+        <If when={folderOpen(freeChats)}>{freeRows()}</If>
+      </If>
       <If when={phone() && !direct()} else={projectTree()}>
         <If when={working().length}>
           <SectionHeading
@@ -846,20 +873,17 @@ export function ChatList(
                 style={{ marginRight: -space[8] }}
                 onPress={() => searching.set(!searching())}
               />
-            </If>
-            <If when={phone()}>
               <View>{sortMenu()}</View>
+              <Button
+                label={createLabel()}
+                icon="plus"
+                iconOnly
+                tone="ghost"
+                size={control.touch}
+                iconSize={icon.md}
+                onPress={create}
+              />
             </If>
-            <Button
-              label={headerCreateLabel()}
-              tooltip={phone() ? undefined : headerCreateLabel()}
-              icon="plus"
-              iconOnly
-              tone={phone() ? "ghost" : "plain"}
-              size={phone() ? control.touch : undefined}
-              iconSize={phone() ? icon.md : undefined}
-              onPress={create}
-            />
             <If when={props.onFold}>
               <RailButton
                 label={text("collapseSidebar")}
@@ -919,32 +943,12 @@ export function ChatList(
                     iconSize={icon.sm}
                     iconTestID="sidebar-palette-icon"
                     onPress={() => props.onPalette()}
+                    style={{ marginRight: toolbarButtonRightInset }}
                   />
-                  <If when={props.layout === "desktop"}>
-                    <Button
-                      label={listCreateLabel()}
-                      tooltip={listCreateLabel()}
-                      icon="plus"
-                      iconOnly
-                      tone="ghost"
-                      size={control.sm}
-                      iconSize={icon.sm}
-                      iconTestID="sidebar-new-group-icon"
-                      onPress={create}
-                      style={{
-                        backgroundColor: "transparent",
-                        marginRight: newGroupButtonRightInset,
-                      }}
-                    />
-                  </If>
                 </View>
               }
             >
-              <RailButton
-                label={listCreateLabel()}
-                icon="plus"
-                onPress={create}
-              />
+              <RailButton label={createLabel()} icon="plus" onPress={create} />
             </If>
           </If>
         </View>
@@ -986,64 +990,91 @@ export function ChatList(
             </If>
           </View>
         </If>
-        <SmoothScroll style={grow} scrollbar={false}>
-          {/* Phone search and the collapsed rail read flat. The full list includes archived chats. */}
-          <If when={searchingNow()}>
-            <Each of={matches()} key={(group) => group.id}>
-              {(group) => rowOf(group, false)}
-            </Each>
-            <If when={matches().length === 0}>
-              <EmptyState
-                size="row"
-                status="empty"
-                loading={null}
-                error={null}
-                empty={{
-                  title: uiText("noGroupsMatch", { query: query() }),
-                  actions: [
-                    {
-                      label: uiText("clearSearch"),
-                      onPress: () => query.set(""),
-                    },
-                  ],
-                }}
-                announce
-                style={{
-                  paddingHorizontal: space[16],
-                  paddingVertical: space[12],
-                }}
-              />
+        <If when={pinnedFree()}>{freeHeading()}</If>
+        <View style={grow}>
+          {/* Share the remaining space with projects, even under a tall inbox. */}
+          <If
+            when={
+              pinnedFree() && folderOpen(freeChats) && free().chats.length > 0
+            }
+          >
+            <SmoothScroll
+              style={{
+                flexShrink: 1,
+                maxHeight:
+                  folders().length || archivedCount()
+                    ? freeHistoryMaxHeight
+                    : "100%",
+              }}
+              scrollbar={false}
+            >
+              {freeRows()}
+            </SmoothScroll>
+          </If>
+          <SmoothScroll style={grow} scrollbar={false}>
+            {/* Phone search and the collapsed rail read flat. The full list includes archived chats. */}
+            <If when={searchingNow()}>
+              <Each of={matches()} key={(group) => group.id}>
+                {(group) => rowOf(group, false)}
+              </Each>
+              <If when={matches().length === 0}>
+                <EmptyState
+                  size="row"
+                  status="empty"
+                  loading={null}
+                  error={null}
+                  empty={{
+                    title: uiText("noGroupsMatch", { query: query() }),
+                    actions: [
+                      {
+                        label: uiText("clearSearch"),
+                        onPress: () => query.set(""),
+                      },
+                    ],
+                  }}
+                  announce
+                  style={{
+                    paddingHorizontal: space[16],
+                    paddingVertical: space[12],
+                  }}
+                />
+              </If>
             </If>
-          </If>
-          <If when={!searchingNow() && props.collapsed}>
-            <Each of={folders()} key={(folder) => folder.id}>
-              {(folder) => railFolder(folder())}
-            </Each>
-          </If>
-          <If when={!searchingNow() && !props.collapsed}>
-            {sectionsView()}
-            <If when={live().length === 0 && !home()}>
-              <EmptyState
-                size="row"
-                status={load.shown()}
-                loading={uiText("loadingConversations")}
-                error={{
-                  title: uiText("conversationsDidNotLoad"),
-                  retry: load.retry,
-                  retrying: load.retrying(),
-                }}
-                empty={{
-                  title: text("noConversations"),
-                  actions: [{ label: listCreateLabel(), onPress: create }],
-                }}
-                style={{
-                  paddingHorizontal: space[16],
-                  paddingVertical: space[12],
-                }}
-              />
+            <If when={!searchingNow() && props.collapsed}>
+              <Each of={free().chats} key={(chat) => chat.id}>
+                {(chat) => rowOf(chat, false)}
+              </Each>
+              <Each of={folders()} key={(folder) => folder.id}>
+                {(folder) => railFolder(folder())}
+              </Each>
             </If>
-          </If>
-        </SmoothScroll>
+            <If when={!searchingNow() && !props.collapsed}>
+              {sectionsView()}
+              <If when={live().length === 0 && !home()}>
+                <EmptyState
+                  size="row"
+                  status={load.shown()}
+                  loading={uiText("loadingConversations")}
+                  error={{
+                    title: uiText("conversationsDidNotLoad"),
+                    retry: load.retry,
+                    retrying: load.retrying(),
+                  }}
+                  empty={{
+                    title: text("noConversations"),
+                    actions: phone()
+                      ? [{ label: createLabel(), onPress: create }]
+                      : [],
+                  }}
+                  style={{
+                    paddingHorizontal: space[16],
+                    paddingVertical: space[12],
+                  }}
+                />
+              </If>
+            </If>
+          </SmoothScroll>
+        </View>
         <If when={named(renaming())}>
           {(group) => (
             <RenameGroup

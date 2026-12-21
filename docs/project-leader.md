@@ -592,7 +592,7 @@ These are counts. An open task is not one that needs the person: the inbox's row
   为 Leader 新建智能体的入口（首页的「选择 Leader」）打开的也是这份表单（[`Workspace`](../apps/client/src/app/workspace.tsx) 的 `createLeaderAgent`）：新建的智能体一建出来就当全局 Leader，所以不能让它建在不能当 Leader 的运行方式上。为别的用途新建智能体照旧。
   把一条自由聊天设为 Leader 会话的按钮（[`SetLeaderButton`](../apps/client/src/pages/chat/global-leader-home.tsx)），在聊天的这位不能当时不可按，下面写明原因。
   指定 Worker、给普通聊天换人的选择不变；`canLead` 缺席的旧主机什么都不拿掉。
-- **项目还没有配置**：历史话题的聊天页上方一条提示「这个项目还没有配置智能体」（内联在 `conversation.tsx`，testID `project-notice-folder`）；不点名的消息发不出去，用 `@` 指定收件人即可。项目没有工作目录时可以写草稿，关联目录后才能发送。
+- **项目还没有配置或目录**：历史话题所在项目还没有运行配置时，不点名的消息发不出去（主机拒绝 `leader_required`：「这个项目还没有配置智能体」），用 `@` 指定收件人即可；项目没有工作目录时聊天页上方显示目录横幅（内联在 `conversation.tsx`，testID `project-notice-folder`），可以写草稿，关联目录后才能发送。
 - **输入框**（`pages/chat/composer.tsx`、`composer-recipients.tsx`、`addressing.ts`）：历史话题的默认收件人是运行配置（`mentions: []`），新单聊的默认收件人就是创建时选的那位；
   `@` 出来的候选是**这个项目的机器上能用的全部智能体**（搜索、同名用「名字·id」区分、可多选、可取消）。一条消息点名谁，从编辑器的文档里读：
   选择器插进来的提及块，和当作词打出来的 `@名字`；代码块、行内代码、引用里、折叠的粘贴和附件里的不算。`@` 只管它所在的那一条消息，
@@ -618,8 +618,8 @@ These are counts. An open task is not one that needs the person: the inbox's row
   同一智能体在项目的普通话题之间共享上下文，从回复分出的话题单独标明使用独立上下文。
   未读浮条跳过当前可见的聊天，保留侧栏和列表的未读计数。手机聊天页给其他未读通知留出一行。
 - **测试**：`leader-workspace.test.tsx`（工作区的行为）、`leader-skins.test.tsx`（默认和本地主题下的桌面、平板、手机及折叠栏）、
-  `composer-leader.test.tsx`、`leader-settings.test.tsx`、`add-project.test.tsx`、`leader.test.tsx`（文案和拒绝码）、
-  `addressing.test.ts`、`leader-pick.test.ts`。
+  `composer-leader.test.tsx`、`leader-settings.test.tsx`、`add-project-leader.test.tsx`、`leader.test.tsx`（文案和拒绝码）、
+  `addressing.test.ts`。
 - **没做的**：Android 的返回键在手机的信息页上没在真机上验；项目设置里清空运行配置（`projects.setRuntime` 收 `agentId: null`）要求先有全局 Leader，界面不替人清。
 
 ---

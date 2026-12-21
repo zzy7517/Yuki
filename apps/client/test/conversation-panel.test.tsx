@@ -1,5 +1,4 @@
 import { expect, open, test } from "nsh/test";
-import { border, control, sizes } from "../src/components/tokens";
 
 // A conversation's panel (docs/DESIGN.md §2, the conversation page): the group's state on top,
 // the Context tab in the middle, a waiting question answered at the bottom; and the window's keys
@@ -252,7 +251,7 @@ test("however much waits, the bottom of the panel takes no more than half of it"
   );
 });
 
-test("the desktop panel's edge button folds it to a strip and shares the header switch", async () => {
+test("the desktop header switch folds and expands the panel", async () => {
   const options = {
     width: 1440,
     height: 1000,
@@ -261,55 +260,43 @@ test("the desktop panel's edge button folds it to a strip and shares the header 
     urlScheme: "eta://fixture/single",
   } as const;
   const app = await open(fixture, options);
-  await app.waitFor("id:panel-edge");
-  const edge = app.layout("id:panel-edge")!;
-  expect(edge.width).toBe(control.md);
-  expect(edge.height).toBe(control.md);
-  expect(edge.clipped).toBe(false);
-  expect(app.accessibility("id:panel-edge")?.label).toBe("Hide panel");
-  expect(app.accessibility("id:panel-edge")?.expanded).toBe(true);
-  expect(app.shows("id:panel-header-toggle")).toBe(false);
-  const y = edge.y;
-  await app.press("id:panel-edge");
-  await app.waitFor("id:panel-strip");
-  const strip = app.layout("id:panel-strip")!;
-  const folded = app.layout("id:panel-edge")!;
-  expect(strip.width).toBe(control.md + border.hair);
-  expect(strip.width).toBeLessThan(sizes.rail);
+  await app.waitFor("id:panel-header-toggle");
+  const toggle = app.layout("id:panel-header-toggle")!;
+  expect(toggle.clipped).toBe(false);
+  expect(app.accessibility("label:Hide panel")?.expanded).toBe(true);
+  expect(app.shows("id:panel-edge")).toBe(false);
+  expect(app.shows("id:panel-strip")).toBe(false);
+  const y = toggle.y;
+  await app.press("label:Hide panel");
+  await app.waitFor("label:Show panel");
+  const folded = app.layout("id:panel-header-toggle")!;
   expect(Math.abs(folded.y - y)).toBeLessThanOrEqual(1);
-  expect(folded.width).toBe(control.md);
-  expect(folded.clipped).toBe(false);
-  expect(folded.x).toBeGreaterThanOrEqual(strip.x);
-  expect(folded.x + folded.width).toBeLessThanOrEqual(strip.x + strip.width);
   expect(app.shows("id:group-status")).toBe(false);
   expect(app.shows("label:Resize panel")).toBe(false);
-  expect(app.accessibility("id:panel-edge")?.label).toBe("Show panel");
-  expect(app.accessibility("id:panel-edge")?.expanded).toBe(false);
-  expect(app.shows("id:panel-header-toggle")).toBe(false);
+  expect(app.accessibility("label:Show panel")?.expanded).toBe(false);
   expect(app.storage()["eta.panel.open"]).toBe("false");
-  await app.press("id:panel-edge");
+  await app.press("label:Show panel");
   await app.waitFor("id:group-status");
-  expect(app.shows("id:panel-strip")).toBe(false);
-  expect(app.accessibility("id:panel-edge")?.label).toBe("Hide panel");
-  await app.press("id:panel-edge");
-  await app.waitFor("id:panel-strip");
+  expect(app.accessibility("label:Hide panel")?.expanded).toBe(true);
+  await app.press("label:Hide panel");
+  await app.waitFor("label:Show panel");
   const stored = app.storage();
   app.dispose();
   const again = await open(fixture, { ...options, storage: stored });
-  await again.waitFor("id:panel-strip");
+  await again.waitFor("label:Show panel");
   expect(again.shows("id:group-status")).toBe(false);
-  await again.press("id:panel-edge");
+  await again.press("label:Show panel");
   await again.waitFor("id:group-status");
   expect(again.storage()["eta.panel.open"]).toBe("true");
 });
 
-test("in Chinese the edge button reads 收起面板", async () => {
+test("in Chinese the header switch reads 收起面板", async () => {
   const app = await openAt("quiet", 1440, "zh-CN");
-  await app.waitFor("id:panel-edge");
-  const edge = app.layout("id:panel-edge")!;
-  expect(app.accessibility("id:panel-edge")?.label).toBe("收起面板");
-  expect(edge.clipped).toBe(false);
+  await app.waitFor("id:panel-header-toggle");
+  expect(app.accessibility("label:收起面板")?.expanded).toBe(true);
+  expect(app.layout("id:panel-header-toggle")!.clipped).toBe(false);
   expect(app.shows("label:任务")).toBe(false);
+  expect(app.shows("id:panel-edge")).toBe(false);
 });
 
 test("a tablet drawer and a phone info page do not gain the panel edge button", async () => {

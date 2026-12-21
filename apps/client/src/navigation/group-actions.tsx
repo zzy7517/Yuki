@@ -8,7 +8,7 @@ import { WireError } from "@eta/client-contracts/wire";
 import type { JSX, Point } from "nsh";
 import { signal, View } from "nsh";
 import { ActionItem, Button, Label, Modal, row } from "../components";
-import { FieldDialog } from "../components/field-dialog";
+import { FieldDialog } from "../ui/dialogs";
 import { MenuFrame } from "../components/menu";
 import { colors } from "../components/theme";
 import { showToast, undoMs } from "../components/toast";

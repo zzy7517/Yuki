@@ -416,6 +416,49 @@ describe("an open runtime session", () => {
     }
   });
 
+  it("shows a Vibe child after the parent turn and keeps a listed query from creating one", async () => {
+    const p = puppet("vibe");
+    const { live } = open(p, "vibe");
+    p.play((emit) => {
+      emit({
+        kind: "tool_call_started",
+        callId: "list-1",
+        tool: "Listing subagents",
+      });
+      emit({
+        kind: "tool_call_ended",
+        callId: "list-1",
+        content: [{ type: "text", text: "Listed subagents" }],
+        result: "ok",
+      });
+      emit({
+        kind: "task_started",
+        taskId: "spawn-1",
+        taskType: "agent",
+        toolCallId: "spawn-1",
+        childSessionId: "child-1",
+        description: "Reply with pong.",
+        nativeType: "explore",
+        background: true,
+      });
+      end(emit);
+    });
+    try {
+      await live.prompt("delegate");
+      expect(live.running).toBe(false);
+      expect(live.hasWork).toBe(true);
+      expect(live.nativeChildren.view()).toMatchObject([
+        {
+          name: "Reply with pong.",
+          status: "running",
+          background: true,
+        },
+      ]);
+    } finally {
+      await live.release();
+    }
+  });
+
   it("writes the runtime's messages under the model it named, in the run that named it", async () => {
     const p = puppet("claude");
     const { live, commits } = open(p, "claude");

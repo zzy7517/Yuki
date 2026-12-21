@@ -79,7 +79,11 @@ export const SENTINEL_MS = 15_000;
 
 export const HEADER = 13;
 export const FrameType = { Regular: 1, Handshake: 2, KeepAlive: 9 } as const;
-/** The most one frame's payload may hold (orca's relay allowed 16 MiB; records are far smaller). */
+/**
+ * The most one frame's payload may hold (orca's relay allowed 16 MiB; records are far smaller).
+ * Kept as a literal so `relay` takes no runtime import from `@eta/client-contracts`;
+ * `protocol.test.ts` checks it equals `REMOTE_MAX_FRAME_BYTES`.
+ */
 export const MAX_FRAME = 4 * 1024 * 1024;
 /** The most an incompletely read frame may leave in the decoder before the connection is bad. */
 export const MAX_RETAINED = MAX_FRAME + HEADER + 1024 * 1024;

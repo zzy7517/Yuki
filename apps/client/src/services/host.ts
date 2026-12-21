@@ -49,7 +49,7 @@ import {
   problemText,
 } from "./problem-text";
 import { createMacUpdate, type MacInstaller } from "./mac-update";
-import { createUpgradeWatch } from "./upgrade-watch";
+import { createUpgradeWatch, isUpgradeFailure } from "./upgrade-watch";
 
 export interface HostAddress {
   origin: string;
@@ -572,8 +572,7 @@ export function createHost(options: HostOptions = {}) {
     const status = untracked(upgrades.status);
     // A failed rollback may prevent any future hello. Show its recovery
     // instructions as soon as the supervisor reports the failure.
-    if (status && status.state !== "running" && status.state !== "done")
-      mac.checked(undefined);
+    if (isUpgradeFailure(status)) mac.checked(undefined);
     recheckPending =
       connection.status !== "open" || status?.state === "running";
     if (wire && !recheckPending && connection.ops.includes("upgrade.check"))

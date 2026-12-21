@@ -4,7 +4,6 @@ import {
 } from "../../services/project-chats";
 import { SessionMenu } from "./native-actions";
 import { retryAction, type ConversationAccess } from "./conversation-policy";
-import { chromeBackdrop, chromeSurface } from "../../ui/desktop-frame";
 import type {
   BoardTaskDetail,
   CaptainOperationView,
@@ -33,14 +32,13 @@ import {
   row,
 } from "../../components";
 import { AgentFace } from "../../components/agent-face";
-import { hint } from "../../components/controls";
+import { hint } from "../../ui/button";
 import { canHover } from "../../components/menu";
 import { hoverFade } from "../../components/motion";
 import { dotSize, StatusDot } from "../../components/status-dot";
 import { showToast } from "../../components/toast";
 import {
   avatar,
-  border,
   control,
   icon,
   layer,
@@ -54,7 +52,7 @@ import { uiText, useText } from "../../i18n";
 import { RailButton } from "../../navigation/rail-controls";
 import { Notice } from "./chat-notice";
 import { createBtwThread, type BtwThread } from "./leader-btw";
-import { LeaderFiles, WorkspaceDock } from "./workspace-dock";
+import { ChatFiles, LeaderFiles, WorkspaceDock } from "./workspace-dock";
 import { createWorkspaceLinks, type OpenReference } from "./workspace-links";
 import { conversationProjects, projectsOf } from "../../services/bindings";
 import { hasProjectChats } from "../../services/project-chats";
@@ -220,15 +218,18 @@ export function Conversation(props: {
   const workspace = signal(false);
   const canBrowse = () =>
     !props.fileOpener && !props.captain && host.can("taskWorkspace.save");
-  const browsing = () => !globalHome() && canBrowse() && workspace();
+  const browsing = () =>
+    !globalHome() && canBrowse() && workspace() && props.layout !== "desktop";
+  const chatFiles = () =>
+    !globalHome() && canBrowse() && props.layout === "desktop";
   function showFiles() {
-    if (!globalHome()) {
-      workspace.set(true);
+    if (props.layout === "desktop" || globalHome()) {
+      panel.set("Files");
+      if (props.layout === "desktop") desktopPanel.set(true);
+      else drawer.set(true);
       return;
     }
-    panel.set("Files");
-    if (props.layout === "desktop") desktopPanel.set(true);
-    else drawer.set(true);
+    workspace.set(true);
   }
   const links = createWorkspaceLinks(canBrowse, showFiles);
   const chosenDirectory = signal("");
@@ -408,33 +409,8 @@ export function Conversation(props: {
   const panelColumn = () =>
     !browsing() && capabilities().panel && props.layout === "desktop";
   const panelOpen = () => panelColumn() && desktopPanel.open();
-  // Folding unmounts this button and mounts the strip's: the one pressed keeps
-  // the focus, as the sidebar's toggle does.
-  let focusPanelEdge = false;
-  function togglePanel(fromEdge = false) {
-    if (fromEdge) focusPanelEdge = true;
-    desktopPanel.set(!panelOpen());
-    workspace.set(false);
-  }
-  function attachPanelEdge(node: ViewRef | null) {
-    if (!node || !focusPanelEdge) return;
-    focusPanelEdge = false;
-    node.focus();
-  }
-  function PanelEdgeButton() {
-    const open = panelOpen();
-    return (
-      <RailButton
-        testID="panel-edge"
-        label={uiText(open ? "hidePanel" : "showPanel")}
-        icon="sidebar"
-        size={control.md}
-        iconSize={icon.md}
-        expanded={open}
-        attach={attachPanelEdge}
-        onPress={() => togglePanel(true)}
-      />
-    );
+  function togglePanel() {
+    desktopPanel.set(!desktopPanel.open());
   }
   // The transcript's card takes the keys, except where the open panel draws that card itself:
   // then the panel's does.
@@ -691,15 +667,31 @@ export function Conversation(props: {
         taskId={props.taskId}
         drawer={props.layout !== "desktop" && drawer()}
         global={globalHome()}
-        files={() => (
-          <LeaderFiles
-            id={props.id}
-            layout={props.layout}
-            pending={links.pending}
-            chosen={chosenDirectory}
-            available={canBrowse()}
-          />
-        )}
+        chatFiles={chatFiles()}
+        files={() =>
+          globalHome() ? (
+            <LeaderFiles
+              id={props.id}
+              layout={props.layout}
+              pending={links.pending}
+              chosen={chosenDirectory}
+              available={canBrowse()}
+            />
+          ) : (
+            <ChatFiles
+              layout={props.layout}
+              pending={links.pending}
+              owner={{ conversationId: props.id }}
+              byDirectory={!!(info() ?? summary())?.directoryIds}
+              ids={
+                (info() ?? summary())?.directoryIds ??
+                projectsOf(
+                  info() ?? summary() ?? { projectId: "", projectIds: [] },
+                )
+              }
+            />
+          )
+        }
         btw={btw}
         inspect={
           phone() && globalHome() ? (
@@ -731,7 +723,6 @@ export function Conversation(props: {
         onRelatedTask={props.onRelatedTask}
         onCloseTask={props.onCloseTask}
         onCloseDrawer={() => drawer.set(false)}
-        edge={props.layout === "desktop" ? <PanelEdgeButton /> : undefined}
       />
     );
   }
@@ -776,18 +767,14 @@ export function Conversation(props: {
       <If when={!phone()}>
         <View style={{ flex: 1 }} />
       </If>
-      <If when={canBrowse()}>
+      <If when={canBrowse() && props.layout !== "desktop"}>
         <Button
           label={uiText("workspacePanel")}
           tooltip={uiText("workspacePanel")}
           icon="folder"
           iconOnly
           iconTestID="chat-workspace-toggle"
-          expanded={
-            globalHome()
-              ? panel() === "Files" && (panelOpen() || drawer())
-              : browsing()
-          }
+          expanded={globalHome() ? panel() === "Files" && drawer() : browsing()}
           tone="ghost"
           labelTone="muted"
           size={phone() ? control.touch : control.md}
@@ -822,13 +809,7 @@ export function Conversation(props: {
       >
         <SessionMenu kind="exportVoyage" members={members()} phone={phone()} />
       </If>
-      {/* The desktop column already has this switch, on the panel and on the
-          strip it folds to. */}
-      <If
-        when={
-          capabilities().panel && (!phone() || !props.captain) && !panelColumn()
-        }
-      >
+      <If when={capabilities().panel && (!phone() || !props.captain)}>
         <View testID="panel-header-toggle">
           <If
             when={props.layout === "desktop"}
@@ -1216,6 +1197,7 @@ export function Conversation(props: {
                   props.focusComposer && !firstAsk() && !firstProposal()
                 }
                 agentPicker={agentPicker()}
+                modelOverride={props.taskModel ?? summary()?.modelOverride}
                 taskProject={taskProject()}
                 id={props.id}
                 name={title()}
@@ -1310,51 +1292,18 @@ export function Conversation(props: {
             close={() => workspace.set(false)}
           />
         </If>
-        <If when={panelColumn()}>
-          <If
-            when={desktopPanel.open()}
-            else={
-              // Folded, the column is only wide enough for the same button.
-              // Not the sidebar's icon rail, and nothing else of the panel
-              // moves into it. The status line is gone; the button stays in
-              // the tab row's place, so the press does not move it.
-              <View
-                testID="panel-strip"
-                {...chromeBackdrop()}
-                style={{
-                  width: control.md + border.hair,
-                  flexShrink: 0,
-                  borderLeftWidth: border.hair,
-                  borderColor: c().border,
-                  backgroundColor: chromeSurface(c()),
-                }}
-              >
-                <View style={{ paddingTop: space[32], alignItems: "center" }}>
-                  <View
-                    style={{
-                      height: space[40],
-                      justifyContent: "center",
-                      alignItems: "center",
-                    }}
-                  >
-                    <PanelEdgeButton />
-                  </View>
-                </View>
-              </View>
-            }
+        <If when={panelOpen()}>
+          <View
+            style={{
+              width: paneWidth("panel"),
+              borderLeftWidth: 1,
+              borderColor: c().border,
+              flexShrink: 0,
+            }}
           >
-            <View
-              style={{
-                width: paneWidth("panel"),
-                borderLeftWidth: 1,
-                borderColor: c().border,
-                flexShrink: 0,
-              }}
-            >
-              <Panel />
-              <PaneHandle pane="panel" />
-            </View>
-          </If>
+            <Panel />
+            <PaneHandle pane="panel" />
+          </View>
         </If>
         <If when={drawer() && !invite() && props.layout !== "desktop"}>
           <Modal

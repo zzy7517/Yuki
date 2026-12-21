@@ -104,6 +104,7 @@ export function ProjectHeading(props: {
   unread: number;
   drag: ListDrag;
   onCreate: CreateChat;
+  freeCreateLabel?: string;
   onManageProject?: (projectId: string) => void;
 }) {
   const c = colors();
@@ -112,6 +113,7 @@ export function ProjectHeading(props: {
   const draggable = () => canHover && !free();
   const held = props.drag.gesture(id());
   const topicLabel = () =>
+    props.freeCreateLabel ??
     uiText(free() ? "chatNewInProject" : "newTopicIn", {
       project: props.folder.name,
     });
@@ -123,18 +125,24 @@ export function ProjectHeading(props: {
   const face = (children?: JSX.Element) => (
     <View
       ref={(node) => props.drag.register(id(), node)}
+      role={free() ? "button" : undefined}
       accessibilityLabel={props.folder.name}
+      accessibilityState={
+        free() ? { expanded: props.open, selected: props.selected } : undefined
+      }
       tooltip={hint(location(), c)}
+      onPress={free() ? fold : undefined}
       onPressDown={held.onPressDown}
       onPanStart={draggable() ? held.onPanStart : undefined}
       onPanEnd={draggable() ? held.onPanEnd : undefined}
+      focusVisibleStyle={free() ? focusRing(c(), "inset") : undefined}
       style={{
         ...row,
         gap: space[4],
         height: "100%",
         flex: 1,
         minWidth: 0,
-        cursor: draggable() ? "grab" : "default",
+        cursor: free() ? "pointer" : draggable() ? "grab" : "default",
         paddingRight: space[4],
         opacity:
           draggable() && props.drag.active() === id() ? opacity.muted : 1,
@@ -179,7 +187,12 @@ export function ProjectHeading(props: {
   const hovered = signal(false);
   const focused = signal(false);
   const showCreate = () =>
-    !canHover || touchScreen || props.selected || hovered() || focused();
+    free() ||
+    !canHover ||
+    touchScreen ||
+    props.selected ||
+    hovered() ||
+    focused();
   const topic = () => (
     <Button
       label={topicLabel()}
@@ -189,9 +202,11 @@ export function ProjectHeading(props: {
       size={control.sm}
       iconSize={icon.sm}
       style={{ opacity: showCreate() ? 1 : 0 }}
-      iconTestID={`sidebar-new-topic-${id()}`}
+      iconTestID={
+        free() ? "sidebar-new-group-icon" : `sidebar-new-topic-${id()}`
+      }
       tone="ghost"
-      onPress={() => props.onCreate(free() ? undefined : id())}
+      onPress={() => (free() ? props.onCreate() : props.onCreate(id()))}
     />
   );
   return (
@@ -232,19 +247,30 @@ export function ProjectHeading(props: {
       }}
     >
       <If
-        when={props.hasTopics}
-        else={<View style={{ width: control.sm, flexShrink: 0 }} />}
+        when={!free()}
+        else={face(
+          <Icon
+            name={props.open ? "down" : "right"}
+            size={icon.sm}
+            tone="muted"
+          />,
+        )}
       >
-        <FoldArrow
-          phone={props.phone}
-          open={props.open}
-          name={props.folder.name}
-          onPress={fold}
-        />
+        <If
+          when={props.hasTopics}
+          else={<View style={{ width: control.sm, flexShrink: 0 }} />}
+        >
+          <FoldArrow
+            phone={props.phone}
+            open={props.open}
+            name={props.folder.name}
+            onPress={fold}
+          />
+        </If>
+        {face()}
       </If>
-      {face()}
       {/* Every project row offers a new chat of its own; the free folder keeps its own rule. */}
-      <If when={(!free() && props.direct) || (!props.direct && props.open)}>
+      <If when={free() ? !props.phone : props.direct || props.open}>
         {topic()}
       </If>
       <If when={!free() && props.onManageProject}>

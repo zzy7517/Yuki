@@ -290,7 +290,7 @@ test("creating from a project's row makes a topic of it at once, with no menu to
   await app.waitUntil(() => app.storage().created === "topic:p-site");
 });
 
-test("all chats groups agent homes together after named projects", async () => {
+test("all chats groups agent homes together above named projects", async () => {
   const app = await open(fixture, {
     platform: "linux",
     width: 1024,
@@ -299,12 +299,26 @@ test("all chats groups agent homes together after named projects", async () => {
     storage: { homes: "yes" },
   });
   await app.waitFor("label:Standup");
-  expect(reads(app, ["site", "api", "Free chats", "Notes", "Scratch"])).toBe(
+  expect(reads(app, ["Free chats", "Notes", "Scratch", "site", "api"])).toBe(
     true,
   );
   expect(app.count("label:Free chats")).toBe(1);
   expect(app.shows("text:private directory")).toBe(false);
-  await app.press("label:New chat in Free chats");
+  await app.press("label:New chat");
   await app.waitUntil(() => app.storage().created === "topic:");
   expect(app.shows("label:Standup")).toBe(true);
+});
+
+test("archived free chats leave the pinned history and restore to it once", async () => {
+  const app = await sidebar({ homes: "yes" });
+  await app.rightClick("label:Notes");
+  await app.press("label:Archive");
+  await app.waitFor("label:Archived 2");
+  expect(app.shows("label:Notes")).toBe(false);
+  await app.press("label:Archived 2");
+  expect(top(app, "Notes")).toBeGreaterThan(top(app, "Archived"));
+  await app.press("label:Restore chat >> nth=0");
+  await app.waitFor("text:Restored “Notes”");
+  expect(app.count("label:Notes")).toBe(1);
+  expect(reads(app, ["Free chats", "Notes", "Scratch", "site"])).toBe(true);
 });

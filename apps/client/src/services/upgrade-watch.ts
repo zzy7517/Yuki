@@ -1,5 +1,10 @@
-import type { UpgradeStatusView } from "@eta/client-contracts";
+import {
+  UPGRADE_PHASES,
+  UPGRADE_STATES,
+  type UpgradeStatusView,
+} from "@eta/client-contracts";
 import type { HostAddress } from "./host";
+import { hostStorageKey } from "./host-storage-key";
 import { signal, Storage, untracked } from "nsh";
 
 /** The host also finishes with done when a second fetch found nothing to install. */
@@ -15,35 +20,25 @@ export function verifiedUpdate(status: UpgradeStatusView): boolean {
   );
 }
 
+/** An upgrade ended without succeeding (`failed`, `rolled-back`, `broken`, `cancelled`, `lost`). */
+export function isUpgradeFailure(
+  status: UpgradeStatusView | undefined,
+): boolean {
+  return (
+    status !== undefined &&
+    status.state !== "running" &&
+    status.state !== "done"
+  );
+}
+
 const activeInterval = 600;
 const idleInterval = 20_000;
 // The supervisor can wait two minutes for the new host, then two more for the way back, so a
 // Host away for five minutes is not normal: the update screen says so then. The upgrade is only
 // given up on (and the app goes back to reconnecting as usual) well after that.
 const restartWindow = 30 * 60_000;
-// The contract's (`UpgradePhase`, `UpgradeState` in `@eta/client-contracts`), written out: what
-// comes over plain HTTP is checked here, and a name either list lacks reads as a host without
-// the upgrade at all.
-const phases = [
-  "waiting",
-  "fetching",
-  "installing",
-  "building",
-  "stopping",
-  "backing-up",
-  "restarting",
-  "verifying",
-  "rolling-back",
-];
-const states = [
-  "running",
-  "done",
-  "failed",
-  "rolled-back",
-  "broken",
-  "cancelled",
-  "lost",
-];
+const phases: readonly string[] = UPGRADE_PHASES;
+const states: readonly string[] = UPGRADE_STATES;
 
 function isUpgradeStatus(value: unknown): value is UpgradeStatusView {
   if (!value || typeof value !== "object") return false;
@@ -106,18 +101,7 @@ interface Probe {
 }
 
 function storageKey(address: HostAddress): string | undefined {
-  const key = `yuki.upgrade-restart:${address.origin}`;
-  if (!address.token) return key;
-  try {
-    const fingerprint = crypto
-      .createHash("sha256")
-      .update(address.token)
-      .digest("hex");
-    return `${key}:${fingerprint}`;
-  } catch {
-    // Persistence is optional on an engine without a native hash implementation.
-    return undefined;
-  }
+  return hostStorageKey("yuki.upgrade-restart", address);
 }
 
 export function createUpgradeWatch(onFinished: () => void) {

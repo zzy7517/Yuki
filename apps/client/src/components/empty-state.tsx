@@ -17,7 +17,7 @@ import {
   problemDetail,
   problemHasDetail,
 } from "../services/problem-text";
-import { Button } from "./controls";
+import { Button } from "../ui/button";
 import { motion } from "./motion";
 import { Icon, Label } from "./text";
 import { Fonts, monoFontFamily, row } from "./theme";

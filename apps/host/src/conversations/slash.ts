@@ -14,6 +14,11 @@
  */
 
 const HOST_COMMANDS = new Set(["clear", "new"]);
+const SLASH_NAME = /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]*$/u;
+
+function usableSlashName(name: string): boolean {
+  return SLASH_NAME.test(name) && !HOST_COMMANDS.has(name.toLowerCase());
+}
 
 /**
  * The prompt to give the runtime, when `text` is one slash command and nothing
@@ -23,12 +28,8 @@ const HOST_COMMANDS = new Set(["clear", "new"]);
 export function runtimeSlash(text: string): string | undefined {
   const line = text.trim();
   if (line.includes("\n")) return undefined;
-  const match = /^\/([\p{L}\p{N}_][\p{L}\p{N}_.:-]*)(?:\s+(\S.*))?$/u.exec(
-    line,
-  );
-  if (match === null) return undefined;
-  const name = match[1]!.toLowerCase();
-  if (HOST_COMMANDS.has(name)) return undefined;
+  const match = /^\/(\S+)(?:\s+\S.*)?$/u.exec(line);
+  if (match === null || !usableSlashName(match[1]!)) return undefined;
   return line;
 }
 
@@ -69,7 +70,7 @@ export function slashCatalog(
   const add = (entry: SlashEntry): void => {
     const name = entry.name.trim().replace(/^\/+/, "");
     const key = name.toLowerCase();
-    if (!runtimeSlash("/" + name) || /\s/.test(name) || names.has(key)) return;
+    if (!usableSlashName(name) || names.has(key)) return;
     names.add(key);
     listed.push({
       name,

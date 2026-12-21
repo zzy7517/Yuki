@@ -1177,12 +1177,14 @@ function ProjectGroups(props: {
                     ? uiText("mainChat")
                     : // Who took part in a topic is history, not a count of
                       // members; an older host's chats have members.
-                      uiText(
-                        one().participants.length === 1
-                          ? "projectGroupsMembersOne"
-                          : "projectGroupsMembers",
-                        { count: one().participants.length },
-                      )}
+                      direct() || one().type === "project"
+                      ? ""
+                      : uiText(
+                          one().participants.length === 1
+                            ? "projectGroupsMembersOne"
+                            : "projectGroupsMembers",
+                          { count: one().participants.length },
+                        )}
               </Label>
             </View>
           )}

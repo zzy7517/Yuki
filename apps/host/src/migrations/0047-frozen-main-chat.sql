@@ -10,4 +10,4 @@
 -- The trigger is dropped rather than `0039` rewritten: an applied migration's checksum is what
 -- a data directory remembers, and one that changed after it was applied is refused.
 
-DROP TRIGGER project_direct_leader;
+DROP TRIGGER IF EXISTS project_direct_leader;

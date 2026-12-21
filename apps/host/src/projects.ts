@@ -219,7 +219,7 @@ const FACTS = `
   SELECT project_id AS id,
          COUNT(*) FILTER (WHERE archived_at IS NULL AND status <> 'cancelled') AS total,
          COUNT(*) FILTER (
-           WHERE archived_at IS NULL AND status <> 'cancelled' AND status = 'done'
+           WHERE archived_at IS NULL AND status = 'done'
          ) AS done,
          MAX(updated_at) AS last
   FROM task`;

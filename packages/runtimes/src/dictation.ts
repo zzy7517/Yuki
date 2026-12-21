@@ -1,10 +1,13 @@
 import type { Runtime } from "@botiverse/oar";
 import type { DictationInput, DictationReply } from "@eta/client-contracts";
-import { MAX_DICTATION_BYTES } from "@eta/client-contracts";
+import {
+  base64EncodedLength,
+  MAX_DICTATION_BYTES,
+} from "@eta/client-contracts";
 
 /** A single mono PCM16 WAV, bounded before base64 transport across SSH. */
 export function validRecording(data: string) {
-  if (!data || data.length > Math.ceil(MAX_DICTATION_BYTES / 3) * 4)
+  if (!data || data.length > base64EncodedLength(MAX_DICTATION_BYTES))
     return false;
   const wav = Buffer.from(data, "base64");
   return (

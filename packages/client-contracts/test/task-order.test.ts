@@ -1,4 +1,10 @@
-import type { BoardTaskStatus, TaskRunStatus } from "../src/index";
+import type {
+  BoardTaskStatus,
+  TaskRunStatus,
+  TaskStatus,
+  TaskStepStatus,
+  TaskStepView,
+} from "../src/index";
 import { describe, expect, it } from "vitest";
 import { compareTaskRuns, runningFirst, taskRunRank } from "../src/index";
 
@@ -132,5 +138,20 @@ describe("runningFirst", () => {
     ];
     runningFirst(list);
     expect(ids(list)).toEqual(["queued", "running"]);
+  });
+
+  it("shares the session step status vocabulary with TaskStepStatus", () => {
+    const statuses: readonly TaskStatus[] = [
+      "pending",
+      "in_progress",
+      "completed",
+      "cancelled",
+    ];
+    const steps: TaskStepView[] = statuses.map((status: TaskStepStatus, i) => ({
+      id: `t${i + 1}`,
+      content: `step ${i + 1}`,
+      status,
+    }));
+    expect(steps.map((step) => step.status)).toEqual(statuses);
   });
 });

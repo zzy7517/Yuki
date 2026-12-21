@@ -79,6 +79,7 @@ export function StewardMenu(props: {
   disabled?: boolean;
   onSwitching?: (busy: boolean) => void;
   onChosen?: (agentId: string) => void;
+  modelOverride?: string | undefined;
 }) {
   const host = useHost();
   const c = colors();
@@ -258,6 +259,7 @@ export function StewardMenu(props: {
         <RuntimeButton
           leader={choosesLeader()}
           markRuntime
+          modelOverride={props.modelOverride}
           phone={props.phone}
           current={answering()}
           disabled={props.disabled}

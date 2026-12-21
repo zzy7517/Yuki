@@ -2576,7 +2576,8 @@ export function registerProduct(deps: ProductDeps): Product {
         return {
           json: request.result(
             result.structuredOutput,
-            source.runtime === "codex" ? result.text : undefined,
+            result.text,
+            source.runtime,
           ),
         };
       },

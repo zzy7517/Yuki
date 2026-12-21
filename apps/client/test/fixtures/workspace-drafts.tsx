@@ -32,19 +32,47 @@ host.state.update((state) => ({
   },
 }));
 let onDiff: (() => void) | undefined;
+let finishSave: (() => void) | undefined;
+let failStatus = false;
 const sent = signal(0);
 host.call = (async (
   _target: string,
   action: string,
-  args: { path: string },
+  args: { path: string; text?: string },
 ) => {
-  if (action === "status") return { path: "/repo", isGit: true, changes: [] };
+  if (action === "status") {
+    if (failStatus) throw new Error("offline");
+    return { path: "/repo", isGit: true, changes: [] };
+  }
   if (action === "send") {
     sent.update((n) => n + 1);
     return {};
   }
   if (action === "diff") onDiff?.();
-  if (action === "file") throw new Error("offline");
+  if (action === "file") {
+    if (args.path === "note.md") {
+      return {
+        path: "note.md",
+        lines: ["original"],
+        truncated: false,
+        binary: false,
+        edit: { version: "v1", finalNewline: false },
+      };
+    }
+    throw new Error("offline");
+  }
+  if (action === "save") {
+    await new Promise<void>((resolve) => {
+      finishSave = resolve;
+    });
+    return {
+      path: args.path,
+      lines: [args.text ?? ""],
+      truncated: false,
+      binary: false,
+      edit: { version: "v2", finalNewline: false },
+    };
+  }
   return {
     path: args.path,
     from: null,
@@ -92,6 +120,19 @@ function Drafts() {
     await state.sendAnnotation();
     result.set("checked");
   }
+  async function saveAfterBack() {
+    await state.read();
+    await state.edit("note.md");
+    state.update("changed");
+    const saving = state.save();
+    await Promise.resolve();
+    state.back();
+    failStatus = true;
+    finishSave?.();
+    await saving;
+    failStatus = false;
+    result.set("saved-after-back");
+  }
   function action(label: string, onPress: () => void) {
     return (
       <View role="button" accessibilityLabel={label} onPress={onPress}>
@@ -101,10 +142,11 @@ function Drafts() {
   }
   return (
     <View>
-      <Text>{hasWorkspaceDrafts(host) ? "blocked" : "clear"}</Text>
-      <Text>{result()}</Text>
-      <Text>{state.annotation() ? "selected" : "none"}</Text>
-      <Text>{`sent:${sent()}`}</Text>
+      <Text>{() => (hasWorkspaceDrafts(host) ? "blocked" : "clear")}</Text>
+      <Text>{() => `drafts:${state.drafts().join(",")}`}</Text>
+      <Text>{result}</Text>
+      <Text>{() => (state.annotation() ? "selected" : "none")}</Text>
+      <Text>{() => `sent:${sent()}`}</Text>
       {action("Select", () => void select(1))}
       {action("Feedback", () => state.setAnnotationFeedback("feedback"))}
       {action("Clear", () => state.setAnnotationFeedback(" "))}
@@ -118,6 +160,7 @@ function Drafts() {
       )}
       {action("Race", () => void race())}
       {action("Send", () => void state.sendAnnotation())}
+      {action("SaveBack", () => void saveAfterBack())}
     </View>
   );
 }

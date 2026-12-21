@@ -14,6 +14,10 @@ import {
   usedRatioFromPercent,
   type SubscriptionSource,
 } from "@eta/client-contracts";
+import {
+  CURSOR_MODELS_POOL,
+  CURSOR_OTHER_MODELS_POOL,
+} from "./cursor-account-usage";
 
 export type MagpieCards = Partial<
   Record<
@@ -76,7 +80,8 @@ function quotaWindow(
           : undefined;
   let scope: AccountUsageWindow["scope"] = { kind: "account" };
   if (source === "cursor") {
-    if (name !== "Cursor Models" && name !== "Other Models") return;
+    if (name !== CURSOR_MODELS_POOL && name !== CURSOR_OTHER_MODELS_POOL)
+      return;
     scope = { kind: "models", name };
   } else if (source === "antigravity") {
     if (span.model || !durationMs) return;

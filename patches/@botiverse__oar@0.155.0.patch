@@ -1,3 +1,163 @@
+diff --git a/dist/community/index.d.ts b/dist/community/index.d.ts
+index 7e6887e6c801f03f028c3418ef20b0ff1feb75f5..ebda38094787ddd21b774a0bc401ffa2a6fd0c19 100644
+--- a/dist/community/index.d.ts
++++ b/dist/community/index.d.ts
+@@ -4,6 +4,6 @@ export { createDimRuntime, type DimRuntime } from "./dim/index.js";
+ export { createBubRuntime, type BubRuntime } from "./bub/index.js";
+ export { createMiniMaxCodeRuntime, type MiniMaxCodeRuntime } from "./minimax-code/index.js";
+ export { createFxRuntime, type FxRuntime } from "./fx/index.js";
+-export { createVibeRuntime, type VibeRuntime } from "./vibe/index.js";
++export { createVibeRuntime, vibeTaskViews, type VibeRuntime } from "./vibe/index.js";
+ export { createOiRuntime, type OiRuntime } from "./oi/index.js";
+ //# sourceMappingURL=index.d.ts.map
+\ No newline at end of file
+diff --git a/dist/community/index.js b/dist/community/index.js
+index 10d9ffb4d91c3121658f90d7775ce98214ca0d16..f62acdb2f876d4b8343c69d9e850c75c93552938 100644
+--- a/dist/community/index.js
++++ b/dist/community/index.js
+@@ -10,6 +10,6 @@ export { createDimRuntime } from "./dim/index.js";
+ export { createBubRuntime } from "./bub/index.js";
+ export { createMiniMaxCodeRuntime } from "./minimax-code/index.js";
+ export { createFxRuntime } from "./fx/index.js";
+-export { createVibeRuntime } from "./vibe/index.js";
++export { createVibeRuntime, vibeTaskViews } from "./vibe/index.js";
+ export { createOiRuntime } from "./oi/index.js";
+ //# sourceMappingURL=index.js.map
+\ No newline at end of file
+diff --git a/dist/community/vibe/index.d.ts b/dist/community/vibe/index.d.ts
+index fc4ef8695f39cf5445dae7c92e0725fa586d86d2..635c420785b2ed99c8f142708eb6aaad9d4c2604 100644
+--- a/dist/community/vibe/index.d.ts
++++ b/dist/community/vibe/index.d.ts
+@@ -6,5 +6,6 @@ export type VibeRuntime = Runtime & Required<Pick<Runtime, "installation" | "ins
+  * A community runtime: not in the built-in `runtimes` registry; a host adds
+  * it with `createRuntimeRegistry([...defaultRuntimes.list(), createVibeRuntime()])`.
+  */
++export { vibeTaskViews } from "./tasks.js";
+ export declare function createVibeRuntime(): VibeRuntime;
+ //# sourceMappingURL=index.d.ts.map
+\ No newline at end of file
+diff --git a/dist/community/vibe/index.js b/dist/community/vibe/index.js
+index 5f1b0774c5810827741c26cc7dce4c2b9219c8aa..ef1199ab410e50abab7d31203af82081fb9b9d4a 100644
+--- a/dist/community/vibe/index.js
++++ b/dist/community/vibe/index.js
+@@ -22,6 +22,7 @@ const vibeBrand = {
+  * A community runtime: not in the built-in `runtimes` registry; a host adds
+  * it with `createRuntimeRegistry([...defaultRuntimes.list(), createVibeRuntime()])`.
+  */
++export { vibeTaskViews } from "./tasks.js";
+ export function createVibeRuntime() {
+     return defineRedactedRuntime({
+         id: "vibe",
+@@ -29,7 +30,7 @@ export function createVibeRuntime() {
+         // (no queue, no steer); usage_update carries used/size, and stdio and http
+         // MCP entries both attach (experiments/vibe-acp/README.md).
+         sessionCapabilities: () => ({
+-            taskEventTypes: [],
++            taskEventTypes: ["agent"],
+             steer: false,
+             stopTask: false,
+             contextUsage: { tokens: true, contextWindow: true },
+diff --git a/dist/community/vibe/session.js b/dist/community/vibe/session.js
+index 5302c4c7f21d4401625170512605afdda93296bf..11491fba38b8c5549f1dc3e9dde47ed3c5bccfd8 100644
+--- a/dist/community/vibe/session.js
++++ b/dist/community/vibe/session.js
+@@ -5,6 +5,7 @@ import { refuseSessionOptions } from "../../shared/session-options.js";
+ import { vibeFailureOutcome, vibeOpenFailure } from "./failure.js";
+ import { vibeConfigureModel } from "./model.js";
+ import { vibeRefusedSessionOptions } from "./options.js";
++import { vibeTaskViews } from "./tasks.js";
+ /** `vibe-acp` with no arguments speaks ACP over stdio; `--setup` is a sign-in wizard. */
+ export const vibeAcpArgs = () => [];
+ /**
+@@ -21,6 +22,7 @@ export function isVibeSessionNotFound(native) {
+         || (typeof native.message === "string" && native.message.startsWith("Session not found:"));
+ }
+ export const vibeAcpProfile = {
++    projectUpdate: vibeTaskViews,
+     args: () => vibeAcpArgs(),
+     // No queue and no steer: a prompt during a running turn answers
+     // -32603 "A turn is already running" (probed 3.2.1).
+diff --git a/dist/community/vibe/tasks.d.ts b/dist/community/vibe/tasks.d.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d168c5f288e151d13027cbc0fa8e139e31b9b64
+--- /dev/null
++++ b/dist/community/vibe/tasks.d.ts
+@@ -0,0 +1,7 @@
++import type { TaskEventBody } from "../../contracts/tasks.js";
++import { type JsonRecord } from "../../shared/json.js";
++/**
++ * Vibe reports a started subagent on the parent ACP tool_call, not as a
++ * task_started event. agents.list is a query and is ignored here.
++ */
++export declare function vibeTaskViews(update: JsonRecord): TaskEventBody[];
+diff --git a/dist/community/vibe/tasks.js b/dist/community/vibe/tasks.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..c607825b40d7c849bb1cfa3bd97c85fd5234be3a
+--- /dev/null
++++ b/dist/community/vibe/tasks.js
+@@ -0,0 +1,62 @@
++import { asRecord } from "../../shared/json.js";
++
++const SPAWN_TOOLS = new Set(["agents.spawn", "subagent.spawn"]);
++
++function text(value) {
++    return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
++}
++
++function spawnMeta(update) {
++    const meta = asRecord(update?._meta);
++    if (meta === null) {
++        return null;
++    }
++    const tool = text(meta.tool_name);
++    if (tool === undefined || !SPAWN_TOOLS.has(tool)) {
++        return null;
++    }
++    // A refused spawn stays a plain tool: Vibe only marks effect_kind "subagent"
++    // after the child session is actually created.
++    if (meta.effect_kind !== "subagent") {
++        return null;
++    }
++    return meta;
++}
++
++/**
++ * Vibe reports a started subagent on the parent ACP tool_call, not as a
++ * task_started event. agents.list is a query and is ignored here.
++ * Spawn completion means the child was started; it is not the child's end.
++ */
++export function vibeTaskViews(update) {
++    if (update === null || typeof update !== "object") {
++        return [];
++    }
++    if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") {
++        return [];
++    }
++    const meta = spawnMeta(update);
++    const taskId = text(update.toolCallId);
++    if (meta === null || taskId === undefined) {
++        return [];
++    }
++    const childSessionId = text(meta.child_session_id);
++    const description = text(meta.task);
++    const nativeType = text(meta.agent);
++    if (update.status === "failed") {
++        return [{ kind: "task_ended", taskId, status: "failed" }];
++    }
++    if (update.status === "cancelled") {
++        return [{ kind: "task_ended", taskId, status: "stopped" }];
++    }
++    return [{
++            kind: "task_started",
++            taskId,
++            taskType: "agent",
++            toolCallId: taskId,
++            background: true,
++            ...(nativeType === undefined ? {} : { nativeType }),
++            ...(description === undefined ? {} : { description }),
++            ...(childSessionId === undefined ? {} : { childSessionId }),
++        }];
++}
 diff --git a/dist/runtimes/codex/session.js b/dist/runtimes/codex/session.js
 index e96799fffd26c3d9699653a13cbf71eb69152061..b4f788d441da9ca7f73b4b0963e233b8bc306f7a 100644
 --- a/dist/runtimes/codex/session.js
@@ -14,7 +174,7 @@ index e96799fffd26c3d9699653a13cbf71eb69152061..b4f788d441da9ca7f73b4b0963e233b8
          if (typeof threadId !== "string") {
              throw new TypeError("codex thread/start, thread/resume or thread/fork returned no thread id");
 diff --git a/dist/runtimes/codex/tool-denials.js b/dist/runtimes/codex/tool-denials.js
-index e9aa5738009fdf1d1d5e2d8444cd9f69440a3076..3db019bf1ceff34095298530b5842b9d694268e9 100644
+index e9aa5738009fdf1d1d5e2d8444cd9f69440a3076..895732f9eacc26b9e4cf538642225b551e0350f1 100644
 --- a/dist/runtimes/codex/tool-denials.js
 +++ b/dist/runtimes/codex/tool-denials.js
 @@ -4,6 +4,7 @@ import { RESERVED_MCP_SERVER_NAMES } from "../../shared/mcp-servers.js";

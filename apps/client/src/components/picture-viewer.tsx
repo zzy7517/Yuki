@@ -2,7 +2,7 @@ import type { JSX } from "nsh";
 import { Image, keymap, Scroll, signal, View, windowSize } from "nsh";
 import { uiText } from "../i18n";
 import { NativeDialog, Tooltip } from "../ui";
-import { Button } from "./controls";
+import { Button } from "../ui/button";
 import { CloseButton } from "./navigation-buttons";
 import { screenInsets } from "./safe-area";
 import { Label } from "./text";
