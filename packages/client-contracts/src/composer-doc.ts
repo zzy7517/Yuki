@@ -279,7 +279,7 @@ export function textToNodes(text: string): DocNode[] {
 }
 
 /**
- * A draft saved before the composer was a document (`eta.composer.v1`): the folded parts above the
+ * A draft saved before the composer was a document (`yuki.composer.v1`): the folded parts above the
  * box, then the box's text, the uploaded files first since that is where they showed. Read once;
  * the composer saves the document from then on.
  */

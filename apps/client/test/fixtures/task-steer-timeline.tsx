@@ -7,7 +7,7 @@ import type {
   TimelineSection,
   TranscriptSection,
   ViewMessageRow,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, UrlScheme, View, windowSize } from "nsh";
 import { Button } from "../../src/components";
 import { ConversationTimeline } from "../../src/pages/chat/conversation-timeline";
@@ -254,7 +254,7 @@ const members: MemberView[] = [
 ];
 
 function scenarioOf(): string {
-  return UrlScheme.url()?.replace(/^eta:\/\/fixture\//, "") || "live";
+  return UrlScheme.url()?.replace(/^yuki:\/\/fixture\//, "") || "live";
 }
 
 function Fixture() {

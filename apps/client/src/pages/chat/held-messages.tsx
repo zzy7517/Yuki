@@ -1,4 +1,4 @@
-import type { ConversationResults, MessageView } from "@eta/client-contracts";
+import type { ConversationResults, MessageView } from "@yuki/client-contracts";
 import type { Outgoing } from "./composer-draft";
 import type { Delivery } from "./outbox";
 import { effect, keymap, signal, View } from "nsh";

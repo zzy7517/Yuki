@@ -19,7 +19,7 @@ import type {
   RustHostProbe,
   RustInstalledVersion,
   RustToolchainInfo,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { createHash, randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
 import {

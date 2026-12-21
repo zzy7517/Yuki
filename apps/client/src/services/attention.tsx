@@ -1,4 +1,7 @@
-import type { ConversationSummary, InboxItemView } from "@eta/client-contracts";
+import type {
+  ConversationSummary,
+  InboxItemView,
+} from "@yuki/client-contracts";
 import { cleanup, effect, lifecycle, Notifications, platform } from "nsh";
 import { currentWindow } from "nsh/desktop";
 import { PRODUCT } from "../product";

@@ -1,9 +1,7 @@
-import type { WireState } from "@eta/client-contracts/wire";
+import type { WireState } from "@yuki/client-contracts/wire";
 import { expect, test } from "nsh/test";
 import { rowsMoved } from "../src/services/rows-moved";
 
-/** A state with the targets given, each as its sections: a collection's are its lists, a detail's
- * its own (a task's activity, a conversation's messages). */
 function state(targets: Record<string, Record<string, unknown>>): WireState {
   const shaped = Object.fromEntries(
     Object.entries(targets).map(([name, sections]) => [

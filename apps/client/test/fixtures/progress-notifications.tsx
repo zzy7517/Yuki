@@ -1,7 +1,7 @@
-import type { UpgradeStatusView } from "@eta/client-contracts";
+import type { UpgradeStatusView } from "@yuki/client-contracts";
 import { mount, signal, Storage, View } from "nsh";
 import { Button, colors, Label, row } from "../../src/components";
-import { Chip } from "../../src/components/eta-editor/chip";
+import { Chip } from "../../src/components/editor/chip";
 import { NotificationHost } from "../../src/components/notifications";
 import {
   formatRemaining,

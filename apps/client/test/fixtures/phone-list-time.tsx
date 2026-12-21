@@ -5,7 +5,7 @@ import type {
   InboxItemView,
   InteractionView,
   ProjectView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, Storage, View } from "nsh";
 import { grow, Label, Screen } from "../../src/components";
 import { space } from "../../src/components/tokens";

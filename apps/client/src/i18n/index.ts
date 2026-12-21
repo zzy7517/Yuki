@@ -1,6 +1,7 @@
 import { context, locale, localeSettings, signal, Storage } from "nsh";
 import { setLocale } from "nsh/i18n";
 import { clientMessages } from "./messages";
+import { readStored } from "../services/stored";
 
 export const languageChoices = ["system", "zh", "en"] as const;
 type LanguagePreference = (typeof languageChoices)[number];
@@ -134,7 +135,7 @@ function systemLanguage(): Language {
   return "en";
 }
 
-const languageKey = "eta.language.v1";
+const languageKey = "yuki.language.v1";
 const preference = signal<LanguagePreference>("system");
 function selectedLanguage(): Language {
   const value = preference();
@@ -152,7 +153,7 @@ export function createLanguagePreference() {
     setLocale(value === "system" ? null : value);
   }
 
-  void Storage.getItem(languageKey)
+  void readStored(languageKey)
     .then((saved) => {
       if (!changed && (saved === "en" || saved === "zh")) apply(saved);
     })

@@ -1,4 +1,4 @@
-import type { BoardTaskStatus, BoardTaskView } from "@eta/client-contracts";
+import type { BoardTaskStatus, BoardTaskView } from "@yuki/client-contracts";
 import type { Signal } from "nsh";
 import type { Layout } from "../../components";
 import { computed, View } from "nsh";

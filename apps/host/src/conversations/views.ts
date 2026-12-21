@@ -2,7 +2,6 @@
  * Conversations as the wire shows them: a row of the list, the conversation's own facts, its
  * members, and its timeline. Each is a read of the database at the moment it is asked for.
  *
- * Ported from eta (`apps/eta/src/conversations/views.ts`, MIT; see `scripts/vendor/`).
  */
 import type {
   ChatAbilities,
@@ -13,7 +12,7 @@ import type {
   MemberView,
   MessageView,
   TimelineSection,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Projects } from "../projects";
 import { chatType, leaderOf } from "./scope";
 import type { Conversations, ConversationRecord, Timeline } from "./store";

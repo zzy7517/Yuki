@@ -17,7 +17,7 @@ import type {
   RuntimeAdminRequest,
   RuntimeAdminResult,
   RuntimeProvider,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 
 type Request = RuntimeAdminRequest;
 type Pending = Extract<RuntimeAdminResult, { kind: "pending" }>;

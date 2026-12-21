@@ -1,11 +1,11 @@
 import type { ConversationAccess } from "../chat/conversation-policy";
-import { executorOf, isActiveRunStatus } from "@eta/client-contracts";
+import { executorOf, isActiveRunStatus } from "@yuki/client-contracts";
 import type {
   BoardTaskDetail,
   BoardTaskStatus,
   BoardTaskView,
   TaskActivityView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Layout } from "../../components";
 import { computed, effect, signal } from "nsh";
 import { uiText } from "../../i18n";

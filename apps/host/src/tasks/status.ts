@@ -1,8 +1,4 @@
-/*
- * Ported from eta (`apps/eta/src/tasks/status.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`,
- * under the MIT license. Changed: dropped `isActive` and the `active` column; nothing read them.
- */
-import type { BoardTaskStatus } from "@eta/client-contracts";
+import type { BoardTaskStatus } from "@yuki/client-contracts";
 
 /**
  * What a task's status means, on the host. The words themselves are the board's (`TASK_STATUSES`

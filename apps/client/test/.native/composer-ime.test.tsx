@@ -10,7 +10,7 @@ for (const prefix of ["你", "你好"]) {
         width: 1440,
         height: 900,
       });
-      const editor = "id:eta-editor";
+      const editor = "id:editor";
       await app.waitFor("text:Core team");
       await app.press("label:#481 Row A");
       await app.type(editor, prefix);

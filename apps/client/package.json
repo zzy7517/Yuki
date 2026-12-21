@@ -18,7 +18,7 @@
   },
   "dependencies": {
     "@botiverse/oar": "0.155.0",
-    "@eta/client-contracts": "*",
+    "@yuki/client-contracts": "*",
     "diff": "^9.0.0",
     "es-module-lexer": "2.3.2",
     "html2canvas-pro": "2.6.4",

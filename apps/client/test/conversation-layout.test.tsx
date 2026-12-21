@@ -32,7 +32,7 @@ for (const [name, width, height] of sizes)
         width,
         height,
         locale: "en-US",
-        urlScheme: `eta://fixture/${scenario}`,
+        urlScheme: `yuki://fixture/${scenario}`,
       });
       // A skeleton is drawn only once its wait has lasted `motion.reveal`.
       if (scenario === "loading") await app.wait(motion.reveal + 50);
@@ -58,7 +58,7 @@ test("the chat rail offers a jump for both the prompt and the agent reply", asyn
   const app = await open(fixture, {
     width: 1440,
     height: 900,
-    urlScheme: "eta://fixture/short",
+    urlScheme: "yuki://fixture/short",
   });
   await app.press("label:Reply 1");
   await app.press("label:Prompt 1");
@@ -69,7 +69,7 @@ test("a phone that lost the host before any message shows the error in the messa
     width: 390,
     height: 844,
     locale: "en-US",
-    urlScheme: "eta://fixture/offline",
+    urlScheme: "yuki://fixture/offline",
     clock: {},
   });
   // Said only once the connection has been gone for the grace period.
@@ -85,7 +85,7 @@ test("a timeline that never comes says so after its patience, though other state
     width: 390,
     height: 844,
     locale: "en-US",
-    urlScheme: "eta://fixture/loading-churn",
+    urlScheme: "yuki://fixture/loading-churn",
     clock: {},
   });
   // The skeleton first: the wait has just begun.
@@ -107,7 +107,7 @@ for (const [name, width, height] of sizes)
       width,
       height,
       locale: "en-US",
-      urlScheme: "eta://fixture/held",
+      urlScheme: "yuki://fixture/held",
     });
     // Above the box, not in the conversation: neither the words nor the
     // empty reply the host queued for them, and no legacy steer-from-queue button.
@@ -128,11 +128,11 @@ for (const [name, width, height] of sizes)
       width,
       height,
       locale: "en-US",
-      urlScheme: "eta://fixture/held",
+      urlScheme: "yuki://fixture/held",
     });
     await app.press("role:button[Insert message]");
     await app.waitFor("id:insert-popover");
-    await app.type("id:insert-popover >> id:eta-editor", "Clarify scope");
+    await app.type("id:insert-popover >> id:editor", "Clarify scope");
     await app.press("id:insert-popover >> label:Insert");
     await app.waitFor(`${messages} >> text:Clarify scope`);
     expect(app.shows('text:{"into":"m1","mode":"steer"}')).toBe(true);
@@ -168,13 +168,13 @@ for (const [name, width, height] of [
       width,
       height,
       locale: "en-US",
-      urlScheme: "eta://fixture/captain-review",
+      urlScheme: "yuki://fixture/captain-review",
     });
     await app.waitFor(`${messages} >> text:Task #7 stalled`);
     expect(app.shows(`${messages} >> role:button[Insert message]`)).toBe(true);
     await app.press(`${messages} >> role:button[Insert message]`);
     await app.waitFor("id:insert-popover");
-    await app.type("id:insert-popover >> id:eta-editor", "Focus on #7 first");
+    await app.type("id:insert-popover >> id:editor", "Focus on #7 first");
     await app.press("id:insert-popover >> label:Insert");
     await app.waitFor(`${messages} >> text:Focus on #7 first`);
     expect(app.shows('text:{"into":"r1","mode":"steer"}')).toBe(true);
@@ -202,7 +202,7 @@ test("the desktop panel remembers both positions and never marks its button with
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture/pending",
+    urlScheme: "yuki://fixture/pending",
   };
   const app = await open(fixture, options);
   expect(app.shows("label:Resize panel")).toBe(true);
@@ -219,11 +219,11 @@ test("the desktop panel remembers both positions and never marks its button with
   await again.press("label:Show panel");
   expect(again.shows("id:group-status")).toBe(true);
   const expanded = again.storage();
-  expect(expanded["eta.panel.open"]).toBe("true");
+  expect(expanded["yuki.panel.open"]).toBe("true");
   again.dispose();
   const last = await open(fixture, {
     ...options,
-    urlScheme: "eta://fixture/short",
+    urlScheme: "yuki://fixture/short",
     storage: expanded,
   });
   expect(last.shows("label:Resize panel")).toBe(true);
@@ -235,7 +235,7 @@ test("the tablet panel button still marks pending work, since its panel is in a 
     width: 834,
     height: 1112,
     locale: "en-US",
-    urlScheme: "eta://fixture/pending",
+    urlScheme: "yuki://fixture/pending",
   });
   expect(app.shows("label:Panel")).toBe(true);
   expect(app.shows("id:panel-attention")).toBe(true);
@@ -250,12 +250,12 @@ for (const [width, button] of [
       width,
       height: 900,
       locale: "en-US",
-      storage: { "eta.panel.open": "false" },
+      storage: { "yuki.panel.open": "false" },
     });
     await app.press(`label:${button}`);
     expect(app.shows(width === 834 ? "id:group-status" : "label:Close")).toBe(
       true,
     );
     expect(app.shows("label:Resize panel")).toBe(false);
-    expect(app.storage()["eta.panel.open"]).toBe("false");
+    expect(app.storage()["yuki.panel.open"]).toBe("false");
   });

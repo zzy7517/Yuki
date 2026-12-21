@@ -1,4 +1,4 @@
-import type { ConversationSummary, MessageView } from "@eta/client-contracts";
+import type { ConversationSummary, MessageView } from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { createChatCache } from "../../src/services/chat-cache";
 
@@ -43,7 +43,7 @@ function message(id: string): MessageView {
 
 function Fixture() {
   const result = signal("Loading");
-  const scenario = UrlScheme.url()?.replace("eta://cache/", "");
+  const scenario = UrlScheme.url()?.replace("yuki://cache/", "");
   const token = scenario?.startsWith("paired")
     ? "device-one"
     : scenario === "other"

@@ -1,4 +1,4 @@
-import type { SkillPlacementView } from "@eta/client-contracts";
+import type { SkillPlacementView } from "@yuki/client-contracts";
 import type { JSX, ViewStyle } from "nsh";
 import { View } from "nsh";
 import { Button, colors, Label, row } from "../../../components";

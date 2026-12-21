@@ -15,7 +15,7 @@ async function settings(address = "") {
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: `eta://fixture/leader-settings${address}`,
+    urlScheme: `yuki://fixture/leader-settings${address}`,
   });
   await app.waitFor("id:runtime-picker");
   return app;

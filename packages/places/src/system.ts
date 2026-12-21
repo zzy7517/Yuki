@@ -2,7 +2,7 @@
  * What places needs of the machine: its filesystem and its programs. The real ones by default;
  * a test hands in a filesystem with Windows paths, or a `git` that says what it is told to.
  */
-import type { PlaceFailure } from "@eta/client-contracts";
+import type { PlaceFailure } from "@yuki/client-contracts";
 import type { Dirent } from "node:fs";
 import * as nodeFsModule from "node:fs";
 import { mkdir, readdir, rmdir, stat } from "node:fs/promises";

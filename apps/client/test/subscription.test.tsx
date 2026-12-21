@@ -5,7 +5,7 @@ function workspace(width: number, offline = false) {
     locale: "en-US",
     width,
     height: 820,
-    urlScheme: `eta://fixture/leader/quota${offline ? "-offline" : ""}/?conversation=main-site`,
+    urlScheme: `yuki://fixture/leader/quota${offline ? "-offline" : ""}/?conversation=main-site`,
   });
 }
 test("the bottom strip separates both pools from independent accounts and refreshes", async () => {
@@ -45,7 +45,7 @@ test("switching chats and tasks on one machine keeps the same subscription", asy
     width: 1440,
     height: 820,
     urlScheme:
-      "eta://fixture/quota-log-direct-project-single-leader/?conversation=main-site",
+      "yuki://fixture/quota-log-direct-project-single-leader/?conversation=main-site",
   });
   await app.waitFor("text:42%");
   const sidebar = "id:desktop-sidebar >> label:";
@@ -69,7 +69,7 @@ test("switching chats and tasks on one machine keeps the same subscription", asy
 test("compact readings open actual reset times and keep the composer available", async () => {
   const app = await workspace(390);
   await app.waitFor("text:42%");
-  expect(app.shows("id:eta-editor")).toBe(true);
+  expect(app.shows("id:editor")).toBe(true);
   await app.press("text:42%");
   await app.waitFor("text:Subscription usage");
   expect(app.texts()).toContain("Claude/GPT");
@@ -111,7 +111,7 @@ test("saved Magpie quotas that could not be read are said so under the switch, w
     locale: "en-US",
     width: 1440,
     height: 820,
-    urlScheme: "eta://fixture/leader/quota-unread/?conversation=main-site",
+    urlScheme: "yuki://fixture/leader/quota-unread/?conversation=main-site",
   });
   await app.press("label:Settings");
   await app.waitFor("label:Usage");
@@ -173,7 +173,7 @@ test("empty and failed strips keep polling on the ten-minute clock and preserve 
     locale: "en-US",
     width: 1200,
     height: 820,
-    urlScheme: "eta://fixture/polling",
+    urlScheme: "yuki://fixture/polling",
     clock: {},
   });
   const clock = app.clock;

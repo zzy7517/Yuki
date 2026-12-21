@@ -2,7 +2,7 @@
  * The host's MCP catalog: which agents receive a server, one process for one command, tools past
  * ten given on demand, and a sign-in that never leaves the host.
  */
-import type { CallFrame } from "@eta/client-wire-proto";
+import type { CallFrame } from "@yuki/client-wire-proto";
 import type { McpServer } from "@botiverse/oar";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";

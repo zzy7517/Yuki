@@ -1,4 +1,4 @@
-import type { WorkspaceFileView } from "@eta/client-contracts";
+import type { WorkspaceFileView } from "@yuki/client-contracts";
 import { cleanup, computed, effect, signal, type ViewStyle } from "nsh";
 import {
   Editor,

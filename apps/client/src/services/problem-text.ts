@@ -1,4 +1,4 @@
-import { WireError } from "@eta/client-contracts/wire";
+import { WireError } from "@yuki/client-contracts/wire";
 import { uiText } from "../i18n";
 import { machineRefusal, machineRefusalText } from "./machine-refusal";
 import type { RefusalNames } from "./machine-refusal";
@@ -43,7 +43,7 @@ function offlineProblem(problem: unknown): boolean {
   if (problem instanceof WireError && problem.code === "disconnected")
     return true;
   const text = problemDetail(problem);
-  return /not connected|connection (?:closed|lost|refused|reset)|socket|ECONN|ENOTCONN|EPIPE|network|fetch failed|failed to fetch|connect to an eta host first/i.test(
+  return /not connected|connection (?:closed|lost|refused|reset)|socket|ECONN|ENOTCONN|EPIPE|network|fetch failed|failed to fetch|connect to a yuki host first/i.test(
     text,
   );
 }
@@ -95,7 +95,7 @@ export function problemHasDetail(problem: unknown): boolean {
 /** Keep a failure's raw text where a developer looks for it (the console and dev log). */
 export function logProblem(problem: unknown): void {
   const raw = problemDetail(problem);
-  if (raw) console.warn("[eta]", raw);
+  if (raw) console.warn("[yuki]", raw);
 }
 
 /**

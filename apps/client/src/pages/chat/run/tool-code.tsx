@@ -1,7 +1,7 @@
 import { uiText } from "../../../i18n";
 import { View } from "nsh";
 import { colors, Label, SmoothScroll, textFaces } from "../../../components";
-import { codeText } from "../../../components/eta-editor";
+import { codeText } from "../../../components/editor";
 
 /** Tools whose input, given as a string, is a shell command line. */
 const SHELL_TOOLS =

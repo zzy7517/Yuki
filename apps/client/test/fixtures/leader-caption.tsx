@@ -4,7 +4,7 @@ import type {
   ConversationSummary,
   MachineView,
   ProjectView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Layout } from "../../src/components";
 import { colorScheme, mount, signal, View, windowSize } from "nsh";
 import { Button, palette, Palette, row, sizes } from "../../src/components";

@@ -4,8 +4,8 @@ import type {
   MachineView,
   OccupancyView,
   ProjectView,
-} from "@eta/client-contracts";
-import type { AgentView } from "@eta/client-contracts";
+} from "@yuki/client-contracts";
+import type { AgentView } from "@yuki/client-contracts";
 import type { useHost } from "./host";
 import { agentsOnMachine } from "./agent-machine";
 import { projectsOf } from "./bindings";

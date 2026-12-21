@@ -27,7 +27,7 @@
 import { SessionNotFoundError } from "@botiverse/oar";
 import type { RawEvent, Runtime } from "@botiverse/oar";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
-import type { ProjectResults } from "@eta/client-contracts";
+import type { ProjectResults } from "@yuki/client-contracts";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

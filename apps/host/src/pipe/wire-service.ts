@@ -1,6 +1,4 @@
 /*
- * The wire: what a module needs to exist for the clients. Ported from eta's `WireService`
- * (`packages/eta-server/src/wire-service.ts`, MIT; see `scripts/vendor/`) without cordis: a plain
  * object instead of a service, the same rules.
  *
  * A module registers what its target can be asked to do and what it shows, pushes its state
@@ -15,7 +13,7 @@ import type {
   OpDescriptor,
   ServerFrame,
   StateSnapshot,
-} from "@eta/client-wire-proto";
+} from "@yuki/client-wire-proto";
 import type {
   DispatchOutcome,
   OpContext,
@@ -26,7 +24,7 @@ import type {
 } from "./registry";
 import type { EventRing } from "./ring";
 import type { StateSender } from "./state-sender";
-import { TARGET_MISSING } from "@eta/client-wire-proto";
+import { TARGET_MISSING } from "@yuki/client-wire-proto";
 import {
   BACKGROUND_INTERVAL_MS,
   FOCUSED_INTERVAL_MS,

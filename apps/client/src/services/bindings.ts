@@ -13,7 +13,7 @@ import type {
   ProjectView,
   ProjectWorkspace,
   TaskWorkspace,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 
 /** What a group needs said of it: its one project, or every project it works in. */
 type Bindings = Pick<ConversationSummary, "projectId" | "projectIds">;

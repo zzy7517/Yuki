@@ -21,7 +21,7 @@ import type {
   SubscriptionScope,
   SubscriptionSource,
   SubscriptionUnavailableReason,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 
 /** What a source says about itself: every answer but a failed ask, which is the module's to keep. */
 export type SourceAnswer = Exclude<AccountRead, { kind: "failed" }>;

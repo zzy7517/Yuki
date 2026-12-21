@@ -15,7 +15,7 @@ import type {
   UpgradePhase,
   UpgradeState,
   UpgradeStatusView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import process from "node:process";

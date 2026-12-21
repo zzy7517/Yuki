@@ -1,5 +1,5 @@
-import type { AgentView, MachineView } from "@eta/client-contracts";
-import { mentionLabel } from "@eta/client-contracts/composer-target";
+import type { AgentView, MachineView } from "@yuki/client-contracts";
+import { mentionLabel } from "@yuki/client-contracts/composer-target";
 import type { ViewStyle } from "nsh";
 import type { SelectItem } from "nsh/base";
 import { Select } from "nsh/base";

@@ -8,12 +8,12 @@ import type {
   WorkspaceChangeView,
   WorkspaceFileView,
   WorkspaceStatusView,
-} from "@eta/client-contracts";
-import { executorOf, workspaceImageMime } from "@eta/client-contracts";
+} from "@yuki/client-contracts";
+import { executorOf, workspaceImageMime } from "@yuki/client-contracts";
 import {
   charCount,
   MAX_MESSAGE_CHARS,
-} from "@eta/client-contracts/composer-draft";
+} from "@yuki/client-contracts/composer-draft";
 import { cleanup, computed, effect, signal, type Signal, untracked } from "nsh";
 import { showToast } from "../../components/toast";
 import { uiText } from "../../i18n";

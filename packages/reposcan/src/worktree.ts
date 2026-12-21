@@ -19,13 +19,10 @@
  * `cleanup.ts` now, with what else is read of a worktree and asked of its taking away. A task in
  * `local` mode works in the project's directory itself, and is not here.
  *
- * Ported from eta (`apps/eta/src/tasks/workspace.ts`, 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`, MIT; see `scripts/vendor/eta-LICENSE`). Changed: not one shell script over a machine's transport
- * but git in a child process; the branch is `yuki/task-<number>`, where eta's is
- * `eta/task-<number>`, or the next of the task's names; and what a failure says is a sentence for
- * a task's timeline, where eta's is a line for its shell: the project's path and git's own words
- * are for the log, since a page shows a failure only when it is a sentence (the client's
- * `services/problem-text.ts`). A git that is not there is said to be that; eta's one sentence
- * takes it for a project that is no repository.
+ * Git runs in a child process; the branch is `yuki/task-<number>`, or the next of the task's
+ * names; and what a failure says is a sentence for a task's timeline: the project's path and
+ * git's own words are for the log, since a page shows a failure only when it is a sentence (the
+ * client's `services/problem-text.ts`). A git that is not there is said to be that.
  *
  * The two programs did not say quite the same of a failure, nor read git's answer of whether a
  * directory is in a work tree the same way, and both are one now. Of the build is where a page

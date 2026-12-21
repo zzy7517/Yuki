@@ -17,7 +17,7 @@
  * could not be read (`file_io`, the word of `workspace-file.ts` too), for the page's word for
  * `missing` is that the file was deleted.
  */
-import type { TaskWorkspaceTreeResult } from "@eta/client-contracts";
+import type { TaskWorkspaceTreeResult } from "@yuki/client-contracts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { messageOf } from "../store";

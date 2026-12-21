@@ -1,6 +1,3 @@
-/*
- * Ported from eta (`packages/eta-server/src/ring.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`, under the MIT license. Changed: nothing but this notice and the import paths.
- */
 /**
  * The event ring: the last N events a target sent, so a client that attaches late can still
  * see what just happened.
@@ -19,9 +16,9 @@
  * Nothing here is durable. The ring is the last few hundred things that happened in this
  * process, and a restart legitimately starts with an empty one.
  */
-import type { EventFrame } from "@eta/client-wire-proto";
+import type { EventFrame } from "@yuki/client-wire-proto";
 
-/** How many events a target keeps. 512 is eta-agent's number, and it is a dev panel's. */
+/** How many events a target keeps. 512 is a dev panel's. */
 const DEFAULT_RING_CAPACITY = 512;
 
 export interface EventRing {

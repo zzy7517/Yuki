@@ -9,7 +9,7 @@
  */
 import type { Runtime } from "@botiverse/oar";
 import { createVibeRuntime } from "@botiverse/oar/community";
-import type { AgentView, AgentRuntimeInfo } from "@eta/client-contracts";
+import type { AgentView, AgentRuntimeInfo } from "@yuki/client-contracts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";

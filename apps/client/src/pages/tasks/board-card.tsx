@@ -1,4 +1,4 @@
-import type { BoardTaskStatus, BoardTaskView } from "@eta/client-contracts";
+import type { BoardTaskStatus, BoardTaskView } from "@yuki/client-contracts";
 import type { Layout } from "../../components";
 import type { taskDropZones } from "./drag";
 import { cleanup, createMotion, effect, reduceMotion, View } from "nsh";

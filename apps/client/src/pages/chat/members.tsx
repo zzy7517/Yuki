@@ -3,7 +3,7 @@ import type {
   MachineView,
   MemberView,
   ProjectView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Layout } from "../../components";
 import { signal, View, windowSize } from "nsh";
 import {

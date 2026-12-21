@@ -2,7 +2,7 @@ import type {
   BoardTaskView,
   ConversationSummary,
   ProjectView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { projectsOf } from "../services/bindings";
 import { compareGroupNames, type GroupSortMode } from "./group-sort";
 

@@ -2,10 +2,10 @@ import type {
   AgentResults,
   AgentUsage,
   AgentView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { IconName } from "../../components/icons";
 import type { RuntimeListing } from "./runtimes/listing";
-import { agentThinking, keptLevel } from "@eta/client-contracts";
+import { agentThinking, keptLevel } from "@yuki/client-contracts";
 import { signal, View } from "nsh";
 import {
   ActionItem,

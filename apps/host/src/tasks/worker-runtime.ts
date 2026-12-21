@@ -1,4 +1,4 @@
-import { isAgentRuntime, isThinkingLevel } from "@eta/client-contracts";
+import { isAgentRuntime, isThinkingLevel } from "@yuki/client-contracts";
 import { resolveAssignee } from "./assignee";
 import { type Agents, scopedModel } from "../agents";
 import type { Projects } from "../projects";

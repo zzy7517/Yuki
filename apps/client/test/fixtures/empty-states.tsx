@@ -1,4 +1,4 @@
-import type { BoardTaskView } from "@eta/client-contracts";
+import type { BoardTaskView } from "@yuki/client-contracts";
 import { mount, signal, View } from "nsh";
 import { Button } from "../../src/components";
 import { Tasks } from "../../src/pages/tasks/tasks";

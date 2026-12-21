@@ -1,6 +1,6 @@
-import type { DocNode } from "@eta/client-contracts/composer-doc";
-import { DOC_NODES } from "@eta/client-contracts/composer-doc";
-import { mentionLabel } from "@eta/client-contracts/composer-target";
+import type { DocNode } from "@yuki/client-contracts/composer-doc";
+import { DOC_NODES } from "@yuki/client-contracts/composer-doc";
+import { mentionLabel } from "@yuki/client-contracts/composer-target";
 
 /*
  * Who a draft addresses, read from its document rather than from the Markdown it is written as

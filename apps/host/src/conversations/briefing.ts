@@ -1,11 +1,10 @@
 /*
  * What a woken agent is told.
  *
- * Ported from eta (`apps/eta/src/conversations/briefing.ts`, 0xfe-project/eta, MIT; see
- * `scripts/vendor/`). Changed: the files a row carries — eta said how many a row had, and here
- * `filesOf` says of each one where it is, or that it could not be handed over (`Attachments.tell`)
- * — and that a row saying the context was cleared is the boundary of the agents it cleared only
- * (`clearsContext`): in a project's chat the same row is in every agent's timeline.
+ * The files a row carries: `filesOf` says of each one where it is, or that it could not be
+ * handed over (`Attachments.tell`). A row saying the context was cleared is the boundary of the
+ * agents it cleared only (`clearsContext`): in a project's chat the same row is in every agent's
+ * timeline.
  *
  * An agent sees the conversation through its own session, and its session only heard what was
  * said *to* it. Everything else, the user's other messages and what the other agents answered,
@@ -17,7 +16,7 @@
  * agent once took a question the user had put to another agent, who was answering it right then,
  * for one put to itself.
  */
-import type { AttachmentView, MessageView } from "@eta/client-contracts";
+import type { AttachmentView, MessageView } from "@yuki/client-contracts";
 import { clearsContext } from "./scope";
 import { IN_FLIGHT } from "./store";
 

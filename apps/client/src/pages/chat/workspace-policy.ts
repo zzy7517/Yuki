@@ -8,8 +8,8 @@
 import type {
   BoardTaskDetail,
   WorkspaceStatusView,
-} from "@eta/client-contracts";
-import { WireError } from "@eta/client-contracts/wire";
+} from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
 import { uiText } from "../../i18n";
 import { problemText } from "../../services/problem-text";
 

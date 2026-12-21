@@ -3,8 +3,8 @@ import type {
   WorkspaceChangeView,
   WorkspaceDiffHunk,
   WorkspaceStatusView,
-} from "@eta/client-contracts";
-import { WireError } from "@eta/client-contracts/wire";
+} from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
 import { expect, test } from "nsh/test";
 import { hunkHeading, rowsOfHunk } from "../src/pages/chat/workspace-diff";
 import {

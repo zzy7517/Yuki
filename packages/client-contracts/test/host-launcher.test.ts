@@ -13,50 +13,50 @@ describe("desktop host launcher", () => {
     expect(
       desktopHostLauncherURL(
         "macos",
-        "file:///Applications/Eta.app/Contents/Resources/nsh/bundle.nshc",
+        "file:///Applications/Yuki.app/Contents/Resources/nsh/bundle.nshc",
       ).pathname,
-    ).toBe("/Applications/Eta.app/Contents/Resources/nsh/eta-bootstrap");
+    ).toBe("/Applications/Yuki.app/Contents/Resources/nsh/yuki-bootstrap");
     expect(
-      desktopHostLauncherURL("linux", "file:///opt/Eta/nsh/bundle.nshc")
+      desktopHostLauncherURL("linux", "file:///opt/Yuki/nsh/bundle.nshc")
         .pathname,
-    ).toBe("/opt/Eta/nsh/eta-bootstrap");
+    ).toBe("/opt/Yuki/nsh/yuki-bootstrap");
     expect(
-      desktopHostLauncherURL("windows", "file:///E:/Apps/Eta/nsh/bundle.nshc")
+      desktopHostLauncherURL("windows", "file:///E:/Apps/Yuki/nsh/bundle.nshc")
         .pathname,
-    ).toBe("/E:/Apps/Eta/eta-bootstrap.exe");
+    ).toBe("/E:/Apps/Yuki/yuki-bootstrap.exe");
   });
 
   it("turns Windows file URLs into executable paths", () => {
     expect(
       desktopHostLauncherPath(
         "windows",
-        "file:///C:/Program%20Files/Eta/nsh/bundle.nshc",
+        "file:///C:/Program%20Files/Yuki/nsh/bundle.nshc",
       ),
-    ).toBe("C:\\Program Files\\Eta\\eta-bootstrap.exe");
+    ).toBe("C:\\Program Files\\Yuki\\yuki-bootstrap.exe");
   });
 
   it("decodes non-ASCII install directories on every desktop", () => {
     expect(
       desktopHostLauncherPath(
         "macos",
-        "file:///Users/me/%E5%BA%94%E7%94%A8/Eta.app/Contents/Resources/nsh/bundle.nshc",
+        "file:///Users/me/%E5%BA%94%E7%94%A8/Yuki.app/Contents/Resources/nsh/bundle.nshc",
       ),
-    ).toBe("/Users/me/应用/Eta.app/Contents/Resources/nsh/eta-bootstrap");
+    ).toBe("/Users/me/应用/Yuki.app/Contents/Resources/nsh/yuki-bootstrap");
     expect(
       desktopHostLauncherPath(
         "windows",
-        "file:///C:/Users/%E5%BA%94%E7%94%A8/Eta/nsh/bundle.nshc",
+        "file:///C:/Users/%E5%BA%94%E7%94%A8/Yuki/nsh/bundle.nshc",
       ),
-    ).toBe("C:\\Users\\应用\\Eta\\eta-bootstrap.exe");
+    ).toBe("C:\\Users\\应用\\Yuki\\yuki-bootstrap.exe");
   });
 
   it("keeps UNC shares on Windows", () => {
     expect(
       fileURLToPath(
-        new URL("file://server/share/Eta/nsh/bundle.nshc"),
+        new URL("file://server/share/Yuki/nsh/bundle.nshc"),
         "windows",
       ),
-    ).toBe("\\\\server\\share\\Eta\\nsh\\bundle.nshc");
+    ).toBe("\\\\server\\share\\Yuki\\nsh\\bundle.nshc");
   });
 
   it("does not claim a launcher in a page or development source URL", () => {
@@ -72,7 +72,7 @@ describe("desktop host launcher", () => {
     expect(
       desktopHostLauncherCommand(
         "windows",
-        "C:\\Apps\\R&D (test)\\eta-bootstrap.exe",
+        "C:\\Apps\\R&D (test)\\yuki-bootstrap.exe",
         "1.2.3",
       ),
     ).toEqual({
@@ -81,20 +81,20 @@ describe("desktop host launcher", () => {
         "/d",
         "/c",
         "call",
-        "C:\\Apps\\R&D (test)\\eta-bootstrap.exe",
+        "C:\\Apps\\R&D (test)\\yuki-bootstrap.exe",
         "1.2.3",
       ],
     });
     expect(
       desktopHostLauncherCommand(
         "macos",
-        "/Applications/Eta.app/Contents/Resources/nsh/eta-bootstrap",
+        "/Applications/Yuki.app/Contents/Resources/nsh/yuki-bootstrap",
         "1.2.3",
       ),
     ).toEqual({
       command: "env",
       args: [
-        "/Applications/Eta.app/Contents/Resources/nsh/eta-bootstrap",
+        "/Applications/Yuki.app/Contents/Resources/nsh/yuki-bootstrap",
         "1.2.3",
       ],
     });
@@ -118,11 +118,13 @@ describe("desktop host launcher", () => {
         "utf8",
       ),
     ) as {
-      capabilities: { process: { execute: string[] } };
+      schemes: string[];
+      capabilities: { process: { execute: string[]; env: string[] } };
     };
     const granted = manifest.capabilities.process.execute;
-    expect([...granted].sort()).toEqual(
-      ["cmd.exe", "env", "eta-host", "eta-host.exe"].sort(),
-    );
+    expect([...granted].sort()).toEqual(["cmd.exe", "env"].sort());
+    expect(manifest.schemes).toEqual(["yuki"]);
+    expect(manifest.capabilities.process.env).toContain("YUKI_HOST_ORIGIN");
+    expect(manifest.capabilities.process.env).not.toContain("ETA_HOST_ORIGIN");
   });
 });

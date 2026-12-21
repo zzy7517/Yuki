@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { Event, TokenTotals, UsageReport } from "@botiverse/oar";
-import type { AssistantMessage } from "@eta/client-contracts";
+import type { AssistantMessage } from "@yuki/client-contracts";
 import { offered } from "@yuki/runtimes";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { createWire } from "../src/pipe/wire-service";

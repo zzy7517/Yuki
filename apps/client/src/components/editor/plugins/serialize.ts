@@ -1,10 +1,10 @@
-import type { AttachmentView } from "@eta/client-contracts";
-import type { SerializedDraft } from "@eta/client-contracts/composer-doc";
-import type { EtaEditorHandle } from "../editor";
+import type { AttachmentView } from "@yuki/client-contracts";
+import type { SerializedDraft } from "@yuki/client-contracts/composer-doc";
+import type { EditorHandle } from "../editor";
 import type { TextPlugin } from "../plugin";
 import type { Uploads } from "./attachment";
-import { serializeDoc } from "@eta/client-contracts/composer-doc";
-import { docToMarkdown } from "@eta/client-contracts/composer-markdown";
+import { serializeDoc } from "@yuki/client-contracts/composer-doc";
+import { docToMarkdown } from "@yuki/client-contracts/composer-markdown";
 import { signal } from "nsh";
 import { docToStoredMarkdown } from "../markdown";
 
@@ -33,10 +33,10 @@ export function serialize(uploads?: Uploads): TextPlugin & {
   /** The text as written now, unchecked: what the recipients' mentions are read from. */
   text: () => string;
 } {
-  let editor: EtaEditorHandle | undefined;
+  let editor: EditorHandle | undefined;
   const state = signal({ blank: true, uploading: 0, failed: 0, files: 0 });
   /** What goes, cheaply: Markdown as written, unchecked (the words and files, not their escaping). */
-  const quick = (handle: EtaEditorHandle) =>
+  const quick = (handle: EditorHandle) =>
     handle.rich ? docToMarkdown(handle.doc()) : serializeDoc(handle.doc());
   function measure() {
     if (!editor) return;

@@ -1,7 +1,8 @@
 import { signal, Storage } from "nsh";
+import { readStored } from "../../services/stored";
 
 /** The agent last used to open a chat, on this device. */
-const key = "eta.last-chat-agent.v1";
+const key = "yuki.last-chat-agent.v1";
 
 const remembered = signal<string | undefined>(undefined);
 let loaded = false;
@@ -10,7 +11,7 @@ let chosen = false;
 function load() {
   if (loaded) return;
   loaded = true;
-  void Storage.getItem(key)
+  void readStored(key)
     .then((raw) => {
       if (chosen || !raw) return;
       remembered.set(raw);

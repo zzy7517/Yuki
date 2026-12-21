@@ -3,7 +3,7 @@ import type {
   ConversationSummary,
   InboxItemView,
   MessageView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Layout } from "../../src/components";
 import { colorScheme, mount, signal, Storage, windowSize } from "nsh";
 import { storedPalette } from "../../src/app/appearance-preferences";
@@ -17,7 +17,7 @@ import { inboxSectionFolded } from "../../src/services/inbox/view";
 import { answerInbox } from "./inbox-actions";
 
 // The whole workspace on a host whose inbox holds two tasks, "Row A" and "Row B", at the layout
-// the window's width picks. Storage `eta.appearance.palette` picks the skin (default `default`).
+// the window's width picks. Storage `yuki.appearance.palette` picks the skin (default `default`).
 // Inbox actions update the rows in place, as the host would. With a stored transcript the
 // fixture instead models a group chat with a current task, an inaccessible one and an archived one.
 
@@ -92,7 +92,7 @@ const group: ConversationSummary = {
 };
 
 void Promise.all([
-  Storage.getItem("eta.appearance.palette"),
+  Storage.getItem("yuki.appearance.palette"),
   Storage.getItem("unread"),
   Storage.getItem("messages"),
   Storage.getItem("execution"),
@@ -104,7 +104,7 @@ void Promise.all([
     if (!slow) return;
     const read = Storage.getItem.bind(Storage);
     Storage.getItem = (key) =>
-      key.startsWith("eta.composer.") && key.includes("chat-task-")
+      key.startsWith("yuki.composer.") && key.includes("chat-task-")
         ? new Promise(() => {})
         : read(key);
   }),

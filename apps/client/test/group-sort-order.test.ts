@@ -1,4 +1,4 @@
-import type { ConversationSummary } from "@eta/client-contracts";
+import type { ConversationSummary } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import {
   arrangeAfterDrop,

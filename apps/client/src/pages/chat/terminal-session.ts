@@ -1,4 +1,4 @@
-import type { WorkspaceTerminalData } from "@eta/client-contracts";
+import type { WorkspaceTerminalData } from "@yuki/client-contracts";
 
 export type TerminalEnded =
   | { reason: "exit"; code: number | null }

@@ -21,8 +21,8 @@ type LlmConnectionState =
   | "degraded";
 
 /**
- * Every code the gateway reports a failure or a reason with: a closed set, ported from eta's
- * LLM gateway problem vocabulary and owned here for `@eta/client-contracts`.
+ * Every code the gateway reports a failure or a reason with: a closed set owned here for
+ * `@yuki/client-contracts`.
  */
 export const LLM_CODES = [
   "login_expired",

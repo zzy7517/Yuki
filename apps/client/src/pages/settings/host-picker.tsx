@@ -1,4 +1,4 @@
-import type { MachineView } from "@eta/client-contracts";
+import type { MachineView } from "@yuki/client-contracts";
 import { computed, signal, View } from "nsh";
 import {
   ActionItem,

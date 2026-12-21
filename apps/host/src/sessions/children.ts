@@ -7,7 +7,7 @@ import {
   type SubagentReport,
 } from "@botiverse/oar/agents";
 import type { Runtime } from "@botiverse/oar";
-import type { ChildView } from "@eta/client-contracts";
+import type { ChildView } from "@yuki/client-contracts";
 import { Refusal } from "../wire";
 
 interface Child {

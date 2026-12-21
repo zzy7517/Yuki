@@ -1,4 +1,4 @@
-import type { ProjectView, SshHostView } from "@eta/client-contracts";
+import type { ProjectView, SshHostView } from "@yuki/client-contracts";
 import { mount, signal, Text, View, windowSize } from "nsh";
 import { Projects } from "../../src/pages/projects/projects";
 import { createHost, Host } from "../../src/services/host";

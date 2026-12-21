@@ -36,9 +36,7 @@ export function DownloadStatus(props: { layout: Layout }) {
       />
       <View style={{ padding: space[16], gap: space[12] }}>
         <Label tone="mutedInk">
-          {stats()?.version
-            ? `eta-host ${stats()!.version}`
-            : uiText("findingARelease")}
+          {stats()?.version ? `${stats()!.version}` : uiText("findingARelease")}
         </Label>
         <DownloadProgressBar value={percent()} monochrome />
         <If when={stats()?.total}>

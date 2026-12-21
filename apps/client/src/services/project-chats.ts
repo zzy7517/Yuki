@@ -2,8 +2,8 @@ import type {
   ConversationSummary,
   MachineView,
   ProjectView,
-} from "@eta/client-contracts";
-import { mentionLabel } from "@eta/client-contracts/composer-target";
+} from "@yuki/client-contracts";
+import { mentionLabel } from "@yuki/client-contracts/composer-target";
 import { uiText } from "../i18n";
 import { addressableAgents } from "./conversation-kind";
 import type { useHost } from "./host";

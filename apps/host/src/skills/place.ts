@@ -24,7 +24,7 @@ import type {
   SkillConflict,
   SkillPlacementView,
   SkillRuntimeRoot,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { lstatSync, readFileSync, readlinkSync } from "node:fs";
 import { mkdir, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { copyFolder } from "./files";

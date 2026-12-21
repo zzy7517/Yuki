@@ -3,7 +3,7 @@ import {
   fitsWorkspaceImage,
   WORKSPACE_IMAGE_BYTES,
   type WorkspaceImage,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 
 type Size = Pick<WorkspaceImage, "width" | "height">;
 

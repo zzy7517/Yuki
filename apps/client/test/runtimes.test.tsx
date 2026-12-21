@@ -18,7 +18,7 @@ for (const [width, height] of sizes) {
       width,
       height,
       locale: "en-US",
-      urlScheme: "eta://fixture/new",
+      urlScheme: "yuki://fixture/new",
     });
     await app.press("label:Runtime");
     const texts = app.texts();
@@ -43,7 +43,7 @@ test("the field keeps the other runtimes' own words out of it", async () => {
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture/new",
+    urlScheme: "yuki://fixture/new",
   });
   const words = app.texts().join("\n");
   // A runtime that answers says nothing under the field, and no other runtime speaks for it.
@@ -57,7 +57,7 @@ test("an agent left on a runtime this machine lacks says so in one line", async 
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture/pi",
+    urlScheme: "yuki://fixture/pi",
   });
   const words = app.texts().join("\n");
   expect(words).toContain("Pi isn't installed on this machine");
@@ -71,7 +71,7 @@ test("Retry asks the machine again with fresh: true", async () => {
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture/editor",
+    urlScheme: "yuki://fixture/editor",
   });
   const calls = () => app.texts()[0]!.split("\n");
   expect(calls()).toContain(
@@ -97,7 +97,7 @@ test("an agent on a runtime that is signed out says how to sign it in", async ()
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture/editor",
+    urlScheme: "yuki://fixture/editor",
   });
   expect(app.texts()).toContain(
     "Codex isn't signed in: run codex login in a terminal on its machine, then retry.",
@@ -195,7 +195,7 @@ test("a runtime that cannot run here is offered after the ones that can", async 
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture/new",
+    urlScheme: "yuki://fixture/new",
   });
   await app.press("label:Runtime");
   const texts = app.texts();
@@ -247,7 +247,7 @@ test("an agent's own runtime stays in the field and in the menu when it cannot r
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture/pi",
+    urlScheme: "yuki://fixture/pi",
   });
   // The field still names the runtime the agent is on, and says why it cannot run here.
   const texts = app.texts();
@@ -324,7 +324,7 @@ test("Antigravity uses agy acp --login and its bundled mark", async () => {
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture/antigravity",
+    urlScheme: "yuki://fixture/antigravity",
   });
   expect(editor.texts()).toContain(
     "Antigravity isn't signed in: run agy acp --login in a terminal on its machine, then retry.",

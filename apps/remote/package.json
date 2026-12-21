@@ -19,8 +19,8 @@
   },
   "dependencies": {
     "@botiverse/oar": "0.155.0",
-    "@eta/client-contracts": "*",
-    "@eta/places": "*",
+    "@yuki/client-contracts": "*",
+    "@yuki/places": "*",
     "@yuki/reposcan": "*",
     "@yuki/runtimes": "*"
   },

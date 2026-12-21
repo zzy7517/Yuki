@@ -1,4 +1,4 @@
-import type { WorkspaceSections } from "@eta/client-contracts";
+import type { WorkspaceSections } from "@yuki/client-contracts";
 import { signal, View } from "nsh";
 import { Button, Label, Modal, row, SmoothScroll } from "../../components";
 import { control, space } from "../../components/tokens";

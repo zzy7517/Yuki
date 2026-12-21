@@ -22,7 +22,7 @@ const previewMaxWidth = 420;
 
 /**
  * An inline block in the editor's text: a folded paste, a file, a picture. One line high, so it
- * sits in a line of text (Paper "Eta · Text", Components › Inline chips): its icon or thumbnail,
+ * sits in a line of text: its icon or thumbnail,
  * its name, then fainter detail. A press on its body does the block's own thing (unfold, retry,
  * open), the × takes it out (Backspace does too, and undo brings it back). The × shows while the
  * pointer is over the block where there is a pointer, and always on a touch screen.

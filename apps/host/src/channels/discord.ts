@@ -6,10 +6,9 @@
  * a token the platform refused. A reply is Discord's own markdown, hung on the message it
  * answers, and a file goes with it when there is one.
  *
- * The shape of the session follows eta's channel adapter (0xfe-project/eta, MIT): a push
  * platform queues, and `poll` waits on the queue.
  */
-import { MAX_ATTACHMENT_BYTES } from "@eta/client-contracts";
+import { MAX_ATTACHMENT_BYTES } from "@yuki/client-contracts";
 import type { ChannelMark } from "./mark";
 import type { Outbound, OutboundFile } from "./outbound";
 import type { InboundFile } from "./parse";

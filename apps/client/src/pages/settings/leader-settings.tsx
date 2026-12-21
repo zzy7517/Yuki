@@ -1,4 +1,4 @@
-import type { GlobalLeaderView } from "@eta/client-contracts";
+import type { GlobalLeaderView } from "@yuki/client-contracts";
 import { signal, View } from "nsh";
 import { Button, Field, grow, Label, SmoothScroll } from "../../components";
 import { space } from "../../components/tokens";

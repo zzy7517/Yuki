@@ -9,8 +9,8 @@ import type {
   SkillPlacementState,
   SkillPlacementView,
   SkillView,
-} from "@eta/client-contracts";
-import { WireError } from "@eta/client-contracts/wire";
+} from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
 import { mount, signal, Storage, Text, UrlScheme, View, windowSize } from "nsh";
 import { NotificationHost } from "../../src/components/notifications";
 import { Projects } from "../../src/pages/projects/projects";

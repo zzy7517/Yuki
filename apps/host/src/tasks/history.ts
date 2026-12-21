@@ -1,4 +1,4 @@
-import type { AgentMessage, MessageView } from "@eta/client-contracts";
+import type { AgentMessage, MessageView } from "@yuki/client-contracts";
 import { replyOf } from "../conversations/reply";
 import { newId, type Store } from "../store";
 import { executorOf, type TaskRecord, type TaskStore } from "./store";

@@ -2,7 +2,7 @@ import type {
   LayerAction,
   LayerStatus,
   LayerGuide,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";

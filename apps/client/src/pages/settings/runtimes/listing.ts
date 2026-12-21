@@ -3,7 +3,7 @@ import type {
   AgentRuntimeAccount,
   AgentRuntimeInfo,
   MachineView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { effect, signal } from "nsh";
 import { follow, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";

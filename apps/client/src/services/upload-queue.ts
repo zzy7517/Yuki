@@ -1,8 +1,8 @@
-import type { AttachmentView } from "@eta/client-contracts";
-import type { UploadState } from "@eta/client-contracts/composer-doc";
-import type { Uploads } from "../components/eta-editor";
+import type { AttachmentView } from "@yuki/client-contracts";
+import type { UploadState } from "@yuki/client-contracts/composer-doc";
+import type { Uploads } from "../components/editor";
 import type { useHost } from "./host";
-import { ATTACH_CHUNK_BYTES } from "@eta/client-contracts";
+import { ATTACH_CHUNK_BYTES } from "@yuki/client-contracts";
 import { signal } from "nsh";
 import { uiText } from "../i18n";
 import { forgetPicture, rememberPicture } from "./pictures";

@@ -19,7 +19,7 @@ import type {
   McpFoundView,
   McpServerView,
   McpTransport,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { AgentRecord } from "../agents";
 import type { Wire } from "../pipe/wire-service";
 import type { Store } from "../store";

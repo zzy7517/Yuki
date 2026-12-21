@@ -11,7 +11,7 @@ import {
   type SessionOptions,
 } from "@botiverse/oar";
 import { scriptedRuntime } from "@botiverse/oar/testing";
-import type { AgentResults, ConversationSummary } from "@eta/client-contracts";
+import type { AgentResults, ConversationSummary } from "@yuki/client-contracts";
 import { describe, expect, it } from "vitest";
 import { registryOf, World, type Turn } from "./world";
 

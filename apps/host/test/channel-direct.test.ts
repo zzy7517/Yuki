@@ -4,7 +4,7 @@ import {
   type ChannelView,
   type ChannelResults,
   type AgentView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { connect } from "./client";
 import {
   gated,

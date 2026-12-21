@@ -3,7 +3,7 @@ import type {
   ConversationSummary,
   GenerationRate,
   MemberStatus,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { memberSnapshot } from "../../../../test/fixtures/member-context";
 import { mount, Text, View } from "nsh";
 import { Conversation } from "../../src/pages/chat/conversation";

@@ -1,4 +1,4 @@
-import type { MemberView } from "@eta/client-contracts";
+import type { MemberView } from "@yuki/client-contracts";
 import { signal, View } from "nsh";
 import {
   ActionItem,

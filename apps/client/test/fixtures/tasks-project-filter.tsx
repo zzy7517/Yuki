@@ -1,4 +1,4 @@
-import type { BoardTaskView, ProjectView } from "@eta/client-contracts";
+import type { BoardTaskView, ProjectView } from "@yuki/client-contracts";
 import { mount, Text, View, windowSize } from "nsh";
 import { Tasks } from "../../src/pages/tasks/tasks";
 import { createHost, Host } from "../../src/services/host";

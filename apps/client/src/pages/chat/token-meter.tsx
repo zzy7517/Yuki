@@ -1,10 +1,10 @@
 import type {
   ConversationMemberUsage,
   ConversationUsage,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { View } from "nsh";
 import { colors, Icon, Label, row } from "../../components";
-import type { EtaEditorHandle } from "../../components/eta-editor/editor";
+import type { EditorHandle } from "../../components/editor/editor";
 import { canHover, touchSlop } from "../../components/menu";
 import { control, icon, radius, space, weight } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
@@ -55,7 +55,7 @@ function contextMetricTone(fraction: number): "muted" | "warning" | "red" {
 
 export function TokenMeter(props: {
   details: SessionDetails;
-  editor?: EtaEditorHandle;
+  editor?: EditorHandle;
   active: boolean;
   narrow: boolean;
   onToggle: () => void;

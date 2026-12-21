@@ -12,7 +12,7 @@ import type {
   PlaceListing,
   SshCredentialPrompt,
   SshHostResults,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { type ChildProcess, spawn } from "node:child_process";
 import {
   existsSync,
@@ -1045,7 +1045,9 @@ describe("keeping the connection", () => {
       // tsx's hooks, in a process of our own (`./tsx`): the pid is the host's.
       child = tsxChild(join(import.meta.dirname, "child-host.ts"), [facts]);
       childToEnd = child;
-      // It says on its output when the lab is connected.
+      // It says on its output when the lab is connected. Node may write a warning first
+      // when FORCE_COLOR and NO_COLOR are both set, so the line is looked for rather than
+      // the start of the combined output.
       let said = "";
       child.stdout!.on(
         "data",
@@ -1056,7 +1058,7 @@ describe("keeping the connection", () => {
         (chunk: Buffer) => (said += chunk.toString("utf8")),
       );
       await until(
-        () => said.startsWith("connected"),
+        () => said.split("\n").some((line) => line.startsWith("connected")),
         `the child host to connect (${said.slice(0, 300)})`,
         150_000,
       );

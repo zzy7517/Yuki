@@ -1,4 +1,4 @@
-import type { BoardTaskView } from "@eta/client-contracts";
+import type { BoardTaskView } from "@yuki/client-contracts";
 import { expect, open, test } from "nsh/test";
 import { light } from "../src/components/theme";
 import {

@@ -1,4 +1,3 @@
-// Task instructions and attachments, adapted from eta (MIT, see `scripts/vendor/`).
 import type { InputImage } from "@botiverse/oar";
 import type { AgentSnapshot } from "../agents";
 import { AgentFiles } from "../agent-files";

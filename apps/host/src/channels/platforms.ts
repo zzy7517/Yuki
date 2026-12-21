@@ -7,7 +7,7 @@
  * off with it: the read loop's own, or (for what else is asked of a channel that is on) one that
  * ends when the channel is stopped.
  */
-import type { ChannelPlatform } from "@eta/client-contracts";
+import type { ChannelPlatform } from "@yuki/client-contracts";
 import { PLATFORM } from "./capability";
 import { openDingtalk, pullDingtalk, sendDingtalk } from "./dingtalk";
 import { openDiscord, pullDiscord, sendDiscord, typeDiscord } from "./discord";

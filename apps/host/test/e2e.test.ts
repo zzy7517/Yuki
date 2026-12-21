@@ -11,7 +11,7 @@ import type {
   ProjectResults,
   SessionHistoryResult,
   TimelineSection,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -64,7 +64,7 @@ describe("a group of several directories", () => {
         projectId: web.id,
         projectIds: [web.id],
         directoryIds: [web.primaryDirectoryId, directory.id],
-        name: web.name,
+        name: ada.name,
         stewardId: ada.id,
       });
       const expected = [web.primaryDirectoryId, directory.id];
@@ -463,10 +463,10 @@ describe("a conversation", () => {
   it("runs a reply on the runtime, and keeps what it thought, did and said", async () => {
     const world = await World.start({ runtimes: registryOf(CLAUDE) });
     try {
-      const { agent, project, conversation } = await world.chat();
-      // A chat nobody named takes its project's name; its one member is its steward.
+      const { agent, conversation } = await world.chat();
+      // An unnamed direct chat starts with its agent's name.
       expect(conversation).toMatchObject({
-        name: project.project.name,
+        name: agent.name,
         kind: "group",
         stewardId: agent.id,
         archived: false,

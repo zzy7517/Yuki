@@ -1,4 +1,4 @@
-// The client half of the pipe protocol (@eta/client-wire-proto), shared by the web page, the TUI
+// The client half of the pipe protocol (@yuki/client-wire-proto), shared by the web page, the TUI
 // and the phone app. Each of them only says how a socket is opened and where the state is kept
 // (zustand for the page and the TUI, signals on the phone); the rules are here, once.
 //
@@ -27,10 +27,10 @@ import type {
   ErrorProblem,
   StatePatch,
   StateSnapshot,
-} from "@eta/client-wire-proto";
+} from "@yuki/client-wire-proto";
 import type { HelloFrame, ServerFrame } from "./index";
 import type { MountedPlugin } from "./types";
-import { SERVER_FRAME_TYPES, TARGET_MISSING } from "@eta/client-wire-proto";
+import { SERVER_FRAME_TYPES, TARGET_MISSING } from "@yuki/client-wire-proto";
 
 /** What the client holds for one target. */
 interface TargetState {

@@ -1,4 +1,4 @@
-import type { McpHealth, McpServerView, McpWhy } from "@eta/client-contracts";
+import type { McpHealth, McpServerView, McpWhy } from "@yuki/client-contracts";
 import { uiText } from "../../../i18n";
 
 /**

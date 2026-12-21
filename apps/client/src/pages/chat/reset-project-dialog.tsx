@@ -1,5 +1,5 @@
 import type { RefusalNames } from "../../services/machine-refusal";
-import { WireError } from "@eta/client-contracts/wire";
+import { WireError } from "@yuki/client-contracts/wire";
 import { View } from "nsh";
 import { Button, Label, Modal, row, SmoothScroll } from "../../components";
 import { control, space } from "../../components/tokens";

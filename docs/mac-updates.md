@@ -2,6 +2,8 @@
 
 使用步骤见 [README 的更新说明](../README.md#更新)。此页供制作、验证和托管发行包的人使用。仓库不提供默认更新站点或签名身份。首次启用需要给 Mac 安装一次带更新源的发行包，并让所连主机具备[双端更新能力](subsystems/client-capabilities.md#mac-双端更新)。
 
+正式包在 `Yuki.app/Contents/Resources` 里带着 Node 24.22.3 和一份可运行的 Yuki 主机。客户端启动 `nsh/yuki-bootstrap`，由它复用或拉起本机 `127.0.0.1:8788` 上的主机。打包步骤在 `scripts/mac-desktop-host.mjs`，由 `scripts/mac-release.mjs` 在签名前写入应用包。
+
 ## 用 GitHub Actions 制作发行包
 
 完成首次配置后，向**源码仓库**推送一个新的正式版本标签，[工作流](../.github/workflows/mac-release.yml)就会在 GitHub 的 macOS 构建机上打包、签名、公证，自动发布到独立的下载仓库。用户无需安装 Xcode。

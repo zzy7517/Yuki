@@ -1,5 +1,5 @@
 import { vi } from "vitest";
-import type { CHANNEL_PLATFORMS } from "@eta/client-contracts";
+import type { CHANNEL_PLATFORMS } from "@yuki/client-contracts";
 import { platforms } from "../src/channels/platforms";
 import { pushSession } from "../src/channels/socket";
 import type { Inbound } from "../src/channels/parse";

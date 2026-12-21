@@ -4,7 +4,7 @@ import type {
   InventoryItem,
   RuntimeList,
   SlashList,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { slashCatalog } from "./slash";
 
 /** Whitelist metadata even for a user-supplied adapter. */

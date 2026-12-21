@@ -11,7 +11,7 @@ const page = (page: string, locale: "en-US" | "zh-CN" = "en-US") =>
     width: 1024,
     height: 760,
     locale,
-    urlScheme: `eta://fixture/${page}`,
+    urlScheme: `yuki://fixture/${page}`,
   });
 
 const callsOf = (app: Awaited<ReturnType<typeof open>>) =>

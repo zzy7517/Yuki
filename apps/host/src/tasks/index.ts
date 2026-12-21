@@ -1,7 +1,4 @@
 /*
- * The task board on the wire. Ported from eta's tasks plugin (`apps/eta/src/tasks/plugin.ts`) and
- * its `workspaceChooser` (`apps/eta/src/tasks/workspace.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`, under the MIT license.
- *
  * `tasks` is eager, the whole board as one list; every task is a target of its own (`tasks.<id>`)
  * with its detail and its activity, made when the task is and taken away when it is deleted. What
  * the actions do is the board's (`board.ts`), what runs a task is the runner's (`runner.ts`), and
@@ -12,9 +9,8 @@
  * The host checks repositories with git in a child process. Of
  * `workspaceChooser` only the half a user's task meets is here, the choice it makes when nothing
  * was asked for. Its refusal of a worktree where there is no repository meets only an agent's
- * proposal in eta, and comes back with the agents' tools: a user's task is never refused its
- * workspace, here as in eta. The executor's tools are not given to a runtime session as eta's
- * harness gives its own: they are served over MCP (`tools.ts`) when a task's session is opened.
+ * proposal, and comes back with the agents' tools: a user's task is never refused its workspace.
+ * The executor's tools are served over MCP (`tools.ts`) when a task's session is opened.
  * And a host may keep runs off (`runs: false`), for a test of the board alone. Yuki's own is
  * `projectId` on `create`: a task made from a project's page works in that project with no
  * conversation above it, and `create` says where it works as it does for a conversation's.
@@ -41,8 +37,8 @@ import type {
   WorkspacesRunNowResult,
   WorkspacesScanResult,
   WorkspacesSetSettingsResult,
-} from "@eta/client-contracts";
-import { TASK_ARCHIVED_FILTERS } from "@eta/client-contracts";
+} from "@yuki/client-contracts";
+import { TASK_ARCHIVED_FILTERS } from "@yuki/client-contracts";
 import {
   DepsTidy,
   depsRoot,
@@ -163,7 +159,7 @@ const GIT = "git";
 
 /**
  * Whether a directory is inside a git work tree. A directory that is not there, or cannot be
- * entered, is not in one (eta's shell says the same when its `cd` fails). Anything else the
+ * entered, is not in one. Anything else the
  * machine says of the path (a disk that cannot be read, a mount that does not answer) says
  * nothing either way, and is said as a machine that cannot be asked is: a task made there works
  * in a worktree, and a run says what is wrong, never in the directory itself on not knowing. A
@@ -671,9 +667,8 @@ export class Tasks {
 
   /**
    * Where a task works when its call did not say: a worktree when every one of its projects is a
-   * git repository, the directories themselves as soon as one is not (eta's `workspaceChooser`
-   * asked for nothing). A machine that cannot be asked (there is no git here, where eta's is
-   * away) does not keep a task from being made: the worktree is chosen, and a run would say what
+   * git repository, the directories themselves as soon as one is not. A machine that cannot be
+   * asked does not keep a task from being made: the worktree is chosen, and a run would say what
    * is wrong.
    *
    * The worktrees themselves are made by a run, when one starts, one a project.
@@ -1824,7 +1819,7 @@ export class Tasks {
           this.#executorsOn(tasks, places.projectId);
           this.#onThisMachine(this.#deps.projects.get(places.projectId));
           // With no parent to take it from, the projects they work in say whether there is a
-          // repository to work in. What the call asks for is kept as said, as in eta: only an
+          // repository to work in. What the call asks for is kept as said: only an
           // agent's proposal is refused a worktree where there is no repository.
           const workspace =
             asked ??
@@ -2199,8 +2194,8 @@ export class Tasks {
           draftTimeout: args.raw("draftTimeout"),
         });
         wire.pushNow("tasks");
-        // What is due under the new setting is put away now, not at the next hour, as eta's
-        // `settingsChanged` has it: the archive says so itself on the board and on each timeline.
+        // What is due under the new setting is put away now, not at the next hour: the archive
+        // says so itself on the board and on each timeline.
         this.#archiver.sweep();
         return { settings };
       }),

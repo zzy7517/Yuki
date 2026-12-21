@@ -16,7 +16,7 @@ import type {
   McpMarketInput,
   McpMarketView,
   McpTransport,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { sanitize } from "./names";
 
 /** The MCP Registry's search. A variable, for a test to answer it. */

@@ -3,7 +3,7 @@
  * then the lines it gained and lost. A folder is not a row. The files tab keeps its tree.
  */
 import type { ListedChange } from "./workspace-state";
-import type { WorkspaceComparison } from "@eta/client-contracts";
+import type { WorkspaceComparison } from "@yuki/client-contracts";
 import { LayoutSelect } from "../../ui";
 import { View } from "nsh";
 import {

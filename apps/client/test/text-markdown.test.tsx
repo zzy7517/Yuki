@@ -1,14 +1,14 @@
-import type { DocNode } from "@eta/client-contracts/composer-doc";
+import type { DocNode } from "@yuki/client-contracts/composer-doc";
 import type { RichNodeJSON } from "nsh/base";
-import { serializeDoc } from "@eta/client-contracts/composer-doc";
-import { sameDoc } from "@eta/client-contracts/composer-markdown";
+import { serializeDoc } from "@yuki/client-contracts/composer-doc";
+import { sameDoc } from "@yuki/client-contracts/composer-markdown";
 import { expect, test } from "nsh/test";
 import {
   attachment,
   chatText,
   descriptionText,
   mention,
-} from "../src/components/eta-editor";
+} from "../src/components/editor";
 
 // Markdown is what a message keeps: what is written in the editor goes out as Markdown and reads
 // back as the same text. Each document is put through a real editor of the chat's text first, so

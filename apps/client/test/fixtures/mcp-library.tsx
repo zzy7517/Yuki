@@ -7,8 +7,8 @@ import type {
   McpServerView,
   McpToolView,
   ProjectView,
-} from "@eta/client-contracts";
-import { WireError } from "@eta/client-contracts/wire";
+} from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
 import {
   colorScheme,
   mount,
@@ -32,7 +32,7 @@ import { createHost, Host } from "../../src/services/host";
 // `notes`, whose command is not on the PATH; `old`, switched off; `fresh`, never asked, so the
 // page asks it), two servers the agents' own files have, and what the Registry lists. Every
 // call is logged as `<target>.<action> <json>`, and what the host keeps follows each call as a
-// host's would. Storage `eta.appearance.palette` picks the skin. The URL names a variant:
+// host's would. Storage `yuki.appearance.palette` picks the skin. The URL names a variant:
 // `empty` (no server yet), `many` (twelve servers, so the list can be searched), `missing`
 // (the host names the catalog's calls but answers nothing for it), `alone` (no agent, so
 // there is nobody to choose from when bringing one in), `stubborn` (the browser's server
@@ -270,7 +270,7 @@ const tools: Record<string, McpToolView[]> = {
   "s-fresh": [{ name: "ping", description: "Answers.", off: false }],
 };
 
-void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
+void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
   const paletteId = signal(storedPalette(storedSkin));
   const fonts = signal({ interface: "", mono: "" });
   function Fixture() {

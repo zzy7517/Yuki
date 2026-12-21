@@ -3,7 +3,7 @@ import type {
   BoardTaskView,
   ConversationSummary,
   GlobalLeaderView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { JSX, Point, ViewRef } from "nsh";
 import type { Layout } from "../components";
 import type { GroupSortMode } from "./group-sort";

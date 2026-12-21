@@ -1,4 +1,4 @@
-import type { CaptainOperationView, MessageView } from "@eta/client-contracts";
+import type { CaptainOperationView, MessageView } from "@yuki/client-contracts";
 import { mount, signal, View, windowSize } from "nsh";
 import { Button } from "../../src/components";
 import { ConversationTimeline } from "../../src/pages/chat/conversation-timeline";

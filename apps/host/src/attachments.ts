@@ -18,7 +18,7 @@
  * (`sweep`), so no delete path has to remember it. A description keeps its set with `keep`: new
  * ids are claimed, ones it already named stay.
  *
- * Two owners, one module: eta's client asks the same three questions of a message's file and a
+ * Two owners, one module: the client asks the same three questions of a message's file and a
  * comment's (`attach`, `unattach`, `attachment`), and a second copy of the chunking, the limits and
  * the staging would be a second place for them to drift apart.
  *
@@ -27,12 +27,12 @@
  * as a message that carried nothing.
  */
 import type { InputImage } from "@botiverse/oar";
-import type { AttachmentView } from "@eta/client-contracts";
+import type { AttachmentView } from "@yuki/client-contracts";
 import {
   ATTACH_CHUNK_BYTES,
   MAX_ATTACHMENTS,
   MAX_ATTACHMENT_BYTES,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { createHash } from "node:crypto";
 import {
   appendFile,

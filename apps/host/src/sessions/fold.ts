@@ -1,8 +1,6 @@
 /*
  * What a runtime did, retold in the message shapes the clients read (`AgentMessage`).
  *
- * Ported from eta's translator (`packages/eta-runtime-oar/src/translate.ts`, 0xfe-project/eta,
- * MIT; see `scripts/vendor/`), which folds oar's events for eta's own kernel; this one keeps the rows
  * itself, because this host has no kernel.
  *
  * oar reports one fact per event: a piece of text, a tool call that started, its input, its end,
@@ -39,7 +37,7 @@ import type {
   ToolResultMessage,
   Usage,
   UserMessage,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 
 type ToolResultContent = ToolResultMessage["content"];
 

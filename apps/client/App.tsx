@@ -1,6 +1,6 @@
 import type { Layout } from "./src/components";
 import type { HostAddress } from "./src/services/host";
-import { parseConnectLink } from "@eta/client-contracts/connect-link";
+import { parseConnectLink } from "@yuki/client-contracts/connect-link";
 import {
   appInfo,
   cleanup,
@@ -86,8 +86,9 @@ import {
 } from "./src/services/notification-preferences";
 import { installRandomUUID } from "./src/services/random-uuid";
 import { checkForUpdates } from "./src/pages/settings/updates/update";
+import { readStored } from "./src/services/stored";
 
-const connectKey = "eta.host";
+const connectKey = "yuki.host";
 
 /** How long after the host said hello the app looks for an update once: past its own start. */
 const updateLookMs = 60_000;
@@ -161,7 +162,7 @@ function App() {
   cleanup(() => host.start(null));
   if (initial) host.start(initial);
   if (!initial)
-    void Storage.getItem(connectKey)
+    void readStored(connectKey)
       .then(async (stored) => {
         if (!stored || host.address() || forcedConnect()) return;
         const address = JSON.parse(stored) as HostAddress;

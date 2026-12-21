@@ -1,7 +1,7 @@
 import type { ViewedPicture } from "./picture-viewer";
 import { effect, Image, signal, View } from "nsh";
 import { uiText } from "../i18n";
-import { Chip } from "./eta-editor/chip";
+import { Chip } from "./editor/chip";
 import { SkeletonBar } from "./loading-skeleton";
 import { picturePreview } from "./picture-viewer";
 import { Label } from "./text";
@@ -11,7 +11,7 @@ import { space } from "./tokens";
 // Pictures in shown text (a message, a reply, a step's screenshots), as Settings › Appearance ›
 // Images in messages says: compact, a chip with the picture's name under the text, its thumbnail
 // when the pointer rests on it (desktops) and the picture on a press; expanded, cards under the
-// text (Paper "Eta · Text", Display & flows).
+// text.
 
 /** A picture of shown text: what the chip and the card say, and how to ask for its bytes. */
 export interface ShownPicture extends ViewedPicture {

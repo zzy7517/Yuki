@@ -1,11 +1,11 @@
 import type {
   TaskBoardSettings,
   TaskDraftTimeout,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   TASK_DRAFT_TIMEOUT_ACTIONS,
   TASK_DRAFT_TIMEOUT_MINUTES,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { signal, View } from "nsh";
 import {
   ActionItem,

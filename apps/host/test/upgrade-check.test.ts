@@ -28,7 +28,7 @@ import type {
   UpgradeCheckView,
   UpgradeState,
   UpgradeStatusView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { connect } from "./client";
 import { startHost, type Host } from "../src/host";

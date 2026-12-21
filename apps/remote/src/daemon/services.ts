@@ -1,7 +1,7 @@
 import { workspaceFile, type WorkspaceOp } from "../workspace-file";
 /*
  * What the daemon does on its machine besides owning sessions: the places of a machine as
- * `@eta/places` answers them (list, resolve, make a directory, clone, search), by the same rules
+ * `@yuki/places` answers them (list, resolve, make a directory, clone, search), by the same rules
  * as on the host's own machine since it is the same code; the repositories of a folder and of a
  * directory by the markers (`@yuki/reposcan`, as the host reads them); git for whatever the
  * host's own rules ask of it (a clone's target, a new repository's first commit); a task's
@@ -24,9 +24,9 @@ import type {
   MachinePlaceReply,
   NestedScan,
   RustHostProbe,
-} from "@eta/client-contracts";
-import { isSubscriptionSource } from "@eta/client-contracts";
-import { Places } from "@eta/places";
+} from "@yuki/client-contracts";
+import { isSubscriptionSource } from "@yuki/client-contracts";
+import { Places } from "@yuki/places";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
@@ -302,7 +302,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
       running.set(callId, controller);
       try {
         // A project's files, walked here as the host walks its own (`project-files.ts`): an op of
-        // the host's own over `places.serve`, which `@eta/places` has not.
+        // the host's own over `places.serve`, which `@yuki/places` has not.
         if (op.op === "workspace")
           return { ok: true, value: await workspaceFile(op) };
         if (op.op === "files") {

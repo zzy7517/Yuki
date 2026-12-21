@@ -1,4 +1,4 @@
-import type { AgentView, ConversationResults } from "@eta/client-contracts";
+import type { AgentView, ConversationResults } from "@yuki/client-contracts";
 import type { useHost } from "../../services/host";
 import { showToast } from "../../components/toast";
 import { localizedText } from "../../i18n";

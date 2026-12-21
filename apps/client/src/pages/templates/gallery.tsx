@@ -1,4 +1,4 @@
-import type { AgentResults, AgentView } from "@eta/client-contracts";
+import type { AgentResults, AgentView } from "@yuki/client-contracts";
 import type { ScrollRef } from "nsh";
 import type { AgentTemplate } from "./template";
 import { computed, signal, View } from "nsh";

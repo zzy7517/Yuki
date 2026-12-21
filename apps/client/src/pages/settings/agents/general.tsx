@@ -1,7 +1,7 @@
 import type { TextVariant } from "../../../components";
-import type { AgentRuntime } from "@eta/client-contracts";
+import type { AgentRuntime } from "@yuki/client-contracts";
 import type { AgentForm } from "./form";
-import { levelSupport } from "@eta/client-contracts";
+import { levelSupport } from "@yuki/client-contracts";
 import { View } from "nsh";
 import { ActionItem, ActionMenu, Field, Label, row } from "../../../components";
 import { shownWhile } from "../../../components/pending";

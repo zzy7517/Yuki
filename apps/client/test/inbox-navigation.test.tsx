@@ -50,7 +50,7 @@ for (const width of [1440, 900, 390])
       width,
       height: 900,
       locale: "en-US",
-      urlScheme: "eta://fixture/pr?conversation=group",
+      urlScheme: "yuki://fixture/pr?conversation=group",
       storage: { messages: "[]", legacyPRs: "true" },
     });
     await app.waitFor("id:conversation-messages");
@@ -110,7 +110,7 @@ test("on a desktop with the sidebar expanded a sidebar row opens the task page, 
 
 test("desktop task input takes the first key and resumes at the end of its own draft", async () => {
   const app = await window(1440, 900, "default", "web");
-  const input = "id:task-chat >> id:eta-editor";
+  const input = "id:task-chat >> id:editor";
   // type() and compose() focus their target, masking a lost first keystroke.
   for (const [row, key, expected] of [
     [rowA, "a", "a"],
@@ -126,7 +126,7 @@ test("desktop task input takes the first key and resumes at the end of its own d
 
 test("desktop task input keeps the keyboard when its own row is pressed again", async () => {
   const app = await window(1440, 900, "default", "web");
-  const input = "id:task-chat >> id:eta-editor";
+  const input = "id:task-chat >> id:editor";
   // Pressing the row of the task already open blurs the composer (the web
   // host drops a field's focus on a press that lands on no input); no
   // remount re-fires the autoFocus, so without the workspace giving the
@@ -368,7 +368,7 @@ test("opening and revisiting desktop tasks takes keys even with storage reads he
   }
   await app.keyboard.press("enter");
   for (const key of "abc") await app.keyboard.press(key);
-  const key = 'eta.composer.v2.["http://example.invalid","chat-task-a"]';
+  const key = 'yuki.composer.v2.["http://example.invalid","chat-task-a"]';
   await app.waitUntil(
     () => app.storage()[key]?.includes('"text":"abc"') === true,
   );

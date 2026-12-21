@@ -4,8 +4,8 @@
  * port answers for it, and what the agent that wakes is told of it (`attachments.ts`, and the
  * briefing and the runner that read it).
  */
-import type { AttachmentView, TaskResults } from "@eta/client-contracts";
-import { ATTACH_CHUNK_BYTES } from "@eta/client-contracts";
+import type { AttachmentView, TaskResults } from "@yuki/client-contracts";
+import { ATTACH_CHUNK_BYTES } from "@yuki/client-contracts";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";

@@ -1,4 +1,4 @@
-import type { ConversationInfo, MemberView } from "@eta/client-contracts";
+import type { ConversationInfo, MemberView } from "@yuki/client-contracts";
 import { View } from "nsh";
 import { EmptyState } from "../../components/empty-state";
 import { space } from "../../components/tokens";

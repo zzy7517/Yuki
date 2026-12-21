@@ -2,7 +2,7 @@ import type {
   ConversationSummary,
   MessageView,
   TimelineSection,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, Storage, View } from "nsh";
 import { Button, Label } from "../../src/components";
 import { Conversation } from "../../src/pages/chat/conversation";

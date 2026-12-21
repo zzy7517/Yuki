@@ -2,7 +2,7 @@ import type {
   AgentMessage,
   MessageView,
   ViewMessageRow,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { colorScheme, mount, signal, View, windowSize } from "nsh";
 import { Button, Palette, palette } from "../../src/components";
 import { MemberRun } from "../../src/pages/chat/run/member-run";

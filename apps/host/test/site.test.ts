@@ -256,7 +256,6 @@ describe("a built web client on the port", () => {
       type: "application/json",
       body: JSON.stringify({ name: "yuki", version: "0.1.0" }),
     });
-    // A client lifted from eta asks whether a host upgrade is under way: there is none to report.
     expect(await answer(bare, "/upgrade/status")).toMatchObject({
       status: 204,
       body: "",

@@ -1,4 +1,4 @@
-import type { LlmModel } from "@eta/client-contracts";
+import type { LlmModel } from "@yuki/client-contracts";
 import { mount, signal, Text, View } from "nsh";
 import { Screen } from "../../src/components/theme";
 import { createHost, Host } from "../../src/services/host";

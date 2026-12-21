@@ -13,7 +13,7 @@ import type {
   WorkspaceCleanupSettings,
   WorkspaceView,
   WorkspacesRemoveResult,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { signal, View } from "nsh";
 import { Label, row } from "../../components";
 import { atRiskOf, keptText } from "../../components/workspace-text";

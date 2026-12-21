@@ -3,8 +3,8 @@
  * archiving it. The menu opens where it was asked for, as the layout shows menus (a popup off
  * phones, the bottom sheet on a phone); each choice opens its dialog.
  */
-import type { ConversationSummary } from "@eta/client-contracts";
-import { WireError } from "@eta/client-contracts/wire";
+import type { ConversationSummary } from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
 import type { JSX, Point } from "nsh";
 import { signal, View } from "nsh";
 import { ActionItem, Button, Label, Modal, row } from "../components";

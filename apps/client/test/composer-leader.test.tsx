@@ -7,14 +7,14 @@ import { expect, open, test } from "nsh/test";
 // apart. The agent working elsewhere is said in the bar, and a send the host refuses for it is
 // kept, with the way to that topic.
 
-const input = "id:eta-editor";
+const input = "id:editor";
 const fixture = (variant: string, width = 1440) =>
   open("./composer-fixture.tsx", {
     platform: "macos",
     width,
     height: 900,
     clock: { time: 1000 },
-    urlScheme: `eta://fixture/${variant}`,
+    urlScheme: `yuki://fixture/${variant}`,
   });
 type App = Awaited<ReturnType<typeof fixture>>;
 /** What is written out of a send: where it went, its words, its mode, its files, who it named. */

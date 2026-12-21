@@ -29,7 +29,7 @@ async function page(
     width: options.width ?? 1440,
     height: 1000,
     locale: options.locale ?? "en-US",
-    urlScheme: options.urlScheme ?? "eta://fixture/add",
+    urlScheme: options.urlScheme ?? "yuki://fixture/add",
     ...(options.clock ? { clock: options.clock } : {}),
   });
   await app.waitFor(
@@ -323,7 +323,7 @@ test("with none chosen, the folder itself can be opened as it is; and a folder t
 });
 
 test("while the folder is looked into the start says so, and can be stopped", async () => {
-  const app = await browse({ urlScheme: "eta://fixture/add-scan-slow" });
+  const app = await browse({ urlScheme: "yuki://fixture/add-scan-slow" });
   await enter(app, "work");
   await enter(app, "monorepo");
   await app.press("label:Select folder");
@@ -352,7 +352,7 @@ test("a folder looked into and done with at once never says it was; the ways are
 });
 
 test("on a host that cannot look into a folder, the folder is added as it is", async () => {
-  const app = await browse({ urlScheme: "eta://fixture/add-no-scan" });
+  const app = await browse({ urlScheme: "yuki://fixture/add-no-scan" });
   await enter(app, "projects");
   await enter(app, "beta");
   await app.press("label:Select folder");
@@ -364,7 +364,7 @@ test("on a host that cannot look into a folder, the folder is added as it is", a
 });
 
 test("a host that says it cannot look through an SSH host's folders yet does not stand in the way: the folder is added as it is", async () => {
-  const app = await start({ urlScheme: "eta://fixture/add-scan-unsupported" });
+  const app = await start({ urlScheme: "yuki://fixture/add-scan-unsupported" });
   await app.press("label:Host");
   await app.press("label:lab");
   await app.waitUntil(() => !app.shows("label:lab"));
@@ -388,7 +388,7 @@ test("a host that says it cannot look through an SSH host's folders yet does not
 });
 
 test("what the host refuses is said on the start, and the dialog stays", async () => {
-  const app = await browse({ urlScheme: "eta://fixture/add-add-fail" });
+  const app = await browse({ urlScheme: "yuki://fixture/add-add-fail" });
   await enter(app, "projects");
   await enter(app, "beta");
   await app.press("label:Select folder");

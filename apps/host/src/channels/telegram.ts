@@ -3,7 +3,7 @@
  * as HTML, in pieces, with its files. The bot token is a path segment, so a
  * failure never quotes the URL.
  */
-import { MAX_ATTACHMENT_BYTES } from "@eta/client-contracts";
+import { MAX_ATTACHMENT_BYTES } from "@yuki/client-contracts";
 import type { ChannelMark } from "./mark";
 import type { Outbound, OutboundFile } from "./outbound";
 import type { InboundFile } from "./parse";

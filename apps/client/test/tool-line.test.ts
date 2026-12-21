@@ -1,4 +1,4 @@
-import type { RunBlock, ToolBlock } from "@eta/client-contracts";
+import type { RunBlock, ToolBlock } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import {
   callsLine,

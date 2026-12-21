@@ -2,7 +2,7 @@ import {
   UPGRADE_PHASES,
   UPGRADE_STATES,
   type UpgradeStatusView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { HostAddress } from "./host";
 import { authedGet } from "./authed-fetch";
 import { hostStorageKey } from "./host-storage-key";

@@ -48,7 +48,7 @@ async function pane(
     width: options.width ?? 1440,
     height: options.height ?? 1000,
     locale: options.locale ?? "en-US",
-    urlScheme: options.urlScheme ?? "eta://fixture/settings",
+    urlScheme: options.urlScheme ?? "yuki://fixture/settings",
     ...(options.platform ? { platform: options.platform } : {}),
     ...(options.clock ? { clock: options.clock } : {}),
   });
@@ -68,7 +68,7 @@ for (const width of [1440, 834, 390]) {
   test(`Machines lists the primary and each SSH host once at ${width}`, async () => {
     const app = await pane({
       width,
-      urlScheme: "eta://fixture/combined-single",
+      urlScheme: "yuki://fixture/combined-single",
       ready: "text:studio",
     });
     if (width === 390) {
@@ -102,7 +102,7 @@ for (const width of [1440, 834, 390]) {
 test("the settings picker shows SSH status and allows offline selection without connecting", async () => {
   const app = await pane({
     width: 1440,
-    urlScheme: "eta://fixture/combined",
+    urlScheme: "yuki://fixture/combined",
     ready: "text:studio",
   });
   await app.press("label:Agents");
@@ -182,7 +182,7 @@ test("each host is listed in its group with how it is reached, its key, and how 
   expect(app.shows("label:Reconnect")).toBe(true);
   expect(app.shows("label:Retry")).toBe(true);
   expect(app.enabled("label:Connecting >> nth=0")).toBe(false);
-  // Each row has its actions; eta's ways of adding a machine are not this page's.
+  // Each row has its actions; other ways of adding a machine are not this page's.
   for (const name of ["lab", "box", "broken"])
     expect(app.shows(`label:Actions for ${name}`)).toBe(true);
   expect(app.shows("label:Add machine")).toBe(false);
@@ -206,7 +206,7 @@ test("a host whose key changed offers its Details, where the way to forget the o
 });
 
 test("a host whose remote program did not start there says so under its status, then why and what to do in the host's words", async () => {
-  const app = await pane({ urlScheme: "eta://fixture/program-failed" });
+  const app = await pane({ urlScheme: "yuki://fixture/program-failed" });
   await app.waitFor("text:The remote program is not running");
   // The connection itself is up: the row still says Connected, with Disconnect.
   expect(
@@ -220,7 +220,7 @@ test("a host whose remote program did not start there says so under its status, 
   expect(app.shows("label:Disconnect")).toBe(true);
   // Nothing is said of it in Chinese but the host's own sentences, which stay English.
   const zh = await pane({
-    urlScheme: "eta://fixture/program-failed",
+    urlScheme: "yuki://fixture/program-failed",
     locale: "zh-CN",
   });
   await zh.waitFor("text:远端程序没有启动");
@@ -232,14 +232,14 @@ test("a host whose remote program did not start there says so under its status, 
 });
 
 test("a host whose remote program waits there to be swapped for a newer one says so in a muted line", async () => {
-  const app = await pane({ urlScheme: "eta://fixture/program-update" });
+  const app = await pane({ urlScheme: "yuki://fixture/program-update" });
   await app.waitFor(
     "text:The remote program has an update; it is put on at the next connection, once what runs there has finished and been read",
   );
   expect(app.shows("text:The remote program is not running")).toBe(false);
   expect(app.shows("label:Disconnect")).toBe(true);
   const zh = await pane({
-    urlScheme: "eta://fixture/program-update",
+    urlScheme: "yuki://fixture/program-update",
     locale: "zh-CN",
   });
   await zh.waitFor(
@@ -296,7 +296,7 @@ test("a connection that comes up at once never says it is being brought up; the 
 
 test("a connection that lasts is said to be only once it has lasted a moment; until then the row is as it stood, its button closed", async () => {
   const app = await pane({
-    urlScheme: "eta://fixture/connect-slow",
+    urlScheme: "yuki://fixture/connect-slow",
     clock: {},
   });
   const row = "id:ssh-host-row-s-nas";
@@ -342,7 +342,7 @@ test("a connection that lasts is said to be only once it has lasted a moment; un
 });
 
 test("a test is said to be under way only once it has lasted a moment; the menu is closed to it from the first moment", async () => {
-  const app = await pane({ urlScheme: "eta://fixture/slow", clock: {} });
+  const app = await pane({ urlScheme: "yuki://fixture/slow", clock: {} });
   await menu(app, "box");
   await settled(app, "label:Test connection");
   await app.press("label:Test connection");
@@ -396,7 +396,7 @@ test("on a pointer that can hover, Connect shows itself only while the row is ho
 });
 
 test("Test connection asks the host to connect once; the row says it, then a toast says what came of it", async () => {
-  const app = await pane({ urlScheme: "eta://fixture/slow" });
+  const app = await pane({ urlScheme: "yuki://fixture/slow" });
   await menu(app, "box");
   await settled(app, "label:Test connection");
   await app.press("label:Test connection");
@@ -448,14 +448,13 @@ test("Details show what the program on the computer said of itself, and the log 
   expect(app.shows("label:Copy log")).toBe(true);
 });
 
-/** Details of `lab`, open on a host that can list the sessions on the computer. */
 async function details(
   scheme = "sessions",
   locale: "en-US" | "zh-CN" = "en-US",
   width = 1440,
 ) {
   const app = await pane({
-    urlScheme: `eta://fixture/${scheme}`,
+    urlScheme: `yuki://fixture/${scheme}`,
     locale,
     width,
   });
@@ -936,13 +935,13 @@ test("Add all brings in every alias not added yet from the page", async () => {
 
 test("one is said in the singular: a host counted, one synced, one imported", async () => {
   const single = await pane({
-    urlScheme: "eta://fixture/single",
+    urlScheme: "yuki://fixture/single",
     ready: "text:lab",
   });
   expect(single.texts()).toContain("1 host");
   expect(single.texts()).not.toContain("1 hosts");
 
-  const synced = await pane({ urlScheme: "eta://fixture/one-new" });
+  const synced = await pane({ urlScheme: "yuki://fixture/one-new" });
   await synced.press("label:Sync ~/.ssh/config");
   await synced.waitUntil(() => count(synced, "sshHosts.importConfig") === 1);
   expect(args(synced, "sshHosts.importConfig")).toEqual({ aliases: ["pi"] });
@@ -950,7 +949,7 @@ test("one is said in the singular: a host counted, one synced, one imported", as
   expect(synced.texts()).toContain("Synced 1 host");
   expect(synced.texts()).not.toContain("Synced 1 hosts");
 
-  const imported = await pane({ urlScheme: "eta://fixture/one-new" });
+  const imported = await pane({ urlScheme: "yuki://fixture/one-new" });
   await imported.press("label:Add host");
   await imported.waitFor("label:Host or alias");
   await imported.press("label:Fill from ~/.ssh/config…");
@@ -964,7 +963,7 @@ test("one is said in the singular: a host counted, one synced, one imported", as
 });
 
 test("with nothing new in the config, Sync says so and adds nothing", async () => {
-  const app = await pane({ urlScheme: "eta://fixture/in-sync" });
+  const app = await pane({ urlScheme: "yuki://fixture/in-sync" });
   await app.press("label:Sync ~/.ssh/config");
   await app.waitUntil(() => count(app, "sshHosts.configHosts") === 1);
   await app.waitFor("id:toast");
@@ -973,7 +972,7 @@ test("with nothing new in the config, Sync says so and adds nothing", async () =
 });
 
 test("the word ssh waits for is asked in a dialog over everything, named for the key and the host", async () => {
-  const app = await pane({ urlScheme: "eta://fixture/prompt" });
+  const app = await pane({ urlScheme: "yuki://fixture/prompt" });
   await app.press("label:Connect");
   await app.waitUntil(() => count(app, "sshHosts.connect") === 1);
   await app.waitFor("text:SSH key passphrase");
@@ -1006,7 +1005,7 @@ test("the word ssh waits for is asked in a dialog over everything, named for the
 });
 
 test("declining the word ends the attempt as a refused sign-in", async () => {
-  const app = await pane({ urlScheme: "eta://fixture/prompt" });
+  const app = await pane({ urlScheme: "yuki://fixture/prompt" });
   await app.press("label:Connect");
   await app.waitFor("text:SSH key passphrase");
   await app.press("label:Cancel");
@@ -1022,7 +1021,7 @@ test("declining the word ends the attempt as a refused sign-in", async () => {
 });
 
 test("on a host that reaches its hosts for a command at a time, the rows say what the last connection came to", async () => {
-  const app = await pane({ urlScheme: "eta://fixture/phase2" });
+  const app = await pane({ urlScheme: "yuki://fixture/phase2" });
   await app.waitFor("text:Not tested");
   const shown = app.texts().join("\n");
   expect(shown).toContain("Connected");
@@ -1042,7 +1041,7 @@ test("on a host that reaches its hosts for a command at a time, the rows say wha
 
 test("a host without the section's op shows none of it", async () => {
   const app = await pane({
-    urlScheme: "eta://fixture/plain",
+    urlScheme: "yuki://fixture/plain",
     ready: "text:studio",
   });
   expect(app.shows("text:SSH hosts")).toBe(false);
@@ -1051,7 +1050,7 @@ test("a host without the section's op shows none of it", async () => {
 
 test("with no host yet the page says so, and with many the count gives way to a filter", async () => {
   const app = await pane({
-    urlScheme: "eta://fixture/empty",
+    urlScheme: "yuki://fixture/empty",
     ready: "text:No SSH hosts yet",
   });
   expect(app.shows("text:0 hosts")).toBe(false);
@@ -1064,7 +1063,7 @@ test("with no host yet the page says so, and with many the count gives way to a 
   await app.waitUntil(() => !app.texts().includes("No SSH hosts yet"));
 
   const many = await pane({
-    urlScheme: "eta://fixture/many",
+    urlScheme: "yuki://fixture/many",
     ready: "label:Filter hosts",
   });
   expect(many.shows("text:12 hosts")).toBe(false);
@@ -1126,7 +1125,7 @@ test("in Chinese", async () => {
   // The word ssh waits for, in Chinese too.
   const asked = await pane({
     locale: "zh-CN",
-    urlScheme: "eta://fixture/prompt",
+    urlScheme: "yuki://fixture/prompt",
   });
   await asked.press("label:连接");
   await asked.waitFor("text:SSH 密钥口令");
@@ -1158,13 +1157,13 @@ test("on a phone the rows stack, the menu is a sheet, and the form is a page", a
 });
 
 test("a host that has already answered is reconnecting when the program never reported itself", async () => {
-  const app = await pane({ urlScheme: "eta://fixture/stood-once" });
+  const app = await pane({ urlScheme: "yuki://fixture/stood-once" });
   await app.waitFor("text:Reconnection failed");
   expect(app.shows("text:Connection failed")).toBe(false);
 });
 
 test("a host whose first connection keeps failing is being connected, not re-connected: nothing dropped, and the try is counted", async () => {
-  const app = await pane({ urlScheme: "eta://fixture/box-retrying" });
+  const app = await pane({ urlScheme: "yuki://fixture/box-retrying" });
   await app.waitFor("text:Connection failed; trying again (try 2)…");
   expect(app.texts()).toContain("Connecting…");
   // relay, which stood before it dropped, is still said to be reconnecting.
@@ -1172,7 +1171,7 @@ test("a host whose first connection keeps failing is being connected, not re-con
   expect(app.texts()).toContain("The connection dropped; getting it back…");
   const zh = await pane({
     locale: "zh-CN",
-    urlScheme: "eta://fixture/box-retrying",
+    urlScheme: "yuki://fixture/box-retrying",
   });
   await zh.waitFor("text:连接失败，正在重试（第 2 次）…");
   expect(zh.texts()).toContain("正在连接…");
@@ -1196,7 +1195,7 @@ test("the command that forgets a changed key names the host as OpenSSH writes it
 
 test("machine details install directly and a late reply cannot enable the next machine", async () => {
   const app = await pane({
-    urlScheme: "eta://fixture/combined-single-layer-ready",
+    urlScheme: "yuki://fixture/combined-single-layer-ready",
     ready: "text:studio",
   });
   await app.press("label:studio");

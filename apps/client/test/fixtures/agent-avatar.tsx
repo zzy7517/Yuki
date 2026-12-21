@@ -1,4 +1,4 @@
-import type { AgentView } from "@eta/client-contracts";
+import type { AgentView } from "@yuki/client-contracts";
 import { colorScheme, mount, signal, Storage, Text, View } from "nsh";
 import { Button, Palette, palette, Screen } from "../../src/components";
 import { AgentFace } from "../../src/components/agent-face";

@@ -4,7 +4,7 @@ import {
   DOC_NODES,
   lineCount,
   textToNodes,
-} from "@eta/client-contracts/composer-doc";
+} from "@yuki/client-contracts/composer-doc";
 import { signal } from "nsh";
 import { defineExtension, insertContent, insertContentAt } from "nsh/base";
 import { uiText } from "../../../i18n";
@@ -116,14 +116,14 @@ export function pasteBlock(): TextPlugin {
             renderText: "{text}",
             parseDOM: [
               {
-                tag: "span[data-eta=paste]",
+                tag: "span[data-yuki=paste]",
                 getAttrs: { id: "data-id", text: "data-text" },
               },
             ],
             toDOM: [
               "span",
               {
-                "data-eta": "paste",
+                "data-yuki": "paste",
                 "data-id": { attr: "id" },
                 "data-text": { attr: "text" },
               },

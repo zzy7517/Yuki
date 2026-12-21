@@ -1,4 +1,4 @@
-import type { ConversationSummary } from "@eta/client-contracts";
+import type { ConversationSummary } from "@yuki/client-contracts";
 import { mount, signal, View } from "nsh";
 import { ChatList } from "../../src/navigation/chat-list";
 import { createHost, Host } from "../../src/services/host";

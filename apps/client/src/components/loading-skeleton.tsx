@@ -63,7 +63,7 @@ export function SkeletonReveal(props: {
 }
 
 /**
- * A square placeholder bar using Eta's palette tokens with a synchronized 1.2 s shimmer sweep
+ * A square placeholder bar using the palette tokens with a synchronized 1.2 s shimmer sweep
  * (static when reduced motion is enabled).
  */
 export function SkeletonBar(props: {

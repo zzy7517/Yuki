@@ -6,9 +6,9 @@ import type {
   TaskDraftStatus,
   TaskResults,
   TaskWorkspaceMode,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { Descriptions, FormField } from "../../ui";
-import { draftStatus } from "@eta/client-contracts";
+import { draftStatus } from "@yuki/client-contracts";
 import { cleanup, signal, View, windowSize } from "nsh";
 import {
   ActionItem,
@@ -26,7 +26,7 @@ import {
   textFaces,
   textStyle,
 } from "../../components";
-import { sendShortcut } from "../../components/eta-editor";
+import { sendShortcut } from "../../components/editor";
 import { showToast } from "../../components/toast";
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";

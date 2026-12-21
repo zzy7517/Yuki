@@ -1,4 +1,4 @@
-import type { MessageView } from "@eta/client-contracts";
+import type { MessageView } from "@yuki/client-contracts";
 import type { light } from "../../components/theme";
 import { signal, View } from "nsh";
 import { colors, Fonts, Label, monoFontFamily, row } from "../../components";

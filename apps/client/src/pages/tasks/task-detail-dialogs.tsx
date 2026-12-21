@@ -1,6 +1,6 @@
 import type { Layout } from "../../components";
 import type { TaskDetailState } from "./task-detail-state";
-import { TASK_STATUSES } from "@eta/client-contracts";
+import { TASK_STATUSES } from "@yuki/client-contracts";
 import { View } from "nsh";
 import { Button, colors, Icon, Label, Modal, row } from "../../components";
 import { CloseButton } from "../../components/navigation-buttons";

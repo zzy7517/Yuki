@@ -4,7 +4,7 @@ import type {
   ProjectResults,
   ConversationResults,
   LayerTaskResult,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mkdirSync, readdirSync, rmdirSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";

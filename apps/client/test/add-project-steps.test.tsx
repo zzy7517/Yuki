@@ -21,7 +21,7 @@ async function page(urlScheme?: string, options: { clock?: {} } = {}) {
     width: 1440,
     height: 1000,
     locale: "en-US",
-    urlScheme: urlScheme ?? "eta://fixture/steps",
+    urlScheme: urlScheme ?? "yuki://fixture/steps",
     ...(options.clock ? { clock: options.clock } : {}),
   });
   await app.waitFor("label:Add project");
@@ -135,7 +135,7 @@ test("a folder already where the clone would go is a folder name to fill before 
 });
 
 test("a clone that finds its folder taken is said, and the folder name is asked for then", async () => {
-  const app = await clone("eta://fixture/steps-clone-exists");
+  const app = await clone("yuki://fixture/steps-clone-exists");
   await app.type("label:Git URL", "https://example.com/user/repo.git");
   await app.press("label:Clone repository");
   await app.waitFor("label:Folder name");
@@ -146,7 +146,7 @@ test("a clone that finds its folder taken is said, and the folder name is asked 
 });
 
 test("a clone that fails says why in a line above the button, with what to do about the three a person can act on", async () => {
-  const key = await clone("eta://fixture/steps-clone-key");
+  const key = await clone("yuki://fixture/steps-clone-key");
   await key.type("label:Git URL", "git@example.com:user/repo.git");
   await key.press("label:Clone repository");
   await key.waitUntil(() =>
@@ -157,7 +157,7 @@ test("a clone that fails says why in a line above the button, with what to do ab
   ).toBe(true);
   expect(key.shows("label:Git URL")).toBe(true);
 
-  const auth = await clone("eta://fixture/steps-clone-auth");
+  const auth = await clone("yuki://fixture/steps-clone-auth");
   await auth.type("label:Git URL", "https://example.com/user/repo.git");
   await auth.press("label:Clone repository");
   await auth.waitUntil(() =>
@@ -169,7 +169,7 @@ test("a clone that fails says why in a line above the button, with what to do ab
 });
 
 test("Clone repository is closed from the press, while the machine is asked whether the folder is taken, and says it is cloning only once that has lasted a moment", async () => {
-  const app = await page("eta://fixture/steps-resolve-slow", { clock: {} });
+  const app = await page("yuki://fixture/steps-resolve-slow", { clock: {} });
   await app.press("label:Add project");
   await app.press("label:Clone from URL…");
   await app.waitFor("label:Git URL");
@@ -283,7 +283,7 @@ test("the location opens to be typed or browsed, and a folder that is none says 
 });
 
 test("without git on the machine nothing can be made, and that is said before the button is", async () => {
-  const app = await create("eta://fixture/steps-no-git");
+  const app = await create("yuki://fixture/steps-no-git");
   await app.waitFor("text:Git is required to create a project.");
   await app.type("label:Name", "my-app");
   expect(app.enabled("label:Create project")).toBe(false);
@@ -291,7 +291,7 @@ test("without git on the machine nothing can be made, and that is said before th
 });
 
 test("what the host refuses of a new project is said in its words, and the name can be changed", async () => {
-  const app = await create("eta://fixture/steps-create-fail");
+  const app = await create("yuki://fixture/steps-create-fail");
   // The folder is read by the machine before anything can be made in it.
   await app.waitUntil(() =>
     app.texts().some((text) => text.includes("~/clones")),

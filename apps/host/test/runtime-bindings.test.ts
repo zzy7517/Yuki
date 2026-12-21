@@ -2,7 +2,7 @@ import type {
   AgentResults,
   ConversationResults,
   ProjectResults,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { afterEach, expect, it } from "vitest";
 import { CLAUDE, World, registryOf, refused } from "./world";
 

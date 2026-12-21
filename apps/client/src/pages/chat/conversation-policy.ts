@@ -1,4 +1,4 @@
-import type { ChatAbilities, MessageView } from "@eta/client-contracts";
+import type { ChatAbilities, MessageView } from "@yuki/client-contracts";
 import { activeReply } from "./member-status";
 
 /** An execution chat has its own id. Older notes only have a read-only task timeline.

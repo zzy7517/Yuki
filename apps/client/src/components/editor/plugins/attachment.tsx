@@ -1,11 +1,11 @@
-import type { UploadState } from "@eta/client-contracts/composer-doc";
+import type { UploadState } from "@yuki/client-contracts/composer-doc";
 import type { Signal } from "nsh";
 import type { RichNodeViewProps } from "nsh/base";
-import type { EtaEditorHandle } from "../editor";
+import type { EditorHandle } from "../editor";
 import type { TextPlugin } from "../plugin";
-import { MAX_ATTACHMENTS } from "@eta/client-contracts";
-import { DOC_NODES, docToDraft } from "@eta/client-contracts/composer-doc";
-import { fileSize } from "@eta/client-contracts/composer-draft";
+import { MAX_ATTACHMENTS } from "@yuki/client-contracts";
+import { DOC_NODES, docToDraft } from "@yuki/client-contracts/composer-doc";
+import { fileSize } from "@yuki/client-contracts/composer-draft";
 import { computed, effect, signal } from "nsh";
 import { defineExtension, insertContent } from "nsh/base";
 import { uiText } from "../../../i18n";
@@ -237,7 +237,7 @@ export function shownFiles(): TextPlugin {
 }
 
 /** How many attachment blocks the document holds. */
-function attachmentCount(editor: EtaEditorHandle) {
+function attachmentCount(editor: EditorHandle) {
   return docToDraft(editor.doc()).draft.filter((part) => part.type === "file")
     .length;
 }
@@ -253,13 +253,13 @@ export function attachment(options: {
   uploads: Uploads;
   /** Refuses new files (an archived chat). */
   blocked?: () => boolean;
-}): TextPlugin & { pick: (editor: EtaEditorHandle) => Promise<void> } {
+}): TextPlugin & { pick: (editor: EditorHandle) => Promise<void> } {
   const { uploads } = options;
   /** The lightbox's picture, by its block id. */
   const open = signal<string>();
-  let handle: EtaEditorHandle | undefined;
+  let handle: EditorHandle | undefined;
   const { insert, pick } = fileInput(place, options.blocked);
-  function place(files: File[], editor: EtaEditorHandle) {
+  function place(files: File[], editor: EditorHandle) {
     const room = MAX_ATTACHMENTS - attachmentCount(editor);
     const nodes = files.map((file, index) => {
       const id = crypto.randomUUID();
@@ -298,7 +298,7 @@ export function attachment(options: {
             renderText: "[{name}]",
             parseDOM: [
               {
-                tag: "span[data-eta=file]",
+                tag: "span[data-yuki=file]",
                 getAttrs: {
                   id: "data-id",
                   name: "data-name",
@@ -310,7 +310,7 @@ export function attachment(options: {
             toDOM: [
               "span",
               {
-                "data-eta": "file",
+                "data-yuki": "file",
                 "data-id": { attr: "id" },
                 "data-name": { attr: "name" },
                 "data-type": { attr: "contentType" },

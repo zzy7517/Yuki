@@ -24,7 +24,7 @@ async function window(height = 900, many = false, skin: PaletteId = "default") {
     width: 1440,
     height,
     locale: "en-US",
-    ...(many ? { urlScheme: "eta://fixture/inbox-sidebar/many" } : {}),
+    ...(many ? { urlScheme: "yuki://fixture/inbox-sidebar/many" } : {}),
     storage: themeStorage(skin),
   });
   await app.waitFor("text:Design review");

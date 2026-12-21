@@ -39,7 +39,7 @@ test("a fold the reader chose survives a reload, as on the web", async () => {
   await first.press(cardHead);
   await first.press(draftHead);
   const saved = first.storage();
-  expect(JSON.parse(saved["eta.card-folds.v1"]!)).toEqual({
+  expect(JSON.parse(saved["yuki.card-folds.v1"]!)).toEqual({
     "card-1": 1,
     "draft-1": 1,
   });
@@ -62,7 +62,7 @@ test("cards nobody opened stay folded after a reload", async () => {
     width: 1440,
     height: 844,
     locale: "en-US",
-    storage: { "eta.card-folds.v1": JSON.stringify({ other: 0 }) },
+    storage: { "yuki.card-folds.v1": JSON.stringify({ other: 0 }) },
   });
   expect(app.texts()).not.toContain("Done");
   expect(app.texts()).not.toContain("Wrap the footer links under 360px.");

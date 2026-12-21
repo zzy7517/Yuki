@@ -3,7 +3,7 @@
  * the limit and degrades; it does not grow a branch for a platform that cannot
  * quote, send a file, or show that a reply is being written.
  */
-import type { ChannelPlatform } from "@eta/client-contracts";
+import type { ChannelPlatform } from "@yuki/client-contracts";
 
 export const Cap = {
   /** A reply can be hung on the message that came in. */

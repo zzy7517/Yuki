@@ -10,19 +10,19 @@ import type {
   ProjectView,
   SshHostView,
   UpgradeCheckView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type {
   WireEvent,
   WireSocket,
   WireSocketEvents,
   WireState,
-} from "@eta/client-contracts/wire";
+} from "@yuki/client-contracts/wire";
 import type { WebSocketConnection } from "websocket";
 import {
   fromWebSocket,
   initialWireState,
   Wire,
-} from "@eta/client-contracts/wire";
+} from "@yuki/client-contracts/wire";
 import {
   appInfo,
   cleanup,
@@ -91,7 +91,7 @@ export function defaultAddress(): HostAddress | null {
     if (!appInfo().development) return null;
     // NSH exposes environment metadata on the VM global.
     // eslint-disable-next-line node/prefer-global/process
-    const devHost = globalThis.process?.env?.ETA_HOST_ORIGIN;
+    const devHost = globalThis.process?.env?.YUKI_HOST_ORIGIN;
     if (!devHost) return null;
     try {
       return { origin: addressFrom(devHost) };
@@ -205,7 +205,7 @@ export function createHost(options: HostOptions = {}) {
     void cache?.flush();
   });
   const state = signal<WireState>(initialWireState());
-  /** The last failed action in the user's words, and as it came (for Details and the console). */
+
   const error = signal("");
   const errorDetail = signal("");
   /** The machine the failed action asked for, when it was one not connected: the way to connect it is offered then. */
@@ -484,7 +484,7 @@ export function createHost(options: HostOptions = {}) {
 
   /**
    * Call `target.action`. The names decide the answer's type, from the catalog
-   * (`@eta/client-contracts`), so a call need not say it; one that does say it keeps what it
+   * (`@yuki/client-contracts`), so a call need not say it; one that does say it keeps what it
    * said, for a plugin's target or a host whose answer the catalog does not write down yet.
    */
   async function call<

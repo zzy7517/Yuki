@@ -1,6 +1,6 @@
 import type { JSX } from "nsh";
 import type { Layout } from "../components";
-import type { UpgradeStatusView } from "@eta/client-contracts";
+import type { UpgradeStatusView } from "@yuki/client-contracts";
 import { effect, host as pageHost, platform, signal, View } from "nsh";
 import { Button, colors, grow, Label, row } from "../components";
 import { textFaces } from "../components/theme";

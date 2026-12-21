@@ -11,7 +11,7 @@ import type {
   ConversationResults,
   MemoryChange,
   MemorySettings,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Settings } from "../settings";
 import { messageOf } from "../store";
 import {

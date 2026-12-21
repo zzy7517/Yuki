@@ -1,4 +1,4 @@
-import type { ProvidersView } from "@eta/client-contracts";
+import type { ProvidersView } from "@yuki/client-contracts";
 import type { Persona } from "./persona-step";
 import { cleanup, effect, signal, View } from "nsh";
 import {
@@ -148,7 +148,7 @@ export function Onboard(props: { phone: boolean; onClose: () => void }) {
   return (
     <>
       <Modal
-        title={uiText("setUpEta")}
+        title={uiText("setUpYuki")}
         phone={props.phone}
         // A phone gets the whole screen, as the web's /onboard page.
         phonePage={props.phone}
@@ -160,7 +160,7 @@ export function Onboard(props: { phone: boolean; onClose: () => void }) {
         hideHeader
       >
         <Header
-          title={uiText("setUpEta")}
+          title={uiText("setUpYuki")}
           layout="desktop"
           dialog
           inset={space[16]}

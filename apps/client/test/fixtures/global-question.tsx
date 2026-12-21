@@ -1,4 +1,4 @@
-import type { InteractionView } from "@eta/client-contracts";
+import type { InteractionView } from "@yuki/client-contracts";
 import { mount, Storage, View, windowSize } from "nsh";
 import { QuestionDialog } from "../../src/pages/chat/pending";
 import { createHost, Host } from "../../src/services/host";

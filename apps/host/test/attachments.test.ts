@@ -3,12 +3,12 @@
  * chunks, what a chunk that did not arrive does, the two limits, a name that cannot climb out of
  * the directory, who may claim a file and who may not, and what a reader is told of one.
  */
-import type { AttachmentView } from "@eta/client-contracts";
+import type { AttachmentView } from "@yuki/client-contracts";
 import {
   ATTACH_CHUNK_BYTES,
   MAX_ATTACHMENTS,
   MAX_ATTACHMENT_BYTES,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { execFile } from "node:child_process";
 import {
   mkdirSync,

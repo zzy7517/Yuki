@@ -1,5 +1,5 @@
 import type { RichCommand } from "nsh/base";
-import type { EtaEditorHandle } from "../editor";
+import type { EditorHandle } from "../editor";
 import type { TextPlugin } from "../plugin";
 import { effect } from "nsh";
 import {
@@ -42,7 +42,7 @@ const newLine: RichCommand = first([
 ]);
 
 /** ⏎ in a code block: a new line; on the second empty line at its end, out of the block. */
-function codeLine(editor: EtaEditorHandle, block: Parent): boolean {
+function codeLine(editor: EditorHandle, block: Parent): boolean {
   const text = textOf(block);
   const end = block.start + text.length;
   const caret = (editor.session.selection as { head?: number }).head;
@@ -54,7 +54,7 @@ function codeLine(editor: EtaEditorHandle, block: Parent): boolean {
 }
 
 /** A paragraph that is only a fence (```` ```ts ````) as an empty code block of that language. */
-function fence(editor: EtaEditorHandle): boolean {
+function fence(editor: EditorHandle): boolean {
   const found = editor.session.findParentNode("paragraph") as Parent | null;
   if (!found) return false;
   const text = textOf(found);
@@ -73,7 +73,7 @@ function fence(editor: EtaEditorHandle): boolean {
  * empty line leaves the block), inside a list a new item (on an empty one, out of the list), and
  * on a line that is only a fence the code block. Whether it did something.
  */
-function enterInPlace(editor: EtaEditorHandle): boolean {
+function enterInPlace(editor: EditorHandle): boolean {
   if (!editor.rich) return false;
   const session = editor.session;
   const code = session.findParentNode("codeBlock") as Parent | null;
@@ -105,7 +105,7 @@ export function submitKeys(options: {
   /** Whether Escape is this plugin's now, and what it does. */
   escape?: () => (() => void) | undefined;
 }): TextPlugin {
-  let handle: EtaEditorHandle | undefined;
+  let handle: EditorHandle | undefined;
   const sends = (options.enter ?? "send") === "send";
   const enter = new RichEditorPlugin("submitKeys").captureKeys(
     sends ? ["Enter"] : ["Enter", "Mod-Enter"],

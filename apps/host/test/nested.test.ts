@@ -5,7 +5,7 @@
  * checkout, a linked worktree, a bare one), and elsewhere what git leaves in a checkout, made by
  * hand: the walk reads the markers and never asks git. An SSH host's folders are `ssh.test.ts`'s.
  */
-import type { NestedScan, ProjectResults } from "@eta/client-contracts";
+import type { NestedScan, ProjectResults } from "@yuki/client-contracts";
 import { execFileSync } from "node:child_process";
 import {
   mkdirSync,

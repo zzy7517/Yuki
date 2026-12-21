@@ -1,4 +1,4 @@
-import type { RunBlock } from "@eta/client-contracts";
+import type { RunBlock } from "@yuki/client-contracts";
 import { mount, View } from "nsh";
 import { palette, Palette } from "../../src/components";
 import { ProcessStep } from "../../src/pages/chat/process-step";

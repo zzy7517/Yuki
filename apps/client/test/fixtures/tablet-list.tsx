@@ -1,4 +1,4 @@
-import type { ConversationSummary } from "@eta/client-contracts";
+import type { ConversationSummary } from "@yuki/client-contracts";
 import type { Layout } from "../../src/components";
 import { mount, View, windowSize } from "nsh";
 import { Workspace } from "../../src/app/workspace";

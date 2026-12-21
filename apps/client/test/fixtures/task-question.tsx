@@ -2,7 +2,7 @@ import type {
   BoardTaskDetail,
   InteractionView,
   TaskRunView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { PanelTask } from "../../src/pages/chat/panel-task";
 import { TaskDetail } from "../../src/pages/tasks/task-detail";
@@ -10,7 +10,7 @@ import { createHost, Host } from "../../src/services/host";
 
 /*
  * Task #1, which Ada executes, whose run asked "Which branch should I cut?" and waits. The task
- * opens on its page at the window's layout, or (eta://fixture/panel) in the chat's task panel.
+ * opens on its page at the window's layout, or (yuki://fixture/panel) in the chat's task panel.
  * Answering marks the question answered, as the host does, and says what was sent.
  */
 const start = Date.now() - 60_000;
@@ -77,9 +77,9 @@ const question = (status: InteractionView["status"]): InteractionView => ({
 function Fixture() {
   const host = createHost();
   host.address.set({ origin: "http://example.invalid" });
-  const panel = UrlScheme.url() === "eta://fixture/panel";
-  const native = UrlScheme.url() === "eta://fixture/native";
-  const readOnly = UrlScheme.url() === "eta://fixture/readonly";
+  const panel = UrlScheme.url() === "yuki://fixture/panel";
+  const native = UrlScheme.url() === "yuki://fixture/native";
+  const readOnly = UrlScheme.url() === "yuki://fixture/readonly";
   const sent = signal("");
   const prompt = "Which branch should I cut?";
   const entry = {

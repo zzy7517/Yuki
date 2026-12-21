@@ -4,18 +4,16 @@
  * Work leaves a conversation as a draft, never as a task: the row is a `task_draft` in the
  * timeline, the user reads it there, edits it and confirms it (`tasks.confirmDraft`), and only
  * then is a task made (`board.ts`, as the user's own). An agent cannot put work on the board
- * behind the user's back, which is the rule eta has and this host keeps. The one way a proposal is
- * a task at once is the user's own setting (`tasks.createTasksDirectly`): then the card is written
+ * behind the user's back. The one way a proposal is a task at once is the user's own setting
+ * (`tasks.createTasksDirectly`): then the card is written
  * where the draft would have waited (`made`, `proposals.ts`).
  *
  * The shape is the contracts' (`TaskDraftData`, `packages/client-contracts/src/tasks.ts`): what the
  * row carries is what the client already reads, so a host that writes drafts and a client that has
  * drawn them since before this host could say one are not two formats.
  *
- * Ported rules: eta's `apps/eta/src/tasks/drafts.ts` (0xfe-project/eta, MIT; see `scripts/vendor/`),
- * which keeps the same row and the same two decisions. Changed: a draft is written here by a task's
- * executor (`draft_task`, `tools.ts`) and by a conversation's agent (`conversation-tools.ts`),
- * where eta's also came from Captain; there is no draft timeout yet (`archiver.ts` says the setting
+ * A draft is written here by a task's executor (`draft_task`, `tools.ts`) and by a conversation's
+ * agent (`conversation-tools.ts`). There is no draft timeout yet (`archiver.ts` says the setting
  * is kept, unread), no automatic confirmation, and no refreshing of the card after it is made
  * (`cards.ts` is not here), so the row keeps the facts it had when it was confirmed.
  */
@@ -23,7 +21,7 @@ import type {
   MessageView,
   TaskDraftData,
   TaskDraftStatus,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Timeline } from "../conversations/store";
 import { Refusal } from "../wire";
 

@@ -23,7 +23,7 @@ import {
   type UsagePricingStatus,
   type UsageTotals,
   type UsageWindow,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Wire } from "../pipe/wire-service";
 import type { Row, Store } from "../store";
 import { op, publish, Refusal } from "../wire";

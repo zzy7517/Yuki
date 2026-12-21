@@ -1,7 +1,4 @@
 /*
- * Ported from eta (`apps/eta/src/tasks/board.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`,
- * under the MIT license.
- *
  * Changed:
  * - What belongs to a conversation's task cards is left out with the cards (`cards.ts`): the draft
  *   an agent proposes is written and decided in `drafts.ts`, which this board's `make` is called
@@ -9,13 +6,13 @@
  *   the change. A Worker that delegates with create_subtask retains its own executor, while
  *   manual plans take their status from their subtasks.
  * - A comment may carry files (`attachments.ts`), which it claims in the same write that records
- *   it: eta refused them here because this host had nowhere to keep them.
+ *   it.
  * - The rows are written through this host's `Store`, and the news of a change waits until the
  *   write it was made in is in (`#announce`): nobody is told of a change that is rolled back.
  * - After a write, every task whose page reads the changed one is told of it, whether or not its
- *   own status moved (`#readersOf`). eta tells of a parent only when its status moved, so a
- *   parent's page that was open grew stale as its subtasks moved, and so did the page of a task
- *   whose dependency was retitled. An announcement that changes nothing sends no frame.
+ *   own status moved (`#readersOf`). A parent's page that was open would otherwise grow stale as
+ *   its subtasks moved, and so would the page of a task whose dependency was retitled. An
+ *   announcement that changes nothing sends no frame.
  */
 import type { MessageRecord } from "../conversations/store";
 import type { TaskChats } from "./chats";
@@ -35,14 +32,14 @@ import type {
   TaskUsageBrief,
   TaskWaitView,
   TaskWorkspaceMode,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { type Agents, scopedModel } from "../agents";
 import type { Attachments } from "../attachments";
 import type { Conversations } from "../conversations/store";
 import type { Projects } from "../projects";
 import type { Store } from "../store";
 import { Refusal } from "../wire";
-import { statusEntry, TASK_STATUSES } from "@eta/client-contracts";
+import { statusEntry, TASK_STATUSES } from "@yuki/client-contracts";
 import { branchOf, taskNumberIn } from "@yuki/reposcan";
 import { resolveAssignee } from "./assignee";
 import { branchKnown, nameOf, TaskGraph } from "./graph";
@@ -549,7 +546,7 @@ export class TaskBoard {
       /**
        * The agent whose draft this is, when the batch is an agent's proposal the user confirmed
        * (`drafts.ts`, `tasks.confirmDraft`): the tasks are made as that agent's, so the board says
-       * who asked for the work and its executor defaults to that agent, as in eta. The actor is
+       * who asked for the work and its executor defaults to that agent. The actor is
        * still the user: an agent cannot make tasks behind their back.
        */
       madeBy?: string | undefined;
@@ -1251,8 +1248,8 @@ export class TaskBoard {
    * A base a task names, resolved: `#N` is that task's branch (`yuki/task-<N>`, or the name
    * its worktree took when that one was another task's), so one task can build on another. A
    * branch or commit is kept as written. An empty base is none at all (null), so where the
-   * worktree starts is derived, as for a task that names none (eta keeps the empty string, which
-   * is neither). One git would take for an option of its own is refused.
+   * worktree starts is derived, as for a task that names none. One git would take for an option
+   * of its own is refused.
    */
   #baseOf(base: string): string | null {
     const trimmed = base.trim();
@@ -1398,7 +1395,7 @@ export class TaskBoard {
    * of it reached them (`#tellOf`); what is left is the runs': a parent done has its runs
    * stopped, and the queue looks again, since what waits on it may start. Its worktree, if a run
    * made it one before it had subtasks, stays until it is archived, as a finished task's does that
-   * was not finished by hand (as in eta).
+   * was not finished by hand.
    */
   #derived(moved: readonly Moved[]): void {
     for (const { id, status } of moved)

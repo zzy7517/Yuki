@@ -8,7 +8,7 @@ const editor = (agent: string) =>
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: `eta://fixture/${agent}`,
+    urlScheme: `yuki://fixture/${agent}`,
   });
 
 /** The levels the thinking menu offers, after its "Model default". */

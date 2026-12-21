@@ -12,7 +12,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { McpSignIn } from "@eta/client-contracts";
+import type { McpSignIn } from "@yuki/client-contracts";
 import type { Catalog, McpRow, OAuthTokens } from "./catalog";
 
 /** How long the listener waits for the browser to come back. */

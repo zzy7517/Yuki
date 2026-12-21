@@ -17,6 +17,7 @@ import { pathToFileURL } from "node:url";
 import { RELEASES, VERSION, installArchiveToCache } from "./nsh.mjs";
 import { releaseConfig } from "./mac-release-config.mjs";
 import { writeAssets } from "./client-assets.mjs";
+import { assertEmbedded, embedDesktopHost } from "./mac-desktop-host.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -150,6 +151,12 @@ async function main() {
       "arm64",
       "x86_64",
     );
+    await embedDesktopHost({
+      root,
+      bundle,
+      cacheDir: join(temp, "yuki-node-runtime"),
+    });
+    assertEmbedded(bundle);
     if (identity) {
       const submission = join(dir, "Yuki.zip");
       run("ditto", "-c", "-k", "--keepParent", bundle, submission);

@@ -418,25 +418,37 @@ for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 function startHost() {
   told = undefined;
   hostPid = undefined;
+  // A packaged desktop host has no pnpm: the bundled Node runs the same serve entry.
+  const packaged = process.env.YUKI_PACKAGED === "1";
   // No `--` before the host's flags: pnpm gives the script what follows the script's name as it
   // is, and a `--` of its own would be the host's first flag.
-  const started = spawn(
-    runsPnpm.program,
-    [...runsPnpm.before, "run", "serve", ...args],
-    {
-      cwd: hostDir,
-      env: {
-        ...process.env,
-        YUKI_SUPERVISOR: `http://127.0.0.1:${port}`,
-        YUKI_SUPERVISOR_TOKEN: token,
-      },
-      stdio: "inherit",
-      shell: runsPnpm.shell,
-    },
-  );
+  const started = packaged
+    ? spawn(process.execPath, ["--import", "tsx", "src/main.ts", ...args], {
+        cwd: hostDir,
+        env: {
+          ...process.env,
+          YUKI_SUPERVISOR: `http://127.0.0.1:${port}`,
+          YUKI_SUPERVISOR_TOKEN: token,
+        },
+        stdio: "inherit",
+      })
+    : spawn(runsPnpm.program, [...runsPnpm.before, "run", "serve", ...args], {
+        cwd: hostDir,
+        env: {
+          ...process.env,
+          YUKI_SUPERVISOR: `http://127.0.0.1:${port}`,
+          YUKI_SUPERVISOR_TOKEN: token,
+        },
+        stdio: "inherit",
+        shell: runsPnpm.shell,
+      });
   child = started;
   started.once("error", (error) => {
-    say(`could not start the host (${error.message}): is pnpm installed?`);
+    say(
+      packaged
+        ? `could not start the host (${error.message})`
+        : `could not start the host (${error.message}): is pnpm installed?`,
+    );
     process.exit(1);
   });
   started.once("exit", (code, signal) => {

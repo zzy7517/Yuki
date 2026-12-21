@@ -1,5 +1,5 @@
-import type { BoardTaskView } from "@eta/client-contracts";
-import { isExecutingRunStatus } from "@eta/client-contracts";
+import type { BoardTaskView } from "@yuki/client-contracts";
+import { isExecutingRunStatus } from "@yuki/client-contracts";
 import { computed, View } from "nsh";
 import { colors, focusRing, Icon, Label, row } from "../components";
 import { hoverFade } from "../components/motion";

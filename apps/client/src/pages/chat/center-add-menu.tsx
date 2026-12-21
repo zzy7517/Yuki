@@ -2,7 +2,7 @@ import type {
   WorkspaceSessionInfo,
   WorkspaceTarget,
   WorkspaceTerminalInfo,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { signal, View } from "nsh";
 import { colors, focusRing, Icon, Label, row } from "../../components";
 import {

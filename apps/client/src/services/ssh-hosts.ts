@@ -3,8 +3,8 @@ import type {
   SshCredentialPrompt,
   SshFailure,
   SshHostView,
-} from "@eta/client-contracts";
-import { WireError } from "@eta/client-contracts/wire";
+} from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
 import { effect } from "nsh";
 import { shownWhile } from "../components/pending";
 import { localizedText, uiText } from "../i18n";
@@ -294,7 +294,6 @@ interface SshTarget {
  * brackets: the host, the user when one is said, the port when one is said. Null when nothing
  * is typed or no port that is one came with it; what was typed is then sent as it is, for the
  * host to refuse in its own words. After orca's `parseSshHostInput` and
- * `applyParsedSshHostInput` (MIT; see `scripts/vendor/`): a user and a port typed with the host fill
  * the fields that were left as they were.
  */
 export function parseSshTarget(raw: string): SshTarget | null {

@@ -9,9 +9,9 @@ import type {
   RunBlock,
   TranscriptSection,
   ViewCore,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { JSX, ViewRef } from "nsh";
-import type { TextPlugin, TextSelection } from "../../components/eta-editor";
+import type { TextPlugin, TextSelection } from "../../components/editor";
 import type { DeliveryActions } from "./composer-delivery";
 import type { ProcessSegment, RunFlowPiece } from "./process-segments";
 import type { TaskMessageRole, TaskRoleContext } from "./task-role";
@@ -27,9 +27,9 @@ import {
   runBlocks,
   runFromOf,
   savedSteps,
-} from "@eta/client-contracts";
-import { pasteBlocksOf } from "@eta/client-contracts/composer-draft";
-import { mentionLabel } from "@eta/client-contracts/composer-target";
+} from "@yuki/client-contracts";
+import { pasteBlocksOf } from "@yuki/client-contracts/composer-draft";
+import { mentionLabel } from "@yuki/client-contracts/composer-target";
 import {
   cleanup,
   Clipboard,
@@ -59,7 +59,7 @@ import {
   LineRoom,
   shownFiles,
   shownMentions,
-} from "../../components/eta-editor";
+} from "../../components/editor";
 import { showToast } from "../../components/toast";
 import {
   avatar,

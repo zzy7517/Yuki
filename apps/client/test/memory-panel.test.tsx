@@ -138,7 +138,7 @@ const workspace = (width: number) =>
     platform: "web",
     locale: "en-US",
     urlScheme:
-      "eta://fixture/direct-project-single-leader-global-home-bound-memory/",
+      "yuki://fixture/direct-project-single-leader-global-home-bound-memory/",
   });
 
 test("the real desktop workspace reaches both Leader scopes, and a chat made from an empty project's row is a chat like any other", async () => {

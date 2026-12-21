@@ -93,7 +93,7 @@ test("switching Images in messages to Expanded takes the pictures' names out and
 });
 
 test("the choice is kept on the device", async () => {
-  const app = await start({ "eta.messages.pictures": "expanded" });
+  const app = await start({ "yuki.messages.pictures": "expanded" });
   await app.waitUntil(() => cards(app) === 3);
   expect(app.shows("text:Expanded")).toBe(true);
 });

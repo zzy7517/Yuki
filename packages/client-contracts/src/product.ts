@@ -12,7 +12,7 @@
  * the client joins them against the lists it already holds, so renaming an agent moves one
  * section and not every conversation.
  */
-import type { CallFrame } from "@eta/client-wire-proto";
+import type { CallFrame } from "@yuki/client-wire-proto";
 import type { ChatAnswer } from "./ask";
 import type { ThinkingLevel } from "./data";
 import type { DaemonInstall } from "./link";
@@ -159,8 +159,8 @@ export interface ProjectView {
   /** The primary directory's path; `""` while the project has no directory. */
   path: string;
   /**
-   * The path as its machine writes it for a person: `~/Developer/eta` under the machine's home,
-   * `~\code\eta` on Windows, the path itself elsewhere. Clients show it as it is.
+   * The path as its machine writes it for a person: `~/Developer/yuki` under the machine's home,
+   * `~\code\yuki` on Windows, the path itself elsewhere. Clients show it as it is.
    */
   display: string;
   name: string;
@@ -170,7 +170,7 @@ export interface ProjectView {
   archived: boolean;
   /**
    * The directory is inside a git work tree: its tasks can work in worktrees of it. Absent from a
-   * host that does not ask (eta's), which the page reads as a plain directory.
+   * host that does not ask, which the page reads as a plain directory.
    */
   git?: boolean;
   /**

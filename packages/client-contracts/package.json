@@ -1,5 +1,5 @@
 {
-  "name": "@eta/client-contracts",
+  "name": "@yuki/client-contracts",
   "type": "module",
   "version": "0.1.0",
   "private": true,
@@ -29,7 +29,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@eta/client-wire-proto": "*",
+    "@yuki/client-wire-proto": "*",
     "diff": "^9.0.0",
     "git-url-parse": "16.1.0",
     "hosted-git-info": "10.1.1"

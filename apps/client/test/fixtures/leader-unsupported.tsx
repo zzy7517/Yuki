@@ -5,7 +5,7 @@ import type {
   ConversationSummary,
   MachineView,
   ProjectView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { NotificationHost } from "../../src/components/notifications";
 import { SetLeaderButton } from "../../src/pages/chat/global-leader-home";

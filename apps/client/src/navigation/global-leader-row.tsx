@@ -1,4 +1,4 @@
-import type { ConversationSummary } from "@eta/client-contracts";
+import type { ConversationSummary } from "@yuki/client-contracts";
 import type { Point } from "nsh";
 import { View } from "nsh";
 import { colors, focusRing, Label, row, sizes } from "../components";

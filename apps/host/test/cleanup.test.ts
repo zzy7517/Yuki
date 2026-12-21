@@ -11,8 +11,8 @@ import type {
   WorkspaceChanges,
   WorkspaceCleanupSettings,
   WorkspaceFactsView,
-} from "@eta/client-contracts";
-import { DEFAULT_WORKSPACE_CLEANUP_SETTINGS } from "@eta/client-contracts";
+} from "@yuki/client-contracts";
+import { DEFAULT_WORKSPACE_CLEANUP_SETTINGS } from "@yuki/client-contracts";
 import { describe, expect, it } from "vitest";
 import { anyRuleOn, type VerdictInput, verdictOf } from "../src/tasks/cleanup";
 

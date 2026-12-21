@@ -7,9 +7,9 @@ import type {
   RustAccelerationMode,
   RustAccelerationResults,
   RustHostStatusView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Layout } from "../../components";
-import { MAX_PROJECT_DESCRIPTION, TASK_STATUSES } from "@eta/client-contracts";
+import { MAX_PROJECT_DESCRIPTION, TASK_STATUSES } from "@yuki/client-contracts";
 import { cleanup, effect, signal, View } from "nsh";
 import {
   ActionItem,

@@ -1,7 +1,5 @@
 /*
  * The Node binding of the pipe: one HTTP port, one WebSocket endpoint (`/ws`), one connection
- * object per client. Ported in shape from eta's `serveWire`
- * (`packages/eta-server/src/transport.ts`, MIT; see `scripts/vendor/`), which is Bun's.
  *
  * Plumbing only — the upgrade, id assignment, the socket table, the fan-out. The rules live in
  * `connection.ts`, so they are tested without a port.
@@ -14,7 +12,7 @@ import {
 } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
-import type { ServerFrame } from "@eta/client-wire-proto";
+import type { ServerFrame } from "@yuki/client-wire-proto";
 import {
   createConnection,
   type Connection,

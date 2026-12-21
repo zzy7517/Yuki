@@ -5,7 +5,7 @@ import type {
   MemberView,
   MessageView,
   TimelineSection,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { cleanup, computed, effect, lifecycle, signal, untracked } from "nsh";
 import { follow, useHost } from "../../services/host";
 import { hasProjectChats, projectHistory } from "../../services/project-chats";

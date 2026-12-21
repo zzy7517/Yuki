@@ -1,4 +1,4 @@
-import type { SshHostView } from "@eta/client-contracts";
+import type { SshHostView } from "@yuki/client-contracts";
 import type { ViewStyle } from "nsh";
 import type { Layout } from "../../components";
 import { Popover, Sheet } from "nsh/base";

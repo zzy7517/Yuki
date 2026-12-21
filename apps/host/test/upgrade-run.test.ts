@@ -13,7 +13,7 @@ import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import type { UpgradeBusy, UpgradeStatusView } from "@eta/client-contracts";
+import type { UpgradeBusy, UpgradeStatusView } from "@yuki/client-contracts";
 import { afterEach, describe, expect, it } from "vitest";
 import { connect, until } from "./client";
 import { kindsOf, lab, type Lab } from "./upgrade-lab";

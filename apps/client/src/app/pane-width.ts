@@ -1,5 +1,6 @@
 import { signal, Storage } from "nsh";
 import { sizes } from "../components/tokens";
+import { readStored } from "../services/stored";
 
 /**
  * The widths the reader dragged the desktop sidebar, conversation panel and task page's rail to,
@@ -16,9 +17,9 @@ export const paneLimits = {
 } as const;
 
 const keys: Record<Pane, string> = {
-  sidebar: "eta.sidebar.width",
-  panel: "eta.panel.width",
-  task: "eta.task.width",
+  sidebar: "yuki.sidebar.width",
+  panel: "yuki.panel.width",
+  task: "yuki.task.width",
 };
 
 /** `width` rounded and held to the pane's range; a value that is not a number is the default. */
@@ -62,7 +63,7 @@ function load() {
   if (loaded) return;
   loaded = true;
   for (const pane of ["sidebar", "panel", "task"] as const)
-    void Storage.getItem(keys[pane])
+    void readStored(keys[pane])
       .then((raw) => {
         const stored = parsePaneWidth(pane, raw);
         // A drag made before storage answered is newer than what it held.

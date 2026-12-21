@@ -1,10 +1,6 @@
 /**
  * What the client imports and git does not keep: three assets copied out of node_modules, and
  * the icons `apps/client/nsh.json` names, written from the logo (`assets/Yuki-Logo.svg`).
- *
- * Ported to Node from eta's `scripts/client-icons.ts` and the asset copies in its
- * `scripts/nsh-client.ts` (0xfe-project/eta, MIT; see VENDORED.md). The logo it reads is
- * Yuki's own; eta's stayed with eta.
  */
 import {
   copyFileSync,

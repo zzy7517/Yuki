@@ -1,4 +1,4 @@
-import type { SshHostView } from "@eta/client-contracts";
+import type { SshHostView } from "@yuki/client-contracts";
 import { View } from "nsh";
 import { Button } from "../ui/button";
 import { Icon, Label } from "../ui/text";

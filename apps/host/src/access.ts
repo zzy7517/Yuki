@@ -1,6 +1,5 @@
 /*
- * Who may reach the host. Ported from eta's `access.ts` (0xfe-project/eta, MIT; see `scripts/vendor/`):
- * two independent checks, both run before any route and before the WebSocket upgrade — the pipe
+ * Who may reach the host: two independent checks, both run before any route and before the WebSocket upgrade — the pipe
  * runs commands and reads files as this user, so it is the one thing that must never be
  * reachable by accident.
  *
@@ -15,8 +14,7 @@
  *
  * **Token gate.** On when a token file is given or the host listens beyond loopback, because then
  * anything that can route to the port can use it. Everything but `/up` needs the token: as
- * `Authorization: Bearer …` (a script), as `X-Eta-Token` (the header eta's phone app sends; kept
- * so a client lifted from eta needs no change there), or as a cookie (a browser), which
+ * `Authorization: Bearer …` (a script), or as a cookie (a browser), which
  * `/?token=…` trades the token for once. The cookie holds a hash of the token, never the token,
  * and is `SameSite=Strict` so another site's request does not carry it.
  *

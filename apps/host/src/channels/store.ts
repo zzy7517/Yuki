@@ -5,8 +5,8 @@ import type {
   ChannelPlatform,
   ChannelStatus,
   ChannelView,
-} from "@eta/client-contracts";
-import { CHANNEL_PLATFORMS } from "@eta/client-contracts";
+} from "@yuki/client-contracts";
+import { CHANNEL_PLATFORMS } from "@yuki/client-contracts";
 import { newId, type Store } from "../store";
 
 export interface ChannelRecord {

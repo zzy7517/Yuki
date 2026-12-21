@@ -105,7 +105,7 @@ export function WorkspaceSkeleton(props: {
   return (
     <View
       role={props.backdrop ? undefined : "progressbar"}
-      accessibilityLabel={props.backdrop ? undefined : uiText("loadingEta")}
+      accessibilityLabel={props.backdrop ? undefined : uiText("loadingYuki")}
       style={{
         ...fill,
         flexDirection: "row",

@@ -1,21 +1,21 @@
 import type {
   DocNode,
   SerializedDraft,
-} from "@eta/client-contracts/composer-doc";
+} from "@yuki/client-contracts/composer-doc";
 import type { JSX, ViewStyle } from "nsh";
 import type {
   TextViewDocument,
   TextViewSelectionEvent,
   TextViewStyles,
 } from "nsh/base";
-import type { EtaEditorHandle } from "./editor";
+import type { EditorHandle } from "./editor";
 import type { TextTheme } from "./look";
 import type { StoredText } from "./markdown";
 import type { TextPlugin, ViewContext, ViewPart } from "./plugin";
 import type { ShownText } from "./view-source";
 import { computed, Text, untracked, View } from "nsh";
 import { TextView } from "nsh/base";
-import { createEtaEditor, EtaEditor } from "./editor";
+import { createEditor as makeEditor, Editor as EditorView } from "./editor";
 import { baseText, partsOf, useTextTheme, viewLook } from "./look";
 import { docToStoredMarkdown, markdownToDoc } from "./markdown";
 import { selectedText } from "./selected-text";
@@ -68,9 +68,9 @@ export interface TextSystem {
     doc?: DocNode | null;
     /** Or the first text, as kept (Markdown, with its pastes and mentions). */
     text?: StoredText;
-  }) => EtaEditorHandle;
+  }) => EditorHandle;
   /** The editor's view. */
-  Editor: typeof EtaEditor;
+  Editor: typeof EditorView;
   /** Text as kept, shown (nsh `TextView`) with the view half of the system's plugins. */
   View: (props: TextViewProps) => JSX.Element;
   /** Markdown (with its pastes and mentions) as a document. */
@@ -155,14 +155,14 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
   }
   const read = (text: StoredText) => markdownToDoc(text);
   const createEditor: TextSystem["createEditor"] = (options = {}) =>
-    createEtaEditor({
+    makeEditor({
       plugins: [...plugins, ...(options.plugins ?? [])],
       doc: options.doc ?? (options.text ? read(options.text) : undefined),
     });
   return {
     plugins,
     createEditor,
-    Editor: EtaEditor,
+    Editor: EditorView,
     View(props) {
       const theme = useTextTheme();
       const own = viewOf([...plugins, ...(props.plugins ?? [])]);
@@ -243,7 +243,7 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
       return (
         <View
           accessibilityLabel={props.label}
-          testID="eta-text"
+          testID="text"
           style={props.style}
         >
           <TextView

@@ -2,7 +2,7 @@ import type {
   BoardTaskView,
   TaskTokenTotals,
   TaskUsageBrief,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { TextStyle, ViewStyle } from "nsh";
 import type { TextVariant } from "../../components";
 import { signal, Storage, View } from "nsh";
@@ -10,6 +10,7 @@ import { colors, Label, row } from "../../components";
 import { space, weight } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
 import { followSession, useHost } from "../../services/host";
+import { readStored } from "../../services/stored";
 import {
   exactTokens,
   formatCost,
@@ -26,7 +27,7 @@ import { HintBox } from "../../ui/hint-box";
  * them.
  */
 
-const shownKey = "eta.tasks.usage";
+const shownKey = "yuki.tasks.usage";
 const shown = signal(false);
 let loaded = false;
 let touched = false;
@@ -34,7 +35,7 @@ let touched = false;
 function load() {
   if (loaded) return;
   loaded = true;
-  void Storage.getItem(shownKey)
+  void readStored(shownKey)
     .then((value) => {
       if (!touched) shown.set(value === "true");
     })
@@ -93,7 +94,7 @@ export function cardUsage(
 
 /**
  * The live output rate of a session, read from its `metrics` the way the members' sidebar reads
- * it. Only eta's own loop measures one: on Claude Code, Codex or an ACP agent there is none, and
+ * it. Only own loop measures one: on Claude Code, Codex or an ACP agent there is none, and
  * nothing is said. Undefined when there is no rate to say.
  */
 export function useLiveRate(session: () => string | null | undefined) {
@@ -176,7 +177,7 @@ export function usageText(
 
 /**
  * A task's usage on one line: tokens (and the model, where there is room), then the live rate in
- * green while a run of eta's own loop is going. Nothing for a task that never ran, nor while the
+ * green while a run of own loop is going. Nothing for a task that never ran, nor while the
  * setting is off (unless `always`).
  */
 export function UsageLine(props: {

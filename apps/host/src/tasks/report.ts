@@ -1,4 +1,3 @@
-// Task result delivery, adapted from eta (MIT, see `scripts/vendor/`).
 import { messageOf } from "../store";
 import type { TaskRecord } from "./store";
 

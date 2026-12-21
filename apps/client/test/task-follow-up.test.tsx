@@ -58,7 +58,7 @@ test("reopening a task restores reports from multiple history pages and the offl
   const app = await open(fixture, {
     width: 1200,
     height: 1450,
-    urlScheme: "eta://fixture/reopen",
+    urlScheme: "yuki://fixture/reopen",
   });
   await app.waitFor("text:Updated.");
   await app.waitFor("text:" + report);
@@ -68,7 +68,7 @@ test("reopening a task restores reports from multiple history pages and the offl
   const cached = await open(fixture, {
     width: 1200,
     height: 1450,
-    urlScheme: "eta://fixture/offline",
+    urlScheme: "yuki://fixture/offline",
     storage: app.storage(),
   });
   await cached.waitFor("text:" + report);
@@ -80,7 +80,7 @@ for (const scenario of ["deferred", "deferred-stale"]) {
     const app = await open(fixture, {
       width: 1200,
       height: 1000,
-      urlScheme: "eta://fixture/" + scenario,
+      urlScheme: "yuki://fixture/" + scenario,
     });
     await app.waitFor("text:" + report);
     expect(app.shows("text:Process requests: 0")).toBe(true);
@@ -119,7 +119,7 @@ test("an idle task chat exposes its native subagent and its subsequent output", 
       width,
       height: 900,
       locale: "en-US",
-      urlScheme: "eta://fixture/subagents",
+      urlScheme: "yuki://fixture/subagents",
     });
     const label = width === 390 ? "Subagents · 1" : "Subagents · 1 · 1 running";
     await app.waitFor("label:" + label);
@@ -137,7 +137,7 @@ for (const width of [1200, 390]) {
     const app = await open(fixture, {
       width,
       height: 1300,
-      urlScheme: "eta://fixture/deferred-pi-notes",
+      urlScheme: "yuki://fixture/deferred-pi-notes",
     });
     await app.waitFor("text:" + report);
     expect(app.count("text:Checking the configuration.")).toBe(1);
@@ -162,7 +162,7 @@ test("a missing Pi answer explains the follow-up in Chinese", async () => {
     width: 390,
     height: 1050,
     locale: "zh-CN",
-    urlScheme: "eta://fixture/pi-no-answer",
+    urlScheme: "yuki://fixture/pi-no-answer",
   });
   expect(
     app.texts().some((t) => t.includes("已追问一次，Pi 仍未给出最终答复")),

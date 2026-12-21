@@ -5,11 +5,11 @@
  * including never letting a file be read as a page on the host's own origin. Each case here is one
  * that would be a bug if it passed, so they are kept beside the happy paths (`attachments.test.ts`).
  */
-import type { AttachmentView } from "@eta/client-contracts";
+import type { AttachmentView } from "@yuki/client-contracts";
 import {
   ATTACH_CHUNK_BYTES,
   MAX_ATTACHMENT_BYTES,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   mkdirSync,
   mkdtempSync,

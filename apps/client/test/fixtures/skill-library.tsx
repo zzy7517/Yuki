@@ -14,8 +14,8 @@ import type {
   SkillRootsView,
   SkillUpdate,
   SkillView,
-} from "@eta/client-contracts";
-import { WireError } from "@eta/client-contracts/wire";
+} from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
 import {
   colorScheme,
   mount,
@@ -39,7 +39,7 @@ import { createHost, Host } from "../../src/services/host";
 // folder and two from git: `deploy` changed here, an update waiting, a conflict where it should
 // stand; `release-notes` and `deploy` given to a project too, with a conflict in the project's
 // folder and one kept there; `old-notes` with its folder gone), five agents of whom two cannot
-// be ticked, and the host's roots. Every call is logged as `<target>.<action> <json>`, and what the host keeps follows each call as a host's would. Storage `eta.appearance.palette`
+// be ticked, and the host's roots. Every call is logged as `<target>.<action> <json>`, and what the host keeps follows each call as a host's would. Storage `yuki.appearance.palette`
 // picks the skin. The URL names a variant: `empty` (no skill yet), `no-places` (a host whose
 // folders cannot be walked, so no folder browser), `taken` (every name the library already
 // has), `missing` (the host names the library's calls but answers nothing for it),
@@ -48,7 +48,7 @@ import { createHost, Host } from "../../src/services/host";
 // workspace over the same host, to reach Settings the way the user does).
 //
 // The host says hello with the library's own ops, `skills.add` to `skills.removeFromProject`,
-// and no `plugins` target: those `skills.*` ops are what once turned eta's plugin pages and
+// and no `plugins` target: those `skills.*` ops are what once turned plugin pages and
 // their market on, and must not now (`services/features.ts`). The first line of the screen says
 // what `useFeatures` makes of it, for a test to hold on to.
 
@@ -411,7 +411,7 @@ function listing(path: string): PlaceListing {
   };
 }
 
-void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
+void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
   const paletteId = signal(storedPalette(storedSkin));
   const fonts = signal({ interface: "", mono: "" });
   function Fixture() {

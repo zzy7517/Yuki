@@ -6,7 +6,7 @@ import { media } from "../../components/theme";
 import { layer } from "../../components/tokens";
 import { scannerDocument } from "./scanner-document";
 
-const cameraOrigin = "https://eta-camera.invalid/";
+const cameraOrigin = "https://yuki-camera.invalid/";
 
 export function Scanner(props: {
   onCode: (text: string) => void;

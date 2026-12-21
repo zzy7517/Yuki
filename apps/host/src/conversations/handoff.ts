@@ -4,7 +4,7 @@
  * The page keeps the timeline. The new agent sees earlier messages in its first
  * prompt, in order, up to the most recent context clear when reading backwards.
  */
-import type { MessageView } from "@eta/client-contracts";
+import type { MessageView } from "@yuki/client-contracts";
 import { clearsContext } from "./scope";
 import { IN_FLIGHT } from "./store";
 

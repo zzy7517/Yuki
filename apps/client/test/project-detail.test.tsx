@@ -18,7 +18,7 @@ test("a project can start without a folder and offers to link one", async () => 
     width: 1280,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture/multi-dir",
+    urlScheme: "yuki://fixture/multi-dir",
   });
   await app.waitFor("label:Add project");
   await app.press("label:Add project");
@@ -39,7 +39,7 @@ test("a project sends the selected directory id and explains when a link must st
     width: 1280,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture/multi-dir",
+    urlScheme: "yuki://fixture/multi-dir",
   });
   await opened(app);
   await app.press("label:Manage sdk");
@@ -518,7 +518,7 @@ test("a Git project offers LayerFS guidance on its SSH machine, plain folders do
     height: 980,
     locale: "en-US",
     storage: { runs: "yes" },
-    urlScheme: "eta://fixture/layer-guide",
+    urlScheme: "yuki://fixture/layer-guide",
   });
   await opened(app, "Lab site");
   await app.waitFor("text:lab · New isolated tasks use Git worktree");
@@ -540,7 +540,7 @@ test("installs directly from the project overview and refreshes the SSH machine"
     height: 980,
     locale: "en-US",
     storage: { runs: "yes" },
-    urlScheme: "eta://fixture/layer-ready",
+    urlScheme: "yuki://fixture/layer-ready",
   });
   await opened(app, "Lab site");
   await app.waitFor("label:Install and enable");

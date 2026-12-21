@@ -2,7 +2,7 @@
  * The connection rules with no port and no socket library (`pipe/connection.ts`, `wire-service.ts`,
  * `registry.ts`): hello, calls, order, subscriptions, and what is refused.
  */
-import type { ServerFrame } from "@eta/client-wire-proto";
+import type { ServerFrame } from "@yuki/client-wire-proto";
 import { describe, expect, it } from "vitest";
 import { createConnection } from "../src/pipe/connection";
 import { createWire } from "../src/pipe/wire-service";

@@ -3,7 +3,7 @@ import type {
   MemberView,
   MessageView,
   ViewMessageRow,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { colorScheme, mount, signal, UrlScheme, View, windowSize } from "nsh";
 import { Button, Label, palette, Palette } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";

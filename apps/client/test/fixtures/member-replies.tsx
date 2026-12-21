@@ -1,4 +1,4 @@
-import type { MemberView } from "@eta/client-contracts";
+import type { MemberView } from "@yuki/client-contracts";
 import { mount, signal, Text, View, windowSize } from "nsh";
 import { Button } from "../../src/components";
 import { Composer } from "../../src/pages/chat/composer";

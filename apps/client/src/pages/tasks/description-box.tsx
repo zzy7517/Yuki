@@ -1,12 +1,12 @@
-import type { AttachmentView } from "@eta/client-contracts";
-import type { MenuMember } from "@eta/client-contracts/composer-menu";
+import type { AttachmentView } from "@yuki/client-contracts";
+import type { MenuMember } from "@yuki/client-contracts/composer-menu";
 import type { ViewStyle } from "nsh";
-import type { EtaEditorHandle } from "../../components/eta-editor/editor";
-import type { Uploads } from "../../components/eta-editor";
-import { MAX_ATTACHMENTS } from "@eta/client-contracts";
-import { docText } from "@eta/client-contracts/composer-doc";
-import { sameDoc } from "@eta/client-contracts/composer-markdown";
-import { mentionLabel } from "@eta/client-contracts/composer-target";
+import type { EditorHandle } from "../../components/editor/editor";
+import type { Uploads } from "../../components/editor";
+import { MAX_ATTACHMENTS } from "@yuki/client-contracts";
+import { docText } from "@yuki/client-contracts/composer-doc";
+import { sameDoc } from "@yuki/client-contracts/composer-markdown";
+import { mentionLabel } from "@yuki/client-contracts/composer-target";
 import { effect, signal, untracked, View } from "nsh";
 import { colors, focusRing, Icon, Label, row } from "../../components";
 import {
@@ -14,7 +14,7 @@ import {
   limit,
   mention,
   submitKeys,
-} from "../../components/eta-editor";
+} from "../../components/editor";
 import { icon, opacity, radius, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
@@ -34,7 +34,7 @@ const grouped = (count: number) =>
 
 /** The description being written: its editor and what the form reads from it. */
 export interface Description {
-  editor: EtaEditorHandle;
+  editor: EditorHandle;
   /** The description as Markdown, to keep: the text it started with when nothing was changed. */
   read: () => string;
   /**
@@ -171,7 +171,7 @@ export function createDescription(options: {
     ? queue.uploads(host, taskUploads(host, options.taskId))
     : local!;
   const uploading = signal(0);
-  let editor!: EtaEditorHandle;
+  let editor!: EditorHandle;
   function readLive() {
     return descriptionText.write(editor.doc()).text;
   }

@@ -28,7 +28,7 @@ import {
 import {
   usedRatioFromCounts,
   usedRatioFromPercent,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";

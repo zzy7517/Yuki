@@ -6,7 +6,7 @@
 import type {
   WorkspaceSessionInfo,
   WorkspaceTarget,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { signal, type Signal } from "nsh";
 import { baseName } from "./workspace-tree";
 

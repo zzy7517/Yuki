@@ -1,7 +1,7 @@
 import type {
   WorkspaceChangeKind,
   WorkspaceChangeView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 
 /*
  * What the workspace panel (the conversation page's side panel, in a task's chat) draws from:

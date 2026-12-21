@@ -3,7 +3,7 @@ import type {
   ChatNamingSettings,
   ConversationResults,
   MachineView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { ChatSettings } from "../../src/pages/settings/chats";
 import { createHost, Host } from "../../src/services/host";

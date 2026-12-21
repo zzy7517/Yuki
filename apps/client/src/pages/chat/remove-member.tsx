@@ -1,4 +1,4 @@
-import type { ConversationInfo, MemberView } from "@eta/client-contracts";
+import type { ConversationInfo, MemberView } from "@yuki/client-contracts";
 import { signal } from "nsh";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";

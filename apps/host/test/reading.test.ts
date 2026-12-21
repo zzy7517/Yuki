@@ -8,8 +8,8 @@ import type {
   ContextReading,
   GenerationRate,
   MemberSpend,
-} from "@eta/client-contracts";
-import { contextReason } from "@eta/client-contracts";
+} from "@yuki/client-contracts";
+import { contextReason } from "@yuki/client-contracts";
 import { describe, expect, it } from "vitest";
 import { section, until } from "./client";
 import { Live, type SessionRecord } from "../src/sessions";

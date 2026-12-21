@@ -8,7 +8,7 @@ import {
   type SubscriptionSource,
   type SubscriptionWindow,
   type SubscriptionPool,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   cleanup,
   computed,

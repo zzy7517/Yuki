@@ -1,4 +1,4 @@
-import type { ConversationSummary } from "@eta/client-contracts";
+import type { ConversationSummary } from "@yuki/client-contracts";
 import type { JSX, PanEvent, Point, PressEvent, ViewRef } from "nsh";
 import type { Layout } from "../components";
 import { effect, View } from "nsh";

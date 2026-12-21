@@ -27,7 +27,7 @@ async function where(
   const app = await open(fixture, {
     ...options,
     locale: "en-US",
-    urlScheme: `eta://fixture/${scenario}`,
+    urlScheme: `yuki://fixture/${scenario}`,
   });
   await app.waitFor(`text:/^${name}: /`);
   return app;

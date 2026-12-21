@@ -1,4 +1,4 @@
-import type { GlobalLeaderView } from "@eta/client-contracts";
+import type { GlobalLeaderView } from "@yuki/client-contracts";
 import type { Agents } from "../agents";
 import type { Engine } from "../conversations/engine";
 import { directRecipient } from "../conversations/scope";

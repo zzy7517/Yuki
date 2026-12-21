@@ -8,7 +8,7 @@ import type {
   ProjectView,
   ProvidersView,
   TaskRunView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { Button } from "../../src/components";
 import { Proposal } from "../../src/pages/chat/approvals";

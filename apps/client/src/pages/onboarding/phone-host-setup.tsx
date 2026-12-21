@@ -26,8 +26,8 @@ export function PhoneHostSetup(props: { noModel: boolean; hostName?: string }) {
         </Label>
         <Label variant="small" tone="muted">
           {props.noModel
-            ? uiText("twoStepsLeftOpenEtaOn")
-            : uiText("oneStepLeftOpenEtaOn")}
+            ? uiText("twoStepsLeftOpenYukiOn")
+            : uiText("oneStepLeftOpenYukiOn")}
         </Label>
       </View>
       <View style={{ borderTopWidth: 1, borderColor: c().border }}>

@@ -1,4 +1,4 @@
-import type { MessageView } from "@eta/client-contracts";
+import type { MessageView } from "@yuki/client-contracts";
 import type { App } from "nsh/test";
 import { expect, open, test } from "nsh/test";
 import { testThemes, themeStorage } from "./theme-storage";
@@ -150,7 +150,7 @@ for (const width of [1440, 1024, 390])
       seq: 2,
     });
     expect(app.shows("id:task-page")).toBe(width === 1024);
-    await app.type("id:eta-editor", "Also update thumbnails");
+    await app.type("id:editor", "Also update thumbnails");
     await app.press("label:Send");
     await app.waitUntil(() => !!app.storage().sent);
     const sent = JSON.parse(app.storage().sent!);

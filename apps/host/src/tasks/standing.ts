@@ -8,8 +8,8 @@
  * queued behind another is not failed, and an open count is not a count of what needs the person
  * (that is the inbox's). Nothing here writes, wakes anybody or moves a mark.
  */
-import { isExecutingRunStatus } from "@eta/client-contracts";
-import type { BoardTaskStatus, TaskRunStatus } from "@eta/client-contracts";
+import { isExecutingRunStatus } from "@yuki/client-contracts";
+import type { BoardTaskStatus, TaskRunStatus } from "@yuki/client-contracts";
 import type { ProjectRecord } from "../projects";
 import { finished } from "./status";
 

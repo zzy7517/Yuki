@@ -1,12 +1,12 @@
 import type {
   ClipboardInput,
   DocNode,
-} from "@eta/client-contracts/composer-doc";
+} from "@yuki/client-contracts/composer-doc";
 import type { ViewStyle } from "nsh";
 import type { RichEditorFile, RichEditorSession, RichNodeJSON } from "nsh/base";
 import type { TextPlugin } from "./plugin";
-import { MAX_ATTACHMENT_BYTES } from "@eta/client-contracts";
-import { classifyClipboard } from "@eta/client-contracts/composer-doc";
+import { MAX_ATTACHMENT_BYTES } from "@yuki/client-contracts";
+import { classifyClipboard } from "@yuki/client-contracts/composer-doc";
 import { cleanup, Clipboard, computed, effect, signal, View } from "nsh";
 import {
   createRichEditor,
@@ -33,13 +33,13 @@ import { selectionMade, shownSelection } from "./shown-selection";
 // routes the two things more than one plugin has a say in — a paste, and files.
 
 /** A place's choice of plugins, and its first document. */
-interface EtaEditorProfile {
+interface EditorProfile {
   plugins: TextPlugin[];
   doc?: DocNode | null;
 }
 
 /** The editor the composer, description field and popover hold: the session and its signals. */
-export interface EtaEditorHandle {
+export interface EditorHandle {
   session: RichEditorSession;
   /** Moves with every change of the document. */
   revision: () => number;
@@ -66,7 +66,7 @@ export interface EtaEditorHandle {
   /** Calls `listener` on each change of the document; returns what stops it. */
   onChange: (listener: () => void) => () => void;
   focus: () => void;
-  /** Called by `EtaEditor`. */
+  /** Called by `Editor`. */
   view: {
     composing: (value: boolean) => void;
     focused: (value: boolean) => void;
@@ -82,13 +82,13 @@ function fileOf(file: RichEditorFile): File {
   return new File([file.data], file.name, { type: file.mime });
 }
 
-export function createEtaEditor(profile: EtaEditorProfile): EtaEditorHandle {
+export function createEditor(profile: EditorProfile): EditorHandle {
   const plugins = profile.plugins;
   const takesFiles = plugins.some((plugin) => plugin.editor?.files);
   const rich = plugins.some((plugin) => plugin.editor?.rich);
   const revision = signal(0);
   /** The handle, for the hooks the session calls once it exists. */
-  const self: { handle?: EtaEditorHandle } = {};
+  const self: { handle?: EditorHandle } = {};
   const composing = signal(false);
   const focused = signal(false);
   const width = signal(0);
@@ -96,11 +96,11 @@ export function createEtaEditor(profile: EtaEditorProfile): EtaEditorHandle {
   // One paste hook for every plugin: the clipboard rules decide what the paste is, then the
   // plugin that takes that kind of paste does it. A copy from an editor of ours (`data-pm-slice`,
   // its blocks in the HTML) goes in natively, so a copied block pastes as a block.
-  const paste = new RichEditorPlugin("eta-paste").handlePaste(
+  const paste = new RichEditorPlugin("yuki-paste").handlePaste(
     (_slice, clipboard) => {
       if (
         clipboard.html.includes("data-pm-slice") &&
-        clipboard.html.includes("data-eta")
+        clipboard.html.includes("data-yuki")
       )
         return false;
       return route({ text: clipboard.text, html: clipboard.html });
@@ -111,7 +111,7 @@ export function createEtaEditor(profile: EtaEditorProfile): EtaEditorHandle {
   // macOS the key comes here, where nsh copies only the editor's own selection
   // (./shown-selection). 0: nothing is selected here.
   const ownSelection = signal(0);
-  const copyAround = new RichEditorPlugin("eta-copy-around").captureKeys(
+  const copyAround = new RichEditorPlugin("yuki-copy-around").captureKeys(
     ["Mod-c"],
     () => {
       const shown = shownSelection();
@@ -184,13 +184,13 @@ export function createEtaEditor(profile: EtaEditorProfile): EtaEditorHandle {
         );
       } catch (error) {
         // A file the app may not read: a block that says so, not a paste that does nothing.
-        console.warn(`eta: could not read ${uri}`, error);
+        console.warn(`yuki: could not read ${uri}`, error);
         files.push(refusedFile(name, uiText("fileUnreadable", { name })));
       }
     }
     return files;
   }
-  const handle: EtaEditorHandle = {
+  const handle: EditorHandle = {
     session,
     revision,
     composing,
@@ -268,8 +268,8 @@ export function createEtaEditor(profile: EtaEditorProfile): EtaEditorHandle {
  * The editor's view: the text box, the plugins' notices above the text and their overlays (the
  * suggestion list) above the box. Sized by its parent; it grows with its text up to `maxHeight`.
  */
-export function EtaEditor(props: {
-  editor: EtaEditorHandle;
+export function Editor(props: {
+  editor: EditorHandle;
   label: string;
   placeholder?: string;
   editable?: boolean;
@@ -313,7 +313,7 @@ export function EtaEditor(props: {
       <LineRoom.Provider value={room}>
         <RichEditor
           editor={editor.session}
-          testID="eta-editor"
+          testID="editor"
           accessibilityLabel={props.label}
           placeholder={props.placeholder}
           editable={props.editable ?? true}

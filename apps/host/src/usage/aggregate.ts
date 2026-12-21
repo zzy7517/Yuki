@@ -14,7 +14,7 @@ import type {
   Usage,
   UsageHourBucket,
   UsageTotals,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Row, Store } from "../store";
 import { emptyUsage } from "../sessions/fold";
 import type { PriceCatalog } from "./pricing";

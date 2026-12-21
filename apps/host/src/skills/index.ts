@@ -48,7 +48,7 @@ import type {
   SkillRootsView,
   SkillUpdate,
   SkillView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { gitEnv } from "@yuki/reposcan";
 import type { AgentRecord } from "../agents";
 import { runGit } from "../git";

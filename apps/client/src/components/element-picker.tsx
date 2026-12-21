@@ -17,8 +17,9 @@ import {
 import { useText } from "../i18n";
 import { colors, textFaces } from "./theme";
 import { border, radius, space } from "./tokens";
+import { readStored } from "../services/stored";
 
-const storageKey = "eta.appearance.element-picker";
+const storageKey = "yuki.appearance.element-picker";
 
 interface Target {
   component: string;
@@ -40,7 +41,7 @@ export function createElementPicker() {
   let timeout: number | undefined;
   let changed = false;
 
-  void Storage.getItem(storageKey)
+  void readStored(storageKey)
     .then((value) => {
       if (!changed && value !== null) enabled.set(value === "true");
     })

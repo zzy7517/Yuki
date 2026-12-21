@@ -1,4 +1,4 @@
-import type { MessageView } from "@eta/client-contracts";
+import type { MessageView } from "@yuki/client-contracts";
 
 /**
  * Keeps each message the object it was while nothing in it changes.

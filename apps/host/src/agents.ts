@@ -2,7 +2,7 @@
  * Agents: a configuration, never a container. An agent is a name, standing instructions, and what
  * answers for it (a runtime and, unless the runtime's default, a model); it owns no sessions and no
  * conversations. What answers for it is always a runtime reached through oar: Claude Code, Codex,
- * Pi... This host has no agent loop of its own, so there is no `eta` runtime here.
+ * Pi... This host has no agent loop of its own.
  *
  * An agent also gets a directory of its own, where a chat with it alone lives (see `projects`).
  * The directory is on the machine the agent runs on: this one, or an SSH host's, made there by its
@@ -16,8 +16,8 @@ import type {
   AgentView,
   ProjectView,
   ThinkingLevel,
-} from "@eta/client-contracts";
-import { isAgentRuntime, isThinkingLevel } from "@eta/client-contracts";
+} from "@yuki/client-contracts";
+import { isAgentRuntime, isThinkingLevel } from "@yuki/client-contracts";
 import type { RefusedSessionOptions } from "@botiverse/oar";
 import { leaderRefusal } from "@yuki/runtimes";
 import { mkdirSync } from "node:fs";

@@ -1,5 +1,5 @@
 /*
- * A client for the tests: the real one. `@eta/client-contracts/wire` is the Wire class eta's
+ * A client for the tests: the real one. `@yuki/client-contracts/wire` is the Wire class the
  * clients hold (web, desktop, phone), over a real WebSocket; a test that goes through it goes
  * through what a user's client goes through.
  */
@@ -9,7 +9,7 @@ import {
   initialWireState,
   type WebSocketLike,
   type WireState,
-} from "@eta/client-contracts/wire";
+} from "@yuki/client-contracts/wire";
 import WebSocket from "ws";
 
 export interface Client {

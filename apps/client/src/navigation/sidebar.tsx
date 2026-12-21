@@ -33,7 +33,7 @@ import { PRODUCT } from "../product";
 import { RollingNumber } from "../components/rolling-number";
 import { useFeatures } from "../services/features";
 import { useHost } from "../services/host";
-import type { InboxItemView } from "@eta/client-contracts";
+import type { InboxItemView } from "@yuki/client-contracts";
 import { showToast, undoMs } from "../components/toast";
 import { inboxOpenUnread, inboxTrail } from "../services/inbox-trail";
 import { formatUnread, unreadCap } from "../services/unread";

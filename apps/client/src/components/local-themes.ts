@@ -1,5 +1,6 @@
-import type { ThemeColors } from "@eta/client-contracts/themes";
+import type { ThemeColors } from "@yuki/client-contracts/themes";
 import { signal, Storage } from "nsh";
+import { readStored } from "../services/stored";
 
 /**
  * Themes of the user's own, kept on this device: made here, read from a file another device
@@ -15,7 +16,7 @@ export interface LocalTheme {
   dark?: ThemeColors;
 }
 
-const key = "eta.appearance.local-themes.v1";
+const key = "yuki.appearance.local-themes.v1";
 
 /** The roles a set names, as `ThemeColors` does. */
 const roles = [
@@ -112,7 +113,7 @@ let chosen = false;
 function load() {
   if (loaded) return;
   loaded = true;
-  void Storage.getItem(key)
+  void readStored(key)
     .then((raw) => {
       // A change made before storage answered is newer than what it held.
       if (chosen || !raw) return;

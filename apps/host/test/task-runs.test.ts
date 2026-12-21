@@ -34,7 +34,7 @@ import type {
   TaskListSections,
   TaskResults,
   TaskRunView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
@@ -1006,7 +1006,7 @@ describe("a task's execution chat", () => {
         next.sendTask(task.id, { text: "hello" }),
       ).rejects.toMatchObject({ problem: { code: "task_unavailable" } });
       await page(next, note.id);
-      const history = section<import("@eta/client-contracts").TimelineSection>(
+      const history = section<import("@yuki/client-contracts").TimelineSection>(
         next.client,
         `tasks.${note.id}`,
         "timeline",
@@ -1411,7 +1411,7 @@ describe("a task's run", () => {
       expect(await taskIs(world, made.id, "in_review")).toMatchObject({
         runStatus: "completed",
       });
-      // In eta's order: the task is in progress from the moment the run truly starts, and the
+      // The task is in progress from the moment the run truly starts, and the
       // entry that says the run started follows.
       const log = logOf(world, made.id);
       expect(log.map((entry) => entry.kind)).toEqual([

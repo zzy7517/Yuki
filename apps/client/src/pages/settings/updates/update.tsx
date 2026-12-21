@@ -2,7 +2,7 @@ import type {
   UpgradeCheckView,
   UpgradeRemoteView,
   UpgradeStatusView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Layout } from "../../../components";
 import { effect, platform, signal, untracked, View } from "nsh";
 import {

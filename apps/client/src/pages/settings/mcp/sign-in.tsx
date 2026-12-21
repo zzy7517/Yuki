@@ -1,4 +1,4 @@
-import type { McpServerView } from "@eta/client-contracts";
+import type { McpServerView } from "@yuki/client-contracts";
 import { effect, openUrl, signal, untracked, View } from "nsh";
 import { Fonts, monoFontFamily, row, Screen } from "../../../components/theme";
 import { space } from "../../../components/tokens";

@@ -1,4 +1,4 @@
-import type { HistoryResult, MessageView } from "@eta/client-contracts";
+import type { HistoryResult, MessageView } from "@yuki/client-contracts";
 import { signal } from "nsh";
 import { useHost } from "../../services/host";
 

@@ -1,4 +1,4 @@
-import type { ConversationInfo, MemberView } from "@eta/client-contracts";
+import type { ConversationInfo, MemberView } from "@yuki/client-contracts";
 import { Scroll, signal, View } from "nsh";
 import {
   Button,

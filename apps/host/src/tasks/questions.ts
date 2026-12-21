@@ -17,24 +17,23 @@
  *   if it is still going, else in a run of the same session that the user's words wake (the
  *   board's own rule for a comment, `runner.ts`).
  *
- * eta asked the same questions of its Captain (`interaction`), and the shapes on the wire are
- * still the ones its clients draw (`@eta/client-contracts`, `inbox.ts`); what is not here is what
- * had no place in this host: approvals (`inbox.setApprovals`), deadlines, and the answer an agent
- * whose task was made by another agent gives (`tasks.autoAnswerAsks`).
+ * The shapes on the wire are the ones the client draws (`@yuki/client-contracts`, `inbox.ts`).
+ * What is not here: approvals (`inbox.setApprovals`), deadlines, and the answer an agent whose
+ * task was made by another agent gives (`tasks.autoAnswerAsks`).
  */
 import type {
   InboxResponse,
   InteractionView,
   TaskActor,
-} from "@eta/client-contracts";
-import { commentEntry, commentForExecutor } from "@eta/client-contracts";
+} from "@yuki/client-contracts";
+import { commentEntry, commentForExecutor } from "@yuki/client-contracts";
 import { type Row, type Store, newId } from "../store";
 import type { TaskBoard } from "./board";
 import type { TaskRunner } from "./runner";
 import { finished } from "./status";
 import { executorOf } from "./store";
 
-/** How long a question that is over stays, as eta keeps one settled: a month. */
+/** How long a question that is over stays: a month. */
 const KEEP_SETTLED_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** How many questions the inbox hands a client: the waiting ones first, then the newest over. */

@@ -54,7 +54,7 @@ export function WelcomeStep(props: { phone: boolean }) {
         }}
       >
         <Label tracking="tight" variant="title" weight={weight.strong}>
-          {uiText("welcomeToEta")}
+          {uiText("welcomeToYuki")}
         </Label>
         <View style={{ gap: space[4] }}>
           <View style={{ ...row, gap: space[8] }}>

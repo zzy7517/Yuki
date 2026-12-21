@@ -1,4 +1,4 @@
-import type { SshHostView } from "@eta/client-contracts";
+import type { SshHostView } from "@yuki/client-contracts";
 import { DEFAULT_PORT } from "../../../services/ssh-hosts";
 import { CodeBlock } from "../../../ui/code-block";
 import { uiText } from "../../../i18n";

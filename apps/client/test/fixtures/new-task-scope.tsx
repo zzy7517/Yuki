@@ -1,4 +1,7 @@
-import type { BoardTaskView, ConversationSummary } from "@eta/client-contracts";
+import type {
+  BoardTaskView,
+  ConversationSummary,
+} from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { NewTask } from "../../src/pages/tasks/new-task";
 import { createHost, Host } from "../../src/services/host";

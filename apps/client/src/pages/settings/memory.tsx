@@ -7,7 +7,7 @@ import type {
   MemoryChange,
   MemoryProvider,
   MemorySettings,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { type JSX, openUrl, signal, View } from "nsh";
 import {
   ActionItem,

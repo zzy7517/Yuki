@@ -1,5 +1,5 @@
 {
-  "name": "@eta/client-wire-proto",
+  "name": "@yuki/client-wire-proto",
   "type": "module",
   "version": "0.1.0",
   "private": true,

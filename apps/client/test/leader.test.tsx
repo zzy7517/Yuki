@@ -5,9 +5,9 @@ import type {
   ConversationSummary,
   MessageView,
   ProjectView,
-} from "@eta/client-contracts";
-import { WireError } from "@eta/client-contracts/wire";
-import { mentionLabel } from "@eta/client-contracts/composer-target";
+} from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
+import { mentionLabel } from "@yuki/client-contracts/composer-target";
 import { expect, test } from "nsh/test";
 import { leaderMessages } from "../src/i18n/messages/leader";
 import {

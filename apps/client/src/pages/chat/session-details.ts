@@ -2,7 +2,7 @@ import type {
   ConversationUsage,
   NativeChildView,
   StoredTask,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { computed } from "nsh";
 import { useContextUsage } from "../../components/context-ring";
 import { uiText } from "../../i18n";

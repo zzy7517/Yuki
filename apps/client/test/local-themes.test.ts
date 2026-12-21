@@ -1,4 +1,4 @@
-import type { ThemeColors } from "@eta/client-contracts/themes";
+import type { ThemeColors } from "@yuki/client-contracts/themes";
 import { expect, test } from "nsh/test";
 import { paletteIds } from "../src/components/palettes";
 import { ofSet } from "../src/components/palettes";

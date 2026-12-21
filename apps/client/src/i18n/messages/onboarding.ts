@@ -47,14 +47,14 @@ export const onboardingMessages = {
     "{{length}} of {{total}} installed",
     "已安装 {{length}} / {{total}} 个",
   ],
-  oneStepLeftOpenEtaOn: [
+  oneStepLeftOpenYukiOn: [
     "One step left. Open Yuki on your computer to finish it.",
     "还有一步。请在电脑上打开 Yuki 完成设置。",
   ],
   pickAFewToStart: ["Pick a few to start", "先选择几个智能体"],
   previousStep: ["Previous", "上一步"],
   retryInstall: ["Retry install", "重试安装"],
-  setUpEta: ["Set up Yuki", "设置 Yuki"],
+  setUpYuki: ["Set up Yuki", "设置 Yuki"],
   theHostDidntAnswerCheckYour: [
     "The host didn't answer. Check your connection to the host.",
     "主机没有响应，请检查与主机的连接。",
@@ -71,12 +71,12 @@ export const onboardingMessages = {
     "{{length}} to install{{value2}}",
     "{{length}} 个待安装{{value2}}",
   ],
-  twoStepsLeftOpenEtaOn: [
+  twoStepsLeftOpenYukiOn: [
     "Two steps left. Open Yuki on your computer to finish them.",
     "还有两步。请在电脑上打开 Yuki 完成设置。",
   ],
   unableToLoadAgents: ["Agents didn't load", "智能体没加载出来"],
-  welcomeToEta: ["Welcome to Yuki", "欢迎使用 Yuki"],
+  welcomeToYuki: ["Welcome to Yuki", "欢迎使用 Yuki"],
   whichModelShouldYourAgentsUse: [
     "Which model should your agents use?",
     "智能体应该使用哪个模型？",

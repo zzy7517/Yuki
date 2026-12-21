@@ -20,7 +20,7 @@ import {
   type Runtime,
 } from "@botiverse/oar";
 import { createVibeRuntime } from "@botiverse/oar/community";
-import { AGENT_RUNTIMES, type AgentRuntimeInfo } from "@eta/client-contracts";
+import { AGENT_RUNTIMES, type AgentRuntimeInfo } from "@yuki/client-contracts";
 import { vibeUsageReader } from "./vibe-account-usage";
 import { cursorRuntime } from "./cursor-cli";
 import { leaderRefusal } from "./leader";
@@ -202,7 +202,6 @@ export function offered(options: OfferOptions = {}): Offering {
  * default. `efforts` is what the runtime lists for the model, or undefined when that is not known,
  * and then the level is passed on as asked.
  *
- * Ported from eta's `packages/eta-runtime-oar/src/models.ts` (MIT; see `scripts/vendor/`).
  */
 export function effortFor(
   level: string | null,

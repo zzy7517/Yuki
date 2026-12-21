@@ -54,7 +54,7 @@ type MenuEngine = "menu" | "popover" | "sheet";
 
 /**
  * Which NSH component draws a presentation on this platform. A popup is
- * NSH's `Menu` on a desktop and a `Popover` on touch. A sheet is always eta's
+ * NSH's `Menu` on a desktop and a `Popover` on touch. A sheet is always
  * `Sheet`: unlike NSH's `Menu`, it lets a short menu keep the same framing
  * and minimum height as a long one.
  */

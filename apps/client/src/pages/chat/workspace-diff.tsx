@@ -1,7 +1,7 @@
 import type {
   WorkspaceDiffHunk,
   WorkspaceDiffView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { diffWordsWithSpace } from "diff";
 import { Segmented } from "../../ui/tabs";
 import { mix } from "../../components/palettes";

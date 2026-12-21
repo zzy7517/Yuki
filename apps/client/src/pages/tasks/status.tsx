@@ -1,4 +1,4 @@
-import type { BoardTaskStatus, BoardTaskView } from "@eta/client-contracts";
+import type { BoardTaskStatus, BoardTaskView } from "@yuki/client-contracts";
 import type { ViewRef } from "nsh";
 import { effect, Image, signal, View } from "nsh";
 import { Caption, colors, focusRing, Label, row } from "../../components";

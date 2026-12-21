@@ -1,4 +1,4 @@
-import type { BoardTaskDetail } from "@eta/client-contracts";
+import type { BoardTaskDetail } from "@yuki/client-contracts";
 import type { TaskDetailState } from "./task-detail-state";
 import { View } from "nsh";
 import {

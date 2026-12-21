@@ -3,12 +3,12 @@ import type {
   MenuMember,
   MenuState,
   MenuTask,
-} from "@eta/client-contracts/composer-menu";
+} from "@yuki/client-contracts/composer-menu";
 import type { RichNodeViewProps } from "nsh/base";
-import type { EtaEditorHandle } from "../editor";
+import type { EditorHandle } from "../editor";
 import type { TextPlugin } from "../plugin";
-import { DOC_NODES } from "@eta/client-contracts/composer-doc";
-import { buildMenu } from "@eta/client-contracts/composer-menu";
+import { DOC_NODES } from "@yuki/client-contracts/composer-doc";
+import { buildMenu } from "@yuki/client-contracts/composer-menu";
 import { computed, effect, signal, untracked, View } from "nsh";
 import {
   defineExtension,
@@ -119,7 +119,7 @@ export function mention(options: {
   const missed = signal<{ key: "mention" | "task"; query: string } | null>(
     null,
   );
-  let editor: EtaEditorHandle | undefined;
+  let editor: EditorHandle | undefined;
   const lastKeys = { mention: 0, task: 0 };
   const choices = () => menu()?.items ?? [];
   const selected = () => Math.min(index(), Math.max(0, choices().length - 1));
@@ -202,14 +202,14 @@ export function mention(options: {
             renderText: "@{label}",
             parseDOM: [
               {
-                tag: "span[data-eta=mention]",
+                tag: "span[data-yuki=mention]",
                 getAttrs: { id: "data-id", label: "data-label" },
               },
             ],
             toDOM: [
               "span",
               {
-                "data-eta": "mention",
+                "data-yuki": "mention",
                 "data-id": { attr: "id" },
                 "data-label": { attr: "label" },
               },

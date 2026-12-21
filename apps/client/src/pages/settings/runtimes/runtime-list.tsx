@@ -3,7 +3,7 @@ import type {
   AgentRuntimeInfo,
   MachineView,
   ProviderUsage,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import type { RuntimeListing } from "./listing";
 import { computed, signal, View } from "nsh";

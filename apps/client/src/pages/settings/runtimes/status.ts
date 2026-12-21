@@ -1,4 +1,4 @@
-import type { AgentResults, AgentRuntimeInfo } from "@eta/client-contracts";
+import type { AgentResults, AgentRuntimeInfo } from "@yuki/client-contracts";
 import { runtimeName } from "../../../services/machine-refusal";
 import type { useHost } from "../../../services/host";
 
@@ -35,7 +35,7 @@ export function reasonTone(reason: RuntimeReason | undefined) {
       : "warning";
 }
 
-/** What signs a runtime in, run in a terminal on its machine; eta never signs one in itself. */
+/** What signs a runtime in, run in a terminal on its machine; the host never signs one in itself. */
 export const LOGIN_COMMANDS: Partial<Record<string, string>> = {
   claude: "claude",
   codex: "codex login",

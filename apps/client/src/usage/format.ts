@@ -11,7 +11,7 @@
 import type {
   ConversationMemberUsage,
   ConversationUsage,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 
 /** 2,431,906 -> "2.4M", 12,345 -> "12.3k", 0 -> "0", null/undefined -> "—". */
 export function tokens(count: number | null | undefined): string {

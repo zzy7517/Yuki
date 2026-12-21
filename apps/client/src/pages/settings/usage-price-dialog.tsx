@@ -1,7 +1,7 @@
 /**
  * Modal dialog to add, edit, or remove a host-persisted custom model price (USD / 1M tokens).
  */
-import type { CustomModelPrice } from "@eta/client-contracts";
+import type { CustomModelPrice } from "@yuki/client-contracts";
 import { effect, signal, View } from "nsh";
 import { Button, Field, Modal, row, SmoothScroll } from "../../components";
 import { space } from "../../components/tokens";

@@ -1,9 +1,8 @@
 /*
  * The engine: who a message wakes, and how a reply runs.
  *
- * The rules are eta's (`apps/eta/src/conversations/engine.ts`, 0xfe-project/eta, MIT; see
- * `scripts/vendor/`), on this host's parts: a reply is a turn of the member's runtime session
- * (`sessions`), told with a briefing of what it has not seen (`briefing.ts`); what the turn said
+ * A reply is a turn of the member's runtime session (`sessions`), told with a briefing of what it
+ * has not seen (`briefing.ts`); what the turn said
  * is folded into rows on the way (`sessions/fold.ts`) and kept on the reply's row (`reply.ts`)
  * when it ends.
  *
@@ -13,10 +12,8 @@
  *   it. When there is none to join (it ended under the message, the runtime takes no steer), the
  *   message gets a reply of its own, so the words are not lost.
  *
- * Changed from eta:
  * - Nothing is held back. A message whose every reader is busy is a message of the conversation at
- *   once, with its replies queued behind those in flight. (eta writes it aside as `held` until a
- *   lane is free; the row ends in the same place either way.)
+ *   once, with its replies queued behind those in flight.
  * - Historical topics can wake another agent with `@Name` at the start of a line of a reply.
  *   Direct project chats only coordinate through explicit agent requests.
  *
@@ -35,9 +32,9 @@
  * - What a turn does belongs to the chat of that turn: its tools, its directories, what it
  *   spends and what it posts. Nothing is read off a mutable "current chat".
  */
-import { mentionedMembers } from "@eta/client-contracts/composer-target";
-import { routeMessage } from "@eta/client-contracts/routing";
-import type { ChatAbilities, OccupancyView } from "@eta/client-contracts";
+import { mentionedMembers } from "@yuki/client-contracts/composer-target";
+import { routeMessage } from "@yuki/client-contracts/routing";
+import type { ChatAbilities, OccupancyView } from "@yuki/client-contracts";
 import type {
   InputImage,
   InputOrigin,
@@ -51,7 +48,7 @@ import type {
   MessageStatus,
   MessageView,
   SendResult,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { ProjectWorkspace } from "@yuki/reposcan";
 import { basename } from "node:path";
 import type { Attachments } from "../attachments";
@@ -135,7 +132,6 @@ const contextKey = (projectId: string, agentId: string): string =>
 /**
  * `spent` counts the mention being judged. The fifth still wakes, with a reminder alongside it;
  * after that a mention is only context, until the user speaks again and starts a new budget.
- * (eta's `judgeMention`, MIT.)
  */
 export function judgeMention(spent: number): BudgetVerdict {
   if (spent > WAKE_BUDGET) return "capped";

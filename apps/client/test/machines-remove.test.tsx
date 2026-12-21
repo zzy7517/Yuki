@@ -11,7 +11,7 @@ for (const [width, height] of [
       width,
       height,
       locale: "en-US",
-      urlScheme: "eta://fixture/settings",
+      urlScheme: "yuki://fixture/settings",
     });
     await app.waitFor("text:gpu-box");
     await app.press("label:gpu-box");
@@ -47,7 +47,7 @@ test("Workspace falls back gracefully when the currently open conversation disap
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: "eta://fixture/workspace",
+    urlScheme: "yuki://fixture/workspace",
   });
   await app.waitFor("text:remote-chat");
   await app.press("label:Simulate machine removed");

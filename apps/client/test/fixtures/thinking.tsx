@@ -2,13 +2,13 @@ import type {
   AgentRuntimeInfo,
   AgentView,
   MachineView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { AgentEditor } from "../../src/pages/settings/agents/editor";
 import { createHost, Host } from "../../src/services/host";
 
 // Codex and Claude Code report different model efforts, including unknown and unsupported levels.
-// The address is `eta://fixture/<agent id>`: the editor of that agent. Every update is listed at
+// The address is `yuki://fixture/<agent id>`: the editor of that agent. Every update is listed at
 // the top as `agents.update args`, newest last.
 
 const now = Date.now();

@@ -1,4 +1,4 @@
-import type { ProjectResults } from "@eta/client-contracts";
+import type { ProjectResults } from "@yuki/client-contracts";
 import { useHost } from "../../../services/host";
 import { FieldDialog } from "../../../ui";
 import { projectFailure } from "../project-failure";

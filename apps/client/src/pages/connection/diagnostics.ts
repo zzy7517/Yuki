@@ -3,7 +3,7 @@ import type { HostAddress } from "../../services/host";
 export type ConnectionFailure =
   | "token"
   | "address"
-  | "not-eta"
+  | "not-yuki"
   | "local"
   | "offline"
   | "checksum"
@@ -18,7 +18,7 @@ export async function diagnose(
       signal: timeout,
       redirect: "error",
     });
-    if (!up.ok || (await up.text()).trim() !== "ok") return "not-eta";
+    if (!up.ok || (await up.text()).trim() !== "ok") return "not-yuki";
     const reply = await fetch(`${address.origin}/ws`, {
       headers: address.token
         ? { Authorization: `Bearer ${address.token}` }
@@ -26,7 +26,7 @@ export async function diagnose(
       signal: timeout,
       redirect: "error",
     });
-    return reply.status === 401 ? "token" : "not-eta";
+    return reply.status === 401 ? "token" : "not-yuki";
   } catch {
     return "address";
   }

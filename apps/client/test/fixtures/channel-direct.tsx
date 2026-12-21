@@ -1,4 +1,4 @@
-import type { ChannelView } from "@eta/client-contracts";
+import type { ChannelView } from "@yuki/client-contracts";
 import { colorScheme, mount, View, windowSize, signal, Text } from "nsh";
 import { Palette, palette, Screen, type Layout } from "../../src/components";
 import { ChannelsSettings } from "../../src/pages/settings/channels/channels";

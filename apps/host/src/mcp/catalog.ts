@@ -7,7 +7,7 @@ import type {
   McpAuthState,
   McpServerView,
   McpTransport,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Row, Store } from "../store";
 import { newId } from "../store";
 import { jsonRecord, jsonStrings } from "../json-columns";

@@ -1,7 +1,7 @@
 import type { Layout } from "../../components";
 import type { HostAddress } from "../../services/host";
 import type { ConnectionFailure } from "./diagnostics";
-import { parseConnectLink } from "@eta/client-contracts/connect-link";
+import { parseConnectLink } from "@yuki/client-contracts/connect-link";
 import { cleanup, effect, platform, signal, View } from "nsh";
 import { Button, colors, grow, Header, Label, row } from "../../components";
 import { control, opacity, space } from "../../components/tokens";
@@ -28,7 +28,7 @@ export { WorkspaceSkeleton } from "./workspace-skeleton";
 
 const failureText = {
   address: ["connectCannotReach", "connectCheckAddress"],
-  "not-eta": ["connectWrongHost", "connectCheckPort"],
+  "not-yuki": ["connectWrongHost", "connectCheckPort"],
   local: ["connectStartFailed", "connectFixOrSwitch"],
   offline: ["connectDownloadOffline", "connectRetryNetwork"],
   checksum: ["connectChecksumFailure", "connectChecksumDetails"],
@@ -71,11 +71,11 @@ export function Connection(props: {
   const desktop = () => props.layout === "desktop" || isDesktopPlatform;
   const tablet = () => !phone() && !desktop();
   const remoteFailure = () =>
-    !desktop() && ["token", "address", "not-eta"].includes(problem() ?? "");
+    !desktop() && ["token", "address", "not-yuki"].includes(problem() ?? "");
   const remoteReason = () =>
     problem() === "token"
       ? "The token is wrong."
-      : problem() === "not-eta"
+      : problem() === "not-yuki"
         ? "That address does not belong to a Yuki host."
         : "The network connection failed.";
   const scanNotice = () =>
@@ -286,7 +286,7 @@ export function Connection(props: {
           >
             <If when={desktop()}>
               <Header
-                title={uiText("whereShouldEtaRun")}
+                title={uiText("whereShouldHostRun")}
                 layout={props.layout}
                 inset={space[16]}
                 dialog

@@ -1,9 +1,9 @@
 import type { TextViewInline } from "nsh/base";
 import type { ShownPicture } from "../../picture-cards";
 import type { ShownPart, TextPlugin } from "../plugin";
-import { isPictureType } from "@eta/client-contracts";
-import { DOC_NODES } from "@eta/client-contracts/composer-doc";
-import { fileSize } from "@eta/client-contracts/composer-draft";
+import { isPictureType } from "@yuki/client-contracts";
+import { DOC_NODES } from "@yuki/client-contracts/composer-doc";
+import { fileSize } from "@yuki/client-contracts/composer-draft";
 import { computed, signal, View } from "nsh";
 import { uiText } from "../../../i18n";
 import { Host } from "../../../services/host";

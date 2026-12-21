@@ -1,4 +1,5 @@
 import { context, signal, Storage } from "nsh";
+import { readStored } from "./stored";
 
 // Settings › Appearance › Images in messages, kept on this device. Compact: a picture is its name
 // where it was put, its thumbnail on hover (desktops) and the picture on a press. Expanded: no
@@ -9,12 +10,12 @@ type PictureMode = "compact" | "expanded";
 
 export const pictureModes = ["compact", "expanded"] as const;
 
-const storageKey = "eta.messages.pictures";
+const storageKey = "yuki.messages.pictures";
 
 export function createPictureMode() {
   const mode = signal<PictureMode>("compact");
   let changed = false;
-  void Storage.getItem(storageKey)
+  void readStored(storageKey)
     .then((stored) => {
       if (!changed && (stored === "compact" || stored === "expanded"))
         mode.set(stored);

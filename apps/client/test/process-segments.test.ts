@@ -1,4 +1,4 @@
-import type { MessageView, RunBlock } from "@eta/client-contracts";
+import type { MessageView, RunBlock } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import {
   processPieces,

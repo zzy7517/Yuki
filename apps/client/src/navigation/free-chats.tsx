@@ -2,7 +2,7 @@ import type {
   CaptainOperationView,
   ConversationSummary,
   GlobalLeaderView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Point, ViewStyle } from "nsh";
 import type { Layout } from "../components";
 import type { CreateChat } from "./project-folder";

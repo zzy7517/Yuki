@@ -1,4 +1,4 @@
-import type { AgentFields } from "@eta/client-contracts";
+import type { AgentFields } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import { changedAgentFields } from "../src/pages/settings/agents/form";
 

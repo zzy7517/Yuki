@@ -8,7 +8,7 @@ const openFixture = (scenario = "default", width = 1440) =>
     height: 920,
     locale: "en-US",
     platform: "web",
-    urlScheme: `eta://fixture/?scenario=${scenario}`,
+    urlScheme: `yuki://fixture/?scenario=${scenario}`,
   });
 
 const deliveriesLine = (app: Awaited<ReturnType<typeof openFixture>>) =>

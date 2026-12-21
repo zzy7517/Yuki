@@ -1,7 +1,7 @@
 import type {
   WorkspaceChangeView,
   WorkspaceComparison,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
 import { CHANGES_MAX, readDiff, rowsOf, type Checkout } from "./workspace-git";

@@ -8,7 +8,7 @@ import type {
   ChatNamingSettings,
   ConversationResults,
   ConversationUsage,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import { describe, expect, it } from "vitest";
 import type { Settings } from "../src/settings";

@@ -3,7 +3,7 @@ import type {
   BoardTaskView,
   ConversationSummary,
   ProjectView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { Page } from "../../src/navigation/routes";
 import { colorScheme, mount, signal, View } from "nsh";
 import { Button, palette, Palette, row } from "../../src/components";

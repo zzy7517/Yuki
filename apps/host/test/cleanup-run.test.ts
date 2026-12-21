@@ -10,7 +10,7 @@
 import type {
   WorkspaceCleanupRun,
   WorkspaceCleanupRunRow,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { WorktreeFacts } from "@yuki/reposcan";
 import { describe, expect, it, vi } from "vitest";
 import { until } from "./client";

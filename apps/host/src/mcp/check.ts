@@ -12,7 +12,7 @@
  * A server that is edited, switched or signed in to is another server: what was found before is
  * not said of it.
  */
-import type { McpHealth, McpToolView } from "@eta/client-contracts";
+import type { McpHealth, McpToolView } from "@yuki/client-contracts";
 import {
   BackendPool,
   type Hello,

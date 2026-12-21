@@ -1,4 +1,4 @@
-import type { BoardTaskView, TaskUsageBrief } from "@eta/client-contracts";
+import type { BoardTaskView, TaskUsageBrief } from "@yuki/client-contracts";
 import { mount, Scroll, View } from "nsh";
 import { TasksTab } from "../../src/pages/chat/panel-tasks";
 import { ViewMenu } from "../../src/pages/tasks/view-menu";
@@ -6,7 +6,7 @@ import { createHost, Host } from "../../src/services/host";
 
 // The conversation panel's Tasks tab with tasks in each usage state, the Tasks page's View menu
 // that switches usage on. Storage
-// `eta.tasks.usage` is the setting, as the app keeps it.
+// `yuki.tasks.usage` is the setting, as the app keeps it.
 const now = Date.now();
 const totals = (input: number, output: number, cacheRead: number) => ({
   input,

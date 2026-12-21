@@ -1,4 +1,4 @@
-import type { ConversationSummary } from "@eta/client-contracts";
+import type { ConversationSummary } from "@yuki/client-contracts";
 import { createHost } from "../../src/services/host";
 
 // The sidebar's groups, three of them, each with its own last word: Launch said the newest

@@ -7,8 +7,8 @@ import type {
   ChannelStatus,
   ChannelView,
   ConversationSummary,
-} from "@eta/client-contracts";
-import { CHANNEL_PLATFORMS } from "@eta/client-contracts";
+} from "@yuki/client-contracts";
+import { CHANNEL_PLATFORMS } from "@yuki/client-contracts";
 import { signal, View, windowSize } from "nsh";
 import {
   ActionMenu,

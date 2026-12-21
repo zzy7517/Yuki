@@ -9,8 +9,8 @@
  * cancelling, or archiving the task archives the row, and so does a failed run once the task is
  * in review or done. A later event opens a new unread row. Nothing is deleted.
  */
-import type { InboxItemKind, InboxItemView } from "@eta/client-contracts";
-import { statusEntry } from "@eta/client-contracts";
+import type { InboxItemKind, InboxItemView } from "@yuki/client-contracts";
+import { statusEntry } from "@yuki/client-contracts";
 import type { Row, Store } from "../store";
 import { finished, FINISHED_SQL } from "./status";
 

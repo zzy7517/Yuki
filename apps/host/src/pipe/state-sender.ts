@@ -1,6 +1,3 @@
-/*
- * Ported from eta (`packages/eta-server/src/state-sender.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`, under the MIT license. Changed: nothing but this notice and the import paths.
- */
 /**
  * The state sender: per-socket baselines, and the frames a subscription earns.
  *
@@ -17,8 +14,8 @@ import type {
   ServerFrame,
   StatePatch,
   StateSnapshot,
-} from "@eta/client-wire-proto";
-import { stateDiff } from "@eta/client-wire-proto";
+} from "@yuki/client-wire-proto";
+import { stateDiff } from "@yuki/client-wire-proto";
 
 /** What one subscriber holds, as far as this sender knows. */
 interface Baseline {
@@ -121,9 +118,7 @@ export function createStateSender(options: StateSenderOptions): StateSender {
       held.set(target, baseline);
       const snapshot = options.snapshot(target);
       if (snapshot === undefined) {
-        options.warn?.(
-          `[eta-server] subscribe to a target with no state: ${target}`,
-        );
+        options.warn?.(`[pipe] subscribe to a target with no state: ${target}`);
         return [];
       }
       const addressed = frameFor(socketId, target, 1, snapshot, baseline);
@@ -151,9 +146,7 @@ export function createStateSender(options: StateSenderOptions): StateSender {
     push(target): AddressedFrame[] {
       const snapshot = options.snapshot(target);
       if (snapshot === undefined) {
-        options.warn?.(
-          `[eta-server] state push for a target nobody has: ${target}`,
-        );
+        options.warn?.(`[pipe] state push for a target nobody has: ${target}`);
         return [];
       }
       const out: AddressedFrame[] = [];

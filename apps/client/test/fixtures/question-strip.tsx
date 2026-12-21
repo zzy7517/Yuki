@@ -3,7 +3,7 @@ import type {
   HistoryResult,
   InteractionView,
   MessageView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { createChatCache } from "../../src/services/chat-cache";
 import { Conversation } from "../../src/pages/chat/conversation";
@@ -12,13 +12,13 @@ import { createHost, Host } from "../../src/services/host";
 /*
  * A group conversation with 40 messages (Ada replies to each of the user's) and questions waiting,
  * picked by the opening URL:
- * eta://fixture/end   the question is on the last reply, on screen when the conversation opens;
- * eta://fixture/early the question is on an early reply, far above what is on screen;
- * eta://fixture/older the question is on a reply older than the loaded window, one page back;
- * eta://fixture/task  the question comes from a task's run (no reply here); the task opens in the
+ * yuki://fixture/end   the question is on the last reply, on screen when the conversation opens;
+ * yuki://fixture/early the question is on an early reply, far above what is on screen;
+ * yuki://fixture/older the question is on a reply older than the loaded window, one page back;
+ * yuki://fixture/task  the question comes from a task's run (no reply here); the task opens in the
  *                     panel, where its card answers it;
- * eta://fixture/lost  a task's question whose task cannot be told (its detail is not here);
- * eta://fixture/many  three questions: one on the last reply, two on early ones.
+ * yuki://fixture/lost  a task's question whose task cannot be told (its detail is not here);
+ * yuki://fixture/many  three questions: one on the last reply, two on early ones.
  */
 const summary: ConversationSummary = {
   id: "group",
@@ -85,7 +85,7 @@ const question = (
 
 function Fixture() {
   const host = createHost();
-  const scenario = UrlScheme.url()?.replace("eta://fixture/", "") ?? "";
+  const scenario = UrlScheme.url()?.replace("yuki://fixture/", "") ?? "";
   // The loaded window starts at m11 when there is an older page, else at m1.
   const first = scenario === "far" ? 21 : scenario === "older" ? 11 : 1;
   let messages = Array.from({ length: 41 - first }, (_, i) =>

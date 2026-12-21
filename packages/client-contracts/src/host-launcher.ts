@@ -1,6 +1,6 @@
 /**
  * The commands an NSH desktop app may start, and where its package keeps the
- * launcher that finds or downloads the host.
+ * launcher that starts the packaged Yuki host.
  *
  * NSH puts the app bundle under `nsh/` on every desktop. macOS and Linux keep
  * the launcher beside that bundle; Windows keeps it at the package root, one
@@ -16,9 +16,9 @@ export interface DesktopHostCommand {
 }
 
 const launcherPaths: Record<DesktopHostPlatform, string> = {
-  linux: "./eta-bootstrap",
-  macos: "./eta-bootstrap",
-  windows: "../eta-bootstrap.exe",
+  linux: "./yuki-bootstrap",
+  macos: "./yuki-bootstrap",
+  windows: "../yuki-bootstrap.exe",
 };
 
 export function desktopHostLauncherURL(

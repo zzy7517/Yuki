@@ -1,5 +1,5 @@
-import type { BoardTaskView } from "@eta/client-contracts";
-import { isExecutingRunStatus } from "@eta/client-contracts";
+import type { BoardTaskView } from "@yuki/client-contracts";
+import { isExecutingRunStatus } from "@yuki/client-contracts";
 import { cleanup, computed, signal, View } from "nsh";
 import { Label, row } from "../../components";
 import { runtimeHasMark, RuntimeMark } from "../../components/runtime-mark";

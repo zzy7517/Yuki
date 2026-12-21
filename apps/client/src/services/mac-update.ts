@@ -1,7 +1,7 @@
 import type {
   UpgradeCheckView,
   UpgradeStatusView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { AppUpdate } from "nsh/updater";
 import { appInfo, platform, signal, Storage } from "nsh";
 import {

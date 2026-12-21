@@ -2,7 +2,7 @@ import { platform, signal, UrlScheme } from "nsh";
 import { templates } from "./catalog";
 
 /**
- * The template a link names: `eta://template?id=<id>` (the desktop and phone apps), or a host's
+ * The template a link names: `yuki://template?id=<id>` (the desktop and phone apps), or a host's
  * page with `?template=<id>` (the web). Only an id of the bundled catalog: a link opens the
  * gallery on that template, and nothing is made until the reader presses Import.
  */
@@ -17,7 +17,7 @@ export function templateLinkId(
     return undefined;
   }
   let id: string | null = null;
-  if (parsed.protocol === "eta:") {
+  if (parsed.protocol === "yuki:") {
     const action = parsed.hostname || parsed.pathname.replace(/^\/+/, "");
     if (action === "template") id = parsed.searchParams.get("id");
   } else if (parsed.protocol === "http:" || parsed.protocol === "https:")

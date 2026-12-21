@@ -1,4 +1,4 @@
-import type { SkillFileView } from "@eta/client-contracts";
+import type { SkillFileView } from "@yuki/client-contracts";
 import type { JSX, TextStyle } from "nsh";
 import { effect, signal, untracked, View, windowSize } from "nsh";
 import {

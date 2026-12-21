@@ -1,5 +1,5 @@
-import type { ContextReading } from "@eta/client-contracts";
-import { displayContext } from "@eta/client-contracts";
+import type { ContextReading } from "@yuki/client-contracts";
+import { displayContext } from "@yuki/client-contracts";
 import { computed } from "nsh";
 import { formatLocale } from "../i18n";
 import { followSession, useHost } from "../services/host";

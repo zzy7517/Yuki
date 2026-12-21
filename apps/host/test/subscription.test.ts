@@ -14,7 +14,7 @@ import type {
   SubscriptionMachine,
   SubscriptionReading,
   SubscriptionSource,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { describe, expect, it } from "vitest";
 import {
   accountUsageOf,

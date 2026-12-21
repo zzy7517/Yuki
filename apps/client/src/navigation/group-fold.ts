@@ -1,5 +1,6 @@
 import { signal, Storage } from "nsh";
 import type { GroupSectionName } from "./group-sections";
+import { readStored } from "../services/stored";
 
 /**
  * Which of the sidebar's headings are folded, kept on this device like the sort is
@@ -10,7 +11,7 @@ import type { GroupSectionName } from "./group-sections";
  * A stored `waiting` or `other` is not read. Those headings are gone, and the list under
  * working has none of its own to fold.
  */
-const key = "eta.groups-folded.v1";
+const key = "yuki.groups-folded.v1";
 
 const names: readonly GroupSectionName[] = ["working", "archived"];
 
@@ -38,7 +39,7 @@ function entriesIn(raw: string): Record<string, boolean> {
 function load() {
   if (loaded) return;
   loaded = true;
-  void Storage.getItem(key)
+  void readStored(key)
     .then((raw) => {
       // A choice made before storage answered is newer than what it held.
       if (chosen || !raw) return;

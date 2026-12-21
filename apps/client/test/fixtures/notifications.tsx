@@ -1,4 +1,4 @@
-import type { UpgradeStatusView } from "@eta/client-contracts";
+import type { UpgradeStatusView } from "@yuki/client-contracts";
 import type { Layout } from "../../src/components";
 import type { ViewedPicture } from "../../src/components/picture-viewer";
 import type { ProgressHandle } from "../../src/components/progress-notification";
@@ -172,7 +172,7 @@ function Fixture(props: {
       const handle = startProgress({
         id: "scene-job",
         icon: "download",
-        title: "Downloading eta-host 0.9.1",
+        title: "Downloading host 0.9.1",
         detail: "18.4 MB of 29.6 MB",
         progress: 0.62,
         onCancel: () => {},

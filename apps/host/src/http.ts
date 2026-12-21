@@ -13,8 +13,8 @@
  * this: whoever may read the socket may read a file, a draft's as well as a message's — this host
  * has one reader, and the id is the whole of what is asked.
  */
-import type { AttachmentView, UpgradeStatusView } from "@eta/client-contracts";
-import { isPictureType } from "@eta/client-contracts";
+import type { AttachmentView, UpgradeStatusView } from "@yuki/client-contracts";
+import { isPictureType } from "@yuki/client-contracts";
 import { readFile, stat } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
 import { Refusal } from "./wire";

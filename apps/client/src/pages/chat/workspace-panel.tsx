@@ -1,4 +1,4 @@
-import type { WorkspaceTarget } from "@eta/client-contracts";
+import type { WorkspaceTarget } from "@yuki/client-contracts";
 import { effect, Scroll, type Signal, untracked, View } from "nsh";
 import { Button, colors, grow, Icon, Label, row } from "../../components";
 import { EmptyState } from "../../components/empty-state";

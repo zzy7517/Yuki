@@ -21,7 +21,7 @@ async function workspace(address: string) {
     width: 1440,
     height: 900,
     locale: "en-US",
-    urlScheme: `eta://fixture/leader${address}/`,
+    urlScheme: `yuki://fixture/leader${address}/`,
   });
   await app.waitFor("label:site");
   return app;

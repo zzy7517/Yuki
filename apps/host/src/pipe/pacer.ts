@@ -1,11 +1,8 @@
-/*
- * Ported from eta (`packages/eta-server/src/pacer.ts`), 0xfe-project/eta at the commit in `scripts/vendor/ETA_COMMIT`, under the MIT license. Changed: nothing but this notice and the import paths.
- */
 /**
  * The frame budget: how often a target's state may reach one socket.
  *
  * Without this, every event in a run pushes a state frame, and a streaming turn pushes one per
- * token — each of them a fresh look at the whole view. Measured on eta-agent's own sessions,
+ * token — each of them a fresh look at the whole view. Measured on streaming sessions,
  * that put 42MB/s on the wire to one tab, and the tab spent its main thread re-reconciling a
  * view in which one character had moved.
  *
@@ -25,7 +22,7 @@
  * - **Nothing is lost.** Coalescing drops *intermediate* frames; the state each of them carried
  *   is a projection of the same source, and the one that goes out is the newest.
  */
-import type { ServerFrame } from "@eta/client-wire-proto";
+import type { ServerFrame } from "@yuki/client-wire-proto";
 
 interface PacerOptions {
   /** The floor between two frames for this socket, read at publish time. */

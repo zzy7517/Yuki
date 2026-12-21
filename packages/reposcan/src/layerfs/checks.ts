@@ -1,4 +1,4 @@
-import type { LayerChecks } from "@eta/client-contracts";
+import type { LayerChecks } from "@yuki/client-contracts";
 import { constants } from "node:fs";
 import { access, readFile, stat, statfs } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join } from "node:path";

@@ -7,7 +7,7 @@ import type {
   SkillSource,
   SkillView,
   SkillRootsView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { machineOfAgent } from "../../../services/agent-machine";
 import { runtimeName } from "../../../services/machine-refusal";
 import { uiText } from "../../../i18n";

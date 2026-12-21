@@ -16,7 +16,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { McpFoundView, McpTransport } from "@eta/client-contracts";
+import type { McpFoundView, McpTransport } from "@yuki/client-contracts";
 import { Refusal } from "../wire";
 
 /** The environment as the runtimes read it. */

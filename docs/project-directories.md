@@ -86,7 +86,7 @@ task n ── n directory               （task_workspace：任务实际工作�
 
 ## 3. 类型与操作名
 
-### 3.1 视图（`@eta/client-contracts`）
+### 3.1 视图（`@yuki/client-contracts`）
 
 ```ts
 /** 项目的一个目录。 */

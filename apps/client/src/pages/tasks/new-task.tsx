@@ -1,7 +1,7 @@
 import { RuntimeButton } from "../settings/agents/runtime";
 import { DirectoryPicker } from "../projects/directories";
 import { createDirectoryChoice } from "../projects/directory-choice";
-import type { TaskResults } from "@eta/client-contracts";
+import type { TaskResults } from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import { signal, View } from "nsh";
 import {
@@ -17,7 +17,7 @@ import {
   textFaces,
   textStyle,
 } from "../../components";
-import { sendShortcut } from "../../components/eta-editor";
+import { sendShortcut } from "../../components/editor";
 import { showToast } from "../../components/toast";
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";

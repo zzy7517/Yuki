@@ -1,6 +1,5 @@
-// A scheduled run's conversation, adapted from eta (MIT, see `scripts/vendor/`).
 import type { InputImage } from "@botiverse/oar";
-import type { AgentMessage, MessageView } from "@eta/client-contracts";
+import type { AgentMessage, MessageView } from "@yuki/client-contracts";
 import type { AgentSnapshot } from "../agents";
 import type { Engine } from "../conversations/engine";
 import type { Execution } from "../conversations/execution";

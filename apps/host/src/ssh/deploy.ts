@@ -36,7 +36,7 @@ import { createHash } from "node:crypto";
 import { pipeline } from "node:stream/promises";
 import { createReadStream, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import type { SshConnectionStage, SshFailure } from "@eta/client-contracts";
+import type { SshConnectionStage, SshFailure } from "@yuki/client-contracts";
 import { Refusal } from "../wire";
 import { ErrorCode } from "@yuki/remote/protocol";
 import {

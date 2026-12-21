@@ -1,4 +1,4 @@
-import type { WorkspaceTarget } from "@eta/client-contracts";
+import type { WorkspaceTarget } from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import type { TaskDetailState } from "./task-detail-state";
 import type { Layout } from "../../components";

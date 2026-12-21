@@ -13,7 +13,7 @@ import {
   SUBSCRIPTION_SOURCES,
   usedRatioFromPercent,
   type SubscriptionSource,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   CURSOR_MODELS_POOL,
   CURSOR_OTHER_MODELS_POOL,

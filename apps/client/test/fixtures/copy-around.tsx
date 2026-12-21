@@ -1,5 +1,5 @@
 import { mount, platform, signal, Text, View } from "nsh";
-import { chatText } from "../../src/components/eta-editor";
+import { chatText } from "../../src/components/editor";
 
 // A chat's shape: replies shown above a composer. One reply is on its own, one is in a view that
 // takes the keyboard focus when pressed (the transcript is one, for keyboard navigation). What the

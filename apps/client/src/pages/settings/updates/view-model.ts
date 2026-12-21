@@ -4,7 +4,7 @@ import type {
   UpgradeCheckView,
   UpgradePhase,
   UpgradeStatusView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { verifiedUpdate } from "../../../services/upgrade-watch";
 import { appInfo } from "nsh";
 import { formatLocale, uiText } from "../../../i18n";

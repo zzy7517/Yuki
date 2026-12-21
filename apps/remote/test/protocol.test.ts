@@ -2,7 +2,7 @@
  * The framing of the host's connection to the remote program: a 13-byte header and a payload,
  * read as it comes, and the sentinel the relay prints first.
  */
-import { REMOTE_MAX_FRAME_BYTES } from "@eta/client-contracts";
+import { REMOTE_MAX_FRAME_BYTES } from "@yuki/client-contracts";
 import { describe, expect, it } from "vitest";
 import {
   encodeFrame,

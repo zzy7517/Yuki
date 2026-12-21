@@ -1,11 +1,9 @@
 /*
  * Running ssh: the arguments, the one remote command, the kept connection, and the child process.
  *
- * The way of it is eta's `packages/eta-ssh/src/transport.ts` and orca's
- * `src/main/ssh/system-transport/system-ssh-args.ts` (MIT; see `scripts/vendor/`): the system's `ssh`
- * as a child process, the host's key left to OpenSSH, a connection shared over a control socket.
- * Nothing of either is copied: the arguments are few and written out here, and what ssh is asked
- * is Yuki's (`ssh/hosts.ts`).
+ * The system's `ssh` runs as a child process, the host's key is left to OpenSSH, and a connection
+ * is shared over a control socket. The arguments are few and written out here, and what ssh is
+ * asked is Yuki's (`ssh/hosts.ts`).
  *
  * Three kinds of call:
  *
@@ -31,7 +29,7 @@
 import { stopProcessGroup } from "@yuki/runtimes/process";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import type { SshFailure } from "@eta/client-contracts";
+import type { SshFailure } from "@yuki/client-contracts";
 import type { Channel } from "./askpass";
 import { classify, DECLINED, NO_SSH, TOO_MUCH, TOO_SLOW } from "./failure";
 

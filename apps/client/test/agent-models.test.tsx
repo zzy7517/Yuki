@@ -12,7 +12,7 @@ const creator = (
     height: 900,
     locale: "en-US",
     colorScheme,
-    urlScheme: `eta://fixture/${variant}`,
+    urlScheme: `yuki://fixture/${variant}`,
     clock: {},
   });
 

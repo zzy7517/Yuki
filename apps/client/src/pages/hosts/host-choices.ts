@@ -1,4 +1,4 @@
-import type { MachineView, SshHostView } from "@eta/client-contracts";
+import type { MachineView, SshHostView } from "@yuki/client-contracts";
 import { localizedText, uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import {

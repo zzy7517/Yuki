@@ -3,16 +3,15 @@
  *
  * oar sorts a failed turn into a class (`FailureClass`) and keeps the runtime's own words beside
  * it. Those words are for whoever looks further — a status, a request id, a path, a stack — and
- * the client keeps such words off the timeline (eta's rule, the client's `services/problem-text.ts`:
+ * the client keeps such words off the timeline (the client's `services/problem-text.ts`:
  * a failed reply shows what the host wrote only when it is a sentence, never a code or a status;
  * anything else goes to the browser's console). So the reply's row gets one sentence per class,
  * saying what happened and what to do about it, written to be read by that rule: one line, at most
  * 240 characters, no word in capitals that reads as a code, no number of three digits that reads
  * as a status. The runtime's own words go to the host's log and the row's data (`error`).
  *
- * Ported in its turn from eta's `describeFailure` (`packages/eta-core/src/kernel/failure.ts`):
- * "it says what happened, to whom, and what to do — and it never invents a reason the provider
- * did not give".
+ * The sentence says what happened, to whom, and what to do, and it never invents a reason the
+ * provider did not give.
  */
 import type { CredentialProblem, FailureClass } from "@botiverse/oar";
 import type { RunEnd } from "./fold";

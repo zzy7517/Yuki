@@ -1,4 +1,4 @@
-import type { AgentRuntimeInfo } from "@eta/client-contracts";
+import type { AgentRuntimeInfo } from "@yuki/client-contracts";
 import { View } from "nsh";
 import { Button, Fonts, Label, monoFontFamily, row } from "../../../components";
 import { control, space } from "../../../components/tokens";

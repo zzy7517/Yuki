@@ -7,8 +7,8 @@
  * process running; closing only the tab keeps it running, while ending the terminal calls
  * `terminalClose` for this id alone.
  */
-import type { WorkspaceTerminalData } from "@eta/client-contracts";
-import { WireError } from "@eta/client-contracts/wire";
+import type { WorkspaceTerminalData } from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
 import { cleanup, effect, signal, untracked, View } from "nsh";
 import { Terminal, type TerminalRef } from "nsh/base";
 import {

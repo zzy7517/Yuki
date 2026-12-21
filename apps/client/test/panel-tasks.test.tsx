@@ -115,7 +115,7 @@ test("a saved sort is ignored: what waits on you still leads", async () => {
     width: 1440,
     height: 900,
     locale: "en-US",
-    storage: { "eta.tasks-panel-sort.v1": "updated" },
+    storage: { "yuki.tasks-panel-sort.v1": "updated" },
   });
   await app.waitFor("text:Build the login API");
   expect(app.texts()).not.toContain("Recently updated");

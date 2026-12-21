@@ -8,7 +8,7 @@ import type {
   InboxItemView,
   TaskDetailSections,
   TaskResults,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";

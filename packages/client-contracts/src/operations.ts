@@ -17,7 +17,7 @@
  * - Arguments: every target is written down, so the host's reads and the client's calls are
  *   checked against this table.
  */
-import type { CallFrame } from "@eta/client-wire-proto";
+import type { CallFrame } from "@yuki/client-wire-proto";
 import type { ChannelResults } from "./channels";
 import type { CollaborationArgs, CollaborationResults } from "./collaboration";
 import type { McpArgs, McpResults } from "./mcp";

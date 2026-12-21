@@ -11,9 +11,8 @@
  * - `Live` is a runtime session that is open right now: one turn at a time, folded (`fold.ts`) into
  *   rows as it happens.
  *
- * Ported in its decisions from eta's oar delegate (`packages/eta-runtime-oar/src/delegate.ts`,
- * 0xfe-project/eta, MIT; see `scripts/vendor/`): what a session opens with, the effort asked for a
- * thinking level, resuming, and letting an idle process go.
+ * What a session opens with, the effort asked for a thinking level, resuming, and letting an
+ * idle process go.
  *
  * Each member session belongs to its conversation. The execution chat of a
  * task supplies the task id for MCP, usage and worktree cleanup. The source
@@ -67,7 +66,7 @@ import type {
   Usage,
   ViewCore,
   ViewMessageRow,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { rustAccelerationPromptNote } from "@yuki/remote/rust-acceleration";
 import type { ProjectRustResolution } from "../rust-acceleration";
 import type { AgentSnapshot } from "../agents";
@@ -263,7 +262,7 @@ interface Turn {
   taskRunId: string | null;
 }
 
-/** A rough count of what a message holds, as eta estimates it: four characters a token. */
+/** A rough count of what a message holds: four characters a token. */
 function estimateTokens(message: AssistantMessage): number {
   let chars = 0;
   for (const block of message.content) {
@@ -3535,9 +3534,9 @@ export class Sessions {
    * The agent answers on another runtime now: every side it holds starts over on it. What the
    * old sessions said stays where it is.
    *
-   * A task's session that a run is working in is left to the run, as eta leaves a busy session to
-   * its next wake: stopped now, the run would be cut short, and retired now, the run's log would
-   * be gone from under it. It is retired when the run is over (`runOver`).
+   * A task's session that a run is working in is left to the run: stopped now, the run would be
+   * cut short, and retired now, the run's log would be gone from under it. It is retired when the
+   * run is over (`runOver`).
    */
   retireAgent(agentId: string): void {
     const working = this.#workingOf(agentId);

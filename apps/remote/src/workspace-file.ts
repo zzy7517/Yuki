@@ -4,7 +4,7 @@ import {
   WORKSPACE_IMAGE_BYTES,
   workspaceImageMime,
   type WorkspaceFileView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, lstat, open, rename, unlink } from "node:fs/promises";

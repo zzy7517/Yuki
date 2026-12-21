@@ -71,7 +71,7 @@ test("the global Leader opens files from the Files tab without a folder button",
     height: 900,
     locale: "en-US",
     urlScheme:
-      "eta://fixture/direct-project-single-leader-global-home-bound-leader-panel-/",
+      "yuki://fixture/direct-project-single-leader-global-home-bound-leader-panel-/",
   });
   await app.waitFor("label:Files");
   expect(app.shows("id:chat-workspace-toggle")).toBe(false);

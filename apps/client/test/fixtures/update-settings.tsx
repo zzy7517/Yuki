@@ -1,8 +1,8 @@
 import type {
   UpgradeCheckView,
   UpgradeStatusView,
-} from "@eta/client-contracts";
-import type { WireSocketEvents } from "@eta/client-contracts/wire";
+} from "@yuki/client-contracts";
+import type { WireSocketEvents } from "@yuki/client-contracts/wire";
 import type { Layout } from "../../src/components";
 import { appInfo, colorScheme, mount, signal, Storage, View } from "nsh";
 import { Button, Label } from "../../src/components";
@@ -14,7 +14,7 @@ import { createHost, Host } from "../../src/services/host";
 
 // Settings › Update as it stands in each of its states, and the update's own screen. Storage
 // `layout` is `phone`, `tablet`, or `desktop` (default `desktop`);
-// `eta.appearance.palette` picks the skin (default `default`); `standing` is `up-to-date`,
+// `yuki.appearance.palette` picks the skin (default `default`); `standing` is `up-to-date`,
 // `behind`, `failed`, `blocked`, or `none` (nothing checked); `page` is `settings`, `overlay`,
 // `watch` (poll the stub network), or `connected` (also drive the real wire);
 // for the overlay, `phase` and `state` (a state other than `running` is shown as how the update
@@ -146,7 +146,7 @@ void Promise.all(
   ),
 ).then((entries) => {
   const props: Record<string, string> = Object.fromEntries(entries);
-  const stored = Storage.getItem("eta.appearance.palette");
+  const stored = Storage.getItem("yuki.appearance.palette");
   void stored.then((skin) => {
     mount(() => <Fixture props={props} skin={skin ?? ""} />);
   });

@@ -86,7 +86,7 @@ test("a draft confirmed into the backlog says so in its toast", async () => {
 
 test("a confirmation the host refuses keeps the form, what was typed, and says why", async () => {
   const app = await open("./fixtures/draft-conversation.tsx", {
-    urlScheme: "eta://fixture/refused",
+    urlScheme: "yuki://fixture/refused",
     locale: "en-US",
   });
   await app.press("label:Edit and confirm");
@@ -101,7 +101,7 @@ test("a confirmation the host refuses keeps the form, what was typed, and says w
 
 test("an empty title cannot be confirmed", async () => {
   const app = await open("./fixtures/draft-conversation.tsx", {
-    urlScheme: "eta://fixture/empty",
+    urlScheme: "yuki://fixture/empty",
     locale: "en-US",
   });
   await app.press("label:Edit and confirm");
@@ -113,7 +113,7 @@ test("an empty title cannot be confirmed", async () => {
 
 test("shows the relationships already in the draft", async () => {
   const app = await open("./fixtures/draft-conversation.tsx", {
-    urlScheme: "eta://fixture/rich",
+    urlScheme: "yuki://fixture/rich",
     locale: "en-US",
   });
   await app.press("label:Edit and confirm");
@@ -134,7 +134,7 @@ test("shows the relationships already in the draft", async () => {
 
 test("the folded card names who the draft is for, and the form hands it to another agent", async () => {
   const app = await open("./fixtures/draft-conversation.tsx", {
-    urlScheme: "eta://fixture/pick",
+    urlScheme: "yuki://fixture/pick",
     locale: "en-US",
   });
   // Before the form is opened, the line says whose work it is: not the proposer's.
@@ -159,7 +159,7 @@ test("the folded card names who the draft is for, and the form hands it to anoth
 
 test("a draft for another agent keeps that agent, and its workspace, when it is confirmed", async () => {
   const app = await open("./fixtures/draft-conversation.tsx", {
-    urlScheme: "eta://fixture/pick",
+    urlScheme: "yuki://fixture/pick",
     locale: "en-US",
   });
   await app.press("label:Edit and confirm");
@@ -187,7 +187,7 @@ test("discarding sends the draft's id and asks nothing first", async () => {
 
 test("a discarded draft says so and offers no way to confirm it", async () => {
   const app = await open("./fixtures/draft-conversation.tsx", {
-    urlScheme: "eta://fixture/discarded",
+    urlScheme: "yuki://fixture/discarded",
     locale: "en-US",
   });
   expect(app.texts()).toContain("Discarded");
@@ -201,7 +201,7 @@ const legacy =
 
 test("a description written before opens as its text and, untouched, is confirmed as it was", async () => {
   const app = await open("./fixtures/draft-conversation.tsx", {
-    urlScheme: "eta://fixture/legacy",
+    urlScheme: "yuki://fixture/legacy",
     locale: "en-US",
   });
   await app.press("label:Edit and confirm");
@@ -221,7 +221,7 @@ test("a description written before opens as its text and, untouched, is confirme
 
 test("a description written before and edited is kept as Markdown that reads the same", async () => {
   const app = await open("./fixtures/draft-conversation.tsx", {
-    urlScheme: "eta://fixture/legacy",
+    urlScheme: "yuki://fixture/legacy",
     locale: "en-US",
   });
   await app.press("label:Edit and confirm");
@@ -255,7 +255,7 @@ for (const width of [1440, 390]) {
       width,
       height: 844,
       locale: "en-US",
-      urlScheme: "eta://fixture/two-projects",
+      urlScheme: "yuki://fixture/two-projects",
     });
     await app.press("label:Edit and confirm");
     await app.waitFor("label:Confirm and start");
@@ -283,7 +283,7 @@ for (const width of [1440, 390]) {
 test("a group of one project has it named as it always was", async () => {
   const app = await open("./fixtures/draft-conversation.tsx", {
     locale: "en-US",
-    urlScheme: "eta://fixture/one-project",
+    urlScheme: "yuki://fixture/one-project",
   });
   await app.press("label:Edit and confirm");
   await app.waitFor("label:Confirm and start");
@@ -295,7 +295,7 @@ test("a group of one project has it named as it always was", async () => {
 
 test("a cross-project draft shows its target project, filters executors to that project's machine, and sends projectId", async () => {
   const app = await open("./fixtures/draft-conversation.tsx", {
-    urlScheme: "eta://fixture/cross-project",
+    urlScheme: "yuki://fixture/cross-project",
     locale: "en-US",
   });
   // Target project name appears on the folded card.

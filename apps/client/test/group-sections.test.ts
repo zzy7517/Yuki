@@ -5,7 +5,7 @@ import type {
   InteractionView,
   MemberStatus,
   ProjectView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import {
   groupAttention,

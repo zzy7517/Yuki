@@ -2,32 +2,26 @@
  * The executor's tools, served to its runtime over MCP (`serveMcpTools`, oar): how an agent that
  * works on a task says how it is going and that it is done.
  *
- * Ported from eta (`apps/eta/src/tasks/tools.ts`, the executor's `runTools` and the reading they
- * share, under the MIT license; see `scripts/vendor/`) and from the serving of them
- * (`packages/eta-runtime-kit/src/host-tools.ts`). The words a model reads are eta's: the
- * descriptions carry the discipline, and the rules are the board's (`board.ts`), not these's.
+ * The words a model reads carry the discipline, and the rules are the board's (`board.ts`), not
+ * these's.
  *
- * Changed from eta:
- * - A tool is an oar host tool (a name, a description, a JSON schema and what a call does), not a
- *   kernel tool of the eta harness; the model sees each under the server's name
- *   (`mcp__yuki__finish_task`).
+ * - A tool is an oar host tool (a name, a description, a JSON schema and what a call does); the
+ *   model sees each under the server's name (`mcp__yuki__finish_task`).
  * - A server of its own for each task session, since a call says neither which session nor which
  *   run made it: the tools made for a session speak for that session's agent on that session's
- *   task, and which tools those are is by who the agent is to the task, as in eta (`taskTools`):
- *   the executor's (`runTools`) or a reviewer's (`reviewTools`). (eta serves one per
- *   delegate, for the same reason.) Which run of the task the session is working on is asked at
- *   each call, as in eta: a session outlives its runs, since a comment that arrives later wakes
- *   another one in the same session.
- * - The branch is `yuki/task-<N>`, where eta's is `eta/task-<N>`.
+ *   task, and which tools those are is by who the agent is to the task (`taskTools`): the
+ *   executor's (`runTools`) or a reviewer's (`reviewTools`). Which run of the task the session is
+ *   working on is asked at each call: a session outlives its runs, since a comment that arrives
+ *   later wakes another one in the same session.
+ * - The branch is `yuki/task-<N>`.
  * - The tools that write do so only for a run that is going of its own will. One that was stopped
  *   (its task made done, cancelled or archived; its agent deleted) is in its last turn for a
- *   moment yet, and what the model says in it is not written; eta takes it.
- * - `draft_task` and `create_subtask` are here, as eta has them: an executor proposes work that
- *   leaves the task, and the user confirms it (`drafts.ts`, `tasks.confirmDraft`). The user's
+ *   moment yet, and what the model says in it is not written.
+ * - `draft_task` and `create_subtask` are here: an executor proposes work that leaves the task,
+ *   and the user confirms it (`drafts.ts`, `tasks.confirmDraft`). The user's
  *   `tasks.createTasksDirectly` setting is the one exception, and it is the user's: what they would
  *   confirm, the board makes at once (`proposals.ts`). The tools of a session that is an agent in a
- *   conversation are eta's `conversationTools`, and they are `conversation-tools.ts`, which reads a
- *   task with this file's `readingTool`.
+ *   conversation are `conversation-tools.ts`, which reads a task with this file's `readingTool`.
  * - `ask_user` ends the run and stores a durable question. An executor can also ask
  *   through a supported runtime and continue the same turn. Reviewers cannot ask.
  * - Nothing is said of published artifacts, in a description or on a timeline: this host has none.
@@ -44,7 +38,7 @@ import type {
   TaskDependencyView,
   TaskDraftData,
   TaskRefView,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import {
   archivedEntry,
   dependencyEntry,
@@ -53,7 +47,7 @@ import {
   subtaskEntry,
   titleEntry,
   unarchivedEntry,
-} from "@eta/client-contracts";
+} from "@yuki/client-contracts";
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import { branchOf } from "@yuki/reposcan";
 import type { TaskBoard } from "./board";

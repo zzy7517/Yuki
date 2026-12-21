@@ -2,8 +2,7 @@ packages:
   - packages/*
   - apps/*
 
-# The packages lifted from eta depend on each other as `"*"`, the way bun workspaces link
-# them; pnpm only links them with this on.
+# Workspace packages depend on each other as `"*"`. pnpm only links them with this on.
 linkWorkspacePackages: true
 
 # A release has to be a day old before it is resolved, so a pulled or hijacked publish

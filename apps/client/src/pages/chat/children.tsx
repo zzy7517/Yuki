@@ -1,4 +1,4 @@
-import type { NativeChildView } from "@eta/client-contracts";
+import type { NativeChildView } from "@yuki/client-contracts";
 import { View } from "nsh";
 import { colors, Label, row } from "../../components";
 import { touchScreen } from "../../components/menu";

@@ -8,7 +8,7 @@ import type { ProcessStep, ToolActivity } from "./product";
  * One outbound WebSocket, dialed by the daemon, carrying three kinds of traffic in a JSON
  * envelope:
  *
- * - `pipe`: the eta wire protocol. The daemon is a pipe server (it hosts the sessions that run on
+ * - `pipe`: the wire protocol. The daemon is a pipe server (it hosts the sessions that run on
  *   its machine) and the primary is its client, so frames go primary to daemon as client frames
  *   (call, subscribe, unsubscribe) and daemon to primary as server frames (hello, reply, state,
  *   event, error). Nothing here knows what those frames say.
@@ -54,7 +54,7 @@ export interface DaemonServiceParams {
   /** One of this machine's runtimes' sign-in and plan usage, as it reports them. */
   runtimeAccount: { runtime: string };
   /**
-   * Answer a question about this machine's directories with `@eta/places`, the code the primary
+   * Answer a question about this machine's directories with `@yuki/places`, the code the primary
    * runs for its own. A clone streams its progress as events and stops when the call is cancelled.
    */
   places: MachinePlaceOp;
@@ -74,7 +74,7 @@ export interface RunOutcome {
   /**
    * What each assistant message of the run used, as its transcript tells it: only for a session on
    * an external runtime (Claude Code, Codex, an ACP agent), whose requests never pass through the
-   * host's model layer. A session on eta's own loop is counted there instead, so it leaves this
+   * host's model layer. A session counted there instead leaves this
    * out, and so does a daemon too old to say.
    */
   usage?: RunMessageUsage[];
@@ -91,7 +91,7 @@ interface RunMessageUsage {
   tokens: TokenCounts | null;
 }
 
-/** Tokens, split the way eta counts them: cache reads and writes beside `input`, not in it. */
+/** Tokens: cache reads and writes beside `input`, not in it. */
 interface TokenCounts {
   input: number;
   output: number;

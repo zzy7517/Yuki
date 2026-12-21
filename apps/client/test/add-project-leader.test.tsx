@@ -21,7 +21,7 @@ async function page(address = "leader-opie") {
     width: 1440,
     height: 1000,
     locale: "en-US",
-    urlScheme: `eta://fixture/${address}`,
+    urlScheme: `yuki://fixture/${address}`,
   });
   await app.waitFor("label:Add project");
   return app;

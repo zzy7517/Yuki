@@ -1,4 +1,4 @@
-import type { AgentRuntimeInfo, MachineView } from "@eta/client-contracts";
+import type { AgentRuntimeInfo, MachineView } from "@yuki/client-contracts";
 import { cleanup, computed, signal, View } from "nsh";
 import {
   Button,

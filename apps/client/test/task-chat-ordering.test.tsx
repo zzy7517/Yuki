@@ -20,7 +20,7 @@ test("Task #105 live sequence (same name & same agent ID): strict chronological 
     width: 1200,
     height: 1600,
     locale: "zh-CN",
-    urlScheme: "eta://fixture/same-id-live",
+    urlScheme: "yuki://fixture/same-id-live",
   });
 
   await app.waitFor(`text:${REPORT_1}`);
@@ -151,7 +151,7 @@ for (const scenario of [
       width: 1200,
       height: 1600,
       locale: "zh-CN",
-      urlScheme: `eta://fixture/${scenario}`,
+      urlScheme: `yuki://fixture/${scenario}`,
     });
 
     await app.waitFor(`text:${FINAL_REPORT}`);
@@ -200,7 +200,7 @@ test("legacy live Task #105 DB rows without taskRole/joinedReplies/progressFor* 
     width: 1200,
     height: 1600,
     locale: "zh-CN",
-    urlScheme: "eta://fixture/same-id-legacy-live",
+    urlScheme: "yuki://fixture/same-id-legacy-live",
   });
 
   await app.waitFor(`text:${REPORT_1}`);
@@ -233,7 +233,7 @@ for (const scenario of [
       width: 1200,
       height: 1600,
       locale: "en-US",
-      urlScheme: `eta://fixture/${scenario}`,
+      urlScheme: `yuki://fixture/${scenario}`,
     });
 
     await app.waitFor(`text:${REPORT_1}`);
@@ -267,7 +267,7 @@ for (const phase of ["waiting", "done"]) {
       width: 1200,
       height: 2000,
       locale: "zh-CN",
-      urlScheme: `eta://fixture/${phase}`,
+      urlScheme: `yuki://fixture/${phase}`,
     });
     const first = "text:请核对项目入口";
     const second = "text:目标是去掉单独的项目leader哈。";
