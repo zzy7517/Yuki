@@ -97,7 +97,7 @@ import {
 } from "./archiver";
 import { resolveAssignee } from "./assignee";
 import { landingStatus, TaskDrafts } from "./drafts";
-import { serveMcpTools } from "@botiverse/oar/mcp";
+import { serveMcpTools, type HostTool } from "@botiverse/oar/mcp";
 import {
   type ConversationToolDeps,
   conversationTools,
@@ -361,6 +361,13 @@ interface TasksDeps {
     | undefined;
   /** The tools for asking another agent and answering one (`collab/`), for a chat session. */
   collaboration?: ConversationToolDeps["collab"];
+  /** Optional host-plugin session tools (e.g. SQLite memory log plugin) merged into the session server. */
+  sessionTools?: (context: {
+    agentId: string;
+    conversationId: string | null;
+    projectId?: string;
+    taskId?: string;
+  }) => { tools: readonly HostTool[]; instructions?: string };
   /** The free chat that is the global Leader's door, and the agent it is with; none was chosen. */
   globalLeader?:
     | (() => { conversationId: string; agentId: string } | null)
@@ -1306,10 +1313,24 @@ export class Tasks {
             request: () => scope?.request() ?? null,
           },
         );
+    const extra = this.#deps.sessionTools?.({
+      agentId,
+      conversationId: conversationIdOf(),
+      ...(scope?.projectId === undefined ? {} : { projectId: scope.projectId }),
+      ...(taskId === undefined ? {} : { taskId }),
+    });
+    const allTools =
+      extra && extra.tools.length > 0 ? [...tools, ...extra.tools] : tools;
+    const instructionsParts = [
+      ...(taskId ? [] : [DISPATCH_INSTRUCTIONS]),
+      ...(extra?.instructions ? [extra.instructions] : []),
+    ];
     return serveMcpTools({
       name: TOOLS_SERVER,
-      tools,
-      ...(taskId ? {} : { instructions: DISPATCH_INSTRUCTIONS }),
+      tools: allTools,
+      ...(instructionsParts.length === 0
+        ? {}
+        : { instructions: instructionsParts.join("\n\n") }),
     });
   }
 

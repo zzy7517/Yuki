@@ -22,6 +22,8 @@
 - [主机](../../apps/host/src/memory/product.ts)根据聊天 ID 确认范围，响应前再次检查。首页只显示个人记忆，历史主聊天只显示本项目记忆。任务、其他聊天、已归档的聊天和已归档的项目都不能读取。不为阅读创建任何聊天（主聊天已不再创建，只有旧库里已有的历史主聊天命中这条分支）。
 - [Mastra](../../apps/host/src/memory/mastra.ts) 展示当前有效观察的完整文本，不受聊天注入长度限制。读取不需要调用模型或等待 SSH 重连。已有观察经反思压缩后，面板显示压缩后的版本。
 - [EverOS Cloud](../../apps/host/src/memory/provider.ts) 在用户展开时通过 [v2 get](https://docs.evermind.ai/api-reference/memory/get-memories-%5Boss-+-cloud%5D) 读取相同用户与项目的 episode 正文，每页最多 20 条。需要已保存的密钥。读取不发送聊天原文，不触发提炼。
+- [SQLite 原始日志插件](../../apps/host/src/plugins/memory-log/index.ts)（见 [ADR-0010](../adr/0010-memory-log-plugin.md)）通过宿主插件管理器 [HostPluginManager](../../apps/host/src/plugins/manager.ts) 挂载。它按游标无损同步主机 SQLite 中的 `message`、`session_entry`（工具调用与输出）和 `task_activity` 到独立的 `memory-log.db`（L2 原始事件日志 + `unicode61`/`trigram` 双 FTS5 索引），自动维护带 `(session_id, start_seq, end_seq)` 指针的 L1 会话目录与带来源事件追踪和失效链的 L0 热缓存。无需密钥或整理模型即可开启。启用后，面板还支持在当前授权范围内检索 L2 原始日志（`conversations.searchMemory`）与查看/作废 L0 热缓存（`conversations.listMemoryCache` / `setMemoryCache` / `invalidateMemoryCache`），普通项目单聊也可展开查看本项目记忆。
+- 启用 `sqlite` 记忆服务后，[Tasks.serveConversationTools](../../apps/host/src/tasks/index.ts) 会向全局 Leader、项目聊天与任务执行会话自动挂载范围隔离的记忆 MCP 工具（`memory_overview`、`memory_sessions_list`、`memory_search`、`memory_read`、`memory_query`、`memory_cache_set`、`memory_cache_invalidate`）。全局 Leader 可检索个人范围与所有未归档项目，项目聊天与任务 Worker 仅限当前项目；`memory_query` 在独立 `readOnly: true` 连接上通过按范围生成的 `TEMP VIEW` 与 SQLite `setAuthorizer` 禁止直读基表、写操作及非白名单函数。
 - 展开期间可以刷新。切换聊天或保存记忆配置会重置面板，避免迟到的响应显示在另一处。读取失败时显示错误，保留本次展开已成功读取的页面。面板只读，不提供编辑、删除或恢复旧版本的操作。
 
 ## 存储与传输
@@ -43,6 +45,7 @@
 ## 验证
 
 - `pnpm exec vitest run apps/host/test/leader-memory.test.ts`
+- `pnpm exec vitest run apps/host/test/memory-log-plugin.test.ts`
 - `pnpm exec vitest run apps/host/test/ssh-agents.test.ts -t "holds memory"`
 - `pnpm test:client test/leader-memory.test.tsx --release`
 - `pnpm test:client test/memory-panel.test.tsx --release`

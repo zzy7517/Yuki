@@ -36,6 +36,14 @@ interface Configuration {
   agentId: string | null;
   owner: string;
 }
+interface SqliteDelegate {
+  test(): boolean;
+  sync(): void;
+  inspect(scope: string, page: number): { text: string; hasMore: boolean };
+  note(scopes: readonly string[], query: string): string;
+  onStateChange(view: MemorySettings): void;
+  stop(): void;
+}
 interface Dependencies {
   dir: string;
   settings: Pick<Settings, "get" | "set" | "transaction">;
@@ -48,6 +56,7 @@ interface Dependencies {
   ) => Promise<string>;
   entry: (id: string) => (Entry & { scope: string }) | undefined;
   warn: (line: string) => void;
+  sqlite?: SqliteDelegate;
 }
 export const PERSONAL = "personal";
 export const projectScope = (id: string): string => `project-${id}`;
@@ -132,11 +141,16 @@ export class LeaderMemory {
       enabled:
         raw.enabled === true &&
         owner !== null &&
-        (raw.provider === "mastra"
-          ? agentId !== null
-          : raw.provider === "everos" &&
-            (this.#key.length > 0 || this.#keyUnreadable)),
-      provider: raw.provider === "everos" ? "everos" : "mastra",
+        (raw.provider === "sqlite"
+          ? true
+          : raw.provider === "mastra"
+            ? agentId !== null
+            : raw.provider === "everos" &&
+              (this.#key.length > 0 || this.#keyUnreadable)),
+      provider:
+        raw.provider === "everos" || raw.provider === "sqlite"
+          ? raw.provider
+          : "mastra",
       agentId,
       owner: owner ?? `yuki-${randomUUID()}`,
     };
@@ -155,6 +169,7 @@ export class LeaderMemory {
       this.#notReadSaid = true;
       this.#deps.warn(this.#keyNotRead(keyFile));
     }
+    this.#deps.sqlite?.onStateChange(this.view());
     this.#schedule();
   }
 
@@ -187,9 +202,11 @@ export class LeaderMemory {
     const keyMissing = !key && !this.#keyUnreadable;
     if (
       enabled &&
-      (provider === "mastra"
-        ? agentId === null || this.#deps.available(agentId) === "missing"
-        : keyMissing)
+      (provider === "sqlite"
+        ? agentId !== null && this.#deps.available(agentId) === "missing"
+        : provider === "mastra"
+          ? agentId === null || this.#deps.available(agentId) === "missing"
+          : keyMissing)
     ) {
       throw new Error("Choose a memory runtime or enter the service key first");
     }
@@ -241,6 +258,7 @@ export class LeaderMemory {
     this.#notReadSaid = this.#keyUnreadable;
     this.#status = "idle";
     this.#failures = 0;
+    this.#deps.sqlite?.onStateChange(this.view());
     this.#schedule();
     this.#deps.changed();
     return this.view();
@@ -264,6 +282,18 @@ export class LeaderMemory {
       AbortSignal.timeout(45_000),
     ]);
     try {
+      if (provider === "sqlite") {
+        const ok = this.#deps.sqlite?.test() ?? false;
+        if (!ok) return false;
+        if (agentId === undefined) return true;
+        if (this.#deps.available(agentId) !== "ready") return false;
+        const answer = await this.#deps.generate(
+          agentId,
+          "Reply with exactly YUKI_OK.",
+          signal,
+        );
+        return answer.trim() === "YUKI_OK";
+      }
       if (provider === "everos") {
         const key = apiKey?.trim() ?? (this.#key || this.#serviceKey());
         if (!key) {
@@ -296,6 +326,15 @@ export class LeaderMemory {
 
   enqueue(id: string): void {
     if (!this.#config.enabled || this.#stopped) {
+      return;
+    }
+    if (this.#config.provider === "sqlite") {
+      try {
+        this.#deps.sqlite?.sync();
+      } catch (error) {
+        this.#status = "failed";
+        this.#deps.warn(`[memory] sqlite sync failed: ${messageOf(error)}`);
+      }
       return;
     }
     try {
@@ -411,6 +450,13 @@ export class LeaderMemory {
     if (this.#stopped) {
       throw new Error("Memory unavailable");
     }
+    if (provider === "sqlite") {
+      const result = this.#deps.sqlite?.inspect(scope, page) ?? {
+        text: "",
+        hasMore: false,
+      };
+      return { provider, enabled, ...result };
+    }
     if (provider === "everos") this.#serviceKey();
     if (
       provider === "mastra" &&
@@ -439,6 +485,14 @@ export class LeaderMemory {
       !preferenceText(query)
     ) {
       return "";
+    }
+    if (this.#config.provider === "sqlite") {
+      try {
+        const text = this.#deps.sqlite?.note(scopes, query) ?? "";
+        return text ? `${text}\n\n` : "";
+      } catch {
+        return "";
+      }
     }
     const { signal } = this.#controller;
     const until = AbortSignal.any([signal, AbortSignal.timeout(2500)]);
@@ -628,5 +682,6 @@ export class LeaderMemory {
   stop(): void {
     this.#stopped = true;
     this.#reset();
+    this.#deps.sqlite?.stop();
   }
 }

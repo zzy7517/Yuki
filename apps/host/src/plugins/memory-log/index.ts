@@ -1,0 +1,272 @@
+import { join } from "node:path";
+import type { MemoryCacheEntry, MemorySearchHit } from "@yuki/client-contracts";
+import type { DB } from "../../db";
+import type {
+  HostPlugin,
+  HostPluginContext,
+  SessionMemoryScope,
+} from "../types";
+import { MEMORY_LOG_MANIFEST, MEMORY_LOG_PLUGIN_ID } from "./manifest";
+import {
+  MemoryLogStore,
+  type HostSyncResolvers,
+  type ReadOnlyQueryResult,
+  type ReadWindowResult,
+  type SessionSummaryRow,
+} from "./store";
+import { buildMemoryLogTools } from "./tools";
+
+export { MEMORY_LOG_MANIFEST, MEMORY_LOG_PLUGIN_ID } from "./manifest";
+export { MEMORY_LOG_TOOL_INSTRUCTIONS } from "./tools";
+export { MemoryLogStore } from "./store";
+export type {
+  HostSyncResolvers,
+  ReadOnlyQueryResult,
+  ReadWindowResult,
+  SessionSummaryRow,
+} from "./store";
+
+export interface MemoryLogPluginDeps {
+  dataDir: string;
+  hostDb: DB;
+  resolvers: HostSyncResolvers;
+  warn: (line: string) => void;
+  refine?: (
+    sessionId: string,
+    transcript: string,
+    signal: AbortSignal,
+  ) => Promise<string | null>;
+}
+
+/**
+ * Built-in Yuki host plugin implementing Hatchery's three-tier memory architecture:
+ * - L2: immutable SQLite event log (`memory-log.db`) synced from host messages, tool calls & task activity
+ * - L1: high-scent session directory & topic pointers into L2 `[start_seq..end_seq]`
+ * - L0: zero-hop hot cache with source event traceability & superseding history
+ */
+export class MemoryLogPlugin implements HostPlugin {
+  readonly manifest = MEMORY_LOG_MANIFEST;
+  readonly #deps: MemoryLogPluginDeps;
+  readonly #dbPath: string;
+  #store: MemoryLogStore | null = null;
+  #active = false;
+  #controller = new AbortController();
+
+  constructor(deps: MemoryLogPluginDeps) {
+    this.#deps = deps;
+    this.#dbPath = join(deps.dataDir, "memory-log.db");
+  }
+
+  get id(): string {
+    return MEMORY_LOG_PLUGIN_ID;
+  }
+
+  get active(): boolean {
+    return this.#active;
+  }
+
+  activate(ctx: HostPluginContext): void {
+    this.#controller = new AbortController();
+    this.#active = true;
+    const store = this.#ensureStore();
+    try {
+      store.syncFromHost(this.#deps.hostDb, this.#deps.resolvers);
+    } catch (error) {
+      ctx.warn(
+        `initial host sync failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    ctx.registerSessionTools((sessionCtx) => {
+      if (!this.#active || !sessionCtx.memoryScope) return [];
+      return buildMemoryLogTools({
+        store: () => this.#ensureStore(),
+        sync: () => this.sync(),
+        scope: sessionCtx.memoryScope,
+      });
+    });
+
+    ctx.registerPromptNote((scope) => {
+      if (!this.#active) return "";
+      this.sync();
+      return this.#ensureStore().formatPromptNote(scope.scopes);
+    });
+  }
+
+  deactivate(): void {
+    this.#active = false;
+    this.#controller.abort();
+    this.#store?.close();
+    this.#store = null;
+  }
+
+  /** Sync new host records into L2/L1 when the plugin is active. */
+  sync(): { syncedEvents: number; touchedSessions: string[] } {
+    if (!this.#active) return { syncedEvents: 0, touchedSessions: [] };
+    try {
+      return this.#ensureStore().syncFromHost(
+        this.#deps.hostDb,
+        this.#deps.resolvers,
+      );
+    } catch (error) {
+      this.#deps.warn(
+        `[plugin:${this.id}] sync failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return { syncedEvents: 0, touchedSessions: [] };
+    }
+  }
+
+  /** Optional LLM-assisted L1 directory refinement that preserves exact L2 seq bounds. */
+  async refineSession(sessionId: string): Promise<boolean> {
+    if (!this.#active || !this.#deps.refine) return false;
+    this.sync();
+    const store = this.#ensureStore();
+    const scope = store.getSessionScope(sessionId);
+    if (!scope) return false;
+    const overview = store.readWindow([scope], sessionId, 1, 80, 12_000);
+    if (!overview || overview.events.length === 0) return false;
+    const transcript = overview.events
+      .map(
+        (e) =>
+          `[seq ${e.seq} ${e.role}/${e.kind}${e.toolName ? `:${e.toolName}` : ""}] ${e.content}`,
+      )
+      .join("\n");
+    const refined = await this.#deps.refine(
+      sessionId,
+      transcript,
+      this.#controller.signal,
+    );
+    if (!refined || !refined.trim()) return false;
+    return store.refineSessionIndex(sessionId, refined);
+  }
+
+  /** Read saved L0 + L1 view for the UI memory panel (works even while paused). */
+  inspect(
+    scopes: readonly string[],
+    page = 1,
+  ): { text: string; hasMore: boolean } {
+    if (this.#active) {
+      this.sync();
+    }
+    return this.#withReadableStore((store) =>
+      store.formatInspect(scopes, page),
+    );
+  }
+
+  /** Search L2 raw logs for the UI memory panel (works even while paused). */
+  search(
+    scopes: readonly string[],
+    query: string,
+    limit = 20,
+  ): MemorySearchHit[] {
+    if (this.#active) {
+      this.sync();
+    }
+    return this.#withReadableStore((store) =>
+      store.search(scopes, query, { limit }),
+    );
+  }
+
+  listCache(
+    scopes: readonly string[],
+    includeInactive = false,
+  ): MemoryCacheEntry[] {
+    if (this.#active) {
+      this.sync();
+    }
+    return this.#withReadableStore((store) =>
+      store.listHotCache(scopes, { includeInactive }),
+    );
+  }
+
+  setCache(
+    scope: string,
+    input: {
+      key: string;
+      value: string;
+      sourceEventIds?: readonly number[];
+      expiresAt?: number | null;
+    },
+  ): MemoryCacheEntry {
+    return this.#withReadableStore((store) => store.setHotCache(scope, input));
+  }
+
+  invalidateCache(scopes: readonly string[], id: string): boolean {
+    return this.#withReadableStore((store) =>
+      store.invalidateHotCache(scopes, id),
+    );
+  }
+
+  listSessions(scopes: readonly string[], limit = 30): SessionSummaryRow[] {
+    if (this.#active) {
+      this.sync();
+    }
+    return this.#withReadableStore((store) =>
+      store.listSessions(scopes, { limit }),
+    );
+  }
+
+  readWindow(
+    scopes: readonly string[],
+    sessionId: string,
+    fromSeq = 1,
+    toSeq?: number,
+  ): ReadWindowResult | null {
+    if (this.#active) {
+      this.sync();
+    }
+    return this.#withReadableStore((store) =>
+      store.readWindow(scopes, sessionId, fromSeq, toSeq),
+    );
+  }
+
+  queryReadOnly(
+    scopes: readonly string[],
+    sql: string,
+    maxRows?: number,
+  ): ReadOnlyQueryResult {
+    if (this.#active) {
+      this.sync();
+    }
+    return this.#withReadableStore((store) =>
+      store.queryReadOnly(scopes, sql, {
+        ...(maxRows === undefined ? {} : { maxRows }),
+      }),
+    );
+  }
+
+  /** Format prompt note directly for a given host-resolved scope. */
+  promptNote(scope: SessionMemoryScope): string {
+    if (!this.#active) return "";
+    this.sync();
+    return this.#ensureStore().formatPromptNote(scope.scopes);
+  }
+
+  test(): boolean {
+    return this.#withReadableStore((store) => store.selfTest());
+  }
+
+  /** Direct access to store when active (primarily for tests and diagnostics). */
+  store(): MemoryLogStore {
+    return this.#ensureStore();
+  }
+
+  #ensureStore(): MemoryLogStore {
+    if (!this.#store) {
+      this.#store = new MemoryLogStore(this.#dbPath);
+    }
+    return this.#store;
+  }
+
+  #withReadableStore<T>(fn: (store: MemoryLogStore) => T): T {
+    if (this.#store) {
+      return fn(this.#store);
+    }
+    const temp = new MemoryLogStore(this.#dbPath);
+    try {
+      return fn(temp);
+    } finally {
+      temp.close();
+    }
+  }
+}

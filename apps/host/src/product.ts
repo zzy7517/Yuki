@@ -119,6 +119,8 @@ import { structuredRequest } from "./sessions/structured";
 import { RuntimeBindings } from "./runtime-bindings";
 import { Settings } from "./settings";
 import type { LeaderMemory } from "./memory";
+import type { HostPluginManager } from "./plugins";
+import type { MemoryLogPlugin } from "./plugins/memory-log";
 import { registerProjectUpdate } from "./project-update";
 import { productMemory } from "./memory/product";
 import type { SshHosts } from "./ssh/hosts";
@@ -210,6 +212,8 @@ interface ProductDeps {
 
 export interface Product {
   memory: LeaderMemory;
+  plugins: HostPluginManager;
+  memoryLog: MemoryLogPlugin;
   engine: Engine;
   /** The files messages and comments carry: its rows, its directory, and what readers are told. */
   attachments: Attachments;
@@ -629,7 +633,16 @@ export function registerProduct(deps: ProductDeps): Product {
       : null;
   };
 
-  const { memory, memoryNote, registerMemory } = productMemory({
+  const {
+    memory,
+    plugins,
+    memoryLog,
+    memoryNote,
+    sessionMemoryTools,
+    registerMemory,
+    disposeMemory,
+  } = productMemory({
+    store,
     engine,
     globalLeader,
     settings,
@@ -824,6 +837,7 @@ export function registerProduct(deps: ProductDeps): Product {
     // What a Leader's tools and turns need of the rest of the host (`ADR-0004`).
     globalLeader,
     occupied: () => engine.occupancies(),
+    sessionTools: sessionMemoryTools,
     // Agents asking other agents (`collab/`): made after the board, since its tools read it.
     collaboration: (who) =>
       collaboration.tools({
@@ -3404,7 +3418,10 @@ export function registerProduct(deps: ProductDeps): Product {
     },
     channels,
     memory,
+    plugins,
+    memoryLog,
     dispose(): void {
+      disposeMemory();
       channels.dispose();
       for (const off of offs.reverse()) off();
     },

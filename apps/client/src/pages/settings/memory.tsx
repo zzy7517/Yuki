@@ -27,7 +27,9 @@ import { runtimeName } from "../../services/machine-refusal";
 import { SettingGroup, SettingRow, settingTriggerStyle } from "../../ui";
 
 const service = (choice: MemoryProvider): string =>
-  uiText(choice === "mastra" ? "memoryLocal" : "memoryCloud");
+  choice === "sqlite"
+    ? uiText("memorySqlite")
+    : uiText(choice === "mastra" ? "memoryLocal" : "memoryCloud");
 
 export function MemoryPage(props: { phone?: boolean }): JSX.Element {
   const host = useHost();
@@ -39,6 +41,7 @@ export function MemoryPage(props: { phone?: boolean }): JSX.Element {
   const current = (): MemorySettings | undefined =>
     host.section<MemorySettings>("conversations", "memory");
   const cloud = (): boolean => current()?.provider === "everos";
+  const sqlite = (): boolean => current()?.provider === "sqlite";
   const agents = (): AgentView[] =>
     host
       .people()
@@ -64,9 +67,16 @@ export function MemoryPage(props: { phone?: boolean }): JSX.Element {
     const chosen = selected();
     return chosen ? label(chosen) : uiText("memoryChoose");
   };
-  const choices: MemoryProvider[] = ["mastra", "everos"];
+  const choices = (): MemoryProvider[] =>
+    host.can("conversations.searchMemory")
+      ? ["mastra", "everos", "sqlite"]
+      : ["mastra", "everos"];
   const ready = (): boolean =>
-    cloud() ? current()?.hasKey === true : Boolean(selected());
+    sqlite()
+      ? true
+      : cloud()
+        ? current()?.hasKey === true
+        : Boolean(selected());
   const busy = (): boolean => saving() || testing();
   async function save(change: MemoryChange): Promise<void> {
     if (busy()) {
@@ -145,7 +155,7 @@ export function MemoryPage(props: { phone?: boolean }): JSX.Element {
             value={service(current()?.provider ?? "mastra")}
             triggerStyle={settingTriggerStyle()}
           >
-            <Each of={choices}>
+            <Each of={choices()}>
               {(choice) => (
                 <ActionItem
                   label={service(choice())}
@@ -160,7 +170,7 @@ export function MemoryPage(props: { phone?: boolean }): JSX.Element {
             </Each>
           </ActionMenu>
         </SettingRow>
-        <If when={!cloud()}>
+        <If when={!cloud() && !sqlite()}>
           <SettingRow
             wide
             name={uiText("memoryModel")}
@@ -210,6 +220,17 @@ export function MemoryPage(props: { phone?: boolean }): JSX.Element {
                 onSelect={(agentId) => void save({ agentId, enabled: false })}
               />
             </If>
+          </SettingRow>
+        </If>
+        <If when={sqlite()}>
+          <SettingRow
+            wide
+            name={uiText("memorySqlite")}
+            hint={uiText("memorySqliteHint")}
+          >
+            <Label variant="small" tone="muted">
+              {uiText("memoryReady")}
+            </Label>
           </SettingRow>
         </If>
         <If when={cloud()}>

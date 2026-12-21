@@ -19,17 +19,47 @@ function Fixture(props: { mode: string }) {
   const id = signal(mode === "phone" ? "home" : "alpha");
   const memory: MemorySettings = {
     enabled: mode !== "phone",
-    provider: mode === "cloud" || mode === "noKey" ? "everos" : "mastra",
+    provider:
+      mode === "sqlite"
+        ? "sqlite"
+        : mode === "cloud" || mode === "noKey"
+          ? "everos"
+          : "mastra",
     hasKey: mode === "cloud",
     status: "idle",
     pending: 0,
     agentId: "ada",
   };
+  let cache = [
+    {
+      id: "hc_1",
+      scope: "project-alpha",
+      key: "merge_policy",
+      value: "Use squash merge",
+      sourceEventIds: [1],
+      hitCount: 2,
+      status: "active" as const,
+      supersededBy: null,
+      createdAt: 1,
+      updatedAt: 1,
+      expiresAt: null,
+    },
+  ];
   function publish() {
     host.state.update((state) => ({
       ...state,
       status: "open",
-      ops: mode === "legacy" ? [] : ["conversations.readMemory"],
+      ops:
+        mode === "legacy"
+          ? []
+          : mode === "sqlite"
+            ? [
+                "conversations.readMemory",
+                "conversations.searchMemory",
+                "conversations.listMemoryCache",
+                "conversations.invalidateMemoryCache",
+              ]
+            : ["conversations.readMemory"],
       targets: {
         ...state.targets,
         conversations: {
@@ -54,7 +84,7 @@ function Fixture(props: { mode: string }) {
     goal: "",
     decided: "",
     archived: mode === "archived",
-    isMain: id() !== "home" && mode !== "worker",
+    isMain: id() !== "home" && mode !== "worker" && mode !== "sqlite",
     stewardId: "ada",
     readSeq: 0,
     lastSeq: 0,
@@ -68,10 +98,44 @@ function Fixture(props: { mode: string }) {
     async call(
       target: string,
       action: string,
-      args: ConversationArgs["readMemory"],
-    ): Promise<ConversationResults["readMemory"]> {
-      if (target !== "conversations" || action !== "readMemory")
-        throw new Error("Unexpected action");
+      args: Record<string, unknown>,
+    ): Promise<unknown> {
+      if (target !== "conversations") throw new Error("Unexpected target");
+      if (action === "listMemoryCache") {
+        return {
+          entries: [...cache],
+        } satisfies ConversationResults["listMemoryCache"];
+      }
+      if (action === "invalidateMemoryCache") {
+        const cacheId = String(args.id ?? "");
+        cache = cache.filter((item) => item.id !== cacheId);
+        return {
+          invalidated: true,
+        } satisfies ConversationResults["invalidateMemoryCache"];
+      }
+      if (action === "searchMemory") {
+        const query = String(args.query ?? "");
+        return {
+          hits: query.includes("repro")
+            ? [
+                {
+                  eventId: 42,
+                  sessionId: "conv:alpha",
+                  scope: "project-alpha",
+                  seq: 7,
+                  ts: 1,
+                  role: "tool",
+                  kind: "tool_call",
+                  toolName: "run_command",
+                  sessionTitle: "Alpha",
+                  snippet: "cargo test --release --test leak_repro",
+                },
+              ]
+            : [],
+        } satisfies ConversationResults["searchMemory"];
+      }
+      if (action !== "readMemory") throw new Error("Unexpected action");
+      const readArgs = args as unknown as ConversationArgs["readMemory"];
       const read = reads() + 1;
       reads.set(read);
       if (mode === "slow" && read === 1) {
@@ -85,14 +149,16 @@ function Fixture(props: { mode: string }) {
         (mode === "refreshError" && read === 2)
       )
         throw new Error("secret diagnostic");
-      const page = args.page ?? 1;
+      const page = readArgs.page ?? 1;
       return {
         provider: memory.provider,
         enabled: memory.enabled,
         text:
-          mode === "empty" ? "" : args.conversationId + " observation " + page,
+          mode === "empty"
+            ? ""
+            : readArgs.conversationId + " observation " + page,
         hasMore: memory.provider === "everos" && page === 1,
-      };
+      } satisfies ConversationResults["readMemory"];
     },
   });
   const noop = () => {};
