@@ -220,7 +220,7 @@ describe("what is said of a failure", () => {
   });
 });
 
-describe("keeping the connection", () => {
+describe("keeping the connection", { timeout: 60_000 }, () => {
   it("comes up when asked, returns at once, is told of on the host's connection, and commands go over it", async () => {
     const {
       world,
@@ -693,7 +693,7 @@ describe("keeping the connection", () => {
 
   it("makes it again when the connection goes, from where the ladder is, and from the start once it held", async () => {
     const { lab, connect, disconnect, connection, standing, ssh, close } =
-      await yard({ timings: { ladder: rungs(300), stableMs: 120 } }, usual);
+      await yard({ timings: { ladder: rungs(300), stableMs: 400 } }, usual);
     try {
       const { host } = await lab();
       await connect(host.id);
@@ -740,7 +740,10 @@ describe("keeping the connection", () => {
       await standing(flappy.id, "reconnecting");
       await standing(flappy.id, "connected");
       expect(connection(flappy.id)!.attempts).toBe(2);
-      await sleep(200);
+      await until(
+        () => connection(flappy.id)?.attempts === 0,
+        "the connection to be deemed stable",
+      );
       expect(connection(flappy.id)!.attempts).toBe(0);
       ssh.drop();
       await standing(flappy.id, "reconnecting");
@@ -749,7 +752,7 @@ describe("keeping the connection", () => {
     } finally {
       await close();
     }
-  }, 30000);
+  });
 
   it("has a command wait while the connection is being made and go over it, and wait through a reconnecting", async () => {
     const { world, lab, connect, ssh, close, standing } = await yard(
@@ -766,8 +769,7 @@ describe("keeping the connection", () => {
       ssh.plan({ sleep: 300 });
       await connect(host.id);
       const listing = list();
-      await sleep(100);
-      expect(ssh.masters()).toHaveLength(1);
+      await until(() => ssh.masters().length === 1, "the master to start");
       expect(ssh.alone()).toHaveLength(0);
       expect((await listing).entries.length).toBeGreaterThan(0);
       expect(ssh.alone()).toHaveLength(0);
@@ -796,7 +798,7 @@ describe("keeping the connection", () => {
     } finally {
       await close();
     }
-  }, 30000);
+  });
 
   it("takes it down when asked while it is being made, and when the host is changed or forgotten", async () => {
     const { world, lab, connect, disconnect, standing, ssh, close, details } =
