@@ -13,10 +13,50 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    name: pnpm run check
+  static:
+    name: Static checks
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/yuki-nsh
+          key: nsh-${{ runner.os }}-${{ hashFiles('scripts/nsh.mjs') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/dprint
+          key: dprint-${{ runner.os }}-${{ hashFiles('dprint.json') }}
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      # `pnpm lint` (oxlint) is configured and is not in this gate yet.
+      # See docs/development.md.
+      - name: Typecheck host
+        run: pnpm typecheck:host
+      - name: Typecheck packages
+        run: pnpm typecheck:packages
+      - name: Typecheck client
+        run: pnpm typecheck:client
+      - name: Format check
+        run: pnpm format:check
+      - name: Client UI lint
+        run: pnpm lint:client
+
+  test-host:
+    name: Host & package tests (${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -28,9 +68,49 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
-      # `pnpm lint` (oxlint) is configured and is not in this gate yet.
-      # See docs/development.md.
-      - name: Commit gate
-        run: pnpm run check
+      - name: Run Vitest shard
+        run: pnpm exec vitest run --shard=${{ matrix.shard }}/4
         env:
           CI: "1"
+
+  test-client:
+    name: Client tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/yuki-nsh
+          key: nsh-${{ runner.os }}-${{ hashFiles('scripts/nsh.mjs') }}
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Run client tests
+        run: pnpm test:client
+        env:
+          CI: "1"
+
+  check:
+    name: pnpm run check
+    needs: [static, test-host, test-client]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all gate jobs passed
+        env:
+          STATIC_RESULT: ${{ needs.static.result }}
+          TEST_HOST_RESULT: ${{ needs.test-host.result }}
+          TEST_CLIENT_RESULT: ${{ needs.test-client.result }}
+        run: |
+          echo "static=$STATIC_RESULT"
+          echo "test-host=$TEST_HOST_RESULT"
+          echo "test-client=$TEST_CLIENT_RESULT"
+          [[ "$STATIC_RESULT" == "success" && "$TEST_HOST_RESULT" == "success" && "$TEST_CLIENT_RESULT" == "success" ]]
