@@ -202,6 +202,11 @@ interface EngineDeps {
     messageId?: string,
   ) => Promise<string>;
   projectWorkspace(project: ProjectRecord): Promise<ProjectWorkspace>;
+  workspaceLocation?: (
+    taskId: string,
+    directoryId: string | undefined,
+    agent: AgentSnapshot,
+  ) => Promise<{ cwd: string; machineId: string }>;
   scheduleFor(
     conversation: ConversationRecord,
   ): ConversationSchedule | undefined;
@@ -321,6 +326,7 @@ const GLOBAL_LEADER_ROLE = [
 
 export class Engine {
   readonly #projectWorkspace: EngineDeps["projectWorkspace"];
+  readonly #workspaceLocation: EngineDeps["workspaceLocation"];
   readonly #scheduleFor: EngineDeps["scheduleFor"];
   readonly #store: Store;
   readonly #conversations: Conversations;
@@ -389,6 +395,7 @@ export class Engine {
 
   constructor(deps: EngineDeps) {
     this.#projectWorkspace = deps.projectWorkspace;
+    this.#workspaceLocation = deps.workspaceLocation;
     this.#scheduleFor = deps.scheduleFor;
     this.#store = deps.store;
     this.queue = new ConversationQueue(deps.store);
@@ -2236,7 +2243,12 @@ export class Engine {
         });
       // A general (`agent_home`) conversation moves with its seat to the incoming agent's own
       // `agent_home`, so switching agents never leaves someone running in another agent's folder.
-      if (project.kind === "agent_home" && next !== project.ownerAgentId)
+      // Task temporary sessions stay bound to their task's project and workspace directory.
+      if (
+        !conversation.workspaceTaskId &&
+        project.kind === "agent_home" &&
+        next !== project.ownerAgentId
+      )
         nextProject = this.#agents.ensureHome(next);
       if (mode === "idleOnly") {
         // No await between checking the binding, checking the lane and replacing the participant.
@@ -2340,7 +2352,7 @@ export class Engine {
       this.#conversations.participants(conversation.id).length,
     );
     const directories = this.#directoriesOf(conversation, project);
-    if (!directories.length)
+    if (conversation.workspaceTaskId === undefined && !directories.length)
       return fail(
         "no_directory",
         "This chat's project works in no directory: add one to the project before sending a message.",
@@ -2353,12 +2365,32 @@ export class Engine {
     // reply left waiting for a turn that never starts would hold the agent in every chat of the
     // project.
     try {
-      const location = await this.#location(
-        project,
-        directories,
-        !!conversation.directAgentId,
-        agent,
-      );
+      const workspaceTaskId = conversation.workspaceTaskId;
+      const location =
+        workspaceTaskId !== undefined
+          ? await (async () => {
+              if (!this.#workspaceLocation)
+                throw new Refusal(
+                  "no_workspace",
+                  "This workspace is unavailable",
+                );
+              const resolved = await this.#workspaceLocation(
+                workspaceTaskId,
+                conversation.directoryIds[0],
+                agent,
+              );
+              return {
+                cwd: resolved.cwd,
+                additionalDirectories: [] as string[],
+                note: "",
+              };
+            })()
+          : await this.#location(
+              project,
+              directories,
+              !!conversation.directAgentId,
+              agent,
+            );
       if (this.#timeline.get(replyId)?.status !== "queued" || this.#closing)
         return;
       const shared = ownsContext(conversation, project);
@@ -2369,11 +2401,11 @@ export class Engine {
             conversationId: conversation.id,
           })
         : undefined;
-      // A changed project workspace needs a fresh private session with a
+      // A changed project workspace or task worktree needs a fresh private session with a
       // handoff, just as a different agent does.
       if (
-        conversation.directAgentId &&
-        conversation.ownContext &&
+        (conversation.workspaceTaskId !== undefined ||
+          (conversation.directAgentId && conversation.ownContext)) &&
         participant.sessionId &&
         this.#sessions.get(participant.sessionId)?.cwd !== location.cwd
       )
@@ -3354,6 +3386,18 @@ export class Engine {
       return {
         ...agent,
         instructions: [aloneHeader.join("\n"), agent.instructions.trim()]
+          .filter((part) => part !== "")
+          .join("\n\n"),
+      };
+    }
+    if (conversation.workspaceTaskId !== undefined) {
+      const header = [
+        `You are ${agent.name} in an independent temporary session working inside a task's directory.`,
+        "Only you reply here. This session is separate from the task's main execution chat and does not change the task's status or create tasks.",
+      ];
+      return {
+        ...agent,
+        instructions: [header.join("\n"), agent.instructions.trim()]
           .filter((part) => part !== "")
           .join("\n\n"),
       };

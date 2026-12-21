@@ -119,6 +119,81 @@ export function content(file: WorkspaceFileView) {
   return file.lines.join("\n") + (file.edit?.finalNewline ? "\n" : "");
 }
 
+/** Shared file-draft helpers so right panel and center file tabs share one draft & upgrade-protection store. */
+export type WorkspaceFileDraft = Draft;
+
+export function workspaceDraftVersion(host: object): Signal<number> {
+  return draftVersionOf(host);
+}
+
+export function workspaceDraftScope(
+  address: string | undefined,
+  target: WorkspaceTarget,
+  checkoutPath: string | undefined,
+): string {
+  return JSON.stringify([address, target, checkoutPath]);
+}
+
+export function getWorkspaceFileDraft(
+  host: object,
+  scopeKey: string,
+  path: string,
+): WorkspaceFileDraft | undefined {
+  return sessions.get(host)?.get(scopeKey)?.get(path);
+}
+
+export function setWorkspaceFileDraft(
+  host: object,
+  scopeKey: string,
+  path: string,
+  draft: WorkspaceFileDraft | undefined,
+): void {
+  let hostMap = sessions.get(host);
+  if (!hostMap) {
+    if (!draft) return;
+    hostMap = new Map();
+    sessions.set(host, hostMap);
+  }
+  const entries = hostMap.get(scopeKey) ?? new Map<string, Draft>();
+  if (draft) {
+    entries.set(path, draft);
+    hostMap.set(scopeKey, entries);
+  } else {
+    entries.delete(path);
+    if (!entries.size) hostMap.delete(scopeKey);
+  }
+  touchDrafts(host);
+}
+
+export function getWorkspaceFilePlace(
+  host: object,
+  key: string,
+): number | undefined {
+  return places.get(host)?.get(key)?.row;
+}
+
+export function setWorkspaceFilePlace(
+  host: object,
+  key: string,
+  checkout: string,
+  path: string,
+  row: number,
+): void {
+  let map = places.get(host);
+  if (!map) {
+    map = new Map();
+    places.set(host, map);
+  }
+  if (map.get(key)?.row === row) return;
+  map.delete(key);
+  map.set(key, { checkout, path, row });
+  while (map.size > READINGS_MAX) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 export type WorkspacePlaceKind = "diff" | "diff-split" | "file";
 
 /*
@@ -203,6 +278,7 @@ const places = new WeakMap<object, Map<string, PlaceEntry>>();
 export function createWorkspaceState(
   defaultTarget: WorkspaceTarget,
   repos: readonly WorkspaceRepo[] = [],
+  options: { stayInEditorOnSave?: boolean; skipInitialRead?: boolean } = {},
 ) {
   const host = useHost();
   const address = host.address()?.origin;
@@ -740,7 +816,12 @@ export function createWorkspaceState(
       }
       await read();
       if (filesAsked) void readFiles();
-      if (requestId === openedRequestId && !dirty() && working(path))
+      if (
+        !options.stayInEditorOnSave &&
+        requestId === openedRequestId &&
+        !dirty() &&
+        working(path)
+      )
         await showDiff(path, working(path)?.from ?? null);
     } catch (problem) {
       if (requestId !== openedRequestId) return;
@@ -1151,11 +1232,26 @@ export function createWorkspaceState(
     }
   }
 
-  effect(() => void untracked(read));
+  function discardDraft(path = file()?.path) {
+    if (!path) return;
+    const entries = cache();
+    if (entries) {
+      entries.delete(path);
+      if (!entries.size) session.delete(scope());
+      touchDrafts(host);
+    }
+    const base = file();
+    if (base?.path === path && base.edit) text.set(content(base));
+    issue.set(undefined);
+    disk.set(undefined);
+  }
+
+  if (!options.skipInitialRead) effect(() => void untracked(read));
   effect(() => {
     if (tab() === "files" && !filesAsked) void untracked(readFiles);
   });
   return {
+    discardDraft,
     sections,
     activeStatus,
     openedTarget,

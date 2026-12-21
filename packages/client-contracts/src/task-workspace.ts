@@ -220,6 +220,18 @@ export interface WorkspaceTerminalInfo {
   machineId: string;
 }
 
+/** One temporary session opened in a task's real working directory. */
+export interface WorkspaceSessionInfo {
+  conversationId: string;
+  taskId: string;
+  directoryId: string;
+  machineId: string;
+  agentId: string | null;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 /**
  * What attaching gives: the output the terminal kept, and where it ends (`end`, characters
  * since the program started). Output after that comes as `data` events with their own `end`, so
@@ -286,6 +298,22 @@ export interface TaskWorkspaceArgs {
     rows: number;
   };
   terminalClose: WorkspaceTarget & { terminalId: string };
+  /**
+   * Independent multi-turn temporary sessions running in a task's validated working directory.
+   * The host resolves the machine and path from the task binding and never accepts a client path.
+   */
+  sessionCreate: {
+    taskId: string;
+    directoryId?: string;
+    projectId?: string;
+    agentId?: string;
+    name?: string;
+  };
+  sessionList: {
+    taskId: string;
+    directoryId?: string;
+    projectId?: string;
+  };
 }
 
 /** What the `taskWorkspace` calls answer. */
@@ -303,4 +331,6 @@ export interface TaskWorkspaceResults {
   terminalInput: { ok: boolean };
   terminalResize: { ok: boolean };
   terminalClose: { closed: boolean };
+  sessionCreate: { session: WorkspaceSessionInfo };
+  sessionList: { sessions: WorkspaceSessionInfo[] };
 }

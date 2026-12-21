@@ -1,3 +1,4 @@
+import { ActionItem, ActionMenu } from "../../ui";
 import { ForkReply } from "./native-actions";
 import type {
   AttachmentView,
@@ -14,7 +15,11 @@ import type { TextPlugin, TextSelection } from "../../components/eta-editor";
 import type { DeliveryActions } from "./composer-delivery";
 import type { ProcessSegment, RunFlowPiece } from "./process-segments";
 import type { TaskMessageRole, TaskRoleContext } from "./task-role";
-import { replyFiles, type OpenReference } from "./workspace-links";
+import {
+  replyFileReferences,
+  replyFiles,
+  type OpenReference,
+} from "./workspace-links";
 import {
   askOf,
   captainProposalOf,
@@ -807,6 +812,7 @@ export function Message(props: {
   item: MessageView;
   taskStartedAt?: number;
   onOpenFile?: OpenReference;
+  onOpenFileInCenter?: OpenReference;
   additions: MessageView[];
   /** Inserts that cut this reply, in the order they were sent. Drawn between its processes. */
   inserts?: MessageView[];
@@ -1978,6 +1984,67 @@ export function Message(props: {
                 })
               }
             />
+            <If when={Boolean(props.onOpenFileInCenter)}>
+              {() => {
+                const refs = () =>
+                  replyFileReferences(report()?.body ?? answer() ?? "");
+                const singleRef = () => {
+                  const list = refs();
+                  return list.length === 1 ? list[0] : undefined;
+                };
+                return (
+                  <>
+                    <If when={singleRef()}>
+                      {(ref) => (
+                        <Button
+                          label={uiText("centerOpenFileInTab", {
+                            path: ref().path,
+                          })}
+                          tooltip={uiText("centerOpenFileInTab", {
+                            path: ref().path,
+                          })}
+                          icon="external"
+                          iconOnly
+                          tone="ghost"
+                          size={control.sm}
+                          iconSize={icon.sm}
+                          labelTone="muted"
+                          onPress={() => props.onOpenFileInCenter?.(ref())}
+                        />
+                      )}
+                    </If>
+                    <If when={refs().length > 1}>
+                      <ActionMenu
+                        label={uiText("centerOpenInTab")}
+                        icon="external"
+                        iconSize={icon.sm}
+                        triggerStyle={{
+                          height: control.sm,
+                          minWidth: control.sm,
+                          paddingHorizontal: space[4],
+                        }}
+                      >
+                        <Each
+                          of={refs()}
+                          key={(ref) => `${ref.path}:${ref.line ?? ""}`}
+                        >
+                          {(ref) => (
+                            <ActionItem
+                              label={
+                                ref().line !== undefined
+                                  ? `${ref().path}:${ref().line}`
+                                  : ref().path
+                              }
+                              onSelect={() => props.onOpenFileInCenter?.(ref())}
+                            />
+                          )}
+                        </Each>
+                      </ActionMenu>
+                    </If>
+                  </>
+                );
+              }}
+            </If>
           </If>
           <If
             when={

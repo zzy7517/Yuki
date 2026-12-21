@@ -36,6 +36,7 @@ import type {
   TaskWorkspaceMode,
   TaskWorkspaceResults,
   WorkspaceCleanupSettings,
+  WorkspaceSessionInfo,
   WorkspaceSections,
   WorkspacesRemoveResult,
   WorkspacesRunNowResult,
@@ -56,7 +57,7 @@ import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
 import { promisify } from "node:util";
-import { type Agents, scopedModel } from "../agents";
+import { type Agents, type AgentSnapshot, scopedModel } from "../agents";
 import { onThisHost } from "../agent-files";
 import { attachmentBytes } from "../attachments";
 import type { Attachments } from "../attachments";
@@ -1195,12 +1196,16 @@ export class Tasks {
       chat: () => string | null;
       request: () => string | null;
     },
-  ): Promise<TaskToolServer> {
+  ): Promise<TaskToolServer | undefined> {
     // An instance of an agent's context in a project is served once and reads the chat of the
     // turn under way each time it is asked; a chat's own session is that chat's always.
     const conversationIdOf = (): string | null =>
       scope === undefined ? conversationId : scope.chat();
     const conversation = this.#deps.conversations.get(conversationIdOf() ?? "");
+    // Task temporary sessions are isolated from task/coordination MCP tools: they must never
+    // steer the running task, create new tasks, or change task status.
+    if (conversation?.workspaceTaskId !== undefined)
+      return Promise.resolve(undefined);
     // A turn of a project's context that speaks as no chat (`Engine.speakFor`, a project that has
     // none) is served for the project; a session of no chat and no project has nothing to act for.
     if (
@@ -1377,6 +1382,149 @@ export class Tasks {
         "task_unavailable",
         "This task has no available executor.",
       );
+  }
+
+  /** Resolve and validate the real working directory and machine for a task temporary session. */
+  async workspaceLocation(
+    taskId: string,
+    directoryId: string | undefined,
+    agent: AgentSnapshot,
+  ): Promise<{ cwd: string; machineId: string; directoryId: string }> {
+    const where = await this.#workspacePanel.where(taskId, directoryId);
+    const agentMachineId = agent.machineId ?? this.#deps.primary.id;
+    if (agentMachineId !== where.machineId)
+      throw agentOtherMachine(agent, where.machineId);
+    if (!where.local && this.#deps.ssh?.standing(where.machineId) !== "online")
+      throw new Refusal(
+        "machine_offline",
+        "The machine for this workspace is offline.",
+        { machineId: where.machineId },
+      );
+    return {
+      cwd: where.path,
+      machineId: where.machineId,
+      directoryId: where.directoryId,
+    };
+  }
+
+  #workspaceSessionView(
+    chat: ConversationRecord,
+    taskId: string,
+  ): WorkspaceSessionInfo {
+    const directoryId = chat.directoryIds[0] ?? "";
+    const directory = directoryId
+      ? this.#deps.projects.directory(directoryId)
+      : undefined;
+    const project = this.#deps.projects.get(chat.projectId);
+    return {
+      conversationId: chat.id,
+      taskId,
+      directoryId,
+      machineId:
+        directory?.machineId ?? project?.machineId ?? this.#deps.primary.id,
+      agentId: chat.stewardId,
+      name: chat.name,
+      createdAt: chat.createdAt,
+      updatedAt: chat.updatedAt,
+    };
+  }
+
+  async #createWorkspaceSession(
+    taskId: string,
+    directoryId: string | undefined,
+    requestedAgentId: string | undefined,
+    requestedName: string | undefined,
+  ): Promise<WorkspaceSessionInfo> {
+    const where = await this.#workspacePanel.where(taskId, directoryId);
+    const task = this.board.find(taskId);
+    const project = task?.projectId
+      ? this.#deps.projects.get(task.projectId)
+      : undefined;
+    const directory = this.#deps.projects.directory(where.directoryId);
+    if (!task || !project || !directory)
+      throw new Refusal("no_workspace", "This workspace is unavailable");
+    if (!where.local && this.#deps.ssh?.standing(where.machineId) !== "online")
+      throw new Refusal(
+        "machine_offline",
+        "The machine for this workspace is offline.",
+        { machineId: where.machineId },
+      );
+    const fits = (agent: AgentSnapshot | undefined): agent is AgentSnapshot => {
+      if (!agent || agent.systemRole !== null) return false;
+      if ((agent.machineId ?? this.#deps.primary.id) !== where.machineId)
+        return false;
+      if (project.kind === "agent_home" && agent.id !== project.ownerAgentId)
+        return false;
+      return true;
+    };
+    let agent: AgentSnapshot | undefined;
+    if (requestedAgentId !== undefined) {
+      const explicit = this.#deps.agents.require(requestedAgentId);
+      if (explicit.systemRole !== null)
+        throw new Refusal("unknown_agent", "Choose a regular agent.", {
+          id: explicit.id,
+        });
+      if ((explicit.machineId ?? this.#deps.primary.id) !== where.machineId)
+        throw agentOtherMachine(explicit, where.machineId);
+      if (project.kind === "agent_home" && explicit.id !== project.ownerAgentId)
+        throw new Refusal(
+          "not_your_home",
+          "only the agent whose directory this is can be in a conversation here",
+        );
+      agent = explicit;
+    } else {
+      const preferredIds = [
+        executorOf(task),
+        project.leaderAgentId,
+        ...this.#deps.agents.list().map((one) => one.id),
+      ].filter((id): id is string => typeof id === "string" && id.length > 0);
+      for (const id of preferredIds) {
+        const candidate = this.#deps.agents.get(id);
+        if (fits(candidate)) {
+          agent = candidate;
+          break;
+        }
+      }
+      if (!agent)
+        throw new Refusal(
+          "no_agent",
+          "No available agent on this workspace's machine.",
+          { machineId: where.machineId },
+        );
+    }
+    const cleanName = requestedName?.trim();
+    if (
+      cleanName !== undefined &&
+      (cleanName.length > 160 || cleanName.includes("\0"))
+    )
+      throw new Refusal("invalid_name", "Use a name of up to 160 characters");
+    const chat = this.#deps.engine.conversations.create(
+      {
+        ...(cleanName ? { name: cleanName } : {}),
+        directoryIds: [directory.id],
+        agentIds: [agent.id],
+        stewardId: agent.id,
+        ownContext: true,
+      },
+      {
+        workspaceTaskId: task.id,
+        project,
+        directories: [directory],
+        agentOf: (id) => this.#deps.agents.get(id),
+      },
+    );
+    this.#deps.showChat(chat.id);
+    return this.#workspaceSessionView(chat, task.id);
+  }
+
+  #listWorkspaceSessions(
+    taskId: string,
+    directoryId: string | undefined,
+  ): WorkspaceSessionInfo[] {
+    if (!this.board.find(taskId)) throw new Refusal("no_task", "No such task");
+    return this.#deps.engine.conversations
+      .workspaceSessions(taskId, directoryId)
+      .map((chat) => this.#workspaceSessionView(chat, taskId));
   }
 
   /** Bind board rules to the execution conversation only. The source
@@ -2308,6 +2456,32 @@ export class Tasks {
           ]
         : []),
 
+      // Independent temporary sessions in a task's real working directory.
+      op(
+        wire,
+        "taskWorkspace",
+        "sessionCreate",
+        async (args): Promise<TaskWorkspaceResults["sessionCreate"]> => ({
+          session: await this.#createWorkspaceSession(
+            args.string("taskId"),
+            panelDirectory(args),
+            args.optionalString("agentId"),
+            args.optionalString("name"),
+          ),
+        }),
+      ),
+      op(
+        wire,
+        "taskWorkspace",
+        "sessionList",
+        (args): TaskWorkspaceResults["sessionList"] => ({
+          sessions: this.#listWorkspaceSessions(
+            args.string("taskId"),
+            panelDirectory(args),
+          ),
+        }),
+      ),
+
       // The user answers a question a task's executor asked. What it means for the task and for
       // the run that asked is `questions.ts`; answering one that is over changes nothing, says so.
       op(
@@ -2361,6 +2535,9 @@ export class Tasks {
 
     // Runs are taken once everything a run tells is there to be told.
     if (this.#deps.runs !== false) this.#runner.attach();
+
+    for (const chat of this.#deps.engine.conversations.allWorkspaceSessions())
+      offs.push(this.#deps.showChat(chat.id));
 
     return () => {
       if (hourly !== undefined) clearInterval(hourly);

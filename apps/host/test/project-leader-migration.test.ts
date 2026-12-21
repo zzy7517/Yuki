@@ -243,6 +243,7 @@ describe("the migration that gives a project one Leader and an agent one context
         "0045-model-overrides",
         "0046-layerfs-task",
         "0047-frozen-main-chat",
+        "0048-task-temp-sessions",
       ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);

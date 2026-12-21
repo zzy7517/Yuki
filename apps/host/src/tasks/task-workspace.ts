@@ -61,6 +61,8 @@ export type BoundCheckout = Checkout & {
   base: string | null;
   /** The binding's own key: what its terminals are listed and reached by. */
   scope: string;
+  /** The directory id this checkout resolved to. */
+  directoryId: string;
   /** The machine the directory is on, as the machines list names it. */
   machineId: string;
 };
@@ -70,6 +72,7 @@ export type Owner = string | { conversationId: string };
 interface Chat {
   kind: string;
   taskId?: string;
+  workspaceTaskId?: string;
   projectId: string;
   directoryIds: string[];
   members: string[];
@@ -421,6 +424,7 @@ export class TaskWorkspace {
       if (
         !chat ||
         chat.taskId ||
+        chat.workspaceTaskId ||
         chat.kind !== "group" ||
         chat.members.length === 0
       )
@@ -456,6 +460,7 @@ export class TaskWorkspace {
       key: "workspace.compare." + JSON.stringify([project.id, directory.id]),
       base,
       scope,
+      directoryId: directory.id,
       path,
       machine,
       machineId: directory.machineId,

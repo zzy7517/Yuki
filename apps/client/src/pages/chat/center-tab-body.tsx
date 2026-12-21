@@ -1,0 +1,67 @@
+/**
+ * Mounts all open central workspace tabs (files/diffs, terminals, and task temporary sessions)
+ * and toggles visibility with `display` so switching tabs preserves scroll position, unsaved
+ * file edits, terminal output buffer, and composer drafts.
+ */
+import type { JSX } from "nsh";
+import { View } from "nsh";
+import { grow } from "../../components";
+import { CenterFileTabView } from "./center-file-tab";
+import { CenterTerminalTabView } from "./center-terminal-tab";
+import type {
+  CenterSessionTab,
+  CenterTabsController,
+} from "./center-tabs-state";
+
+export function CenterTabBody(props: {
+  controller: CenterTabsController;
+  renderSession?: (tab: CenterSessionTab, active: () => boolean) => JSX.Element;
+}) {
+  return (
+    <Each of={props.controller.tabs()} key={(tab) => tab.id}>
+      {(tab) => {
+        const active = () => props.controller.activeId() === tab().id;
+        return (
+          <View
+            style={{
+              ...grow,
+              minHeight: 0,
+              display: active() ? undefined : "none",
+            }}
+          >
+            <If when={tab().kind === "file"}>
+              {() => (
+                <CenterFileTabView
+                  tab={
+                    tab() as Extract<ReturnType<typeof tab>, { kind: "file" }>
+                  }
+                  controller={props.controller}
+                  active={active}
+                />
+              )}
+            </If>
+            <If when={tab().kind === "terminal"}>
+              {() => {
+                const current = tab() as Extract<
+                  ReturnType<typeof tab>,
+                  { kind: "terminal" }
+                >;
+                return (
+                  <CenterTerminalTabView
+                    tab={current}
+                    controller={props.controller}
+                    active={active}
+                    onCloseTab={() => props.controller.remove(current.id)}
+                  />
+                );
+              }}
+            </If>
+            <If when={tab().kind === "session" && Boolean(props.renderSession)}>
+              {() => props.renderSession!(tab() as CenterSessionTab, active)}
+            </If>
+          </View>
+        );
+      }}
+    </Each>
+  );
+}

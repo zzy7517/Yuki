@@ -272,6 +272,8 @@ export const OPERATION_ACTIONS = {
     "terminalInput",
     "terminalResize",
     "terminalClose",
+    "sessionCreate",
+    "sessionList",
   ],
   /** The checkout the host runs from (`product.ts`): checked, brought forward, and ended. */
   upgrade: ["check", "start", "cancel"],

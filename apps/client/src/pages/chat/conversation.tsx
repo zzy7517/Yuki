@@ -52,8 +52,15 @@ import { uiText, useText } from "../../i18n";
 import { RailButton } from "../../navigation/rail-controls";
 import { Notice } from "./chat-notice";
 import { createBtwThread, type BtwThread } from "./leader-btw";
+import { CenterTabBar } from "./center-tab-bar";
+import { CenterTabBody } from "./center-tab-body";
+import { createCenterTabsController, MAIN_TAB_ID } from "./center-tabs-state";
 import { ChatFiles, LeaderFiles, WorkspaceDock } from "./workspace-dock";
-import { createWorkspaceLinks, type OpenReference } from "./workspace-links";
+import {
+  createWorkspaceLinks,
+  inWorkspace,
+  type OpenReference,
+} from "./workspace-links";
 import { conversationProjects, projectsOf } from "../../services/bindings";
 import { hasProjectChats } from "../../services/project-chats";
 import { follow, useHost } from "../../services/host";
@@ -182,8 +189,18 @@ export function Conversation(props: {
   focusComposer?: boolean;
   contextTitle?: string;
   contextHeader?: () => JSX.Element;
+  /** Embedded inside a central temporary-session tab: hides outer page Header. */
+  embedded?: boolean;
+  /** Working directory path shown in an embedded temporary-session strip. */
+  embeddedDirectory?: string | undefined;
+  /** Parent-provided central tab bar, body, and active-tab predicate (e.g. from TaskChatLayout). */
+  centerTabBar?: () => JSX.Element;
+  centerTabBody?: () => JSX.Element;
+  centerActive?: () => boolean;
   /** A parent-owned workspace can disable links without falling back to the chat dock. */
   fileOpener?: () => OpenReference | undefined;
+  /** Direct center-tab opener for file references mentioned in chat replies. */
+  fileOpenerInCenter?: () => OpenReference | undefined;
   questionRuns?: readonly { sessionId: string | null }[];
   captain?: boolean;
   phoneStatus?: (() => JSX.Element) | undefined;
@@ -233,6 +250,55 @@ export function Conversation(props: {
   }
   const links = createWorkspaceLinks(canBrowse, showFiles);
   const chosenDirectory = signal("");
+  // Ordinary chats with a browsable workspace also get a central tab controller for files & terminals.
+  const ownCenter = createCenterTabsController(
+    host,
+    JSON.stringify([host.address()?.origin, "chat", props.id]),
+  );
+  const ownCenterTarget = () => {
+    if (!canBrowse()) return undefined;
+    const chat = info() ?? summary();
+    const dirIds = chat?.directoryIds;
+    if (dirIds?.length)
+      return {
+        conversationId: props.id,
+        directoryId: dirIds[0],
+      };
+    const projIds = projectsOf(chat ?? { projectId: "", projectIds: [] });
+    if (projIds.length)
+      return {
+        conversationId: props.id,
+        projectId: projIds[0],
+      };
+    return undefined;
+  };
+  const ownCenterEnabled = () =>
+    !props.centerTabBar && !props.embedded && canBrowse();
+  const ownCenterVisible = () =>
+    ownCenterEnabled() && ownCenter.tabs().length > 0;
+  const centerShowingOther = () =>
+    (props.centerActive?.() ?? false) ||
+    (ownCenterVisible() && ownCenter.activeId() !== MAIN_TAB_ID);
+  const ownOpenFileInCenter = (): OpenReference | undefined => {
+    if (!ownCenterEnabled()) return undefined;
+    const target = ownCenterTarget();
+    if (!target || !host.can("taskWorkspace.file")) return undefined;
+    return (file) => {
+      const root = ownCenter.knownRootPath(target);
+      const match = inWorkspace(file, [root]);
+      if (!match) {
+        showToast({ title: uiText("workspaceBadPath"), tone: "red" });
+        return;
+      }
+      ownCenter.openFile({
+        target,
+        path: match.path,
+        rootPath: root,
+        line: file.line,
+        mode: "file",
+      });
+    };
+  };
   let thread: { key: string; value: BtwThread } | undefined;
   function btw() {
     const agent = host.section<GlobalLeaderView | null>(
@@ -304,6 +370,7 @@ export function Conversation(props: {
   const agentPicker = () => {
     if (taskProject()) return "task";
     if (!capabilities().chooseAgent) return undefined;
+    if (props.access?.kind === "temp") return "chat";
     if (directAgent())
       return host.can("conversations.switchProjectAgent")
         ? "project"
@@ -415,6 +482,7 @@ export function Conversation(props: {
   // The transcript's card takes the keys, except where the open panel draws that card itself:
   // then the panel's does.
   const keysTaker = (card: CardRef) =>
+    !centerShowingOther() &&
     !panelOpen() &&
     (card.kind === "question"
       ? card.id === firstAsk()?.id
@@ -676,6 +744,7 @@ export function Conversation(props: {
               pending={links.pending}
               chosen={chosenDirectory}
               available={canBrowse()}
+              center={ownCenterEnabled() ? ownCenter.actions : undefined}
             />
           ) : (
             <ChatFiles
@@ -683,6 +752,7 @@ export function Conversation(props: {
               pending={links.pending}
               owner={{ conversationId: props.id }}
               byDirectory={!!(info() ?? summary())?.directoryIds}
+              center={ownCenterEnabled() ? ownCenter.actions : undefined}
               ids={
                 (info() ?? summary())?.directoryIds ??
                 projectsOf(
@@ -872,409 +942,494 @@ export function Conversation(props: {
     <CardKeys.Provider value={keysTaker}>
       <View style={{ ...row, ...grow, alignItems: "stretch" }}>
         <View style={{ ...grow, backgroundColor: c().canvas }}>
-          <Header
-            title={title()}
-            layout={props.layout}
-            onBack={props.onBack}
-            inset={
-              phone() ? (props.captain ? space[16] : undefined) : space[12]
-            }
-            end={phone() && !props.captain ? space[4] : undefined}
-            compact={phone() && !props.captain}
-            leading={
-              props.onExpandList ? (
-                <RailButton
-                  label={text("expandSidebar")}
-                  icon="sidebar"
-                  size={control.md}
-                  iconSize={icon.md}
-                  expanded={false}
-                  attach={props.attachExpandList}
-                  onPress={() => props.onExpandList?.()}
-                />
-              ) : undefined
-            }
-          >
-            <If when={phone() && props.captain}>
-              <Label variant="caption" tone="muted">
-                {uiText(
-                  host.captain()?.status === "working" ? "working" : "idle",
-                )}
-              </Label>
-            </If>
-            {tools()}
-          </Header>
-          {props.phoneStatus?.()}
-          {props.contextHeader?.()}
-          <If when={phone() && props.captain && approvals().length}>
+          <If when={!props.embedded}>
+            <Header
+              title={title()}
+              layout={props.layout}
+              onBack={props.onBack}
+              inset={
+                phone() ? (props.captain ? space[16] : undefined) : space[12]
+              }
+              end={phone() && !props.captain ? space[4] : undefined}
+              compact={phone() && !props.captain}
+              leading={
+                props.onExpandList ? (
+                  <RailButton
+                    label={text("expandSidebar")}
+                    icon="sidebar"
+                    size={control.md}
+                    iconSize={icon.md}
+                    expanded={false}
+                    attach={props.attachExpandList}
+                    onPress={() => props.onExpandList?.()}
+                  />
+                ) : undefined
+              }
+            >
+              <If when={phone() && props.captain}>
+                <Label variant="caption" tone="muted">
+                  {uiText(
+                    host.captain()?.status === "working" ? "working" : "idle",
+                  )}
+                </Label>
+              </If>
+              {tools()}
+            </Header>
+          </If>
+          <If when={props.embedded}>
             <View
-              role="button"
-              accessibilityLabel={uiText("reviewProposals")}
-              onPress={() => props.onPending?.()}
+              testID="temp-session-bar"
               style={{
                 ...row,
-                height: control.touch,
-                flexShrink: 0,
+                alignItems: "center",
                 gap: space[8],
-                paddingLeft: space[16],
-                paddingRight: space[12],
-                backgroundColor: c().selected,
+                paddingHorizontal: space[12],
+                paddingVertical: space[8],
                 borderBottomWidth: 1,
                 borderColor: c().border,
-                cursor: "pointer",
+                flexShrink: 0,
               }}
             >
-              <StatusDot color={c().warning} />
-              <Label variant="small" lines={1} style={{ flex: 1 }}>
-                {approvals().length === 1
-                  ? uiText("proposalWaitingForApproval")
-                  : uiText("proposalsWaitingForApproval", {
-                      count: approvals().length,
-                    })}
+              <Label
+                variant="caption"
+                mono={Boolean(props.embeddedDirectory)}
+                tone="muted"
+                lines={1}
+                style={{ flex: 1, minWidth: 0 }}
+              >
+                {props.embeddedDirectory || uiText("centerTempSessionHint")}
               </Label>
-              <Label variant="small" weight={weight.strong}>
-                {uiText("reviewProposals")}
-              </Label>
-              <View style={{ opacity: opacity.disabled }}>
-                <Icon name="right" size={icon.md} />
-              </View>
+              <If when={canResetContext()}>
+                <Button
+                  label={uiText("clearContextAction")}
+                  tooltip={phone() ? undefined : uiText("clearContextTooltip")}
+                  icon="refresh"
+                  iconOnly
+                  tone="ghost"
+                  labelTone="muted"
+                  hoverTone="ink"
+                  size={control.sm}
+                  iconSize={icon.sm}
+                  busy={clearingContext()}
+                  disabled={clearingContext() || archived()}
+                  onPress={() => void resetContextNow()}
+                />
+              </If>
             </View>
           </If>
-          <If when={offline()}>
-            <View
-              role="alert"
-              style={{
-                ...row,
-                paddingVertical: space[8],
-                paddingHorizontal: space[16],
-                gap: space[8],
-                backgroundColor: c().warningFill,
-                borderBottomWidth: 1,
-                borderColor: c().warning,
+          {props.phoneStatus?.()}
+          {props.contextHeader?.()}
+          {props.centerTabBar?.()}
+          <If when={ownCenterVisible()}>
+            <CenterTabBar
+              controller={ownCenter}
+              mainLabel={title()}
+              mainAgentId={leaderId()}
+              target={ownCenterTarget}
+              rootPath={() => {
+                const target = ownCenterTarget();
+                return target ? ownCenter.knownRootPath(target) : undefined;
               }}
-            >
-              <Icon name="warning" tone="warningInk" size={icon.md} />
-              <Label variant="small" tone="warningInk" style={{ flex: 1 }}>
-                {uiText("connectionLostReconnectingWhatYouSee")}
-              </Label>
-            </View>
+              phone={phone()}
+            />
           </If>
-          <If when={link()}>
-            {(one) => <MachineLinkNote link={one()} what="talk" />}
-          </If>
-          {/* The home's Leader cannot be one: said here, and another is chosen here. */}
-          <If when={globalHome()}>
-            <HomeLeaderUnsupported phone={phone()} />
-          </If>
-          {/* What the project lacks before a word can be sent: a folder. */}
-          <If when={noFolder() ? project() : undefined}>
-            {(one) => (
-              <Notice phone={phone()} testID="project-notice-folder">
-                <View
-                  style={{
-                    flex: phone() ? undefined : 1,
-                    minWidth: 0,
-                    gap: space[4],
-                  }}
-                >
-                  <Label variant="small" weight={weight.strong} lines={2}>
-                    {uiText("noFolderTitle")}
-                  </Label>
-                  <Label variant="caption" lines={2}>
-                    {uiText("noFolderBody")}
-                  </Label>
-                </View>
-                <If when={props.onManageProject}>
-                  <Button
-                    label={uiText("linkFolder")}
-                    icon="folder"
-                    tone="plain"
-                    size={phone() ? control.touch : control.sm}
-                    onPress={() => props.onManageProject?.(one().id)}
-                  />
-                </If>
-              </Notice>
-            )}
+          {props.centerTabBody?.()}
+          <If when={ownCenterVisible()}>
+            <CenterTabBody controller={ownCenter} />
           </If>
           <View
             style={{
               ...grow,
-              width: "100%",
-              maxWidth: props.contentWidth,
-              alignSelf: "center",
+              minHeight: 0,
+              display: centerShowingOther() ? "none" : undefined,
             }}
           >
-            {/* The strip's room stays while questions wait, so the transcript
-              does not move when the strip comes and goes with scrolling. Not with the
-              panel open: it lists what waits, with the question's options. */}
-            <If when={!phone() && asking().length && !panelOpen()}>
+            <If when={phone() && props.captain && approvals().length}>
               <View
+                role="button"
+                accessibilityLabel={uiText("reviewProposals")}
+                onPress={() => props.onPending?.()}
                 style={{
-                  height: pendingStripHeight + space[8],
-                  paddingHorizontal: space[16],
-                  paddingTop: space[8],
+                  ...row,
+                  height: control.touch,
+                  flexShrink: 0,
+                  gap: space[8],
+                  paddingLeft: space[16],
+                  paddingRight: space[12],
+                  backgroundColor: c().selected,
+                  borderBottomWidth: 1,
+                  borderColor: c().border,
+                  cursor: "pointer",
                 }}
               >
-                <If when={offScreen()}>
-                  {(item) => (
-                    <PendingStrip
-                      item={item()}
-                      more={asking().length - 1}
-                      onJump={(entry) => void jumpTo(entry)}
-                    />
-                  )}
-                </If>
-                <Each of={stripTasks()} key={(task) => task.id}>
-                  {(task) => <FollowTask id={task().id} />}
-                </Each>
-              </View>
-            </If>
-            {/* The message area takes all the room between the header and the
-              composer, whatever it holds (loading, empty, an error or a few
-              rows), so the composer stays at the bottom by layout. */}
-            <View testID="conversation-messages" style={grow}>
-              <ConversationTimeline
-                globalLeader={globalHome()}
-                onOpenFile={(props.fileOpener ?? links.open)()}
-                directory={
-                  directAgent() && !coordinationMachines(host, project())
-                    ? projectChatLocation(project())
-                    : undefined
-                }
-                revealer={(fn) => {
-                  reveal = fn;
-                }}
-                onAtEnd={atEnd.set}
-                onVisibleRows={visibleRows.set}
-                onAccessLost={props.onAccessLost}
-                title={title()}
-                projectNames={
-                  host.state().missing.projects
-                    ? undefined
-                    : projects()
-                        .filter((one) => one.kind !== "agent_home")
-                        .map((one) => one.name)
-                }
-                accessible={
-                  !host.state().missing[target()] &&
-                  Boolean(summary() || props.access)
-                }
-                onReadDraft={props.onReadDraft}
-                rows={indexed().rows}
-                taskRunStarts={props.taskRunStarts}
-                additions={indexed().additions}
-                processInserts={indexed().processInserts}
-                processProgress={indexed().processProgress}
-                foldedTo={indexed().foldedTo}
-                taskContext={taskContext()}
-                deliveries={deliveryRows()}
-                sendingId={ownNewest()}
-                recipients={indexed().recipients}
-                members={members()}
-                onMember={(agentId) => {
-                  const named = members().find((m) => m.agentId === agentId);
-                  if (named)
-                    member.set({ id: agentId, session: named.sessionId ?? "" });
-                }}
-                target={target()}
-                loaded={Boolean(shownTimeline())}
-                live={Boolean(timeline())}
-                detached={detached()}
-                onLatest={forgetOlder}
-                onPageNewer={() => void history("after")}
-                locate={(id) => history("around", id)}
-                restore={restore()}
-                onRestored={() => restore.set(undefined)}
-                noCachedMessages={noCachedMessages()}
-                hasMessages={messages().length > 0}
-                hasOlder={hasOlder()}
-                paging={paging()}
-                phone={phone()}
-                compact={props.layout === "tablet" || props.alignComposer}
-                captain={props.captain}
-                rail={props.rail}
-                onPending={props.onPending}
-                onPageOlder={() => history()}
-                writable={capabilities().writable}
-                onInsert={(message) => {
-                  lateInsert.set(false);
-                  inserting.set({
-                    message,
-                    recipients: indexed().recipients.get(message.id) ?? [],
-                  });
-                }}
-                insertingId={inserting()?.message.id}
-                onInsertClose={() => inserting.set(undefined)}
-                insertPanel={() => (
-                  <If when={inserting()}>
-                    {(entry) => (
-                      <InsertMessage
-                        message={entry().message}
-                        initialRecipients={entry().recipients}
-                        recipients={() =>
-                          indexed().recipients.get(entry().message.id) ?? []
-                        }
-                        phone={phone()}
-                        onLate={() => lateInsert.set(true)}
-                        onClose={() => inserting.set(undefined)}
-                      />
-                    )}
-                  </If>
-                )}
-                onTask={props.onTaskPage ?? openTask}
-                onWidgetDraft={(conversationId, text) =>
-                  widgetDraft.set({ conversationId, text })
-                }
-                onQuote={(conversationId, text) =>
-                  quote.set({ conversationId, text })
-                }
-                retryFor={retryFor}
-                onEditMessage={capabilities().edit ? editMessage : undefined}
-                answering={
-                  // This host says who answers; an older host's chat of one is read by its member.
-                  hasProjectChats(host) && !historical()
-                    ? (leaderId() ?? undefined)
-                    : undefined
-                }
-              />
-            </View>
-            <If when={lateInsert()}>
-              {/* A toast over the end of the transcript, just above the composer. */}
-              <View style={{ height: 0, zIndex: layer.sticky }}>
-                <View
-                  role="button"
-                  accessibilityLabel={uiText("dismiss")}
-                  onPress={() => lateInsert.set(false)}
-                  style={{
-                    ...row,
-                    position: "absolute",
-                    bottom: 12,
-                    right: 16,
-                    left: phone() ? 16 : undefined,
-                    width: phone() ? undefined : lateInsertWidth,
-                    gap: space[8],
-                    paddingVertical: space[12],
-                    paddingHorizontal: space[16],
-                    borderWidth: 1,
-                    borderColor: c().border,
-                    borderRadius: radius.lg,
-                    backgroundColor: c().canvas,
-                    boxShadow: shadow().float,
-                    cursor: "pointer",
-                  }}
-                >
-                  <Label variant="small" style={{ flex: 1 }}>
-                    {uiText("insertEnded")}
-                  </Label>
+                <StatusDot color={c().warning} />
+                <Label variant="small" lines={1} style={{ flex: 1 }}>
+                  {approvals().length === 1
+                    ? uiText("proposalWaitingForApproval")
+                    : uiText("proposalsWaitingForApproval", {
+                        count: approvals().length,
+                      })}
+                </Label>
+                <Label variant="small" weight={weight.strong}>
+                  {uiText("reviewProposals")}
+                </Label>
+                <View style={{ opacity: opacity.disabled }}>
+                  <Icon name="right" size={icon.md} />
                 </View>
               </View>
             </If>
-            <If when={questions().standalone.length}>
-              <View style={{ gap: space[8], flexShrink: 0 }}>
-                <Each of={questions().standalone} key={(entry) => entry.id}>
-                  {(entry) => <Question item={entry()} />}
-                </Each>
-              </View>
-            </If>
-            <If when={historical()}>
+            <If when={offline()}>
               <View
+                role="alert"
                 style={{
-                  paddingVertical: space[12],
+                  ...row,
+                  paddingVertical: space[8],
                   paddingHorizontal: space[16],
-                  borderTopWidth: 1,
-                  borderColor: c().border,
+                  gap: space[8],
+                  backgroundColor: c().warningFill,
+                  borderBottomWidth: 1,
+                  borderColor: c().warning,
                 }}
               >
-                <Label variant="small" tone="muted">
-                  {uiText("projectHistoryHint")}
+                <Icon name="warning" tone="warningInk" size={icon.md} />
+                <Label variant="small" tone="warningInk" style={{ flex: 1 }}>
+                  {uiText("connectionLostReconnectingWhatYouSee")}
                 </Label>
               </View>
             </If>
-            <If when={capabilities().compose}>
-              <Composer
-                draft={outbox}
-                autoFocus={
-                  props.focusComposer && !firstAsk() && !firstProposal()
-                }
-                agentPicker={agentPicker()}
-                modelOverride={props.taskModel ?? summary()?.modelOverride}
-                taskProject={taskProject()}
-                id={props.id}
-                name={title()}
-                members={members()}
-                leader={leaderId()}
-                group={group()}
-                type={info()?.type ?? summary()?.type}
-                addressable={addressable()}
-                missingDirectory={
-                  hasProjectChats(host) &&
-                  projectChat() &&
-                  project()?.directories?.length === 0
-                }
-                busy={busy()}
-                commandsEnabled={capabilities().commands}
-                directoryId={(info() ?? summary())?.directoryIds?.[0]}
-                projectId={
-                  project()?.kind === "agent_home" ? undefined : project()?.id
-                }
-                blocked={
-                  archived()
-                    ? "archived"
-                    : (info() || summary()) &&
-                        !members().length &&
-                        // A project's chat on this host has no members to add: anyone on its
-                        // machine can be named, without having taken part.
-                        !hasProjectChats(host)
-                      ? "empty"
-                      : undefined
-                }
-                onResolveBlock={() => {
-                  if (archived())
-                    void host.action(() =>
-                      host.optimistic(props.id, { archived: false }, () =>
-                        host.call("conversations", "update", {
-                          conversationId: props.id,
-                          archived: false,
-                        }),
-                      ),
-                    );
-                  else invite.set(true);
-                }}
-                writing={runningReplies()}
-                phone={phone()}
-                tablet={props.layout === "tablet"}
-                alignWithContent={props.alignComposer}
-                held={timeline()?.held ?? []}
-                kind={
-                  info()?.kind ??
-                  summary()?.kind ??
-                  (props.captain ? "captain" : "group")
-                }
-                widgetDraft={widgetDraft()}
-                quote={quote()}
-                onResetContext={canResetContext() ? resetContextNow : undefined}
-                onRewind={
-                  capabilities().rewrite
-                    ? (messageId, text) => {
-                        const message = indexed().rows.find(
-                          (row) => row.id === messageId,
-                        );
-                        if (message) rewindFrom(message, text);
-                        else {
-                          forgetOlder();
-                          void host.action(() =>
-                            host.call("conversations", "rewind", {
-                              conversationId: props.id,
-                              messageId,
-                              text,
-                            }),
-                          );
-                        }
-                      }
-                    : undefined
-                }
-              />
+            <If when={link()}>
+              {(one) => <MachineLinkNote link={one()} what="talk" />}
             </If>
+            {/* The home's Leader cannot be one: said here, and another is chosen here. */}
+            <If when={globalHome()}>
+              <HomeLeaderUnsupported phone={phone()} />
+            </If>
+            {/* What the project lacks before a word can be sent: a folder. */}
+            <If when={noFolder() ? project() : undefined}>
+              {(one) => (
+                <Notice phone={phone()} testID="project-notice-folder">
+                  <View
+                    style={{
+                      flex: phone() ? undefined : 1,
+                      minWidth: 0,
+                      gap: space[4],
+                    }}
+                  >
+                    <Label variant="small" weight={weight.strong} lines={2}>
+                      {uiText("noFolderTitle")}
+                    </Label>
+                    <Label variant="caption" lines={2}>
+                      {uiText("noFolderBody")}
+                    </Label>
+                  </View>
+                  <If when={props.onManageProject}>
+                    <Button
+                      label={uiText("linkFolder")}
+                      icon="folder"
+                      tone="plain"
+                      size={phone() ? control.touch : control.sm}
+                      onPress={() => props.onManageProject?.(one().id)}
+                    />
+                  </If>
+                </Notice>
+              )}
+            </If>
+            <View
+              style={{
+                ...grow,
+                width: "100%",
+                maxWidth: props.contentWidth,
+                alignSelf: "center",
+              }}
+            >
+              {/* The strip's room stays while questions wait, so the transcript
+              does not move when the strip comes and goes with scrolling. Not with the
+              panel open: it lists what waits, with the question's options. */}
+              <If when={!phone() && asking().length && !panelOpen()}>
+                <View
+                  style={{
+                    height: pendingStripHeight + space[8],
+                    paddingHorizontal: space[16],
+                    paddingTop: space[8],
+                  }}
+                >
+                  <If when={offScreen()}>
+                    {(item) => (
+                      <PendingStrip
+                        item={item()}
+                        more={asking().length - 1}
+                        onJump={(entry) => void jumpTo(entry)}
+                      />
+                    )}
+                  </If>
+                  <Each of={stripTasks()} key={(task) => task.id}>
+                    {(task) => <FollowTask id={task().id} />}
+                  </Each>
+                </View>
+              </If>
+              {/* The message area takes all the room between the header and the
+              composer, whatever it holds (loading, empty, an error or a few
+              rows), so the composer stays at the bottom by layout. */}
+              <View testID="conversation-messages" style={grow}>
+                <ConversationTimeline
+                  globalLeader={globalHome()}
+                  onOpenFile={(props.fileOpener ?? links.open)()}
+                  onOpenFileInCenter={(
+                    props.fileOpenerInCenter ?? ownOpenFileInCenter
+                  )()}
+                  directory={
+                    directAgent() && !coordinationMachines(host, project())
+                      ? projectChatLocation(project())
+                      : undefined
+                  }
+                  revealer={(fn) => {
+                    reveal = fn;
+                  }}
+                  onAtEnd={atEnd.set}
+                  onVisibleRows={visibleRows.set}
+                  onAccessLost={props.onAccessLost}
+                  title={title()}
+                  projectNames={
+                    host.state().missing.projects
+                      ? undefined
+                      : projects()
+                          .filter((one) => one.kind !== "agent_home")
+                          .map((one) => one.name)
+                  }
+                  accessible={
+                    !host.state().missing[target()] &&
+                    Boolean(summary() || props.access)
+                  }
+                  onReadDraft={props.onReadDraft}
+                  rows={indexed().rows}
+                  taskRunStarts={props.taskRunStarts}
+                  additions={indexed().additions}
+                  processInserts={indexed().processInserts}
+                  processProgress={indexed().processProgress}
+                  foldedTo={indexed().foldedTo}
+                  taskContext={taskContext()}
+                  deliveries={deliveryRows()}
+                  sendingId={ownNewest()}
+                  recipients={indexed().recipients}
+                  members={members()}
+                  onMember={(agentId) => {
+                    const named = members().find((m) => m.agentId === agentId);
+                    if (named)
+                      member.set({
+                        id: agentId,
+                        session: named.sessionId ?? "",
+                      });
+                  }}
+                  target={target()}
+                  loaded={Boolean(shownTimeline())}
+                  live={Boolean(timeline())}
+                  detached={detached()}
+                  onLatest={forgetOlder}
+                  onPageNewer={() => void history("after")}
+                  locate={(id) => history("around", id)}
+                  restore={restore()}
+                  onRestored={() => restore.set(undefined)}
+                  noCachedMessages={noCachedMessages()}
+                  hasMessages={messages().length > 0}
+                  hasOlder={hasOlder()}
+                  paging={paging()}
+                  phone={phone()}
+                  compact={props.layout === "tablet" || props.alignComposer}
+                  captain={props.captain}
+                  rail={props.rail}
+                  onPending={props.onPending}
+                  onPageOlder={() => history()}
+                  writable={capabilities().writable}
+                  onInsert={(message) => {
+                    lateInsert.set(false);
+                    inserting.set({
+                      message,
+                      recipients: indexed().recipients.get(message.id) ?? [],
+                    });
+                  }}
+                  insertingId={inserting()?.message.id}
+                  onInsertClose={() => inserting.set(undefined)}
+                  insertPanel={() => (
+                    <If when={inserting()}>
+                      {(entry) => (
+                        <InsertMessage
+                          message={entry().message}
+                          initialRecipients={entry().recipients}
+                          recipients={() =>
+                            indexed().recipients.get(entry().message.id) ?? []
+                          }
+                          phone={phone()}
+                          onLate={() => lateInsert.set(true)}
+                          onClose={() => inserting.set(undefined)}
+                        />
+                      )}
+                    </If>
+                  )}
+                  onTask={props.onTaskPage ?? openTask}
+                  onWidgetDraft={(conversationId, text) =>
+                    widgetDraft.set({ conversationId, text })
+                  }
+                  onQuote={(conversationId, text) =>
+                    quote.set({ conversationId, text })
+                  }
+                  retryFor={retryFor}
+                  onEditMessage={capabilities().edit ? editMessage : undefined}
+                  answering={
+                    // This host says who answers; an older host's chat of one is read by its member.
+                    hasProjectChats(host) && !historical()
+                      ? (leaderId() ?? undefined)
+                      : undefined
+                  }
+                />
+              </View>
+              <If when={lateInsert()}>
+                {/* A toast over the end of the transcript, just above the composer. */}
+                <View style={{ height: 0, zIndex: layer.sticky }}>
+                  <View
+                    role="button"
+                    accessibilityLabel={uiText("dismiss")}
+                    onPress={() => lateInsert.set(false)}
+                    style={{
+                      ...row,
+                      position: "absolute",
+                      bottom: 12,
+                      right: 16,
+                      left: phone() ? 16 : undefined,
+                      width: phone() ? undefined : lateInsertWidth,
+                      gap: space[8],
+                      paddingVertical: space[12],
+                      paddingHorizontal: space[16],
+                      borderWidth: 1,
+                      borderColor: c().border,
+                      borderRadius: radius.lg,
+                      backgroundColor: c().canvas,
+                      boxShadow: shadow().float,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <Label variant="small" style={{ flex: 1 }}>
+                      {uiText("insertEnded")}
+                    </Label>
+                  </View>
+                </View>
+              </If>
+              <If when={questions().standalone.length}>
+                <View style={{ gap: space[8], flexShrink: 0 }}>
+                  <Each of={questions().standalone} key={(entry) => entry.id}>
+                    {(entry) => <Question item={entry()} />}
+                  </Each>
+                </View>
+              </If>
+              <If when={historical()}>
+                <View
+                  style={{
+                    paddingVertical: space[12],
+                    paddingHorizontal: space[16],
+                    borderTopWidth: 1,
+                    borderColor: c().border,
+                  }}
+                >
+                  <Label variant="small" tone="muted">
+                    {uiText("projectHistoryHint")}
+                  </Label>
+                </View>
+              </If>
+              <If when={capabilities().compose}>
+                <Composer
+                  draft={outbox}
+                  autoFocus={
+                    props.focusComposer &&
+                    !centerShowingOther() &&
+                    !firstAsk() &&
+                    !firstProposal()
+                  }
+                  agentPicker={agentPicker()}
+                  workspaceMachineId={
+                    props.access?.kind === "temp"
+                      ? props.access.machineId
+                      : undefined
+                  }
+                  modelOverride={props.taskModel ?? summary()?.modelOverride}
+                  taskProject={taskProject()}
+                  id={props.id}
+                  name={title()}
+                  members={members()}
+                  leader={leaderId()}
+                  group={group()}
+                  type={info()?.type ?? summary()?.type}
+                  addressable={addressable()}
+                  missingDirectory={
+                    hasProjectChats(host) &&
+                    projectChat() &&
+                    project()?.directories?.length === 0
+                  }
+                  busy={busy()}
+                  commandsEnabled={capabilities().commands}
+                  directoryId={(info() ?? summary())?.directoryIds?.[0]}
+                  projectId={
+                    project()?.kind === "agent_home" ? undefined : project()?.id
+                  }
+                  blocked={
+                    archived()
+                      ? "archived"
+                      : (info() || summary()) &&
+                          !members().length &&
+                          // A project's chat on this host has no members to add: anyone on its
+                          // machine can be named, without having taken part.
+                          !hasProjectChats(host)
+                        ? "empty"
+                        : undefined
+                  }
+                  onResolveBlock={() => {
+                    if (archived())
+                      void host.action(() =>
+                        host.optimistic(props.id, { archived: false }, () =>
+                          host.call("conversations", "update", {
+                            conversationId: props.id,
+                            archived: false,
+                          }),
+                        ),
+                      );
+                    else invite.set(true);
+                  }}
+                  writing={runningReplies()}
+                  phone={phone()}
+                  tablet={props.layout === "tablet"}
+                  alignWithContent={props.alignComposer}
+                  held={timeline()?.held ?? []}
+                  kind={
+                    info()?.kind ??
+                    summary()?.kind ??
+                    (props.captain ? "captain" : "group")
+                  }
+                  widgetDraft={widgetDraft()}
+                  quote={quote()}
+                  onResetContext={
+                    canResetContext() ? resetContextNow : undefined
+                  }
+                  onRewind={
+                    capabilities().rewrite
+                      ? (messageId, text) => {
+                          const message = indexed().rows.find(
+                            (row) => row.id === messageId,
+                          );
+                          if (message) rewindFrom(message, text);
+                          else {
+                            forgetOlder();
+                            void host.action(() =>
+                              host.call("conversations", "rewind", {
+                                conversationId: props.id,
+                                messageId,
+                                text,
+                              }),
+                            );
+                          }
+                        }
+                      : undefined
+                  }
+                />
+              </If>
+            </View>
           </View>
         </View>
         <If when={browsing()}>
@@ -1283,6 +1438,7 @@ export function Conversation(props: {
             pending={links.pending}
             owner={{ conversationId: props.id }}
             byDirectory={!!(info() ?? summary())?.directoryIds}
+            center={ownCenterEnabled() ? ownCenter.actions : undefined}
             ids={
               (info() ?? summary())?.directoryIds ??
               projectsOf(

@@ -404,6 +404,26 @@ export function registerProduct(deps: ProductDeps): Product {
     if (!runtime) throw new Refusal("unknown_runtime", "Unknown runtime");
     return { runtime, cwd: projects.requirePrimary(project).path };
   }
+  async function conversationRuntime(
+    agentId: string,
+    conversation: ConversationRecord,
+  ) {
+    if (conversation.workspaceTaskId === undefined)
+      return workspaceRuntime(agentId, conversation.projectId);
+    const agent = agents.get(agentId);
+    if (!agent) throw new Refusal("unknown_agent", "Unknown agent");
+    const resolved = await tasks.workspaceLocation(
+      conversation.workspaceTaskId,
+      conversation.directoryIds[0],
+      agent,
+    );
+    const runtime =
+      resolved.machineId === primary.id
+        ? runtimes.seats.get(agent.runtime)?.runtime
+        : ssh.requireRuntimes(resolved.machineId).get(agent.runtime);
+    if (!runtime) throw new Refusal("unknown_runtime", "Unknown runtime");
+    return { runtime, cwd: resolved.cwd };
+  }
   const agentOf = (agentId: string): AgentSnapshot | undefined =>
     agents.get(agentId);
 
@@ -486,6 +506,8 @@ export function registerProduct(deps: ProductDeps): Product {
           });
     },
     scheduleFor: (conversation) => tasks.scheduleFor(conversation),
+    workspaceLocation: (taskId, directoryId, agent) =>
+      tasks.workspaceLocation(taskId, directoryId, agent),
     store,
     agents,
     projects,
@@ -577,6 +599,7 @@ export function registerProduct(deps: ProductDeps): Product {
     if (
       chat === undefined ||
       chat.archived ||
+      chat.workspaceTaskId !== undefined ||
       chat.kind !== "group" ||
       chatType(chat, projects.get(chat.projectId)) !== "free" ||
       chat.stewardId === null ||
@@ -610,7 +633,7 @@ export function registerProduct(deps: ProductDeps): Product {
     const chat = record.conversationId
       ? engine.conversations.get(record.conversationId)
       : undefined;
-    if (chat?.taskId) return false;
+    if (chat?.taskId || chat?.workspaceTaskId !== undefined) return false;
     const projectId = record.projectId ?? chat?.projectId;
     return (
       leaderRole(
@@ -951,6 +974,14 @@ export function registerProduct(deps: ProductDeps): Product {
       throw new Refusal(
         "task_chat",
         "This conversation is managed by its task.",
+      );
+    return id;
+  };
+  const nonWorkspaceSession = (id: string) => {
+    if (engine.conversations.get(id)?.workspaceTaskId !== undefined)
+      throw new Refusal(
+        "task_chat",
+        "This temporary session is managed by its task.",
       );
     return id;
   };
@@ -1698,6 +1729,18 @@ export function registerProduct(deps: ProductDeps): Product {
         mode,
       });
     const blocks = args.raw("blocks");
+    const targetId = args.string("conversationId");
+    const conv = engine.conversations.get(targetId);
+    if (conv?.workspaceTaskId !== undefined) {
+      const steward = conv.stewardId ? agents.get(conv.stewardId) : undefined;
+      if (!steward)
+        throw new Refusal("no_agent", "No agent is assigned to this session.");
+      await tasks.workspaceLocation(
+        conv.workspaceTaskId,
+        conv.directoryIds[0],
+        steward,
+      );
+    }
     return await engine.send({
       expectedAgentId: args.optionalString("expectedAgentId"),
       conversationId: args.string("conversationId"),
@@ -1856,7 +1899,9 @@ export function registerProduct(deps: ProductDeps): Product {
       { unordered: true },
     ),
     op(wire, "conversations", "update", (args) => {
-      const id = editableChat(args.string("conversationId"));
+      const id = nonWorkspaceSession(
+        editableChat(args.string("conversationId")),
+      );
       const archived = args.optionalBoolean("archived");
       if (archived && globalLeader()?.conversationId === id)
         throw new Refusal(
@@ -1910,7 +1955,9 @@ export function registerProduct(deps: ProductDeps): Product {
       return { conversation: views.summary(record) };
     }),
     op(wire, "conversations", "invite", (args) => {
-      const id = editableChat(args.string("conversationId"));
+      const id = nonWorkspaceSession(
+        editableChat(args.string("conversationId")),
+      );
       const chat = engine.conversations.require(id);
       const one = args.optionalString("agentId");
       const joining = one === undefined ? args.strings("agentIds") : [one];
@@ -1942,7 +1989,9 @@ export function registerProduct(deps: ProductDeps): Product {
       return { conversation: conversationNow(id) };
     }),
     op(wire, "conversations", "remove", async (args) => {
-      const id = editableChat(args.string("conversationId"));
+      const id = nonWorkspaceSession(
+        editableChat(args.string("conversationId")),
+      );
       const chat = engine.conversations.require(id);
       // Who took part in a project's chat is a record of the past, and is kept.
       if (chatType(chat, projects.get(chat.projectId)) !== "project")
@@ -2001,8 +2050,24 @@ export function registerProduct(deps: ProductDeps): Product {
         );
       const agentId = args.nullableString("agentId") ?? null;
       let createdHome = false;
-      // Same machine check as an invite, before the seat changes hands.
-      if (agentId !== null) {
+      if (asked.workspaceTaskId !== undefined) {
+        if (agentId === null)
+          throw new Refusal(
+            "bad_args",
+            "A temporary session requires an agent.",
+          );
+        const next = agents.require(agentId);
+        if (next.systemRole !== null)
+          throw new Refusal("unknown_agent", "Choose a regular agent.", {
+            id: next.id,
+          });
+        await tasks.workspaceLocation(
+          asked.workspaceTaskId,
+          asked.directoryIds[0],
+          next,
+        );
+      } else if (agentId !== null) {
+        // Same machine check as an invite, before the seat changes hands.
         const conversation = engine.conversations.require(id);
         const bound = [projects.require(conversation.projectId)];
         // A general (`agent_home`) conversation moves to the incoming agent's own `agent_home`,
@@ -2172,9 +2237,9 @@ export function registerProduct(deps: ProductDeps): Product {
               .some((one) => one.agentId === agentId))
         )
           throw new Refusal("wrong_agent", "Choose an agent of this chat");
-        const { runtime, cwd } = workspaceRuntime(
+        const { runtime, cwd } = await conversationRuntime(
           agentId,
-          conversation.projectId,
+          conversation,
         );
         const data = args.optionalString("data");
         let input: DictationInput = { kind: "sources" };
@@ -2236,9 +2301,9 @@ export function registerProduct(deps: ProductDeps): Product {
         // The commands of the agent a slash command would go to: who a message that names
         // nobody wakes. A chat whose agent is not there yet has none to list.
         if (leader === null) return { commands: [] };
-        const { runtime, cwd } = workspaceRuntime(
+        const { runtime, cwd } = await conversationRuntime(
           leader,
-          conversation.projectId,
+          conversation,
         );
         return readSlash(runtime, cwd);
       },

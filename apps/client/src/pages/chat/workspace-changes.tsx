@@ -44,6 +44,7 @@ export type ChangesState = Pick<
 function ChangeRow(props: {
   change: ListedChange;
   onOpen: (change: ListedChange) => void;
+  onOpenCenter?: ((change: ListedChange) => void) | undefined;
 }) {
   const c = colors();
   const change = props.change;
@@ -73,79 +74,103 @@ function ChangeRow(props: {
   const caption = changeCaption(change.path, change.repo);
   return (
     <View
-      role="button"
-      accessibilityLabel={change.committed ? stage + " · " + full : full}
-      tooltip={hint(
-        stage + " · " + (change.from ? change.from + " → " : "") + full,
-        c,
-      )}
-      onPress={() => props.onOpen(change)}
-      hoverStyle={{ backgroundColor: c().selected }}
-      focusVisibleStyle={focusRing(c())}
       style={{
         ...row,
         alignItems: "center",
         minHeight: space[32],
-        gap: space[8],
-        paddingLeft: space[8],
-        paddingRight: space[8],
-        cursor: "pointer",
+        paddingRight: space[4],
+        gap: space[4],
       }}
     >
-      <Icon
-        name="file"
-        tone={change.staged ? "green" : "muted"}
-        size={icon.md}
-      />
-      <Label
-        variant="small"
-        mono
-        lines={1}
-        style={{ flexShrink: 1, minWidth: 0 }}
-      >
-        {baseName(change.path)}
-      </Label>
       <View
+        role="button"
+        accessibilityLabel={change.committed ? stage + " · " + full : full}
+        tooltip={hint(
+          stage + " · " + (change.from ? change.from + " → " : "") + full,
+          c,
+        )}
+        onPress={() => props.onOpen(change)}
+        hoverStyle={{ backgroundColor: c().selected }}
+        focusVisibleStyle={focusRing(c())}
         style={{
+          ...row,
+          alignItems: "center",
           flex: 1,
           minWidth: 0,
-          overflow: "hidden",
-          flexDirection: "row",
-          justifyContent: "flex-start",
+          minHeight: space[32],
+          gap: space[8],
+          paddingLeft: space[8],
+          paddingRight: space[4],
+          cursor: "pointer",
         }}
       >
+        <Icon
+          name="file"
+          tone={change.staged ? "green" : "muted"}
+          size={icon.md}
+        />
         <Label
-          variant="caption"
+          variant="small"
           mono
-          tone="muted"
           lines={1}
-          style={{ flexShrink: 1 }}
+          style={{ flexShrink: 1, minWidth: 0 }}
         >
-          {caption}
+          {baseName(change.path)}
+        </Label>
+        <View
+          style={{
+            flex: 1,
+            minWidth: 0,
+            overflow: "hidden",
+            flexDirection: "row",
+            justifyContent: "flex-start",
+          }}
+        >
+          <Label
+            variant="caption"
+            mono
+            tone="muted"
+            lines={1}
+            style={{ flexShrink: 1 }}
+          >
+            {caption}
+          </Label>
+        </View>
+        <If when={change.staged}>
+          <Label variant="caption" tone="muted">
+            {stage}
+          </Label>
+        </If>
+        <If when={change.plus > 0}>
+          <Label variant="caption" mono tone="green" style={{ flexShrink: 0 }}>
+            {`+${counts.plus}`}
+          </Label>
+        </If>
+        <If when={change.minus > 0}>
+          <Label variant="caption" mono tone="red" style={{ flexShrink: 0 }}>
+            {`−${counts.minus}`}
+          </Label>
+        </If>
+        <Label
+          mono
+          variant="caption"
+          tone={mark === "D" ? "red" : mark === "A" ? "green" : "warning"}
+        >
+          {mark}
         </Label>
       </View>
-      <If when={change.staged}>
-        <Label variant="caption" tone="muted">
-          {stage}
-        </Label>
+      <If when={Boolean(props.onOpenCenter)}>
+        <Button
+          label={uiText("centerOpenFileInTab", { path: change.path })}
+          tooltip={uiText("centerOpenInTab")}
+          icon="external"
+          iconOnly
+          tone="ghost"
+          size={control.sm}
+          iconSize={icon.sm}
+          onPress={() => props.onOpenCenter?.(change)}
+        />
       </If>
-      <If when={change.plus > 0}>
-        <Label variant="caption" mono tone="green" style={{ flexShrink: 0 }}>
-          {`+${counts.plus}`}
-        </Label>
-      </If>
-      <If when={change.minus > 0}>
-        <Label variant="caption" mono tone="red" style={{ flexShrink: 0 }}>
-          {`−${counts.minus}`}
-        </Label>
-      </If>
-      <Label
-        mono
-        variant="caption"
-        tone={mark === "D" ? "red" : mark === "A" ? "green" : "warning"}
-      >
-        {mark}
-      </Label>
     </View>
   );
 }
@@ -274,6 +299,7 @@ function Group(props: {
   state: ChangesState;
   section: Section;
   committed: boolean;
+  onOpenCenter?: ((change: ListedChange) => void) | undefined;
 }) {
   const { state, section, committed } = props;
   const items = committed ? section.committed : section.working;
@@ -329,7 +355,11 @@ function Group(props: {
       <If when={open()}>
         <Each of={items}>
           {(change) => (
-            <ChangeRow change={change()} onOpen={state.openChange} />
+            <ChangeRow
+              change={change()}
+              onOpen={state.openChange}
+              onOpenCenter={props.onOpenCenter}
+            />
           )}
         </Each>
         <If when={truncated}>
@@ -342,7 +372,11 @@ function Group(props: {
   );
 }
 
-function Repository(props: { state: ChangesState; section: Section }) {
+function Repository(props: {
+  state: ChangesState;
+  section: Section;
+  onOpenCenter?: ((change: ListedChange) => void) | undefined;
+}) {
   const { section, state } = props;
   const c = colors();
   const info = section.answer?.comparison;
@@ -383,16 +417,29 @@ function Repository(props: { state: ChangesState; section: Section }) {
         <Baseline state={state} section={section} comparison={info!} />
       </If>
       <If when={section.answer}>
-        <Group state={state} section={section} committed={false} />
+        <Group
+          state={state}
+          section={section}
+          committed={false}
+          onOpenCenter={props.onOpenCenter}
+        />
         <If when={info?.committed}>
-          <Group state={state} section={section} committed />
+          <Group
+            state={state}
+            section={section}
+            committed
+            onOpenCenter={props.onOpenCenter}
+          />
         </If>
       </If>
     </View>
   );
 }
 
-export function ChangesPane(props: { state: ChangesState }) {
+export function ChangesPane(props: {
+  state: ChangesState;
+  onOpenCenter?: ((change: ListedChange) => void) | undefined;
+}) {
   const state = props.state;
   return (
     <If
@@ -431,7 +478,13 @@ export function ChangesPane(props: { state: ChangesState }) {
       >
         <SmoothScroll style={{ ...grow, minHeight: 0 }} scrollbar={false}>
           <Each of={state.sections().filter((s) => s.answer?.isGit !== false)}>
-            {(section) => <Repository state={state} section={section()} />}
+            {(section) => (
+              <Repository
+                state={state}
+                section={section()}
+                onOpenCenter={props.onOpenCenter}
+              />
+            )}
           </Each>
         </SmoothScroll>
       </If>

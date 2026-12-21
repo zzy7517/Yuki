@@ -50,7 +50,7 @@ export function TaskDetail(props: TaskDetailProps) {
               state={state}
               docked={props.docked}
             >
-              {(header, open) => (
+              {(header, open, center) => (
                 <>
                   <Conversation
                     id={id()}
@@ -68,7 +68,39 @@ export function TaskDetail(props: TaskDetailProps) {
                         {header()}
                       </>
                     )}
+                    centerTabBar={center?.tabBar}
+                    centerTabBody={
+                      center
+                        ? () =>
+                            center.tabBody((tab, active) => (
+                              <Conversation
+                                id={tab.conversationId}
+                                layout={props.layout}
+                                embedded
+                                embeddedDirectory={
+                                  state.task()?.workspace?.path ?? undefined
+                                }
+                                access={{
+                                  kind: "temp",
+                                  machineId: tab.machineId,
+                                }}
+                                focusComposer={
+                                  props.layout === "desktop" && active()
+                                }
+                                fileOpener={open}
+                                fileOpenerInCenter={center.openFileInCenter}
+                                onTask={props.onTask}
+                                onTaskPage={props.onTask}
+                                onRelatedTask={props.onTask}
+                                onAccessLost={() => undefined}
+                                onCloseTask={props.onClose}
+                              />
+                            ))
+                        : undefined
+                    }
+                    centerActive={center?.active}
                     fileOpener={open}
+                    fileOpenerInCenter={center?.openFileInCenter}
                     access={state.access()}
                     taskModel={state.task()?.modelOverride}
                     focusComposer={props.layout === "desktop" && !props.docked}

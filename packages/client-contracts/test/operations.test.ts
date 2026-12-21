@@ -109,6 +109,23 @@ it("addresses either workspace for saving, keeping project commits task-only", (
   expect(both).toHaveProperty("conversationId");
 });
 
+it("keeps task temporary session ops bound to taskId without client paths", () => {
+  type Args = import("../src/index").TaskWorkspaceArgs;
+  expect(OPERATION_ACTIONS.taskWorkspace).toContain("sessionCreate");
+  expect(OPERATION_ACTIONS.taskWorkspace).toContain("sessionList");
+  const create: Args["sessionCreate"] = {
+    taskId: "t1",
+    directoryId: "d1",
+    agentId: "a1",
+  };
+  const list: Args["sessionList"] = { taskId: "t1" };
+  // @ts-expect-error Clients never supply a filesystem cwd to temporary sessions.
+  const badCwd: Args["sessionCreate"] = { taskId: "t1", cwd: "/tmp/arbitrary" };
+  expect(create.taskId).toBe("t1");
+  expect(list.taskId).toBe("t1");
+  expect(badCwd).toHaveProperty("cwd");
+});
+
 it("keeps fixed chats distinct from agent bindings and requires explicit pairing confirmation", () => {
   type Channels = import("../src/operations").ChannelArgs;
   type Agents = import("../src/operations").AgentArgs;

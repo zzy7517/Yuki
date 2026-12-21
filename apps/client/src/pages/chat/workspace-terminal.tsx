@@ -32,7 +32,7 @@ import {
   row,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { space } from "../../components/tokens";
+import { control, icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { logProblem, problemText } from "../../services/problem-text";
 import { follow, useHost } from "../../services/host";
@@ -51,7 +51,10 @@ function bindingKey(target: WorkspaceTarget): string {
   return JSON.stringify(target);
 }
 
-export function WorkspaceTerminal(props: { target: WorkspaceTarget }) {
+export function WorkspaceTerminal(props: {
+  target: WorkspaceTarget;
+  onOpenCenter?: ((terminalId: string) => void) | undefined;
+}) {
   const host = useHost();
   const supported = () => host.can("taskWorkspace.terminalOpen");
   const online = () => host.state().status === "open";
@@ -89,14 +92,17 @@ export function WorkspaceTerminal(props: { target: WorkspaceTarget }) {
             />
           }
         >
-          <Shell target={props.target} />
+          <Shell target={props.target} onOpenCenter={props.onOpenCenter} />
         </If>
       </If>
     </View>
   );
 }
 
-function Shell(props: { target: WorkspaceTarget }) {
+function Shell(props: {
+  target: WorkspaceTarget;
+  onOpenCenter?: ((terminalId: string) => void) | undefined;
+}) {
   const host = useHost();
   const fonts = Fonts();
   const c = colors();
@@ -339,17 +345,40 @@ function Shell(props: { target: WorkspaceTarget }) {
         when={problem()}
         else={
           <View style={grow}>
-            <If when={title()}>
+            <If when={title() || (props.onOpenCenter && terminalId())}>
               <View
                 style={{
                   ...row,
+                  alignItems: "center",
+                  gap: space[8],
                   paddingHorizontal: space[12],
                   paddingTop: space[8],
                 }}
               >
-                <Label variant="small" tone="muted" lines={1}>
+                <Label
+                  variant="small"
+                  tone="muted"
+                  lines={1}
+                  style={{ flex: 1, minWidth: 0 }}
+                >
                   {title()}
                 </Label>
+                <If when={props.onOpenCenter && terminalId()}>
+                  <Button
+                    label={uiText("centerOpenInTab")}
+                    tooltip={uiText("centerOpenInTab")}
+                    icon="external"
+                    iconOnly
+                    tone="ghost"
+                    size={control.sm}
+                    iconSize={icon.sm}
+                    iconTestID="terminal-open-in-center"
+                    onPress={() => {
+                      const id = terminalId();
+                      if (id) props.onOpenCenter?.(id);
+                    }}
+                  />
+                </If>
               </View>
             </If>
             {/* Room around the text, as the file list has: the cells do not touch the edge. */}

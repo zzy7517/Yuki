@@ -4,9 +4,17 @@
  * and each opens on its words (`workspace-state.ts`'s `open`).
  */
 import { View } from "nsh";
-import { colors, focusRing, grow, Icon, Label, row } from "../../components";
+import {
+  Button,
+  colors,
+  focusRing,
+  grow,
+  Icon,
+  Label,
+  row,
+} from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { icon, space } from "../../components/tokens";
+import { control, icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { baseName } from "./workspace-tree";
 import { type ListState, WorkspaceList } from "./workspace-list";
@@ -31,35 +39,63 @@ function PathRow(props: {
   path: string;
   depth: number;
   onOpen: (path: string) => void;
+  onOpenCenter?: ((path: string) => void) | undefined;
 }) {
   const c = colors();
   return (
     <View
-      role="button"
-      accessibilityLabel={props.path}
-      onPress={() => props.onOpen(props.path)}
-      hoverStyle={{ backgroundColor: c().selected }}
-      focusVisibleStyle={focusRing(c())}
       style={{
         ...row,
         alignItems: "center",
         minHeight: space[32],
-        gap: space[8],
         paddingLeft: space[8] + Math.min(props.depth, 8) * space[16],
-        paddingRight: space[8],
-        cursor: "pointer",
+        paddingRight: space[4],
+        gap: space[4],
       }}
     >
-      <Icon name="file" size={icon.md} tone="muted" />
-      <Label variant="small" mono lines={1} style={{ flex: 1, minWidth: 0 }}>
-        {baseName(props.path)}
-      </Label>
+      <View
+        role="button"
+        accessibilityLabel={props.path}
+        onPress={() => props.onOpen(props.path)}
+        hoverStyle={{ backgroundColor: c().selected }}
+        focusVisibleStyle={focusRing(c())}
+        style={{
+          ...row,
+          alignItems: "center",
+          flex: 1,
+          minWidth: 0,
+          minHeight: space[32],
+          gap: space[8],
+          paddingRight: space[4],
+          cursor: "pointer",
+        }}
+      >
+        <Icon name="file" size={icon.md} tone="muted" />
+        <Label variant="small" mono lines={1} style={{ flex: 1, minWidth: 0 }}>
+          {baseName(props.path)}
+        </Label>
+      </View>
+      <If when={Boolean(props.onOpenCenter)}>
+        <Button
+          label={uiText("centerOpenFileInTab", { path: props.path })}
+          tooltip={uiText("centerOpenInTab")}
+          icon="external"
+          iconOnly
+          tone="ghost"
+          size={control.sm}
+          iconSize={icon.sm}
+          onPress={() => props.onOpenCenter?.(props.path)}
+        />
+      </If>
     </View>
   );
 }
 
 /** The Files tab: the workspace's files, narrowed by what was typed. */
-export function FilesPane(props: { state: FilesState }) {
+export function FilesPane(props: {
+  state: FilesState;
+  onOpenCenter?: ((path: string) => void) | undefined;
+}) {
   const state = props.state;
   return (
     <View style={{ ...grow, minHeight: 0 }}>
@@ -129,6 +165,7 @@ export function FilesPane(props: { state: FilesState }) {
               path={node.path}
               depth={depth}
               onOpen={(path) => void state.open(path, null)}
+              onOpenCenter={props.onOpenCenter}
             />
           )}
         />

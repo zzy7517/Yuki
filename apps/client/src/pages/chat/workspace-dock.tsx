@@ -21,6 +21,7 @@ import {
   noWindowChrome,
   WindowChrome,
 } from "../../ui/desktop-frame";
+import type { CenterOpenActions } from "./center-tabs-state";
 import { WorkspacePanel } from "./workspace-panel";
 import { inWorkspace, type FileReference } from "./workspace-links";
 
@@ -31,6 +32,7 @@ type DockProps = {
   layout: Layout;
   pending: Signal<FileReference | undefined>;
   close?: () => void;
+  center?: CenterOpenActions | undefined;
 };
 
 /** Files of one chat, drawn inside the conversation panel rather than as a second column. */
@@ -40,6 +42,7 @@ export function ChatFiles(props: {
   byDirectory?: boolean;
   layout: Layout;
   pending: Signal<FileReference | undefined>;
+  center?: CenterOpenActions | undefined;
 }) {
   cleanup(() => props.pending.set(undefined));
   return (
@@ -50,6 +53,7 @@ export function ChatFiles(props: {
         byDirectory={props.byDirectory}
         layout={props.layout}
         pending={props.pending}
+        center={props.center}
       />
     </Compact>
   );
@@ -69,6 +73,7 @@ export function WorkspaceDock(props: DockProps) {
         layout={props.layout}
         pending={props.pending}
         close={props.close}
+        center={props.center}
       />
     </Compact>
   );
@@ -181,6 +186,7 @@ function Projects(props: DockProps) {
               pending={props.pending}
               select={chosen.set}
               transparent={props.layout === "desktop"}
+              center={props.center}
               repos={props.ids.map((key) => ({
                 label: name(key),
                 target: {
@@ -243,6 +249,7 @@ export function LeaderFiles(props: {
   pending: Signal<FileReference | undefined>;
   chosen: Signal<string>;
   available: boolean;
+  center?: CenterOpenActions | undefined;
 }) {
   const host = useHost();
   cleanup(() => props.pending.set(undefined));
@@ -368,6 +375,7 @@ export function LeaderFiles(props: {
                 pending={props.pending}
                 transparent={props.layout === "desktop"}
                 select={props.chosen.set}
+                center={props.center}
               />
             );
           }}

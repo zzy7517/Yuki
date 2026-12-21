@@ -135,6 +135,8 @@ interface ComposerProps {
   alignWithContent?: boolean;
   held: MessageView[];
   widgetDraft?: { conversationId: string; text: string } | undefined;
+  /** Pin the runtime/agent picker to a specific machine (task temporary sessions). */
+  workspaceMachineId?: string | undefined;
   /** Text the reader selected in a reply: it goes after the draft as a quote. */
   quote?: { conversationId: string; text: string } | undefined;
   /**
@@ -1327,6 +1329,7 @@ function ComposerBody(
                 leader={props.agentPicker === "leader"}
                 projectChat={props.agentPicker === "project"}
                 taskProject={props.taskProject}
+                workspaceMachineId={props.workspaceMachineId}
                 modelOverride={props.modelOverride}
                 disabled={
                   blocked() ||

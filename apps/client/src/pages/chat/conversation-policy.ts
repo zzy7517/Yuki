@@ -1,10 +1,12 @@
 import type { ChatAbilities, MessageView } from "@eta/client-contracts";
 import { activeReply } from "./member-status";
 
-/** An execution chat has its own id. Older notes only have a read-only task timeline. */
+/** An execution chat has its own id. Older notes only have a read-only task timeline.
+ * A temporary task session runs independently in a task's working directory. */
 export type ConversationAccess =
   | { kind: "task"; writable: boolean }
-  | { kind: "snapshot"; target: string };
+  | { kind: "snapshot"; target: string }
+  | { kind: "temp"; machineId?: string | undefined };
 
 export function conversationCapabilities(input: {
   access?: ConversationAccess | undefined;
@@ -25,21 +27,25 @@ export function conversationCapabilities(input: {
   abilities?: ChatAbilities | undefined;
 }) {
   const { access, members, captain, archived, connected } = input;
-  // Abilities are said of an ordinary chat; an execution chat or a read-only note has its own.
-  const given = access ? undefined : input.abilities;
+  // Abilities are said of an ordinary chat or temp session; an execution chat or read-only note has its own.
+  const temp = access?.kind === "temp";
+  const given = access && !temp ? undefined : input.abilities;
   // Ordinary single-agent conversations also have wire kind "group". (legacy)
-  const legacyGroup = !access && input.kind === "group";
+  const legacyGroup = (!access || temp) && input.kind === "group";
   const snapshot = access?.kind === "snapshot";
   const compose =
     !input.readOnly &&
     (!access ||
+      (temp && !archived) ||
       (access.kind === "task" && access.writable && members > 0 && !archived));
   const writable = compose && !archived && members > 0;
   const rewrite =
     !input.readOnly &&
-    (given ? !access && given.edit : !access && !input.direct);
+    (given
+      ? (!access || temp) && given.edit
+      : (!access || temp) && !input.direct);
   const resetScope: ChatAbilities["reset"] = given
-    ? !access
+    ? !access || temp
       ? given.reset
       : "none"
     : // legacy: clearing the context belongs to an ordinary chat that is not Captain's.
@@ -48,12 +54,14 @@ export function conversationCapabilities(input: {
       : "none";
   return {
     /** Other agents can be addressed in this chat (and so several may answer). */
-    group: given ? !access && given.address : !input.direct && legacyGroup,
+    group: given
+      ? !access && given.address
+      : !access && !input.direct && legacyGroup,
     panel: !access,
     chooseAgent: given
-      ? !access && !input.readOnly && given.switchAgent
+      ? (!access || temp) && !input.readOnly && given.switchAgent
       : // legacy
-        !access && !input.direct && !captain && members === 1,
+        (!access || temp) && !input.direct && !captain && members === 1,
     history: !snapshot,
     compose,
     writable,
@@ -62,14 +70,14 @@ export function conversationCapabilities(input: {
     reset:
       !input.readOnly &&
       (given
-        ? !access && resetScope !== "none" && input.reset
+        ? (!access || temp) && resetScope !== "none" && input.reset
         : !input.direct && resetScope === "chat" && input.reset),
     /** What clearing the context reaches: this chat, or every chat its agent shares it with. */
     resetScope,
     commands:
       !input.readOnly &&
       (given
-        ? !access && !archived && given.slash
+        ? (!access || temp) && !archived && given.slash
         : // legacy
           !input.direct &&
           legacyGroup &&
@@ -81,7 +89,7 @@ export function conversationCapabilities(input: {
       !connected || !writable
         ? "none"
         : given
-          ? !access && given.retry
+          ? (!access || temp) && given.retry
             ? "turn"
             : given.edit
               ? "rewind"
