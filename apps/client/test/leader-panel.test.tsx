@@ -24,8 +24,15 @@ test("global tasks use proposal origin across projects and workers, update and o
   expect(app.shows(tasks + "text:Review API schema")).toBe(true);
   for (const title of ["Manual task", "Linked later", "Ship the header"])
     expect(app.shows(tasks + "text:" + title)).toBe(false);
+  // Needs-you review tasks sit above open running tasks; completed tasks fold into History.
+  expect(app.layout(tasks + "text:Review API schema")!.y).toBeLessThan(
+    app.layout(tasks + "text:Prepare release notes")!.y,
+  );
+  expect(app.shows(tasks + "text:Update dependencies")).toBe(false);
+  await app.press(tasks + "label:History 1");
+  await app.waitFor(tasks + "text:Update dependencies");
   expect(app.layout(tasks + "text:Update dependencies")!.y).toBeGreaterThan(
-    app.layout(tasks + "text:Review API schema")!.y,
+    app.layout(tasks + "text:Prepare release notes")!.y,
   );
   expect(app.shows(tasks + "text:Past release")).toBe(false);
   await app.press(tasks + "label:Archived 1");
@@ -33,8 +40,9 @@ test("global tasks use proposal origin across projects and workers, update and o
   await app.press("label:Complete release");
   await app.waitUntil(
     () =>
+      app.shows(tasks + "label:History 2") &&
       app.layout(tasks + "text:Prepare release notes")!.y >
-      app.layout(tasks + "text:Review API schema")!.y,
+        app.layout(tasks + "text:Review API schema")!.y,
   );
   await app.type("id:editor", "main draft");
   await app.press(tasks + "text:Prepare release notes");
@@ -52,39 +60,46 @@ test("the global Leader shows each executor, elapsed time and reassignment in th
   const app = await show("leader-sync");
   await app.waitFor(tasks + "text:Prepare release notes");
   expect(app.shows(mark("deploy", "claude"))).toBe(true);
-  expect(app.shows(mark("finished", "codex"))).toBe(true);
   expect(app.shows(mark("schema", "grok"))).toBe(true);
+  expect(app.shows(tasks + "id:leader-task-state-running-deploy")).toBe(true);
+  expect(app.shows(tasks + "id:leader-task-state-review-schema")).toBe(true);
   expect(app.shows(tasks + "text:Claude Code")).toBe(false);
+  expect(app.shows(tasks + "text:Running")).toBe(false);
+  expect(app.shows(tasks + "text:In review")).toBe(false);
   const release =
     tasks +
-    "label:Prepare release notes · In progress · #487 · site · Claude Code · 6 min";
+    "label:Prepare release notes · Running · #487 · site · Claude Code · 6 min";
   expect(app.accessibility(release)?.role).toBe("button");
   expect(app.shows(release + " >> text:6 min")).toBe(true);
-  expect(app.shows(tasks + "text:2 h")).toBe(true);
-  expect(app.shows(tasks + "text:4d")).toBe(true);
+  expect(app.shows(tasks + "text:2 h ago")).toBe(true);
+  await app.press(tasks + "label:History 1");
+  await app.waitFor(tasks + "text:Update dependencies");
+  expect(app.shows(mark("finished", "codex"))).toBe(true);
+  expect(app.shows(tasks + "text:4d ago")).toBe(true);
   await app.press(tasks + "label:Archived 1");
   await app.waitFor(tasks + "text:Past release");
   expect(app.shows(mark("old", "claude"))).toBe(true);
-  expect(app.shows(tasks + "text:7d")).toBe(true);
+  expect(app.shows(tasks + "text:7d ago")).toBe(true);
 
   await app.press("label:Reassign release");
   await app.waitFor(mark("deploy", "cursor"));
   expect(app.shows(mark("deploy", "claude"))).toBe(false);
+  expect(app.shows(tasks + "id:leader-task-state-running-deploy")).toBe(false);
   expect(app.shows(release)).toBe(false);
   await app.press(
     tasks +
-      "label:Prepare release notes · In progress · #487 · site · Cursor CLI · Just now",
+      "label:Prepare release notes · Paused · #487 · site · Cursor CLI · Just now",
   );
   await app.waitFor("text:Prepare the release");
 });
 
-test("unknown executors and unsupported runtimes leave no gap after the status", async () => {
+test("unknown executors and unsupported runtimes leave no gap before the title", async () => {
   const app = await show("leader-sync");
   await app.waitFor(tasks + "text:Check the build");
   const marked = app.layout(tasks + "text:Prepare release notes")!;
   for (const title of ["Check the build", "Check the logs"]) {
     const plain = app.layout(tasks + "text:" + title)!;
-    expect(marked.x - plain.x).toBe(avatar.sm + space[4]);
+    expect(marked.x - plain.x).toBe(avatar.sm + space[8]);
   }
 });
 
@@ -96,21 +111,19 @@ for (const scheme of ["light", "dark"] as const) {
     await app.waitFor(tasks + "text:" + title);
     await app.drag("label:Resize panel", { x: 100 });
     const row =
-      tasks +
-      `label:${title} · In progress · #477 · site · Cursor CLI · 53 min`;
+      tasks + `label:${title} · Paused · #477 · site · Cursor CLI · 53 min ago`;
     const logo = app.layout(mark("long", "cursor"))!;
     const text = app.layout(tasks + "text:" + title)!;
+    const meta = app.layout(row + " >> text:#477 · site")!;
+    const status = app.layout(tasks + "id:leader-task-status-long")!;
     expect(logo.clipped).toBe(false);
-    expect(logo.x).toBeGreaterThanOrEqual(
-      app.layout(row)!.x + space[16] + icon.sm,
-    );
+    expect(logo.x).toBeGreaterThanOrEqual(app.layout(row)!.x + space[12]);
     expect(logo.width).toBe(avatar.sm);
     expect(text.x).toBeGreaterThanOrEqual(logo.x + logo.width);
-    for (const label of ["In progress", "53 min"]) {
-      const trailing = app.layout(row + " >> text:" + label)!;
-      expect(trailing.clipped).toBe(false);
-      expect(text.x + text.width).toBeLessThanOrEqual(trailing.x);
-    }
+    expect(text.width).toBeGreaterThan(icon.sm * 10);
+    expect(meta.y).toBeGreaterThanOrEqual(text.y + text.height);
+    expect(status.clipped).toBe(false);
+    expect(meta.x + meta.width).toBeLessThanOrEqual(status.x);
   });
 }
 

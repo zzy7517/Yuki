@@ -19,9 +19,16 @@ test("the Project filter keeps one project's tasks; the search and the archive's
   await app.press("label:Notes");
   await app.waitFor("label:Project: Notes");
   expect(app.shows("text:Write the notes")).toBe(true);
-  expect(app.shows("text:Tidy the notes")).toBe(true);
+  // Overview excludes completed (`done`) tasks by default; Board still shows them under Notes.
+  expect(app.shows("text:Tidy the notes")).toBe(false);
   expect(app.shows("text:Ship the site")).toBe(false);
   expect(app.shows("text:Orphan")).toBe(false);
+  await app.press("label:Board");
+  await app.waitFor("text:Tidy the notes");
+  expect(app.shows("text:Ship the site")).toBe(false);
+  expect(app.shows("text:Orphan")).toBe(false);
+  await app.press("label:Overview");
+  await app.waitFor("text:Write the notes");
 
   // The search is within the project; together they can hide every task. The empty state has one
   // button (DESIGN §13): the search clears first, and the project's own tasks are back; the

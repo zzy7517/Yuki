@@ -2664,7 +2664,33 @@ describe("the daemon", { timeout: 90_000 }, () => {
   });
 
   it("captures the login shell's environment once, and gives it to what it starts without the probe's own", async () => {
-    const one = await daemon({ loginShell: true });
+    // Isolate the user home and shell rc directories so the real login shell does not read
+    // the test runner's live dotfiles (e.g. a ~/.zshrc that exports SSH_CLIENT under
+    // YUKI_SHELL_PROBE or triggers zsh-newuser-install when no rc file exists).
+    const home = mkdtempSync(join(tmpdir(), "yuki-login-home-"));
+    dirs.push(home);
+    mkdirSync(join(home, ".config", "fish"), { recursive: true });
+    for (const rc of [
+      ".zshenv",
+      ".zprofile",
+      ".zshrc",
+      ".bash_profile",
+      ".bashrc",
+      ".profile",
+      ".cshrc",
+      ".login",
+      join(".config", "fish", "config.fish"),
+    ]) {
+      writeFileSync(join(home, rc), "");
+    }
+    const one = await daemon({
+      loginShell: true,
+      env: {
+        HOME: home,
+        ZDOTDIR: home,
+        XDG_CONFIG_HOME: join(home, ".config"),
+      },
+    });
     const client = await Client.open(one.paths.socket);
     const hello = await client.ask<{
       loginShell: {

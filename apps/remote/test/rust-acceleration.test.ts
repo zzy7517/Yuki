@@ -380,9 +380,28 @@ describe("rust-acceleration private lifecycle (install, checksum failure, update
   });
 });
 
-describe("remote daemon rust.* RPCs and remote execution-machine session injection", () => {
+describe("remote daemon rust.* RPCs and remote execution-machine session injection", {
+  timeout: 60_000,
+}, () => {
   it("exposes rust.status and resolves session env on the remote machine without mutating daemon process.env", async () => {
-    const d = await startDaemon();
+    // Sandbox home, cargo/rustup dirs, and login shell so rust.status / session.start do
+    // not walk a live ~/.cargo cache or execute slow host login-shell profiles.
+    const home = scratch("rust-daemon-home-");
+    const env: NodeJS.ProcessEnv = {
+      HOME: home,
+      ZDOTDIR: home,
+      XDG_CONFIG_HOME: join(home, ".config"),
+      CARGO_HOME: join(home, ".cargo"),
+      RUSTUP_HOME: join(home, ".rustup"),
+    };
+    if (process.platform !== "win32") {
+      const fakeShell = join(home, "fake-sh");
+      writeFileSync(fakeShell, '#!/bin/sh\nshift\nexec /bin/sh -c "$1"\n', {
+        mode: 0o755,
+      });
+      env.SHELL = fakeShell;
+    }
+    const d = await startDaemon({ env });
     daemons.push(d);
     const client = await Client.open(d.paths.socket);
     try {
