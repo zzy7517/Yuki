@@ -38,7 +38,6 @@ import {
 } from "../../../services/ssh-hosts";
 import { ConfirmDialog } from "../../../ui";
 import { emptyStyle, SectionHeader } from "../section";
-import { SshDetailsDialog } from "./ssh-details-dialog";
 import { ForgetKeyLine } from "./forget-key";
 import { SshHostForm } from "./ssh-host-form";
 
@@ -119,6 +118,7 @@ function StatusWord(props: {
  * no connection to show: the row says what the last connection came to, and offers the test.
  */
 function SshHostRow(props: {
+  openDetails: () => void;
   item: SshHostView;
   keeps: boolean;
   phone: boolean;
@@ -126,7 +126,7 @@ function SshHostRow(props: {
   const host = useHost();
   const c = colors();
   const testing = signal(false);
-  const dialog = signal<"" | "edit" | "remove" | "details">("");
+  const dialog = signal<"" | "edit" | "remove">("");
   const hovered = signal(false);
   const focused = signal(false);
   const item = () => props.item;
@@ -208,7 +208,7 @@ function SshHostRow(props: {
     if (host.can("sshHosts.details"))
       out.push({
         label: uiText("sshDetails"),
-        run: () => dialog.set("details"),
+        run: props.openDetails,
       });
     if (host.can("sshHosts.remove"))
       out.push({
@@ -260,7 +260,7 @@ function SshHostRow(props: {
           size={control.sm}
           disabled={status().verb === "connecting"}
           onPress={() =>
-            status().verb === "details" ? dialog.set("details") : void toggle()
+            status().verb === "details" ? props.openDetails() : void toggle()
           }
         />
       </View>
@@ -293,7 +293,7 @@ function SshHostRow(props: {
             <View
               role={canOpen() ? "button" : undefined}
               accessibilityLabel={canOpen() ? item().name : undefined}
-              onPress={canOpen() ? () => dialog.set("details") : undefined}
+              onPress={canOpen() ? props.openDetails : undefined}
               focusVisibleStyle={focusRing(c(), "inset")}
               hoverStyle={
                 canOpen() ? { backgroundColor: c().selected } : undefined
@@ -436,13 +436,6 @@ function SshHostRow(props: {
           onClose={() => dialog.set("")}
         />
       </If>
-      <If when={dialog() === "details"}>
-        <SshDetailsDialog
-          phone={props.phone}
-          item={item()}
-          onClose={() => dialog.set("")}
-        />
-      </If>
       <If when={dialog() === "remove"}>
         <RemoveSshHost
           phone={props.phone}
@@ -516,6 +509,7 @@ function RemoveSshHost(props: {
 function SshGroup(props: {
   title: string;
   hosts: SshHostView[];
+  onDetails: (id: string) => void;
   keeps: boolean;
   phone: boolean;
 }) {
@@ -542,7 +536,12 @@ function SshGroup(props: {
       </View>
       <Each of={props.hosts} key={(one) => one.id}>
         {(one) => (
-          <SshHostRow item={one()} keeps={props.keeps} phone={props.phone} />
+          <SshHostRow
+            openDetails={() => props.onDetails(one().id)}
+            item={one()}
+            keeps={props.keeps}
+            phone={props.phone}
+          />
         )}
       </Each>
     </If>
@@ -552,6 +551,7 @@ function SshGroup(props: {
 /** The SSH part of Machines shares the page's scroll and filters only its own rows. */
 export function SshHostsSection(props: {
   hosts: SshHostView[];
+  onDetails: (id: string) => void;
   layout: Layout;
 }) {
   const host = useHost();
@@ -714,12 +714,14 @@ export function SshHostsSection(props: {
           />
         </If>
         <SshGroup
+          onDetails={props.onDetails}
           title={uiText("sshFromConfigGroup")}
           hosts={shown().filter((one) => one.source === "ssh-config")}
           keeps={keeps()}
           phone={phone()}
         />
         <SshGroup
+          onDetails={props.onDetails}
           title={uiText("sshManualGroup")}
           hosts={shown().filter((one) => one.source === "manual")}
           keeps={keeps()}
