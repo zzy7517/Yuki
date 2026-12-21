@@ -8,7 +8,7 @@
  * so Vitest runs them in parallel.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type {
   AgentResults,
   ConversationResults,
@@ -30,7 +30,7 @@ import {
   standing,
   textOf,
 } from "./ssh-agents-helpers";
-import { anotherBuild, type Plan, usual, yard } from "./sshyard";
+import { anotherBuild, usual, yard } from "./sshyard";
 import {
   CLAUDE,
   LOOKS,

@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import type { ProjectResults, TaskResults } from "@yuki/client-contracts";
 import { describe, expect, it } from "vitest";
 import { reads } from "./sentence";
-import { farAgent, runIs, standing } from "./ssh-agents-helpers";
+import { farAgent, runIs } from "./ssh-agents-helpers";
 import { repository, usual, yard } from "./sshyard";
 import { until } from "./world";
 

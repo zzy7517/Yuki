@@ -7,7 +7,6 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentResults, TaskResults } from "@yuki/client-contracts";
 import { describe, expect, it } from "vitest";
-import { reads } from "./sentence";
 import {
   ENDED_THERE,
   fakeClaude,
@@ -20,7 +19,6 @@ import {
   runOf,
   saidOf,
   sessionsOf,
-  standing,
   textOf,
 } from "./ssh-agents-helpers";
 import { usual, yard } from "./sshyard";
