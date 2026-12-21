@@ -52,7 +52,6 @@ import {
 import { uiText, useText } from "../../i18n";
 import { RailButton } from "../../navigation/rail-controls";
 import { Notice } from "./chat-notice";
-import { createBtwThread, type BtwThread } from "./leader-btw";
 import { CenterAddMenu } from "./center-add-menu";
 import { CenterTabBar } from "./center-tab-bar";
 import { CenterTabBody } from "./center-tab-body";
@@ -268,24 +267,6 @@ export function Conversation(props: {
   );
   const ownCenterEnabled = () =>
     !props.centerTabBar && !props.embedded && canBrowse();
-  let thread: { key: string; value: BtwThread } | undefined;
-  function btw() {
-    const agent = host.section<GlobalLeaderView | null>(
-      "conversations",
-      "globalLeader",
-    )?.agentId;
-    const session = members().find((one) => one.agentId === agent)?.sessionId;
-    if (!session) return;
-    const key = JSON.stringify([
-      host.address()?.origin,
-      props.id,
-      agent,
-      session,
-    ]);
-    if (thread?.key !== key)
-      thread = { key, value: createBtwThread(host, session) };
-    return thread.value;
-  }
   const invite = signal(false);
   const removing = signal<string | undefined>(undefined);
   const member = signal<{ id: string; session: string }>();
@@ -803,7 +784,6 @@ export function Conversation(props: {
             />
           )
         }
-        btw={btw}
         inspect={
           phone() && globalHome() ? (
             <PhoneSession

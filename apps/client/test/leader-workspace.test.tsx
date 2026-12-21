@@ -1048,8 +1048,8 @@ test("Leader opens on empty tasks and keeps its chat without an unset action", a
     app.shows("text:Ada is the Leader and coordinates work across projects."),
   ).toBe(false);
   await app.waitFor("text:No tasks in this chat yet");
-  await app.press("label:BTW");
-  await app.waitFor("text:Session unavailable");
+  expect(app.shows("label:BTW")).toBe(false);
+  await app.press("label:Files");
   await app.press("label:Tasks");
   expect(app.shows("text:Hi.")).toBe(true);
   expect(app.shows(side + "label:Leader")).toBe(true);

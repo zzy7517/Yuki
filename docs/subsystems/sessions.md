@@ -16,12 +16,6 @@
 - 禁掉运行时自带的、会把问题问到没人的地方的工具：`disallowedToolsFor`（同文件 `sessions/index.ts`）。
 - 聊天这一侧何时把一句用户的话送进会话：`apps/host/src/conversations/engine.ts`。
 
-## 全局 Leader 的 BTW
-
-[聊天操作](../../apps/host/src/product.ts)校验当前成员会话。[Sessions.nativeActions](../../apps/host/src/sessions/index.ts) 对全局入口和对应智能体一起匹配。普通会话沿用原生旁问，Leader 不允许原生旁问。全局 Leader 使用受限的 `oneshot`，Codex 和 Claude Code 必须能应用 [leaderOptions](../../packages/runtimes/src/leader.ts)。每次在原机器单独启动，SSH 也走 `session.start`。沿用单次会话的记账和回收流程，不续接任何聊天，不挂主机工具。60 秒超时只停止这次提问。
-
-[BTW 输入框](../../apps/client/src/pages/chat/leader-btw.tsx)只在主机提供两项操作且能力检查通过后开放。客户端按主机、聊天、智能体和成员会话隔离，在当前页面内存中保留问答和草稿。追问附最近至多六组完整问答，上下文不超过 16,000 个 UTF-16 代码单元，含问题共不超过 64,000。失败保留草稿，不转发到聊天。验证见[主机测试](../../apps/host/test/native-actions.test.ts)和[面板测试](../../apps/client/test/leader-panel.test.tsx)。
-
 ## 临时模型
 
 [ADR-0009](../adr/0009-agent-and-runtime-selection.md) 移除了客户端的临时模型按钮。工具派活、旧客户端和已有覆盖仍沿用以下规则。

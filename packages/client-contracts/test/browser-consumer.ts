@@ -3,7 +3,6 @@ import type {
   HelloFrame,
   OperationCall,
   ServerFrame,
-  SessionViewBtwThread,
   SessionViewSubagent,
 } from "@yuki/client-contracts";
 import type { CallFrame } from "@yuki/client-wire-proto";
@@ -40,14 +39,8 @@ const state = {
 };
 state.sections.core.session satisfies string;
 stateDiff(undefined, state);
-const btw: SessionViewBtwThread = {
-  id: "t",
-  kind: "tangent",
-  exchanges: [],
-  saveState: "not-saved",
-};
 const subagent: SessionViewSubagent = { id: "a", status: "done", turns: 2 };
-JSON.stringify([btw, subagent]);
+JSON.stringify([subagent]);
 const bad: OperationCall<"tasks"> = {
   op: "call",
   target: "tasks",

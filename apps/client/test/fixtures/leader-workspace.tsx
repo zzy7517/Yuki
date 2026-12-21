@@ -722,9 +722,6 @@ const ops = [
         "taskWorkspace.diff",
       ]
     : []),
-  ...(address.includes("global-home")
-    ? ["sessions.nativeActions", "sessions.sideQuestion"]
-    : []),
   "projects.update",
   "conversations.create",
   "conversations.send",
@@ -951,7 +948,6 @@ function Fixture(props: { skin: PaletteId }) {
   let failed = false;
   let topics = 0;
   let freeCreated = 0;
-  let finishFirst: (() => void) | undefined;
   /** The topics the host made while the workspace was open, by the call's order. */
   const madeTopics = signal<string[]>([]);
   const target = <T,>(sections: T) => ({ sections, revisions: {}, version: 1 });
@@ -1146,20 +1142,6 @@ function Fixture(props: { skin: PaletteId }) {
     const args = (payload ?? {}) as Record<string, unknown>;
     if (vibeRows && target === "agents" && action === "runtimes")
       return answerRuntimes(args) as T;
-    if (target === "sessions" && action === "nativeActions")
-      return { sideQuestion: !address.includes("unsupported") } as T;
-    if (target === "sessions" && action === "sideQuestion") {
-      if (address.includes("failure")) throw new Error("Question failed");
-      if (address.includes("delayed"))
-        await new Promise<void>((resolve) => {
-          finishFirst = resolve;
-        });
-      return {
-        answer: String(args.question).includes("cobalt")
-          ? "The same color is cobalt."
-          : "Use cobalt.",
-      } as T;
-    }
     if (target === "taskWorkspace" && action === "sessionHistory" && history)
       return {
         sessions: [
@@ -1682,25 +1664,10 @@ function Fixture(props: { skin: PaletteId }) {
               sync();
             }}
           />
-          <Button
-            label="Replace BTW target"
-            onPress={() => {
-              freeMembers[0]!.sessionId = "new-session";
-              pages["free-ada"]!.members = [...freeMembers];
-              sync();
-            }}
-          />
         </If>
         <Button
           label="Elsewhere: api main"
           onPress={() => makeChat("new-main", "api", "api main", true)}
-        />
-        <Button
-          label="Finish first message"
-          onPress={() => {
-            finishFirst?.();
-            finishFirst = undefined;
-          }}
         />
         <If when={recent}>
           <Button

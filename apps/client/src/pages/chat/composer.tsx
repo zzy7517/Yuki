@@ -1,7 +1,6 @@
 import { changeGoal, goalDetail, type Goal } from "./native-goal";
 import { StewardMenu } from "./members";
 import { rememberChatAgent } from "./last-chat-agent";
-import { SessionMenu } from "./native-actions";
 import {
   PromptComposerActions,
   AttachmentSummary,
@@ -954,11 +953,6 @@ function ComposerBody(
       : [...selected, id];
     edit({ sticky: next.length ? next : undefined });
   }
-  const hasSessionMenu = () =>
-    props.group &&
-    props.kind !== "captain" &&
-    host.can("sessions.sideQuestion") &&
-    props.members.some((m) => !!m.sessionId);
   const pickFiles = () => void host.action(() => files$.pick(editor));
   /** Files go with a message where the host takes them (`conversations.attach`). */
   const takesFiles = useFeatures().attachments;
@@ -1336,32 +1330,12 @@ function ComposerBody(
                 },
               ]);
             }}
-            canAttach={
-              takesFiles() && !hasSessionMenu() && props.canAttach !== false
-            }
+            canAttach={takesFiles() && props.canAttach !== false}
             onAttach={pickFiles}
             disabled={!sendable()}
             onSend={send}
             onStop={props.writing ? stopConversation : undefined}
           >
-            <If when={hasSessionMenu()}>
-              <SessionMenu
-                kind="sideQuestion"
-                members={props.members}
-                phone={props.phone}
-                disabled={blocked() || editor.composing()}
-                attach={
-                  takesFiles() && props.canAttach !== false
-                    ? pickFiles
-                    : undefined
-                }
-                resetContext={
-                  props.onResetContext && !props.writing
-                    ? () => void runSlashReset()
-                    : undefined
-                }
-              />
-            </If>
             <If when={props.agentPicker}>
               <StewardMenu
                 appearance="composer"

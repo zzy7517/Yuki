@@ -617,7 +617,7 @@ These are counts. An open task is not one that needs the person: the inbox's row
 - **群聊座位**（`pages/chat/members.tsx` 的 `LeaderSeat`、`StewardMenu`）：历史话题（群聊）在没有人可选时显示占位座位，文案用「项目智能体」。换人统一走 `conversations.switchProjectAgent`，不再改运行配置；门聊天的换法（`agentPicker === "leader"`）只在全局 Leader 的门聊天出现。
 - **全局 Leader 会话** 是聊天首页，固定在聊天列表顶部，命令面板可以直达。手机首次进入首页后，可返回查看列表。其他自由聊天仍可设为入口。当前入口不提供取消操作，更换配置保留聊天历史。
   首次打开时，本机默认或唯一的那位不能当 Leader，主机就不替人选：首页在选择器上方用单独一行说明原因（不放进菜单），选一位或新建一位都由人来，只问主机一次。
-- 支持首页的主机在[全局 Leader 面板](../apps/client/src/pages/chat/conversation-panel.tsx)默认显示[本会话发起的任务](../apps/client/src/pages/chat/leader-tasks.tsx)。主机将草稿提出者写入 `createdBy`，将来源写入 `originConversationId`，看板与归档列表都提供这两个字段。只列智能体提出的任务，按来源会话匹配，换执行者不改归属。旧看板缺来源字段时使用当前讨论会话 `conversationId`，改绑后可能与原始来源不同。另两个页签打开[文件](workspace/README.md)和 [BTW](subsystems/sessions.md)。待答问题与审批留在页签下方。
+- 支持首页的主机在[全局 Leader 面板](../apps/client/src/pages/chat/conversation-panel.tsx)默认显示[本会话发起的任务](../apps/client/src/pages/chat/leader-tasks.tsx)。主机将草稿提出者写入 `createdBy`，将来源写入 `originConversationId`，看板与归档列表都提供这两个字段。只列智能体提出的任务，按来源会话匹配，换执行者不改归属。旧看板缺来源字段时使用当前讨论会话 `conversationId`，改绑后可能与原始来源不同。另一个页签打开[文件](workspace/README.md)。待答问题与审批留在页签下方。
   指向具体聊天、项目或任务的链接优先。若用户在创建期间打开了其他页面，创建完成后保持当前页面。
   连接不支持 `conversations.ensureGlobalLeader` 的旧主机时，保留原有自由聊天入口和默认选中行为。
 - **请求**（`pages/chat/agent-request.tsx`）：时间线里两种行画成可展开的小卡；项目设置的「协作」一节列出这个项目发出和收到的请求

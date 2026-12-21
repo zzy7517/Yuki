@@ -49,22 +49,6 @@ const sections = {
   tasks: [
     { id: "task", content: "test", status: "pending", dependsOn: ["first"] },
   ],
-  sideThread: [
-    {
-      id: "btw",
-      kind: "contextual",
-      exchanges: [
-        {
-          question: "why",
-          answer: "because",
-          at: 12,
-          steps: [{ tool: "read", ok: true, at: 11 }],
-        },
-      ],
-      saveState: "queued",
-      pending: { question: "next", at: 13 },
-    },
-  ],
   subagents: [{ id: "child", status: "running", turns: 2 }],
   ask: {
     pending: {
