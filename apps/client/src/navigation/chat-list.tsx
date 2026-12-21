@@ -53,7 +53,7 @@ import {
   ProjectHeading,
 } from "./project-folder";
 import { FreeChatsControl } from "./free-chats";
-import { ProjectWork } from "./project-work";
+import { ProjectWork, WorkingAgents } from "./project-work";
 import { GlobalLeaderRow } from "./global-leader-row";
 import { GroupRow } from "./chat-list-rows";
 import { groupRowsDrag } from "./group-drag";
@@ -698,52 +698,6 @@ export function ChatList(
       }}
     </Each>
   );
-  /**
-   * A folder's rows in the rail (the sidebar folded), read as the expanded tree is: the
-   * project's chats, each a row of its own. A project with no chat keeps a row anyway: its
-   * press picks who answers, so a project is reached and a chat of it is made from the rail too.
-   */
-  const railFolder = (folder: ChatFolder) => {
-    const chats = () =>
-      folders().find((one) => one.id === folder.id)?.chats ?? [];
-    const empty = (): ConversationSummary | undefined =>
-      folder.project && chats().length === 0
-        ? {
-            id: `project:${folder.id}`,
-            projectId: folder.id,
-            kind: "group",
-            name: folder.name,
-            archived: false,
-            stewardId: null,
-            participants: [],
-            lastSeq: 0,
-            readSeq: 0,
-            unread: 0,
-            preview: "",
-            lastMessageAt: null,
-            createdAt: folder.project.createdAt,
-            updatedAt: folder.project.updatedAt,
-          }
-        : undefined;
-    return (
-      <>
-        <If when={empty()}>
-          {(project) => (
-            <GroupRow
-              group={project()}
-              layout={props.layout}
-              collapsed
-              selected={false}
-              onPress={() => props.onCreate(folder.id)}
-            />
-          )}
-        </If>
-        <Each of={chats()} key={(chat) => chat.id}>
-          {(chat) => rowOf(chat, false)}
-        </Each>
-      </>
-    );
-  };
   const sectionsView = () => (
     <>
       <If when={phone() && !direct()} else={projectTree()}>
@@ -1024,9 +978,14 @@ export function ChatList(
               </If>
             </If>
             <If when={!searchingNow() && props.collapsed}>
-              <Each of={folders()} key={(folder) => folder.id}>
-                {(folder) => railFolder(folder())}
-              </Each>
+              <WorkingAgents
+                projects={projects()}
+                chats={live()}
+                selected={props.selected}
+                selectedTask={props.selectedTask}
+                onOpenTask={props.onOpenTask}
+                onConversation={props.onConversation}
+              />
             </If>
             <If when={!searchingNow() && !props.collapsed}>
               {sectionsView()}

@@ -31,7 +31,6 @@ import { GlobalLeaderRow } from "./global-leader-row";
 import { activityOf } from "./group-sort";
 import { RunningChats } from "./project-folder";
 import { hint, UnreadPill } from "../ui";
-import { RailEntry } from "./rail-controls";
 
 const groupRowHeight = { phone: 64, regular: space[32] } as const;
 /** A phone's group row: its members' faces, overlapped. */
@@ -374,33 +373,7 @@ export function GroupRow(props: {
       }}
       style={{ flexShrink: 0 }}
     >
-      <If
-        when={props.leaderWidth}
-        else={
-          <If when={props.collapsed} else={detailed()}>
-            <RailEntry
-              {...menu}
-              label={props.group.name}
-              selected={props.selected}
-              count={archived() ? 0 : props.group.unread}
-              active={props.group.participants.some(
-                (person) => person.status !== "idle",
-              )}
-              onPress={props.onPress}
-            >
-              <View style={{ ...row, height: avatar.sm }}>
-                <Each of={people()} key={(person) => person.agentId}>
-                  {(person, index) => (
-                    <View style={{ marginLeft: index() ? -space[4] : 0 }}>
-                      <AgentFace id={person().agentId} size={avatar.sm} />
-                    </View>
-                  )}
-                </Each>
-              </View>
-            </RailEntry>
-          </If>
-        }
-      >
+      <If when={props.leaderWidth} else={detailed()}>
         {(width) => (
           <GlobalLeaderRow
             width={width()}

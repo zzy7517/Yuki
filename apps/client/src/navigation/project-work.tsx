@@ -1,9 +1,21 @@
-import type { BoardTaskView } from "@eta/client-contracts";
-import { isExecutingRunStatus } from "@eta/client-contracts";
+import type {
+  BoardTaskView,
+  ConversationSummary,
+  ProjectView,
+} from "@eta/client-contracts";
+import { executorOf, isExecutingRunStatus } from "@eta/client-contracts";
 import { computed, View } from "nsh";
-import { colors, focusRing, Icon, Label, row } from "../components";
+import {
+  ActionItem,
+  colors,
+  focusRing,
+  Label,
+  row,
+  sizes,
+} from "../components";
+import { MenuFrame } from "../components/menu";
 import { hoverFade } from "../components/motion";
-import { RuntimeMark } from "../components/runtime-mark";
+import { runtimeHasMark, RuntimeMark } from "../components/runtime-mark";
 import { StatusDot } from "../components/status-dot";
 import { avatar, icon, radius, space, weight } from "../components/tokens";
 import { uiText } from "../i18n";
@@ -11,7 +23,9 @@ import { taskExecutorRuntime } from "../pages/tasks/facts";
 import { runStateText } from "../pages/tasks/run-state";
 import { statusName, TaskGlyph } from "../pages/tasks/status";
 import { useHost } from "../services/host";
+import { projectsOf } from "../services/bindings";
 import { hint } from "../ui";
+import { RailEntry } from "./rail-controls";
 
 /** An in-progress task may have stopped, failed or still be queued. */
 const running = (task: BoardTaskView) =>
@@ -198,6 +212,150 @@ export function ProjectWork(props: {
           onPress={() => props.onOpenTask(task().id)}
         />
       )}
+    </Each>
+  );
+}
+
+interface WorkTarget {
+  kind: "task" | "chat";
+  id: string;
+  label: string;
+}
+
+interface WorkingAgent {
+  id: string;
+  name: string;
+  runtime: string;
+  targets: WorkTarget[];
+}
+
+/** Only an executing task or a member currently replying earns a place in the rail. */
+export function WorkingAgents(props: {
+  projects: ReadonlyMap<string, ProjectView>;
+  chats: ConversationSummary[];
+  selected: string;
+  selectedTask?: string;
+  onOpenTask?: (id: string) => void;
+  onConversation: (id: string) => void;
+}) {
+  const host = useHost();
+  const c = colors();
+  const workers = computed(() => {
+    const byAgent = new Map<string, WorkingAgent>();
+    const agents = new Map(host.agents().map((agent) => [agent.id, agent]));
+    const names = new Map<string, number>();
+    for (const project of props.projects.values())
+      if (!project.archived && project.kind !== "agent_home")
+        names.set(project.name, (names.get(project.name) ?? 0) + 1);
+
+    const add = (
+      projectId: string,
+      id: string | null,
+      runtime: string | undefined,
+      target: WorkTarget,
+    ) => {
+      const project = props.projects.get(projectId);
+      if (!project || project.archived || project.kind === "agent_home") return;
+      if (!id || !runtime || !runtimeHasMark(runtime)) return;
+      const worker: WorkingAgent = byAgent.get(id) ?? {
+        id,
+        name: agents.get(id)?.name ?? runtime,
+        runtime,
+        targets: [],
+      };
+      const name =
+        names.get(project.name) === 1
+          ? project.name
+          : `${project.name} · ${project.display}`;
+      worker.targets.push({ ...target, label: `${name} · ${target.label}` });
+      byAgent.set(id, worker);
+    };
+
+    if (props.onOpenTask) {
+      for (const task of host.tasks()) {
+        if (!task.projectId || task.archivedAt != null || !running(task))
+          continue;
+        add(
+          task.projectId,
+          executorOf(task),
+          taskExecutorRuntime(task, (id) => agents.get(id)),
+          {
+            kind: "task",
+            id: task.id,
+            label: `#${task.number} ${task.title}`,
+          },
+        );
+      }
+    }
+    for (const chat of props.chats) {
+      const project = projectsOf(chat)[0];
+      if (!project || chat.type === "free") continue;
+      for (const member of chat.participants) {
+        if (member.status !== "working") continue;
+        add(project, member.agentId, agents.get(member.agentId)?.runtime, {
+          kind: "chat",
+          id: chat.id,
+          label: chat.name,
+        });
+      }
+    }
+    return [...byAgent.values()];
+  });
+  const open = (target: WorkTarget | undefined) => {
+    if (!target) return;
+    if (target.kind === "task") props.onOpenTask?.(target.id);
+    else props.onConversation(target.id);
+  };
+  const selected = (target: WorkTarget) =>
+    target.id ===
+    (target.kind === "task" ? props.selectedTask : props.selected);
+  return (
+    <Each of={workers()} key={(worker) => worker.id}>
+      {(worker) => {
+        const targets = () => worker().targets;
+        const button = (onPress?: () => void) => (
+          <RailEntry
+            testID={`rail-worker-${worker().id}`}
+            label={[
+              worker().name,
+              ...targets().map((target) => target.label),
+            ].join(" · ")}
+            selected={targets().some(selected)}
+            onPress={onPress}
+          >
+            <RuntimeMark
+              runtime={worker().runtime}
+              testID={`rail-runtime-${worker().id}-${worker().runtime}`}
+            />
+          </RailEntry>
+        );
+        return (
+          <If
+            when={targets().length > 1}
+            else={button(() => open(targets()[0]))}
+          >
+            <MenuFrame
+              sideMenu
+              trigger={button()}
+              popupStyle={{
+                width: sizes.sidebar,
+                backgroundColor: c().canvas,
+                borderWidth: 1,
+                borderColor: c().strong,
+              }}
+            >
+              <Each of={targets()} key={(item) => item.kind + item.id}>
+                {(item) => (
+                  <ActionItem
+                    label={item().label}
+                    onSelect={() => open(item())}
+                  />
+                )}
+              </Each>
+            </MenuFrame>
+          </If>
+        );
+      }}
     </Each>
   );
 }

@@ -573,28 +573,32 @@ test("a clearing refused once its scope is shown is said in the dialog, which st
   ).toBe(true);
 });
 
-test("with the sidebar folded to its rail a project's chats are rows of their own, named as any chat is", async () => {
+test("the folded rail opens the working chat and expanding restores its project and menu", async () => {
   const app = await workspace({ conversation: "main-site" });
   await app.waitFor("text:Looking at it now.");
   await app.press(`${side}label:Collapse sidebar`);
-  const siteMain = `${side}label:site main`;
-  await app.waitUntil(() => app.accessibility(siteMain)?.selected === true);
-  // The chats of the projects, each a row of its own under its own name, as a free chat's row
-  // is; a project with no chat is no row (its chats are what list it).
-  expect(app.shows(`${side}label:site main`)).toBe(true);
-  expect(app.shows(`${side}label:Pricing page`)).toBe(true);
-  expect(app.shows(`${side}label:On B only`)).toBe(true);
-  // Free chats are kept out of the rail list and sit behind the single Free chats button.
-  expect(app.shows(`${side}label:Ada free`)).toBe(false);
-  expect(app.shows(`${side}label:Free chats`)).toBe(true);
-  // A project with no chat keeps a row of its own in the rail: its name, which makes a chat.
-  expect(app.shows(`${side}label:api`)).toBe(true);
-  expect(app.shows(`${side}label:bare`)).toBe(true);
-  // A chat's row's menu is the chat's own: the project's settings are not offered from it.
-  await app.rightClick(siteMain);
+  await app.waitFor("label:Expand sidebar");
+  for (const title of [
+    "site main",
+    "Pricing page",
+    "On B only",
+    "Ada free",
+    "api",
+    "bare",
+  ])
+    expect(app.shows(side + "label:" + title)).toBe(false);
+  expect(app.shows(side + "label:Free chats")).toBe(true);
+  await app.press(side + "label:Ben · site · Pricing page");
+  await app.waitFor("text:Working on it.");
+  expect(called(app, "call:conversations.create")).toBe(false);
+  await app.press("label:Expand sidebar");
+  const topic = side + "label:Pricing page";
+  await app.waitUntil(() => app.accessibility(topic)?.selected === true);
+  expect(app.shows(side + "label:bare")).toBe(true);
+  await app.rightClick(side + "label:Ada");
   await app.waitFor("label:Clear context…");
   expect(app.shows("label:Project settings…")).toBe(false);
-  expect(app.shows("label:New topic in site")).toBe(false);
+  expect(app.shows("role:menu >> label:New topic in site")).toBe(false);
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("label:Clear context…"));
 });

@@ -3,6 +3,7 @@ import { expect, open, test } from "nsh/test";
 import { control, sizes } from "../src/components/tokens";
 
 const fixture = "./fixtures/chat-card-widths.tsx";
+const wordmark = "id:desktop-sidebar >> text:Yuki";
 const taskCardLabel =
   "label:Task #414 Align draft and confirmed task cards with chat content width";
 const phoneTaskCardLabel = taskCardLabel;
@@ -185,10 +186,10 @@ test("macOS keeps system controls when switching to a local theme and back", asy
     expect(app.count("id:window-maximize")).toBe(0);
   }
   await app.press("id:settings-page >> label:Back");
-  await app.waitFor("id:sidebar-mark");
+  await app.waitFor(wordmark);
   expect(app.count("id:window-caption")).toBe(0);
-  expect(app.layout("id:sidebar-mark")!.clipped).toBe(false);
-  expect(app.layout("id:sidebar-mark")!.y).toBeGreaterThanOrEqual(control.lg);
+  expect(app.layout(wordmark)!.clipped).toBe(false);
+  expect(app.layout(wordmark)!.y).toBeGreaterThanOrEqual(control.lg);
   app.dispose();
 });
 
@@ -201,20 +202,20 @@ for (const mode of ["normal", "maximized", "fullScreen"] as const) {
       locale: "en-US",
       urlScheme: `eta://fixture?mode=${mode}`,
     });
-    await app.waitFor("id:sidebar-mark");
+    await app.waitFor(wordmark);
     expect(app.window("main").state()?.mode).toBe(mode);
     expect(app.count("id:window-caption")).toBe(0);
     for (const action of ["minimize", "maximize", "close"]) {
       expect(app.count(`id:window-${action}`)).toBe(0);
     }
-    const mark = app.layout("id:sidebar-mark")!;
+    const name = app.layout(wordmark)!;
     if (mode === "fullScreen") {
       expect(app.shows("id:sidebar-traffic-lights")).toBe(false);
-      expect(mark.y).toBeLessThan(control.lg);
+      expect(name.y).toBeLessThan(control.lg);
     } else {
       expect(app.shows("id:sidebar-traffic-lights")).toBe(true);
-      expect(mark.y).toBeGreaterThanOrEqual(control.lg);
-      expect(mark.clipped).toBe(false);
+      expect(name.y).toBeGreaterThanOrEqual(control.lg);
+      expect(name.clipped).toBe(false);
       if (mode === "normal") {
         await app.press("label:Collapse sidebar");
         await app.waitFor("label:Expand sidebar");
@@ -237,7 +238,7 @@ for (const platform of ["macos", "linux", "windows"] as const) {
       storage: themeStorage("local:local-harbor"),
       urlScheme: "eta://fixture?folders=1",
     });
-    await app.waitFor("id:sidebar-mark");
+    await app.waitFor(wordmark);
     for (const action of ["minimize", "maximize", "close"]) {
       expect(app.count(`id:window-${action}`)).toBe(
         platform === "macos" ? 0 : 1,
@@ -262,7 +263,7 @@ for (const platform of ["macos", "linux", "windows"] as const) {
     expect(app.shows("id:window-caption")).toBe(false);
     expect(app.shows("id:desktop-sidebar")).toBe(false);
     await app.setViewport(1280, 800);
-    await app.waitFor("id:sidebar-mark");
+    await app.waitFor(wordmark);
     expect(
       app.accessibility("id:desktop-sidebar >> label:Project notes")?.selected,
     ).toBe(true);
@@ -271,7 +272,7 @@ for (const platform of ["macos", "linux", "windows"] as const) {
   });
 }
 
-test("the caption does not repeat the sidebar's portrait and name", async () => {
+test("the caption does not repeat the sidebar's name", async () => {
   const app = await open(fixture, {
     platform: "linux",
     width: 1440,
@@ -279,20 +280,19 @@ test("the caption does not repeat the sidebar's portrait and name", async () => 
     locale: "en-US",
     urlScheme: "eta://fixture?width=standard&theme=light",
   });
-  await app.waitFor("id:sidebar-mark");
+  await app.waitFor(wordmark);
   const bar = app.layout("id:window-caption")!;
-  const mark = app.layout("id:sidebar-mark")!;
-  const name = app.layout("id:desktop-sidebar >> text:Yuki")!;
+  const name = app.layout(wordmark)!;
   expect(app.shows("id:window-caption >> text:Yuki")).toBe(false);
   expect(app.shows("id:window-caption >> label:Search")).toBe(false);
   expect(app.shows("id:window-caption >> label:Appearance")).toBe(false);
   expect(app.count("id:window-close")).toBe(1);
-  expect(name.x).toBeGreaterThan(mark.x);
-  expect(mark.y).toBeGreaterThanOrEqual(bar.y + bar.height - 1);
+  expect(app.shows("id:sidebar-mark")).toBe(false);
+  expect(name.y).toBeGreaterThanOrEqual(bar.y + bar.height - 1);
   // Folded, the sidebar drops its wordmark, so the caption names the window again.
   await app.press("label:Collapse sidebar");
   await app.waitFor("id:window-caption >> text:Yuki");
-  expect(app.shows("id:sidebar-mark")).toBe(false);
+  expect(app.shows(wordmark)).toBe(false);
   app.dispose();
 
   const webApp = await open(fixture, {
@@ -302,7 +302,7 @@ test("the caption does not repeat the sidebar's portrait and name", async () => 
     locale: "en-US",
     urlScheme: "eta://fixture?width=standard&theme=light",
   });
-  await webApp.waitFor("id:sidebar-mark");
+  await webApp.waitFor(wordmark);
   expect(webApp.count("id:window-caption")).toBe(0);
   webApp.dispose();
 });
