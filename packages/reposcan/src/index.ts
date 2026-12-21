@@ -77,6 +77,11 @@ export {
   layerPackageDir,
   layerPackages,
   manageLayer,
+  manageLayerDetailed,
+  managedLayerBin,
+  managedLayerBuildDir,
+  managedLayerDir,
   parseLayerPackages,
+  type LayerManageResult,
   type LayerPackages,
 } from "./layerfs";

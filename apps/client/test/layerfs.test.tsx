@@ -296,3 +296,49 @@ test("returns to the open project when settings covered its overview", async () 
   await app.press("id:task-chat >> label:Back");
   await app.waitFor("label:Ask the agent to install");
 });
+
+test("opens a temporary install chat directly on local, SSH, and needsFuse machines without project selection", async () => {
+  const app = await open(fixture, {
+    platform: "macos",
+    width: 1024,
+    height: 900,
+    locale: "zh-CN",
+    urlScheme: "yuki://fixture/ask-chat",
+  });
+  await app.waitFor("id:layerfs-local >> label:让智能体来安装");
+  await app.waitFor("id:layerfs-dev >> label:让智能体来安装");
+  await app.waitFor("id:layerfs-blocked >> label:让智能体来安装");
+  await app.waitFor(
+    "text:这台机器还需配置 FUSE 3。可直接打开临时会话让智能体在确认后处理，或手动复制命令",
+  );
+  await app.press("id:layerfs-local >> label:让智能体来安装");
+  await app.waitUntil(() =>
+    app.texts().join(" ").includes("opened-chat:chat-local"),
+  );
+  expect(app.texts().join(" ")).toContain("layerfs.installChat local");
+  expect(app.texts().join(" ")).not.toContain("layerfs.installTask");
+  await app.press("id:layerfs-dev >> label:让智能体来安装");
+  await app.waitUntil(() =>
+    app.texts().join(" ").includes("opened-chat:chat-dev"),
+  );
+  expect(app.texts().join(" ")).toContain("layerfs.installChat dev");
+  await app.press("id:layerfs-blocked >> label:让智能体来安装");
+  await app.waitUntil(() =>
+    app.texts().join(" ").includes("opened-chat:chat-blocked"),
+  );
+  expect(app.texts().join(" ")).toContain("layerfs.installChat blocked");
+});
+
+test("asks only for an agent on the machine when installChat reports no eligible agent", async () => {
+  const app = await open(fixture, {
+    platform: "ios",
+    width: 390,
+    height: 890,
+    locale: "zh-CN",
+    urlScheme: "yuki://fixture/ask-chat-need-agent",
+  });
+  await app.waitFor("id:layerfs-local >> label:让智能体来安装");
+  await app.press("id:layerfs-local >> label:让智能体来安装");
+  await app.waitFor("text:请选择这台机器上可用的智能体或运行方式");
+  expect(app.texts().join(" ")).not.toContain("opened-chat:");
+});

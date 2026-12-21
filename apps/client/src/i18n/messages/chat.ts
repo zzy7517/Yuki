@@ -566,6 +566,18 @@ export const chatMessages = {
     "Routine “{{name}}” sent a report",
     "定时任务「{{name}}」发来汇报",
   ],
+  systemLayerEnabled: [
+    "LayerFS verified and enabled on {{machine}}",
+    "已在 {{machine}} 自动验证挂载并启用 LayerFS",
+  ],
+  systemLayerVerifyFailed: [
+    "LayerFS mount check failed on {{machine}}",
+    "{{machine}} 的 LayerFS 挂载验证未通过",
+  ],
+  systemLayerVerifyFailedDetail: [
+    "LayerFS mount check failed on {{machine}}: {{detail}}",
+    "{{machine}} 的 LayerFS 挂载验证未通过：{{detail}}",
+  ],
   captainDispatchedTo: ["assigned to {{name}}", "指派给 {{name}}"],
   composerStopReply: ["Stop reply", "停止回复"],
   composerStopReplyShortcut: ["Stop reply (Esc)", "停止回复 (Esc)"],

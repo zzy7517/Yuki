@@ -35,6 +35,7 @@ import {
   parseChatAnswer,
 } from "@yuki/client-contracts";
 import releasePackages from "./layerfs-packages.json" with { type: "json" };
+import { createLayerInstallChat } from "./layerfs-chat";
 import { installTask } from "./tasks/layerfs";
 import { sendLayerPackage } from "./ssh/deploy";
 import {
@@ -43,6 +44,9 @@ import {
   layerPackageDir,
   layerPackages,
   manageLayer,
+  manageLayerDetailed,
+  managedLayerBuildDir,
+  managedLayerDir,
 } from "@yuki/reposcan";
 import { PlaceError } from "@yuki/places";
 import { basename, dirname, join } from "node:path";
@@ -708,7 +712,11 @@ export function registerProduct(deps: ProductDeps): Product {
       },
     },
   });
-  deliver = (reply, conversation) => channels.deliver(reply, conversation);
+  let onLayerReply: ((conversationId: string) => void) | undefined;
+  deliver = (reply, conversation) => {
+    channels.deliver(reply, conversation);
+    onLayerReply?.(conversation.id);
+  };
   working = (reply, conversation) => channels.working(reply, conversation);
   ended = (reply) => channels.done(reply);
   const views = new Views({
@@ -2854,10 +2862,10 @@ export function registerProduct(deps: ProductDeps): Product {
 
   // The client selects a machine, never a binary, a download origin or a path.
   const installing = new Set<string>();
-  const layer = async (
+  const layerDetailed = async (
     machineId: string,
     action: LayerAction | "guide",
-  ): Promise<LayerGuide> => {
+  ): Promise<LayerGuide & { detail?: string }> => {
     if (installing.has(machineId)) return { status: "installing" };
     if (action === "install") installing.add(machineId);
     try {
@@ -2913,15 +2921,13 @@ export function registerProduct(deps: ProductDeps): Product {
         return state;
       const packages = pin ? { [target]: pin } : {};
       if (!program)
-        return {
-          status: await manageLayer(
-            deps.worktreesDir,
-            action,
-            packages,
-            undefined,
-            layerPackageDir(deps.dataDir),
-          ),
-        };
+        return manageLayerDetailed(
+          deps.worktreesDir,
+          action,
+          packages,
+          undefined,
+          layerPackageDir(deps.dataDir),
+        );
       const connected = () => ssh.program(machineId) === program;
       if (!connected()) return { status: "offline" };
       if (pin?.url === "") {
@@ -2957,7 +2963,94 @@ export function registerProduct(deps: ProductDeps): Product {
       if (action === "install") installing.delete(machineId);
     }
   };
+  const layer = async (
+    machineId: string,
+    action: LayerAction | "guide",
+  ): Promise<LayerGuide> => {
+    const { detail: _detail, ...guide } = await layerDetailed(
+      machineId,
+      action,
+    );
+    return guide;
+  };
+  const layerMachineLabel = (machineId: string): string =>
+    machineId === primary.id
+      ? primary.name
+      : (ssh.byMachine(machineId)?.label ?? machineId);
+  const layerChat = createLayerInstallChat({
+    primaryId: primary.id,
+    agents,
+    projects,
+    settings,
+    engine,
+    defaultAgent,
+    globalLeaderAgent: () => globalLeader()?.agentId ?? null,
+    machineLabel: layerMachineLabel,
+    inspectTarget: async (machineId) => {
+      const local = machineId === primary.id;
+      if (!local && !ssh.byMachine(machineId))
+        throw new Refusal("unknown_machine", "Unknown machine");
+      if (local) {
+        if (
+          store.value(
+            "SELECT status FROM machine WHERE id=? AND kind='primary'",
+            machineId,
+          ) !== "online"
+        )
+          throw new Refusal("machine_offline", "The primary is offline.", {
+            machineId,
+          });
+      } else if (!ssh.online(machineId)) {
+        throw new Refusal("machine_offline", "The machine is offline.", {
+          machineId,
+        });
+      }
+      const guide = await layer(machineId, "guide");
+      const program = local ? undefined : ssh.program(machineId);
+      const remoteHome = local
+        ? undefined
+        : store.value<string | null>(
+            "SELECT home FROM machine WHERE id = ?",
+            machineId,
+          );
+      const remoteBase = remoteHome
+        ? `${remoteHome.replace(/\/+$/, "")}/.yuki-remote/worktrees/.layerfs`
+        : "~/.yuki-remote/worktrees/.layerfs";
+      return {
+        machineId,
+        machineName: layerMachineLabel(machineId),
+        platform: program ? program.hello.platform : process.platform,
+        arch: program ? program.hello.arch : process.arch,
+        installDir:
+          guide.installDir ??
+          (local
+            ? managedLayerDir(deps.worktreesDir)
+            : `${remoteBase}/tools/local`),
+        buildDir:
+          guide.buildDir ??
+          (local
+            ? managedLayerBuildDir(deps.worktreesDir)
+            : `${remoteBase}/build`),
+        guide,
+      };
+    },
+    createFreeChat,
+    publishConversation: (conversationId) => {
+      engine.publishConversation(conversationId);
+      wire.pushNow(`conversations.${conversationId}`);
+    },
+    checkStatus: async (machineId) => (await layer(machineId, "status")).status,
+    verifyAndEnable: (machineId) => layerDetailed(machineId, "install"),
+    notifyChanged: (conversationId) => moved([conversationId]),
+    warn: deps.warn,
+  });
+  onLayerReply = (conversationId) => {
+    void layerChat.onReply(conversationId);
+  };
   offs.push(
+    op(wire, "layerfs", "installChat", (args) => layerChat.open(args), {
+      unordered: true,
+    }),
     op(
       wire,
       "layerfs",

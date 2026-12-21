@@ -59,6 +59,20 @@ export function packageFolder(root: string, id: string): string {
   return join(root, ".layerfs", "tools", id);
 }
 
+/** Private directory where Yuki-assisted source installs place LayerFS without touching PATH. */
+export function managedLayerDir(root: string): string {
+  return join(root, ".layerfs", "tools", "local");
+}
+
+export function managedLayerBin(root: string): string {
+  return join(managedLayerDir(root), "bin", "layerfs");
+}
+
+/** Scratch build directory under Yuki's own LayerFS state, outside all project checkouts. */
+export function managedLayerBuildDir(root: string): string {
+  return join(root, ".layerfs", "build");
+}
+
 export async function layerRequirements(
   root: string,
 ): Promise<"unsupported" | "needsFuse" | undefined> {
@@ -109,8 +123,10 @@ export async function installedLayer(
   }
   if (settings?.packageId) {
     const bin = join(packageFolder(root, settings.packageId), "bin", "layerfs");
-    return (await completeLayerBinary(bin, existing)) ? bin : undefined;
+    if (await completeLayerBinary(bin, existing)) return bin;
   }
+  const managed = managedLayerBin(root);
+  if (await completeLayerBinary(managed, existing)) return managed;
   const cli = await find("layerfs");
   return cli && (await completeLayerBinary(cli, existing)) ? cli : undefined;
 }

@@ -15,7 +15,14 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { layerBinary } from "../src/layerfs/cli";
-import { layerGuide, layerPackages, manageLayer } from "../src/layerfs";
+import {
+  layerGuide,
+  layerPackages,
+  manageLayer,
+  manageLayerDetailed,
+  managedLayerBuildDir,
+  managedLayerDir,
+} from "../src/layerfs";
 
 let root: string;
 beforeEach(() => {
@@ -211,4 +218,64 @@ it.skipIf(process.platform !== "linux")(
     );
     expect(await layerBinary(root, true)).toBe(join(bin, "layerfs"));
   },
+);
+
+it.skipIf(process.platform === "win32")(
+  "discovers LayerFS from Yuki's managed local directory without PATH and reports guide directories",
+  async () => {
+    layerArchive(root);
+    vi.stubEnv("YUKI_LAYERFS_BIN", undefined);
+    vi.stubEnv("PATH", "");
+    const guideBefore = await layerGuide(root, {});
+    expect(guideBefore.installDir).toBe(managedLayerDir(root));
+    expect(guideBefore.buildDir).toBe(managedLayerBuildDir(root));
+    expect(guideBefore.checks?.installed).toBe(false);
+
+    const staging = join(root, "staging");
+    const target = managedLayerDir(root);
+    mkdirSync(join(target, "bin"), { recursive: true });
+    copyFileSync(join(staging, "bin/layerfs"), join(target, "bin/layerfs"));
+    copyFileSync(
+      join(staging, "bin/layerfs-daemon"),
+      join(target, "bin/layerfs-daemon"),
+    );
+    chmodSync(join(target, "bin/layerfs"), 0o700);
+    chmodSync(join(target, "bin/layerfs-daemon"), 0o700);
+    if (process.platform === "linux") {
+      const arch = process.arch === "x64" ? "x86_64" : "aarch64";
+      const srcBundle = join(staging, "bundle", "linux-" + arch);
+      const dstBundle = join(target, "bundle", "linux-" + arch);
+      mkdirSync(dstBundle, { recursive: true });
+      for (const name of [
+        "layerfs",
+        "layerfs-daemon",
+        "layerfs-sandbox-helper",
+        "bundle.json",
+        "sandbox-image.tar",
+      ]) {
+        copyFileSync(join(srcBundle, name), join(dstBundle, name));
+        if (!name.includes(".")) chmodSync(join(dstBundle, name), 0o700);
+      }
+    }
+
+    const expectedStatus =
+      process.platform === "linux" ? "automatic" : "available";
+    expect(await manageLayer(root, "status", {}, async () => undefined)).toBe(
+      expectedStatus,
+    );
+    expect(await layerBinary(root, true)).toBe(join(target, "bin/layerfs"));
+  },
+);
+
+it.skipIf(process.platform === "win32")(
+  "surfaces mount verification failure details via manageLayerDetailed",
+  async () => {
+    await manageLayer(root, "disable");
+    mkdirSync(join(root, ".layerfs/runtime"), { recursive: true });
+    writeFileSync(join(root, ".layerfs/runtime/fail-mount"), "");
+    const outcome = await manageLayerDetailed(root, "install");
+    expect(outcome.status).toBe("verifyFailed");
+    expect(outcome.detail).toBeTruthy();
+  },
+  20000,
 );

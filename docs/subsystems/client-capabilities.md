@@ -22,7 +22,7 @@
 
 [LayerFS 设置](../../apps/client/src/pages/settings/layerfs-panel.tsx)在主机声明 `layerfs.status` 时显示。安装和停用分别检查 `layerfs.install`、`layerfs.disable`。检测和包管理只传机器 ID，状态和安装包由主机决定。有 `layerfs.guide` 时，组件读取执行机检查结果并[按缺项给出操作](../../apps/client/src/pages/settings/layerfs-guide.tsx)。命令由客户端根据已知包管理器选择固定文本，只能复制。旧主机沿用 `layerfs.status`。项目概述和机器详情复用同一个面板，直接显示主操作。打开时只检测，点击后按机器发起安装或停用并重新读取状态，切换机器时丢弃迟到的结果。命令和检查项按需展开。[设置测试](../../apps/client/test/layerfs.test.tsx)覆盖中英文、手机、重新检查和指定机器的操作。
 
-只有本机在线、状态为 `noPackage` 且主机同时提供 `layerfs.installTask` 和 `tasks.create` 时，才显示「让智能体来安装」。旧主机和 SSH 机器保留离线包说明。[面板](../../apps/client/src/pages/settings/layerfs-panel.tsx)提交机器 ID、双语文案中当前语言的任务标题和说明，项目概述同时提交项目 ID。主机可要求选择项目或本机 Worker，或通知重新检查状态。收到[安装任务](tasks.md#layerfs-安装任务)的 ID 后，[工作区](../../apps/client/src/app/workspace.tsx)关闭设置并打开任务聊天，返回时保留原页面和聊天草稿。项目概述打开任务时显示任务页签。整个过程不调用首页聊天操作。
+主机提供 `layerfs.installChat` 且面板传入 `onConversation` 时，在线的本机与 SSH 机器在 `noPackage` 或 `needsFuse` 状态下都显示「让智能体来安装」。点击后调用 [layerfs-chat.ts](../../apps/host/src/layerfs-chat.ts) 直接创建或复用该机器的临时安装会话，无需选择项目，只在机器上尚无可用智能体时就地弹出运行方式选择；收到会话 ID 后关闭设置并打开该聊天。仅提供 `layerfs.installTask` 和 `tasks.create` 的旧主机仍沿用原有的本机安装任务路径。
 
 请求期间禁用重复点击。切机、切项目、离开面板或重新检查后，旧回执不再跳转。任务列表推送即使先于创建回执到达也不作废请求。验证见[面板和工作区测试](../../apps/client/test/layerfs.test.tsx)。
 

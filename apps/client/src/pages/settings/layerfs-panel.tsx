@@ -1,13 +1,15 @@
 import type {
   LayerAction,
+  LayerChatResult,
   LayerGuide,
   LayerStatus,
   LayerTaskResult,
 } from "@yuki/client-contracts";
 import { cleanup, computed, effect, signal, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
+import { StatusDot } from "../../components/status-dot";
 import { control, space, weight } from "../../components/tokens";
-import { uiText } from "../../i18n";
+import { formatLocale, uiText } from "../../i18n";
 import { showToast } from "../../components/toast";
 import { RuntimeButton } from "./agents/runtime";
 import { useHost } from "../../services/host";
@@ -41,6 +43,7 @@ export function LayerPanel(props: {
   projectId?: string;
   phone?: boolean;
   onTask?: (id: string) => void;
+  onConversation?: (id: string) => void;
 }) {
   const host = useHost();
   const c = colors();
@@ -55,6 +58,7 @@ export function LayerPanel(props: {
   const askFailure = signal("");
   const choices = signal<{ id: string; name: string }[]>([]);
   const workerFor = signal("");
+  const needAgent = signal(false);
   let askSeq = 0;
   function resetAsk() {
     askSeq++;
@@ -62,6 +66,7 @@ export function LayerPanel(props: {
     askFailure.set("");
     choices.set([]);
     workerFor.set("");
+    needAgent.set(false);
   }
   // Starting a task pushes a board update before the call returns. Only changes
   // to this panel's target or capabilities should invalidate its pending call.
@@ -158,15 +163,68 @@ export function LayerPanel(props: {
       void request(action, props.machineId);
     }
   };
-  const canAsk = () =>
+  const canAskChat = () =>
+    (status() === "noPackage" || status() === "needsFuse") &&
+    props.online &&
+    !!props.onConversation &&
+    host.can("layerfs.installChat");
+  const canAskTask = () =>
+    !canAskChat() &&
     status() === "noPackage" &&
     props.online &&
     !!props.onTask &&
     host.primaryId() === props.machineId &&
     host.can("layerfs.installTask") &&
     host.can("tasks.create");
+  const canAsk = () => canAskChat() || canAskTask();
+  async function askChat(agentId?: string) {
+    if (asking() || working() || !canAskChat()) return;
+    const seq = ++askSeq;
+    asking.set(true);
+    askFailure.set("");
+    try {
+      const result: LayerChatResult = await host.call(
+        "layerfs",
+        "installChat",
+        {
+          machineId: props.machineId,
+          ...(agentId ? { agentId } : {}),
+          title: uiText("layerChatTitle", { machine: machine() }),
+          locale: formatLocale() === "zh-CN" ? "zh" : "en",
+        },
+      );
+      if (seq !== askSeq || !canAskChat()) return;
+      switch (result.kind) {
+        case "agent":
+          needAgent.set(true);
+          break;
+        case "changed":
+          needAgent.set(false);
+          run("status");
+          break;
+        case "chat":
+          needAgent.set(false);
+          if (result.created)
+            showToast({ title: uiText("layerChatCreated"), tone: "green" });
+          props.onConversation?.(result.conversationId);
+          break;
+      }
+    } catch (problem) {
+      if (seq !== askSeq) return;
+      const code = refusalCode(problem);
+      askFailure.set(
+        code ? problemText(problem, host.names) : uiText("layerAskChatFailed"),
+      );
+    } finally {
+      if (seq === askSeq) asking.set(false);
+    }
+  }
   async function ask(projectId = props.projectId, agentId?: string) {
-    if (asking() || working() || !canAsk()) return;
+    if (canAskChat()) {
+      await askChat(agentId);
+      return;
+    }
+    if (asking() || working() || !canAskTask()) return;
     const seq = ++askSeq;
     asking.set(true);
     askFailure.set("");
@@ -182,7 +240,7 @@ export function LayerPanel(props: {
           description: uiText("layerInstallPrompt", { machine: machine() }),
         },
       );
-      if (seq !== askSeq || !canAsk()) return;
+      if (seq !== askSeq || !canAskTask()) return;
       switch (result.kind) {
         case "project":
           workerFor.set("");
@@ -228,10 +286,23 @@ export function LayerPanel(props: {
     const value = status();
     const issue = failure();
     if (issue && (enable() || active())) return uiText(descriptions[issue]);
-    if (value === "noPackage" && canAsk()) return uiText("layerNoPackageAgent");
+    if (value === "noPackage" && canAskChat())
+      return uiText("layerNoPackageChat");
+    if (value === "needsFuse" && canAskChat())
+      return uiText("layerNeedsFuseChat");
+    if (value === "noPackage" && canAskTask())
+      return uiText("layerNoPackageAgent");
     return value
       ? (nextStep(value, checks()) ?? uiText(descriptions[value]))
       : uiText("layerChecking");
+  };
+  const dotColor = () => {
+    if (working()) return c().blue;
+    if (retry() || status() === "failed") return c().red;
+    if (active()) return c().green;
+    if (status() === "needsFuse" || status() === "noPackage")
+      return c().warning;
+    return c().muted;
   };
   const summary = () => {
     if (
@@ -265,9 +336,16 @@ export function LayerPanel(props: {
         <If when={!props.projectId}>
           <Label weight={weight.strong}>{uiText("layerTitle")}</Label>
         </If>
-        <Label variant="small" weight={weight.strong}>
-          {summary()}
-        </Label>
+        <View style={{ ...row, gap: space[8], alignItems: "center" }}>
+          <StatusDot color={dotColor()} />
+          <Label
+            variant="small"
+            weight={weight.strong}
+            style={{ flexShrink: 1 }}
+          >
+            {summary()}
+          </Label>
+        </View>
         <If when={status() !== "enabled" || working() || !!failure()}>
           <Label
             variant="small"
@@ -279,7 +357,19 @@ export function LayerPanel(props: {
         <Label variant="small" tone="muted">
           {uiText("layerMachineScope")}
         </Label>
-        <If when={canAsk() && choices().length > 0}>
+        <If when={canAskChat() && needAgent()}>
+          <Label variant="small">{uiText("layerNeedAgent")}</Label>
+          <If when={host.can("agents.resolveRuntime")}>
+            <RuntimeButton
+              purpose="chat"
+              phone={props.phone}
+              machineId={props.machineId}
+              disabled={asking()}
+              onSelect={(id) => void askChat(id)}
+            />
+          </If>
+        </If>
+        <If when={canAskTask() && choices().length > 0}>
           <Label variant="small">{uiText("layerPickProject")}</Label>
           <Each of={choices()} key={(p) => p.id}>
             {(p) => (
@@ -291,7 +381,7 @@ export function LayerPanel(props: {
             )}
           </Each>
         </If>
-        <If when={canAsk() && !!workerFor()}>
+        <If when={canAskTask() && !!workerFor()}>
           <Label variant="small">{uiText("layerNeedWorker")}</Label>
           <If when={host.can("agents.resolveRuntime")}>
             <RuntimeButton
@@ -363,7 +453,9 @@ export function LayerPanel(props: {
                       ? "layerShowCommand"
                       : "showDetails",
                 )}
-                tone={hasCommand() && !expanded() ? "primary" : "ghost"}
+                tone={
+                  hasCommand() && !expanded() && !canAsk() ? "primary" : "ghost"
+                }
                 size={control.md}
                 onPress={() => expanded.set(!expanded())}
               />

@@ -173,7 +173,14 @@ export const OPERATION_ACTIONS = {
     "files",
     "scanNested",
   ],
-  layerfs: ["status", "guide", "install", "disable", "installTask"],
+  layerfs: [
+    "status",
+    "guide",
+    "install",
+    "disable",
+    "installTask",
+    "installChat",
+  ],
   rustAcceleration: [
     "status",
     "setEnabled",
@@ -312,6 +319,7 @@ export interface OperationResults extends UnknownResults {
   layerfs: Record<LayerAction, LayerStatus> & {
     guide: LayerGuide;
     installTask: LayerTaskResult;
+    installChat: LayerChatResult;
   };
   rustAcceleration: RustAccelerationResults;
   sessions: {
@@ -403,6 +411,12 @@ export interface OperationArgs extends UnknownArgs {
       agentId?: string;
       title: string;
       description: string;
+    };
+    installChat: {
+      machineId: string;
+      agentId?: string;
+      title?: string;
+      locale?: "en" | "zh";
     };
   };
   rustAcceleration: RustAccelerationArgs;
@@ -998,6 +1012,12 @@ export type LayerTaskResult =
   | { kind: "worker"; projectId: string }
   | { kind: "changed" };
 
+/** An existing or newly started installation chat, a missing agent choice, or a status change. */
+export type LayerChatResult =
+  | { kind: "chat"; conversationId: string; created: boolean }
+  | { kind: "agent" }
+  | { kind: "changed" };
+
 /** Per execution machine. Only future workspace allocation follows this setting. */
 export type LayerAction = "status" | "install" | "disable";
 export type LayerStatus =
@@ -1029,4 +1049,6 @@ export interface LayerChecks {
 export interface LayerGuide {
   status: LayerStatus;
   checks?: LayerChecks & { installed: boolean };
+  installDir?: string;
+  buildDir?: string;
 }

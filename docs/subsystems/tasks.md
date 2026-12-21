@@ -47,13 +47,11 @@
 
 插话仍按执行过程分段，跳转到承载它的任务回复。插话收件人仍关联原请求，停止仍针对实际回复。分页和已读位置使用原序号。验证见[任务聊天布局](../../apps/client/test/task-chat-ordering.test.tsx)和[插话归属](../../apps/client/test/insert-message.test.ts)。
 
-## LayerFS 安装任务
+## LayerFS 安装会话与兼容安装任务
 
-[安装操作](../../apps/host/src/tasks/layerfs.ts)只接受在线的本机。项目概述指定项目，机器设置使用唯一符合条件的项目，有多个时返回选项。只允许主目录在本机且可访问的未归档普通项目。依次检查项目默认执行者和默认智能体，要求在本机运行并支持主机工具。没有合适配置时交给用户选择，显式指定失败时不会换人。新建前复查缺包状态、机器、项目和执行者。
+主机优先通过 `layerfs.installChat`（[layerfs-chat.ts](../../apps/host/src/layerfs-chat.ts)）为在线本机或 SSH 机器打开一条独立的临时安装会话，不依赖业务项目也不创建任务。会话固定提示智能体使用 `worktrees/.layerfs/build` 和 `worktrees/.layerfs/tools/local`（[cli.ts](../../packages/reposcan/src/layerfs/cli.ts) 自动探测该托管目录，无需修改 `PATH`），并在智能体每轮回复结束后自动检测、试挂载并启用 LayerFS，成功或失败均以系统提示写入该会话。验证运行 `pnpm exec vitest run apps/host/test/layerfs-chat.test.ts`。
 
-[任务表](../../apps/host/src/migrations/0046-layerfs-task.sql)在创建时保存安装目标，普通 `tasks.create` 无法写入此标记。最后一次查重和 [TaskBoard.make](../../apps/host/src/tasks/board.ts) 之间没有异步等待。同机已有未归档且未完成、未取消的安装任务时返回其 ID，包括等待回答和待验收的任务。标题变更、跨入口并发或丢失回执不影响识别。执行者或项目失效时提示检查已有任务。
-
-新任务从 `todo` 按标准队列启动，没有来源聊天。[执行器](../../apps/host/src/tasks/runner.ts)和[文件面板](../../apps/host/src/tasks/task-workspace.ts)对这种 `local` 任务使用主机数据目录下的 `layerfs-tasks/<任务 ID>`，项目目录只用于归属。启动不分配 Git 工作树或 LayerFS 挂载。安装和验证分开，见[安装指南](../layerfs-install.md)。隔离验证运行 `pnpm exec vitest run apps/host/test/layerfs-task.test.ts`。
+旧客户端调用的 `layerfs.installTask`（[tasks/layerfs.ts](../../apps/host/src/tasks/layerfs.ts)）保持兼容：只接受在线本机，绑定本地项目并在主机数据目录 `layerfs-tasks/<任务 ID>` 运行。隔离验证运行 `pnpm exec vitest run apps/host/test/layerfs-task.test.ts`。
 
 ## LayerFS 工作空间
 

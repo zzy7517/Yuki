@@ -18,21 +18,34 @@ export type SystemNotice =
   | { kind: "contextCleared" }
   | { kind: "createdByCaptain" }
   | { kind: "routineReport"; name: string; title: string | null }
+  | { kind: "layerEnabled"; machine: string }
+  | { kind: "layerVerifyFailed"; machine: string; detail: string | null }
   | { kind: "text"; text: string };
 
 export function systemNoticeOf(
   message: Pick<MessageView, "data" | "text">,
 ): SystemNotice {
-  const { event, from, to, reason, budget, routineName, title } =
-    message.data as {
-      event?: unknown;
-      from?: unknown;
-      to?: unknown;
-      reason?: unknown;
-      budget?: unknown;
-      routineName?: unknown;
-      title?: unknown;
-    };
+  const {
+    event,
+    from,
+    to,
+    reason,
+    budget,
+    routineName,
+    title,
+    machine,
+    detail,
+  } = message.data as {
+    event?: unknown;
+    from?: unknown;
+    to?: unknown;
+    reason?: unknown;
+    budget?: unknown;
+    routineName?: unknown;
+    title?: unknown;
+    machine?: unknown;
+    detail?: unknown;
+  };
   if (event === "steward") {
     if (typeof to === "string" && typeof from === "string")
       return { kind: "stewardChanged", to, from };
@@ -51,6 +64,14 @@ export function systemNoticeOf(
       kind: "routineReport",
       name: routineName,
       title: typeof title === "string" && title !== "" ? title : null,
+    };
+  if (event === "layerfs_enabled" && typeof machine === "string")
+    return { kind: "layerEnabled", machine };
+  if (event === "layerfs_verify_failed" && typeof machine === "string")
+    return {
+      kind: "layerVerifyFailed",
+      machine,
+      detail: typeof detail === "string" && detail !== "" ? detail : null,
     };
   return { kind: "text", text: message.text };
 }
