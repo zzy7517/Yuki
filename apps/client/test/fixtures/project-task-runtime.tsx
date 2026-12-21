@@ -67,7 +67,8 @@ const conversation: ConversationSummary = {
   id: "main-site",
   projectId: "site",
   kind: "group",
-  name: "Setsuna",
+  // An unnamed direct chat is called after its agent, as the host's fallback names it.
+  name: "Ada",
   archived: false,
   stewardId: "ada",
   type: "project",

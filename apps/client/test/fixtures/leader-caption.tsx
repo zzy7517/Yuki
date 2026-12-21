@@ -112,7 +112,12 @@ const chat = (
   id: "main-" + projectId,
   projectId,
   kind: "group",
-  name: projects.find((one) => one.id === projectId)?.name ?? projectId,
+  // An unnamed chat is called after the agent a direct chat is with (`store.ts`'s fallback),
+  // any other chat after its project.
+  name:
+    (leaderId && agents.find((one) => one.id === leaderId)?.name) ||
+    projects.find((one) => one.id === projectId)?.name ||
+    projectId,
   archived: false,
   stewardId: leaderId ?? null,
   type: "project",

@@ -38,7 +38,6 @@ import {
   hasProjectChats,
   singleLeader,
   projectContacts,
-  projectChatTitle,
   projectHistory,
 } from "../services/project-chats";
 import { chatUnreadTotal } from "../services/unread";
@@ -253,16 +252,11 @@ export function ChatList(
       info?.runs?.newest ?? 0,
     );
   };
-  /** A chat as the phone's one run of rows names it: a direct project chat by its agent. */
-  const titled = (chat: ConversationSummary) =>
-    chat.directAgentId ? { ...chat, name: projectChatTitle(host, chat) } : chat;
   /** What the search leaves of them: a few rows by name, not the list's places. */
   const matches = () => {
     const wanted = query().trim().toLowerCase();
     return arrangeGroups(
-      live()
-        .map(titled)
-        .filter((group) => group.name.toLowerCase().includes(wanted)),
+      live().filter((group) => group.name.toLowerCase().includes(wanted)),
       groupsSortMode(),
       groupsOrder(),
       recentAt,
@@ -360,12 +354,7 @@ export function ChatList(
     );
   /** The phone retains its working section. */
   const placed = computed(() =>
-    sectionGroups(
-      live().map(titled),
-      groupsSortMode(),
-      groupsOrder(),
-      attention(),
-    ),
+    sectionGroups(live(), groupsSortMode(), groupsOrder(), attention()),
   );
   const working = () => placed().working;
   const shownWorking = computed(() =>
@@ -621,13 +610,7 @@ export function ChatList(
           )}
         </Each>
         <Each of={other()} key={(chat) => chat.id}>
-          {(chat) =>
-            rowOf(
-              () => (historical(chat()) ? chat() : titled(chat())),
-              false,
-              true,
-            )
-          }
+          {(chat) => rowOf(chat, false, true)}
         </Each>
       </>
     );
@@ -756,7 +739,7 @@ export function ChatList(
           )}
         </If>
         <Each of={chats()} key={(chat) => chat.id}>
-          {(chat) => rowOf(() => titled(chat()), false)}
+          {(chat) => rowOf(chat, false)}
         </Each>
       </>
     );
@@ -788,7 +771,7 @@ export function ChatList(
           <Each of={archived()} key={(group) => group.id}>
             {(group) => (
               <GroupRow
-                group={titled(group())}
+                group={group()}
                 history={historical(group())}
                 layout={props.layout}
                 branch

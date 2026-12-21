@@ -440,12 +440,18 @@ export class Conversations {
       throw new Refusal("steward_not_member", "the steward has to be a member");
     const stewardId = known.length === 1 ? (known[0] ?? null) : named;
     const given = input.name?.trim();
-    // A conversation nobody named takes the project's name: a second one in the same project is a
-    // second row with the same name.
+    // A conversation nobody named is called after the agent a direct chat is with — the same
+    // rule that names a free chat after its agent, whose project is that agent's home — and
+    // any other chat after its project: a second one in the same project is a second row with
+    // the same name. Something said in it names it properly (`naming.ts`).
+    const unnamed =
+      input.directAgentId !== undefined && input.directAgentId !== null
+        ? deps.agentOf(input.directAgentId)?.name
+        : undefined;
     const name =
       given === undefined || given === ""
-        ? project.name !== ""
-          ? project.name
+        ? (unnamed ?? project.name) !== ""
+          ? (unnamed ?? project.name)
           : known.map((id) => deps.agentOf(id)?.name ?? "").join(", ")
         : given;
     const now = this.#now();

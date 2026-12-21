@@ -241,12 +241,24 @@ describe("a project, its runtime configuration and the global Leader", () => {
       projectId: project.id,
       path: world.dataDir,
     });
+    // Before anything is said in it, the chat is called after its agent — the same rule that
+    // names a free chat after its agent — and not after the project it sits in.
+    const opened = await world.call<ConversationResults["openProjectChat"]>(
+      "conversations",
+      "openProjectChat",
+      { projectId: project.id, agentId: ada.id },
+    );
+    expect(opened.conversation).toMatchObject({
+      name: "Ada",
+      nameSource: "agent",
+    });
     const { chatId, sent } = await toAgent(
       world,
       project.id,
       ada.id,
       "first word",
     );
+    expect(chatId).toBe(opened.conversation.id);
     await world.settled(chatId, sent.replies[0]!.id, "done");
     expect(sent.replies[0]?.agentId).toBe(ada.id);
     expect(summaryOf(world, chatId)).toMatchObject({
