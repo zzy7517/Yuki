@@ -26,7 +26,6 @@ import {
   isPictureType,
   runBlocks,
   runFromOf,
-  savedSteps,
 } from "@eta/client-contracts";
 import { pasteBlocksOf } from "@eta/client-contracts/composer-draft";
 import { mentionLabel } from "@eta/client-contracts/composer-target";
@@ -82,7 +81,7 @@ import { Proposal, Question } from "./approvals";
 import { CaptainReview, reviewItemsOf } from "./captain-review";
 import { cardOpen, setCardOpen } from "./card-folds";
 import { DeliveryLine } from "./composer-delivery";
-import { replyAnswer } from "./conversation-policy";
+import { replyContent } from "./conversation-policy";
 import { activeReply } from "./member-status";
 import { messageTime } from "./message-time";
 import { runFlowPieces } from "./process-segments";
@@ -860,10 +859,7 @@ export function Message(props: {
   const c = colors();
   /** The reply's whole run is open in the run panel. */
   const process = signal(false);
-  /**
-   * Which thinking process the reader opened or closed. One they have not touched follows the
-   * default: the latest is open, and a process an insert left behind starts closed.
-   */
+  /** Open only the process segments the reader chose to inspect. */
   const processOpen = signal<Record<string, boolean>>({});
   /** Downward-only minimum height reservation while the answer streams so height never jumps up. */
   const minAnswerHeight = signal(0);
@@ -941,9 +937,9 @@ export function Message(props: {
     props.members.find((member) => member.agentId === item().agentId)
       ?.sessionId;
   follow(target);
-  const steps = () => {
+  const liveBlocks = () => {
     const id = target();
-    if (!id) return savedSteps(detail.reply());
+    if (!id) return [];
     const from = runFromOf(item().data);
     // The row says it is working before the runtime has taken the briefing, and says where the
     // run starts in the session only then. Until it does, the newest rows in the session are the
@@ -956,27 +952,16 @@ export function Message(props: {
     if (!runInView(rows, from)) return [];
     return runBlocks(rows, host.section<ViewCore>(id, "core")?.streaming, from);
   };
-  /** While streaming, the trailing assistant text block renders directly in the answer area. */
-  const streamingBlock = () => {
-    if (!active()) return undefined;
-    const last = steps().at(-1);
-    return last?.type === "text" && last.text ? last : undefined;
-  };
-  const processSteps = () =>
-    streamingBlock() ? steps().slice(0, -1) : steps();
+  const content = computed(() => replyContent(detail.reply(), liveBlocks()));
+  const answer = () => content().answer;
   /** Inserts that cut this reply, in the order the steers arrived. */
   const inserts = () => props.inserts ?? [];
   /** Mid-run progress reports posted by this reply's executor, in the order they were posted. */
   const progressNotes = () => props.progress ?? [];
   /** An insert or progress note ends the process underway. Its words sit between the two in seq order. */
-  const pieces = () =>
-    runFlowPieces(
-      processSteps(),
-      inserts(),
-      progressNotes(),
-      active(),
-      !!item().data.taskRunId && host.agent(item().agentId)?.runtime === "pi",
-    );
+  const pieces = computed(() =>
+    runFlowPieces(content().steps, inserts(), progressNotes(), active()),
+  );
   const lastSegmentId = () => {
     const list = pieces();
     for (let index = list.length - 1; index >= 0; index--) {
@@ -987,7 +972,7 @@ export function Message(props: {
   };
   /** Steps across every thinking process; an insert is the boundary, not a step. */
   const stepCount = () =>
-    processSteps().filter((step) => step.type !== "steer").length;
+    content().steps.filter((step) => step.type !== "steer").length;
   const hasFlow = () =>
     active() ||
     stepCount() > 0 ||
@@ -1025,8 +1010,6 @@ export function Message(props: {
         : item().status === "waiting_for_input"
           ? uiText("waitingForInput")
           : uiText("working");
-  /** The answer text: streams live as it arrives, or shows the final saved reply text. */
-  const answer = () => replyAnswer(item(), streamingBlock()?.text);
   const attached = () => attachmentsOf(item());
   /** The members as a message's text names them (`@label`), for its mentions. */
   const mentionRefs = () => {
@@ -1058,7 +1041,7 @@ export function Message(props: {
     messageTime(props.taskStartedAt ?? item().createdAt, props.phone);
   // While it works, everything is in the window and nothing outside it.
   const widgets = () =>
-    (active() ? [] : steps()).flatMap((step) => {
+    (active() ? [] : content().steps).flatMap((step) => {
       const widget = widgetFrom(step);
       return widget ? [widget] : [];
     });
@@ -1714,10 +1697,7 @@ export function Message(props: {
             </If>
           }
         >
-          {/* An insert or progress report starts a new thinking process, and its words sit
-           * between the two. The latest stays open and keeps Stop; its 176px body is reserved
-           * from the start (unless the reader closes it) so the first step does not jump the
-           * streaming answer. A process left behind starts closed. */}
+          {/* Public notes and inserts separate collapsed processes. Only the last keeps Stop. */}
           <ProcessFlow
             pieces={pieces()}
             phone={props.phone}
@@ -1770,10 +1750,7 @@ export function Message(props: {
             segment={(segment) => (
               <ReasoningPanel
                 steps={() => segment().steps}
-                open={() =>
-                  processOpen()[segment().id] ??
-                  lastSegmentId() === segment().id
-                }
+                open={() => processOpen()[segment().id] ?? false}
                 onOpenChange={(next) =>
                   processOpen.set({
                     ...processOpen(),

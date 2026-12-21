@@ -7,12 +7,7 @@ import type {
   ViewCore,
 } from "@eta/client-contracts";
 import type { JSX, ViewRef } from "nsh";
-import {
-  logBlocks,
-  runFromOf,
-  savedSteps,
-  savedTools,
-} from "@eta/client-contracts";
+import { logBlocks, runFromOf, savedTools } from "@eta/client-contracts";
 import { cleanup, computed, effect, signal, View } from "nsh";
 import {
   Button,
@@ -39,6 +34,7 @@ import {
 import { formatLocale, uiText } from "../../../i18n";
 import { clock, followSession, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
+import { replyContent } from "../conversation-policy";
 import { activeReply } from "../member-status";
 import {
   resolveTaskMessageRole,
@@ -81,14 +77,15 @@ function savedLog(
   // A saved steer keeps no words. The Nth one is the Nth insert, as the log's own user line,
   // so 查看全部 still has what was said once the session is gone.
   let insertAt = 0;
-  const steps = savedSteps(reply).flatMap((block): LogBlock[] => {
+  const { steps, answer } = replyContent(reply);
+  const blocks = steps.flatMap((block): LogBlock[] => {
     if (block.type !== "steer") return [block];
     const insert = inserts[insertAt++];
     return insert ? [{ type: "user", id: insert.id, text: insert.text }] : [];
   });
-  return reply.status !== "failed" && reply.text
-    ? [...steps, { type: "text", id: "answer", text: reply.text }]
-    : steps;
+  return answer
+    ? [...blocks, { type: "text", id: "answer", text: answer }]
+    : blocks;
 }
 
 /** The bar of a run's timing, and a row of its legend under it. */

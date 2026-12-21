@@ -1,7 +1,6 @@
 import type { RunBlock, ToolBlock } from "@eta/client-contracts";
 import { shapeOf } from "@eta/client-contracts/tool-shape";
 import { uiText } from "../../../i18n";
-import { toolDescription } from "./run-timing";
 
 /*
  * What a call was, in a reader's words: a verb and its object ("Read config.json", "Ran pnpm
@@ -97,8 +96,15 @@ export function toolLine(tool: ToolBlock): { verb: string; object: string } {
   )
     return say("toolEdited", cut(fileName(path)));
   if (path !== undefined) return say("toolRead", cut(fileName(path)));
-  const detail = toolDescription(input);
-  return { verb: tool.name, object: detail === tool.name ? "" : detail };
+  // The run inspector may summarize arbitrary arguments. A collapsed
+  // timeline label must never echo a report, a comment or a private field.
+  const detail =
+    key === "esmrun"
+      ? field(input, ["script"])
+      : key === "askuser"
+        ? field(input, ["question"])
+        : undefined;
+  return { verb: tool.name, object: detail ? cut(detail) : "" };
 }
 
 /** `Read config.json`: the verb and the object, or the verb alone. */

@@ -1,4 +1,10 @@
-import type { ChatAbilities, MessageView } from "@eta/client-contracts";
+import {
+  savedBlocks,
+  splitReply,
+  type ChatAbilities,
+  type MessageView,
+  type RunBlock,
+} from "@eta/client-contracts";
 import type { WorkspaceDraft } from "./center-tabs-state";
 import { activeReply } from "./member-status";
 
@@ -157,15 +163,66 @@ export function retryAction(
   }
 }
 
-/** Once reported, a turn's final output is part of its process only. */
-export function replyAnswer(
+/** The same public text boundaries apply to the live stream and stored rows.
+ * Only a task report uses the row's text for something other than the final answer. */
+export function replyContent(
   message: MessageView,
-  streaming: string | undefined,
-) {
-  if (message.status === "failed") return;
-  return activeReply(message.status) && message.data.taskReport !== true
-    ? streaming
-    : message.text || undefined;
+  live: readonly RunBlock[] = [],
+): { steps: RunBlock[]; answer?: string } {
+  const active = activeReply(message.status);
+  const blocks = active ? live : savedBlocks(message);
+  const { steps, answer } = splitReply(blocks);
+  const joined = answer
+    .flatMap((block) => (block.type === "text" ? [block.text] : []))
+    .join("\n\n");
+  const tail = joined.trim() ? joined : "";
+  const text = message.text;
+  if (message.status === "failed") return { steps };
+  if (message.data.taskReport === true) {
+    const finish = steps.findLastIndex(
+      (step) =>
+        step.type === "tool" &&
+        step.status !== "failed" &&
+        step.name.split("__").at(-1) === "finish_task",
+    );
+    const summary = text.trim();
+    const before = steps[finish - 1];
+    // The executor may have said the report immediately before submitting it.
+    // Only coalesce that adjacent copy, never a note across a steer or other call.
+    if (before?.type === "text" && before.text.trim() === summary) {
+      if (tail && tail.trim() !== summary) return { steps, answer: tail };
+      steps.splice(finish - 1, 1);
+    }
+    if (!tail) return { steps, answer: text };
+    // Keep a distinct report at submission, even when the final words are just
+    // a short sign-off. Older transcripts may not have a finish_task call.
+    if (
+      summary &&
+      summary !== tail.trim() &&
+      !answer.some(
+        (part) => part.type === "text" && part.text.trim() === summary,
+      )
+    ) {
+      steps.splice(finish < 0 ? steps.length : finish + 1, 0, {
+        type: "text",
+        id: "task-report",
+        text,
+      });
+    }
+    return { steps, answer: tail };
+  }
+  if (active || !text) return { steps, answer: tail };
+  // Some older rows also kept the answer in process. Preserve any other
+  // trailing notes, including those left when a tool is missing from activity.
+  if (tail && tail.trim() !== text.trim()) {
+    const last = answer.at(-1);
+    steps.push(
+      ...(last?.type === "text" && last.text.trim() === text.trim()
+        ? answer.slice(0, -1)
+        : answer),
+    );
+  }
+  return { steps, answer: text };
 }
 
 /** Execution conversations have no entry in the ordinary chat list.

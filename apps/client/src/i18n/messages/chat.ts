@@ -271,7 +271,6 @@ export const chatMessages = {
   processElapsed: ["Elapsed {{duration}}", "用时 {{duration}}"],
   processFailures: ["Failed {{count}}", "失败 {{count}} 步"],
   processOneStep: ["Process · 1 step", "过程 · 1 步"],
-  processNote: ["Note", "说明"],
   processViewMore: ["View more", "查看全部"],
   processOf: ["{{name}} process", "{{name}} 的过程"],
   replyStopped: ["Stopped", "已停止"],

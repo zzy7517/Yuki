@@ -557,8 +557,10 @@ export interface MessageView {
    * `process` they were steps of (`ProcessStep[]`, absent from rows written before it); a
    * `task_draft` row has `TaskDraftData` and a `task_card` row has `TaskCardData`. A reply
    * the runtime has asked the person about (`waiting_for_input`) has `ask` (`ChatAsk`).
-   * With `processDeferred`, the page carries just the folded process outline. Fetch this
-   * revision through `history` with `includeProcess` before showing the steps.
+   * With `processDeferred`, the outline includes public assistant text. Fetch this
+   * revision through `history` with `includeProcess` for thought and tool details.
+   * On a `taskReport` row, `text` is the submitted report. A distinct final
+   * answer follows the last step as trailing `process` text.
    * Completed replies may carry `forkSession` and the runtime's `forkAnchor`.
    * To branch, send the message id. Only the host resolves the stored anchor.
    */

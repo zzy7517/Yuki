@@ -142,7 +142,7 @@ export class TaskChats {
     };
   }
 
-  /** finish_task supplies the answer of the reply already streaming. Its
+  /** finish_task records the report on the reply already streaming. Its
    * comment event points to that same row, even if the host restarts. */
   report(
     taskId: string,

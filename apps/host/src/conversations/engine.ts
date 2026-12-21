@@ -3059,8 +3059,8 @@ export class Engine {
     const kept = replyOf(outcome.rows);
     if (outcome.controlText !== undefined) kept.text = outcome.controlText;
     const reported = scheduler?.reported(current);
-    // The executor may add a closing sentence after finish_task. Keep it
-    // in the process along with the calls, never as another chat answer.
+    // Activity and Leader reads use the original report in row.text. The same
+    // reply carries the assistant's final Markdown at the end of its process.
     if (reported && kept.text && kept.text !== current.text)
       kept.process.push({ type: "text", text: kept.text });
     const activity = {
