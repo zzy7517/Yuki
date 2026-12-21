@@ -1,0 +1,535 @@
+import type {
+  AgentView,
+  BoardTaskView,
+  InboxItemView,
+  InteractionView,
+  MachineView,
+  ProjectView,
+} from "@yuki/client-contracts";
+import { colorScheme, mount, signal, Text, UrlScheme, View } from "nsh";
+import { Button, Fonts, Palette, palette } from "../../src/components";
+import {
+  ConversationPanel,
+  type PanelTab,
+} from "../../src/pages/chat/conversation-panel";
+import { createHost, Host } from "../../src/services/host";
+
+const minute = 60_000;
+const hour = 60 * minute;
+const day = 24 * hour;
+
+const rawUrl = UrlScheme.url() ?? "";
+const query = (() => {
+  const at = rawUrl.indexOf("?");
+  return at === -1
+    ? new URLSearchParams()
+    : new URLSearchParams(rawUrl.slice(at + 1));
+})();
+
+const scenario = query.get("scenario") ?? "mixed";
+const showControls = query.get("controls") === "1";
+const forcedScheme = query.get("scheme") as "light" | "dark" | null;
+
+const now = Date.now();
+const chatId = "global-leader-chat";
+
+const agent = (
+  id: string,
+  name: string,
+  runtime: AgentView["runtime"],
+  machineId: string | null = null,
+): AgentView => ({
+  id,
+  name,
+  instructions: "",
+  persona: "",
+  runtime,
+  model: `${runtime}:default`,
+  thinkingLevel: null,
+  machineId,
+  plugins: [],
+  skippedPlugins: [],
+  systemRole: null,
+  avatarSeed: null,
+  avatarSeeds: [],
+  home: `/home/${id}`,
+  homeProjectId: `home-${id}`,
+  status: "idle",
+  createdAt: 0,
+  updatedAt: 0,
+});
+
+const agents: AgentView[] = [
+  agent("a-codex", "Codex Worker", "codex"),
+  agent("a-claude", "Claude Worker", "claude"),
+  agent("a-cursor", "Cursor Worker", "cursor"),
+  agent("a-grok", "Grok Worker", "grok", "m-dev"),
+];
+
+const machines = [
+  { id: "m-local", kind: "primary", name: "This computer", status: "online" },
+  { id: "m-dev", kind: "ssh", name: "dev", status: "offline" },
+] as unknown as MachineView[];
+
+const project = (id: string, name: string): ProjectView => ({
+  id,
+  machineId: "m-local",
+  path: `/workspace/${id}`,
+  display: `~/workspace/${id}`,
+  name,
+  kind: "project",
+  ownerAgentId: null,
+  archived: false,
+  leaderAgentId: "a-codex",
+  createdAt: 0,
+  updatedAt: 0,
+});
+
+const projects: ProjectView[] = [
+  project("p-setsuna", "setsuna"),
+  project("p-layerfs", "layerfs"),
+  project("p-orca", "orca"),
+  project("p-companion", "yuki-mobile-companion-workspace"),
+];
+
+function makeTask(
+  id: string,
+  number: number,
+  title: string,
+  extra: Partial<BoardTaskView> = {},
+): BoardTaskView {
+  return {
+    id,
+    number,
+    title,
+    status: "in_progress",
+    createdBy: { kind: "agent", agentId: "a-codex" },
+    assigneeAgentId: "a-codex",
+    originConversationId: chatId,
+    conversationId: chatId,
+    projectId: "p-setsuna",
+    runStatus: null,
+    comments: 0,
+    createdAt: now - 5 * day,
+    updatedAt: now - 30 * minute,
+    ...extra,
+  };
+}
+
+/** Background tasks from other chats so the global total (87) differs sharply from this chat. */
+function otherChatTasks(count: number): BoardTaskView[] {
+  return Array.from({ length: count }, (_, i) =>
+    makeTask(`other-${i}`, 10 + i, `Other project task ${i + 1}`, {
+      originConversationId: "other-chat",
+      conversationId: "other-chat",
+      projectId: i % 2 === 0 ? "p-layerfs" : "p-orca",
+      status: i % 3 === 0 ? "done" : "in_progress",
+      runStatus: i % 3 === 0 ? "completed" : "running",
+      runStartedAt: now - (i + 2) * minute,
+    }),
+  );
+}
+
+function initialTasks(): BoardTaskView[] {
+  if (scenario === "empty") return otherChatTasks(20);
+  if (scenario === "history-only") {
+    return [
+      makeTask("t-194", 194, "重构任务侧栏执行者标志与改派同步逻辑", {
+        status: "done",
+        assigneeAgentId: "a-codex",
+        projectId: "p-setsuna",
+        runStatus: "completed",
+        lastActivityAt: now - 1 * day,
+      }),
+      makeTask("t-193", 193, "补齐长标题在窄屏抽屉里的换行与省略测试", {
+        status: "done",
+        assigneeAgentId: "a-claude",
+        projectId: "p-layerfs",
+        runStatus: "completed",
+        lastActivityAt: now - 2 * day,
+      }),
+      makeTask("t-184", 184, "废弃旧版轮询拉取状态方案", {
+        status: "cancelled",
+        assigneeAgentId: "a-cursor",
+        projectId: "p-orca",
+        runStatus: "interrupted",
+        lastActivityAt: now - 3 * day,
+      }),
+      ...otherChatTasks(20),
+    ];
+  }
+  const here: BoardTaskView[] = [
+    // Done & cancelled mixed in input to verify grouping & folding
+    makeTask("t-194", 194, "重构任务侧栏执行者标志与改派同步逻辑", {
+      status: "done",
+      assigneeAgentId: "a-codex",
+      projectId: "p-setsuna",
+      runStatus: "completed",
+      lastActivityAt: now - 1 * day,
+    }),
+    makeTask("t-184", 184, "废弃旧版轮询拉取状态方案", {
+      status: "cancelled",
+      assigneeAgentId: "a-claude",
+      projectId: "p-orca",
+      runStatus: "interrupted",
+      lastActivityAt: now - 3 * day,
+    }),
+    // Waiting on user (Needs you)
+    makeTask(
+      "t-197",
+      197,
+      "修复工作区差异视图在超长中文文件名、深层嵌套目录路径与多端窄屏侧栏下的换行裁剪和滚动定位问题",
+      {
+        status: "in_review",
+        assigneeAgentId: "a-claude",
+        projectId: "p-setsuna",
+        runStatus: "completed",
+        lastActivityAt: now - 2 * hour,
+      },
+    ),
+    makeTask(
+      "t-196",
+      196,
+      "为桌面端任务详情页补充顶部快捷操作与键盘无障碍焦点环验证",
+      {
+        status: "in_review",
+        assigneeAgentId: "a-codex",
+        projectId: "p-setsuna",
+        runStatus: "completed",
+        lastActivityAt: now - 3 * hour,
+      },
+    ),
+    makeTask(
+      "t-195",
+      195,
+      "确认远端索引重建失败时是否默认保留旧快照并等待用户确认",
+      {
+        status: "blocked",
+        assigneeAgentId: "a-cursor",
+        projectId: "p-layerfs",
+        runStatus: "interrupted",
+        lastActivityAt: now - 18 * minute,
+      },
+    ),
+    makeTask("t-192", 192, "清理旧协议兼容层并移除已废弃的同步握手分支", {
+      status: "blocked",
+      assigneeAgentId: "a-grok",
+      projectId: "p-orca",
+      runStatus: null,
+      waitingOn: [
+        {
+          taskId: "t-184",
+          number: 184,
+          title: "废弃旧版轮询拉取状态方案",
+          status: "cancelled",
+          state: "cancelled",
+          via: null,
+        },
+      ],
+      lastActivityAt: now - 1 * hour,
+    }),
+    makeTask("t-191", 191, "修复 SSH 远端构建脚本在断开重连后的产物校验失败", {
+      status: "in_progress",
+      assigneeAgentId: "a-claude",
+      projectId: "p-setsuna",
+      runStatus: "failed",
+      lastActivityAt: now - 12 * minute,
+    }),
+    // Open (running, starting, queued, stopped, paused, non-user blocked, waiting deps)
+    makeTask(
+      "t-198",
+      198,
+      "精简 Yuki Leader 右侧任务栏，优先展示待处理任务并折叠历史",
+      {
+        status: "in_progress",
+        assigneeAgentId: "a-codex",
+        projectId: "p-setsuna",
+        runStatus: "running",
+        runStartedAt: now - 6 * minute,
+        lastActivityAt: now - 1 * minute,
+      },
+    ),
+    makeTask("t-190", 190, "启动多项目蜂巢工位链路增量同步验证", {
+      status: "in_progress",
+      assigneeAgentId: "a-claude",
+      projectId: "p-orca",
+      runStatus: "starting",
+      runStartedAt: now - 25_000,
+      lastActivityAt: now - 25_000,
+    }),
+    makeTask("t-189", 189, "在 dev 远端主机执行冷启动缓存命中基准测试", {
+      status: "in_progress",
+      assigneeAgentId: "a-grok",
+      projectId: "p-layerfs",
+      runStatus: "queued",
+      queueReason: "machine_offline",
+      lastActivityAt: now - 25 * minute,
+    }),
+    makeTask("t-188", 188, "重构移动端离线草稿同步队列与冲突恢复状态机", {
+      status: "in_progress",
+      assigneeAgentId: "a-cursor",
+      projectId: "p-companion",
+      runStatus: "interrupted",
+      lastActivityAt: now - 42 * minute,
+    }),
+    makeTask("t-187", 187, "整理设计系统颜色 token 对比度校验基线", {
+      status: "in_progress",
+      assigneeAgentId: "a-codex",
+      projectId: "p-setsuna",
+      runStatus: null,
+      updatedAt: now - 53 * minute,
+    }),
+    makeTask("t-186", 186, "等待上游内核模块合并后再接入零拷贝缓存接口", {
+      status: "blocked",
+      assigneeAgentId: "a-claude",
+      projectId: "p-layerfs",
+      runStatus: null,
+      lastActivityAt: now - 1 * hour,
+    }),
+    makeTask("t-185", 185, "补充跨平台无头回归截图对照文档", {
+      status: "todo",
+      assigneeAgentId: "deleted-agent",
+      projectId: "p-setsuna",
+      runStatus: null,
+      waitingOn: [
+        {
+          taskId: "t-198",
+          number: 198,
+          title: "精简 Yuki Leader 右侧任务栏，优先展示待处理任务并折叠历史",
+          status: "in_progress",
+          state: "waiting",
+          via: null,
+        },
+      ],
+      lastActivityAt: now - 2 * hour,
+    }),
+  ];
+  // Total 87 tasks globally (14 in this chat + 73 elsewhere)
+  return [...here, ...otherChatTasks(73)];
+}
+
+function initialArchived(): BoardTaskView[] {
+  if (scenario === "empty") return [];
+  return [
+    makeTask("t-170", 170, "初始版 Leader 任务列表原型", {
+      status: "done",
+      assigneeAgentId: "a-claude",
+      projectId: "p-setsuna",
+      runStatus: "completed",
+      archivedAt: now - 5 * day,
+      lastActivityAt: now - 7 * day,
+    }),
+  ];
+}
+
+function initialInboxItems(): InboxItemView[] {
+  if (scenario !== "mixed") return [];
+  return [
+    {
+      id: "t-195",
+      taskId: "t-195",
+      kind: "question",
+      unread: true,
+      archived: false,
+      snoozeUntil: null,
+      held: 0,
+      woke: null,
+      title: "确认远端索引重建失败时是否默认保留旧快照并等待用户确认",
+      number: 195,
+      detail: "重建失败时是否保留旧快照？",
+      status: "blocked",
+      actorAgentId: "a-cursor",
+      conversationId: chatId,
+      messageId: "q-195",
+      at: now - 18 * minute,
+      surfacedAt: now - 18 * minute,
+    },
+  ];
+}
+
+function Fixture() {
+  const host = createHost();
+  const tasks = signal<BoardTaskView[]>(initialTasks());
+  const archived = signal<BoardTaskView[]>(initialArchived());
+  const inboxItems = signal<InboxItemView[]>(initialInboxItems());
+  const pendingInteractions = signal<InteractionView[]>([]);
+  const tab = signal<PanelTab>("Tasks");
+  const model = signal("");
+  const openedTask = signal("");
+  const openedOverview = signal(0);
+
+  function sync() {
+    host.state.set({
+      ...host.state(),
+      status: "open",
+      ops: ["tasks.list", "sessions.sideQuestion", "sessions.nativeActions"],
+      targets: {
+        agents: {
+          version: 1,
+          revisions: { list: "1" },
+          sections: { list: agents },
+        },
+        machines: {
+          version: 1,
+          revisions: { list: "1" },
+          sections: { list: machines },
+        },
+        projects: {
+          version: 1,
+          revisions: { list: "1" },
+          sections: { list: projects },
+        },
+        tasks: {
+          version: 1,
+          revisions: { list: "1", archived: "1" },
+          sections: { list: tasks(), archived: archived() },
+        },
+        inbox: {
+          version: 1,
+          revisions: { list: "1", items: "1" },
+          sections: { list: pendingInteractions(), items: inboxItems() },
+        },
+      },
+    });
+  }
+
+  sync();
+
+  const noop = () => {};
+  const scheme = () => forcedScheme ?? colorScheme();
+
+  return (
+    <Palette.Provider value={() => palette(scheme(), "default")}>
+      <Fonts.Provider value={() => ({ interface: "", mono: "" })}>
+        <Host.Provider value={host}>
+          <View style={{ flex: 1 }}>
+            <ConversationPanel
+              id={chatId}
+              layout="desktop"
+              drawer={false}
+              tab={tab}
+              global
+              model={model}
+              members={[]}
+              group={false}
+              memberSteps=""
+              onToggleSteps={noop}
+              onInvite={noop}
+              onRemove={noop}
+              onTask={(id) => openedTask.set(id)}
+              onOpenOverview={() => openedOverview.update((n) => n + 1)}
+              onRelatedTask={noop}
+              onCloseTask={noop}
+              onCloseDrawer={noop}
+            />
+            <If when={showControls}>
+              <View testID="fixture-controls" style={{ flexShrink: 0 }}>
+                <Text testID="opened-task">{`opened:${openedTask()}`}</Text>
+                <Text testID="opened-overview">{`overview:${openedOverview()}`}</Text>
+                <Button
+                  label="Promote #198 to review"
+                  onPress={() => {
+                    tasks.update((all) =>
+                      all.map((t) =>
+                        t.id === "t-198"
+                          ? {
+                              ...t,
+                              status: "in_review",
+                              runStatus: "completed",
+                              lastActivityAt: now,
+                            }
+                          : t,
+                      ),
+                    );
+                    sync();
+                  }}
+                />
+                <Button
+                  label="Complete #197"
+                  onPress={() => {
+                    tasks.update((all) =>
+                      all.map((t) =>
+                        t.id === "t-197"
+                          ? {
+                              ...t,
+                              status: "done",
+                              runStatus: "completed",
+                              lastActivityAt: now,
+                            }
+                          : t,
+                      ),
+                    );
+                    sync();
+                  }}
+                />
+                <Button
+                  label="Fail #190"
+                  onPress={() => {
+                    tasks.update((all) =>
+                      all.map((t) =>
+                        t.id === "t-190"
+                          ? {
+                              ...t,
+                              status: "in_progress",
+                              runStatus: "failed",
+                              lastActivityAt: now,
+                            }
+                          : t,
+                      ),
+                    );
+                    sync();
+                  }}
+                />
+                <Button
+                  label="Answer #195"
+                  onPress={() => {
+                    inboxItems.update((all) =>
+                      all.map((i) =>
+                        i.id === "t-195" ? { ...i, archived: true } : i,
+                      ),
+                    );
+                    sync();
+                  }}
+                />
+                <Button
+                  label="Reopen #194"
+                  onPress={() => {
+                    tasks.update((all) =>
+                      all.map((t) =>
+                        t.id === "t-194"
+                          ? {
+                              ...t,
+                              status: "in_progress",
+                              runStatus: "running",
+                              runStartedAt: now - 2 * minute,
+                              lastActivityAt: now,
+                            }
+                          : t,
+                      ),
+                    );
+                    sync();
+                  }}
+                />
+                <Button
+                  label="Reassign #198"
+                  onPress={() => {
+                    tasks.update((all) =>
+                      all.map((t) =>
+                        t.id === "t-198"
+                          ? { ...t, assigneeAgentId: "a-cursor" }
+                          : t,
+                      ),
+                    );
+                    sync();
+                  }}
+                />
+              </View>
+            </If>
+          </View>
+        </Host.Provider>
+      </Fonts.Provider>
+    </Palette.Provider>
+  );
+}
+
+mount(Fixture);

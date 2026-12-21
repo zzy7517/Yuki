@@ -683,4 +683,13 @@ export const tasksMessages = {
   dispatchMetricCache: ["Cache hit", "缓存命中"],
   dispatchMetricRuns: ["Runs", "运行轮次"],
   dispatchTaskStreamTitle: ["Dispatch stream", "调度队列"],
+  leaderTasksGroupAttention: ["Needs you", "待我处理"],
+  leaderTasksGroupOpen: ["Open", "未结束"],
+  leaderTasksGroupHistory: ["History {{count}}", "历史 {{count}}"],
+  leaderTasksNoOpen: ["No open tasks", "暂无未结束任务"],
+  leaderTaskNeedsReply: ["Needs reply", "待回复"],
+  leaderTaskNeedsDecision: ["Needs decision", "待决定"],
+  leaderTaskPaused: ["Paused", "已暂停"],
+  leaderTaskWaitingShort: ["Waiting", "等前置"],
+  taskUnderOneMinute: ["<1 min", "<1 分钟"],
 } as const;
