@@ -18,6 +18,7 @@ import { relativeTime } from "../../../services/host";
 import { useLoadState } from "../../../services/load-status";
 import { useSshHosts } from "../../../services/ssh-hosts";
 import { emptyStyle, EntityRow, SectionHeader } from "../section";
+import { SshDetailsDialog } from "../ssh/ssh-details-dialog";
 import { SshHostsSection } from "../ssh/ssh-hosts";
 import { MachineDetail, machineStatus, machineSystem } from "./machine-detail";
 import { RemoveMachine } from "./machine-dialogs";
@@ -93,6 +94,7 @@ export function Machines(props: {
   const sshHosts = useSshHosts();
   const text = useText();
   const machineId = signal("");
+  const sshId = signal("");
   const phone = () => props.layout === "phone";
   // SSH machines have their own rows, keyed by the host that manages the connection.
   const visible = computed(() =>
@@ -105,6 +107,10 @@ export function Machines(props: {
   const total = () =>
     visible().length + (features.sshHosts() ? sshHosts().length : 0);
   const machine = () => visible().find((item) => item.id === machineId());
+  const sshHost = () =>
+    features.sshHosts()
+      ? sshHosts().find((item) => item.id === sshId())
+      : undefined;
   const load = useLoadState({ targets: () => ["machines"] });
   return (
     <>
@@ -152,9 +158,23 @@ export function Machines(props: {
           )}
         </Each>
         <If when={features.sshHosts()}>
-          <SshHostsSection hosts={sshHosts()} layout={props.layout} />
+          <SshHostsSection
+            onDetails={sshId.set}
+            hosts={sshHosts()}
+            layout={props.layout}
+          />
         </If>
       </SmoothScroll>
+      {/* Keep the details outside the list so wheel events at either end cannot scroll Machines. */}
+      <If when={sshHost()}>
+        {(item) => (
+          <SshDetailsDialog
+            item={item()}
+            phone={phone()}
+            onClose={() => sshId.set("")}
+          />
+        )}
+      </If>
       <If when={machine()}>
         {(item) => (
           <MachineDetail

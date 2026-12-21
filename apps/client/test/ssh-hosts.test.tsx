@@ -434,6 +434,10 @@ test("Details show what the program on the computer said of itself, and the log 
   await app.waitUntil(() => count(app, "sshHosts.details") === 1);
   expect(args(app, "sshHosts.details")).toEqual({ hostId: "s-lab" });
   await app.waitFor("text:lab: details");
+  await settled(app, "label:Copy log");
+  // Without sessions or a long log the dialog stays compact and centred.
+  expect(app.layout("text:lab: details")!.y).toBeGreaterThan(200);
+  expect(app.layout("label:Copy log")?.clipped).toBe(false);
   const shown = app.texts().join("\n");
   for (const text of [
     "Program",
@@ -453,11 +457,13 @@ async function details(
   scheme = "sessions",
   locale: "en-US" | "zh-CN" = "en-US",
   width = 1440,
+  height = 1000,
 ) {
   const app = await pane({
     urlScheme: `eta://fixture/${scheme}`,
     locale,
     width,
+    height,
   });
   if (locale === "zh-CN") {
     await app.press("label:lab 的操作");
@@ -469,6 +475,82 @@ async function details(
   }
   await app.waitUntil(() => count(app, "sshHosts.sessions") === 1);
   return app;
+}
+
+test("SSH details scroll past the expanded log and LayerFS checks without moving Machines", async () => {
+  const app = await details("sessions-layer-ready-long-log", "en-US", 938, 859);
+  const background = "label:Actions for lab";
+  const ended = "label:Show ended (2)";
+  const title = "text:lab: details";
+  const log = "text:/^connecting to lab/";
+  const last = "text:Snapshots include ignored files created by the task";
+  await app.waitFor(ended);
+  await app.waitFor("label:Install and enable");
+  await settled(app, "label:Copy log");
+  await app.press("label:Copy log");
+  expect(app.clipboard()?.split("\n").length).toBe(24);
+  await app.press("label:Details");
+  await app.press("label:Show all 24 lines");
+  await app.waitFor("label:Show latest 8 lines");
+  const behind = app.layout(background)!.y;
+  const header = app.layout(title)!.y;
+  const start = app.layout(ended)!.y;
+  const firstLine = app.layout(log)!.y;
+
+  // The log consumes small deltas until its edge. The next wheel moves the dialog.
+  await app.wheel(log, { x: 0, y: 7.5 });
+  expect(app.layout(log)!.y).toBeLessThan(firstLine);
+  expect(app.layout(ended)?.y).toBe(start);
+  await app.wheel(log, { x: 0, y: 500 });
+  await app.wheel(log, { x: 0, y: 500 });
+  expect(app.layout(ended)!.y).toBeLessThan(start);
+  expect(app.layout(last)?.clipped).toBe(false);
+  await app.wheel("label:Hide details", { x: 0, y: 100 });
+  expect(app.layout(background)?.y).toBe(behind);
+  expect(app.layout(title)?.y).toBe(header);
+  await app.press("label:Hide details");
+  await app.waitFor("label:Details");
+  await app.wheel("label:Details", { x: 0, y: -500 });
+  expect(app.layout(ended)?.y).toBe(start);
+  await app.wheel(log, { x: 0, y: -500 });
+  expect(app.layout(log)?.y).toBe(firstLine);
+  await app.press("label:Show latest 8 lines");
+  expect(app.shows(log)).toBe(false);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows(title));
+});
+
+for (const width of [1280, 390]) {
+  test(`SSH details keep the header within reach over a long session list at ${width}`, async () => {
+    const app = await details(
+      "sessions-history-layer-ready",
+      "en-US",
+      width,
+      540,
+    );
+    const top = "text:Home";
+    const close = "label:Close";
+    const end = "label:Details";
+    await app.waitFor("label:Show ended (20)");
+    await settled(app, close);
+    const header = app.layout(close);
+    const first = app.layout(top);
+    expect(header?.clipped).toBe(false);
+    expect(first?.clipped).toBe(false);
+    await app.press("label:Show ended (20)");
+    expect(app.layout(end)?.clipped).toBe(true);
+    await app.wheel(top, { x: 0, y: 3000 });
+    expect(app.layout(end)?.clipped).toBe(false);
+    expect(app.layout(close)).toEqual(header);
+    await app.press(end);
+    await app.waitFor("label:Hide details");
+    await app.wheel("label:Hide details", { x: 0, y: -3000 });
+    expect(app.layout(top)).toEqual(first);
+    await app.press("label:Hide ended (20)");
+    await app.waitFor("label:Show ended (20)");
+    await app.press(close);
+    await app.waitUntil(() => !app.shows("label:Copy log"));
+  });
 }
 
 test("Details list the sessions on the computer: what runs, where, since when, and whether it still does; one running can be ended", async () => {

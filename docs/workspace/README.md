@@ -71,11 +71,11 @@
 
 ## 在工作区里开终端
 
-从标题栏的「＋」新建终端或连接当前目录已有的终端。终端只在中央标签显示。只有[主机声明了终端操作](../../apps/host/src/tasks/index.ts)时才提供终端选项。右栏的页签选择只保存在当前页面内存中，重新打开时从「更改」开始。
+从标题栏的「＋」在当前目录新建终端。终端只在中央标签显示。只有[主机声明了终端操作](../../apps/host/src/tasks/index.ts)时才提供终端选项。右栏的页签选择只保存在当前页面内存中，重新打开时从「更改」开始。
 
 - **开什么**。本机绑定的目录里起用户的登录 shell（`$SHELL`、账户登录 shell，取不到退回 zsh/bash/`/bin/sh`）；SSH 主机绑定的目录里起一条交互式 `ssh -tt`，远端命令先 `cd` 到绑定目录（逐字引号，带空格的路径也对）再 exec 那边的登录 shell。SSH 一侧失败就拒绝，**绝不退回本机 shell**。
 - **连线不传路径**。六个操作（`terminalOpen`、`terminalList`、`terminalAttach`、`terminalInput`、`terminalResize`、`terminalClose`）都像面板其他操作一样只带任务或会话与目录 ID，机器和目录由[主机按绑定解析](../../apps/host/src/tasks/task-workspace.ts)；终端归属按绑定的 scope 键隔离，别的任务报同样的 terminalId 也被拒（`no_terminal`）。
-- **属于谁**。终端属于绑定，不属于客户端：离开页签、关掉应用、断线，程序照跑；回来时 `terminalList` 找到还开着的再 `terminalAttach`，主机回放最后 64K 字符和 `end` 偏移，客户端按 `end` 去重，不重画。集合自己清理掉的已结束终端，主机在 `open`/`list` 时对账注销它的 wire 目标，不靠有人碰巧来列表才清。SSH 终端是它自己的会话：连接或远端 shell 结束就在中央标签中显示「已退出」并可重新打开，不保证断线后常驻。
+- **属于谁**。终端属于绑定，不属于客户端：切换标签、隐藏页面或客户端断线不会结束进程。已有标签恢复连接时按原 ID 调用 `terminalAttach`，主机回放最后 64K 字符和 `end` 偏移，客户端按 `end` 去重，不重画。新建菜单不再列出历史终端，主机保留 `terminalList` 接口，不批量清理旧会话。集合自己清理掉的已结束终端，主机在 `open`/`list` 时对账注销它的 wire 目标，不靠有人碰巧来列表才清。SSH 终端是它自己的会话：连接或远端 shell 结束就在中央标签中显示「已退出」并可重新打开，不保证断线后常驻。
 - **输出与清理**。输出合批：攒够 16K 字符立即发出；孤立的一小段（一次回显）在静默窗口过后**立即**发出（前沿），不必等定时器；突发里的小段按 16 毫秒定时器合并。保留尾巴存成整块列表加运行长度，只有 `attach` 时才拼成字符串——每次 flush 不再重拷 64K 字符。终端的 `data` 事件**不进** wire 的事件环（`attach` 的回放已经回答追赶，环里囤输出只会按目标囤兆字节、并重发给每个订阅者）；`exit` 事件仍保留。resize 按值去重：两端都不重发没变的尺寸。输入同样合批：同一轮里收到的按键攒成一段，下一个事件循环拍（`setImmediate`）一次写进 PTY，不再一次按键一次写；`resize` 先把攒下的按键写完再改尺寸，尺寸变化不会越过按键；`close` 和主机停止直接丢弃还没写进 PTY 的按键——关闭是结束程序，不替它执行没送到的输入。单次输入上限 1 MiB；同时开着的终端最多 16 个。关闭先挂断（SIGHUP），1 秒后还活着强杀进程组；主机停止时全部结束。重放期间终端模拟器自动回答的查询（设备属性、光标报告）在 500 毫秒内不当按键发回程序。
 - **伪终端从哪来**。[`apps/host/src/terminal/pty.ts`](../../apps/host/src/terminal/pty.ts) 先尝试加载 `node-pty`（macOS/Windows 有预编译包）；加载不到时用 `python3 -c` 跑一段内嵌助手（`pty.fork` 出真实控制终端，字节经管道转发，fd 3 传 resize/close 控制消息），这是没有 C 编译器的 Linux 机器上的路线。fd 3 在 fork 前置成 close-on-exec，程序继承不到控制管道；关闭消息在 `killed` 标志置位**之前**发出（标志之后 `send` 是空操作）。Resize 时助手设置窗口大小，内核向前台进程组发 SIGWINCH——`ssh -tt` 正是靠这个把尺寸变化转发到远端的。
 - **SSH 复用已有配置**。路由、身份文件、主机密钥校验（`known_hosts`、`accept-new`）和保持连接的 control socket 都取自现有的 [`SshHosts.terminal`](../../apps/host/src/ssh/hosts.ts)；密码等提示在终端里直接回答，不经过页面的 askpass。
@@ -96,7 +96,8 @@ Paseo 的终端（`packages/server/src/terminal/`）走的是另一条路线，�
 
 - **打开文件**。单击「更改」的一行打开差异，单击「文件」树中的文件打开正文，键盘聚焦后按 Enter 也可以打开。目录只展开或收起。右栏保留列表。未提供中央标签的布局仍可在面板中查看文件。同一工作区同一路径复用一个标签，按入口切换正文和差异。标签按主机和任务或聊天分别保存在[中央标签状态](../../apps/client/src/pages/chat/center-tabs-state.ts)中。
 - **文件与文件更改**：[中央文件标签](../../apps/client/src/pages/chat/center-file-tab.tsx)直接复用 `createWorkspaceState`、`WorkspaceDiff` 和 `WorkspaceEditor`，与右栏共享同一份内存草稿、滚动位置、外部修改冲突比对、行内批注和升级草稿保护，并可在标签内直接切「差异」/「文件」。
-- **多终端与关闭语义**：[中央终端标签](../../apps/client/src/pages/chat/center-terminal-tab.tsx)绑定单个 `terminalId`，切换标签保持挂载与后台进程不断，断线重连后自动重新附着。主会话标签不可关闭；关闭未保存文件需确认放弃或取消；关闭运行中的终端弹窗区分「仅关闭标签页」（保留后台终端，可再从 `＋` 菜单连接）与「结束终端」（只对当前 `terminalId` 调用 `taskWorkspace.terminalClose`，不误杀其他终端）。
+- **关闭标签**。点标签上的 × 关闭该项。Mac 上按 ⌘W 关闭当前文件、差异或终端，焦点在编辑器和终端里也生效。主对话和临时会话不使用这个标签快捷键。关闭有未保存修改的文件或差异时，可以取消或放弃修改。最后一个附加标签关闭后回到主对话。浏览器可能会保留 ⌘W 并关闭网页，请用标签上的 ×。
+- **结束终端**。关闭[中央终端标签](../../apps/client/src/pages/chat/center-terminal-tab.tsx)会直接结束其中的程序，不再确认。Ctrl+W 仍交给终端。标签栏按该标签的工作区绑定和当前 `terminalId` 调用 [`taskWorkspace.terminalClose`](../../apps/host/src/tasks/terminal.ts)，同一终端关闭期间不重复请求。主机移除该终端后无法再连接，进程退出可能稍晚。已退出的终端可直接移除，重新打开会使用新 ID。结束失败时保留标签并显示提示，可再次点 ×。
 
 ### 任务临时会话何时保存
 
@@ -121,6 +122,7 @@ Paseo 的终端（`packages/server/src/terminal/`）走的是另一条路线，�
 - 主机端到端与 SSH/权限/隔离：`pnpm exec vitest run apps/host/test/task-temp-sessions.test.ts apps/host/test/leader-memory.test.ts apps/host/test/shared-reports.test.ts`
 - 契约检查：`pnpm exec vitest run packages/client-contracts/test/operations.test.ts`
 - 客户端状态与交互：`pnpm --filter @yuki/client test test/center-tabs-state.test.ts`、`pnpm --filter @yuki/client test test/center-tabs.test.tsx`、`pnpm --filter @yuki/client test test/leader-workspace.test.tsx`
+- 在 Mac 上用隔离的 AppKit 测试实例验证快捷键，窗口保持隐藏，主机使用测试数据。运行 `pnpm --filter @yuki/client test test/center-tabs.test.tsx --filter Command --target macos --headless --release`。将目标改为 `web` 可用无头 Chromium 检查网页收到按键后的行为。
 
 ## 界面示例
 

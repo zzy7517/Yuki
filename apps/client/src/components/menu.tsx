@@ -19,6 +19,7 @@ import {
   Sheet,
   Submenu,
 } from "nsh/base";
+import { trackPopup } from "../ui/behaviors/dismissable";
 import { uiText } from "../i18n";
 import { Compact } from "./density";
 import { EmptyState } from "./empty-state";
@@ -216,6 +217,7 @@ export function MenuFrame(props: {
   const page = signal<string | undefined>(undefined);
   const pages = new Map<string, MenuPage>();
   const back = () => (page() ? page.set(undefined) : close());
+  trackPopup(opened);
   // A menu that closed is at its root next time.
   effect(() => {
     if (!opened()) page.set(undefined);

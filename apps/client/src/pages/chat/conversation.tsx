@@ -1388,7 +1388,10 @@ export function Conversation(props: {
               <If when={capabilities().compose}>
                 <Composer
                   draft={outbox}
-                  hasTaskTabs={props.hasTaskTabs}
+                  hasTaskTabs={
+                    props.hasTaskTabs ??
+                    (() => ownCenterEnabled() && ownCenter.tabs().length > 0)
+                  }
                   active={
                     !centerShowingOther() &&
                     (!props.embedded || !!props.focusComposer)

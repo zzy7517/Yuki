@@ -423,6 +423,16 @@ export function sshFakeHost(variant: string): {
               live: false,
               startedAt: now - 26 * 3_600_000,
             },
+            ...(variant.includes("sessions-history")
+              ? Array.from({ length: 18 }, (_, i) => ({
+                  sessionId: `ended-${i}`,
+                  hostId: "s-lab",
+                  runtimeId: "codex",
+                  cwd: `/home/lab/proj/${i}`,
+                  live: false,
+                  startedAt: now - (i + 1) * 60_000,
+                }))
+              : []),
             // A task's worktree: a long path, told apart by its last part.
             {
               sessionId: "rs-4",
@@ -838,6 +848,12 @@ export function sshFakeHost(variant: string): {
         host: hosts.find((one) => one.id === input.hostId),
         log: [
           "connecting to lab (ssh -N -L …)",
+          ...(variant.includes("long-log")
+            ? Array.from(
+                { length: 21 },
+                (_, i) => `uploading program: ${i + 1} MiB`,
+              )
+            : []),
           "probing: linux x64, node v24.11.1",
           "program 9f2c71e started (pid 4821)",
         ].join("\n"),

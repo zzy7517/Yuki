@@ -8,6 +8,9 @@ import type {
   WorkspaceTarget,
 } from "@eta/client-contracts";
 import { signal, type Signal } from "nsh";
+import { uiText } from "../../i18n";
+import type { useHost } from "../../services/host";
+import { logProblem } from "../../services/problem-text";
 import { baseName } from "./workspace-tree";
 
 export const MAIN_TAB_ID = "main";
@@ -73,6 +76,8 @@ export interface CenterOpenActions {
 export interface CenterTabsStoreRecord {
   tabs: Signal<CenterTab[]>;
   activeId: Signal<string>;
+  banner: Signal<string>;
+  terminalActions: Map<string, "closing" | "reopening" | "closeAfterReopen">;
   terminalNumbers: Map<string, number>;
   everTerminals: number;
   sessionNumbers: Map<string, number>;
@@ -283,6 +288,8 @@ export function getCenterTabsRecord(
     record = {
       tabs: signal<CenterTab[]>([]),
       activeId: signal<string>(MAIN_TAB_ID),
+      banner: signal(""),
+      terminalActions: new Map(),
       terminalNumbers: new Map(),
       everTerminals: 0,
       sessionNumbers: new Map(),
@@ -320,16 +327,19 @@ export interface CenterTabRuntimeHooks {
   refreshFile: Map<string, () => void>;
   isFileDirty: Map<string, () => boolean>;
   discardFileDraft: Map<string, () => void>;
-  isTerminalRunning: Map<string, () => boolean>;
+  terminalEnded: Map<string, () => boolean>;
 }
 
-export function createCenterTabsController(host: object, scopeKey: string) {
+export function createCenterTabsController(
+  host: Pick<ReturnType<typeof useHost>, "call">,
+  scopeKey: string,
+) {
   const record = getCenterTabsRecord(host, scopeKey);
   const hooks: CenterTabRuntimeHooks = {
     refreshFile: new Map(),
     isFileDirty: new Map(),
     discardFileDraft: new Map(),
-    isTerminalRunning: new Map(),
+    terminalEnded: new Map(),
   };
 
   function rememberRootPath(target: WorkspaceTarget, path: string | undefined) {
@@ -374,11 +384,14 @@ export function createCenterTabsController(host: object, scopeKey: string) {
     return next.activeId;
   }
 
-  function openTerminal(input: {
-    target: WorkspaceTarget;
-    terminalId: string;
-    rootPath?: string | undefined;
-  }) {
+  function openTerminal(
+    input: {
+      target: WorkspaceTarget;
+      terminalId: string;
+      rootPath?: string | undefined;
+    },
+    replacing?: string,
+  ) {
     const rootPath = input.rootPath ?? knownRootPath(input.target);
     if (rootPath) record.rootPaths.set(targetKey(input.target), rootPath);
     const number = numberForTerminal(record, input.terminalId);
@@ -387,9 +400,43 @@ export function createCenterTabsController(host: object, scopeKey: string) {
       rootPath,
       number,
     });
-    record.tabs.set(next.tabs);
-    record.activeId.set(next.activeId);
+    record.tabs.set(
+      replacing ? next.tabs.filter((one) => one.id !== replacing) : next.tabs,
+    );
+    if (!replacing || record.activeId() === replacing)
+      record.activeId.set(next.activeId);
     return next.activeId;
+  }
+
+  // Operations outlive a tab view when the user switches tasks. Keep the
+  // guard in the same per-binding record as the tabs, keyed by the PTY.
+  async function closeTerminal(tab: CenterTerminalTab): Promise<void> {
+    const pending = record.terminalActions.get(tab.id);
+    if (pending === "reopening") {
+      record.terminalActions.set(tab.id, "closeAfterReopen");
+      return;
+    }
+    if (pending) return;
+    record.banner.set("");
+    if (hooks.terminalEnded.get(tab.id)?.()) {
+      remove(tab.id);
+      return;
+    }
+    record.terminalActions.set(tab.id, "closing");
+    try {
+      await host.call("taskWorkspace", "terminalClose", {
+        ...tab.target,
+        terminalId: tab.terminalId,
+      });
+      remove(tab.id);
+    } catch (error) {
+      logProblem(error);
+      record.banner.set(
+        uiText("centerTerminalCloseFailed", { index: tab.number }),
+      );
+    } finally {
+      record.terminalActions.delete(tab.id);
+    }
   }
 
   function openSession(info: WorkspaceSessionInfo) {
@@ -415,7 +462,7 @@ export function createCenterTabsController(host: object, scopeKey: string) {
 
   return {
     record,
-    banner: signal(""),
+    banner: record.banner,
     tabs: record.tabs,
     activeId: record.activeId,
     hooks,
@@ -423,6 +470,7 @@ export function createCenterTabsController(host: object, scopeKey: string) {
     knownRootPath,
     openFile,
     openTerminal,
+    closeTerminal,
     openSession,
     select,
     remove,
