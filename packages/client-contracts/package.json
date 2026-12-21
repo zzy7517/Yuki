@@ -30,6 +30,7 @@
   },
   "dependencies": {
     "@yuki/client-wire-proto": "*",
+    "@yuki/relay-contract": "*",
     "diff": "^9.0.0",
     "git-url-parse": "16.1.0",
     "hosted-git-info": "10.1.1"

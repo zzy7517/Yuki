@@ -1,0 +1,25 @@
+{
+  "name": "@yuki/relay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone zero-trust single-node Yuki Relay (LAN same-Wi-Fi or public VPS).",
+  "license": "Apache-2.0",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "start": "node --import tsx src/main.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest --run --passWithNoTests"
+  },
+  "dependencies": {
+    "@yuki/relay-contract": "*",
+    "tsx": "^4.20.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "@types/ws": "^8.18.0",
+    "typescript": "5.9.3",
+    "vitest": "4.1.9"
+  }
+}

@@ -199,6 +199,7 @@ function App() {
     const current = UrlScheme.url();
     if (
       platform.os === "web" &&
+      !address.relay &&
       (address.token || (current && address.origin !== new URL(current).origin))
     ) {
       void openWebHost(address);

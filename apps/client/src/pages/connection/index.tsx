@@ -2,6 +2,7 @@ import type { Layout } from "../../components";
 import type { HostAddress } from "../../services/host";
 import type { ConnectionFailure } from "./diagnostics";
 import { parseConnectLink } from "@yuki/client-contracts/connect-link";
+import { parsePairingOffer } from "@yuki/relay-contract";
 import { cleanup, effect, platform, signal, View } from "nsh";
 import { Button, colors, grow, Header, Label, row } from "../../components";
 import { control, opacity, space } from "../../components/tokens";
@@ -9,6 +10,7 @@ import { uiText } from "../../i18n";
 import { isFlatpak } from "../../services/flatpak";
 import { addressFrom, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
+import { createRelayProfileFromOffer } from "../../services/relay-transport";
 import { ConnectionError, LostPhoneConnection } from "./connection-errors";
 import { diagnose } from "./diagnostics";
 import { DownloadStatus } from "./download-progress";
@@ -147,6 +149,13 @@ export function Connection(props: {
 
   function connect() {
     if (busy() || !draft().trim()) return;
+    const offer = parsePairingOffer(draft());
+    if (offer) {
+      void createRelayProfileFromOffer(offer)
+        .then((profiled) => begin(profiled))
+        .catch((cause) => error.set(problemText(cause)));
+      return;
+    }
     try {
       const link = parseConnectLink(draft());
       begin({
@@ -191,6 +200,17 @@ export function Connection(props: {
 
   function code(text: string) {
     scanned.set(false);
+    const offer = parsePairingOffer(text);
+    if (offer) {
+      void createRelayProfileFromOffer(offer)
+        .then((profiled) => {
+          draft.set(offer.relay.url);
+          token.set("");
+          begin(profiled);
+        })
+        .catch(() => scanFailure.set("invalid"));
+      return;
+    }
     try {
       const link = parseConnectLink(text);
       if (!link) throw new Error("Not a connect code");

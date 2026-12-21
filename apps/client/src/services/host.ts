@@ -49,12 +49,15 @@ import {
   problemText,
 } from "./problem-text";
 import { createMacUpdate, type MacInstaller } from "./mac-update";
+import { openRelaySocket, type RelayHostProfile } from "./relay-transport";
 import { createUpgradeWatch, isUpgradeFailure } from "./upgrade-watch";
 
 export interface HostAddress {
   origin: string;
   token?: string;
   local?: boolean;
+  /** Present when connecting via Yuki Relay (LAN same-Wi-Fi or public VPS). */
+  relay?: RelayHostProfile;
 }
 
 /** How long a change shown ahead of the host stays after the host took it, for its copy to land. */
@@ -114,7 +117,72 @@ function openSocket(
   address: HostAddress,
   events: WireSocketEvents,
   deferList = false,
+  onProfileChange?: (next: RelayHostProfile) => void,
 ): WireSocket {
+  if (address.relay) {
+    const relayProfile = address.relay;
+    // In "relay-only" mode (or with no direct origin), route strictly through the E2EE Relay.
+    if (
+      relayProfile.mode === "relay-only" ||
+      relayProfile.directOrigins.length === 0
+    ) {
+      return openRelaySocket(relayProfile, events, {
+        ...(onProfileChange ? { onProfileChange } : {}),
+      });
+    }
+    // In "auto" mode, give the direct LAN origin a 2s head start and fall back to Relay.
+    let active: WireSocket | undefined;
+    let settled = false;
+    let closed = false;
+    const directAddress: HostAddress = {
+      origin: relayProfile.directOrigins[0]!,
+      ...(address.token ? { token: address.token } : {}),
+    };
+    const startRelay = () => {
+      if (closed || settled) return;
+      settled = true;
+      active?.close();
+      active = openRelaySocket(relayProfile, events, {
+        ...(onProfileChange ? { onProfileChange } : {}),
+      });
+    };
+    const fallbackTimer = setTimeout(startRelay, 2_000);
+    active = openSocket(
+      directAddress,
+      {
+        open: () => {
+          if (closed || settled) return;
+          settled = true;
+          clearTimeout(fallbackTimer);
+          events.open();
+        },
+        message: (text) => {
+          if (!closed) events.message(text);
+        },
+        close: () => {
+          clearTimeout(fallbackTimer);
+          if (!closed && !settled) {
+            startRelay();
+            return;
+          }
+          if (!closed) events.close();
+        },
+      },
+      deferList,
+    );
+    return {
+      send: (text) => {
+        if (!active || closed) throw new Error("Not connected.");
+        active.send(text);
+      },
+      close: () => {
+        closed = true;
+        clearTimeout(fallbackTimer);
+        active?.close();
+      },
+    };
+  }
+
   const url =
     `${address.origin.replace(/^http/, "ws")}/ws` +
     (deferList ? "?defer=conversations" : "");
@@ -341,8 +409,17 @@ export function createHost(options: HostOptions = {}) {
     const preview = createChatCache(next);
     cache = preview;
     const connection = new Wire({
-      open: (events) =>
-        open ? open(next, events) : openSocket(next, events, preview.hasList()),
+      open: (events) => {
+        const current = untracked(address) ?? next;
+        return open
+          ? open(current, events)
+          : openSocket(current, events, preview.hasList(), (updatedRelay) => {
+              const latest = untracked(address);
+              if (latest?.relay?.relayHostId === updatedRelay.relayHostId) {
+                address.set({ ...latest, relay: updatedRelay });
+              }
+            });
+      },
       store: {
         getState: () => untracked(state),
         setState: (update) => {

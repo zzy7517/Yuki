@@ -75,6 +75,7 @@ import type { Settings } from "../settings";
 import type { SshHosts } from "../ssh/hosts";
 import type { Row, Store } from "../store";
 import type { PriceCatalog } from "../usage/pricing";
+import { MutationDedup } from "../relay/devices";
 import { Args, op, publish, Refusal } from "../wire";
 import {
   computeTaskUsage,
@@ -463,10 +464,16 @@ export class Tasks {
   readonly #terminals: TaskTerminals;
   /** The files a comment carries, as the board and the runner see them. */
   readonly #attachments: Attachments;
+  /** Idempotent deduplication for mutating task RPCs (`clientMutationId`). */
+  readonly #dedup: MutationDedup;
 
   constructor(deps: TasksDeps) {
     this.#deps = deps;
     this.#attachments = deps.attachments;
+    this.#dedup = new MutationDedup(deps.store, {
+      ...(deps.now === undefined ? {} : { now: deps.now }),
+    });
+    this.#dedup.sweep();
     const git = deps.git ?? GIT;
     this.#isRepository =
       deps.isRepository ?? ((path) => isRepository(path, git));
@@ -1836,90 +1843,107 @@ export class Tasks {
         "tasks",
         "create",
         async (args): Promise<TaskResults["create"]> => {
-          const tasks = newTasksOf(args);
-          const parent = args.optionalString("parent");
-          const conversationId = args.optionalString("conversationId");
-          const asked = args.optionalString("workspace");
-          if (asked !== undefined && asked !== "local" && asked !== "worktree")
-            throw new TypeError("tasks.create: workspace is local or worktree");
-          // A task made from a project's page belongs to the project it names; under a parent or
-          // in a project chat the project is theirs. A free chat supplies only the source.
-          const named = args.optionalString("projectId");
-          const project =
-            named === undefined ? undefined : this.#deps.projects.get(named);
-          if (named !== undefined && project === undefined)
-            throw new Refusal("unknown_project", `no project is ${named}`, {
-              id: named,
-            });
-          const source =
-            conversationId && this.#deps.conversations.get(conversationId);
-          const free =
-            source &&
-            this.#deps.projects.get(source.projectId)?.kind === "agent_home";
-          if (
-            parent === undefined &&
-            ((free && !project) ||
-              project?.kind === "agent_home" ||
-              project?.archived)
-          )
-            throw new Refusal(
-              "project_required",
-              "Choose an active code project on the agent's machine. The free chat stays the source.",
-            );
-          const owns =
-            project !== undefined &&
-            parent === undefined &&
-            (conversationId === undefined || free);
-          // Where they work, and so whose machine their executors are to run on (`#executorOn`):
-          // the parent's projects, else the conversation's (all of them, or the ones the call
-          // picked out of those), else the one named. On an SSH host's project, that host is to be
-          // linked.
-          // A client older than `directoryIds` names the projects it works in
-          // (`projectId`, `projectIds`): each stands for its own primary directory, so a second
-          // project is not dropped.
-          const askedDirectories = args.strings("directoryIds");
-          const legacy = args.strings("projectIds");
-          const places = board.whereTheyWork({
-            parent,
-            conversationId,
-            projectId: owns ? named : undefined,
-            directoryIds: askedDirectories.length
-              ? askedDirectories
-              : this.#deps.projects
-                  .legacyDirectories(legacy)
-                  .map((one) => one.id),
-          });
-          this.#executorsOn(tasks, places.projectId);
-          this.#onThisMachine(this.#deps.projects.get(places.projectId));
-          // With no parent to take it from, the projects they work in say whether there is a
-          // repository to work in. What the call asks for is kept as said: only an
-          // agent's proposal is refused a worktree where there is no repository.
-          const workspace =
-            asked ??
-            (parent !== undefined
-              ? undefined
-              : conversationId !== undefined
-                ? await this.workspaceFor(places.projectId, places.directoryIds)
-                : owns
-                  ? await this.workspaceFor(
-                      places.projectId,
-                      places.directoryIds,
-                    )
-                  : undefined);
-          return {
-            tasks: board.make(
-              {
-                tasks,
+          const clientMutationId = args.optionalString("clientMutationId");
+          return await this.#dedup.runAsync(
+            clientMutationId,
+            "tasks.create",
+            {
+              tasks: args.raw("tasks"),
+              projectId: args.optionalString("projectId"),
+              conversationId: args.optionalString("conversationId"),
+              parent: args.optionalString("parent"),
+              status: args.optionalString("status"),
+              workspace: args.optionalString("workspace"),
+            },
+            async () => {
+              const tasks = newTasksOf(args);
+              const parent = args.optionalString("parent");
+              const conversationId = args.optionalString("conversationId");
+              const asked = args.optionalString("workspace");
+              if (
+                asked !== undefined &&
+                asked !== "local" &&
+                asked !== "worktree"
+              )
+                throw new TypeError(
+                  "tasks.create: workspace is local or worktree",
+                );
+              // A task made from a project's page belongs to the project it names; under a parent or
+              // in a project chat the project is theirs. A free chat supplies only the source.
+              const named = args.optionalString("projectId");
+              const project =
+                named === undefined
+                  ? undefined
+                  : this.#deps.projects.get(named);
+              if (named !== undefined && project === undefined)
+                throw new Refusal("unknown_project", `no project is ${named}`, {
+                  id: named,
+                });
+              const source =
+                conversationId && this.#deps.conversations.get(conversationId);
+              const free =
+                source &&
+                this.#deps.projects.get(source.projectId)?.kind ===
+                  "agent_home";
+              if (
+                parent === undefined &&
+                ((free && !project) ||
+                  project?.kind === "agent_home" ||
+                  project?.archived)
+              )
+                throw new Refusal(
+                  "project_required",
+                  "Choose an active code project on the agent's machine. The free chat stays the source.",
+                );
+              const owns =
+                project !== undefined &&
+                parent === undefined &&
+                (conversationId === undefined || free);
+              const askedDirectories = args.strings("directoryIds");
+              const legacy = args.strings("projectIds");
+              const places = board.whereTheyWork({
                 parent,
                 conversationId,
-                ...(owns ? { projectId: project.id } : {}),
-                directoryIds: places.directoryIds,
-                status: args.optionalString("status"),
-                workspace,
-              },
-              USER,
-            ),
-          };
+                projectId: owns ? named : undefined,
+                directoryIds: askedDirectories.length
+                  ? askedDirectories
+                  : this.#deps.projects
+                      .legacyDirectories(legacy)
+                      .map((one) => one.id),
+              });
+              this.#executorsOn(tasks, places.projectId);
+              this.#onThisMachine(this.#deps.projects.get(places.projectId));
+              const workspace =
+                asked ??
+                (parent !== undefined
+                  ? undefined
+                  : conversationId !== undefined
+                    ? await this.workspaceFor(
+                        places.projectId,
+                        places.directoryIds,
+                      )
+                    : owns
+                      ? await this.workspaceFor(
+                          places.projectId,
+                          places.directoryIds,
+                        )
+                      : undefined);
+              return {
+                tasks: board.make(
+                  {
+                    tasks,
+                    parent,
+                    conversationId,
+                    ...(owns ? { projectId: project.id } : {}),
+                    directoryIds: places.directoryIds,
+                    status: args.optionalString("status"),
+                    workspace,
+                  },
+                  USER,
+                ),
+              };
+            },
+          );
         },
       ),
 
@@ -2214,10 +2238,21 @@ export class Tasks {
 
       // A new run, in a session that remembers nothing, on the worktree the task already has.
       op(wire, "tasks", "rerun", (args): TaskResults["rerun"] => {
-        const { task, run } = this.#runner.rerun(args.string("taskId"));
-        // A fresh session does not keep waiting on the question the previous run asked.
-        this.#questions.cancelPendingOf(task.id, "the task was started over");
-        return { task, run: runViewOf(run) };
+        const taskId = args.string("taskId");
+        return this.#dedup.runSync(
+          args.optionalString("clientMutationId"),
+          "tasks.rerun",
+          { taskId },
+          () => {
+            const { task, run } = this.#runner.rerun(taskId);
+            // A fresh session does not keep waiting on the question the previous run asked.
+            this.#questions.cancelPendingOf(
+              task.id,
+              "the task was started over",
+            );
+            return { task, run: runViewOf(run) };
+          },
+        );
       }),
 
       op(wire, "tasks", "unarchive", (args): TaskResults["unarchive"] => {

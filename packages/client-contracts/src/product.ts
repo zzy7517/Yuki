@@ -1354,6 +1354,7 @@ export interface UpgradeCheckView {
 }
 
 export interface UpgradeArgs {
+  status: Record<string, never>;
   check: Record<string, never>;
   /** `force` restarts over work that is going on this machine instead of waiting for it. */
   start: { force?: boolean; release?: string };
@@ -1361,9 +1362,71 @@ export interface UpgradeArgs {
 }
 
 export interface UpgradeResults {
+  status: { status: UpgradeStatusView | null };
   check: UpgradeCheckView;
   start: { id: string };
   cancel: { cancelled: boolean };
+}
+
+/* ------------------------------------------------------------------ relay */
+
+export interface RelayStatusView {
+  configured: boolean;
+  url: string | null;
+  status: "disabled" | "connecting" | "connected" | "reconnecting" | "error";
+  relayHostId: string;
+  relayEpoch: number;
+  activeClients: number;
+  error: string | null;
+}
+
+export interface RelayDeviceView {
+  id: string;
+  name: string;
+  createdAt: number;
+  lastSeenAt: number | null;
+  revokedAt: number | null;
+  connected: boolean;
+}
+
+export interface RelayPairingCodeView {
+  uri: string;
+  offer: import("@yuki/relay-contract").PairingOfferV2;
+  expiresAt: number;
+}
+
+export interface RelayArgs {
+  status: Record<string, never>;
+  devices: Record<string, never>;
+  configure: { url: string | null; joinSecret?: string };
+  createPairingCode: {
+    mode?: import("@yuki/relay-contract").RelayRouteMode;
+  };
+  revokeDevice: { deviceId: string };
+}
+
+export interface RelayResults {
+  status: RelayStatusView;
+  devices: { devices: RelayDeviceView[] };
+  configure: RelayStatusView;
+  createPairingCode: RelayPairingCodeView;
+  revokeDevice: { revoked: boolean };
+}
+
+export interface AttachmentReadChunkArgs {
+  attachmentId: string;
+  offset?: number;
+  length?: number;
+}
+
+export interface AttachmentReadChunkResult {
+  id: string;
+  name: string;
+  contentType: string;
+  size: number;
+  offset: number;
+  data: string;
+  done: boolean;
 }
 
 /* ------------------------------------------------------------------ projects */

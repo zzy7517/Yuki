@@ -8,6 +8,7 @@ import { showToast } from "../components/toast";
 import { uiText } from "../i18n";
 import { canSaveFiles, createFileSaver } from "./file-saver";
 import { problemText } from "./problem-text";
+import { readAttachmentOverWire } from "./relay-transport";
 
 // A file a message carried, saved on a press: the host's copy (`GET /attachments/<id>`, served as
 // bytes to save) into the app's storage; a browser downloads it. One at a time; the app mounts
@@ -80,13 +81,23 @@ export function createAttachmentFiles(host: ReturnType<typeof useHost>) {
     });
     try {
       const path = attachmentPicturePath(file.id);
-      const response = await authedGet(address, path, {
-        signal: controller.signal,
-      });
-      if (!response.ok) throw new Error(`${file.name}: ${response.status}`);
-      const bytes = await readResponseBytes(response, (fraction) =>
-        progress.update({ progress: fraction }),
-      );
+      let bytes: Uint8Array;
+      if (address.relay && host.can("attachments.readChunk")) {
+        const fetched = await readAttachmentOverWire(
+          (args) => host.call("attachments", "readChunk", args),
+          file.id,
+          (fraction) => progress.update({ progress: fraction }),
+        );
+        bytes = fetched.bytes;
+      } else {
+        const response = await authedGet(address, path, {
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(`${file.name}: ${response.status}`);
+        bytes = await readResponseBytes(response, (fraction) =>
+          progress.update({ progress: fraction }),
+        );
+      }
       if (controller.signal.aborted) {
         progress.dismiss();
         return;

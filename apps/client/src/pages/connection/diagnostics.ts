@@ -13,6 +13,19 @@ export async function diagnose(
   address: HostAddress,
 ): Promise<ConnectionFailure> {
   const timeout = AbortSignal.timeout(3500);
+  if (address.relay) {
+    try {
+      const relayHttp = address.relay.url.replace(/^ws/, "http");
+      const up = await fetch(`${relayHttp}/up`, {
+        signal: timeout,
+        redirect: "error",
+      });
+      if (!up.ok || (await up.text()).trim() !== "ok") return "not-yuki";
+      return "address";
+    } catch {
+      return "address";
+    }
+  }
   try {
     const up = await fetch(`${address.origin}/up`, {
       signal: timeout,

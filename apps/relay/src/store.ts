@@ -1,0 +1,342 @@
+/**
+ * Minimal zero-payload SQLite store for the single-node Yuki Relay.
+ *
+ * Stores ONLY host public identity metadata and SHA-256 hashes of invite/resume credentials —
+ * never message contents, attachments, or plaintext tokens.
+ */
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { RELAY_LIMITS } from "@yuki/relay-contract";
+
+export interface StoredHost {
+  readonly relayHostId: string;
+  readonly hostX25519PubB64: string;
+  readonly hostEd25519PubB64: string;
+  readonly relayEpoch: number;
+  readonly registeredAt: number;
+  readonly lastSeenAt: number;
+}
+
+export type CredentialVerification =
+  | {
+      readonly ok: true;
+      readonly kind: "invite";
+    }
+  | {
+      readonly ok: true;
+      readonly kind: "resume";
+      readonly deviceId: string;
+      readonly acceptedAs: "current" | "grace";
+      readonly expiresAt: number;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+    };
+
+export class RelayStore {
+  readonly #db: DatabaseSync;
+  readonly #now: () => number;
+
+  constructor(dbPath: string, now: () => number = Date.now) {
+    if (dbPath !== ":memory:") {
+      mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+    }
+    this.#db = new DatabaseSync(dbPath);
+    this.#now = now;
+    this.#db.exec("PRAGMA journal_mode = WAL");
+    this.#db.exec("PRAGMA foreign_keys = ON");
+    this.#db.exec("PRAGMA busy_timeout = 5000");
+    this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS hosts (
+        relay_host_id TEXT PRIMARY KEY,
+        host_x25519_pub TEXT NOT NULL,
+        host_ed25519_pub TEXT NOT NULL,
+        relay_epoch INTEGER NOT NULL DEFAULT 1,
+        registered_at INTEGER NOT NULL,
+        last_seen_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS invites (
+        invite_hash TEXT PRIMARY KEY,
+        relay_host_id TEXT NOT NULL REFERENCES hosts(relay_host_id) ON DELETE CASCADE,
+        expires_at INTEGER NOT NULL,
+        uses_left INTEGER NOT NULL,
+        cooldown_until INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS device_credentials (
+        relay_host_id TEXT NOT NULL REFERENCES hosts(relay_host_id) ON DELETE CASCADE,
+        device_id TEXT NOT NULL,
+        current_hash TEXT NOT NULL,
+        current_expires_at INTEGER NOT NULL,
+        grace_hash TEXT,
+        grace_expires_at INTEGER,
+        last_req_id TEXT,
+        revoked_at INTEGER,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (relay_host_id, device_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_device_cred_hash
+        ON device_credentials(relay_host_id, current_hash);
+      CREATE INDEX IF NOT EXISTS idx_device_grace_hash
+        ON device_credentials(relay_host_id, grace_hash);
+    `);
+  }
+
+  close(): void {
+    this.#db.close();
+  }
+
+  getHost(relayHostId: string): StoredHost | undefined {
+    const row = this.#db
+      .prepare(
+        "SELECT relay_host_id, host_x25519_pub, host_ed25519_pub, relay_epoch, registered_at, last_seen_at FROM hosts WHERE relay_host_id = ?",
+      )
+      .get(relayHostId) as Record<string, unknown> | undefined;
+    if (row === undefined) return undefined;
+    return {
+      relayHostId: String(row.relay_host_id),
+      hostX25519PubB64: String(row.host_x25519_pub),
+      hostEd25519PubB64: String(row.host_ed25519_pub),
+      relayEpoch: Number(row.relay_epoch),
+      registeredAt: Number(row.registered_at),
+      lastSeenAt: Number(row.last_seen_at),
+    };
+  }
+
+  /**
+   * Register or touch a host. Refuses if the same `relayHostId` presents different keys.
+   */
+  upsertHost(input: {
+    relayHostId: string;
+    hostX25519PubB64: string;
+    hostEd25519PubB64: string;
+    relayEpoch: number;
+  }): StoredHost {
+    const now = this.#now();
+    const existing = this.getHost(input.relayHostId);
+    if (existing !== undefined) {
+      if (
+        existing.hostX25519PubB64 !== input.hostX25519PubB64 ||
+        existing.hostEd25519PubB64 !== input.hostEd25519PubB64
+      ) {
+        throw new Error("host_key_mismatch");
+      }
+      const nextEpoch = Math.max(existing.relayEpoch, input.relayEpoch);
+      this.#db
+        .prepare(
+          "UPDATE hosts SET last_seen_at = ?, relay_epoch = ? WHERE relay_host_id = ?",
+        )
+        .run(now, nextEpoch, input.relayHostId);
+      return { ...existing, lastSeenAt: now, relayEpoch: nextEpoch };
+    }
+    this.#db
+      .prepare(
+        "INSERT INTO hosts (relay_host_id, host_x25519_pub, host_ed25519_pub, relay_epoch, registered_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        input.relayHostId,
+        input.hostX25519PubB64,
+        input.hostEd25519PubB64,
+        Math.max(1, input.relayEpoch),
+        now,
+        now,
+      );
+    return {
+      relayHostId: input.relayHostId,
+      hostX25519PubB64: input.hostX25519PubB64,
+      hostEd25519PubB64: input.hostEd25519PubB64,
+      relayEpoch: Math.max(1, input.relayEpoch),
+      registeredAt: now,
+      lastSeenAt: now,
+    };
+  }
+
+  createInvite(input: {
+    relayHostId: string;
+    inviteTokenHash: string;
+    expiresAt: number;
+    maxUses: number;
+  }): void {
+    const now = this.#now();
+    this.#db
+      .prepare(
+        "DELETE FROM invites WHERE relay_host_id = ? AND expires_at <= ?",
+      )
+      .run(input.relayHostId, now);
+    this.#db
+      .prepare(
+        "INSERT OR REPLACE INTO invites (invite_hash, relay_host_id, expires_at, uses_left, cooldown_until, created_at) VALUES (?, ?, ?, ?, 0, ?)",
+      )
+      .run(
+        input.inviteTokenHash,
+        input.relayHostId,
+        input.expiresAt,
+        Math.max(1, Math.min(input.maxUses, RELAY_LIMITS.inviteMaxUses)),
+        now,
+      );
+  }
+
+  /**
+   * Idempotent credential install with current + grace overlap.
+   * Re-sending the same `reqId` returns the committed expiry without rotating twice.
+   */
+  installCredential(input: {
+    relayHostId: string;
+    deviceId: string;
+    reqId: string;
+    resumeTokenHash: string;
+    expiresAt: number;
+    graceMs?: number;
+  }): { committed: true; expiresAt: number } {
+    const now = this.#now();
+    const existing = this.#db
+      .prepare(
+        "SELECT current_hash, current_expires_at, last_req_id, revoked_at FROM device_credentials WHERE relay_host_id = ? AND device_id = ?",
+      )
+      .get(input.relayHostId, input.deviceId) as
+      | Record<string, unknown>
+      | undefined;
+
+    if (
+      existing !== undefined &&
+      existing.last_req_id === input.reqId &&
+      existing.revoked_at === null
+    ) {
+      return {
+        committed: true,
+        expiresAt: Number(existing.current_expires_at),
+      };
+    }
+
+    const graceTtl = input.graceMs ?? RELAY_LIMITS.graceTtlMs;
+    const graceHash =
+      existing !== undefined &&
+      existing.revoked_at === null &&
+      String(existing.current_hash) !== input.resumeTokenHash &&
+      Number(existing.current_expires_at) > now
+        ? String(existing.current_hash)
+        : null;
+    const graceExpiresAt =
+      graceHash !== null
+        ? Math.min(Number(existing!.current_expires_at), now + graceTtl)
+        : null;
+
+    this.#db
+      .prepare(
+        `INSERT INTO device_credentials
+          (relay_host_id, device_id, current_hash, current_expires_at, grace_hash, grace_expires_at, last_req_id, revoked_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+         ON CONFLICT(relay_host_id, device_id) DO UPDATE SET
+          current_hash = excluded.current_hash,
+          current_expires_at = excluded.current_expires_at,
+          grace_hash = excluded.grace_hash,
+          grace_expires_at = excluded.grace_expires_at,
+          last_req_id = excluded.last_req_id,
+          revoked_at = NULL,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.relayHostId,
+        input.deviceId,
+        input.resumeTokenHash,
+        input.expiresAt,
+        graceHash,
+        graceExpiresAt,
+        input.reqId,
+        now,
+      );
+    return { committed: true, expiresAt: input.expiresAt };
+  }
+
+  revokeDevice(relayHostId: string, deviceId: string): boolean {
+    const now = this.#now();
+    const res = this.#db
+      .prepare(
+        "UPDATE device_credentials SET revoked_at = ?, updated_at = ? WHERE relay_host_id = ? AND device_id = ? AND revoked_at IS NULL",
+      )
+      .run(now, now, relayHostId, deviceId);
+    return Number(res.changes) > 0;
+  }
+
+  /**
+   * Verify a hashed client credential against active resume credentials (current/grace) or invites.
+   */
+  verifyCredential(
+    relayHostId: string,
+    credentialHash: string,
+    cooldownMs: number = RELAY_LIMITS.inviteCooldownMs,
+  ): CredentialVerification {
+    const now = this.#now();
+    const resume = this.#db
+      .prepare(
+        `SELECT device_id, current_hash, current_expires_at, grace_hash, grace_expires_at
+         FROM device_credentials
+         WHERE relay_host_id = ? AND revoked_at IS NULL AND (current_hash = ? OR grace_hash = ?)`,
+      )
+      .get(relayHostId, credentialHash, credentialHash) as
+      | Record<string, unknown>
+      | undefined;
+
+    if (resume !== undefined) {
+      if (
+        resume.current_hash === credentialHash &&
+        Number(resume.current_expires_at) > now
+      ) {
+        return {
+          ok: true,
+          kind: "resume",
+          deviceId: String(resume.device_id),
+          acceptedAs: "current",
+          expiresAt: Number(resume.current_expires_at),
+        };
+      }
+      if (
+        resume.grace_hash === credentialHash &&
+        resume.grace_expires_at !== null &&
+        Number(resume.grace_expires_at) > now
+      ) {
+        return {
+          ok: true,
+          kind: "resume",
+          deviceId: String(resume.device_id),
+          acceptedAs: "grace",
+          expiresAt: Number(resume.current_expires_at),
+        };
+      }
+      return { ok: false, reason: "credential_expired" };
+    }
+
+    const invite = this.#db
+      .prepare(
+        "SELECT invite_hash, expires_at, uses_left, cooldown_until FROM invites WHERE relay_host_id = ? AND invite_hash = ?",
+      )
+      .get(relayHostId, credentialHash) as Record<string, unknown> | undefined;
+    if (invite === undefined) {
+      return { ok: false, reason: "unknown_credential" };
+    }
+    if (Number(invite.expires_at) <= now) {
+      this.#db
+        .prepare("DELETE FROM invites WHERE invite_hash = ?")
+        .run(credentialHash);
+      return { ok: false, reason: "invite_expired" };
+    }
+    const usesLeft = Number(invite.uses_left);
+    if (usesLeft <= 0) {
+      return { ok: false, reason: "invite_exhausted" };
+    }
+    if (Number(invite.cooldown_until) > now) {
+      return { ok: false, reason: "invite_cooldown" };
+    }
+    this.#db
+      .prepare(
+        "UPDATE invites SET uses_left = ?, cooldown_until = ? WHERE invite_hash = ?",
+      )
+      .run(usesLeft - 1, now + cooldownMs, credentialHash);
+    return { ok: true, kind: "invite" };
+  }
+}

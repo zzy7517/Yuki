@@ -25,10 +25,14 @@ import type { InboxResponse, InboxResults } from "./inbox";
 import type {
   AgentArgs,
   AgentResults,
+  AttachmentReadChunkArgs,
+  AttachmentReadChunkResult,
   ConversationArgs,
   ConversationResults,
   ProjectArgs,
   ProjectResults,
+  RelayArgs,
+  RelayResults,
   SshHostResults,
   UpgradeArgs,
   UpgradeResults,
@@ -81,6 +85,7 @@ export const OPERATION_ACTIONS = {
     "runtimeAccount",
     "runtimeAdmin",
   ],
+  attachments: ["readChunk"],
   channels: ["pair", "confirmPair", "add", "update", "remove", "setEnabled"],
   conversations: [
     "create",
@@ -181,6 +186,13 @@ export const OPERATION_ACTIONS = {
     "disable",
     "installTask",
     "installChat",
+  ],
+  relay: [
+    "status",
+    "devices",
+    "configure",
+    "createPairingCode",
+    "revokeDevice",
   ],
   rustAcceleration: [
     "status",
@@ -288,7 +300,7 @@ export const OPERATION_ACTIONS = {
     "sessionHistory",
   ],
   /** The checkout the host runs from (`product.ts`): checked, brought forward, and ended. */
-  upgrade: ["check", "start", "cancel"],
+  upgrade: ["status", "check", "start", "cancel"],
   usage: ["refreshPricing", "setCustomPrice", "deleteCustomPrice"],
   workspaces: ["scan", "setSettings", "runNow", "remove"],
 } as const;
@@ -311,6 +323,7 @@ type UnknownResults = {
  */
 export interface OperationResults extends UnknownResults {
   agents: AgentResults;
+  attachments: { readChunk: AttachmentReadChunkResult };
   collaboration: CollaborationResults;
   channels: ChannelResults;
   conversations: ConversationResults;
@@ -323,6 +336,7 @@ export interface OperationResults extends UnknownResults {
     installTask: LayerTaskResult;
     installChat: LayerChatResult;
   };
+  relay: RelayResults;
   rustAcceleration: RustAccelerationResults;
   sessions: {
     subagent: { id: string };
@@ -400,6 +414,7 @@ type UnknownArgs = {
  */
 export interface OperationArgs extends UnknownArgs {
   agents: AgentArgs;
+  attachments: { readChunk: AttachmentReadChunkArgs };
   collaboration: CollaborationArgs;
   channels: ChannelArgs;
   conversations: ConversationArgs;
@@ -422,6 +437,7 @@ export interface OperationArgs extends UnknownArgs {
       locale?: "en" | "zh";
     };
   };
+  relay: RelayArgs;
   rustAcceleration: RustAccelerationArgs;
   sessions: SessionArgs;
   skills: SkillLibraryArgs;
@@ -512,6 +528,8 @@ export interface TaskArgs {
     directoryIds?: string[];
     status?: BoardTaskStatus;
     workspace?: TaskWorkspaceMode;
+    /** Optional idempotency key so retries over flaky/relayed links never duplicate tasks. */
+    clientMutationId?: string;
   };
   /** The agent's proposal becomes a task, with what the user changed in the form. */
   confirmDraft: {
@@ -545,7 +563,7 @@ export interface TaskArgs {
   /** Refused while a run is going, unless `stopRuns` stops it first. */
   archive: { taskId: string; stopRuns?: boolean };
   interrupt: { taskId: string; runId: string };
-  rerun: { taskId: string };
+  rerun: { taskId: string; clientMutationId?: string };
   /** One id or a list of them, and at least one. */
   unarchive: { taskId?: string; taskIds?: string[] };
   addDependency: { taskId: string; dependsOn: string; requireDone?: boolean };

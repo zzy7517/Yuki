@@ -33,6 +33,8 @@ import {
   RustAccelerationService,
   type LocalRustOptions,
 } from "./rust-acceleration";
+import { PairedDevices } from "./relay/devices";
+import { RelayBridge } from "./relay/bridge";
 import { Settings } from "./settings";
 import { offered } from "@yuki/runtimes";
 import {
@@ -155,6 +157,13 @@ export interface HostOptions {
     | undefined;
   /** Optional local Rust acceleration overrides (e.g. custom downloader/env in tests). */
   rustAcceleration?: LocalRustOptions | undefined;
+  /** Optional Yuki Relay endpoint (same-Wi-Fi LAN or public VPS) to connect outbound to. */
+  relay?:
+    | {
+        url?: string | undefined;
+        joinSecret?: string | undefined;
+      }
+    | undefined;
 }
 
 export interface Host {
@@ -178,6 +187,8 @@ export interface Host {
    * all the same, and the library's page says the host has none.
    */
   readonly skills: SkillsService | undefined;
+  /** Outbound Yuki Relay bridge (same-Wi-Fi LAN or public VPS). */
+  readonly relay: RelayBridge | undefined;
   /** How many clients are connected. */
   clients(): number;
   /**
@@ -556,6 +567,28 @@ export async function startHost(options: HostOptions): Promise<Host> {
     db.close();
     throw error;
   }
+  // Attach optional outbound Relay bridge last so local/SSH/pipe readiness never depends on it.
+  let relay: RelayBridge | undefined;
+  try {
+    relay = await RelayBridge.create({
+      dataDir,
+      hostPort: pipe.port,
+      pipe,
+      wire,
+      devices: new PairedDevices(store, options.now),
+      settings: new Settings(store),
+      ...(options.relay?.url === undefined
+        ? {}
+        : { initialRelayUrl: options.relay.url }),
+      ...(options.relay?.joinSecret === undefined
+        ? {}
+        : { initialJoinSecret: options.relay.joinSecret }),
+      warn,
+    });
+  } catch (error) {
+    warn(`[relay] relay bridge could not start: ${messageOf(error)}`);
+  }
+
   // The supervisor that started this host is told it is up, and what it runs: what an update's
   // verification waits for. Not waited for, and not fatal when it cannot be told.
   if (supervisor !== undefined)
@@ -598,6 +631,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
       product.memory.stop();
       product.channels.stop();
       ssh.halt();
+      await relay
+        ?.stop()
+        .catch((error: unknown) => warn(`[relay] ${String(error)}`));
       await upgrade.halt();
       await product.tasks
         .detach()
@@ -629,6 +665,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
     ssh,
     rustAcceleration,
     skills,
+    relay,
     upgrade,
     clients: () => pipe.clients,
     stop,

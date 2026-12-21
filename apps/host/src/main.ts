@@ -17,6 +17,8 @@ interface Flags {
   webDir?: string | undefined;
   tokenFile?: string | undefined;
   checkout?: string | undefined;
+  relayUrl?: string | undefined;
+  relayJoinSecret?: string | undefined;
   allowOrigins: string[];
   /** `pnpm dev`: the host is started again on every change. */
   dev: boolean;
@@ -45,6 +47,8 @@ The host is started by its supervisor ("pnpm start"), which is what lets it upda
   --checkout <dir>      the working tree to check for updates (default: the one this host runs from)
   --allow-origin <url>  another origin that may open the socket (repeatable; the dev page's)
   --token-file <file>   the access token's file (default <data-dir>/access-token)
+  --relay <url>         outbound Yuki Relay WebSocket URL (same-Wi-Fi LAN or public VPS)
+  --relay-join-secret <str> optional shared secret for the relay
   --dev                 under "pnpm dev": the checkout can be checked for updates, not updated
   --version
   --help`;
@@ -66,6 +70,8 @@ function parse(argv: readonly string[]): Flags | string {
     "--web-dir": "webDir",
     "--token-file": "tokenFile",
     "--checkout": "checkout",
+    "--relay": "relayUrl",
+    "--relay-join-secret": "relayJoinSecret",
   } as const;
   for (let at = 0; at < argv.length; at++) {
     const word = argv[at] ?? "";
@@ -105,6 +111,8 @@ function parse(argv: readonly string[]): Flags | string {
     webDir: words.webDir,
     tokenFile: words.tokenFile,
     checkout: words.checkout,
+    relayUrl: words.relayUrl,
+    relayJoinSecret: words.relayJoinSecret,
     allowOrigins: flags.allowOrigins,
     dev: flags.dev,
     help: flags.help,
@@ -156,6 +164,14 @@ async function main(): Promise<number> {
     ...(parsed.port === undefined ? {} : { port: parsed.port }),
     ...(webDir === undefined ? {} : { webDir }),
     ...(parsed.tokenFile === undefined ? {} : { tokenFile: parsed.tokenFile }),
+    ...(parsed.relayUrl === undefined && parsed.relayJoinSecret === undefined
+      ? {}
+      : {
+          relay: {
+            url: parsed.relayUrl,
+            joinSecret: parsed.relayJoinSecret,
+          },
+        }),
     allowOrigins: parsed.allowOrigins,
     upgrade: {
       dev: parsed.dev,

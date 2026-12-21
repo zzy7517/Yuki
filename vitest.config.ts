@@ -8,6 +8,7 @@ export default defineConfig({
     env: { YUKI_LAYERFS_BIN: "" },
     include: [
       "apps/host/test/**/*.test.ts",
+      "apps/relay/test/**/*.test.ts",
       "apps/remote/test/**/*.test.ts",
       "packages/*/test/**/*.test.ts",
     ],

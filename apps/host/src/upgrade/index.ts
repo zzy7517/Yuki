@@ -913,6 +913,13 @@ export function registerUpgrade(
   runningCommit: string | null,
 ): () => void {
   const off = [
+    op(
+      wire,
+      "upgrade",
+      "status",
+      () => ({ status: upgrader.status() ?? null }),
+      { unordered: true },
+    ),
     op(wire, "upgrade", "check", async () => ({
       ...(await upgrader.check()),
       runningCommit,

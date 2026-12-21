@@ -180,6 +180,11 @@ export function createUpgradeWatch(onFinished: () => void) {
   }
 
   async function read(probe: Probe) {
+    // Relayed hosts have no direct HTTP origin reachable from the client; skip HTTP polling.
+    if (probe.address.relay) {
+      unreachable.set(false);
+      return;
+    }
     const request = new AbortController();
     probe.request = request;
     const timeout = setTimeout(

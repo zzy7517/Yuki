@@ -7,6 +7,7 @@ import { fileSize } from "@yuki/client-contracts/composer-draft";
 import { platform, signal } from "nsh";
 import { AUTHED_GET_TIMEOUTS, authedGet } from "./authed-fetch";
 import { useHost } from "./host";
+import { readAttachmentOverWire } from "./relay-transport";
 
 /** A Markdown image whose `src` is a host attachment (`/attachments/<id>`). */
 export function attachmentIdOfSrc(src: string): string | undefined {
@@ -82,19 +83,36 @@ export function forgetPicture(origin: string, id: string) {
  * The host's copy of a picture, kept by the app rather than by whoever asked: a row recycled
  * mid-fetch leaves it to the next one. A failed fetch is not kept, so the next asks again.
  */
-function load(address: HostAddress, id: string) {
+function load(
+  address: HostAddress,
+  id: string,
+  host?: ReturnType<typeof useHost>,
+) {
   const key = keyOf(address.origin, id);
   const entry = entryOf(key);
   if (entry.request) return;
   const path = attachmentPicturePath(id);
-  const request = authedGet(address, path, {
-    signal: AbortSignal.timeout(AUTHED_GET_TIMEOUTS.picture),
-  }).then(async (response) => {
-    if (!response.ok) throw new Error(`${path}: ${response.status}`);
-    const type = response.headers.get("content-type")?.split(";")[0];
-    if (!isPictureType(type)) throw new Error(`${path}: not a picture`);
-    return pictureUrl(new Uint8Array(await response.arrayBuffer()), type!);
-  });
+  const request =
+    address.relay && host && host.can("attachments.readChunk")
+      ? readAttachmentOverWire(
+          (args) => host.call("attachments", "readChunk", args),
+          id,
+        ).then(({ bytes, contentType }) => {
+          const type = contentType.split(";")[0];
+          if (!isPictureType(type)) throw new Error(`${path}: not a picture`);
+          return pictureUrl(bytes, type!);
+        })
+      : authedGet(address, path, {
+          signal: AbortSignal.timeout(AUTHED_GET_TIMEOUTS.picture),
+        }).then(async (response) => {
+          if (!response.ok) throw new Error(`${path}: ${response.status}`);
+          const type = response.headers.get("content-type")?.split(";")[0];
+          if (!isPictureType(type)) throw new Error(`${path}: not a picture`);
+          return pictureUrl(
+            new Uint8Array(await response.arrayBuffer()),
+            type!,
+          );
+        });
   entry.request = request;
   entry.state.set({});
   request.then(
@@ -135,7 +153,7 @@ export function useAttachmentPictures() {
       failed: () => state().failed === true,
       load: () => {
         const address = host.address();
-        if (address) load(address, file.id);
+        if (address) load(address, file.id, host);
       },
     };
   };

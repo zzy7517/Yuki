@@ -240,6 +240,9 @@ importers:
       '@yuki/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts
+      '@yuki/relay-contract':
+        specifier: '*'
+        version: link:../../packages/relay-contract
       diff:
         specifier: ^9.0.0
         version: 9.0.0
@@ -268,15 +271,6 @@ importers:
       '@botiverse/oar':
         specifier: 0.155.0
         version: 0.155.0(patch_hash=c310f9d2abd50b2402f38cacb83e1b8cfc0a5dbfa2bc35de88e64f1b1bcfb2aa)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
-      '@yuki/client-contracts':
-        specifier: '*'
-        version: link:../../packages/client-contracts
-      '@yuki/client-wire-proto':
-        specifier: '*'
-        version: link:../../packages/client-wire-proto
-      '@yuki/places':
-        specifier: '*'
-        version: link:../../packages/places
       '@mastra/core':
         specifier: 1.91.0
         version: 1.91.0(express@5.3.0)(zod@4.6.7)
@@ -286,6 +280,18 @@ importers:
       '@mastra/memory':
         specifier: 1.45.0
         version: 1.45.0(@mastra/core@1.91.0(express@5.3.0)(zod@4.6.7))
+      '@yuki/client-contracts':
+        specifier: '*'
+        version: link:../../packages/client-contracts
+      '@yuki/client-wire-proto':
+        specifier: '*'
+        version: link:../../packages/client-wire-proto
+      '@yuki/places':
+        specifier: '*'
+        version: link:../../packages/places
+      '@yuki/relay-contract':
+        specifier: '*'
+        version: link:../../packages/relay-contract
       '@yuki/remote':
         specifier: '*'
         version: link:../remote
@@ -308,6 +314,34 @@ importers:
       '@types/ws':
         specifier: ^8.18.0
         version: 8.18.2
+      '@yuki/relay':
+        specifier: '*'
+        version: link:../relay
+
+  apps/relay:
+    dependencies:
+      '@yuki/relay-contract':
+        specifier: '*'
+        version: link:../../packages/relay-contract
+      tsx:
+        specifier: ^4.20.0
+        version: 4.23.15
+      ws:
+        specifier: ^8.18.0
+        version: 8.23.0
+    devDependencies:
+      '@types/node':
+        specifier: ^24.10.0
+        version: 24.19.4
+      '@types/ws':
+        specifier: ^8.18.0
+        version: 8.18.2
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 4.1.9
+        version: 4.1.9(@types/node@24.19.4)(vite@8.4.0(@types/node@24.19.4)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0))
 
   apps/remote:
     dependencies:
@@ -336,6 +370,9 @@ importers:
       '@yuki/client-wire-proto':
         specifier: '*'
         version: link:../client-wire-proto
+      '@yuki/relay-contract':
+        specifier: '*'
+        version: link:../relay-contract
       diff:
         specifier: ^9.0.0
         version: 9.0.0
@@ -373,12 +410,12 @@ importers:
 
   packages/places:
     dependencies:
-      '@yuki/client-contracts':
-        specifier: '*'
-        version: link:../client-contracts
       '@simple-git/argv-parser':
         specifier: 3.0.0
         version: 3.0.0
+      '@yuki/client-contracts':
+        specifier: '*'
+        version: link:../client-contracts
       execa:
         specifier: 10.2.1
         version: 10.2.1
@@ -404,6 +441,18 @@ importers:
       vitest:
         specifier: 4.1.9
         version: 4.1.9(@types/node@22.19.19)(vite@8.4.0(@types/node@22.19.19)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0))
+
+  packages/relay-contract:
+    devDependencies:
+      '@types/node':
+        specifier: ^24.10.0
+        version: 24.19.4
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 4.1.9
+        version: 4.1.9(@types/node@24.19.4)(vite@8.4.0(@types/node@24.19.4)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0))
 
   packages/reposcan:
     dependencies:

@@ -30,10 +30,12 @@ import type {
   ThinkingLevel,
 } from "@yuki/client-contracts";
 import {
+  ATTACH_CHUNK_BYTES,
   isSubscriptionSource,
   isThinkingLevel,
   parseChatAnswer,
 } from "@yuki/client-contracts";
+import { open as openFile } from "node:fs/promises";
 import releasePackages from "./layerfs-packages.json" with { type: "json" };
 import { createLayerInstallChat } from "./layerfs-chat";
 import { installTask } from "./tasks/layerfs";
@@ -2509,6 +2511,54 @@ export function registerProduct(deps: ProductDeps): Product {
           contentType: file.attachment.contentType,
           data: (await attachmentBytes(file.path)).toString("base64"),
         };
+      },
+      { unordered: true },
+    ),
+    /**
+     * Chunked attachment read over the Wire (symmetric with 384 KiB uploads) so relayed clients
+     * can fetch images and files up to 20 MiB over the encrypted WebSocket without HTTP side-channels.
+     */
+    op(
+      wire,
+      "attachments",
+      "readChunk",
+      async (args) => {
+        const file = await attachments.read(args.string("attachmentId"));
+        if (file === undefined)
+          throw new Refusal("not_found", "there is no such file");
+        const offset = Math.max(0, args.optionalInteger("offset") ?? 0);
+        const requested = args.optionalInteger("length") ?? ATTACH_CHUNK_BYTES;
+        const length = Math.max(1, Math.min(requested, ATTACH_CHUNK_BYTES));
+        const size = file.attachment.size;
+        if (offset >= size) {
+          return {
+            id: file.attachment.id,
+            name: file.attachment.name,
+            contentType: file.attachment.contentType,
+            size,
+            offset,
+            data: "",
+            done: true,
+          };
+        }
+        const toRead = Math.min(length, size - offset);
+        const buf = Buffer.alloc(toRead);
+        const handle = await openFile(file.path, "r");
+        try {
+          const { bytesRead } = await handle.read(buf, 0, toRead, offset);
+          const slice = buf.subarray(0, bytesRead);
+          return {
+            id: file.attachment.id,
+            name: file.attachment.name,
+            contentType: file.attachment.contentType,
+            size,
+            offset,
+            data: slice.toString("base64"),
+            done: offset + bytesRead >= size,
+          };
+        } finally {
+          await handle.close();
+        }
       },
       { unordered: true },
     ),

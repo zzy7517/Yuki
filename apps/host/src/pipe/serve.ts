@@ -16,6 +16,7 @@ import type { ServerFrame } from "@yuki/client-wire-proto";
 import {
   createConnection,
   type Connection,
+  type Socket,
   type TransportDeps,
 } from "./connection";
 
@@ -42,6 +43,8 @@ export interface PipeServer {
   readonly port: number;
   /** How many clients are connected. */
   readonly clients: number;
+  /** Attach an alternate transport (such as a decrypted Relay data leg) onto the same Wire sink. */
+  attach: (socket: Omit<Socket, "id">) => Connection;
   /** Close every client and stop listening. */
   stop: () => Promise<void>;
 }
@@ -196,6 +199,18 @@ export function servePipe(
             : options.port,
         get clients(): number {
           return connections.size;
+        },
+        attach(socket: Omit<Socket, "id">): Connection {
+          const id = nextId++;
+          const connection = createConnection({ ...socket, id }, deps);
+          connections.set(id, connection);
+          return {
+            handle: (raw) => connection.handle(raw),
+            send: (frame) => connection.send(frame),
+            close: () => {
+              if (connections.delete(id)) connection.close();
+            },
+          };
         },
         async stop(): Promise<void> {
           for (const connection of connections.values()) connection.close();
