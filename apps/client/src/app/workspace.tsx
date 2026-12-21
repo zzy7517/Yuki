@@ -1225,6 +1225,7 @@ export function Workspace(props: {
                 </If>
                 <If when={page() === "tasks"}>
                   <TaskWorkspace
+                    hidden={!!settings()}
                     unread={() => <If when={taskStatus()}>{status()}</If>}
                     layout={props.layout}
                     taskId={task()}

@@ -12,6 +12,7 @@ export const taskPaneListWidth = 300;
 export function TaskWorkspace(props: {
   layout: Layout;
   taskId: string;
+  hidden?: boolean;
   unread?: () => JSX.Element;
   /** Only the tasks of this project, when the list is a project's. */
   projectId?: string;
@@ -81,6 +82,7 @@ export function TaskWorkspace(props: {
         }
       >
         <Tasks
+          hidden={props.hidden}
           layout={props.layout}
           projectId={props.projectId}
           condensed={!!props.taskId && props.layout === "tablet"}

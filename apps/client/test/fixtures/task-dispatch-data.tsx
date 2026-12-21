@@ -146,6 +146,13 @@ const baseProjects: ProjectView[] = [
 
 function buildTasks(scenario: string): BoardTaskView[] {
   if (scenario === "empty") return [];
+  if (scenario === "long") {
+    return buildTasks("dense").map((task) => ({
+      ...task,
+      title:
+        "验证多项目并行执行时的跨机器检查点与长中文任务标题不会挤压工位或覆盖状态灯",
+    }));
+  }
   if (scenario === "single") {
     return [
       {
@@ -782,7 +789,10 @@ export function DispatchFixture(props: {
       "sessions.sess-101": {
         version: 1,
         revisions: {},
-        sections: { metrics: { tokensPerSec: 48.6 } },
+        sections: {
+          metrics: { tokensPerSec: 48.6 },
+          transcript: { messages: [] },
+        },
       },
       "sessions.sess-180": {
         version: 1,
@@ -792,7 +802,10 @@ export function DispatchFixture(props: {
       "sessions.sess-191": {
         version: 1,
         revisions: {},
-        sections: { metrics: { tokensPerSec: 39.4 } },
+        sections: {
+          metrics: { tokensPerSec: 39.4 },
+          transcript: { messages: [] },
+        },
       },
       ...taskTargets,
       ...convTargets,
@@ -834,7 +847,10 @@ export function DispatchFixture(props: {
   };
 
   host.call = (async (target: string, action: string, args: unknown) => {
-    calls.set([...calls(), `${target}.${action}:${JSON.stringify(args)}`]);
+    calls.update((previous) => [
+      ...previous,
+      `${target}.${action}:${JSON.stringify(args)}`,
+    ]);
     if (target === "tasks" && action === "update") {
       const payload = args as { taskId: string; status?: BoardTaskStatus };
       if (payload.status)
@@ -901,6 +917,43 @@ export function DispatchFixture(props: {
     return {};
   }) as typeof host.call;
 
+  const targetNumber = currentScenario() === "single" ? 101 : 191;
+  const simulate = (runStatus: "queued" | "running" | "completed") => {
+    mutateTask(`t-${targetNumber}`, {
+      status: runStatus === "completed" ? "in_review" : "in_progress",
+      runStatus,
+      queueReason: runStatus === "queued" ? "machine_offline" : null,
+    });
+  };
+  let seq = 0;
+  function toolResult() {
+    const key = `sessions.sess-${targetNumber}`;
+    seq++;
+    const message = {
+      role: "toolResult",
+      toolCallId: `call-${seq}`,
+      toolName: "read",
+      content: [],
+      isError: false,
+      timestamp: fixedNow,
+    };
+    host.state.update((state) => ({
+      ...state,
+      targets: {
+        ...state.targets,
+        [key]: {
+          version: seq + 1,
+          revisions: {},
+          sections: {
+            ...state.targets[key]?.sections,
+            transcript: {
+              messages: [{ entryId: `e-${seq}`, seq, at: fixedNow, message }],
+            },
+          },
+        },
+      },
+    }));
+  }
   const layout = () => layoutOf(windowSize().width);
   const openTaskId = signal("");
   const theme = signal<"light" | "dark" | "system">("system");
@@ -939,6 +992,24 @@ export function DispatchFixture(props: {
                     }
                   >
                     <Text>Reassign 191</Text>
+                  </View>
+                  <Each of={["queued", "running", "completed"] as const}>
+                    {(state) => (
+                      <View
+                        role="button"
+                        accessibilityLabel={state()}
+                        onPress={() => simulate(state())}
+                      >
+                        <Text>{state()}</Text>
+                      </View>
+                    )}
+                  </Each>
+                  <View
+                    role="button"
+                    accessibilityLabel="Tool result"
+                    onPress={toolResult}
+                  >
+                    <Text>Tool result</Text>
                   </View>
                   <Text testID="fixture-calls">{calls().join(" | ")}</Text>
                 </View>

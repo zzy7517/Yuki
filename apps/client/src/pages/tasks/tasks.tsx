@@ -67,6 +67,7 @@ export function Tasks(props: {
   unread?: () => JSX.Element;
   /** The task open beside the list, highlighted in it. */
   selected?: string;
+  hidden?: boolean;
   /** Off for a project where no task can be started (one on an SSH host): New is closed, and says why. */
   canCreate?: boolean;
   onOpen: (id: string) => void;
@@ -706,6 +707,7 @@ export function Tasks(props: {
                   }
                 >
                   <TaskWorkspaceOverview
+                    hidden={props.hidden}
                     layout={props.layout}
                     items={filtered()}
                     selected={props.selected}
