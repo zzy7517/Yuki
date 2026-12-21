@@ -9,6 +9,7 @@ import { Badge, Card, Disclosure, Icon } from "../../ui";
 import { StatusDot } from "../../components/status-dot";
 import { useHost } from "../../services/host";
 import { runLine, runTone, runUnderWay } from "./facts";
+import { runStateText } from "./run-state";
 import { UsageLine } from "./usage";
 
 /** A task can stay in the in-progress column after its run ends. */
@@ -320,20 +321,29 @@ function TaskCardStatus(props: { task: BoardTaskView }) {
 
 function runText(task: BoardTaskView) {
   if (task.status === "done") return uiText("taskRunDone");
-  switch (task.runStatus) {
-    case "completed":
-      return uiText("taskRunDone");
-    case "failed":
-    case "interrupted":
-      return uiText("taskRunStopped");
-    case "running":
-    case "starting":
-      return uiText("taskRunRunning");
-    case "queued":
-      return uiText("taskRunQueued");
-    default:
-      return statusName(task.status);
-  }
+  return task.runStatus
+    ? runStateText(task.runStatus, "log")
+    : statusName(task.status);
+}
+
+/** Format a parent task's Now / Then summary line from its subtasks. */
+export function planNowThen(
+  subtasks: readonly BoardTaskView[],
+  options: { includeThen?: boolean } = {},
+): string {
+  const now = subtasks.find((task) => task.status === "in_progress");
+  const then =
+    options.includeThen === false
+      ? undefined
+      : subtasks.find(
+          (task) => task.status === "todo" || task.status === "backlog",
+        );
+  return [
+    now && uiText("taskNow", { title: now.title }),
+    then && uiText("taskThen", { title: then.title }),
+  ]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 /** A subtask's segment in its parent's progress bar: what is not started yet stays grey. */
@@ -369,18 +379,7 @@ export function TaskSummary(props: {
 }) {
   const c = colors();
   const subtasks = () => props.subtasks ?? [];
-  const now = () => subtasks().find((task) => task.status === "in_progress");
-  const then = () =>
-    subtasks().find(
-      (task) => task.status === "todo" || task.status === "backlog",
-    );
-  const plan = () =>
-    [
-      now() && uiText("taskNow", { title: now()!.title }),
-      then() && uiText("taskThen", { title: then()!.title }),
-    ]
-      .filter(Boolean)
-      .join(" · ");
+  const plan = () => planNowThen(subtasks());
   const kind = () => uiText("taskKind");
   const openTask = () =>
     uiText("taskCardOpenTask", { number: props.task.number });

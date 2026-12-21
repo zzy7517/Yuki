@@ -53,7 +53,7 @@ import { Refusal } from "./wire";
 export { compareKey, markerRoot, markedRepository } from "@yuki/reposcan";
 
 /** How long git has to answer a question about a directory. */
-const ASK_MS = 15_000;
+export const ASK_MS = 15_000;
 
 /* ---------------------------------------------------------------- running git */
 

@@ -77,6 +77,25 @@ function automatic(
 }
 
 // Network access only on a deliberate refresh. Never honor configured fetch
+/**
+ * Reject client-supplied branch names that cannot safely be placed inside a git refspec
+ * (`git check-ref-format` rules plus no leading `-`, no `:`, no glob/whitespace/control chars).
+ */
+export function isValidBranchRef(branch: string): boolean {
+  if (branch === "" || branch.startsWith("-") || branch.startsWith("/"))
+    return false;
+  if (branch.endsWith("/") || branch.endsWith(".") || branch.endsWith(".lock"))
+    return false;
+  if (
+    branch.includes("..") ||
+    branch.includes("//") ||
+    branch.includes("@{") ||
+    branch.includes("/.")
+  )
+    return false;
+  return !/[\u0000-\u0020\u007f~^:?*[\\]/.test(branch);
+}
+
 // destinations (which can point at local heads), prune or write FETCH_HEAD.
 async function fetchRemote(where: Checkout, target: string | null) {
   const remotes = rowsOf(await git(where, "remote")).filter((name) =>
@@ -88,6 +107,11 @@ async function fetchRemote(where: Checkout, target: string | null) {
       ? "origin"
       : remotes[0];
   if (!remote) return false;
+  const targetBranch = target ? target.slice(remote.length + 1) : null;
+  const safeBranch =
+    targetBranch !== null && isValidBranchRef(targetBranch)
+      ? targetBranch
+      : null;
   const refspec = (branch: string) =>
     "+refs/heads/" + branch + ":" + prefix + remote + "/" + branch;
   // A tracked branch may have disappeared on the server. An explicit
@@ -102,7 +126,7 @@ async function fetchRemote(where: Checkout, target: string | null) {
     "--refmap=",
     "--",
     remote,
-    ...(target ? [refspec(target.slice(remote.length + 1))] : []),
+    ...(safeBranch ? [refspec(safeBranch)] : []),
     // Discover new options on the same remote as well.
     refspec("*"),
   );

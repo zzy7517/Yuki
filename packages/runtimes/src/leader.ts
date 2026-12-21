@@ -1,4 +1,44 @@
 import type { RefusedSessionOptions, SessionOptions } from "@botiverse/oar";
+import { AGENT_RUNTIMES } from "@yuki/client-contracts";
+
+type BuiltinRuntime = (typeof AGENT_RUNTIMES)[number];
+type LeaderRuntime = "claude" | "codex";
+
+const KNOWN_RUNTIMES = new Set<string>(AGENT_RUNTIMES);
+
+/** Compile-time exhaustive narrowing for built-in runtimes that support Leader restrictions. */
+function leaderRuntimeOf(runtime: string): LeaderRuntime | undefined {
+  if (!KNOWN_RUNTIMES.has(runtime)) return undefined;
+  const id = runtime as BuiltinRuntime;
+  switch (id) {
+    case "claude":
+    case "codex":
+      return id;
+    case "opencode":
+    case "pi":
+    case "antigravity":
+    case "grok":
+    case "qwen":
+    case "cursor":
+    case "vibe":
+    case "bottega":
+    case "codebuddy":
+    case "devin":
+    case "dsh":
+    case "factory":
+    case "kimi":
+    case "muse":
+    case "qoder":
+      return undefined;
+    default: {
+      const _exhaustive: never = id;
+      return _exhaustive;
+    }
+  }
+}
+
+/** Canonical MCP bridge server name shared by host tools, Leader allowlist, and remote daemon. */
+export const YUKI_MCP_BRIDGE_NAME = "yuki";
 
 // Deliberately invalid in stock OAR. An older SSH adapter must reject this
 // instead of opening a thread that inherited the user's MCP servers.
@@ -34,14 +74,15 @@ export function leaderRefusal(
   runtime: string,
   refused: RefusedSessionOptions | undefined,
 ): string | undefined {
+  const leader = leaderRuntimeOf(runtime);
   const reason =
     refused?.launchArgs ??
     refused?.disallowedTools ??
     refused?.mcpServers ??
-    (runtime === "claude" ? refused?.userConfiguration : refused?.env);
+    (leader === "claude" ? refused?.userConfiguration : refused?.env);
   if (reason !== undefined)
     return `Leader restrictions unavailable on ${runtime}: ${reason}`;
-  if (runtime === "claude" || runtime === "codex") return undefined;
+  if (leader !== undefined) return undefined;
   return `Leader restrictions unavailable on ${runtime}. Choose Claude Code or Codex.`;
 }
 
@@ -52,46 +93,53 @@ export function leaderOptions(
 ): Partial<SessionOptions> {
   const refusal = leaderRefusal(runtime, refused);
   if (refusal !== undefined) throw new Error(refusal);
-  // Only Claude Code and Codex come past `leaderRefusal`.
-  if (runtime === "codex")
-    return {
-      // OAR also sends this sandbox explicitly in thread/resume and thread/fork.
-      env: { OAR_CODEX_SANDBOX: "read-only" },
-      disallowedTools: [leaderDeny],
-      launchArgs: [
-        "--strict-config",
-        "-c",
-        'web_search="disabled"',
-        "-c",
-        "mcp_servers={}",
-        ...codexDisabled.flatMap((feature) => ["--disable", feature]),
-      ],
-    };
-  return {
-    userConfiguration: { exclude: ["mcp"] },
-    launchArgs: [
-      "--restricted",
-      "--disable-slash-commands",
-      "--permission-mode",
-      "default",
-      "--allowedTools",
-      "mcp__yuki",
-      "--tools",
-      asks ? "AskUserQuestion" : "",
-    ],
-    disallowedTools: [
-      "Bash",
-      "PowerShell",
-      "Read",
-      "Write",
-      "Edit",
-      "NotebookEdit",
-      "Agent",
-      "Task",
-      "Skill",
-      ...(asks ? [] : ["AskUserQuestion"]),
-    ],
-  };
+  const leader = leaderRuntimeOf(runtime)!;
+  switch (leader) {
+    case "codex":
+      return {
+        // OAR also sends this sandbox explicitly in thread/resume and thread/fork.
+        env: { OAR_CODEX_SANDBOX: "read-only" },
+        disallowedTools: [leaderDeny],
+        launchArgs: [
+          "--strict-config",
+          "-c",
+          'web_search="disabled"',
+          "-c",
+          "mcp_servers={}",
+          ...codexDisabled.flatMap((feature) => ["--disable", feature]),
+        ],
+      };
+    case "claude":
+      return {
+        userConfiguration: { exclude: ["mcp"] },
+        launchArgs: [
+          "--restricted",
+          "--disable-slash-commands",
+          "--permission-mode",
+          "default",
+          "--allowedTools",
+          `mcp__${YUKI_MCP_BRIDGE_NAME}`,
+          "--tools",
+          asks ? "AskUserQuestion" : "",
+        ],
+        disallowedTools: [
+          "Bash",
+          "PowerShell",
+          "Read",
+          "Write",
+          "Edit",
+          "NotebookEdit",
+          "Agent",
+          "Task",
+          "Skill",
+          ...(asks ? [] : ["AskUserQuestion"]),
+        ],
+      };
+    default: {
+      const _exhaustive: never = leader;
+      return _exhaustive;
+    }
+  }
 }
 
 /** Recognize only the per-process switches sent by the host over session.start. */

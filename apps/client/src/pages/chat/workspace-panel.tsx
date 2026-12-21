@@ -245,6 +245,22 @@ export function WorkspacePanel(props: {
                     })
                 : undefined
             }
+            onOpenAllCenter={
+              canOpenCenter()
+                ? ({ section, committed }) =>
+                    props.center?.openChanges({
+                      target: section.repo.target,
+                      committed: committed
+                        ? section.answer?.comparison?.committed?.snapshot
+                        : undefined,
+                      baseline: committed
+                        ? (section.answer?.comparison?.target ?? undefined)
+                        : undefined,
+                      rootPath: section.answer?.path ?? state.status()?.path,
+                      repoLabel: section.repo.label || undefined,
+                    })
+                : undefined
+            }
           />
         </If>
         <If when={state.listShown() && tab() === "files"}>

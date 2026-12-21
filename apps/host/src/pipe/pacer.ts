@@ -148,7 +148,5 @@ export class FramePacer {
   }
 }
 
-/** How tightly the session in front streams. */
-export const FOCUSED_INTERVAL_MS = 100;
-/** How often a session nobody is looking at updates. */
+/** How often a target streams state updates under pacing. */
 export const BACKGROUND_INTERVAL_MS = 600;

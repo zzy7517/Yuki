@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -174,5 +175,63 @@ describe("cursor hooks", () => {
         shellToolCall: {},
       }),
     ).toEqual(["a", "b"]);
+  });
+
+  it("executes the generated relay script end-to-end against the loopback relay", async () => {
+    const { session, cwd } = await openHooks();
+    const relayPath = join(cwd, ".cursor", "yuki-hook-relay.cjs");
+    session.beginTurn("conv-real");
+    session.activate("conv-real");
+    const steerDone = session.steer("follow up via script");
+
+    const runScript = (
+      stdin: string,
+      env: NodeJS.ProcessEnv,
+    ): Promise<string> =>
+      new Promise((resolve, reject) => {
+        const child = execFile(
+          process.execPath,
+          [relayPath],
+          { env },
+          (err, stdout) => {
+            if (err) reject(err);
+            else resolve(stdout);
+          },
+        );
+        child.stdin?.end(stdin);
+      });
+
+    const delivered = JSON.parse(
+      await runScript(
+        JSON.stringify({
+          hook_event_name: "postToolUse",
+          conversation_id: "conv-real",
+          tool_use_id: "call-real",
+          parent_tool_call_id: null,
+        }),
+        { ...process.env, ...session.env },
+      ),
+    ) as { additional_context?: string };
+    expect(delivered.additional_context).toContain("follow up via script");
+    session.receipt("call-real", [delivered.additional_context!]);
+    await expect(steerDone).resolves.toBeUndefined();
+
+    // Non-loopback URL must be rejected cleanly with {}.
+    const nonLoopback = await runScript(
+      JSON.stringify(postToolUse("conv-real")),
+      {
+        ...process.env,
+        ...session.env,
+        YUKI_CURSOR_HOOK_URL: "http://example.com:9999/hook",
+      },
+    );
+    expect(nonLoopback.trim()).toBe("{}");
+
+    // Invalid JSON on stdin must fail closed with {}.
+    const badJson = await runScript("{not-json", {
+      ...process.env,
+      ...session.env,
+    });
+    expect(badJson.trim()).toBe("{}");
   });
 });

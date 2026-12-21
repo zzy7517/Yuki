@@ -683,6 +683,7 @@ export const tasksMessages = {
   dispatchMetricCache: ["Cache hit", "缓存命中"],
   dispatchMetricRuns: ["Runs", "运行轮次"],
   dispatchTaskStreamTitle: ["Dispatch stream", "调度队列"],
+  dispatchNoActiveTasks: ["No open tasks on the deck", "当前无未完成任务"],
   leaderTasksGroupAttention: ["Needs you", "待我处理"],
   leaderTasksGroupOpen: ["Open", "未结束"],
   leaderTasksGroupHistory: ["History {{count}}", "历史 {{count}}"],

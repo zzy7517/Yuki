@@ -135,7 +135,7 @@ export async function scanNested(
 }
 
 /** Whatever the case, the order a person reads; the raw name settles a tie (as `@yuki/places`). */
-function byName(left: string, right: string): number {
+export function byName(left: string, right: string): number {
   const a = left.toLowerCase();
   const b = right.toLowerCase();
   if (a !== b) return a < b ? -1 : 1;

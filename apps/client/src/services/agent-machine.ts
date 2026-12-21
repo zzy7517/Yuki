@@ -67,12 +67,23 @@ export interface NamedAgentRef extends AgentMachineRef {
   name: string;
 }
 
+/** Compare named entities consistently by name, with optional `id` tie-break. */
+export function compareByName<T extends { name: string; id?: string }>(
+  a: T,
+  b: T,
+): number {
+  const byName = a.name.localeCompare(b.name);
+  if (byName !== 0) return byName;
+  if (a.id !== undefined && b.id !== undefined) return a.id.localeCompare(b.id);
+  return 0;
+}
+
 /** Agents by name, id as the tie-break (two agents can share a name). */
 export function byAgentName<T extends { id: string; name: string }>(
   a: T,
   b: T,
 ): number {
-  return a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+  return compareByName(a, b);
 }
 
 /**

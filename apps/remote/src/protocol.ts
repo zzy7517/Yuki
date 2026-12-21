@@ -68,14 +68,30 @@ import type { ProjectFilesOp } from "./project-files";
 /** The protocol's major version: a daemon of another one is not spoken to. */
 export const PROTOCOL = 1;
 
+/** Directory name under the user's home where the remote daemon keeps its files. */
+export const REMOTE_ROOT_NAME = ".yuki-remote";
+/** Unix socket file name for the current protocol major version. */
+export const AGENT_SOCKET_NAME = `agent-${PROTOCOL}.sock`;
+/** PID file name for the current protocol major version. */
+export const AGENT_PID_NAME = `agent-${PROTOCOL}.pid`;
+/** Pattern matching a deployed build bundle under `versions/<sha256>.cjs`. */
+export const VERSION_BUILD_RE = /\/versions\/[0-9a-f]{64}\.cjs(?:\s|$)/;
+
 /** What the relay prints first when it is joined to the daemon. */
-export const SENTINEL = "YUKI-REMOTE v1 READY\n";
+export const SENTINEL = `YUKI-REMOTE v${PROTOCOL} READY\n`;
 /** What it prints instead when there is no daemon to join (`<why>`: `no-daemon`, `socket`). */
-export const SENTINEL_REFUSED = "YUKI-REMOTE v1 REFUSED";
+export const SENTINEL_REFUSED = `YUKI-REMOTE v${PROTOCOL} REFUSED`;
 /** Noise a login script may print before the sentinel. */
 export const MAX_PREAMBLE = 64 * 1024;
 /** How long the host waits for the sentinel. */
 export const SENTINEL_MS = 15_000;
+/**
+ * How long an idle runtime session stays open before being released: shared between the host's
+ * session manager and the remote daemon's unattended reaper.
+ */
+export const UNATTENDED_SESSION_MS = 10 * 60_000;
+/** How long a remote daemon with no sessions and no connected host stays alive before exiting. */
+export const DAEMON_IDLE_MS = 15 * 60_000;
 
 export const HEADER = 13;
 export const FrameType = { Regular: 1, Handshake: 2, KeepAlive: 9 } as const;
@@ -237,17 +253,6 @@ export interface Methods {
     },
     AuthStatus,
     typeof ErrorCode.unknown_runtime
-  >;
-  readonly "session.sideQuestion": Method<
-    {
-      runtimeId: string;
-      sessionId: string;
-      cwd: string;
-      question: string;
-      model?: string;
-    },
-    import("@botiverse/oar").SideQuestionResult,
-    typeof ErrorCode.unknown_runtime | typeof ErrorCode.runtime_error
   >;
   /** Open a session on the machine; its first records come before the answer (the host's `ssh/runtimes.ts`). */
   readonly "session.start": Method<
@@ -815,6 +820,18 @@ export function parseJson(payload: Buffer): JsonRpcMessage {
   if (message.jsonrpc !== "2.0")
     throw new Error(`not JSON-RPC 2.0: ${String(message.jsonrpc)}`);
   return message;
+}
+
+/** Whether a frame carries a JSON-RPC payload (Regular or Handshake). */
+export function isJsonFrame(frame: Pick<Frame, "type">): boolean {
+  return frame.type === FrameType.Regular || frame.type === FrameType.Handshake;
+}
+
+/** Drain every complete frame available from `chunk` out of `decoder`. */
+export function decodeAllFrames(decoder: FrameDecoder, chunk: Buffer): Frame[] {
+  const frames = [...decoder.feed(chunk)];
+  while (decoder.hasPending) frames.push(...decoder.flush());
+  return frames;
 }
 
 interface FrameDecoderOptions {

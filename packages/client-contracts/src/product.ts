@@ -1789,9 +1789,27 @@ const PICTURE_TYPES: ReadonlySet<string> = new Set([
   "image/webp",
 ]);
 
+const PICTURE_EXTENSIONS: ReadonlySet<string> = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+]);
+
 /** Whether the host shows an attachment of this type back as a picture. */
-export const isPictureType = (contentType: string | undefined) =>
-  PICTURE_TYPES.has(contentType ?? "");
+export const isPictureType = (contentType: string | undefined): boolean =>
+  PICTURE_TYPES.has((contentType ?? "").split(";")[0]!.trim().toLowerCase());
+
+/** Whether a file extension (with or without leading dot) is one of the supported picture formats. */
+export const isPictureExtension = (ext: string | undefined): boolean =>
+  PICTURE_EXTENSIONS.has((ext ?? "").replace(/^\./, "").toLowerCase());
+
+/** Whether a file name ends with a supported picture extension. */
+export const isPictureFileName = (name: string): boolean => {
+  const dot = name.lastIndexOf(".");
+  return dot >= 0 && isPictureExtension(name.slice(dot + 1));
+};
 
 /** Where the host serves an attached file's bytes (`GET`, behind the normal access): a picture
  * as itself, any other file as bytes to save. */

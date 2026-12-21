@@ -16,6 +16,7 @@
  * checkout's root.
  */
 import { execFile } from "node:child_process";
+import { ASK_MS as GIT_MS } from "../git";
 
 /**
  * How a command ended: its exit code, and what it said. One that had its time is killed and ends
@@ -82,9 +83,6 @@ export function sshOfFetch(
     ? { GIT_SSH_COMMAND: `${command} -oBatchMode=yes` }
     : {};
 }
-
-/** How long git has for anything but a fetch. */
-const GIT_MS = 15_000;
 
 export function gitRunner(options: GitOptions): GitRun {
   const spawn = (

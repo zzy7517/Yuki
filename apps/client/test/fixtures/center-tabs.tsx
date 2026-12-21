@@ -106,6 +106,56 @@ const loginDiff: WorkspaceDiffView = {
   minus: 1,
 };
 
+const packageJsonDiff: WorkspaceDiffView = {
+  path: "apps/host/package.json",
+  from: null,
+  change: "modified",
+  binary: false,
+  truncated: false,
+  hunks: [
+    {
+      oldStart: 4,
+      oldLines: 4,
+      newStart: 4,
+      newLines: 5,
+      heading: "scripts",
+      lines: [
+        { kind: "context", text: '  "type": "module",' },
+        { kind: "context", text: '  "scripts": {' },
+        { kind: "context", text: '    "typecheck": "tsc -p tsconfig.json",' },
+        { kind: "add", text: '    "test": "vitest run"' },
+        { kind: "context", text: "  }" },
+      ],
+    },
+  ],
+  plus: 1,
+  minus: 0,
+};
+
+const committedLoginDiff: WorkspaceDiffView = {
+  path: "src/login.ts",
+  from: null,
+  change: "modified",
+  binary: false,
+  truncated: false,
+  hunks: [
+    {
+      oldStart: 1,
+      oldLines: 2,
+      newStart: 1,
+      newLines: 2,
+      heading: "handler",
+      lines: [
+        { kind: "del", text: "export function handler(req) {" },
+        { kind: "add", text: "export async function handler(req) {" },
+        { kind: "context", text: "  return login(req.body.user);" },
+      ],
+    },
+  ],
+  plus: 1,
+  minus: 1,
+};
+
 const packageJsonLines = [
   "{",
   '  "name": "@yuki/host",',
@@ -175,6 +225,7 @@ function Fixture(props: {
   const sent = signal<string[]>([]);
   const activeTask = signal<"t2" | "t3">("t2");
   let broken = false;
+  let failPackageDiffOnce = props.scenario === "changesCompare";
   let pauseTerminal = false;
   let releaseTerminal: (() => void) | undefined;
   const restartState = signal("");
@@ -673,7 +724,35 @@ function Fixture(props: {
         });
       }
       if (action === "status") {
-        return taskId === "t3" ? t3Status : t2Status;
+        if (taskId === "t3") return t3Status;
+        if (props.scenario === "changesCompare") {
+          return {
+            ...t2Status,
+            comparison: {
+              branches: ["origin/main"],
+              target: "origin/main",
+              custom: false,
+              freshness: "cached",
+              state: "ahead",
+              targetOid: "abc12345",
+              committed: {
+                snapshot: "snap-origin-main",
+                changes: [
+                  {
+                    path: "src/login.ts",
+                    from: null,
+                    change: "modified",
+                    staged: false,
+                    plus: 1,
+                    minus: 1,
+                  },
+                ],
+                truncated: false,
+              },
+            },
+          } satisfies WorkspaceStatusView;
+        }
+        return t2Status;
       }
       if (action === "tree") {
         return {
@@ -685,7 +764,20 @@ function Fixture(props: {
         };
       }
       if (action === "diff") {
-        return { ...loginDiff, path: String(args.path) };
+        const path = String(args.path);
+        if (args.committed) {
+          return { ...committedLoginDiff, path };
+        }
+        if (path === "apps/host/package.json") {
+          if (failPackageDiffOnce) {
+            failPackageDiffOnce = false;
+            throw new WireError("server", "Could not read diff", {
+              code: "io_error",
+            });
+          }
+          return packageJsonDiff;
+        }
+        return { ...loginDiff, path };
       }
       if (action === "file") {
         const path = String(args.path);

@@ -111,7 +111,6 @@ export const conversationsMessages = {
   nativeGoal: ["Goal: {{objective}}", "目标：{{objective}}"],
   goalBudgetLine: ["budget {{count}}", "预算 {{count}}"],
   branchNameField: ["New chat name", "新对话名称"],
-  sideQuestionField: ["Question", "问题"],
   branchChat: ["Fork", "分叉"],
   branchChatName: ["{{name}} · fork", "{{name}} · 分支"],
   branchHint: [
@@ -123,12 +122,6 @@ export const conversationsMessages = {
     "Open “{{name}}” in your chat list to continue.",
     "已创建「{{name}}」，请从对话列表打开后继续。",
   ],
-  sideQuestion: ["Ask aside", "临时提问"],
-  sideHint: [
-    "Ask about this context without adding a turn to the chat. This uses model tokens.",
-    "基于当前上下文单独提问。问题和回答不会加入对话，会消耗模型额度。",
-  ],
-  askSeparately: ["Send request", "发送请求"],
   exportVoyage: ["Export run records", "导出运行记录"],
   voyageHint: [
     "Save the records still held by this session to the host. They can contain private prompts, replies and tool data.",

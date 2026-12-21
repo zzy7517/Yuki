@@ -105,6 +105,7 @@ import {
   readFileOf,
   updateAll,
 } from "./more";
+import { ASK_MS } from "../git";
 import { SkillMarket } from "./market";
 import { excludeFileOf, writeBlock } from "./project";
 
@@ -113,9 +114,6 @@ const FETCH_MS = 120_000;
 
 /** How long git has to look at what a repository's ref is at. */
 const REMOTE_MS = 30_000;
-
-/** How long git has to answer about a project's repository. */
-const ASK_MS = 15_000;
 
 /** Where `owner/repo` is a repository of, unless the host says otherwise. */
 const GITHUB = "https://github.com";

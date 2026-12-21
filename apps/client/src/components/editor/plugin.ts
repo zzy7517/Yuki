@@ -46,6 +46,8 @@ export interface ViewContext {
   parts: TextParts;
   /** The text's size. */
   variant: "body" | "small";
+  /** Whether the shown text is still being streamed. */
+  streaming?: boolean;
 }
 
 /** What a plugin adds where the text is shown (nsh `TextView`). */
@@ -75,7 +77,10 @@ export interface ShownPart {
   /** The text before it is read (an opened paste is its text again). */
   source?: (text: ShownText) => ShownText;
   /** The document as read, before it is shown (pictures as chips, or taken out to go under it). */
-  document?: (document: TextViewDocument) => TextViewDocument;
+  document?: (
+    document: TextViewDocument,
+    source?: { markdown: string; stands: readonly Stand[] },
+  ) => TextViewDocument;
   /** Draws its custom nodes in this text, by name (over the plugin's `renderCustom`). */
   renderCustom?: Record<string, (node: TextViewCustomNode) => JSX.Element>;
   /** Drawn under the text (cards, a viewer), made once: `document` is the document as read (empty

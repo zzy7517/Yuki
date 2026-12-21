@@ -1,11 +1,14 @@
 import { expect, test } from "nsh/test";
 import {
+  changesTabId,
+  changesTabLabel,
   closeCenterTab,
   createCenterTabsController,
   fileTabLabel,
   joinDisplayPath,
   MAIN_TAB_ID,
   neighborTabId,
+  upsertChangesTab,
   upsertFileTab,
   upsertSessionTab,
   upsertTerminalTab,
@@ -172,4 +175,89 @@ test("replyFileReferences extracts links and inline paths while skipping code fe
     { path: "src/login.ts", line: 12 },
     { path: "README.md" },
   ]);
+});
+
+test("upsertChangesTab deduplicates per (target, working/committed), disambiguates repo labels, and refreshes", () => {
+  const web = { taskId: "t1", directoryId: "d1" };
+  const api = { taskId: "t1", directoryId: "d2" };
+
+  const working = upsertChangesTab([], {
+    target: web,
+    rootPath: "/repo/web",
+    repoLabel: "web",
+  });
+  expect(working.tabs).toHaveLength(1);
+  expect(working.existed).toBe(false);
+  expect(working.activeId).toBe(changesTabId(web, false));
+
+  // Reopening uncommitted for the same target reuses the tab and bumps refreshSeq.
+  const workingAgain = upsertChangesTab(working.tabs, {
+    target: { directoryId: "d1", taskId: "t1" },
+    repoLabel: "web",
+  });
+  expect(workingAgain.tabs).toHaveLength(1);
+  expect(workingAgain.existed).toBe(true);
+  expect(
+    workingAgain.tabs[0]!.kind === "changes" &&
+      workingAgain.tabs[0]!.refreshSeq,
+  ).toBe(2);
+
+  // Committed comparison for the same target opens a separate tab.
+  const committed = upsertChangesTab(workingAgain.tabs, {
+    target: web,
+    committed: "snap-1",
+    baseline: "origin/main",
+    repoLabel: "web",
+  });
+  expect(committed.tabs).toHaveLength(2);
+  expect(committed.activeId).toBe(changesTabId(web, true));
+
+  // Changing baseline/snapshot updates the existing committed tab in place.
+  const committedUpdated = upsertChangesTab(committed.tabs, {
+    target: web,
+    committed: "snap-2",
+    baseline: "origin/dev",
+    repoLabel: "web",
+  });
+  expect(committedUpdated.tabs).toHaveLength(2);
+  expect(committedUpdated.existed).toBe(true);
+  const committedTab = committedUpdated.tabs[1]!;
+  expect(committedTab.kind === "changes" && committedTab.baseline).toBe(
+    "origin/dev",
+  );
+  expect(committedTab.kind === "changes" && committedTab.committed).toBe(
+    "snap-2",
+  );
+
+  // A second repo's uncommitted tab disambiguates both labels by repoLabel.
+  const otherRepo = upsertChangesTab(committedUpdated.tabs, {
+    target: api,
+    repoLabel: "api",
+  });
+  expect(otherRepo.tabs).toHaveLength(3);
+  expect(changesTabLabel(otherRepo.tabs[0] as never, otherRepo.tabs)).toContain(
+    "web",
+  );
+  expect(changesTabLabel(otherRepo.tabs[2] as never, otherRepo.tabs)).toContain(
+    "api",
+  );
+  expect(
+    changesTabLabel(otherRepo.tabs[1] as never, otherRepo.tabs),
+  ).not.toContain("web");
+
+  // Controller refreshActive dispatches to an active changes tab for the matching target.
+  const host = {
+    call: async (): Promise<never> => {
+      throw new Error("Unexpected host call");
+    },
+  };
+  const controller = createCenterTabsController(host, "task:changes-test");
+  const id = controller.openChanges({ target: web, repoLabel: "web" });
+  let refreshed = 0;
+  controller.hooks.refreshFile.set(id, () => {
+    refreshed += 1;
+  });
+  controller.actions.refreshActive(web);
+  controller.actions.refreshActive(api);
+  expect(refreshed).toBe(1);
 });

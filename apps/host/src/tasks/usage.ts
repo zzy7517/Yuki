@@ -171,9 +171,10 @@ function usageForRuns(
   };
 
   for (const row of usageRows) {
-    // 1. Direct `task_run_id` attribution (exact, no guessing).
-    if (row.taskRunId !== null && byRunId.has(row.taskRunId)) {
-      result.get(row.taskRunId)!.push(row);
+    // 1. Direct `task_run_id` attribution (exact, no guessing): a row tagged with a run id never
+    // falls through to legacy session/task guessing even if that run is outside this task tree.
+    if (row.taskRunId !== null) {
+      result.get(row.taskRunId)?.push(row);
       continue;
     }
     // 2. Legacy fallback: session_id time window, or task_id time window if session_id was cleared.

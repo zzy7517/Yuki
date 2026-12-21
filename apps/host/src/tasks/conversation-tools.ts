@@ -79,6 +79,10 @@ import {
 } from "./standing";
 import type { MachineOf } from "../machine-work";
 import { inspectRepository } from "./inspect-repository";
+import {
+  locateTaskSessionTool,
+  type SessionLocationDeps,
+} from "./locate-session";
 import { readingTool } from "./tools";
 
 /** What the chat's tools need: the board, the host's agents, and the conversation they speak in. */
@@ -142,6 +146,13 @@ export interface ConversationToolDeps {
     parentId?: string,
     projectId?: string,
   ) => void;
+  /** On-demand native session location lookup for global Leader turns. */
+  sessionLocator?:
+    | Pick<
+        SessionLocationDeps,
+        "machineHome" | "sessionOf" | "probeNativeFile" | "tempSessionCount"
+      >
+    | undefined;
   /** The reply row the agent is writing now, which a proposal's row hangs on. */
   turnOf?:
     | ((agentId: string, conversationId: string) => string | undefined)
@@ -191,10 +202,18 @@ export const DISPATCH_INSTRUCTIONS = [
     "anything read. There is no way to delete a row.",
   "As the global Leader (your header says so) you see every open task of every project, whichever " +
     "chat or agent it came from, and the line at the top of each of your turns counts them and " +
-    "says what the person's inbox holds. Asked what is going on or what needs the person, call " +
+    "says what the person's inbox holds. Task information is layered (progressive disclosure): " +
+    "answer simple count or overview questions directly from the turn header without opening task " +
+    "details. Asked what is going on or what needs the person, call " +
     'list_tasks with view "open" and scope "leading" and read every page (pass the cursor ' +
     "each page ends with) before you answer. Answer what waits on the person first (the lines that " +
-    "say so), then sum up the rest. An open task is not one that needs the person. Reading tasks " +
+    "say so), then sum up the rest. An open task is not one that needs the person. For one task's " +
+    'compact summary and run index, call get_task with detail "summary" (or detail "full" for the ' +
+    "full description and timeline). Only call locate_task_session when asked where a specific " +
+    "task or run's native agent session is stored, passing the explicit task (and run when " +
+    "multiple runs exist). Never guess file paths from a nativeId, never treat unloaded data as " +
+    "non-existent (distinguish unloaded, not_found, forbidden, and unavailable), and note that " +
+    "locating a session does not load or grant access to its transcript content. Reading tasks " +
     "wakes nobody and changes nothing: it does not let you take over, approve or answer for " +
     "another's task.",
   "To ask another agent without the person carrying the words, use request_agent: only the " +
@@ -932,11 +951,27 @@ export function conversationTools(
                 .filter((part) => part !== "")
                 .join("\n\n")
             : page(tasks);
+        const canLocate =
+          leaderRole(
+            {
+              agentId: who.agentId,
+              project: boundProject(),
+              conversationId: maybeConversation()?.id ?? null,
+            },
+            deps.globalLeader?.() ?? null,
+          ) === "global" && deps.sessionLocator !== undefined;
+        const pageState =
+          more === 0 ? "page: end" : `page: partial (${more} more)`;
+        const layerNote =
+          `[layer: task_index | scope: ${scope} | ${pageState} | ` +
+          `unloaded: task descriptions, full timelines, per-run indexes${canLocate ? ", native session locations" : ""}. ` +
+          `Next: call get_task(task="#<num>", detail="summary") for one task's run index` +
+          `${canLocate ? ' or locate_task_session(task="#<num>") for native session location metadata' : ""}.]`;
         return `${head}\n\n${body}${
           more === 0
             ? ""
             : `\n\n(${more} more not shown: call again with cursor "${last}" to read on.)`
-        }`;
+        }\n\n${layerNote}`;
       } catch (error) {
         return failure(error);
       }
@@ -1401,11 +1436,50 @@ export function conversationTools(
       deps.globalLeader?.() ?? null,
     );
   const leaderAtOpen = role();
+  const canLocate =
+    leaderAtOpen === "global" && deps.sessionLocator !== undefined;
   const tools: HostTool[] = [
     listProjects,
     listAgents,
     listTasks,
-    readingTool(deps, undefined, authorize),
+    readingTool(
+      {
+        board: deps.board,
+        agentOf: deps.agentOf,
+        machineName: deps.machineName,
+        machineOnline: isMachineOnline,
+      },
+      undefined,
+      authorize,
+      { canLocateSession: canLocate },
+    ),
+    ...(canLocate
+      ? [
+          locateTaskSessionTool(
+            {
+              board: {
+                find: deps.board.find.bind(deps.board),
+                detail: deps.board.detail.bind(deps.board),
+                isPlan: (id: string) => {
+                  const detail = deps.board.detail(id);
+                  return (
+                    detail !== undefined &&
+                    (detail.children?.length ?? 0) > 0 &&
+                    detail.runsWithChildren !== true
+                  );
+                },
+              },
+              projects: deps.projects,
+              agentOf: deps.agentOf,
+              primary: deps.primary,
+              machineName: deps.machineName,
+              machineOnline: isMachineOnline,
+              ...deps.sessionLocator!,
+            },
+            authorize,
+          ),
+        ]
+      : []),
     ...(deps.machineOf && leaderAtOpen
       ? [inspectRepository(deps.machineOf, board, inspectionProject)]
       : []),

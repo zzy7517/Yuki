@@ -56,6 +56,9 @@ describe("a POSIX machine's paths", () => {
     expect(posix.validName("con")).toBe(false);
     expect(posix.validName("a/b")).toBe(false);
     expect(posix.validName("..")).toBe(false);
+    expect(posix.validName(".git")).toBe(false);
+    expect(posix.validName(".GIT")).toBe(false);
+    expect(posix.validName("bad\u0085name")).toBe(false);
   });
 });
 

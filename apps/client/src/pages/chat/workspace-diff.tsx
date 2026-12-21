@@ -76,7 +76,7 @@ const signWidth = 16;
 const gutter = border.thick + numberWidth * 2 + signWidth + space[8] * 3;
 
 /** One row of a file, as it is drawn: where it is in the old and the new file, and its words. */
-interface Row {
+export interface DiffRow {
   old: number | null;
   new: number | null;
   sign: "" | "+" | "-";
@@ -85,6 +85,7 @@ interface Row {
   hunk?: number;
   row?: number;
 }
+type Row = DiffRow;
 
 /**
  * A hunk's rows with their line numbers counted: a row both files have moves both counts on, a
@@ -129,7 +130,7 @@ function inlineParts(line: Row) {
 }
 
 /** One row: its numbers, its sign and its text, on the ground of what it did. */
-function Line(props: {
+export function DiffLine(props: {
   line: Row;
   testID: string;
   wrap?: boolean;
@@ -338,7 +339,7 @@ function columnsOf(text: string) {
 }
 
 /** One pair of a diff as it is drawn: the line that left, the one that arrived, both, or neither. */
-type Pair = {
+export type DiffPair = {
   left?: Row;
   right?: Row;
   target: number;
@@ -346,6 +347,7 @@ type Pair = {
   anchor: boolean;
   index: number;
 };
+type Pair = DiffPair;
 
 /** Each run of additions/deletions is one navigation stop, even inside a single Git hunk. */
 export function reviewRows(view: WorkspaceDiffView, split: boolean) {
@@ -408,30 +410,35 @@ export function reviewRows(view: WorkspaceDiffView, split: boolean) {
 }
 
 /** One row the panel draws: a hunk's heading, or one pair of lines. */
-interface Drawn {
+export interface DiffDrawn {
   key: string;
   heading?: string;
   pair?: Pair;
   hidden?: number;
 }
+type Drawn = DiffDrawn;
 
 /** What one view and one mode draw: the rows, where each stop is among them, and the widest
  * line (the width the code needs when it does not wrap). Worked out once per view: a diff of
  * 2500 rows is worth more than once a frame, and its rows keep their identity as it scrolls. */
-interface Drawing {
+export interface DiffDrawing {
   count: number;
   rows: Drawn[];
   stops: number[];
   widest: string;
   folds: Map<number, number>;
 }
+type Drawing = DiffDrawing;
 
 const drawings = new WeakMap<
   WorkspaceDiffView,
   { normal?: Drawing; split?: Drawing }
 >();
 
-function drawingOf(view: WorkspaceDiffView, split: boolean): Drawing {
+export function diffDrawingOf(
+  view: WorkspaceDiffView,
+  split: boolean,
+): Drawing {
   let both = drawings.get(view);
   if (!both) {
     both = {};
@@ -440,6 +447,7 @@ function drawingOf(view: WorkspaceDiffView, split: boolean): Drawing {
   if (split) return (both.split ??= draw(view, true));
   return (both.normal ??= draw(view, false));
 }
+const drawingOf = diffDrawingOf;
 
 function draw(view: WorkspaceDiffView, split: boolean): Drawing {
   const { hunks, count } = reviewRows(view, split);
@@ -517,7 +525,7 @@ function mapRow(
 
 /** How tall a row is before it is measured: one line of the code's small text. */
 const estimated = space[20];
-const splitAt = 520;
+export const splitAt = 520;
 
 export function WorkspaceDiff(props: {
   view: WorkspaceDiffView;
@@ -955,7 +963,7 @@ function Lines(props: {
                             else={
                               <If when={pair().left}>
                                 {(left) => (
-                                  <Line
+                                  <DiffLine
                                     line={left()}
                                     wrap={wrap}
                                     testID={`workspace-line-${pair().index}`}
@@ -995,7 +1003,7 @@ function Lines(props: {
                             >
                               <If when={pair().left}>
                                 {(left) => (
-                                  <Line
+                                  <DiffLine
                                     line={left()}
                                     side="old"
                                     wrap
@@ -1028,7 +1036,7 @@ function Lines(props: {
                             <View style={{ flex: 1, minWidth: 0 }}>
                               <If when={pair().right}>
                                 {(right) => (
-                                  <Line
+                                  <DiffLine
                                     line={right()}
                                     side="new"
                                     wrap

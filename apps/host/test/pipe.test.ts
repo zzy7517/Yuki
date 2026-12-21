@@ -14,7 +14,6 @@ type Wire = ReturnType<typeof createWire>;
 const now = (): Wire =>
   createWire({
     backgroundIntervalMs: 0,
-    focusedIntervalMs: 0,
     targetBytesPerSecond: 1e12,
   });
 

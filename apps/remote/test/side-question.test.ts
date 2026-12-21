@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client, remove, startDaemon } from "./yard";
 
-it("uses the selected remote workspace for discovery, dictation and side answers without opening a session", async () => {
+it("uses the selected remote workspace for discovery and dictation without opening a session", async () => {
   const dir = mkdtempSync(join(tmpdir(), "yuki-aside-"));
   const file = join(dir, "runtime.cjs");
   writeFileSync(
@@ -16,7 +16,6 @@ it("uses the selected remote workspace for discovery, dictation and side answers
     });
     module.exports = ({ oar }) => [oar.defineRuntime({
       id:"acp.aside",
-      sessionCapabilities: () => ({ sideQuestion:true }),
       installation: async () => ({kind:"available",via:"executable",command:"remote"}),
       skills:inventory("skills"),
       commands:inventory("commands"),
@@ -26,11 +25,7 @@ it("uses the selected remote workspace for discovery, dictation and side answers
         sources:async()=>({kind:"ok",sources:[{id:"offline",location:"host-local",displayName:"Offline",state:"ready"}],maxDurationSeconds:30,maxAudioBytes:960044}),
         transcribe:async (_,options)=>({kind:"ok",text:[options.cwd,options.source.id,options.wav.byteLength].join("#")})
       },
-      sideQuestion: async (installation, options) => ({
-        kind:"ok",
-        answer:[installation.command, options.cwd, options.sessionId, options.question, options.model].join("#")
-      }),
-      session() { throw new Error("Side questions cannot open the main session"); }
+      session() { throw new Error("Discovery and dictation cannot open the main session"); }
     })];
   `,
   );
@@ -79,25 +74,11 @@ it("uses the selected remote workspace for discovery, dictation and side answers
       expect(
         await dictate({ ...request, data: wav.toString("base64") }),
       ).toEqual({ kind: "ok", text: [dir, "offline", wav.length].join("#") });
-      const params = {
+      await client.refuse("session.sideQuestion", {
         sessionId: "thread",
         cwd: dir,
         question: "Plan?",
-        model: "quick",
-        installation: { command: "wrong" },
-      };
-      expect(
-        await client.ask("session.sideQuestion", {
-          ...params,
-          runtimeId: "acp.aside",
-        }),
-      ).toEqual({
-        kind: "ok",
-        answer: ["remote", dir, "thread", "Plan?", "quick"].join("#"),
-      });
-      await client.refuse("session.sideQuestion", {
-        ...params,
-        runtimeId: "acp.unknown",
+        runtimeId: "acp.aside",
       });
     } finally {
       client.end();

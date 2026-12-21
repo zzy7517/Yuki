@@ -124,7 +124,9 @@
 | 普通自由聊天           | 原有聊天权限             | 不启用跨智能体请求                                            |
 | 任务执行者             | 独立任务会话和任务工作区 | 原有编辑、命令、测试、提交及任务工具，向用户提问走 `ask_user` |
 
-全局 Leader 使用这一套主机工具。可以查询项目和智能体、检查任务和收件箱、用 `draft_task` 派工、用 `comment_task` 协调决定、用 `request_agent` 咨询或委派、用 `inspect_repository` 审查仓库。代码修改仍按已有草稿确认或直接建任务设置执行。同一个智能体可以接自己的任务。项目聊天里的智能体照常读任务、提本项目的草稿、评任务，但不问别的智能体，任务完成也不额外唤醒谁。
+全局 Leader 使用这一套主机工具。可以查询项目和智能体、检查任务和收件箱、用 `draft_task` 派工、用 `comment_task` 协调决定、用 `request_agent` 咨询或委派、用 `inspect_repository` 审查仓库、用 `locate_task_session` 按需定位单个任务某次执行的原生会话保存位置。代码修改仍按已有草稿确认或直接建任务设置执行。同一个智能体可以接自己的任务。项目聊天里的智能体照常读任务、提本项目的草稿、评任务，但不问别的智能体，也不持有仓库审查或原生会话定位工具，任务完成也不额外唤醒谁。
+
+任务信息按渐进披露分层，默认上下文 [Tasks.overview](../apps/host/src/tasks/index.ts) 与 [list_tasks](../apps/host/src/tasks/conversation-tools.ts) 不注入会话 ID、原生文件路径或任务正文，并在返回中说明当前范围、未加载内容与下一步工具；[get_task](../apps/host/src/tasks/tools.ts) 支持 `detail: "summary"` 返回精简元信息与带编号、run ID、lane、机器和会话标记的执行索引；[locate_task_session](../apps/host/src/tasks/locate-session.ts) 仅对全局 Leader 入口开放，按显式 `run` 或默认规则（`lane: "executor"`, `selector: "latest_with_session"`）返回最小必要的位置元数据（`verified_file`、`cached_unverified`、`id_only`、`not_found`、`unavailable`、`forbidden`），绝不依据 `nativeId` 臆造路径、绝不为定位重启已退出进程，且不返回或授予任何会话正文读取权限。验证见 [task-session-locate.test.ts](../apps/host/test/task-session-locate.test.ts)。
 
 `inspect_repository` 接受 `operation`，全局入口必须给出项目名或 ID。默认读取主目录，可用 `list_projects` 返回的 `directory` ID 选择目录，或用 `task` 选择该项目已绑定的任务工作区。主机在所属机器上解析根目录。文件列表和文本预览使用工作区的受限读取，过滤符号链接并拒绝绝对路径、父目录和 Git 元数据。输出最多 48,000 字符。
 
@@ -617,7 +619,7 @@ These are counts. An open task is not one that needs the person: the inbox's row
 - **群聊座位**（`pages/chat/members.tsx` 的 `LeaderSeat`、`StewardMenu`）：历史话题（群聊）在没有人可选时显示占位座位，文案用「项目智能体」。换人统一走 `conversations.switchProjectAgent`，不再改运行配置；门聊天的换法（`agentPicker === "leader"`）只在全局 Leader 的门聊天出现。
 - **全局 Leader 会话** 是聊天首页，固定在聊天列表顶部，命令面板可以直达。手机首次进入首页后，可返回查看列表。其他自由聊天仍可设为入口。当前入口不提供取消操作，更换配置保留聊天历史。
   首次打开时，本机默认或唯一的那位不能当 Leader，主机就不替人选：首页在选择器上方用单独一行说明原因（不放进菜单），选一位或新建一位都由人来，只问主机一次。
-- 支持首页的主机在[全局 Leader 面板](../apps/client/src/pages/chat/conversation-panel.tsx)默认显示[本会话发起的任务](../apps/client/src/pages/chat/leader-tasks.tsx)。主机将草稿提出者写入 `createdBy`，将来源写入 `originConversationId`，看板与归档列表都提供这两个字段。只列智能体提出的任务，按来源会话匹配，换执行者不改归属。旧看板缺来源字段时使用当前讨论会话 `conversationId`，改绑后可能与原始来源不同。另两个页签打开[文件](workspace/README.md)和 [BTW](subsystems/sessions.md)。待答问题与审批留在页签下方。
+- 支持首页的主机在[全局 Leader 面板](../apps/client/src/pages/chat/conversation-panel.tsx)默认显示[本会话发起的任务](../apps/client/src/pages/chat/leader-tasks.tsx)。主机将草稿提出者写入 `createdBy`，将来源写入 `originConversationId`，看板与归档列表都提供这两个字段。只列智能体提出的任务，按来源会话匹配，换执行者不改归属。旧看板缺来源字段时使用当前讨论会话 `conversationId`，改绑后可能与原始来源不同。另一个页签打开[文件](workspace/README.md)。待答问题与审批留在页签下方。
   指向具体聊天、项目或任务的链接优先。若用户在创建期间打开了其他页面，创建完成后保持当前页面。
   连接不支持 `conversations.ensureGlobalLeader` 的旧主机时，保留原有自由聊天入口和默认选中行为。
 - **请求**（`pages/chat/agent-request.tsx`）：时间线里两种行画成可展开的小卡；项目设置的「协作」一节列出这个项目发出和收到的请求

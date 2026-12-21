@@ -193,6 +193,11 @@ export function ServerForm(props: {
     return out;
   };
 
+  const updatePayload = (
+    id: string,
+    fields: Record<string, unknown>,
+  ): { id: string } & Record<string, unknown> => ({ id, ...fields });
+
   async function save(): Promise<void> {
     if (saving()) return;
     if (mode() === "json") {
@@ -206,15 +211,18 @@ export function ServerForm(props: {
             // How the server is started, as the JSON says it, and nothing else: who it is
             // given to, whether it is on and what it is for are not in the JSON, and stay.
             const launch = launchOf(keeping(one.draft, existing));
-            const reply = await host.call("mcp", "update", {
-              id: existing.id,
-              name: one.name,
-              ...launch,
-              // The JSON is all it says of the values: a name it leaves out is gone.
-              ...(launch.transport === "stdio"
-                ? { env: launch.env ?? {}, direct: draft().direct }
-                : { headers: launch.headers ?? {} }),
-            });
+            const reply = await host.call(
+              "mcp",
+              "update",
+              updatePayload(existing.id, {
+                name: one.name,
+                ...launch,
+                // The JSON is all it says of the values: a name it leaves out is gone.
+                ...(launch.transport === "stdio"
+                  ? { env: launch.env ?? {}, direct: draft().direct }
+                  : { headers: launch.headers ?? {} }),
+              }),
+            );
             saved.push(reply.server);
             continue;
           }
@@ -246,7 +254,7 @@ export function ServerForm(props: {
     try {
       const body = addOf(now);
       const reply = existing
-        ? await host.call("mcp", "update", { id: existing.id, ...body })
+        ? await host.call("mcp", "update", updatePayload(existing.id, body))
         : await host.call("mcp", "add", body);
       props.onSaved?.([reply.server]);
       props.onClose();

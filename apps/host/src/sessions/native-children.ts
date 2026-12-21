@@ -1,5 +1,6 @@
 import type { Event } from "@botiverse/oar";
 import type { NativeChildView } from "@yuki/client-contracts";
+import { clipTail } from "../text";
 
 interface Entry {
   task: NativeChildView;
@@ -13,7 +14,7 @@ const address = (session: string, path: readonly string[], suffix?: string) =>
   JSON.stringify([session, ...path, ...(suffix === undefined ? [] : [suffix])]);
 
 function preview(text: string) {
-  return text.length > 4096 ? "…" + text.slice(-4095) : text;
+  return clipTail(text, 4096);
 }
 
 /** The most recent native agent tasks remain observable between parent turns.

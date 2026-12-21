@@ -12,12 +12,54 @@ import {
   type ProviderLoginInteraction,
   type ProviderLoginPrompt,
 } from "@botiverse/oar";
-import type {
-  AgentRuntimeAccount,
-  RuntimeAdminRequest,
-  RuntimeAdminResult,
-  RuntimeProvider,
+import {
+  AGENT_RUNTIMES,
+  type AgentRuntimeAccount,
+  type RuntimeAdminRequest,
+  type RuntimeAdminResult,
+  type RuntimeProvider,
 } from "@yuki/client-contracts";
+
+type BuiltinRuntime = (typeof AGENT_RUNTIMES)[number];
+type ProviderAuthKind = "qwen" | "opencode" | "pi" | "none";
+
+const KNOWN_RUNTIMES = new Set<string>(AGENT_RUNTIMES);
+
+/**
+ * Compile-time exhaustive mapping from every built-in `AgentRuntime` to its native provider-auth
+ * facade. Unknown custom runtimes (e.g. `acp.*`) return `"none"`.
+ */
+function providerAuthKind(runtimeId: string): ProviderAuthKind {
+  if (!KNOWN_RUNTIMES.has(runtimeId)) return "none";
+  const id = runtimeId as BuiltinRuntime;
+  switch (id) {
+    case "qwen":
+      return "qwen";
+    case "opencode":
+      return "opencode";
+    case "pi":
+      return "pi";
+    case "claude":
+    case "codex":
+    case "antigravity":
+    case "grok":
+    case "cursor":
+    case "vibe":
+    case "bottega":
+    case "codebuddy":
+    case "devin":
+    case "dsh":
+    case "factory":
+    case "kimi":
+    case "muse":
+    case "qoder":
+      return "none";
+    default: {
+      const _exhaustive: never = id;
+      return _exhaustive;
+    }
+  }
+}
 
 type Request = RuntimeAdminRequest;
 type Pending = Extract<RuntimeAdminResult, { kind: "pending" }>;
@@ -263,7 +305,8 @@ async function providers(
   login?: SignIn,
 ): Promise<RuntimeAdminResult> {
   const { provider, method, action } = request;
-  if (runtime.id === "qwen" && found.via === "executable") {
+  const authKind = providerAuthKind(runtime.id);
+  if (authKind === "qwen" && found.via === "executable") {
     const qwen = await createQwenProviderAuth(found);
     const entries = await qwen.listProviders();
     if (action === "providers")
@@ -293,12 +336,12 @@ async function providers(
     return done("logged_in");
   }
   const opencode =
-    runtime.id === "opencode"
+    authKind === "opencode"
       ? await createOpencodeProviderAuth(found)
       : undefined;
   const facade = opencode
     ? opencode
-    : runtime.id === "pi"
+    : authKind === "pi"
       ? found.via === "executable"
         ? createPiCliProviderAuth(found)
         : await createPiProviderAuth()
@@ -382,7 +425,14 @@ export class RuntimeAdmin {
   }
 
   async run(runtime: Runtime, raw: unknown): Promise<RuntimeAdminResult> {
-    const req = adminRequest(raw);
+    return this.runValidated(runtime, adminRequest(raw));
+  }
+
+  /** Execute an already-validated `RuntimeAdminRequest` without running `adminRequest` a second time. */
+  async runValidated(
+    runtime: Runtime,
+    req: RuntimeAdminRequest,
+  ): Promise<RuntimeAdminResult> {
     if (
       req.action === "poll" ||
       req.action === "answer" ||
@@ -433,7 +483,7 @@ export class RuntimeAdmin {
         if (found && runtime.logout) actions.push("logout");
         if (
           found &&
-          (runtime.providers || ["qwen", "opencode", "pi"].includes(runtime.id))
+          (runtime.providers || providerAuthKind(runtime.id) !== "none")
         )
           actions.push("providers");
         return { kind: "account", account: { ...view, actions } };

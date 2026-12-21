@@ -21,7 +21,10 @@ import { sendShortcut } from "../../components/editor";
 import { showToast } from "../../components/toast";
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { agentAllowedOnMachine } from "../../services/agent-machine";
+import {
+  agentAllowedOnMachine,
+  compareByName,
+} from "../../services/agent-machine";
 import { leaderOf } from "../../services/conversation-kind";
 import { useHost } from "../../services/host";
 import { landTaskFiles } from "../../services/upload-queue";
@@ -61,7 +64,7 @@ export function NewTask(props: {
     host
       .projects()
       .filter((item) => item.kind === "project" && !item.archived)
-      .sort((a, b) => a.name.localeCompare(b.name));
+      .sort(compareByName);
   // A free chat may own a task without supplying its execution directory.
   const isFree = (id: string) =>
     host.projects().some((p) => p.id === id && p.kind === "agent_home");

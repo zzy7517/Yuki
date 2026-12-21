@@ -47,6 +47,7 @@ import {
   type WorktreeFacts,
   type WorktreeTaking,
 } from "@yuki/reposcan";
+import { jsonArray } from "../json-columns";
 import { newId, type Row, type Store } from "../store";
 import type { DirectoryRecord, ProjectRecord } from "../projects";
 import type { Settings } from "../settings";
@@ -636,7 +637,7 @@ export class WorkspaceCleanup {
         startedAt: row.started_at,
         finishedAt: row.finished_at,
         counts: { removed: row.removed, kept: row.kept, failed: row.failed },
-        rows: JSON.parse(row.rows) as WorkspaceCleanupRunRow[],
+        rows: jsonArray(row.rows) as WorkspaceCleanupRunRow[],
       }));
   }
 

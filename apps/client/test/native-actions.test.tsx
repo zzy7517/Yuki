@@ -8,17 +8,11 @@ test("fork from a reply supplies its id and creates a separate chat", async () =
   await app.press("label:Create chat");
   expect(app.texts().join(" ")).toContain("sessions.fork first reply");
 });
-test("ask aside lives with attachments and never sends to the chat", async () => {
+test("composer keeps direct file attachment without an ask-aside menu", async () => {
   const app = await open(fixture, phone);
-  await app.press("label:Add to chat");
-  await app.waitFor("label:Ask aside");
-  expect(app.shows("label:Attach files")).toBe(true);
-  await app.press("label:Ask aside");
-  await app.waitFor("label:Question");
-  await app.type("label:Question", "What?");
-  await app.press("label:Send request");
-  await app.waitFor("text:Aside What?");
-  expect(app.texts().join(" ")).not.toContain("conversations.send");
+  await app.waitFor("label:Attach files");
+  expect(app.shows("label:Add to chat")).toBe(false);
+  expect(app.shows("label:Ask aside")).toBe(false);
 });
 test("native children and the current goal expand from the composer status bar", async () => {
   const app = await open(fixture, {

@@ -44,12 +44,8 @@ export function MachineDetail(props: {
   const pending = () => props.item.status === "pending";
   const candidates = () =>
     host.tasks().filter((item) => item.status === "in_progress");
-  const statusTone = () =>
-    props.item.status === "online" ? "green" : pending() ? "warning" : "muted";
-  const statusLabel = () =>
-    props.item.status === "online"
-      ? uiText("machineOnline")
-      : machineStatus(props.item);
+  const statusTone = () => machineStatusTone(props.item);
+  const statusLabel = () => machineStatus(props.item);
   const active = () =>
     candidates().filter((item) =>
       host
@@ -307,6 +303,20 @@ export function machineStatus(item: MachineView) {
   if (item.build === "outdated") return uiText("machineNeedsUpdate");
   if (item.build === "updating") return uiText("updating");
   return uiText("machineOnline");
+}
+
+/** Semantic tone paired with `machineStatus`, shared by machine rows and detail views. */
+export function machineStatusTone(
+  item: MachineView,
+): "green" | "warning" | "muted" {
+  if (item.status === "offline") return "muted";
+  if (
+    item.status === "pending" ||
+    item.build === "outdated" ||
+    item.build === "updating"
+  )
+    return "warning";
+  return "green";
 }
 
 export function machineSystem(os: string | null) {

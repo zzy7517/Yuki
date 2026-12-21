@@ -42,16 +42,15 @@ import { TASK_ARCHIVED_FILTERS } from "@yuki/client-contracts";
 import {
   DepsTidy,
   depsRoot,
-  gitEnv,
   inspectWorktree,
   leftoverWorktrees,
   removeDeadWorktree,
   takeAwayWorktree,
 } from "@yuki/reposcan";
-import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
-import { promisify } from "node:util";
+import { ASK_MS, runGit } from "../git";
+import { messageOf } from "../store";
 import { type Agents, type AgentSnapshot, scopedModel } from "../agents";
 import { onThisHost } from "../agent-files";
 import { attachmentBytes, DRAFT_ATTACHMENT_TTL } from "../attachments";
@@ -118,8 +117,6 @@ import type { RunSessions } from "./conversation";
 import { gitHere } from "./workspace";
 import { taskTools, TOOLS_SERVER } from "./tools";
 
-const run = promisify(execFile);
-
 const USER: TaskActor = { kind: "user", agentId: null };
 
 /**
@@ -144,15 +141,8 @@ const workspaceSettingsOf = (args: Args): Partial<WorkspaceCleanupSettings> => {
   return patch;
 };
 
-/** What went wrong, in a sentence for the log. */
-const messageOf = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
-
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
-
-/** How long git has to say whether a directory is in a work tree. */
-const ASK_MS = 15_000;
 
 /** The git program the host runs, where nothing says otherwise. */
 const GIT = "git";
@@ -183,11 +173,7 @@ async function isRepository(path: string, git = GIT): Promise<boolean> {
     throw new Error("the machine did not answer", { cause: error });
   }
   try {
-    await run(git, ["rev-parse", "--is-inside-work-tree"], {
-      cwd: path,
-      timeout: ASK_MS,
-      env: gitEnv(process.env),
-    });
+    await runGit(git, ["rev-parse", "--is-inside-work-tree"], path, ASK_MS);
   } catch (error) {
     // A code that is not a number is a process that did not start (there is no git) or one that
     // was killed (the time ran out). A number is git's own answer, and it is no.
@@ -405,7 +391,14 @@ interface TasksDeps {
   now?: (() => number) | undefined;
   /** The sessions runs work in: the host's, each owned by its task (`sessions/index.ts`). */
   sessions: RunSessions &
-    Pick<Sessions, "refusedOf" | "forgetTask" | "letGoTask" | "takesImages">;
+    Pick<
+      Sessions,
+      | "refusedOf"
+      | "forgetTask"
+      | "letGoTask"
+      | "takesImages"
+      | "probeNativeFile"
+    >;
   runtimeLabel(id: string, machineId?: string | null): string;
   /** This machine, the primary: where a run of a project on it works. */
   primary: MachineRecord;
@@ -1181,7 +1174,7 @@ export class Tasks {
         .join(
           " | ",
         )}${lines.length > shown.length ? ` | and ${lines.length - shown.length} more projects with open tasks` : ""}${loose > 0 ? ` | ${loose} open with no project` : ""}${lines.length === 0 && loose === 0 ? "nothing is open anywhere" : `. In all: ${totals} open, ${running} running; the person's inbox holds ${inboxTotal} row${inboxTotal === 1 ? "" : "s"} that wait${inboxTotal === 1 ? "s" : ""} on them`}]`,
-      'These are counts. Asked what is going on or what needs them, call list_tasks with view "open" and scope "leading" (every project, grouped; it pages: pass the cursor it ends with), then get_task for one.',
+      'These are summary counts only; task lists, run histories, timelines, and native agent session locations are not loaded here. Drill down only as needed: call list_tasks with view "open" and scope "leading" (every project, grouped; it pages: pass the cursor it ends with), get_task for one task (detail "summary" for compact run index), and locate_task_session for a specific task/run\'s native session location (metadata only, no transcript). Never treat unloaded data as non-existent; distinguish unloaded, not_found, forbidden, and unavailable.',
     ].join("\n");
   }
 
@@ -1249,6 +1242,23 @@ export class Tasks {
             machineOnline: (machineId) =>
               this.#onThisHost(machineId) ||
               this.#deps.ssh?.standing(machineId) === "online",
+            sessionLocator: {
+              machineHome: (machineId) =>
+                this.#deps.store.value<string | null>(
+                  "SELECT home FROM machine WHERE id = ?",
+                  machineId,
+                ) ?? null,
+              sessionOf: (sessionId) => this.#deps.sessions.get(sessionId),
+              probeNativeFile: (sessionId) =>
+                this.#deps.sessions.probeNativeFile(sessionId),
+              tempSessionCount: (id) =>
+                Number(
+                  this.#deps.store.value(
+                    "SELECT COUNT(*) FROM conversation WHERE workspace_task_id = ?",
+                    id,
+                  ) ?? 0,
+                ),
+            },
             assigneeFits: (conversationId, agentId, parentId, projectId) =>
               this.#conversationAssigneeFits(
                 conversationId,

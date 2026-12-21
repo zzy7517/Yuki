@@ -30,11 +30,10 @@ import { MemoryPanel, memoryScope } from "./memory-panel";
 import { GroupStatus } from "./panel-status";
 import { SectionHeading } from "./section-heading";
 
-import { Empty, Tabs } from "../../ui";
-import { LeaderBtw, type BtwThread } from "./leader-btw";
+import { Tabs } from "../../ui";
 import { LeaderTasks } from "./leader-tasks";
 
-export type PanelTab = "Tasks" | "Files" | "BTW" | "Context";
+export type PanelTab = "Tasks" | "Files" | "Context";
 
 /** How much of the panel what waits for the user may take at most; the rest stays the middle's. */
 const waitingMaxHeight = "50%";
@@ -84,7 +83,6 @@ export function ConversationPanel(props: {
   /** Desktop ordinary chats: Context and Files share this panel. */
   chatFiles?: boolean;
   files?: () => JSX.Element;
-  btw?: () => BtwThread | undefined;
   inspect?: JSX.Element;
   model: Signal<string>;
   info?: ConversationInfo;
@@ -115,7 +113,6 @@ export function ConversationPanel(props: {
       ? ([
           { value: "Tasks", label: uiText("tasks2") },
           { value: "Files", label: uiText("workspaceFilesTab") },
-          { value: "BTW", label: uiText("leaderBtw") },
         ] as const)
       : ([
           { value: "Context", label: uiText("chatContext") },
@@ -211,28 +208,6 @@ export function ConversationPanel(props: {
           </If>
           <If when={tabbed() && currentTab() === "Files"}>
             {() => props.files?.()}
-          </If>
-          <If when={props.global && currentTab() === "BTW"}>
-            <If
-              when={
-                host.can("sessions.sideQuestion") &&
-                host.can("sessions.nativeActions")
-              }
-              else={<Empty title={uiText("btwUnavailable")} />}
-            >
-              <Each of={[props.btw?.()]} key={(thread) => thread}>
-                {(thread) => (
-                  <If
-                    when={thread()}
-                    else={<Empty title={uiText("sessionUnavailable")} />}
-                  >
-                    {(current) => (
-                      <LeaderBtw thread={current()} phone={phone()} />
-                    )}
-                  </If>
-                )}
-              </Each>
-            </If>
           </If>
           <If
             when={

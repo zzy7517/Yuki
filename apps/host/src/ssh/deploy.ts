@@ -38,7 +38,12 @@ import { createReadStream, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { SshConnectionStage, SshFailure } from "@yuki/client-contracts";
 import { Refusal } from "../wire";
-import { ErrorCode } from "@yuki/remote/protocol";
+import {
+  AGENT_PID_NAME,
+  AGENT_SOCKET_NAME,
+  ErrorCode,
+  REMOTE_ROOT_NAME,
+} from "@yuki/remote/protocol";
 import {
   RemoteNoDaemon,
   RemoteRefusal,
@@ -207,7 +212,7 @@ const TRANSFER_MS = 15 * 60_000;
 
 /** A path under the program's root on the machine, as a word of a script there: `$HOME` is read there. */
 const at = (...parts: string[]): string =>
-  `"$HOME/.yuki-remote/${parts.join("/")}"`;
+  `"$HOME/${REMOTE_ROOT_NAME}/${parts.join("/")}"`;
 
 /** How many bytes a file of this computer's is, as a machine without `sha256sum` is asked to compare. */
 const sizeOf = (path: string): number => statSync(path).size;
@@ -394,9 +399,9 @@ export class Deployer {
     `if n="$(command -v node 2>/dev/null)"; then printf 'node=%s\\n' "$n"; printf 'nodeversion=%s\\n' "$(node --version 2>/dev/null)"; else printf 'node=none\\n'; fi`,
     `for t in xz sha256sum setsid tar; do if command -v "$t" >/dev/null 2>&1; then printf 'have=%s\\n' "$t"; fi; done`,
     `printf 'room=%s\\n' "$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2 {print $4}')"`,
-    `r="$HOME/.yuki-remote"`,
-    `if [ -r "$r/run/agent-1.pid" ]; then read -r p s h < "$r/run/agent-1.pid"; if kill -0 "$p" 2>/dev/null; then printf 'daemon=%s %s\\n' "$p" "$h"; else printf 'daemon=stale\\n'; fi; else printf 'daemon=none\\n'; fi`,
-    `if [ -S "$r/run/agent-1.sock" ]; then printf 'socket=yes\\n'; else printf 'socket=no\\n'; fi`,
+    `r="$HOME/${REMOTE_ROOT_NAME}"`,
+    `if [ -r "$r/run/${AGENT_PID_NAME}" ]; then read -r p s h < "$r/run/${AGENT_PID_NAME}"; if kill -0 "$p" 2>/dev/null; then printf 'daemon=%s %s\\n' "$p" "$h"; else printf 'daemon=stale\\n'; fi; else printf 'daemon=none\\n'; fi`,
+    `if [ -S "$r/run/${AGENT_SOCKET_NAME}" ]; then printf 'socket=yes\\n'; else printf 'socket=no\\n'; fi`,
     // What is there of the program's and of Node's, each by what the machine itself says it is: a
     // file's hash where the machine can say it (its size where it cannot), so that one there
     // under its name and not what the name says is found and sent again, not trusted. What a
@@ -516,7 +521,7 @@ export class Deployer {
           `a daemon is named there (${found.pid}) but nothing answers on its socket: it was left behind, and is taken away`,
         );
         await link.command(
-          `rm -f ${at("run", "agent-1.pid")} ${at("run", "agent-1.sock")}`,
+          `rm -f ${at("run", AGENT_PID_NAME)} ${at("run", AGENT_SOCKET_NAME)}`,
         );
         running = null;
       }
@@ -925,7 +930,7 @@ export class Deployer {
     const end = Date.now() + (this.#options.startMs ?? DEFAULT_START_MS);
     for (;;) {
       const asked = await link.command(
-        `if [ -S ${at("run", "agent-1.sock")} ]; then printf 'up\\n'; fi`,
+        `if [ -S ${at("run", AGENT_SOCKET_NAME)} ]; then printf 'up\\n'; fi`,
       );
       if (asked.stdout.includes("up")) return;
       if (Date.now() > end) {
@@ -995,7 +1000,7 @@ export class Deployer {
     note: (line: string) => void,
   ): Promise<void> {
     const asked = await link.command(
-      `read -r p s h < ${at("run", "agent-1.pid")} 2>/dev/null; printf '%s\\n' "$h"`,
+      `read -r p s h < ${at("run", AGENT_PID_NAME)} 2>/dev/null; printf '%s\\n' "$h"`,
     );
     const running = asked.stdout.trim();
     const keep = new Set([sha256, ...(HASH.test(running) ? [running] : [])]);

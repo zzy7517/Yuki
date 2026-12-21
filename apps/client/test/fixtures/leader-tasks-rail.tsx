@@ -362,7 +362,7 @@ function Fixture() {
     host.state.set({
       ...host.state(),
       status: "open",
-      ops: ["tasks.list", "sessions.sideQuestion", "sessions.nativeActions"],
+      ops: ["tasks.list", "sessions.nativeActions"],
       targets: {
         agents: {
           version: 1,

@@ -30,6 +30,7 @@ import type { InputImage } from "@botiverse/oar";
 import type { AttachmentView } from "@yuki/client-contracts";
 import {
   ATTACH_CHUNK_BYTES,
+  isPictureType,
   MAX_ATTACHMENTS,
   MAX_ATTACHMENT_BYTES,
 } from "@yuki/client-contracts";
@@ -80,14 +81,6 @@ export const DRAFT_ATTACHMENT_TTL = 24 * 60 * 60 * 1_000;
  * handed a pile of pictures attends to none of them, and the first few are the ones just sent.
  */
 export const MAX_IMAGES = 4;
-
-/** The image types a runtime is handed as images. Anything else is a file, opened by its path. */
-const IMAGE_TYPES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/gif",
-  "image/webp",
-]);
 
 /** Why a file was not handed over, in the one line the agent reads. No other wording. */
 const NO_IMAGES = "this runtime takes no images";
@@ -606,7 +599,7 @@ export class Attachments {
         lines.push(said(placed.why));
         continue;
       }
-      const image = IMAGE_TYPES.has(file.contentType);
+      const image = isPictureType(file.contentType);
       // Not an image the model is shown: the path stays, so the agent can open the file itself.
       if (!image) {
         lines.push(said(`open it at ${placed.path}`));

@@ -10,6 +10,7 @@ import {
   createMotion,
   effect,
   Image,
+  PanResponder,
   reduceMotion,
   Scroll,
   signal,
@@ -42,6 +43,7 @@ import {
   opacity,
   radius,
   shadow,
+  sheen,
   space,
   weight,
 } from "../../components/tokens";
@@ -75,7 +77,7 @@ import {
 import { cardUsage, useLiveRate } from "./usage";
 import { visibleStatuses } from "./workspace-board";
 
-type QuickFacet = "all" | "active" | "attention" | "waiting" | "done";
+type QuickFacet = "all" | "active" | "attention" | "waiting";
 
 /** Named layout constants, all strictly on the 4px design grid (`design-grid`). */
 const rightPanelWidth = 424;
@@ -95,6 +97,7 @@ const streamRowGap = 8;
 const tokenBarHeight = 8;
 const eventStripHeight = 32;
 const tabletFloorHeight = 440;
+const nexusPulseSize = 84;
 
 /**
  * Asymmetric 2.5D tactical factory deck projection (matching industrial isometric perspective):
@@ -118,7 +121,14 @@ const SECTOR_GAP_V = 56;
 const SPINE_U = 164;
 const WING_GAP_U = 28;
 
-const zoomSteps = [0.76, 0.88, 1, 1.12, 1.24] as const;
+const ZOOM_MIN = 0.56;
+const ZOOM_MAX = 1.72;
+const ZOOM_STEP = 0.12;
+const PAN_DRAG_THRESHOLD = 4;
+const INERTIA_MIN_SPEED = 0.15;
+const INERTIA_FACTOR = 160;
+const CAMERA_GLIDE_MS = 280;
+const NEXUS_PULSE_MS = 2400;
 
 interface IsoSector {
   id: string;
@@ -132,7 +142,6 @@ interface IsoSector {
   vSpan: number;
   activeCount: number;
   attentionCount: number;
-  doneCount: number;
 }
 
 interface IsoStation {
@@ -157,6 +166,10 @@ interface IsoScene {
   originY: number;
   width: number;
   height: number;
+}
+
+function isOpenOverviewTask(task: BoardTaskView): boolean {
+  return task.status !== "done" && task.status !== "cancelled";
 }
 
 function isActivelyRunning(task: BoardTaskView): boolean {
@@ -184,8 +197,6 @@ function matchesFacet(task: BoardTaskView, facet: QuickFacet): boolean {
         isWaiting(task) ||
         (task.status === "in_progress" && task.runStatus === "queued")
       );
-    case "done":
-      return task.status === "done";
   }
 }
 
@@ -444,7 +455,6 @@ function buildIsoScene(
         vSpan: d.vSpan,
         activeCount: d.ordered.filter(isActivelyRunning).length,
         attentionCount: d.ordered.filter(needsIntervention).length,
-        doneCount: d.ordered.filter((one) => one.status === "done").length,
       });
 
       curV += d.vSpan + SECTOR_GAP_V;
@@ -488,6 +498,10 @@ function isoExtrudedBoxSvg(opts: {
   stroke: string;
   strokeWidth?: string;
   edgeLight?: string;
+  specularColor?: string;
+  innerAccent?: string;
+  glowFilter?: boolean;
+  castShadowColor?: string;
 }): string {
   const { u, v, uSpan, vSpan, depth, originX, originY } = opts;
   const pTop = projectIso(u, v, originX, originY);
@@ -500,15 +514,44 @@ function isoExtrudedBoxSvg(opts: {
   const rightWall = `${fmtPt(pBottom)} ${fmtPt(pRight)} ${fmtPt(pRight, depth)} ${fmtPt(pBottom, depth)}`;
   const topFace = `${fmtPt(pTop)} ${fmtPt(pRight)} ${fmtPt(pBottom)} ${fmtPt(pLeft)}`;
 
+  const shadowPoly = opts.castShadowColor
+    ? `<polygon points="${fmtPt(pTop, depth + 4)} ${fmtPt(pRight, depth + 5)} ${fmtPt(pBottom, depth + 7)} ${fmtPt(pLeft, depth + 5)}" fill="${opts.castShadowColor}" fill-opacity="0.28"/>`
+    : "";
+
+  const insetU = Math.min(10, uSpan * 0.14);
+  const insetV = Math.min(8, vSpan * 0.14);
+  const iTop = projectIso(u + insetU, v + insetV, originX, originY);
+  const iRight = projectIso(u + uSpan - insetU, v + insetV, originX, originY);
+  const iBottom = projectIso(
+    u + uSpan - insetU,
+    v + vSpan - insetV,
+    originX,
+    originY,
+  );
+  const iLeft = projectIso(u + insetU, v + vSpan - insetV, originX, originY);
+
+  const innerPlate = opts.innerAccent
+    ? `<polygon points="${fmtPt(iTop)} ${fmtPt(iRight)} ${fmtPt(iBottom)} ${fmtPt(iLeft)}" fill="none" stroke="${opts.innerAccent}" stroke-opacity="0.34" stroke-width="0.9"/>`
+    : "";
+
+  const specularRim = opts.specularColor
+    ? `<polyline points="${fmtPt(pLeft)} ${fmtPt(pTop)} ${fmtPt(pRight)}" fill="none" stroke="${opts.specularColor}" stroke-opacity="0.28" stroke-width="1.1" stroke-linecap="round"/>`
+    : "";
+
+  const glowAttr = opts.glowFilter ? ' filter="url(#glow-soft)"' : "";
   const edgeGlow = opts.edgeLight
-    ? `<polyline points="${fmtPt(pLeft, 2)} ${fmtPt(pBottom, 2)} ${fmtPt(pRight, 2)}" fill="none" stroke="${opts.edgeLight}" stroke-width="2.4" stroke-linecap="round"/>`
+    ? `<polyline points="${fmtPt(pLeft, 1.5)} ${fmtPt(pBottom, 1.5)} ${fmtPt(pRight, 1.5)}" fill="none" stroke="${opts.edgeLight}" stroke-opacity="0.38" stroke-width="4.5" stroke-linecap="round"${glowAttr}/>
+       <polyline points="${fmtPt(pLeft, 1.5)} ${fmtPt(pBottom, 1.5)} ${fmtPt(pRight, 1.5)}" fill="none" stroke="${opts.edgeLight}" stroke-width="2" stroke-linecap="round"/>`
     : "";
 
   return `
-    <polygon points="${leftWall}" fill="${opts.leftFill}" stroke="${opts.stroke}" stroke-width="0.9"/>
-    <polygon points="${frontWall}" fill="${opts.leftFill}" stroke="${opts.stroke}" stroke-width="0.9"/>
-    <polygon points="${rightWall}" fill="${opts.rightFill}" stroke="${opts.stroke}" stroke-width="0.9"/>
-    <polygon points="${topFace}" fill="${opts.topFill}" fill-opacity="${opts.topOpacity ?? "1"}" stroke="${opts.stroke}" stroke-width="${opts.strokeWidth ?? "1.2"}"/>
+    ${shadowPoly}
+    <polygon points="${leftWall}" fill="${opts.leftFill}" stroke="${opts.stroke}" stroke-opacity="0.55" stroke-width="0.8"/>
+    <polygon points="${frontWall}" fill="${opts.leftFill}" stroke="${opts.stroke}" stroke-opacity="0.65" stroke-width="0.8"/>
+    <polygon points="${rightWall}" fill="${opts.rightFill}" stroke="${opts.stroke}" stroke-opacity="0.55" stroke-width="0.8"/>
+    <polygon points="${topFace}" fill="${opts.topFill}" fill-opacity="${opts.topOpacity ?? "1"}" stroke="${opts.stroke}" stroke-width="${opts.strokeWidth ?? "1.1"}"/>
+    ${innerPlate}
+    ${specularRim}
     ${edgeGlow}
   `;
 }
@@ -524,6 +567,8 @@ function isoHexCellSvg(
   sideFill: string,
   stroke: string,
   glowColor?: string,
+  specularColor?: string,
+  bloom = false,
 ): string {
   const pts: { x: number; y: number }[] = [];
   for (let i = 0; i < 6; i += 1) {
@@ -531,28 +576,33 @@ function isoHexCellSvg(
     pts.push({ x: cx + rx * Math.cos(a), y: cy + ry * Math.sin(a) });
   }
   const topPoly = pts.map((p) => fmtPt(p)).join(" ");
-  // Front-lower rim connects vertices 0 -> 1 -> 2 -> 3
   const skirt = `${fmtPt(pts[0]!)} ${fmtPt(pts[1]!)} ${fmtPt(pts[2]!)} ${fmtPt(pts[3]!)} ${fmtPt(pts[3]!, depth)} ${fmtPt(pts[2]!, depth)} ${fmtPt(pts[1]!, depth)} ${fmtPt(pts[0]!, depth)}`;
   const innerPoly = pts
     .map(
       (p) =>
-        `${(cx + (p.x - cx) * 0.66).toFixed(1)},${(cy + (p.y - cy) * 0.66).toFixed(1)}`,
+        `${(cx + (p.x - cx) * 0.68).toFixed(1)},${(cy + (p.y - cy) * 0.68).toFixed(1)}`,
     )
     .join(" ");
+  const topSpec = specularColor
+    ? `<polyline points="${fmtPt(pts[3]!)} ${fmtPt(pts[4]!)} ${fmtPt(pts[5]!)} ${fmtPt(pts[0]!)}" fill="none" stroke="${specularColor}" stroke-opacity="0.26" stroke-width="1"/>`
+    : "";
+  const glowAttr = bloom ? ' filter="url(#glow-soft)"' : "";
   const glow = glowColor
-    ? `<polyline points="${fmtPt(pts[0]!, 2)} ${fmtPt(pts[1]!, 2)} ${fmtPt(pts[2]!, 2)} ${fmtPt(pts[3]!, 2)}" fill="none" stroke="${glowColor}" stroke-width="2.2" stroke-linecap="round"/>`
+    ? `<polyline points="${fmtPt(pts[0]!, 1.5)} ${fmtPt(pts[1]!, 1.5)} ${fmtPt(pts[2]!, 1.5)} ${fmtPt(pts[3]!, 1.5)}" fill="none" stroke="${glowColor}" stroke-opacity="0.45" stroke-width="3.6" stroke-linecap="round"${glowAttr}/>
+       <polyline points="${fmtPt(pts[0]!, 1.5)} ${fmtPt(pts[1]!, 1.5)} ${fmtPt(pts[2]!, 1.5)} ${fmtPt(pts[3]!, 1.5)}" fill="none" stroke="${glowColor}" stroke-width="1.8" stroke-linecap="round"/>`
     : "";
   return `
-    <polygon points="${skirt}" fill="${sideFill}" stroke="${stroke}" stroke-width="0.9"/>
-    <polygon points="${topPoly}" fill="${topFill}" stroke="${stroke}" stroke-width="1.3"/>
-    <polygon points="${innerPoly}" fill="none" stroke="${glowColor ?? stroke}" stroke-opacity="0.55" stroke-width="0.9"/>
+    <polygon points="${skirt}" fill="${sideFill}" stroke="${stroke}" stroke-opacity="0.6" stroke-width="0.8"/>
+    <polygon points="${topPoly}" fill="${topFill}" stroke="${stroke}" stroke-width="1.2"/>
+    <polygon points="${innerPoly}" fill="none" stroke="${glowColor ?? stroke}" stroke-opacity="0.52" stroke-width="0.9"/>
+    ${topSpec}
     ${glow}
   `;
 }
 
 /**
  * Original Setsuna Mini-Mech / Futuristic Agent Unit standing upright on its isometric hex ring.
- * Expressive visor & energy halo reflect real running / review / blocked / idle state.
+ * Layered metallic chassis shading, holographic base projection & luminous visor reflect real state.
  */
 function standingAgentSvg(
   c: ReturnType<ReturnType<typeof colors>>,
@@ -565,8 +615,8 @@ function standingAgentSvg(
 ): string {
   if (!assigned) {
     return `<svg xmlns="http://www.w3.org/2000/svg" width="${agentFigureWidth}" height="${agentFigureHeight}" viewBox="0 0 64 84">
-      <ellipse cx="32" cy="70" rx="18" ry="8" fill="none" stroke="${c.faint}" stroke-width="1.2" stroke-dasharray="3 3"/>
-      <polygon points="32,42 42,47 42,57 32,62 22,57 22,47" fill="${c.surface}" fill-opacity="0.7" stroke="${c.faint}" stroke-width="1.2" stroke-dasharray="2 2"/>
+      <ellipse cx="32" cy="70" rx="18" ry="8" fill="none" stroke="${c.faint}" stroke-opacity="0.65" stroke-width="1.1" stroke-dasharray="3 3"/>
+      <polygon points="32,43 42,48 42,58 32,63 22,58 22,48" fill="${c.surface}" fill-opacity="0.58" stroke="${c.faint}" stroke-width="1.1" stroke-dasharray="2 2"/>
     </svg>`;
   }
   const visorColor = faulted
@@ -577,31 +627,54 @@ function standingAgentSvg(
         ? c.blue
         : c.mutedInk;
   const crownHalo = active
-    ? `<ellipse cx="32" cy="14" rx="11" ry="4" fill="none" stroke="${c.blue}" stroke-width="1.6"/>
-       <ellipse cx="32" cy="14" rx="6" ry="2" fill="${c.blue}" fill-opacity="0.45"/>`
+    ? `<ellipse cx="32" cy="13.5" rx="12" ry="4.2" fill="none" stroke="${c.blue}" stroke-opacity="0.45" stroke-width="3"/>
+       <ellipse cx="32" cy="13.5" rx="11" ry="3.8" fill="none" stroke="${c.blue}" stroke-width="1.5"/>
+       <ellipse cx="32" cy="13.5" rx="5.5" ry="1.8" fill="${c.blue}" fill-opacity="0.55"/>`
     : review
-      ? `<polygon points="32,7 37,13 32,17 27,13" fill="${c.warning}"/>`
+      ? `<polygon points="32,6 38,13 32,18 26,13" fill="${c.warning}" fill-opacity="0.35"/>
+         <polygon points="32,8 36.5,13 32,16.8 27.5,13" fill="${c.warning}"/>`
       : faulted
-        ? `<path d="M28,9 L36,17 M36,9 L28,17" stroke="${c.red}" stroke-width="2" stroke-linecap="round"/>`
-        : `<circle cx="32" cy="13" r="2.5" fill="${c.faint}"/>`;
+        ? `<path d="M28,9 L36,17 M36,9 L28,17" stroke="${c.red}" stroke-width="2.2" stroke-linecap="round"/>`
+        : `<circle cx="32" cy="13" r="2.4" fill="${c.faint}"/>`;
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${agentFigureWidth}" height="${agentFigureHeight}" viewBox="0 0 64 84">
-    <ellipse cx="32" cy="71" rx="19" ry="8.5" fill="${accentFill}" stroke="${accent}" stroke-width="1.4"/>
-    <ellipse cx="32" cy="71" rx="12" ry="5" fill="none" stroke="${accent}" stroke-opacity="0.55" stroke-width="1"/>
-    <ellipse cx="32" cy="68" rx="9" ry="3.6" fill="${c.ink}" fill-opacity="0.2"/>
-    <path d="M22,66 L24,47 C24,44 40,44 40,47 L42,66 C38,69 26,69 22,66 Z" fill="${c.surface}" stroke="${c.ink}" stroke-width="1.4" stroke-linejoin="round"/>
+    <defs>
+      <radialGradient id="ag-base" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="${accent}" stop-opacity="0.45"/>
+        <stop offset="70%" stop-color="${accent}" stop-opacity="0.14"/>
+        <stop offset="100%" stop-color="${accent}" stop-opacity="0"/>
+      </radialGradient>
+      <linearGradient id="ag-body" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="${c.selected}"/>
+        <stop offset="55%" stop-color="${c.surface}"/>
+        <stop offset="100%" stop-color="${c.canvas}"/>
+      </linearGradient>
+      <linearGradient id="ag-head" x1="15%" y1="0%" x2="85%" y2="100%">
+        <stop offset="0%" stop-color="${c.surface}"/>
+        <stop offset="100%" stop-color="${c.canvas}"/>
+      </linearGradient>
+    </defs>
+    <ellipse cx="32" cy="71" rx="24" ry="10.5" fill="url(#ag-base)"/>
+    <ellipse cx="32" cy="71" rx="18.5" ry="8" fill="${accentFill}" fill-opacity="0.72" stroke="${accent}" stroke-width="1.3"/>
+    <ellipse cx="32" cy="71" rx="12" ry="5" fill="none" stroke="${accent}" stroke-opacity="0.6" stroke-width="0.9"/>
+    <ellipse cx="32" cy="68" rx="9" ry="3.5" fill="${c.ink}" fill-opacity="0.22"/>
+    <path d="M22,66 L24,47 C24,44 40,44 40,47 L42,66 C38,69 26,69 22,66 Z" fill="url(#ag-body)" stroke="${c.strong}" stroke-width="1.3" stroke-linejoin="round"/>
     <path d="M26,53 L38,53 L36,62 L28,62 Z" fill="${accentFill}" stroke="${accent}" stroke-width="1.1"/>
-    <rect x="17" y="21" width="30" height="23" rx="10" fill="${c.canvas}" stroke="${c.ink}" stroke-width="1.5"/>
-    <rect x="21" y="27" width="22" height="10" rx="5" fill="${c.ink}"/>
-    <circle cx="27.5" cy="32" r="2.4" fill="${visorColor}"/>
-    <circle cx="36.5" cy="32" r="2.4" fill="${visorColor}"/>
-    <line x1="32" y1="16" x2="32" y2="21" stroke="${c.strong}" stroke-width="1.6"/>
+    <rect x="17" y="21" width="30" height="23" rx="10" fill="url(#ag-head)" stroke="${c.strong}" stroke-width="1.4"/>
+    <path d="M22,23 L42,23" stroke="${c.ink}" stroke-opacity="0.25" stroke-width="1" stroke-linecap="round"/>
+    <rect x="21" y="27" width="22" height="10" rx="5" fill="${c.canvas}" stroke="${accent}" stroke-opacity="0.5" stroke-width="0.9"/>
+    <circle cx="27.5" cy="32" r="3.8" fill="${visorColor}" fill-opacity="0.25"/>
+    <circle cx="36.5" cy="32" r="3.8" fill="${visorColor}" fill-opacity="0.25"/>
+    <circle cx="27.5" cy="32" r="2.3" fill="${visorColor}"/>
+    <circle cx="36.5" cy="32" r="2.3" fill="${visorColor}"/>
+    <line x1="32" y1="16" x2="32" y2="21" stroke="${c.strong}" stroke-width="1.5"/>
     ${crownHalo}
   </svg>`;
 }
 
 /**
  * Full 2.5D Isometric Factory Slab + Honeycomb Matrix + Sector Bays + 3D Workstation Pads + Conduits SVG.
+ * Uses directional metallic gradients, recessed sector trays, corner L-brackets, and selective Gaussian bloom.
  */
 function renderIsoDeckSvg(
   c: ReturnType<ReturnType<typeof colors>>,
@@ -613,19 +686,70 @@ function renderIsoDeckSvg(
 ): string {
   const { slabU, slabV, originX, originY, width, height, coreU, coreV } = scene;
   const hasFocus = chain.size > 0;
+  const corePt = projectIso(coreU, coreV, originX, originY);
+  const anyActive = tasks.some(isActivelyRunning);
+  const anyAlert = tasks.some(needsIntervention);
+  const coreAccent = anyActive ? c.blue : anyAlert ? c.warning : c.strong;
   const parts: string[] = [];
 
-  // Subtle ambient radial honeycomb field behind the floating 3D factory deck
+  // Shared SVG lighting, metallic surface gradients, floating shadow & selective bloom filters
   parts.push(`
     <defs>
       <pattern id="bg-honeycomb" width="56" height="32" patternUnits="userSpaceOnUse">
-        <path d="M9,0 L27,0 L36,16 L27,32 L9,32 L0,16 Z M36,16 L56,16" fill="none" stroke="${c.border}" stroke-opacity="0.45" stroke-width="0.8"/>
+        <path d="M9,0 L27,0 L36,16 L27,32 L9,32 L0,16 Z M36,16 L56,16" fill="none" stroke="${c.border}" stroke-opacity="0.3" stroke-width="0.7"/>
       </pattern>
+      <radialGradient id="deck-ambient" cx="${((corePt.x / Math.max(1, width)) * 100).toFixed(1)}%" cy="${((corePt.y / Math.max(1, height)) * 100).toFixed(1)}%" r="58%">
+        <stop offset="0%" stop-color="${coreAccent}" stop-opacity="${anyActive ? "0.18" : "0.09"}"/>
+        <stop offset="48%" stop-color="${c.blue}" stop-opacity="0.04"/>
+        <stop offset="100%" stop-color="${c.canvas}" stop-opacity="0"/>
+      </radialGradient>
+      <linearGradient id="slab-top-grad" x1="8%" y1="0%" x2="92%" y2="100%">
+        <stop offset="0%" stop-color="${c.selected}" stop-opacity="0.72"/>
+        <stop offset="42%" stop-color="${c.surface}" stop-opacity="0.96"/>
+        <stop offset="100%" stop-color="${c.canvas}" stop-opacity="0.98"/>
+      </linearGradient>
+      <linearGradient id="slab-wall-left" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="${c.selected}"/>
+        <stop offset="100%" stop-color="${c.canvas}"/>
+      </linearGradient>
+      <linearGradient id="slab-wall-right" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="${c.surface}"/>
+        <stop offset="100%" stop-color="${c.canvas}"/>
+      </linearGradient>
+      <linearGradient id="sector-tray-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="${c.canvas}" stop-opacity="0.82"/>
+        <stop offset="100%" stop-color="${c.surface}" stop-opacity="0.56"/>
+      </linearGradient>
+      <radialGradient id="core-energy-grad" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="${coreAccent}" stop-opacity="0.52"/>
+        <stop offset="65%" stop-color="${coreAccent}" stop-opacity="0.16"/>
+        <stop offset="100%" stop-color="${coreAccent}" stop-opacity="0"/>
+      </radialGradient>
+      <filter id="glow-soft" x="-30%" y="-30%" width="160%" height="160%">
+        <feGaussianBlur stdDeviation="3.2" result="blur"/>
+        <feMerge>
+          <feMergeNode in="blur"/>
+          <feMergeNode in="SourceGraphic"/>
+        </feMerge>
+      </filter>
+      <filter id="deck-shadow" x="-10%" y="-10%" width="120%" height="130%">
+        <feGaussianBlur stdDeviation="14"/>
+      </filter>
     </defs>
     <rect x="0" y="0" width="${width}" height="${height}" fill="url(#bg-honeycomb)"/>
+    <rect x="0" y="0" width="${width}" height="${height}" fill="url(#deck-ambient)"/>
   `);
 
-  // 1. Main 3D Extruded Isometric Factory Platform Slab
+  // Soft floating architectural shadow beneath the main isometric chassis
+  const sTop = projectIso(0, 0, originX, originY);
+  const sRight = projectIso(slabU, 0, originX, originY);
+  const sBottom = projectIso(slabU, slabV, originX, originY);
+  const sLeft = projectIso(0, slabV, originX, originY);
+  parts.push(
+    `<polygon points="${fmtPt(sTop, SLAB_DEPTH + 10)} ${fmtPt(sRight, SLAB_DEPTH + 12)} ${fmtPt(sBottom, SLAB_DEPTH + 16)} ${fmtPt(sLeft, SLAB_DEPTH + 12)}" fill="${c.ink}" fill-opacity="0.18" filter="url(#deck-shadow)"/>`,
+  );
+
+  // 1. Main 3D Extruded Machined Isometric Factory Platform Slab
   parts.push(
     isoExtrudedBoxSvg({
       u: 0,
@@ -635,32 +759,34 @@ function renderIsoDeckSvg(
       depth: SLAB_DEPTH,
       originX,
       originY,
-      topFill: c.surface,
-      leftFill: c.selected,
-      rightFill: c.canvas,
+      topFill: "url(#slab-top-grad)",
+      leftFill: "url(#slab-wall-left)",
+      rightFill: "url(#slab-wall-right)",
       stroke: c.strong,
-      strokeWidth: "1.5",
+      strokeWidth: "1.3",
+      specularColor: c.ink,
     }),
   );
 
-  // 2. Isometric Coordinate Grid Lines etched onto the tilted Factory Slab
+  // 2. Refined Etched Isometric Coordinate Grid Lines onto the tilted Factory Slab
   const gridStep = 64;
   for (let gu = gridStep; gu < slabU; gu += gridStep) {
     const a = projectIso(gu, 0, originX, originY);
     const b = projectIso(gu, slabV, originX, originY);
     parts.push(
-      `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${c.border}" stroke-opacity="0.55" stroke-width="0.8"/>`,
+      `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${c.border}" stroke-opacity="0.32" stroke-width="0.7"/>`,
     );
   }
   for (let gv = gridStep; gv < slabV; gv += gridStep) {
     const a = projectIso(0, gv, originX, originY);
     const b = projectIso(slabU, gv, originX, originY);
     parts.push(
-      `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${c.border}" stroke-opacity="0.55" stroke-width="0.8"/>`,
+      `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${c.border}" stroke-opacity="0.32" stroke-width="0.7"/>`,
     );
   }
 
-  // 3. Project Sector Isometric Bays
+  // 3. Recessed Project Sector Isometric Bays with Machined Corner L-Brackets
+  const bracketLen = 18;
   for (const sec of scene.sectors) {
     const chosen = focusedSector === sec.id;
     const secStroke = sec.attentionCount
@@ -679,18 +805,57 @@ function renderIsoDeckSvg(
       originY,
     );
     const pLeft = projectIso(sec.u, sec.v + sec.vSpan, originX, originY);
+
+    // 4 machined corner brackets
+    const bTopU = projectIso(sec.u + bracketLen, sec.v, originX, originY);
+    const bTopV = projectIso(sec.u, sec.v + bracketLen, originX, originY);
+    const bRightU = projectIso(
+      sec.u + sec.uSpan - bracketLen,
+      sec.v,
+      originX,
+      originY,
+    );
+    const bRightV = projectIso(
+      sec.u + sec.uSpan,
+      sec.v + bracketLen,
+      originX,
+      originY,
+    );
+    const bBotU = projectIso(
+      sec.u + sec.uSpan - bracketLen,
+      sec.v + sec.vSpan,
+      originX,
+      originY,
+    );
+    const bBotV = projectIso(
+      sec.u + sec.uSpan,
+      sec.v + sec.vSpan - bracketLen,
+      originX,
+      originY,
+    );
+    const bLeftU = projectIso(
+      sec.u + bracketLen,
+      sec.v + sec.vSpan,
+      originX,
+      originY,
+    );
+    const bLeftV = projectIso(
+      sec.u,
+      sec.v + sec.vSpan - bracketLen,
+      originX,
+      originY,
+    );
+
     parts.push(`
-      <polygon points="${fmtPt(pTop)} ${fmtPt(pRight)} ${fmtPt(pBottom)} ${fmtPt(pLeft)}" fill="${c.canvas}" fill-opacity="0.72" stroke="${secStroke}" stroke-opacity="${chosen ? "0.95" : "0.52"}" stroke-width="${chosen ? "1.8" : "1.2"}"/>
+      <polygon points="${fmtPt(pTop)} ${fmtPt(pRight)} ${fmtPt(pBottom)} ${fmtPt(pLeft)}" fill="url(#sector-tray-grad)" stroke="${secStroke}" stroke-opacity="${chosen ? "0.85" : "0.38"}" stroke-width="${chosen ? "1.6" : "1"}"/>
+      <polyline points="${fmtPt(bTopV)} ${fmtPt(pTop)} ${fmtPt(bTopU)}" fill="none" stroke="${secStroke}" stroke-opacity="0.88" stroke-width="1.8" stroke-linecap="round"/>
+      <polyline points="${fmtPt(bRightU)} ${fmtPt(pRight)} ${fmtPt(bRightV)}" fill="none" stroke="${secStroke}" stroke-opacity="0.88" stroke-width="1.8" stroke-linecap="round"/>
+      <polyline points="${fmtPt(bBotU)} ${fmtPt(pBottom)} ${fmtPt(bBotV)}" fill="none" stroke="${secStroke}" stroke-opacity="0.88" stroke-width="1.8" stroke-linecap="round"/>
+      <polyline points="${fmtPt(bLeftV)} ${fmtPt(pLeft)} ${fmtPt(bLeftU)}" fill="none" stroke="${secStroke}" stroke-opacity="0.88" stroke-width="1.8" stroke-linecap="round"/>
     `);
   }
 
-  // 4. Central Honeycomb Reactor Core & Surrounding Honeycomb Matrix Cluster
-  const corePt = projectIso(coreU, coreV, originX, originY);
-  const anyActive = tasks.some(isActivelyRunning);
-  const anyAlert = tasks.some(needsIntervention);
-  const coreAccent = anyActive ? c.blue : anyAlert ? c.warning : c.strong;
-
-  // Radial buses from Central Reactor Core to each Sector Bay along isometric coordinates
+  // 4. Central Honeycomb Reactor Core & Dual-Layer Radial Buses to each Sector Bay
   for (const sec of scene.sectors) {
     const targetU = sec.u < coreU ? sec.u + sec.uSpan : sec.u;
     const targetV = sec.v + sec.vSpan / 2;
@@ -700,13 +865,19 @@ function renderIsoDeckSvg(
     const secAlert = sec.attentionCount > 0;
     const busTone = secAlert ? c.warning : secActive ? c.blue : c.strong;
     const secInFocus = !hasFocus || sec.tasks.some((t) => chain.has(t.id));
+    if ((secActive || secAlert) && secInFocus) {
+      parts.push(
+        `<polyline points="${fmtPt(corePt)} ${fmtPt(midPt)} ${fmtPt(endPt)}" fill="none" stroke="${busTone}" stroke-opacity="0.24" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow-soft)"/>`,
+      );
+    }
     parts.push(`
-      <polyline points="${fmtPt(corePt)} ${fmtPt(midPt)} ${fmtPt(endPt)}" fill="none" stroke="${busTone}" stroke-opacity="${secInFocus ? "0.75" : "0.18"}" stroke-width="${secActive || secAlert ? "2" : "1.3"}" stroke-dasharray="${secActive ? "" : "4 3"}"/>
-      <circle cx="${endPt.x.toFixed(1)}" cy="${endPt.y.toFixed(1)}" r="3.5" fill="${busTone}" fill-opacity="${secInFocus ? "0.9" : "0.25"}"/>
+      <polyline points="${fmtPt(corePt)} ${fmtPt(midPt)} ${fmtPt(endPt)}" fill="none" stroke="${busTone}" stroke-opacity="${secInFocus ? "0.78" : "0.16"}" stroke-width="${secActive || secAlert ? "1.8" : "1.1"}" stroke-dasharray="${secActive ? "" : "4 3"}" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="${endPt.x.toFixed(1)}" cy="${endPt.y.toFixed(1)}" r="4.5" fill="${busTone}" fill-opacity="${secInFocus ? "0.24" : "0.08"}"/>
+      <circle cx="${endPt.x.toFixed(1)}" cy="${endPt.y.toFixed(1)}" r="2.4" fill="${busTone}" fill-opacity="${secInFocus ? "0.92" : "0.22"}"/>
     `);
   }
 
-  // Surrounding 6-ring Honeycomb Cell Matrix below/around the Core reflecting real tasks (up to 12)
+  // Surrounding Honeycomb Cell Matrix below/around the Core reflecting open tasks (up to 8)
   const hexRingOffsets: [number, number][] = [
     [-46, 48],
     [0, 56],
@@ -725,18 +896,14 @@ function renderIsoDeckSvg(
         ? c.warning
         : isActivelyRunning(sample)
           ? c.blue
-          : sample.status === "done"
-            ? c.green
-            : undefined;
+          : undefined;
     const cellFill = !sample
       ? c.canvas
       : needsIntervention(sample)
         ? c.warningFill
         : isActivelyRunning(sample)
           ? c.blueFill
-          : sample.status === "done"
-            ? c.greenFill
-            : c.surface;
+          : c.surface;
     parts.push(
       isoHexCellSvg(
         corePt.x + dx,
@@ -748,11 +915,16 @@ function renderIsoDeckSvg(
         c.selected,
         cellTone ?? c.border,
         cellTone,
+        c.ink,
+        Boolean(cellTone),
       ),
     );
   });
 
-  // Main Elevated 3D Hexagonal Dispatch Reactor Core
+  // Main Elevated 3D Hexagonal Dispatch Reactor Core with Radial Energy Field
+  parts.push(
+    `<ellipse cx="${corePt.x.toFixed(1)}" cy="${corePt.y.toFixed(1)}" rx="64" ry="34" fill="url(#core-energy-grad)"/>`,
+  );
   parts.push(
     isoHexCellSvg(
       corePt.x,
@@ -760,18 +932,21 @@ function renderIsoDeckSvg(
       42,
       23,
       10,
-      anyActive ? c.blueFill : c.canvas,
+      anyActive ? c.blueFill : c.surface,
       c.selected,
       coreAccent,
       coreAccent,
+      c.ink,
+      anyActive || anyAlert,
     ),
   );
   parts.push(`
-    <ellipse cx="${corePt.x.toFixed(1)}" cy="${corePt.y.toFixed(1)}" rx="18" ry="9.5" fill="${coreAccent}" fill-opacity="0.24" stroke="${coreAccent}" stroke-width="1.3"/>
-    <circle cx="${corePt.x.toFixed(1)}" cy="${corePt.y.toFixed(1)}" r="5" fill="${coreAccent}"/>
+    <ellipse cx="${corePt.x.toFixed(1)}" cy="${corePt.y.toFixed(1)}" rx="20" ry="10.5" fill="${coreAccent}" fill-opacity="0.22" stroke="${coreAccent}" stroke-width="1.2"/>
+    <ellipse cx="${corePt.x.toFixed(1)}" cy="${corePt.y.toFixed(1)}" rx="10" ry="5.2" fill="${coreAccent}" fill-opacity="0.45" filter="url(#glow-soft)"/>
+    <circle cx="${corePt.x.toFixed(1)}" cy="${corePt.y.toFixed(1)}" r="4.2" fill="${coreAccent}"/>
   `);
 
-  // 5. Real Task Relationship Conduits along the Isometric Floor (Parent -> Child & Prerequisite -> Dependent)
+  // 5. Dual-Layer Task Relationship Conduits along the Isometric Floor
   const drawnPairs = new Set<string>();
   for (const task of tasks) {
     const to = scene.stationById.get(task.id);
@@ -805,14 +980,15 @@ function renderIsoDeckSvg(
       const polyPts = `${from.cx.toFixed(1)},${from.cy.toFixed(1)} ${elbow.x.toFixed(1)},${elbow.y.toFixed(1)} ${to.cx.toFixed(1)},${to.cy.toFixed(1)}`;
       if (inChain) {
         parts.push(
-          `<polyline points="${polyPts}" fill="none" stroke="${tone}" stroke-opacity="0.28" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>`,
+          `<polyline points="${polyPts}" fill="none" stroke="${tone}" stroke-opacity="0.34" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow-soft)"/>`,
         );
       }
       parts.push(
-        `<polyline points="${polyPts}" fill="none" stroke="${stroke}" stroke-opacity="${dimmed ? "0.16" : inChain ? "0.96" : "0.74"}" stroke-width="${inChain ? "2.3" : "1.5"}"${dash} stroke-linecap="round" stroke-linejoin="round"/>`,
+        `<polyline points="${polyPts}" fill="none" stroke="${stroke}" stroke-opacity="${dimmed ? "0.14" : inChain ? "0.98" : "0.72"}" stroke-width="${inChain ? "2.2" : "1.4"}"${dash} stroke-linecap="round" stroke-linejoin="round"/>`,
       );
       parts.push(
-        `<circle cx="${elbow.x.toFixed(1)}" cy="${elbow.y.toFixed(1)}" r="2.6" fill="${stroke}" fill-opacity="${dimmed ? "0.18" : "0.85"}"/>`,
+        `<circle cx="${elbow.x.toFixed(1)}" cy="${elbow.y.toFixed(1)}" r="4" fill="${stroke}" fill-opacity="${dimmed ? "0.08" : "0.22"}"/>`,
+        `<circle cx="${elbow.x.toFixed(1)}" cy="${elbow.y.toFixed(1)}" r="2.2" fill="${stroke}" fill-opacity="${dimmed ? "0.16" : "0.9"}"/>`,
       );
     }
 
@@ -832,17 +1008,17 @@ function renderIsoDeckSvg(
         const polyPts = `${from.cx.toFixed(1)},${from.cy.toFixed(1)} ${elbow.x.toFixed(1)},${elbow.y.toFixed(1)} ${to.cx.toFixed(1)},${to.cy.toFixed(1)}`;
         if (inChain) {
           parts.push(
-            `<polyline points="${polyPts}" fill="none" stroke="${c.blue}" stroke-opacity="0.24" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>`,
+            `<polyline points="${polyPts}" fill="none" stroke="${c.blue}" stroke-opacity="0.3" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow-soft)"/>`,
           );
         }
         parts.push(
-          `<polyline points="${polyPts}" fill="none" stroke="${stroke}" stroke-opacity="${dimmed ? "0.14" : inChain ? "0.94" : "0.6"}" stroke-width="${inChain ? "2" : "1.3"}" stroke-dasharray="3 3" stroke-linecap="round" stroke-linejoin="round"/>`,
+          `<polyline points="${polyPts}" fill="none" stroke="${stroke}" stroke-opacity="${dimmed ? "0.12" : inChain ? "0.96" : "0.56"}" stroke-width="${inChain ? "2" : "1.2"}" stroke-dasharray="3 3" stroke-linecap="round" stroke-linejoin="round"/>`,
         );
       }
     }
   }
 
-  // 6. 3D Extruded Isometric Workstation Pads (sorted back-to-front so front pads overlap cleanly)
+  // 6. 3D Extruded Isometric Workstation Pads (sorted back-to-front with bevel lighting & selective bloom)
   for (const st of scene.stations) {
     const t = st.task;
     const selected = focusId === t.id;
@@ -858,9 +1034,7 @@ function renderIsoDeckSvg(
         ? c.warning
         : active
           ? c.blue
-          : t.status === "done"
-            ? c.green
-            : c.strong;
+          : c.strong;
     const topFill = selected
       ? c.selected
       : failed
@@ -869,11 +1043,10 @@ function renderIsoDeckSvg(
           ? c.warningFill
           : active
             ? c.blueFill
-            : t.status === "done"
-              ? c.greenFill
-              : c.canvas;
+            : c.canvas;
+    const luminous = selected || active || failed || review;
     parts.push(
-      `<g opacity="${dimmed ? "0.34" : "1"}">${isoExtrudedBoxSvg({
+      `<g opacity="${dimmed ? "0.32" : "1"}">${isoExtrudedBoxSvg({
         u: st.u,
         v: st.v,
         uSpan: PAD_U,
@@ -885,8 +1058,12 @@ function renderIsoDeckSvg(
         leftFill: c.selected,
         rightFill: c.surface,
         stroke: selected ? c.ink : accent,
-        strokeWidth: selected ? "2" : "1.3",
-        edgeLight: accent,
+        strokeWidth: selected ? "1.8" : "1.2",
+        edgeLight: luminous ? accent : undefined,
+        specularColor: c.ink,
+        innerAccent: accent,
+        glowFilter: luminous,
+        castShadowColor: c.ink,
       })}</g>`,
     );
   }
@@ -939,7 +1116,6 @@ function IsoWorkstationOverlay(props: {
   allTasks: readonly BoardTaskView[];
   selected: boolean;
   dimmed: boolean;
-  scale: number;
   onSelect: (id: string) => void;
   onOpen: (id: string) => void;
 }) {
@@ -1025,9 +1201,8 @@ function IsoWorkstationOverlay(props: {
       ),
     )}`;
 
-  const s = () => props.scale;
-  const cx = () => Math.round(props.station.cx * s());
-  const cy = () => Math.round(props.station.cy * s());
+  const cx = () => Math.round(props.station.cx);
+  const cy = () => Math.round(props.station.cy);
 
   return (
     <View
@@ -1064,6 +1239,10 @@ function IsoWorkstationOverlay(props: {
     >
       {/* Crisp Horizontal Billboard HUD Pill (never tilted by perspective!) */}
       <View
+        hoverStyle={{
+          borderColor: c().ink,
+          boxShadow: shadow().float,
+        }}
         style={{
           width: podHudWidth,
           minHeight: podHudHeight,
@@ -1073,8 +1252,16 @@ function IsoWorkstationOverlay(props: {
           borderWidth: props.selected ? border.thick : border.hair,
           borderColor: props.selected ? c().ink : accentColor(),
           backgroundColor: props.selected ? c().selected : c().canvas,
+          backgroundImage: sheen,
           boxShadow: props.selected ? shadow().float : shadow().card,
           gap: space[2],
+          ...(reduceMotion()
+            ? {}
+            : {
+                transitionProperty: "background-color, border-color, box-shadow",
+                transitionDuration: motion.hover,
+                transitionTimingFunction: curve(motion.open),
+              }),
         }}
       >
         {/* Top row: RuntimeMark + #number + Executor + Quick Open */}
@@ -1339,18 +1526,25 @@ function DispatchTelemetryPanel(props: {
       const ey = idx * cardPitch + Math.round(streamRowHeight / 2);
       const chosen = selId === t.id;
       const dim = Boolean(selId) && !chosen;
+      const active = isActivelyRunning(t);
       const stroke =
         t.status === "blocked" || t.runStatus === "failed"
           ? c().red
           : t.status === "in_review"
             ? c().warning
-            : isActivelyRunning(t)
+            : active
               ? c().blue
-              : t.status === "done"
-                ? c().green
-                : c().strong;
+              : c().strong;
       const mx = Math.round(fiberColumnWidth / 2);
-      return `<path d="M0,${sy} C${mx},${sy} ${mx},${ey} ${fiberColumnWidth},${ey}" fill="none" stroke="${stroke}" stroke-opacity="${dim ? "0.2" : chosen ? "1" : "0.68"}" stroke-width="${chosen ? "2.4" : isActivelyRunning(t) ? "1.7" : "1.2"}"/>`;
+      const d = `M0,${sy} C${mx},${sy} ${mx},${ey} ${fiberColumnWidth},${ey}`;
+      const halo =
+        (chosen || active) && !dim
+          ? `<path d="${d}" fill="none" stroke="${stroke}" stroke-opacity="0.28" stroke-width="${chosen ? "5.5" : "4"}" stroke-linecap="round"/>`
+          : "";
+      const dot = !dim
+        ? `<circle cx="${fiberColumnWidth - 2}" cy="${ey}" r="${chosen ? "2.4" : "1.8"}" fill="${stroke}" fill-opacity="${chosen ? "1" : "0.85"}"/>`
+        : "";
+      return `${halo}<path d="${d}" fill="none" stroke="${stroke}" stroke-opacity="${dim ? "0.16" : chosen ? "1" : "0.74"}" stroke-width="${chosen ? "2.2" : active ? "1.6" : "1.1"}" stroke-linecap="round"/>${dot}`;
     });
 
     return {
@@ -1370,6 +1564,11 @@ function DispatchTelemetryPanel(props: {
   const byId = computed(
     () => new Map(host.tasks().map((one) => [one.id, one])),
   );
+  const openIds = computed(() => new Set(props.tasks.map((one) => one.id)));
+  const navigateLinked = (id: string) => {
+    if (openIds().has(id)) props.onSelectTask(id);
+    else props.onOpenTask(id);
+  };
 
   async function changeStatus(task: BoardTaskView, status: BoardTaskStatus) {
     if (task.status === status || task.subtasks?.total) return;
@@ -1426,6 +1625,8 @@ function DispatchTelemetryPanel(props: {
                       borderWidth: border.hair,
                       borderColor: c().border,
                       backgroundColor: c().canvas,
+                      backgroundImage: sheen,
+                      boxShadow: shadow().card,
                       gap: space[8],
                     }}
                   >
@@ -1624,7 +1825,8 @@ function DispatchTelemetryPanel(props: {
                       borderWidth: border.hair,
                       borderColor: c().strong,
                       backgroundColor: c().canvas,
-                      boxShadow: shadow().card,
+                      backgroundImage: sheen,
+                      boxShadow: shadow().float,
                       gap: space[8],
                     }}
                   >
@@ -1786,7 +1988,7 @@ function DispatchTelemetryPanel(props: {
                               })}
                               tone="ghost"
                               size={control.sm}
-                              onPress={() => props.onSelectTask(p().id)}
+                              onPress={() => navigateLinked(p().id)}
                             />
                           )}
                         </If>
@@ -1801,7 +2003,7 @@ function DispatchTelemetryPanel(props: {
                               })}
                               tone="ghost"
                               size={control.sm}
-                              onPress={() => props.onSelectTask(edge().taskId)}
+                              onPress={() => navigateLinked(edge().taskId)}
                             />
                           )}
                         </Each>
@@ -1816,7 +2018,7 @@ function DispatchTelemetryPanel(props: {
                               })}
                               tone="ghost"
                               size={control.sm}
-                              onPress={() => props.onSelectTask(dep().id)}
+                              onPress={() => navigateLinked(dep().id)}
                             />
                           )}
                         </Each>
@@ -1831,7 +2033,7 @@ function DispatchTelemetryPanel(props: {
                               })}
                               tone="ghost"
                               size={control.sm}
-                              onPress={() => props.onSelectTask(child().id)}
+                              onPress={() => navigateLinked(child().id)}
                             />
                           )}
                         </Each>
@@ -2040,6 +2242,10 @@ function DispatchTelemetryPanel(props: {
                         projectNames().get(item().projectId ?? "");
                       return (
                         <View
+                          hoverStyle={{
+                            borderColor: c().strong,
+                            backgroundColor: c().selectedSoft,
+                          }}
                           style={{
                             ...row,
                             height: streamRowHeight,
@@ -2059,6 +2265,9 @@ function DispatchTelemetryPanel(props: {
                             backgroundColor: chosen()
                               ? c().selected
                               : c().canvas,
+                            backgroundImage:
+                              chosen() || active() ? sheen : undefined,
+                            ...hoverFade(),
                           }}
                         >
                           <View
@@ -2158,6 +2367,8 @@ function DispatchTelemetryPanel(props: {
 
 /**
  * Global Multi-Project 2.5D Isometric Honeycomb & Industrial Factory Overview.
+ * Excludes completed tasks for clean live focus and high performance, and drives
+ * pan/zoom/inertia directly on the GPU compositor layer via `createMotion` + `PanResponder`.
  */
 export function TaskWorkspaceOverview(props: {
   layout: Layout;
@@ -2172,23 +2383,41 @@ export function TaskWorkspaceOverview(props: {
   const facet = signal<QuickFacet>("all");
   const focusedId = signal("");
   const focusedSector = signal("");
-  const zoomIndex = signal(2);
-  const panOffset = signal({ x: 0, y: 0 });
-  let panOrigin: { ox: number; oy: number } | undefined;
+  const zoomDisplay = signal(100);
+  const cameraMoved = signal(false);
+  const dragging = signal(false);
 
-  const scale = () => zoomSteps[zoomIndex()] ?? 1;
+  const cameraMotion = createMotion({
+    initial: { translateX: 0, translateY: 0, scale: 1 },
+  });
+  const nexusPulse = createMotion({
+    initial: { scale: 1, opacity: opacity.disabled },
+  });
+  cleanup(() => {
+    cameraMotion.stop();
+    nexusPulse.stop();
+  });
+
+  let camX = 0;
+  let camY = 0;
+  let camScale = 1;
+  let dragStartX = 0;
+  let dragStartY = 0;
+
+  // Exclude completed & cancelled tasks so the live deck stays fast and focused on active work.
+  const openItems = computed(() => props.items.filter(isOpenOverviewTask));
 
   const effectiveFocusId = () => {
     const candidate = focusedId() || props.selected || "";
-    return props.items.some((one) => one.id === candidate) ? candidate : "";
+    return openItems().some((one) => one.id === candidate) ? candidate : "";
   };
 
   const selectedTask = computed(() =>
-    props.items.find((one) => one.id === effectiveFocusId()),
+    openItems().find((one) => one.id === effectiveFocusId()),
   );
 
   const visibleItems = computed(() =>
-    props.items.filter((task) => matchesFacet(task, facet())),
+    openItems().filter((task) => matchesFacet(task, facet())),
   );
 
   const structureShape = computed(() => {
@@ -2221,22 +2450,38 @@ export function TaskWorkspaceOverview(props: {
     connectedChain(effectiveFocusId(), visibleItems()),
   );
 
-  const totalRate = useTotalLiveRate(() => props.items);
+  const totalRate = useTotalLiveRate(() => openItems());
 
   const counts = computed(() => ({
-    all: props.items.length,
-    active: props.items.filter(isActivelyRunning).length,
-    attention: props.items.filter(needsIntervention).length,
-    waiting: props.items.filter(
+    all: openItems().length,
+    active: openItems().filter(isActivelyRunning).length,
+    attention: openItems().filter(needsIntervention).length,
+    waiting: openItems().filter(
       (t) =>
         isWaiting(t) ||
         (t.status === "in_progress" && t.runStatus === "queued"),
     ).length,
-    done: props.items.filter((t) => t.status === "done").length,
   }));
 
+  effect(() => {
+    if (counts().active <= 0 || reduceMotion()) {
+      nexusPulse.stop();
+      nexusPulse.reset();
+      return;
+    }
+    void nexusPulse.play({
+      keyframes: {
+        scale: [0.92, 1.18, 0.92],
+        opacity: [0.2, 0.5, 0.2],
+      },
+      duration: NEXUS_PULSE_MS,
+      easing: "easeInOut",
+      iterations: "infinite",
+    });
+  });
+
   const recentEvents = computed(() =>
-    [...props.items]
+    [...openItems()]
       .sort(
         (a, b) =>
           (b.lastActivityAt ?? b.runStartedAt ?? b.updatedAt) -
@@ -2245,47 +2490,150 @@ export function TaskWorkspaceOverview(props: {
       .slice(0, 4),
   );
 
+  function clampCamera(x: number, y: number, s: number) {
+    const maxX = Math.max(240, Math.round(scene().width * s * 0.65));
+    const maxY = Math.max(240, Math.round(scene().height * s * 0.65));
+    return {
+      x: Math.max(-maxX, Math.min(maxX, x)),
+      y: Math.max(-maxY, Math.min(maxY, y)),
+    };
+  }
+
+  function syncCameraFlags() {
+    const pct = Math.round(camScale * 100);
+    if (zoomDisplay() !== pct) zoomDisplay.set(pct);
+    const moved =
+      Math.abs(camX) > 1 ||
+      Math.abs(camY) > 1 ||
+      Math.abs(camScale - 1) > 0.005;
+    if (cameraMoved() !== moved) cameraMoved.set(moved);
+  }
+
+  function applyCamera(
+    targetX: number,
+    targetY: number,
+    targetScale: number,
+    animate: boolean,
+  ) {
+    const ns = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, targetScale));
+    const clamped = clampCamera(targetX, targetY, ns);
+    const prevX = camX;
+    const prevY = camY;
+    const prevScale = camScale;
+    camX = clamped.x;
+    camY = clamped.y;
+    camScale = ns;
+    syncCameraFlags();
+
+    if (animate && !reduceMotion()) {
+      void cameraMotion.play({
+        keyframes: {
+          translateX: [prevX, camX],
+          translateY: [prevY, camY],
+          scale: [prevScale, camScale],
+        },
+        duration: CAMERA_GLIDE_MS,
+        easing: motion.open,
+      });
+    } else {
+      cameraMotion.stop();
+      cameraMotion.translateX.set(camX);
+      cameraMotion.translateY.set(camY);
+      cameraMotion.scale.set(camScale);
+    }
+  }
+
+  function stepZoom(delta: number) {
+    const next = Math.round((camScale + delta) * 100) / 100;
+    applyCamera(camX, camY, next, true);
+  }
+
   function resetCamera() {
-    zoomIndex.set(2);
-    panOffset.set({ x: 0, y: 0 });
     focusedSector.set("");
+    applyCamera(0, 0, 1, true);
   }
 
   function locateSector(sector: IsoSector) {
     if (focusedSector() === sector.id) {
       focusedSector.set("");
-      panOffset.set({ x: 0, y: 0 });
+      applyCamera(0, 0, camScale, true);
       return;
     }
     focusedSector.set(sector.id);
-    const pt = projectIso(sector.u, sector.v, scene().originX, scene().originY);
-    panOffset.set({
-      x: Math.max(0, Math.round(pt.x * scale()) - 120),
-      y: Math.max(0, Math.round(pt.y * scale()) - 80),
-    });
+    const pt = projectIso(
+      sector.u + sector.uSpan / 2,
+      sector.v + sector.vSpan / 2,
+      scene().originX,
+      scene().originY,
+    );
+    const centerShiftX = (scene().width / 2 - pt.x) * camScale;
+    const centerShiftY = (scene().height / 2 - pt.y) * camScale;
+    applyCamera(centerShiftX, centerShiftY, camScale, true);
   }
 
   function selectStation(id: string) {
     focusedId.set(focusedId() === id ? "" : id);
   }
 
-  const deckSvgSrc = () =>
-    `data:image/svg+xml,${encodeURIComponent(
-      renderIsoDeckSvg(
-        c(),
-        scene(),
-        visibleItems(),
-        effectiveFocusId(),
-        chain(),
-        focusedSector(),
-      ),
-    )}`;
+  const panResponder = PanResponder.create({
+    onStartShouldSetPanResponder: () => false,
+    onMoveShouldSetPanResponder: (_, gesture) =>
+      Math.hypot(gesture.dx, gesture.dy) > PAN_DRAG_THRESHOLD,
+    onPanResponderGrant: () => {
+      cameraMotion.stop();
+      dragStartX = camX;
+      dragStartY = camY;
+      dragging.set(true);
+    },
+    onPanResponderMove: (_, gesture) => {
+      const clamped = clampCamera(
+        dragStartX + gesture.dx,
+        dragStartY + gesture.dy,
+        camScale,
+      );
+      camX = clamped.x;
+      camY = clamped.y;
+      cameraMotion.translateX.set(camX);
+      cameraMotion.translateY.set(camY);
+      syncCameraFlags();
+    },
+    onPanResponderRelease: (_, gesture) => {
+      dragging.set(false);
+      const speed = Math.hypot(gesture.vx, gesture.vy);
+      if (!reduceMotion() && speed > INERTIA_MIN_SPEED) {
+        applyCamera(
+          camX + gesture.vx * INERTIA_FACTOR,
+          camY + gesture.vy * INERTIA_FACTOR,
+          camScale,
+          true,
+        );
+      }
+    },
+    onPanResponderTerminate: () => {
+      dragging.set(false);
+    },
+  });
+
+  // Memoized independently of camera pan/zoom so dragging & zooming never re-encode the SVG!
+  const deckSvgSrc = computed(
+    () =>
+      `data:image/svg+xml,${encodeURIComponent(
+        renderIsoDeckSvg(
+          c(),
+          scene(),
+          visibleItems(),
+          effectiveFocusId(),
+          chain(),
+          focusedSector(),
+        ),
+      )}`,
+  );
 
   const facetOptions = (): {
     id: QuickFacet;
     label: string;
     count: number;
-    tone: "ink" | "blue" | "warning" | "muted" | "green";
+    tone: "ink" | "blue" | "warning" | "muted";
   }[] => [
     {
       id: "active",
@@ -2306,12 +2654,6 @@ export function TaskWorkspaceOverview(props: {
       tone: "muted",
     },
     {
-      id: "done",
-      label: uiText("dispatchFilterDone"),
-      count: counts().done,
-      tone: counts().done > 0 ? "green" : "muted",
-    },
-    {
       id: "all",
       label: uiText("dispatchFilterAll"),
       count: counts().all,
@@ -2319,8 +2661,6 @@ export function TaskWorkspaceOverview(props: {
     },
   ];
 
-  const scaledWidth = () => Math.round(scene().width * scale());
-  const scaledHeight = () => Math.round(scene().height * scale());
   const coreScreen = () =>
     projectIso(scene().coreU, scene().coreV, scene().originX, scene().originY);
 
@@ -2373,6 +2713,7 @@ export function TaskWorkspaceOverview(props: {
                     borderWidth: border.hair,
                     borderColor: active() ? c().ink : "transparent",
                     backgroundColor: active() ? c().selected : "transparent",
+                    backgroundImage: active() ? sheen : undefined,
                     cursor: "pointer",
                     ...hoverFade(),
                   }}
@@ -2424,7 +2765,9 @@ export function TaskWorkspaceOverview(props: {
                       borderWidth: border.hair,
                       borderColor: chosen() ? c().ink : c().border,
                       backgroundColor: chosen() ? c().selected : c().canvas,
+                      backgroundImage: chosen() ? sheen : undefined,
                       cursor: "pointer",
+                      ...hoverFade(),
                     }}
                   >
                     <StatusDot
@@ -2463,6 +2806,7 @@ export function TaskWorkspaceOverview(props: {
               borderWidth: border.hair,
               borderColor: c().border,
               backgroundColor: c().canvas,
+              backgroundImage: sheen,
             }}
           >
             <Button
@@ -2472,11 +2816,11 @@ export function TaskWorkspaceOverview(props: {
               iconOnly
               tone="ghost"
               size={control.sm}
-              disabled={zoomIndex() <= 0}
-              onPress={() => zoomIndex.set(Math.max(0, zoomIndex() - 1))}
+              disabled={zoomDisplay() <= Math.round(ZOOM_MIN * 100)}
+              onPress={() => stepZoom(-ZOOM_STEP)}
             />
             <Label variant="caption" tone="mutedInk" mono>
-              {`${Math.round(scale() * 100)}%`}
+              {`${zoomDisplay()}%`}
             </Label>
             <Button
               label={uiText("dispatchZoomIn")}
@@ -2485,20 +2829,11 @@ export function TaskWorkspaceOverview(props: {
               iconOnly
               tone="ghost"
               size={control.sm}
-              disabled={zoomIndex() >= zoomSteps.length - 1}
-              onPress={() =>
-                zoomIndex.set(Math.min(zoomSteps.length - 1, zoomIndex() + 1))
-              }
+              disabled={zoomDisplay() >= Math.round(ZOOM_MAX * 100)}
+              onPress={() => stepZoom(ZOOM_STEP)}
             />
           </View>
-          <If
-            when={
-              zoomIndex() !== 2 ||
-              panOffset().x !== 0 ||
-              panOffset().y !== 0 ||
-              Boolean(focusedSector())
-            }
-          >
+          <If when={cameraMoved() || Boolean(focusedSector())}>
             <Button
               label={uiText("dispatchResetView")}
               tone="plain"
@@ -2509,7 +2844,7 @@ export function TaskWorkspaceOverview(props: {
         </View>
       </View>
 
-      {/* Main Widescreen Split: Left ~65% 2.5D Isometric Honeycomb Factory + Right ~35% Telemetry & Fiber Graph */}
+      {/* Main Widescreen Split: Left ~65% GPU-Composited 2.5D Isometric Deck + Right ~35% Telemetry & Fiber Graph */}
       <View
         style={{
           ...grow,
@@ -2517,7 +2852,7 @@ export function TaskWorkspaceOverview(props: {
           alignItems: "stretch",
         }}
       >
-        {/* Left 2.5D Isometric Factory Viewport */}
+        {/* Left GPU-Composited 2.5D Isometric Factory Viewport */}
         <View
           style={
             props.layout === "desktop"
@@ -2529,57 +2864,55 @@ export function TaskWorkspaceOverview(props: {
                 }
           }
         >
-          <Scroll
-            horizontal
-            style={grow}
-            contentStyle={{ minWidth: "100%", minHeight: "100%" }}
+          <If
+            when={openItems().length > 0}
+            else={
+              <View
+                testID="dispatch-empty-active"
+                style={{
+                  ...grow,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  padding: space[24],
+                }}
+              >
+                <Label variant="small" tone="muted">
+                  {uiText("dispatchNoActiveTasks")}
+                </Label>
+              </View>
+            }
           >
-            <SmoothScroll
-              style={grow}
-              contentStyle={{
-                minWidth: "100%",
-                minHeight: "100%",
+            <View
+              {...panResponder.panHandlers}
+              onWheel={(event) => {
+                if (event.modifiers.control || event.modifiers.platform) {
+                  const factor = Math.exp(-event.delta.y * 0.0025);
+                  applyCamera(camX, camY, camScale * factor, false);
+                } else {
+                  applyCamera(
+                    camX - event.delta.x,
+                    camY - event.delta.y,
+                    camScale,
+                    false,
+                  );
+                }
+              }}
+              style={{
+                ...grow,
+                overflow: "hidden",
                 alignItems: "center",
                 justifyContent: "center",
+                cursor: dragging() ? "grabbing" : "grab",
               }}
             >
               <View
                 testID="dispatch-floor-canvas"
-                onWheel={(event) => {
-                  if (!event.modifiers.control && !event.modifiers.platform)
-                    return;
-                  if (event.delta.y < 0) {
-                    zoomIndex.set(
-                      Math.min(zoomSteps.length - 1, zoomIndex() + 1),
-                    );
-                  } else if (event.delta.y > 0) {
-                    zoomIndex.set(Math.max(0, zoomIndex() - 1));
-                  }
-                }}
-                onPanStart={() => {
-                  panOrigin = {
-                    ox: panOffset().x,
-                    oy: panOffset().y,
-                  };
-                }}
-                onPanEnd={(event) => {
-                  if (!panOrigin || event.cancelled) {
-                    panOrigin = undefined;
-                    return;
-                  }
-                  const nx = Math.max(0, panOrigin.ox - event.translation.x);
-                  const ny = Math.max(0, panOrigin.oy - event.translation.y);
-                  panOrigin = undefined;
-                  panOffset.set({ x: nx, y: ny });
-                }}
                 style={{
                   position: "relative",
-                  width: scaledWidth(),
-                  height: scaledHeight(),
-                  transform: [
-                    { translateX: -panOffset().x },
-                    { translateY: -panOffset().y },
-                  ],
+                  width: scene().width,
+                  height: scene().height,
+                  transformOrigin: "center",
+                  transform: cameraMotion.transform,
                 }}
               >
                 {/* 2.5D Isometric Slab, Honeycomb Matrix, Sector Bays, 3D Pads & Conduits */}
@@ -2590,11 +2923,33 @@ export function TaskWorkspaceOverview(props: {
                     position: "absolute",
                     left: 0,
                     top: 0,
-                    width: scaledWidth(),
-                    height: scaledHeight(),
+                    width: scene().width,
+                    height: scene().height,
                     pointerEvents: "none",
                   }}
                 />
+
+                {/* GPU-Composited Ambient Reactor Core Pulse Ring */}
+                <If when={counts().active > 0 && !reduceMotion()}>
+                  <View
+                    style={{
+                      position: "absolute",
+                      left:
+                        Math.round(coreScreen().x) -
+                        Math.round(nexusPulseSize / 2),
+                      top:
+                        Math.round(coreScreen().y) -
+                        Math.round(nexusPulseSize / 2),
+                      width: nexusPulseSize,
+                      height: nexusPulseSize,
+                      borderRadius: radius.pill,
+                      borderWidth: border.hair,
+                      borderColor: c().blue,
+                      pointerEvents: "none",
+                      ...nexusPulse.style,
+                    }}
+                  />
+                </If>
 
                 {/* Central Honeycomb Reactor HUD Label */}
                 <View
@@ -2602,10 +2957,10 @@ export function TaskWorkspaceOverview(props: {
                   style={{
                     position: "absolute",
                     left:
-                      Math.round(coreScreen().x * scale()) -
+                      Math.round(coreScreen().x) -
                       Math.round(nexusBadgeWidth / 2),
                     top:
-                      Math.round(coreScreen().y * scale()) -
+                      Math.round(coreScreen().y) -
                       nexusBadgeHeight -
                       space[24],
                     width: nexusBadgeWidth,
@@ -2616,7 +2971,8 @@ export function TaskWorkspaceOverview(props: {
                     borderWidth: border.hair,
                     borderColor: counts().active > 0 ? c().blue : c().strong,
                     backgroundColor: c().canvas,
-                    boxShadow: shadow().card,
+                    backgroundImage: sheen,
+                    boxShadow: shadow().float,
                     alignItems: "center",
                     justifyContent: "center",
                     gap: space[2],
@@ -2660,12 +3016,16 @@ export function TaskWorkspaceOverview(props: {
                           name: sec().name,
                         })}
                         onPress={() => locateSector(sec())}
+                        hoverStyle={{
+                          borderColor: c().ink,
+                          backgroundColor: c().selected,
+                        }}
                         focusVisibleStyle={focusRing(c(), "inset")}
                         style={{
                           position: "absolute",
-                          left: Math.round(topLeft().x * scale()),
+                          left: Math.round(topLeft().x),
                           top:
-                            Math.round(topLeft().y * scale()) -
+                            Math.round(topLeft().y) -
                             sectorBadgeHeight -
                             space[4],
                           minWidth: sectorBadgeWidth,
@@ -2683,8 +3043,10 @@ export function TaskWorkspaceOverview(props: {
                                 ? c().blue
                                 : c().strong,
                           backgroundColor: c().surface,
+                          backgroundImage: sheen,
                           boxShadow: shadow().control,
                           cursor: "pointer",
+                          ...hoverFade(),
                         }}
                       >
                         <View style={{ ...row, gap: space[4], minWidth: 0 }}>
@@ -2719,7 +3081,9 @@ export function TaskWorkspaceOverview(props: {
                           </If>
                         </View>
                         <Label variant="caption" tone="muted" mono>
-                          {`${sec().doneCount}/${sec().tasks.length}`}
+                          {sec().activeCount > 0
+                            ? `${sec().activeCount}/${sec().tasks.length}`
+                            : String(sec().tasks.length)}
                         </Label>
                       </View>
                     );
@@ -2737,10 +3101,9 @@ export function TaskWorkspaceOverview(props: {
                     return (
                       <IsoWorkstationOverlay
                         station={{ ...st(), task: live() }}
-                        allTasks={props.items}
+                        allTasks={openItems()}
                         selected={isSelected()}
                         dimmed={isDimmed()}
-                        scale={scale()}
                         onSelect={selectStation}
                         onOpen={props.onOpen}
                       />
@@ -2748,8 +3111,8 @@ export function TaskWorkspaceOverview(props: {
                   }}
                 </Each>
               </View>
-            </SmoothScroll>
-          </Scroll>
+            </View>
+          </If>
 
           {/* Bottom Monospace Telemetry Event Log */}
           <If when={recentEvents().length > 0}>
@@ -2824,7 +3187,7 @@ export function TaskWorkspaceOverview(props: {
         {/* Right ~35% Telemetry KPIs + Selected Inspector + Fiber-Routed Stream */}
         <DispatchTelemetryPanel
           layout={props.layout}
-          tasks={props.items}
+          tasks={openItems()}
           selectedTask={selectedTask()}
           activeExecutor={props.activeExecutor}
           totalRate={totalRate()}

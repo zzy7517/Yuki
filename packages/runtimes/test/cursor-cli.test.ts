@@ -127,6 +127,7 @@ function main() {
         hook_event_name: "postToolUse",
         conversation_id: "chat-123",
         tool_use_id: "c1",
+        parent_tool_call_id: undefined,
       });
       const target = new URL(url);
       const req = http.request({

@@ -24,7 +24,9 @@ import {
   type Build,
   type GitReply,
   type GitRunner,
+  isWorktreeCheckout,
   listWorktrees,
+  parseWorktreeDir,
   prepareWorktree,
   projectMark,
   removeWorktree,
@@ -560,5 +562,15 @@ describe("a task's worktree", () => {
         "The project is not a git repository, so its tasks can only run in local mode.",
       );
     expect(worktreesOf(project)).toEqual([project]);
+  });
+
+  it("rejects an empty .git directory as a checkout and parses non-hex worktree marks", () => {
+    const dir = scratch();
+    const fake = join(dir, "empty-git");
+    mkdirSync(join(fake, ".git"), { recursive: true });
+    expect(isWorktreeCheckout(fake)).toBe(false);
+    expect(parseWorktreeDir("task-7-p2")).toEqual({ number: 7 });
+    expect(parseWorktreeDir("task-12-0a1b2c3d")).toEqual({ number: 12 });
+    expect(parseWorktreeDir("not-a-task")).toBeUndefined();
   });
 });

@@ -95,14 +95,18 @@ test("keeps all sectors and long-title workstations free of overlap, distinguish
     expect(app.shows("id:station-runtime-t-201-grok")).toBe(true);
     expect(app.shows("id:station-runtime-t-193-codex")).toBe(false);
 
-    // Every workstation and sector nameplate sits cleanly without overlapping another.
+    // Completed (`done`) tasks (`t-181`, `t-190`) are excluded from the live overview deck and
+    // facet bar for focus and performance.
+    expect(app.shows("id:dispatch-facet-done")).toBe(false);
+    expect(app.shows("id:dispatch-station-t-181")).toBe(false);
+    expect(app.shows("id:dispatch-station-t-190")).toBe(false);
+
+    // Every open workstation and sector nameplate sits cleanly without overlapping another.
     const stationIds = [
       "t-180",
-      "t-181",
       "t-182",
       "t-183",
       "t-184",
-      "t-190",
       "t-191",
       "t-192",
       "t-193",
@@ -129,10 +133,10 @@ test("keeps all sectors and long-title workstations free of overlap, distinguish
       }
     }
 
-    // Selecting #182 highlights its connected family (#180, #181, #182, #183) and dims unrelated stations.
+    // Selecting #182 highlights its open connected family (#180, #182, #183) and dims unrelated stations.
     await app.press("id:dispatch-station-t-182");
     await app.waitFor("id:dispatch-selected-card");
-    for (const inChain of ["t-180", "t-181", "t-182", "t-183"]) {
+    for (const inChain of ["t-180", "t-182", "t-183"]) {
       expect(
         app.viewStyle(`id:dispatch-station-${inChain}`)?.effectiveOpacity,
       ).toBe(1);

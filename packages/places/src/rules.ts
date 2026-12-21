@@ -140,10 +140,15 @@ export class PathRules {
 
   /**
    * A new directory's name: one that is a valid file name everywhere (`valid-filename`: no
-   * separators or reserved characters, not `.`, `..`, `con`, `nul`, …), so a directory made on one
-   * machine can be cloned or synced to another.
+   * separators or reserved characters, not `.`, `..`, `con`, `nul`, …), no C0/C1 control
+   * characters, and never git's own `.git`, so a directory made on one machine can be cloned or
+   * synced to another.
    */
   validName(name: string): boolean {
-    return isValidFilename(name);
+    return (
+      isValidFilename(name) &&
+      !/[\u0000-\u001f\u007f-\u009f]/u.test(name) &&
+      !/^\.git$/i.test(name)
+    );
   }
 }
