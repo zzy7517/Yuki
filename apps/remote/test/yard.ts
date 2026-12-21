@@ -89,6 +89,8 @@ export interface DaemonOptions {
   readonly scripted?: boolean;
   /** The daemon's root, when it is not a scratch directory of its own (a daemon already there). */
   readonly root?: string;
+  /** Wait until this child's own PID is written to the pid file (false when testing a second daemon deferring to an existing listener). */
+  readonly waitForTakeover?: boolean;
   readonly extraArgs?: readonly string[];
   /** More for the daemon's environment, as a machine of the lab's has what its login shell set. */
   readonly env?: NodeJS.ProcessEnv;
@@ -200,8 +202,21 @@ export async function startDaemon(
     },
   };
   // The socket within ten seconds: the login shell, when it is captured, is the slow part.
+  // Verify the pid file names this child (unless the caller expects it to defer to an existing
+  // listener), so a stale socket and pre-written pid file cannot satisfy the wait prematurely.
+  const ownsPid = (): boolean => {
+    if (child.pid === undefined) return false;
+    try {
+      return readFileSync(paths.pidFile, "utf8").startsWith(`${child.pid} `);
+    } catch {
+      return false;
+    }
+  };
+  const ready = (): boolean =>
+    existsSync(paths.socket) &&
+    (options.waitForTakeover === false ? existsSync(paths.pidFile) : ownsPid());
   const end = Date.now() + 10_000;
-  while (!existsSync(paths.socket) || !existsSync(paths.pidFile)) {
+  while (!ready()) {
     if (child.exitCode !== null)
       throw new Error(
         `the daemon went at once (${child.exitCode}):\n${daemon.log()}`,
