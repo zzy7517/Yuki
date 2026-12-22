@@ -5,7 +5,14 @@ import type {
 } from "@yuki/client-contracts";
 import qrcode from "qrcode-generator";
 import { Clipboard, effect, Image, signal, View } from "nsh";
-import { Button, colors, Field, Label, row } from "../../../components";
+import {
+  Button,
+  colors,
+  Field,
+  Label,
+  row,
+  Selectable,
+} from "../../../components";
 import { showToast } from "../../../components/toast";
 import { ToggleSwitch } from "../../../components/toggle-switch";
 import { control, radius, space, weight } from "../../../components/tokens";
@@ -259,9 +266,11 @@ export function RelayPanel(props: { phone?: boolean }) {
                   <Label variant="small" tone="muted">
                     {uiText("relayScanHint")}
                   </Label>
-                  <Label variant="small" tone="muted" lines={2}>
-                    {code().uri}
-                  </Label>
+                  <Selectable>
+                    <Label variant="small" tone="muted">
+                      {code().uri}
+                    </Label>
+                  </Selectable>
                 </View>
               )}
             </If>
@@ -285,9 +294,11 @@ export function RelayPanel(props: { phone?: boolean }) {
                   }}
                 >
                   <View style={{ flex: 1, minWidth: 0 }}>
-                    <Label variant="small" lines={1}>
-                      {item().name}
-                    </Label>
+                    <Selectable>
+                      <Label variant="small" lines={1}>
+                        {item().name}
+                      </Label>
+                    </Selectable>
                     <Label variant="small" tone="muted" lines={1}>
                       {item().connected
                         ? uiText("relayDeviceConnected")
@@ -306,9 +317,11 @@ export function RelayPanel(props: { phone?: boolean }) {
           </View>
         </If>
         <If when={failure() || status()?.error}>
-          <Label variant="small" tone="red">
-            {failure() || status()?.error || ""}
-          </Label>
+          <Selectable>
+            <Label variant="small" tone="red">
+              {failure() || status()?.error || ""}
+            </Label>
+          </Selectable>
         </If>
       </View>
     </If>

@@ -6,6 +6,8 @@ test("single global shown-selection copies while RichEditor holds focus and does
     height: 500,
   });
   await app.type("id:editor", "draft");
+  expect(app.shows("text:http://127.0.0.1:4193")).toBe(true);
+  expect(app.shows("text:Nested failure detail")).toBe(true);
   await app.press("id:select-shown");
   expect(app.shows("text:hasShown:true")).toBe(true);
 

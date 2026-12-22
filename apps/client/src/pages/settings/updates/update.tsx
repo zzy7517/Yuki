@@ -18,7 +18,7 @@ import { StatusDot } from "../../../components/status-dot";
 import { control, icon, space } from "../../../components/tokens";
 import { uiText, useText } from "../../../i18n";
 import { useHost } from "../../../services/host";
-import { SettingCell, SettingGroup, SettingRow } from "../../../ui";
+import { Selectable, SettingCell, SettingGroup, SettingRow } from "../../../ui";
 import { UpdateConfirm } from "./confirm";
 import {
   appVersion,
@@ -51,14 +51,16 @@ function Note(props: { text: string; mono?: boolean; testID?: string }) {
       testID={props.testID}
       style={{ paddingHorizontal: space[16], paddingVertical: space[12] }}
     >
-      <Label
-        variant="small"
-        tone="muted"
-        {...(props.mono ? { mono: true } : {})}
-        lines={props.mono ? 4 : undefined}
-      >
-        {props.text}
-      </Label>
+      <Selectable>
+        <Label
+          variant="small"
+          tone="muted"
+          {...(props.mono ? { mono: true } : {})}
+          lines={props.mono ? 4 : undefined}
+        >
+          {props.text}
+        </Label>
+      </Selectable>
     </SettingCell>
   );
 }
@@ -173,7 +175,7 @@ export function UpdateSettings(props: { layout: Layout }) {
     <View style={grow}>
       <SmoothScroll style={grow} scrollbar={false} testID="update-settings">
         <If when={platform.os !== "web"}>
-          <SettingGroup title={appVersion()}>
+          <SettingGroup title={appVersion()} selectableTitle>
             <Note
               text={
                 host.mac.enabled
@@ -205,7 +207,7 @@ export function UpdateSettings(props: { layout: Layout }) {
             </If>
           </SettingGroup>
         </If>
-        <SettingGroup title={host.address()?.origin}>
+        <SettingGroup title={host.address()?.origin} selectableTitle>
           <If when={view()}>
             {(current) => (
               <Note
@@ -223,6 +225,7 @@ export function UpdateSettings(props: { layout: Layout }) {
             testID="update-checkout"
             name={checkout()}
             hint={standingWord(standing(), view())}
+            selectable
           >
             <StandingMark standing={standing()} />
           </SettingRow>
@@ -281,10 +284,13 @@ export function UpdateSettings(props: { layout: Layout }) {
                 testID="update-last"
                 name={uiText("updateLast", { result: outcomeText(last()) })}
                 hint={last().error}
+                selectable
               >
-                <Label variant="small" tone="muted" mono>
-                  {uiText("updateFrom", { commit: shortCommit(last().from) })}
-                </Label>
+                <Selectable>
+                  <Label variant="small" tone="muted" mono>
+                    {uiText("updateFrom", { commit: shortCommit(last().from) })}
+                  </Label>
+                </Selectable>
               </SettingRow>
             )}
           </If>
@@ -320,22 +326,16 @@ export function UpdateSettings(props: { layout: Layout }) {
                     gap: space[12],
                   }}
                 >
-                  <Label
-                    variant="small"
-                    tone="muted"
-                    mono
-                    style={{ flexShrink: 0 }}
-                  >
-                    {shortCommit(commit().sha)}
-                  </Label>
-                  <Label
-                    variant="small"
-                    tone="mutedInk"
-                    lines={2}
-                    style={{ flex: 1 }}
-                  >
-                    {commit().subject}
-                  </Label>
+                  <Selectable style={{ flexShrink: 0 }}>
+                    <Label variant="small" tone="muted" mono>
+                      {shortCommit(commit().sha)}
+                    </Label>
+                  </Selectable>
+                  <Selectable style={{ flex: 1, minWidth: 0 }}>
+                    <Label variant="small" tone="mutedInk" lines={2}>
+                      {commit().subject}
+                    </Label>
+                  </Selectable>
                   <Label variant="small" tone="muted" style={{ flexShrink: 0 }}>
                     {commitTime(commit().at)}
                   </Label>

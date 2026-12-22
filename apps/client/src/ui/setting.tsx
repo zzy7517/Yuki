@@ -2,6 +2,7 @@ import type { JSX, TextStyle, ViewStyle } from "nsh";
 import { View } from "nsh";
 import { colors, row, Screen, textFaces, textStyle } from "../components/theme";
 import { border, control, radius, space, weight } from "../components/tokens";
+import { Selectable } from "./selectable";
 import { Label } from "./text";
 
 /** A setting's row off a phone: a 24px control with 8 over it and under. */
@@ -15,6 +16,8 @@ const groupTitleHeight = 24;
  */
 export function SettingTitle(props: {
   title: string;
+  /** Let the title be selected and copied (e.g. a host address or app version). */
+  selectableTitle?: boolean;
   /** What the group offers at its title's right end. */
   actions?: JSX.Element;
 }) {
@@ -34,9 +37,20 @@ export function SettingTitle(props: {
           gap: space[8],
         }}
       >
-        <Label weight={weight.strong} lines={1} style={{ flex: 1 }}>
-          {props.title}
-        </Label>
+        <If
+          when={props.selectableTitle}
+          else={
+            <Label weight={weight.strong} lines={1} style={{ flex: 1 }}>
+              {props.title}
+            </Label>
+          }
+        >
+          <Selectable style={{ flex: 1, minWidth: 0 }}>
+            <Label weight={weight.strong} lines={1}>
+              {props.title}
+            </Label>
+          </Selectable>
+        </If>
         <If when={props.actions}>
           <View style={{ ...row, gap: space[8] }}>{props.actions}</View>
         </If>
@@ -54,6 +68,8 @@ export function SettingTitle(props: {
  */
 export function SettingGroup(props: {
   title?: string;
+  /** Let the title be selected and copied (e.g. a host address or app version). */
+  selectableTitle?: boolean;
   /** What the group offers at its title's right end. */
   actions?: JSX.Element;
   style?: ViewStyle;
@@ -65,7 +81,13 @@ export function SettingGroup(props: {
   return (
     <>
       <If when={props.title}>
-        {(title) => <SettingTitle title={title()} actions={props.actions} />}
+        {(title) => (
+          <SettingTitle
+            title={title()}
+            selectableTitle={props.selectableTitle}
+            actions={props.actions}
+          />
+        )}
       </If>
       <View
         testID={props.testID}
@@ -126,12 +148,44 @@ export function SettingRow(props: {
   /** The control is wide, a menu or a field: on a phone it stands across the row under the
    * name, where a finger gets its whole width. A switch stays at the row's end. */
   wide?: boolean;
+  /** Let the row's text (name and hint) be selected and copied when it carries data like a commit or error. */
+  selectable?: boolean;
   /** The cell's, for a test. */
   testID?: string;
   children: JSX.Element;
 }) {
   const layout = Screen();
   const stacked = () => props.wide === true && layout() === "phone";
+  const textContent = () => (
+    <>
+      <Label>{props.name}</Label>
+      <If when={props.error}>
+        {(error) => (
+          <If
+            when={!props.selectable}
+            else={
+              <Label variant="small" tone="red">
+                {error()}
+              </Label>
+            }
+          >
+            <Selectable>
+              <Label variant="small" tone="red">
+                {error()}
+              </Label>
+            </Selectable>
+          </If>
+        )}
+      </If>
+      <If when={!props.error && props.hint}>
+        {(hint) => (
+          <Label variant="small" tone="muted">
+            {hint()}
+          </Label>
+        )}
+      </If>
+    </>
+  );
   return (
     <SettingCell
       testID={props.testID}
@@ -149,25 +203,26 @@ export function SettingRow(props: {
         flexShrink: 0,
       }}
     >
-      <View
-        style={stacked() ? undefined : { flex: 1, minWidth: 0, gap: space[2] }}
+      <If
+        when={props.selectable}
+        else={
+          <View
+            style={
+              stacked() ? undefined : { flex: 1, minWidth: 0, gap: space[2] }
+            }
+          >
+            {textContent()}
+          </View>
+        }
       >
-        <Label>{props.name}</Label>
-        <If when={props.error}>
-          {(error) => (
-            <Label variant="small" tone="red">
-              {error()}
-            </Label>
-          )}
-        </If>
-        <If when={!props.error && props.hint}>
-          {(hint) => (
-            <Label variant="small" tone="muted">
-              {hint()}
-            </Label>
-          )}
-        </If>
-      </View>
+        <Selectable
+          style={
+            stacked() ? undefined : { flex: 1, minWidth: 0, gap: space[2] }
+          }
+        >
+          {textContent()}
+        </Selectable>
+      </If>
       {props.children}
     </SettingCell>
   );

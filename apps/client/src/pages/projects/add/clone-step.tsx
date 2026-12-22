@@ -15,6 +15,7 @@ import {
   grow,
   Label,
   row,
+  Selectable,
   SmoothScroll,
   textFaces,
   textStyle,
@@ -370,9 +371,11 @@ export function CloneStep(props: {
           <If when={failure()}>
             {(why) => (
               <View role="alert" accessibilityLiveRegion="assertive">
-                <Label variant="small" tone="red">
-                  {why()}
-                </Label>
+                <Selectable>
+                  <Label variant="small" tone="red">
+                    {why()}
+                  </Label>
+                </Selectable>
               </View>
             )}
           </If>

@@ -26,7 +26,13 @@ import {
   row,
   SmoothScroll,
 } from "../../components";
-import { Callout, ConfirmDialog, FieldDialog, Tabs } from "../../ui";
+import {
+  Callout,
+  ConfirmDialog,
+  FieldDialog,
+  Selectable,
+  Tabs,
+} from "../../ui";
 import { showToast } from "../../components/toast";
 import {
   border,
@@ -631,9 +637,11 @@ export function ProjectDetail(props: {
                     {project().display}
                   </Label>
                 </View>
-                <Label variant="caption" tone="muted" mono lines={1}>
-                  {project().path}
-                </Label>
+                <Selectable>
+                  <Label variant="caption" tone="muted" mono lines={1}>
+                    {project().path}
+                  </Label>
+                </Selectable>
               </View>
             }
           >
@@ -1056,14 +1064,11 @@ function PropertyRow(props: { label: string; value: string }) {
           {props.label}
         </Label>
       </View>
-      <Label
-        variant="small"
-        tone="mutedInk"
-        lines={1}
-        style={{ flexShrink: 1 }}
-      >
-        {props.value}
-      </Label>
+      <Selectable style={{ flexShrink: 1, minWidth: 0 }}>
+        <Label variant="small" tone="mutedInk" lines={1}>
+          {props.value}
+        </Label>
+      </Selectable>
     </View>
   );
 }

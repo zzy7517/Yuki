@@ -1,5 +1,5 @@
 import { View } from "nsh";
-import { Button, Icon, Label, row } from "../../components";
+import { Button, Icon, Label, row, Selectable } from "../../components";
 import { control, icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 
@@ -25,9 +25,11 @@ export function FailureLine(props: { text: string; retry?: () => void }) {
       }}
     >
       <Icon name="warning" tone="red" size={icon.sm} />
-      <Label variant="small" tone="red" style={{ flex: 1 }}>
-        {props.text}
-      </Label>
+      <Selectable style={{ flex: 1, minWidth: 0 }}>
+        <Label variant="small" tone="red">
+          {props.text}
+        </Label>
+      </Selectable>
       <If when={props.retry !== undefined}>
         <Button
           label={uiText("workspaceRetry")}

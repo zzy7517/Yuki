@@ -16,6 +16,7 @@ import {
   Label,
   Modal,
   row,
+  Selectable,
   SmoothScroll,
   textFaces,
   textStyle,
@@ -605,9 +606,11 @@ export function SshHostForm(props: {
             />,
           )}
           <If when={configKeys().length > 0}>
-            <Label variant="small" tone="muted">
-              {uiText("sshConfigKeys", { keys: configKeys().join(", ") })}
-            </Label>
+            <Selectable>
+              <Label variant="small" tone="muted">
+                {uiText("sshConfigKeys", { keys: configKeys().join(", ") })}
+              </Label>
+            </Selectable>
           </If>
           {/* Above Advanced, not under it: with Advanced open the form is taller than the
               dialog, and a refusal the host makes of one of its two fields (both ways in at

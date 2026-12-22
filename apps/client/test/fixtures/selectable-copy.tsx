@@ -6,6 +6,7 @@ import {
   shownSelection,
   takeShownCopies,
 } from "../../src/components/editor/shown-selection";
+import { SettingGroup } from "../../src/ui/setting";
 import { Selectable } from "../../src/ui/selectable";
 
 function MountedShownOwner(props: { onSelect: (fn: () => void) => void }) {
@@ -17,6 +18,9 @@ function MountedShownOwner(props: { onSelect: (fn: () => void) => void }) {
   return (
     <Selectable testID="selectable-box">
       <Text>Selectable tool output</Text>
+      <Selectable testID="nested-selectable">
+        <Text>Nested failure detail</Text>
+      </Selectable>
     </Selectable>
   );
 }
@@ -37,6 +41,9 @@ function SelectableCopyFixture() {
           }}
         />
       </If>
+      <SettingGroup title="http://127.0.0.1:4193" selectableTitle>
+        <Text>Host group body</Text>
+      </SettingGroup>
 
       <View testID="select-shown" onPress={() => triggerSelect?.()}>
         <Text>SelectShown</Text>

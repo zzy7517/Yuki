@@ -344,12 +344,11 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
           <Each of={cacheEntries()} key={(entry) => entry.id}>
             {(entry) => (
               <View style={{ ...row, gap: space[8] }}>
-                <Label
-                  variant={props.phone ? "body" : "small"}
-                  style={{ flex: 1 }}
-                >
-                  {`${entry().key}: ${entry().value}`}
-                </Label>
+                <Selectable style={{ flex: 1, minWidth: 0 }}>
+                  <Label variant={props.phone ? "body" : "small"}>
+                    {`${entry().key}: ${entry().value}`}
+                  </Label>
+                </Selectable>
                 <If when={host.can("conversations.invalidateMemoryCache")}>
                   <Button
                     tone="ghost"

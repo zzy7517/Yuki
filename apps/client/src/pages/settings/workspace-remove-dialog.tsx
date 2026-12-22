@@ -21,7 +21,7 @@ import { ToggleSwitch } from "../../components/toggle-switch";
 import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { ConfirmDialog } from "../../ui";
+import { ConfirmDialog, Selectable } from "../../ui";
 
 /** How many of the files a removal would lose are named. */
 const SAMPLES = 3;
@@ -141,9 +141,11 @@ export function WorkspaceRemoveDialog(props: {
       <View style={{ gap: space[12], paddingTop: space[8] }}>
         <Each of={views()}>
           {(view) => (
-            <Label variant="small" tone="mutedInk" mono lines={2}>
-              {view().path}
-            </Label>
+            <Selectable>
+              <Label variant="small" tone="mutedInk" mono lines={2}>
+                {view().path}
+              </Label>
+            </Selectable>
           )}
         </Each>
         <If when={withWork() || dead()}>
@@ -161,9 +163,11 @@ export function WorkspaceRemoveDialog(props: {
           </If>
         </If>
         <If when={losing().length > 0}>
-          <Label variant="small" tone="muted">
-            {uiText("workspacesAtRiskHere", { files: files().join(", ") })}
-          </Label>
+          <Selectable>
+            <Label variant="small" tone="muted">
+              {uiText("workspacesAtRiskHere", { files: files().join(", ") })}
+            </Label>
+          </Selectable>
           <If when={protectedIgnored()}>
             {toggle(
               uiText("workspacesDiscardIgnored"),

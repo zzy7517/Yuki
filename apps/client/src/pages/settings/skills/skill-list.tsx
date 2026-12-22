@@ -27,6 +27,7 @@ import {
   Empty,
   Label,
   SearchField,
+  Selectable,
 } from "../../../ui";
 import { createRovingFocus } from "../../../ui/behaviors";
 import { assignedTo, type ChipAgent } from "../library/agent-chips";
@@ -642,9 +643,11 @@ export function SkillSettings(props: {
                 <View style={{ gap: space[2] }}>
                   <Each of={notUpdated()} key={(one) => one.id}>
                     {(one) => (
-                      <Label variant="caption" tone="red" lines={2}>
-                        {`${skills().find((mine) => mine.id === one().id)?.name ?? one().id}: ${one().why}`}
-                      </Label>
+                      <Selectable>
+                        <Label variant="caption" tone="red" lines={2}>
+                          {`${skills().find((mine) => mine.id === one().id)?.name ?? one().id}: ${one().why}`}
+                        </Label>
+                      </Selectable>
                     )}
                   </Each>
                   <Label variant="caption" tone="muted">
@@ -1018,9 +1021,11 @@ function FoundRow(props: {
         <Label variant="caption" tone="muted" lines={1}>
           {uiText("mcpFoundIn", { agents: placesOf(item()) })}
         </Label>
-        <Label variant="caption" mono tone="muted" lines={1}>
-          {item().key}
-        </Label>
+        <Selectable>
+          <Label variant="caption" mono tone="muted" lines={1}>
+            {item().key}
+          </Label>
+        </Selectable>
         <If when={props.agents.length > 0}>
           <AgentFaces
             agents={props.agents}

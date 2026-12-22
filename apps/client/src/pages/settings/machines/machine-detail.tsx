@@ -13,6 +13,7 @@ import {
   Label,
   Modal,
   row,
+  Selectable,
   SmoothScroll,
 } from "../../../components";
 import { EmptyState } from "../../../components/empty-state";
@@ -144,20 +145,22 @@ export function MachineDetail(props: {
                         >
                           <StatusDot color={c().warning} />
                         </If>
-                        <Label
-                          variant="small"
-                          lines={2}
-                          tone={
-                            props.phone &&
-                            field()[0] === uiText("machineBuild") &&
-                            props.item.build === "outdated"
-                              ? "mutedInk"
-                              : "ink"
-                          }
-                          style={{ flexShrink: 1, textAlign: "right" }}
-                        >
-                          {field()[1]}
-                        </Label>
+                        <Selectable style={{ flexShrink: 1 }}>
+                          <Label
+                            variant="small"
+                            lines={2}
+                            tone={
+                              props.phone &&
+                              field()[0] === uiText("machineBuild") &&
+                              props.item.build === "outdated"
+                                ? "mutedInk"
+                                : "ink"
+                            }
+                            style={{ textAlign: "right" }}
+                          >
+                            {field()[1]}
+                          </Label>
+                        </Selectable>
                       </View>
                     </View>
                   </If>
@@ -267,9 +270,11 @@ export function MachineDetail(props: {
           </View>
         </If>
         <If when={props.item.updateError}>
-          <Label tone="red" variant="small" style={{ padding: space[16] }}>
-            {problemText(props.item.updateError ?? "")}
-          </Label>
+          <Selectable style={{ padding: space[16] }}>
+            <Label tone="red" variant="small">
+              {problemText(props.item.updateError ?? "")}
+            </Label>
+          </Selectable>
         </If>
         <If when={props.item.kind === "primary"}>
           <LayerPanel

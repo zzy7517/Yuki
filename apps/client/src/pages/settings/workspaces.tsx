@@ -39,6 +39,7 @@ import { formatLocale, uiText } from "../../i18n";
 import { useFeatures } from "../../services/features";
 import { follow, useHost } from "../../services/host";
 import {
+  Selectable,
   SettingCell,
   SettingGroup,
   SettingRow,
@@ -380,27 +381,35 @@ function WorkspaceRow(props: { view: WorkspaceView; onRemove: () => void }) {
       <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
         <View style={{ ...row, gap: space[4] }}>
           <If when={task()}>
-            <Label variant="small" tone="muted" mono lines={1}>
-              {`#${props.view.number ?? "?"}`}
-            </Label>
+            <Selectable>
+              <Label variant="small" tone="muted" mono lines={1}>
+                {`#${props.view.number ?? "?"}`}
+              </Label>
+            </Selectable>
           </If>
-          <Label lines={1} style={{ flex: 1, minWidth: 0 }}>
-            {task() ? (props.view.title ?? "") : uiText("workspacesLeftover")}
-          </Label>
+          <Selectable style={{ flex: 1, minWidth: 0 }}>
+            <Label lines={1}>
+              {task() ? (props.view.title ?? "") : uiText("workspacesLeftover")}
+            </Label>
+          </Selectable>
         </View>
         <Label variant="small" tone="muted" lines={1}>
           {props.view.machineName}
         </Label>
         <If when={props.view.branch}>
           {(branch) => (
-            <Label variant="small" tone="muted" mono lines={1}>
-              {branch()}
-            </Label>
+            <Selectable>
+              <Label variant="small" tone="muted" mono lines={1}>
+                {branch()}
+              </Label>
+            </Selectable>
           )}
         </If>
-        <Label variant="caption" tone="muted" mono lines={1}>
-          {props.view.path}
-        </Label>
+        <Selectable>
+          <Label variant="caption" tone="muted" mono lines={1}>
+            {props.view.path}
+          </Label>
+        </Selectable>
         <If when={factsText(props.view) !== ""}>
           <Label variant="small" tone="muted" lines={2}>
             {factsText(props.view)}

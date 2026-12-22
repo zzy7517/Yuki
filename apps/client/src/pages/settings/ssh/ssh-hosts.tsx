@@ -16,6 +16,7 @@ import {
   Icon,
   Label,
   row,
+  Selectable,
 } from "../../../components";
 import { EmptyState } from "../../../components/empty-state";
 import { MenuRule, canHover } from "../../../components/menu";
@@ -320,15 +321,19 @@ function SshHostRow(props: {
           <If when={failure()}>
             {(why) => (
               <>
-                <Label variant="small" tone="red" weight={weight.regular}>
-                  {why().text}
-                </Label>
+                <Selectable>
+                  <Label variant="small" tone="red" weight={weight.regular}>
+                    {why().text}
+                  </Label>
+                </Selectable>
                 <View
                   style={{ ...row, gap: space[8], alignItems: "flex-start" }}
                 >
-                  <Label variant="small" tone="muted" style={{ flex: 1 }}>
-                    {why().next}
-                  </Label>
+                  <Selectable style={{ flex: 1, minWidth: 0 }}>
+                    <Label variant="small" tone="muted">
+                      {why().next}
+                    </Label>
+                  </Selectable>
                   {/* With no connection to bring up, the way to try again is right here. */}
                   <If when={!props.keeps && host.can("sshHosts.test")}>
                     <Button
@@ -362,14 +367,14 @@ function SshHostRow(props: {
                 {/* Why, and what to do: the host's sentences, as a connection's failure is shown. */}
                 <If when={program().failure}>
                   {(why) => (
-                    <>
+                    <Selectable>
                       <Label variant="small" tone="red" weight={weight.regular}>
                         {why().text}
                       </Label>
                       <Label variant="small" tone="muted">
                         {why().next}
                       </Label>
-                    </>
+                    </Selectable>
                   )}
                 </If>
               </>
@@ -377,9 +382,11 @@ function SshHostRow(props: {
           </If>
           <Each of={notes()} key={(line) => line}>
             {(line) => (
-              <Label variant="small" tone="muted">
-                {line()}
-              </Label>
+              <Selectable>
+                <Label variant="small" tone="muted">
+                  {line()}
+                </Label>
+              </Selectable>
             )}
           </Each>
         </View>

@@ -164,9 +164,11 @@ function SearchResults(props: { hits: Hit[] }) {
               <If
                 when={url()}
                 else={
-                  <Label variant="small" weight={weight.medium}>
-                    {hit().title}
-                  </Label>
+                  <Selectable>
+                    <Label variant="small" weight={weight.medium}>
+                      {hit().title}
+                    </Label>
+                  </Selectable>
                 }
               >
                 {(href) => (
@@ -198,16 +200,20 @@ function SearchResults(props: { hits: Hit[] }) {
               </If>
               <If when={url()}>
                 {(href) => (
-                  <Label variant="caption" mono tone="muted" lines={1}>
-                    {new URL(href()).hostname}
-                  </Label>
+                  <Selectable>
+                    <Label variant="caption" mono tone="muted" lines={1}>
+                      {new URL(href()).hostname}
+                    </Label>
+                  </Selectable>
                 )}
               </If>
               <If when={hit().snippet}>
                 {(text) => (
-                  <Label variant="small" tone="muted" lines={2}>
-                    {text()}
-                  </Label>
+                  <Selectable>
+                    <Label variant="small" tone="muted" lines={2}>
+                      {text()}
+                    </Label>
+                  </Selectable>
                 )}
               </If>
             </View>
@@ -282,9 +288,11 @@ export function ToolResult(props: {
     <>
       <If when={props.tool.images?.length && url()}>
         {(href) => (
-          <Label variant="caption" mono lines={1} tone="muted">
-            {href()}
-          </Label>
+          <Selectable>
+            <Label variant="caption" mono lines={1} tone="muted">
+              {href()}
+            </Label>
+          </Selectable>
         )}
       </If>
       <If

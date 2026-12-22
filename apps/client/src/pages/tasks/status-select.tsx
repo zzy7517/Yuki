@@ -9,6 +9,7 @@ import {
   inCompact,
   Label,
   row,
+  Selectable,
 } from "../../components";
 import { control, icon, radius, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
@@ -161,14 +162,11 @@ export function StatusSelect(props: {
       <If when={!props.compact && statusError()}>
         {(message) => (
           <View style={{ ...row, gap: space[4], maxWidth: menuWidth }}>
-            <Label
-              variant="caption"
-              tone="red"
-              lines={2}
-              style={{ flex: 1, minWidth: 0 }}
-            >
-              {message()}
-            </Label>
+            <Selectable style={{ flex: 1, minWidth: 0 }}>
+              <Label variant="caption" tone="red">
+                {message()}
+              </Label>
+            </Selectable>
             <Button
               label={uiText("retry")}
               tone="ghost"

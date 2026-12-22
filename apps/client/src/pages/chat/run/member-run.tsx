@@ -18,6 +18,7 @@ import {
   Icon,
   Label,
   row,
+  Selectable,
   SmoothScroll,
 } from "../../../components";
 import { AgentFace } from "../../../components/agent-face";
@@ -507,9 +508,11 @@ export function MemberRun(props: {
           </Each>
           <If when={failure()}>
             {(reason) => (
-              <Label variant="small" tone="red" style={{ marginTop: space[8] }}>
-                {`${uiText("runFailed")} · ${reason()}`}
-              </Label>
+              <Selectable style={{ marginTop: space[8] }}>
+                <Label variant="small" tone="red">
+                  {`${uiText("runFailed")} · ${reason()}`}
+                </Label>
+              </Selectable>
             )}
           </If>
           <If when={!visible().length && !failure()}>
