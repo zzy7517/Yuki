@@ -41,7 +41,7 @@
  * repository is gone git cannot speak of at all: it is plain files under Yuki's own root, and
  * goes as those when the user insists (`removeDeadWorktree`), by the name of its directory alone.
  */
-import { hasLayer, takeLayer } from "./layerfs";
+import { hasLayer, removeDeadLayer, takeLayer } from "./layerfs";
 import { execFile } from "node:child_process";
 import {
   lstat,
@@ -947,7 +947,6 @@ export async function removeDeadWorktree(
   const nested =
     dirname(parent) === base && parseLegacyWorktreeDir(name) !== undefined;
   if (!flat && !nested) throw new Error(`not a worktree of ${root}: ${path}`);
-  if (await hasLayer(within))
-    throw new Error("A mounted workspace cannot be removed as plain files");
+  if (await removeDeadLayer(within)) return;
   await rm(within, { recursive: true, force: true });
 }

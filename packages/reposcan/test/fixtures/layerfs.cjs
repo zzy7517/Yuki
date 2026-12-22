@@ -51,6 +51,35 @@ switch (family + "." + op) {
   case "project.init":
     copy(arg, at(name, "main"));
     answer({ commit });
+  case "project.list": {
+    const storeIdx = process.argv.indexOf("--store");
+    const store = storeIdx >= 0 ? process.argv[storeIdx + 1] : "tasks";
+    const items = fs.existsSync(at(store))
+      ? fs.readdirSync(at(store)).map((entry) => ({
+          project: store + "/" + entry,
+          state: "ready",
+          store,
+          commit,
+        }))
+      : [];
+    answer({ items });
+  }
+  case "project.delete": {
+    if (!fs.existsSync(at(name))) refuse("NotFound");
+    const branches = fs.readdirSync(at(name)).filter((b) => b !== "main");
+    if (branches.length > 0) refuse("Busy");
+    for (const file of fs.readdirSync(root)) {
+      if (!file.endsWith(".json")) continue;
+      try {
+        const mounted = JSON.parse(fs.readFileSync(at(file), "utf8"));
+        if (mounted && mounted.project === name) refuse("Busy");
+      } catch {
+        // Not a mount record.
+      }
+    }
+    fs.rmSync(at(name), { recursive: true, force: true });
+    answer({ ok: true });
+  }
   case "branch.fork":
     copy(at(name, "main"), at(name, arg));
     answer({ commit });

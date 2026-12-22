@@ -145,6 +145,8 @@ export interface DaemonOptions {
   readonly logFile?: string;
   /** A module of runtimes to add to oar's own (a test's scripted CLI). */
   readonly withRuntimes?: string;
+  /** Interval (ms) between periodic `.deps` TTL tidy sweeps (default 1 hour). */
+  readonly depsTidyIntervalMs?: number;
 }
 
 /** How the daemon ended. */
@@ -337,6 +339,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   const at = options.paths;
   const idleMs = options.idleMs ?? DAEMON_IDLE_MS;
   const unattendedMs = options.unattendedMs ?? UNATTENDED_SESSION_MS;
+  const depsTidyIntervalMs = options.depsTidyIntervalMs ?? 60 * 60_000;
   const retainBytes = options.retainBytes ?? 32 * 1024 * 1024;
   const journalBytes =
     options.journalBytes ??
@@ -494,6 +497,19 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   let idleSince: number | null = null;
   let startingOrControlling = 0;
   let sweep: ReturnType<typeof setInterval> | undefined;
+  let activeDepsTidy: Promise<void> | null = null;
+  let lastDepsTidyAt = Date.now();
+  const triggerDepsTidy = (now: number): void => {
+    if (stopping !== null || activeDepsTidy !== null) return;
+    lastDepsTidyAt = now;
+    const job = services
+      .evictKeptDeps(now)
+      .catch(() => undefined)
+      .finally(() => {
+        if (activeDepsTidy === job) activeDepsTidy = null;
+      });
+    activeDepsTidy = job;
+  };
 
   const hostClients = (): Client[] =>
     [...clients].filter((client) => client.kind === "host" && !client.closed);
@@ -2539,6 +2555,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     });
     services.closeAdmin();
     await remoteSchedules.stop();
+    if (activeDepsTidy !== null) await activeDepsTidy;
     await library.stop();
     // Every session is the daemon's: oar's dispose ends the CLI's process group.
     await Promise.allSettled(
@@ -2603,9 +2620,13 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     pidFile: at.pidFile,
     startupMs: Date.now() - startedAt,
   });
+  triggerDepsTidy(Date.now());
 
   sweep = setInterval(() => {
     const now = Date.now();
+    if (stopping === null && now - lastDepsTidyAt >= depsTidyIntervalMs) {
+      triggerDepsTidy(now);
+    }
     for (const [sessionId, entry] of entries) {
       // Forgotten in time once all of it has been read; what no host has read is kept.
       if (

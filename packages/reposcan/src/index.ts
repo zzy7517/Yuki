@@ -145,6 +145,7 @@ export {
 export {
   checkpointWorkspace,
   createLayerGuard,
+  GIT_BLOB_TIMEOUT_MS,
   LAYERFS_VERSION,
   layerGuide,
   layerPackageDir,
@@ -156,7 +157,9 @@ export {
   managedLayerBuildDir,
   managedLayerDir,
   parseLayerPackages,
+  pruneLayerProjects,
   type LayerGuard,
   type LayerManageResult,
   type LayerPackages,
+  type PruneLayerOptions,
 } from "./layerfs";

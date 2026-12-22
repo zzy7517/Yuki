@@ -15,14 +15,15 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   checkpointWorkspace,
-  inspectWorktree,
-  gitEnv,
-  removeDeadWorktree,
-  prepareDeps,
   depsRoot,
-  type GitRunner,
+  gitEnv,
+  inspectWorktree,
+  prepareDeps,
   prepareWorktree,
+  pruneLayerProjects,
+  removeDeadWorktree,
   takeAwayWorktree,
+  type GitRunner,
 } from "../src";
 
 let dir = "";
@@ -500,6 +501,192 @@ it.skipIf(process.platform === "win32")(
     await expect(take(first.path)).rejects.toThrow();
     expect(readFileSync(join(first.path, "f"), "utf8")).toBe("base");
   },
+);
+
+it.skipIf(process.platform === "win32")(
+  "rejects credentials on non-origin remotes and preserves non-origin remotes and HEAD in mounted workspaces",
+  async () => {
+    // Secondary remote with embedded credentials must be refused even when origin is clean.
+    git(
+      project(),
+      "remote",
+      "add",
+      "backup",
+      "https://alice:topsecret@example.invalid/backup.git",
+    );
+    await expect(make(1)).rejects.toMatchObject({
+      said: expect.stringMatching(/credential helper/),
+    });
+    expect(existsSync(home())).toBe(false);
+    git(project(), "remote", "remove", "backup");
+
+    // Non-origin checkouts (e.g. `upstream` + `mirror`, no `origin`) keep remotes and upstream/HEAD.
+    git(project(), "remote", "remove", "origin");
+    const upstreamBare = join(dir, "upstream.git");
+    git(dir, "init", "--bare", "-q", "-b", "main", upstreamBare);
+    git(project(), "remote", "add", "upstream", upstreamBare);
+    git(
+      project(),
+      "remote",
+      "add",
+      "mirror",
+      "git@example.invalid:sample/mirror.git",
+    );
+    git(project(), "push", "-q", "upstream", "HEAD:main");
+    git(project(), "fetch", "-q", "upstream");
+    git(project(), "remote", "set-head", "upstream", "main");
+
+    const first = await make(1);
+    expect(git(first.path, "remote").split(/\r?\n/).sort()).toEqual([
+      "mirror",
+      "upstream",
+    ]);
+    expect(git(first.path, "remote", "get-url", "upstream")).toBe(upstreamBare);
+    expect(git(first.path, "remote", "get-url", "mirror")).toBe(
+      "git@example.invalid:sample/mirror.git",
+    );
+    expect(git(first.path, "symbolic-ref", "refs/remotes/upstream/HEAD")).toBe(
+      "refs/remotes/upstream/main",
+    );
+  },
+  20000,
+);
+
+it.skipIf(process.platform === "win32")(
+  "aborts hung git cat-file blob on timeout without wedging serializeLayer",
+  async () => {
+    writeFileSync(join(project(), "package.json"), '{"name":"test"}');
+    writeFileSync(join(project(), "pnpm-lock.yaml"), "lockfileVersion: '9.0'");
+    git(project(), "add", "package.json", "pnpm-lock.yaml");
+    git(project(), "commit", "-qm", "deps");
+    mkdirSync(join(project(), "node_modules"));
+    writeFileSync(join(project(), "node_modules", "library"), "cached");
+    await prepareDeps({
+      projectPath: project(),
+      worktreePath: project(),
+      cacheRoot: depsRoot(root()),
+      projectId: "alpha",
+      warn: () => {},
+    });
+
+    const realGit = execFileSync("which", ["git"], {
+      encoding: "utf8",
+    }).trim();
+    const slowBlobGit = join(dir, "slow-blob-git");
+    writeFileSync(
+      slowBlobGit,
+      `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "cat-file" ]; then
+    exec sleep 30
+  fi
+done
+exec "${realGit}" "$@"
+`,
+    );
+    chmodSync(slowBlobGit, 0o755);
+
+    const timedRunner: GitRunner = {
+      ...runner,
+      gitProgram: slowBlobGit,
+      blobTimeoutMs: 120,
+    };
+
+    await expect(
+      prepareWorktree(timedRunner, {
+        projectPath: project(),
+        root: root(),
+        projectId: "alpha",
+        number: 1,
+      }),
+    ).rejects.toMatchObject({
+      said: expect.stringMatching(/timed out after 120 ms/),
+    });
+
+    // Lock is released cleanly: normal creation immediately succeeds.
+    const recovered = await make(1);
+    expect(
+      readFileSync(join(recovered.path, "node_modules", "library"), "utf8"),
+    ).toBe("cached");
+  },
+  15000,
+);
+
+it.skipIf(process.platform === "win32")(
+  "cleans up half-created ready:false workspaces via removeDeadWorktree and bounds unreferenced tasks/p* base projects",
+  async () => {
+    // 1. Half-created workspace failing initial mount (`ready: false`) can be removed via removeDeadWorktree.
+    mkdirSync(home(), { recursive: true });
+    writeFileSync(join(home(), "fail-mount"), "");
+    await expect(make(1)).rejects.toThrow();
+    const brokenPath = join(root(), "task-1");
+    const brokenRecord = join(root(), ".layerfs", "task-1.json");
+    expect(existsSync(brokenPath)).toBe(true);
+    expect(existsSync(brokenRecord)).toBe(true);
+
+    await removeDeadWorktree(root(), brokenPath);
+    expect(existsSync(brokenPath)).toBe(false);
+    expect(existsSync(brokenRecord)).toBe(false);
+    rmSync(join(home(), "fail-mount"));
+
+    // 2. Evolving lockfile baselines + discard snapshot retire superseded unreferenced tasks/p* projects.
+    writeFileSync(join(project(), ".gitignore"), ".env\nnode_modules/\n");
+    writeFileSync(join(project(), "package.json"), '{"name":"gc"}');
+    for (const [num, lockVer] of [
+      [1, "9.0"],
+      [2, "9.1"],
+      [3, "9.2"],
+    ] as const) {
+      writeFileSync(
+        join(project(), "pnpm-lock.yaml"),
+        `lockfileVersion: '${lockVer}'\n# ${num}\n`,
+      );
+      git(project(), "add", ".gitignore", "package.json", "pnpm-lock.yaml");
+      git(project(), "commit", "-qm", `deps-${num}`);
+      rmSync(join(project(), "node_modules"), {
+        recursive: true,
+        force: true,
+      });
+      mkdirSync(join(project(), "node_modules"));
+      writeFileSync(join(project(), "node_modules", "ver"), lockVer);
+      await prepareDeps({
+        projectPath: project(),
+        worktreePath: project(),
+        cacheRoot: depsRoot(root()),
+        projectId: "alpha",
+        warn: () => {},
+      });
+
+      const task = await make(num);
+      writeFileSync(join(task.path, "dirty"), "temp");
+      // Discard creates a per-SHA `snapshot` project, then landing retires both branch and snapshot project.
+      await takeAwayWorktree(runner, {
+        path: task.path,
+        projectPath: project(),
+        branch: task.branch,
+        discardChanges: true,
+        deleteBranch: false,
+      });
+      await make(num);
+      expect(
+        await takeAwayWorktree(runner, {
+          path: task.path,
+          projectPath: project(),
+          branch: task.branch,
+          deleteBranch: true,
+        }),
+      ).toEqual({ result: "removed", branch: "deleted" });
+    }
+
+    // All 3 tasks have landed and been removed: per-SHA snapshot projects and older v1/v2 baselines
+    // were automatically pruned, keeping at most 1 warm baseline project.
+    expect(readdirSync(join(home(), "tasks")).length).toBeLessThanOrEqual(1);
+
+    // Explicit TTL / zero-retention sweep reclaims the remaining warm baseline too.
+    await pruneLayerProjects(root(), { maxBaselinesPerProject: 0 });
+    expect(readdirSync(join(home(), "tasks"))).toHaveLength(0);
+  },
+  30000,
 );
 
 // Run explicitly on a prepared host. Keep even a successful Store until its daemon exits.

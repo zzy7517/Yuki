@@ -49,6 +49,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { byName, SKIPPED_PROJECT_DIRS } from "./scan";
+import { pruneLayerProjects } from "./layerfs";
 import {
   existsSync,
   lstatSync,
@@ -70,7 +71,15 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import process from "node:process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -988,6 +997,18 @@ export class DepsTidy {
       await evictStale(this.#root, KEEP_FOR_MS, now);
     } catch (error) {
       this.#warn(`[deps] taking away kept dependencies failed: ${said(error)}`);
+    }
+    if (basename(this.#root) === ".deps") {
+      try {
+        await pruneLayerProjects(dirname(this.#root), {
+          maxAgeMs: KEEP_FOR_MS,
+          now,
+        });
+      } catch (error) {
+        this.#warn(
+          `[layerfs] taking away stale base snapshots failed: ${said(error)}`,
+        );
+      }
     }
   }
 }

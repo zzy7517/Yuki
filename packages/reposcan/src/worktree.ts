@@ -127,6 +127,10 @@ export type GitReply =
  */
 export interface GitRunner {
   readonly build: Build;
+  /** Optional custom git executable path (used by tests or custom installations). */
+  readonly gitProgram?: string | undefined;
+  /** Optional timeout budget (ms) for streaming individual git blobs (`git cat-file blob`). */
+  readonly blobTimeoutMs?: number | undefined;
   ask(args: readonly string[], cwd: string, what: string): Promise<GitReply>;
 }
 

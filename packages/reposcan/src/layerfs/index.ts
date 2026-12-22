@@ -1,8 +1,12 @@
 export {
   checkpointWorkspace,
+  GIT_BLOB_TIMEOUT_MS,
   hasLayer,
   layerPaths,
   prepareLayer,
+  pruneLayerProjects,
+  type PruneLayerOptions,
+  removeDeadLayer,
   takeLayer,
 } from "./workspace";
 export {

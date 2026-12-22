@@ -50,6 +50,7 @@ import {
 } from "@botiverse/oar";
 import {
   createLayerGuard,
+  DepsTidy,
   depsRoot,
   type GitRunner,
   gitEnv,
@@ -180,6 +181,7 @@ interface Services {
   models(runtimeId: string, installation: unknown): Promise<ListModelsResult>;
   admin(runtimeId: string, request: unknown): Promise<unknown>;
   closeAdmin(): void;
+  evictKeptDeps(now?: number): Promise<void>;
   /** One runtime's plan allowance, read here where its sign-in is; nothing is written. */
   magpieCards: typeof magpieCards;
   accountUsage(runtimeId: string, timeoutMs: unknown): Promise<AccountRead>;
@@ -258,6 +260,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
   });
   const registry = offer.registry;
   const admin = new RuntimeAdmin();
+  const depsTidy = new DepsTidy({ root: depsRoot(paths.worktrees), warn });
   const machine = new Places({ home: homedir(), os: process.platform });
   const running = new Map<string, AbortController>();
 
@@ -665,6 +668,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     },
     admin: (runtimeId, request) => admin.run(runtimeOf(runtimeId), request),
     closeAdmin: () => admin.dispose(),
+    evictKeptDeps: (now) => depsTidy.evict(now),
     magpieCards,
     accountUsage: async (runtimeId, timeoutMs) => {
       if (!isSubscriptionSource(runtimeId))

@@ -10,28 +10,36 @@ import {
   rename,
   rm,
   rmdir,
-  writeFile,
   unlink,
+  writeFile,
 } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { LayerCli, layerBinary } from "./cli";
-import { serializeLayer } from "./serialize";
-import {
-  BUILT_FROM,
-  INSTALLS,
-  depsRoot,
-  listCachedDeps,
-  lockfileKeyFrom,
-  prepareDeps,
-} from "../deps";
-import { gitEnv } from "../git";
 import {
   parseWorktreeDir,
   taskNumberFromBranch,
   worktreeDirName,
 } from "../branches";
-import type { GitRunner, Worktree, WorktreeInput } from "../worktree";
 import type { TakingInput, WorktreeTaking } from "../cleanup";
+import {
+  BUILT_FROM,
+  depsRoot,
+  INSTALLS,
+  listCachedDeps,
+  lockfileKeyFrom,
+  prepareDeps,
+} from "../deps";
+import { gitEnv } from "../git";
+import { nonInteractiveRemoteGitArgs } from "../remote-git";
+import type { GitRunner, Worktree, WorktreeInput } from "../worktree";
+import { LayerCli, layerBinary } from "./cli";
+import { serializeLayer } from "./serialize";
+
+/** Default timeout budget for streaming a single lockfile blob via `git cat-file blob`. */
+export const GIT_BLOB_TIMEOUT_MS = 15_000;
+
+/** Default retention bounds for unreferenced `tasks/p*` base LayerFS projects. */
+const DEFAULT_MAX_BASELINES_PER_PROJECT = 1;
+const DEFAULT_MAX_UNREFERENCED_PROJECTS = 8;
 
 const hash = (...parts: string[]): string =>
   createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32);
@@ -39,9 +47,22 @@ const rootOf = (path: string): string =>
   join(dirname(resolve(path)), ".layerfs");
 const fileOf = (path: string): string =>
   join(rootOf(path), basename(path) + ".json");
+const projectsFileOf = (layerRoot: string): string =>
+  join(layerRoot, "projects.json");
 const marker = (path: string): string => join(path, ".git", "yuki-layerfs");
 const missing = (error: unknown): boolean =>
   error instanceof Error && "code" in error && error.code === "ENOENT";
+
+/** True only when `lstat` proves the path is absent or not a directory (never on EIO/EACCES). */
+async function directoryDefinitelyGone(path: string): Promise<boolean> {
+  try {
+    const entry = await lstat(path);
+    return !entry.isDirectory();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR";
+  }
+}
 
 interface RecordOfLayer {
   id: string;
@@ -54,13 +75,18 @@ interface RecordOfLayer {
   sync?: boolean;
 }
 
-async function read(path: string): Promise<RecordOfLayer | undefined> {
-  const text = await readFile(fileOf(path), "utf8").catch((error: unknown) => {
-    if (missing(error)) return undefined;
-    throw error;
-  });
-  if (text === undefined) return undefined;
-  const data: unknown = JSON.parse(text);
+interface LayerProjectMeta {
+  kind: "baseline" | "snapshot";
+  group: string;
+  source: string;
+  touchedAt: number;
+}
+
+function isLayerProjectName(value: string): boolean {
+  return /^tasks\/p[a-f0-9]{32}$/.test(value);
+}
+
+function parseLayerRecordData(data: unknown): RecordOfLayer | undefined {
   if (
     data !== null &&
     typeof data === "object" &&
@@ -69,7 +95,7 @@ async function read(path: string): Promise<RecordOfLayer | undefined> {
     /^w[a-f0-9]{32}$/.test(data.id) &&
     "project" in data &&
     typeof data.project === "string" &&
-    /^tasks\/p[a-f0-9]{32}$/.test(data.project) &&
+    isLayerProjectName(data.project) &&
     "source" in data &&
     typeof data.source === "string" &&
     "directory" in data &&
@@ -81,7 +107,7 @@ async function read(path: string): Promise<RecordOfLayer | undefined> {
     "ready" in data &&
     typeof data.ready === "boolean" &&
     (!("sync" in data) || typeof data.sync === "boolean")
-  )
+  ) {
     return {
       id: data.id,
       project: data.project,
@@ -94,7 +120,85 @@ async function read(path: string): Promise<RecordOfLayer | undefined> {
         ? { sync: data.sync }
         : {}),
     };
+  }
+  return undefined;
+}
+
+async function read(path: string): Promise<RecordOfLayer | undefined> {
+  const text = await readFile(fileOf(path), "utf8").catch((error: unknown) => {
+    if (missing(error)) return undefined;
+    throw error;
+  });
+  if (text === undefined) return undefined;
+  const parsed = parseLayerRecordData(JSON.parse(text));
+  if (parsed !== undefined) return parsed;
   throw new Error("Unreadable workspace record");
+}
+
+async function readProjectRegistry(
+  layerRoot: string,
+): Promise<Record<string, LayerProjectMeta> | undefined> {
+  const text = await readFile(projectsFileOf(layerRoot), "utf8").catch(
+    (error: unknown) => {
+      if (missing(error)) return "";
+      return undefined;
+    },
+  );
+  if (text === undefined) return undefined;
+  if (text === "") return {};
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+      return undefined;
+    const out: Record<string, LayerProjectMeta> = {};
+    for (const [key, val] of Object.entries(parsed)) {
+      if (
+        !isLayerProjectName(key) ||
+        typeof val !== "object" ||
+        val === null ||
+        !("kind" in val) ||
+        (val.kind !== "baseline" && val.kind !== "snapshot") ||
+        !("group" in val) ||
+        typeof val.group !== "string" ||
+        !("source" in val) ||
+        typeof val.source !== "string" ||
+        !("touchedAt" in val) ||
+        typeof val.touchedAt !== "number"
+      ) {
+        continue;
+      }
+      out[key] = {
+        kind: val.kind,
+        group: val.group,
+        source: val.source,
+        touchedAt: val.touchedAt,
+      };
+    }
+    return out;
+  } catch {
+    return undefined;
+  }
+}
+
+async function writeProjectRegistry(
+  layerRoot: string,
+  registry: Record<string, LayerProjectMeta>,
+): Promise<void> {
+  await mkdir(layerRoot, { recursive: true, mode: 0o700 });
+  const target = projectsFileOf(layerRoot);
+  const temp = `${target}.${randomUUID()}`;
+  await writeFile(temp, JSON.stringify(registry), { flag: "wx", mode: 0o600 });
+  await rename(temp, target);
+}
+
+async function touchLayerProject(
+  layerRoot: string,
+  project: string,
+  meta: LayerProjectMeta,
+): Promise<void> {
+  const registry = (await readProjectRegistry(layerRoot)) ?? {};
+  registry[project] = meta;
+  await writeProjectRegistry(layerRoot, registry);
 }
 
 async function git(
@@ -268,82 +372,207 @@ async function mounted(path: string): Promise<boolean> {
   return (await readdir(path)).length > 0;
 }
 
-async function originOf(
-  runner: GitRunner,
-  source: string,
-): Promise<string | undefined> {
-  const remotes = await git(runner, source, "remote");
-  if (!remotes.split("\n").includes("origin")) return undefined;
-  const url = await git(runner, source, "config", "--get", "remote.origin.url");
+function assertCredentialFreeRemoteUrl(url: string): void {
+  if (/^[^/\s:@]+:[^/\s@]+@[^/\s:]+:/.test(url)) {
+    throw new Error(
+      "Use a credential helper for the project remote before creating a snapshot",
+    );
+  }
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) {
-    const parsed = new URL(url);
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new Error(
+        "Use a credential helper for the project remote before creating a snapshot",
+      );
+    }
     if (
       (parsed.username && parsed.protocol !== "ssh:") ||
       parsed.password ||
       parsed.search ||
       parsed.hash
-    )
+    ) {
       throw new Error(
         "Use a credential helper for the project remote before creating a snapshot",
       );
+    }
   }
-  return url;
 }
 
-async function defaultRemoteHead(
+export interface ValidatedRemote {
+  readonly name: string;
+  readonly url: string;
+}
+
+/**
+ * Inspect and validate EVERY configured remote URL (`url` and `pushurl`) in `source` so
+ * non-`origin` remotes cannot smuggle plaintext credentials, and return all configured remotes
+ * so non-`origin` repositories (e.g. `upstream` or multi-remote checkouts) stay configured inside
+ * the mounted LayerFS workspace.
+ */
+async function validatedRemotesOf(
   runner: GitRunner,
   source: string,
-): Promise<string | undefined> {
-  const reply = await runner.ask(
-    ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+): Promise<ValidatedRemote[]> {
+  const rawConfigs = await runner.ask(
+    ["config", "--get-regexp", "^remote\\..*\\.(url|pushurl)$"],
     source,
-    "reading default remote branch",
+    "reading project remote URLs",
   );
-  if (!reply.ok) return undefined;
-  const target = reply.stdout.trim();
-  return /^refs\/remotes\/origin\/\S+$/.test(target) ? target : undefined;
+  if (rawConfigs.ok) {
+    for (const line of rawConfigs.stdout.split(/\r?\n/)) {
+      if (line === "") continue;
+      const sepIdx = line.indexOf(" ");
+      if (sepIdx < 0) continue;
+      const value = line.slice(sepIdx + 1).trim();
+      if (value !== "") assertCredentialFreeRemoteUrl(value);
+    }
+  } else if (!(rawConfigs.why === "refused" && rawConfigs.exitCode === 1)) {
+    throw new Error(rawConfigs.said);
+  }
+
+  const namesOut = await git(runner, source, "remote");
+  const names = namesOut
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((name) => /^[\w.][\w.-]*$/.test(name));
+  const remotes: ValidatedRemote[] = [];
+  for (const name of names) {
+    const urlsReply = await runner.ask(
+      ["config", "--get-all", `remote.${name}.url`],
+      source,
+      `reading remote.${name}.url`,
+    );
+    if (!urlsReply.ok) continue;
+    const urls = urlsReply.stdout
+      .split(/\r?\n/)
+      .map((u) => u.trim())
+      .filter((u) => u !== "");
+    for (const url of urls) {
+      assertCredentialFreeRemoteUrl(url);
+    }
+    const primaryUrl = urls[0];
+    if (primaryUrl !== undefined) {
+      remotes.push({ name, url: primaryUrl });
+    }
+  }
+  return remotes;
 }
 
-async function syncDefaultRemoteHead(
+/** Sync `refs/remotes/<name>/HEAD` symbolic refs for all remotes present in `source` (not just `origin`). */
+async function syncDefaultRemoteHeads(
   runner: GitRunner,
   source: string,
   target: string,
 ): Promise<void> {
-  const defaultRef = await defaultRemoteHead(runner, source);
-  if (defaultRef) {
-    await git(
-      runner,
-      target,
-      "symbolic-ref",
-      "refs/remotes/origin/HEAD",
-      defaultRef,
-    );
+  const reply = await runner.ask(
+    ["for-each-ref", "--format=%(refname)%09%(symref)", "refs/remotes"],
+    source,
+    "reading default remote branches",
+  );
+  if (!reply.ok) return;
+  for (const line of reply.stdout.split(/\r?\n/)) {
+    if (line === "") continue;
+    const [ref, symref] = line.split("\t");
+    if (!ref || !symref) continue;
+    const match = /^refs\/remotes\/([^/\s]+)\/HEAD$/.exec(ref);
+    if (match === null) continue;
+    const remoteName = match[1]!;
+    if (
+      symref.startsWith(`refs/remotes/${remoteName}/`) &&
+      !/\s/.test(symref)
+    ) {
+      await git(runner, target, "symbolic-ref", ref, symref);
+    }
   }
 }
 
-/** Stream one git blob directly into a sha256 hasher without buffering large lockfiles. */
+/**
+ * Stream one git blob directly into a sha256 hasher without buffering large lockfiles,
+ * bounded by a strict timeout and non-interactive git flags so partial-clone network hangs
+ * can never stall LayerFS creation or `serializeLayer` locks.
+ */
 async function hashGitBlob(
+  runner: GitRunner,
   source: string,
   oid: string,
   expectedSize: number,
   target: ReturnType<typeof createHash>,
 ): Promise<void> {
+  const program = runner.gitProgram ?? "git";
+  const timeoutMs = Math.max(1, runner.blobTimeoutMs ?? GIT_BLOB_TIMEOUT_MS);
   await new Promise<void>((resolvePromise, rejectPromise) => {
-    const child = spawn("git", ["-C", source, "cat-file", "blob", oid], {
-      env: gitEnv(process.env),
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const child = spawn(
+      program,
+      [...nonInteractiveRemoteGitArgs(), "-C", source, "cat-file", "blob", oid],
+      {
+        env: gitEnv(process.env),
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
     let bytes = 0;
+    let settled = false;
     const err: Buffer[] = [];
+
+    const killChild = (): void => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Already exited.
+      }
+      setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }, 250).unref?.();
+    };
+
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rejectPromise(error);
+    };
+
+    const timer = setTimeout(() => {
+      killChild();
+      fail(
+        new Error(
+          `git cat-file blob ${oid} timed out after ${String(timeoutMs)} ms`,
+        ),
+      );
+    }, timeoutMs);
+    timer.unref?.();
+
     child.stdout.on("data", (chunk: Buffer) => {
+      if (settled) return;
       bytes += chunk.length;
+      if (bytes > expectedSize) {
+        killChild();
+        fail(
+          new Error(
+            `git cat-file blob ${oid} exceeded expected size (${String(bytes)} > ${String(expectedSize)})`,
+          ),
+        );
+        return;
+      }
       target.update(chunk);
     });
     child.stderr.on("data", (chunk: Buffer) => {
-      if (err.length < 16) err.push(chunk);
+      if (!settled && err.length < 16) err.push(chunk);
     });
-    child.on("error", rejectPromise);
+    child.on("error", (error) => {
+      fail(error instanceof Error ? error : new Error(String(error)));
+    });
     child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       if (code !== 0) {
         rejectPromise(
           new Error(
@@ -356,7 +585,7 @@ async function hashGitBlob(
       if (bytes !== expectedSize) {
         rejectPromise(
           new Error(
-            `git cat-file blob ${oid} size mismatch (${bytes} !== ${expectedSize})`,
+            `git cat-file blob ${oid} size mismatch (${String(bytes)} !== ${String(expectedSize)})`,
           ),
         );
         return;
@@ -448,7 +677,7 @@ async function depsSignature(
         const blob = blobs.get(repoRelativePath(prefix, directory, name));
         if (!blob) return false;
         target.update(`${name}\u0000${blob.size}\u0000`);
-        await hashGitBlob(source, blob.oid, blob.size, target);
+        await hashGitBlob(runner, source, blob.oid, blob.size, target);
         return true;
       });
       hit = bucket.has(`${matched.lockfile}\u0000${key}`);
@@ -470,6 +699,10 @@ async function seed(
   source: string,
   base: string,
   branch: string,
+  onSeededInLock?: (
+    layer: RecordOfLayer,
+    meta: LayerProjectMeta,
+  ) => Promise<void>,
 ): Promise<RecordOfLayer> {
   const sha = await git(
     runner,
@@ -479,8 +712,8 @@ async function seed(
     "--end-of-options",
     base + "^{commit}",
   );
-  // Validate the project origin before initializing LayerFS home or store.
-  await originOf(runner, input.projectPath);
+  // Validate EVERY remote URL in the project repository before initializing LayerFS home or store.
+  await validatedRemotesOf(runner, input.projectPath);
   const prefix = await git(
     runner,
     input.projectPath,
@@ -504,8 +737,15 @@ async function seed(
       hash("v2", input.projectId, input.projectPath, objectFormat, depsKey)
     : "tasks/p" +
       hash("snapshot", input.projectId, input.projectPath, objectFormat, sha);
-  const seeded = await serializeLayer(cli.root, () =>
-    temporary(cli.root, async (dir) =>
+  const meta: LayerProjectMeta = {
+    kind: sharedBaseline ? "baseline" : "snapshot",
+    group: `${input.projectId}\u0000${input.projectPath}`,
+    source: input.projectPath,
+    touchedAt: Date.now(),
+  };
+
+  return await serializeLayer(cli.root, async () => {
+    const seeded = await temporary(cli.root, async (dir) =>
       cli.seed(project, async () => {
         // Import only the selected Git history and tracked files. Never walk the project directory.
         await git(runner, dir, "init", "-q", "--object-format=" + objectFormat);
@@ -522,7 +762,7 @@ async function seed(
           sha,
           "+refs/remotes/*:refs/remotes/*",
         );
-        await syncDefaultRemoteHead(runner, source, dir);
+        await syncDefaultRemoteHeads(runner, source, dir);
         await git(runner, dir, "checkout", "--detach", "-q", sha);
         // A cold install still runs at the final path via the host's normal dependency step.
         await prepareDeps({
@@ -536,18 +776,23 @@ async function seed(
         });
         return dir;
       }),
-    ),
-  );
-  return {
-    id: "w" + randomUUID().replaceAll("-", ""),
-    project,
-    branch,
-    sha,
-    source: input.projectPath,
-    directory: input.projectId,
-    ready: false,
-    ...(sharedBaseline && !seeded ? { sync: true } : {}),
-  };
+    );
+    const layer: RecordOfLayer = {
+      id: "w" + randomUUID().replaceAll("-", ""),
+      project,
+      branch,
+      sha,
+      source: input.projectPath,
+      directory: input.projectId,
+      ready: false,
+      ...(sharedBaseline && !seeded ? { sync: true } : {}),
+    };
+    await touchLayerProject(cli.root, project, meta);
+    if (onSeededInLock) {
+      await onSeededInLock(layer, meta);
+    }
+    return layer;
+  });
 }
 
 async function openLayer(
@@ -594,7 +839,7 @@ async function openLayer(
         layer.sha,
         "+refs/remotes/*:refs/remotes/*",
       );
-      await syncDefaultRemoteHead(runner, layer.source, path);
+      await syncDefaultRemoteHeads(runner, layer.source, path);
       if ((await git(runner, path, "rev-parse", "HEAD")) !== layer.sha) {
         await git(runner, path, "checkout", "--detach", "-q", layer.sha);
       }
@@ -622,16 +867,24 @@ async function openLayer(
           identity.stdout.trim(),
         );
     }
-    const origin = await originOf(runner, layer.source);
-    if (origin) await git(runner, path, "config", "remote.origin.url", origin);
-    if (origin)
+    const remotes = await validatedRemotesOf(runner, layer.source);
+    for (const remote of remotes) {
       await git(
         runner,
         path,
         "config",
-        "remote.origin.fetch",
-        "+refs/heads/*:refs/remotes/origin/*",
+        `remote.${remote.name}.url`,
+        remote.url,
       );
+      await git(
+        runner,
+        path,
+        "config",
+        `remote.${remote.name}.fetch`,
+        `+refs/heads/*:refs/remotes/${remote.name}/*`,
+      );
+    }
+    await syncDefaultRemoteHeads(runner, layer.source, path);
     await writeFile(marker(path), layer.id);
     await save(cli, path, layer);
     const { sync: _sync, ...readyLayer } = layer;
@@ -675,10 +928,38 @@ export async function prepareLayer(
       }
       const cli = new LayerCli(bin, rootOf(path));
       await mkdir(cli.root, { recursive: true, mode: 0o700 });
+      const registerTaskRecord = async (seededLayer: RecordOfLayer) => {
+        await cli.call(
+          "branch",
+          "fork",
+          seededLayer.project,
+          seededLayer.id,
+          "main",
+        );
+        try {
+          await writeFile(fileOf(path), JSON.stringify(seededLayer), {
+            flag: "wx",
+            mode: 0o600,
+          });
+        } catch (error) {
+          await cli
+            .call("branch", "remove", seededLayer.project, seededLayer.id)
+            .catch(() => undefined);
+          throw error;
+        }
+      };
       const dependency =
         base && !input.known
           ? await fromTask(input, base, cli, (source) =>
-              seed(runner, cli, input, source, base, branch),
+              seed(
+                runner,
+                cli,
+                input,
+                source,
+                base,
+                branch,
+                registerTaskRecord,
+              ),
             )
           : undefined;
       if (dependency) baseGone = undefined;
@@ -691,12 +972,8 @@ export async function prepareLayer(
           input.projectPath,
           resolvedStart || (baseGone ? "HEAD" : base || "HEAD"),
           branch,
+          registerTaskRecord,
         ));
-      await cli.call("branch", "fork", layer.project, layer.id, "main");
-      await writeFile(fileOf(path), JSON.stringify(layer), {
-        flag: "wx",
-        mode: 0o600,
-      });
     }
     if (
       layer.source !== input.projectPath ||
@@ -713,6 +990,275 @@ export async function prepareLayer(
       layerfs: true,
       ...(baseGone ? { baseGone } : {}),
     };
+  });
+}
+
+export interface PruneLayerOptions {
+  readonly maxAgeMs?: number;
+  readonly maxBaselinesPerProject?: number;
+  readonly maxUnreferencedProjects?: number;
+  readonly now?: number;
+}
+
+async function deleteLayerProject(
+  cli: LayerCli,
+  project: string,
+): Promise<boolean> {
+  try {
+    let reply = await cli.call("project", "delete", project);
+    if (reply.home_entry_kept === true) {
+      reply = await cli.call("project", "delete", project);
+    }
+    return reply.ok === true;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === 125) {
+      const stderr =
+        "stderr" in error && typeof error.stderr === "string"
+          ? error.stderr
+          : "";
+      const stdout =
+        "stdout" in error && typeof error.stdout === "string"
+          ? error.stdout
+          : "";
+      for (const out of [stderr, stdout]) {
+        if (out.trimStart().startsWith("{")) {
+          try {
+            const parsed = JSON.parse(out) as { error?: unknown };
+            if (parsed.error === "NotFound") return true;
+          } catch {
+            // Fall through and retain entry for next sweep.
+          }
+        }
+      }
+    }
+    return false;
+  }
+}
+
+async function pruneLayerProjectsLocked(
+  worktreesRoot: string,
+  cli: LayerCli,
+  options: PruneLayerOptions = {},
+): Promise<number> {
+  const layerRoot = cli.root;
+  const now = options.now ?? Date.now();
+  const maxBaselines =
+    options.maxBaselinesPerProject ?? DEFAULT_MAX_BASELINES_PER_PROJECT;
+  const maxUnreferenced =
+    options.maxUnreferencedProjects ?? DEFAULT_MAX_UNREFERENCED_PROJECTS;
+
+  const entries = await readdir(layerRoot).catch((error: unknown) => {
+    if (missing(error)) return [] as string[];
+    return undefined;
+  });
+  // Read failure means unknown: never delete projects when task records cannot be listed.
+  if (entries === undefined) return 0;
+
+  const registry = await readProjectRegistry(layerRoot);
+  if (registry === undefined) return 0;
+
+  const referenced = new Set<string>();
+  for (const file of entries) {
+    if (!file.endsWith(".json")) continue;
+    if (file === "settings.json" || file === "projects.json") continue;
+    const raw = await readFile(join(layerRoot, file), "utf8").catch(
+      (error: unknown) => {
+        if (missing(error)) return "";
+        return undefined;
+      },
+    );
+    // Any unreadable or corrupt task record aborts pruning so an unknown reference is never dropped.
+    if (raw === undefined) return 0;
+    if (raw === "") continue;
+    let parsed: RecordOfLayer | undefined;
+    try {
+      parsed = parseLayerRecordData(JSON.parse(raw));
+    } catch {
+      return 0;
+    }
+    if (parsed === undefined) return 0;
+
+    // Reclaim unmounted orphan task records whose source project directory is permanently gone.
+    // Never delete `ready: false` records while `source` still exists: `takeLayer` with
+    // `discardChanges: true` persists a fresh `ready: false` snapshot without a mount directory
+    // until the next `prepareWorktree` reopens it, and half-created failed mounts leave a mount
+    // directory behind that `removeDeadWorktree` cleans up explicitly.
+    const dirName = basename(file, ".json");
+    const taskPath = join(worktreesRoot, dirName);
+    const hasTaskDir = await lstat(taskPath).then(
+      () => true,
+      (error: unknown) => !missing(error),
+    );
+    if (!hasTaskDir && (await directoryDefinitelyGone(parsed.source))) {
+      await cli
+        .call("branch", "remove", parsed.project, parsed.id)
+        .catch(() => undefined);
+      await unlink(join(layerRoot, file)).catch(() => undefined);
+      continue;
+    }
+
+    referenced.add(parsed.project);
+  }
+
+  // Discover any unrecorded `tasks/p*` projects directly from LayerFS store if supported.
+  const listed = await cli
+    .call("project", "list", "--store", "tasks")
+    .catch(() => undefined);
+  if (listed && Array.isArray(listed.items)) {
+    for (const item of listed.items) {
+      if (
+        typeof item === "object" &&
+        item !== null &&
+        "project" in item &&
+        typeof item.project === "string" &&
+        isLayerProjectName(item.project) &&
+        !(item.project in registry)
+      ) {
+        registry[item.project] = {
+          kind: "snapshot",
+          group: item.project,
+          source: "",
+          touchedAt: 0,
+        };
+      }
+    }
+  }
+
+  const toDelete = new Set<string>();
+  const keptBaselinesByGroup = new Map<
+    string,
+    { project: string; touchedAt: number }[]
+  >();
+
+  for (const [project, meta] of Object.entries(registry)) {
+    if (referenced.has(project)) continue;
+    if (meta.kind === "snapshot") {
+      toDelete.add(project);
+      continue;
+    }
+    if (
+      options.maxAgeMs !== undefined &&
+      now - meta.touchedAt >= options.maxAgeMs
+    ) {
+      toDelete.add(project);
+      continue;
+    }
+    if (meta.source !== "" && (await directoryDefinitelyGone(meta.source))) {
+      toDelete.add(project);
+      continue;
+    }
+    const list = keptBaselinesByGroup.get(meta.group) ?? [];
+    list.push({ project, touchedAt: meta.touchedAt });
+    keptBaselinesByGroup.set(meta.group, list);
+  }
+
+  const survivingBaselines: { project: string; touchedAt: number }[] = [];
+  for (const list of keptBaselinesByGroup.values()) {
+    list.sort((a, b) => b.touchedAt - a.touchedAt);
+    for (let i = 0; i < list.length; i += 1) {
+      const entry = list[i]!;
+      if (i >= maxBaselines) toDelete.add(entry.project);
+      else survivingBaselines.push(entry);
+    }
+  }
+
+  if (survivingBaselines.length > maxUnreferenced) {
+    survivingBaselines.sort((a, b) => b.touchedAt - a.touchedAt);
+    for (const overflow of survivingBaselines.slice(maxUnreferenced)) {
+      toDelete.add(overflow.project);
+    }
+  }
+
+  let deleted = 0;
+  let registryChanged = false;
+  for (const project of toDelete) {
+    if (await deleteLayerProject(cli, project)) {
+      delete registry[project];
+      deleted += 1;
+      registryChanged = true;
+    }
+  }
+  if (registryChanged) {
+    await writeProjectRegistry(layerRoot, registry);
+  }
+  return deleted;
+}
+
+/**
+ * Bounded GC for unreferenced LayerFS `tasks/p*` base snapshots and unmounted orphan records
+ * under `<worktreesRoot>/.layerfs`. Safe to invoke periodically (e.g. from `DepsTidy`) or after
+ * workspace teardown; never removes a project referenced by any live or saved task record.
+ */
+export async function pruneLayerProjects(
+  worktreesRoot: string,
+  options: PruneLayerOptions = {},
+): Promise<number> {
+  const resolvedRoot = resolve(worktreesRoot);
+  const layerRoot = join(resolvedRoot, ".layerfs");
+  const hasLayerDir = await lstat(layerRoot).then(
+    (s) => s.isDirectory(),
+    () => false,
+  );
+  if (!hasLayerDir) return 0;
+  const bin = await layerBinary(resolvedRoot, true).catch(() => undefined);
+  if (!bin) return 0;
+  const cli = new LayerCli(bin, layerRoot);
+  return await serializeLayer(cli.root, () =>
+    pruneLayerProjectsLocked(resolvedRoot, cli, options),
+  );
+}
+
+/**
+ * Handle `removeDeadWorktree` for LayerFS directories:
+ * - Refuses active or recoverable `ready: true` workspaces whose source project still exists;
+ * - Cleans up half-created failed workspaces (`ready: false`) and dead workspaces whose source
+ *   repository is permanently gone (unmounting first if mounted, removing `.layerfs/task-*.json`,
+ *   and pruning unreferenced `tasks/p*` snapshots).
+ */
+export async function removeDeadLayer(path: string): Promise<boolean> {
+  const within = resolve(path);
+  return await serializeLayer(fileOf(within), async () => {
+    const layer = await read(within);
+    if (!layer) {
+      await checkOrphan(within);
+      return false;
+    }
+    const sourceGone = await directoryDefinitelyGone(layer.source);
+    if (layer.ready && !sourceGone) {
+      throw new Error("A mounted workspace cannot be removed as plain files");
+    }
+
+    const worktreesRoot = dirname(within);
+    const bin = await layerBinary(worktreesRoot, true);
+    const cli = bin ? new LayerCli(bin, rootOf(within)) : undefined;
+    const isMounted = await mounted(within);
+    if (isMounted) {
+      if (!cli) {
+        throw new Error("The saved workspace needs LayerFS on this machine");
+      }
+      const reply = await cli.call("workspace", "unmount", "host:" + layer.id);
+      if (reply.ok !== true) {
+        throw new Error("LayerFS did not confirm the unmount");
+      }
+      await rmdir(within);
+    } else {
+      await rm(within, { recursive: true, force: true });
+    }
+
+    if (cli) {
+      await cli
+        .call("branch", "remove", layer.project, layer.id)
+        .catch(() => undefined);
+    }
+    await unlink(fileOf(within)).catch((error: unknown) => {
+      if (!missing(error)) throw error;
+    });
+    if (cli) {
+      await serializeLayer(cli.root, () =>
+        pruneLayerProjectsLocked(worktreesRoot, cli),
+      ).catch(() => undefined);
+    }
+    return true;
   });
 }
 
@@ -793,10 +1339,15 @@ export async function takeLayer(
       throw new Error("LayerFS did not confirm the unmount");
     await rmdir(path);
     if (fresh) {
-      await cli.call("branch", "fork", fresh.project, fresh.id, "main");
-      const temp = fileOf(path) + "." + randomUUID();
-      await writeFile(temp, JSON.stringify(fresh), { flag: "wx", mode: 0o600 });
-      await rename(temp, fileOf(path));
+      await serializeLayer(cli.root, async () => {
+        await cli.call("branch", "fork", fresh.project, fresh.id, "main");
+        const temp = fileOf(path) + "." + randomUUID();
+        await writeFile(temp, JSON.stringify(fresh), {
+          flag: "wx",
+          mode: 0o600,
+        });
+        await rename(temp, fileOf(path));
+      });
     }
     if (landed || fresh) {
       const removed = await cli.call(
@@ -808,6 +1359,9 @@ export async function takeLayer(
       if (removed.ok !== true)
         throw new Error("LayerFS did not confirm branch removal");
       if (landed) await unlink(fileOf(path));
+      await serializeLayer(cli.root, () =>
+        pruneLayerProjectsLocked(dirname(resolve(path)), cli),
+      ).catch(() => undefined);
     }
     return {
       result: "removed",
