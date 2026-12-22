@@ -5417,10 +5417,9 @@ function withInstructions(text: string, agent: AgentSnapshot): string {
     : `[instructions: hold for this whole conversation]\n${instructions}\n[/instructions]\n\n${text}`;
 }
 
-/** The ordinary chats of a code project: where an agent's context is the project's, not the chat's. */
+/** Legacy project chats that still share a `(projectId, agentId)` context record. */
 const SHARED_CHATS = `SELECT c.id FROM conversation c
-  JOIN project p ON p.id = c.project_id
- WHERE c.task_id IS NULL AND p.kind = 'project' AND c.own_context = 0`;
+ WHERE c.scope = 'project' AND c.own_context = 0 AND c.deleted_at IS NULL`;
 
 /** Whether an open session was opened with just these directories besides its own. */
 function sameDirectories(

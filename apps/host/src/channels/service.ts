@@ -40,6 +40,7 @@ interface ChannelEngine {
   defaultAgent?(): unknown;
   hasAgent?(id: string): boolean;
   createDirect?(id: string, name: string): string;
+  canBindChannel?(conversation: ConversationRecord): boolean;
   send(input: {
     conversationId: string;
     text: string;
@@ -460,10 +461,18 @@ export class ChannelService {
 
   #conversation(id: string): void {
     const conversation = this.#engine.conversation(id);
-    if (conversation === undefined || conversation.archived)
+    if (
+      conversation === undefined ||
+      conversation.archived ||
+      !(
+        this.#engine.canBindChannel?.(conversation) ??
+        (conversation.taskId === undefined &&
+          conversation.workspaceTaskId === undefined)
+      )
+    )
       throw new Refusal(
         "no_conversation",
-        "that conversation is not there, or it is archived",
+        "that conversation is not there, or cannot be bound to a channel",
       );
   }
 

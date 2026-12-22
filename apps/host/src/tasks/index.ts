@@ -63,6 +63,8 @@ import { onThisHost } from "../agent-files";
 import { attachmentBytes, DRAFT_ATTACHMENT_TTL } from "../attachments";
 import type { Attachments } from "../attachments";
 import type { Engine } from "../conversations/engine";
+import { describeConversation } from "../conversations/scope";
+import type { ConversationDrafts } from "../conversations/drafts";
 import { TaskChats } from "./chats";
 import { jsonObject } from "../json-columns";
 import {
@@ -478,6 +480,8 @@ interface TasksDeps {
   runs?: boolean | undefined;
   /** Shared live pricing catalog so task usage reflects refreshes and custom prices immediately. */
   pricing?: PriceCatalog | undefined;
+  /** Unified in-memory conversation drafts store (shared with `product.ts`). */
+  conversationDrafts: ConversationDrafts;
 }
 
 export class Tasks {
@@ -1270,10 +1274,16 @@ export class Tasks {
     const conversationIdOf = (): string | null =>
       scope === undefined ? conversationId : scope.chat();
     const conversation = this.#deps.conversations.get(conversationIdOf() ?? "");
-    // Task temporary sessions are isolated from task/coordination MCP tools: they must never
+    const policy =
+      conversation === undefined
+        ? undefined
+        : describeConversation(
+            conversation,
+            this.#deps.projects.get(conversation.projectId),
+          );
+    // Task-workspace free chats are isolated from task/coordination MCP tools: they must never
     // steer the running task, create new tasks, or change task status.
-    if (conversation?.workspaceTaskId !== undefined)
-      return Promise.resolve(undefined);
+    if (policy?.mcpTools === "none") return Promise.resolve(undefined);
     // A turn of a project's context that speaks as no chat (`Engine.speakFor`, a project that has
     // none) is served for the project; a session of no chat and no project has nothing to act for.
     if (
@@ -1604,37 +1614,24 @@ export class Tasks {
     };
   }
 
-  // Only these unpublished drafts can be discarded. Persistent rows are never
-  // removed on tab close, regardless of the current length of their timeline.
-  readonly #workspaceDrafts = new Map<
-    string,
-    {
-      chat: ConversationRecord;
-      uploads: Map<string, () => void>;
-      close: () => void;
-      accepted: () => void;
-    }
-  >();
-
-  workspaceDraft(id: string) {
-    return this.#workspaceDrafts.get(id);
-  }
-
-  #discardWorkspaceDraft(taskId: string, id: string): boolean {
-    const draft = this.#workspaceDrafts.get(id);
-    if (!draft || draft.chat.workspaceTaskId !== taskId) return false;
-    this.#workspaceDrafts.delete(id);
-    draft.close();
-    return true;
-  }
-
-  async #createWorkspaceSession(
-    taskId: string,
-    directoryId: string | undefined,
-    requestedAgentId: string | undefined,
-    requestedName: string | undefined,
-    resumeId: string | undefined,
-  ): Promise<WorkspaceSessionInfo> {
+  /**
+   * Create or resume an in-memory free-chat draft bound to a task's host-validated working directory.
+   * Used by both `conversations.create({ workspaceTask })` and the `taskWorkspace.sessionCreate` shim.
+   */
+  async createWorkspaceChatDraft(input: {
+    taskId: string;
+    directoryId?: string | undefined;
+    agentId?: string | undefined;
+    name?: string | undefined;
+    resumeId?: string | undefined;
+  }): Promise<{ chat: ConversationRecord; draft: boolean }> {
+    const {
+      taskId,
+      directoryId,
+      agentId: requestedAgentId,
+      name: requestedName,
+      resumeId,
+    } = input;
     const where = await this.#workspacePanel.where(taskId, directoryId);
     const task = this.board.find(taskId);
     const project = task?.projectId
@@ -1698,6 +1695,7 @@ export class Tasks {
     )
       throw new Refusal("invalid_name", "Use a name of up to 160 characters");
     const conversations = this.#deps.engine.conversations;
+    const drafts = this.#deps.conversationDrafts;
     if (resumeId !== undefined) {
       if (
         !/^workspace-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(
@@ -1705,18 +1703,17 @@ export class Tasks {
         )
       )
         throw new Refusal("bad_args", "Invalid workspace draft id");
-      const pending = this.workspaceDraft(resumeId);
+      const pending = drafts.get(resumeId);
       const existing = pending?.chat ?? conversations.get(resumeId);
       if (existing) {
+        const policy = describeConversation(existing, project);
         if (
-          existing.workspaceTaskId !== task.id ||
-          existing.directoryIds[0] !== directory.id
+          policy.workspace.kind !== "task_workspace" ||
+          policy.workspace.taskId !== task.id ||
+          policy.workspace.directoryId !== directory.id
         )
           throw new Refusal("no_workspace", "This workspace is unavailable");
-        return {
-          ...this.#workspaceSessionView(existing, task.id),
-          ...(pending ? { draft: true } : {}),
-        };
+        return { chat: existing, draft: pending !== undefined };
       }
     }
     const chat = conversations.workspaceDraft({
@@ -1727,13 +1724,31 @@ export class Tasks {
       ...(cleanName ? { name: cleanName } : {}),
     });
     chat.id = resumeId ?? `workspace-${chat.id}`;
-    this.#workspaceDrafts.set(chat.id, {
+    drafts.register({
       chat,
-      uploads: new Map(),
       close: this.#deps.showChat(chat.id),
-      accepted: () => this.#workspaceDrafts.delete(chat.id),
     });
-    return { ...this.#workspaceSessionView(chat, task.id), draft: true };
+    return { chat, draft: true };
+  }
+
+  async #createWorkspaceSession(
+    taskId: string,
+    directoryId: string | undefined,
+    requestedAgentId: string | undefined,
+    requestedName: string | undefined,
+    resumeId: string | undefined,
+  ): Promise<WorkspaceSessionInfo> {
+    const { chat, draft } = await this.createWorkspaceChatDraft({
+      taskId,
+      directoryId,
+      agentId: requestedAgentId,
+      name: requestedName,
+      resumeId,
+    });
+    return {
+      ...this.#workspaceSessionView(chat, taskId),
+      ...(draft ? { draft: true } : {}),
+    };
   }
 
   #listWorkspaceSessions(
@@ -1893,16 +1908,13 @@ export class Tasks {
       });
       hourly = setInterval(
         () => {
-          // A crashed client cannot release its in-memory targets.
+          // A crashed client cannot release its in-memory draft targets.
           const cutoff =
             (this.#deps.now?.() ?? Date.now()) - DRAFT_ATTACHMENT_TTL;
-          for (const { chat } of this.#workspaceDrafts.values())
-            if (
-              chat.workspaceTaskId &&
-              chat.createdAt < cutoff &&
-              wire.state.watcherCount(`conversations.${chat.id}`) === 0
-            )
-              this.#discardWorkspaceDraft(chat.workspaceTaskId, chat.id);
+          this.#deps.conversationDrafts.sweep(
+            cutoff,
+            (id) => wire.state.watcherCount(`conversations.${id}`) > 0,
+          );
           if (!anyRuleOn(this.#cleanup.settings())) return;
           void this.#cleanup.run("hourly").catch((error: unknown) => {
             this.#deps.warn(
@@ -1996,8 +2008,7 @@ export class Tasks {
         if (kind === "created") show(taskId, "new");
         if (kind === "removed") {
           outputTracker.clearTask(taskId);
-          for (const id of this.#workspaceDrafts.keys())
-            this.#discardWorkspaceDraft(taskId, id);
+          this.#deps.conversationDrafts.discardForTask(taskId);
           shown.get(taskId)?.();
           shown.delete(taskId);
           this.#inbox.archive([taskId]);
@@ -2869,13 +2880,13 @@ export class Tasks {
         }),
       ),
       op(wire, "taskWorkspace", "sessionDiscard", (args) => ({
-        discarded: this.#discardWorkspaceDraft(
-          args.string("taskId"),
+        discarded: this.#deps.conversationDrafts.discard(
           args.string("conversationId"),
+          { taskId: args.string("taskId") },
         ),
       })),
-      // One read on demand, independent of the active board and worktree lifetime.
-      // A legacy session created before its first send may have no user message.
+      // Thin compatibility shim for older clients: reads persisted task-workspace free chats
+      // via `workspace_directory_id` (no longer `conversation_directory`), excluding deleted rows.
       op(
         wire,
         "taskWorkspace",
@@ -2887,9 +2898,8 @@ export class Tasks {
                   c.name, c.name_source AS nameSource, c.created_at AS createdAt,
                   c.updated_at AS updatedAt
              FROM conversation c
-             JOIN conversation_directory cd ON cd.conversation_id = c.id AND cd.position = 0
-             JOIN directory d ON d.id = cd.directory_id
-            WHERE c.workspace_task_id IS NOT NULL AND c.archived = 0
+             JOIN directory d ON d.id = c.workspace_directory_id
+            WHERE c.workspace_task_id IS NOT NULL AND c.archived = 0 AND c.deleted_at IS NULL
               AND EXISTS (SELECT 1 FROM message m WHERE m.conversation_id = c.id AND m.author = 'user')
             ORDER BY c.updated_at DESC, c.rowid DESC`,
           ),
@@ -2961,14 +2971,10 @@ export class Tasks {
     // Runs are taken once everything a run tells is there to be told.
     if (this.#deps.runs !== false) this.#runner.attach();
 
-    for (const chat of this.#deps.engine.conversations.allWorkspaceSessions())
-      offs.push(this.#deps.showChat(chat.id));
-
     return () => {
       if (hourly !== undefined) clearInterval(hourly);
       if (inboxClock !== undefined) clearInterval(inboxClock);
-      for (const draft of this.#workspaceDrafts.values()) draft.close();
-      this.#workspaceDrafts.clear();
+      this.#deps.conversationDrafts.dispose();
       this.#terminals.dispose();
       this.#cleanup.stop();
       this.#archiver.stop();

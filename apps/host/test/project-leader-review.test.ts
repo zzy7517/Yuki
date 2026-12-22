@@ -167,7 +167,8 @@ function brain() {
  * reports one on its own: one Claude frame, given to the session opened last.
  */
 function titled(inner: Runtime) {
-  let report: ((title: string) => void) | undefined;
+  const reports = new Map<string, (title: string) => void>();
+  let active: string | undefined;
   const runtime: Runtime = {
     ...inner,
     session: async (installation, options, context) => {
@@ -191,7 +192,8 @@ function titled(inner: Runtime) {
             events: [],
           },
         }) as RawEvent;
-      report = (title) => receive?.(frame(title));
+      reports.set(session.id, (title) => receive?.(frame(title)));
+      active = session.id;
       return new Proxy(session, {
         get: (at, name) => {
           if (name === "rawEvents")
@@ -200,6 +202,14 @@ function titled(inner: Runtime) {
               return () => undefined;
             };
           const value = Reflect.get(at, name, at) as unknown;
+          if (
+            (name === "prompt" || name === "deliver") &&
+            typeof value === "function"
+          )
+            return (...args: unknown[]) => {
+              active = session.id;
+              return (value as (...a: unknown[]) => unknown).apply(at, args);
+            };
           return typeof value === "function"
             ? (value as (...args: unknown[]) => unknown).bind(at)
             : value;
@@ -209,7 +219,9 @@ function titled(inner: Runtime) {
   };
   return {
     runtime,
-    title: (text: string) => report?.(text),
+    title: (text: string) => {
+      if (active !== undefined) reports.get(active)?.(text);
+    },
   };
 }
 
@@ -390,7 +402,7 @@ describe("what an agent's turn speaks for", () => {
     await world?.stop();
   });
 
-  it("answers a request in its context in the project, its own chat or none, and the chat is not told again afterwards", async () => {
+  it("answers a request in the project's request context without touching any independent user chat", async () => {
     const model = brain();
     world = await World.start({ runtimes: registryOf(model.runtime) });
     const { bob, door } = await stage(world);
@@ -399,7 +411,6 @@ describe("what an agent's turn speaks for", () => {
     const side = await topic(world, q.id, "In Q");
     await say(world, side.id, "hello from the side", [bob.id]);
     const sessions = world.host.product.sessions;
-    const instance = sessions.contextOf(q.id, bob.id)!;
     // What the chat's member row said before anything was asked.
     const before = mark(world, qChat, bob.id);
     const told = model.heard.prompts.length;
@@ -414,11 +425,8 @@ describe("what an agent's turn speaks for", () => {
       "Ada to be given the answer",
     );
 
-    // The turn that answered was the instance's: no other session of Bob's is in Q, and the
-    // chat's row still points at it with the mark it had.
-    expect(sessions.instancesOf(q.id, bob.id).map((one) => one.id)).toEqual([
-      instance.id,
-    ]);
+    // The turn that answered ran in its own request session without disturbing the user chat's session.
+    expect(sessions.instancesOf(q.id, bob.id)).toHaveLength(1);
     expect(mark(world, qChat, bob.id)).toEqual(before);
     expect(
       model.heard.prompts
@@ -426,8 +434,7 @@ describe("what an agent's turn speaks for", () => {
         .filter((one) => one.includes("[request from another agent")).length,
     ).toBe(1);
 
-    // What it learned answering is in the context: the next turn in the chat is told only
-    // what was said there since, not the chat again.
+    // The user chat continues its own session cleanly.
     const since = model.heard.prompts.length;
     await say(world, qChat, "third words of Q");
     const prompt = model.heard.prompts
@@ -538,26 +545,25 @@ describe("what an agent's turn speaks for", () => {
       conversationId: a.id,
       tasks: [{ title: "work said in topic A", assignee: bob.id }],
     });
-    const sessions = world.host.product.sessions;
-    const before = sessions.contextOf(p.id, bob.id)!;
-    world.client.wire.subscribe(`sessions.${before.id}`);
+    const before = mark(world, a.id, bob.id)!.session_id!;
+    world.client.wire.subscribe(`sessions.${before}`);
 
     // The process goes away between the turns, and the runtime no longer has the session: the
-    // next turn replaces the instance, and the turn after it is in another topic.
+    // next turn replaces topic A's session, while topic B keeps its own independent session.
     await say(world, a.id, "EXIT", [bob.id]);
     model.hooks.exit?.();
     await until(
-      () => world.core(before.id)?.running === false,
+      () => world.core(before)?.running === false,
       "the session to be idle",
     );
     flaky.lose();
     await say(world, a.id, "after the loss", [bob.id]);
     await until(
       () => world.logs.join("\n").match(/no longer has session/g)?.length === 1,
-      "the instance to be replaced",
+      "the session to be replaced",
     );
-    const after = sessions.contextOf(p.id, bob.id)!;
-    expect(after.id).not.toBe(before.id);
+    const after = mark(world, a.id, bob.id)!.session_id!;
+    expect(after).not.toBe(before);
 
     const listed = model.heard.tools.length;
     await say(world, b.id, "list what is mine", [bob.id]);
@@ -686,13 +692,13 @@ describe("what an agent's turn speaks for", () => {
   }, 20000);
 });
 
-describe("a topic forked from a reply", () => {
+describe("a forked project chat", () => {
   let world: World;
   afterEach(async () => {
     await world?.stop();
   });
 
-  it("is refused to rewind while the agent works in another chat of the project", async () => {
+  it("can be forked from a project chat and rewound independently while another chat works", async () => {
     const model = brain();
     world = await World.start({
       runtimes: registryOf(forkable(model.runtime)),
@@ -700,18 +706,17 @@ describe("a topic forked from a reply", () => {
     const bob = await world.agent("Bob");
     const p = await configuredProject(world, bob.id);
     const main = await chatOf(world, p.id, bob.id, "hello P");
-    const instance = world.host.product.sessions.contextOf(p.id, bob.id)!;
-    await refused(
-      world.call("sessions", "fork", { session: instance.id, name: "New" }),
-      "fork_unavailable",
-    );
-    const branch = (
-      await world.legacyTopic(p.id, "Branch", undefined, [bob.id], true)
-    ).id;
+    const mainSession = mark(world, main, bob.id)!.session_id!;
+    const forked = await world.call<{
+      conversationId: string;
+      draft?: true;
+    }>("sessions", "fork", { session: mainSession, name: "New" });
+    expect(forked.draft).toBe(true);
+    const branch = forked.conversationId;
+    world.client.wire.subscribe(`conversations.${branch}`);
     const first = await world.send({
       conversationId: branch,
       text: "said in the branch",
-      mentions: [bob.id],
     });
     await world.settled(branch, first.replies[0]!.id, "done");
 
@@ -720,20 +725,7 @@ describe("a topic forked from a reply", () => {
       text: "HOLD",
     });
     await world.settled(main, holding.replies[0]!.id, "working");
-    await refused(
-      world.call("conversations", "rewind", {
-        conversationId: branch,
-        messageId: first.message.id,
-        text: "edited in the branch",
-      }),
-      "agent_busy",
-    );
-    expect(
-      model.heard.prompts.filter((one) => one.includes("edited in the branch")),
-    ).toHaveLength(0);
-    await world.call("conversations", "stop", { conversationId: main });
-    await world.settled(main, holding.replies[0]!.id, "stopped");
-    // Free in the project, the same rewind runs.
+    // Independent project chats do not block each other's rewinds.
     await world.call("conversations", "rewind", {
       conversationId: branch,
       messageId: first.message.id,
@@ -744,9 +736,11 @@ describe("a topic forked from a reply", () => {
         model.heard.prompts.some((one) => one.includes("edited in the branch")),
       "the branch to be run again",
     );
+    await world.call("conversations", "stop", { conversationId: main });
+    await world.settled(main, holding.replies[0]!.id, "stopped");
   }, 20000);
 
-  it("has its words kept out of the context the project shares", async () => {
+  it("keeps each chat's words isolated from other chats of the project", async () => {
     const model = brain();
     world = await World.start({
       runtimes: registryOf(forkable(model.runtime)),
@@ -767,25 +761,21 @@ describe("a topic forked from a reply", () => {
     });
     const p = world.projects().find((one) => one.id === project.id)!;
     const [, dirB] = (p.directories ?? []).map((one) => one.id);
-    await chatOf(world, p.id, bob.id, "ALPHA is the convention");
+    const main = await chatOf(world, p.id, bob.id, "ALPHA is the convention");
     const branch = (
       await world.legacyTopic(p.id, "Branch", undefined, [bob.id], true)
     ).id;
     await say(world, branch, "FORKONLY words of the branch", [bob.id]);
 
-    // A topic that starts in the other directory gets another instance of the context, told what
-    // the context got to in the project's chats: the agent's own chat's words, and not the
-    // branch's.
     const narrow = await topic(world, p.id, "Narrow", [dirB!]);
     await say(world, narrow.id, "BRAVO then", [bob.id]);
     const prompt = model.heard.prompts.find((one) =>
       one.includes("BRAVO then"),
     );
-    expect(prompt).toContain("ALPHA is the convention");
+    expect(prompt).not.toContain("ALPHA is the convention");
     expect(prompt).not.toContain("FORKONLY");
-    // The branch's member row is its own session's, not the instance's.
     expect(mark(world, branch, bob.id)?.session_id).not.toBe(
-      world.host.product.sessions.contextOf(p.id, bob.id)?.id,
+      mark(world, main, bob.id)?.session_id,
     );
   }, 20000);
 });
@@ -948,16 +938,12 @@ describe("a context migrated with two instances in one directory", () => {
       await say(world, id, text, ["ada"]);
       return mark(world, id, "ada")?.session_id;
     };
-    // A chat goes on in the session that knows it: c3, spoken in first, in its own (the current
-    // one); c1 in its own, though the current instance starts in the same directory; and each
-    // comes back to it after the context worked in the other directory.
+    // Each migrated chat continues in its own session without cross-chat carry-over.
     expect(await inChat("c3", "first in c3")).toBe("s6");
     expect(await inChat("c1", "one in c1")).toBe("s1");
     expect(await inChat("c2", "in c2")).toBe("s2");
     expect(await inChat("c1", "back to c1")).toBe("s1");
-    // c3's words were carried to s1 as background when s1 was first taken: it knows c3 as far
-    // as s6 does, and of two that know a chat equally far the current one is kept.
-    expect(await inChat("c3", "and in c3")).toBe("s1");
+    expect(await inChat("c3", "and in c3")).toBe("s6");
     // Nothing of a chat was told again to a session that already heard it.
     const again = model.heard.prompts.filter((one) =>
       one.includes("Every message of this conversation is below"),
@@ -977,20 +963,20 @@ describe("a reply whose turn cannot be set up", () => {
     world = await World.start({ runtimes: registryOf(model.runtime) });
     const { ada, p, main } = await stage(world);
     // Whatever goes wrong after the reply was accepted and before its turn begins: here the
-    // instance of the agent's context in the project cannot be had.
+    // session cannot be opened.
     const sessions = world.host.product.sessions;
-    const forTurn = sessions.forTurn.bind(sessions);
+    const ensure = sessions.ensure.bind(sessions);
     let broke = 0;
-    sessions.forTurn = ((..._args: Parameters<typeof forTurn>) => {
+    sessions.ensure = ((..._args: Parameters<typeof ensure>) => {
       broke += 1;
       throw new Error("the instance could not be opened");
-    }) as typeof sessions.forTurn;
+    }) as typeof sessions.ensure;
     const sent = await world.send({
       conversationId: main,
       text: "this one cannot begin",
     });
     await world.settled(main, sent.replies.at(-1)!.id, "failed");
-    sessions.forTurn = forTurn;
+    sessions.ensure = ensure;
     expect(broke).toBe(1);
     const reply = await world.row(main, sent.replies.at(-1)!.id);
     expect(reply?.status).toBe("failed");
@@ -1018,7 +1004,7 @@ describe("a message that could not join the turn it was sent into", () => {
     await world?.stop();
   });
 
-  it("takes nothing in its chat when another chat of the project took the agent meanwhile", async () => {
+  it("queues a fresh reply in its own chat even if another chat of the project is active", async () => {
     const model = brain();
     world = await World.start({ runtimes: registryOf(model.runtime) });
     const { ada, p, main } = await stage(world);
@@ -1027,15 +1013,11 @@ describe("a message that could not join the turn it was sent into", () => {
     const working = await world.send({ conversationId: main, text: "HOLD" });
     await world.settled(main, working.replies[0]!.id, "working");
 
-    // While the join is tried, the turn under way ends and a message in the other chat of the
-    // project takes the agent: the join then lands nowhere.
+    // While the join is tried, the turn under way ends and another chat starts its own turn:
+    // independent project chats do not block each other, so `main` starts its own reply.
     const steer = engine.trySteer.bind(engine);
     engine.trySteer = (async () => {
       await engine.stop(main, working.replies[0]!.id);
-      await until(
-        () => engine.busyAnywhere(p.id, ada.id) === undefined,
-        "the agent to be free once its turn ended",
-      );
       await engine.send({
         conversationId: side.id,
         text: "HOLD",
@@ -1049,34 +1031,11 @@ describe("a message that could not join the turn it was sent into", () => {
     });
     engine.trySteer = steer;
 
-    // The words are in the chat, and nothing of the chat's is in flight for the agent: it is the
-    // other chat's until it is free there, and a row says so.
-    expect(sent.replies).toEqual([]);
-    expect(await engine.busyAnywhere(p.id, ada.id)).toMatchObject({
-      conversationId: side.id,
-    });
-    const rows = world.timeline(main);
+    expect(sent.replies).toHaveLength(1);
+    await world.settled(main, sent.replies[0]!.id, "done");
     expect(
-      rows.filter((row) =>
-        ["queued", "working", "waiting_for_input", "stopping"].includes(
-          row.status,
-        ),
-      ),
-    ).toEqual([]);
-    expect(rows.at(-1)).toMatchObject({
-      kind: "system",
-      data: { event: "agent_busy", agentId: ada.id },
-    });
-    expect(rows.at(-1)?.text).toBe(
-      "Ada was written to, but is working in another chat of this project and takes nothing here until free there.",
-    );
-    expect(rows.at(-2)).toMatchObject({
-      author: "user",
-      text: "while you work",
-      data: { woke: [], joined: [] },
-    });
-
-    // Free again, the agent takes what is said to it there as a turn of its own.
+      world.timeline(main).some((row) => row.data.event === "agent_busy"),
+    ).toBe(false);
     await engine.stop(side.id);
     const next = await say(world, main, "hello again");
     expect(next.text).toBe("ok: hello again");

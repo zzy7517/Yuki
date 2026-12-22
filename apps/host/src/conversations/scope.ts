@@ -1,69 +1,248 @@
 /*
- * What a conversation is, and who answers in it: said once, from the conversation's own record
- * and its project's.
+ * Single policy center for every conversation in the host: what kind of conversation it is,
+ * where its sessions run, who answers in it, and what operations, tools, memory and forking
+ * are permitted.
  *
- * New project chats are bound to an agent at creation. Historical topics retain their original
- * routing. Participant records alone cannot distinguish the two kinds of conversations.
+ * Business modules read `describeConversation()` instead of re-deriving rules from `taskId`,
+ * `workspaceTaskId`, `project.kind` or participant counts.
  */
 import type { ProjectRecord } from "../projects";
 import type { ConversationRecord } from "./store";
 
 /**
- * - `project`: a direct chat with one agent of the project, or a historical topic.
- * - `free`: a chat with one agent in that agent's own directory. A chat platform's private
- *   messages with that agent land here too.
- * - `task`: the execution chat of a task, where only its executor answers.
+ * - `task`: the execution conversation of a task, driven by the task scheduler.
+ * - `project`: a conversation bound to a code project's directories (project direct chat or
+ *   historical multi-agent topic).
+ * - `free`: an independent 1v1 free chat, running either in the agent's `agent_home` directory
+ *   (including the global Leader door and external channel chats) or in a task's validated
+ *   working directory (`workspaceTaskId`).
  */
-export type ChatType = "project" | "free" | "task";
+export type ConversationScope = "task" | "project" | "free";
+
+/** Alias kept for view helpers that classify conversations into `task | project | free`. */
+export type ChatType = ConversationScope;
+
+/** Where sessions and workspace checks resolve for a conversation. */
+export type WorkspaceSource =
+  | { kind: "task_execution"; taskId: string }
+  | { kind: "task_workspace"; taskId: string; directoryId: string | undefined }
+  | { kind: "project" }
+  | { kind: "agent_home" };
+
+export type ConversationMcpTools = "task_executor" | "conversation" | "none";
+
+export type ConversationMemoryMode =
+  | "global_leader"
+  | "task_worker"
+  | "project_legacy_main"
+  | "project_chat"
+  | "none";
+
+export interface ConversationPolicy {
+  scope: ConversationScope;
+  workspace: WorkspaceSource;
+  /** Included in `conversations` / `archivedConversations` lists and unified archive retention. */
+  listed: boolean;
+  /** Cross-chat shared project context is abolished; every conversation holds its own context. */
+  ownsProjectContext: boolean;
+  /** User ops may rename, archive/unarchive, regenerate title, reset context and rewind. */
+  canUpdateMeta: boolean;
+  /** Legacy multi-agent project topics may update their pinned directory list. */
+  canEditDirectories: boolean;
+  /** Eligible to serve as the global Leader door (caller also verifies ordinary agent). */
+  canBeGlobalLeader: boolean;
+  /** Eligible to bind an external chat platform channel. */
+  canBindChannel: boolean;
+  /** Eligible for `sessions.fork` under the unified fork matrix. */
+  canFork: boolean;
+  /** Which MCP toolset is served to sessions of this conversation. */
+  mcpTools: ConversationMcpTools;
+  /** Which long-term memory mode applies to this conversation. */
+  memoryMode: ConversationMemoryMode;
+  /** Whether project shared task reports are injected on turns here. */
+  receivesSharedReports: boolean;
+  /** Whether switching agents migrates the conversation to the incoming agent's `agent_home`. */
+  migratesAgentHome: boolean;
+  /** Whether directory list tracks the project's live directories rather than `conversation_directory`. */
+  followsProjectDirectories: boolean;
+}
+
+export interface ConversationPolicyInput {
+  id?: string | undefined;
+  scope?: ConversationScope | undefined;
+  taskId?: string | null | undefined;
+  workspaceTaskId?: string | null | undefined;
+  workspaceDirectoryId?: string | null | undefined;
+  directoryIds?: readonly string[] | undefined;
+  kind?: ConversationRecord["kind"] | undefined;
+  main?: boolean | undefined;
+  directAgentId?: string | null | undefined;
+  ownContext?: boolean | undefined;
+  archived?: boolean | undefined;
+  stewardId?: string | null | undefined;
+}
+
+export interface ConversationPolicyContext {
+  /** Conversation ID currently bound as the global Leader door, if any. */
+  globalLeaderId?: string | null | undefined;
+}
+
+/**
+ * Authoritative classification and policy table for a conversation.
+ *
+ * Fork matrix:
+ * - Forbidden: task execution conversations, the global Leader door chat, archived/non-group chats
+ *   (and read-only subagent sessions, which are not chat conversations).
+ * - Allowed: all other free chats (unbound `agent_home`, project-scoped, and task-workspace).
+ */
+export function describeConversation(
+  conversation: ConversationPolicyInput,
+  project: { kind: ProjectRecord["kind"]; archived?: boolean } | undefined,
+  context?: ConversationPolicyContext,
+): ConversationPolicy {
+  const taskId =
+    typeof conversation.taskId === "string" ? conversation.taskId : undefined;
+  const workspaceTaskId =
+    typeof conversation.workspaceTaskId === "string"
+      ? conversation.workspaceTaskId
+      : undefined;
+  const workspaceDirectoryId =
+    typeof conversation.workspaceDirectoryId === "string"
+      ? conversation.workspaceDirectoryId
+      : conversation.directoryIds?.[0];
+
+  const scope: ConversationScope =
+    taskId !== undefined
+      ? "task"
+      : workspaceTaskId !== undefined
+        ? "free"
+        : (conversation.scope ??
+          (project?.kind === "agent_home" ? "free" : "project"));
+
+  const workspace: WorkspaceSource =
+    taskId !== undefined
+      ? { kind: "task_execution", taskId }
+      : workspaceTaskId !== undefined
+        ? {
+            kind: "task_workspace",
+            taskId: workspaceTaskId,
+            directoryId: workspaceDirectoryId,
+          }
+        : scope === "free"
+          ? { kind: "agent_home" }
+          : { kind: "project" };
+
+  const isGroup = (conversation.kind ?? "group") === "group";
+  const archived = conversation.archived === true;
+  const isGlobalLeaderDoor =
+    context?.globalLeaderId != null &&
+    conversation.id !== undefined &&
+    context.globalLeaderId === conversation.id;
+
+  const listed = scope !== "task";
+  const ownsProjectContext = false;
+  const canUpdateMeta = scope !== "task";
+  const canEditDirectories = scope === "project" && !conversation.directAgentId;
+  const canBeGlobalLeader =
+    scope === "free" && workspace.kind === "agent_home" && !archived && isGroup;
+  const canBindChannel =
+    workspace.kind !== "task_execution" &&
+    workspace.kind !== "task_workspace" &&
+    !archived &&
+    isGroup;
+  const canFork =
+    scope !== "task" && !archived && isGroup && !isGlobalLeaderDoor;
+
+  const mcpTools: ConversationMcpTools =
+    workspace.kind === "task_execution"
+      ? "task_executor"
+      : workspace.kind === "task_workspace"
+        ? "none"
+        : "conversation";
+
+  let memoryMode: ConversationMemoryMode = "none";
+  if (!archived && project?.archived !== true) {
+    if (workspace.kind === "task_execution") {
+      memoryMode = project?.kind === "project" ? "task_worker" : "none";
+    } else if (workspace.kind === "task_workspace") {
+      memoryMode = "none";
+    } else if (isGlobalLeaderDoor) {
+      memoryMode = "global_leader";
+    } else if (scope === "project" && project?.kind === "project") {
+      memoryMode =
+        conversation.main === true ? "project_legacy_main" : "project_chat";
+    }
+  }
+
+  return {
+    scope,
+    workspace,
+    listed,
+    ownsProjectContext,
+    canUpdateMeta,
+    canEditDirectories,
+    canBeGlobalLeader,
+    canBindChannel,
+    canFork,
+    mcpTools,
+    memoryMode,
+    receivesSharedReports: scope === "project" && workspace.kind === "project",
+    migratesAgentHome: workspace.kind === "agent_home",
+    followsProjectDirectories:
+      scope === "project" && Boolean(conversation.directAgentId),
+  };
+}
 
 /** What a conversation is. A project that is gone is read as a project's: its chats went with it. */
 export function chatType(
-  conversation: Pick<ConversationRecord, "taskId" | "workspaceTaskId">,
+  conversation: Pick<
+    ConversationPolicyInput,
+    "scope" | "taskId" | "workspaceTaskId"
+  >,
   project: Pick<ProjectRecord, "kind"> | undefined,
 ): ChatType {
-  if (conversation.taskId !== undefined) return "task";
-  if (conversation.workspaceTaskId !== undefined) return "free";
-  return project?.kind === "agent_home" ? "free" : "project";
+  return describeConversation(
+    conversation,
+    project === undefined ? undefined : { kind: project.kind, archived: false },
+  ).scope;
 }
 
 /**
- * Whether what an agent learned in this conversation is what it knows in the project's other
- * chats. True of a project's chats, except one forked from a reply: that one keeps a context of
- * its own, which is what forking it was for.
+ * Whether what an agent learned in this conversation is shared with the project's other chats.
+ * Cross-chat shared project context has been abolished: every chat owns its own context.
  */
 export function ownsContext(
   conversation: Pick<
-    ConversationRecord,
-    "taskId" | "workspaceTaskId" | "ownContext"
+    ConversationPolicyInput,
+    "scope" | "taskId" | "workspaceTaskId" | "ownContext"
   >,
   project: Pick<ProjectRecord, "kind"> | undefined,
 ): boolean {
-  return (
-    chatType(conversation, project) === "project" &&
-    conversation.ownContext !== true
-  );
+  return describeConversation(
+    conversation,
+    project === undefined ? undefined : { kind: project.kind, archived: false },
+  ).ownsProjectContext;
 }
 
 /**
- * The behaviour a chat of one agent had, before a project's chats shared an agent: a slash
- * command runs as itself, the runtime asks the person through the host, a failed reply is run
- * again by its id, and a message can be held for the turn after this one.
- *
- * A project's chats have it however many agents took part in them (whoever is addressed answers,
- * one turn at a time), and a free chat is one agent's. An execution chat has it while one agent
- * is in it (ADR-0002: one execution flow for a single-agent task conversation); with several,
- * its scheduler takes each message. So how many took part says something there, and only there.
+ * Whether single-agent direct behaviours apply (slash commands verbatim, runtime user questions,
+ * retry by reply id, held turns). True for every non-task chat and for single-agent task chats.
  */
 export function isSoloChat(
-  conversation: Pick<ConversationRecord, "taskId" | "workspaceTaskId">,
+  conversation: Pick<
+    ConversationPolicyInput,
+    "scope" | "taskId" | "workspaceTaskId"
+  >,
   project: Pick<ProjectRecord, "kind"> | undefined,
   participants: number,
 ): boolean {
   return chatType(conversation, project) !== "task" || participants === 1;
 }
 
-/** The project contact remains stable. A handoff gives the chat its own
- * context and steward. A deleted steward must never fall back to the contact. */
+/**
+ * The active recipient of a direct project chat. A switched or newly created direct chat
+ * (`ownContext = true`) reads `stewardId` so a deleted steward never falls back to the contact.
+ */
 export function directRecipient(
   chat: Pick<ConversationRecord, "directAgentId" | "ownContext" | "stewardId">,
 ): string | null {
@@ -71,14 +250,18 @@ export function directRecipient(
 }
 
 /**
- * The default recipient. Direct chats always keep their agent. A historical project topic with no
- * direct recipient has none (a message must name an agent with @). This choice does not grant
- * permissions.
+ * The default recipient. Direct chats keep their bound agent; historical project topics with no
+ * direct recipient require explicit `@` mentions; free and task chats use `stewardId`.
  */
 export function leaderOf(
   conversation: Pick<
     ConversationRecord,
-    "taskId" | "workspaceTaskId" | "stewardId" | "directAgentId" | "ownContext"
+    | "scope"
+    | "taskId"
+    | "workspaceTaskId"
+    | "stewardId"
+    | "directAgentId"
+    | "ownContext"
   >,
   project: Pick<ProjectRecord, "kind"> | undefined,
 ): string | null {
@@ -91,10 +274,7 @@ export function leaderOf(
 }
 
 /**
- * Whether a row that says a context was cleared (`context_cleared`) starts this agent's context
- * in that chat over. In a project's chat the same row is in every agent's timeline, and it
- * clears only the agents it names (`agents`): whoever else took part there keeps what they were
- * shown. A row that names nobody is a chat of one agent's, and clears that one.
+ * Whether a `context_cleared` system row resets this agent's context in that chat.
  */
 export function clearsContext(
   row: { data: Record<string, unknown> },

@@ -532,16 +532,13 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       );
       const native = nativeOf(world, session);
 
-      // The link is taken down by the user: the turn goes on there, and the agent is still held
-      // where its reply is in flight. Nothing is taken for it while the machine is away.
+      // The link is taken down by the user: the turn goes on there, and nothing is taken while
+      // the machine is offline.
       await lab.disconnect(host.id);
       await lab.standing(host.id, "disconnected");
       const statusOf = () =>
         world.timeline(main.id).find((row) => row.id === reply.id)?.status;
       expect(statusOf()).toBe("working");
-      expect(engine.busyAnywhere(project.id, far.id)).toMatchObject({
-        conversationId: main.id,
-      });
       await refused(
         world.send({
           conversationId: side.id,
@@ -551,33 +548,12 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         "machine_offline",
       );
 
-      // Connected again, the turn is still going on there: the agent is still the first chat's,
-      // and the other chat's message is refused, as one to an agent at work elsewhere is.
+      // Connected again, the turn is still going on there; because cross-chat `busyElsewhere`
+      // locks are abolished, another independent chat of the project can run without waiting on
+      // the first chat's turn.
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
       expect(statusOf()).toBe("working");
-      await refused(
-        world.send({
-          conversationId: side.id,
-          mentions: [far.id],
-          text: "From the side.",
-        }),
-        "agent_busy",
-      );
-      expect(world.timeline(side.id)).toEqual([]);
-
-      // The turn ended from the machine's page: its reply ends, and the agent is let go. The
-      // other chat's message is taken then, and the agent is that chat's from then on.
-      await world.call("sshHosts", "stopSession", {
-        hostId: host.id,
-        sessionId: native,
-      });
-      await until(
-        () => statusOf() === "stopped",
-        `the reply to be stopped (it reads ${statusOf()})`,
-        30_000,
-      );
-      expect(engine.busyAnywhere(project.id, far.id)).toBeUndefined();
       const next = await world.send({
         conversationId: side.id,
         mentions: [far.id],
@@ -590,9 +566,18 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         `the other chat's turn to begin (it reads ${world.row(side.id, taken.id)?.status})`,
         60_000,
       );
-      expect(engine.busyAnywhere(project.id, far.id)).toMatchObject({
-        conversationId: side.id,
+      expect(engine.busyAnywhere(project.id, far.id)).toBeUndefined();
+
+      // The first turn can still be ended cleanly from the machine's page.
+      await world.call("sshHosts", "stopSession", {
+        hostId: host.id,
+        sessionId: native,
       });
+      await until(
+        () => statusOf() === "stopped",
+        `the reply to be stopped (it reads ${statusOf()})`,
+        30_000,
+      );
     } finally {
       await close();
     }

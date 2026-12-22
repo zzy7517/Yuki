@@ -2,7 +2,7 @@ import type { HostTool } from "@botiverse/oar/mcp";
 import type { GlobalLeaderView, MemorySettings } from "@yuki/client-contracts";
 import type { Agents } from "../agents";
 import type { Engine } from "../conversations/engine";
-import { directRecipient } from "../conversations/scope";
+import { describeConversation, directRecipient } from "../conversations/scope";
 import type { Wire } from "../pipe/wire-service";
 import {
   HostPluginManager,
@@ -84,21 +84,37 @@ export function productMemory({
     warn,
     resolvers: {
       conversationScope: (row) => {
-        if (
-          row.workspaceTaskId !== null ||
-          row.archived === 1 ||
-          row.deletedAt !== null ||
-          row.projectArchived === 1
-        ) {
-          return undefined;
+        if (row.deletedAt !== null) return undefined;
+        const policy = describeConversation(
+          {
+            id: row.id,
+            scope:
+              row.scope === "task" ||
+              row.scope === "project" ||
+              row.scope === "free"
+                ? row.scope
+                : undefined,
+            taskId: row.taskId,
+            workspaceTaskId: row.workspaceTaskId,
+            main: row.main === 1,
+            archived: row.archived === 1,
+          },
+          {
+            kind: row.projectKind === "agent_home" ? "agent_home" : "project",
+            archived: row.projectArchived === 1,
+          },
+          { globalLeaderId: globalLeader()?.conversationId },
+        );
+        switch (policy.memoryMode) {
+          case "global_leader":
+            return PERSONAL;
+          case "task_worker":
+          case "project_legacy_main":
+          case "project_chat":
+            return projectScope(row.projectId);
+          case "none":
+            return undefined;
         }
-        if (globalLeader()?.conversationId === row.id) {
-          return PERSONAL;
-        }
-        if (row.projectKind === "project") {
-          return projectScope(row.projectId);
-        }
-        return undefined;
       },
       taskScope: (row) => {
         if (
@@ -130,28 +146,27 @@ export function productMemory({
   // This scope is for a human opening the panel. Project chats never expose
   // personal observations, even if the same agent answers both chats.
   const visibleMemoryScope = (id: string): string | undefined => {
-    if (globalLeader()?.conversationId === id) {
-      return PERSONAL;
-    }
     const chat = engine.conversations.get(id);
-    if (
-      !chat ||
-      chat.archived ||
-      chat.taskId !== undefined ||
-      chat.workspaceTaskId !== undefined
-    ) {
-      return;
-    }
+    if (!chat) return undefined;
     const project = projects.get(chat.projectId);
-    if (project?.kind !== "project" || project.archived) {
-      return;
+    const policy = describeConversation(chat, project, {
+      globalLeaderId: globalLeader()?.conversationId,
+    });
+    switch (policy.memoryMode) {
+      case "global_leader":
+        return PERSONAL;
+      case "project_legacy_main":
+        return project ? projectScope(project.id) : undefined;
+      case "project_chat":
+        // Legacy Mastra / EverOS only show project memory on historical main chats;
+        // SQLite log plugin also exposes project memory on ordinary project chats.
+        return project && memory.view().provider === "sqlite"
+          ? projectScope(project.id)
+          : undefined;
+      case "task_worker":
+      case "none":
+        return undefined;
     }
-    // Legacy Mastra / EverOS only show project memory on historical main chats;
-    // SQLite log plugin also exposes project memory on ordinary project chats.
-    if (chat.main || memory.view().provider === "sqlite") {
-      return projectScope(project.id);
-    }
-    return undefined;
   };
 
   const searchScopesFor = (id: string): string[] | undefined => {
@@ -180,54 +195,53 @@ export function productMemory({
     if (resolvedConversationId !== null && !chat) {
       return undefined;
     }
-    if (chat?.workspaceTaskId !== undefined || chat?.archived) {
-      return undefined;
-    }
     const resolvedProjectId = chat?.projectId ?? context.projectId;
     const project = resolvedProjectId
       ? projects.get(resolvedProjectId)
       : undefined;
+    const door = globalLeader();
+    const policy = describeConversation(
+      chat ?? { taskId: context.taskId },
+      project,
+      { globalLeaderId: door?.conversationId },
+    );
 
-    if (context.taskId || chat?.taskId) {
-      if (project?.kind === "project" && !project.archived) {
+    switch (policy.memoryMode) {
+      case "none":
+        return undefined;
+      case "task_worker": {
+        if (!project) return undefined;
         const scope = projectScope(project.id);
         return { scopes: [scope], writeScope: scope, role: "task_worker" };
       }
-      return undefined;
-    }
-
-    const door = globalLeader();
-    if (
-      chat &&
-      door?.conversationId === chat.id &&
-      door.agentId === context.agentId
-    ) {
-      return {
-        scopes: [PERSONAL, ...allActiveProjectScopes()],
-        writeScope: PERSONAL,
-        role: "global_leader",
-      };
-    }
-
-    if (project?.kind === "project" && !project.archived) {
-      const scope = projectScope(project.id);
-      if (chat && chat.main && directRecipient(chat) === context.agentId) {
+      case "global_leader":
+        if (door?.agentId !== context.agentId) return undefined;
         return {
-          scopes: [PERSONAL, scope],
-          writeScope: scope,
-          role: "project_chat",
+          scopes: [PERSONAL, ...allActiveProjectScopes()],
+          writeScope: PERSONAL,
+          role: "global_leader",
         };
+      case "project_legacy_main": {
+        if (!project) return undefined;
+        const scope = projectScope(project.id);
+        if (chat && directRecipient(chat) === context.agentId) {
+          return {
+            scopes: [PERSONAL, scope],
+            writeScope: scope,
+            role: "project_chat",
+          };
+        }
+        return { scopes: [scope], writeScope: scope, role: "project_chat" };
       }
-      if (!chat || directRecipient(chat) === context.agentId || chat.main) {
-        return {
-          scopes: [scope],
-          writeScope: scope,
-          role: "project_chat",
-        };
+      case "project_chat": {
+        if (!project) return undefined;
+        if (!chat || directRecipient(chat) === context.agentId) {
+          const scope = projectScope(project.id);
+          return { scopes: [scope], writeScope: scope, role: "project_chat" };
+        }
+        return undefined;
       }
     }
-
-    return undefined;
   };
 
   const memory: LeaderMemory = new LeaderMemory({
@@ -281,15 +295,17 @@ export function productMemory({
       )
         return;
       const chat = engine.conversations.get(row.conversationId);
-      if (!chat || chat.taskId || chat.workspaceTaskId || chat.archived) return;
-      const entry = { id, text: row.text, at: row.createdAt };
-      if (globalLeader()?.conversationId === chat.id)
-        return { ...entry, scope: PERSONAL };
+      if (!chat) return;
       const project = projects.get(chat.projectId);
+      const policy = describeConversation(chat, project, {
+        globalLeaderId: globalLeader()?.conversationId,
+      });
+      const entry = { id, text: row.text, at: row.createdAt };
+      if (policy.memoryMode === "global_leader")
+        return { ...entry, scope: PERSONAL };
       if (
-        project?.kind === "project" &&
-        !project.archived &&
-        chat.main &&
+        policy.memoryMode === "project_legacy_main" &&
+        project !== undefined &&
         directRecipient(chat) !== null
       )
         return { ...entry, scope: projectScope(project.id) };
@@ -321,9 +337,14 @@ export function productMemory({
   ): Promise<string> {
     if (!memory.view().enabled) return "";
     const chat = engine.conversations.get(conversationId);
-    if (!chat || chat.workspaceTaskId || chat.archived) return "";
+    if (!chat) return "";
     const project = projects.get(chat.projectId);
-    if (!project || project.archived) return "";
+    if (!project) return "";
+    const door = globalLeader();
+    const policy = describeConversation(chat, project, {
+      globalLeaderId: door?.conversationId,
+    });
+    if (policy.memoryMode === "none") return "";
     const row = messageId ? engine.timeline.get(messageId) : undefined;
     if (
       messageId &&
@@ -335,23 +356,31 @@ export function productMemory({
       return "";
     // Workers never receive personal memory. Do not send a task brief or
     // private worker conversation to the cloud as a search string.
-    if (
-      project.kind === "project" &&
-      (chat.taskId || directRecipient(chat) === agentId)
-    ) {
-      const scope = projectScope(project.id);
-      if (!chat.taskId && chat.main && directRecipient(chat) === agentId) {
+    switch (policy.memoryMode) {
+      case "global_leader":
+        return door?.agentId === agentId
+          ? memory.note([PERSONAL], row?.text ?? "preferences")
+          : "";
+      case "task_worker":
         return memory.note(
-          [PERSONAL, scope],
-          row?.text ?? "project preferences",
+          [projectScope(project.id)],
+          "Project decisions and working conventions",
         );
-      }
-      return memory.note([scope], "Project decisions and working conventions");
+      case "project_legacy_main":
+        return directRecipient(chat) === agentId
+          ? memory.note(
+              [PERSONAL, projectScope(project.id)],
+              row?.text ?? "project preferences",
+            )
+          : "";
+      case "project_chat":
+        return directRecipient(chat) === agentId
+          ? memory.note(
+              [projectScope(project.id)],
+              "Project decisions and working conventions",
+            )
+          : "";
     }
-    const door = globalLeader();
-    return door?.conversationId === chat.id && door.agentId === agentId
-      ? memory.note([PERSONAL], row?.text ?? "preferences")
-      : "";
   }
 
   function sessionMemoryTools(context: {

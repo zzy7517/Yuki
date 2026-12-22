@@ -180,6 +180,7 @@ export interface ReadOnlyQueryResult {
 export interface HostSyncResolvers {
   conversationScope(row: {
     id: string;
+    scope?: string | null;
     projectId: string;
     taskId: string | null;
     workspaceTaskId: string | null;

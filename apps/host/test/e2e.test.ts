@@ -781,8 +781,6 @@ describe("a conversation", () => {
         author: "system",
         data: {
           event: "context_cleared",
-          scope: "project",
-          agents: [agent.id],
         },
       });
       expect(world.members(conversation.id)[0]?.lastSeq).toBe(divider.seq);
@@ -972,9 +970,8 @@ describe("a conversation", () => {
         agentId: agent.id,
         runtime: "claude",
       });
-      // The member holds no session now. Its mark stays where the agent got to in this chat — in
-      // a project's chat that is how far its context got there, kept for whichever instance of it
-      // works here next — and the instance that comes was shown nothing, so all of it is told.
+      // Each project chat holds its own independent session; retiring the agent resets `last_seq`
+      // to 0 so the next CLI session receives the conversation history cleanly.
       expect(
         world.host.store.get<{ session_id: string | null; last_seq: number }>(
           "SELECT session_id, last_seq FROM participant WHERE conversation_id = ? AND agent_id = ?",
@@ -983,7 +980,7 @@ describe("a conversation", () => {
         ),
       ).toEqual({
         session_id: null,
-        last_seq: world.row(conversation.id, two.replies[0]!.id)!.seq,
+        last_seq: 0,
       });
       await expect(
         world.call("sessions", "resync", { session: before }),

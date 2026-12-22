@@ -1058,7 +1058,7 @@ export class SshHosts {
                  COALESCE(s.conversation_id, (
                    SELECT p.conversation_id FROM participant p
                      JOIN conversation own ON own.id = p.conversation_id
-                    WHERE p.session_id = s.id AND own.task_id IS NULL
+                    WHERE p.session_id = s.id AND own.scope != 'task' AND own.deleted_at IS NULL
                     ORDER BY own.main DESC, own.archived, own.created_at LIMIT 1
                  )) AS conversation_id
                  FROM session s LEFT JOIN conversation c ON c.id = s.conversation_id

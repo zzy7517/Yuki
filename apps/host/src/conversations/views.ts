@@ -9,6 +9,7 @@ import {
   type ConversationArgs,
   type ConversationInfo,
   type ConversationSummary,
+  type ConversationWorkspaceTask,
   type HistoryResult,
   type MemberStatus,
   type MemberView,
@@ -16,7 +17,7 @@ import {
   type TimelineSection,
 } from "@yuki/client-contracts";
 import type { Projects } from "../projects";
-import { chatType, leaderOf } from "./scope";
+import { describeConversation, leaderOf } from "./scope";
 import type { Conversations, ConversationRecord, Timeline } from "./store";
 
 const PAGE_SIZE = 40;
@@ -67,6 +68,12 @@ function foldTaskProcess(row: MessageView) {
     });
 }
 
+export interface WorkspaceTaskMeta {
+  number: number;
+  title: string;
+  archived: boolean;
+}
+
 interface ViewDeps {
   conversations: Conversations;
   timeline: Timeline;
@@ -74,16 +81,12 @@ interface ViewDeps {
   projects: Pick<Projects, "get">;
   /** What can be done in a chat, as the engine decides it. */
   abilities: (conversation: ConversationRecord) => ChatAbilities;
-  /**
-   * Where an agent is held in a project outside one chat, as the engine decides it (`Engine
-   * .busyElsewhere`): a reply in flight in another chat, or a turn answering a request of another
-   * agent. Absent, only the reply rows are read.
-   */
-  held?: (
-    projectId: string,
-    agentId: string,
-    exceptConversationId: string,
-  ) => { conversationId: string | null; name: string } | undefined;
+  /** Task metadata for task-workspace free chats (`workspaceTask` summary projection). */
+  workspaceTask?: (taskId: string) => WorkspaceTaskMeta | undefined;
+  /** Batch task metadata lookup for `summaries()` to avoid per-row queries. */
+  workspaceTasks?: (
+    taskIds: readonly string[],
+  ) => ReadonlyMap<string, WorkspaceTaskMeta>;
   /**
    * Pending member status derived from an external scheduler (e.g. a queued or
    * starting task run that has not opened a reply row yet).
@@ -99,7 +102,8 @@ export class Views {
   readonly #timeline: Timeline;
   readonly #projects: Pick<Projects, "get">;
   readonly #abilities: ViewDeps["abilities"];
-  readonly #held: ViewDeps["held"];
+  readonly #workspaceTask: ViewDeps["workspaceTask"];
+  readonly #workspaceTasks: ViewDeps["workspaceTasks"];
   readonly #pendingMemberStatus: ViewDeps["pendingMemberStatus"];
 
   constructor(deps: ViewDeps) {
@@ -107,19 +111,40 @@ export class Views {
     this.#timeline = deps.timeline;
     this.#projects = deps.projects;
     this.#abilities = deps.abilities;
-    this.#held = deps.held;
+    this.#workspaceTask = deps.workspaceTask;
+    this.#workspaceTasks = deps.workspaceTasks;
     this.#pendingMemberStatus = deps.pendingMemberStatus;
   }
 
+  #workspaceTaskOf(
+    conversation: ConversationRecord,
+    batch?: ReadonlyMap<string, WorkspaceTaskMeta>,
+  ): ConversationWorkspaceTask | undefined {
+    const project = this.#projects.get(conversation.projectId);
+    const policy = describeConversation(conversation, project);
+    if (policy.workspace.kind !== "task_workspace") return undefined;
+    const { taskId, directoryId } = policy.workspace;
+    const meta = batch?.get(taskId) ?? this.#workspaceTask?.(taskId);
+    return {
+      taskId,
+      directoryId: directoryId ?? conversation.directoryIds[0] ?? "",
+      number: meta?.number ?? 0,
+      title: meta?.title ?? "",
+      archived: meta?.archived ?? false,
+    };
+  }
+
   /**
-   * What a chat is and who answers in it, read from the chat and its project (`scope.ts`): never
+   * What a chat is and who answers in it, read from `describeConversation()` (`scope.ts`): never
    * from how many agents took part in it.
    */
   #placement(
     conversation: ConversationRecord,
+    batch?: ReadonlyMap<string, WorkspaceTaskMeta>,
   ): Pick<
     ConversationSummary,
     | "type"
+    | "workspaceTask"
     | "directAgentId"
     | "projectEntryAgentId"
     | "isMain"
@@ -129,23 +154,14 @@ export class Views {
     | "busy"
   > {
     const project = this.#projects.get(conversation.projectId);
-    const type = chatType(conversation, project);
-    const inProject = type === "project";
+    const policy = describeConversation(conversation, project);
+    const inProject = policy.scope === "project";
     const leaderId = leaderOf(conversation, project);
-    // The recipient may be busy in a historical topic or answering another agent's request.
-    // Prefer the engine's occupancy record and fall back to reply rows.
-    const elsewhere =
-      inProject && leaderId !== null
-        ? (this.#held?.(conversation.projectId, leaderId, conversation.id) ??
-          this.#timeline.busyElsewhere(
-            conversation.projectId,
-            leaderId,
-            conversation.id,
-          ))
-        : undefined;
+    const workspaceTask = this.#workspaceTaskOf(conversation, batch);
     return {
       // An execution chat is the task's, opened through the task: no kind for the chat list.
-      ...(type === "task" ? {} : { type }),
+      ...(policy.scope === "task" ? {} : { type: policy.scope }),
+      ...(workspaceTask === undefined ? {} : { workspaceTask }),
       isMain: inProject && conversation.main,
       ...(conversation.directAgentId && leaderId
         ? { directAgentId: leaderId }
@@ -153,22 +169,15 @@ export class Views {
       ...(conversation.directAgentId && conversation.directAgentId !== leaderId
         ? { projectEntryAgentId: conversation.directAgentId }
         : {}),
-      ownContext: inProject && conversation.ownContext,
+      ownContext:
+        inProject && (conversation.ownContext || !policy.ownsProjectContext),
       leaderId,
       // For a client older than `leaderId`: the same agent, so it shows who will answer.
       ...(conversation.modelOverride
         ? { modelOverride: conversation.modelOverride }
         : {}),
       stewardId: inProject ? leaderId : conversation.stewardId,
-      busy:
-        elsewhere === undefined || elsewhere.conversationId === null
-          ? null
-          : {
-              conversationId: elsewhere.conversationId,
-              name:
-                this.#conversations.get(elsewhere.conversationId)?.name ??
-                "another chat",
-            },
+      busy: null,
     };
   }
 
@@ -196,12 +205,25 @@ export class Views {
 
   /** What the list shows about every conversation. */
   summaries(archived = false): ConversationSummary[] {
-    return this.#conversations
-      .list(archived)
-      .map((conversation) => this.summary(conversation));
+    const rows = this.#conversations.list(archived);
+    const taskIds = [
+      ...new Set(
+        rows
+          .map((row) => row.workspaceTaskId)
+          .filter((id): id is string => id !== undefined),
+      ),
+    ];
+    const batch =
+      taskIds.length > 0 && this.#workspaceTasks !== undefined
+        ? this.#workspaceTasks(taskIds)
+        : undefined;
+    return rows.map((conversation) => this.summary(conversation, batch));
   }
 
-  summary(conversation: ConversationRecord): ConversationSummary {
+  summary(
+    conversation: ConversationRecord,
+    batch?: ReadonlyMap<string, WorkspaceTaskMeta>,
+  ): ConversationSummary {
     const digest = this.#timeline.digest(conversation.id, conversation.readSeq);
     return {
       id: conversation.id,
@@ -217,7 +239,7 @@ export class Views {
       ...(conversation.archivedAt === undefined
         ? {}
         : { archivedAt: conversation.archivedAt }),
-      ...this.#placement(conversation),
+      ...this.#placement(conversation, batch),
       participants: this.membersOf(conversation.id),
       lastSeq: conversation.lastSeq,
       readSeq: conversation.readSeq,
@@ -239,9 +261,7 @@ export class Views {
       directoryIds: conversation.directoryIds,
       kind: conversation.kind,
       name: conversation.name,
-      ...(conversation.workspaceTaskId
-        ? { nameSource: conversation.nameSource }
-        : {}),
+      nameSource: conversation.nameSource,
       goal: conversation.goal,
       decided: conversation.decided,
       archived: conversation.archived,

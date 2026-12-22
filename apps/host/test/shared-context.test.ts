@@ -1,13 +1,11 @@
 /*
- * What an agent knows in one chat of a project it knows in the others (ADR-0004,
- * `docs/project-leader.md`). The chats share the agent's working context, and nothing else.
+ * Each project chat holds its own independent working context (ADR-0004 superseded by #247).
  *
- * - Two chats that start in the same directory use one session, and each is told only its own
- *   new rows.
+ * - Two chats that start in the same directory use distinct sessions, and neither leaks context
+ *   into the other.
  * - Each chat keeps its own timeline, name and unread count.
- * - A chat that starts in another directory gets another instance of the context, is told what
- *   the context got to in the others, and going back resumes the first (A → B → A).
- * - Another project working in the same directory shares nothing: context, occupancy or work.
+ * - A chat that starts in another directory gets its own session with no cross-chat carry-over.
+ * - Another project working in the same directory shares nothing: sessions, tasks or work.
  * - What a turn's tools make belongs to the turn's chat: its project, its origin, its directory.
  * - The turn's usage is its chat's, and an agent's free chat and a task's run are contexts apart.
  *
@@ -103,7 +101,7 @@ describe("an agent's context across the chats of a project", () => {
     told.length = 0;
   });
 
-  it("is one session for two chats that start in the same directory, and each chat is told only its own new rows", async () => {
+  it("gives each chat its own independent session even when two chats start in the same directory", async () => {
     world = await World.start({ runtimes: registryOf(runtime) });
     const ada = await world.agent("Ada");
     const project = await configured(world, ada.id, world.dataDir);
@@ -115,8 +113,7 @@ describe("an agent's context across the chats of a project", () => {
     await world.settled(main, first.replies[0]!.id, "done");
     expect(told[0]?.resume).toBeUndefined();
 
-    // A convention learned in the main chat is known in the topic: the same session, told only
-    // what was said in the topic since it last looked there.
+    // Another chat in the same directory runs in its own independent session with no carry-over.
     const other = await topic(
       world,
       project.id,
@@ -131,29 +128,25 @@ describe("an agent's context across the chats of a project", () => {
     await world.settled(other.id, there.replies[0]!.id, "done");
     expect(told[1]).toMatchObject({ resume: undefined });
     expect(told[1]?.input).toContain("keep that in mind");
-    // Not told again: the session was there when it was said.
     expect(told[1]?.input).not.toContain("errors are typed");
     expect(told[1]?.input).not.toContain("carried over");
-    expect(told[1]?.input).not.toContain(
-      "This answer runs in a session that holds none",
-    );
 
-    // One session, pointed at by both chats.
-    const session = sessionOf(world, main, ada.id);
-    expect(session).toBeDefined();
-    expect(sessionOf(world, other.id, ada.id)).toBe(session);
-    expect(
-      world.host.product.sessions.instancesOf(project.id, ada.id),
-    ).toHaveLength(1);
+    // Distinct sessions, one per chat.
+    const mainSession = sessionOf(world, main, ada.id);
+    const otherSession = sessionOf(world, other.id, ada.id);
+    expect(mainSession).toBeDefined();
+    expect(otherSession).toBeDefined();
+    expect(otherSession).not.toBe(mainSession);
 
-    // The main chat's turn after that is told what was said in the topic.
+    // The main chat resumes its own session without hearing anything from the other chat.
     const back = await world.send({
       conversationId: main,
       text: "so, typed errors?",
     });
     await world.settled(main, back.replies[0]!.id, "done");
     expect(told[2]?.input).toContain("so, typed errors?");
-    expect(told[2]?.input).not.toContain("errors are typed");
+    expect(told[2]?.input).not.toContain("keep that in mind");
+    expect(told[2]?.input).not.toContain("carried over");
   });
 
   it("keeps each chat's timeline, name and unread count its own", async () => {
@@ -345,7 +338,7 @@ describe("a context across directories", () => {
     return { project, other, a, b, aId, bIdOfP };
   }
 
-  it("starts another instance of the context in a chat that starts elsewhere, tells it what the context got to, and resumes the first going back", async () => {
+  it("keeps chats in different directories in independent sessions without carrying words across chats", async () => {
     world = await World.start({ runtimes: registryOf(runtime) });
     const ada = await world.agent("Ada");
     const { project, a, b, aId, bIdOfP } = await two(world, ada.id);
@@ -361,8 +354,7 @@ describe("a context across directories", () => {
     await world.settled(wide.id, one.replies[0]!.id, "done");
     expect(told[0]).toMatchObject({ cwd: a, more: [b], resume: undefined });
 
-    // In 乙 the agent works from B, in B alone, in another instance of its context: a new
-    // session on the runtime, told what it had got to in 甲 as background.
+    // In 乙 the agent works from B alone in its own session, hearing nothing from 甲.
     const two_ = await world.send({
       conversationId: narrow.id,
       text: "BRAVO then",
@@ -370,24 +362,15 @@ describe("a context across directories", () => {
     });
     await world.settled(narrow.id, two_.replies[0]!.id, "done");
     expect(told[1]).toMatchObject({ cwd: b, more: [], resume: undefined });
-    expect(told[1]?.input).toContain("carried over");
-    expect(told[1]?.input).toContain("ALPHA is the convention");
-    const sessions = world.host.product.sessions;
-    const inA = sessions
-      .instancesOf(project.id, ada.id)
-      .find((one) => one.cwd === a);
-    const inB = sessions
-      .instancesOf(project.id, ada.id)
-      .find((one) => one.cwd === b);
-    expect(inA).toBeDefined();
-    expect(inB).toBeDefined();
-    expect(inA!.id).not.toBe(inB!.id);
-    // Every chat of the agent in the project points at the instance taken.
-    expect(sessionOf(world, wide.id, ada.id)).toBe(inB!.id);
-    expect(sessionOf(world, narrow.id, ada.id)).toBe(inB!.id);
+    expect(told[1]?.input).not.toContain("carried over");
+    expect(told[1]?.input).not.toContain("ALPHA is the convention");
+    const wideSession = sessionOf(world, wide.id, ada.id);
+    const narrowSession = sessionOf(world, narrow.id, ada.id);
+    expect(wideSession).toBeDefined();
+    expect(narrowSession).toBeDefined();
+    expect(wideSession).not.toBe(narrowSession);
 
-    // Back in 甲: the instance that starts in A again, the runtime's session it had, told what
-    // went on in 乙 meanwhile.
+    // Back in 甲: it continues its own session in A without carrying over 乙's words.
     const three = await world.send({
       conversationId: wide.id,
       text: "CHARLIE to finish",
@@ -395,15 +378,12 @@ describe("a context across directories", () => {
     });
     await world.settled(wide.id, three.replies[0]!.id, "done");
     expect(told[2]).toMatchObject({ cwd: a, more: [b] });
-    expect(told[2]?.resume).toBeDefined();
     expect(told[2]?.input).toContain("CHARLIE to finish");
-    expect(told[2]?.input).toContain("carried over");
-    expect(told[2]?.input).toContain("BRAVO then");
-    // Nothing from before is told again as if new: each was said once, in the chat it was said in.
+    expect(told[2]?.input).not.toContain("carried over");
+    expect(told[2]?.input).not.toContain("BRAVO then");
     expect(told[2]?.input).not.toContain("ALPHA is the convention");
-    expect(sessionOf(world, wide.id, ada.id)).toBe(inA!.id);
-    expect(sessionOf(world, narrow.id, ada.id)).toBe(inA!.id);
-    expect(sessions.instancesOf(project.id, ada.id)).toHaveLength(2);
+    expect(sessionOf(world, wide.id, ada.id)).toBe(wideSession);
+    expect(sessionOf(world, narrow.id, ada.id)).toBe(narrowSession);
     // Each chat's timeline is its own.
     expect(
       world
@@ -519,12 +499,11 @@ describe("a context across directories", () => {
     expect(told.at(-1)?.cwd).toBe(b);
     expect(told.at(-1)?.input).not.toContain("ALPHA");
     expect(told.at(-1)?.input).not.toContain("carried over");
-    const sessions = world.host.product.sessions;
-    expect(sessions.instancesOf(other.id, ada.id)).toHaveLength(1);
-    const qInstance = sessions.instancesOf(other.id, ada.id)[0]!;
-    expect(
-      sessions.instancesOf(project.id, ada.id).map((one) => one.id),
-    ).not.toContain(qInstance.id);
+    const wideSession = sessionOf(world, wide.id, ada.id);
+    const qSession = sessionOf(world, qChat, ada.id);
+    expect(wideSession).toBeDefined();
+    expect(qSession).toBeDefined();
+    expect(qSession).not.toBe(wideSession);
 
     // Back in P: nothing of Q was heard there.
     const back = await world.send({

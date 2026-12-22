@@ -33,7 +33,7 @@ import {
   namingPrompt,
   tidyTitle,
 } from "./naming";
-import { chatType } from "./scope";
+import { describeConversation } from "./scope";
 import type { ConversationRecord, Conversations, Timeline } from "./store";
 
 /** The setting's key: `ChatNamingSettings`; the default follows the native session. */
@@ -177,13 +177,13 @@ export class ChatTitles {
   }
 
   #canName(chat: ConversationRecord): boolean {
-    if (chat.kind !== "group" || chat.taskId !== undefined) return false;
-    // A chat of a project is answered by whoever is addressed in it, one turn at a time, however
-    // many agents were named there over time (`scope.ts`); any other chat follows its runtime's
-    // title only while one agent is in it.
+    const policy = describeConversation(
+      chat,
+      this.#projects.get(chat.projectId),
+    );
+    if (chat.kind !== "group" || policy.scope === "task") return false;
     return (
-      chatType(chat, this.#projects.get(chat.projectId)) === "project" ||
-      this.#conversations.directChat(chat.id)
+      policy.scope === "project" || this.#conversations.directChat(chat.id)
     );
   }
 

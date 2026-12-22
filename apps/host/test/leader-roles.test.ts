@@ -428,20 +428,20 @@ describe("one agent as global Leader and task executor", () => {
     expect(inSecond).not.toContain(CONVENTION);
     expect(inSecond).not.toContain("[project tasks —");
 
-    // Three sessions: the door's own, the one instance of the agent's context in the project, and
+    // Each conversation holds its own independent session: the door's, main's, second's, and
     // — below — the task's.
     const engine = world.host.product.engine;
     const sessionOf = (conversationId: string) =>
       engine.conversations.participant(conversationId, ada)?.sessionId;
     const doorSession = sessionOf(doorId);
-    const context = world.host.product.sessions
-      .instancesOf(project.id, ada)
-      .map((one) => one.id);
+    const mainSession = sessionOf(main.id);
+    const secondSession = sessionOf(second.id);
     expect(doorSession).toBeDefined();
-    expect(context).toHaveLength(1);
-    expect(context).not.toContain(doorSession);
-    expect(sessionOf(main.id)).toBe(context[0]);
-    expect(sessionOf(second.id)).toBe(context[0]);
+    expect(mainSession).toBeDefined();
+    expect(secondSession).toBeDefined();
+    expect(mainSession).not.toBe(doorSession);
+    expect(secondSession).not.toBe(doorSession);
+    expect(secondSession).not.toBe(mainSession);
 
     // A task it executes: a session of its own that is no chat's, a worktree of its own, and
     // told none of the three chats' words nor the door's line.
@@ -482,7 +482,9 @@ describe("one agent as global Leader and task executor", () => {
         session!.conversation_id!,
       ),
     ).toBe(task.id);
-    expect([doorSession, ...context]).not.toContain(run.sessionId);
+    expect([doorSession, mainSession, secondSession]).not.toContain(
+      run.sessionId,
+    );
     expect(detail.workspace.mode).toBe("worktree");
     expect(readFileSync(join(session!.cwd, "evidence.txt"), "utf8")).toBe(
       "Worker change",

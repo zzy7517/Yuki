@@ -659,7 +659,6 @@ describe("a Leader's view of the project's tasks", () => {
       .split("\n")
       .find((line) => line.includes(`(${staged.ada})`));
     expect(adaLine).not.toContain("default runtime");
-    expect(adaLine).toMatch(/working in the chat \"Q's topic\" of \".*\" now/);
     expect(agents).toContain(
       "global Leader, in the free chat that is its door",
     );
