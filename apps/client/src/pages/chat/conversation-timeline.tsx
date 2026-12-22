@@ -170,13 +170,46 @@ export function ConversationTimeline(props: {
   // scroll up out of view (§12: a click does not move the page). Follow is held off from the
   // touch or the key until that growth is laid out; a reply that grows on its own is neither, and
   // is followed.
+  // Whether the reader wants to stay at the end of the timeline: starts true (initialScrollAtEnd)
+  // unless restoring an earlier position, set true when sending a message or returning to the
+  // latest, and cleared when the reader scrolls up or jumps to an earlier row. Keeping this intent
+  // alongside List's `autoscrollToBottomThreshold` lets a send/jump animation retarget across
+  // newly arriving reply rows and lets streaming updates resume following after a click-hold
+  // without breaking DESIGN §12 ("a click does not move the page").
+  let wantEnd = !untracked(() => props.restore);
+  let chasingEnd = false;
+  let recoverEnd = false;
+  let lastContentHeight = 0;
+  let followOffset: number | undefined;
   const following = signal(true);
   let followTimer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(followTimer));
   const holdFollow = () => {
     following.set(false);
+    if (wantEnd) recoverEnd = true;
     clearTimeout(followTimer);
     followTimer = setTimeout(() => following.set(true), followHold);
+  };
+  const stopFollowingEnd = () => {
+    wantEnd = false;
+    chasingEnd = false;
+    recoverEnd = false;
+  };
+  const canFollowEnd = () =>
+    wantEnd &&
+    untracked(following) &&
+    !props.detached &&
+    !locating &&
+    !props.restore &&
+    rowFocus()?.conversationId !== chatId();
+  const jumpToEnd = (animated: boolean) => {
+    clearTimeout(followTimer);
+    following.set(true);
+    wantEnd = true;
+    const smooth = animated && untracked(fromEnd) > followThreshold;
+    chasingEnd = smooth;
+    recoverEnd = false;
+    transcriptList?.scrollToEnd({ animated: smooth });
   };
   // Captain's proposal outcome is context for Captain's next turn; the proposal card
   // already shows how it ended, so the timeline skips it (matching apps/web/src/lib/timeline.ts).
@@ -228,20 +261,39 @@ export function ConversationTimeline(props: {
   );
   props.revealer?.((replyId) => {
     const index = questionRowIndex(rows(), replyId);
-    if (index !== undefined)
+    if (index !== undefined) {
+      stopFollowingEnd();
       transcriptList?.scrollToIndex({
         index,
         viewPosition: 0.5,
         animated: true,
       });
+    }
   });
   let shownSending: string | undefined;
+  let sendingTimer: ReturnType<typeof setTimeout> | undefined;
+  let latestTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => {
+    clearTimeout(sendingTimer);
+    clearTimeout(latestTimer);
+  });
   effect(() => {
     const id = props.sendingId;
     if (!id || id === shownSending) return;
     shownSending = id;
+    clearTimeout(followTimer);
+    following.set(true);
+    wantEnd = true;
+    const smooth =
+      animateFollow(reduceMotion()) && untracked(fromEnd) > followThreshold;
+    chasingEnd = smooth;
+    recoverEnd = !smooth && untracked(fromEnd) > followThreshold;
     // After the row is laid out.
-    setTimeout(() => transcriptList?.scrollToEnd({ animated: true }), 0);
+    clearTimeout(sendingTimer);
+    sendingTimer = setTimeout(() => {
+      if (disposed || !wantEnd) return;
+      transcriptList?.scrollToEnd({ animated: smooth });
+    }, 0);
   });
   let timelineFocus: ViewRef | undefined;
   let pendingFocus: string | undefined;
@@ -278,12 +330,14 @@ export function ConversationTimeline(props: {
     if (top) {
       const { id, offset } = top;
       const index = rows().findIndex((row) => row.id === id);
-      if (index >= 0)
+      if (index >= 0) {
+        stopFollowingEnd();
         transcriptList?.scrollToIndex({
           index,
           viewOffset: -offset,
           animated: false,
         });
+      }
     }
     focusTimer = setTimeout(() => {
       if (!current) {
@@ -301,6 +355,7 @@ export function ConversationTimeline(props: {
         return;
       }
       pendingFocus = current.id;
+      stopFollowingEnd();
       transcriptList?.scrollToIndex({
         index,
         viewPosition: 0.5,
@@ -330,6 +385,17 @@ export function ConversationTimeline(props: {
     clearTimeout(measureTimer);
     measurement++;
   });
+  let observedTarget = untracked(() => props.target);
+  effect(() => {
+    const next = props.target;
+    if (next === observedTarget) return;
+    observedTarget = next;
+    wantEnd = !untracked(() => props.restore);
+    chasingEnd = false;
+    recoverEnd = false;
+    lastContentHeight = 0;
+    followOffset = undefined;
+  });
   // A saved position may be outside the live window. Fetch just the page around the row.
   // An explicit inbox jump wins over the place where the conversation was left.
   effect(() => {
@@ -351,6 +417,7 @@ export function ConversationTimeline(props: {
         const resolved = resolveRowId(id);
         const index = rows().findIndex((row) => row.id === resolved);
         if (index >= 0) {
+          stopFollowingEnd();
           props.onAtEnd?.(false);
           transcriptList?.scrollToIndex({
             index,
@@ -398,6 +465,7 @@ export function ConversationTimeline(props: {
   let captureAnchor: (() => void) | undefined;
   async function pageOlder() {
     if (props.paging || captureAnchor) return;
+    stopFollowingEnd();
     let anchor: Promise<ReadingPosition | undefined> | undefined;
     const capture = () => {
       const before = rows();
@@ -506,6 +574,7 @@ export function ConversationTimeline(props: {
         onFocusIn={() => holdsFocus.set(true)}
         onFocusOut={() => holdsFocus.set(false)}
         onTouchStartCapture={holdFollow}
+        onTouchEndCapture={holdFollow}
         onKeyDown={holdFollow}
         style={{ ...grow, position: "relative" }}
       >
@@ -537,10 +606,43 @@ export function ConversationTimeline(props: {
               distance <= readThreshold && !props.detached && !locating,
             );
             viewport.set(event.size.height);
+            const previousOffset = followOffset;
+            followOffset = event.offset.y;
+            if (distance <= followThreshold && !props.detached && !locating) {
+              wantEnd = true;
+              chasingEnd = false;
+              recoverEnd = false;
+            } else if (
+              previousOffset !== undefined
+                ? event.offset.y < previousOffset - 0.5
+                : !chasingEnd && untracked(following)
+            ) {
+              stopFollowingEnd();
+            } else if (wantEnd) {
+              recoverEnd = true;
+            }
             captureAnchor?.();
             rememberPosition(distance <= followThreshold);
             pageNearEdge(event.offset.y, distance);
             if (onWindows) glide.onScroll(event);
+          }}
+          onContentSizeChange={({ size }) => {
+            const grew = size.height > lastContentHeight;
+            lastContentHeight = size.height;
+            if (!grew || !canFollowEnd()) return;
+            if (!chasingEnd && !recoverEnd) return;
+            if (!chasingEnd) recoverEnd = false;
+            transcriptList?.scrollToEnd({
+              animated: chasingEnd ? animateFollow(reduceMotion()) : false,
+            });
+          }}
+          onScrollEnd={() => {
+            if (!chasingEnd) return;
+            chasingEnd = false;
+            if (canFollowEnd() && untracked(fromEnd) > followThreshold) {
+              recoverEnd = false;
+              transcriptList?.scrollToEnd({ animated: false });
+            }
           }}
           onViewableItemsChange={({ viewableItems }) => {
             firstVisibleId.set(viewableItems[0]?.item.id);
@@ -702,17 +804,20 @@ export function ConversationTimeline(props: {
               tooltip={uiText("backToLatest")}
               onPress={() => {
                 if (props.detached) {
+                  clearTimeout(followTimer);
+                  following.set(true);
+                  wantEnd = true;
+                  chasingEnd = false;
+                  recoverEnd = false;
                   props.onLatest?.();
                   props.onAtEnd?.(true);
                   rememberPosition(true);
-                  setTimeout(
-                    () => transcriptList?.scrollToEnd({ animated: false }),
-                    0,
-                  );
-                } else
-                  transcriptList?.scrollToEnd({
-                    animated: animateFollow(reduceMotion()),
-                  });
+                  clearTimeout(latestTimer);
+                  latestTimer = setTimeout(() => {
+                    if (!disposed && wantEnd)
+                      transcriptList?.scrollToEnd({ animated: false });
+                  }, 0);
+                } else jumpToEnd(animateFollow(reduceMotion()));
               }}
             />
           </View>
@@ -762,6 +867,7 @@ export function ConversationTimeline(props: {
                           icon={author() === "user" ? "chat" : "info"}
                           tone="ghost"
                           onPress={() => {
+                            stopFollowingEnd();
                             transcriptList?.scrollToIndex({
                               index: entry().index,
                               viewPosition: 0,

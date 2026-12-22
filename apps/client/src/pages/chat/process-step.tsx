@@ -76,6 +76,8 @@ export function ProcessWindow(props: {
 }) {
   let scroll: ScrollRef | undefined;
   let pinned = true;
+  let lastOffset = 0;
+  let lastContentHeight = 0;
   return (
     <SmoothScroll
       ref={(node) => {
@@ -84,8 +86,16 @@ export function ProcessWindow(props: {
       style={{ height: props.height, flexShrink: 0 }}
       scrollEventThrottle={16}
       onScroll={(event) => {
-        pinned =
-          event.contentSize.height - event.offset.y - event.size.height < 16;
+        const distance =
+          event.contentSize.height - event.offset.y - event.size.height;
+        if (distance < 16) pinned = true;
+        else if (
+          event.offset.y < lastOffset ||
+          event.contentSize.height <= lastContentHeight
+        )
+          pinned = false;
+        lastOffset = event.offset.y;
+        lastContentHeight = event.contentSize.height;
       }}
     >
       <View
