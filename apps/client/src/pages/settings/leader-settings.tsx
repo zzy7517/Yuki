@@ -49,6 +49,8 @@ export function LeaderSettings(props: { phone: boolean }) {
         <View style={{ alignItems: "flex-start" }}>
           <RuntimeButton
             purpose="leader"
+            markRuntime
+            markRuntimeId="codex"
             phone={props.phone}
             current={leader()?.agentId}
             disabled={

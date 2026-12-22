@@ -13,6 +13,7 @@ import {
 } from "../components";
 import { AgentFace } from "../components/agent-face";
 import { touchScreen } from "../components/menu";
+import { RuntimeMark } from "../components/runtime-mark";
 import { hoverFade } from "../components/motion";
 import {
   avatar,
@@ -57,6 +58,9 @@ export function GroupRow(props: {
   branch?: boolean;
   /** What the chat is besides its name (the global Leader's door), said quietly after it. */
   note?: string;
+  /** Codex runtime configuration on the pinned Leader row: the mark replaces the runtime word. */
+  leaderMark?: string;
+  leaderText?: string;
   onPress: () => void;
   /**
    * An archived group's row: it opens nothing, its name is quiet, and "Restore group" stands at
@@ -252,9 +256,18 @@ export function GroupRow(props: {
                   {preview()}
                 </Label>
               </If>
-              <If when={props.note}>
+              <If when={props.leaderMark}>
+                {(runtime) => (
+                  <RuntimeMark
+                    runtime={runtime()}
+                    size={avatar.sm}
+                    testID="global-leader-runtime-mark"
+                  />
+                )}
+              </If>
+              <If when={props.leaderMark ? props.leaderText : props.note}>
                 <Label variant="caption" tone="muted" lines={1}>
-                  {props.note}
+                  {props.leaderMark ? props.leaderText : props.note}
                 </Label>
               </If>
             </View>
@@ -380,6 +393,8 @@ export function GroupRow(props: {
             collapsed={props.collapsed}
             group={props.group}
             agent={props.note}
+            agentMark={props.leaderMark}
+            agentText={props.leaderText}
             selected={props.selected}
             running={props.running}
             onPress={props.onPress}

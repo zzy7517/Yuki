@@ -4,8 +4,9 @@ import { View } from "nsh";
 import { colors, focusRing, Label, row, sizes } from "../components";
 import { touchScreen } from "../components/menu";
 import { hoverFade } from "../components/motion";
+import { RuntimeMark } from "../components/runtime-mark";
 import { StatusDot } from "../components/status-dot";
-import { border, radius, space, weight } from "../components/tokens";
+import { avatar, border, radius, space, weight } from "../components/tokens";
 import { uiText } from "../i18n";
 import { clock, relativeTime } from "../services/host";
 import { formatUnread } from "../services/unread";
@@ -23,6 +24,9 @@ export function GlobalLeaderRow(props: {
   collapsed?: boolean;
   group?: ConversationSummary;
   agent?: string;
+  /** Codex runtime configuration: draw the mark and `agentText` instead of the runtime word. */
+  agentMark?: string;
+  agentText?: string;
   selected?: boolean;
   running?: boolean;
   onPress: () => void;
@@ -30,6 +34,9 @@ export function GlobalLeaderRow(props: {
 }) {
   const c = colors();
   const narrow = () => props.width < sizes.sidebar;
+  const captionMark = () => (narrow() ? undefined : props.agentMark);
+  const captionText = () =>
+    narrow() ? undefined : props.agentMark ? props.agentText : props.agent;
   const face = () =>
     props.collapsed ? railPortrait : narrow() ? space[48] : portrait;
   const count = () => props.group?.unread ?? 0;
@@ -128,10 +135,31 @@ export function GlobalLeaderRow(props: {
             >
               {uiText("globalLeader")}
             </Label>
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <If when={!narrow() && props.agent}>
-                <Label variant="caption" tone="muted" lines={1}>
-                  {props.agent}
+            <View
+              style={{
+                ...row,
+                flex: 1,
+                minWidth: 0,
+                gap: space[4],
+              }}
+            >
+              <If when={captionMark()}>
+                {(runtime) => (
+                  <RuntimeMark
+                    runtime={runtime()}
+                    size={avatar.sm}
+                    testID="global-leader-runtime-mark"
+                  />
+                )}
+              </If>
+              <If when={captionText()}>
+                <Label
+                  variant="caption"
+                  tone="muted"
+                  lines={1}
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
+                  {captionText()}
                 </Label>
               </If>
             </View>

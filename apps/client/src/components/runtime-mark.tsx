@@ -16,6 +16,30 @@ export function shownRuntimeModel(model?: string | null): string | undefined {
 }
 
 /**
+ * The sidebar Leader caption. A Codex runtime configuration drops the leading runtime word so
+ * the row can draw the mark; a named agent, and any other runtime, keep the name as written.
+ */
+export function codexLeaderCaption(agent: {
+  name: string;
+  runtime: string;
+  runtimeOnly?: boolean;
+}): { mark: "codex" | undefined; text: string } {
+  if (
+    agent.runtime !== "codex" ||
+    !agent.runtimeOnly ||
+    !runtimeHasMark(agent.runtime)
+  )
+    return { mark: undefined, text: agent.name };
+  for (const word of ["codex", "Codex"]) {
+    if (agent.name === word) return { mark: "codex", text: "" };
+    const prefix = word + " · ";
+    if (agent.name.startsWith(prefix))
+      return { mark: "codex", text: agent.name.slice(prefix.length) };
+  }
+  return { mark: undefined, text: agent.name };
+}
+
+/**
  * The runtime's brand mark, never an agent's custom avatar. Chat rows use `AgentFace`, which a
  * saved picture or character can replace; a task row that needs the runtime itself draws this.
  */
