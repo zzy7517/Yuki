@@ -83,7 +83,6 @@ async function yard(): Promise<Yard> {
       "create",
       {
         projectId: project.id,
-        workspace: "worktree",
         tasks: [{ title, assignee: agent.id }],
       },
     );
@@ -594,7 +593,6 @@ exec git "$@"
         "create",
         {
           projectId: project.id,
-          workspace: "worktree",
           tasks: [{ title: "Race", assignee: agent.id }],
         },
       );

@@ -46,7 +46,7 @@ test("confirming takes the form's own button and sends what was edited", async (
   await app.press("label:Create");
   await app.waitFor("text:Calls: 1");
   expect(app.texts()).toContain(
-    'tasks.confirmDraft {"conversationId":"group","messageId":"draft-1","edits":{"title":"Legacy title (edited)","description":"## Scope\\n\\nKeep the order.\\n\\n## Acceptance criteria\\n\\nRead the last item.","status":"backlog","assignee":"Ada","workspace":"local"}}',
+    'tasks.confirmDraft {"conversationId":"group","messageId":"draft-1","edits":{"title":"Legacy title (edited)","description":"## Scope\\n\\nKeep the order.\\n\\n## Acceptance criteria\\n\\nRead the last item.","status":"backlog","assignee":"Ada"}}',
   );
 });
 
@@ -147,17 +147,19 @@ test("the folded card names who the draft is for, and the form hands it to anoth
   expect(app.shows("label:Ada")).toBe(true);
   expect(app.shows("label:Bo")).toBe(false);
   await app.press("label:Ada");
-  await app.press("label:Project directory");
+  // Workspace mode is host-determined; the draft form no longer offers a local/worktree toggle.
+  expect(app.shows("label:Project directory")).toBe(false);
+  expect(app.texts()).not.toContain("Workspace");
   await app.press("label:Confirm and start");
   await app.waitFor("text:Calls: 1");
   const sent = app
     .texts()
     .find((text) => text.startsWith("tasks.confirmDraft"))!;
   expect(sent).toContain('"assignee":"Ada"');
-  expect(sent).toContain('"workspace":"local"');
+  expect(sent).not.toContain('"workspace"');
 });
 
-test("a draft for another agent keeps that agent, and its workspace, when it is confirmed", async () => {
+test("a draft for another agent keeps that agent without sending a workspace override", async () => {
   const app = await open("./fixtures/draft-conversation.tsx", {
     urlScheme: "yuki://fixture/pick",
     locale: "en-US",
@@ -171,7 +173,7 @@ test("a draft for another agent keeps that agent, and its workspace, when it is 
     .texts()
     .find((text) => text.startsWith("tasks.confirmDraft"))!;
   expect(sent).toContain('"assignee":"Lin"');
-  expect(sent).toContain('"workspace":"worktree"');
+  expect(sent).not.toContain('"workspace"');
 });
 
 test("discarding sends the draft's id and asks nothing first", async () => {

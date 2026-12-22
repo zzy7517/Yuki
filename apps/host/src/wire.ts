@@ -124,6 +124,11 @@ export class Args<A = unknown> {
     return this.#string(key);
   }
 
+  /** Read a deprecated wire field removed from the contract so handlers can validate or refuse legacy callers. */
+  legacyString(key: string): string | undefined {
+    return this.#string(key);
+  }
+
   /** A string, or `null` to clear it, or `undefined` for "leave it". */
   nullableString<K extends string & ArgKey<A, string | null | undefined>>(
     key: K,

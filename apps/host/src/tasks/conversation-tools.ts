@@ -41,11 +41,7 @@ import {
   withSkills,
   type WorkerRuntime,
 } from "./worker-runtime";
-import type {
-  BoardTaskView,
-  TaskDraftData,
-  TaskWorkspaceMode,
-} from "@yuki/client-contracts";
+import type { BoardTaskView, TaskDraftData } from "@yuki/client-contracts";
 import {
   askedDelivery,
   COMMENT_DELIVERIES,
@@ -67,6 +63,7 @@ import {
   projectsOf,
   proposalSaid,
   proposedDescription,
+  rejectWorkspaceArg,
   requireNoDuplicate,
 } from "./proposals";
 import { executorOf } from "./store";
@@ -970,12 +967,6 @@ export function conversationTools(
             "The agent to do it, by name or id, as list_agents names them. It has " +
             "to run on the machine of the target project: list_agents says which do",
         },
-        workspace: {
-          type: "string",
-          enum: ["worktree", "local"],
-          description:
-            "worktree (its own checkout of the project, the default) or local (the project's directory itself)",
-        },
         status: {
           type: "string",
           enum: ["todo", "backlog"],
@@ -1070,9 +1061,7 @@ export function conversationTools(
           parent?.id,
           parent === undefined ? targetProject?.id : undefined,
         );
-        const workspace = stringOf(input, "workspace") ?? "worktree";
-        if (workspace !== "worktree" && workspace !== "local")
-          throw new Error(`workspace is worktree or local, not ${workspace}`);
+        rejectWorkspaceArg(input);
         const status = stringOf(input, "status") ?? "todo";
         if (status !== "todo" && status !== "backlog")
           throw new Error(`status is todo or backlog, not ${status}`);
@@ -1103,7 +1092,6 @@ export function conversationTools(
         const data: TaskDraftData = {
           title,
           description,
-          workspace: workspace as TaskWorkspaceMode,
           status,
           assignee,
           ...(modelOverride ? { modelOverride } : {}),
@@ -1114,11 +1102,16 @@ export function conversationTools(
           ...(parent === undefined ? {} : { parentId: parent.id }),
           ...(dependsOn.length === 0 ? {} : { dependsOn }),
         };
-        const written = deps.proposals.write({
+        const written = await deps.proposals.write({
           conversationId: conversation().id,
           agentId: who.agentId,
           data,
           allowDuplicate: input.allow_duplicate === true,
+          beforeCreate: () => {
+            if (role() !== leaderAtOpen || conversation().id !== source)
+              throw new Error("Leader changed. Retry in a new turn.");
+            if (projectId) authorize(projectId);
+          },
           ...(deps.turnOf === undefined
             ? {}
             : {

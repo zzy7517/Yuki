@@ -303,7 +303,7 @@ function depsOf(options: {
     agentOf: (id) => people.find((one) => one.id === id),
     proposals: {
       direct: options.direct === true,
-      write: (proposal) => {
+      write: async (proposal) => {
         written.push(proposal);
         return {
           message: { id: "row-1" } as never,
@@ -428,9 +428,9 @@ describe("the tools of a chat session", () => {
     expect(deps.written[0]!.data).toMatchObject({
       title: "Wave",
       assignee: "lin",
-      workspace: "worktree",
       status: "todo",
     });
+    expect(deps.written[0]!.data.workspace).toBeUndefined();
     expect(deps.written[0]!.data.description).toContain("**Done when**");
     // The board made no task: a draft waits for the user.
     expect(said.text).not.toContain("Created");
@@ -644,12 +644,23 @@ describe("the tools of a chat session", () => {
       goal: "Say hello another time.",
       acceptance: "It says hello, later.",
       status: "backlog",
-      workspace: "local",
     });
     expect(deps.written[1]!.data).toMatchObject({
       status: "backlog",
+    });
+    expect(deps.written[1]!.data.workspace).toBeUndefined();
+    // Schema no longer exposes `workspace`, and passing `"local"` or any value is refused.
+    const draftSchema = tools.find((tool) => tool.name === "draft_task")!
+      .inputSchema as { properties?: Record<string, unknown> };
+    expect(draftSchema.properties?.workspace).toBeUndefined();
+    const localAttempt = await call(tools, "draft_task", {
+      title: "Bypass",
+      goal: "Say hello.",
+      acceptance: "It says hello.",
       workspace: "local",
     });
+    expect(localAttempt.refused).toBe(true);
+    expect(localAttempt.text).toContain("workspace");
     const bad = await call(tools, "draft_task", {
       title: "Odd",
       goal: "Say hello.",
@@ -657,7 +668,49 @@ describe("the tools of a chat session", () => {
       workspace: "cloud",
     });
     expect(bad.refused).toBe(true);
-    expect(bad.text).toBe("workspace is worktree or local, not cloud");
+    expect(bad.text).toContain("workspace");
+  });
+
+  it("re-checks leader role/conversation in beforeCreate after async proposal resolution", async () => {
+    let activeChat: string | null = conversation.id;
+    const otherChat: ConversationRecord = {
+      ...conversation,
+      id: "other-chat",
+    };
+    const deps = depsOf({ direct: true });
+    deps.conversations = {
+      get: (id) =>
+        id === conversation.id
+          ? conversation
+          : id === otherChat.id
+            ? otherChat
+            : undefined,
+    };
+    deps.proposals = {
+      direct: true,
+      write: async (proposal) => {
+        activeChat = "other-chat";
+        proposal.beforeCreate?.();
+        return {
+          message: { id: "row-1" } as never,
+          task: detailOf(
+            taskOf({ number: 9, title: "Wave", status: "todo" }),
+            "",
+          ),
+        };
+      },
+    };
+    const tools = conversationTools(deps, {
+      agentId: who.agentId,
+      conversationId: () => activeChat,
+    });
+    const said = await call(tools, "draft_task", {
+      title: "Wave",
+      goal: "Say hello.",
+      acceptance: "It says hello.",
+    });
+    expect(said.refused).toBe(true);
+    expect(said.text).toBe("Leader changed. Retry in a new turn.");
   });
 
   it("includes closed tasks when status asks for done or cancelled, and refuses unknown statuses", async () => {

@@ -38,7 +38,7 @@ import { assert, describe, expect, it } from "vitest";
 import { connect } from "./client";
 import { ptyBackend } from "../src/terminal/pty";
 import { registryOf, runtimeOf, section, until, World } from "./world";
-import { repository as sshRepository, usual, yard } from "./sshyard";
+import { usual, yard } from "./sshyard";
 
 function initGitRepo(dir: string): void {
   mkdirSync(dir, { recursive: true });
@@ -86,7 +86,6 @@ describe("task temporary sessions", () => {
         "create",
         {
           projectId: project.id,
-          workspace: "local",
           tasks: [
             { title: "Local", description: "Local test", assignee: worker.id },
           ],
@@ -797,12 +796,12 @@ describe("task temporary sessions", () => {
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
 
-      const remoteRepo = join(lab.home, "remote-repo");
-      sshRepository(remoteRepo);
+      const remoteDir = join(lab.home, "remote-plain");
+      mkdirSync(remoteDir, { recursive: true });
       const added = await lab.world.call<{ project: { id: string } }>(
         "projects",
         "add",
-        { path: remoteRepo, machineId: host.machineId },
+        { path: remoteDir, machineId: host.machineId },
       );
       const localAgent = await lab.world.agent("LocalAgent");
       const remoteAgent = (
@@ -818,7 +817,6 @@ describe("task temporary sessions", () => {
         "create",
         {
           projectId: added.project.id,
-          workspace: "local",
           tasks: [
             {
               title: "SSH Task",

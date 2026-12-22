@@ -1059,8 +1059,11 @@ export interface TaskDraftData {
   title: string;
   /** Markdown: goal, what was decided, acceptance, and where it came from. */
   description: string;
-  /** Where the executor will work, as the agent chose it. */
-  workspace: TaskWorkspaceMode;
+  /**
+   * Historical drafts written before the host chose workspaces automatically may still carry this
+   * field. New drafts omit it and the host resolves the workspace mode from the target directory.
+   */
+  workspace?: TaskWorkspaceMode | undefined;
   /**
    * Where the task goes on the board once confirmed, as the agent proposed it: `todo` starts its
    * first run at once, `backlog` only puts it on the board, to start when the user moves it to
@@ -1298,15 +1301,13 @@ export interface TaskFields {
 
 /**
  * What the user may change about a draft on its way to the board: the fields a task has
- * (`TaskFields`), and who does the work and where, which only a draft's confirmation names (a task
- * keeps its executor).
+ * (`TaskFields`), and who does the work and which project it targets, which only a draft's
+ * confirmation names (a task keeps its executor).
  */
 export interface TaskDraftEdits extends TaskFields {
   /** The agent that does it: an id, or the name as the user typed it. Absent is the draft's own. */
   assignee?: string;
   modelOverride?: string | null;
-  /** Where it works; absent is the draft's own. */
-  workspace?: TaskWorkspaceMode;
   /** Target project id override; absent keeps the draft's or conversation's own project. */
   projectId?: string;
 }

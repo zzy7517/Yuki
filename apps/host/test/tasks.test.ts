@@ -1902,27 +1902,30 @@ describe("the task board", () => {
       await expect(where(world, {})).rejects.toThrow(
         /needs a parent or a conversationId/,
       );
-      // What a call asks for is kept as said: a worktree asked for in a folder with no
-      // repository is a task made, which a run would find wrong. (The form sends no workspace:
-      // what it sends is the host's choice.) A workspace that is neither is not a workspace.
-      const [asAsked] = (
-        await make(world, {
+      // Workspace mode is always determined by the host and cannot be overridden: Git repos are
+      // always `worktree` (refusing `"local"`) and non-Git folders are always `local` (refusing
+      // `"worktree"`). Unknown values are also refused.
+      await expect(
+        make(world, {
           conversationId: groups.plain,
           workspace: "worktree",
-          tasks: one("As asked"),
-        })
-      ).tasks;
-      expect(asAsked).toMatchObject({
-        workspaceMode: "worktree",
-        workspace: worktree,
-      });
+          tasks: one("Worktree refused in plain folder"),
+        }),
+      ).rejects.toThrow(/workspace cannot be "worktree"/);
+      await expect(
+        make(world, {
+          conversationId: groups.repo,
+          workspace: "local",
+          tasks: one("Local refused"),
+        }),
+      ).rejects.toThrow(/workspace cannot be "local"/);
       await expect(
         make(world, {
           conversationId: groups.repo,
           workspace: "elsewhere",
           tasks: one("Elsewhere"),
         }),
-      ).rejects.toThrow(/workspace is local or worktree/);
+      ).rejects.toThrow(/workspace is not configurable, got "elsewhere"/);
       // Asked for nothing, the repository decides. The worktree itself is a run's to make.
       const [inRepo] = (
         await make(world, {
@@ -1968,15 +1971,14 @@ describe("the task board", () => {
       expect(await where(world, { parent: inPlain!.id })).toEqual({
         mode: "local",
       });
-      // Asked for, it is kept as said for a subtask too.
-      const [branched] = (
-        await make(world, {
+      // Overriding a non-Git parent's subtask to worktree is refused too.
+      await expect(
+        make(world, {
           parent: inPlain!.id,
           workspace: "worktree",
-          tasks: one("Branched, as asked"),
-        })
-      ).tasks;
-      expect(branched).toMatchObject({ workspaceMode: "worktree" });
+          tasks: one("Branched, refused"),
+        }),
+      ).rejects.toThrow(/workspace cannot be "worktree"/);
       // A base naming another task is that task's branch; a branch is kept as written.
       const [builds] = (
         await make(world, {

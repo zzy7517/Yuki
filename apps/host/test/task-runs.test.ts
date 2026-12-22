@@ -51,7 +51,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { disallowedToolsFor } from "../src/sessions";
 import { TaskStore } from "../src/tasks/store";
-import { section, until } from "./client";
+import { connect, section, until } from "./client";
 import { projectRows } from "./project-rows";
 import { fakePlatform } from "./channel-fake";
 import { reads } from "./sentence";
@@ -4850,7 +4850,7 @@ describe("the host's tools", () => {
       expect(drafts[0]!.author).toBe("agent");
       expect(drafts[0]!.agentId).toBe(agent.id);
       expect(drafts[0]!.data.title).toBe("Wave");
-      expect(drafts[0]!.data.workspace).toBe("worktree");
+      expect(drafts[0]!.data.workspace).toBeUndefined();
       expect(String(drafts[0]!.data.description)).toContain("**Done when**");
       expect(drafts[1]!.data.status).toBe("backlog");
       // A draft alone is not work: the board has what the user made, and nothing else.
@@ -5157,16 +5157,25 @@ describe("the host's tools", () => {
       // Nothing is on the board yet: the user decides.
       expect(boardOf(world)).toHaveLength(0);
 
-      // What the form may change: who does it, and where, which the board checks. A workspace
-      // the board does not offer is refused, and nothing is made.
+      // What the form may change: who does it, which the board checks. Specifying workspace
+      // `"local"` or an unknown mode is refused, and nothing is made.
       await expect(
         world.call("tasks", "confirmDraft", {
           conversationId: conversation.id,
           messageId: draft.id,
           edits: { workspace: "cloud" },
         }),
-      ).rejects.toThrow(/edits.workspace is worktree or local, not "cloud"/);
+      ).rejects.toThrow(/edits\.workspace is not configurable, got "cloud"/);
+      await expect(
+        world.call("tasks", "confirmDraft", {
+          conversationId: conversation.id,
+          messageId: draft.id,
+          edits: { assignee: "Bo", workspace: "local" },
+        }),
+      ).rejects.toThrow(/edits\.workspace cannot be "local"/);
       expect(boardOf(world)).toHaveLength(0);
+      // Legacy clients that still send `edits.workspace: "worktree"` remain compatible; the host
+      // always resolves the workspace mode from the target directory (worktree for Git repos).
       const confirmed = await world.call<TaskResults["confirmDraft"]>(
         "tasks",
         "confirmDraft",
@@ -5174,7 +5183,7 @@ describe("the host's tools", () => {
           conversationId: conversation.id,
           messageId: draft.id,
           // By name, as the form sends the agent it shows.
-          edits: { assignee: "Bo", workspace: "local" },
+          edits: { assignee: "Bo", workspace: "worktree" },
         },
       );
       expect(confirmed.task.assigneeAgentId).toBe(bo.id);
@@ -5182,11 +5191,11 @@ describe("the host's tools", () => {
         kind: "agent",
         agentId: agent.id,
       });
-      expect(confirmed.task.workspace.mode).toBe("local");
+      expect(confirmed.task.workspace.mode).toBe("worktree");
       await page(world, confirmed.task.id);
       const run = await runIs(world, confirmed.task.id, "completed");
-      // In the project's own directory, as the user chose.
-      expect(run.workspace).toBe(repo);
+      // In its own isolated worktree, never the project's own directory.
+      expect(run.workspace).not.toBe(repo);
       expect(await taskIs(world, confirmed.task.id, "in_review")).toMatchObject(
         {
           assigneeAgentId: bo.id,
@@ -5250,6 +5259,383 @@ describe("the host's tools", () => {
           .some((row) => row.kind === "task_draft"),
       ).toBe(false);
     } finally {
+      await world.stop();
+    }
+  }, 20_000);
+
+  it("blocks workspace=local in draft_task/create_subtask/confirmDraft on Git repos while keeping legacy local tasks and non-Git directories working", async () => {
+    const leaderReplies: { text: string; refused: boolean }[] = [];
+    const workerReplies: { text: string; refused: boolean }[] = [];
+    const ada = model(
+      // Turn 1 (chat): Leader tries workspace="local" (refused), then creates directly (worktree).
+      async (turn, tools) => {
+        const mine = served(tools);
+        leaderReplies.push(
+          await mine.call("draft_task", {
+            title: "Bypass Attempt",
+            goal: "Try to bypass worktree isolation.",
+            acceptance: "Should be refused.",
+            workspace: "local",
+          }),
+        );
+        leaderReplies.push(
+          await mine.call("draft_task", {
+            title: "Isolated Work",
+            goal: "Run inside isolated worktree.",
+            acceptance: "Done.",
+          }),
+        );
+        turn.say("Dispatched.");
+      },
+      // Turn 2 (task run on Isolated Work): finishes cleanly.
+      finishes("Done in worktree."),
+      // Turn 3 (legacy local task run): tries draft_task/create_subtask with workspace="local"
+      // (both refused), then delegates a valid subtask (must get worktree, not inherit local).
+      async (turn, tools) => {
+        const mine = served(tools);
+        workerReplies.push(
+          await mine.call("draft_task", {
+            title: "Worker Local Bypass",
+            goal: "Try local workspace from worker.",
+            acceptance: "Should be refused.",
+            workspace: "local",
+          }),
+        );
+        workerReplies.push(
+          await mine.call("create_subtask", {
+            title: "Subtask Local Bypass",
+            goal: "Try local workspace for subtask.",
+            acceptance: "Should be refused.",
+            workspace: "local",
+          }),
+        );
+        workerReplies.push(
+          await mine.call("create_subtask", {
+            title: "Isolated Subtask",
+            goal: "Delegate cleanly from legacy local parent.",
+            acceptance: "Done.",
+          }),
+        );
+        await mine.call("finish_task", { summary: "Legacy local ran fine." });
+        turn.say("Legacy local ran fine.");
+      },
+      // Turn 4+ (any subsequent runs): finish cleanly.
+      finishes("Done."),
+    );
+    const { world, agent, project, conversation, repo } = await yard({
+      runtimes: [claude(ada.turn)],
+    });
+    try {
+      await world.call("tasks", "setSettings", { createTasksDirectly: true });
+      const { replies } = await world.send({
+        conversationId: conversation.id,
+        text: "Dispatch work.",
+      });
+      await world.settled(conversation.id, replies[0]!.id, "done");
+
+      expect(leaderReplies[0]!.refused).toBe(true);
+      expect(leaderReplies[0]!.text).toContain("workspace");
+      expect(leaderReplies[1]!.refused).toBe(false);
+      const isolated = boardOf(world).find(
+        (one) => one.title === "Isolated Work",
+      )!;
+      expect(isolated.workspaceMode).toBe("worktree");
+      await page(world, isolated.id);
+      const isolatedRun = await runIs(world, isolated.id, "completed");
+      expect(isolatedRun.workspace).not.toBe(repo);
+
+      // Historical draft row stored with `data.workspace = "local"` before the upgrade still
+      // confirms into an isolated worktree on a Git repository.
+      const legacyDraft = world.host.product.engine.timeline.append({
+        conversationId: conversation.id,
+        kind: "task_draft",
+        author: "agent",
+        agentId: agent.id,
+        text: "Historical Draft",
+        data: {
+          title: "Historical Draft",
+          description: "Written before upgrade.",
+          workspace: "local",
+          status: "backlog",
+          assignee: agent.id,
+        },
+      });
+      const confirmedLegacy = await world.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        {
+          conversationId: conversation.id,
+          messageId: legacyDraft.id,
+        },
+      );
+      expect(confirmedLegacy.task.workspace.mode).toBe("worktree");
+
+      // Legacy SQLite `workspace_mode = 'local'` task remains readable, runnable, and archivable;
+      // new subtasks created under it on a Git repository run in isolated worktrees.
+      const [legacyLocal] = world.host.product.tasks.board.make(
+        {
+          projectId: project.id,
+          workspace: "local",
+          status: "todo",
+          tasks: [
+            {
+              title: "Legacy Local Task",
+              description: "Pre-existing local task.",
+              assignee: agent.id,
+            },
+          ],
+        },
+        { kind: "user", agentId: null },
+      );
+      expect(legacyLocal!.workspace.mode).toBe("local");
+      const legacyDetail = await page(world, legacyLocal!.id);
+      const legacyRun = await runIs(world, legacyLocal!.id, "completed");
+      expect(legacyRun.workspace).toBe(repo);
+      // `tasks.workspaceFor({ parent })` probes the parent's Git directory instead of inheriting
+      // its legacy `local` mode.
+      expect(
+        await world.call<TaskResults["workspaceFor"]>("tasks", "workspaceFor", {
+          parent: legacyLocal!.id,
+        }),
+      ).toEqual({ mode: "worktree" });
+
+      expect(workerReplies[0]!.refused).toBe(true);
+      expect(workerReplies[0]!.text).toContain("workspace");
+      expect(workerReplies[1]!.refused).toBe(true);
+      expect(workerReplies[1]!.text).toContain("workspace");
+      expect(workerReplies[2]!.refused).toBe(false);
+      const childFromWorker = boardOf(world).find(
+        (one) => one.title === "Isolated Subtask",
+      )!;
+      expect(childFromWorker.workspaceMode).toBe("worktree");
+      await page(world, childFromWorker.id);
+      await runIs(world, childFromWorker.id, "completed");
+
+      const childFromRpc = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          parent: legacyLocal!.id,
+          status: "backlog",
+          tasks: [{ title: "RPC Subtask", assignee: agent.id }],
+        })
+      ).tasks[0]!;
+      expect(childFromRpc.workspace.mode).toBe("worktree");
+
+      // Legacy local task can continue conversing (follow-up turn in the same local workspace),
+      // then be marked done and archived cleanly.
+      await world.send({
+        conversationId: legacyDetail.executionConversationId!,
+        text: "Follow up on legacy local task.",
+      });
+      await until(
+        () =>
+          runsOf(world, legacyLocal!.id).filter(
+            (run) => run.status === "completed",
+          ).length >= 2,
+        "legacy local follow-up run completed",
+      );
+      expect(runsOf(world, legacyLocal!.id).at(-1)?.workspace).toBe(repo);
+
+      await world.call("tasks", "update", {
+        taskId: legacyLocal!.id,
+        status: "done",
+      });
+      const archived = await world.call<TaskResults["archive"]>(
+        "tasks",
+        "archive",
+        { taskId: legacyLocal!.id },
+      );
+      expect(archived.task.archivedAt).not.toBeNull();
+
+      // Non-Git project directory always resolves to `local` and refuses `workspace: "worktree"`.
+      const plainDir = join(world.dataDir, "plain-project");
+      mkdirSync(plainDir, { recursive: true });
+      const { project: plainProject } = await world.project(plainDir);
+      const plainConv = await world.conversation(plainProject.id, [agent.id]);
+      const plainDraft = world.host.product.engine.timeline.append({
+        conversationId: plainConv.id,
+        kind: "task_draft",
+        author: "agent",
+        agentId: agent.id,
+        text: "Non-Git Task",
+        data: {
+          title: "Non-Git Task",
+          description: "Plain directory work.",
+          status: "backlog",
+          assignee: agent.id,
+        },
+      });
+      await expect(
+        world.call("tasks", "confirmDraft", {
+          conversationId: plainConv.id,
+          messageId: plainDraft.id,
+          edits: { workspace: "worktree" },
+        }),
+      ).rejects.toThrow(/edits\.workspace cannot be "worktree"/);
+      const confirmedPlain = await world.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        {
+          conversationId: plainConv.id,
+          messageId: plainDraft.id,
+        },
+      );
+      expect(confirmedPlain.task.workspace.mode).toBe("local");
+    } finally {
+      await world.stop();
+    }
+  }, 30_000);
+
+  it("auto-resolves local workspace and runs cleanly for a mixed project with a non-Git primary directory and a Git secondary directory", async () => {
+    const replies: { text: string; refused: boolean }[] = [];
+    const ada = model(
+      async (turn, tools) => {
+        const mine = served(tools);
+        replies.push(
+          await mine.call("draft_task", {
+            title: "Mixed Direct Task",
+            goal: "Run in a project whose primary directory is not a Git repository.",
+            acceptance: "Runs cleanly in local mode.",
+          }),
+        );
+        turn.say("Created directly.");
+      },
+      finishes("Mixed direct completed."),
+      async (turn, tools) => {
+        const mine = served(tools);
+        replies.push(
+          await mine.call("draft_task", {
+            title: "Mixed Draft Task",
+            goal: "Draft in mixed project and confirm.",
+            acceptance: "Confirms and runs cleanly in local mode.",
+          }),
+        );
+        turn.say("Drafted.");
+      },
+      finishes("Mixed draft completed."),
+    );
+    const { world, agent } = await yard({
+      runtimes: [claude(ada.turn)],
+    });
+    try {
+      // Primary directory is NOT a Git repo; nested secondary directory IS a Git repo.
+      const mixedRoot = join(world.dataDir, "mixed-root");
+      const nestedRepo = join(mixedRoot, "nested-repo");
+      mkdirSync(mixedRoot, { recursive: true });
+      repository(nestedRepo);
+      const { project: mixedProject } = await world.project(mixedRoot);
+      const { directory: nestedDir } = await world.call<{
+        directory: { id: string };
+      }>("projects", "addDirectory", {
+        projectId: mixedProject.id,
+        path: nestedRepo,
+      });
+      const mixedConv = await world.conversation(mixedProject.id, [agent.id]);
+
+      // 1) createTasksDirectly: draft_task without workspace auto-resolves to `local` and runs.
+      await world.call("tasks", "setSettings", { createTasksDirectly: true });
+      const first = await world.send({
+        conversationId: mixedConv.id,
+        text: "Create a task in mixed project.",
+      });
+      await world.settled(mixedConv.id, first.replies[0]!.id, "done");
+      expect(replies[0]!.refused).toBe(false);
+      const directTask = boardOf(world).find(
+        (one) => one.title === "Mixed Direct Task",
+      )!;
+      expect(directTask.workspaceMode).toBe("local");
+      await page(world, directTask.id);
+      const directRun = await runIs(world, directTask.id, "completed");
+      expect(directRun.workspace).toBe(mixedRoot);
+
+      // 2) Draft + confirmDraft: also auto-resolves to `local` and runs cleanly.
+      await world.call("tasks", "setSettings", { createTasksDirectly: false });
+      const second = await world.send({
+        conversationId: mixedConv.id,
+        text: "Draft another task in mixed project.",
+      });
+      await world.settled(mixedConv.id, second.replies[0]!.id, "done");
+      expect(replies[1]!.refused).toBe(false);
+      const draftRow = world
+        .timeline(mixedConv.id)
+        .find(
+          (row) =>
+            row.kind === "task_draft" && row.data.title === "Mixed Draft Task",
+        )!;
+      const confirmed = await world.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        {
+          conversationId: mixedConv.id,
+          messageId: draftRow.id,
+        },
+      );
+      expect(confirmed.task.workspace.mode).toBe("local");
+      await page(world, confirmed.task.id);
+      const confirmedRun = await runIs(world, confirmed.task.id, "completed");
+      expect(confirmedRun.workspace).toBe(mixedRoot);
+
+      // 3) Targeting only the Git secondary directory resolves to `worktree`.
+      const [gitOnly] = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: mixedProject.id,
+          directoryIds: [nestedDir.id],
+          status: "backlog",
+          tasks: [{ title: "Nested Git Repo Only", assignee: agent.id }],
+        })
+      ).tasks;
+      expect(gitOnly!.workspace.mode).toBe("worktree");
+    } finally {
+      await world.stop();
+    }
+  }, 30_000);
+
+  it("deduplicates concurrent confirmDraft clicks while workspace probing is in flight", async () => {
+    const release = latch();
+    let probes = 0;
+    const { world, agent, conversation } = await yard({
+      runtimes: [claude(model(finishes("Done.")).turn)],
+      isRepository: async () => {
+        probes += 1;
+        await release.wait;
+        return true;
+      },
+    });
+    const otherClient = connect(
+      `${world.host.url.replace("http://", "ws://")}/ws`,
+    );
+    try {
+      await otherClient.greeted;
+      const draft = world.host.product.engine.timeline.append({
+        conversationId: conversation.id,
+        kind: "task_draft",
+        author: "agent",
+        agentId: agent.id,
+        text: "Concurrent Confirm",
+        data: {
+          title: "Concurrent Confirm",
+          description: "Double click guard.",
+          status: "backlog",
+          assignee: agent.id,
+        },
+      });
+      const first = world.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        { conversationId: conversation.id, messageId: draft.id },
+      );
+      const second = otherClient.wire.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        { conversationId: conversation.id, messageId: draft.id },
+      );
+      await until(() => probes === 2, "both confirmDraft probes started");
+      release.open();
+      const [a, b] = await Promise.all([first, second]);
+      expect(a.task.id).toBe(b.task.id);
+      expect(boardOf(world)).toHaveLength(1);
+    } finally {
+      release.open();
+      otherClient.close();
       await world.stop();
     }
   }, 20_000);

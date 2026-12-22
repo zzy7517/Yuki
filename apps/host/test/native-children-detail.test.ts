@@ -756,7 +756,6 @@ describe("SQLite persistence, restart/idle/letGoTask recovery, cascade delete, a
         "create",
         {
           projectId: project.id,
-          workspace: "local",
           tasks: [
             { title: "Task A", description: "Check DB", assignee: worker.id },
           ],
@@ -767,7 +766,6 @@ describe("SQLite persistence, restart/idle/letGoTask recovery, cascade delete, a
         "create",
         {
           projectId: project.id,
-          workspace: "local",
           status: "backlog",
           tasks: [
             { title: "Task B", description: "Other task", assignee: worker.id },
@@ -971,7 +969,6 @@ describe("SQLite persistence, restart/idle/letGoTask recovery, cascade delete, a
         "create",
         {
           projectId: project.id,
-          workspace: "local",
           tasks: [
             {
               title: "Stream Task",
@@ -1549,7 +1546,6 @@ describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap
         "create",
         {
           projectId: project.id,
-          workspace: "local",
           tasks: [
             {
               title: "TailRev Task",
@@ -1657,7 +1653,6 @@ describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap
         "create",
         {
           projectId: project.id,
-          workspace: "local",
           status: "backlog",
           tasks: [
             { title: "LRU Streams", description: "cap", assignee: worker.id },

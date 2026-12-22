@@ -25,6 +25,7 @@ import type {
   MessageView,
   TaskActor,
   TaskDraftData,
+  TaskWorkspaceMode,
 } from "@yuki/client-contracts";
 import type { DependencyInput, NewTaskInput, TaskBoard } from "./board";
 import type { TaskDrafts } from "./drafts";
@@ -60,6 +61,19 @@ export function proposedDescription(input: {
   ].join("\n");
 }
 
+/**
+ * Reject any `workspace` argument passed to agent task-proposal tools (`draft_task`,
+ * `create_subtask`): the host always chooses the workspace mode from the target directory.
+ */
+export function rejectWorkspaceArg(
+  input: Readonly<Record<string, unknown>>,
+): void {
+  if (input.workspace !== undefined)
+    throw new Error(
+      "workspace is chosen automatically by the host (isolated worktree for Git repositories) and cannot be specified",
+    );
+}
+
 /** The user, as the board names whoever a call acts for. The setting is their yes; they act. */
 const USER: TaskActor = { kind: "user", agentId: null };
 
@@ -69,6 +83,13 @@ interface ProposalDeps {
   drafts: Pick<TaskDrafts, "propose" | "confirmed" | "made">;
   /** Whether a proposal is made at once, read at each proposal (`boardSettings().createTasksDirectly`). */
   directly: () => boolean;
+  /** Resolve the host-determined workspace mode for a direct task creation. */
+  workspaceFor: (
+    projectId: string,
+    directoryIds: readonly string[],
+  ) => Promise<TaskWorkspaceMode>;
+  /** Execution machine for an agent id, used when resolving cross-machine Git project checkouts. */
+  machineForAgent?: ((agentId: string) => string | undefined) | undefined;
 }
 
 /** A proposal, settled: the caller checked its title, its executor and where it goes. */
@@ -82,6 +103,8 @@ export interface Proposal {
   turnMessageId?: string | undefined;
   /** Explicitly allow a duplicate open title in the same project and parent. */
   allowDuplicate?: boolean | undefined;
+  /** Re-validate proposer liveness after async workspace resolution before creating the task. */
+  beforeCreate?: (() => void) | undefined;
 }
 
 /** What a proposal left behind: the row, and the task when one was made at once. */
@@ -108,7 +131,7 @@ export class TaskProposals {
    * user confirms, edits or discards. The task first: a board that refuses it leaves no row saying
    * a task was asked for that never was.
    */
-  write(proposal: Proposal): ProposalWritten {
+  async write(proposal: Proposal): Promise<ProposalWritten> {
     const { data, agentId, conversationId } = proposal;
     // Enforce the duplicate-title invariant at the proposal seam so no caller can bypass it.
     requireNoDuplicate({
@@ -130,6 +153,28 @@ export class TaskProposals {
             : { turnMessageId: proposal.turnMessageId }),
         }),
       };
+    const assignee = data.assignee ?? agentId;
+    const places = this.#deps.board.whereTheyWork({
+      ...(data.parentId === undefined ? {} : { parent: data.parentId }),
+      conversationId,
+      ...(data.projectId === undefined ? {} : { projectId: data.projectId }),
+      ...(this.#deps.machineForAgent === undefined
+        ? {}
+        : { machineId: this.#deps.machineForAgent(assignee) }),
+    });
+    const workspace = await this.#deps.workspaceFor(
+      places.projectId,
+      places.directoryIds,
+    );
+    proposal.beforeCreate?.();
+    requireNoDuplicate({
+      board: this.#deps.board,
+      title: data.title,
+      parentId: data.parentId ?? null,
+      conversationId,
+      ...(data.projectId === undefined ? {} : { projectId: data.projectId }),
+      allowDuplicate: proposal.allowDuplicate,
+    });
     // The task in the maker's name, as the user's own confirmation makes it: the board still acts
     // for the user, since the setting is what says a proposal may become a task unasked.
     const [task] = this.#deps.board.make(
@@ -141,7 +186,7 @@ export class TaskProposals {
           : { parent: data.parentId, delegated: data.delegated }),
         ...(data.projectId === undefined ? {} : { projectId: data.projectId }),
         status: landingStatus(data, undefined),
-        workspace: data.workspace,
+        workspace,
         madeBy: agentId,
       },
       USER,
