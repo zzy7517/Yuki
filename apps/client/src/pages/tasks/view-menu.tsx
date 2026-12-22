@@ -27,6 +27,7 @@ export function ViewMenu(props: { phone?: boolean; tablet?: boolean }) {
   const on = () => usageShown();
   return (
     <MenuFrame
+      label={props.phone ? uiText("usageView") : undefined}
       align="end"
       margin={8}
       open={open()}
@@ -98,7 +99,6 @@ export function ViewMenu(props: { phone?: boolean; tablet?: boolean }) {
           }
         >
           <View
-            accessibilityLabel={uiText("usageView")}
             style={{
               width: space[40],
               height: space[40],

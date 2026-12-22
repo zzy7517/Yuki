@@ -33,6 +33,34 @@ export const connectionMessages = {
     "This device can't scan. Paste the connect link or fill in the form.",
     "此设备无法扫码。请粘贴连接链接，或填写表单。",
   ],
+  connectTokenWrongSentence: ["The token is wrong.", "令牌不正确。"],
+  connectTokenWrong: ["The token is wrong", "令牌不正确"],
+  connectAddressNotYuki: [
+    "That address does not belong to a Yuki host.",
+    "该地址不是 Yuki 主机。",
+  ],
+  connectNetworkFailed: ["The network connection failed.", "网络连接失败。"],
+  connectInvalidCode: [
+    "That isn't a Yuki connect code.",
+    "这不是有效的 Yuki 连接码。",
+  ],
+  connectScanComputerCode: [
+    "Scan the code on your computer",
+    "扫描电脑上的二维码",
+  ],
+  connectEnterHttpAddress: [
+    "Enter an HTTP or HTTPS host address.",
+    "请输入 HTTP 或 HTTPS 主机地址。",
+  ],
+  connectNoPagePath: [
+    "Use the host address without a page path.",
+    "请填写不带页面路径的主机地址。",
+  ],
+  connectHostFirst: ["Connect to a host first.", "请先连接主机。"],
+  connectCouldNotOpenAddress: [
+    "The host address could not be opened.",
+    "无法打开该主机地址。",
+  ],
   cantReachThisHost: ["Can't reach this host", "无法连接此主机"],
   changeConnection: ["Change connection", "更改连接"],
   connecting: ["Connecting", "正在连接…"],

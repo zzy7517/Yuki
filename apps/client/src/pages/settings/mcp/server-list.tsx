@@ -1,4 +1,10 @@
 import { createFoundSelection } from "../library/found-selection";
+import {
+  createLatestRequest,
+  createLibrarySelection,
+  createPendingReconciler,
+  sameStringSet,
+} from "../library/controller";
 import type {
   AgentRuntimeInfo,
   McpArgs,
@@ -17,7 +23,7 @@ import { touchScreen } from "../../../components/menu";
 import { showToast } from "../../../components/toast";
 import { control, space, weight } from "../../../components/tokens";
 import { uiText, useText } from "../../../i18n";
-import { problemDetail } from "../../../services/problem-text";
+import { problemDetail, problemText } from "../../../services/problem-text";
 import { follow, useHost } from "../../../services/host";
 import { useLoadState } from "../../../services/load-status";
 import { runtimeName } from "../../../services/machine-refusal";
@@ -35,8 +41,8 @@ import {
   SettingCell,
   SettingGroup,
   ToggleSwitch,
+  WarningLine,
 } from "../../../ui";
-import { createRovingFocus } from "../../../ui/behaviors";
 import {
   AgentChip,
   assignedTo,
@@ -136,9 +142,6 @@ export function McpSettings(props: {
 
   const query = signal("");
   const whose = signal<string | undefined>(undefined);
-  const selectedId = signal<string | undefined>(undefined);
-  const detailMode = signal<"item" | "discover">("item");
-  const mobileDetailOpen = signal(false);
 
   const editor = signal<{ draft: Draft; existing?: McpServerView } | undefined>(
     undefined,
@@ -153,44 +156,22 @@ export function McpSettings(props: {
       }
     | undefined
   >(undefined);
-  const pendingById = signal<Record<string, Pending>>({});
-
-  const pendingOf = (id: string): Pending => pendingById()[id] ?? {};
-  const setPending = (id: string, next: Pending | undefined): void => {
-    const copy = { ...pendingById() };
-    if (next === undefined || Object.keys(next).length === 0) delete copy[id];
-    else copy[id] = next;
-    pendingById.set(copy);
-  };
+  const pending = createPendingReconciler<McpServerView, Pending>(
+    servers,
+    (now, wait) =>
+      (wait.agents === undefined || sameStringSet(wait.agents, now.agents)) &&
+      (wait.enabled === undefined || wait.enabled === now.enabled),
+  );
+  const pendingOf = (id: string): Pending => pending.get(id) ?? {};
+  const setPending = (id: string, next: Pending | undefined): void =>
+    pending.set(
+      id,
+      next !== undefined && Object.keys(next).length > 0 ? next : undefined,
+    );
   const onOf = (one: McpServerView): boolean =>
     pendingOf(one.id).enabled ?? one.enabled;
   const tickedOf = (one: McpServerView): readonly string[] =>
     pendingOf(one.id).agents ?? one.agents;
-
-  // Clear optimistic pending entries once the host's list catches up.
-  effect(() => {
-    const map = pendingById();
-    const keys = Object.keys(map);
-    if (keys.length === 0) return;
-    const byId = new Map(servers().map((one) => [one.id, one]));
-    const same = (a: readonly string[], b: readonly string[]): boolean =>
-      a.length === b.length && a.every((id) => b.includes(id));
-    let changed = false;
-    const next: Record<string, Pending> = {};
-    for (const [id, wait] of Object.entries(map)) {
-      const now = byId.get(id);
-      if (
-        now === undefined ||
-        ((wait.agents === undefined || same(wait.agents, now.agents)) &&
-          (wait.enabled === undefined || wait.enabled === now.enabled))
-      ) {
-        changed = true;
-      } else {
-        next[id] = wait;
-      }
-    }
-    if (changed) untracked(() => pendingById.set(next));
-  });
 
   const search = () => query().trim().toLowerCase();
   const matches = (one: McpServerView): boolean =>
@@ -240,15 +221,20 @@ export function McpSettings(props: {
   // Their files that are there and could not be read to the end: a server of theirs is not
   // among those found, and nothing else would say so. An older host says nothing of them.
   const unread = signal<UnreadFile[]>([]);
+  const foundFailure = signal<string | undefined>(undefined);
+  const foundRequest = createLatestRequest();
   effect(() => {
     if (!host.can("mcp.found")) return;
     void servers()
       .map((one) => one.updatedAt)
       .join(",");
+    const token = foundRequest.next();
     untracked(
       () =>
         void host.call("mcp", "found", {}).then(
           (result) => {
+            if (!foundRequest.isLatest(token)) return;
+            foundFailure.set(undefined);
             unread.set(result.unread ?? []);
             found.set(
               props.targets
@@ -259,7 +245,10 @@ export function McpSettings(props: {
                 : result.servers,
             );
           },
-          () => undefined,
+          (problem: unknown) => {
+            if (!foundRequest.isLatest(token)) return;
+            foundFailure.set(problemText(problem, host.names));
+          },
         ),
     );
   });
@@ -280,69 +269,20 @@ export function McpSettings(props: {
     if (id !== undefined && !ids.includes(id)) whose.set(undefined);
   });
 
-  // Keep selection valid as servers are loaded, filtered, added, or removed.
-  let previousShownIds: string[] = [];
-  effect(() => {
-    const list = shown();
-    const all = servers();
-    const current = selectedId();
-    if (current !== undefined && !all.some((one) => one.id === current)) {
-      const oldIndex = previousShownIds.indexOf(current);
-      const nextId =
-        oldIndex >= 0 && list.length > 0
-          ? list[Math.min(oldIndex, list.length - 1)]?.id
-          : list[0]?.id;
-      previousShownIds = list.map((one) => one.id);
-      untracked(() => {
-        selectedId.set(nextId);
-        if (!split() && detailMode() === "item") mobileDetailOpen.set(false);
-      });
-      return;
-    }
-    previousShownIds = list.map((one) => one.id);
-    if (split() && detailMode() === "item" && list.length > 0) {
-      if (current === undefined || !list.some((one) => one.id === current)) {
-        untracked(() => selectedId.set(list[0]?.id));
-      }
-    }
-  });
-
-  const activeServer = (): McpServerView | undefined => {
-    const list = shown();
-    const current = selectedId();
-    if (current !== undefined) {
-      const exact =
-        list.find((one) => one.id === current) ??
-        (!split() ? servers().find((one) => one.id === current) : undefined);
-      if (exact !== undefined) return exact;
-    }
-    return split() ? list[0] : undefined;
-  };
-
-  const selectServer = (id: string): void => {
-    selectedId.set(id);
-    detailMode.set("item");
-    if (!split()) mobileDetailOpen.set(true);
-  };
-
-  const openDiscover = (): void => {
-    detailMode.set("discover");
-    if (!split()) mobileDetailOpen.set(true);
-  };
-
-  const closeMobileDetail = (): void => {
-    mobileDetailOpen.set(false);
-    if (detailMode() === "discover") detailMode.set("item");
-  };
-
-  const roving = createRovingFocus({
-    orientation: "vertical",
-    activeId: () => activeServer()?.id ?? shown()[0]?.id,
-    items: () => shown().map((one) => ({ id: one.id })),
-    onFocusChange: (id) => {
-      selectedId.set(id);
-      if (split()) detailMode.set("item");
-    },
+  const {
+    selectedId,
+    detailMode,
+    mobileDetailOpen,
+    activeItem: activeServer,
+    selectItem: selectServer,
+    openDiscover,
+    closeMobileDetail,
+    handleRemoved,
+    roving,
+  } = createLibrarySelection({
+    all: servers,
+    shown,
+    split,
   });
 
   const whoseOf = (): number =>
@@ -662,7 +602,7 @@ export function McpSettings(props: {
                         id={one().id}
                         testID={`mcp-row-${one().id}`}
                         title={one().name}
-                        monoTitle={host.can("agents.library")}
+                        monoTitle
                         titleTone={onOf(one()) ? "ink" : "muted"}
                         glyph={
                           one().transport === "stdio" ? "terminal" : "globe"
@@ -796,6 +736,9 @@ export function McpSettings(props: {
             <If when={unread().length > 0 ? unread() : undefined}>
               {(files) => <UnreadFiles files={files()} />}
             </If>
+            <If when={foundFailure()}>
+              {(why) => <WarningLine text={why()} />}
+            </If>
           </>
         }
         detailContent={
@@ -912,16 +855,9 @@ export function McpSettings(props: {
             phone={phone()}
             onConfirm={() => {
               const id = one().id;
-              const list = shown();
-              const index = list.findIndex((entry) => entry.id === id);
-              const neighbor =
-                list[index + 1]?.id ?? list[index - 1]?.id ?? undefined;
               removing.set(undefined);
               editor.set(undefined);
-              if (selectedId() === id) {
-                selectedId.set(neighbor);
-                if (!split()) mobileDetailOpen.set(false);
-              }
+              handleRemoved(id);
               void host
                 .call("mcp", "remove", { id })
                 .catch((error: unknown) =>

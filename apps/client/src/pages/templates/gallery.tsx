@@ -20,7 +20,9 @@ import { BackButton } from "../../ui/button";
 import { avatar, control, icon, space } from "../../components/tokens";
 import { localizedText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { ModelSelect, SearchField, useModels } from "../../ui";
+import { ModelSelect } from "../../components/host-model-picker";
+import { useModels } from "../../services/models";
+import { SearchField } from "../../ui";
 import { templates, templateSource } from "./catalog";
 import {
   fillTemplate,

@@ -89,14 +89,12 @@ export function Connection(props: {
     !desktop() && ["token", "address", "not-yuki"].includes(problem() ?? "");
   const remoteReason = () =>
     problem() === "token"
-      ? "The token is wrong."
+      ? uiText("connectTokenWrongSentence")
       : problem() === "not-yuki"
-        ? "That address does not belong to a Yuki host."
-        : "The network connection failed.";
+        ? uiText("connectAddressNotYuki")
+        : uiText("connectNetworkFailed");
   const scanNotice = () =>
-    scanFailure() === "invalid"
-      ? "That isn't a Yuki connect code."
-      : unavailable();
+    scanFailure() === "invalid" ? uiText("connectInvalidCode") : unavailable();
   const connecting = () =>
     props.openingWeb || (!!host.address() && host.failures() === 0);
   const localBusy = () => starting() || props.resuming;
@@ -269,7 +267,7 @@ export function Connection(props: {
     pendingOrigin.set(undefined);
   }
 
-  const scanLabel = "Scan the code on your computer";
+  const scanLabel = () => uiText("connectScanComputerCode");
   return (
     <View style={{ ...grow, backgroundColor: c().canvas }}>
       <If when={!phone()}>
@@ -357,7 +355,7 @@ export function Connection(props: {
                 busy={Boolean(busy())}
                 scanFailure={Boolean(scanFailure())}
                 scanNotice={scanNotice()}
-                scanLabel={scanLabel}
+                scanLabel={scanLabel()}
                 error={error()}
                 onConnect={connect}
                 onDismissScan={() => scanFailure.set(undefined)}
@@ -429,7 +427,7 @@ export function Connection(props: {
                     error={
                       error() ||
                       (desktop() && problem() === "token"
-                        ? "The token is wrong"
+                        ? uiText("connectTokenWrong")
                         : "")
                     }
                     detail={
@@ -453,7 +451,7 @@ export function Connection(props: {
               >
                 <If when={tablet() && !remoteFailure()}>
                   <Button
-                    label={scanLabel}
+                    label={scanLabel()}
                     size={control.touch}
                     labelVariant="body"
                     style={{ flex: 1, paddingHorizontal: space[12] }}

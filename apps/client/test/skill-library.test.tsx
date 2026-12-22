@@ -17,7 +17,8 @@ type Variant =
   | "check-failed"
   | "check-gone"
   | "stubborn"
-  | "fail-write";
+  | "fail-write"
+  | "read-race-fail";
 
 async function page(
   options: {
@@ -618,4 +619,23 @@ test("narrow screen and Chinese navigate list -> detail -> file viewer -> Back w
   expect(zh.layout("role:menu >> label:Bob")!.height).toBeGreaterThanOrEqual(
     control.touch,
   );
+});
+
+test("skills.read discards out-of-order responses and surfaces read failures instead of empty state", async () => {
+  const app = await page({ variant: "read-race-fail" });
+  // Initial selection starts a slow read for s-notes (150ms); switch to s-deploy immediately (which fails) and then s-tidy.
+  await app.press("id:skill-row-s-deploy");
+  await app.waitFor("text:Could not read SKILL.md from disk");
+  expect(app.texts()).not.toContain("No description");
+  // Even after s-notes' 150ms slow read resolves, s-deploy's error state is not overwritten by stale s-notes text.
+  await app.wait(220);
+  expect(app.texts().join("\n")).not.toContain("# Release notes");
+  expect(app.texts()).toContain("Could not read SKILL.md from disk");
+
+  // Switching to a readable skill clears the error and shows its content.
+  await app.press("id:skill-row-s-tidy");
+  await app.waitUntil(() =>
+    app.texts().some((text) => text.includes("name: tidy")),
+  );
+  expect(app.texts()).not.toContain("Could not read SKILL.md from disk");
 });

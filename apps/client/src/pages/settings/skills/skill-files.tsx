@@ -26,6 +26,7 @@ import {
   SettingCell,
 } from "../../../ui";
 import { createPressable } from "../../../ui/behaviors";
+import { createLatestRequest } from "../library/controller";
 import { Failure, skillFailure, type SkillFailure } from "./failure";
 
 /** How tall a file stands off a phone: a screen's worth of lines. */
@@ -148,11 +149,20 @@ export function FileViewer(props: {
   const failure = signal<SkillFailure | undefined>(undefined);
   const bodyHeight = () =>
     Math.min(viewerHeight, windowSize().height - space[64] * 3);
+  const readRequest = createLatestRequest();
   effect(() => {
     const { skillId, path } = props;
+    const token = readRequest.next();
     void host.call("skills", "readFile", { id: skillId, path }).then(
-      (result) => text.set(result.text),
-      (problem: unknown) => failure.set(skillFailure(problem)),
+      (result) => {
+        if (!readRequest.isLatest(token)) return;
+        failure.set(undefined);
+        text.set(result.text);
+      },
+      (problem: unknown) => {
+        if (!readRequest.isLatest(token)) return;
+        failure.set(skillFailure(problem));
+      },
     );
   });
   const mono: TextStyle = {

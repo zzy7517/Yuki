@@ -224,7 +224,7 @@ function App() {
       if (address.token) next.searchParams.set("token", address.token);
       await host.action(async () => {
         if (!(await openUrl(next.href)).opened)
-          throw new Error("The host address could not be opened.");
+          throw new Error(uiText("connectCouldNotOpenAddress"));
       });
     } finally {
       openingWeb.set(false);

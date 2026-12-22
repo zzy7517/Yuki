@@ -174,6 +174,8 @@ function Grabber() {
  */
 export function MenuFrame(props: {
   trigger: JSX.Element;
+  /** Accessible name for the sheet's outer trigger button when `trigger` does not carry its own `role="button"`. */
+  label?: string | undefined;
   /** The popup's look: width, border, padding. */
   popupStyle: ViewStyle;
   /** The sheet's, over its full width, top rule and canvas. */
@@ -375,15 +377,27 @@ export function MenuFrame(props: {
   // children out, those two shared the gap and the trigger stood in the middle.
   const viaSheet = () => (
     <View style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}>
-      <View
-        role="button"
-        accessibilityState={{ expanded: opened() }}
-        onPress={() => change(!opened())}
-        focusVisibleStyle={focusRing(c())}
-        style={{ minWidth: 0 }}
+      <If
+        when={props.label}
+        else={
+          <View onPress={() => change(!opened())} style={{ minWidth: 0 }}>
+            {props.trigger}
+          </View>
+        }
       >
-        {props.trigger}
-      </View>
+        {(label) => (
+          <View
+            role="button"
+            accessibilityLabel={label()}
+            accessibilityState={{ expanded: opened() }}
+            onPress={() => change(!opened())}
+            focusVisibleStyle={focusRing(c())}
+            style={{ minWidth: 0 }}
+          >
+            {props.trigger}
+          </View>
+        )}
+      </If>
       {/* The sheet renders children in a top layer, so provide its menu host around it. */}
       <MenuHost.Provider value={host(false)}>
         <Sheet

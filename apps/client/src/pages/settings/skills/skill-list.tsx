@@ -1,4 +1,10 @@
 import { createFoundSelection } from "../library/found-selection";
+import {
+  createLatestRequest,
+  createLibrarySelection,
+  createPendingReconciler,
+  sameStringSet,
+} from "../library/controller";
 import type {
   AgentRuntimeInfo,
   MachineView,
@@ -23,13 +29,12 @@ import {
   Button,
   Card,
   CheckControl,
-  ConfirmDialog,
   Empty,
   Label,
   SearchField,
   Selectable,
+  WarningLine,
 } from "../../../ui";
-import { createRovingFocus } from "../../../ui/behaviors";
 import { assignedTo, type ChipAgent } from "../library/agent-chips";
 import { Discover, type DiscoverItem } from "../library/discover";
 import {
@@ -106,12 +111,8 @@ export function SkillSettings(props: {
 
   const adding = signal(false);
   const making = signal(false);
-  const selectedId = signal<string | undefined>(undefined);
-  const detailMode = signal<"item" | "discover">("item");
-  const mobileDetailOpen = signal(false);
   const editing = signal<string | undefined>(undefined);
   const reading = signal<{ id: string; path: string } | undefined>(undefined);
-  const removing = signal<SkillView | undefined>(undefined);
   const previewRevision = signal(0);
 
   const query = signal("");
@@ -119,8 +120,9 @@ export function SkillSettings(props: {
   const updating = signal(false);
   const notUpdated = signal<{ id: string; why: string }[]>([]);
   const found = signal<SkillFoundView[]>([]);
+  const foundFailure = signal<string | undefined>(undefined);
+  const foundRequest = createLatestRequest();
   const taking = signal<readonly string[]>([]);
-  const pendingAgents = signal<Record<string, readonly string[]>>({});
 
   const skills = () => host.list<SkillView>("skills");
   const load = useLoadState({ targets: () => ["skills"] });
@@ -132,44 +134,23 @@ export function SkillSettings(props: {
       ?.id;
   const edited = () => skills().find((one) => one.id === editing());
 
+  const pendingAgents = createPendingReconciler<SkillView, readonly string[]>(
+    skills,
+    (now, want) => sameStringSet(want, now.agents),
+  );
   const tickedOf = (one: SkillView): readonly string[] =>
-    pendingAgents()[one.id] ?? one.agents;
-
-  // Clear optimistic pending agent lists once the host's list catches up.
-  effect(() => {
-    const map = pendingAgents();
-    const keys = Object.keys(map);
-    if (keys.length === 0) return;
-    const byId = new Map(skills().map((one) => [one.id, one]));
-    let changed = false;
-    const next: Record<string, readonly string[]> = {};
-    for (const [id, want] of Object.entries(map)) {
-      const now = byId.get(id);
-      if (
-        now === undefined ||
-        (want.length === now.agents.length &&
-          want.every((a) => now.agents.includes(a)))
-      ) {
-        changed = true;
-      } else {
-        next[id] = want;
-      }
-    }
-    if (changed) untracked(() => pendingAgents.set(next));
-  });
+    pendingAgents.get(one.id) ?? one.agents;
 
   const writeAgents = async (
     id: string,
     nextAgents: string[],
   ): Promise<boolean> => {
-    pendingAgents.set({ ...pendingAgents(), [id]: nextAgents });
+    pendingAgents.set(id, nextAgents);
     try {
       await host.call("skills", "setAgents", { id, agents: nextAgents });
       return true;
     } catch (problem) {
-      const copy = { ...pendingAgents() };
-      delete copy[id];
-      pendingAgents.set(copy);
+      pendingAgents.set(id, undefined);
       throw problem;
     }
   };
@@ -219,10 +200,13 @@ export function SkillSettings(props: {
     void skills()
       .map((one) => `${one.id}:${one.agents.join("+")}:${one.name}`)
       .join(",");
+    const token = foundRequest.next();
     untracked(
       () =>
         void host.call("skills", "found", {}).then(
-          (result) =>
+          (result) => {
+            if (!foundRequest.isLatest(token)) return;
+            foundFailure.set(undefined);
             found.set(
               props.targets
                 ? result.skills.map((one) => ({
@@ -232,8 +216,12 @@ export function SkillSettings(props: {
                       .map((place) => "runtime:" + place.where),
                   }))
                 : result.skills,
-            ),
-          () => undefined,
+            );
+          },
+          (problem: unknown) => {
+            if (!foundRequest.isLatest(token)) return;
+            foundFailure.set(skillFailure(problem).text);
+          },
         ),
     );
   });
@@ -255,79 +243,20 @@ export function SkillSettings(props: {
     if (id !== undefined && !ids.includes(id)) whose.set(undefined);
   });
 
-  // Keep selection valid as skills are loaded, filtered, added, or removed.
-  let previousShownIds: string[] = [];
-  effect(() => {
-    const list = shown();
-    const all = skills();
-    const current = selectedId();
-    if (current !== undefined && !all.some((one) => one.id === current)) {
-      const oldIndex = previousShownIds.indexOf(current);
-      const nextId =
-        oldIndex >= 0 && list.length > 0
-          ? list[Math.min(oldIndex, list.length - 1)]?.id
-          : list[0]?.id;
-      previousShownIds = list.map((one) => one.id);
-      untracked(() => {
-        selectedId.set(nextId);
-        if (!split() && detailMode() === "item") mobileDetailOpen.set(false);
-      });
-      return;
-    }
-    previousShownIds = list.map((one) => one.id);
-    if (split() && detailMode() === "item" && list.length > 0) {
-      if (current === undefined || !list.some((one) => one.id === current)) {
-        untracked(() => selectedId.set(list[0]?.id));
-      }
-    }
-  });
-
-  const activeSkill = (): SkillView | undefined => {
-    const list = shown();
-    const current = selectedId();
-    if (current !== undefined) {
-      const exact =
-        list.find((one) => one.id === current) ??
-        (!split() ? skills().find((one) => one.id === current) : undefined);
-      if (exact !== undefined) return exact;
-    }
-    return split() ? list[0] : undefined;
-  };
-
-  const selectSkill = (id: string): void => {
-    selectedId.set(id);
-    detailMode.set("item");
-    if (!split()) mobileDetailOpen.set(true);
-  };
-
-  const openDiscover = (): void => {
-    detailMode.set("discover");
-    if (!split()) mobileDetailOpen.set(true);
-  };
-
-  const closeMobileDetail = (): void => {
-    mobileDetailOpen.set(false);
-    if (detailMode() === "discover") detailMode.set("item");
-  };
-
-  const handleRemoved = (removedId: string): void => {
-    const list = shown();
-    const index = list.findIndex((entry) => entry.id === removedId);
-    const neighbor = list[index + 1]?.id ?? list[index - 1]?.id ?? undefined;
-    if (selectedId() === removedId) {
-      selectedId.set(neighbor);
-      if (!split()) mobileDetailOpen.set(false);
-    }
-  };
-
-  const roving = createRovingFocus({
-    orientation: "vertical",
-    activeId: () => activeSkill()?.id ?? shown()[0]?.id,
-    items: () => shown().map((one) => ({ id: one.id })),
-    onFocusChange: (id) => {
-      selectedId.set(id);
-      if (split()) detailMode.set("item");
-    },
+  const {
+    selectedId,
+    detailMode,
+    mobileDetailOpen,
+    activeItem: activeSkill,
+    selectItem: selectSkill,
+    openDiscover,
+    closeMobileDetail,
+    handleRemoved,
+    roving,
+  } = createLibrarySelection({
+    all: skills,
+    shown,
+    split,
   });
 
   const whoseOf = (): number =>
@@ -708,7 +637,7 @@ export function SkillSettings(props: {
                         id={item().id}
                         testID={`skill-row-${item().id}`}
                         title={item().name}
-                        monoTitle={!host.can("agents.library")}
+                        monoTitle
                         titleTone={item().missing ? "muted" : "ink"}
                         glyph="book"
                         trailing={rowBadge(item())}
@@ -834,6 +763,9 @@ export function SkillSettings(props: {
                 </Card>
               </View>
             </If>
+            <If when={foundFailure()}>
+              {(why) => <WarningLine text={why()} />}
+            </If>
           </>
         }
         detailContent={
@@ -932,30 +864,6 @@ export function SkillSettings(props: {
             path={file().path}
             phone={phone()}
             onClose={() => reading.set(undefined)}
-          />
-        )}
-      </If>
-      <If when={removing()}>
-        {(one) => (
-          <ConfirmDialog
-            title={uiText("libraryRemoveTitle", { name: one().name })}
-            description={uiText(
-              host.can("agents.library")
-                ? "libraryRemoveBodyRuntime"
-                : "libraryRemoveBody",
-            )}
-            confirmLabel={uiText("libraryRemove")}
-            tone="danger"
-            phone={phone()}
-            onConfirm={() => {
-              const id = one().id;
-              removing.set(undefined);
-              handleRemoved(id);
-              void host
-                .call("skills", "remove", { id })
-                .catch((problem: unknown) => say(problem));
-            }}
-            onClose={() => removing.set(undefined)}
           />
         )}
       </If>

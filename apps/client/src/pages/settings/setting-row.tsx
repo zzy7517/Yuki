@@ -26,7 +26,7 @@ import { formatLocale, uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { runtimeName } from "../../services/machine-refusal";
 import { ListRow, settingTriggerStyle } from "../../ui";
-import { ModelSelect } from "../../ui/select";
+import { ModelSelect } from "../../components/host-model-picker";
 import { EntityRow, leadingBoxWidth, StatusLine } from "./section";
 
 /** 48,213 → "48k": a token count the way a row's meta line says it. */

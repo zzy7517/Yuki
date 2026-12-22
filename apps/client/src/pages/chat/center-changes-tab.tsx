@@ -50,12 +50,8 @@ import type {
   CenterChangesTab,
   CenterTabsController,
 } from "./center-tabs-state";
-import {
-  diffDrawingOf,
-  DiffLine,
-  type DiffPair,
-  splitAt,
-} from "./workspace-diff";
+import { DiffLine } from "./workspace-diff";
+import { diffDrawingOf, type DiffPair, splitAt } from "./workspace-diff-model";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { codeOf, openedFailure } from "./workspace-policy";
 import {

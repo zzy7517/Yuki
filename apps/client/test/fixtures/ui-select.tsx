@@ -2,7 +2,8 @@ import type { LlmModel } from "@yuki/client-contracts";
 import { mount, signal, Text, View } from "nsh";
 import { Screen } from "../../src/components/theme";
 import { createHost, Host } from "../../src/services/host";
-import { Label, LayoutSelect, ModelSelect } from "../../src/ui";
+import { ModelSelect } from "../../src/components/host-model-picker";
+import { Label, LayoutSelect } from "../../src/ui";
 
 const choices = [
   { value: "alpha", title: "Alpha" },

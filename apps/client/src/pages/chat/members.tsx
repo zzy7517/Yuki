@@ -243,6 +243,17 @@ export function StewardMenu(props: {
       when={runtime()}
       else={
         <MenuFrame
+          label={
+            inSheet()
+              ? uiText(
+                  inComposer()
+                    ? props.leader
+                      ? "switchLeaderAgent"
+                      : "switchAgent"
+                    : "steward2",
+                )
+              : undefined
+          }
           scroll
           disabled={props.disabled}
           align="start"
@@ -255,9 +266,11 @@ export function StewardMenu(props: {
             inComposer() ? (
               <View
                 testID="composer-agent-picker"
-                accessibilityLabel={uiText(
-                  props.leader ? "switchLeaderAgent" : "switchAgent",
-                )}
+                accessibilityLabel={
+                  inSheet()
+                    ? undefined
+                    : uiText(props.leader ? "switchLeaderAgent" : "switchAgent")
+                }
                 accessibilityState={{ disabled: !!props.disabled }}
                 focusVisibleStyle={focusRing(c())}
                 hoverStyle={
@@ -289,7 +302,7 @@ export function StewardMenu(props: {
               </View>
             ) : (
               <View
-                accessibilityLabel={uiText("steward2")}
+                accessibilityLabel={inSheet() ? undefined : uiText("steward2")}
                 hitSlop={touchSlop(control.sm)}
                 onMouseEnter={() => hovered.set(canHover)}
                 onMouseLeave={() => hovered.set(false)}

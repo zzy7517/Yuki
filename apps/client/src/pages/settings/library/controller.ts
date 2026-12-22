@@ -1,0 +1,172 @@
+import { cleanup, effect, signal, untracked } from "nsh";
+import { createRovingFocus } from "../../../ui/behaviors";
+
+/** Compare two string sets regardless of element order. */
+export function sameStringSet(
+  a: readonly string[],
+  b: readonly string[],
+): boolean {
+  return a.length === b.length && a.every((id) => b.includes(id));
+}
+
+/**
+ * Monotonic request generation guard for async library reads (`mcp.found`,
+ * `skills.found`, `skills.read`, `skills.readFile`). Discards out-of-order
+ * responses and any responses resolving after component cleanup.
+ */
+export function createLatestRequest() {
+  let seq = 0;
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+  return {
+    next: () => ++seq,
+    isLatest: (token: number) => alive && token === seq,
+    cancel: () => {
+      seq += 1;
+    },
+  };
+}
+
+/**
+ * Optimistic per-item pending state map that automatically clears an item's
+ * pending entry once the host list catches up (or removes the item).
+ */
+export function createPendingReconciler<TItem extends { id: string }, TPending>(
+  items: () => readonly TItem[],
+  matches: (item: TItem, pending: TPending) => boolean,
+) {
+  const pendingById = signal<Record<string, TPending>>({});
+
+  effect(() => {
+    const map = pendingById();
+    const keys = Object.keys(map);
+    if (keys.length === 0) return;
+    const byId = new Map(items().map((one) => [one.id, one]));
+    let changed = false;
+    const next: Record<string, TPending> = {};
+    for (const [id, wait] of Object.entries(map)) {
+      const now = byId.get(id);
+      if (now === undefined || matches(now, wait)) {
+        changed = true;
+      } else {
+        next[id] = wait;
+      }
+    }
+    if (changed) untracked(() => pendingById.set(next));
+  });
+
+  return {
+    get: (id: string): TPending | undefined => pendingById()[id],
+    set: (id: string, next: TPending | undefined): void => {
+      const copy = { ...pendingById() };
+      if (next === undefined) delete copy[id];
+      else copy[id] = next;
+      pendingById.set(copy);
+    },
+  };
+}
+
+/**
+ * Master-detail selection, neighbor fallback on removal, mobile detail drawer,
+ * Discover mode toggle, and vertical roving focus shared by MCP & Skills libraries.
+ */
+export function createLibrarySelection<TItem extends { id: string }>(options: {
+  all: () => readonly TItem[];
+  shown: () => readonly TItem[];
+  split: () => boolean;
+}) {
+  const selectedId = signal<string | undefined>(undefined);
+  const detailMode = signal<"item" | "discover">("item");
+  const mobileDetailOpen = signal(false);
+
+  let previousShownIds: string[] = [];
+  effect(() => {
+    const list = options.shown();
+    const all = options.all();
+    const current = selectedId();
+    if (current !== undefined && !all.some((one) => one.id === current)) {
+      const oldIndex = previousShownIds.indexOf(current);
+      const nextId =
+        oldIndex >= 0 && list.length > 0
+          ? list[Math.min(oldIndex, list.length - 1)]?.id
+          : list[0]?.id;
+      previousShownIds = list.map((one) => one.id);
+      untracked(() => {
+        selectedId.set(nextId);
+        if (!options.split() && detailMode() === "item")
+          mobileDetailOpen.set(false);
+      });
+      return;
+    }
+    previousShownIds = list.map((one) => one.id);
+    if (options.split() && detailMode() === "item" && list.length > 0) {
+      if (current === undefined || !list.some((one) => one.id === current)) {
+        untracked(() => selectedId.set(list[0]?.id));
+      }
+    }
+  });
+
+  const activeItem = (): TItem | undefined => {
+    const list = options.shown();
+    const current = selectedId();
+    if (current !== undefined) {
+      const exact =
+        list.find((one) => one.id === current) ??
+        (!options.split()
+          ? options.all().find((one) => one.id === current)
+          : undefined);
+      if (exact !== undefined) return exact;
+    }
+    return options.split() ? list[0] : undefined;
+  };
+
+  const selectItem = (id: string): void => {
+    selectedId.set(id);
+    detailMode.set("item");
+    if (!options.split()) mobileDetailOpen.set(true);
+  };
+
+  const openDiscover = (): void => {
+    detailMode.set("discover");
+    if (!options.split()) mobileDetailOpen.set(true);
+  };
+
+  const closeMobileDetail = (): void => {
+    mobileDetailOpen.set(false);
+    if (detailMode() === "discover") detailMode.set("item");
+  };
+
+  const handleRemoved = (removedId: string): void => {
+    const list = options.shown();
+    const index = list.findIndex((entry) => entry.id === removedId);
+    const neighbor = list[index + 1]?.id ?? list[index - 1]?.id ?? undefined;
+    if (selectedId() === removedId) {
+      selectedId.set(neighbor);
+      if (!options.split()) mobileDetailOpen.set(false);
+    }
+  };
+
+  const roving = createRovingFocus({
+    orientation: "vertical",
+    activeId: () => activeItem()?.id ?? options.shown()[0]?.id,
+    items: () => options.shown().map((one) => ({ id: one.id })),
+    onFocusChange: (id) => {
+      selectedId.set(id);
+      if (options.split()) detailMode.set("item");
+    },
+  });
+
+  return {
+    selectedId,
+    detailMode,
+    mobileDetailOpen,
+    activeItem,
+    selectItem,
+    openDiscover,
+    closeMobileDetail,
+    handleRemoved,
+    roving,
+  };
+}

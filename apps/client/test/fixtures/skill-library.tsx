@@ -592,6 +592,14 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
       switch (action) {
         case "read":
           requireThere();
+          if (variant === "read-race-fail") {
+            if (id === "s-notes") {
+              await new Promise((done) => setTimeout(done, 150));
+            }
+            if (id === "s-deploy") {
+              return refuse("unavailable", "Could not read SKILL.md from disk");
+            }
+          }
           return { text: files[id] ?? "" } as T;
         case "save": {
           requireThere();

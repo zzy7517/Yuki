@@ -87,10 +87,10 @@ export function addressFrom(value: string): string {
     url.username ||
     url.password
   ) {
-    throw new Error("Enter an HTTP or HTTPS host address.");
+    throw new Error(uiText("connectEnterHttpAddress"));
   }
   if (url.pathname !== "/" && url.pathname !== "/ws") {
-    throw new Error("Use the host address without a page path.");
+    throw new Error(uiText("connectNoPagePath"));
   }
   return url.origin.replace(/^ws/, "http");
 }
@@ -679,7 +679,7 @@ export function createHost(options: HostOptions = {}) {
     args?: OperationArgsOf<Target, Action>,
     options?: { timeoutMs?: number },
   ): Promise<CallResult<Given, Target, Action>> {
-    if (!wire) throw new Error("Connect to a host first.");
+    if (!wire) throw new Error(uiText("connectHostFirst"));
     return wire.call<CallResult<Given, Target, Action>>(
       target,
       action,

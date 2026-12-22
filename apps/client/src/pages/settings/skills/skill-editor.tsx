@@ -31,6 +31,7 @@ import {
   Modal,
 } from "../../../ui";
 import { createDismissable } from "../../../ui/behaviors";
+import { createLatestRequest } from "../library/controller";
 import { Failure, skillFailure, type SkillFailure } from "./failure";
 
 /** How tall the text stands off a phone: a file's worth of lines. */
@@ -66,19 +67,19 @@ export function SkillEditor(props: {
   };
   const bodyHeight = () =>
     Math.min(editorHeight, windowSize().height - space[64] * 3);
+  const readRequest = createLatestRequest();
   effect(() => {
-    let current = true;
-    cleanup(() => {
-      current = false;
-    });
-    void host.call("skills", "read", { id: props.skillId }).then(
+    const id = props.skillId;
+    const token = readRequest.next();
+    void host.call("skills", "read", { id }).then(
       (result) => {
-        if (!current) return;
+        if (!readRequest.isLatest(token)) return;
+        failure.set(undefined);
         text.set(result.text);
         saved.set(result.text);
       },
       (problem: unknown) => {
-        if (!current) return;
+        if (!readRequest.isLatest(token)) return;
         failure.set(skillFailure(problem));
       },
     );

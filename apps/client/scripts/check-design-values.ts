@@ -74,6 +74,20 @@ function scan(): Match[] {
 
 const allowance = /(?:\/\/|\/\*|\{\/\*)\s*design-value:(.*)$/;
 
+/** Only design-token / visual-value rules may be exempted by `// design-value: <reason>`.
+ * Copy, accessible-label, layering, and primitive-usage rules (`copy-jsx`, `button-label`,
+ * `shared-no-pages`, `no-raw-selectable-view`, `tone-no-legacy-imports`) are never exemptible. */
+const DESIGN_VALUE_RULES = new Set([
+  "design-color",
+  "design-grid",
+  "design-number",
+  "type-scale",
+  "interaction-style",
+  "tone-no-pastel-fill",
+  "copy-em-dash",
+  "copy-hint-length",
+]);
+
 /** Whether a line lets `match` keep its value, or why the allowance does not count. */
 function allowed(
   match: Match,
@@ -89,11 +103,19 @@ function allowed(
     const found = allowance.exec(line);
     if (!found) continue;
     const reason = found[1]!.replace(/\*\/\}?\s*$/, "").trim();
-    if (reason) return { ok: true };
-    return {
-      ok: false,
-      reason: "`design-value:` needs a reason after it",
-    };
+    if (!reason) {
+      return {
+        ok: false,
+        reason: "`design-value:` needs a reason after it",
+      };
+    }
+    if (!DESIGN_VALUE_RULES.has(match.ruleId)) {
+      return {
+        ok: false,
+        reason: `\`design-value:\` cannot exempt rule \`${match.ruleId}\``,
+      };
+    }
+    return { ok: true };
   }
   return { ok: false };
 }

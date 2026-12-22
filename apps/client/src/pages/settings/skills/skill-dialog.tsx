@@ -1,11 +1,12 @@
 import { AgentChip, assignedTo, withoutTarget } from "../library/agent-chips";
+import { createLatestRequest } from "../library/controller";
 import type {
   AgentRuntimeInfo,
   ProjectView,
   SkillRootsView,
   SkillView,
 } from "@yuki/client-contracts";
-import { cleanup, effect, signal, untracked, View } from "nsh";
+import { effect, signal, untracked, View } from "nsh";
 import { colors, row } from "../../../components";
 import { StatusDot } from "../../../components/status-dot";
 import { control, space, weight } from "../../../components/tokens";
@@ -91,32 +92,43 @@ export function SkillDetail(props: {
   // Read SKILL.md preview for the selected skill when its folder exists.
   const preview = signal<string | undefined>(undefined);
   const previewLoading = signal(false);
+  const previewFailure = signal<SkillFailure | undefined>(undefined);
+  const previewRequest = createLatestRequest();
+  let previewSkillId: string | undefined;
   effect(() => {
     const id = skill().id;
     const isMissing = skill().missing;
     void props.previewRevision;
     void skill().update;
+    const sameSkill = id === previewSkillId;
+    previewSkillId = id;
     if (isMissing || !host.can("skills.read")) {
+      previewRequest.cancel();
       untracked(() => {
         preview.set(undefined);
+        previewFailure.set(undefined);
         previewLoading.set(false);
       });
       return;
     }
-    let alive = true;
-    cleanup(() => {
-      alive = false;
+    const token = previewRequest.next();
+    untracked(() => {
+      if (!sameSkill) {
+        preview.set(undefined);
+        previewFailure.set(undefined);
+      }
+      previewLoading.set(true);
     });
-    untracked(() => previewLoading.set(true));
     void host.call("skills", "read", { id }).then(
       (result) => {
-        if (!alive) return;
+        if (!previewRequest.isLatest(token)) return;
         preview.set(result.text);
+        previewFailure.set(undefined);
         previewLoading.set(false);
       },
-      () => {
-        if (!alive) return;
-        preview.set(undefined);
+      (problem: unknown) => {
+        if (!previewRequest.isLatest(token)) return;
+        previewFailure.set(skillFailure(problem));
         previewLoading.set(false);
       },
     );
@@ -598,15 +610,20 @@ export function SkillDetail(props: {
             ) : undefined
           }
         >
-          <SettingCell style={{ padding: space[12] }}>
+          <SettingCell style={{ padding: space[12], gap: space[8] }}>
+            <If when={previewFailure()}>
+              {(why) => <Failure failure={why()} />}
+            </If>
             <If
               when={preview() !== undefined}
               else={
-                <Label variant="small" tone="muted">
-                  {previewLoading()
-                    ? uiText("libraryPreviewLoading")
-                    : uiText("libraryNoDescription")}
-                </Label>
+                <If when={!previewFailure() || previewLoading()}>
+                  <Label variant="small" tone="muted">
+                    {previewLoading()
+                      ? uiText("libraryPreviewLoading")
+                      : uiText("libraryNoDescription")}
+                  </Label>
+                </If>
               }
             >
               <CodeBlock
