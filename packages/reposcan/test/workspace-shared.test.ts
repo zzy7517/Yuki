@@ -1,0 +1,219 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  findInstallPoints,
+  gitEnv,
+  scanNested,
+  SKIPPED_DIRS,
+  SKIPPED_PROJECT_DIRS,
+  VCS_METADATA_DIRS,
+} from "../src";
+import {
+  nodeProjectFilesFs,
+  SKIPPED_PROJECT_DIRS as PROJECT_FILES_SKIPPED,
+  walkProjectFiles,
+  workspaceFilesFs,
+} from "../src/project-files";
+import { validWorkspacePath, workspaceFile } from "../src/workspace-file";
+import { workspaceImage } from "../src/workspace-image";
+import {
+  countFileLinesLocal,
+  diffBatchKey,
+  isValidBranchRef,
+  workspaceDiff,
+  workspaceDiffBatch,
+  workspaceStatus,
+  type WorkspaceOpsDeps,
+} from "../src/workspace-ops";
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+}
+
+const git = (cwd: string, ...args: string[]): string =>
+  execFileSync(
+    "git",
+    [
+      "-C",
+      cwd,
+      "-c",
+      "user.name=Tests",
+      "-c",
+      "user.email=tests@example.invalid",
+      ...args,
+    ],
+    { encoding: "utf8", env: gitEnv(process.env) },
+  ).trim();
+
+describe("unified SKIPPED_PROJECT_DIRS across scanNested, walkProjectFiles, and findInstallPoints", () => {
+  it("shares the exact same skipped directory source and skips all VCS + build/cache/IDE folders", async () => {
+    expect(PROJECT_FILES_SKIPPED).toBe(SKIPPED_PROJECT_DIRS);
+    for (const dir of SKIPPED_DIRS) {
+      expect(SKIPPED_PROJECT_DIRS.has(dir)).toBe(true);
+    }
+    for (const vcs of VCS_METADATA_DIRS) {
+      expect(SKIPPED_PROJECT_DIRS.has(vcs)).toBe(true);
+    }
+
+    const root = tempDir("yuki-reposcan-skipped-");
+    mkdirSync(join(root, "src"), { recursive: true });
+    writeFileSync(join(root, "src", "index.ts"), "export const ok = 1;\n");
+
+    // Populate files and lockfiles inside newly unified skipped directories from both sides:
+    // `.jj`, `CVS`, `.parcel-cache`, `vendor` (from scan.ts) and `out`, `.nuxt`, `.nsh`, `.yuki`, `.idea` (from project-files.ts).
+    for (const skipped of [
+      ".jj",
+      "CVS",
+      ".parcel-cache",
+      "vendor",
+      "out",
+      ".nuxt",
+      ".nsh",
+      ".yuki",
+      ".idea",
+      "node_modules",
+    ]) {
+      const folder = join(root, skipped);
+      mkdirSync(join(folder, ".git", "objects"), { recursive: true });
+      mkdirSync(join(folder, ".git", "refs"), { recursive: true });
+      writeFileSync(join(folder, ".git", "HEAD"), "ref: refs/heads/main\n");
+      writeFileSync(join(folder, "leaked.txt"), "nope\n");
+      writeFileSync(join(folder, "package.json"), '{"name":"ignored"}');
+      writeFileSync(join(folder, "pnpm-lock.yaml"), "lockfileVersion: '9.0'");
+    }
+
+    const walked = await walkProjectFiles(workspaceFilesFs, root, 100);
+    expect(walked).toEqual({
+      files: ["src/index.ts"],
+      truncated: false,
+    });
+    const unconfined = await walkProjectFiles(nodeProjectFilesFs, root, 100);
+    expect(unconfined.files).toEqual([join("src", "index.ts")]);
+
+    const nested = await scanNested(root, "linux");
+    expect(nested).toEqual({
+      itself: false,
+      repositories: [],
+      truncated: false,
+    });
+
+    expect(await findInstallPoints(root)).toEqual([]);
+  });
+});
+
+describe("shared @yuki/reposcan workspace subpath modules", () => {
+  it("runs workspaceFile, workspaceImage, and workspaceStatus/Diff/DiffBatch directly from @yuki/reposcan/*", async () => {
+    const root = tempDir("yuki-reposcan-ws-");
+    git(root, "init", "-q", "-b", "main");
+    writeFileSync(join(root, "app.ts"), "const a = 1;\n");
+    git(root, "add", ".");
+    git(root, "commit", "-qm", "init");
+
+    writeFileSync(join(root, "app.ts"), "const a = 2;\n");
+    writeFileSync(join(root, "notes.md"), "hello\nworld");
+
+    expect(validWorkspacePath("app.ts")).toBe(true);
+    expect(validWorkspacePath("../escape")).toBe(false);
+    expect(isValidBranchRef("yuki/task-1")).toBe(true);
+    expect(
+      await workspaceImage("image/png", Buffer.from([1, 2, 3])),
+    ).toBeUndefined();
+
+    const read = await workspaceFile({
+      op: "workspace",
+      root,
+      scope: "test",
+      path: "app.ts",
+    });
+    expect("file" in read && read.file.lines).toEqual(["const a = 2;"]);
+
+    const deps: WorkspaceOpsDeps = {
+      async git(args, cwd, what) {
+        try {
+          const out = execFileSync("git", [...args], {
+            cwd,
+            encoding: "utf8",
+            env: gitEnv(process.env),
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          return { ok: true, stdout: out, said: "" };
+        } catch (error) {
+          const status =
+            typeof error === "object" && error !== null && "status" in error
+              ? String(error.status)
+              : "1";
+          const stderr =
+            typeof error === "object" &&
+            error !== null &&
+            "stderr" in error &&
+            typeof error.stderr === "string"
+              ? error.stderr.trim()
+              : "";
+          return {
+            ok: false,
+            stdout: "",
+            said: stderr || `${what} (exit ${status})`,
+          };
+        }
+      },
+    };
+
+    const status = await workspaceStatus({ root, scope: "test" }, deps);
+    expect("status" in status).toBe(true);
+    if ("status" in status) {
+      expect(status.status.changes).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            path: "app.ts",
+            change: "modified",
+            plus: 1,
+            minus: 1,
+          }),
+          expect.objectContaining({
+            path: "notes.md",
+            change: "untracked",
+            plus: 2,
+            minus: 0,
+          }),
+        ]),
+      );
+    }
+
+    const diff = await workspaceDiff(
+      { root, scope: "test", path: "app.ts" },
+      deps,
+    );
+    expect("diff" in diff && diff.diff.plus).toBe(1);
+
+    const batch = await workspaceDiffBatch(
+      {
+        root,
+        scope: "test",
+        items: [{ path: "app.ts" }, { path: "notes.md" }],
+      },
+      deps,
+    );
+    expect("results" in batch).toBe(true);
+    if ("results" in batch) {
+      expect(batch.results[diffBatchKey("app.ts")]?.ok).toBe(true);
+      expect(batch.results[diffBatchKey("notes.md")]?.ok).toBe(true);
+    }
+
+    expect(await countFileLinesLocal(root, "notes.md")).toEqual({
+      plus: 2,
+      minus: 0,
+    });
+  });
+});

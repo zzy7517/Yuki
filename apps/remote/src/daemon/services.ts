@@ -1,4 +1,4 @@
-import { workspaceFile, type WorkspaceOp } from "../workspace-file";
+import { workspaceFile, type WorkspaceOp } from "@yuki/reposcan/workspace-file";
 import {
   workspaceDiff,
   workspaceDiffBatch,
@@ -10,7 +10,7 @@ import {
   type WorkspaceOpsDeps,
   type WorkspaceStatusReply,
   type WorkspaceStatusRequest,
-} from "../workspace-ops";
+} from "@yuki/reposcan/workspace-ops";
 /*
  * What the daemon does on its machine besides owning sessions: the places of a machine as
  * `@yuki/places` answers them (list, resolve, make a directory, clone, search), by the same rules
@@ -77,7 +77,7 @@ import {
   workspaceFilesFs,
   type ProjectFilesOp,
   walkProjectFiles,
-} from "../project-files";
+} from "@yuki/reposcan/project-files";
 import { runProgram } from "../run";
 import {
   accountUsageOf,

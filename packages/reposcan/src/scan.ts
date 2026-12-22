@@ -51,12 +51,14 @@ export const MAX_DEPTH = 3;
 /** The most repositories a scan names (orca's `DEFAULT_MAX_REPOS`). */
 export const MAX_REPOSITORIES = 100;
 
-/** Never looked into: build output, caches, and vendored/package stores that hold no projects. */
+/** Never looked into: build output, caches, IDE/tool state, and vendored/package stores that hold no projects. */
 export const SKIPPED_DIRS: ReadonlySet<string> = new Set([
   "node_modules",
   ".next",
+  ".nuxt",
   "dist",
   "build",
+  "out",
   "target",
   "venv",
   ".venv",
@@ -66,18 +68,35 @@ export const SKIPPED_DIRS: ReadonlySet<string> = new Set([
   "__pycache__",
   ".turbo",
   ".parcel-cache",
+  ".nsh",
+  ".eta",
+  ".yuki",
+  ".idea",
 ]);
 
 /** A version control system's own directory: its parent is the repository (orca's `VCS_METADATA_DIRS`). */
-const METADATA = new Set([".git", ".svn", ".hg", ".jj", ".sl", ".repo", "CVS"]);
+export const VCS_METADATA_DIRS: ReadonlySet<string> = new Set([
+  ".git",
+  ".svn",
+  ".hg",
+  ".jj",
+  ".sl",
+  ".repo",
+  "CVS",
+]);
+
+/** Single shared ignore table across repository scanning, dependency discovery, and project file walks. */
+export const SKIPPED_PROJECT_DIRS: ReadonlySet<string> = new Set([
+  ...SKIPPED_DIRS,
+  ...VCS_METADATA_DIRS,
+]);
 
 /**
  * Whether a directory is passed over without being opened, by its name, how far below the one
  * asked of it is (`depth`: its parent's), and the machine's system.
  */
 const passedOver = (name: string, depth: number, os: string): boolean =>
-  SKIPPED_DIRS.has(name) ||
-  METADATA.has(name) ||
+  SKIPPED_PROJECT_DIRS.has(name) ||
   // The macOS `Library` is millions of entries of nobody's code, as the search knows it too.
   (name === "Library" && os === "darwin") ||
   (depth > 0 && name.startsWith("."));

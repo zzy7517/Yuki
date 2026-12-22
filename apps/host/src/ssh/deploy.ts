@@ -1128,6 +1128,7 @@ function stale(dist: string, root: string): boolean {
     "pnpm-lock.yaml",
     "packages/runtimes/src",
     "scripts/remote.mjs",
+    "packages/reposcan/package.json",
     "packages/reposcan/src",
     "packages/places/src",
     "packages/client-contracts/src",

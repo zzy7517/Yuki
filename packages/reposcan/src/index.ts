@@ -56,6 +56,8 @@ export {
   MAX_REPOSITORIES,
   scanNested,
   SKIPPED_DIRS,
+  SKIPPED_PROJECT_DIRS,
+  VCS_METADATA_DIRS,
 } from "./scan";
 export {
   type Build,
@@ -90,6 +92,56 @@ export {
   prepareProjectWorkspace,
   type ProjectWorkspace,
 } from "./project-workspace";
+export { workspaceImage } from "./workspace-image";
+export {
+  validWorkspacePath,
+  workspaceFile,
+  type WorkspaceOp,
+  type WorkspaceReply,
+} from "./workspace-file";
+export {
+  MAX_FILES,
+  MAX_LOOKED,
+  nodeProjectFilesFs,
+  type ProjectFileEntry,
+  type ProjectFilesFs,
+  type ProjectFilesOp,
+  walkProjectFiles,
+  workspaceFilesFs,
+} from "./project-files";
+export {
+  automaticTarget,
+  CHANGES_MAX,
+  COUNT_LINES_MAX,
+  countFileLinesLocal,
+  DIFF_LINES_MAX,
+  diffBatchKey,
+  LINE_CHARS_MAX,
+  parseNumstat,
+  parseRawAndNumstat,
+  parseRawEntries,
+  parseRemoteRefs,
+  readDiffOutput,
+  readStatusOutput,
+  rowsOf,
+  splitMultiDiff,
+  type StatusEntry,
+  UNCOUNTED_MAX,
+  workspaceDiff,
+  workspaceDiffBatch,
+  type WorkspaceDiffBatchEntry,
+  type WorkspaceDiffBatchItem,
+  type WorkspaceDiffBatchReply,
+  type WorkspaceDiffBatchRequest,
+  type WorkspaceDiffReply,
+  type WorkspaceDiffRequest,
+  type WorkspaceGitResult,
+  type WorkspaceOpError,
+  type WorkspaceOpsDeps,
+  workspaceStatus,
+  type WorkspaceStatusReply,
+  type WorkspaceStatusRequest,
+} from "./workspace-ops";
 export {
   checkpointWorkspace,
   createLayerGuard,

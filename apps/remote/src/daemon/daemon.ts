@@ -1,4 +1,4 @@
-import type { WorkspaceOp } from "../workspace-file";
+import type { WorkspaceOp } from "@yuki/reposcan/workspace-file";
 /*
  * The daemon: one for each Unix user, listening on a Unix socket under the user's home
  * (`self.ts`, `paths()`), started by the host detached from the SSH session that started it, so
@@ -69,7 +69,7 @@ import type {
   MachinePlaceOp,
   RustSessionActivation,
 } from "@yuki/client-contracts";
-import type { ProjectFilesOp } from "../project-files";
+import type { ProjectFilesOp } from "@yuki/reposcan/project-files";
 import {
   resolveRustSessionEnv,
   rustAccelerationPromptNote,

@@ -7,7 +7,11 @@
   "license": "Apache-2.0",
   "exports": {
     ".": "./src/index.ts",
-    "./remote-git": "./src/remote-git.ts"
+    "./remote-git": "./src/remote-git.ts",
+    "./workspace-file": "./src/workspace-file.ts",
+    "./workspace-image": "./src/workspace-image.ts",
+    "./project-files": "./src/project-files.ts",
+    "./workspace-ops": "./src/workspace-ops.ts"
   },
   "main": "./src/index.ts",
   "types": "./src/index.ts",

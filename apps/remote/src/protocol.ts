@@ -1,4 +1,4 @@
-import type { WorkspaceOp } from "./workspace-file";
+import type { WorkspaceOp } from "@yuki/reposcan/workspace-file";
 import type {
   WorkspaceDiffBatchReply,
   WorkspaceDiffBatchRequest,
@@ -6,7 +6,7 @@ import type {
   WorkspaceDiffRequest,
   WorkspaceStatusReply,
   WorkspaceStatusRequest,
-} from "./workspace-ops";
+} from "@yuki/reposcan/workspace-ops";
 /*
  * The wire protocol between the Yuki host and its remote program (`apps/remote`): what a
  * connection carries, framed for `ssh`'s stdio.
@@ -73,7 +73,7 @@ import type {
   WorktreeFacts,
   WorktreeRemoval,
 } from "@yuki/reposcan";
-import type { ProjectFilesOp } from "./project-files";
+import type { ProjectFilesOp } from "@yuki/reposcan/project-files";
 
 /** The protocol's major version: a daemon of another one is not spoken to. */
 export const PROTOCOL = 1;

@@ -44,7 +44,10 @@ import type {
   SshRemoteSession,
 } from "@yuki/client-contracts";
 import { PathRules } from "@yuki/places";
-import type { WorkspaceOp, WorkspaceReply } from "@yuki/remote/workspace-file";
+import type {
+  WorkspaceOp,
+  WorkspaceReply,
+} from "@yuki/reposcan/workspace-file";
 import type {
   WorkspaceDiffBatchReply,
   WorkspaceDiffBatchRequest,
@@ -52,8 +55,8 @@ import type {
   WorkspaceDiffRequest,
   WorkspaceStatusReply,
   WorkspaceStatusRequest,
-} from "@yuki/remote/workspace-ops";
-import type { ProjectFilesOp } from "@yuki/remote/project-files";
+} from "@yuki/reposcan/workspace-ops";
+import type { ProjectFilesOp } from "@yuki/reposcan/project-files";
 import {
   ErrorCode,
   REMOTE_ROOT_NAME,
