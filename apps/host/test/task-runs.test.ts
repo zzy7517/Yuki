@@ -51,7 +51,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { disallowedToolsFor } from "../src/sessions";
 import { TaskStore } from "../src/tasks/store";
-import { section, until } from "./client";
+import { connect, section, until } from "./client";
 import { projectRows } from "./project-rows";
 import { fakePlatform } from "./channel-fake";
 import { reads } from "./sentence";
@@ -5388,9 +5388,16 @@ describe("the host's tools", () => {
         { kind: "user", agentId: null },
       );
       expect(legacyLocal!.workspace.mode).toBe("local");
-      await page(world, legacyLocal!.id);
+      const legacyDetail = await page(world, legacyLocal!.id);
       const legacyRun = await runIs(world, legacyLocal!.id, "completed");
       expect(legacyRun.workspace).toBe(repo);
+      // `tasks.workspaceFor({ parent })` probes the parent's Git directory instead of inheriting
+      // its legacy `local` mode.
+      expect(
+        await world.call<TaskResults["workspaceFor"]>("tasks", "workspaceFor", {
+          parent: legacyLocal!.id,
+        }),
+      ).toEqual({ mode: "worktree" });
 
       expect(workerReplies[0]!.refused).toBe(true);
       expect(workerReplies[0]!.text).toContain("workspace");
@@ -5413,7 +5420,21 @@ describe("the host's tools", () => {
       ).tasks[0]!;
       expect(childFromRpc.workspace.mode).toBe("worktree");
 
-      // Legacy local task can still be marked done and archived cleanly.
+      // Legacy local task can continue conversing (follow-up turn in the same local workspace),
+      // then be marked done and archived cleanly.
+      await world.send({
+        conversationId: legacyDetail.executionConversationId!,
+        text: "Follow up on legacy local task.",
+      });
+      await until(
+        () =>
+          runsOf(world, legacyLocal!.id).filter(
+            (run) => run.status === "completed",
+          ).length >= 2,
+        "legacy local follow-up run completed",
+      );
+      expect(runsOf(world, legacyLocal!.id).at(-1)?.workspace).toBe(repo);
+
       await world.call("tasks", "update", {
         taskId: legacyLocal!.id,
         status: "done",
@@ -5497,8 +5518,8 @@ describe("the host's tools", () => {
     });
     try {
       // Primary directory is NOT a Git repo; nested secondary directory IS a Git repo.
-      const mixedRoot = join(world.dataDir, "hahaha");
-      const nestedRepo = join(mixedRoot, "Setsuna");
+      const mixedRoot = join(world.dataDir, "mixed-root");
+      const nestedRepo = join(mixedRoot, "nested-repo");
       mkdirSync(mixedRoot, { recursive: true });
       repository(nestedRepo);
       const { project: mixedProject } = await world.project(mixedRoot);
@@ -5567,6 +5588,57 @@ describe("the host's tools", () => {
       await world.stop();
     }
   }, 30_000);
+
+  it("deduplicates concurrent confirmDraft clicks while workspace probing is in flight", async () => {
+    const release = latch();
+    let probes = 0;
+    const { world, agent, conversation } = await yard({
+      runtimes: [claude(model(finishes("Done.")).turn)],
+      isRepository: async () => {
+        probes += 1;
+        await release.wait;
+        return true;
+      },
+    });
+    const otherClient = connect(
+      `${world.host.url.replace("http://", "ws://")}/ws`,
+    );
+    try {
+      await otherClient.greeted;
+      const draft = world.host.product.engine.timeline.append({
+        conversationId: conversation.id,
+        kind: "task_draft",
+        author: "agent",
+        agentId: agent.id,
+        text: "Concurrent Confirm",
+        data: {
+          title: "Concurrent Confirm",
+          description: "Double click guard.",
+          status: "backlog",
+          assignee: agent.id,
+        },
+      });
+      const first = world.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        { conversationId: conversation.id, messageId: draft.id },
+      );
+      const second = otherClient.wire.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        { conversationId: conversation.id, messageId: draft.id },
+      );
+      await until(() => probes === 2, "both confirmDraft probes started");
+      release.open();
+      const [a, b] = await Promise.all([first, second]);
+      expect(a.task.id).toBe(b.task.id);
+      expect(boardOf(world)).toHaveLength(1);
+    } finally {
+      release.open();
+      otherClient.close();
+      await world.stop();
+    }
+  }, 20_000);
 
   it("tells a conversation's readers of a draft as it is written, while the run goes on", async () => {
     const drafted = latch();

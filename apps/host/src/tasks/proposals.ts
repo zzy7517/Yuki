@@ -61,6 +61,19 @@ export function proposedDescription(input: {
   ].join("\n");
 }
 
+/**
+ * Reject any `workspace` argument passed to agent task-proposal tools (`draft_task`,
+ * `create_subtask`): the host always chooses the workspace mode from the target directory.
+ */
+export function rejectWorkspaceArg(
+  input: Readonly<Record<string, unknown>>,
+): void {
+  if (input.workspace !== undefined)
+    throw new Error(
+      "workspace is chosen automatically by the host (isolated worktree for Git repositories) and cannot be specified",
+    );
+}
+
 /** The user, as the board names whoever a call acts for. The setting is their yes; they act. */
 const USER: TaskActor = { kind: "user", agentId: null };
 

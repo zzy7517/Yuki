@@ -79,6 +79,7 @@ import {
 import {
   proposalSaid,
   proposedDescription,
+  rejectWorkspaceArg,
   requireNoDuplicate,
   type TaskProposals,
 } from "./proposals";
@@ -1282,10 +1283,7 @@ function runTools(
           subtask,
           explicitProjectId,
         );
-        if (input.workspace !== undefined)
-          throw new Error(
-            "workspace is chosen automatically by the host (isolated worktree for Git repositories) and cannot be specified",
-          );
+        rejectWorkspaceArg(input);
         const status = stringOf(input, "status") ?? "todo";
         if (status !== "todo" && status !== "backlog")
           throw new Error(`status is todo or backlog, not ${status}`);
@@ -1335,8 +1333,14 @@ function runTools(
           agentId: who.agentId,
           data,
           allowDuplicate: input.allow_duplicate === true,
-          beforeCreate: () =>
-            runner.requireGoing(run, "the draft was not written"),
+          beforeCreate: () => {
+            runner.requireGoing(run, "the draft was not written");
+            if (targetProject !== undefined) {
+              const latest = deps.projects?.get(targetProject.id);
+              if (!latest || latest.kind !== "project" || latest.archived)
+                throw new Error("Project changed. Retry the task.");
+            }
+          },
         });
         return (
           proposalSaid({

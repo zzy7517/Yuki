@@ -671,6 +671,48 @@ describe("the tools of a chat session", () => {
     expect(bad.text).toContain("workspace");
   });
 
+  it("re-checks leader role/conversation in beforeCreate after async proposal resolution", async () => {
+    let activeChat: string | null = conversation.id;
+    const otherChat: ConversationRecord = {
+      ...conversation,
+      id: "other-chat",
+    };
+    const deps = depsOf({ direct: true });
+    deps.conversations = {
+      get: (id) =>
+        id === conversation.id
+          ? conversation
+          : id === otherChat.id
+            ? otherChat
+            : undefined,
+    };
+    deps.proposals = {
+      direct: true,
+      write: async (proposal) => {
+        activeChat = "other-chat";
+        proposal.beforeCreate?.();
+        return {
+          message: { id: "row-1" } as never,
+          task: detailOf(
+            taskOf({ number: 9, title: "Wave", status: "todo" }),
+            "",
+          ),
+        };
+      },
+    };
+    const tools = conversationTools(deps, {
+      agentId: who.agentId,
+      conversationId: () => activeChat,
+    });
+    const said = await call(tools, "draft_task", {
+      title: "Wave",
+      goal: "Say hello.",
+      acceptance: "It says hello.",
+    });
+    expect(said.refused).toBe(true);
+    expect(said.text).toBe("Leader changed. Retry in a new turn.");
+  });
+
   it("includes closed tasks when status asks for done or cancelled, and refuses unknown statuses", async () => {
     const done = taskOf({ number: 8, title: "Shipped", status: "done" });
     const cancelled = taskOf({
