@@ -137,11 +137,12 @@
 
 #### 运行时边界
 
-- 本机和 SSH 都从 `packages/runtimes/src/leader.ts` 获取启动限制。Leader 只连接主机 `yuki` MCP。SSH 通过原有桥接传输，遇到同名存活进程无法验证权限时拒绝接管。关闭旧进程后重试。任务的 SSH 断线重连沿用原流程。
+- 本机和 SSH 都从 `packages/runtimes/src/leader.ts` 获取启动限制。Leader 只连接主机 `yuki` MCP。对声明拒绝 `mcpServerCredentials` 但支持 `stdio` MCP 的本机运行时（如 Antigravity），主机通过无凭据的本地 `stdio` 桥接（[`bridgeLocalTools`](../apps/host/src/mcp/local-bridge.ts)）转发 `yuki` 工具，Bearer 令牌不离开主机进程；SSH 通过原有远端桥接传输，遇到同名存活进程无法验证权限时拒绝接管。关闭旧进程后重试。任务的 SSH 断线重连沿用原流程。
 - Claude Code 使用 `--restricted`、严格 MCP 配置和内置工具白名单。只有主机能接收问题时才开放 `AskUserQuestion`。技能和命令关闭，原生旁路提问不可用。
 - Codex 使用只读沙箱、禁止联网和提权，关闭 Shell、子代理、应用、插件、钩子等入口。仓库的 OAR 补丁读取有效配置，关闭每个继承的 MCP 服务并核对工具开关和沙箱。与原生 `yuki` 服务重名时拒绝。未打补丁的 OAR 会拒绝专用的 `disallowedTools` 值。
+- Antigravity（`agy acp`）不提供可验证的会话级工具禁用或用户配置隔离通道，但支持 `stdio` MCP 和附加系统提示词；它通过 `env: { YUKI_LEADER: "1" }` 标记 Leader 启动（供 SSH 侧 `isLeaderLaunch` 识别并限制仅挂载 `yuki` 桥接），本机走无凭据 `stdio` 桥接、SSH 走远端桥接，仅依赖提示词约束不直接编辑或执行命令。Leader 长期记忆后台整理（[长期记忆](subsystems/memory.md)）仍仅支持 Claude Code 和 Codex。
 - 恢复、分叉和启动重试都携带限制。分叉建立后按新聊天身份判断，不复制全局入口绑定。关键选项不支持或回读不符时失败。机器全局配置不变。此处信任安装的 CLI、主机和 Git 仓库配置，限制针对模型可调用的工具，不提供操作系统账户隔离。
-- **谁能当 Leader** 只在一处判定：[`leaderRefusal`](../packages/runtimes/src/leader.ts)（`@yuki/runtimes`）按运行方式自己的声明回答，开会话时的主机拒绝（`leaderOptions`）、每个智能体的 `canLead`（[`Agents.view`](../apps/host/src/agents.ts)）和运行方式那一行的 `canLead`（[`rowOf`](../packages/runtimes/src/offer.ts)）说的都是它；本机和 SSH 主机同一判定，旧主机不带这两个字段。只有 Claude Code 和 Codex 能当 Leader，其余运行方式（包括 Mistral Vibe）都不能：Leader 会话必须限制到只连主机的 `yuki` 工具，而它们的接口没有可以核对的办法做到这一点。vibe-acp 不收任何启动参数，OAR 对它拒绝 `launchArgs`、`disallowedTools`、`userConfiguration` 和 `appendSystemPrompt`，它提出的权限请求由 OAR 一律放行。Vibe 自己的配置（`enabled_tools` 这些）只在调用时拒绝，工具照样列给模型，主机读不回来，也不随会话走，所以不拿它当限制。声明读不到时只按运行方式判断；装的版本太旧、缺某个选项的那一部分，仍由开会话时的主机拒绝，回复里写明缺的是哪一项。
+- **谁能当 Leader** 只在一处判定：[`leaderRefusal`](../packages/runtimes/src/leader.ts)（`@yuki/runtimes`）按运行方式自己的声明回答，开会话时的主机拒绝（`leaderOptions`）、每个智能体的 `canLead`（[`Agents.view`](../apps/host/src/agents.ts)）和运行方式那一行的 `canLead`（[`rowOf`](../packages/runtimes/src/offer.ts)）说的都是它；本机和 SSH 主机同一判定，旧主机不带这两个字段。目前 Claude Code、Codex 和 Antigravity 能当 Leader，其余运行方式（包括 Mistral Vibe）都不能：vibe-acp 不收任何启动参数，OAR 对它拒绝 `launchArgs`、`disallowedTools`、`userConfiguration` 和 `appendSystemPrompt`，它提出的权限请求由 OAR 一律放行。Vibe 自己的配置（`enabled_tools` 这些）只在调用时拒绝，工具照样列给模型，主机读不回来，也不随会话走，所以不拿它当限制。声明读不到时只按运行方式判断；装的版本太旧、缺某个选项的那一部分，仍由开会话时的主机拒绝，回复里写明缺的是哪一项。
 - 已经保存、却不能当 Leader 的配置（旧客户端存的，或主机后来才说的）不被改写，也不替人换一位：首页上方说明原因，并在那里换人（[`HomeLeaderUnsupported`](../apps/client/src/pages/chat/leader-unsupported.tsx)）；Leader 设置页在选择器下面说明（`leaderUnsupportedChosen`）。项目设置页的运行配置区不说明也不拦截：运行配置不需要能当 Leader，任何普通智能体都行。这位智能体做 Worker、在普通聊天里回答，都不受影响。
 - 本机使用 Claude Code 2.1.352 和 Codex 0.179.0 配合本地模拟模型端点检查了新建、恢复与分叉请求中的工具。SSH 测试使用模拟传输、真实守护进程和脚本化 CLI，未连接真实远程主机。
 

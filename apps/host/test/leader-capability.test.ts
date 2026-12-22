@@ -7,9 +7,14 @@
  * Mistral Vibe stands for a runtime no Leader can be opened on: vibe-acp takes no launch
  * argument and offers no way to confine it to the host's tools, so its declaration refuses them.
  */
-import type { Runtime } from "@botiverse/oar";
+import {
+  defaultRuntimes,
+  type Runtime,
+  type SessionOptions,
+} from "@botiverse/oar";
 import { createVibeRuntime } from "@botiverse/oar/community";
 import type { AgentView, AgentRuntimeInfo } from "@yuki/client-contracts";
+import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
@@ -274,5 +279,194 @@ describe("an agent says whether it can be a Leader", () => {
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
+  });
+
+  it("opens local Antigravity as global Leader over a credential-free stdio MCP bridge and supports restricted oneshot", async () => {
+    const opened: SessionOptions[] = [];
+    const realRefused =
+      defaultRuntimes.get("antigravity")?.refusedSessionOptions ?? {};
+    expect(realRefused.disallowedTools).toBeDefined();
+    expect(realRefused.mcpServerCredentials).toBeDefined();
+
+    const base = runtimeOf("antigravity", async (turn) => {
+      if (turn.input.includes("CALL_LIST_PROJECTS")) {
+        const server = turn.options.mcpServers?.[0];
+        if (!server || "type" in server) {
+          throw new Error("expected a stdio MCP server for Antigravity");
+        }
+        const reply = await new Promise<string>((resolve, reject) => {
+          const child = spawn(server.command, [...(server.args ?? [])], {
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          let out = "";
+          let err = "";
+          child.stdout.on("data", (chunk: Buffer) => {
+            out += chunk.toString("utf8");
+          });
+          child.stderr.on("data", (chunk: Buffer) => {
+            err += chunk.toString("utf8");
+          });
+          child.on("error", reject);
+          child.on("close", (code) => {
+            if (code !== 0) {
+              reject(new Error(`shim failed (${String(code)}): ${err}`));
+              return;
+            }
+            resolve(out);
+          });
+          child.stdin.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2025-06-18",
+                capabilities: {},
+                clientInfo: { name: "test", version: "0.0.1" },
+              },
+            })}\n`,
+          );
+          child.stdin.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: 2,
+              method: "tools/call",
+              params: { name: "list_projects", arguments: {} },
+            })}\n`,
+          );
+          child.stdin.end();
+        });
+        const lines = reply
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .map(
+            (line) =>
+              JSON.parse(line) as {
+                result?: { content?: { text?: string }[] };
+              },
+          );
+        turn.say(lines[1]?.result?.content?.[0]?.text ?? "missing");
+        return;
+      }
+      turn.say(`agy:${turn.input}`);
+    });
+    const antigravity: Runtime = {
+      ...base,
+      refusedSessionOptions: realRefused,
+      sessionCapabilities: () => ({
+        steer: true,
+        images: false,
+        mcpTransports: ["stdio", "http"],
+      }),
+      session: async (installation, options, context) => {
+        opened.push(options);
+        return await base.session(installation, options, context);
+      },
+    };
+    const httpOnlyCredRefused: Runtime = {
+      ...runtimeOf("devin", async (turn) => {
+        turn.say("ok");
+      }),
+      refusedSessionOptions: {
+        mcpServerCredentials: "no credentials",
+      },
+      sessionCapabilities: () => ({
+        steer: false,
+        images: false,
+        mcpTransports: ["http"],
+      }),
+    };
+    world = await World.start({
+      runtimes: registryOf(antigravity, httpOnlyCredRefused),
+    });
+
+    // Local capability checks: Antigravity bridges over stdio; HTTP-only credential-refusing runtimes still fail closed.
+    const sessions = world.host.product.sessions;
+    expect(await sessions.supportsLocalWorker("antigravity")).toBe(true);
+    expect(
+      (await sessions.refusedOf("antigravity")).mcpServerCredentials,
+    ).toBeUndefined();
+    expect(await sessions.supportsLocalWorker("devin")).toBe(false);
+    expect(
+      (await sessions.refusedOf("devin")).mcpServerCredentials,
+    ).toBeDefined();
+
+    const { agent } = await world.call<{ agent: AgentView }>(
+      "agents",
+      "create",
+      { name: "Neon", runtime: "antigravity" },
+    );
+    expect(agent.canLead).toBe(true);
+    const { runtimes } = await world.call<{ runtimes: AgentRuntimeInfo[] }>(
+      "agents",
+      "runtimes",
+      { runtime: "antigravity" },
+    );
+    expect(runtimes[0]?.canLead).toBe(true);
+
+    const { project } = await world.project();
+    const { globalLeader } = await world.call<{
+      globalLeader: { conversationId: string; agentId: string };
+    }>("conversations", "ensureGlobalLeader", { agentId: agent.id });
+    await world.follow(`conversations.${globalLeader.conversationId}`);
+
+    const sent = await world.send({
+      conversationId: globalLeader.conversationId,
+      text: "CALL_LIST_PROJECTS",
+    });
+    const reply = await world.settled(
+      globalLeader.conversationId,
+      sent.replies[0]!.id,
+      "done",
+    );
+    expect(reply.text).toContain(project.name);
+
+    const leaderOpen = opened[0];
+    expect(leaderOpen?.env).toEqual({ YUKI_LEADER: "1" });
+    expect(leaderOpen?.launchArgs).toBeUndefined();
+    expect(leaderOpen?.disallowedTools).toBeUndefined();
+    expect(leaderOpen?.userConfiguration).toBeUndefined();
+    expect(leaderOpen?.mcpServers).toHaveLength(1);
+    const mcp = leaderOpen?.mcpServers?.[0];
+    expect(mcp).toBeDefined();
+    expect(mcp && "type" in mcp).toBe(false);
+    if (mcp && !("type" in mcp)) {
+      expect(mcp.name).toBe("yuki");
+      expect(mcp.env).toBeUndefined();
+    }
+
+    // Restricted oneshot on Antigravity carries the Leader env marker and no MCP servers.
+    const agentRecord = world.host.store.get<{
+      id: string;
+    }>("SELECT id FROM agent WHERE id = ?", agent.id);
+    expect(agentRecord?.id).toBe(agent.id);
+    const oneshot = await sessions.oneshot(
+      {
+        id: agent.id,
+        name: agent.name,
+        instructions: agent.instructions,
+        persona: agent.persona,
+        runtime: agent.runtime,
+        model: agent.model,
+        thinkingLevel: agent.thinkingLevel,
+        machineId: agent.machineId,
+        systemRole: agent.systemRole,
+        avatarSeed: agent.avatarSeed,
+        avatarSeeds: agent.avatarSeeds,
+        createdAt: agent.createdAt,
+        updatedAt: agent.updatedAt,
+      },
+      {
+        conversationId: globalLeader.conversationId,
+        cwd: agent.home,
+        restricted: true,
+        name: "Check",
+        prompt: "quick check",
+        timeoutMs: 10_000,
+      },
+    );
+    expect(oneshot.text).toBe("agy:quick check");
+    expect(opened.at(-1)?.env).toEqual({ YUKI_LEADER: "1" });
+    expect(opened.at(-1)?.mcpServers).toBeUndefined();
   });
 });

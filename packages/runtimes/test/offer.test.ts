@@ -215,6 +215,11 @@ describe("what a process offers", () => {
       ({ ...runtime(id), refusedSessionOptions }) as unknown as Runtime;
     const claude = declaring("claude");
     const codex = declaring("codex");
+    const antigravity = declaring("antigravity", {
+      disallowedTools: "no deny channel",
+      userConfiguration: "no exclusion",
+      mcpServerCredentials: "no headers",
+    });
     const vibe = declaring("vibe", {
       launchArgs: "vibe-acp takes no launch arguments",
     });
@@ -224,12 +229,12 @@ describe("what a process offers", () => {
       registry: {
         get: (id) =>
           (
-            ({ claude, codex, vibe, pi, opencode: old }) as Record<
+            ({ claude, codex, antigravity, vibe, pi, opencode: old }) as Record<
               string,
               Runtime
             >
           )[id],
-        list: () => [claude, codex, vibe, pi, old],
+        list: () => [claude, codex, antigravity, vibe, pi, old],
       },
     });
     const said = new Map(
@@ -237,9 +242,10 @@ describe("what a process offers", () => {
     );
     expect(said.get("claude")).toBe(true);
     expect(said.get("codex")).toBe(true);
+    expect(said.get("antigravity")).toBe(true);
     // Mistral Vibe declares it takes nothing that would confine it to the host's tools.
     expect(said.get("vibe")).toBe(false);
-    // A runtime that refuses nothing is still no Leader: only Claude Code and Codex open as one.
+    // A runtime that refuses nothing is still no Leader: only Claude Code, Codex, and Antigravity open as one.
     expect(said.get("pi")).toBe(false);
     expect(said.get("opencode")).toBe(false);
     // A row that cannot run says nothing of it: it cannot be picked as anything.
