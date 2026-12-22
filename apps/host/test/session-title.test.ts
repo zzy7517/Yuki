@@ -255,16 +255,20 @@ describe("following a session in the chat list", () => {
       const ada = await one.agent("Ada");
       const bob = await one.agent("Bob");
       const { project } = await one.project();
-      // Two agents are recorded in this chat of the project, and the turn is the Leader's. A
-      // project's chat is no group of members (`docs/project-leader.md` §1.1): while it follows
-      // its session, the title of the turn in it is the chat's.
+      // Two agents are recorded in this historical project topic, and the turn addresses Ada
+      // explicitly (projects no longer have a default runtime recipient). While it follows its
+      // session, the title of the turn in it is the chat's.
       const topic = await one.legacyGroup(project.id, [ada.id, bob.id]);
       p.play((emit, send) => {
         send(claudeTitle("Typed errors"));
         emit({ kind: "text_delta", text: "Hello", messageId: "one" });
         emit({ kind: "turn_ended", outcome: { kind: "completed" } });
       });
-      const sent = await one.send({ conversationId: topic.id, text: "Hi" });
+      const sent = await one.send({
+        conversationId: topic.id,
+        text: "Hi",
+        mentions: [ada.id],
+      });
       await one.settled(topic.id, sent.replies[0]!.id, "done");
       await until(
         () =>

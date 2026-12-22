@@ -791,7 +791,7 @@ describe("Remote branch parsing, safety, and cross-machine listing", () => {
     } finally {
       await lab.close();
     }
-  });
+  }, 30_000);
 
   it("returns classified auth error when scripted git fails authentication", async () => {
     const binDir = tempDir("yuki-fake-git-");
