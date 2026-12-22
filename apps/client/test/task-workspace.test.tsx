@@ -65,8 +65,17 @@ function transcriptHasRoom(app: Awaited<ReturnType<typeof openAt>>) {
   expect(transcript!.height).toBeGreaterThan(100);
 }
 
-test("on a desktop the workspace is beside the chat: its branch, and each changed file on one row", async () => {
+test("on a desktop the workspace is beside the chat: defaults to project Files without scope subtitle, and Changes lists each changed file on one row", async () => {
   const app = await openAt("changes");
+  await app.waitFor("label:src/util.ts");
+  // Defaults to project files tree and omits the old "Uncommitted · HEAD to disk..." subtitle.
+  expect(app.shows("label:Filter files")).toBe(true);
+  expect(app.texts()).not.toContain(
+    "Uncommitted · HEAD to disk, including new files",
+  );
+  expect(sent(app)).toBe("Sent: taskWorkspace.status, taskWorkspace.tree");
+
+  await app.press("label:Changes");
   await app.waitFor("label:src/login.ts");
   // The branch, and every changed file by its path.
   expect(app.texts()).toContain("yuki/task-2");
@@ -89,7 +98,6 @@ test("on a desktop the workspace is beside the chat: its branch, and each change
   expect(at.x).toBeGreaterThanOrEqual(chatBar.x + chatBar.width);
   expect(at.width).toBeGreaterThanOrEqual(320);
   expect(at.x + at.width).toBeLessThanOrEqual(1440);
-  expect(sent(app)).toBe("Sent: taskWorkspace.status");
   // The chat keeps its room beside the panel: its transcript is what a row of the two would
   // squeeze out if the chat were only as tall as its content.
   transcriptHasRoom(app);
@@ -123,7 +131,7 @@ test("a changed file opens on its diff, numbered, with the lines that arrived an
   // The list is not behind it.
   expect(app.shows("label:src/new.ts")).toBe(false);
   expect(sent(app)).toBe(
-    "Sent: taskWorkspace.status, taskWorkspace.diff src/login.ts",
+    "Sent: taskWorkspace.status, taskWorkspace.tree, taskWorkspace.diff src/login.ts",
   );
   // The way back to the list.
   await app.press("id:workspace-back");
@@ -203,7 +211,7 @@ test("a commit sends its message, then reads the workspace again", async () => {
   await app.waitFor("id:workspace-commit");
   await app.press("id:workspace-commit");
   const expected =
-    "Sent: taskWorkspace.status, taskWorkspace.commit Add the login check, taskWorkspace.status";
+    "Sent: taskWorkspace.status, taskWorkspace.tree, taskWorkspace.commit Add the login check, taskWorkspace.status";
   await app.waitUntil(() => sent(app) === expected);
   // The words went with the commit.
   await app.waitUntil(() => !app.shows("id:workspace-commit"));
@@ -214,7 +222,9 @@ test("the refresh reads the workspace again", async () => {
   await app.waitFor("label:src/login.ts");
   await app.press("id:workspace-refresh");
   await app.waitUntil(
-    () => sent(app) === "Sent: taskWorkspace.status, taskWorkspace.status",
+    () =>
+      sent(app) ===
+      "Sent: taskWorkspace.status, taskWorkspace.tree, taskWorkspace.status, taskWorkspace.tree",
   );
 });
 
@@ -233,6 +243,8 @@ test("a task that has not started has no workspace to read: no panel, no button,
 
 test("a workspace where nothing changed says so, and offers no commit", async () => {
   const app = await openAt("clean");
+  await app.waitFor("label:Changes");
+  await app.press("label:Changes");
   await app.waitFor("text:No changes yet");
   // What will come here, since there is nothing to do yet.
   expect(app.texts()).toContain("Files changed in this workspace appear here");
@@ -241,6 +253,8 @@ test("a workspace where nothing changed says so, and offers no commit", async ()
 
 test("a folder that is no repository says so where the branch would be and in Changes, and offers no commit", async () => {
   const app = await openAt("plain");
+  await app.waitFor("label:Changes");
+  await app.press("label:Changes");
   await app.waitFor("id:workspace-not-git");
   // The tab is there all the same, and says why nothing is in it and where the files are. The
   // same words are where the branch would be named, so they are on screen twice.
@@ -253,13 +267,11 @@ test("a folder that is no repository says so where the branch would be and in Ch
   ).toHaveLength(2);
   // There is nothing to commit.
   expect(app.shows("label:Commit message")).toBe(false);
-  expect(sent(app)).toBe("Sent: taskWorkspace.status");
+  expect(sent(app)).toBe("Sent: taskWorkspace.status, taskWorkspace.tree");
 });
 
 test("in a folder that is no repository the files are all there, and open on their words", async () => {
   const app = await openAt("plain");
-  await app.waitFor("id:workspace-not-git");
-  await app.press("label:Files");
   await app.waitFor("label:notes/todo.md");
   await app.press("label:notes/todo.md");
   await app.waitFor("text:export const read = true;");
@@ -295,7 +307,7 @@ test("a commit the host would not make says the commit was not made, and why", a
   );
   // Nothing else was asked of the host, and the words stay to be changed.
   expect(sent(app)).toBe(
-    "Sent: taskWorkspace.status, taskWorkspace.commit Once more",
+    "Sent: taskWorkspace.status, taskWorkspace.tree, taskWorkspace.commit Once more",
   );
   expect(app.shows("id:workspace-commit")).toBe(true);
 });
@@ -341,6 +353,10 @@ for (const scenario of ["home", "group"]) {
     expect(app.shows("id:chat-workspace-toggle")).toBe(false);
     await app.waitFor("label:Files");
     await app.press("label:Files");
+    if (scenario === "group") {
+      await app.waitFor("label:Changes");
+      await app.press("label:Changes");
+    }
     await app.waitFor(`label:${file}`);
     expect(app.shows("label:Commit message")).toBe(false);
     expect(app.texts()).toContain(
@@ -361,8 +377,8 @@ for (const scenario of ["home", "group"]) {
     await app.waitFor("id:workspace-diff");
     expect(sent(app)).toContain(
       scenario === "group"
-        ? "taskWorkspace.save src/login.ts, taskWorkspace.status, taskWorkspace.status, taskWorkspace.diff src/login.ts"
-        : "taskWorkspace.save src/login.ts, taskWorkspace.status, taskWorkspace.diff src/login.ts",
+        ? "taskWorkspace.save src/login.ts, taskWorkspace.status, taskWorkspace.status, taskWorkspace.tree, taskWorkspace.diff src/login.ts"
+        : "taskWorkspace.save src/login.ts, taskWorkspace.status, taskWorkspace.tree, taskWorkspace.diff src/login.ts",
     );
   });
 }
@@ -447,6 +463,8 @@ test("scroll all the way down a long diff", async () => {
 
 test("changes list every checkout, including one where only the second has a change", async () => {
   const app = await openAt("two");
+  await app.waitFor("label:Changes");
+  await app.press("label:Changes");
   await app.waitFor("label:api/rest/routers/abgroup_route.go");
   expect(app.texts()).toContain("abgroup_route.go");
   expect(app.texts()).toContain("api/rest/routers");
@@ -463,6 +481,8 @@ test("changes list every checkout, including one where only the second has a cha
 
 test("two checkouts with the same relative path stay distinct and open the checkout they came from", async () => {
   const app = await openAt("twins");
+  await app.waitFor("label:Changes");
+  await app.press("label:Changes");
   await app.waitFor("label:web/src/login.ts");
   await app.waitFor("label:api/src/login.ts");
   expect(app.count("text:login.ts")).toBe(2);
@@ -475,8 +495,8 @@ test("switching projects keeps unsaved copies of identical paths separate", asyn
   const app = await openAt("group", 1024);
   await app.waitFor("id:chat-workspace-toggle");
   await app.press("id:chat-workspace-toggle");
-  await app.waitFor("label:Portal/src/login.ts");
-  await app.press("label:Portal/src/login.ts");
+  await app.waitFor("label:src/login.ts");
+  await app.press("label:src/login.ts");
   await app.waitFor("id:workspace-edit");
   await app.press("id:workspace-edit");
   await app.waitFor("label:File contents");
@@ -487,7 +507,7 @@ test("switching projects keeps unsaved copies of identical paths separate", asyn
   await app.press("text:Server");
   await app.waitFor("text:server");
   expect(app.shows("label:Unsaved · src/login.ts")).toBe(false);
-  await app.press("label:Server/src/login.ts");
+  await app.press("label:src/login.ts");
   await app.waitFor("id:workspace-edit");
   await app.press("id:workspace-edit");
   await app.waitFor("label:File contents");
@@ -561,6 +581,8 @@ test("a failed write and offline reread keep the draft when opening another file
 
 test("comparison groups fold independently and review both versions of the same path", async () => {
   const app = await openAt("compare");
+  await app.waitFor("label:Changes");
+  await app.press("label:Changes");
   await app.waitFor("label:Committed 2");
   expect(app.shows("label:Uncommitted 3")).toBe(true);
   expect(app.shows("label:Committed 0")).toBe(true);
@@ -584,10 +606,14 @@ test("comparison groups fold independently and review both versions of the same 
 
 test("comparison branch selection, fetch and reset affect only one checkout", async () => {
   const app = await openAt("compare");
+  await app.waitFor("label:Changes");
+  await app.press("label:Changes");
   await app.waitFor("text:origin/main");
   await app.press("text:origin/main");
-  await app.waitFor("text:origin/dev");
-  await app.press("text:origin/dev");
+  await app.waitFor("id:select-search-header");
+  await app.type("label:Search branches", "dev");
+  await app.waitFor("role:menuitemradio[origin/dev]");
+  await app.keyboard.press("enter");
   await app.waitUntil(() =>
     sent(app).includes("taskWorkspace.setComparison web"),
   );
@@ -599,17 +625,22 @@ test("comparison branch selection, fetch and reset affect only one checkout", as
   await app.press("label:Fetch remote >> nth=0");
   await app.waitUntil(() => app.texts().some((s) => s.includes("Fetched")));
   await app.press("text:origin/dev");
-  await app.press("text:Reset to automatic");
+  await app.waitFor("id:select-search-header");
+  await app.press("role:menuitemradio[Reset to automatic]");
   await app.waitFor("text:origin/main");
   expect(app.texts()).toContain("origin/release");
 });
 
 test("comparison never offers to commit a squash and keeps local changes on a failed fetch", async () => {
   const clean = await openAt("squash");
+  await clean.waitFor("label:Changes");
+  await clean.press("label:Changes");
   await clean.waitFor("label:Committed 1");
   expect(clean.texts()).toContain("Identical trees · squash/rebase unverified");
   expect(clean.shows("label:Commit message")).toBe(false);
   const app = await openAt("missing");
+  await app.waitFor("label:Changes");
+  await app.press("label:Changes");
   await app.waitFor("text:Remote ref unavailable");
   expect(app.shows("label:Committed 0")).toBe(false);
   await app.press("label:Fetch remote");
@@ -622,6 +653,8 @@ test("comparison never offers to commit a squash and keeps local changes on a fa
 
 test("remote fetch updates comparison, working changes, file tree, and keeps changes visible on RPC timeout", async () => {
   const app = await openAt("compare-refresh");
+  await app.waitFor("label:Changes");
+  await app.press("label:Changes");
   await app.waitFor("label:Committed 2");
   expect(app.shows("label:Uncommitted 1")).toBe(true);
   expect(app.shows("label:src/dirty.ts")).toBe(true);
@@ -670,6 +703,8 @@ test("remote fetch updates comparison, working changes, file tree, and keeps cha
 
 test("branches with more than one common ancestor are said so, as what they are, with nothing listed as committed", async () => {
   const app = await openAt("crossed");
+  await app.waitFor("label:Changes");
+  await app.press("label:Changes");
   await app.waitFor(
     "text:Several common ancestors · cannot say whether it is merged",
   );
@@ -681,6 +716,8 @@ test("branches with more than one common ancestor are said so, as what they are,
 
 test("a comparison state this client does not know is drawn as unavailable, the panel still whole", async () => {
   const app = await openAt("newer-state");
+  await app.waitFor("label:Changes");
+  await app.press("label:Changes");
   await app.waitFor("text:Comparison unavailable");
   expect(app.shows("label:src/login.ts")).toBe(true);
 });

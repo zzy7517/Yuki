@@ -51,6 +51,7 @@ function Fixture() {
   const isRunning = url.includes("running");
   const isEmptyMetrics = url.includes("empty-metrics");
   const isHighContext = url.includes("high-context");
+  const isTinyMetrics = url.includes("tiny-metrics");
   const withDetails = url.includes("details");
   const isDark = url.includes("dark");
   const initialPanelOpen = url.includes("panel-open");
@@ -217,21 +218,37 @@ function Fixture() {
       },
     ];
 
-    const adaMemberUsage = {
-      agentId: "ada",
-      requests: 12,
-      input: 2_100_000,
-      output: 180_000,
-      cacheRead: 111_800_000,
-      cacheWrite: 120_000,
-      reasoning: 42_000,
-      total: 114_200_000,
-      cost: 1.285,
-      unpriced: 0,
-      cacheReportedPrompt: 114_000_000,
-      cacheReportedRead: 111_720_000,
-      cacheSavings: 14.2,
-    };
+    const adaMemberUsage = isTinyMetrics
+      ? {
+          agentId: "ada",
+          requests: 1,
+          input: 512,
+          output: 240,
+          cacheRead: 180,
+          cacheWrite: 0,
+          reasoning: 0,
+          total: 932,
+          cost: 0.0007,
+          unpriced: 0,
+          cacheReportedPrompt: 692,
+          cacheReportedRead: 664,
+          cacheSavings: 0.003,
+        }
+      : {
+          agentId: "ada",
+          requests: 12,
+          input: 2_100_000,
+          output: 180_000,
+          cacheRead: 111_800_000,
+          cacheWrite: 120_000,
+          reasoning: 42_000,
+          total: 114_200_000,
+          cost: 1.285,
+          unpriced: 0,
+          cacheReportedPrompt: 114_000_000,
+          cacheReportedRead: 111_720_000,
+          cacheSavings: 14.2,
+        };
     const boMemberUsage = {
       agentId: "bo",
       requests: 1,
@@ -382,13 +399,14 @@ function Fixture() {
                   session: "sess-ada",
                   source: "oar",
                   model: ada.model ?? "codex:gpt-5.2",
-                  used: usedTokens,
+                  used: isTinyMetrics ? 56_000 : usedTokens,
                   window: windowTokens,
                   observedAt: now,
                   compactedAt: null,
                   reason: null,
-                  runId: "run-1",
-                  observation: "live",
+                  ...(isTinyMetrics
+                    ? { observation: "last-observed" as const }
+                    : { runId: "run-1", observation: "live" as const }),
                 },
             ...(withDetails
               ? {

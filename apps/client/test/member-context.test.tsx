@@ -1,26 +1,27 @@
 import { expect, open, test } from "nsh/test";
-import { lastObservedAt } from "../../../test/fixtures/member-context";
 
 const fixture = "./fixtures/member-context.tsx";
-const ada = "Context 50% · 64,000 / 128,000 tokens";
+const ada = "Context 50% · 64.0K / 128.0K tokens";
 
 for (const width of [1440, 834] as const) {
-  test(`the composer status bar shows only the active agent's context percentage at ${width}px without duplicating member cards in the right panel`, async () => {
+  test(`the composer status bar shows only the active agent's context ring at ${width}px without duplicating member cards in the right panel`, async () => {
     const app = await open(fixture, { width, height: 900, locale: "en-US" });
     if (width === 834) await app.press("label:Panel");
     expect(app.shows(`label:${ada}`)).toBe(true);
-    expect(app.shows("id:composer-metric-context >> text:50%")).toBe(true);
+    expect(app.shows("id:composer-metric-context")).toBe(true);
+    expect(app.shows("id:composer-metric-context >> text:50%")).toBe(false);
     expect(app.shows("id:participant-ada")).toBe(false);
     expect(app.shows("id:participant-bo")).toBe(false);
     expect(app.shows("id:participant-cy")).toBe(false);
     expect(app.count("id:member-face")).toBe(0);
-    expect(app.texts().filter((text) => /^\d+%$/.test(text))).toHaveLength(1);
+    expect(app.texts().filter((text) => /^\d+%$/.test(text))).toHaveLength(0);
   });
 }
 
 test("the phone sheet keeps only the active agent inspect entry without duplicating context rows", async () => {
   const app = await open(fixture, { width: 390, height: 844, locale: "en-US" });
-  expect(app.shows("id:composer-metric-context >> text:50%")).toBe(true);
+  expect(app.shows("id:composer-metric-context")).toBe(true);
+  expect(app.shows(`id:composer-metric-context >> label:${ada}`)).toBe(true);
   await app.press("label:Conversation info");
   expect(app.shows("id:info-member-ada")).toBe(true);
   expect(app.shows("id:info-member-bo")).toBe(false);
@@ -34,17 +35,17 @@ test("composer context readings update live and hide when unavailable or after s
     locale: "en-US",
   });
   for (const detail of [
-    "25% · 32,000 / 128,000 tokens",
+    "25% · 32.0K / 128.0K tokens",
     null,
     null,
     null,
     null,
     null,
-    "0% · 0 / 128,000 tokens",
-    "100% · 128,000 / 128,000 tokens",
+    "0% · 0 / 128.0K tokens",
+    "100% · 128.0K / 128.0K tokens",
     null,
-    "≈13% · 16,000 / 128,000 tokens",
-    `15% · 19,010 / 128,000 tokens · Last checked ${new Date(lastObservedAt).toLocaleString("en-US")}`,
+    "≈13% · 16.0K / 128.0K tokens",
+    "15% · 19.0K / 128.0K tokens",
   ]) {
     await app.press("label:Next reading");
     if (detail === null) {

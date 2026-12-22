@@ -90,9 +90,9 @@ export function ActionMenu(props: {
       sheetStyle={{ minHeight: menuSheetMinHeight }}
       popupStyle={{
         width: props.popupWidth ?? menuWidth,
-        paddingVertical: props.lifted ? space[4] : 0,
+        paddingVertical: space[4],
         borderWidth: 1,
-        borderColor: c().strong,
+        borderColor: c().border,
         backgroundColor: c().canvas,
       }}
       sheetHeader={

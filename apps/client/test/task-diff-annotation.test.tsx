@@ -91,6 +91,8 @@ test("unified diff: added, deleted, and context lines locate accurately, preview
 
 test("split mode and committed comparison carry repo identifier, side-specific lines, and comparison baseline", async () => {
   const app = await openFixture("multi", 1600);
+  await app.waitFor("id:workspace-panel >> label:Changes");
+  await app.press("id:workspace-panel >> label:Changes");
   await app.waitFor("label:Committed · api/src/login.ts");
   await app.press("label:Committed · api/src/login.ts");
   await app.waitFor("id:workspace-annotate-current");
@@ -99,6 +101,8 @@ test("split mode and committed comparison carry repo identifier, side-specific l
   const tablet = await openFixture("multi", 1024);
   await tablet.waitFor("id:task-workspace-toggle");
   await tablet.press("id:task-workspace-toggle");
+  await tablet.waitFor("id:workspace-panel >> label:Changes");
+  await tablet.press("id:workspace-panel >> label:Changes");
   await tablet.waitFor("label:Committed · api/src/login.ts");
   await tablet.press("label:Committed · api/src/login.ts");
   await tablet.waitFor("text:Split");

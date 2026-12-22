@@ -21,6 +21,8 @@ test("full central tab workflow: main session, file edit, diff, new terminal, + 
   expect(app.shows("id:center-tab-main")).toBe(false);
 
   // 1. Open a file change (diff) in the central tab bar from the right Changes list.
+  await app.waitFor("id:workspace-panel >> label:更改");
+  await app.press("id:workspace-panel >> label:更改");
   await app.waitFor("id:workspace-panel >> label:src/login.ts");
   await app.press("id:workspace-panel >> label:src/login.ts");
   await app.waitFor("id:center-file-path");
@@ -195,6 +197,8 @@ test("task switching isolates tabs, workspace errors surface clearly, reconnect 
   await app.waitFor("id:center-tab-add");
 
   // Open a file and a terminal in Task 175.
+  await app.waitFor("id:workspace-panel >> label:更改");
+  await app.press("id:workspace-panel >> label:更改");
   await app.press("id:workspace-panel >> label:src/login.ts");
   await app.waitFor("id:center-file-path");
   await app.press("id:center-tab-add");
@@ -257,6 +261,8 @@ test("task switching isolates tabs, workspace errors surface clearly, reconnect 
 
 test("a task starts with just one add button and opens a change directly", async () => {
   const app = await openAt();
+  await app.waitFor("id:workspace-panel >> label:更改");
+  await app.press("id:workspace-panel >> label:更改");
   await app.waitFor("label:src/login.ts");
   expect(app.count("id:center-tab-add")).toBe(1);
   expect(app.shows("id:center-tab-bar")).toBe(false);
@@ -407,11 +413,19 @@ test("task header respects workspace, layout and independent session and termina
     const visible = ["sessionOnly", "terminalOnly", "local"].includes(scenario);
     expect(app.shows("id:center-tab-add")).toBe(visible);
     if (visible) {
-      await app.press("id:center-tab-add");
-      expect(app.shows("role:menuitem[临时会话]")).toBe(
-        scenario !== "terminalOnly",
-      );
-      expect(app.shows("role:menuitem[终端]")).toBe(scenario !== "sessionOnly");
+      if (scenario === "terminalOnly") {
+        expect(app.accessibility("id:center-tab-add")?.label).toBe("新建终端");
+        await app.press("id:center-tab-add");
+        expect(app.shows("role:menuitem[临时会话]")).toBe(false);
+        expect(app.shows("role:menuitem[终端]")).toBe(false);
+        await app.waitFor("id:center-terminal-term-2");
+      } else {
+        await app.press("id:center-tab-add");
+        expect(app.shows("role:menuitem[临时会话]")).toBe(true);
+        expect(app.shows("role:menuitem[终端]")).toBe(
+          scenario !== "sessionOnly",
+        );
+      }
     }
     app.dispose();
   }
@@ -603,6 +617,8 @@ test("Command+W protects the focused editor and closes clean files and diffs", a
     locale: "en-US",
   });
   const path = "id:workspace-panel >> label:src/login.ts";
+  await app.waitFor("id:workspace-panel >> label:Changes");
+  await app.press("id:workspace-panel >> label:Changes");
   await app.waitFor(path);
   await app.press(path);
   await app.waitFor("id:center-file-path");
@@ -724,6 +740,8 @@ test("close during reopen ends the replacement without stealing the new selectio
 
 test("View all opens a central waterfall diff tab showing all modified files side-by-side without covering the right panel", async () => {
   const app = await openAt(1440, "zh-CN");
+  await app.waitFor("id:workspace-panel >> label:更改");
+  await app.press("id:workspace-panel >> label:更改");
   await app.waitFor("id:workspace-panel >> label:查看全部");
 
   // Clicking View all opens a central changes tab while keeping the right panel list intact.
@@ -790,6 +808,8 @@ test("View all isolates per-file diff failures with retry, separates committed v
     platform: "web",
     storage: { scenario: "changesCompare" },
   });
+  await app.waitFor("id:workspace-panel >> label:更改");
+  await app.press("id:workspace-panel >> label:更改");
   await app.waitFor("id:workspace-panel >> label:查看全部 >> nth=0");
 
   // Uncommitted View all: first file succeeds while second file fails once and recovers on Retry.
@@ -809,6 +829,8 @@ test("View all isolates per-file diff failures with retry, separates committed v
   const phone = await openAt(390, "zh-CN");
   await phone.waitFor("id:center-tab-add");
   await phone.press("label:工作区");
+  await phone.waitFor("id:workspace-panel >> label:更改");
+  await phone.press("id:workspace-panel >> label:更改");
   await phone.waitFor("id:workspace-panel >> label:查看全部");
   await phone.press("id:workspace-panel >> label:查看全部");
   await phone.waitFor("id:center-changes-view");
@@ -824,6 +846,8 @@ test("opening a central file tab and View all reuse cached status, use diffBatch
     platform: "web",
     storage: { scenario: "fastBatch" },
   });
+  await app.waitFor("id:workspace-panel >> label:更改");
+  await app.press("id:workspace-panel >> label:更改");
   await app.waitFor("id:workspace-panel >> label:src/login.ts");
   const statusCalls = () => sent(app).split("ws.status").length - 1;
   expect(statusCalls()).toBe(1);
@@ -852,6 +876,8 @@ test("View all reports stale_comparison from diffBatch directly without falling 
     platform: "web",
     storage: { scenario: "batchTerminalError" },
   });
+  await app.waitFor("id:workspace-panel >> label:更改");
+  await app.press("id:workspace-panel >> label:更改");
   await app.waitFor("id:workspace-panel >> label:查看全部");
   await app.press("id:workspace-panel >> label:查看全部");
   await app.waitFor("id:center-changes-view");
@@ -868,6 +894,8 @@ test("View all silently revalidates cached status and renders newly changed file
     platform: "web",
     storage: { scenario: "staleCacheRevalidate" },
   });
+  await app.waitFor("id:workspace-panel >> label:更改");
+  await app.press("id:workspace-panel >> label:更改");
   await app.waitFor("id:workspace-panel >> label:查看全部");
   await app.press("id:workspace-panel >> label:查看全部");
   await app.waitFor("id:center-changes-view");
@@ -913,6 +941,8 @@ test("fetching remote in the right sidebar refreshes open committed diff tabs an
     platform: "web",
     storage: { scenario: "compare-fetch" },
   });
+  await app.waitFor("id:workspace-panel >> label:更改");
+  await app.press("id:workspace-panel >> label:更改");
   await app.waitFor("id:workspace-panel >> label:已提交 · src/login.ts");
   await app.press("id:workspace-panel >> label:已提交 · src/login.ts");
   await app.waitFor("text:committed v1");
@@ -937,7 +967,9 @@ test("temp sessions hide all context UI while main task keeps context, and suppo
   await app.waitFor("id:center-tab-add");
 
   // 1. Main task conversation still displays context metric & context sources tray.
-  await app.waitFor("id:composer-metric-context >> text:50%");
+  await app.waitFor(
+    "id:composer-metric-context >> label:上下文 50% · 100.0K / 200.0K tokens",
+  );
   await app.hover("id:composer-metric-context");
   await app.waitFor("label:上下文来源");
   await app.press("label:关闭");
@@ -1003,5 +1035,7 @@ test("temp sessions hide all context UI while main task keeps context, and suppo
 
   // 8. Returning to main task conversation still shows its context metric untouched.
   await app.press("id:center-tab-main");
-  await app.waitFor("id:composer-metric-context >> text:50%");
+  await app.waitFor(
+    "id:composer-metric-context >> label:上下文 50% · 100.0K / 200.0K tokens",
+  );
 });

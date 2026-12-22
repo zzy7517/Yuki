@@ -583,7 +583,7 @@ export const chatMessages = {
   composerStopReplyShortcut: ["Stop reply (Esc)", "停止回复 (Esc)"],
   composerStatusBarLabel: ["Conversation metrics", "当前会话指标"],
   composerContextLabel: ["Context {{percent}}", "上下文 {{percent}}"],
-  composerCacheHitCompact: ["Cache hit {{rate}}", "缓存命中 {{rate}}"],
+  composerCacheHitCompact: ["Cache {{rate}}", "Cache {{rate}}"],
   composerSubagentsPill: ["Subagents · {{count}}", "子智能体 · {{count}}"],
   composerSubagentsRunningPill: [
     "Subagents · {{count}} · {{running}} running",

@@ -43,8 +43,8 @@ export type ListedChange = WorkspaceChangeView & {
 };
 
 export const workspaceTabs = [
-  { value: "changes", label: "workspaceChangesTab" },
   { value: "files", label: "workspaceFilesTab" },
+  { value: "changes", label: "workspaceChangesTab" },
 ] as const;
 export type WorkspaceTab = (typeof workspaceTabs)[number]["value"];
 export type WorkspaceState = ReturnType<typeof createWorkspaceState>;
@@ -455,7 +455,7 @@ export function createWorkspaceState(
   const many = () => repos.length > 1;
   const session = sessions.get(host) ?? new Map<string, Map<string, Draft>>();
   sessions.set(host, session);
-  const tab = signal<WorkspaceTab>("changes");
+  const tab = signal<WorkspaceTab>("files");
   type Opened = { path: string; from: string | null } & (
     | { mode: "diff"; committed?: string; line?: never }
     | { mode: "preview" | "edit"; line?: number; committed?: never }
@@ -1530,10 +1530,13 @@ export function createWorkspaceState(
       });
   }
 
-  if (!options.skipInitialRead) effect(() => void untracked(read));
-  effect(() => {
-    if (tab() === "files" && !filesAsked) void untracked(readFiles);
-  });
+  if (!options.skipInitialRead) {
+    effect(() => void untracked(read));
+    effect(() => {
+      if (tab() === "files" && status() !== undefined && !filesAsked)
+        void untracked(readFiles);
+    });
+  }
   return {
     discardDraft,
     prefetchDiff,

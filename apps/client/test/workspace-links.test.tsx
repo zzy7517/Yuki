@@ -69,7 +69,7 @@ test("links in lists and inline code open in the task checkout even after viewin
   );
   expect(app.texts()).toContain("/w/web/src/login.ts");
   await app.press("id:center-tab-main");
-  await app.press("text:README.md");
+  await app.press("id:conversation-messages >> text:README.md");
   await app.waitUntil(() =>
     app.texts().join(" ").includes("taskWorkspace.file web README.md"),
   );
@@ -281,7 +281,7 @@ test("a late image cannot replace another file or a draft", async () => {
     app.texts().join(" ").includes("taskWorkspace.file slow.png"),
   );
   await app.press("id:center-tab-main");
-  await app.press("text:old.png");
+  await app.press("id:conversation-messages >> text:old.png");
   await app.waitFor("text:Binary file");
   await app.press("label:Release image");
   await app.waitUntil(() => app.texts().join(" ").includes("slow answered"));
@@ -311,6 +311,8 @@ test("a second task does not show a late picture at the same path", async () => 
 
 test("one central diff switches between the selected branch snapshot and working changes", async () => {
   const app = await chat("compare", "Review");
+  await app.waitFor("id:workspace-panel >> label:Changes");
+  await app.press("id:workspace-panel >> label:Changes");
   await app.waitFor("label:Committed · web/src/login.ts");
   await app.press("label:Committed · web/src/login.ts");
   await app.waitFor("text:web@origin/main src/login.ts");

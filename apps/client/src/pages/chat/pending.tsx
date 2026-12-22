@@ -758,10 +758,6 @@ function InboxMenu(props: {
         popupStyle={{
           width: menuWidth,
           paddingVertical: space[4],
-          borderWidth: 1,
-          borderColor: c().strong,
-          backgroundColor: c().canvas,
-          boxShadow: shadow().popover,
         }}
         trigger={<View style={{ width: 1, height: 1 }} />}
       >

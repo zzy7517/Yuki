@@ -419,6 +419,12 @@ function Fixture(props: { scenario: string }) {
           dir ? `/w/${taskId}-${dir}` : `/w/${taskId}`,
         );
       }
+      if (action === "tree") {
+        return {
+          files: ["src/login.ts"],
+          truncated: false,
+        };
+      }
       if (action === "diff") {
         if (archiveDuringDiff) mutateTask1({ archivedAt: createdAt + 1 });
         if (diffGone()) {

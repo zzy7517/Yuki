@@ -5,7 +5,7 @@
 import type { ListedChange } from "./workspace-state";
 import type { WorkspaceComparison } from "@yuki/client-contracts";
 import { LayoutSelect } from "../../ui";
-import { cleanup, View } from "nsh";
+import { cleanup, View, windowSize } from "nsh";
 import {
   Button,
   Icon,
@@ -17,7 +17,8 @@ import {
   SmoothScroll,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { control, icon, space, weight } from "../../components/tokens";
+import { canHover } from "../../components/menu";
+import { control, icon, radius, space, weight } from "../../components/tokens";
 import { hint } from "../../ui/tooltip";
 import { uiText } from "../../i18n";
 import type { WorkspaceState } from "./workspace-state";
@@ -44,6 +45,8 @@ export type ChangesState = Pick<
   Partial<Pick<WorkspaceState, "prefetchDiff">>;
 
 const PREFETCH_HOVER_MS = 60;
+/** Comparison branch menu width: fits typical remote branch names without crowding. */
+const branchMenuWidth = 288;
 
 /** One changed file: its name, the path behind it, and the lines it gained and lost. */
 function ChangeRow(props: {
@@ -242,20 +245,28 @@ function Baseline(props: {
   comparison: WorkspaceComparison;
   state: ChangesState;
 }) {
+  const c = colors();
   const target = () => props.section.repo.target;
   const info = () => props.comparison;
   const failed = () => info().freshness === "failed";
   const name = () => info().target ?? uiText("workspaceSelectBranch");
   const busy = () => props.state.fetching(target());
+  const selectedValue = () => (info().custom ? (info().target ?? "") : "");
   return (
     <View style={{ paddingHorizontal: space[8], gap: space[4] }}>
       <View style={{ ...row, alignItems: "center", gap: space[8] }}>
         <View style={{ flex: 1, minWidth: 0 }}>
           <LayoutSelect
             accessibilityLabel={uiText("workspaceBaseline")}
-            searchable={info().branches.length > 10}
-            searchPlaceholder={uiText("search")}
-            searchAccessibilityLabel={uiText("search")}
+            searchable
+            searchPlaceholder={uiText("workspaceSearchBranches")}
+            searchAccessibilityLabel={uiText("workspaceSearchBranches")}
+            emptyText={uiText("gitRemoteBranchesNoMatchTitle")}
+            menuWidth={Math.min(
+              branchMenuWidth,
+              windowSize().width - space[16],
+            )}
+            offset={space[4]}
             cover={false}
             disabled={
               props.state.reading() ||
@@ -265,23 +276,66 @@ function Baseline(props: {
               { value: "", title: uiText("workspaceAutomatic") },
               ...info().branches.map((value) => ({ value, title: value })),
             ]}
-            value={info().custom ? (info().target ?? "") : ""}
+            value={selectedValue()}
             onChange={({ value }) =>
               void props.state.read({ target: target(), branch: value ?? "" })
             }
+            renderItem={(item) => {
+              const chosen = item.value === selectedValue();
+              const isAutomatic = item.value === "";
+              return (
+                <>
+                  <Label
+                    variant="small"
+                    mono={!isAutomatic}
+                    weight={chosen ? weight.medium : undefined}
+                    tone={isAutomatic && !chosen ? "muted" : undefined}
+                    lines={1}
+                    style={{ flex: 1, minWidth: 0 }}
+                  >
+                    {item.title}
+                  </Label>
+                  <View
+                    style={{
+                      width: icon.sm,
+                      height: icon.sm,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <If when={chosen}>
+                      <Icon name="check" size={icon.sm} />
+                    </If>
+                  </View>
+                </>
+              );
+            }}
             trigger={
               <View
+                hoverStyle={
+                  canHover ? { backgroundColor: c().selectedSoft } : undefined
+                }
                 style={{
                   ...row,
                   alignItems: "center",
                   gap: space[4],
                   minHeight: control.md,
+                  minWidth: 0,
+                  paddingHorizontal: space[4],
+                  borderRadius: radius.md,
+                  cursor: "pointer",
                 }}
               >
-                <Label variant="caption" tone="muted">
+                <Label variant="caption" tone="muted" style={{ flexShrink: 0 }}>
                   {uiText("workspaceBaseline")}
                 </Label>
-                <Label variant="small" mono lines={1} style={{ flexShrink: 1 }}>
+                <Label
+                  variant="small"
+                  mono
+                  lines={1}
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
                   {name()}
                 </Label>
                 <Icon name="down" size={icon.sm} tone="muted" />

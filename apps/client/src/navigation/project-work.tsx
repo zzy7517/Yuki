@@ -427,9 +427,7 @@ export function WorkingAgents(props: {
               trigger={button()}
               popupStyle={{
                 width: sizes.sidebar,
-                backgroundColor: c().canvas,
-                borderWidth: 1,
-                borderColor: c().strong,
+                paddingVertical: space[4],
               }}
             >
               <Each of={targets()} key={(item) => item.kind + item.id}>

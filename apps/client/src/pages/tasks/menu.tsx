@@ -47,9 +47,6 @@ export function TaskMenu(props: {
       popupStyle={{
         width: props.width,
         paddingVertical: space[4],
-        borderWidth: 1,
-        borderColor: c().strong,
-        backgroundColor: c().canvas,
       }}
       trigger={props.trigger}
     >

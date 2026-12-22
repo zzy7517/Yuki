@@ -12,12 +12,11 @@ import { createPressable } from "../../ui/behaviors";
 import { Meter } from "../../ui/meter";
 import { ProgressRing } from "../../ui/progress-ring";
 import {
-  exactTokens,
-  formatCost,
+  compactTokens,
+  formatCompactCost,
+  formatCompactUsd,
   formatHitRateValue,
-  formatUsd,
   hitRateValue,
-  tokens,
 } from "../../usage";
 import { ContextTray } from "./context-tray";
 import type { SessionDetails } from "./session-details";
@@ -29,7 +28,7 @@ function usageFacts(u: ScopedUsage) {
   const lines: string[] = [];
   if (u.cost !== null && u.cost > 0) {
     lines.push(
-      `${uiText("usageCost")}: ${formatCost(u.cost, u.unpriced, locale)}`,
+      `${uiText("usageCost")}: ${formatCompactCost(u.cost, u.unpriced, locale)}`,
     );
   }
   const hit = hitRateValue(u.cacheReportedRead, u.cacheReportedPrompt);
@@ -38,7 +37,7 @@ function usageFacts(u: ScopedUsage) {
   }
   if (u.cacheSavings !== undefined && u.cacheSavings > 0) {
     lines.push(
-      `${uiText("usageCacheSavings")}: ${formatUsd(u.cacheSavings, { locale })}`,
+      `${uiText("usageCacheSavings")}: ${formatCompactUsd(u.cacheSavings, { locale })}`,
     );
   }
   if (u.unpriced > 0) {
@@ -65,10 +64,10 @@ export function TokenMeter(props: {
   const usageSummary = () => {
     const u = usage();
     if (!u) return "";
-    const parts = [uiText("usageTok", { count: tokens(u.total) })];
+    const parts = [uiText("usageTok", { count: compactTokens(u.total) })];
     if (!props.narrow) {
       if (u.cost !== null && u.cost > 0) {
-        parts.push(formatCost(u.cost, u.unpriced, formatLocale()));
+        parts.push(formatCompactCost(u.cost, u.unpriced, formatLocale()));
       }
       const hit = hitRateValue(u.cacheReportedRead, u.cacheReportedPrompt);
       if (hit !== null) {
@@ -142,20 +141,15 @@ export function TokenMeter(props: {
         {(current) => (
           <View
             testID="composer-metric-context"
-            style={{ ...row, gap: space[4], flexShrink: 0 }}
+            style={{ ...row, flexShrink: 0 }}
           >
             <ProgressRing
               value={Math.round(current().fraction * 100)}
               size="xs"
               tone="usage"
+              label={contextLabel()}
+              tooltip={contextLabel()}
             />
-            <Label
-              variant="caption"
-              tone={contextMetricTone(current().fraction)}
-              mono
-            >
-              {current().shortLabel}
-            </Label>
           </View>
         )}
       </If>
@@ -212,7 +206,7 @@ export function TokenBreakdown(props: { details: SessionDetails }) {
               <Label variant="small">{uiText("usageSpendLabel")}</Label>
               <Label variant="small" weight={weight.medium}>
                 {uiText("usageExact", {
-                  count: exactTokens(u().total, formatLocale()),
+                  count: compactTokens(u().total),
                 })}
               </Label>
             </View>
@@ -252,7 +246,7 @@ function UsageValue(props: { label: string; count: number }) {
         {props.label}
       </Label>
       <Label variant="small" weight={weight.medium}>
-        {exactTokens(props.count, formatLocale())}
+        {compactTokens(props.count)}
       </Label>
     </View>
   );

@@ -64,6 +64,13 @@ export function contextReason(reading: ContextReading): ContextReason | null {
   return null;
 }
 
+function formatCompactTokens(count: number): string {
+  if (count >= 999_950_000) return `${(count / 1_000_000_000).toFixed(1)}B`;
+  if (count >= 999_950) return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}K`;
+  return String(Math.round(count));
+}
+
 /** All member views use the same text and unrounded fill, including for an older Host. */
 export function displayContext(
   reading: ContextReading | undefined,
@@ -85,21 +92,10 @@ export function displayContext(
   const fraction = used / window;
   const approx = current.source === "harness" ? (zh ? "约 " : "≈") : "";
   const percent = `${approx}${Math.round(fraction * 100)}%`;
-  const last =
-    current.observation === "last-observed"
-      ? zh
-        ? "上次查询"
-        : "Last checked"
-      : undefined;
-  const label = last === undefined ? percent : `${percent} · ${last}`;
-  const checkedAt =
-    last === undefined
-      ? ""
-      : ` · ${last} ${new Date(current.observedAt).toLocaleString(zh ? "zh-CN" : "en-US")}`;
   return {
-    label,
+    label: percent,
     shortLabel: percent,
-    detail: `${percent} · ${used.toLocaleString("en-US")} / ${window.toLocaleString("en-US")} tokens${checkedAt}`,
+    detail: `${percent} · ${formatCompactTokens(used)} / ${formatCompactTokens(window)} tokens`,
     fraction,
   };
 }

@@ -319,15 +319,6 @@ export function WorkspacePanel(props: {
             {state.activeStatus()?.path}
           </Label>
           <Head />
-          <If when={!state.plain() && state.listShown()}>
-            <Label
-              variant="caption"
-              tone="muted"
-              style={{ paddingBottom: space[4] }}
-            >
-              {uiText("workspaceScope")}
-            </Label>
-          </If>
         </If>
         <If
           when={state.status() !== undefined && state.failure() !== undefined}

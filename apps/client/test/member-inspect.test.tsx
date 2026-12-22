@@ -18,9 +18,11 @@ async function inspect(name: string) {
     storage: { active: name.toLowerCase() },
   });
   // Only Ada has a context reading. Switching the inspected member also switches the composer.
-  expect(app.shows("id:composer-metric-context >> text:50%")).toBe(
-    name === "Ada",
-  );
+  expect(
+    app.shows(
+      "id:composer-metric-context >> label:Context 50% · 64.0K / 128.0K tokens",
+    ),
+  ).toBe(name === "Ada");
   await app.press("label:Conversation info");
   expect(app.count("text:Inspect session")).toBe(1);
   await app.press("id:info-member-" + name.toLowerCase());

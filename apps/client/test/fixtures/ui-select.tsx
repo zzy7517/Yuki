@@ -10,6 +10,18 @@ const choices = [
   { value: "gamma", title: "Gamma" },
 ];
 
+const branchChoices = [
+  { value: "", title: "Reset to automatic" },
+  { value: "origin/main", title: "origin/main" },
+  {
+    value:
+      "origin/feature/very-long-branch-name-that-must-truncate-on-one-line",
+    title:
+      "origin/feature/very-long-branch-name-that-must-truncate-on-one-line",
+  },
+  { value: "origin/release-2.0", title: "origin/release-2.0" },
+];
+
 const skillChoices = [
   { value: "macbook", title: "MacBook Pro", suffix: "Primary" },
   { value: "linux-box", title: "Linux Box" },
@@ -47,6 +59,7 @@ function App() {
     },
   }));
   const desktopValue = signal("alpha");
+  const branchValue = signal("origin/main");
   const phoneValue = signal("alpha");
   const skillValue = signal("macbook");
   const desktopModel = signal("llm:claude-sonnet");
@@ -62,6 +75,21 @@ function App() {
           trigger={<Label>{desktopValue()}</Label>}
         />
         <Text>{`desktop:${desktopValue()}`}</Text>
+
+        <LayoutSelect
+          accessibilityLabel="Branch select"
+          searchable
+          mono
+          menuWidth={288}
+          searchPlaceholder="Search branches"
+          searchAccessibilityLabel="Search branches"
+          emptyText="No matching remote branches"
+          items={branchChoices}
+          value={branchValue()}
+          onChange={({ value }) => branchValue.set(value ?? "")}
+          trigger={<Label>{branchValue() || "auto"}</Label>}
+        />
+        <Text>{`branch:${branchValue()}`}</Text>
 
         <View testID="desktop-model">
           <ModelSelect value={desktopModel()} onChange={desktopModel.set} />
