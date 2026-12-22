@@ -2440,6 +2440,7 @@ export class Tasks {
 
       // A task's workspace as its chat's panel reads it (`task-workspace.ts`): the branch and
       // the changes, one file's diff, one file's words, the files walked, and a commit.
+      // Read-only lookups are unordered so slow SSH reads never stall other calls on the socket.
       op(
         wire,
         "taskWorkspace",
@@ -2450,6 +2451,7 @@ export class Tasks {
             panelDirectory(args),
             args.optionalBoolean("refreshRemote"),
           ),
+        { unordered: true },
       ),
 
       op(wire, "taskWorkspace", "setComparison", (args) =>
@@ -2472,6 +2474,38 @@ export class Tasks {
             panelDirectory(args),
             args.optionalString("committed"),
           ),
+        { unordered: true },
+      ),
+
+      op(
+        wire,
+        "taskWorkspace",
+        "diffBatch",
+        (args): Promise<TaskWorkspaceResults["diffBatch"]> => {
+          const rawValue = args.raw("items");
+          if (!Array.isArray(rawValue))
+            throw new Refusal("bad_args", "items must be an array");
+          const items = rawValue.flatMap((one: unknown) => {
+            if (typeof one !== "object" || one === null) return [];
+            const record = one as Record<string, unknown>;
+            if (typeof record.path !== "string") return [];
+            return [
+              {
+                path: record.path,
+                ...(typeof record.from === "string"
+                  ? { from: record.from }
+                  : {}),
+              },
+            ];
+          });
+          return this.#workspacePanel.diffBatch(
+            workspaceOwner(args),
+            items,
+            panelDirectory(args),
+            args.optionalString("committed"),
+          );
+        },
+        { unordered: true },
       ),
 
       op(
@@ -2485,6 +2519,7 @@ export class Tasks {
             panelDirectory(args),
             args.optionalBoolean("image"),
           ),
+        { unordered: true },
       ),
 
       op(
@@ -2493,6 +2528,7 @@ export class Tasks {
         "tree",
         (args): Promise<TaskWorkspaceResults["tree"]> =>
           this.#workspacePanel.tree(workspaceOwner(args), panelDirectory(args)),
+        { unordered: true },
       ),
 
       op(wire, "taskWorkspace", "save", (args) => {

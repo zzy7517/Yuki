@@ -273,11 +273,128 @@ function sameFile(a: WorkspaceFileView | undefined, b: WorkspaceFileView) {
 const readings = new WeakMap<object, Map<string, Reading>>();
 /** Where the reader's eyes were in each view: the row at the top of its list. */
 const places = new WeakMap<object, Map<string, PlaceEntry>>();
+/** Last status snapshot per (host, origin, target) so center tabs open without waiting for another status RTT. */
+const statusCache = new WeakMap<object, Map<string, WorkspaceStatusView>>();
+const STATUS_CACHE_MAX = 32;
+const PREFETCH_CONCURRENCY = 2;
+
+function statusCacheKey(
+  address: string | undefined,
+  target: WorkspaceTarget,
+): string {
+  return JSON.stringify([
+    address ?? "",
+    target.taskId ?? "",
+    target.conversationId ?? "",
+    target.directoryId ?? "",
+    target.projectId ?? "",
+  ]);
+}
+
+export function getWorkspaceStatusSnapshot(
+  host: object,
+  address: string | undefined,
+  target: WorkspaceTarget,
+): WorkspaceStatusView | undefined {
+  return statusCache.get(host)?.get(statusCacheKey(address, target));
+}
+
+export function setWorkspaceStatusSnapshot(
+  host: object,
+  address: string | undefined,
+  target: WorkspaceTarget,
+  view: WorkspaceStatusView,
+): void {
+  let map = statusCache.get(host);
+  if (!map) {
+    map = new Map();
+    statusCache.set(host, map);
+  }
+  const key = statusCacheKey(address, target);
+  map.delete(key);
+  map.set(key, view);
+  while (map.size > STATUS_CACHE_MAX) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+export function clearWorkspaceStatusSnapshot(
+  host: object,
+  address: string | undefined,
+  target: WorkspaceTarget,
+): void {
+  statusCache.get(host)?.delete(statusCacheKey(address, target));
+}
+
+function readingCheckoutKey(
+  address: string | undefined,
+  target: WorkspaceTarget,
+  dir: string,
+): string {
+  return JSON.stringify([address, target, dir]);
+}
+
+function readingEntryKey(
+  checkout: string,
+  path: string,
+  committed: string | null,
+  from: string | null,
+): string {
+  return JSON.stringify([checkout, path, committed, from]);
+}
+
+export function getCachedWorkspaceDiff(
+  host: object,
+  address: string | undefined,
+  target: WorkspaceTarget,
+  rootPath: string | undefined,
+  path: string,
+  committed: string | null,
+  from: string | null,
+): WorkspaceDiffView | undefined {
+  const checkout = readingCheckoutKey(address, target, rootPath ?? "");
+  return readings
+    .get(host)
+    ?.get(readingEntryKey(checkout, path, committed, from))?.diff;
+}
+
+export function rememberWorkspaceDiff(
+  host: object,
+  address: string | undefined,
+  target: WorkspaceTarget,
+  rootPath: string | undefined,
+  path: string,
+  committed: string | null,
+  from: string | null,
+  view: WorkspaceDiffView,
+): void {
+  let readCache = readings.get(host);
+  if (!readCache) {
+    readCache = new Map();
+    readings.set(host, readCache);
+  }
+  const checkout = readingCheckoutKey(address, target, rootPath ?? "");
+  const key = readingEntryKey(checkout, path, committed, from);
+  const existing = readCache.get(key);
+  readCache.delete(key);
+  readCache.set(key, { ...existing, checkout, path, diff: view });
+  while (readCache.size > READINGS_MAX) {
+    const oldest = readCache.keys().next().value;
+    if (oldest === undefined) break;
+    readCache.delete(oldest);
+  }
+}
 
 export function createWorkspaceState(
   defaultTarget: WorkspaceTarget,
   repos: readonly WorkspaceRepo[] = [],
-  options: { stayInEditorOnSave?: boolean; skipInitialRead?: boolean } = {},
+  options: {
+    stayInEditorOnSave?: boolean;
+    skipInitialRead?: boolean;
+    initialRootPath?: string | undefined;
+  } = {},
 ) {
   const host = useHost();
   const address = host.address()?.origin;
@@ -287,13 +404,22 @@ export function createWorkspaceState(
     repos.length > 1 ? repos : [{ target: defaultTarget, label: "" }];
   const sameTarget = (a: WorkspaceTarget, b: WorkspaceTarget) =>
     JSON.stringify(a) === JSON.stringify(b);
+  const seededAnswers = scopeRepos.map((repo) => ({
+    repo,
+    answer: getWorkspaceStatusSnapshot(host, address, repo.target),
+    problem: undefined as unknown,
+  }));
+  const hasSeededStatus = seededAnswers.some((one) => one.answer !== undefined);
+  const seededDefault =
+    seededAnswers.find((one) => sameTarget(one.repo.target, defaultTarget))
+      ?.answer ?? seededAnswers[0]?.answer;
   const checkouts = signal<
     {
       repo: WorkspaceRepo;
       answer: WorkspaceStatusView | undefined;
       problem: unknown;
     }[]
-  >([]);
+  >(hasSeededStatus ? seededAnswers : []);
   const sections = computed(() =>
     checkouts().map(({ repo, answer }) => {
       const committed = answer?.comparison?.committed;
@@ -319,7 +445,10 @@ export function createWorkspaceState(
     checkouts().find((one) => sameTarget(one.repo.target, openedTarget()))
       ?.answer;
   const review = signal<Review | undefined>(undefined);
-  const gitless = signal(false);
+  const gitless = signal(
+    hasSeededStatus &&
+      seededAnswers.every((one) => one.answer?.isGit === false),
+  );
   const many = () => repos.length > 1;
   const session = sessions.get(host) ?? new Map<string, Map<string, Draft>>();
   sessions.set(host, session);
@@ -334,7 +463,7 @@ export function createWorkspaceState(
   const visit = signal(0);
   const diff = signal<WorkspaceDiffView | undefined>(undefined);
   const file = signal<WorkspaceFileView | undefined>(undefined);
-  const status = signal<WorkspaceStatusView | undefined>(undefined);
+  const status = signal<WorkspaceStatusView | undefined>(seededDefault);
   const failure = signal<unknown>(undefined);
   const filesFailure = signal<unknown>(undefined);
   const openedFailure = signal<unknown>(undefined);
@@ -397,8 +526,12 @@ export function createWorkspaceState(
   const plain = () => notGit(activeStatus() ?? status());
   const shown = computed(() => filterFiles(files() ?? [], query()));
   const listShown = () => opened() === undefined;
-  const scope = () =>
-    JSON.stringify([address, openedTarget(), activeStatus()?.path]);
+  const resolvedPath = () =>
+    activeStatus()?.path ??
+    (sameTarget(openedTarget(), defaultTarget)
+      ? options.initialRootPath
+      : undefined);
+  const scope = () => JSON.stringify([address, openedTarget(), resolvedPath()]);
   const cache = () => session.get(scope());
   const drafts = computed(() => {
     draftVersion();
@@ -410,16 +543,10 @@ export function createWorkspaceState(
   places.set(host, readPlaces);
   /** The checkout on disk: host, requested target, and resolved checkout path. */
   const checkoutOf = (checkout: WorkspaceTarget, dir: string) =>
-    JSON.stringify([address, checkout, dir]);
-  const checkoutKey = () =>
-    checkoutOf(openedTarget(), activeStatus()?.path ?? "");
+    readingCheckoutKey(address, checkout, dir);
+  const checkoutKey = () => checkoutOf(openedTarget(), resolvedPath() ?? "");
   /** The file exactly: from which checkout, which path, and against which snapshot. */
-  const keyOf = (
-    checkout: string,
-    path: string,
-    committed: string | null,
-    from: string | null,
-  ) => JSON.stringify([checkout, path, committed, from]);
+  const keyOf = readingEntryKey;
   const openedKey = (kind: WorkspacePlaceKind = "file") => {
     const at = opened();
     if (!at) return "";
@@ -537,6 +664,15 @@ export function createWorkspaceState(
         }),
       );
       if (requestId !== statusRequestId) return undefined;
+      for (const row of answers) {
+        if (row.answer)
+          setWorkspaceStatusSnapshot(
+            host,
+            address,
+            row.repo.target,
+            row.answer,
+          );
+      }
       checkouts.set(answers);
       const selected =
         answers.find((row) => sameTarget(row.repo.target, defaultTarget)) ??
@@ -881,6 +1017,7 @@ export function createWorkspaceState(
       if (!alive) return;
       words.set("");
       // HEAD moved: drop cached diffs and places for this checkout only.
+      clearWorkspaceStatusSnapshot(host, address, defaultTarget);
       forgetCheckout(checkoutOf(defaultTarget, status()?.path ?? ""));
       forgetCheckout(checkoutOf(defaultTarget, ""));
       showToast({ title: uiText("workspaceCommitted", { hash: made.commit }) });
@@ -1250,12 +1387,91 @@ export function createWorkspaceState(
     disk.set(undefined);
   }
 
+  let prefetchInFlight = 0;
+  const prefetching = new Set<string>();
+
+  /** Best-effort warm-up of one diff into `readCache` on hover or keyboard focus. */
+  function prefetchDiff(item: ListedChange) {
+    if (!alive || prefetchInFlight >= PREFETCH_CONCURRENCY) return;
+    const repoPath =
+      checkouts().find((one) => sameTarget(one.repo.target, item.target))
+        ?.answer?.path ??
+      status()?.path ??
+      options.initialRootPath ??
+      "";
+    const checkout = checkoutOf(item.target, repoPath);
+    const key = keyOf(checkout, item.path, item.committed ?? null, item.from);
+    if (readCache.get(key)?.diff || prefetching.has(key)) return;
+    prefetching.add(key);
+    prefetchInFlight += 1;
+    void host
+      .call("taskWorkspace", "diff", {
+        ...item.target,
+        path: item.path,
+        ...(item.committed ? { committed: item.committed } : {}),
+        ...(item.from ? { from: item.from } : {}),
+      })
+      .then((answer) => {
+        if (!alive) return;
+        remember(key, {
+          ...readCache.get(key),
+          checkout,
+          path: item.path,
+          diff: answer,
+        });
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        prefetching.delete(key);
+        prefetchInFlight = Math.max(0, prefetchInFlight - 1);
+      });
+  }
+
+  /** Best-effort warm-up of one text file into `readCache` on hover or keyboard focus. */
+  function prefetchFile(path: string) {
+    if (
+      !alive ||
+      prefetchInFlight >= PREFETCH_CONCURRENCY ||
+      workspaceImageMime(path)
+    )
+      return;
+    const checkout = checkoutOf(
+      defaultTarget,
+      status()?.path ?? options.initialRootPath ?? "",
+    );
+    const key = keyOf(checkout, path, null, null);
+    if (readCache.get(key)?.file || prefetching.has(key)) return;
+    prefetching.add(key);
+    prefetchInFlight += 1;
+    void host
+      .call("taskWorkspace", "file", {
+        ...defaultTarget,
+        path,
+      })
+      .then((answer) => {
+        if (!alive || answer.path !== path || answer.image) return;
+        remember(key, {
+          ...readCache.get(key),
+          checkout,
+          path,
+          file: answer,
+        });
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        prefetching.delete(key);
+        prefetchInFlight = Math.max(0, prefetchInFlight - 1);
+      });
+  }
+
   if (!options.skipInitialRead) effect(() => void untracked(read));
   effect(() => {
     if (tab() === "files" && !filesAsked) void untracked(readFiles);
   });
   return {
     discardDraft,
+    prefetchDiff,
+    prefetchFile,
     sections,
     activeStatus,
     openedTarget,

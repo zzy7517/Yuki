@@ -4,8 +4,15 @@ import {
   validWorkspacePath,
   type WorkspaceReply,
 } from "@yuki/remote/workspace-file";
+import {
+  diffBatchKey,
+  type WorkspaceOpError,
+} from "@yuki/remote/workspace-ops";
 import type {
   TaskWorkspaceCommitResult,
+  TaskWorkspaceDiffBatchEntry,
+  TaskWorkspaceDiffBatchItem,
+  TaskWorkspaceDiffBatchResult,
   TaskWorkspaceTreeResult,
   WorkspaceDiffLine,
   WorkspaceDiffView,
@@ -97,6 +104,34 @@ function checked(reply: WorkspaceReply) {
   return reply;
 }
 
+function opRefusal(
+  code: WorkspaceOpError,
+  detail?: string,
+  path?: string,
+): Refusal {
+  if (code === "no_workspace")
+    return new Refusal("no_workspace", "This workspace is unavailable");
+  if (code === "not_a_repository")
+    return new Refusal("not_a_repository", "No repository here");
+  if (code === "bad_path")
+    return new Refusal("bad_path", "Invalid workspace path");
+  if (code === "stale_comparison")
+    return new Refusal("stale_comparison", "Refresh the comparison");
+  if (code === "no_such_change")
+    return new Refusal(
+      "no_such_change",
+      "that file has no change to read in the task's workspace",
+      path ? { path } : undefined,
+    );
+  if (code === "git_failed")
+    return new Refusal(
+      "git_failed",
+      detail ? `git would not answer: ${detail}` : "Could not read git status",
+      detail ? { detail: detail.slice(0, 300) } : undefined,
+    );
+  return new Refusal(code, "Workspace operation failed: " + code);
+}
+
 export interface TaskWorkspaceDeps {
   dataDir?: string;
   settings?: Pick<Settings, "get" | "set">;
@@ -135,8 +170,8 @@ export class TaskWorkspace {
     directoryId?: string,
     refreshRemote = false,
   ): Promise<WorkspaceStatusView> {
-    const where = await this.#where(taskId, directoryId);
-    return this.#status(where, refreshRemote);
+    const where = await this.#where(taskId, directoryId, { probe: false });
+    return this.#statusFast(where, refreshRemote);
   }
 
   async setComparison(owner: Owner, directoryId?: string, branch?: string) {
@@ -147,7 +182,29 @@ export class TaskWorkspace {
     if (branch !== undefined && !(await remoteRefs(where)).refs.has(branch))
       throw new Refusal("bad_args", "Unknown remote branch");
     settings.set(where.key, branch ?? null);
-    return this.#status(where, false);
+    return this.#statusFast(where, false);
+  }
+
+  async #statusFast(
+    where: BoundCheckout,
+    refreshRemote: boolean,
+  ): Promise<WorkspaceStatusView> {
+    if (where.machine.workspaceStatus && !this.#deps.read) {
+      const saved = this.#deps.settings?.get(where.key);
+      const reply = await where.machine.workspaceStatus({
+        root: where.path,
+        scope: where.scope,
+        base: where.base,
+        ...(typeof saved === "string" ? { savedComparison: saved } : {}),
+        ...(refreshRemote ? { refreshRemote: true } : {}),
+      });
+      if (reply !== undefined) {
+        if ("error" in reply) throw opRefusal(reply.error, reply.detail);
+        return reply.status;
+      }
+    }
+    await this.#probe(where);
+    return this.#status(where, refreshRemote);
   }
 
   async #status(
@@ -189,7 +246,112 @@ export class TaskWorkspace {
   ): Promise<WorkspaceDiffView> {
     insidePath(path);
     if (from !== undefined) insidePath(from);
-    const where = await this.#where(taskId, directoryId);
+    const where = await this.#where(taskId, directoryId, { probe: false });
+    if (where.machine.workspaceDiff && !this.#deps.read) {
+      const saved = this.#deps.settings?.get(where.key);
+      const reply = await where.machine.workspaceDiff({
+        root: where.path,
+        scope: where.scope,
+        path,
+        ...(from !== undefined ? { from } : {}),
+        base: where.base,
+        ...(typeof saved === "string" ? { savedComparison: saved } : {}),
+        ...(committed !== undefined ? { committed } : {}),
+      });
+      if (reply !== undefined) {
+        if ("error" in reply) throw opRefusal(reply.error, reply.detail, path);
+        return reply.diff;
+      }
+    }
+    await this.#probe(where);
+    return this.#diffFallback(where, path, from, committed);
+  }
+
+  /** Multi-file batch diff for the "View all" waterfall tab; 1 RTT on capable daemons. */
+  async diffBatch(
+    owner: Owner,
+    items: readonly TaskWorkspaceDiffBatchItem[],
+    directoryId?: string,
+    committed?: string,
+  ): Promise<TaskWorkspaceDiffBatchResult> {
+    const where = await this.#where(owner, directoryId, { probe: false });
+    if (items.length === 0) return { results: {} };
+    if (where.machine.workspaceDiffBatch && !this.#deps.read) {
+      const saved = this.#deps.settings?.get(where.key);
+      const reply = await where.machine.workspaceDiffBatch({
+        root: where.path,
+        scope: where.scope,
+        items,
+        base: where.base,
+        ...(typeof saved === "string" ? { savedComparison: saved } : {}),
+        ...(committed !== undefined ? { committed } : {}),
+      });
+      if (reply !== undefined) {
+        if ("error" in reply) throw opRefusal(reply.error, reply.detail);
+        const mapped: Record<string, TaskWorkspaceDiffBatchEntry> = {};
+        for (const [key, entry] of Object.entries(reply.results)) {
+          if (entry.ok) {
+            mapped[key] = { ok: true, diff: entry.diff };
+          } else {
+            const refusal = opRefusal(entry.error, entry.detail);
+            mapped[key] = {
+              ok: false,
+              code: refusal.problem.code,
+              message: refusal.message,
+            };
+          }
+        }
+        return {
+          results: mapped,
+          ...(reply.truncated ? { truncated: true } : {}),
+        };
+      }
+    }
+    await this.#probe(where);
+    if (where.repository === false)
+      throw new Refusal("not_a_repository", "No repository here");
+    const results: Record<string, TaskWorkspaceDiffBatchEntry> = {};
+    const limit = 4;
+    for (let at = 0; at < items.length; at += limit) {
+      const slice = items.slice(at, at + limit);
+      await Promise.all(
+        slice.map(async (item) => {
+          const key = diffBatchKey(item.path, item.from);
+          try {
+            insidePath(item.path);
+            if (item.from !== undefined) insidePath(item.from);
+            const diff = await this.#diffFallback(
+              where,
+              item.path,
+              item.from,
+              committed,
+            );
+            results[key] = { ok: true, diff };
+          } catch (error) {
+            if (
+              error instanceof Refusal &&
+              error.problem.code === "stale_comparison"
+            )
+              throw error;
+            results[key] = {
+              ok: false,
+              code:
+                error instanceof Refusal ? error.problem.code : "git_failed",
+              message: error instanceof Error ? error.message : String(error),
+            };
+          }
+        }),
+      );
+    }
+    return { results };
+  }
+
+  async #diffFallback(
+    where: BoundCheckout,
+    path: string,
+    from?: string,
+    committed?: string,
+  ): Promise<WorkspaceDiffView> {
     if (where.repository === false)
       throw new Refusal("not_a_repository", "No repository here");
     if (committed !== undefined)
@@ -198,6 +360,7 @@ export class TaskWorkspace {
         this.#deps.settings?.get(where.key),
         committed,
         path,
+        from,
       );
     const head = await readCheckoutDiff(where, path, from);
     if (head !== undefined) return head;
@@ -276,7 +439,12 @@ export class TaskWorkspace {
     image = false,
   ): Promise<WorkspaceFileView> {
     insidePath(path);
-    return this.#file(await this.#where(taskId, directoryId), path, { image });
+    // `workspaceFile` validates the root directory and permissions directly, saving a round-trip.
+    return this.#file(
+      await this.#where(taskId, directoryId, { probe: false }),
+      path,
+      { image },
+    );
   }
 
   async save(
@@ -287,9 +455,13 @@ export class TaskWorkspace {
     directoryId?: string,
   ): Promise<WorkspaceFileView> {
     insidePath(path);
-    return this.#file(await this.#where(owner, directoryId), path, {
-      save: { version, text },
-    });
+    return this.#file(
+      await this.#where(owner, directoryId, { probe: false }),
+      path,
+      {
+        save: { version, text },
+      },
+    );
   }
 
   async #file(
@@ -366,7 +538,25 @@ export class TaskWorkspace {
     return this.#where(owner, directoryId);
   }
 
-  async #where(owner: Owner, directoryId?: string): Promise<BoundCheckout> {
+  async #probe(where: BoundCheckout): Promise<void> {
+    if (!where.machine.workspace || where.repository !== undefined) return;
+    const reply = checked(
+      await where.machine.workspace({
+        op: "workspace",
+        root: where.path,
+        scope: where.scope,
+      }),
+    );
+    if (!("root" in reply))
+      throw new Refusal("no_workspace", "This workspace is unavailable");
+    where.repository = reply.git;
+  }
+
+  async #where(
+    owner: Owner,
+    directoryId?: string,
+    options: { probe?: boolean } = {},
+  ): Promise<BoundCheckout> {
     const projects = this.#deps.projects();
     const projectOf = (id: string | null | undefined) =>
       id === null || id === undefined
@@ -476,16 +666,12 @@ export class TaskWorkspace {
       ...(this.#deps.read ? { read: this.#deps.read } : {}),
     };
     if (machine.workspace) {
-      const reply = checked(
-        await machine.workspace({ op: "workspace", root: path, scope }),
-      );
-      if (!("root" in reply)) throw unavailable();
-      where.repository = reply.git;
       where.machine = {
         ...machine,
         git: (args, cwd, what) =>
           machine.git(["--literal-pathspecs", ...args], cwd, what),
       };
+      if (options.probe !== false) await this.#probe(where);
     }
     return where;
   }

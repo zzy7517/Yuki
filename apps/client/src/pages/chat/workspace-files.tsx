@@ -3,7 +3,7 @@
  * typed to narrow them. It needs no git: a plain folder's files are listed as a repository's,
  * and each opens on its words (`workspace-state.ts`'s `open`).
  */
-import { View } from "nsh";
+import { cleanup, View } from "nsh";
 import { colors, focusRing, grow, Icon, Label, row } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { icon, space } from "../../components/tokens";
@@ -24,15 +24,35 @@ export type FilesState = ListState &
     | "query"
     | "readFiles"
     | "shown"
-  >;
+  > &
+  Partial<Pick<WorkspaceState, "prefetchFile">>;
+
+const PREFETCH_HOVER_MS = 60;
 
 /** One file of the workspace's tree, by its path from the root. */
 function PathRow(props: {
   path: string;
   depth: number;
   onOpen: (path: string) => void;
+  onPrefetch?: ((path: string) => void) | undefined;
 }) {
   const c = colors();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cancelPrefetch = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+  const schedulePrefetch = () => {
+    if (!props.onPrefetch) return;
+    cancelPrefetch();
+    timer = setTimeout(() => {
+      timer = undefined;
+      props.onPrefetch?.(props.path);
+    }, PREFETCH_HOVER_MS);
+  };
+  cleanup(cancelPrefetch);
   return (
     <View
       style={{
@@ -47,7 +67,14 @@ function PathRow(props: {
       <View
         role="button"
         accessibilityLabel={props.path}
-        onPress={() => props.onOpen(props.path)}
+        onPress={() => {
+          cancelPrefetch();
+          props.onOpen(props.path);
+        }}
+        onMouseEnter={schedulePrefetch}
+        onMouseLeave={cancelPrefetch}
+        onFocusIn={schedulePrefetch}
+        onFocusOut={cancelPrefetch}
         hoverStyle={{ backgroundColor: c().selected }}
         focusVisibleStyle={focusRing(c())}
         style={{
@@ -146,6 +173,7 @@ export function FilesPane(props: {
               onOpen={
                 props.onOpenCenter ?? ((path) => void state.open(path, null))
               }
+              onPrefetch={state.prefetchFile}
             />
           )}
         />

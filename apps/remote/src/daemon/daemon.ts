@@ -1856,15 +1856,19 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     },
     "places.serve": async (client, id, params) => {
       const callId = text(params, "callId");
-      const reply = await services.places(
-        callId,
-        params.op as MachinePlaceOp | ProjectFilesOp | WorkspaceOp,
-        {
-          emit: (event) => notify(client, "places.event", { callId, event }),
-        },
-      );
       client.places.add(callId);
-      respond(client, id, reply);
+      try {
+        const reply = await services.places(
+          callId,
+          params.op as MachinePlaceOp | ProjectFilesOp | WorkspaceOp,
+          {
+            emit: (event) => notify(client, "places.event", { callId, event }),
+          },
+        );
+        respond(client, id, reply);
+      } finally {
+        client.places.delete(callId);
+      }
     },
     "places.cancel": (client, id, params) =>
       respond(client, id, {
@@ -1895,6 +1899,109 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             : { limitMs: Number(params.limitMs) }),
         }),
       ),
+    "workspace.status": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.workspaceStatus({
+          root: text(params, "root"),
+          scope: text(params, "scope"),
+          ...(params.base === undefined
+            ? {}
+            : {
+                base:
+                  typeof params.base === "string" || params.base === null
+                    ? params.base
+                    : null,
+              }),
+          ...(params.savedComparison === undefined
+            ? {}
+            : {
+                savedComparison:
+                  typeof params.savedComparison === "string" ||
+                  params.savedComparison === null
+                    ? params.savedComparison
+                    : null,
+              }),
+          ...(params.refreshRemote === true ? { refreshRemote: true } : {}),
+        }),
+      ),
+    "workspace.diff": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.workspaceDiff({
+          root: text(params, "root"),
+          scope: text(params, "scope"),
+          path: text(params, "path"),
+          ...(typeof params.from === "string" ? { from: params.from } : {}),
+          ...(params.base === undefined
+            ? {}
+            : {
+                base:
+                  typeof params.base === "string" || params.base === null
+                    ? params.base
+                    : null,
+              }),
+          ...(params.savedComparison === undefined
+            ? {}
+            : {
+                savedComparison:
+                  typeof params.savedComparison === "string" ||
+                  params.savedComparison === null
+                    ? params.savedComparison
+                    : null,
+              }),
+          ...(typeof params.committed === "string"
+            ? { committed: params.committed }
+            : {}),
+        }),
+      ),
+    "workspace.diffBatch": async (client, id, params) => {
+      const rawItems = Array.isArray(params.items) ? params.items : [];
+      const items = rawItems.flatMap((one) => {
+        if (typeof one !== "object" || one === null) return [];
+        const record = one as Record<string, unknown>;
+        if (typeof record.path !== "string") return [];
+        return [
+          {
+            path: record.path,
+            ...(typeof record.from === "string" || record.from === null
+              ? { from: record.from }
+              : {}),
+          },
+        ];
+      });
+      respond(
+        client,
+        id,
+        await services.workspaceDiffBatch({
+          root: text(params, "root"),
+          scope: text(params, "scope"),
+          items,
+          ...(params.base === undefined
+            ? {}
+            : {
+                base:
+                  typeof params.base === "string" || params.base === null
+                    ? params.base
+                    : null,
+              }),
+          ...(params.savedComparison === undefined
+            ? {}
+            : {
+                savedComparison:
+                  typeof params.savedComparison === "string" ||
+                  params.savedComparison === null
+                    ? params.savedComparison
+                    : null,
+              }),
+          ...(typeof params.committed === "string"
+            ? { committed: params.committed }
+            : {}),
+        }),
+      );
+    },
     "worktree.create": worktrees("worktree.create"),
     "worktree.remove": worktrees("worktree.remove"),
     "worktree.layerGuide": worktrees("worktree.layerGuide"),

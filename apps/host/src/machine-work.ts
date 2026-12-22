@@ -16,6 +16,18 @@ import {
   type WorkspaceOp,
   type WorkspaceReply,
 } from "@yuki/remote/workspace-file";
+import {
+  workspaceDiff,
+  workspaceDiffBatch,
+  workspaceStatus,
+  type WorkspaceDiffBatchReply,
+  type WorkspaceDiffBatchRequest,
+  type WorkspaceDiffReply,
+  type WorkspaceDiffRequest,
+  type WorkspaceOpsDeps,
+  type WorkspaceStatusReply,
+  type WorkspaceStatusRequest,
+} from "@yuki/remote/workspace-ops";
 import type { MachinePlaceOp } from "@yuki/client-contracts";
 import type { PathRules } from "@yuki/places";
 import type { NestedScan } from "@yuki/client-contracts";
@@ -68,6 +80,15 @@ export interface DepsWanted {
 /** One machine, as the rules that work on it ask of it. */
 export interface Machine {
   workspace?(op: WorkspaceOp): Promise<WorkspaceReply>;
+  workspaceStatus?(
+    req: WorkspaceStatusRequest,
+  ): Promise<WorkspaceStatusReply | undefined>;
+  workspaceDiff?(
+    req: WorkspaceDiffRequest,
+  ): Promise<WorkspaceDiffReply | undefined>;
+  workspaceDiffBatch?(
+    req: WorkspaceDiffBatchRequest,
+  ): Promise<WorkspaceDiffBatchReply | undefined>;
   /** Its rules for its paths and its folders' names (`~`, a drive). */
   rules(): Promise<PathRules>;
   /**
@@ -154,10 +175,20 @@ export function machineAt(machineId: string, deps: MachineDeps): Machine {
 
 /** This machine: its directories answered here (`@yuki/places`), its git in a child process. */
 function here(deps: MachineDeps): Machine {
+  const localGit = gitHere(deps.git).ask;
+  const localWorkspaceOps: WorkspaceOpsDeps = {
+    async git(args, cwd, what) {
+      const reply = await localGit(args, cwd, what);
+      return reply.ok
+        ? { ok: true, stdout: reply.stdout, said: "" }
+        : { ok: false, stdout: "", said: reply.said };
+    },
+    warn: deps.warn,
+  };
   return {
     rules: async () => deps.places.rules,
     place: (op) => deps.places.place(deps.primary.id, op),
-    git: gitHere(deps.git).ask,
+    git: localGit,
     // What a failed rule made goes, and a path that is not there is nothing to say (`force`).
     discard: async (path) => {
       await rm(path, { recursive: true, force: true }).catch(() => undefined);
@@ -177,6 +208,9 @@ function here(deps: MachineDeps): Machine {
         ...(input.name === undefined ? {} : { name: input.name }),
       }),
     workspace: workspaceFile,
+    workspaceStatus: (req) => workspaceStatus(req, localWorkspaceOps),
+    workspaceDiff: (req) => workspaceDiff(req, localWorkspaceOps),
+    workspaceDiffBatch: (req) => workspaceDiffBatch(req, localWorkspaceOps),
     files: (path, limit, confined) =>
       walkProjectFiles(
         confined ? workspaceFilesFs : nodeProjectFilesFs,
@@ -267,6 +301,9 @@ function there(
       });
     },
     workspace: (op) => ssh.workspace(machineId, op),
+    workspaceStatus: (req) => ssh.workspaceStatus(machineId, req),
+    workspaceDiff: (req) => ssh.workspaceDiff(machineId, req),
+    workspaceDiffBatch: (req) => ssh.workspaceDiffBatch(machineId, req),
     files: (path, limit, confined) =>
       ssh.files(machineId, path, limit, confined),
     // Asked of the machine's program, which asks nothing of ssh when none is joined, and refuses

@@ -298,6 +298,7 @@ export const OPERATION_ACTIONS = {
     "status",
     "setComparison",
     "diff",
+    "diffBatch",
     "file",
     "tree",
     "save",

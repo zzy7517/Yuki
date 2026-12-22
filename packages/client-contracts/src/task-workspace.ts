@@ -272,11 +272,29 @@ export type WorkspaceTarget = (
   | { conversationId: string; taskId?: never }
 ) & { directoryId?: string; projectId?: string };
 
+export interface TaskWorkspaceDiffBatchItem {
+  path: string;
+  from?: string;
+}
+
+export type TaskWorkspaceDiffBatchEntry =
+  | { ok: true; diff: WorkspaceDiffView }
+  | { ok: false; code: string; message: string };
+
+export interface TaskWorkspaceDiffBatchResult {
+  results: Record<string, TaskWorkspaceDiffBatchEntry>;
+  truncated?: boolean;
+}
+
 export interface TaskWorkspaceArgs {
   status: WorkspaceTarget & { refreshRemote?: boolean };
   /** Omit branch to reset to the automatic baseline. */
   setComparison: WorkspaceTarget & { branch?: string };
   diff: WorkspaceTarget & { path: string; from?: string; committed?: string };
+  diffBatch: WorkspaceTarget & {
+    items: TaskWorkspaceDiffBatchItem[];
+    committed?: string;
+  };
   file: WorkspaceTarget & { path: string; image?: boolean };
   tree: WorkspaceTarget;
   save: WorkspaceTarget & { path: string; version: string; text: string };
@@ -333,6 +351,7 @@ export interface TaskWorkspaceResults {
   status: WorkspaceStatusView;
   setComparison: WorkspaceStatusView;
   diff: WorkspaceDiffView;
+  diffBatch: TaskWorkspaceDiffBatchResult;
   file: WorkspaceFileView;
   save: WorkspaceFileView;
   tree: TaskWorkspaceTreeResult;

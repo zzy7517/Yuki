@@ -10,6 +10,7 @@
     "./protocol": "./src/protocol.ts",
     "./library-migrations": "./src/library-migrations.ts",
     "./workspace-file": "./src/workspace-file.ts",
+    "./workspace-ops": "./src/workspace-ops.ts",
     "./project-files": "./src/project-files.ts",
     "./rust-acceleration": "./src/rust-acceleration.ts"
   },

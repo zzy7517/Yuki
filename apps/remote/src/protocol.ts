@@ -1,4 +1,12 @@
 import type { WorkspaceOp } from "./workspace-file";
+import type {
+  WorkspaceDiffBatchReply,
+  WorkspaceDiffBatchRequest,
+  WorkspaceDiffReply,
+  WorkspaceDiffRequest,
+  WorkspaceStatusReply,
+  WorkspaceStatusRequest,
+} from "./workspace-ops";
 /*
  * The wire protocol between the Yuki host and its remote program (`apps/remote`): what a
  * connection carries, framed for `ssh`'s stdio.
@@ -335,6 +343,18 @@ export interface Methods {
       readonly limitMs?: number;
     },
     GitRun
+  >;
+  /** Full workspace status + branch comparison in a single round-trip on the checkout machine. */
+  readonly "workspace.status": Method<
+    WorkspaceStatusRequest,
+    WorkspaceStatusReply
+  >;
+  /** Single-file working or committed diff (including untracked files) in one round-trip. */
+  readonly "workspace.diff": Method<WorkspaceDiffRequest, WorkspaceDiffReply>;
+  /** Multi-file batch diff bounded under `MAX_FRAME` in one round-trip. */
+  readonly "workspace.diffBatch": Method<
+    WorkspaceDiffBatchRequest,
+    WorkspaceDiffBatchReply
   >;
   /** A task's worktree on the machine, made by the rules the host applies here (`@yuki/reposcan`). */
   readonly "worktree.create": Method<

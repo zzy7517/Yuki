@@ -171,12 +171,65 @@ async function changesBetween(where: Checkout, base: string, head: string) {
   return changes;
 }
 
+async function rawEntriesBetween(
+  where: Checkout,
+  base: string,
+  head: string,
+  paths?: readonly string[],
+) {
+  if (base === head) return [];
+  const out = (
+    await git(
+      where,
+      ...diffArgs,
+      "--raw",
+      "-z",
+      base,
+      head,
+      "--",
+      ...(paths ?? []),
+    )
+  ).split("\0");
+  let i = 0;
+  const entries: {
+    path: string;
+    from: string | null;
+    change: WorkspaceChangeView["change"];
+  }[] = [];
+  while (out[i]?.startsWith(":")) {
+    const code = out[i++]!.split(" ").at(-1)![0];
+    const from = code === "R" ? out[i++]! : null;
+    const path = out[i++]!;
+    entries.push({
+      path,
+      from,
+      change:
+        code === "R"
+          ? "renamed"
+          : code === "A"
+            ? "added"
+            : code === "D"
+              ? "deleted"
+              : "modified",
+    });
+  }
+  return entries;
+}
+
 async function resolve(
   where: Repository,
   saved: unknown,
   refresh: boolean,
   view: WorkspaceComparison,
 ) {
+  // Fetch remote refs and HEAD commit OID concurrently when no remote fetch is needed.
+  const tipPromise = where.machine.git(
+    ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    where.path,
+    "reading HEAD",
+  );
+  // Ensure unhandled rejections never escape if `remoteRefs` throws before `tipPromise` is awaited.
+  tipPromise.catch(() => undefined);
   let available = await remoteRefs(where);
   const target = () =>
     typeof saved === "string" ? saved : automatic(available, where.base);
@@ -201,11 +254,7 @@ async function resolve(
     return;
   }
   view.targetOid = oid;
-  const tip = await where.machine.git(
-    ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-    where.path,
-    "reading HEAD",
-  );
+  const tip = await tipPromise;
   if (!tip.ok) {
     view.state = tip.said === "reading HEAD (exit 1)" ? "unborn" : "error";
     return;
@@ -259,7 +308,18 @@ export async function compareCheckout(
     const range = await resolve(where, saved, refresh, view);
     if (!range) return view;
     const { head, base, oid, snapshot } = range;
-    const changes = await changesBetween(where, base, head);
+    const mightBeDiverged =
+      view.freshness !== "failed" &&
+      Boolean(branch) &&
+      branch !== view.target?.slice(view.target.indexOf("/") + 1) &&
+      base !== head &&
+      base !== oid;
+    const [changes, treesOut] = await Promise.all([
+      changesBetween(where, base, head),
+      mightBeDiverged
+        ? git(where, "rev-parse", head + "^{tree}", oid + "^{tree}")
+        : Promise.resolve(undefined),
+    ]);
     view.committed = {
       snapshot,
       changes: changes.slice(0, CHANGES_MAX),
@@ -275,10 +335,8 @@ export async function compareCheckout(
     else if (base === oid) view.state = "ahead";
     else {
       view.state = "diverged";
-      if (changes.length) {
-        const trees = rowsOf(
-          await git(where, "rev-parse", head + "^{tree}", oid + "^{tree}"),
-        );
+      if (changes.length && treesOut !== undefined) {
+        const trees = rowsOf(treesOut);
         if (trees.length === 2 && trees[0] === trees[1])
           view.state = "equivalent";
       }
@@ -297,6 +355,7 @@ export async function committedDiff(
   saved: unknown,
   snapshot: string,
   path: string,
+  from?: string,
 ) {
   // The client token only detects stale rows. Never pass it to Git as a revision.
   const range = await resolve(where, saved, false, initial(saved));
@@ -305,8 +364,13 @@ export async function committedDiff(
   if (!range || range.snapshot !== snapshot)
     throw new Refusal("stale_comparison", "Refresh the comparison");
   const { base, head } = range;
-  const changes = await changesBetween(where, base, head);
-  const entry = changes.find((one) => one.path === path);
+  const entries = await rawEntriesBetween(
+    where,
+    base,
+    head,
+    from ? [from, path] : undefined,
+  );
+  const entry = entries.find((one) => one.path === path);
   if (!entry) throw gone();
   const out = await git(
     where,

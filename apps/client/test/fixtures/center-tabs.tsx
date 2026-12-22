@@ -545,6 +545,9 @@ function Fixture(props: {
       })),
     };
   }
+  if (props.scenario === "fastBatch") {
+    ops.push("taskWorkspace.diffBatch");
+  }
   if (props.scenario === "history") {
     ops.push("taskWorkspace.sessionHistory");
     const archived = { ...makeTask("t2"), archivedAt: now };
@@ -724,6 +727,7 @@ function Fixture(props: {
         });
       }
       if (action === "status") {
+        if (props.scenario === "fastBatch") record("ws.status");
         if (taskId === "t3") return t3Status;
         if (props.scenario === "changesCompare") {
           return {
@@ -765,6 +769,7 @@ function Fixture(props: {
       }
       if (action === "diff") {
         const path = String(args.path);
+        if (props.scenario === "fastBatch") record(`ws.diff:${path}`);
         if (args.committed) {
           return { ...committedLoginDiff, path };
         }
@@ -778,6 +783,26 @@ function Fixture(props: {
           return packageJsonDiff;
         }
         return { ...loginDiff, path };
+      }
+      if (action === "diffBatch") {
+        const rawItems = Array.isArray(args.items) ? args.items : [];
+        if (props.scenario === "fastBatch")
+          record(`ws.diffBatch:${rawItems.length}`);
+        const results: Record<
+          string,
+          | { ok: true; diff: WorkspaceDiffView }
+          | { ok: false; code: string; message: string }
+        > = {};
+        for (const item of rawItems as { path: string; from?: string }[]) {
+          const key = JSON.stringify([item.path, item.from ?? null]);
+          const diff = args.committed
+            ? { ...committedLoginDiff, path: item.path }
+            : item.path === "apps/host/package.json"
+              ? packageJsonDiff
+              : { ...loginDiff, path: item.path };
+          results[key] = { ok: true, diff };
+        }
+        return { results };
       }
       if (action === "file") {
         const path = String(args.path);

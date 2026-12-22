@@ -55,9 +55,16 @@ import {
 } from "./workspace-diff";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { openedFailure, workspaceProblem } from "./workspace-policy";
+import {
+  getCachedWorkspaceDiff,
+  getWorkspaceStatusSnapshot,
+  rememberWorkspaceDiff,
+  setWorkspaceStatusSnapshot,
+} from "./workspace-state";
 import { baseName, changeLetter, countsOf } from "./workspace-tree";
 
 const MAX_CONCURRENT_DIFFS = 4;
+const DIFF_BATCH_SIZE = 16;
 const estimated = space[20];
 
 function fileKeyOf(item: Pick<WorkspaceChangeView, "path" | "from">): string {
@@ -129,6 +136,7 @@ export function CenterChangesTabView(props: {
   active: () => boolean;
 }) {
   const host = useHost();
+  const address = host.address()?.origin;
   const c = colors();
   const status = signal<WorkspaceStatusView | undefined>(undefined);
   const statusFailure = signal<unknown>(undefined);
@@ -189,6 +197,16 @@ export function CenterChangesTabView(props: {
         })
         .then((view) => {
           if (gen !== generation || !alive) return;
+          rememberWorkspaceDiff(
+            host,
+            address,
+            props.tab.target,
+            resolvedRoot(),
+            item.path,
+            committedSnapshot ?? null,
+            item.from,
+            view,
+          );
           diffs.update((map) => new Map(map).set(key, view));
           diffErrors.update((map) => {
             if (!map.has(key)) return map;
@@ -236,22 +254,112 @@ export function CenterChangesTabView(props: {
     pump(gen, committedSnapshot);
   }
 
-  async function loadAll() {
+  async function loadItemsBatch(
+    list: readonly WorkspaceChangeView[],
+    gen: number,
+    committedSnapshot: string | undefined,
+    rootDir: string | undefined,
+  ) {
+    if (list.length === 0 || gen !== generation || !alive) return;
+    for (let at = 0; at < list.length; at += DIFF_BATCH_SIZE) {
+      if (gen !== generation || !alive) return;
+      const chunk = list.slice(at, at + DIFF_BATCH_SIZE);
+      const keys = chunk.map(fileKeyOf);
+      for (const key of keys) inFlight.add(key);
+      loadingDiffs.update((set) => {
+        const next = new Set(set);
+        for (const key of keys) next.add(key);
+        return next;
+      });
+      try {
+        const reply = await host.call("taskWorkspace", "diffBatch", {
+          ...props.tab.target,
+          items: chunk.map((item) => ({
+            path: item.path,
+            ...(item.from ? { from: item.from } : {}),
+          })),
+          ...(committedSnapshot ? { committed: committedSnapshot } : {}),
+        });
+        if (gen !== generation || !alive) return;
+        const returned = reply.results ?? {};
+        const nextDiffs = new Map(diffs());
+        const nextErrors = new Map(diffErrors());
+        const omitted: WorkspaceChangeView[] = [];
+        for (let i = 0; i < chunk.length; i++) {
+          const item = chunk[i]!;
+          const key = keys[i]!;
+          const entry = returned[key];
+          if (!entry) {
+            omitted.push(item);
+            continue;
+          }
+          if (entry.ok) {
+            nextDiffs.set(key, entry.diff);
+            nextErrors.delete(key);
+            rememberWorkspaceDiff(
+              host,
+              address,
+              props.tab.target,
+              rootDir,
+              item.path,
+              committedSnapshot ?? null,
+              item.from,
+              entry.diff,
+            );
+          } else {
+            nextErrors.set(
+              key,
+              Object.assign(new Error(entry.message), {
+                problem: { code: entry.code },
+              }),
+            );
+          }
+        }
+        diffs.set(nextDiffs);
+        diffErrors.set(nextErrors);
+        for (const key of keys) inFlight.delete(key);
+        loadingDiffs.update((set) => {
+          const next = new Set(set);
+          for (const key of keys) next.delete(key);
+          return next;
+        });
+        for (const item of omitted) enqueueDiff(item, gen, committedSnapshot);
+      } catch {
+        if (gen !== generation || !alive) return;
+        for (const key of keys) inFlight.delete(key);
+        loadingDiffs.update((set) => {
+          const next = new Set(set);
+          for (const key of keys) next.delete(key);
+          return next;
+        });
+        for (const item of chunk) enqueueDiff(item, gen, committedSnapshot);
+      }
+    }
+  }
+
+  async function loadAll(forceRefresh = false) {
     const gen = ++generation;
     inFlight.clear();
     pendingQueue.length = 0;
     activeWorkers = 0;
-    readingStatus.set(true);
     statusFailure.set(undefined);
+    const cached = forceRefresh
+      ? undefined
+      : getWorkspaceStatusSnapshot(host, address, props.tab.target);
+    const canUseCached =
+      cached !== undefined &&
+      (!isCommitted() ||
+        cached.comparison?.committed?.snapshot === props.tab.committed);
+    if (!canUseCached) readingStatus.set(true);
     try {
-      const answer = await host.call(
-        "taskWorkspace",
-        "status",
-        props.tab.target,
-      );
+      const answer = canUseCached
+        ? cached
+        : await host.call("taskWorkspace", "status", props.tab.target);
       if (gen !== generation || !alive) return;
       if (!Array.isArray(answer?.changes))
         throw new Error(uiText("workspaceFailed"));
+      if (!canUseCached)
+        setWorkspaceStatusSnapshot(host, address, props.tab.target, answer);
       status.set(answer);
       if (answer.path)
         props.controller.rememberRootPath(props.tab.target, answer.path);
@@ -272,13 +380,37 @@ export function CenterChangesTabView(props: {
       truncated.set(nextTruncated);
       snapshot.set(nextSnapshot);
       baseline.set(nextBaseline);
-      diffs.set(new Map());
+      const seededDiffs = new Map<string, WorkspaceDiffView>();
+      const closed = collapsed();
+      const toFetch: WorkspaceChangeView[] = [];
+      for (const item of nextItems) {
+        const key = fileKeyOf(item);
+        if (closed.has(key)) continue;
+        if (!forceRefresh) {
+          const known = getCachedWorkspaceDiff(
+            host,
+            address,
+            props.tab.target,
+            answer.path,
+            item.path,
+            nextSnapshot ?? null,
+            item.from,
+          );
+          if (known) {
+            seededDiffs.set(key, known);
+            continue;
+          }
+        }
+        toFetch.push(item);
+      }
+      diffs.set(seededDiffs);
       diffErrors.set(new Map());
       loadingDiffs.set(new Set());
       expandedFolds.set(new Set());
-      const closed = collapsed();
-      for (const item of nextItems) {
-        if (!closed.has(fileKeyOf(item))) enqueueDiff(item, gen, nextSnapshot);
+      if (host.can("taskWorkspace.diffBatch") && toFetch.length > 1) {
+        void loadItemsBatch(toFetch, gen, nextSnapshot, answer.path);
+      } else {
+        for (const item of toFetch) enqueueDiff(item, gen, nextSnapshot);
       }
     } catch (error) {
       if (gen !== generation || !alive) return;
@@ -292,12 +424,13 @@ export function CenterChangesTabView(props: {
   effect(() => {
     const seq = props.tab.refreshSeq;
     if (seq === lastRefreshSeq) return;
+    const isInitial = lastRefreshSeq === 0;
     lastRefreshSeq = seq;
-    untracked(() => void loadAll());
+    untracked(() => void loadAll(!isInitial));
   });
 
   props.controller.hooks.refreshFile.set(props.tab.id, () => {
-    void loadAll();
+    void loadAll(true);
   });
   cleanup(() => {
     props.controller.hooks.refreshFile.delete(props.tab.id);
@@ -675,7 +808,7 @@ export function CenterChangesTabView(props: {
           iconSize={icon.md}
           iconTestID="center-changes-refresh"
           busy={readingStatus()}
-          onPress={() => void loadAll()}
+          onPress={() => void loadAll(true)}
         />
       </View>
 

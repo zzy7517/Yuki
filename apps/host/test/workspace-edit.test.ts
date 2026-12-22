@@ -297,15 +297,9 @@ it("routes a remote task's tree, read, save and stale version through the SSH ma
   ).rejects.toMatchObject({ problem: { code: "file_changed" } });
   expect(readFileSync(at("worktree"), "utf8")).toBe("remote");
   expect(readFileSync(at("project"), "utf8")).toBe("first\n");
-  expect(calls).toEqual([
-    "root",
-    "root",
-    "file",
-    "root",
-    "save",
-    "root",
-    "save",
-  ]);
+  // `tree` probes root once; `file` and `save` validate root inside `workspaceFile` directly
+  // without an extra remote round-trip.
+  expect(calls).toEqual(["root", "file", "save", "save"]);
 });
 
 it("returns the task PNG pixels for a read-only preview", async () => {
