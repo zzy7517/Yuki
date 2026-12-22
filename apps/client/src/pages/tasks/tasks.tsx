@@ -217,7 +217,8 @@ export function Tasks(props: {
     if (executor())
       items.push({
         id: "executor",
-        label: host.agent(executor())?.name ?? executor(),
+        label:
+          host.agentDisplay(executor())?.name ?? uiText("taskDeletedAgent"),
         remove: () => executor.set(""),
       });
     if (part())
@@ -432,7 +433,10 @@ export function Tasks(props: {
                     <FilterTrigger
                       tablet={tablet()}
                       active={filterOpen()}
-                      label={host.agent(executor())?.name ?? uiText("executor")}
+                      label={
+                        host.agentDisplay(executor())?.name ??
+                        uiText("executor")
+                      }
                     />
                   }
                 />

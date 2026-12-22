@@ -71,6 +71,19 @@ export interface AgentView {
   updatedAt: number;
 }
 
+/**
+ * Display metadata for a soft-deleted agent, published on `agents.deleted` so historical
+ * messages, tasks, runs, and usage records keep showing who spoke or acted without listing the
+ * agent as selectable.
+ */
+export interface DeletedAgentView {
+  id: string;
+  name: string;
+  runtime: AgentRuntime;
+  avatarSeed: string | null;
+  deletedAt: number;
+}
+
 type MachineKind = "primary" | "daemon" | "ssh";
 type MachineStatus = "online" | "offline" | "pending";
 

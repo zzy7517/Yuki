@@ -617,13 +617,11 @@ describe("the runtime's side of a conversation", () => {
       const after = await world.session(conversation.id, agent.id);
       expect(after).toBe(before);
 
-      // An agent keeps its history and sessions: it is in use while any of it stands, whatever
-      // the project is configured to.
+      // An idle agent with only historical chats and sessions can be deleted: it leaves the active
+      // list while its history, sessions, and home project stay intact.
       const solo = await world.conversation(agent.homeProjectId, [agent.id]);
-      await refused(
-        world.call("agents", "delete", { agentId: agent.id }),
-        "agent_in_use",
-      );
+      await world.call("agents", "delete", { agentId: agent.id });
+      expect(world.agents().some((one) => one.id === agent.id)).toBe(false);
       expect(await world.session(conversation.id, agent.id)).toBe(before);
       expect(world.conversations().some((one) => one.id === solo.id)).toBe(
         true,

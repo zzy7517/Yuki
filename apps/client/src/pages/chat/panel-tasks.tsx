@@ -561,7 +561,7 @@ function TaskRow(props: {
     !props.progress && props.toggle && !props.toggle.open
       ? needingYou(task(), host.tasks())
       : 0;
-  const executor = () => host.agent(executorOf(task()))?.name;
+  const executor = () => host.agentDisplay(executorOf(task()))?.name;
   // `taskTime`, not the routines' `runAgo`: a task's line says its own words ("Just now", "3 hours
   // ago", the date once it is a day old), and it says them without a relative-time formatter.
   const meta = () =>

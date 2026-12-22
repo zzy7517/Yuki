@@ -276,7 +276,7 @@ function InsertedRows(props: {
         const sender = () => {
           if (addition().author === "user") return undefined;
           const base =
-            host.agent(addition().agentId)?.name ??
+            host.agentDisplay(addition().agentId)?.name ??
             (addition().author === "captain" ? "Captain" : uiText("agent"));
           const role = resolveTaskMessageRole(addition(), props.taskContext, {
             steered: true,
@@ -401,14 +401,14 @@ function ProgressReport(props: {
   const rowWidth = signal(0);
   const measured = () => rowWidth() > 0;
   const senderName = () =>
-    host.agent(props.message().agentId)?.name ?? uiText("agent");
+    host.agentDisplay(props.message().agentId)?.name ?? uiText("agent");
   const senderRole = () =>
     resolveTaskMessageRole(props.message(), props.taskContext, {
       progress: true,
     });
   const senderColor = () =>
     faceColor(
-      host.agent(props.message().agentId)?.avatarSeed ??
+      host.agentDisplay(props.message().agentId)?.avatarSeed ??
         props.message().agentId ??
         "agent",
       c().canvas,
@@ -491,7 +491,7 @@ function SteeredInsert(props: {
     );
   };
   const senderName = () =>
-    host.agent(props.message().agentId)?.name ??
+    host.agentDisplay(props.message().agentId)?.name ??
     (props.message().author === "captain" ? "Captain" : uiText("agent"));
   const senderRole = () =>
     resolveTaskMessageRole(props.message(), props.taskContext, {
@@ -499,7 +499,7 @@ function SteeredInsert(props: {
     });
   const senderColor = () =>
     faceColor(
-      host.agent(props.message().agentId)?.avatarSeed ??
+      host.agentDisplay(props.message().agentId)?.avatarSeed ??
         props.message().agentId ??
         "agent",
       c().canvas,
@@ -910,7 +910,7 @@ export function Message(props: {
         return uiText("leader");
     }
     return (
-      config?.name ??
+      host.agentDisplay(item().agentId)?.name ??
       (item().author === "captain" ? "Captain" : uiText("agent"))
     );
   };
@@ -923,7 +923,9 @@ export function Message(props: {
   /** The member's name in the hue of its face (components/face-color.ts). */
   const nameColor = () =>
     faceColor(
-      host.agent(item().agentId)?.avatarSeed ?? item().agentId ?? "agent",
+      host.agentDisplay(item().agentId)?.avatarSeed ??
+        item().agentId ??
+        "agent",
       c().canvas,
     );
   const session = () =>
@@ -1015,7 +1017,7 @@ export function Message(props: {
   const mentionRefs = () => {
     const named = props.members.map((member) => ({
       id: member.agentId,
-      name: host.agent(member.agentId)?.name ?? member.agentId,
+      name: host.agentDisplay(member.agentId)?.name ?? member.agentId,
     }));
     return named.map((member) => ({
       id: member.id,
@@ -1204,7 +1206,7 @@ export function Message(props: {
   const captainName = () => host.agent(item().agentId)?.name ?? "Captain";
   const dispatchedAssigneeName = () => {
     const id = task()?.assigneeAgentId ?? item().mentions[0] ?? null;
-    return id ? host.agent(id)?.name : undefined;
+    return id ? host.agentDisplay(id)?.name : undefined;
   };
   const captainNote = () => {
     const note = item().data.captainNote;
@@ -1222,7 +1224,7 @@ export function Message(props: {
     if (id === null || id === "") return "";
     const name = host.state().missing.agents
       ? id
-      : (host.agent(id)?.name ?? id);
+      : (host.agentDisplay(id)?.name ?? id);
     return uiText("draftFor", { name });
   };
   /** The target project name on a cross-project or general-chat draft, when explicitly named. */
@@ -2045,7 +2047,7 @@ export function Message(props: {
                 messageId={item().id}
                 title={
                   host.conversation(item().conversationId)?.name ??
-                  host.agent(item().agentId)?.name ??
+                  host.agentDisplay(item().agentId)?.name ??
                   uiText("agent")
                 }
                 phone={props.phone}

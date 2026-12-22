@@ -711,6 +711,37 @@ test("each is said in the person's words, with the names the lists have", () => 
   expect(leaderRefusalText(refused("global_leader_required"), names)).toBe(
     "Choose a Leader",
   );
+  // Specific agent_in_use reasons give actionable messages, while older hosts fall back cleanly.
+  expect(
+    leaderRefusalText(refused("agent_in_use", { reason: "busy" }), names),
+  ).toBe(
+    "This agent is currently working on a chat or task. Wait for it to finish or stop its work first.",
+  );
+  expect(
+    leaderRefusalText(
+      refused("agent_in_use", {
+        reason: "settings",
+        settings: "default,memory",
+      }),
+      names,
+    ),
+  ).toBe(
+    "This agent is still selected in settings (default agent, memory). Choose another agent there first.",
+  );
+  expect(
+    leaderRefusalText(
+      refused("agent_in_use", { reason: "channel", channels: "Ops Bot" }),
+      names,
+    ),
+  ).toBe(
+    "This agent is still assigned to Ops Bot. Reassign or remove the channel first.",
+  );
+  expect(
+    leaderRefusalText(refused("agent_in_use", { reason: "system" }), names),
+  ).toBe("Built-in system agents cannot be deleted.");
+  expect(leaderRefusalText(refused("agent_in_use"), names)).toBe(
+    "This agent is still in use. Its settings and history are unchanged.",
+  );
   // Any other failure is not this page's to word.
   expect(leaderRefusalText(refused("machine_offline"), names)).toBeUndefined();
   expect(leaderRefusalText(new Error("boom"), names)).toBeUndefined();

@@ -486,7 +486,7 @@ function ArchivedTaskRow(props: {
     const who = props.task.archivedBy;
     if (who === "auto") return uiText("archivedByAuto");
     if (who === "user" || who == null) return uiText("archivedByUser");
-    return host.agent(who)?.name ?? who;
+    return host.agentDisplay(who)?.name ?? uiText("taskDeletedAgent");
   };
   const when = () =>
     new Date(props.task.archivedAt ?? props.task.updatedAt).toLocaleDateString(

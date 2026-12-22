@@ -96,7 +96,7 @@ export function MemberInspect(props: {
               lines={1}
               style={grow}
             >
-              {host.agent(props.agentId)?.name ?? uiText("agent")}
+              {host.agentDisplay(props.agentId)?.name ?? uiText("agent")}
             </Label>
             {tabs()}
             <CloseButton

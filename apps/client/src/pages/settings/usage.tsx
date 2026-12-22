@@ -134,7 +134,7 @@ export function UsageSettings(
 
   const agentName = (agentId: string | null): string => {
     if (agentId === null) return uiText("usageNoAgent");
-    return host.agents().find((a) => a.id === agentId)?.name ?? agentId;
+    return host.agentDisplay(agentId)?.name ?? uiText("taskDeletedAgent");
   };
 
   const findCustomPrice = (

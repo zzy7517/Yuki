@@ -262,7 +262,7 @@ function ComposerBody(
   const members = computed(() =>
     props.members.map((member) => ({
       id: member.agentId,
-      name: host.agent(member.agentId)?.name ?? member.agentId,
+      name: host.agentDisplay(member.agentId)?.name ?? member.agentId,
       busy: activeReply(member.status),
     })),
   );
@@ -272,17 +272,19 @@ function ComposerBody(
    */
   const addressable = computed((): AddressableAgent[] => {
     if (props.addressable) return props.addressable;
-    return props.members.map((member) => ({
-      id: member.agentId,
-      name: host.agent(member.agentId)?.name ?? member.agentId,
-    }));
+    return props.members
+      .filter((member) => host.deletedAgent(member.agentId) === undefined)
+      .map((member) => ({
+        id: member.agentId,
+        name: host.agent(member.agentId)?.name ?? member.agentId,
+      }));
   });
   /** The Leader as the target's default recipient. */
   const leader = () =>
     props.leader
       ? {
           id: props.leader,
-          name: host.agent(props.leader)?.name ?? props.leader,
+          name: host.agentDisplay(props.leader)?.name ?? props.leader,
         }
       : undefined;
   const files = signal<string[]>([]);

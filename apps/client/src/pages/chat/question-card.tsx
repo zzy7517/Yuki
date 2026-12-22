@@ -143,7 +143,7 @@ export function QuestionFrame(props: {
 }) {
   const c = colors();
   const host = useHost();
-  const name = () => host.agent(props.agentId)?.name ?? uiText("agent");
+  const name = () => host.agentDisplay(props.agentId)?.name ?? uiText("agent");
   return (
     <View
       testID={props.testID}

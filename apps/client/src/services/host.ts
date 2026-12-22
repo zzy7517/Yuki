@@ -3,6 +3,7 @@ import type {
   BoardTaskView,
   CaptainIdentitySection,
   ConversationSummary,
+  DeletedAgentView,
   InteractionView,
   MachineView,
   OperationArgsOf,
@@ -766,7 +767,7 @@ export function createHost(options: HostOptions = {}) {
   const captainConversation = () =>
     section<CaptainIdentitySection>("captain", "identity")?.conversation ??
     undefined;
-  return {
+  const api = {
     address,
     state,
     disconnected,
@@ -817,6 +818,17 @@ export function createHost(options: HostOptions = {}) {
       list<AgentView>("agents").find((agent) => agent.systemRole === "captain"),
     agent: (id: string | null | undefined) =>
       list<AgentView>("agents").find((agent) => agent.id === id),
+    deletedAgent: (id: string | null | undefined) =>
+      id
+        ? section<DeletedAgentView[]>("agents", "deleted")?.find(
+            (agent) => agent.id === id,
+          )
+        : undefined,
+    /** Display info for active or soft-deleted agents, for historical timelines, tasks, and usage. */
+    agentDisplay: (id: string | null | undefined) => {
+      if (!id) return undefined;
+      return api.agent(id) ?? api.deletedAgent(id);
+    },
     projects: () => list<ProjectView>("projects"),
     conversations,
     archiveCounts,
@@ -840,6 +852,7 @@ export function createHost(options: HostOptions = {}) {
         (item) => item.status === "pending",
       ),
   };
+  return api;
 }
 
 export const Host = context<ReturnType<typeof createHost> | undefined>(

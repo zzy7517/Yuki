@@ -39,7 +39,7 @@ export function SystemNotice(props: { item: MessageView; phone: boolean }) {
     return typeof id === "string" ? id : undefined;
   };
   const name = (id: string) =>
-    host.agent(id)?.name ?? uiText("taskDeletedAgent");
+    host.agentDisplay(id)?.name ?? uiText("taskDeletedAgent");
   const notice = () => systemNoticeOf(props.item);
   /** The member the notice is about, when it names one. */
   const about = () => {

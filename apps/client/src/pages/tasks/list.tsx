@@ -132,7 +132,7 @@ export function PhoneTaskList(props: {
             <>
               <Each of={entries()} key={(entry) => entry.id}>
                 {(entry) => {
-                  const owner = () => ownerLine(entry(), host.agent);
+                  const owner = () => ownerLine(entry(), host.agentDisplay);
                   const state = () =>
                     taskRowStateText(entry(), host, {
                       includeParentProgress: true,
@@ -379,7 +379,7 @@ export function TabletTaskList(props: {
   const host = useHost();
   const c = colors();
   const meta = (task: BoardTaskView) => {
-    const owner = ownerLine(task, host.agent);
+    const owner = ownerLine(task, host.agentDisplay);
     if (task.subtasks?.total)
       return [
         `#${task.number}`,
@@ -595,7 +595,7 @@ export function TaskTableRow(props: {
             width: desktop() ? columnWidth.owner : columnWidth.ownerTablet,
           }}
         >
-          {ownerLine(props.item, host.agent)}
+          {ownerLine(props.item, host.agentDisplay)}
         </Label>
         <Label
           variant="caption"

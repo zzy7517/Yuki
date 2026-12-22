@@ -1076,7 +1076,12 @@ export function registerProduct(deps: ProductDeps): Product {
   offs.push(
     usage.register(wire, { timer: deps.timer }),
     subscription.register(wire),
-    publish(wire, "agents", { list: agentViews }, { eager: true }),
+    publish(
+      wire,
+      "agents",
+      { list: agentViews, deleted: () => agents.deleted() },
+      { eager: true },
+    ),
     // This machine, and the SSH hosts: each online while the remote program runs on it.
     publish(
       wire,
@@ -1370,10 +1375,16 @@ export function registerProduct(deps: ProductDeps): Product {
         ),
       };
     }),
-    op(wire, "agents", "delete", (args) => {
+    op(wire, "agents", "delete", async (args) => {
       const agentId = args.string("agentId");
       bindings.checkEditable(agentId);
-      agents.require(agentId);
+      const agent = agents.require(agentId);
+      if (agent.systemRole)
+        throw new Refusal(
+          "agent_in_use",
+          "Built-in system agents cannot be deleted.",
+          { reason: "system", agentId },
+        );
       const door = globalLeader();
       if (door?.agentId === agentId)
         throw new Refusal(
@@ -1381,16 +1392,20 @@ export function registerProduct(deps: ProductDeps): Product {
           "This agent is with the chat that is the global Leader's door. Choose another door, or end it, first.",
           { conversationId: door.conversationId },
         );
-      if (
-        defaultAgent() === agentId ||
-        namingSettings(settings).agentId === agentId ||
-        memory.view().agentId === agentId
-      )
+      const usedIn = [
+        defaultAgent() === agentId ? "default" : undefined,
+        namingSettings(settings).agentId === agentId ? "naming" : undefined,
+        memory.view().agentId === agentId ? "memory" : undefined,
+      ].filter((one): one is string => one !== undefined);
+      if (usedIn.length > 0)
         throw new Refusal(
           "agent_in_use",
           "Choose another agent in settings first.",
+          { reason: "settings", agentId, settings: usedIn.join(",") },
         );
       agents.delete(agentId);
+      // Release any idle live runtime processes without dropping the persisted session rows.
+      await sessions.releaseAgent(agentId);
       wire.pushNow("channels");
       // It is not ticked for a skill any more: what was placed for it goes, where it was the last.
       deps.placements.changed(agentId);

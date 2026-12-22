@@ -86,7 +86,8 @@ export function QuestionDialog(props: {
   onSource?: () => void;
 }) {
   const host = useHost();
-  const name = () => host.agent(props.item.agentId)?.name ?? uiText("agent");
+  const name = () =>
+    host.agentDisplay(props.item.agentId)?.name ?? uiText("agent");
   return (
     <Modal
       title={uiText("questionFromWithCount", { value1: name() })}
@@ -246,7 +247,7 @@ export function Pending(props: {
   function detailOf(item: InboxItemView) {
     return inboxSecondLine(
       item,
-      host.agent(item.actorAgentId)?.name ?? "",
+      host.agentDisplay(item.actorAgentId)?.name ?? "",
       host.conversation(item.conversationId)?.name ?? "",
     ).text;
   }

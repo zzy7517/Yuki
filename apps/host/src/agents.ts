@@ -14,6 +14,7 @@ import type {
   AgentRuntime,
   AgentStatus,
   AgentView,
+  DeletedAgentView,
   ProjectView,
   ThinkingLevel,
 } from "@yuki/client-contracts";
@@ -174,10 +175,15 @@ export class Agents {
 
   get(id: string): AgentRecord | undefined {
     const row = this.#store.get<Row>(
-      `SELECT ${COLUMNS} FROM agent WHERE id = ?`,
+      `SELECT ${COLUMNS} FROM agent WHERE id = ? AND deleted_at IS NULL`,
       id,
     );
     return row === undefined ? undefined : recordOf(row);
+  }
+
+  /** An agent's name, including one that has been soft-deleted, for historical display. */
+  nameOf(id: string): string | undefined {
+    return this.#store.value<string>("SELECT name FROM agent WHERE id = ?", id);
   }
 
   /** An agent: a refusal names what was asked for. */
@@ -190,8 +196,25 @@ export class Agents {
 
   list(): AgentRecord[] {
     return this.#store
-      .all<Row>(`SELECT ${COLUMNS} FROM agent ORDER BY created_at`)
+      .all<Row>(
+        `SELECT ${COLUMNS} FROM agent WHERE deleted_at IS NULL ORDER BY created_at`,
+      )
       .map(recordOf);
+  }
+
+  /** Soft-deleted agents' display metadata, for historical timelines, tasks, and usage. */
+  deleted(): DeletedAgentView[] {
+    return this.#store
+      .all<Row>(
+        "SELECT id, name, runtime, avatar_seed, deleted_at FROM agent WHERE deleted_at IS NOT NULL ORDER BY deleted_at",
+      )
+      .map((row) => ({
+        id: row.id as string,
+        name: row.name as string,
+        runtime: row.runtime as AgentRuntime,
+        avatarSeed: (row.avatar_seed as string | null) ?? null,
+        deletedAt: Number(row.deleted_at),
+      }));
   }
 
   /**
@@ -433,32 +456,76 @@ export class Agents {
     );
   }
 
-  /** Check historical links too. Deleting an agent cascades to its sessions. */
+  /**
+   * Soft-delete an idle, unbound agent. Built-in roles, active channel bindings, and work in
+   * flight refuse deletion; historical chats, sessions, tasks, and activities stay intact.
+   */
   delete(agentId: string): void {
     const agent = this.require(agentId);
-    const linked = this.#store.value<number>(
+    if (agent.systemRole)
+      throw new Refusal(
+        "agent_in_use",
+        "Built-in system agents cannot be deleted.",
+        { reason: "system", agentId },
+      );
+    const channels = this.#store.all<{ id: string; name: string }>(
+      "SELECT id, name FROM channel WHERE agent_id = ? ORDER BY created_at",
+      agentId,
+    );
+    if (channels.length > 0)
+      throw new Refusal(
+        "agent_in_use",
+        `${agent.name} is assigned to ${channels.map((one) => one.name).join(", ")}. Reassign or remove ${channels.length === 1 ? "the channel" : "those channels"} first.`,
+        {
+          reason: "channel",
+          agentId,
+          channels: channels.map((one) => one.name).join(","),
+        },
+      );
+    const busy = this.#store.value<number>(
       `SELECT 1 FROM (SELECT ? AS target_id) WHERE
-        EXISTS (SELECT 1 FROM participant WHERE agent_id = target_id)
-        OR EXISTS (SELECT 1 FROM conversation WHERE steward_id = target_id OR direct_agent_id = target_id)
-        OR EXISTS (SELECT 1 FROM session WHERE agent_id = target_id)
-        OR EXISTS (SELECT 1 FROM report_cursor WHERE agent_id = target_id)
-        OR EXISTS (SELECT 1 FROM agent_context WHERE agent_id = target_id)
-        OR EXISTS (SELECT 1 FROM task WHERE created_by_agent = target_id OR assignee_agent = target_id)
-        OR EXISTS (SELECT 1 FROM task_run WHERE agent_id = target_id)
-        OR EXISTS (SELECT 1 FROM task_activity WHERE actor_agent = target_id)
-        OR EXISTS (SELECT 1 FROM task_question WHERE agent_id = target_id)
-        OR EXISTS (SELECT 1 FROM channel WHERE agent_id = target_id)
-        OR EXISTS (SELECT 1 FROM agent_request WHERE from_agent_id = target_id OR to_agent_id = target_id)
-        OR EXISTS (SELECT 1 FROM message WHERE agent_id = target_id OR (kind = 'task_draft' AND json_extract(data, '$.assignee') = target_id))
+        EXISTS (
+          SELECT 1 FROM message
+           WHERE agent_id = target_id
+             AND status IN ('queued', 'working', 'waiting_for_input', 'stopping')
+        )
+        OR EXISTS (
+          SELECT 1 FROM task_run r JOIN task t ON t.id = r.task_id
+           WHERE r.status IN ('queued', 'starting', 'running')
+             AND (
+               r.agent_id = target_id
+               OR (r.agent_id IS NULL AND COALESCE(t.assignee_agent, t.created_by_agent) = target_id)
+             )
+        )
+        OR EXISTS (
+          SELECT 1 FROM agent_request
+           WHERE status IN ('queued', 'working')
+             AND (from_agent_id = target_id OR to_agent_id = target_id)
+        )
+        OR EXISTS (
+          SELECT 1 FROM task_question
+           WHERE agent_id = target_id AND status = 'pending'
+        )
+        OR EXISTS (
+          SELECT 1 FROM schedule_run
+           WHERE agent_id = target_id AND status = 'running'
+        )
     `,
       agentId,
     );
-    if (agent.systemRole || linked)
+    if (busy)
       throw new Refusal(
         "agent_in_use",
-        "This agent is still referenced by a chat, task or session.",
+        `${agent.name} is currently working on a chat or task. Wait for it to finish or stop its work first.`,
+        { reason: "busy", agentId },
       );
-    this.#store.run("DELETE FROM agent WHERE id = ?", agentId);
+    const now = this.#now();
+    this.#store.run(
+      "UPDATE agent SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+      now,
+      now,
+      agentId,
+    );
   }
 
   /**
@@ -483,7 +550,7 @@ export class Agents {
     // Names are how members address each other in a conversation (`@name`), so two agents do not
     // share one, whatever the case.
     const taken = this.#store.get<Row>(
-      "SELECT id FROM agent WHERE lower(name) = lower(?) AND id <> ?",
+      "SELECT id FROM agent WHERE lower(name) = lower(?) AND id <> ? AND deleted_at IS NULL",
       name,
       current?.id ?? "",
     );

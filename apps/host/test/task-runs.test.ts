@@ -3823,10 +3823,10 @@ describe("stopping", () => {
       expect((await runIs(world, made.id, "completed")).id).toBe(run.id);
       await until(() => said.length === 1, "report acknowledged");
       expect(said[0]?.refused).toBe(false);
-      await refused(
-        world.call("agents", "delete", { agentId: agent.id }),
-        "agent_in_use",
-      );
+      // Once the run has completed, the idle executor can be deleted while keeping its history.
+      await world.call("agents", "delete", { agentId: agent.id });
+      expect(world.agents().some((one) => one.id === agent.id)).toBe(false);
+      expect((await runIs(world, made.id, "completed")).id).toBe(run.id);
     } finally {
       stopped.open();
       await world.stop();

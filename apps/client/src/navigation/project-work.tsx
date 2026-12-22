@@ -179,7 +179,7 @@ function ProjectTask(props: {
   const c = colors();
   const host = useHost();
   const title = () => `#${props.task.number} ${props.task.title}`;
-  const runtime = () => taskExecutorRuntime(props.task, host.agent);
+  const runtime = () => taskExecutorRuntime(props.task, host.agentDisplay);
   const streaming = () => running(props.task) && host.taskStreaming(props.task);
   const state = () => {
     const { status, runStatus } = props.task;

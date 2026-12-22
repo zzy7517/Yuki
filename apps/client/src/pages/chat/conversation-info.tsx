@@ -178,7 +178,7 @@ export function PhoneSession(props: {
         <InfoRow
           testID={`info-member-${member().agentId}`}
           height={rowHeight}
-          title={host.agent(member().agentId)?.name ?? uiText("agent")}
+          title={host.agentDisplay(member().agentId)?.name ?? uiText("agent")}
           detail={uiText("composerInspectAgent")}
           onPress={() =>
             props.onInspect({
