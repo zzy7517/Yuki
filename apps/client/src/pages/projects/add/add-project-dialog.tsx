@@ -114,8 +114,6 @@ export function AddProjectDialog(props: {
   empty?: boolean;
   onClose: () => void;
   onAdded: (id: string) => void;
-  /** Opens the agent creator on a machine, where there is nobody to choose a Leader from. */
-  onCreateAgent?: (machineId: string | undefined) => void;
 }) {
   const host = useHost();
   const phone = () => props.layout === "phone";
@@ -153,6 +151,9 @@ export function AddProjectDialog(props: {
   const picking = signal(false);
   /** Optional opt-in to create a cross-machine Git project when adding a local Git folder. */
   const saveAsGit = signal(false);
+  /** Paths already imported during the current nested batch so retries skip them. */
+  const importedPaths = signal<string[]>([]);
+  const firstImportedId = signal<string | undefined>(undefined);
 
   const choice = () => {
     const all = choices();
@@ -295,6 +296,8 @@ export function AddProjectDialog(props: {
     }
     busy.set(undefined);
     if (found.repositories.length > 0) {
+      importedPaths.set([]);
+      firstImportedId.set(undefined);
       scan.set({ folder, machineId: machine, found });
       step.set("nested");
       return;
@@ -307,12 +310,16 @@ export function AddProjectDialog(props: {
   }
   /** The repositories chosen in a folder, each a project; one toast says how many. */
   async function importThese(paths: string[]) {
+    const remaining = paths.filter((path) => !importedPaths().includes(path));
+    if (remaining.length === 0) {
+      const first = firstImportedId();
+      if (first !== undefined) props.onAdded(first);
+      return;
+    }
     busy.set({ label: uiText("apImporting") });
     failure.set(undefined);
-    let first: string | undefined;
-    let count = 0;
     try {
-      for (const path of paths) {
+      for (const path of remaining) {
         const result = await host.call<ProjectResults["add"]>(
           "projects",
           "add",
@@ -321,10 +328,15 @@ export function AddProjectDialog(props: {
             path,
           },
         );
-        first ??= result.project.id;
-        count += 1;
+        if (firstImportedId() === undefined) {
+          firstImportedId.set(result.project.id);
+        }
+        importedPaths.update((done) =>
+          done.includes(path) ? done : [...done, path],
+        );
       }
-      toastAddedMany(count);
+      toastAddedMany(importedPaths().length);
+      const first = firstImportedId();
       if (first !== undefined) props.onAdded(first);
       else busy.set(undefined);
     } catch (problem) {
@@ -456,6 +468,7 @@ export function AddProjectDialog(props: {
                 phone={phone()}
                 folder={found.folder}
                 repositories={found.found.repositories}
+                imported={importedPaths()}
                 truncated={found.found.truncated}
                 busy={busy()}
                 failure={failure()}
@@ -584,6 +597,7 @@ function BusyBar(props: { busy: Busy }) {
 
 /** How the connection of the host chosen stands, while it is not up: what it is doing, or why it failed and what to do. */
 function ConnectionPanel(props: {
+  phone: boolean;
   host: SshHostView;
   connecting: boolean;
   onRetry: () => void;
@@ -689,7 +703,7 @@ function ConnectionPanel(props: {
       <If when={detailing()}>
         <SshDetailsDialog
           item={props.host}
-          phone={false}
+          phone={props.phone}
           onClose={() => detailing.set(false)}
         />
       </If>
@@ -757,6 +771,7 @@ function StartStep(props: {
         <If when={ssh() && !props.ready && props.keeps ? ssh() : undefined}>
           {(one) => (
             <ConnectionPanel
+              phone={props.phone}
               host={one()}
               connecting={props.connect.connecting(one())}
               onRetry={() => void props.connect.connect(one())}
@@ -825,6 +840,7 @@ function NestedStep(props: {
   phone: boolean;
   folder: PlaceRef;
   repositories: { path: string; name: string }[];
+  imported: string[];
   truncated: boolean;
   busy: Busy | undefined;
   failure: ProjectFailure | undefined;
@@ -838,14 +854,20 @@ function NestedStep(props: {
   /** The bar that says what is being done waits for `motion.reveal` (DESIGN §12), as on the start. */
   const saying = shownWhile(() => props.busy !== undefined);
   const bar = () => (saying() ? props.busy : undefined);
+  const isImported = (path: string) => props.imported.includes(path);
+  const pending = () =>
+    props.repositories.filter((one) => !isImported(one.path));
   const chosen = () =>
-    props.repositories.filter((one) => !unticked().includes(one.path));
-  const all = () => chosen().length === props.repositories.length;
+    pending().filter((one) => !unticked().includes(one.path));
+  const all = () =>
+    pending().length > 0 && chosen().length === pending().length;
   const none = () => chosen().length === 0;
-  const tick = (path: string, on: boolean) =>
+  const tick = (path: string, on: boolean) => {
+    if (isImported(path)) return;
     unticked.update((now) =>
       on ? now.filter((one) => one !== path) : [...now, path],
     );
+  };
   return (
     <>
       <SmoothScroll style={grow} scrollbar={false}>
@@ -878,11 +900,10 @@ function NestedStep(props: {
               <CheckControl
                 label={uiText("apSelectAll")}
                 checked={all()}
+                disabled={pending().length === 0}
                 size={control.md}
                 onChange={(on) =>
-                  unticked.set(
-                    on ? [] : props.repositories.map((one) => one.path),
-                  )
+                  unticked.set(on ? [] : pending().map((one) => one.path))
                 }
               />
               <Label variant="small" style={grow}>
@@ -891,7 +912,7 @@ function NestedStep(props: {
               <Label variant="caption" tone="muted">
                 {uiText("apSelectedCount", {
                   chosen: chosen().length,
-                  count: props.repositories.length,
+                  count: pending().length || props.repositories.length,
                 })}
               </Label>
             </View>
@@ -900,47 +921,68 @@ function NestedStep(props: {
               scrollbar={false}
             >
               <Each of={props.repositories} key={(one) => one.path}>
-                {(one) => (
-                  <View
-                    style={{
-                      ...row,
-                      alignItems: "center",
-                      minHeight: control.lg,
-                      paddingHorizontal: space[12],
-                      borderBottomWidth: 1,
-                      borderColor: c().border,
-                    }}
-                  >
-                    <CheckControl
-                      label={one().name}
-                      checked={!unticked().includes(one().path)}
-                      size={control.md}
-                      onChange={(on) => tick(one().path, on)}
-                    />
+                {(one) => {
+                  const done = () => isImported(one().path);
+                  return (
                     <View
                       style={{
-                        width: space[20],
-                        height: space[20],
+                        ...row,
                         alignItems: "center",
-                        justifyContent: "center",
+                        minHeight: control.lg,
+                        paddingHorizontal: space[12],
+                        borderBottomWidth: 1,
+                        borderColor: c().border,
                       }}
                     >
-                      <Icon name="gitBranch" size={space[16]} tone="muted" />
+                      <CheckControl
+                        label={one().name}
+                        checked={!done() && !unticked().includes(one().path)}
+                        disabled={done()}
+                        size={control.md}
+                        onChange={(on) => tick(one().path, on)}
+                      />
+                      <View
+                        style={{
+                          width: space[20],
+                          height: space[20],
+                          alignItems: "center",
+                          justifyContent: "center",
+                        }}
+                      >
+                        <Icon name="gitBranch" size={space[16]} tone="muted" />
+                      </View>
+                      <Label
+                        variant="small"
+                        tone={done() ? "muted" : undefined}
+                        lines={1}
+                        style={grow}
+                      >
+                        {one().name}
+                      </Label>
+                      <If when={done()}>
+                        <Label variant="caption" tone="muted">
+                          {uiText("apAdded")}
+                        </Label>
+                      </If>
                     </View>
-                    <Label variant="small" lines={1} style={grow}>
-                      {one().name}
-                    </Label>
-                  </View>
-                )}
+                  );
+                }}
               </Each>
             </SmoothScroll>
           </View>
+          <If when={props.imported.length > 0}>
+            <Label variant="small" tone="muted">
+              {props.imported.length === 1
+                ? uiText("apImportedOne")
+                : uiText("apImported", { count: props.imported.length })}
+            </Label>
+          </If>
           <If when={props.truncated}>
             <Label variant="small" tone="muted">
               {uiText("apLookedThreeDown")}
             </Label>
           </If>
-          <If when={none()}>
+          <If when={none() && props.imported.length === 0}>
             <Label variant="small" tone="muted">
               {uiText("apNestedNone")}
             </Label>
@@ -979,7 +1021,7 @@ function NestedStep(props: {
           onPress={props.onBack}
         />
         <View style={grow} />
-        <If when={none()}>
+        <If when={none() && props.imported.length === 0}>
           <Button
             label={uiText("apOpenAsFolder")}
             disabled={props.busy !== undefined}

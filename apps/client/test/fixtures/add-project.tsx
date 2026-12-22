@@ -46,8 +46,6 @@ function Fixture() {
     };
   });
   const added = signal<string[]>([]);
-  // The agent creator asked for from a Leader picker ("leader" hosts): the machine it opens on.
-  const creator = signal("");
   const width = windowSize().width;
   const layout = (): Layout =>
     width < 600 ? "phone" : width < 1200 ? "tablet" : "desktop";
@@ -64,11 +62,9 @@ function Fixture() {
             tone="primary"
             trigger={{}}
             onAdded={onAdded}
-            onCreateAgent={(machineId) => creator.set(String(machineId))}
           />
           <Button label="Add a project" onPress={() => started.set(true)} />
           <Text>{`Added: ${added().join(",")}`}</Text>
-          <Text>{`creator:${creator()}`}</Text>
         </View>
       </Screen.Provider>
       <If when={started()}>
@@ -80,7 +76,6 @@ function Fixture() {
             started.set(false);
             onAdded(id);
           }}
-          onCreateAgent={(machineId) => creator.set(String(machineId))}
         />
       </If>
       {/* Drawn once over everything, as the app draws it. */}

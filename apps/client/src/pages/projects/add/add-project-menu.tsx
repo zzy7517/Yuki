@@ -93,8 +93,6 @@ export function AddProjectMenu(props: {
   size?: number;
   iconSize?: number;
   onAdded: (id: string) => void;
-  /** Opens the agent creator on a machine, where there is nobody to choose a Leader from. */
-  onCreateAgent?: (machineId: string | undefined) => void;
 }) {
   const host = useHost();
   const empty = signal(false);
@@ -407,7 +405,6 @@ export function AddProjectMenu(props: {
             layout={props.layout}
             way={way()}
             machineId={machineId()}
-            onCreateAgent={props.onCreateAgent}
             onClose={() => dialog.set(undefined)}
             onAdded={(id) => {
               dialog.set(undefined);

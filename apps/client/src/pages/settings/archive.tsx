@@ -26,11 +26,12 @@ import { EmptyState } from "../../components/empty-state";
 import { shownWhile } from "../../components/pending";
 import { showToast } from "../../components/toast";
 import { control, icon, space, weight } from "../../components/tokens";
-import { formatLocale, uiText } from "../../i18n";
+import { uiText } from "../../i18n";
 import { conversationProjectNames } from "../../services/bindings";
 import { follow, useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
 import { problemText } from "../../services/problem-text";
+import { shortDate } from "../../services/time-format";
 import { messageTime } from "../chat/message-time";
 import { TaskGlyph } from "../tasks/status";
 import {
@@ -100,10 +101,7 @@ function archivedOn(chat: ConversationSummary) {
   return chat.archivedAt === undefined
     ? undefined
     : uiText("chatArchivedOn", {
-        date: new Date(chat.archivedAt).toLocaleDateString(formatLocale(), {
-          month: "short",
-          day: "numeric",
-        }),
+        date: shortDate(chat.archivedAt),
       });
 }
 
@@ -115,7 +113,10 @@ export function ArchiveSettings(props: { phone?: boolean }) {
     return stored ? stored.archiveAfterDays : DEFAULT_TASK_ARCHIVE_DAYS;
   };
   const dayLabel = (value: number | null) => {
-    const label = value === null ? "Never" : `${value} days`;
+    const label =
+      value === null
+        ? uiText("chatRetentionNever")
+        : uiText("autoArchiveDays", { days: value });
     return value === DEFAULT_TASK_ARCHIVE_DAYS
       ? uiText("autoArchiveDefault", { label })
       : label;
@@ -128,14 +129,8 @@ export function ArchiveSettings(props: { phone?: boolean }) {
     );
     saving.set(false);
   }
-  const restoredConversations = signal<string[]>([]);
-  const restoredTasks = signal<string[]>([]);
   const conversations = computed(() =>
-    host
-      .conversations()
-      .filter(
-        (item) => item.archived && !restoredConversations().includes(item.id),
-      ),
+    host.conversations().filter((item) => item.archived),
   );
   const canDelete = () => host.can("conversations.deleteArchived");
   const picked = signal(new Set<string>());
@@ -190,7 +185,7 @@ export function ArchiveSettings(props: { phone?: boolean }) {
   const tasks = () =>
     host
       .list<BoardTaskView>("tasks", "archived")
-      .filter((item) => !restoredTasks().includes(item.id));
+      .filter((item) => item.archivedAt !== null);
   const tasksLoad = useLoadState({ targets: () => ["tasks"] });
   const archiveTarget = () =>
     host.archiveCounts() ? "archivedConversations" : "conversations";
@@ -198,9 +193,6 @@ export function ArchiveSettings(props: { phone?: boolean }) {
   const conversationsLoad = useLoadState({ targets: () => [archiveTarget()] });
   const restoreConversation = (id: string) => {
     pick(id, false);
-    restoredConversations.update((all) =>
-      all.includes(id) ? all : [...all, id],
-    );
     void host
       .optimistic(id, { archived: false }, () =>
         host.call("conversations", "update", {
@@ -208,20 +200,10 @@ export function ArchiveSettings(props: { phone?: boolean }) {
           archived: false,
         }),
       )
-      .then(() => {
-        setTimeout(() => {
-          restoredConversations.update((all) =>
-            all.filter((item) => item !== id),
-          );
-        }, 1500);
-      })
       .catch((problem: unknown) => {
-        restoredConversations.update((all) =>
-          all.filter((item) => item !== id),
-        );
         showToast({
           title: uiText("saveFailed"),
-          body: problem instanceof Error ? problem.message : String(problem),
+          body: problemText(problem, host.names),
           tone: "red",
           action: {
             label: uiText("retry"),
@@ -231,21 +213,14 @@ export function ArchiveSettings(props: { phone?: boolean }) {
       });
   };
   const restoreTask = (id: string) => {
-    restoredTasks.update((all) => (all.includes(id) ? all : [...all, id]));
     void host
       .optimistic(id, { archivedAt: null }, () =>
         host.call("tasks", "unarchive", { taskId: id }),
       )
-      .then(() => {
-        setTimeout(() => {
-          restoredTasks.update((all) => all.filter((item) => item !== id));
-        }, 1500);
-      })
       .catch((problem: unknown) => {
-        restoredTasks.update((all) => all.filter((item) => item !== id));
         showToast({
           title: uiText("saveFailed"),
-          body: problem instanceof Error ? problem.message : String(problem),
+          body: problemText(problem, host.names),
           tone: "red",
           action: {
             label: uiText("retry"),
@@ -491,11 +466,7 @@ function ArchivedTaskRow(props: {
     if (who === "user" || who == null) return uiText("archivedByUser");
     return host.agentDisplay(who)?.name ?? uiText("taskDeletedAgent");
   };
-  const when = () =>
-    new Date(props.task.archivedAt ?? props.task.updatedAt).toLocaleDateString(
-      formatLocale(),
-      { month: "short", day: "numeric" },
-    );
+  const when = () => shortDate(props.task.archivedAt ?? props.task.updatedAt);
   return (
     <View
       style={{

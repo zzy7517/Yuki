@@ -385,6 +385,7 @@ export const settingsMessages = {
     "超时无人处理，已自动丢弃",
   ],
   autoArchiveDefault: ["{{label}} (default)", "{{label}}（默认）"],
+  autoArchiveDays: ["{{days}} days", "{{days}} 天"],
   taskAsksMakerFirst: [
     "Let the task's maker answer first",
     "先由创建任务的负责人回答",

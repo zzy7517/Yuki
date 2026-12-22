@@ -9,13 +9,15 @@ const calls = (app: App) => app.texts().flatMap((line) => line.split("\n"));
 async function openSettings(options: {
   mode: string;
   initial?: string;
+  standalone?: boolean;
   width?: number;
   height?: number;
   locale?: "en-US" | "zh-CN";
 }) {
-  const query = options.initial
-    ? `?initial=${encodeURIComponent(options.initial)}`
-    : "";
+  const params = new URLSearchParams();
+  if (options.initial) params.set("initial", options.initial);
+  if (options.standalone) params.set("standalone", "1");
+  const query = params.size ? `?${params.toString()}` : "";
   const app = await open(fixture, {
     platform: "linux",
     width: options.width ?? 1280,
@@ -186,20 +188,44 @@ test("displays host Relay errors, configure failures, and oversized QR fallback"
   oversized.dispose();
 });
 
-test("capability gating hides Remote access on unsupported hosts and shows unavailable state if opened directly", async () => {
+test("capability gating hides Remote access, falls back to first section in Settings, and clears draft on external disconnect", async () => {
   const nav = await openSettings({ mode: "unsupported", initial: "Agents" });
   await nav.waitFor("label:Machines");
   expect(nav.shows("label:Remote access")).toBe(false);
   nav.dispose();
 
-  const direct = await openSettings({
+  // Opening Settings on an unsupported section automatically falls back to the first available section.
+  const fallback = await openSettings({
     mode: "unsupported",
     initial: "Remote access",
+  });
+  await fallback.waitFor("text:No agents yet");
+  expect(fallback.shows("label:Remote access")).toBe(false);
+  expect(fallback.shows("label:Connect relay")).toBe(false);
+  expect(fallback.shows("label:New pairing QR")).toBe(false);
+  fallback.dispose();
+
+  // Standalone RemoteAccessSettings still renders its unavailable empty state defensively.
+  const direct = await openSettings({
+    mode: "unsupported",
+    standalone: true,
   });
   await direct.waitFor("text:This host does not support remote access yet");
   expect(direct.shows("label:Connect relay")).toBe(false);
   expect(direct.shows("label:New pairing QR")).toBe(false);
   direct.dispose();
+
+  // External disconnect (host pushes status.url = null) clears urlDraft so Connect disables cleanly.
+  const externalDrop = await openSettings({
+    mode: "connected",
+    initial: "Remote access",
+  });
+  await externalDrop.waitFor("label:New pairing QR");
+  expect(externalDrop.enabled("label:Connect relay")).toBe(true);
+  await externalDrop.keyboard.press("x");
+  await externalDrop.waitFor("id:relay-pairing-disabled");
+  expect(externalDrop.enabled("label:Connect relay")).toBe(false);
+  externalDrop.dispose();
 
   // Partial capability: host supports pairing but not configure/revoke.
   const pairOnly = await openSettings({

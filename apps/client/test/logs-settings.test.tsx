@@ -73,6 +73,24 @@ test("Logs section follows host capability gating", async () => {
   });
   expect(plain.shows("label:Logs")).toBe(false);
   plain.dispose();
+
+  // Settings opened on Logs against an unsupported host falls back to the first available section.
+  const fallback = await openSettings({
+    urlScheme: "yuki://fixture/plain-initial-logs",
+    ready: "text:Agents",
+  });
+  expect(fallback.shows("label:Logs")).toBe(false);
+  expect(fallback.shows("text:No SSH hosts yet")).toBe(false);
+  fallback.dispose();
+
+  // Standalone LogsSettings without sshHosts.details never falsely renders "No SSH hosts yet".
+  const unsupportedDirect = await openSettings({
+    urlScheme: "yuki://fixture/plain-standalone-logs",
+    ready: "text:Log didn't load",
+  });
+  expect(unsupportedDirect.shows("text:No SSH hosts yet")).toBe(false);
+  expect(unsupportedDirect.shows("label:Open Machines")).toBe(false);
+  unsupportedDirect.dispose();
 });
 
 test("Logs displays, switches, refreshes, copies, and expands host logs without connecting", async () => {

@@ -15,8 +15,9 @@ import {
 } from "../../../components";
 import { ListSkeleton } from "../../../components/loading-skeleton";
 import { control, space, weight } from "../../../components/tokens";
-import { formatLocale, uiText } from "../../../i18n";
-import { clock, useHost } from "../../../services/host";
+import { uiText } from "../../../i18n";
+import { useHost } from "../../../services/host";
+import { startedAtTime } from "../../../services/time-format";
 import { machineRefusal, runtimeName } from "../../../services/machine-refusal";
 import { problemText } from "../../../services/problem-text";
 import { sshUp } from "../../../services/ssh-hosts";
@@ -36,15 +37,6 @@ import { RustAccelerationPanel } from "../rust-acceleration-panel";
  */
 const shortDigest = (value: string | undefined): string | undefined =>
   value && /^[0-9a-f]{40,}$/.test(value) ? value.slice(0, 7) : value;
-
-/** When a session started: the time alone for today, the day before it for any other. */
-function startedAt(at: number) {
-  const date = new Date(at);
-  const time = clock(at);
-  return date.toDateString() === new Date().toDateString()
-    ? time
-    : `${date.toLocaleDateString(formatLocale(), { month: "short", day: "numeric" })} ${time}`;
-}
 
 /**
  * A session the remote program has on the computer: whose it is and what it is for where the host
@@ -144,7 +136,7 @@ function SessionRow(props: {
       >
         <Label variant="small" tone="muted">
           {uiText("sshSessionStarted", {
-            time: startedAt(props.item.startedAt),
+            time: startedAtTime(props.item.startedAt),
           })}
         </Label>
         <If when={props.named}>

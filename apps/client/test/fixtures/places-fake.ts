@@ -409,6 +409,7 @@ export function placesFakeHost(variant: string) {
       ...lines,
       `${target}.${action} ${JSON.stringify(args ?? {})}`,
     ]);
+  let addCalls = 0;
   host.call = (async <T>(target: string, action: string, args?: unknown) => {
     const input = (args ?? {}) as Record<string, string>;
     if (target === "places" && action === "capabilities") {
@@ -716,7 +717,13 @@ export function placesFakeHost(variant: string) {
     }
     if (target === "projects" && action === "add") {
       log(target, action, args);
-      if (variant.includes("add-fail"))
+      addCalls += 1;
+      if (variant.includes("second-add-fail") && addCalls === 2)
+        throw new WireError("server", "offline", {
+          code: "machine_offline",
+          params: { machineId: input.machineId ?? "m-studio" },
+        });
+      if (!variant.includes("second-add-fail") && variant.includes("add-fail"))
         throw new WireError("server", "not_directory", {
           code: "not_directory",
           params: { path: input.path },

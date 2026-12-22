@@ -2,9 +2,12 @@ import { Storage } from "nsh";
 import { expect, test } from "nsh/test";
 import { createStoredSignal } from "../src/services/stored";
 import {
+  clock24,
   elapsedMinutesSeconds,
+  shortDate,
   shortDateTime,
   shortMonthDay,
+  startedAtTime,
 } from "../src/services/time-format";
 
 test("createStoredSignal prevents slow storage reads from overwriting a newer set()", async () => {
@@ -35,4 +38,11 @@ test("time-format helpers format compact dates and durations consistently", () =
   expect(shortDateTime(null)).toBe("");
   expect(shortDateTime("not-a-date")).toBe("");
   expect(shortMonthDay(new Date(2026, 2, 7).getTime())).toBe("03-07");
+  const noon = new Date(2026, 2, 7, 14, 5, 0).getTime();
+  const morning = new Date(2026, 2, 7, 9, 15, 0).getTime();
+  const yesterday = new Date(2026, 2, 6, 9, 15, 0).getTime();
+  expect(clock24(noon)).toBe("14:05");
+  expect(shortDate(noon).length).toBeGreaterThan(0);
+  expect(startedAtTime(morning, noon)).not.toContain(shortDate(morning));
+  expect(startedAtTime(yesterday, noon)).toContain(shortDate(yesterday));
 });

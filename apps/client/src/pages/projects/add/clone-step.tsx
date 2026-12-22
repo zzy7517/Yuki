@@ -78,8 +78,6 @@ export function CloneStep(props: {
   /** Hears whether the folder browser stands in for the form, which is taller. */
   onPicking?: (picking: boolean) => void;
   onCloned: (folder: PlaceRef) => void;
-  /** Drawn above the form: what the project is made with (its Leader). */
-  /** False while the form may be filled but not started (the project's Leader is not picked). */
 }) {
   const host = useHost();
   const c = colors();

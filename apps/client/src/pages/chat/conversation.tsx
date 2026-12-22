@@ -244,7 +244,6 @@ export function Conversation(props: {
   onCloseTask: () => void;
   /** Opens a project's settings: where its Leader and its folders are changed. */
   onManageProject?: ((projectId: string) => void) | undefined;
-  /** Opens the agent creator on a machine, where there is nobody to choose a Leader from. */
 }) {
   const host = useHost();
   const text = useText();

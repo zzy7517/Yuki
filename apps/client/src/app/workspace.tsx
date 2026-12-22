@@ -1248,9 +1248,6 @@ export function Workspace(props: {
                     onOpenConversation={open}
                     onOpenContact={openContact}
                     onNewTopic={newTopic}
-                    onCreateAgent={(machineId, made) =>
-                      createAgent(machineId, (agent) => made?.(agent))
-                    }
                     onOpenTask={(id) => {
                       if (!settings()) openTask(id);
                     }}

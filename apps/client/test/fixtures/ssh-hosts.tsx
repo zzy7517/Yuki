@@ -2,6 +2,7 @@ import type { Layout } from "../../src/components";
 import { Screen } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
 import { mount, Text, UrlScheme, View, windowSize } from "nsh";
+import { LogsSettings } from "../../src/pages/settings/logs";
 import { Settings } from "../../src/pages/settings/settings";
 import { SshPromptDialog } from "../../src/pages/settings/ssh/ssh-prompt-dialog";
 import { Host } from "../../src/services/host";
@@ -16,6 +17,7 @@ const noop = () => {};
 
 function Fixture() {
   const variant = UrlScheme.url() ?? "";
+  const standaloneLogs = variant.includes("standalone-logs");
   const { host, calls } = sshFakeHost(variant);
   const width = windowSize().width;
   const layout = (): Layout =>
@@ -25,22 +27,29 @@ function Fixture() {
       {/* What a menu reads to know a sheet from a popup, as the app provides it. */}
       <Screen.Provider value={layout}>
         <View style={{ flex: 1 }}>
-          <Settings
-            initial="Machines"
-            layout={layout()}
-            theme="light"
-            chatWidth="standard"
-            chatRail
-            paletteId="default"
-            onTheme={noop}
-            onPalette={noop}
-            onChatWidth={noop}
-            onChatRail={noop}
-            onFonts={noop}
-            onConnect={noop}
-            onTask={noop}
-            onClose={noop}
-          />
+          <If
+            when={standaloneLogs}
+            else={
+              <Settings
+                initial={variant.includes("initial-logs") ? "Logs" : "Machines"}
+                layout={layout()}
+                theme="light"
+                chatWidth="standard"
+                chatRail
+                paletteId="default"
+                onTheme={noop}
+                onPalette={noop}
+                onChatWidth={noop}
+                onChatRail={noop}
+                onFonts={noop}
+                onConnect={noop}
+                onTask={noop}
+                onClose={noop}
+              />
+            }
+          >
+            <LogsSettings layout={layout()} onMachines={noop} onBack={noop} />
+          </If>
         </View>
         <NotificationHost />
       </Screen.Provider>

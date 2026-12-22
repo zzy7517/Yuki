@@ -282,6 +282,38 @@ test("one repository imported apart is said in the singular", async () => {
   expect(app.texts()).not.toContain("Added 1 projects");
 });
 
+test("mid-batch nested import failure preserves imported progress and skips completed paths on retry", async () => {
+  const app = await browse({
+    urlScheme: "yuki://fixture/second-add-fail",
+  });
+  await enter(app, "work");
+  await enter(app, "monorepo");
+  await app.press("label:Select folder");
+  await app.waitFor("text:Import repositories from folder");
+  await app.press("label:Import separately");
+  await app.waitUntil(() => count(app, "projects.add") === 2);
+  // First repo ("a") succeeded; second ("b") failed once.
+  await app.waitFor("text:Added 1 project");
+  expect(app.texts()).toContain("Project added");
+  expect(app.texts()).toContain("2 of 2 selected");
+  expect(app.enabled("label:a")).toBe(false);
+
+  // Retrying submits only the remaining 2 repositories ("b" and "c"), never re-submitting "a".
+  await app.press("label:Import separately");
+  await app.waitUntil(() => count(app, "projects.add") === 4);
+  const imported = lines(app).filter((line) =>
+    line.startsWith("projects.add "),
+  );
+  expect(imported).toHaveLength(4);
+  expect(imported[0]).toContain("/home/dev/work/monorepo/a");
+  expect(imported[1]).toContain("/home/dev/work/monorepo/b");
+  expect(imported[2]).toContain("/home/dev/work/monorepo/b");
+  expect(imported[3]).toContain("/home/dev/work/monorepo/services/c");
+  await app.waitFor("id:toast");
+  expect(app.texts()).toContain("Added 3 projects");
+  await app.waitUntil(() => added(app) === "p-local-a");
+});
+
 test("with none chosen, the folder itself can be opened as it is; and a folder that is no repository asks first", async () => {
   const app = await browse();
   await enter(app, "work");

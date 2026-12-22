@@ -20,6 +20,7 @@ import {
   hostDisplayHost,
   hostDisplayOrigin,
 } from "../../services/host-storage-key";
+import { clock24 } from "../../services/time-format";
 import { cardWidth } from "./visuals";
 
 function Mono(props: { children?: string }) {
@@ -42,11 +43,7 @@ function lastSeen(address?: HostAddress, lastOnline?: number | null) {
   return lastOnline
     ? host +
         uiText("lastOnline", {
-          toLocaleTimeString: new Date(lastOnline).toLocaleTimeString([], {
-            hour: "2-digit",
-            minute: "2-digit",
-            hourCycle: "h23",
-          }),
+          toLocaleTimeString: clock24(lastOnline),
         })
     : host;
 }

@@ -6,10 +6,11 @@ import type {
 } from "@yuki/client-contracts";
 import { WireError } from "@yuki/client-contracts/wire";
 import type { Layout } from "../../src/components";
-import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
+import { keymap, mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { Screen } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
 import type { SettingsSection } from "../../src/pages/settings/overview";
+import { RemoteAccessSettings } from "../../src/pages/settings/remote-access";
 import { Settings } from "../../src/pages/settings/settings";
 import { createHost, Host } from "../../src/services/host";
 
@@ -65,17 +66,19 @@ function makePairing(
 function parseVariant(): {
   mode: string;
   initial: SettingsSection;
+  standalone: boolean;
 } {
   const raw = UrlScheme.url() ?? "yuki://fixture/disabled";
   const withoutScheme = raw.replace(/^yuki:\/\/fixture\//, "");
   const [mode = "disabled", query = ""] = withoutScheme.split("?");
   const params = new URLSearchParams(query);
   const initial = (params.get("initial") as SettingsSection | null) ?? "Agents";
-  return { mode, initial };
+  const standalone = params.get("standalone") === "1";
+  return { mode, initial, standalone };
 }
 
 function Fixture() {
-  const { mode, initial } = parseVariant();
+  const { mode, initial, standalone } = parseVariant();
   const host = createHost();
   const calls = signal<string[]>([]);
 
@@ -199,6 +202,21 @@ function Fixture() {
     }));
   };
   sync();
+  keymap.bind(
+    "x",
+    () => {
+      relayStatus.set({
+        ...relayStatus(),
+        configured: false,
+        url: null,
+        status: "disabled",
+        activeClients: 0,
+        error: null,
+      });
+      sync();
+    },
+    { when: "always" },
+  );
 
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
     calls.update((log) => [
@@ -271,22 +289,29 @@ function Fixture() {
     <Host.Provider value={host}>
       <Screen.Provider value={layout}>
         <View style={{ flex: 1 }}>
-          <Settings
-            initial={initial}
-            layout={layout()}
-            theme="light"
-            chatWidth="standard"
-            chatRail
-            paletteId="default"
-            onTheme={noop}
-            onPalette={noop}
-            onChatWidth={noop}
-            onChatRail={noop}
-            onFonts={noop}
-            onConnect={noop}
-            onTask={noop}
-            onClose={noop}
-          />
+          <If
+            when={standalone}
+            else={
+              <Settings
+                initial={initial}
+                layout={layout()}
+                theme="light"
+                chatWidth="standard"
+                chatRail
+                paletteId="default"
+                onTheme={noop}
+                onPalette={noop}
+                onChatWidth={noop}
+                onChatRail={noop}
+                onFonts={noop}
+                onConnect={noop}
+                onTask={noop}
+                onClose={noop}
+              />
+            }
+          >
+            <RemoteAccessSettings phone={layout() === "phone"} />
+          </If>
         </View>
         <NotificationHost />
       </Screen.Provider>

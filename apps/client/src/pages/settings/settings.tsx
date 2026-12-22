@@ -1,7 +1,11 @@
 import type { Layout } from "../../components";
 import type { AppearanceProps } from "./appearance";
-import type { SettingsSection } from "./overview";
-import { signal, View } from "nsh";
+import {
+  settingSectionsOf,
+  useSettingsOverview,
+  type SettingsSection,
+} from "./overview";
+import { effect, signal, View } from "nsh";
 import {
   Button,
   colors,
@@ -22,6 +26,7 @@ import { noWindowChrome, WindowChrome } from "../../ui/desktop-frame";
 import { control, icon, space } from "../../components/tokens";
 import { uiText, useText } from "../../i18n";
 import { useHost } from "../../services/host";
+import { useFeatures } from "../../services/features";
 import { useLoadState } from "../../services/load-status";
 import { LeaderSettings } from "./leader-settings";
 import { AgentEditor } from "./agents/editor";
@@ -39,7 +44,6 @@ import {
   useSectionTitle,
 } from "./navigation";
 import { NotificationSettings } from "./notifications";
-import { useSettingsOverview } from "./overview";
 import { RemoteAccessSettings } from "./remote-access";
 import { RuntimeList } from "./runtimes/runtime-list";
 import { ChannelsSettings } from "./channels/channels";
@@ -77,6 +81,19 @@ export function Settings(
   );
   const agent = signal<string | undefined>(undefined);
   const phone = () => props.layout === "phone";
+  const features = useFeatures();
+  effect(() => {
+    const current = section();
+    if (!current) return;
+    if (host.state().status !== "open" && host.state().ops.length === 0) return;
+    const allowed = settingSectionsOf(
+      features,
+      host.can("agents.resolveRuntime") && host.can("agents.update"),
+    );
+    if (!allowed.some(([name]) => name === current)) {
+      section.set(allowed[0]?.[0]);
+    }
+  });
   const { machines, runtimes, summary, scope, people } = useSettingsOverview(
     () => onlyMode(props.paletteId) ?? props.theme,
   );

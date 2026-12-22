@@ -8,6 +8,31 @@ export function clock(at: number): string {
   });
 }
 
+/** 24-hour clock time (`HH:MM`) in the active app language. */
+export function clock24(at: number): string {
+  return new Date(at).toLocaleTimeString(formatLocale(), {
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+}
+
+/** Short localized month and day (`Jan 3` / `1月3日`) in the active app language. */
+export function shortDate(at: number): string {
+  return new Date(at).toLocaleDateString(formatLocale(), {
+    month: "short",
+    day: "numeric",
+  });
+}
+
+/** Local start time: clock alone on the same local day as `now`, otherwise `shortDate + clock`. */
+export function startedAtTime(at: number, now = Date.now()): string {
+  const time = clock(at);
+  return new Date(at).toDateString() === new Date(now).toDateString()
+    ? time
+    : `${shortDate(at)} ${time}`;
+}
+
 /** Compact relative timestamp (`now` / `5m` / `2h` / `Jan 3`) in the active app language. */
 export function relativeTime(at: number): string {
   const locale = formatLocale();
@@ -17,10 +42,7 @@ export function relativeTime(at: number): string {
   if (minutes < 60) return `${minutes}${chinese ? " 分钟" : "m"}`;
   if (minutes < 1440)
     return `${Math.floor(minutes / 60)}${chinese ? " 小时" : "h"}`;
-  return new Date(at).toLocaleDateString(locale, {
-    month: "short",
-    day: "numeric",
-  });
+  return shortDate(at);
 }
 
 /** Numeric month-day (`MM-DD`) for compact task timestamps. */

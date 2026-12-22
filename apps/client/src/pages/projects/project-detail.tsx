@@ -1,7 +1,6 @@
 import { ProjectDirectories } from "./directories";
 import { GitMachinesSection, GitReposSection } from "./git-project-sections";
 import type {
-  AgentView,
   BoardTaskStatus,
   ConversationSummary,
   ProjectView,
@@ -112,14 +111,6 @@ export function ProjectDetail(props: {
   /** A topic made in this project, from its page. */
   onNewTopic: (projectId: string) => void;
   onOpenContact?: (projectId: string, agentId: string) => void;
-  /**
-   * Opens the agent creator on a machine, where there is nobody to choose a Leader from; the
-   * agent it makes (`made`) is made this project's Leader, as the chat's banner does.
-   */
-  onCreateAgent?: (
-    machineId: string | undefined,
-    made?: (agent: AgentView) => void,
-  ) => void;
 }) {
   const host = useHost();
   const c = colors();

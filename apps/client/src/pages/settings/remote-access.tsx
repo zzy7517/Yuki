@@ -32,6 +32,7 @@ import {
   ToggleSwitch,
 } from "../../ui";
 import { emptyStyle } from "./section";
+import { relayStatusText, relayStatusTone } from "./overview";
 
 /** Rendered QR image dimensions on desktop, tablet, and phone. */
 const qrImageSize = 200;
@@ -54,38 +55,6 @@ export function pairingQrDataUrl(uri: string): string | null {
     }
   }
   return null;
-}
-
-function statusColor(
-  status: RelayStatusView["status"] | undefined,
-  c: ReturnType<ReturnType<typeof colors>>,
-): string {
-  switch (status) {
-    case "connected":
-      return c.green;
-    case "connecting":
-    case "reconnecting":
-      return c.warning;
-    case "error":
-      return c.red;
-    default:
-      return c.faint;
-  }
-}
-
-function statusText(status: RelayStatusView["status"] | undefined): string {
-  switch (status) {
-    case "connected":
-      return uiText("relayStatusConnected");
-    case "connecting":
-      return uiText("relayStatusConnecting");
-    case "reconnecting":
-      return uiText("relayStatusReconnecting");
-    case "error":
-      return uiText("relayStatusError");
-    default:
-      return uiText("relayStatusDisabled");
-  }
 }
 
 /**
@@ -130,7 +99,7 @@ export function RemoteAccessSettings(props: { phone: boolean }) {
     const currentUrl = status()?.url ?? "";
     if (currentUrl !== lastSyncedUrl) {
       lastSyncedUrl = currentUrl;
-      if (currentUrl) urlDraft.set(currentUrl);
+      urlDraft.set(currentUrl);
     }
   });
 
@@ -267,7 +236,7 @@ export function RemoteAccessSettings(props: { phone: boolean }) {
             >
               <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
                 <StatusDot
-                  color={statusColor(status()?.status, c())}
+                  color={c()[relayStatusTone(status()?.status)]}
                   running={
                     status()?.status === "connecting" ||
                     status()?.status === "reconnecting"
@@ -275,7 +244,7 @@ export function RemoteAccessSettings(props: { phone: boolean }) {
                   failed={status()?.status === "error"}
                 />
                 <Label variant="small" tone="mutedInk" lines={1}>
-                  {statusText(status()?.status)}
+                  {relayStatusText(status()?.status)}
                 </Label>
               </View>
             </SettingRow>

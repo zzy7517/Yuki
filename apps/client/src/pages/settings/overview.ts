@@ -68,6 +68,15 @@ export const settingSectionsOf = (
 ): (typeof sections)[number][] =>
   sections.filter(([name]) => {
     switch (name) {
+      case "Agents":
+      case "Machines":
+      case "Chats":
+      case "Usage":
+      case "Runtimes":
+      case "Archived":
+      case "Notifications":
+      case "Appearance":
+        return true;
       case "Custom agents":
         return customAgents;
       case "Logs":
@@ -89,10 +98,45 @@ export const settingSectionsOf = (
         return features.relay();
       case "Update":
         return features.upgrade();
-      default:
-        return true;
+      default: {
+        const _exhaustive: never = name;
+        return _exhaustive;
+      }
     }
   });
+
+export function relayStatusText(
+  status: RelayStatusView["status"] | undefined,
+): string {
+  switch (status) {
+    case "connected":
+      return uiText("relayStatusConnected");
+    case "connecting":
+      return uiText("relayStatusConnecting");
+    case "reconnecting":
+      return uiText("relayStatusReconnecting");
+    case "error":
+      return uiText("relayStatusError");
+    default:
+      return uiText("relayStatusDisabled");
+  }
+}
+
+export function relayStatusTone(
+  status: RelayStatusView["status"] | undefined,
+): "green" | "warning" | "red" | "faint" {
+  switch (status) {
+    case "connected":
+      return "green";
+    case "connecting":
+    case "reconnecting":
+      return "warning";
+    case "error":
+      return "red";
+    default:
+      return "faint";
+  }
+}
 
 /**
  * What the phone's list says beside "Update": how many commits there are to bring, or why none
@@ -188,22 +232,11 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
           ),
         };
       case "Remote access": {
-        const relay = host.section<RelayStatusView>("relay", "status");
-        switch (relay?.status) {
-          case "connected":
-            return { text: uiText("relayStatusConnected") };
-          case "connecting":
-            return { text: uiText("relayStatusConnecting"), tone: "warning" };
-          case "reconnecting":
-            return {
-              text: uiText("relayStatusReconnecting"),
-              tone: "warning",
-            };
-          case "error":
-            return { text: uiText("relayStatusError"), tone: "red" };
-          default:
-            return { text: uiText("relayStatusDisabled") };
-        }
+        const status = host.section<RelayStatusView>("relay", "status")?.status;
+        const tone = relayStatusTone(status);
+        return tone === "warning" || tone === "red"
+          ? { text: relayStatusText(status), tone }
+          : { text: relayStatusText(status) };
       }
       case "MCP servers": {
         if (scope.includes(name) && selected()?.kind !== "primary")

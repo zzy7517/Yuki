@@ -1,5 +1,5 @@
 import { projectLocation } from "./directories";
-import type { AgentView, ProjectView } from "@yuki/client-contracts";
+import type { ProjectView } from "@yuki/client-contracts";
 import type { JSX, Signal, ViewStyle } from "nsh";
 import type { Layout } from "../../components";
 import type { EmptyAction } from "../../components/empty-state";
@@ -131,14 +131,6 @@ export function Projects(props: {
   onOpenContact?: (projectId: string, agentId: string) => void;
   /** The project whose page is to open (its settings), and when that was asked. */
   openProject?: { id: string; n: number } | undefined;
-  /**
-   * Opens the agent creator on a machine, where there is nobody to choose a Leader from; the
-   * agent it makes (`made`) is told to the picker that asked for it.
-   */
-  onCreateAgent?: (
-    machineId: string | undefined,
-    made?: (agent: AgentView) => void,
-  ) => void;
 }) {
   const host = useHost();
   /** The project whose page is open, by id. */
@@ -182,7 +174,6 @@ export function Projects(props: {
             onSettings={settings}
             onAdd={() => adding.set(true)}
             onAdded={enter}
-            onCreateAgent={props.onCreateAgent}
           />
         }
       >
@@ -200,7 +191,6 @@ export function Projects(props: {
             onOpenConversation={props.onOpenConversation}
             onOpenContact={props.onOpenContact}
             onNewTopic={() => props.onNewTopic(project().id)}
-            onCreateAgent={props.onCreateAgent}
           />
         )}
       </If>
@@ -208,7 +198,6 @@ export function Projects(props: {
         <AddProjectDialog
           layout={props.layout}
           empty
-          onCreateAgent={props.onCreateAgent}
           onClose={() => adding.set(false)}
           onAdded={(id) => {
             adding.set(false);
@@ -270,14 +259,6 @@ function ProjectList(props: {
   onAdd: () => void;
   /** A project added from the header's menu; it is entered. */
   onAdded: (id: string) => void;
-  /**
-   * Opens the agent creator on a machine, where there is nobody to choose a Leader from; the
-   * agent it makes (`made`) is told to the picker that asked for it.
-   */
-  onCreateAgent?: (
-    machineId: string | undefined,
-    made?: (agent: AgentView) => void,
-  ) => void;
 }) {
   const host = useHost();
   const text = useText();
@@ -731,7 +712,6 @@ function ProjectList(props: {
           iconSize={phone() ? icon.md : undefined}
           trigger={{ marginLeft: space[4] }}
           onAdded={props.onAdded}
-          onCreateAgent={props.onCreateAgent}
         />
       </Header>
       <If when={phone() && searching()}>
