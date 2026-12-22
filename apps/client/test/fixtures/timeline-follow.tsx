@@ -2,8 +2,11 @@ import type {
   ConversationSummary,
   MessageView,
   TimelineSection,
+  TranscriptSection,
+  ViewCore,
+  ViewMessageRow,
 } from "@yuki/client-contracts";
-import { mount, View } from "nsh";
+import { cleanup, mount, View } from "nsh";
 import { Button } from "../../src/components";
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
@@ -21,7 +24,7 @@ const summary: ConversationSummary = {
   archived: false,
   stewardId: "Ada",
   participants: [
-    { agentId: "Ada", sessionId: null, lastSeq: 0, status: "idle" },
+    { agentId: "Ada", sessionId: "session-ada", lastSeq: 0, status: "idle" },
   ],
   lastSeq: 40,
   readSeq: 40,
@@ -39,6 +42,7 @@ const message = (
   seq: number,
   author: MessageView["author"],
   text: string,
+  extra: Partial<MessageView> = {},
 ): MessageView => ({
   id: `m${seq}`,
   conversationId: "group",
@@ -56,6 +60,7 @@ const message = (
   createdAt: 0,
   updatedAt: 0,
   data: {},
+  ...extra,
 });
 
 /** Forty turns, each a heading and a dozen lines: well past a screen. */
@@ -87,11 +92,27 @@ function Fixture() {
       },
       "conversations.group": {
         sections: {
+          members: [
+            {
+              agentId: "Ada",
+              sessionId: "session-ada",
+              lastSeq: 0,
+              status: "idle",
+            },
+          ],
           timeline: {
             messages: turns(),
             hasMore: false,
             held: [],
           } as TimelineSection,
+        },
+        revisions: {},
+        version: 0,
+      },
+      "sessions.session-ada": {
+        sections: {
+          transcript: { messages: [] } as TranscriptSection,
+          core: { running: false } as ViewCore,
         },
         revisions: {},
         version: 0,
@@ -108,12 +129,91 @@ function Fixture() {
       targets: {
         ...s.targets,
         "conversations.group": {
-          sections: { timeline: tl },
+          ...s.targets["conversations.group"]!,
+          sections: {
+            ...s.targets["conversations.group"]!.sections,
+            timeline: tl,
+          },
+        },
+      },
+    }));
+  const putSession = (
+    rows: ViewMessageRow[],
+    streaming?: ViewCore["streaming"],
+  ) =>
+    host.state.update((s) => ({
+      ...s,
+      targets: {
+        ...s.targets,
+        "sessions.session-ada": {
+          sections: {
+            transcript: { messages: rows } as TranscriptSection,
+            core: { running: true, streaming } as ViewCore,
+          },
           revisions: {},
           version: 0,
         },
       },
     }));
+  let seq = 40;
+  let sessionSeq = 1;
+  let sessionRows: ViewMessageRow[] = [];
+  let noteNum = 0;
+  let thoughtNum = 0;
+  const thoughtTimestamp = 1_700_000_000_000;
+  const pendingTimers: ReturnType<typeof setTimeout>[] = [];
+  cleanup(() => {
+    for (const timer of pendingTimers) clearTimeout(timer);
+  });
+  const startWorkingReply = (userMessage?: MessageView) => {
+    const runFrom = sessionSeq;
+    sessionSeq++;
+    sessionRows = [
+      {
+        seq: sessionSeq,
+        entryId: `u-${sessionSeq}`,
+        at: thoughtTimestamp - 1000,
+        message: {
+          role: "user",
+          content: "briefing",
+          timestamp: thoughtTimestamp - 1000,
+        },
+      },
+    ];
+    putSession(sessionRows);
+    seq++;
+    const reply = message(seq, "agent", "", {
+      status: "working",
+      replyToId: userMessage?.id ?? null,
+      data: { runFrom },
+    });
+    const current = timeline();
+    put({
+      ...current,
+      messages: [
+        ...current.messages,
+        ...(userMessage ? [userMessage] : []),
+        reply,
+      ],
+    });
+  };
+  const originalCall = host.call.bind(host);
+  host.call = (async (
+    domain: string,
+    op: string,
+    params: Record<string, unknown>,
+  ) => {
+    if (domain === "conversations" && op === "send") {
+      seq++;
+      const userMessage = message(seq, "user", String(params.text ?? ""), {
+        id: String(params.clientId ?? `m${seq}`),
+      });
+      const timer = setTimeout(() => startWorkingReply(userMessage), 20);
+      pendingTimers.push(timer);
+      return { message: userMessage };
+    }
+    return originalCall(domain as never, op as never, params as never);
+  }) as typeof host.call;
   let grown = 0;
   let older = 0;
   return (
@@ -155,6 +255,64 @@ function Fixture() {
                   ...current.messages,
                 ],
               });
+            }}
+          />
+          <Button label="Start thinking" onPress={() => startWorkingReply()} />
+          <Button
+            label="Thinking step"
+            onPress={() => {
+              noteNum++;
+              sessionSeq++;
+              const ts = thoughtTimestamp + noteNum * 100;
+              sessionRows = [
+                ...sessionRows,
+                {
+                  seq: sessionSeq,
+                  entryId: `a-${sessionSeq}`,
+                  at: ts,
+                  message: {
+                    role: "assistant",
+                    timestamp: ts,
+                    content: [
+                      {
+                        type: "thinking",
+                        thinking: `Thought ${noteNum}\n${paragraph("Think")}`,
+                      },
+                      {
+                        type: "text",
+                        text: `Thinking note ${noteNum}\n\n${paragraph("Note")}`,
+                      },
+                      {
+                        type: "toolCall",
+                        id: `tc-${noteNum}`,
+                        name: "Bash",
+                        arguments: { command: `echo ${noteNum}` },
+                      },
+                    ],
+                  } as never,
+                },
+              ];
+              putSession(sessionRows);
+            }}
+          />
+          <Button
+            label="Stream thought"
+            onPress={() => {
+              thoughtNum++;
+              putSession(sessionRows, {
+                role: "assistant",
+                timestamp: thoughtTimestamp + 50_000,
+                content: [
+                  {
+                    type: "thinking",
+                    thinking: Array.from(
+                      { length: thoughtNum },
+                      (_, i) =>
+                        `Thought chunk ${i + 1}\n${paragraph("Detail")}`,
+                    ).join("\n\n"),
+                  },
+                ],
+              } as never);
             }}
           />
         </View>

@@ -108,3 +108,104 @@ test("a short upward scroll pauses streaming until the reader returns to the end
   await app.waitFor("text:More 4");
   expect(inView(app, "text:More 4")).toBe(true);
 });
+
+test("opening the live thinking panel keeps the header still, then resumes following new thinking steps until scrolled up", async () => {
+  const app = await page();
+  await app.press("label:Start thinking");
+  await app.waitFor("id:process-window");
+  expect(inView(app, "id:process-window")).toBe(true);
+
+  const beforeOpen = box(app, "label:Thinking process").y;
+  await app.press("label:Thinking process");
+  await app.wait(300);
+  // DESIGN §12: opening a fold does not jump the clicked row out of view.
+  expect(box(app, "label:Thinking process").y).toBe(beforeOpen);
+
+  // Subsequent thinking process growth resumes following to the bottom.
+  await app.press("label:Thinking step");
+  await app.waitFor("text:Thinking note 1");
+  await app.wait(100);
+  expect(inView(app, "id:process-window")).toBe(true);
+
+  await app.press("label:Thinking step");
+  await app.waitFor("text:Thinking note 2");
+  await app.wait(100);
+  expect(inView(app, "id:process-window")).toBe(true);
+
+  // Manually scrolling up stops following subsequent thinking updates.
+  await app.scroll(messages, -300);
+  await app.wait(150);
+  const anchor = box(app, "text:Thinking note 1").y;
+  await app.press("label:Thinking step");
+  await app.wait(200);
+  expect(box(app, "text:Thinking note 1").y).toBe(anchor);
+});
+
+test("sending a message from higher up follows the arriving reply and thinking updates until scrolled up", async () => {
+  const app = await page();
+  await app.scroll(messages, -400);
+  await app.wait(150);
+
+  await app.type("role:textbox", "Check this issue");
+  await app.press("label:Send");
+  await app.waitFor("id:process-window");
+  await app.wait(200);
+  expect(inView(app, "id:process-window")).toBe(true);
+
+  await app.press("label:Thinking step");
+  await app.waitFor("text:Thinking note 1");
+  await app.wait(100);
+  expect(inView(app, "id:process-window")).toBe(true);
+
+  await app.scroll(messages, -300);
+  await app.wait(150);
+  const anchor = box(app, "text:Check this issue").y;
+  await app.press("label:Thinking step");
+  await app.wait(200);
+  expect(box(app, "text:Check this issue").y).toBe(anchor);
+});
+
+test("clicking in the timeline during streaming does not permanently stop following thinking updates", async () => {
+  const app = await page();
+  await app.press("label:Start thinking");
+  await app.waitFor("id:process-window");
+
+  // Trigger holdFollow via a press inside the timeline (open and immediately close the panel so
+  // content height is unchanged), then stream inside the hold window followed by another update.
+  await app.press("label:Thinking process");
+  await app.press("label:Thinking process");
+  await app.press("label:Thinking step");
+  await app.wait(250);
+  await app.press("label:Thinking step");
+  await app.waitFor("text:Thinking note 2");
+  await app.wait(100);
+  expect(inView(app, "id:process-window")).toBe(true);
+});
+
+test("streaming thinking text inside an expanded process window stays scrolled to the latest lines", async () => {
+  const app = await page();
+  await app.press("label:Start thinking");
+  await app.waitFor("id:process-window");
+  await app.press("label:Stream thought");
+  await app.waitFor("text:Process · 1 step");
+  await app.press("label:Thinking process");
+  await app.scroll(messages, 500);
+  await app.wait(150);
+  await app.press("label:Thinking");
+  await app.wait(100);
+
+  const windowBox = () => box(app, "id:process-window");
+  for (let i = 2; i <= 4; i++) {
+    await app.press("label:Stream thought");
+    await app.wait(100);
+  }
+  const thoughtText = app.texts().find((t) => t.startsWith("Thought chunk 1"));
+  expect(thoughtText).toBeDefined();
+  const thoughtBox = box(app, `text:${thoughtText}`);
+  // The bottom of the growing thought block stays inside the process window.
+  expect(thoughtBox.y + thoughtBox.height).toBeLessThanOrEqual(
+    windowBox().y + windowBox().height,
+  );
+  // And its top scrolled above the process window as it grew taller than 176px.
+  expect(thoughtBox.y).toBeLessThan(windowBox().y);
+});
