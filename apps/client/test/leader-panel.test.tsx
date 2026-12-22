@@ -145,6 +145,8 @@ test("toolbar and file links share the tab and protect edits across directories"
   const app = await show();
   await app.waitFor("label:Files");
   await app.press("label:Files");
+  await app.waitFor("label:Changes");
+  await app.press("label:Changes");
   await app.waitFor("label:README.md");
   await app.press("label:README.md");
   await app.waitFor("id:workspace-diff");
