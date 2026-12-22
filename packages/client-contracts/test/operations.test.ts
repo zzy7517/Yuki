@@ -208,3 +208,37 @@ it("declares projects.delete for single and batch archived project soft-delete",
   expect(batch.projectIds).toEqual(["p-1", "p-2"]);
   expect(result.deleted).toEqual(["p-1", "p-2"]);
 });
+
+it("declares unified free-chat draft and workspaceTask contracts", () => {
+  type ConvOps = import("../src/operations").OperationArgs["conversations"];
+  type ConvRes = import("../src/operations").OperationResults["conversations"];
+  type SessionRes = import("../src/operations").OperationResults["sessions"];
+  type Summary = import("../src/product").ConversationSummary;
+  expect(OPERATION_ACTIONS.conversations).toContain("discardDraft");
+  const createDraft: ConvOps["create"] = {
+    agentIds: ["a1"],
+    draft: true,
+    workspaceTask: { taskId: "t1", directoryId: "d1" },
+  };
+  const openDraft: ConvOps["openProjectChat"] = {
+    projectId: "p1",
+    agentId: "a1",
+    draft: true,
+  };
+  const discard: ConvOps["discardDraft"] = { conversationId: "c1" };
+  const discardRes: ConvRes["discardDraft"] = { discarded: true };
+  const forkDraft: Pick<SessionRes["fork"], "draft"> = { draft: true };
+  const workspaceTask: Summary["workspaceTask"] = {
+    taskId: "t1",
+    directoryId: "d1",
+    number: 12,
+    title: "Fix bug",
+    archived: false,
+  };
+  expect(createDraft.draft).toBe(true);
+  expect(openDraft.draft).toBe(true);
+  expect(discard.conversationId).toBe("c1");
+  expect(discardRes.discarded).toBe(true);
+  expect(forkDraft.draft).toBe(true);
+  expect(workspaceTask.number).toBe(12);
+});

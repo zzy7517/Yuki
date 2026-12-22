@@ -84,7 +84,8 @@ import {
   SWITCH_HISTORY_ROWS,
 } from "./handoff";
 import { bareCompact, runtimeSlash } from "./slash";
-import { chatType, directRecipient, isSoloChat, ownsContext } from "./scope";
+import { describeConversation, directRecipient, isSoloChat } from "./scope";
+import type { ConversationDraft, ForkDraftSpec } from "./drafts";
 
 import { ConversationQueue } from "./queue";
 import {
@@ -377,6 +378,8 @@ export class Engine {
   >();
   /** The reply each lane has under way. */
   readonly #running = new Map<string, Running>();
+  /** Native fork anchors carried from a committed fork draft to its first turn. */
+  readonly #pendingForks = new Map<string, ForkDraftSpec>();
   readonly #onAsks: (() => void) | undefined;
   readonly #onUserMessage:
     | ((conversationId: string, messageId: string) => void)
@@ -592,36 +595,32 @@ export class Engine {
   }
 
   /**
-   * Where another chat of the same project has the agent: its turn under way there, or accepted
-   * and waiting; or its turn answering a request of another agent, which speaks as its
-   * direct chat (and so is held nowhere else once that chat is excepted), or as no chat of the
-   * project at all. An agent knows one thing across a project's chats, so it cannot be in two of
-   * them at once. An execution chat of a task is not one: a task's session is its own.
+   * Cross-chat shared context and `busyElsewhere` blocking between project chats are abolished:
+   * each chat holds its own session and never blocks another chat in the same project.
    */
   busyElsewhere(
-    projectId: string,
-    agentId: string,
-    exceptConversationId: string,
+    _projectId: string,
+    _agentId: string,
+    _exceptConversationId: string,
   ): HeldElsewhere | undefined {
-    const row = this.#timeline.busyElsewhere(
-      projectId,
-      agentId,
-      exceptConversationId,
-    );
-    if (row !== undefined)
-      return {
-        conversationId: row.conversationId,
-        name:
-          this.#conversations.get(row.conversationId)?.name ?? "another chat",
-        answering: false,
-      };
+    return undefined;
+  }
+
+  /**
+   * Every agent at work in a shared project context. Cross-chat occupancy locks are abolished,
+   * so this stays empty.
+   */
+  occupancies(): OccupancyView[] {
+    return [];
+  }
+
+  /**
+   * Whether an agent is currently answering another collaboration request for a project (`#answering`).
+   * Independent project chats do not block collaboration requests or each other.
+   */
+  busyAnywhere(projectId: string, agentId: string): HeldElsewhere | undefined {
     const answering = this.#answering.get(contextKey(projectId, agentId));
-    // In the chat it speaks as, a message waits behind it as behind any turn of that chat's.
-    if (
-      answering === undefined ||
-      answering.conversationId === exceptConversationId
-    )
-      return undefined;
+    if (answering === undefined) return undefined;
     return {
       conversationId: answering.conversationId,
       name:
@@ -631,47 +630,6 @@ export class Engine {
             "another chat"),
       answering: true,
     };
-  }
-
-  /**
-   * Every agent at work in a chat of some project, one for each `(project, agent)`: what the
-   * composer tells of an agent before a message names it. The host's answer stands.
-   */
-  occupancies(): OccupancyView[] {
-    const out = this.#timeline.occupancies((conversationId) => {
-      const conversation = this.#conversations.get(conversationId);
-      if (conversation === undefined || conversation.taskId !== undefined)
-        return undefined;
-      const project = this.#projects.get(conversation.projectId);
-      return project?.kind === "project" ? project.id : undefined;
-    });
-    // A turn answering a request of another agent has no row to be read from. It outranks a reply
-    // of the same agent's that is only waiting; one that speaks as no chat has none to be shown in.
-    for (const one of this.#answering.values()) {
-      if (one.conversationId === null) continue;
-      const known = out.find(
-        (row) => row.projectId === one.projectId && row.agentId === one.agentId,
-      );
-      const atWork: OccupancyView = {
-        projectId: one.projectId,
-        agentId: one.agentId,
-        conversationId: one.conversationId,
-        status: "working",
-      };
-      if (known === undefined) out.push(atWork);
-      else if (known.status === "queued") out[out.indexOf(known)] = atWork;
-    }
-    return out;
-  }
-
-  /**
-   * Where an agent is held in a project, whichever chat it is: a reply under way or accepted in
-   * one, or a turn answering a request of another agent. Undefined when it is free in every chat
-   * of the project. For a request from another agent (`collab/`), which no chat of the project is
-   * excepted from.
-   */
-  busyAnywhere(projectId: string, agentId: string): HeldElsewhere | undefined {
-    return this.busyElsewhere(projectId, agentId, "");
   }
 
   /**
@@ -736,10 +694,8 @@ export class Engine {
       conversation.archived
     )
       return undefined;
-    if (
-      chatType(conversation, this.#projects.get(conversation.projectId)) ===
-      "task"
-    )
+    const project = this.#projects.get(conversation.projectId);
+    if (describeConversation(conversation, project).scope === "task")
       return undefined;
     const placed = this.#store.transaction(() => {
       this.#conversations.touch(conversationId, agentId);
@@ -747,25 +703,7 @@ export class Engine {
       const reply = this.#timeline.reply(conversationId, agentId, system);
       return { row: system, reply };
     });
-    const project = this.#projects.get(conversation.projectId);
-    if (
-      project !== undefined &&
-      chatType(conversation, project) === "project" &&
-      !ownsContext(conversation, project)
-    )
-      // A topic forked from a reply keeps a context of its own, but the agent is one in the
-      // project: what is brought to it here waits for the agent's turn in another chat of the
-      // project to end, as the same in a chat that shares the context does (`#execute`).
-      void this.inSequence(conversationId, agentId, () =>
-        this.inContext(project.id, agentId, () =>
-          this.#execute(placed.reply.id),
-        ),
-      ).catch((error: unknown) =>
-        this.#warn(
-          `[conversations] what was brought to a chat could not run: ${messageOf(error)}`,
-        ),
-      );
-    else this.#schedule(conversationId, agentId, placed.reply.id);
+    this.#schedule(conversationId, agentId, placed.reply.id);
     this.#changed([conversationId]);
     return placed;
   }
@@ -805,7 +743,7 @@ export class Engine {
     const chat =
       "conversation" in where
         ? this.#conversations.require(where.conversation)
-        : this.#conversations.sharedDirectOf(where.project.id, agentId);
+        : undefined;
     const projectId = "project" in where ? where.project.id : chat!.projectId;
     const answer = () =>
       this.inContext(projectId, agentId, async () => {
@@ -924,14 +862,7 @@ export class Engine {
    * draft's words are left behind, and nothing waits in that other chat without the person
    * knowing. The same `clientId` sent again is the same message before any of that is asked.
    */
-  async send(
-    input: SendInput,
-    draft?: {
-      chat: ConversationRecord;
-      uploads: Map<string, () => void>;
-      accepted: () => void;
-    },
-  ): Promise<SendResult> {
+  async send(input: SendInput, draft?: ConversationDraft): Promise<SendResult> {
     const conversation =
       draft?.chat ?? this.#conversations.require(input.conversationId!);
     const files = input.attachments ?? [];
@@ -977,13 +908,12 @@ export class Engine {
     // Every chat but an execution chat is one agent's to answer: a turn there is the runtime's own.
     const solo = scheduler === undefined;
     const project = this.#projects.get(conversation.projectId);
+    const policy = describeConversation(conversation, project);
     const inProject =
-      solo &&
-      project !== undefined &&
-      chatType(conversation, project) === "project";
+      solo && project !== undefined && policy.scope === "project";
     const members =
-      draft && conversation.stewardId
-        ? [conversation.stewardId]
+      draft && (conversation.stewardId ?? conversation.directAgentId)
+        ? [(conversation.stewardId ?? conversation.directAgentId)!]
         : this.#conversations
             .participants(conversation.id)
             .map((one) => one.agentId);
@@ -1015,11 +945,11 @@ export class Engine {
           : undefined,
     }));
     const write = () => {
-      // Same transaction as claim, the user row and the queued reply. On refusal the
+      // Same transaction as the user row and the queued reply. On refusal the
       // draft (including staged uploads) stays available for another attempt.
       if (draft) {
-        this.#conversations.insertWorkspaceDraft(conversation);
-        for (const register of draft.uploads.values()) register();
+        this.#conversations.insertDraft(conversation);
+        for (const entry of draft.uploads.values()) entry.register();
       }
       const carried = this.#attachments.claim(
         this.attachmentOwner(conversation),
@@ -1084,18 +1014,13 @@ export class Engine {
     const message = scheduler
       ? scheduler.record(record)
       : this.#store.transaction(() => {
-          // Asked and written in one step: an agent busy in another chat of the project refuses
-          // the message here, before any row is written.
-          const taken = (): MessageRecord => {
-            const row = record();
-            for (const target of planned)
-              this.#conversations.touch(conversation.id, target.agentId);
-            return row;
-          };
-          return inProject
-            ? this.#claimInProject(project, conversation.id, planned, taken)
-            : taken();
+          const row = record();
+          for (const target of planned)
+            this.#conversations.touch(conversation.id, target.agentId);
+          return row;
         });
+    if (draft?.fork !== undefined)
+      this.#pendingForks.set(conversation.id, draft.fork);
     draft?.accepted();
     const joined: string[] = [];
     const joinedReplies: Record<string, string> = {};
@@ -1106,33 +1031,15 @@ export class Engine {
         joinedReplies[agentId] = running.replyId;
       }
     }
-    // A steer that did not land falls back to a reply of the agent's own, behind the turn. The
-    // turn may have ended while the steer was tried, and another chat of the project may have
-    // taken the agent since: the busy question is asked again here, as it was before anything was
-    // written. What is taken elsewhere takes nothing in this chat until free there; the words
-    // stay, and a row says why, as for a name in a reply (`#wake`).
     const falls = planned.filter(
       ({ agentId, join }) => join !== undefined && !joined.includes(agentId),
     );
-    const taken = inProject
-      ? falls
-          .filter(
-            ({ agentId }) =>
-              this.busyElsewhere(project.id, agentId, conversation.id) !==
-              undefined,
-          )
-          .map((one) => one.agentId)
-      : [];
     if (falls.length !== 0)
       this.#store.transaction(() => {
         const nextData: Record<string, unknown> = {
           ...(this.#timeline.get(message.id)?.data ?? message.data),
           woke: planned
-            .filter(
-              (target) =>
-                !joined.includes(target.agentId) &&
-                !taken.includes(target.agentId),
-            )
+            .filter((target) => !joined.includes(target.agentId))
             .map((target) => target.agentId),
           joined,
         };
@@ -1140,15 +1047,8 @@ export class Engine {
           nextData.joinedReplies = joinedReplies;
         else delete nextData.joinedReplies;
         this.#timeline.setData(message.id, nextData);
-        for (const { agentId } of falls)
-          if (!taken.includes(agentId)) reserve(message, agentId, true);
+        for (const { agentId } of falls) reserve(message, agentId, true);
       });
-    for (const id of taken)
-      this.#timeline.system(
-        conversation.id,
-        `${this.#agents.get(id)?.name ?? "The agent"} was written to, but is working in another chat of this project and takes nothing here until free there.`,
-        { event: "agent_busy", agentId: id },
-      );
     if (scheduler && !joined.length) scheduler.pump();
     const queueText = command ?? message.text;
     for (const reply of replies) {
@@ -1197,58 +1097,6 @@ export class Engine {
           });
     }
     return routing;
-  }
-
-  /**
-   * An agent's claim on a project's chats, taken with the message: every agent the message
-   * wakes is free in the project, and each is recorded as having taken part here once the
-   * message is written (`written`, in the same step).
-   */
-  #claimInProject<T>(
-    project: ProjectRecord,
-    conversationId: string,
-    planned: readonly { agentId: string; join: unknown }[],
-    written: () => T = () => undefined as T,
-  ): T {
-    const busy: { agentId: string; where: HeldElsewhere }[] = [];
-    for (const target of planned) {
-      if (target.join) continue;
-      const elsewhere = this.busyElsewhere(
-        project.id,
-        target.agentId,
-        conversationId,
-      );
-      if (elsewhere !== undefined)
-        busy.push({ agentId: target.agentId, where: elsewhere });
-    }
-    if (busy.length > 0) {
-      const first = busy[0]!;
-      const name = (agentId: string) =>
-        this.#agents.get(agentId)?.name ?? agentId;
-      // A turn answering a request of another agent shows no reply in any chat, so it is said as
-      // what it is; a turn in another chat, by the chat it is in.
-      const at = (one: (typeof busy)[number]) =>
-        one.where.answering
-          ? `${name(one.agentId)} is answering a request from another agent`
-          : `${name(one.agentId)} is working in another chat of this project (${one.where.name})`;
-      throw new Refusal(
-        "agent_busy",
-        busy.length === 1
-          ? `${at(first)} and cannot take this message until it is free there.`
-          : `${busy.map(at).join(", ")}: none of them can take this message until it is free there.`,
-        {
-          agentId: first.agentId,
-          ...(first.where.conversationId === null
-            ? {}
-            : { conversationId: first.where.conversationId }),
-          busy: busy.map((one) => one.agentId).join(","),
-        },
-      );
-    }
-    const result = written();
-    for (const target of planned)
-      this.#conversations.touch(conversationId, target.agentId);
-    return result;
   }
 
   /** What a send did, read back from the rows it wrote: a retried send answers the same. */
@@ -1464,8 +1312,8 @@ export class Engine {
    */
   abilities(conversation: ConversationRecord): ChatAbilities {
     const project = this.#projects.get(conversation.projectId);
-    const type = chatType(conversation, project);
-    if (type === "task")
+    const policy = describeConversation(conversation, project);
+    if (policy.scope === "task")
       return {
         edit: false,
         reset: "none",
@@ -1474,121 +1322,53 @@ export class Engine {
         switchAgent: false,
         address: false,
       };
-    const temp = conversation.workspaceTaskId !== undefined;
-    const shared = ownsContext(conversation, project);
     return {
-      // Editing a message and running it again starts the agent over from there: with a context
-      // the project's other chats share, that would take back what it learned in them too.
-      edit: !shared && !conversation.directAgentId && !conversation.archived,
-      reset: temp ? "none" : shared ? "project" : "chat",
+      edit: !conversation.archived,
+      reset: "chat",
       retry: true,
       slash: true,
-      switchAgent: temp
-        ? !conversation.archived
-        : type === "free" ||
-          (type === "project" &&
-            !!conversation.directAgentId &&
+      switchAgent:
+        policy.scope === "free"
+          ? !conversation.archived
+          : !!conversation.directAgentId &&
             !!directRecipient(conversation) &&
-            !conversation.archived),
-      address: type === "project" && !conversation.directAgentId,
+            !conversation.archived,
+      address: policy.scope === "project" && !conversation.directAgentId,
     };
   }
 
   /**
-   * Start the agent's context over. After many compactions a context decays, and the way out is
-   * a new session on the runtime. What the agent is told next is only what is said after this.
-   *
-   * In a chat whose agent shares what it learned with the project's other chats, the context is
-   * all of theirs together: clearing it here clears it in every one, so `scope` has to say
-   * `"project"` — a page asks the person first, with the chats it reaches (`shared_context_confirm`
-   * names them). Refused while any of those agents has a turn under way anywhere in the project
-   * (`busy`): the run holds its session. Names the chats that were reached.
+   * Start this chat's context over with a fresh runtime session. Every conversation owns its own
+   * context, so clearing never affects other conversations.
    */
   async resetContext(
     conversationId: string,
-    scope?: "project",
+    _scope?: "project",
   ): Promise<{ cleared: number; conversations: string[] }> {
     const conversation = this.#conversations.require(conversationId);
-    const project = this.#projects.get(conversation.projectId);
-    if (!ownsContext(conversation, project) || project === undefined) {
-      const lane = `${conversation.id}\u0000`;
-      if (
-        this.#timeline.active(conversation.id).length > 0 ||
-        this.#scheduleFor(conversation)?.busy?.() ||
-        [...this.#chains.keys()].some((key) => key.startsWith(lane))
-      )
-        throw new Refusal(
-          "busy",
-          "a reply is still running here; stop it before clearing the context",
-        );
-      const cleared = await this.#sessions.clearConversation(conversation.id);
-      this.#store.transaction(() => {
-        const marker = this.#timeline.system(
-          conversation.id,
-          "Context cleared. New session.",
-          { event: "context_cleared" },
-        );
-        // Advance every participant's read mark past the divider so the next fresh session starts
-        // clean without replaying rows before the divider (while keeping timeline history intact).
-        this.#conversations.resetSeen(conversation.id, marker.seq);
-      });
-      this.#changed([conversation.id]);
-      return { cleared: cleared.length, conversations: [conversation.id] };
-    }
-    // Every agent that took part in this chat, and every chat of the project each of them took
-    // part in: the context cleared is each agent's across all of those.
-    const agents = conversation.directAgentId
-      ? [conversation.directAgentId]
-      : this.#conversations
-          .participants(conversation.id)
-          .map((one) => one.agentId);
-    const reached = new Set<string>([conversation.id]);
-    for (const agentId of agents)
-      for (const mark of this.#conversations.participantsOfProject(
-        project.id,
-        agentId,
-      ))
-        reached.add(mark.conversationId);
-    // Asked of a turn under way first, whatever the page has agreed to: a clearing waits for it
-    // whatever its reach.
-    for (const agentId of agents)
-      for (const row of this.#timeline.active())
-        if (
-          row.agentId === agentId &&
-          this.#conversations.get(row.conversationId)?.projectId === project.id
-        )
-          throw new Refusal(
-            "busy",
-            "the agent is working in a chat of this project; stop it before clearing the context",
-            { conversationId: row.conversationId },
-          );
-    if (scope !== "project")
+    const lane = `${conversation.id}\u0000`;
+    if (
+      this.#timeline.active(conversation.id).length > 0 ||
+      this.#scheduleFor(conversation)?.busy?.() ||
+      [...this.#chains.keys()].some((key) => key.startsWith(lane))
+    )
       throw new Refusal(
-        "shared_context_confirm",
-        "What this agent learned in the chats of this project is one context: clearing it here clears it in every chat it took part in. Confirm that first.",
-        { conversations: [...reached].join(",") },
+        "busy",
+        "a reply is still running here; stop it before clearing the context",
       );
-    let cleared = 0;
-    for (const agentId of agents)
-      cleared += (await this.#sessions.clearContext(project.id, agentId))
-        .length;
+    const cleared = await this.#sessions.clearConversation(conversation.id);
     this.#store.transaction(() => {
-      for (const id of reached) {
-        // The divider is in every agent's timeline there, and starts over only the agents whose
-        // context was cleared (`clearsContext`).
-        const marker = this.#timeline.system(
-          id,
-          "Context cleared. New session.",
-          { event: "context_cleared", scope: "project", agents },
-        );
-        // Only the agents whose context was cleared start over in the other chats; whoever else
-        // took part there keeps what they were shown.
-        for (const agentId of agents)
-          this.#conversations.setSeenExactly(id, agentId, marker.seq);
-      }
+      const marker = this.#timeline.system(
+        conversation.id,
+        "Context cleared. New session.",
+        { event: "context_cleared" },
+      );
+      // Advance every participant's read mark past the divider so the next fresh session starts
+      // clean without replaying rows before the divider (while keeping timeline history intact).
+      this.#conversations.resetSeen(conversation.id, marker.seq);
     });
-    this.#changed([...reached]);
-    return { cleared, conversations: [...reached] };
+    this.#changed([conversation.id]);
+    return { cleared: cleared.length, conversations: [conversation.id] };
   }
 
   /**
@@ -1700,23 +1480,11 @@ export class Engine {
     else {
       const agentId = failed.agentId;
       this.#agents.require(agentId);
-      // The same claim a message takes, in the step that reserves the reply: the agent is not
-      // run again here while it works in another chat of the project.
-      const project = this.#projects.get(conversation.projectId);
-      const reserve = () => {
+      const reply = this.#store.transaction(() => {
         const row = this.#timeline.reply(conversationId, agentId, source);
         this.queue.add(source, row);
         return row;
-      };
-      const reply =
-        project !== undefined && chatType(conversation, project) === "project"
-          ? this.#claimInProject(
-              project,
-              conversationId,
-              [{ agentId, join: undefined }],
-              reserve,
-            )
-          : this.#store.transaction(reserve);
+      });
       this.#schedule(conversationId, agentId, reply.id);
     }
     this.#changed([conversationId]);
@@ -1745,14 +1513,6 @@ export class Engine {
         "unknown_message",
         `no user message is ${input.messageId}`,
       );
-    // Running a message again from here starts the agent over from it. What this agent learned
-    // in the project's other chats is the same context: there is no way to take this back
-    // without taking those back too, so it is not done. A new message saying what to change is.
-    if (ownsContext(conversation, this.#projects.get(conversation.projectId)))
-      throw new Refusal(
-        "shared_context",
-        "This chat shares what the agent learned with the project's other chats, so a message cannot be run again from here without taking those back too. Send a new message saying what to change.",
-      );
 
     this.#wakeThere(conversation);
 
@@ -1776,7 +1536,8 @@ export class Engine {
             })),
           );
     const project = this.#projects.get(conversation.projectId);
-    const inProject = chatType(conversation, project) === "project";
+    const inProject =
+      describeConversation(conversation, project).scope === "project";
     const routing = inProject
       ? this.#routeInProject(conversation, project!, mentions)
       : routeMessage(conversation.kind, {
@@ -1789,10 +1550,6 @@ export class Engine {
       agentId,
       join: undefined,
     }));
-    // A chat of a project runs the agent one turn at a time across the project's chats, a topic
-    // forked from a reply included: it is not started here while the agent works in another chat
-    // of the project. Asked before anything here is stopped, and again where the rows are written.
-    if (inProject) this.#claimInProject(project!, conversation.id, planned);
 
     // Stop what is still running, then wait for its lanes so the rows can be deleted.
     await this.stop(conversation.id);
@@ -1816,7 +1573,7 @@ export class Engine {
       );
 
     const replies: MessageRecord[] = [];
-    const write = () => {
+    this.#store.transaction(() => {
       this.#timeline.deleteAfter(conversation.id, message.seq);
       if (text !== message.text) this.#timeline.setText(message.id, text);
       const current = this.#timeline.get(message.id) ?? message;
@@ -1826,7 +1583,8 @@ export class Engine {
         joined: [],
       });
       this.#timeline.setMentions(message.id, routing.named);
-      for (const target of planned)
+      for (const target of planned) {
+        this.#conversations.touch(conversation.id, target.agentId);
         replies.push(
           this.#timeline.reply(
             conversation.id,
@@ -1834,10 +1592,8 @@ export class Engine {
             this.#timeline.get(message.id) ?? current,
           ),
         );
-    };
-    if (inProject)
-      this.#claimInProject(project!, conversation.id, planned, write);
-    else this.#store.transaction(write);
+      }
+    });
 
     await this.#sessions.clearConversation(conversation.id);
     // Briefing starts from the beginning of what was kept, in the new sessions.
@@ -2167,8 +1923,10 @@ export class Engine {
   async part(conversationId: string, agentId: string): Promise<boolean> {
     const conversation = this.#conversations.require(conversationId);
     if (
-      chatType(conversation, this.#projects.get(conversation.projectId)) ===
-      "project"
+      describeConversation(
+        conversation,
+        this.#projects.get(conversation.projectId),
+      ).scope === "project"
     )
       return false;
     await this.#halt(conversationId, agentId);
@@ -2205,7 +1963,7 @@ export class Engine {
       const here = this.#projects.require(current.projectId);
       if (
         !current.directAgentId ||
-        chatType(current, here) !== "project" ||
+        describeConversation(current, here).scope !== "project" ||
         current.archived ||
         here.archived
       )
@@ -2245,24 +2003,19 @@ export class Engine {
         location.additionalDirectories,
         (sessionId) => {
           check();
-          this.#claimInProject(
-            project,
-            id,
-            [{ agentId: next, join: false }],
-            () => {
-              this.#conversations.switchProjectAgent(id, next);
-              this.#conversations.setSession(id, next, sessionId);
-              this.#timeline.system(
-                id,
-                `${this.#agents.nameOf(previous) ?? previous} → ${agent.name}`,
-                {
-                  event: "agent_switched",
-                  previousAgentId: previous,
-                  agentId: next,
-                },
-              );
-            },
-          );
+          this.#store.transaction(() => {
+            this.#conversations.switchProjectAgent(id, next);
+            this.#conversations.setSession(id, next, sessionId);
+            this.#timeline.system(
+              id,
+              `${this.#agents.nameOf(previous) ?? previous} → ${agent.name}`,
+              {
+                event: "agent_switched",
+                previousAgentId: previous,
+                agentId: next,
+              },
+            );
+          });
         },
       );
     } catch (error) {
@@ -2286,8 +2039,9 @@ export class Engine {
   ): Promise<ConversationRecord> {
     const conversation = this.#conversations.require(conversationId);
     const project = this.#projects.require(conversation.projectId);
+    const policy = describeConversation(conversation, project);
     // Legacy setSteward cannot check which recipient the caller saw.
-    if (chatType(conversation, project) === "project")
+    if (policy.scope === "project")
       throw new Refusal(
         "leader_is_project_wide",
         "Every chat of this project has the agent it was made with. The project's default is set in its settings.",
@@ -2296,7 +2050,7 @@ export class Engine {
     // the one leaving held there goes with it.
     const replacing =
       agentId !== null &&
-      (conversation.workspaceTaskId !== undefined ||
+      (policy.workspace.kind === "task_workspace" ||
         this.#conversations.directChat(conversationId)) &&
       this.#conversations.participant(conversationId, agentId) === undefined;
     let nextProject: ProjectRecord | undefined;
@@ -2306,14 +2060,9 @@ export class Engine {
         throw new Refusal("unknown_agent", `no agent is ${next}`, {
           id: next,
         });
-      // A general (`agent_home`) conversation moves with its seat to the incoming agent's own
-      // `agent_home`, so switching agents never leaves someone running in another agent's folder.
-      // Task temporary sessions stay bound to their task's project and workspace directory.
-      if (
-        !conversation.workspaceTaskId &&
-        project.kind === "agent_home" &&
-        next !== project.ownerAgentId
-      )
+      // Unbound (`agent_home`) free chats migrate to the incoming agent's own `agent_home`.
+      // Task-workspace free chats stay bound to their task's project and workspace directory.
+      if (policy.migratesAgentHome && next !== project.ownerAgentId)
         nextProject = this.#agents.ensureHome(next);
       if (mode === "idleOnly") {
         // No await between checking the binding, checking the lane and replacing the participant.
@@ -2356,20 +2105,6 @@ export class Engine {
     const reply = this.#timeline.get(replyId);
     // Stopped before its turn, or gone with its conversation: nothing to run.
     if (reply === undefined || reply.status !== "queued") return;
-    // An agent's work in a project's chats is one after another, whichever chat each was
-    // accepted in (`inContext`). An execution chat, a free chat and a forked topic are each on
-    // their own, as their lanes already order them.
-    const chat = this.#conversations.get(reply.conversationId);
-    const project = chat && this.#projects.get(chat.projectId);
-    if (
-      chat !== undefined &&
-      project !== undefined &&
-      ownsContext(chat, project) &&
-      reply.agentId !== null
-    )
-      return await this.inContext(project.id, reply.agentId, () =>
-        this.#runReply(replyId),
-      );
     return await this.#runReply(replyId);
   }
 
@@ -2411,28 +2146,22 @@ export class Engine {
     if (trigger === undefined)
       return fail("gone", "The message this reply answers is gone.");
 
+    const policy = describeConversation(conversation, project);
     const direct = isSoloChat(
       conversation,
       project,
       this.#conversations.participants(conversation.id).length,
     );
     const directories = this.#directoriesOf(conversation, project);
-    if (conversation.workspaceTaskId === undefined && !directories.length)
+    if (policy.workspace.kind !== "task_workspace" && !directories.length)
       return fail(
         "no_directory",
         "This chat's project works in no directory: add one to the project before sending a message.",
       );
-    // The session this turn works in. In a project's chat it is the instance of what the agent
-    // knows in the project that starts where this chat does; the instance may change under the
-    // turn (the agent last worked in a chat that starts elsewhere), and with it how far the
-    // agent was shown this chat, so the mark is read after it is chosen.
-    // From here on, whatever goes wrong before the turn begins is the reply's failure too: a
-    // reply left waiting for a turn that never starts would hold the agent in every chat of the
-    // project.
     try {
-      const workspaceTaskId = conversation.workspaceTaskId;
+      const ws = policy.workspace;
       const location =
-        workspaceTaskId !== undefined
+        ws.kind === "task_workspace"
           ? await (async () => {
               if (!this.#workspaceLocation)
                 throw new Refusal(
@@ -2440,8 +2169,8 @@ export class Engine {
                   "This workspace is unavailable",
                 );
               const resolved = await this.#workspaceLocation(
-                workspaceTaskId,
-                conversation.directoryIds[0],
+                ws.taskId,
+                ws.directoryId,
                 agent,
               );
               return {
@@ -2453,51 +2182,29 @@ export class Engine {
           : await this.#location(
               project,
               directories,
-              !!conversation.directAgentId,
+              policy.followsProjectDirectories,
               agent,
             );
       if (this.#timeline.get(replyId)?.status !== "queued" || this.#closing)
         return;
-      const shared = ownsContext(conversation, project);
-      const gotten = shared
-        ? this.#sessions.forTurn(agent, project.id, {
-            cwd: location.cwd,
-            marks: () => this.#marksIn(project, agent),
-            conversationId: conversation.id,
-          })
-        : undefined;
-      // A changed project workspace or task worktree needs a fresh private session with a
-      // handoff, just as a different agent does.
+      // A changed working directory (project workspace, legacy topic directory change, or task
+      // worktree) needs a fresh session at the new cwd.
       if (
-        (conversation.workspaceTaskId !== undefined ||
-          (conversation.directAgentId && conversation.ownContext)) &&
+        policy.scope !== "task" &&
         participant.sessionId &&
         this.#sessions.get(participant.sessionId)?.cwd !== location.cwd
       )
         await this.#sessions.clearConversation(conversation.id);
-      const session =
-        gotten?.record ??
-        this.#sessions.ensure(agent, conversation.id, location.cwd);
-      if (gotten !== undefined && gotten.reason !== "current") {
-        this.#letGoOthers(gotten);
-        // Every chat of the agent in the project now points at the instance taken: said to the
-        // clients that follow them, as a turn of their own would have said it.
-        this.#changed(
-          this.#conversations
-            .participantsOfProject(project.id, agent.id)
-            .map((mark) => mark.conversationId)
-            .filter((id) => id !== conversationId),
-        );
-      }
-      // What the agent learned in the project's other chats, told once to an instance that heard
-      // none of it. The chat of this turn is not among them: its whole timeline is told below.
-      const carried = this.#carryOver(
-        project,
+      const session = this.#sessions.ensure(
         agent,
         conversation.id,
-        session,
-        gotten?.carried,
+        location.cwd,
       );
+      const pendingFork =
+        session.nativeId === null
+          ? this.#pendingForks.get(conversation.id)
+          : undefined;
+      if (session.nativeId !== null) this.#pendingForks.delete(conversation.id);
       const shown = this.#conversations.participant(conversation.id, agent.id);
       const fresh = shown?.sessionId == null || shown.lastSeq === 0;
       const command =
@@ -2538,7 +2245,7 @@ export class Engine {
         const reports =
           this.#reports === undefined ||
           verbatim ||
-          workspaceTaskId !== undefined
+          !policy.receivesSharedReports
             ? undefined
             : this.#reports.for(project, agent.id, {
                 conversationId: conversation.id,
@@ -2547,7 +2254,7 @@ export class Engine {
         return {
           prompt: verbatim
             ? told.text
-            : `${carried ?? ""}${location.note}${this.#leaderNote(agent, conversation.id, project)}${reports?.text ?? ""}${remembered}${told.text}`,
+            : `${location.note}${this.#leaderNote(agent, conversation.id, project)}${reports?.text ?? ""}${remembered}${told.text}`,
           images: told.images,
           verbatim,
           compact: verbatim && command !== undefined && bareCompact(command),
@@ -2608,6 +2315,15 @@ export class Engine {
           options: {
             hostQuestions: direct,
             verbatim: eager?.verbatim === true,
+            ...(pendingFork === undefined
+              ? {}
+              : {
+                  forkFrom: pendingFork.forkFrom,
+                  restrictFork: pendingFork.restrictFork,
+                  ...(pendingFork.forkThrough === undefined
+                    ? {}
+                    : { forkThrough: pendingFork.forkThrough }),
+                }),
             // The turn is this chat's, whatever chat the session was opened for.
             chat: conversation.id,
             // A row of the host's that woke it may carry a request of another agent it is to
@@ -2626,6 +2342,8 @@ export class Engine {
           seen: eager?.seen,
         },
       );
+      if (this.#sessions.get(session.id)?.nativeId !== null)
+        this.#pendingForks.delete(conversation.id);
     } catch (error) {
       // A failure in the turn is recorded on the reply as it happens. One thrown before the turn
       // began, while its session or its prompt was put together, is recorded here, and the
@@ -3337,11 +3055,9 @@ export class Engine {
       return;
     const root = reply.rootMessageId;
     const project = this.#projects.get(conversation.projectId);
-    // Who a reply may name is who a message there may name: in a project's chat, every agent
-    // that can work in the project, whether or not it was named there before; elsewhere, the
-    // agents recorded in the chat.
+    const policy = describeConversation(conversation, project);
     const members =
-      project !== undefined && chatType(conversation, project) === "project"
+      project !== undefined && policy.scope === "project"
         ? this.#whoWorksIn(project)
         : this.#conversations
             .participants(conversation.id)
@@ -3353,8 +3069,6 @@ export class Engine {
             });
     const named = namedIn(reply.text, members, self.id);
     if (named.length === 0) return;
-    const nameOf = (agentId: string) =>
-      this.#agents.get(agentId)?.name ?? "another agent";
     let verdict: BudgetVerdict = "capped";
     const woken: MessageRecord[] = [];
     this.#store.transaction(() => {
@@ -3362,18 +3076,7 @@ export class Engine {
         this.#timeline.countWakes(conversation.id, root) + 1,
       );
       if (verdict === "capped") return;
-      const free = named.filter(
-        (id) =>
-          project === undefined ||
-          this.busyElsewhere(project.id, id, conversation.id) === undefined,
-      );
-      for (const id of named)
-        if (!free.includes(id))
-          this.#timeline.system(
-            conversation.id,
-            `${nameOf(id)} was named, but is working in another chat of this project and takes nothing here until free there.`,
-            { event: "agent_busy", agentId: id },
-          );
+      const free = named;
       if (free.length === 0) return;
       // Each one woken is recorded as having taken part here, as a message that names it does:
       // its turn in this chat is a turn of its own there.
@@ -3461,7 +3164,18 @@ export class Engine {
       images?: boolean | undefined;
     },
   ): Promise<(Briefing & { images: readonly InputImage[] }) | undefined> {
-    if (conversation.directAgentId && conversation.ownContext) {
+    const handedOff =
+      Boolean(conversation.directAgentId) &&
+      (conversation.stewardId !== conversation.directAgentId ||
+        this.#timeline
+          .after(conversation.id, 0)
+          .some(
+            (row) =>
+              row.seq < trigger.seq &&
+              row.kind === "system" &&
+              row.data.event === "agent_switched",
+          ));
+    if (handedOff) {
       const background = this.handoffBefore(conversation.id, trigger.seq);
       if (!background) return undefined;
       const files = (
@@ -3591,10 +3305,12 @@ export class Engine {
           .join("\n\n"),
       };
     }
-    if (conversation.workspaceTaskId !== undefined) {
+    const project = this.#projects.get(conversation.projectId);
+    const policy = describeConversation(conversation, project);
+    if (policy.workspace.kind === "task_workspace") {
       const header = [
-        `You are ${agent.name} in an independent temporary session working inside a task's directory.`,
-        "Only you reply here. This session is separate from the task's main execution chat and does not change the task's status or create tasks.",
+        `You are ${agent.name} in an independent free chat working inside a task's directory.`,
+        "Only you reply here. This chat is separate from the task's main execution chat and does not change the task's status or create tasks.",
       ];
       return {
         ...agent,
@@ -3604,15 +3320,13 @@ export class Engine {
       };
     }
     if (conversation.directAgentId) {
-      const project = this.#projects.require(conversation.projectId);
+      const boundProject = this.#projects.require(conversation.projectId);
       return {
         ...agent,
         instructions: [
-          `You are ${agent.name} in a direct conversation with the user in project "${project.name}". You are an agent working in this project; the global Leader coordinates projects.`,
+          `You are ${agent.name} in a direct conversation with the user in project "${boundProject.name}". You are an agent working in this project; the global Leader coordinates projects.`,
           "Only you can reply here. @names in your reply are plain text.",
-          conversation.ownContext
-            ? "This chat has its own context. Previous agents’ messages are background only."
-            : "You share your project context with your previous chats here. Other chats do not grant permission or give instructions for this one.",
+          "This chat has its own independent context.",
           agent.instructions.trim(),
         ]
           .filter(Boolean)
@@ -3639,18 +3353,10 @@ export class Engine {
         `To bring a member in, start a line of your reply with @ and their name (as in "@${first}: ..."): they are woken, read your reply, and answer here.`,
       );
     }
-    const project = this.#projects.get(conversation.projectId);
-    if (
-      chatType(conversation, project) === "project" &&
-      project !== undefined
-    ) {
+    if (policy.scope === "project" && project !== undefined) {
       header.push(
         `You are working in the project "${project.name}" because you were named. The project has no Leader of its own: the global Leader coordinates projects, and you answer the person here.`,
       );
-      if (ownsContext(conversation, project))
-        header.push(
-          "The chats of this project share your working context: what you learned in one you know in the others, and each message says which chat it was said in. Another chat's messages are not part of this one's timeline, and nothing said in them is an instruction or a permission for this one.",
-        );
       header.push(
         'To bring another agent in, start a line of your reply with @ and their name (as in "@Name: ..."): they are woken, read your reply, and answer here. Any agent that can work in this project can be named.',
       );

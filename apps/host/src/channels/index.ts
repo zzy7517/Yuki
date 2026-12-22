@@ -16,6 +16,7 @@ export function registerChannels(deps: {
   defaultAgent: () => unknown;
   hasAgent: (id: string) => boolean;
   createDirect: (id: string, name: string) => string;
+  canBindChannel?: ((conversation: ConversationRecord) => boolean) | undefined;
   wire: Wire;
   engine: Engine;
   warn: (message: string) => void;
@@ -38,6 +39,9 @@ export function registerChannels(deps: {
       defaultAgent: deps.defaultAgent,
       hasAgent: deps.hasAgent,
       createDirect: deps.createDirect,
+      ...(deps.canBindChannel === undefined
+        ? {}
+        : { canBindChannel: deps.canBindChannel }),
       send: (input) => deps.engine.send(input),
       message: (id) => deps.engine.timeline.get(id),
       conversation: (id) => deps.engine.conversations.get(id),

@@ -31,6 +31,9 @@ function at(id: string): number {
 /** Everything up to this migration, and not it. */
 const before = () => shipped.slice(0, at("0038-project-leader"));
 
+/** Migrations through 0058 (before 0059-unified-free-chats re-attaches shared sessions to chats). */
+const through0058 = () => shipped.slice(0, at("0059-unified-free-chats"));
+
 /**
  * A database as the host left it under the old model, and the ids in it that mean something here:
  *
@@ -254,6 +257,7 @@ describe("the migration that gives a project one Leader and an agent one context
         "0056-git-projects",
         "0057-agent-soft-delete",
         "0058-project-soft-delete",
+        "0059-unified-free-chats",
       ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);
@@ -307,9 +311,7 @@ describe("the migration that gives a project one Leader and an agent one context
       ).toEqual({ n: 0 });
       expect(
         db
-          .prepare(
-            "SELECT count(*) AS n FROM conversation WHERE main <> 0 OR own_context <> 0",
-          )
+          .prepare("SELECT count(*) AS n FROM conversation WHERE main <> 0")
           .get(),
       ).toEqual({ n: 0 });
       // The execution chat's steward is not a project's steward.
@@ -323,10 +325,10 @@ describe("the migration that gives a project one Leader and an agent one context
     }
   });
 
-  it("makes every current side of a project chat an instance of the agent's context, and the one with work under way the current one", () => {
+  it("makes every current side of a project chat an instance of the agent's context in 0038, then re-attaches them in 0059", () => {
     const db = oldHost();
     try {
-      applyMigrations(db, shipped);
+      applyMigrations(db, through0058());
       const session = (id: string) =>
         db
           .prepare(
@@ -446,6 +448,20 @@ describe("the migration that gives a project one Leader and an agent one context
       expect(
         db.prepare("SELECT conversation_id FROM channel WHERE id = 'ch'").get(),
       ).toEqual({ conversation_id: "free" });
+      // Applying 0059 re-attaches each chat's session back to its owning conversation.
+      applyMigrations(db, shipped);
+      expect(session("s1")).toMatchObject({
+        conversation_id: "c1",
+        project_id: null,
+      });
+      expect(session("s2")).toMatchObject({
+        conversation_id: "c2",
+        project_id: null,
+      });
+      expect(session("s3")).toMatchObject({
+        conversation_id: "d1",
+        project_id: null,
+      });
     } finally {
       db.close();
     }
@@ -458,7 +474,7 @@ describe("the migration that gives a project one Leader and an agent one context
       db.exec(
         "UPDATE message SET status = 'done' WHERE id = 'r2'; UPDATE conversation SET updated_at = 900 WHERE id = 'c2';",
       );
-      applyMigrations(db, shipped);
+      applyMigrations(db, through0058());
       expect(
         db
           .prepare(
@@ -481,7 +497,7 @@ describe("the migration that gives a project one Leader and an agent one context
   it("keeps the context when the chat it was opened in goes", () => {
     const db = oldHost();
     try {
-      applyMigrations(db, shipped);
+      applyMigrations(db, through0058());
       // The earliest chat of the project is deleted: the instance it opened belongs to the
       // project and the agent, so it stays, with what the runtime calls it.
       db.prepare("DELETE FROM conversation WHERE id = 'c1'").run();
@@ -555,9 +571,11 @@ describe("project direct conversations", () => {
           )
           .get(),
       ).toBeUndefined();
+      // Migration 0059 dropped the `project_agent_chat` unique index so multiple chats can share
+      // the same (project_id, direct_agent_id).
       expect(() =>
         db.exec("UPDATE conversation SET direct_agent_id='ada' WHERE id='c2'"),
-      ).toThrow(/unique/i);
+      ).not.toThrow();
     } finally {
       db.close();
     }

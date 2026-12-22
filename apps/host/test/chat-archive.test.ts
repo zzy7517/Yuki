@@ -64,7 +64,10 @@ it("hides selected archives in Yuki, keeps their data and opens a fresh project 
     const next = await world.workerChat(projectId, agent.id);
     expect(next.id).not.toBe(id);
     expect(next.lastSeq).toBe(0);
-    expect((await world.workerChat(projectId, agent.id)).id).toBe(next.id);
+    // Project chats no longer enforce a single conversation per (project, agent): each open creates a fresh independent chat.
+    const another = await world.workerChat(projectId, agent.id);
+    expect(another.id).not.toBe(next.id);
+    expect(another.lastSeq).toBe(0);
     expect(engine.timeline.get(message.id)).toEqual(message);
     const kept = await attachments.read(file.id);
     expect(kept?.attachment).toEqual(file);
@@ -120,7 +123,7 @@ it("skips work in flight for manual and automatic cleanup, then hides idle chats
   }
 });
 
-it("starts old archives at upgrade and excludes task execution and temporary chats from both deletions", () => {
+it("starts old archives at upgrade, includes task-workspace free chats in retention, and excludes task execution chats", () => {
   const db = openDatabase(":memory:");
   try {
     const migrations = loadMigrations(
@@ -150,11 +153,16 @@ it("starts old archives at upgrade and excludes task execution and temporary cha
     const store = new Store(db);
     const chats = new Conversations(store);
     const start = chats.require("old").archivedAt!;
+    const tmpStart = chats.require("tmp").archivedAt!;
     expect(start).toBeGreaterThan(1);
-    expect(chats.deleteArchived({ through: start - 1 })).toEqual([]);
-    expect(chats.deleteArchived({ ids: ["tmp", "run"] })).toEqual([]);
+    expect(tmpStart).toBeGreaterThan(1);
+    expect(
+      chats.deleteArchived({ through: Math.min(start, tmpStart) - 1 }),
+    ).toEqual([]);
+    // Task-workspace free chats participate in unified archive deletion; task execution chats never do.
+    expect(chats.deleteArchived({ ids: ["tmp", "run"] })).toEqual(["tmp"]);
     expect(chats.deleteArchived({ through: start })).toEqual(["old"]);
-    expect(chats.require("tmp").workspaceTaskId).toBe("t");
+    expect(chats.get("tmp")).toBeUndefined();
     expect(chats.require("run").taskId).toBe("t");
     expect(store.value("SELECT archived_at FROM task WHERE id = 't'")).toBe(
       123,

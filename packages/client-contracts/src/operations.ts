@@ -91,6 +91,7 @@ export const OPERATION_ACTIONS = {
   conversations: [
     "create",
     "openProjectChat",
+    "discardDraft",
     "setSettings",
     "setArchiveSettings",
     "deleteArchived",
@@ -371,7 +372,7 @@ export interface OperationResults extends UnknownResults {
       fork: boolean;
       structuredOutput: boolean;
     };
-    fork: { conversationId: string; name: string };
+    fork: { conversationId: string; name: string; draft?: true };
     structuredOutput: { json: string };
     /** Whether the session took the goal: the runtime's own answer, and false when it has none. */
     setGoal: { set: boolean };

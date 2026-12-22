@@ -1,6 +1,6 @@
 # 项目聊天、共享上下文与智能体协作：接口与不变量
 
-**2026-12-20 起独立项目 Leader 取消，产品只保留全局 Leader；2026-12-22 起项目默认运行配置（`projects.setRuntime`、`followsHome`、`project.leader_agent_id`）也一并移除（迁移 `0055-remove-project-default-runtime.sql` 清空历史值）。** 项目本身只记录名称、目录与所在机器，不再绑定默认运行配置；历史话题不再有默认收件人（发送时需显式 `@` 智能体）。主聊天不再创建（旧主聊天作为普通会话保留，见 §9）；`projects.setLeader`、`projects.setRuntime`、`conversations.sendProjectMain` 和 `conversations.send` 的 `{projectId, main: true}` 寻址已从契约删除。下文写到的「项目 Leader」均按迁移 0038 时代的语义读。
+**2026-12-20 起独立项目 Leader 取消，产品只保留全局 Leader；2026-12-22 起项目默认运行配置（`projects.setRuntime`、`followsHome`、`project.leader_agent_id`）也一并移除（迁移 `0055-remove-project-default-runtime.sql` 清空历史值）；同日（#242/#247，迁移 `0059-unified-free-chats.sql`）进一步统一自由聊天模型：废除「同项目同智能体只保留 1 条长期单聊」唯一约束（删除 `project_agent_chat`）、废除跨聊天共享上下文与 `busyElsewhere` 互斥锁、将任务工作区自由聊天纳入统一列表与归档/自动清理/批量删除体系、落地全量「首发才落库」内存草稿层（`apps/host/src/conversations/drafts.ts`）、按新矩阵开放安全分叉（禁任务执行会话/全局 Leader/Subagent，其余所有自由聊天均允许同范围安全分叉且首发才落库），并由 `apps/host/src/conversations/scope.ts` 的 `describeConversation()` 作为唯一策略中心。** 项目本身只记录名称、目录与所在机器，不再绑定默认运行配置；历史话题不再有默认收件人（发送时需显式 `@` 智能体）。主聊天不再创建（旧主聊天作为普通会话保留，见 §9）；`projects.setLeader`、`projects.setRuntime`、`conversations.sendProjectMain` 和 `conversations.send` 的 `{projectId, main: true}` 寻址已从契约删除。下文写到的「项目 Leader」均按迁移 0038 时代的语义读。
 
 [长期记忆](subsystems/memory.md)说明首页和项目聊天如何在独立会话中沿用个人偏好与项目决定。
 
@@ -22,25 +22,27 @@
 
 ## 归档聊天
 
-[设置 → 已归档](../apps/client/src/pages/settings/archive.tsx)列出归档聊天和归档日期。可以恢复、单条删除，或勾选多条、全选后确认删除。删除只在 Yuki 中隐藏聊天，保留消息、附件、参与者、底层会话和项目共享上下文。已删除的聊天无法从归档列表恢复。归档任务、任务执行聊天和任务临时会话不参与。
+[设置 → 已归档](../apps/client/src/pages/settings/archive.tsx)列出归档聊天和归档日期。可以恢复、单条删除，或勾选多条、全选后确认删除。删除只在 Yuki 中隐藏聊天，保留消息、附件、参与者与底层会话。已删除的聊天无法从归档列表恢复。自迁移 `0059-unified-free-chats.sql` 起，所有非任务执行会话（`scope != 'task'`，包括无项目自由聊天、项目直建自由聊天与任务工作区自由聊天）均参与统一归档、7/30/90/从不自动清理与批量删除；仅归档任务与任务执行会话（`scope = 'task'`）不参与。
 
-- [Conversations.update](../apps/host/src/conversations/store.ts) 在归档时记录 `archivedAt`。改名或重复归档不重置时间，恢复后再次归档重新计时。[迁移 0049](../apps/host/src/migrations/0049-chat-archive.sql) 将旧归档的起点设为升级时间。
+- [Conversations.update](../apps/host/src/conversations/store.ts) 在归档时记录 `archivedAt`。改名或重复归档不重置时间，恢复后再次归档重新计时。[迁移 0049](../apps/host/src/migrations/0049-chat-archive.sql) 与[迁移 0059](../apps/host/src/migrations/0059-unified-free-chats.sql) 将旧归档（含任务工作区自由聊天）的起点设为升级时间并覆盖全部 `scope != 'task'`。
 - [registerChatArchive](../apps/host/src/conversations/archive.ts) 在主机启动、每小时和保存设置时检查到期聊天。主机的 `conversations.archiveSettings.deleteAfterDays` 默认 7 天，`conversations.setArchiveSettings` 接受 7、30、90 或 `null`（从不）。缩短期限会立即处理已到期的聊天。已存设置无法解析时保留聊天。
 - `conversations.deleteArchived` 接收确认时选中的 `conversationIds`，返回实际删除的 `deleted` ID 列表。手动和自动删除都只标记仍在归档中的空闲聊天，跳过有回复或协作请求在途的聊天。自动检查失败记入主机日志，下次再检查。
-- [主机](../apps/host/src/product.ts)撤下聊天订阅并刷新列表、计数和项目入口。历史链接无法再打开它，`directOf` 不再复用它，重新选择同一项目和智能体会新建聊天。客户端按两个操作各自的主机能力显示控件，旧主机保留恢复入口。
+- [主机](../apps/host/src/product.ts)撤下聊天订阅并刷新列表、计数和项目入口。历史链接无法再打开它；项目内重新选择同一智能体始终新建独立对话，不会复用或复活已归档聊天。客户端按两个操作各自的主机能力显示控件，旧主机保留恢复入口。
 
 验证见[主机测试](../apps/host/test/chat-archive.test.ts)和[客户端测试](../apps/client/test/chat-archive.test.tsx)。
 
-## 项目单聊（迁移 0039）
+## 项目单聊与统一自由聊天（迁移 0039 / 0059）
 
-主机支持 `conversations.openProjectChat` 时按 [ADR-0005](adr/0005-project-agent-chats.md) 实现。2026-12-20 起主聊天与项目 Leader 一并取消，本节写现行行为；主聊天时代的规则（主聊天入口、`sendProjectMain`、改选回复者更新配置）只适用于旧主聊天这类历史记录。
+主机支持 `conversations.openProjectChat` 时按 [ADR-0005](adr/0005-project-agent-chats.md) 及 2026-12-22 迁移 `0059-unified-free-chats.sql` 实现。2026-12-20 起主聊天与项目 Leader 一并取消；2026-12-22 起（#242/#247）进一步废除「同项目同智能体只保留 1 条长期单聊」与跨聊天共享上下文/`busyElsewhere` 互斥锁，并将任务工作区自由聊天统一收拢进自由聊天体系：
 
-- 客户端通过项目行的「＋」打开[选择器](../apps/client/src/pages/settings/agents/runtime.tsx)，选中智能体或运行方式后调用 `conversations.openProjectChat({projectId, agentId})`，返回 `{conversation}`。`agentId` 必填：缺失拒绝 `agent_required`。空项目、零任务项目同样这样建单聊。同一个项目与智能体只对应一个未删除的聊天 ID（主机按 `directOf(projectId, agentId)` 复用），归档后再打开可恢复。选到项目运行配置的那位智能体时，`directOf` 命中尚未删除的旧主聊天（它的 `direct_agent_id` 就是这位）：复用旧主聊天，不再另建，也不设 `main`。
+- 客户端通过项目行的「＋」打开[选择器](../apps/client/src/pages/settings/agents/runtime.tsx)，选中智能体或运行方式后调用 `conversations.openProjectChat({projectId, agentId, draft?})`（或 `conversations.create`），返回 `{conversation, draft?}`。`agentId` 必填：缺失拒绝 `agent_required`。空项目、零任务项目同样这样建对话。**每次新建始终创建独立对话（`ownContext: true`），不再按 `directOf` 复用或复活已归档聊天**；传入 `draft: true`（以及带 `workspaceTask` 的创建和所有 `sessions.fork`）时仅驻留[内存草稿层](../apps/host/src/conversations/drafts.ts)，首条消息发送时事务内原子落库，取消/关闭调用 `conversations.discardDraft` 即丢弃并清理暂存附件。
 - 发送只按 `conversationId`。`conversations.send` 没有 `{projectId, main: true}` 寻址，也没有 `sendProjectMain`、`expectedLeaderId` 和 `modelOverride`。旧主聊天按它自己的会话 ID 发送（跨机器例外：`main` 记录、收件人是运行配置且项目跟随首页时跳过机器校验，这是旧主聊天作为首页协调入口留下的链接）。
-- 项目单聊换人时，调用 `conversations.switchProjectAgent({conversationId, previousAgentId, agentId})`。主机在会话空闲时先启动目标智能体，启动失败保留原会话；聊天记录、项目目录和运行配置保持不变。旧主聊天按同一规则换人；历史话题（没有 `directAgentId` 的）拒绝 `not_addressable_here`。任务聊天使用独立的交接接口。已有单聊发送时传入 `expectedAgentId` 可防止另一台设备换人后误发；换人前后草稿与失败消息随聊天保留。[发件箱](../apps/client/src/pages/chat/composer-draft.ts) 重试沿用原消息 ID 和目标。验证见 [客户端](../apps/client/test/leader-workspace.test.tsx) 和 [主机](../apps/host/test/project-leader.test.ts)。
+- 项目单聊换人时，调用 `conversations.switchProjectAgent({conversationId, previousAgentId, agentId})`（草稿态与已落库态均支持）。主机在会话空闲时先启动目标智能体，启动失败保留原会话；聊天记录与项目目录保持不变。无项目与任务工作区自由聊天换人经 `conversations.setSteward`（同样校验普通智能体、非归档、机器匹配；任务工作区实时经 `tasks.workspaceLocation` 校验目录与机器在线）。分叉草稿在发出首条消息前锁定智能体（`fork_agent_locked`）。已有单聊发送时传入 `expectedAgentId` 可防止另一台设备换人后误发；换人前后草稿与失败消息随聊天保留。[发件箱](../apps/client/src/pages/chat/composer-draft.ts) 重试沿用原消息 ID 和目标。验证见 [客户端](../apps/client/test/leader-workspace.test.tsx) 和 [主机](../apps/host/test/project-leader.test.ts)。
 - `directAgentId` 和 `leaderId` 表示当前回复者。切换后如与原入口不同，`projectEntryAgentId` 标识原入口。旧客户端对项目聊天 `setSteward` 仍被拒绝（`leader_is_project_wide`）。
-- 换人后的聊天使用独立上下文。每次换人都新开运行时会话，首次发送时附上清空上下文之后最近 80 条记录中的对话、工具摘要（名称、文件路径、失败标记）和切换记录，最多 10 万字符。超出时优先保留较新的内容。历史附件、推理过程和工具原始参数及输出不会自动转发。原智能体和接手者在其他聊天中的上下文不受影响。
-- `effective_conversation_directory` 为单聊读取项目当前的目录顺序，为历史话题和任务读取原有绑定。修改目录请调用项目操作。多个目录时由 `prepareProjectWorkspace` 在项目所在机器创建链接，统一工作空间作为 `cwd`，所有原路径作为 `additionalDirectories`。任务的执行范围仍按自己的工作区确定。
+- 所有对话均使用独立上下文（不再跨聊天共享 `(projectId, agentId)` 上下文，也不再因另一条聊天在忙而触发 `busyElsewhere` / `agent_busy`）。每次换人都新开运行时会话，首次发送时附上清空上下文之后最近 80 条记录中的对话、工具摘要（名称、文件路径、失败标记）和切换记录，最多 10 万字符。超出时优先保留较新的内容。历史附件、推理过程和工具原始参数及输出不会自动转发。原智能体和接手者在其他聊天中的上下文不受影响。
+- `effective_conversation_directory` 为单聊读取项目当前的目录顺序，为任务工作区自由聊天读取 `conversation.workspace_directory_id`（不再写入 `conversation_directory`，避免误阻塞 `projects.removeDirectory`），为历史话题和任务读取原有绑定。修改目录请调用项目操作。多个目录时由 `prepareProjectWorkspace` 在项目所在机器创建链接，统一工作空间作为 `cwd`，所有原路径作为 `additionalDirectories`。任务的执行范围仍按自己的工作区确定。
+- 分叉（`sessions.fork`）严格按 `describeConversation().canFork` 执行：任务执行会话、全局 Leader 聊天与 Subagent 只读会话禁止分叉；无项目自由聊天、项目目录聊天与任务工作区自由聊天允许分叉，产物严格继承源聊天的 `scope` 与工作区绑定（绝不跨类逃逸），并走内存草稿「首发才落库」（内存持 `forkFrom`/`forkThrough` 锚点）。
+- `ConversationSummary` 与 `ConversationInfo` 统一携带可选 `workspaceTask` 摘要（`taskId/directoryId/number/title/archived`），`ConversationInfo` 统一输出 `nameSource`；`taskWorkspace.sessionCreate/sessionDiscard/sessionList/sessionHistory` 保留为薄兼容转发层服务旧客户端。
 
 ## 迁移 0038 与兼容行为
 

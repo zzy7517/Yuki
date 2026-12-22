@@ -20,6 +20,7 @@ import type {
   WorkspaceStatusView,
 } from "@yuki/client-contracts";
 import { executorOf } from "@yuki/client-contracts";
+import { describeConversation } from "../conversations/scope";
 import type { Settings } from "../settings";
 import {
   compareCheckout,
@@ -638,16 +639,35 @@ export class TaskWorkspace {
       }
     } else {
       const chat = this.#deps.chat?.(owner.conversationId);
+      const bound = chat ? projectOf(chat.projectId) : undefined;
+      const policy = chat
+        ? describeConversation(
+            {
+              taskId: chat.taskId,
+              workspaceTaskId: chat.workspaceTaskId,
+              directoryIds: chat.directoryIds,
+              kind:
+                chat.kind === "group" || chat.kind === "captain"
+                  ? chat.kind
+                  : undefined,
+            },
+            bound === undefined
+              ? undefined
+              : {
+                  kind: bound.kind === "agent_home" ? "agent_home" : "project",
+                },
+          )
+        : undefined;
       if (
         !chat ||
-        chat.taskId ||
-        chat.workspaceTaskId ||
+        policy === undefined ||
+        policy.workspace.kind === "task_execution" ||
+        policy.workspace.kind === "task_workspace" ||
         chat.kind !== "group" ||
         chat.members.length === 0
       )
         throw unavailable();
       const id = directoryId ?? chat.directoryIds[0];
-      const bound = projectOf(chat.projectId);
       const found = id === undefined ? undefined : directoryOf(bound, id);
       if (
         bound === undefined ||

@@ -459,6 +459,15 @@ export interface ChatAbilities {
   address: boolean;
 }
 
+/** Summary of the task whose working directory a task-workspace free chat runs in. */
+export interface ConversationWorkspaceTask {
+  taskId: string;
+  directoryId: string;
+  number: number;
+  title: string;
+  archived: boolean;
+}
+
 /** One row of the conversation list. */
 export interface ConversationSummary {
   id: string;
@@ -488,6 +497,8 @@ export interface ConversationSummary {
   modelOverride?: string;
   /** How the chat is placed. Absent from an older host. */
   type?: ConversationType;
+  /** Present when this free chat runs inside a task's working directory. */
+  workspaceTask?: ConversationWorkspaceTask;
   /** This chat is its project's historical main chat, kept from the Leader version: no new one is made. */
   isMain?: boolean;
   /** The current recipient of a direct project chat.
@@ -496,7 +507,7 @@ export interface ConversationSummary {
   /** Original project contact when a different agent has taken over this chat. */
   projectEntryAgentId?: string;
   /**
-   * This chat keeps a context of its own: after a fork or a switch, what its agent learns
+   * This chat keeps a context of its own: what its agent learns
    * here is not shared with the project's other chats.
    */
   ownContext?: boolean;
@@ -535,6 +546,8 @@ export interface ConversationInfo {
   stewardId: string | null;
   /** As `ConversationSummary` says of each. */
   type?: ConversationType;
+  /** Present when this free chat runs inside a task's working directory. */
+  workspaceTask?: ConversationWorkspaceTask;
   isMain?: boolean;
   /** The current recipient of a direct project chat.
    * Absent on a historical topic, a free chat or a task. */
@@ -1795,14 +1808,18 @@ type ConversationAction = (typeof CONVERSATION_ACTIONS)[number];
 
 export interface ConversationArgs {
   setLeaderInstructions: { instructions: string };
-  /** Open or restore this agent's one chat in the project. It uses all project directories, primary first. */
+  /** Open a new independent project chat for the named agent. It uses all project directories, primary first. */
   openProjectChat: {
     projectId: string;
     agentId: string;
+    name?: string;
+    /** Keep in memory until the first message is sent; discard with `discardDraft`. */
+    draft?: boolean;
   };
   /**
-   * Create a free chat, or open the project's direct chat for the named agent. Project clients
-   * should use `openProjectChat`. Naming no agent is refused for a project chat.
+   * Create a free chat (unbound, project-scoped, or bound to a task's validated working directory).
+   * When `draft` is true (or `workspaceTask` is supplied), the chat stays in memory until the first
+   * accepted `send` commits it atomically.
    */
   create: {
     /**
@@ -1815,12 +1832,23 @@ export interface ConversationArgs {
     projectIds?: string[];
     /** Legacy directory selection. Direct chats use all current directories of the project. */
     directoryIds?: string[];
+    /** Bind this free chat to a task's host-validated working directory (never accepts a client path). */
+    workspaceTask?: {
+      taskId: string;
+      directoryId?: string;
+      /** Reestablish a lost draft after a host restart, under its original host-issued id. */
+      resumeId?: string;
+    };
     name?: string;
-    /** At most one agent for a project chat (`one_agent`). Required for free chats. */
+    /** At most one agent for a project chat (`one_agent`). Required for unbound free chats. */
     agentIds?: string[];
     /** Older clients may supply the intended recipient here. Must agree with `agentIds`. */
     stewardId?: string | null;
+    /** Keep in memory until the first message is sent; discard with `discardDraft`. */
+    draft?: boolean;
   };
+  /** Release an unsaved in-memory conversation draft (free, project, task-workspace, or fork). Never deletes persisted conversations. */
+  discardDraft: { conversationId: string };
   /**
    * Take back a message that is still waiting for a lane. False when it is no longer held: a lane
    * picked it up, and the words are in the conversation now.
@@ -2121,8 +2149,9 @@ export interface HistoryResult {
 
 export interface ConversationResults {
   setLeaderInstructions: { instructions: string };
-  openProjectChat: { conversation: ConversationSummary };
-  create: { conversation: ConversationSummary };
+  openProjectChat: { conversation: ConversationSummary; draft?: true };
+  create: { conversation: ConversationSummary; draft?: true };
+  discardDraft: { discarded: boolean };
   setSettings: { settings: ChatNamingSettings };
   setArchiveSettings: { settings: ChatArchiveSettings };
   deleteArchived: { deleted: string[] };

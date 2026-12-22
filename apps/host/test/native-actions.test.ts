@@ -66,11 +66,32 @@ describe("native actions on a chat member", () => {
       });
       await world.settled(conversation.id, next.replies[0]!.id, "done");
       const fork = (messageId: string) =>
-        world.call("sessions", "fork", { session, name: "Branch", messageId });
-      await fork(firstId);
-      expect(opened[0]?.fork).toEqual({ through: "t-1" });
+        world.call<{ conversationId: string; draft?: true }>(
+          "sessions",
+          "fork",
+          {
+            session,
+            name: "Branch",
+            messageId,
+          },
+        );
+      const forked = await fork(firstId);
+      expect(forked.draft).toBe(true);
+      // Persist-on-first-send: the forked conversation is not written to SQLite or opened on the
+      // runtime until the user sends the first message.
+      expect(
+        world.host.product.engine.conversations.get(forked.conversationId),
+      ).toBeUndefined();
+      expect(opened).toHaveLength(0);
       await expect(fork("missing")).rejects.toThrow();
+      world.client.wire.subscribe("conversations." + forked.conversationId);
+      const sent = await world.send({
+        conversationId: forked.conversationId,
+        text: "Continue from first",
+      });
+      await world.settled(forked.conversationId, sent.replies[0]!.id, "done");
       expect(opened).toHaveLength(1);
+      expect(opened[0]?.fork).toEqual({ through: "t-1" });
     } finally {
       await world.stop();
     }
@@ -91,25 +112,29 @@ describe("native actions on a chat member", () => {
     });
     try {
       const source = world.host.product.sessions.require(session);
-      const child = await world.call<{ conversationId: string }>(
+      const child = await world.call<{ conversationId: string; draft?: true }>(
         "sessions",
         "fork",
         { session, name: "Another idea" },
       );
-      expect(opened.find((o) => o.fork)).toMatchObject({
-        cwd: source.cwd,
-        resume: source.nativeId,
-        fork: {},
-      });
+      expect(child.draft).toBe(true);
+      expect(
+        world.host.product.engine.conversations.get(child.conversationId),
+      ).toBeUndefined();
       world.client.wire.subscribe("conversations." + child.conversationId);
-      const branch = await world.session(child.conversationId, agent.id);
-      const record = world.host.product.sessions.require(branch);
-      expect(record.nativeId).not.toBe(source.nativeId);
       const sent = await world.send({
         conversationId: child.conversationId,
         text: "Continue",
       });
       await world.settled(child.conversationId, sent.replies[0]!.id, "done");
+      expect(opened.find((o) => o.fork)).toMatchObject({
+        cwd: source.cwd,
+        resume: source.nativeId,
+        fork: {},
+      });
+      const branch = await world.session(child.conversationId, agent.id);
+      const record = world.host.product.sessions.require(branch);
+      expect(record.nativeId).not.toBe(source.nativeId);
       expect(
         world.host.product.sessions.require(branch).lastSeq,
       ).toBeGreaterThan(0);

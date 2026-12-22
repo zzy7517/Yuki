@@ -23,7 +23,11 @@ import type { AgentSnapshot } from "../agents";
 import type { DirectoryRecord, ProjectRecord } from "../projects";
 import { type Row, type Store, newId } from "../store";
 import { Refusal } from "../wire";
-import { clearsContext } from "./scope";
+import {
+  clearsContext,
+  describeConversation,
+  type ConversationScope,
+} from "./scope";
 
 /** How many agent-to-agent mentions one user message may start, across every branch of replies. */
 export const WAKE_BUDGET = 5;
@@ -32,9 +36,13 @@ export const WAKE_BUDGET = 5;
 export const RESTART_TEXT = "The host restarted before this reply finished.";
 
 export interface ConversationRecord {
+  /** Authoritative classification from `conversation.scope`. */
+  scope: ConversationScope;
   taskId?: string;
-  /** Task whose working directory this independent temporary session runs in. */
+  /** Task whose working directory this independent free chat runs in. */
   workspaceTaskId?: string;
+  /** Directory ID within `workspaceTaskId` (never written to `conversation_directory`). */
+  workspaceDirectoryId?: string;
   id: string;
   /** The project it belongs to. */
   projectId: string;
@@ -84,11 +92,10 @@ interface ParticipantRecord {
 export type MessageRecord = MessageView;
 
 const CONVERSATION_COLUMNS =
-  "id, task_id, workspace_task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, model_override, main, own_context, archived, archived_at, read_seq, last_seq, created_at, updated_at";
+  "id, scope, task_id, workspace_task_id, workspace_directory_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, model_override, main, own_context, archived, archived_at, read_seq, last_seq, created_at, updated_at";
 
-/** Both lists and archive actions exclude task-owned conversations and hidden records. */
-const LISTED_CHAT =
-  "task_id IS NULL AND workspace_task_id IS NULL AND deleted_at IS NULL";
+/** Both lists and archive actions include every non-task chat (project + all free chats) and exclude hidden records. */
+const LISTED_CHAT = "scope != 'task' AND deleted_at IS NULL";
 
 const MESSAGE_COLUMNS =
   "id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at";
@@ -107,11 +114,23 @@ function conversationOf(
   row: Row,
   directoryIds: readonly string[],
 ): ConversationRecord {
+  const scope =
+    row.scope === "task" || row.scope === "project" || row.scope === "free"
+      ? row.scope
+      : typeof row.task_id === "string"
+        ? "task"
+        : typeof row.workspace_task_id === "string"
+          ? "free"
+          : "project";
   return {
     id: row.id as string,
+    scope,
     ...(typeof row.task_id === "string" ? { taskId: row.task_id } : {}),
     ...(typeof row.workspace_task_id === "string"
       ? { workspaceTaskId: row.workspace_task_id }
+      : {}),
+    ...(typeof row.workspace_directory_id === "string"
+      ? { workspaceDirectoryId: row.workspace_directory_id }
       : {}),
     projectId: row.project_id as string,
     // A conversation works in at least one directory; one written before the links were kept has
@@ -266,13 +285,15 @@ export class Conversations {
     return id === undefined ? undefined : this.get(id);
   }
 
-  /** Independent temporary sessions opened in one task's working directory, oldest first. */
+  /** Independent free chats opened in one task's working directory, oldest first. */
   workspaceSessions(
     taskId: string,
     directoryId?: string,
   ): ConversationRecord[] {
     const rows = this.#store.all<Row>(
-      `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE workspace_task_id = ? ORDER BY created_at, rowid`,
+      `SELECT ${CONVERSATION_COLUMNS} FROM conversation
+        WHERE workspace_task_id = ? AND deleted_at IS NULL
+        ORDER BY created_at, rowid`,
       taskId,
     );
     const out: ConversationRecord[] = [];
@@ -283,16 +304,22 @@ export class Conversations {
         id,
       );
       const dirs = links.map((link) => link.directory_id as string);
-      if (directoryId !== undefined && dirs[0] !== directoryId) continue;
+      const boundDir =
+        typeof row.workspace_directory_id === "string"
+          ? row.workspace_directory_id
+          : dirs[0];
+      if (directoryId !== undefined && boundDir !== directoryId) continue;
       out.push(conversationOf(row, dirs));
     }
     return out;
   }
 
-  /** Every temporary task session in the database, so the host publishes their targets on startup. */
+  /** Every task-workspace free chat in the database (non-deleted). */
   allWorkspaceSessions(): ConversationRecord[] {
     const rows = this.#store.all<Row>(
-      `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE workspace_task_id IS NOT NULL ORDER BY created_at, rowid`,
+      `SELECT ${CONVERSATION_COLUMNS} FROM conversation
+        WHERE workspace_task_id IS NOT NULL AND deleted_at IS NULL
+        ORDER BY created_at, rowid`,
     );
     return rows.map((row) => {
       const id = row.id as string;
@@ -307,7 +334,7 @@ export class Conversations {
     });
   }
 
-  /** Execution conversations and task temporary sessions are opened only through their task. */
+  /** Execution conversations (`scope = 'task'`) are opened only through their task. */
   list(archived?: boolean): ConversationRecord[] {
     // The links of every conversation in one read: `list` is asked often, and a read for each
     // conversation would be a query for each row of the list.
@@ -424,6 +451,39 @@ export class Conversations {
     return record;
   }
 
+  /**
+   * Build an unsaved conversation record in memory without writing to SQLite.
+   * Committed atomically on the first accepted `send` via `insertDraft()`.
+   */
+  draft(
+    input: NewConversation,
+    deps: {
+      taskId?: string;
+      workspaceTaskId?: string;
+      workspaceDirectoryId?: string;
+      project: ProjectRecord;
+      directories: readonly DirectoryRecord[];
+      agentOf: (agentId: string) => AgentSnapshot | undefined;
+    },
+  ): ConversationRecord {
+    return this.#draft(input, deps);
+  }
+
+  /** Persist an in-memory conversation draft (free, project, task-workspace, or fork) atomically. */
+  insertDraft(chat: ConversationRecord, agents?: readonly string[]): void {
+    const members =
+      agents !== undefined
+        ? [...new Set(agents)]
+        : chat.stewardId
+          ? [chat.stewardId]
+          : chat.directAgentId
+            ? [chat.directAgentId]
+            : [];
+    if (chat.workspaceTaskId && members.length === 0)
+      throw new Refusal("no_workspace", "This workspace is unavailable");
+    this.#insert(chat, members);
+  }
+
   /** A workspace draft has no rows until the user message and reply are reserved. */
   workspaceDraft(input: {
     taskId: string;
@@ -440,6 +500,7 @@ export class Conversations {
       },
       {
         workspaceTaskId: input.taskId,
+        workspaceDirectoryId: input.directory.id,
         project: input.project,
         directories: [input.directory],
         agentOf: () => input.agent,
@@ -448,9 +509,7 @@ export class Conversations {
   }
 
   insertWorkspaceDraft(chat: ConversationRecord): void {
-    if (!chat.workspaceTaskId || !chat.stewardId)
-      throw new Refusal("no_workspace", "This workspace is unavailable");
-    this.#insert(chat, [chat.stewardId]);
+    this.insertDraft(chat);
   }
 
   /** The conversation as it will be written, with everything refused that cannot be. */
@@ -459,6 +518,7 @@ export class Conversations {
     deps: {
       taskId?: string;
       workspaceTaskId?: string;
+      workspaceDirectoryId?: string;
       project: ProjectRecord;
       directories: readonly DirectoryRecord[];
       agentOf: (agentId: string) => AgentSnapshot | undefined;
@@ -503,20 +563,32 @@ export class Conversations {
     const unnamed =
       input.directAgentId !== undefined && input.directAgentId !== null
         ? deps.agentOf(input.directAgentId)?.name
-        : undefined;
+        : deps.workspaceTaskId !== undefined && stewardId !== null
+          ? deps.agentOf(stewardId)?.name
+          : undefined;
     const name =
       given === undefined || given === ""
         ? (unnamed ?? project.name) !== ""
           ? (unnamed ?? project.name)
           : known.map((id) => deps.agentOf(id)?.name ?? "").join(", ")
         : given;
+    const scope = describeConversation(
+      { taskId: deps.taskId, workspaceTaskId: deps.workspaceTaskId },
+      project,
+    ).scope;
+    const workspaceDirectoryId =
+      deps.workspaceTaskId !== undefined
+        ? (deps.workspaceDirectoryId ?? directories[0]?.id)
+        : undefined;
     const now = this.#now();
     const record: ConversationRecord = {
       id: newId(),
+      scope,
       ...(deps.taskId ? { taskId: deps.taskId } : {}),
       ...(deps.workspaceTaskId
         ? { workspaceTaskId: deps.workspaceTaskId }
         : {}),
+      ...(workspaceDirectoryId !== undefined ? { workspaceDirectoryId } : {}),
       projectId: project.id,
       directoryIds: directories.map((one) => one.id),
       kind: "group",
@@ -530,8 +602,11 @@ export class Conversations {
       stewardId,
       main: input.main === true,
       ...(input.directAgentId ? { directAgentId: input.directAgentId } : {}),
+      // Every new project direct chat and task-workspace free chat owns its own context.
       ownContext:
-        input.ownContext === true || deps.workspaceTaskId !== undefined,
+        input.ownContext === true ||
+        deps.workspaceTaskId !== undefined ||
+        (scope === "project" && input.directAgentId !== undefined),
       archived: false,
       readSeq: 0,
       lastSeq: 0,
@@ -546,10 +621,12 @@ export class Conversations {
     const now = record.createdAt;
     this.#store.transaction(() => {
       this.#store.run(
-        "INSERT INTO conversation (id, task_id, workspace_task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, main, own_context, archived, read_seq, last_seq, created_at, updated_at) VALUES (?, ?, ?, ?, 'group', ?, ?, 0, '', '', ?, ?, ?, ?, 0, 0, 0, ?, ?)",
+        "INSERT INTO conversation (id, scope, task_id, workspace_task_id, workspace_directory_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, main, own_context, archived, read_seq, last_seq, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'group', ?, ?, 0, '', '', ?, ?, ?, ?, 0, 0, 0, ?, ?)",
         record.id,
+        record.scope,
         record.taskId ?? null,
         record.workspaceTaskId ?? null,
+        record.workspaceDirectoryId ?? null,
         record.projectId,
         record.name,
         record.nameSource,
@@ -566,7 +643,9 @@ export class Conversations {
         record.id,
         record.projectId,
       );
-      if (record.directAgentId) return;
+      // Direct project chats follow `project_directory` via `effective_conversation_directory`;
+      // task-workspace free chats bind via `workspace_directory_id` so they never block `projects.removeDirectory`.
+      if (record.directAgentId || record.workspaceTaskId) return;
       record.directoryIds.forEach((directoryId, position) =>
         this.#store.run(
           "INSERT INTO conversation_directory (conversation_id, directory_id, position) VALUES (?, ?, ?)",
@@ -650,7 +729,7 @@ export class Conversations {
   ): boolean {
     const { changes } = this.#store.run(
       `UPDATE conversation SET name = ?, name_source = 'session', updated_at = ?
-       WHERE id = ? AND kind = 'group' AND task_id IS NULL AND name_source != 'user'
+       WHERE id = ? AND kind = 'group' AND scope != 'task' AND name_source != 'user'
          AND (name_source != 'session' OR name != ?)
          AND EXISTS (SELECT 1 FROM participant p JOIN session s ON p.session_id = s.id
                      WHERE p.conversation_id = conversation.id AND s.id = ? AND s.retired = 0)`,
@@ -741,7 +820,7 @@ export class Conversations {
         `SELECT p.conversation_id, p.agent_id, p.session_id, p.last_seq, p.invited_at
            FROM participant p
            JOIN conversation c ON c.id = p.conversation_id
-          WHERE c.project_id = ? AND p.agent_id = ? AND ${LISTED_CHAT} AND c.own_context = 0
+          WHERE c.project_id = ? AND p.agent_id = ? AND c.scope = 'project' AND c.deleted_at IS NULL AND c.own_context = 0
           ORDER BY p.invited_at, p.rowid`,
         projectId,
         agentId,
@@ -1499,8 +1578,7 @@ export class Timeline {
     const row = this.#store.get<Row>(
       `SELECT m.id, m.conversation_id FROM message m
          JOIN conversation c ON c.id = m.conversation_id
-         JOIN project p ON p.id = c.project_id
-        WHERE p.id = ? AND m.agent_id = ? AND c.task_id IS NULL AND c.workspace_task_id IS NULL AND p.kind = 'project'
+        WHERE c.project_id = ? AND m.agent_id = ? AND c.scope = 'project' AND c.own_context = 0 AND c.deleted_at IS NULL
           AND m.conversation_id <> ? AND m.status IN ${IN_FLIGHT_SQL}
         ORDER BY m.created_at, m.rowid LIMIT 1`,
       projectId,

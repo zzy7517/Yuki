@@ -429,13 +429,14 @@ describe("task temporary sessions", () => {
         `conversations.${s1.conversationId}`,
         "info",
       )!;
-      expect(s1DraftInfo.abilities?.reset).toBe("none");
+      expect(s1DraftInfo.abilities?.reset).toBe("chat");
       expect(s1DraftInfo.abilities?.switchAgent).toBe(true);
-      await expect(
-        world.call("conversations", "resetContext", {
-          conversationId: s1.conversationId,
-        }),
-      ).rejects.toMatchObject({ problem: { code: "task_chat" } });
+      expect(s1DraftInfo.workspaceTask).toMatchObject({
+        taskId: task1.id,
+        number: task1.number,
+        title: task1.title,
+        archived: false,
+      });
       const turnsBefore = turns.length;
 
       await world.call("conversations", "send", {
@@ -505,19 +506,38 @@ describe("task temporary sessions", () => {
       )!.messages.filter((m): m is MessageView => m.author === "agent");
       expect(s1Replies[0]!.text).toContain("ONLY_IN_TASK_1");
       expect(s1Replies[1]!.text).toContain("turn-2-followup");
-      // Persisted temp sessions keep reset disabled and switchAgent enabled.
+      // Persisted task-workspace free chats support unified resetContext and switchAgent, and appear in conversations.list with workspaceTask metadata.
       const s1SavedInfo = section<ConversationInfo>(
         world.client,
         `conversations.${s1.conversationId}`,
         "info",
       )!;
-      expect(s1SavedInfo.abilities?.reset).toBe("none");
+      expect(s1SavedInfo.abilities?.reset).toBe("chat");
       expect(s1SavedInfo.abilities?.switchAgent).toBe(true);
-      await expect(
-        world.call("conversations", "resetContext", {
+      expect(s1SavedInfo.workspaceTask).toMatchObject({
+        taskId: task1.id,
+        number: task1.number,
+        title: task1.title,
+        archived: false,
+      });
+      const listed = section<ConversationSummary[]>(
+        world.client,
+        "conversations",
+        "list",
+      )!;
+      expect(
+        listed.find((c) => c.id === s1.conversationId)?.workspaceTask,
+      ).toMatchObject({
+        taskId: task1.id,
+        number: task1.number,
+        title: task1.title,
+        archived: false,
+      });
+      expect(
+        await world.call("conversations", "resetContext", {
           conversationId: s1.conversationId,
         }),
-      ).rejects.toMatchObject({ problem: { code: "task_chat" } });
+      ).toEqual({ cleared: 1, conversations: [s1.conversationId] });
 
       // 3. Switch agent/runtime on Temp Session 2 in draft state AND after sending a message.
       await world.call("conversations", "setSteward", {

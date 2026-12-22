@@ -127,6 +127,7 @@ const detailOf = (view: BoardTaskView, description: string) =>
 
 const conversation: ConversationRecord = {
   id: "chat",
+  scope: "project",
   projectId: "notes",
   directoryIds: ["notes"],
   kind: "group",

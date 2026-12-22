@@ -141,18 +141,9 @@ export class AgentCollaboration {
     try {
       const target = this.deps.agents.require(request.toAgentId);
       const project = this.deps.projects.require(request.toProjectId);
-      const direct = this.deps.engine.conversations.sharedDirectOf(
-        project.id,
-        target.id,
-      );
-      // Keep the request in the recipient's own chat. Never create a chat to log a request.
-      if (direct !== undefined)
-        this.deps.engine.note(
-          direct.id,
-          `${this.#asker(request)} asked ${target.name} (${request.kind}): ${clip(request.text)}`,
-          { event: "agent_request", requestId: id },
-        );
-      this.requests.placed(id, direct?.id ?? null);
+      // Independent project chats do not share a single project-wide direct chat; collaboration
+      // requests run in the project's request context without mutating any user chat timeline.
+      this.requests.placed(id, null);
       outcome = await this.deps.engine.speakFor(
         target.id,
         { project },
@@ -205,15 +196,6 @@ export class AgentCollaboration {
       text,
       data: { event: "agent_request_result", requestId: request.id },
     });
-  }
-
-  #asker(request: AgentRequest): string {
-    const name = this.deps.agents.get(request.fromAgentId)?.name ?? "An agent";
-    const project =
-      request.fromProjectId === null
-        ? undefined
-        : this.deps.projects.get(request.fromProjectId);
-    return `${name}${project === undefined ? "" : ` of "${project.name}"`}`;
   }
 
   /** What the one asked is told: who asks, from where, what, and how to answer. */

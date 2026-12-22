@@ -55,6 +55,12 @@ export interface AttachmentOwner {
   id: string;
 }
 
+/** Staged upload held by an unsaved conversation draft until first send or discard. */
+export interface DraftUpload {
+  register: () => void;
+  cleanup: () => Promise<void>;
+}
+
 /** The directory of one place's files: a conversation's id, or `task-<task id>`. */
 function ownerDir(owner: AttachmentOwner): string {
   return owner.kind === "task" ? `task-${owner.id}` : owner.id;
@@ -241,7 +247,7 @@ export class Attachments {
   async put(
     owner: AttachmentOwner,
     chunk: AttachmentChunk,
-    draft?: Map<string, () => void>,
+    draft?: Map<string, DraftUpload>,
   ): Promise<AttachmentView | null> {
     if (!ID.test(chunk.uploadId))
       throw new Refusal(
@@ -357,7 +363,10 @@ export class Attachments {
       draft &&
       !this.#store.value("SELECT 1 FROM conversation WHERE id = ?", owner.id)
     )
-      draft.set(id, register);
+      draft.set(id, {
+        register,
+        cleanup: () => this.#discard(owner, id, name),
+      });
     else this.#store.transaction(register);
     return view;
   }
