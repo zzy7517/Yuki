@@ -117,7 +117,7 @@ const FIND_DEPTH = 4;
  * with more than one is read by the first — a project keeping a stale `package-lock.json` beside
  * its `pnpm-lock.yaml` is a pnpm project.
  */
-const INSTALLS = [
+export const INSTALLS = [
   { lockfile: "pnpm-lock.yaml", command: "pnpm install" },
   { lockfile: "yarn.lock", command: "yarn install" },
   { lockfile: "bun.lock", command: "bun install" },
@@ -131,7 +131,7 @@ const INSTALLS = [
  * here beside the lockfiles, since a lockfile that was not updated still describes what a manifest
  * asks for, and the two together are what the tree is a function of.
  */
-const BUILT_FROM = [
+export const BUILT_FROM = [
   "pnpm-lock.yaml",
   "pnpm-workspace.yaml",
   "yarn.lock",
@@ -368,26 +368,91 @@ export async function findInstallPoints(
 }
 
 /**
+ * Compute a lockfile key from a custom reader of `BUILT_FROM` files (e.g. disk or git blobs),
+ * keeping the hash format identical to `lockfileKey`.
+ */
+export async function lockfileKeyFrom(
+  feed: (
+    name: (typeof BUILT_FROM)[number],
+    hash: ReturnType<typeof createHash>,
+  ) => Promise<boolean>,
+): Promise<string> {
+  const hash = createHash("sha256");
+  for (const name of BUILT_FROM) {
+    // Said as absent rather than skipped: a project that gains a lockfile must not keep the name
+    // of a tree it installed without one.
+    if (!(await feed(name, hash))) {
+      hash.update(`${name}\u0000-\u0000`);
+    }
+  }
+  return hash.digest("hex").slice(0, 16);
+}
+
+/**
  * What an install of this directory is a function of, as one name: the lockfiles and manifests
  * beside it, and their bytes. Two branches that install the same way share it; one that raised a
  * dependency does not.
  */
 export async function lockfileKey(directoryPath: string): Promise<string> {
-  const hash = createHash("sha256");
-  for (const name of BUILT_FROM) {
-    // Said as absent rather than skipped: a project that gains a lockfile must not keep the name
-    // of a tree it installed without one.
-    let contents: Buffer | undefined;
+  return lockfileKeyFrom(async (name, hash) => {
+    let contents: Buffer;
     try {
       contents = await readFile(join(directoryPath, name));
     } catch {
-      hash.update(`${name}\u0000-\u0000`);
-      continue;
+      return false;
     }
     hash.update(`${name}\u0000${contents.byteLength}\u0000`);
     hash.update(contents);
+    return true;
+  });
+}
+
+export interface CachedDepEntry {
+  readonly directory: string;
+  readonly lockfile: string;
+  readonly key: string;
+}
+
+/** Completed v2 dependency cache entries currently stored for `projectId`. */
+export async function listCachedDeps(
+  cacheRoot: string,
+  projectId: string,
+): Promise<readonly CachedDepEntry[]> {
+  const projectDir = join(cacheRoot, projectId);
+  let entries;
+  try {
+    entries = await readdir(projectDir, { withFileTypes: true });
+  } catch {
+    return [];
   }
-  return hash.digest("hex").slice(0, 16);
+  const found: CachedDepEntry[] = [];
+  for (const item of entries) {
+    if (!item.isDirectory()) continue;
+    const splitAt = item.name.lastIndexOf(SPLIT);
+    if (splitAt < 0) continue;
+    const marker = await readMarker(join(projectDir, item.name));
+    if (
+      marker?.version !== COPY_VERSION ||
+      typeof marker.directory !== "string" ||
+      typeof marker.lockfile !== "string"
+    )
+      continue;
+    const key = item.name.slice(splitAt + 1);
+    if (item.name !== `${directorySegment(marker.directory)}${SPLIT}${key}`)
+      continue;
+    found.push({
+      directory: marker.directory,
+      lockfile: marker.lockfile,
+      key,
+    });
+  }
+  found.sort(
+    (left, right) =>
+      left.directory.localeCompare(right.directory) ||
+      left.lockfile.localeCompare(right.lockfile) ||
+      left.key.localeCompare(right.key),
+  );
+  return found;
 }
 
 /**

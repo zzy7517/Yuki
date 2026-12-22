@@ -271,6 +271,12 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
           why: "timeout",
           said: `git ${args.join(" ")} in ${cwd} did not answer in ${WORKTREE_MS} ms`,
         };
+      if (run.tooMuch)
+        return {
+          ok: false,
+          why: "refused",
+          said: `git ${args.join(" ")} in ${cwd} exceeded output limit`,
+        };
       if (run.code !== 0)
         return {
           ok: false,

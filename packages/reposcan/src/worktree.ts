@@ -402,6 +402,7 @@ async function fetchRemoteBranch(
       "-c",
       "credential.interactive=never",
       "fetch",
+      "--quiet",
       "--no-tags",
       "--no-prune",
       "--no-write-fetch-head",

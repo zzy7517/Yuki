@@ -221,11 +221,15 @@ export class LayerCli {
     }
   }
 
-  async seed(project: string, create: () => Promise<string>): Promise<void> {
+  /** Ensure the LayerFS project exists; returns true when freshly initialized. */
+  async seed(project: string, create: () => Promise<string>): Promise<boolean> {
     await this.call("home", "init");
     if (!(await this.exists("store", "tasks")))
       await this.call("store", "create", "tasks");
-    if (!(await this.exists("project", project)))
+    if (!(await this.exists("project", project))) {
       await this.call("project", "init", project, await create());
+      return true;
+    }
+    return false;
   }
 }

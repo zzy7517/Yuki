@@ -162,23 +162,130 @@ it.skipIf(process.platform === "win32")(
 );
 
 it.skipIf(process.platform === "win32")(
-  "reuses a seed per commit, respecting an older SHA and a missing task base",
+  "reuses one baseline project across commits and remote ref updates, respecting an older SHA and a missing task base",
   async () => {
     const sha = git(project(), "rev-parse", "HEAD");
+    writeFileSync(join(project(), "f"), "next");
     git(project(), "commit", "-qam", "next");
+    const nextSha = git(project(), "rev-parse", "HEAD");
+    git(project(), "update-ref", "refs/remotes/origin/old", sha);
     const first = await make(1, sha);
     const second = await make(2, sha);
     expect(git(first.path, "rev-parse", "HEAD")).toBe(sha);
     expect(git(second.path, "rev-parse", "HEAD")).toBe(sha);
     expect(readdirSync(join(home(), "tasks"))).toHaveLength(1);
+    // Advance remote refs and delete a stale one: reusing the same project must sync refs and HEAD.
+    git(project(), "update-ref", "refs/remotes/origin/main", nextSha);
+    git(project(), "update-ref", "refs/remotes/origin/added", nextSha);
+    git(project(), "update-ref", "-d", "refs/remotes/origin/old");
     const third = await make(3, "yuki/task-99");
     expect(third.baseGone).toBe(true);
-    expect(git(third.path, "rev-parse", "HEAD")).toBe(
-      git(project(), "rev-parse", "HEAD"),
+    expect(git(third.path, "rev-parse", "HEAD")).toBe(nextSha);
+    expect(readFileSync(join(third.path, "f"), "utf8")).toBe("next");
+    expect(git(third.path, "rev-parse", "refs/remotes/origin/main")).toBe(
+      nextSha,
     );
-    expect(readdirSync(join(home(), "tasks"))).toHaveLength(2);
+    expect(git(third.path, "rev-parse", "refs/remotes/origin/added")).toBe(
+      nextSha,
+    );
+    expect(() =>
+      git(third.path, "rev-parse", "--verify", "refs/remotes/origin/old"),
+    ).toThrow();
+    expect(readdirSync(join(home(), "tasks"))).toHaveLength(1);
     await expect(make(4, "no-base")).rejects.toThrow();
     expect(existsSync(join(root(), "task-4"))).toBe(false);
+  },
+  20000,
+);
+
+it.skipIf(process.platform === "win32")(
+  "reuses pre-seeded deps across code commits and isolates a new snapshot when the lockfile changes",
+  async () => {
+    writeFileSync(join(project(), "package.json"), '{"name":"test"}');
+    writeFileSync(join(project(), "pnpm-lock.yaml"), "lockfileVersion: '9.0'");
+    git(project(), "add", "package.json", "pnpm-lock.yaml");
+    git(project(), "commit", "-qm", "deps-v1");
+    mkdirSync(join(project(), "node_modules"));
+    writeFileSync(join(project(), "node_modules", "library"), "v1");
+    await prepareDeps({
+      projectPath: project(),
+      worktreePath: project(),
+      cacheRoot: depsRoot(root()),
+      projectId: "alpha",
+      warn: () => {},
+    });
+    const first = await make(1);
+    expect(
+      readFileSync(join(first.path, "node_modules", "library"), "utf8"),
+    ).toBe("v1");
+    expect(readdirSync(join(home(), "tasks"))).toHaveLength(1);
+    // Code-only commit keeps the lockfile unchanged: must reuse the same seeded project.
+    writeFileSync(join(project(), "f"), "code-v2");
+    git(project(), "add", "f");
+    git(project(), "commit", "-qm", "code-v2");
+    const second = await make(2);
+    expect(readFileSync(join(second.path, "f"), "utf8")).toBe("code-v2");
+    expect(
+      readFileSync(join(second.path, "node_modules", "library"), "utf8"),
+    ).toBe("v1");
+    expect(readdirSync(join(home(), "tasks"))).toHaveLength(1);
+    // Lockfile change must not reuse the stale v1 node_modules snapshot.
+    writeFileSync(join(project(), "pnpm-lock.yaml"), "lockfileVersion: '9.1'");
+    git(project(), "add", "pnpm-lock.yaml");
+    git(project(), "commit", "-qm", "deps-v2");
+    const third = await make(3);
+    expect(existsSync(join(third.path, "node_modules"))).toBe(false);
+    expect(readdirSync(join(home(), "tasks"))).toHaveLength(2);
+  },
+  20000,
+);
+
+it.skipIf(process.platform === "win32")(
+  "uses quiet git fetch when seeding and syncing so many remote refs emit no ref noise",
+  async () => {
+    const fetchCalls: string[][] = [];
+    const spyingRunner: GitRunner = {
+      build: "host",
+      async ask(args, cwd, what) {
+        if (args[0] === "fetch") fetchCalls.push([...args]);
+        return runner.ask(args, cwd, what);
+      },
+    };
+    const head = git(project(), "rev-parse", "HEAD");
+    // Seed 50 remote refs via update-ref --stdin and verify every fetch passes --quiet.
+    const updates = Array.from(
+      { length: 50 },
+      (_, i) => `create refs/remotes/origin/branch-${i} ${head}`,
+    ).join("\n");
+    execFileSync("git", ["-C", project(), "update-ref", "--stdin"], {
+      input: `${updates}\n`,
+      env: gitEnv(process.env),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const first = await prepareWorktree(spyingRunner, {
+      projectPath: project(),
+      root: root(),
+      projectId: "alpha",
+      number: 1,
+    });
+    expect(git(first.path, "rev-parse", "refs/remotes/origin/branch-49")).toBe(
+      head,
+    );
+    writeFileSync(join(project(), "f"), "after-many-refs");
+    git(project(), "commit", "-qam", "after-many-refs");
+    const second = await prepareWorktree(spyingRunner, {
+      projectPath: project(),
+      root: root(),
+      projectId: "alpha",
+      number: 2,
+    });
+    expect(git(second.path, "rev-parse", "HEAD")).toBe(
+      git(project(), "rev-parse", "HEAD"),
+    );
+    expect(fetchCalls.length).toBeGreaterThanOrEqual(2);
+    for (const args of fetchCalls) {
+      expect(args).toContain("--quiet");
+    }
   },
   20000,
 );

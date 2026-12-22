@@ -2123,12 +2123,23 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       await onRequest(client, request);
     } catch (error) {
       const shaped = shapeOf(error);
-      if (shaped.code !== ErrorCode.busy && request.method !== "ping")
+      if (shaped.code !== ErrorCode.busy && request.method !== "ping") {
+        const data = shaped.data;
+        const said =
+          typeof data === "object" &&
+          data !== null &&
+          "said" in data &&
+          typeof data.said === "string" &&
+          data.said !== ""
+            ? data.said.slice(0, 500)
+            : undefined;
         log("protocol", `${request.method} refused`, {
           op: (request.params as Record<string, unknown> | undefined)?.op,
           code: shaped.code,
           message: shaped.message,
+          ...(said === undefined ? {} : { said }),
         });
+      }
       reject(client, request.id, shaped);
     }
   };
