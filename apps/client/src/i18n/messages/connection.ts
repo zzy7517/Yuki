@@ -52,8 +52,8 @@ export const connectionMessages = {
     "Flatpak 沙箱内无法启动本机主机。请在宿主机启动 Yuki 主机并在下方连接（如 http://127.0.0.1:8788）。",
   ],
   getANewLinkFromThe: [
-    "Get a new link from the host: Settings → Machines → Connect a phone",
-    "从主机获取新链接：设置 → 机器 → 连接手机",
+    "Get a new link from the host: Settings → Remote access",
+    "从主机获取新链接：设置 → 手机远程连接",
   ],
   hostAddressOrLink: ["Host address or Yuki link", "主机地址或 Yuki 链接"],
   hostToken: ["Host token", "主机令牌"],

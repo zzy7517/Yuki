@@ -17,6 +17,7 @@ const messages = {
   logs: ["Logs", "日志"],
   sshHosts: ["SSH hosts", "SSH 主机"],
   channels: ["Messaging", "外部聊天"],
+  remoteAccess: ["Remote access", "手机远程连接"],
   chats: ["Chats", "聊天"],
   memoryTitle: ["Memory", "记忆"],
   mcpServers: ["MCP servers", "MCP 服务器"],

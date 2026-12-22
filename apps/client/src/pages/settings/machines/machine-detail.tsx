@@ -26,7 +26,6 @@ import { TaskGlyph } from "../../tasks/status";
 import { EntityRow, leadingBoxWidth, SectionHeader } from "../section";
 import { Icon, ListRow } from "../../../ui";
 import { LayerPanel } from "../layerfs-panel";
-import { RelayPanel } from "./relay-panel";
 import { RustAccelerationPanel } from "../rust-acceleration-panel";
 import { RemoveMachine } from "./machine-dialogs";
 
@@ -291,7 +290,6 @@ export function MachineDetail(props: {
             online={props.item.status === "online"}
             phone={props.phone}
           />
-          <RelayPanel phone={props.phone} />
         </If>
       </SmoothScroll>
       <If when={removing()}>

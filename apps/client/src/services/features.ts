@@ -17,6 +17,8 @@ export interface Features {
   logs: () => boolean;
   /** Chat-platform accounts whose direct messages land in a group (`channels.add`). */
   channels: () => boolean;
+  /** Mobile remote access over a Relay and device pairing (`relay.configure` / `relay.createPairingCode`). */
+  relay: () => boolean;
   tasks: () => boolean;
   /** The worktrees' cleanup, as the host lists and judges them (`workspaces`). */
   workspaces: () => boolean;
@@ -60,6 +62,8 @@ export function useFeatures(): Features {
     sshHosts: () => host.can("sshHosts.add"),
     logs: () => host.can("sshHosts.details"),
     channels: () => !host.everConnected() || host.can("channels.add"),
+    relay: () =>
+      host.can("relay.createPairingCode") || host.can("relay.configure"),
     tasks: served("tasks"),
     workspaces: served("workspaces"),
     // A board of tasks does not bring the inbox with it: each follows its own calls, and a host

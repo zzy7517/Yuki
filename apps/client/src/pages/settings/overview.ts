@@ -3,6 +3,7 @@ import type {
   ChannelView,
   MachineView,
   McpServerView,
+  RelayStatusView,
   SkillView,
   UpgradeCheckView,
   UpgradeStatusView,
@@ -27,6 +28,7 @@ export const sections = [
   ["Machines", "monitor", "machines"],
   ["Logs", "scroll", "logs"],
   ["Messaging", "chat", "channels"],
+  ["Remote access", "globe", "remoteAccess"],
   ["Chats", "chat", "chats"],
   ["Memory", "book", "memoryTitle"],
   ["MCP servers", "plug", "mcpServers"],
@@ -59,6 +61,7 @@ export const settingSectionsOf = (
     | "tasks"
     | "workspaces"
     | "channels"
+    | "relay"
     | "upgrade"
   >,
   customAgents: boolean,
@@ -82,6 +85,8 @@ export const settingSectionsOf = (
         return features.workspaces();
       case "Messaging":
         return features.channels();
+      case "Remote access":
+        return features.relay();
       case "Update":
         return features.upgrade();
       default:
@@ -116,6 +121,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   follow(() => (features.skills() ? "skills" : undefined));
   // Eager in hello, but pushes (a scan, a new worktree, a run) only reach subscribers.
   follow(() => (features.workspaces() ? "workspaces" : undefined));
+  follow(() => (features.relay() ? "relay" : undefined));
   const runtimes = createRuntimeListing();
   const chosen = signal<string>();
   const choices = computed(() =>
@@ -181,6 +187,24 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
               .length,
           ),
         };
+      case "Remote access": {
+        const relay = host.section<RelayStatusView>("relay", "status");
+        switch (relay?.status) {
+          case "connected":
+            return { text: uiText("relayStatusConnected") };
+          case "connecting":
+            return { text: uiText("relayStatusConnecting"), tone: "warning" };
+          case "reconnecting":
+            return {
+              text: uiText("relayStatusReconnecting"),
+              tone: "warning",
+            };
+          case "error":
+            return { text: uiText("relayStatusError"), tone: "red" };
+          default:
+            return { text: uiText("relayStatusDisabled") };
+        }
+      }
       case "MCP servers": {
         if (scope.includes(name) && selected()?.kind !== "primary")
           return { text: "" };

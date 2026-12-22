@@ -31,6 +31,7 @@ const groups = {
   Logs: "settingsConnections",
   Runtimes: "settingsConnections",
   Messaging: "settingsConnections",
+  "Remote access": "settingsConnections",
   Chats: "settingsWork",
   Memory: "settingsWork",
   Tasks: "settingsWork",

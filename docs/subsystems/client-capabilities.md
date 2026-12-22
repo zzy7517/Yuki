@@ -30,6 +30,8 @@
 
 [定时任务页](../../apps/client/src/pages/schedules/schedules.tsx)和侧栏/手机「更多」里的入口由 `schedules` 目标与 `schedules.*` 操作名单控制，详见[定时任务](schedules.md)。主机未声明 `schedules.*` 时隐藏入口且不渲染该页；收件箱里 `kind: "schedule"` 的条目点击后直接打开其独立会话，验证见[定时任务客户端测试](../../apps/client/test/schedules.test.tsx)。
 
+[设置 → 手机远程连接](../../apps/client/src/pages/settings/remote-access.tsx)归属「连接」分组，由 `features.relay`（主机声明 `relay.createPairingCode` 或 `relay.configure`）门控；主机未声明时隐藏导航项，直接进入该页时显示不可用空状态。页内中转配置、生成配对二维码与撤销设备分别按 `relay.configure`、`relay.createPairingCode`、`relay.revokeDevice` 门控。[本机详情弹窗](../../apps/client/src/pages/settings/machines/machine-detail.tsx)不再内嵌中转面板。验证见[手机远程连接设置测试](../../apps/client/test/remote-access-settings.test.tsx)。
+
 ## 主要运行路径
 
 1. 套接字连上，第一帧是 hello。`Wire.hello` 记下 `ops` 和当时的 state。
