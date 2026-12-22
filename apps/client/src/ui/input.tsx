@@ -81,6 +81,7 @@ export function createFieldValidation(check: () => string | undefined) {
     error,
     valid: () => !check(),
     reveal: () => touched.set(true),
+    reset: () => touched.set(false),
   };
 }
 

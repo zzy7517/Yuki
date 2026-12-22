@@ -116,11 +116,14 @@ export function SshHostForm(props: {
     portOk() ? undefined : uiText("sshPortRange"),
   );
   const valid = () => hostField.valid() && portField.valid();
-  /** X, Esc or the backdrop: from the alias picker that is Back, elsewhere it closes. */
+  /** Return from the alias picker to the form, clearing any blur error from leaving the form. */
+  const backToForm = () => {
+    hostField.reset();
+    page.set("form");
+  };
   const close = () => {
     if (busy()) return;
-    if (page() === "config") page.set("form");
-    else props.onClose();
+    props.onClose();
   };
 
   /** The aliases of ~/.ssh/config, read when the picker is opened (never before, as opening the form is no reason to run `ssh -G` over them). */
@@ -161,9 +164,12 @@ export function SshHostForm(props: {
       identityFile.set("");
       configKeys.set(resolved.identityFiles);
       if (name().trim() === "") name.set(resolved.alias);
+      hostField.reset();
+      portField.reset();
       page.set("form");
       showToast({ title: uiText("sshConfigFilled", { alias }) });
     } catch (problem) {
+      hostField.reset();
       page.set("form");
       failure.set(sshFailure(problem));
     } finally {
@@ -482,7 +488,7 @@ export function SshHostForm(props: {
           tone="ghost"
           size={size()}
           disabled={busy()}
-          onPress={() => page.set("form")}
+          onPress={backToForm}
         />
       </View>
     </>
@@ -549,7 +555,9 @@ export function SshHostForm(props: {
                   onChange={target.set}
                   onSubmit={() => void save()}
                   invalid={!!hostField.error()}
-                  onBlur={hostField.reveal}
+                  onBlur={() => {
+                    if (page() === "form") hostField.reveal();
+                  }}
                   style={field}
                 />,
                 hostField.error,
@@ -587,7 +595,9 @@ export function SshHostForm(props: {
                   value={port()}
                   onChange={port.set}
                   invalid={!!portField.error()}
-                  onBlur={portField.reveal}
+                  onBlur={() => {
+                    if (page() === "form") portField.reveal();
+                  }}
                   onSubmit={() => void save()}
                   style={field}
                 />,
@@ -709,8 +719,17 @@ export function SshHostForm(props: {
       phonePage={phone()}
       overPhoneNavigation={phone()}
       modalFocus
+      dismissible={!busy()}
       width={phone() ? undefined : dialogWidth.lg}
       height={phone() ? "100%" : dialogHeight}
+      // X, Esc or the backdrop: from the alias picker that is Back, elsewhere it closes.
+      beforeClose={() => {
+        if (page() === "config") {
+          backToForm();
+          return false;
+        }
+        return true;
+      }}
       onClose={close}
     >
       <If when={page() === "config"} else={form()}>

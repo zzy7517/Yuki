@@ -118,6 +118,8 @@ export function Modal(props: {
   panelStyle?: ViewStyle;
   overPhoneNavigation?: boolean;
   children?: JSX.Element;
+  /** Runs before the exit motion; returning `false` handles the dismissal in place without leaving. */
+  beforeClose?: () => boolean;
   onClose: () => void;
 }) {
   const color = colors();
@@ -135,12 +137,15 @@ export function Modal(props: {
   });
   const close = () => {
     if (props.dismissible === false || leaving()) return;
+    if (props.beforeClose?.() === false) return;
     leaving.set(true);
     void Promise.all([
       shade.play(fade(0, motion.dialogOut[pace])),
       lift.play(fadeOut(from, motion.dialogOut[pace])),
     ]).then(() => {
-      if (!gone) props.onClose();
+      if (gone) return;
+      props.onClose();
+      if (!gone) leaving.set(false);
     });
   };
   createDismissable({
@@ -182,6 +187,7 @@ export function Modal(props: {
     <WindowChrome.Provider value={() => noWindowChrome}>
       <Regular>
         <View
+          testID="modal-backdrop"
           style={{
             ...fill,
             backgroundColor: backdropColor(),
