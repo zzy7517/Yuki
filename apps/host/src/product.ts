@@ -4400,15 +4400,31 @@ export function registerProduct(deps: ProductDeps): Product {
         .filter((row) => row.author === "agent" && row.status !== "stopping")
         .flatMap((row) => {
           const conversation = engine.conversations.get(row.conversationId);
+          const machineId = agents.get(row.agentId ?? "")?.machineId ?? null;
           if (
             conversation === undefined ||
             conversation.taskId !== undefined ||
-            !onThisMachine(agents.get(row.agentId ?? "")?.machineId ?? null) ||
-            sessions.isDaemonHosted(
-              agents.get(row.agentId ?? "")?.machineId ?? null,
-            )
+            !onThisMachine(machineId)
           )
             return [];
+          if (sessions.isDaemonHosted(machineId)) {
+            // Daemon-hosted chats survive host restart once their session has opened (`nativeId`
+            // persisted) or while queued in the durable queue; only block during the brief window
+            // between `working` and `session.start` returning.
+            if (row.status === "queued") return [];
+            const participant =
+              row.agentId === null
+                ? undefined
+                : engine.conversations.participant(
+                    row.conversationId,
+                    row.agentId,
+                  );
+            const session =
+              participant?.sessionId == null
+                ? undefined
+                : sessions.get(participant.sessionId);
+            if (session?.nativeId != null) return [];
+          }
           return [{ kind: "reply" as const, name: conversation.name }];
         });
       for (const record of sessions.localBackground()) {

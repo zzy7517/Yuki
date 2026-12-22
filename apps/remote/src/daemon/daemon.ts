@@ -127,6 +127,8 @@ export interface DaemonOptions {
   readonly mcpHoldMs?: number;
   /** Runtime offering build flavor: `"remote"` omits Pi SDK; `"host"` includes all local runtimes (including Pi). */
   readonly build?: "host" | "remote";
+  /** Optional build/generation fingerprint reported as `hello.sha256` (used by local dual-generation SessionBroker). */
+  readonly fingerprint?: string;
   /** Optional pre-built runtime registry (used by local daemon tests with scripted runtimes). */
   readonly registry?: import("@yuki/runtimes").Registry;
   /** Custom stdio MCP shim launcher (used by local SessionBroker when running outside the bundled yuki-remote.cjs). */
@@ -357,7 +359,11 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     message: string,
     extra?: Record<string, unknown>,
   ): Promise<void> => sink(logLine(scope, message, extra));
-  const self = identity();
+  const baseSelf = identity();
+  const self =
+    options.fingerprint !== undefined
+      ? { ...baseSelf, sha256: options.fingerprint }
+      : baseSelf;
   const own = ownProcess();
   log("daemon", "starting", {
     ...self,

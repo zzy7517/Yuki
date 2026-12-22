@@ -1573,12 +1573,27 @@ export class Tasks {
 
   /**
    * The runs starting or going on this machine, which a stop of the host ends (`upgrade/`
-   * asks). Those on SSH hosts go on there through a stop, and are not here.
+   * asks). Runs hosted in an out-of-process daemon (SSH host or local SessionBroker) with an
+   * opened `nativeId` survive host restart and do not block upgrades.
    */
   localRuns(): { taskId: string; machineId: string | null }[] {
     return this.#runs
       .open()
-      .filter((run) => !this.#runner.survivesRestart(run.machineId))
+      .filter((run) => {
+        if (!this.#runner.survivesRestart(run.machineId)) return true;
+        // On primary with local SessionBroker, only block during the brief pre-open `starting`
+        // window (e.g. worktree creation) before `nativeId` is persisted in the broker.
+        const onPrimary =
+          run.machineId === null || run.machineId === this.#deps.primary.id;
+        if (onPrimary && run.status === "starting") {
+          const session =
+            run.sessionId === null
+              ? undefined
+              : this.#deps.sessions.get(run.sessionId);
+          return session?.nativeId == null;
+        }
+        return false;
+      })
       .map((run) => ({ taskId: run.taskId, machineId: run.machineId }));
   }
 

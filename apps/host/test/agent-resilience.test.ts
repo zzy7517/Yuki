@@ -11,6 +11,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -544,5 +545,234 @@ process.exit(1);
     const recovered = runOf({ host: host2 } as never, "t-ssh");
     expect(recovered?.status).toBe("failed");
     expect(recovered?.error).toContain("restarted");
+  });
+
+  it("hands off old sessions to draining gen-1 broker, routes new sessions to gen-2, auto-retires gen-1, and never blocks product.interruptible()", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "yuki-dual-gen-"));
+    const dataDir = join(dir, "data");
+    const repoDir = join(dir, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["-C", repoDir, "init", "--quiet", "-b", "main"]);
+    longTurns(repoDir, 25);
+
+    const baseOpts = {
+      withRuntimes: scriptedRuntime,
+      idleMs: 60_000,
+      unattendedMs: 60_000,
+      mcpHoldMs: 15_000,
+    };
+
+    const host1 = await startHost({
+      dataDir,
+      port: 0,
+      taskRuns: true,
+      timer: false,
+      localDaemon: { ...baseOpts, fingerprint: "gen-v1" },
+    });
+    cleanups.push(async () => {
+      await host1.localDaemon?.stopBroker(true).catch(() => undefined);
+      await host1.stop().catch(() => undefined);
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const gen1Program = await host1.localDaemon!.ensureConnected();
+    expect(gen1Program.hello.sha256).toBe("gen-v1");
+    const gen1Pid = gen1Program.hello.pid;
+    const gen1Root = host1.localDaemon!.root;
+    expect(alive(gen1Pid)).toBe(true);
+
+    const c1 = await openClient(host1);
+    const { project } = await c1.call<ProjectResults["add"]>(
+      "projects",
+      "add",
+      { path: repoDir, name: "DualGenProj" },
+    );
+    const { agent: worker1 } = await c1.call<AgentResults["create"]>(
+      "agents",
+      "create",
+      { name: "GenWorker1", runtime: "scripted" },
+    );
+    const { agent: worker2 } = await c1.call<AgentResults["create"]>(
+      "agents",
+      "create",
+      { name: "GenWorker2", runtime: "scripted" },
+    );
+    const { agent: chatter } = await c1.call<AgentResults["create"]>(
+      "agents",
+      "create",
+      { name: "GenChatter", runtime: "scripted" },
+    );
+
+    // Start Task 1 and ordinary Chat 1 on gen-v1.
+    const made1 = await c1.call<TaskResults["create"]>("tasks", "create", {
+      projectId: project.id,
+      tasks: [
+        {
+          title: "Gen1Task",
+          description: "Keep going on gen-v1 during upgrade.",
+          assignee: worker1.id,
+        },
+      ],
+    });
+    const task1 = made1.tasks[0]!;
+    await until(
+      () =>
+        host1.store.value<string>(
+          "SELECT session_id FROM task_run WHERE task_id = ?",
+          task1.id,
+        ) != null,
+      "task1 session opened",
+      20_000,
+    );
+    const task1SessionId = host1.store.value<string>(
+      "SELECT session_id FROM task_run WHERE task_id = ?",
+      task1.id,
+    )!;
+    await c1.follow(`sessions.${task1SessionId}`);
+    await until(
+      () => pieces(c1 as never, task1SessionId).length >= 2,
+      "task1 initial pieces on gen-v1",
+      20_000,
+    );
+
+    const { conversation: chat1 } = await c1.call<
+      ConversationResults["create"]
+    >("conversations", "create", {
+      projectId: project.id,
+      name: "Gen1Chat",
+      agentIds: [chatter.id],
+    });
+    await c1.follow(`conversations.${chat1.id}`);
+    await c1.call("conversations", "send", {
+      conversationId: chat1.id,
+      text: "Stream across broker generation upgrade",
+    });
+    await until(
+      () =>
+        c1
+          .timeline(chat1.id)
+          .some((row) => row.author === "agent" && row.status === "working"),
+      "chat1 reply working",
+      20_000,
+    );
+    const chat1ReplyId = String(
+      c1
+        .timeline(chat1.id)
+        .find((row) => row.author === "agent" && row.status === "working")!.id,
+    );
+    await until(
+      () =>
+        host1.store.value<string>(
+          "SELECT s.native_id FROM participant p JOIN session s ON s.id = p.session_id WHERE p.conversation_id = ? AND p.agent_id = ?",
+          chat1.id,
+          chatter.id,
+        ) != null,
+      "chat1 native_id persisted",
+      15_000,
+    );
+    const chat1SessionId = host1.store.value<string>(
+      "SELECT p.session_id FROM participant p WHERE p.conversation_id = ? AND p.agent_id = ?",
+      chat1.id,
+      chatter.id,
+    )!;
+    await c1.follow(`sessions.${chat1SessionId}`);
+    await until(
+      () => pieces(c1 as never, chat1SessionId).length >= 1,
+      "chat1 initial piece on gen-v1",
+      20_000,
+    );
+
+    // Phase 3: active broker-hosted local task & chat MUST NOT block upgrades (`interruptible()` is empty)!
+    expect(host1.product.interruptible()).toEqual([]);
+
+    // Simulate host upgrade: stop host1 (gen-v1 broker stays alive) and start host2 with fingerprint `gen-v2`.
+    c1.client.close();
+    await host1.stop();
+    expect(alive(gen1Pid)).toBe(true);
+
+    const host2 = await startHost({
+      dataDir,
+      port: 0,
+      taskRuns: true,
+      timer: false,
+      localDaemon: { ...baseOpts, fingerprint: "gen-v2" },
+    });
+    cleanups.push(async () => {
+      await host2.localDaemon?.stopBroker(true).catch(() => undefined);
+      await host2.stop().catch(() => undefined);
+    });
+
+    // host2 joined gen-v1 as a draining legacy broker and has NOT eagerly spawned gen-v2 yet.
+    expect(host2.localDaemon?.connected).toBe(true);
+    expect(host2.localDaemon?.currentConnected).toBe(false);
+    expect(host2.localDaemon?.legacyGenerations()).toEqual([
+      expect.objectContaining({ fingerprint: "gen-v1", pid: gen1Pid }),
+    ]);
+
+    const c2 = await openClient(host2);
+    await c2.follow(`sessions.${task1SessionId}`);
+    await c2.follow(`conversations.${chat1.id}`);
+
+    // Start brand-new Task 2 on host2: must lazily spawn gen-v2 with a brand-new PID!
+    const made2 = await c2.call<TaskResults["create"]>("tasks", "create", {
+      projectId: project.id,
+      tasks: [
+        {
+          title: "Gen2Task",
+          description: "Run on the newly upgraded gen-v2 broker.",
+          assignee: worker2.id,
+        },
+      ],
+    });
+    const task2 = made2.tasks[0]!;
+    await until(
+      () => host2.localDaemon?.currentConnected === true,
+      "gen-v2 broker spawned lazily for task2",
+      20_000,
+    );
+    const gen2Pid = host2.localDaemon!.program!.hello.pid;
+    expect(host2.localDaemon!.program!.hello.sha256).toBe("gen-v2");
+    expect(gen2Pid).not.toBe(gen1Pid);
+    expect(alive(gen2Pid)).toBe(true);
+
+    // Both old gen-v1 work (task1 + chat1) AND new gen-v2 work (task2) complete seamlessly!
+    expect(
+      await runIs({ host: host2 } as never, task1.id, "completed"),
+    ).toMatchObject({
+      error: null,
+      reported: 1,
+      session_id: task1SessionId,
+    });
+    await until(
+      () =>
+        c2
+          .timeline(chat1.id)
+          .some((row) => row.id === chat1ReplyId && row.status === "done"),
+      "chat1 finishes on gen-v1",
+      25_000,
+    );
+    expect(
+      String(c2.timeline(chat1.id).find((r) => r.id === chat1ReplyId)?.text),
+    ).toContain("piece 25/25");
+
+    expect(
+      await runIs({ host: host2 } as never, task2.id, "completed"),
+    ).toMatchObject({
+      error: null,
+      reported: 1,
+    });
+
+    // Once gen-v1 sessions finish and release, gen-v1 drains, exits cleanly, and removes its dir,
+    // while gen-v2 stays alive!
+    await until(
+      () =>
+        !alive(gen1Pid) &&
+        (host2.localDaemon?.legacyGenerations().length ?? 1) === 0,
+      "draining gen-v1 broker auto-exits after finishing its sessions",
+      15_000,
+    );
+    expect(existsSync(gen1Root)).toBe(false);
+    expect(alive(gen2Pid)).toBe(true);
+    expect(host2.localDaemon?.currentConnected).toBe(true);
   });
 });

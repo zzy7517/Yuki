@@ -4,6 +4,7 @@
  * Claude, Codex, Antigravity, Cursor, etc.) outlive host crashes and restarts.
  */
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -36,10 +37,41 @@ export function localBrokerPaths(root: string): Paths {
   };
 }
 
-const shimPath = join(
-  dirname(fileURLToPath(import.meta.url)),
-  "local-mcp-shim.mjs",
-);
+const hereDir = dirname(fileURLToPath(import.meta.url));
+const shimPath = join(hereDir, "local-mcp-shim.mjs");
+
+/**
+ * Deterministic short build fingerprint for the current local SessionBroker code and runtime
+ * offering. Remains identical across normal restarts of the same build and changes automatically
+ * whenever broker, daemon, or runtime offering code/versions change during an upgrade.
+ */
+export function defaultBrokerFingerprint(): string {
+  const override = process.env.YUKI_BROKER_FINGERPRINT?.trim();
+  if (override) return override.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 32);
+  const hash = createHash("sha256");
+  const repoRoot = resolve(hereDir, "..", "..", "..", "..");
+  const inputs = [
+    join(hereDir, "broker-main.ts"),
+    shimPath,
+    join(repoRoot, "apps", "host", "package.json"),
+    join(repoRoot, "apps", "remote", "package.json"),
+    join(repoRoot, "apps", "remote", "src", "daemon", "daemon.ts"),
+    join(repoRoot, "packages", "runtimes", "package.json"),
+    join(repoRoot, "packages", "runtimes", "src", "offer.ts"),
+  ];
+  for (const file of inputs) {
+    try {
+      hash.update(file);
+      hash.update("\0");
+      hash.update(readFileSync(file));
+      hash.update("\0");
+    } catch {
+      // Packaged or partial tree: hash whatever exists.
+    }
+  }
+  hash.update(`pi:${process.env.YUKI_PI_IN_PROCESS ?? "subprocess"}`);
+  return hash.digest("hex").slice(0, 12);
+}
 
 async function main(): Promise<void> {
   const root = option("--root");
@@ -54,10 +86,12 @@ async function main(): Promise<void> {
   const journalBytes = numberOption("--journal-bytes");
   const mcpHoldMs = numberOption("--mcp-hold-ms");
   const withRuntimes = option("--with-runtimes");
+  const fingerprint = option("--fingerprint");
   const end = await runDaemon({
     paths: at,
     build: "host",
     loginShell: has("--login-shell"),
+    ...(fingerprint === undefined ? {} : { fingerprint }),
     ...(idleMs === undefined ? {} : { idleMs }),
     ...(unattendedMs === undefined ? {} : { unattendedMs }),
     ...(retainBytes === undefined ? {} : { retainBytes }),

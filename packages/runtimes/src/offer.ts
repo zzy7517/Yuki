@@ -15,6 +15,7 @@
  * so once rather than leaving a caller to find `undefined`.
  */
 import {
+  createPiRuntime,
   createRuntimeRegistry,
   defaultRuntimes,
   type Runtime,
@@ -114,9 +115,15 @@ export function offered(options: OfferOptions = {}): Offering {
   const lacks = BUILDS[build];
   const warn = options.warn ?? (() => undefined);
   const extra = options.extra ?? [];
+  const piSubprocess = process.env.YUKI_PI_IN_PROCESS !== "1";
   const own = defaultRuntimes
     .list()
-    .filter((runtime) => lackReason(lacks, runtime.id) === undefined);
+    .filter((runtime) => lackReason(lacks, runtime.id) === undefined)
+    .map((runtime) =>
+      runtime.id === "pi" && piSubprocess
+        ? createPiRuntime({ execution: "subprocess" })
+        : runtime,
+    );
   const registry: Registry =
     options.registry ??
     createRuntimeRegistry([

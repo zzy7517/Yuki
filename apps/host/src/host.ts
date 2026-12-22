@@ -331,8 +331,12 @@ export async function startHost(options: HostOptions): Promise<Host> {
     home: agentsHome,
     installed: (runtime) =>
       runtimes.seats.has(runtime) ||
+      (localDaemon?.allRuntimes().some((r) => r.get(runtime) !== undefined) ??
+        false) ||
       localDaemon?.runtimes.get(runtime) !== undefined,
     hasBrokerRuntime: (runtime) =>
+      (localDaemon?.allRuntimes().some((r) => r.get(runtime) !== undefined) ??
+        false) ||
       localDaemon?.runtimes.get(runtime) !== undefined,
     // What a runtime declares it refuses at open, as a page is told whether an agent can be a
     // Leader: this computer's from the inventory, an SSH host's from what it has said.

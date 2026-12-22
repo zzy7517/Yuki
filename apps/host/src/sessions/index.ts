@@ -768,8 +768,12 @@ interface LiveOptions extends LiveStart {
   onIdle: (live: Live) => void;
   onContext: (live: Live, saved: ContextSaved) => void;
   onTitle?: ((record: SessionRecord, title: string) => void) | undefined;
-  /** The session is on an SSH machine; `closed` is told when the machine says it is over there. */
+  /** The session is on an SSH machine or local SessionBroker; `closed` is told when the machine says it is over there. */
   remote?: boolean | undefined;
+  /** True when the session lives on a draining older local SessionBroker generation. */
+  draining?: boolean | undefined;
+  /** Custom idle release timeout (defaults to `IDLE_MS`; shortened for draining broker generations). */
+  idleMs?: number | undefined;
   /** Told of every session of the machine that is over there, by the machine's id of it and the reason (`ssh/runtimes.ts`, `onClosed`). */
   closed?:
     | ((handler: (sessionId: string, reason: string) => void) => () => void)
@@ -809,6 +813,9 @@ export class Live {
   /** The conversation was continued, not begun. */
   readonly resumed: boolean;
   readonly leader: boolean;
+  /** True when hosted on an older draining local SessionBroker generation. */
+  readonly draining: boolean;
+  readonly #idleMs: number;
   /** The agent's instructions were given to the runtime as a system prompt when it opened. */
   readonly instructed: boolean;
   readonly #warn: (message: string) => void;
@@ -956,6 +963,8 @@ export class Live {
     this.#remoteSeq = options.skipBefore ?? null;
     this.#beforeOpen = options.skipBefore ?? null;
     this.remote = options.remote === true;
+    this.draining = options.draining === true;
+    this.#idleMs = options.idleMs ?? IDLE_MS;
     this.#images = options.images === true;
     this.#onAsk = options.onAsk;
     // Restore persisted baseline so resumed/reopened runtimes that report cumulative totals
@@ -2080,7 +2089,7 @@ export class Live {
       this.#idle = undefined;
       if (this.hasWork) this.#armIdle();
       else this.#onIdle(this);
-    }, IDLE_MS);
+    }, this.#idleMs);
     this.#idle.unref();
   }
 
@@ -2404,10 +2413,15 @@ export class Sessions {
   }
 
   /** Return the daemon `RemoteRuntimes` backing `machineId` (SSH or local SessionBroker), or null in direct mode. */
-  #daemonFor(machineId: string | null | undefined): RemoteRuntimes | null {
+  #daemonFor(
+    machineId: string | null | undefined,
+    nativeId?: string | null | undefined,
+  ): RemoteRuntimes | null {
     const sshId = this.#machineNamed(machineId);
     if (sshId !== null) return this.#remote(sshId);
-    return this.#localDaemon?.runtimes ?? null;
+    if (this.#localDaemon === undefined) return null;
+    if (nativeId) return this.#localDaemon.runtimesForSession(nativeId);
+    return this.#localDaemon.runtimes;
   }
 
   /** Resolve a runtime for spawning a manual subagent on `machineId`, ensuring the local broker is up when used. */
@@ -3018,13 +3032,16 @@ export class Sessions {
         (changedModel ||
           open.leader !== leader ||
           !sameDirectories(open.directories, turn?.additionalDirectories) ||
-          open.rustSignature !== rust.signature)
+          open.rustSignature !== rust.signature ||
+          (open.draining && !open.running && !open.hasWork))
       ) {
-        this.#warn(
-          open.rustSignature !== rust.signature
-            ? `[sessions] Rust build acceleration configuration changed; ${record.runtime} is opened again with the updated toolchain`
-            : `[sessions] the role or working directories changed; ${record.runtime} is opened again there`,
-        );
+        if (!open.draining) {
+          this.#warn(
+            open.rustSignature !== rust.signature
+              ? `[sessions] Rust build acceleration configuration changed; ${record.runtime} is opened again with the updated toolchain`
+              : `[sessions] the role or working directories changed; ${record.runtime} is opened again there`,
+          );
+        }
         await this.#letGo(open);
       } else {
         if (!open.gone) {
@@ -3339,8 +3356,20 @@ export class Sessions {
   /** Restore only processes this host still owns. Active runs and chats have their own
    * reader. Merely observing a child must not create a turn, run or message. */
   async rejoinBackground(machineId: string): Promise<void> {
-    const remote = this.#daemonFor(machineId);
-    if (remote === null) return;
+    const sshId = this.#machineNamed(machineId);
+    const targets: readonly RemoteRuntimes[] =
+      sshId !== null
+        ? [this.#remote(sshId)]
+        : (this.#localDaemon?.allRuntimes() ?? []);
+    for (const remote of targets) {
+      await this.#rejoinBackgroundOn(machineId, remote);
+    }
+  }
+
+  async #rejoinBackgroundOn(
+    machineId: string,
+    remote: RemoteRuntimes,
+  ): Promise<void> {
     const program = remote.joined;
     if (program === null) return;
     const entries = await remote.sessionsOf();
@@ -3451,7 +3480,7 @@ export class Sessions {
         };
       }
     }
-    const remote = this.#daemonFor(agent.machineId);
+    const remote = this.#daemonFor(agent.machineId, record.nativeId);
     if (remote === null || record.nativeId === null)
       return { gone: true, why: "the session is not on a daemon machine" };
     const runtime = remote.get(record.runtime);
@@ -4894,6 +4923,7 @@ export class Sessions {
     this.#changed(live.record.id);
     this.#pushChildStreams(live.record.id);
     await letting;
+    if (live.draining) this.#localDaemon?.triggerDrain();
   }
 
   /* ---------------------------------------------------------------- the store */
@@ -4938,6 +4968,7 @@ export class Sessions {
       options.persistedNativeChildren ??
       loadNativeChildRecords(this.#store, record.id);
     const persistedManualChildren = this.#loadManualChildren(record.id);
+    const draining = this.#localDaemon?.isDrainingRuntimes(remote) === true;
     return new Live({
       ...options,
       persistedNativeChildren,
@@ -4946,6 +4977,8 @@ export class Sessions {
         this.#saveManualChildren(sessionId, views),
       record,
       remote: remote !== null,
+      draining,
+      ...(draining ? { idleMs: 250 } : {}),
       warn: this.#warn,
       ...this.#accounting(record, remote),
       onChange: (open) => this.#changed(open.record.id),
@@ -5099,7 +5132,7 @@ export class Sessions {
       this.#live.get(sessionId)?.running
     )
       return;
-    const remote = this.#daemonFor(machineId);
+    const remote = this.#daemonFor(machineId, record.nativeId);
     await this.reconcile(record, runId, remote?.joined ? remote : null);
   }
 

@@ -97,10 +97,17 @@ describe("what a process offers", () => {
   });
 
   // The one rule the two builds differ by, and the sentence a refusal gives for it.
-  it("withholds pi from the remote build, and says why", async () => {
+  it("withholds pi from the remote build, and isolates host pi in subprocess mode", async () => {
     const host = offered();
     expect(host.seats.has("pi")).toBe(true);
     expect(host.withheld.has("pi")).toBe(false);
+    const hostPi = host.registry.get("pi")!;
+    expect(hostPi.refusedSessionOptions?.userConfiguration).toContain("Pi RPC");
+    expect(hostPi.refusedSessionOptions?.launchArgs).toContain("Pi's RPC");
+    expect(await hostPi.installation?.()).toEqual({
+      kind: "available",
+      via: "bundled",
+    });
 
     const remote = offered({ build: "remote" });
     expect(remote.seats.has("pi")).toBe(false);
