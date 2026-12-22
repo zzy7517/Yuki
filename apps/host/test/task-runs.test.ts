@@ -4433,6 +4433,7 @@ describe("the host's tools", () => {
       const path = join(world.dataDir, "worktrees", "task-1");
 
       expect(listed).toEqual([
+        "ask_leader",
         "ask_user",
         "comment_task",
         "create_subtask",
@@ -4444,6 +4445,7 @@ describe("the host's tools", () => {
         "list_projects",
         "list_tasks",
         "message_worker",
+        "report_to_leader",
         "update_task",
       ]);
       expect(said.slice(1)).toEqual([
