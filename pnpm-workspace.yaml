@@ -8,9 +8,9 @@ linkWorkspacePackages: true
 # A release has to be a day old before it is resolved, so a pulled or hijacked publish
 # is seen before it reaches this lockfile.
 minimumReleaseAge: 1440
-# This pinned release reaches 24 hours on 2026-12-16 at 13:09 UTC.
+# This pinned release reaches 24 hours on 2026-12-23 at 01:29 UTC.
 minimumReleaseAgeExclude:
-  - "@botiverse/oar@0.155.0"
+  - "@botiverse/oar@0.157.0"
 
 # No dependency runs a script at install. esbuild's, protobufjs's and ast-grep's are not needed
 # (the platform binary esbuild and ast-grep need is its own package); dprint's is not what makes
@@ -21,4 +21,4 @@ allowBuilds:
   esbuild: false
   protobufjs: false
 patchedDependencies:
-  "@botiverse/oar@0.155.0": patches/@botiverse__oar@0.155.0.patch
+  "@botiverse/oar@0.157.0": patches/@botiverse__oar@0.157.0.patch
