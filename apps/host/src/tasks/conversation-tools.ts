@@ -167,6 +167,13 @@ export interface ConversationToolDeps {
         "machineHome" | "sessionOf" | "probeNativeFile" | "tempSessionCount"
       >
     | undefined;
+  /** Authorized L2 memory-log session id (`conv:<id>`) for a task's execution transcript, when `memory_read` is mounted. */
+  memoryLogSession?:
+    | ((detail: {
+        projectId?: string | null | undefined;
+        executionConversationId?: string | undefined;
+      }) => string | undefined)
+    | undefined;
   /** The reply row the agent is writing now, which a proposal's row hangs on. */
   turnOf?:
     | ((agentId: string, conversationId: string) => string | undefined)
@@ -1386,7 +1393,10 @@ export function conversationTools(
       },
       undefined,
       authorize,
-      { canLocateSession: canLocate },
+      {
+        canLocateSession: canLocate,
+        memoryLogSession: deps.memoryLogSession,
+      },
     ),
     ...(canLocate
       ? [

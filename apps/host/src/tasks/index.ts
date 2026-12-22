@@ -1280,6 +1280,50 @@ export class Tasks {
       (scope?.projectId === undefined || conversationIdOf() !== null)
     )
       throw new Error("The conversation is gone.");
+    const taskId = conversation?.taskId;
+    const extra = this.#deps.sessionTools?.({
+      agentId,
+      conversationId: scope === undefined ? conversationId : () => scope.chat(),
+      ...(scope?.projectId === undefined ? {} : { projectId: scope.projectId }),
+      ...(taskId === undefined ? {} : { taskId }),
+    });
+    const hasMemoryRead =
+      extra?.tools.some((tool) => tool.name === "memory_read") === true;
+    const memoryLogSession = (detail: {
+      projectId?: string | null | undefined;
+      executionConversationId?: string | undefined;
+    }): string | undefined => {
+      if (!hasMemoryRead || !detail.executionConversationId) return undefined;
+      const execChat = this.#deps.conversations.get(
+        detail.executionConversationId,
+      );
+      if (!execChat || execChat.archived) return undefined;
+      const targetProject = detail.projectId
+        ? this.#deps.projects.get(detail.projectId)
+        : undefined;
+      if (
+        !targetProject ||
+        targetProject.kind !== "project" ||
+        targetProject.archived
+      )
+        return undefined;
+      const currentChatId = conversationIdOf();
+      const door = this.#deps.globalLeader?.();
+      if (
+        currentChatId !== null &&
+        door?.conversationId === currentChatId &&
+        door.agentId === agentId
+      )
+        return `conv:${detail.executionConversationId}`;
+      const currentChat =
+        currentChatId === null
+          ? undefined
+          : this.#deps.conversations.get(currentChatId);
+      const callerProjectId = currentChat?.projectId ?? scope?.projectId;
+      return callerProjectId === targetProject.id
+        ? `conv:${detail.executionConversationId}`
+        : undefined;
+    };
     const shared = {
       workerRuntime: workerRuntime(
         this.#deps.bindings,
@@ -1313,6 +1357,7 @@ export class Tasks {
       hostRuntimes: this.#deps.hostRuntimes,
       agentOf: (id: string) => this.#deps.agents.get(id),
       proposals: this.#proposals,
+      memoryLogSession,
       ...(this.#deps.globalLeader === undefined
         ? {}
         : { globalLeader: this.#deps.globalLeader }),
@@ -1320,7 +1365,6 @@ export class Tasks {
         ? {}
         : { occupied: this.#deps.occupied }),
     };
-    const taskId = conversation?.taskId;
     const tools = taskId
       ? taskTools(
           {
@@ -1380,12 +1424,6 @@ export class Tasks {
             request: () => scope?.request() ?? null,
           },
         );
-    const extra = this.#deps.sessionTools?.({
-      agentId,
-      conversationId: scope === undefined ? conversationId : () => scope.chat(),
-      ...(scope?.projectId === undefined ? {} : { projectId: scope.projectId }),
-      ...(taskId === undefined ? {} : { taskId }),
-    });
     const allTools =
       extra && extra.tools.length > 0 ? [...tools, ...extra.tools] : tools;
     const instructionsParts = [

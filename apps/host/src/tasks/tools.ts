@@ -132,6 +132,13 @@ interface TaskToolDeps extends TaskReadingDeps {
       }[])
     | undefined;
   messageGuard?: WorkerMessageGuard | undefined;
+  /** Authorized L2 memory-log session id (`conv:<id>`) for a task's execution transcript, when `memory_read` is mounted. */
+  memoryLogSession?:
+    | ((detail: {
+        projectId?: string | null | undefined;
+        executionConversationId?: string | undefined;
+      }) => string | undefined)
+    | undefined;
   board: Pick<
     TaskBoard,
     | "find"
@@ -382,7 +389,15 @@ export function readingTool(
   deps: TaskReadingDeps,
   workerId?: string,
   authorize?: (projectId: string | null) => void,
-  options?: { canLocateSession?: boolean | undefined },
+  options?: {
+    canLocateSession?: boolean | undefined;
+    memoryLogSession?:
+      | ((detail: {
+          projectId?: string | null | undefined;
+          executionConversationId?: string | undefined;
+        }) => string | undefined)
+      | undefined;
+  },
 ): HostTool {
   const { board } = deps;
   const { taskOf, nameOf, archived, line, entry } = reading(deps);
@@ -486,18 +501,25 @@ export function readingTool(
           away === undefined
             ? ""
             : `\nArchived: ${away}. Changing or commenting on it brings it back onto the board.`;
+        const memorySessionId = options?.memoryLogSession?.(detail);
         if (mode === "summary") {
           const unloaded = [
             detail.description.trim() === ""
               ? null
               : `description (${detail.description.length} chars)`,
             `timeline (${activities.length} entries)`,
+            ...(memorySessionId ? ["execution transcript replies"] : []),
             ...(canLocate ? ["native session storage locations"] : []),
           ].filter((item): item is string => item !== null);
           const next = [
             ...(canLocate
               ? [
                   `locate_task_session(task="#${detail.number}", run="<run_id>") for native session location metadata`,
+                ]
+              : []),
+            ...(memorySessionId
+              ? [
+                  `memory_read(session_id=${JSON.stringify(memorySessionId)}) for verbatim executor replies and tool logs`,
                 ]
               : []),
             `get_task(task="#${detail.number}", detail="full") for full description and timeline`,
@@ -510,9 +532,30 @@ export function readingTool(
           );
         }
         const timeline = activities.map(entry).join("\n");
-        const locateFooter = canLocate
-          ? `\n\n[layer: task_full | unloaded: native session storage locations. Next: call locate_task_session(task="#${detail.number}", run="<run_id>") when you need where a run's native session is stored.]`
-          : "";
+        const fullUnloaded = [
+          ...(memorySessionId
+            ? ["ordinary executor replies and tool logs"]
+            : []),
+          ...(canLocate ? ["native session storage locations"] : []),
+        ];
+        const fullNext = [
+          ...(memorySessionId
+            ? [
+                `memory_read(session_id=${JSON.stringify(memorySessionId)}) for verbatim execution transcript`,
+              ]
+            : []),
+          ...(canLocate
+            ? [
+                `locate_task_session(task="#${detail.number}", run="<run_id>") when you need where a run's native session is stored`,
+              ]
+            : []),
+        ];
+        const locateFooter =
+          canLocate && !memorySessionId
+            ? `\n\n[layer: task_full | unloaded: native session storage locations. Next: call locate_task_session(task="#${detail.number}", run="<run_id>") when you need where a run's native session is stored.]`
+            : fullUnloaded.length > 0
+              ? `\n\n[layer: task_full | unloaded: ${fullUnloaded.join(", ")}. Next: ${fullNext.join("; ")}.]`
+              : "";
         return `${line(detail)}${archivedPart}\nWorks in ${where}.\n\n${detail.description}\n\n${graph.length === 0 ? "" : `${graph.join("\n\n")}\n\n`}Runs:\n${runs === "" ? "(none)" : runs}\n\nTimeline:\n${timeline}${locateFooter}`;
       } catch (error) {
         return failure(error);
@@ -1268,7 +1311,9 @@ function runTools(
   };
 
   return [
-    readingTool(deps, who.taskId),
+    readingTool(deps, who.taskId, undefined, {
+      memoryLogSession: deps.memoryLogSession,
+    }),
     listProjects,
     listHostRuntimes,
     listAgents,
@@ -1312,7 +1357,12 @@ function reviewTools(
       }
     },
   };
-  return [readingTool(deps, who.taskId), answer];
+  return [
+    readingTool(deps, who.taskId, undefined, {
+      memoryLogSession: deps.memoryLogSession,
+    }),
+    answer,
+  ];
 }
 
 /**

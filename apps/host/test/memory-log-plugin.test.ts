@@ -17,7 +17,7 @@ import {
 } from "../src/plugins/memory-log";
 import { redactEventText } from "../src/plugins/memory-log/redact";
 import { buildMemoryLogTools } from "../src/plugins/memory-log/tools";
-import { registryOf, runtimeOf, World } from "./world";
+import { registryOf, runtimeOf, until, World } from "./world";
 
 function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -1442,6 +1442,243 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         expect(afterRevoke.isError).toBe(true);
       } finally {
         await leaderServer.close();
+      }
+    } finally {
+      await world.stop();
+      rmSync(dirA, { recursive: true, force: true });
+      rmSync(dirB, { recursive: true, force: true });
+    }
+  });
+
+  it("bridges get_task progressive disclosure to L2 memory_read within authorized scope and omits the pointer when memory is off or cross-project for a Worker", async () => {
+    const dirA = tempDir("yuki-mem-bridge-a-");
+    const dirB = tempDir("yuki-mem-bridge-b-");
+    let turnCount = 0;
+    const world = await World.start({
+      runtimes: registryOf(
+        runtimeOf(
+          "claude",
+          async (turn) => {
+            turnCount += 1;
+            const mcp = turn.options.mcpServers?.[0];
+            if (turnCount === 1 && mcp && "url" in mcp) {
+              await fetch(mcp.url, {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  ...(mcp.headers ?? {}),
+                },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "tools/call",
+                  params: {
+                    name: "finish_task",
+                    arguments: { summary: "Round 1 initial report." },
+                  },
+                }),
+              });
+              turn.say("Submitted initial report.");
+              return;
+            }
+            turn.say("Round 2 ordinary reply: opened PR #121.");
+          },
+          "Claude Code",
+        ),
+      ),
+      isRepository: async () => false,
+    });
+    const callMcp = async (
+      server: { url: string; headers?: Record<string, string> },
+      name: string,
+      args: Record<string, unknown>,
+    ): Promise<{ text: string; isError: boolean }> => {
+      const res = await fetch(server.url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(server.headers ?? {}),
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        result: {
+          content: { type: string; text?: string }[];
+          isError?: boolean;
+        };
+      };
+      return {
+        text: body.result.content.map((c) => c.text ?? "").join("\n"),
+        isError: body.result.isError === true,
+      };
+    };
+    try {
+      const { agent, conversation: home } = await world.freeChat(
+        "Leader",
+        "claude",
+      );
+      await world.call("conversations", "setGlobalLeader", {
+        conversationId: home.id,
+      });
+      const { project: projA } = await world.call<ProjectResults["create"]>(
+        "projects",
+        "create",
+        { path: dirA },
+      );
+      const { project: projB } = await world.call<ProjectResults["create"]>(
+        "projects",
+        "create",
+        { path: dirB },
+      );
+
+      // Create task in projA: R1 finish_task + R2 ordinary follow-up reply (omitted from task_activity)
+      const taskA = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          conversationId: home.id,
+          projectId: projA.id,
+          tasks: [
+            {
+              title: "Investigate prod switch",
+              description: "Check switch value.",
+              assignee: agent.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      await until(
+        () =>
+          world.host.product.tasks.board.detail(taskA.id)?.runs[0]?.status ===
+          "completed",
+        "taskA round 1 completed",
+      );
+      await world.sendTask(taskA.id, { text: "Open PR #121." });
+      await until(
+        () =>
+          world.host.product.tasks.board.detail(taskA.id)?.runs[1]?.status ===
+          "completed",
+        "taskA round 2 completed",
+      );
+
+      // Create a second task in projB to verify Worker cross-project scope isolation
+      const taskB = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          conversationId: home.id,
+          projectId: projB.id,
+          tasks: [
+            {
+              title: "Other project task",
+              description: "Work in projB.",
+              assignee: agent.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      await until(
+        () =>
+          world.host.product.tasks.board.detail(taskB.id)?.runs[0]?.status ===
+          "completed",
+        "taskB round 1 completed",
+      );
+
+      // With sqlite memory OFF, get_task must NOT advertise memory_read
+      const leaderOff = await world.host.product.tasks.serveConversationTools(
+        agent.id,
+        home.id,
+      );
+      assert.isDefined(leaderOff);
+      try {
+        const offSummary = await callMcp(leaderOff.server, "get_task", {
+          task: `#${taskA.number}`,
+          detail: "summary",
+        });
+        expect(offSummary.isError).toBe(false);
+        expect(offSummary.text).not.toContain("memory_read(");
+      } finally {
+        await leaderOff.close();
+      }
+
+      // Enable sqlite memory log
+      await world.call("conversations", "setMemory", {
+        provider: "sqlite",
+        enabled: true,
+      });
+
+      const leaderOn = await world.host.product.tasks.serveConversationTools(
+        agent.id,
+        home.id,
+      );
+      assert.isDefined(leaderOn);
+      try {
+        const summaryRes = await callMcp(leaderOn.server, "get_task", {
+          task: `#${taskA.number}`,
+          detail: "summary",
+        });
+        expect(summaryRes.isError).toBe(false);
+        const match = /memory_read\(session_id="(conv:[^"]+)"\)/.exec(
+          summaryRes.text,
+        );
+        assert.isNotNull(match);
+        const sessionId = match[1]!;
+
+        const fullRes = await callMcp(leaderOn.server, "get_task", {
+          task: `#${taskA.number}`,
+          detail: "full",
+        });
+        expect(fullRes.isError).toBe(false);
+        expect(fullRes.text).toContain(
+          `memory_read(session_id="${sessionId}")`,
+        );
+        // Ordinary Round 2 reply is not in task_activity Timeline, but is readable via the L2 pointer
+        expect(fullRes.text).not.toContain(
+          "Round 2 ordinary reply: opened PR #121.",
+        );
+
+        const readRes = await callMcp(leaderOn.server, "memory_read", {
+          session_id: sessionId,
+        });
+        expect(readRes.isError).toBe(false);
+        expect(readRes.text).toContain(
+          "Round 2 ordinary reply: opened PR #121.",
+        );
+      } finally {
+        await leaderOn.close();
+      }
+
+      // A Worker in projB can read taskA via get_task (cross-project discovery),
+      // but must NOT receive a memory_read pointer outside its own project scope.
+      const taskBChat = world.host.product.tasks.board.detail(
+        taskB.id,
+      )?.executionConversationId;
+      assert.isDefined(taskBChat);
+      const workerB = await world.host.product.tasks.serveConversationTools(
+        agent.id,
+        taskBChat,
+      );
+      assert.isDefined(workerB);
+      try {
+        const ownSummary = await callMcp(workerB.server, "get_task", {
+          task: `#${taskB.number}`,
+          detail: "summary",
+        });
+        expect(ownSummary.isError).toBe(false);
+        expect(ownSummary.text).toContain(
+          `memory_read(session_id="conv:${taskBChat}")`,
+        );
+
+        const crossSummary = await callMcp(workerB.server, "get_task", {
+          task: `#${taskA.number}`,
+          detail: "summary",
+        });
+        expect(crossSummary.isError).toBe(false);
+        expect(crossSummary.text).not.toContain("memory_read(");
+      } finally {
+        await workerB.close();
       }
     } finally {
       await world.stop();
