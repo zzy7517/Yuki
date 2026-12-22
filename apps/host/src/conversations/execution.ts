@@ -12,6 +12,12 @@ export interface ConversationSchedule {
   record(write: () => MessageRecord): MessageRecord;
   pump(): void;
   stop(reply: MessageRecord): void;
+  /** Stop open queued/starting runs that have not opened a reply row yet, returning any terminal rows written. */
+  stopPending?(): MessageRecord[];
+  /** Whether an executor run is currently open for this scheduled conversation. */
+  busy?(): boolean;
+  /** Whether a newer run already exists after this failed reply. */
+  retried?(failed: MessageRecord): boolean;
   retry(failed: MessageRecord, source: MessageRecord): void;
   reported(reply: MessageRecord): boolean;
   recovers(reply: MessageRecord): boolean;

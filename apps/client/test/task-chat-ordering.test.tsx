@@ -337,3 +337,98 @@ for (const phase of ["waiting", "done"]) {
     order(false);
   });
 }
+
+test("new causal task timeline renders queued/starting tail indicator below mixed pre-start messages and transitions seamlessly to live reply (#239)", async () => {
+  const app = await open("./fixtures/task-chat-wait.tsx", {
+    platform: "macos",
+    width: 1200,
+    height: 2000,
+    locale: "zh-CN",
+    urlScheme: "yuki://fixture/causal",
+  });
+  const first = "text:请核对项目入口";
+  const second = "text:目标是去掉单独的项目leader哈。";
+  const notes = [1, 2, 3, 4, 5].map((i) => `text:评审留言 ${i}`);
+
+  // Queued: pending tail indicator sits below all pre-start mixed messages (steer/record/queue/user).
+  await app.waitFor("text:评审留言 5");
+  expect(app.shows("id:pending-task-run >> text:排队中")).toBe(true);
+  expect(app.count("id:process-window")).toBe(1);
+  expect(app.layout("text:评审留言 5")!.y).toBeLessThan(
+    app.layout("id:pending-task-run")!.y,
+  );
+  await app.press("id:pending-task-run >> label:停止");
+  await app.waitFor('text:tasks.interrupt {"taskId":"review","runId":"run"}');
+
+  // Starting: switches indicator label to 启动中 while staying below pre-start messages.
+  await app.press("label:Starting");
+  await app.waitFor("id:pending-task-run >> text:启动中");
+  expect(app.layout("text:评审留言 5")!.y).toBeLessThan(
+    app.layout("id:pending-task-run")!.y,
+  );
+
+  // Start: pending tail indicator is replaced cleanly by the real working reply row.
+  await app.press("label:Start");
+  await app.waitFor(second);
+  expect(app.count("id:pending-task-run")).toBe(0);
+  expect(app.count("id:process-window")).toBe(1);
+  const livePositions = [
+    "text:等待依赖后评审",
+    ...notes,
+    "id:process-earlier >> nth=0",
+    first,
+    "id:process-earlier >> nth=1",
+    second,
+    "id:process-window",
+  ].map((s) => app.layout(s)!.y);
+  expect(livePositions).toEqual(
+    [...new Set(livePositions)].sort((a, b) => a - b),
+  );
+  await app.press("id:process-window >> label:停止");
+  await app.waitFor(
+    'text:conversations.stop {"conversationId":"review-chat","messageId":"reserved"}',
+  );
+
+  // Finish: keeps strict causal order with post-run comment at bottom.
+  await app.press("label:Finish");
+  await app.waitFor("text:评审完成");
+  const donePositions = [
+    "text:等待依赖后评审",
+    ...notes,
+    "label:这一轮做了什么 >> nth=0",
+    first,
+    "label:这一轮做了什么 >> nth=1",
+    second,
+    "label:这一轮做了什么 >> nth=2",
+    "text:评审完成",
+    "text:验收留言",
+  ].map((s) => app.layout(s)!.y);
+  expect(donePositions).toEqual(
+    [...new Set(donePositions)].sort((a, b) => a - b),
+  );
+});
+
+test("reopening legacy #239 DB rows keeps pre-start steer, record, queue, and user messages above the reply and its mid-run steers", async () => {
+  const app = await open("./fixtures/task-chat-wait.tsx", {
+    platform: "macos",
+    width: 1200,
+    height: 2000,
+    locale: "zh-CN",
+    urlScheme: "yuki://fixture/legacy-239",
+  });
+  await app.waitFor("text:评审完成");
+  const selectors = [
+    "text:等待依赖后评审",
+    ...[1, 2, 3, 4, 5].map((i) => `text:评审留言 ${i}`),
+    "label:这一轮做了什么 >> nth=0",
+    "text:请核对项目入口",
+    "label:这一轮做了什么 >> nth=1",
+    "text:目标是去掉单独的项目leader哈。",
+    "label:这一轮做了什么 >> nth=2",
+    "text:评审完成",
+    "text:验收留言",
+  ];
+  const positions = selectors.map((s) => app.layout(s)!.y);
+  expect(positions).toEqual([...new Set(positions)].sort((a, b) => a - b));
+  expect(app.count("id:steered-insert")).toBe(2);
+});

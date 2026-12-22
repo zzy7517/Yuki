@@ -757,6 +757,8 @@ export function registerProduct(deps: ProductDeps): Product {
     abilities: (conversation) => engine.abilities(conversation),
     held: (projectId, agentId, exceptConversationId) =>
       engine.busyElsewhere(projectId, agentId, exceptConversationId),
+    pendingMemberStatus: (conversation, agentId) =>
+      tasks.pendingMemberStatus(conversation, agentId),
   });
   // A chat of one is named after what is said in it first (`conversations/title.ts`): the title
   // is written after the user's row, and the reply it woke is never held up by it.

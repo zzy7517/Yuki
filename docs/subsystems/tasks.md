@@ -53,9 +53,9 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 ## 任务聊天时间线
 
-[任务聊天](../../apps/host/src/tasks/chats.ts)在 `run_queued` 时预留执行者回复，开工后复用原行。等待依赖时，Leader 用 `record` 留下的独立评论可能比回复行的序号大，却早于实际开工。[任务详情](../../apps/client/src/pages/tasks/task-detail-state.ts)按 `taskRunId` 对应的 `run_started` 事件提供开工时间。[聊天索引](../../apps/client/src/pages/chat/insert-message.tsx)先按原序号确定插话和阶段汇报归属，再把预留回复紧随的、早于开工的独立记录显示在回复上方。回复头显示开工时间。没有开工事件时沿用原顺序和时间。
+`task_run` 拥有排队与启动前状态，`message` 表只持久化真实因果顺序的消息，不再在 `run_queued` 时提前写入 `queued` 回复行。[任务对话](../../apps/host/src/tasks/conversation.ts)在完成初始提示与记忆装配（并在进入串行队列后合并等待期间新到达的开工前输入）后，同步调用 [TaskChats.reserveReply](../../apps/host/src/tasks/chats.ts) 在时间线末尾创建执行者回复行，由 [Engine.turn](../../apps/host/src/conversations/engine.ts) 转为 `working` 并注册 `work.active` 后再触发 `run_started`，避免推送未就绪的中间帧，并确保开工前到达的所有消息（Leader `record` / `steer` / `queue`、用户消息、跨 Worker 留言和系统提示）在持久化 `seq` 上严格早于执行回复。SSH 重连复挂（`resume`）时复用已有进行中的回复行；在 `queued`/`starting` 阶段即失败或被带原因中断时，[TaskChats.runEvent](../../apps/host/src/tasks/chats.ts)在清空待处理输入前于末尾补写终态回复行并保留 `inputIds`，静默撤回不留空行。排队与启动中的成员状态由 [Tasks.pendingMemberStatus](../../apps/host/src/tasks/index.ts) 经 [Views.membersOf](../../apps/host/src/conversations/views.ts) 投影，重试幂等、并发写入守卫与无 `messageId` 停止由 [ConversationSchedule](../../apps/host/src/conversations/execution.ts) 协同 `task_run` 完成。
 
-插话仍按执行过程分段，跳转到承载它的任务回复。插话收件人仍关联原请求，停止仍针对实际回复。分页和已读位置使用原序号。验证见[任务聊天布局](../../apps/client/test/task-chat-ordering.test.tsx)和[插话归属](../../apps/client/test/insert-message.test.ts)。
+客户端[任务详情](../../apps/client/src/pages/tasks/task-detail-state.ts)从 `task.runs` 派生处于 `queued`/`starting` 的 `pendingRun`，由[会话页](../../apps/client/src/pages/chat/conversation.tsx)在对应回复行尚未出现时透传给[对话时间线](../../apps/client/src/pages/chat/conversation-timeline.tsx)在列表尾部渲染状态卡，并在主机声明 `tasks.interrupt` 时支持直接停止，真实回复行到达后无缝替换。对于升级前旧库中已预留 `seq` 的历史任务，[聊天索引](../../apps/client/src/pages/chat/insert-message.tsx)依据 `run_started` 时间戳在展示层将早于开工的各类顶层消息统一归位到预留回复上方（对新模型零重排），且避免将早于开工的旧留言误判为运行中插话或阶段汇报。分页、已读游标、未读计数、插话归属和跳转均以持久化 `seq` 为准。验证见[任务运行测试](../../apps/host/test/task-runs.test.ts)、[任务聊天布局](../../apps/client/test/task-chat-ordering.test.tsx)和[插话归属](../../apps/client/test/insert-message.test.ts)。
 
 ## LayerFS 安装会话与兼容安装任务
 

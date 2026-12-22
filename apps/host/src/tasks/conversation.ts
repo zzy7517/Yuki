@@ -192,65 +192,77 @@ export class TaskConversation {
         }
       };
       if ("resume" in source)
-        return await this.#turn(execution, conversationId, "", [], []);
+        return await this.#turn(execution, conversationId, async () => ({
+          prompt: "",
+          images: [],
+          inputIds: [],
+          through: undefined,
+        }));
       if (this.stopped) return { ended: { status: "interrupted" } };
-      source.started();
-      const inputs = engine.queue.inputs(conversationId, run.agentId);
-      const inputIds = inputs.flatMap((input) =>
-        input.message_id ? [input.message_id] : [],
-      );
-      const words: Said[] = [];
-      // Reuse the project chat excerpt. Leave the current request to the input queue.
-      if (
-        !reviewing &&
-        previous &&
-        this.deps.sessions.get(previous)?.agentId !== agent.id
-      ) {
-        const first = inputIds[0];
-        const before = first ? engine.timeline.get(first)?.seq : undefined;
-        const history = engine.handoffBefore(
-          conversationId,
-          before ?? Number.MAX_SAFE_INTEGER,
+      const prepare = async (): Promise<{
+        prompt: string;
+        images: readonly InputImage[];
+        inputIds: string[];
+        through: number | undefined;
+      }> => {
+        const inputs = engine.queue.inputs(conversationId, run.agentId);
+        const inputIds = inputs.flatMap((input) =>
+          input.message_id ? [input.message_id] : [],
         );
-        if (history) words.push({ text: history });
-      }
-      for (const input of inputs) {
-        if (input.message_id) {
-          const message = engine.timeline.get(input.message_id);
-          if (message && message.conversationId === conversationId)
-            words.push(
-              await engine.messageFor(
-                engine.conversations.require(conversationId),
-                agent.id,
-                message,
-                {
-                  sessionId: execution.session.id,
-                  images: execution.live.takesImages,
-                },
-              ),
-            );
-        } else if (input.note) words.push({ text: input.note });
-      }
-      const { prompt, images } = await this.briefing.initial(
-        task,
-        agent,
-        source.where,
-        reviewing,
-        execution.session.id === previous,
-        words,
-        execution.live.session.answerQuestion !== undefined,
-        {
-          sessionId: execution.session.id,
-          images: execution.live.takesImages,
-        },
-      );
-      through = inputs.at(-1)?.seq;
+        const words: Said[] = [];
+        // Reuse the project chat excerpt. Leave the current request to the input queue.
+        if (
+          !reviewing &&
+          previous &&
+          this.deps.sessions.get(previous)?.agentId !== agent.id
+        ) {
+          const first = inputIds[0];
+          const before = first ? engine.timeline.get(first)?.seq : undefined;
+          const history = engine.handoffBefore(
+            conversationId,
+            before ?? Number.MAX_SAFE_INTEGER,
+          );
+          if (history) words.push({ text: history });
+        }
+        for (const input of inputs) {
+          if (input.message_id) {
+            const message = engine.timeline.get(input.message_id);
+            if (message && message.conversationId === conversationId)
+              words.push(
+                await engine.messageFor(
+                  engine.conversations.require(conversationId),
+                  agent.id,
+                  message,
+                  {
+                    sessionId: execution.session.id,
+                    images: execution.live.takesImages,
+                  },
+                ),
+              );
+          } else if (input.note) words.push({ text: input.note });
+        }
+        const { prompt, images } = await this.briefing.initial(
+          task,
+          agent,
+          source.where,
+          reviewing,
+          execution.session.id === previous,
+          words,
+          execution.live.session.answerQuestion !== undefined,
+          {
+            sessionId: execution.session.id,
+            images: execution.live.takesImages,
+          },
+        );
+        const nextThrough = inputs.at(-1)?.seq;
+        through = nextThrough;
+        return { prompt, images, inputIds, through: nextThrough };
+      };
       return await this.#turn(
         execution,
         conversationId,
-        prompt,
-        images,
-        inputIds,
+        prepare,
+        source.started,
       );
     } finally {
       this.deps.sessions.runOver(execution.session.id);
@@ -301,9 +313,13 @@ export class TaskConversation {
   async #turn(
     execution: Execution & { live: Live },
     conversationId: string,
-    prompt: string,
-    images: readonly InputImage[],
-    inputIds: string[],
+    prepare: () => Promise<{
+      prompt: string;
+      images: readonly InputImage[];
+      inputIds: string[];
+      through: number | undefined;
+    }>,
+    onRunStarted?: () => void,
   ): Promise<{ ended: Ended }> {
     const { board, engine } = this.deps;
     const { agent } = execution;
@@ -320,22 +336,46 @@ export class TaskConversation {
         execution.resumed === undefined
           ? await engine.memoryNote(conversationId, agent.id)
           : "";
-      const input = {
-        prompt: remembered + prompt,
-        images,
-        options: { taskRunId: run.id, hostQuestions: run.agentId === null },
-        go: () =>
-          this.stopped === undefined &&
-          (!this.closing() || execution.resumed !== undefined),
-      };
-      outcome = await engine.inSequence(conversationId, agent.id, () => {
-        if (run.agentId !== null)
+      if (this.stopped !== undefined && !execution.resumed)
+        return { ended: { status: "interrupted" } };
+      let prepared = await prepare();
+      outcome = await engine.inSequence(conversationId, agent.id, async () => {
+        if (this.stopped !== undefined && !execution.resumed)
+          return {
+            end: { status: "aborted" as const },
+            rows: [],
+          };
+        // Any pre-start message that arrived while awaiting memory/attachments
+        // or the lane queue is folded into this turn before the reply row opens.
+        if (execution.resumed === undefined) {
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const latest = engine.queue.inputs(conversationId, run.agentId);
+            if (latest.at(-1)?.seq === prepared.through) break;
+            prepared = await prepare();
+            if (this.stopped !== undefined)
+              return {
+                end: { status: "aborted" as const },
+                rows: [],
+              };
+          }
+        }
+        const input = {
+          prompt: remembered + prepared.prompt,
+          images: prepared.images,
+          options: { taskRunId: run.id, hostQuestions: run.agentId === null },
+          go: () =>
+            this.stopped === undefined &&
+            (!this.closing() || execution.resumed !== undefined),
+        };
+        if (run.agentId !== null) {
+          onRunStarted?.();
           return engine.turn(execution, input, { privateId: run.id });
+        }
         const reserved = this.deps.chats.reserveReply(
           conversationId,
           agent.id,
           run.id,
-          { inputIds },
+          { inputIds: prepared.inputIds },
         );
         if (!reserved)
           throw new Error("The execution conversation has no request.");
@@ -363,6 +403,10 @@ export class TaskConversation {
             conversation: engine.conversations.require(conversationId),
             agent,
             ...reserved,
+            // Run `run_started` only after `engine.turn` has transitioned the
+            // reply to `working` and registered `work.active`, preventing any
+            // synchronous torn-frame flicker on `board.onChange` -> `wire.pushNow`.
+            onWorking: onRunStarted,
           },
         );
       });

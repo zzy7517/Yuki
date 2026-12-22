@@ -142,8 +142,8 @@ function taskSteerHistory(messages: MessageView[]) {
   return { maxJoinedSeqByReply, explicitSteersByReply };
 }
 
-/** Only a reserved reply predates the actual start. A later failure row
- * for the same run keeps its own time. Older tasks may have no start event. */
+/** Only a legacy pre-reserved reply predates its actual start.
+ * New runs create their reply row at run_started, so their own createdAt is authoritative. */
 export function taskReplyStart(
   reply: MessageView,
   starts?: ReadonlyMap<string, number>,
@@ -151,9 +151,52 @@ export function taskReplyStart(
   const runId = taskMessageMeta(reply.data).taskRunId;
   if (!starts || runId === null || !isTaskRunReply(reply)) return undefined;
   const started = starts.get(runId);
-  return started !== undefined && started >= reply.createdAt
+  return started !== undefined && started > reply.createdAt
     ? started
     : undefined;
+}
+
+function isLegacyQueuedTaskReply(message: MessageView): boolean {
+  return isTaskRunReply(message) && message.status === "queued";
+}
+
+/**
+ * Compatibility for historical databases where the host reserved a task reply
+ * at `run_queued` and reused that row at `run_started`. Any top-level message
+ * created strictly before the run started (or while a legacy reply is still
+ * `queued`) belongs above that reply row. For new runs created at `run_started`,
+ * `taskReplyStart` is undefined and this is a no-op.
+ */
+function orderLegacyPreStartRows(
+  rows: MessageView[],
+  taskRunStarts?: ReadonlyMap<string, number>,
+): MessageView[] {
+  if (!taskRunStarts?.size && !rows.some(isLegacyQueuedTaskReply)) return rows;
+  const ordered: MessageView[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const current = rows[i];
+    if (current === undefined) continue;
+    const started = taskReplyStart(current, taskRunStarts);
+    const legacyQueued = isLegacyQueuedTaskReply(current);
+    if (started === undefined && !legacyQueued) {
+      ordered.push(current);
+      continue;
+    }
+    let end = i + 1;
+    while (end < rows.length) {
+      const next = rows[end];
+      if (next === undefined || isTaskRunReply(next)) break;
+      if (started !== undefined && next.createdAt >= started) break;
+      end++;
+    }
+    for (let j = i + 1; j < end; j++) {
+      const preStart = rows[j];
+      if (preStart !== undefined) ordered.push(preStart);
+    }
+    ordered.push(current);
+    i = end - 1;
+  }
+  return ordered;
 }
 
 export function indexInserts(
@@ -291,6 +334,8 @@ export function indexInserts(
     if (!isLegacyTaskComment(message) || !message.agentId) return undefined;
     const reply = lastTaskReplyByAgent.get(message.agentId);
     if (reply === undefined || reply.seq >= message.seq) return undefined;
+    const started = taskReplyStart(reply, taskRunStarts);
+    if (started !== undefined && message.createdAt < started) return undefined;
     const executing = isExecuting(reply);
     const beforeLaterSteer =
       (maxJoinedSeqByReply.get(reply.id) ?? -1) > message.seq;
@@ -349,6 +394,8 @@ export function indexInserts(
       if (latest === undefined || reply.seq > latest.seq) latest = reply;
     }
     if (latest === undefined || !latest.agentId) return undefined;
+    const started = taskReplyStart(latest, taskRunStarts);
+    if (started !== undefined && message.createdAt < started) return undefined;
     const executing = isExecuting(latest);
     const provenByLaterJoin =
       (maxJoinedSeqByReply.get(latest.id) ?? -1) > message.seq;
@@ -530,23 +577,11 @@ export function indexInserts(
       recipients.set(anchorId, ids);
     }
   }
-  // Only the display rows move. Keep seq order for routing, history and read cursors.
-  // The host reserves a reply at run_queued, then reuses it at run_started.
-  if (taskRunStarts?.size) {
-    for (let i = 1; i < rows.length; i++) {
-      const record = rows[i];
-      const reply = rows[i - 1];
-      if (record.data.delivery !== "record" || !isTaskCommentOnly(record))
-        continue;
-      const started = taskReplyStart(reply, taskRunStarts);
-      if (started !== undefined && record.createdAt < started) {
-        rows[i - 1] = record;
-        rows[i] = reply;
-      }
-    }
-  }
+  // Only display rows adjust for legacy pre-reserved replies; seq stays
+  // untouched for routing, history, pagination, and read cursors.
+  const orderedRows = orderLegacyPreStartRows(rows, taskRunStarts);
   return {
-    rows,
+    rows: orderedRows,
     byId,
     additions: bubble,
     processInserts,

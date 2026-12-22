@@ -3343,9 +3343,13 @@ describe("the queue", () => {
         "the second run to wait for the first task",
       );
 
-      const reserved =
-        before.world.host.product.engine.timeline.active(waitingChat)[0]!;
-      expect(reserved.status).toBe("queued");
+      await before.world.follow(`conversations.${waitingChat}`);
+      expect(
+        before.world.host.product.engine.timeline.active(waitingChat),
+      ).toEqual([]);
+      expect(before.world.members(waitingChat)).toMatchObject([
+        { status: "queued" },
+      ]);
       // The process under it goes: its client is cut off, and nothing of it is settled.
       before.world.client.close();
       const after = await yard({
@@ -3378,22 +3382,26 @@ describe("the queue", () => {
         );
 
         const timeline = after.world.host.product.engine.timeline;
-        expect(timeline.active(waitingChat)).toMatchObject([
-          { id: reserved.id, status: "queued" },
+        await after.world.follow(`conversations.${waitingChat}`);
+        expect(timeline.active(waitingChat)).toEqual([]);
+        expect(after.world.members(waitingChat)).toMatchObject([
+          { status: "queued" },
         ]);
 
         // The waited-for task finishing resolves it: the waiting run starts on the new host.
         gate.open();
         await after.world.call("tasks", "rerun", { taskId: held.id });
         await runIs(after.world, held.id, "completed", 1);
-        expect(await runIs(after.world, waiting.id, "completed")).toMatchObject(
-          {
-            error: null,
-          },
-        );
-        expect(timeline.get(reserved.id)).toMatchObject({
+        const waitingRun = await runIs(after.world, waiting.id, "completed");
+        expect(waitingRun).toMatchObject({
+          error: null,
+        });
+        const reply = after.world
+          .timeline(waitingChat)
+          .find((row) => row.data.taskRunId === waitingRun.id);
+        expect(reply).toMatchObject({
           status: "done",
-          replyToId: reserved.replyToId,
+          replyToId: timeline.firstUserMessage(waitingChat)?.id,
         });
         expect(
           tasksTold(ada)
@@ -3407,6 +3415,440 @@ describe("the queue", () => {
       gate.open();
       await before.world.halt();
       rmSync(before.world.dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("places every pre-start message ahead of the execution reply in causal seq order (#239)", async () => {
+    const depGate = latch();
+    const startGate = latch();
+    const runGate = latch();
+    const ada = model(
+      async (turn, tools) => {
+        await holdsUntil(turn, depGate);
+        await finishes("Dep done.")(turn, tools);
+      },
+      async (turn, tools) => {
+        await tools!.call("comment_task", { body: "Mid-run progress note." });
+        await see(turn, () => turn.steered.length > 0, "a mid-run user steer");
+        await holdsUntil(turn, runGate);
+        await finishes("Task 2 finished.")(turn, tools);
+      },
+      finishes("Task 2 round 2 finished."),
+    );
+    const { world, agent, others, task } = await yard({
+      runtimes: [claude(ada.turn)],
+      others: [{ name: "Leader", runtime: "claude" }],
+      plain: true,
+    });
+    const leaderId = others[0]!.id;
+    let holdStarting: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      const dep = await task({ title: "Upstream dep" });
+      const target = await task({
+        title: "Investigate ordering",
+        dependsOn: [{ task: "#1" }],
+      });
+      await page(world, dep.id);
+      const targetDetail = await page(world, target.id);
+      const chat = targetDetail.executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      await runIs(world, dep.id, "running");
+      await until(
+        () => runOf(world, target.id)?.queueReason === "waiting_deps",
+        "target run queued on dependency",
+      );
+
+      // While queued, no reply row is persisted yet, while member status reflects queued.
+      expect(world.timeline(chat)).toHaveLength(1);
+      expect(world.members(chat)).toMatchObject([
+        { agentId: agent.id, status: "queued" },
+      ]);
+
+      // Pre-start messages arriving while queued (`record` + `queue`).
+      const board = world.host.product.tasks.board;
+      await board.postMessage(
+        target.id,
+        "Pre-start leader record",
+        { kind: "agent", agentId: leaderId },
+        { delivery: "record", data: { taskRole: "leader" } },
+      );
+      await board.postMessage(
+        target.id,
+        "Pre-start leader queue",
+        { kind: "agent", agentId: leaderId },
+        { delivery: "queue", data: { taskRole: "leader" } },
+      );
+
+      // Hold the target run in `starting` (before `run_started`) to reproduce #239's exact window.
+      const realRefusedOf = world.host.product.sessions.refusedOf.bind(
+        world.host.product.sessions,
+      );
+      holdStarting = vi
+        .spyOn(world.host.product.sessions, "refusedOf")
+        .mockImplementationOnce(async (runtimeId, machineId) => {
+          await startGate.wait;
+          return realRefusedOf(runtimeId, machineId);
+        });
+      depGate.open();
+      await runIs(world, dep.id, "completed");
+      await runIs(world, target.id, "starting");
+      expect(world.members(chat)).toMatchObject([
+        { agentId: agent.id, status: "queued" },
+      ]);
+
+      // During `starting` (before `run_started`): Leader `steer` + user message arrive.
+      await board.postMessage(
+        target.id,
+        "Pre-start leader steer",
+        { kind: "agent", agentId: leaderId },
+        { delivery: "steer", data: { taskRole: "leader" } },
+      );
+      const preUser = await world.sendTask(target.id, {
+        text: "Pre-start user follow-up",
+      });
+
+      // Mark read through all pre-start rows before execution begins.
+      const preRows = world.timeline(chat);
+      expect(preRows.map((row) => row.text)).toEqual([
+        "Investigate ordering",
+        "Pre-start leader record",
+        "Pre-start leader queue",
+        "Pre-start leader steer",
+        "Pre-start user follow-up",
+      ]);
+      const preLastSeq = preRows.at(-1)!.seq;
+      await world.call("conversations", "read", {
+        conversationId: chat,
+        seq: preLastSeq,
+      });
+
+      // Release `starting` so target run emits `run_started` and consumes pre-start inputs.
+      startGate.open();
+      const run1 = await runIs(world, target.id, "running");
+      await turnUnderWay(world, run1.sessionId!);
+      await until(
+        () =>
+          world
+            .timeline(chat)
+            .some((row) => row.text === "Mid-run progress note."),
+        "mid-run progress note",
+      );
+
+      // Mid-run user steer lands directly on the running reply.
+      const midSteer = await world.sendTask(target.id, {
+        text: "Mid-run user steer",
+      });
+      expect(midSteer.joined).toEqual([agent.id]);
+      runGate.open();
+      await runIs(world, target.id, "completed");
+
+      expect(ada.told[1]!.input).toContain("Pre-start leader queue");
+      expect(ada.told[1]!.input).toContain("Pre-start leader steer");
+      expect(ada.told[1]!.input).toContain("Pre-start user follow-up");
+
+      const rows = world.timeline(chat);
+      expect(rows.map((row) => row.text)).toEqual([
+        "Investigate ordering",
+        "Pre-start leader record",
+        "Pre-start leader queue",
+        "Pre-start leader steer",
+        "Pre-start user follow-up",
+        "Task 2 finished.",
+        "Mid-run progress note.",
+        "Mid-run user steer",
+      ]);
+      const seqs = rows.map((row) => row.seq);
+      expect(seqs).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+
+      const reply1 = rows.find((row) => row.data.taskRunId === run1.id)!;
+      const startedEvent = logOf(world, target.id).find(
+        (event) => event.kind === "run_started" && event.runId === run1.id,
+      )!;
+      expect(reply1.createdAt).toBeGreaterThanOrEqual(
+        preUser.message.createdAt,
+      );
+      expect(Math.abs(reply1.createdAt - startedEvent.createdAt)).toBeLessThan(
+        1000,
+      );
+      expect(reply1.replyToId).toBe(preUser.message.id);
+      expect(midSteer.message.data.joinedReplies).toEqual({
+        [agent.id]: reply1.id,
+      });
+
+      // Unread count reflects the completed reply (seq 6 > readSeq 5).
+      const digest = world.host.product.engine.timeline.digest(
+        chat,
+        preLastSeq,
+      );
+      expect(digest.unread).toBeGreaterThanOrEqual(1);
+
+      // Pagination across pages stays strictly monotonic in causal order.
+      const page1 = await world.call<HistoryResult>(
+        "conversations",
+        "history",
+        {
+          conversationId: chat,
+          limit: 3,
+        },
+      );
+      const page2 = await world.call<HistoryResult>(
+        "conversations",
+        "history",
+        {
+          conversationId: chat,
+          beforeSeq: page1.messages[0]!.seq,
+          limit: 3,
+        },
+      );
+      const page3 = await world.call<HistoryResult>(
+        "conversations",
+        "history",
+        {
+          conversationId: chat,
+          beforeSeq: page2.messages[0]!.seq,
+          limit: 3,
+        },
+      );
+      expect(
+        [...page3.messages, ...page2.messages, ...page1.messages].map(
+          (row) => row.seq,
+        ),
+      ).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+
+      // Second run (follow-up) also appends cleanly after post-run comments.
+      const round2User = await world.sendTask(target.id, {
+        text: "Second round request",
+      });
+      const run2 = await runIs(world, target.id, "completed", 1);
+      const afterRound2 = world.timeline(chat);
+      const reply2 = afterRound2.find((row) => row.data.taskRunId === run2.id)!;
+      expect(reply2.seq).toBeGreaterThan(round2User.message.seq);
+      expect(reply2.replyToId).toBe(round2User.message.id);
+    } finally {
+      holdStarting?.mockRestore();
+      depGate.open();
+      startGate.open();
+      runGate.open();
+      await world.stop();
+    }
+  });
+
+  it("appends pre-start interruption and startup failure after pre-start comments and keeps retry idempotent", async () => {
+    const depGate = latch();
+    const failStartGate = latch();
+    const ada = model(async (turn, tools) => {
+      await holdsUntil(turn, depGate);
+      await finishes("Dep done.")(turn, tools);
+    }, finishes("Recovered after retry."));
+    const { world, agent, others, task } = await yard({
+      runtimes: [claude(ada.turn)],
+      others: [{ name: "Leader", runtime: "claude" }],
+      plain: true,
+    });
+    const leaderId = others[0]!.id;
+    let refuseOnce: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      // 1. Stopping a queued run via conversations.stop places stopped row after pre-start comments and returns it.
+      const dep = await task({ title: "Hold dep" });
+      const stoppedTask = await task({
+        title: "Stop while queued",
+        dependsOn: [{ task: "#1" }],
+      });
+      await page(world, dep.id);
+      const stoppedChat = (await page(world, stoppedTask.id))
+        .executionConversationId!;
+      await world.follow(`conversations.${stoppedChat}`);
+      await runIs(world, dep.id, "running");
+      await until(
+        () => runOf(world, stoppedTask.id)?.queueReason === "waiting_deps",
+        "queued task waiting",
+      );
+      await world.host.product.tasks.board.postMessage(
+        stoppedTask.id,
+        "Leader note before stop",
+        { kind: "agent", agentId: leaderId },
+        { delivery: "steer", data: { taskRole: "leader" } },
+      );
+      const stopResult = await world.call<ConversationResults["stop"]>(
+        "conversations",
+        "stop",
+        {
+          conversationId: stoppedChat,
+        },
+      );
+      const interrupted = await runIs(world, stoppedTask.id, "interrupted");
+      const stoppedRows = world.timeline(stoppedChat);
+      expect(stoppedRows.map((row) => [row.text, row.status])).toEqual([
+        ["Stop while queued", "done"],
+        ["Leader note before stop", "done"],
+        ["Stopped by the user.", "stopped"],
+      ]);
+      expect(stoppedRows[2]!.data.taskRunId).toBe(interrupted.id);
+      expect(stopResult.stopped.map((row) => row.id)).toEqual([
+        stoppedRows[2]!.id,
+      ]);
+
+      // 2. Startup failure after pre-start comment + user message appends at tail with inputIds and retries idempotently.
+      depGate.open();
+      await runIs(world, dep.id, "completed");
+      refuseOnce = vi
+        .spyOn(world.host.product.sessions, "refusedOf")
+        .mockImplementationOnce(async () => {
+          await failStartGate.wait;
+          return { mcpServers: "refused" };
+        });
+      const failTask = await task({ title: "Fail on start" });
+      const failChat = (await page(world, failTask.id))
+        .executionConversationId!;
+      await world.follow(`conversations.${failChat}`);
+      await runIs(world, failTask.id, "starting");
+      await world.host.product.tasks.board.postMessage(
+        failTask.id,
+        "Leader note before start failure",
+        { kind: "agent", agentId: leaderId },
+        { delivery: "steer", data: { taskRole: "leader" } },
+      );
+      const preFailUser = await world.sendTask(failTask.id, {
+        text: "User note before start failure",
+      });
+      failStartGate.open();
+      const failedRun = await runIs(world, failTask.id, "failed");
+      refuseOnce.mockRestore();
+      const failRows = world.timeline(failChat);
+      expect(failRows.map((row) => row.text)).toEqual([
+        "Fail on start",
+        "Leader note before start failure",
+        "User note before start failure",
+        expect.stringContaining("takes no tools from the host"),
+      ]);
+      const failedReply = failRows.find(
+        (row) => row.data.taskRunId === failedRun.id,
+      )!;
+      expect(failedReply.status).toBe("failed");
+      expect(failedReply.seq).toBe(failRows.at(-1)!.seq);
+      expect(failedReply.replyToId).toBe(preFailUser.message.id);
+      expect(failedReply.data.inputIds).toHaveLength(2);
+      expect(world.members(failChat)).toMatchObject([
+        { agentId: agent.id, status: "idle" },
+      ]);
+
+      // Double retry must be idempotent and re-deliver both pre-start inputs.
+      const retryArgs = {
+        conversationId: failChat,
+        messageId: failedReply.id,
+      };
+      await Promise.all([
+        world.call("conversations", "retry", retryArgs),
+        world.call("conversations", "retry", retryArgs),
+      ]);
+      const retriedRun = await runIs(world, failTask.id, "completed", 1);
+      expect(runsOf(world, failTask.id)).toHaveLength(2);
+      expect(ada.told.at(-1)!.input).toContain(
+        "Leader note before start failure",
+      );
+      expect(ada.told.at(-1)!.input).toContain(
+        "User note before start failure",
+      );
+      const retriedReply = world
+        .timeline(failChat)
+        .find((row) => row.data.taskRunId === retriedRun.id)!;
+      expect(retriedReply.seq).toBeGreaterThan(failedReply.seq);
+      expect(retriedReply.status).toBe("done");
+    } finally {
+      refuseOnce?.mockRestore();
+      depGate.open();
+      failStartGate.open();
+      await world.stop();
+    }
+  });
+
+  it("folds pre-start inputs arriving during async memory loading into the starting run and reuses legacy queued rows", async () => {
+    const memoryGate = latch();
+    const memoryEntered = latch();
+    const legacyDepGate = latch();
+    const ada = model(
+      finishes("Handled late pre-start input."),
+      async (turn, tools) => {
+        await holdsUntil(turn, legacyDepGate);
+        await finishes("Legacy dep done.")(turn, tools);
+      },
+      finishes("Legacy row reused."),
+    );
+    const { world, agent, others, task } = await yard({
+      runtimes: [claude(ada.turn)],
+      others: [{ name: "Leader", runtime: "claude" }],
+      plain: true,
+    });
+    const leaderId = others[0]!.id;
+    let holdMemory: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      // 1. A Leader comment arriving while memoryNote awaits is folded into Run 1 (no orphan Run 2).
+      holdMemory = vi
+        .spyOn(world.host.product.engine, "memoryNote")
+        .mockImplementationOnce(async () => {
+          memoryEntered.open();
+          await memoryGate.wait;
+          return "";
+        });
+      const target = await task({ title: "Late pre-start input" });
+      const chat = (await page(world, target.id)).executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      await memoryEntered.wait;
+      await world.host.product.tasks.board.postMessage(
+        target.id,
+        "Leader note during memoryNote",
+        { kind: "agent", agentId: leaderId },
+        { delivery: "steer", data: { taskRole: "leader" } },
+      );
+      memoryGate.open();
+      const run = await runIs(world, target.id, "completed");
+      expect(runsOf(world, target.id)).toHaveLength(1);
+      expect(ada.told[0]!.input).toContain("Leader note during memoryNote");
+      expect(world.timeline(chat).map((row) => row.text)).toEqual([
+        "Late pre-start input",
+        "Leader note during memoryNote",
+        "Handled late pre-start input.",
+      ]);
+      expect(
+        world.timeline(chat).find((row) => row.data.taskRunId === run.id)?.seq,
+      ).toBe(3);
+
+      // 2. An upgraded DB carrying a legacy `queued` reply row reuses it cleanly on start.
+      const depTask = await task({ title: "Legacy dep" });
+      const legacyTask = await task({
+        title: "Legacy queued row",
+        dependsOn: [{ task: `#${depTask.number}` }],
+      });
+      await page(world, depTask.id);
+      const legacyChat = (await page(world, legacyTask.id))
+        .executionConversationId!;
+      await world.follow(`conversations.${legacyChat}`);
+      await until(
+        () => runOf(world, legacyTask.id)?.queueReason === "waiting_deps",
+        "legacy queued run waiting on dep",
+      );
+      const waitingRun = runOf(world, legacyTask.id)!;
+      const timeline = world.host.product.engine.timeline;
+      const firstRequest = timeline.firstUserMessage(legacyChat)!;
+      const legacyRow = timeline.reply(legacyChat, agent.id, firstRequest);
+      timeline.setData(legacyRow.id, {
+        taskRunId: waitingRun.id,
+        taskRole: "executor",
+      });
+      legacyDepGate.open();
+      const legacyCompleted = await runIs(world, legacyTask.id, "completed");
+      expect(
+        world
+          .timeline(legacyChat)
+          .filter((row) => row.data.taskRunId === legacyCompleted.id),
+      ).toMatchObject([
+        { id: legacyRow.id, status: "done", replyToId: firstRequest.id },
+      ]);
+    } finally {
+      holdMemory?.mockRestore();
+      memoryGate.open();
+      legacyDepGate.open();
+      await world.stop();
     }
   });
 });

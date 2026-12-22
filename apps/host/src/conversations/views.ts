@@ -10,6 +10,7 @@ import {
   type ConversationInfo,
   type ConversationSummary,
   type HistoryResult,
+  type MemberStatus,
   type MemberView,
   type MessageView,
   type TimelineSection,
@@ -83,6 +84,14 @@ interface ViewDeps {
     agentId: string,
     exceptConversationId: string,
   ) => { conversationId: string | null; name: string } | undefined;
+  /**
+   * Pending member status derived from an external scheduler (e.g. a queued or
+   * starting task run that has not opened a reply row yet).
+   */
+  pendingMemberStatus?: (
+    conversation: ConversationRecord,
+    agentId: string,
+  ) => MemberStatus | undefined;
 }
 
 export class Views {
@@ -91,6 +100,7 @@ export class Views {
   readonly #projects: Pick<Projects, "get">;
   readonly #abilities: ViewDeps["abilities"];
   readonly #held: ViewDeps["held"];
+  readonly #pendingMemberStatus: ViewDeps["pendingMemberStatus"];
 
   constructor(deps: ViewDeps) {
     this.#conversations = deps.conversations;
@@ -98,6 +108,7 @@ export class Views {
     this.#projects = deps.projects;
     this.#abilities = deps.abilities;
     this.#held = deps.held;
+    this.#pendingMemberStatus = deps.pendingMemberStatus;
   }
 
   /**
@@ -163,14 +174,24 @@ export class Views {
 
   /** Where each member stands: its session, how far it has been shown, and what it has in flight. */
   membersOf(conversationId: string): MemberView[] {
+    const conversation = this.#conversations.get(conversationId);
     const activity = this.#timeline.memberActivity(conversationId);
-    return this.#conversations.participants(conversationId).map((member) => ({
-      agentId: member.agentId,
-      sessionId: member.sessionId,
-      lastSeq: member.lastSeq,
-      status: "idle",
-      ...(activity.get(member.agentId) ?? {}),
-    }));
+    return this.#conversations.participants(conversationId).map((member) => {
+      const live = activity.get(member.agentId);
+      const status =
+        live?.status ??
+        (conversation
+          ? this.#pendingMemberStatus?.(conversation, member.agentId)
+          : undefined) ??
+        "idle";
+      return {
+        agentId: member.agentId,
+        sessionId: member.sessionId,
+        lastSeq: member.lastSeq,
+        status,
+        ...(live?.activeReplyId ? { activeReplyId: live.activeReplyId } : {}),
+      };
+    });
   }
 
   /** What the list shows about every conversation. */

@@ -23,6 +23,7 @@ import type {
   InboxResults,
   InteractionView,
   InboxSections,
+  MemberStatus,
   TaskActor,
   TaskArchivedFilter,
   TaskArgs,
@@ -1729,6 +1730,24 @@ export class Tasks {
       .map((chat) => this.#workspaceSessionView(chat, taskId));
   }
 
+  /** Report `queued` on the execution chat member while an executor run waits
+   * to start, without persisting a premature reply row in `message`. */
+  pendingMemberStatus(
+    conversation: ConversationRecord,
+    agentId: string,
+  ): MemberStatus | undefined {
+    if (!conversation.taskId || conversation.stewardId !== agentId)
+      return undefined;
+    const open = this.#runs
+      .openOf(conversation.taskId)
+      .find(
+        (run) =>
+          run.agentId === null &&
+          (run.status === "queued" || run.status === "starting"),
+      );
+    return open ? "queued" : undefined;
+  }
+
   /** Bind board rules to the execution conversation only. The source
    * chat remains independent even when it dispatches several tasks. */
   scheduleFor(
@@ -1759,6 +1778,30 @@ export class Tasks {
       recovers: (reply) => {
         const runId = taskMessageMeta(reply.data).taskRunId;
         return runId !== null && this.#runs.isOpen(taskId, runId);
+      },
+      stopPending: () => {
+        const beforeSeq =
+          this.#deps.engine.conversations.get(conversationId)?.lastSeq ?? 0;
+        for (const run of this.#runs.openOf(taskId)) {
+          if (
+            run.agentId === null &&
+            (run.status === "queued" || run.status === "starting")
+          )
+            this.#runner.interrupt(taskId, run.id);
+        }
+        return this.#deps.engine.timeline
+          .after(conversationId, beforeSeq)
+          .filter((row) => row.author === "agent" && row.status === "stopped");
+      },
+      busy: () => this.#runs.openOf(taskId).some((run) => run.agentId === null),
+      retried: (failed) => {
+        const failedRunId = taskMessageMeta(failed.data).taskRunId;
+        if (failedRunId === null) return false;
+        const runs = this.#runs
+          .ofTask(taskId)
+          .filter((run) => run.agentId === null);
+        const at = runs.findIndex((run) => run.id === failedRunId);
+        return at >= 0 && at < runs.length - 1;
       },
       retry: (failed, source) => {
         this.#requireExecutor(taskId);

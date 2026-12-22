@@ -15,13 +15,27 @@ import { problemText } from "../../services/problem-text";
 
 export type TaskDetailState = ReturnType<typeof createTaskDetailState>;
 
+/** An open executor run waiting to start, before the host opens its reply row. */
+export interface PendingTaskRun {
+  taskId: string;
+  runId: string;
+  agentId: string;
+  status: "queued" | "starting";
+  createdAt: number;
+}
+
+function isPendingRunStatus(status: string): status is "queued" | "starting" {
+  return status === "queued" || status === "starting";
+}
+
 export function createTaskDetailState(props: { id: string; layout: Layout }) {
   const host = useHost();
   const target = () => `tasks.${props.id}`;
   follow(target);
   const task = () => host.section<BoardTaskDetail>(target(), "task");
 
-  // A run can wait for dependencies long after its reply was reserved.
+  // Historical databases may have replies reserved at `run_queued`; `run_started`
+  // supplies their true execution start time for display compatibility.
   const activity = computed(() =>
     host.section<TaskActivityView[]>(target(), "activity"),
   );
@@ -32,6 +46,23 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
         starts.set(event.runId, event.createdAt);
     }
     return starts;
+  });
+  const pendingRun = computed((): PendingTaskRun | undefined => {
+    const item = task();
+    if (!item) return undefined;
+    const agentId = executorOf(item);
+    if (!agentId) return undefined;
+    const open = item.runs.findLast(
+      (run) => run.agentId === null && isPendingRunStatus(run.status),
+    );
+    if (!open || !isPendingRunStatus(open.status)) return undefined;
+    return {
+      taskId: item.id,
+      runId: open.id,
+      agentId,
+      status: open.status,
+      createdAt: open.createdAt,
+    };
   });
 
   const load = useLoadState({
@@ -140,6 +171,7 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
   return {
     task,
     runStarts,
+    pendingRun,
     load,
     gone,
     retryStatus,

@@ -108,6 +108,7 @@ export function TaskDetail(props: TaskDetailProps) {
                     taskModel={state.task()?.modelOverride}
                     focusComposer={props.layout === "desktop" && !props.docked}
                     taskRunStarts={state.runStarts()}
+                    pendingTaskRun={state.pendingRun()}
                     questionRuns={state.task()?.runs ?? []}
                   />
                   <TaskDetailDialogs
