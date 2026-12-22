@@ -5165,7 +5165,7 @@ describe("the host's tools", () => {
           messageId: draft.id,
           edits: { workspace: "cloud" },
         }),
-      ).rejects.toThrow(/edits\.workspace cannot be "cloud"/);
+      ).rejects.toThrow(/edits\.workspace is not configurable, got "cloud"/);
       await expect(
         world.call("tasks", "confirmDraft", {
           conversationId: conversation.id,
@@ -5425,7 +5425,7 @@ describe("the host's tools", () => {
       );
       expect(archived.task.archivedAt).not.toBeNull();
 
-      // Non-Git project directory still resolves to `local` automatically via host detection.
+      // Non-Git project directory always resolves to `local` and refuses `workspace: "worktree"`.
       const plainDir = join(world.dataDir, "plain-project");
       mkdirSync(plainDir, { recursive: true });
       const { project: plainProject } = await world.project(plainDir);
@@ -5443,6 +5443,13 @@ describe("the host's tools", () => {
           assignee: agent.id,
         },
       });
+      await expect(
+        world.call("tasks", "confirmDraft", {
+          conversationId: plainConv.id,
+          messageId: plainDraft.id,
+          edits: { workspace: "worktree" },
+        }),
+      ).rejects.toThrow(/edits\.workspace cannot be "worktree"/);
       const confirmedPlain = await world.call<TaskResults["confirmDraft"]>(
         "tasks",
         "confirmDraft",
@@ -5452,6 +5459,110 @@ describe("the host's tools", () => {
         },
       );
       expect(confirmedPlain.task.workspace.mode).toBe("local");
+    } finally {
+      await world.stop();
+    }
+  }, 30_000);
+
+  it("auto-resolves local workspace and runs cleanly for a mixed project with a non-Git primary directory and a Git secondary directory", async () => {
+    const replies: { text: string; refused: boolean }[] = [];
+    const ada = model(
+      async (turn, tools) => {
+        const mine = served(tools);
+        replies.push(
+          await mine.call("draft_task", {
+            title: "Mixed Direct Task",
+            goal: "Run in a project whose primary directory is not a Git repository.",
+            acceptance: "Runs cleanly in local mode.",
+          }),
+        );
+        turn.say("Created directly.");
+      },
+      finishes("Mixed direct completed."),
+      async (turn, tools) => {
+        const mine = served(tools);
+        replies.push(
+          await mine.call("draft_task", {
+            title: "Mixed Draft Task",
+            goal: "Draft in mixed project and confirm.",
+            acceptance: "Confirms and runs cleanly in local mode.",
+          }),
+        );
+        turn.say("Drafted.");
+      },
+      finishes("Mixed draft completed."),
+    );
+    const { world, agent } = await yard({
+      runtimes: [claude(ada.turn)],
+    });
+    try {
+      // Primary directory is NOT a Git repo; nested secondary directory IS a Git repo.
+      const mixedRoot = join(world.dataDir, "hahaha");
+      const nestedRepo = join(mixedRoot, "Setsuna");
+      mkdirSync(mixedRoot, { recursive: true });
+      repository(nestedRepo);
+      const { project: mixedProject } = await world.project(mixedRoot);
+      const { directory: nestedDir } = await world.call<{
+        directory: { id: string };
+      }>("projects", "addDirectory", {
+        projectId: mixedProject.id,
+        path: nestedRepo,
+      });
+      const mixedConv = await world.conversation(mixedProject.id, [agent.id]);
+
+      // 1) createTasksDirectly: draft_task without workspace auto-resolves to `local` and runs.
+      await world.call("tasks", "setSettings", { createTasksDirectly: true });
+      const first = await world.send({
+        conversationId: mixedConv.id,
+        text: "Create a task in mixed project.",
+      });
+      await world.settled(mixedConv.id, first.replies[0]!.id, "done");
+      expect(replies[0]!.refused).toBe(false);
+      const directTask = boardOf(world).find(
+        (one) => one.title === "Mixed Direct Task",
+      )!;
+      expect(directTask.workspaceMode).toBe("local");
+      await page(world, directTask.id);
+      const directRun = await runIs(world, directTask.id, "completed");
+      expect(directRun.workspace).toBe(mixedRoot);
+
+      // 2) Draft + confirmDraft: also auto-resolves to `local` and runs cleanly.
+      await world.call("tasks", "setSettings", { createTasksDirectly: false });
+      const second = await world.send({
+        conversationId: mixedConv.id,
+        text: "Draft another task in mixed project.",
+      });
+      await world.settled(mixedConv.id, second.replies[0]!.id, "done");
+      expect(replies[1]!.refused).toBe(false);
+      const draftRow = world
+        .timeline(mixedConv.id)
+        .find(
+          (row) =>
+            row.kind === "task_draft" && row.data.title === "Mixed Draft Task",
+        )!;
+      const confirmed = await world.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        {
+          conversationId: mixedConv.id,
+          messageId: draftRow.id,
+        },
+      );
+      expect(confirmed.task.workspace.mode).toBe("local");
+      await page(world, confirmed.task.id);
+      const confirmedRun = await runIs(world, confirmed.task.id, "completed");
+      expect(confirmedRun.workspace).toBe(mixedRoot);
+
+      // 3) Targeting only the Git secondary directory resolves to `worktree`.
+      const [gitOnly] = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: mixedProject.id,
+          directoryIds: [nestedDir.id],
+          status: "backlog",
+          tasks: [{ title: "Nested Git Repo Only", assignee: agent.id }],
+        })
+      ).tasks;
+      expect(gitOnly!.workspace.mode).toBe("worktree");
     } finally {
       await world.stop();
     }

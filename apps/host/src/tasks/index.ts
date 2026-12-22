@@ -259,14 +259,37 @@ function fieldsOf(args: Args<TaskFields>): FieldsInput {
 }
 
 /**
+ * Enforce that callers cannot override the host-determined workspace mode: Git repositories always
+ * use `"worktree"` (isolated worktree / LayerFS) and non-Git directories always use `"local"`.
+ * Absent is the standard path; a legacy caller sending the exact matching mode stays compatible.
+ */
+function requireHostWorkspace(
+  where: string,
+  asked: string | undefined,
+  resolved: TaskWorkspaceMode,
+): void {
+  if (asked === undefined) return;
+  if (asked !== "worktree" && asked !== "local")
+    throw new TypeError(
+      `${where} is not configurable, got ${JSON.stringify(asked)}`,
+    );
+  if (asked !== resolved)
+    throw new TypeError(
+      resolved === "worktree"
+        ? `${where} cannot be "local"; Git repositories always use an isolated worktree`
+        : `${where} cannot be "worktree"; non-Git directories always use local`,
+    );
+}
+
+/**
  * What a call edits on its way to the board: the fields a draft's user may change, and who does the
  * work and which project it targets (`TaskDraftEdits`). Older clients may still send
- * `edits.workspace: "worktree"` which is ignored in favor of host detection; `"local"` and unknown
- * values are explicitly refused.
+ * `edits.workspace`; it is checked against the host-determined mode for the target directory.
  */
 function draftEditsOf(args: Args): FieldsInput & {
   assignee?: string | undefined;
   modelOverride?: string | null | undefined;
+  requestedWorkspace?: string | undefined;
   projectId?: string | undefined;
 } {
   const raw = args.raw("edits");
@@ -279,15 +302,21 @@ function draftEditsOf(args: Args): FieldsInput & {
     action: "confirmDraft",
     args: raw,
   });
-  if (raw.workspace !== undefined && raw.workspace !== "worktree")
+  const requestedWorkspace = edits.legacyString("workspace");
+  if (
+    requestedWorkspace !== undefined &&
+    requestedWorkspace !== "worktree" &&
+    requestedWorkspace !== "local"
+  )
     throw new TypeError(
-      `tasks.confirmDraft: edits.workspace cannot be ${JSON.stringify(raw.workspace)}; Git repositories always use an isolated worktree`,
+      `tasks.confirmDraft: edits.workspace is not configurable, got ${JSON.stringify(requestedWorkspace)}`,
     );
   const projectId = edits.optionalString("projectId");
   return {
     ...fieldsOf(edits),
     assignee: edits.optionalString("assignee"),
     modelOverride: edits.nullableString("modelOverride"),
+    ...(requestedWorkspace === undefined ? {} : { requestedWorkspace }),
     ...(projectId === undefined ? {} : { projectId }),
   };
 }
@@ -2104,16 +2133,20 @@ export class Tasks {
               conversationId: args.optionalString("conversationId"),
               parent: args.optionalString("parent"),
               status: args.optionalString("status"),
-              workspace: args.optionalString("workspace"),
+              workspace: args.legacyString("workspace"),
             },
             async () => {
               const tasks = newTasksOf(args);
               const parent = args.optionalString("parent");
               const conversationId = args.optionalString("conversationId");
-              const asked = args.optionalString("workspace");
-              if (asked !== undefined && asked !== "worktree")
+              const asked = args.legacyString("workspace");
+              if (
+                asked !== undefined &&
+                asked !== "worktree" &&
+                asked !== "local"
+              )
                 throw new TypeError(
-                  `tasks.create: workspace cannot be ${JSON.stringify(asked)}; Git repositories always use an isolated worktree`,
+                  `tasks.create: workspace is not configurable, got ${JSON.stringify(asked)}`,
                 );
               // A task made from a project's page belongs to the project it names; under a parent or
               // in a project chat the project is theirs. A free chat supplies only the source.
@@ -2177,12 +2210,11 @@ export class Tasks {
                 this.#deps.projects.get(places.projectId),
                 places.machineId,
               );
-              const workspace =
-                asked ??
-                (await this.workspaceFor(
-                  places.projectId,
-                  places.directoryIds,
-                ));
+              const workspace = await this.workspaceFor(
+                places.projectId,
+                places.directoryIds,
+              );
+              requireHostWorkspace("tasks.create: workspace", asked, workspace);
               return {
                 tasks: board.make(
                   {
@@ -2291,6 +2323,11 @@ export class Tasks {
           const workspace = await this.workspaceFor(
             places.projectId,
             places.directoryIds,
+          );
+          requireHostWorkspace(
+            "tasks.confirmDraft: edits.workspace",
+            edits.requestedWorkspace,
+            workspace,
           );
           // Re-check after awaiting directory probing so concurrent clicks never duplicate the task.
           const raceMade = this.#deps.drafts.madeBy(conversationId, messageId);

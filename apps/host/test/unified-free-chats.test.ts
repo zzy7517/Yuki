@@ -591,7 +591,6 @@ describe("safe fork matrix and task-workspace security isolation", () => {
       "create",
       {
         projectId: project.id,
-        workspace: "worktree",
         tasks: [{ title: "Fork guard task", assignee: ada.id }],
       },
     );
