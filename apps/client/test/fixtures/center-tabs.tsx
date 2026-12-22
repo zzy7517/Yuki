@@ -230,6 +230,7 @@ function Fixture(props: {
   let releaseStatus: (() => void) | undefined;
   let pauseTerminal = false;
   let releaseTerminal: (() => void) | undefined;
+  let fetchedCompare = false;
   const restartState = signal("");
 
   const record = (entry: string) => {
@@ -772,6 +773,34 @@ function Fixture(props: {
             plus: t2Status.plus + 1,
           } satisfies WorkspaceStatusView;
         }
+        if (props.scenario === "compare-fetch") {
+          if (args.refreshRemote === true) fetchedCompare = true;
+          return {
+            ...t2Status,
+            comparison: {
+              target: "origin/main",
+              custom: false,
+              branches: ["origin/main"],
+              state: fetchedCompare ? "diverged" : "ahead",
+              targetOid: fetchedCompare ? "99887766" : "11223344",
+              freshness: fetchedCompare ? "fetched" : "cached",
+              committed: {
+                snapshot: fetchedCompare ? "snap-2" : "snap-1",
+                changes: [
+                  {
+                    path: "src/login.ts",
+                    from: null,
+                    change: "modified",
+                    staged: false,
+                    plus: fetchedCompare ? 4 : 2,
+                    minus: 1,
+                  },
+                ],
+                truncated: false,
+              },
+            },
+          } satisfies WorkspaceStatusView;
+        }
         if (props.scenario === "changesCompare") {
           return {
             ...t2Status,
@@ -820,6 +849,29 @@ function Fixture(props: {
           record(`ws.diff:${path}`);
         }
         if (args.committed) {
+          if (props.scenario === "compare-fetch") {
+            const expected = fetchedCompare ? "snap-2" : "snap-1";
+            if (args.committed !== expected) {
+              throw new WireError("server", "Refresh the comparison", {
+                code: "stale_comparison",
+              });
+            }
+            return {
+              ...loginDiff,
+              path,
+              hunks: [
+                {
+                  ...loginDiff.hunks[0]!,
+                  lines: [
+                    {
+                      kind: "add",
+                      text: fetchedCompare ? "committed v2" : "committed v1",
+                    },
+                  ],
+                },
+              ],
+            };
+          }
           return { ...committedLoginDiff, path };
         }
         if (path === "README.md") {

@@ -314,10 +314,14 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
 
   const workspaceOpsDeps: WorkspaceOpsDeps = {
     async git(args, cwd, what, opts) {
+      const limit =
+        opts?.limitMs === undefined
+          ? GIT_MS
+          : Math.min(Math.max(opts.limitMs, 100), GIT_MS_MAX);
       const run = await runProgram("git", args, {
         cwd: directory(cwd, "cwd"),
         env: gitEnvironment(),
-        limitMs: GIT_MS,
+        limitMs: limit,
         maxStdout: opts?.maxStdout ?? GIT_STDOUT,
         maxStderr: GIT_STDERR,
       });

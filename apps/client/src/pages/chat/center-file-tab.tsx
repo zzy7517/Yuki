@@ -176,7 +176,10 @@ export function CenterFileTabView(props: {
               void state.showDiff(
                 props.tab.path,
                 props.tab.from ?? null,
-                props.tab.committed,
+                props.tab.committed
+                  ? (state.activeStatus()?.comparison?.committed?.snapshot ??
+                      props.tab.committed)
+                  : undefined,
               )
             }
           />

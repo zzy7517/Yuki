@@ -24,6 +24,7 @@ import type { Settings } from "../settings";
 import {
   compareCheckout,
   committedDiff,
+  refreshComparisonRemote,
   remoteRefs,
 } from "./workspace-comparison";
 import type { MachineOf } from "../machine-work";
@@ -32,6 +33,7 @@ import { layerTaskDirectory } from "./layerfs";
 import { listFiles, readWorkspaceFile } from "./workspace-files";
 import {
   commitAll,
+  isRepository,
   readCheckoutDiff,
   readCheckoutEntry,
   readCheckoutStatus,
@@ -224,13 +226,21 @@ export class TaskWorkspace {
         minus: 0,
         truncated: false,
       };
+    const saved = this.#deps.settings?.get(where.key);
+    let prefetched: "fetched" | "failed" | undefined;
+    if (
+      refreshRemote &&
+      (where.repository === true || (await isRepository(where)))
+    ) {
+      prefetched = await refreshComparisonRemote(where, saved);
+    }
     const status = await readCheckoutStatus(where);
     if (status.isGit) {
       status.comparison = await compareCheckout(
         where,
         status.branch,
-        this.#deps.settings?.get(where.key),
-        refreshRemote,
+        saved,
+        prefetched ?? false,
       );
     }
     return status;

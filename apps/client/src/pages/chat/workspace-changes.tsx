@@ -31,6 +31,8 @@ import {
 export type ChangesState = Pick<
   WorkspaceState,
   | "expanded"
+  | "fetchRemote"
+  | "fetching"
   | "gitless"
   | "many"
   | "openChange"
@@ -50,7 +52,7 @@ function ChangeRow(props: {
   onPrefetch?: ((change: ListedChange) => void) | undefined;
 }) {
   const c = colors();
-  const change = props.change;
+  const change = () => props.change;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const cancelPrefetch = () => {
     if (timer !== undefined) {
@@ -63,34 +65,36 @@ function ChangeRow(props: {
     cancelPrefetch();
     timer = setTimeout(() => {
       timer = undefined;
-      props.onPrefetch?.(change);
+      props.onPrefetch?.(change());
     }, PREFETCH_HOVER_MS);
   };
   cleanup(cancelPrefetch);
-  const counts = countsOf(change);
-  const full = changeFullPath(change.path, change.repo);
-  const stage = change.committed
-    ? uiText("workspaceBranchChanges")
-    : uiText(
-        change.change === "untracked"
-          ? "workspaceNew"
-          : change.change === "conflicted"
-            ? "workspaceConflict"
-            : change.staged
-              ? change.unstaged
-                ? "workspaceBoth"
-                : "workspaceStaged"
-              : "workspaceUnstaged",
-      );
-  const mark = {
-    modified: "M",
-    added: "A",
-    renamed: "R",
-    deleted: "D",
-    untracked: "?",
-    conflicted: "U",
-  }[change.change];
-  const caption = changeCaption(change.path, change.repo);
+  const counts = () => countsOf(change());
+  const full = () => changeFullPath(change().path, change().repo);
+  const stage = () =>
+    change().committed
+      ? uiText("workspaceBranchChanges")
+      : uiText(
+          change().change === "untracked"
+            ? "workspaceNew"
+            : change().change === "conflicted"
+              ? "workspaceConflict"
+              : change().staged
+                ? change().unstaged
+                  ? "workspaceBoth"
+                  : "workspaceStaged"
+                : "workspaceUnstaged",
+        );
+  const mark = () =>
+    ({
+      modified: "M",
+      added: "A",
+      renamed: "R",
+      deleted: "D",
+      untracked: "?",
+      conflicted: "U",
+    })[change().change];
+  const caption = () => changeCaption(change().path, change().repo);
   return (
     <View
       style={{
@@ -103,14 +107,19 @@ function ChangeRow(props: {
     >
       <View
         role="button"
-        accessibilityLabel={change.committed ? stage + " · " + full : full}
+        accessibilityLabel={
+          change().committed ? stage() + " · " + full() : full()
+        }
         tooltip={hint(
-          stage + " · " + (change.from ? change.from + " → " : "") + full,
+          stage() +
+            " · " +
+            (change().from ? change().from + " → " : "") +
+            full(),
           c,
         )}
         onPress={() => {
           cancelPrefetch();
-          props.onOpen(change);
+          props.onOpen(change());
         }}
         onMouseEnter={schedulePrefetch}
         onMouseLeave={cancelPrefetch}
@@ -132,7 +141,7 @@ function ChangeRow(props: {
       >
         <Icon
           name="file"
-          tone={change.staged ? "green" : "muted"}
+          tone={change().staged ? "green" : "muted"}
           size={icon.md}
         />
         <Label
@@ -141,7 +150,7 @@ function ChangeRow(props: {
           lines={1}
           style={{ flexShrink: 1, minWidth: 0 }}
         >
-          {baseName(change.path)}
+          {baseName(change().path)}
         </Label>
         <View
           style={{
@@ -159,30 +168,30 @@ function ChangeRow(props: {
             lines={1}
             style={{ flexShrink: 1 }}
           >
-            {caption}
+            {caption()}
           </Label>
         </View>
-        <If when={change.staged}>
+        <If when={change().staged}>
           <Label variant="caption" tone="muted">
-            {stage}
+            {stage()}
           </Label>
         </If>
-        <If when={change.plus > 0}>
+        <If when={change().plus > 0}>
           <Label variant="caption" mono tone="green" style={{ flexShrink: 0 }}>
-            {`+${counts.plus}`}
+            {`+${counts().plus}`}
           </Label>
         </If>
-        <If when={change.minus > 0}>
+        <If when={change().minus > 0}>
           <Label variant="caption" mono tone="red" style={{ flexShrink: 0 }}>
-            {`−${counts.minus}`}
+            {`−${counts().minus}`}
           </Label>
         </If>
         <Label
           mono
           variant="caption"
-          tone={mark === "D" ? "red" : mark === "A" ? "green" : "warning"}
+          tone={mark() === "D" ? "red" : mark() === "A" ? "green" : "warning"}
         >
-          {mark}
+          {mark()}
         </Label>
       </View>
     </View>
@@ -233,30 +242,32 @@ function Baseline(props: {
   comparison: WorkspaceComparison;
   state: ChangesState;
 }) {
-  const { section, comparison: info, state } = props;
-  const target = section.repo.target;
-  const failed = info.freshness === "failed";
-  const name = info.target ?? uiText("workspaceSelectBranch");
+  const target = () => props.section.repo.target;
+  const info = () => props.comparison;
+  const failed = () => info().freshness === "failed";
+  const name = () => info().target ?? uiText("workspaceSelectBranch");
+  const busy = () => props.state.fetching(target());
   return (
     <View style={{ paddingHorizontal: space[8], gap: space[4] }}>
       <View style={{ ...row, alignItems: "center", gap: space[8] }}>
         <View style={{ flex: 1, minWidth: 0 }}>
           <LayoutSelect
             accessibilityLabel={uiText("workspaceBaseline")}
-            searchable={info.branches.length > 10}
+            searchable={info().branches.length > 10}
             searchPlaceholder={uiText("search")}
             searchAccessibilityLabel={uiText("search")}
             cover={false}
             disabled={
-              state.reading() || (!info.custom && !info.branches.length)
+              props.state.reading() ||
+              (!info().custom && !info().branches.length)
             }
             items={[
               { value: "", title: uiText("workspaceAutomatic") },
-              ...info.branches.map((value) => ({ value, title: value })),
+              ...info().branches.map((value) => ({ value, title: value })),
             ]}
-            value={info.custom ? (info.target ?? "") : ""}
+            value={info().custom ? (info().target ?? "") : ""}
             onChange={({ value }) =>
-              void state.read({ target, branch: value ?? "" })
+              void props.state.read({ target: target(), branch: value ?? "" })
             }
             trigger={
               <View
@@ -271,7 +282,7 @@ function Baseline(props: {
                   {uiText("workspaceBaseline")}
                 </Label>
                 <Label variant="small" mono lines={1} style={{ flexShrink: 1 }}>
-                  {name}
+                  {name()}
                 </Label>
                 <Icon name="down" size={icon.sm} tone="muted" />
               </View>
@@ -282,33 +293,34 @@ function Baseline(props: {
           label={uiText("workspaceFetch")}
           tone="ghost"
           size={control.sm}
-          disabled={state.reading()}
-          onPress={() => void state.read({ target, fetch: true })}
+          busy={busy()}
+          disabled={props.state.reading() && !busy()}
+          onPress={() => void props.state.fetchRemote(target())}
         />
       </View>
-      <Label variant="caption" tone={failed ? "warning" : "muted"}>
-        {(info.targetOid?.slice(0, 8) ?? "") +
+      <Label variant="caption" tone={failed() ? "warning" : "muted"}>
+        {(info().targetOid?.slice(0, 8) ?? "") +
           "  " +
           uiText(
-            failed
+            failed()
               ? "workspaceFetchFailed"
-              : info.freshness === "fetched"
+              : info().freshness === "fetched"
                 ? "workspaceFetched"
                 : "workspaceCached",
           )}
       </Label>
-      <If when={!failed}>
+      <If when={!failed()}>
         <Label
           variant="caption"
           tone={
-            info.state === "merged"
+            info().state === "merged"
               ? "green"
-              : info.committed
+              : info().committed
                 ? "muted"
                 : "warning"
           }
         >
-          {uiText(comparisonWord(info))}
+          {uiText(comparisonWord(info()))}
         </Label>
       </If>
     </View>
@@ -322,18 +334,20 @@ function Group(props: {
   onOpenCenter?: ((change: ListedChange) => void) | undefined;
   onOpenAllCenter?: ((group: ChangesGroupOpen) => void) | undefined;
 }) {
-  const { state, section, committed } = props;
-  const items = committed ? section.committed : section.working;
-  const truncated = committed
-    ? section.answer?.comparison?.committed?.truncated
-    : section.answer?.truncated;
-  const label =
-    uiText(committed ? "workspaceBranchChanges" : "workspaceWorking") +
+  const items = () =>
+    props.committed ? props.section.committed : props.section.working;
+  const truncated = () =>
+    props.committed
+      ? props.section.answer?.comparison?.committed?.truncated
+      : props.section.answer?.truncated;
+  const label = () =>
+    uiText(props.committed ? "workspaceBranchChanges" : "workspaceWorking") +
     " " +
-    items.length +
-    (truncated ? "+" : "");
-  const key = JSON.stringify([section.repo.target, committed]);
-  const open = () => state.expanded(key);
+    items().length +
+    (truncated() ? "+" : "");
+  const key = () =>
+    JSON.stringify([props.section.repo.target, props.committed]);
+  const open = () => props.state.expanded(key());
   return (
     <View>
       <View
@@ -346,8 +360,8 @@ function Group(props: {
       >
         <View
           role="button"
-          accessibilityLabel={label}
-          onPress={() => state.toggle(key, !open())}
+          accessibilityLabel={label()}
+          onPress={() => props.state.toggle(key(), !open())}
           style={{
             ...row,
             flex: 1,
@@ -359,33 +373,49 @@ function Group(props: {
         >
           <Icon name={open() ? "down" : "right"} size={icon.sm} tone="muted" />
           <Label variant="small" weight={weight.strong} tone="muted">
-            {label}
+            {label()}
           </Label>
         </View>
-        <If when={items.length > 0}>
+        <If when={items().length > 0}>
           <Button
             label={uiText("workspaceViewAll")}
             tone="ghost"
             size={control.sm}
-            onPress={() =>
-              props.onOpenAllCenter
-                ? props.onOpenAllCenter({ section, committed, items })
-                : void state.openChange(items[0]!, { items, index: 0 })
-            }
+            onPress={() => {
+              const list = items();
+              if (props.onOpenAllCenter) {
+                props.onOpenAllCenter({
+                  section: props.section,
+                  committed: props.committed,
+                  items: list,
+                });
+              } else if (list[0]) {
+                void props.state.openChange(list[0], { items: list, index: 0 });
+              }
+            }}
           />
         </If>
       </View>
       <If when={open()}>
-        <Each of={items}>
+        <Each
+          of={items()}
+          key={(change) =>
+            change.path +
+            "\0" +
+            (change.committed ?? "") +
+            "\0" +
+            (change.from ?? "")
+          }
+        >
           {(change) => (
             <ChangeRow
               change={change()}
-              onOpen={props.onOpenCenter ?? state.openChange}
-              onPrefetch={state.prefetchDiff}
+              onOpen={props.onOpenCenter ?? props.state.openChange}
+              onPrefetch={props.state.prefetchDiff}
             />
           )}
         </Each>
-        <If when={truncated}>
+        <If when={truncated()}>
           <Label variant="caption" tone="muted" style={{ padding: space[8] }}>
             {uiText("workspaceMoreChanges")}
           </Label>
@@ -401,9 +431,9 @@ function Repository(props: {
   onOpenCenter?: ((change: ListedChange) => void) | undefined;
   onOpenAllCenter?: ((group: ChangesGroupOpen) => void) | undefined;
 }) {
-  const { section, state } = props;
   const c = colors();
-  const info = section.answer?.comparison;
+  const section = () => props.section;
+  const info = () => section().answer?.comparison;
   return (
     <View
       style={{
@@ -413,7 +443,7 @@ function Repository(props: {
         borderColor: c().border,
       }}
     >
-      <If when={state.many() || !section.answer}>
+      <If when={props.state.many() || !section().answer}>
         <View
           style={{
             ...row,
@@ -428,30 +458,36 @@ function Repository(props: {
             lines={1}
             style={{ flexShrink: 1 }}
           >
-            {section.repo.label}
+            {section().repo.label}
           </Label>
           <Icon name="gitBranch" size={icon.sm} tone="muted" />
           <Label variant="small" mono lines={1} style={{ flexShrink: 1 }}>
-            {section.answer?.branch ??
-              (section.answer ? "HEAD" : uiText("workspaceUnavailable"))}
+            {section().answer?.branch ??
+              (section().answer ? "HEAD" : uiText("workspaceUnavailable"))}
           </Label>
         </View>
       </If>
-      <If when={info}>
-        <Baseline state={state} section={section} comparison={info!} />
+      <If when={info()}>
+        {(comparison) => (
+          <Baseline
+            state={props.state}
+            section={section()}
+            comparison={comparison()}
+          />
+        )}
       </If>
-      <If when={section.answer}>
+      <If when={section().answer}>
         <Group
-          state={state}
-          section={section}
+          state={props.state}
+          section={section()}
           committed={false}
           onOpenCenter={props.onOpenCenter}
           onOpenAllCenter={props.onOpenAllCenter}
         />
-        <If when={info?.committed}>
+        <If when={info()?.committed}>
           <Group
-            state={state}
-            section={section}
+            state={props.state}
+            section={section()}
             committed
             onOpenCenter={props.onOpenCenter}
             onOpenAllCenter={props.onOpenAllCenter}
@@ -467,10 +503,9 @@ export function ChangesPane(props: {
   onOpenCenter?: ((change: ListedChange) => void) | undefined;
   onOpenAllCenter?: ((group: ChangesGroupOpen) => void) | undefined;
 }) {
-  const state = props.state;
   return (
     <If
-      when={!state.gitless()}
+      when={!props.state.gitless()}
       else={
         <EmptyState
           testID="workspace-not-git"
@@ -487,7 +522,7 @@ export function ChangesPane(props: {
       }
     >
       <If
-        when={state
+        when={props.state
           .sections()
           .some((s) => s.answer?.comparison || s.working.length || !s.answer)}
         else={
@@ -504,10 +539,13 @@ export function ChangesPane(props: {
         }
       >
         <SmoothScroll style={{ ...grow, minHeight: 0 }} scrollbar={false}>
-          <Each of={state.sections().filter((s) => s.answer?.isGit !== false)}>
+          <Each
+            of={props.state.sections().filter((s) => s.answer?.isGit !== false)}
+            key={(section) => JSON.stringify(section.repo.target)}
+          >
             {(section) => (
               <Repository
-                state={state}
+                state={props.state}
                 section={section()}
                 onOpenCenter={props.onOpenCenter}
                 onOpenAllCenter={props.onOpenAllCenter}

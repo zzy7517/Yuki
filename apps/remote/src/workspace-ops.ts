@@ -92,7 +92,7 @@ export interface WorkspaceOpsDeps {
     args: readonly string[],
     cwd: string,
     what: string,
-    options?: { maxStdout?: number },
+    options?: { maxStdout?: number; limitMs?: number },
   ) => Promise<WorkspaceGitResult>;
   readonly warn?: (message: string) => void;
 }
@@ -583,6 +583,9 @@ function parseRawEntries(
   return map;
 }
 
+const FETCH_LIMIT_MS = 60_000;
+const inFlightFetches = new Map<string, Promise<"fetched" | "failed">>();
+
 async function fetchRemoteLocal(
   root: string,
   target: string | null,
@@ -627,9 +630,53 @@ async function fetchRemoteLocal(
     ],
     root,
     "comparing branches",
+    { limitMs: FETCH_LIMIT_MS },
   );
   if (!fetched.ok) throw new Error(`fetch: ${fetched.said}`);
   return true;
+}
+
+/** Fetch remote tracking refs ahead of reading status so working and committed views stay consistent. */
+async function refreshRemoteLocal(
+  req: WorkspaceStatusRequest,
+  saved: string | undefined,
+  deps: WorkspaceOpsDeps,
+): Promise<"fetched" | "failed"> {
+  const key = JSON.stringify([req.root, req.scope, saved ?? null]);
+  const existing = inFlightFetches.get(key);
+  if (existing !== undefined) return existing;
+  const running = (async (): Promise<"fetched" | "failed"> => {
+    try {
+      const refsReply = await deps.git(
+        [
+          "--literal-pathspecs",
+          "--no-replace-objects",
+          "for-each-ref",
+          "--format=%(refname)%09%(objectname)%09%(symref)",
+          REMOTE_PREFIX,
+        ],
+        req.root,
+        "comparing branches",
+      );
+      if (!refsReply.ok) throw new Error(`for-each-ref: ${refsReply.said}`);
+      const available = parseRemoteRefs(refsReply.stdout);
+      const target =
+        typeof saved === "string"
+          ? saved
+          : automaticTarget(available, req.base);
+      const fetched = await fetchRemoteLocal(req.root, target, deps);
+      return fetched ? "fetched" : "failed";
+    } catch (error) {
+      deps.warn?.(
+        `[taskWorkspace] comparing branches, fetching: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return "failed";
+    }
+  })().finally(() => {
+    if (inFlightFetches.get(key) === running) inFlightFetches.delete(key);
+  });
+  inFlightFetches.set(key, running);
+  return running;
 }
 
 /**
@@ -658,8 +705,12 @@ export async function workspaceStatus(
 
   const saved = req.savedComparison ?? undefined;
   const refresh = req.refreshRemote === true;
+  const prefetched = refresh
+    ? await refreshRemoteLocal(req, saved, deps)
+    : undefined;
 
-  // Wave 1: all four independent git queries run concurrently on the checkout machine.
+  // Wave 1: all four independent git queries run concurrently on the checkout machine,
+  // after any remote fetch has settled so working changes, HEAD and remote refs match.
   const [statusReply, numstatReply, refsReply, headReply] = await Promise.all([
     deps.git(
       [
@@ -770,41 +821,16 @@ export async function workspaceStatus(
       target: typeof saved === "string" ? saved : null,
       custom: typeof saved === "string",
       state: "error",
-      freshness: "cached",
+      freshness: prefetched ?? "cached",
     };
     try {
       if (!refsReply.ok) throw new Error(`for-each-ref: ${refsReply.said}`);
-      let available = parseRemoteRefs(refsReply.stdout);
+      const available = parseRemoteRefs(refsReply.stdout);
       const pickTarget = () =>
         typeof saved === "string"
           ? saved
           : automaticTarget(available, req.base);
       view.target = pickTarget();
-      if (refresh) {
-        try {
-          const fetched = await fetchRemoteLocal(req.root, view.target, deps);
-          const refreshed = await deps.git(
-            [
-              "--literal-pathspecs",
-              "--no-replace-objects",
-              "for-each-ref",
-              "--format=%(refname)%09%(objectname)%09%(symref)",
-              REMOTE_PREFIX,
-            ],
-            req.root,
-            "comparing branches",
-          );
-          if (!refreshed.ok) throw new Error(`for-each-ref: ${refreshed.said}`);
-          available = parseRemoteRefs(refreshed.stdout);
-          view.target = pickTarget();
-          view.freshness = fetched ? "fetched" : "failed";
-        } catch (error) {
-          deps.warn?.(
-            `[taskWorkspace] comparing branches, fetching: ${error instanceof Error ? error.message : String(error)}`,
-          );
-          view.freshness = "failed";
-        }
-      }
       view.branches = [...available.refs.keys()];
       const oid = view.target ? available.refs.get(view.target) : undefined;
       if (!oid) {

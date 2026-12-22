@@ -106,6 +106,7 @@ export interface CenterOpenActions {
     repoLabel?: string | undefined;
   }) => void;
   refreshActive: (target: WorkspaceTarget) => void;
+  refreshTarget?: (target: WorkspaceTarget) => void;
   onRootPath?: ((target: WorkspaceTarget, path: string) => void) | undefined;
 }
 
@@ -701,6 +702,16 @@ export function createCenterTabsController(
           targetKey(tab.target) === targetKey(target)
         )
           hooks.refreshFile.get(tab.id)?.();
+      },
+      refreshTarget(target) {
+        const wanted = targetKey(target);
+        for (const tab of record.tabs()) {
+          if (
+            (tab.kind === "file" || tab.kind === "changes") &&
+            targetKey(tab.target) === wanted
+          )
+            hooks.refreshFile.get(tab.id)?.();
+        }
       },
       onRootPath: rememberRootPath,
     } satisfies CenterOpenActions,

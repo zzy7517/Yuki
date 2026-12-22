@@ -904,3 +904,30 @@ test("cold-cache central file tab waits for status rootPath before loading and b
   await app.press("label:Check drafts");
   await app.waitFor("text:Clean");
 });
+
+test("fetching remote in the right sidebar refreshes open committed diff tabs and keeps diff toggle fresh", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 900,
+    locale: "zh-CN",
+    platform: "web",
+    storage: { scenario: "compare-fetch" },
+  });
+  await app.waitFor("id:workspace-panel >> label:已提交 · src/login.ts");
+  await app.press("id:workspace-panel >> label:已提交 · src/login.ts");
+  await app.waitFor("text:committed v1");
+
+  // Click Fetch remote in the right sidebar: both sidebar and open center diff tab refresh.
+  await app.press("id:workspace-panel >> label:刷新远端");
+  await app.waitFor("text:committed v2");
+  await app.waitUntil(() =>
+    app.texts().some((text) => text.includes("99887766")),
+  );
+  expect(app.texts().some((text) => text.includes("已刷新"))).toBe(true);
+
+  // Switching Diff -> File -> Diff uses the refreshed committed snapshot without stale_comparison.
+  await app.press("id:center-file-path >> label:文件");
+  await app.waitFor("id:workspace-file");
+  await app.press("id:center-file-path >> label:差异");
+  await app.waitFor("text:committed v2");
+});

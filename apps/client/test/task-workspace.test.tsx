@@ -620,6 +620,54 @@ test("comparison never offers to commit a squash and keeps local changes on a fa
   expect(app.shows("label:Commit message")).toBe(true);
 });
 
+test("remote fetch updates comparison, working changes, file tree, and keeps changes visible on RPC timeout", async () => {
+  const app = await openAt("compare-refresh");
+  await app.waitFor("label:Committed 2");
+  expect(app.shows("label:Uncommitted 1")).toBe(true);
+  expect(app.shows("label:src/dirty.ts")).toBe(true);
+  expect(app.texts().some((s) => s.includes("5b3f1d09"))).toBe(true);
+
+  // Load the Files tab once so it must refresh alongside remote fetch.
+  await app.press("label:Files");
+  await app.waitFor("label:src/dirty.ts");
+  await app.press("label:Changes");
+  await app.waitFor("label:Committed 2");
+
+  // Start remote fetch: button shows busy while the fetch is in flight.
+  await app.press("label:Fetch remote");
+  await app.waitUntil(
+    () => app.accessibility("label:Fetch remote")?.busy === true,
+  );
+  await app.press("label:Finish fetch");
+
+  // Comparison, committed list, uncommitted list, and header counts all update in place.
+  await app.waitFor("label:Committed 0");
+  await app.waitFor("label:src/after.ts");
+  expect(app.shows("label:src/dirty.ts")).toBe(false);
+  expect(app.shows("label:Committed · src/auth/session.ts")).toBe(false);
+  expect(app.texts().some((s) => s.includes("9f8e7d6c"))).toBe(true);
+  expect(app.texts().some((s) => s.includes("Fetched"))).toBe(true);
+  expect(app.texts()).toContain("Merged · target contains HEAD");
+  expect(app.texts()).toContain("+5");
+  expect(app.texts()).toContain("−2");
+  expect(app.accessibility("label:Fetch remote")?.busy).toBe(false);
+
+  // The previously loaded Files tab was refreshed too.
+  await app.press("label:Files");
+  await app.waitFor("label:src/after.ts");
+  expect(app.shows("label:src/dirty.ts")).toBe(false);
+
+  // An RPC timeout during a second remote fetch keeps local changes visible and marks fetch failed.
+  await app.press("label:Changes");
+  await app.waitFor("label:src/after.ts");
+  await app.press("label:Fetch remote");
+  await app.waitUntil(() =>
+    app.texts().some((s) => s.includes("Fetch failed")),
+  );
+  expect(app.shows("label:src/after.ts")).toBe(true);
+  expect(app.shows("label:Commit message")).toBe(true);
+});
+
 test("branches with more than one common ancestor are said so, as what they are, with nothing listed as committed", async () => {
   const app = await openAt("crossed");
   await app.waitFor(
