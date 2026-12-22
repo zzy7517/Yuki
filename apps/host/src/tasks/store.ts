@@ -14,13 +14,18 @@ import type {
   TaskActor,
   TaskBaseSyncStatus,
   TaskBaseSyncView,
+  TaskCommentKind,
   TaskQueueReason,
   TaskRunStatus,
   TaskWorkspaceMode,
 } from "@yuki/client-contracts";
 import {
+  commentEntry,
   conversationData,
   statusData,
+  stripTaskActivityMessageData,
+  taskCommentKind,
+  taskMessageMeta,
   titleData,
 } from "@yuki/client-contracts";
 /**
@@ -184,6 +189,24 @@ interface ActivityRow extends Row {
   created_at: number;
 }
 
+interface JoinedActivityRow extends Row {
+  id: string;
+  task_id: string;
+  run_id: string | null;
+  kind: string;
+  actor: string;
+  actor_agent: string | null;
+  body: string | null;
+  activity_data: string;
+  message_data: string | null;
+  created_at: number;
+}
+
+/** A timeline entry plus its typed comment classification read by `TaskInbox`. */
+export interface TaskInboxActivity extends TaskActivityView {
+  commentKind: TaskCommentKind;
+}
+
 /**
  * The files a description carries, as the column keeps them. A column that holds what it should
  * not is shown as none of them (nothing else can be drawn), and said so through `unreadable`.
@@ -345,26 +368,37 @@ const recordOf = (
   archivedBy: row.archived_by,
 });
 
-const activityOf = (
-  row: ActivityRow,
-  unreadable: Unreadable = () => undefined,
-): TaskActivityView => {
-  const theEntry = (how: string): string =>
-    `the data of entry ${row.id} of task ${row.task_id} (${how})`;
-  let data: Record<string, unknown> = {};
+function parseJsonObject(
+  raw: string,
+  what: (how: string) => string,
+  unreadable: Unreadable,
+): Record<string, unknown> {
   try {
-    const parsed: unknown = JSON.parse(row.data);
+    const parsed: unknown = JSON.parse(raw);
     if (
       typeof parsed === "object" &&
       parsed !== null &&
       !Array.isArray(parsed)
     ) {
-      data = parsed as Record<string, unknown>;
-    } else unreadable(theEntry("not an object"));
+      return parsed as Record<string, unknown>;
+    }
+    unreadable(what("not an object"));
   } catch {
     // A column that holds JSON can hold anything; a bad one degrades to empty, and is said so.
-    unreadable(theEntry("not JSON"));
+    unreadable(what("not JSON"));
   }
+  return {};
+}
+
+const activityOf = (
+  row: ActivityRow,
+  unreadable: Unreadable = () => undefined,
+): TaskActivityView => {
+  const data = parseJsonObject(
+    row.data,
+    (how) => `the data of entry ${row.id} of task ${row.task_id} (${how})`,
+    unreadable,
+  );
   return {
     id: row.id,
     kind: row.kind as TaskActivityKind,
@@ -945,19 +979,83 @@ export class TaskStore {
     return this.#store.run("DELETE FROM task WHERE id = ?", id).changes > 0;
   }
 
-  /** Everything that happened to a task, oldest first. */
-  activity(taskId: string): TaskActivityView[] {
+  /**
+   * Read every timeline row joined with its linked chat message once. Public wire views
+   * (`activity`) and host-internal inbox classification (`inboxActivities`) both project from
+   * these parsed rows via `@yuki/client-contracts` helpers rather than raw SQLite JSON surgery.
+   */
+  #joinedActivities(taskId: string): {
+    view: TaskActivityView;
+    messageData: Record<string, unknown> | null;
+  }[] {
     return this.#store
-      .all<ActivityRow>(
+      .all<JoinedActivityRow>(
         `SELECT a.id, a.task_id, a.run_id, a.kind, a.actor, a.actor_agent, a.created_at,
           COALESCE(m.text, a.body) AS body,
-          CASE WHEN json_extract(m.data, '$.taskReport') = 1 THEN '{}'
-               ELSE COALESCE(json_remove(m.data, '$.joined', '$.joinedReplies', '$.blocks', '$.woke', '$.taskRole', '$.progressForRunId', '$.progressForReplyId', '$.sourceTaskNumber'), a.data) END AS data
+          a.data AS activity_data,
+          m.data AS message_data
          FROM task_activity a LEFT JOIN message m ON m.id = a.message_id
          WHERE a.task_id = ? ORDER BY a.rowid`,
         taskId,
       )
-      .map((row) => activityOf(row, this.#unreadableOf(row.id)));
+      .map((row) => {
+        const warn = this.#unreadableOf(row.id);
+        const messageData =
+          row.message_data === null
+            ? null
+            : parseJsonObject(
+                row.message_data,
+                (how) =>
+                  `the linked message data of entry ${row.id} of task ${row.task_id} (${how})`,
+                warn,
+              );
+        const data =
+          messageData !== null
+            ? stripTaskActivityMessageData(messageData)
+            : parseJsonObject(
+                row.activity_data,
+                (how) =>
+                  `the data of entry ${row.id} of task ${row.task_id} (${how})`,
+                warn,
+              );
+        return {
+          view: {
+            id: row.id,
+            kind: row.kind as TaskActivityKind,
+            runId: row.run_id,
+            actor: {
+              kind: row.actor as TaskActor["kind"],
+              agentId: row.actor_agent,
+            },
+            body: row.body,
+            data,
+            createdAt: row.created_at,
+          },
+          messageData,
+        };
+      });
+  }
+
+  /** Everything that happened to a task, oldest first. */
+  activity(taskId: string): TaskActivityView[] {
+    return this.#joinedActivities(taskId).map(({ view }) => view);
+  }
+
+  /**
+   * Task timeline entries with typed comment classification (`TaskCommentKind`) derived from the
+   * linked chat message metadata, keeping the public `activity()` wire shape untouched.
+   */
+  inboxActivities(taskId: string): TaskInboxActivity[] {
+    return this.#joinedActivities(taskId).map(({ view, messageData }) => ({
+      ...view,
+      commentKind:
+        view.kind === "comment"
+          ? taskCommentKind(
+              taskMessageMeta(messageData ?? view.data),
+              commentEntry(messageData ?? view.data),
+            )
+          : "general",
+    }));
   }
 
   #log(

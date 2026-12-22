@@ -5,6 +5,7 @@
  */
 import type {
   BoardTaskDetail,
+  ConversationResults,
   InboxItemView,
   TaskDetailSections,
   TaskResults,
@@ -801,12 +802,15 @@ describe("inbox rows follow the task they open", () => {
           () => openRowOf(world, direct.id)?.kind === "question",
           "question row after comment_task + ask_user",
         );
-        // No WebSocket snapshot ever showed kind="created" for the directly started todo task.
+        // No WebSocket snapshot ever showed kind="created" or executor progress kind="comment"
+        // for the directly started todo task before ask_user landed.
         expect(
           snapshots.some((snap) =>
             snap.some(
               (r) =>
-                r.taskId === direct.id && !r.archived && r.kind === "created",
+                r.taskId === direct.id &&
+                !r.archived &&
+                (r.kind === "created" || r.kind === "comment"),
             ),
           ),
         ).toBe(false);
@@ -834,7 +838,9 @@ describe("inbox rows follow the task they open", () => {
         ).toBe(false);
         expect(openUnread(world)).toBe(1);
 
-        // 4. Replying in chat after failure queues & resumes -> clears the failed row while running.
+        // 4. Replying in chat after failure queues & resumes -> clears the failed row while running,
+        // and an executor progress comment during the resumed run must NOT re-open the inbox.
+        snapshots.length = 0;
         resetFollowUp();
         await world.call("conversations", "send", {
           conversationId: directPage.executionConversationId!,
@@ -861,6 +867,545 @@ describe("inbox rows follow the task they open", () => {
     } finally {
       releaseBlocker();
       releaseFollowUp();
+      await world.stop();
+    }
+  }, 45_000);
+
+  it("keeps executor progress notes out of inbox across direct start, draft confirm, follow-up resume, and reconnect", async () => {
+    let releaseWork = (): void => undefined;
+    let workHeld = new Promise<void>((resolve) => {
+      releaseWork = resolve;
+    });
+    const resetWork = () => {
+      workHeld = new Promise<void>((resolve) => {
+        releaseWork = resolve;
+      });
+    };
+    let progressPosted = (): void => undefined;
+    let waitProgress = new Promise<void>((resolve) => {
+      progressPosted = resolve;
+    });
+    const resetProgress = () => {
+      waitProgress = new Promise<void>((resolve) => {
+        progressPosted = resolve;
+      });
+    };
+    let runCount = 0;
+
+    const turn: Turn = async (scripted) => {
+      const tools = await toolsOf(scripted);
+      const names = await tools.names();
+      if (!names.includes("finish_task")) {
+        const said = await tools.call("draft_task", {
+          title: "Confirmed with progress",
+          goal: "Confirm draft and emit progress note.",
+          acceptance: "Progress note never enters inbox.",
+        });
+        scripted.say(said.text);
+        return;
+      }
+      runCount += 1;
+      const note = await tools.call("comment_task", {
+        body: `Progress update #${runCount}: starting work.`,
+      });
+      expect(note.refused).toBe(false);
+      progressPosted();
+      scripted.say(`Working pass #${runCount}.`);
+      await Promise.race([
+        workHeld,
+        new Promise<void>((resolve) =>
+          scripted.signal.addEventListener("abort", () => resolve(), {
+            once: true,
+          }),
+        ),
+      ]);
+      await tools.call("finish_task", {
+        summary: `Completed pass #${runCount}.`,
+      });
+    };
+
+    const world = await World.start({
+      runtimes: registryOf(runtimeOf("claude", turn, "Claude Code")),
+    });
+    try {
+      const agent = await world.agent("Ada");
+      const dir = join(world.dataDir, "repo");
+      repository(dir);
+      const { project } = await world.project(dir);
+      const conversation = await world.conversation(project.id, [agent.id]);
+      await world.follow("inbox");
+
+      const snapshots: InboxItemView[][] = [];
+      let watcherState = initialWireState();
+      let watcherReady = (): void => undefined;
+      const greeted = new Promise<void>((resolve) => {
+        watcherReady = resolve;
+      });
+      const openWatcher = () => {
+        const watcher = new Wire({
+          open: (events) =>
+            fromWebSocket(
+              new WebSocket(
+                `${world.host.url.replace("http://", "ws://")}/ws`,
+              ) as unknown as WebSocketLike,
+              events,
+            ),
+          store: {
+            getState: () => watcherState,
+            setState: (
+              update:
+                | Partial<WireState>
+                | ((current: WireState) => Partial<WireState>),
+            ) => {
+              const before = watcherState.targets.inbox?.sections.items;
+              watcherState = {
+                ...watcherState,
+                ...(typeof update === "function"
+                  ? update(watcherState)
+                  : update),
+              };
+              const after = watcherState.targets.inbox?.sections.items as
+                | InboxItemView[]
+                | undefined;
+              if (after !== undefined && after !== before) {
+                snapshots.push(after.map((one) => ({ ...one })));
+              }
+            },
+          },
+          observer: { hello: watcherReady },
+        });
+        watcher.connect();
+        return watcher;
+      };
+
+      const watcher = openWatcher();
+      try {
+        await greeted;
+        watcher.subscribe("inbox");
+        await until(
+          () => (watcherState.targets.inbox?.version ?? 0) > 0,
+          "watcher subscribed to inbox",
+        );
+
+        // 1. Direct user creation -> starts -> posts first progress comment -> inbox stays empty.
+        snapshots.length = 0;
+        const { tasks: created } = await world.call<TaskResults["create"]>(
+          "tasks",
+          "create",
+          {
+            projectId: project.id,
+            tasks: [{ title: "Direct progress task", assignee: agent.id }],
+          },
+        );
+        const directTask = created[0]!;
+        await waitProgress;
+        await page(world, directTask.id);
+        await until(
+          () => (detail(world, directTask.id)?.comments ?? 0) >= 1,
+          "first progress comment recorded on direct task",
+        );
+        expect(openRowOf(world, directTask.id)).toBeUndefined();
+        expect(openUnread(world)).toBe(0);
+        expect(
+          snapshots.some((snap) =>
+            snap.some((r) => r.taskId === directTask.id && !r.archived),
+          ),
+        ).toBe(false);
+
+        // Finish direct task -> review appears.
+        releaseWork();
+        await until(
+          () => openRowOf(world, directTask.id)?.kind === "review",
+          "review row after direct task finishes",
+        );
+        expect(openUnread(world)).toBe(1);
+
+        // 2. User follow-up message resumes task -> worker posts progress comment -> stays out of inbox.
+        snapshots.length = 0;
+        resetWork();
+        resetProgress();
+        const directPage = await page(world, directTask.id);
+        await world.call("conversations", "send", {
+          conversationId: directPage.executionConversationId!,
+          text: "Please also verify reconnect behavior.",
+        });
+        await waitProgress;
+        await until(
+          () =>
+            detail(world, directTask.id)?.status === "in_progress" &&
+            openRowOf(world, directTask.id) === undefined,
+          "resumed task with progress comment to stay out of inbox",
+        );
+        expect(openUnread(world)).toBe(0);
+        expect(
+          snapshots.some((snap) =>
+            snap.some(
+              (r) =>
+                r.taskId === directTask.id &&
+                !r.archived &&
+                r.kind === "comment",
+            ),
+          ),
+        ).toBe(false);
+
+        // Reconnect a fresh WebSocket client while the task is running with progress comments:
+        // hello snapshot and subscribed state must show 0 open inbox items and 0 unread.
+        let freshState = initialWireState();
+        let freshGreeted = (): void => undefined;
+        const freshHello = new Promise<void>((resolve) => {
+          freshGreeted = resolve;
+        });
+        const fresh = new Wire({
+          open: (events) =>
+            fromWebSocket(
+              new WebSocket(
+                `${world.host.url.replace("http://", "ws://")}/ws`,
+              ) as unknown as WebSocketLike,
+              events,
+            ),
+          store: {
+            getState: () => freshState,
+            setState: (
+              update:
+                | Partial<WireState>
+                | ((current: WireState) => Partial<WireState>),
+            ) => {
+              freshState = {
+                ...freshState,
+                ...(typeof update === "function" ? update(freshState) : update),
+              };
+            },
+          },
+          observer: { hello: freshGreeted },
+        });
+        fresh.connect();
+        try {
+          await freshHello;
+          const helloItems =
+            (freshState.targets.inbox?.sections.items as
+              | InboxItemView[]
+              | undefined) ?? [];
+          expect(helloItems.filter((r) => !r.archived)).toEqual([]);
+        } finally {
+          fresh.close();
+        }
+
+        // Complete resumed direct task and mark done so inbox is clean for draft-confirm check.
+        releaseWork();
+        await until(
+          () => openRowOf(world, directTask.id)?.kind === "review",
+          "second review after resumed run",
+        );
+        await world.call("tasks", "update", {
+          taskId: directTask.id,
+          status: "done",
+        });
+        await until(() => openItems(world).length === 0, "done task cleared");
+
+        // 3. Confirming a draft -> starts -> posts progress comment -> draft archives, task never flashes.
+        resetWork();
+        resetProgress();
+        snapshots.length = 0;
+        const confirmed = await drafted(
+          world,
+          conversation.id,
+          "Confirmed with progress",
+          "todo",
+        );
+        await waitProgress;
+        await page(world, confirmed.id);
+        await until(
+          () => (detail(world, confirmed.id)?.comments ?? 0) >= 1,
+          "progress comment on confirmed draft task",
+        );
+        expect(openRowOf(world, confirmed.id)).toBeUndefined();
+        expect(openItems(world)).toEqual([]);
+        expect(openUnread(world)).toBe(0);
+        expect(
+          snapshots.some((snap) =>
+            snap.some((r) => r.taskId === confirmed.id && !r.archived),
+          ),
+        ).toBe(false);
+
+        releaseWork();
+        await until(
+          () => openRowOf(world, confirmed.id)?.kind === "review",
+          "review row after confirmed draft finishes",
+        );
+      } finally {
+        watcher.close();
+      }
+    } finally {
+      releaseWork();
+      await world.stop();
+    }
+  }, 45_000);
+
+  it("keeps worker-to-worker messages and leader steers out of inbox without shadowing ask_user, preserves blocked finish_task reports, and cleans stale progress rows on restart", async () => {
+    let blockedFinish = false;
+    let askMode = false;
+    let senderTargetNumber: number | null = null;
+    let leaderSteerNumber: number | null = null;
+    let releaseTarget = (): void => undefined;
+    const targetHeld = new Promise<void>((resolve) => {
+      releaseTarget = resolve;
+    });
+    let targetEntered = (): void => undefined;
+    const waitTargetEntered = new Promise<void>((resolve) => {
+      targetEntered = resolve;
+    });
+
+    const turn: Turn = async (scripted) => {
+      const tools = await toolsOf(scripted);
+      const names = await tools.names();
+      if (!names.includes("finish_task")) {
+        if (leaderSteerNumber !== null) {
+          const targetRef = `#${leaderSteerNumber}`;
+          leaderSteerNumber = null;
+          const said = await tools.call("comment_task", {
+            task: targetRef,
+            body: "Keep the change minimal.",
+            delivery: "steer",
+          });
+          scripted.say(said.text);
+        }
+        return;
+      }
+      if (blockedFinish) {
+        blockedFinish = false;
+        const said = await tools.call("finish_task", {
+          status: "blocked",
+          summary: "Blocked on external API token.",
+        });
+        scripted.say(said.text);
+        return;
+      }
+      if (senderTargetNumber !== null) {
+        const targetRef = `#${senderTargetNumber}`;
+        senderTargetNumber = null;
+        await tools.call("message_worker", {
+          task: targetRef,
+          body: "FYI: dependency contract is ready.",
+          delivery: "steer",
+        });
+        scripted.say("Notified peer worker.");
+        return;
+      }
+      if (askMode) {
+        askMode = false;
+        await tools.call("comment_task", {
+          body: "Inspecting target repository.",
+        });
+        const asked = await tools.call("ask_user", {
+          question: "Approve schema migration?",
+          options: ["yes", "no"],
+        });
+        scripted.say(asked.text);
+        return;
+      }
+      await tools.call("comment_task", { body: "Running target work." });
+      targetEntered();
+      scripted.say("Holding target run.");
+      await Promise.race([
+        targetHeld,
+        new Promise<void>((resolve) =>
+          scripted.signal.addEventListener("abort", () => resolve(), {
+            once: true,
+          }),
+        ),
+      ]);
+      await tools.call("finish_task", { summary: "Target complete." });
+    };
+
+    const world = await World.start({
+      runtimes: registryOf(runtimeOf("claude", turn, "Claude Code")),
+    });
+    try {
+      const agent = await world.agent("Ada");
+      const peer = await world.agent("Bo");
+      const dir = join(world.dataDir, "repo");
+      repository(dir);
+      const { project } = await world.project(dir);
+      await world.follow("inbox");
+
+      // 1. Worker-to-worker message and Leader steer to a running task do not open an inbox row.
+      const { globalLeader } = await world.call<
+        ConversationResults["ensureGlobalLeader"]
+      >("conversations", "ensureGlobalLeader", { agentId: peer.id });
+      await world.follow(`conversations.${globalLeader.conversationId}`);
+      const { tasks: targetBatch } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [{ title: "Peer target task", assignee: agent.id }],
+        },
+      );
+      const targetTask = targetBatch[0]!;
+      await waitTargetEntered;
+      expect(openRowOf(world, targetTask.id)).toBeUndefined();
+
+      leaderSteerNumber = targetTask.number;
+      const { replies: leaderReplies } = await world.send({
+        conversationId: globalLeader.conversationId,
+        text: "Steer the target task",
+      });
+      await world.settled(
+        globalLeader.conversationId,
+        leaderReplies[0]!.id,
+        "done",
+      );
+      await page(world, targetTask.id);
+      await until(
+        () => (detail(world, targetTask.id)?.comments ?? 0) >= 2,
+        "leader steer delivered to running target",
+      );
+      expect(openRowOf(world, targetTask.id)).toBeUndefined();
+      expect(openUnread(world)).toBe(0);
+
+      senderTargetNumber = targetTask.number;
+      const { tasks: senderBatch } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [{ title: "Peer sender task", assignee: peer.id }],
+        },
+      );
+      const senderTask = senderBatch[0]!;
+      await page(world, senderTask.id);
+      await until(
+        () => detail(world, senderTask.id)?.runStatus === "completed",
+        "peer sender task to finish messaging target",
+      );
+      await until(
+        () => (detail(world, targetTask.id)?.comments ?? 0) >= 3,
+        "peer message delivered to running target",
+      );
+      expect(openRowOf(world, targetTask.id)).toBeUndefined();
+      expect(openRowOf(world, senderTask.id)).toBeUndefined();
+      expect(openUnread(world)).toBe(0);
+
+      // 2. Worker-to-worker message to a task waiting on `ask_user` does NOT shadow the question.
+      askMode = true;
+      const { tasks: askBatch } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [{ title: "Waiting on user task", assignee: agent.id }],
+        },
+      );
+      const askTask = askBatch[0]!;
+      await until(
+        () => openRowOf(world, askTask.id)?.kind === "question",
+        "ask_user question in inbox",
+      );
+      const originalQuestionId = openRowOf(world, askTask.id)!.messageId;
+
+      senderTargetNumber = askTask.number;
+      const { tasks: sender2Batch } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [{ title: "Peer sender 2", assignee: peer.id }],
+        },
+      );
+      await page(world, sender2Batch[0]!.id);
+      await until(
+        () => detail(world, sender2Batch[0]!.id)?.runStatus === "completed",
+        "second peer message sent",
+      );
+      await page(world, askTask.id);
+      await until(
+        () => (detail(world, askTask.id)?.comments ?? 0) >= 3,
+        "peer message recorded on blocked task",
+      );
+      expect(openRowOf(world, askTask.id)).toMatchObject({
+        kind: "question",
+        messageId: originalQuestionId,
+        unread: true,
+      });
+
+      // 3. `finish_task` with status "blocked" still notifies the user via its report comment.
+      blockedFinish = true;
+      const { tasks: blockedBatch } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [{ title: "Blocked report task", assignee: agent.id }],
+        },
+      );
+      const blockedTask = blockedBatch[0]!;
+      await until(
+        () => openRowOf(world, blockedTask.id)?.kind === "comment",
+        "blocked finish_task report in inbox",
+      );
+      expect(openRowOf(world, blockedTask.id)).toMatchObject({
+        status: "blocked",
+        detail: "Blocked on external API token.",
+        unread: true,
+      });
+
+      // 4. Simulate a stale pre-upgrade progress-comment row on a running task, then restart:
+      // Tasks.register re-syncs inbox and clears the stale progress row while preserving real items.
+      releaseTarget();
+      await until(
+        () => openRowOf(world, targetTask.id)?.kind === "review",
+        "target task finished",
+      );
+      await world.call("tasks", "update", {
+        taskId: targetTask.id,
+        status: "in_progress",
+      });
+      await until(
+        () => openRowOf(world, targetTask.id) === undefined,
+        "target review archived",
+      );
+      // Inject a stale open comment row as an older host build would have written for progress_note.
+      world.host.product.tasks.inbox.note({
+        id: targetTask.id,
+        taskId: targetTask.id,
+        kind: "comment",
+        sourceId: "legacy-progress-row",
+        title: targetTask.title,
+        number: targetTask.number,
+        detail: "Running target work.",
+        status: "in_progress",
+        actorAgentId: agent.id,
+        conversationId: null,
+        messageId: null,
+        at: Date.now(),
+      });
+      await until(
+        () => openRowOf(world, targetTask.id)?.kind === "comment",
+        "injected stale comment row visible before restart",
+      );
+
+      const dataDir = world.dataDir;
+      await world.halt();
+      const again = await World.start({
+        dataDir,
+        runtimes: registryOf(runtimeOf("claude", turn, "Claude Code")),
+        taskRuns: false,
+      });
+      try {
+        await again.follow("inbox");
+        await until(
+          () => openRowOf(again, askTask.id)?.kind === "question",
+          "inbox loaded after restart",
+        );
+        expect(openRowOf(again, targetTask.id)).toBeUndefined();
+        expect(rowOf(again, targetTask.id)?.archived).toBe(true);
+        expect(openRowOf(again, askTask.id)?.kind).toBe("question");
+        expect(openRowOf(again, blockedTask.id)?.kind).toBe("comment");
+      } finally {
+        await again.halt();
+      }
+    } finally {
+      releaseTarget();
       await world.stop();
     }
   }, 45_000);

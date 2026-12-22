@@ -1,4 +1,8 @@
-import type { HistoryResult, MessageView } from "@yuki/client-contracts";
+import {
+  taskMessageMeta,
+  type HistoryResult,
+  type MessageView,
+} from "@yuki/client-contracts";
 import { signal } from "nsh";
 import { useHost } from "../../services/host";
 
@@ -33,7 +37,8 @@ export function createTaskProcess(item: () => MessageView) {
         full.id === source.id &&
         full.conversationId === source.conversationId &&
         full.revision === source.revision &&
-        full.data.taskRunId === source.data.taskRunId &&
+        taskMessageMeta(full.data).taskRunId ===
+          taskMessageMeta(source.data).taskRunId &&
         !full.data.processDeferred
       ) {
         state.set({ source, loading: false, full });

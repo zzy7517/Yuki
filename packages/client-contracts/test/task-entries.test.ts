@@ -10,10 +10,19 @@ import {
   commentForExecutor,
   conversationData,
   conversationEntry,
+  executorProgressData,
+  leaderCommentData,
+  reviewerCommentData,
   statusData,
   statusEntry,
+  stripTaskActivityMessageData,
+  taskCommentKind,
+  taskMessageMeta,
+  taskReportData,
+  taskRunReplyData,
   titleData,
   titleEntry,
+  workerMessageData,
 } from "../src/index";
 
 describe("a status entry", () => {
@@ -123,5 +132,117 @@ describe("askedDelivery", () => {
     expect(askedDelivery(undefined)).toBe("steer");
     expect(askedDelivery("queue")).toBe("queue");
     expect(() => askedDelivery("later")).toThrow(/delivery is/);
+  });
+});
+
+describe("task message metadata and comment classification", () => {
+  it("round-trips every builder through taskMessageMeta and taskCommentKind", () => {
+    const progress = executorProgressData("run-1");
+    expect(taskMessageMeta(progress)).toMatchObject({
+      taskRole: "executor",
+      progressForRunId: "run-1",
+      taskReport: false,
+    });
+    expect(
+      taskCommentKind(taskMessageMeta(progress), commentEntry(progress)),
+    ).toBe("executor_progress");
+
+    const report = taskReportData("run-1");
+    expect(taskMessageMeta(report)).toMatchObject({
+      taskRole: "executor",
+      progressForRunId: "run-1",
+      taskReport: true,
+    });
+    expect(taskCommentKind(taskMessageMeta(report), commentEntry(report))).toBe(
+      "report",
+    );
+
+    const worker = workerMessageData({
+      sourceTaskId: "t-src",
+      sourceTaskNumber: 7,
+      sourceProjectId: "p-1",
+    });
+    expect(taskMessageMeta(worker)).toMatchObject({
+      taskRole: "worker",
+      sourceTaskId: "t-src",
+      sourceTaskNumber: 7,
+    });
+    expect(taskCommentKind(taskMessageMeta(worker), commentEntry(worker))).toBe(
+      "worker_message",
+    );
+
+    const leaderSteer = leaderCommentData();
+    expect(
+      taskCommentKind(taskMessageMeta(leaderSteer), commentEntry(leaderSteer)),
+    ).toBe("leader_directive");
+    const leaderRecord = { ...leaderCommentData(), delivery: "record" };
+    expect(
+      taskCommentKind(
+        taskMessageMeta(leaderRecord),
+        commentEntry(leaderRecord),
+      ),
+    ).toBe("leader_note");
+
+    const reviewer = reviewerCommentData();
+    expect(
+      taskCommentKind(taskMessageMeta(reviewer), commentEntry(reviewer)),
+    ).toBe("reviewer");
+
+    expect(taskCommentKind(taskMessageMeta({}), commentEntry({}))).toBe(
+      "general",
+    );
+
+    const reply = taskRunReplyData("run-2", ["m1", "m2"]);
+    expect(taskMessageMeta(reply)).toMatchObject({
+      taskRunId: "run-2",
+      taskRole: "executor",
+      inputIds: ["m1", "m2"],
+    });
+  });
+
+  it("ignores unknown roles and invalid field shapes when parsing message data", () => {
+    expect(
+      taskMessageMeta({
+        taskRole: "unknown",
+        taskRunId: "",
+        taskReport: "yes",
+        progressForRunId: 42,
+        progressForReplyId: "",
+        inputIds: ["ok", "", 123],
+        sourceTaskId: "",
+        sourceTaskNumber: Number.NaN,
+      }),
+    ).toEqual({
+      taskRole: null,
+      taskRunId: null,
+      taskReport: false,
+      progressForRunId: null,
+      progressForReplyId: null,
+      inputIds: ["ok"],
+      sourceTaskId: null,
+      sourceTaskNumber: null,
+    });
+  });
+
+  it("strips internal chat keys from public TaskActivityView.data and collapses reports", () => {
+    expect(
+      stripTaskActivityMessageData({
+        ...executorProgressData("run-1"),
+        progressForReplyId: "rep-1",
+        joined: ["ada"],
+        joinedReplies: { ada: "rep-1" },
+        blocks: [[0, 3]],
+        woke: ["ada"],
+        sourceTaskNumber: 7,
+        delivery: "queue",
+        clientId: "c1",
+      }),
+    ).toEqual({ delivery: "queue", clientId: "c1" });
+    expect(
+      stripTaskActivityMessageData({
+        ...taskReportData("run-1"),
+        delivery: "queue",
+      }),
+    ).toEqual({});
   });
 });

@@ -1,8 +1,11 @@
-import type {
-  TaskActor,
-  TimelineSection,
-  CommentDelivery,
-  TaskActivityView,
+import {
+  taskMessageMeta,
+  taskReportData,
+  taskRunReplyData,
+  type TaskActor,
+  type TimelineSection,
+  type CommentDelivery,
+  type TaskActivityView,
 } from "@yuki/client-contracts";
 import type { Agents } from "../agents";
 import { IN_FLIGHT, type MessageRecord } from "../conversations/store";
@@ -158,18 +161,16 @@ export class TaskChats {
         .active(chat)
         .find(
           (row) =>
-            row.data.taskRunId === runId && row.agentId === actor.agentId,
+            taskMessageMeta(row.data).taskRunId === runId &&
+            row.agentId === actor.agentId,
         );
     if (!reply)
-      return this.append(taskId, summary, actor, "steer", {
-        taskRole: "executor",
-        taskReport: true,
-        progressForRunId: runId,
-      }).id;
+      return this.append(taskId, summary, actor, "steer", taskReportData(runId))
+        .id;
     timeline.finish(reply.id, {
       status: reply.status,
       text: summary,
-      data: { ...reply.data, taskRole: "executor", taskReport: true },
+      data: { ...reply.data, ...taskReportData() },
     });
     return reply.id;
   }
@@ -187,13 +188,14 @@ export class TaskChats {
       throw new Error("This task has no execution conversation.");
     const id = newId();
     const data: Record<string, unknown> = { ...(extra ?? {}) };
-    if (
-      typeof data.progressForRunId === "string" &&
-      data.progressForReplyId === undefined
-    ) {
+    const meta = taskMessageMeta(data);
+    if (meta.progressForRunId !== null && meta.progressForReplyId === null) {
       const activeReply = this.engine.timeline
         .active(conversationId)
-        .find((row) => row.data.taskRunId === data.progressForRunId);
+        .find(
+          (row) =>
+            taskMessageMeta(row.data).taskRunId === meta.progressForRunId,
+        );
       if (activeReply !== undefined) data.progressForReplyId = activeReply.id;
     }
     if (delivery !== "steer") data.delivery = delivery;
@@ -250,7 +252,7 @@ export class TaskChats {
       phase === "queued"
         ? this.engine.timeline
             .active(conversationId)
-            .find((row) => row.data.taskRunId === runId)
+            .find((row) => taskMessageMeta(row.data).taskRunId === runId)
         : this.#lastReply(conversationId, runId);
     const trigger = this.#request(conversationId, previous);
     if (!trigger) return;
@@ -260,11 +262,10 @@ export class TaskChats {
         : this.engine.timeline.reply(conversationId, agentId, trigger);
     this.engine.timeline.setData(reply.id, {
       ...reply.data,
-      taskRunId: runId,
-      taskRole: "executor",
-      ...(phase !== "queued" && phase.inputIds.length
-        ? { inputIds: phase.inputIds }
-        : {}),
+      ...taskRunReplyData(
+        runId,
+        phase !== "queued" ? phase.inputIds : undefined,
+      ),
     });
     return {
       reply,
@@ -288,7 +289,8 @@ export class TaskChats {
     ) {
       const last = this.#lastReply(id, event.runId);
       const reply = last && IN_FLIGHT.includes(last.status) ? last : undefined;
-      if (reply?.data.taskReport) timeline.finish(reply.id, { status: "done" });
+      if (reply && taskMessageMeta(reply.data).taskReport)
+        timeline.finish(reply.id, { status: "done" });
       else if (reply)
         timeline.finish(reply.id, {
           status: event.kind === "run_failed" ? "failed" : "stopped",
@@ -298,6 +300,7 @@ export class TaskChats {
         // The runtime may have finished successfully without submitting a report.
         if (last?.status !== "failed") {
           const request = this.#request(id, last);
+          const lastInputIds = last ? taskMessageMeta(last.data).inputIds : [];
           timeline.append({
             conversationId: id,
             replyToId: request?.id ?? null,
@@ -309,12 +312,10 @@ export class TaskChats {
             text: event.body,
             createdAt: event.createdAt,
             data: {
-              taskRunId: event.runId,
-              taskRole: "executor",
+              ...taskRunReplyData(event.runId, lastInputIds),
               ...(event.data.code === "pi_no_answer"
                 ? { code: event.data.code }
                 : {}),
-              ...(last?.data.inputIds ? { inputIds: last.data.inputIds } : {}),
             },
           });
         }

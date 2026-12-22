@@ -39,7 +39,7 @@ import type {
   WorkspacesScanResult,
   WorkspacesSetSettingsResult,
 } from "@yuki/client-contracts";
-import { TASK_ARCHIVED_FILTERS } from "@yuki/client-contracts";
+import { TASK_ARCHIVED_FILTERS, taskMessageMeta } from "@yuki/client-contracts";
 import {
   DepsTidy,
   depsRoot,
@@ -943,7 +943,7 @@ export class Tasks {
       conversationId: task.conversationId,
       executorAgentId: executorOf(task),
       question: waiting,
-      activities: this.board.activity(taskId).map((entry) => ({
+      activities: this.board.inboxActivities(taskId).map((entry) => ({
         id: entry.id,
         kind: entry.kind,
         runId: entry.runId,
@@ -951,6 +951,7 @@ export class Tasks {
         agentId: entry.actor.agentId,
         body: entry.body,
         data: entry.data,
+        commentKind: entry.commentKind,
         at: entry.createdAt,
       })),
     });
@@ -1648,23 +1649,23 @@ export class Tasks {
       },
       pump: () => this.#runner.pump(),
       stop: (reply) => {
-        const runId = reply.data.taskRunId;
-        if (typeof runId === "string") this.#runner.interrupt(taskId, runId);
+        const runId = taskMessageMeta(reply.data).taskRunId;
+        if (runId !== null) this.#runner.interrupt(taskId, runId);
       },
-      reported: (reply) => reply.data.taskReport === true,
-      recovers: (reply) =>
-        typeof reply.data.taskRunId === "string" &&
-        this.#runs.isOpen(taskId, reply.data.taskRunId),
+      reported: (reply) => taskMessageMeta(reply.data).taskReport,
+      recovers: (reply) => {
+        const runId = taskMessageMeta(reply.data).taskRunId;
+        return runId !== null && this.#runs.isOpen(taskId, runId);
+      },
       retry: (failed, source) => {
         this.#requireExecutor(taskId);
-        if (typeof failed.data.taskRunId !== "string")
+        const meta = taskMessageMeta(failed.data);
+        if (meta.taskRunId === null)
           throw new Refusal("task_unavailable", "The task is unavailable.");
-        const ids = failed.data.inputIds;
         const inputs =
-          Array.isArray(ids) && ids.length
-            ? ids.map((id) => {
-                const row =
-                  typeof id === "string" && this.#deps.engine.timeline.get(id);
+          meta.inputIds.length > 0
+            ? meta.inputIds.map((id) => {
+                const row = this.#deps.engine.timeline.get(id);
                 if (
                   !row ||
                   row.conversationId !== conversationId ||

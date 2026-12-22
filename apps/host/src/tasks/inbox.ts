@@ -12,7 +12,11 @@
  * run or a new question brings it back early. Accepting, cancelling, or archiving the task
  * archives the row. A later event opens a new unread row. Nothing is deleted.
  */
-import type { InboxItemKind, InboxItemView } from "@yuki/client-contracts";
+import type {
+  InboxItemKind,
+  InboxItemView,
+  TaskCommentKind,
+} from "@yuki/client-contracts";
 import {
   commentEntry,
   commentForExecutor,
@@ -38,6 +42,8 @@ export interface InboxActivity {
   agentId: string | null;
   body: string | null;
   data: Record<string, unknown>;
+  /** Semantic comment category classified from the linked chat message (`taskCommentKind`). */
+  commentKind?: TaskCommentKind | undefined;
   at: number;
 }
 
@@ -80,6 +86,25 @@ type InboxDecision =
 const isExecutorRunStart = (activity: InboxActivity): boolean =>
   activity.actor === "system" &&
   (activity.kind === "run_queued" || activity.kind === "run_started");
+
+/**
+ * Exhaustive decision on whether a comment category is routine execution traffic rather than
+ * something that needs the user's attention. Switching over `TaskCommentKind` forces every new
+ * comment kind added to `@yuki/client-contracts` to be explicitly classified here.
+ */
+function isRoutineCommentKind(kind: TaskCommentKind): boolean {
+  switch (kind) {
+    case "executor_progress":
+    case "worker_message":
+    case "leader_directive":
+      return true;
+    case "report":
+    case "leader_note":
+    case "reviewer":
+    case "general":
+      return false;
+  }
+}
 
 const isExecutorRunEnd = (activity: InboxActivity): boolean =>
   activity.actor === "system" &&
@@ -194,7 +219,8 @@ function noteOf(
   if (
     activity.kind === "comment" &&
     activity.actor === "agent" &&
-    !isQuestionComment(activity)
+    !isQuestionComment(activity) &&
+    !isRoutineCommentKind(activity.commentKind ?? "general")
   ) {
     return {
       ...base,
@@ -461,7 +487,8 @@ export class TaskInbox {
       row &&
       row.archived === 0 &&
       ((row.kind === "question" && task.question === null) ||
-        row.kind === "created")
+        row.kind === "created" ||
+        row.kind === "comment")
     )
       this.archive([task.id], now);
   }

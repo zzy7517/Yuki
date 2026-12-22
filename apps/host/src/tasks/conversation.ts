@@ -1,5 +1,9 @@
 import type { InputImage } from "@botiverse/oar";
-import type { AgentMessage, MessageView } from "@yuki/client-contracts";
+import {
+  reviewerCommentData,
+  type AgentMessage,
+  type MessageView,
+} from "@yuki/client-contracts";
 import type { AgentSnapshot } from "../agents";
 import type { Engine } from "../conversations/engine";
 import type { Execution } from "../conversations/execution";
@@ -387,7 +391,7 @@ export class TaskConversation {
           { kind: "agent", agentId: agent.id },
           {
             wake: false,
-            data: { taskRole: "reviewer" },
+            data: reviewerCommentData(),
           },
         );
       return { ended: { status: "completed" } };

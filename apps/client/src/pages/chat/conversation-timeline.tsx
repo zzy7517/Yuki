@@ -8,7 +8,7 @@ import type { ReadingPosition } from "../../services/chat-cache";
 import type { DeliveryActions } from "./composer-delivery";
 import type { TaskRoleContext } from "./task-role";
 import type { OpenReference } from "./workspace-links";
-import { isCaptainOutcome } from "@yuki/client-contracts";
+import { isCaptainOutcome, taskMessageMeta } from "@yuki/client-contracts";
 import {
   cleanup,
   computed,
@@ -186,11 +186,10 @@ export function ConversationTimeline(props: {
   const sameFailures = computed(() => sameFailureAsNext(rows()));
   const taskContext = computed((): TaskRoleContext | undefined => {
     if (props.taskContext !== undefined) return props.taskContext;
-    const taskReply = rows().find(
-      (message) =>
-        typeof message.data.taskRunId === "string" ||
-        typeof message.data.taskRole === "string",
-    );
+    const taskReply = rows().find((message) => {
+      const meta = taskMessageMeta(message.data);
+      return meta.taskRunId !== null || meta.taskRole !== null;
+    });
     if (!taskReply) return undefined;
     const globalLeader = host.section<GlobalLeaderView | null>(
       "conversations",

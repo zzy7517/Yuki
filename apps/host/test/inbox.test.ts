@@ -51,6 +51,9 @@ function activity(
     agentId: extra.agentId ?? null,
     body: extra.body ?? null,
     data: extra.data ?? {},
+    ...(extra.commentKind === undefined
+      ? {}
+      : { commentKind: extra.commentKind }),
     at,
   };
 }
@@ -311,6 +314,158 @@ describe("what opens an inbox row", () => {
     );
     expect(unqueuedReply.type === "note" && unqueuedReply.note.kind).toBe(
       "failed",
+    );
+  });
+
+  it("ignores executor progress notes, worker-to-worker messages, and leader delivery comments while keeping reports, reviews, and record notes", () => {
+    const start = [
+      activity("c1", "created", "agent", 1, {
+        agentId: "ada",
+        data: { status: "todo" },
+      }),
+      activity("q1", "run_queued", "system", 2, { runId: "r1" }),
+      activity("st1", "status", "system", 3, {
+        data: { from: "todo", to: "in_progress" },
+      }),
+      activity("s1", "run_started", "system", 4, { runId: "r1" }),
+    ];
+
+    // Executor first progress comment (`comment_task`) while running must NOT open an inbox row.
+    expect(
+      eventFromTask(
+        task({
+          status: "in_progress",
+          activities: [
+            ...start,
+            activity("p1", "comment", "agent", 5, {
+              agentId: "ada",
+              body: "Starting investigation...",
+              commentKind: "executor_progress",
+            }),
+          ],
+        }),
+      ),
+    ).toEqual({ type: "archive" });
+
+    // Worker-to-Worker coordination (`message_worker`) must NOT open a user inbox row.
+    expect(
+      eventFromTask(
+        task({
+          status: "in_progress",
+          activities: [
+            ...start,
+            activity("w1", "comment", "agent", 5, {
+              agentId: "bo",
+              body: "[Worker #2 -> #12, not a user instruction]\nAPI schema is ready.",
+              commentKind: "worker_message",
+            }),
+          ],
+        }),
+      ),
+    ).toEqual({ type: "archive" });
+
+    // Leader directing the worker (`steer` / `queue` / `restart`) must NOT open a user inbox row.
+    expect(
+      eventFromTask(
+        task({
+          status: "in_progress",
+          activities: [
+            ...start,
+            activity("l1", "comment", "agent", 5, {
+              agentId: "leader",
+              body: "Focus on the host path first.",
+              commentKind: "leader_directive",
+            }),
+          ],
+        }),
+      ),
+    ).toEqual({ type: "archive" });
+
+    // Worker-to-Worker message arriving while task waits on `ask_user` must NOT shadow the question.
+    const pendingQuestionWithWorkerNote = eventFromTask(
+      task({
+        status: "blocked",
+        question: { id: "q1", prompt: "Which branch?" },
+        activities: [
+          ...start,
+          activity("ask", "comment", "agent", 5, {
+            agentId: "ada",
+            body: "Question for the user: Which branch?",
+          }),
+          activity("blk", "status", "agent", 6, {
+            agentId: "ada",
+            data: { from: "in_progress", to: "blocked" },
+          }),
+          activity("w2", "comment", "agent", 7, {
+            agentId: "bo",
+            body: "[Worker #2 -> #12, not a user instruction]\nFYI",
+            commentKind: "worker_message",
+          }),
+        ],
+      }),
+    );
+    expect(
+      pendingQuestionWithWorkerNote.type === "note" &&
+        pendingQuestionWithWorkerNote.note.kind,
+    ).toBe("question");
+
+    // `finish_task` report (e.g. status: blocked or delegating plan) STILL notifies the user.
+    const blockedReport = eventFromTask(
+      task({
+        status: "blocked",
+        activities: [
+          ...start,
+          activity("rep", "comment", "agent", 5, {
+            agentId: "ada",
+            body: "Blocked on missing credentials.",
+            commentKind: "report",
+          }),
+          activity("blk", "status", "agent", 6, {
+            agentId: "ada",
+            data: { from: "in_progress", to: "blocked" },
+          }),
+        ],
+      }),
+    );
+    expect(blockedReport.type === "note" && blockedReport.note.kind).toBe(
+      "comment",
+    );
+
+    // Reviewer comment STILL notifies the user.
+    const reviewerComment = eventFromTask(
+      task({
+        status: "in_review",
+        activities: [
+          ...start,
+          activity("rev", "comment", "agent", 5, {
+            agentId: "reviewer",
+            body: "Looks good with one minor nit.",
+            commentKind: "reviewer",
+          }),
+        ],
+      }),
+    );
+    expect(reviewerComment.type === "note" && reviewerComment.note.kind).toBe(
+      "comment",
+    );
+
+    // Leader explicit `delivery: "record"` note STILL notifies the user.
+    const leaderRecord = eventFromTask(
+      task({
+        status: "in_progress",
+        activities: [
+          ...start,
+          activity("lr", "comment", "agent", 5, {
+            agentId: "leader",
+            body: "Note for user review.",
+            commentKind: "leader_note",
+            data: { delivery: "record" },
+          }),
+        ],
+      }),
+    );
+    expect(leaderRecord.type === "note" && leaderRecord.note.kind).toBe(
+      "comment",
     );
   });
 
@@ -996,5 +1151,42 @@ describe("the inbox table", () => {
       title: "Renamed",
       status: "blocked",
     });
+  });
+
+  it("archives a pre-existing stale comment row once sync sees only routine execution comments", () => {
+    const inbox = open();
+    // Simulate a row persisted before the fix when an executor progress comment opened the inbox.
+    inbox.sync(
+      task({
+        status: "in_progress",
+        activities: [
+          activity("p1", "comment", "agent", now, {
+            agentId: "ada",
+            body: "Starting work...",
+          }),
+        ],
+      }),
+      now,
+    );
+    expect(inbox.list("open", undefined, now)).toHaveLength(1);
+    expect(inbox.unreadCount(now)).toBe(1);
+
+    // After upgrade/restart, sync reads the message metadata and archives the stale row.
+    inbox.sync(
+      task({
+        status: "in_progress",
+        activities: [
+          activity("p1", "comment", "agent", now, {
+            agentId: "ada",
+            body: "Starting work...",
+            commentKind: "executor_progress",
+          }),
+        ],
+      }),
+      now + 1,
+    );
+    expect(inbox.list("open", undefined, now + 1)).toEqual([]);
+    expect(inbox.unreadCount(now + 1)).toBe(0);
+    expect(inbox.get("t1")?.archived).toBe(true);
   });
 });

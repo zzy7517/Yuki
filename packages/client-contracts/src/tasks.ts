@@ -801,6 +801,197 @@ export function askedDelivery(value: unknown): CommentDelivery {
   return value as CommentDelivery;
 }
 
+/* ------------------------------------------------------------------ task message metadata */
+
+/**
+ * Author roles written by the host onto task execution chat messages (`MessageView.data.taskRole`).
+ * Kept in one contract so host writers, host inbox sync, and client timeline renderers share the
+ * exact same vocabulary instead of duplicating string keys across `Record<string, unknown>`.
+ */
+export const TASK_ROLES = ["executor", "leader", "worker", "reviewer"] as const;
+export type TaskRole = (typeof TASK_ROLES)[number];
+
+/**
+ * Semantic classification of a task timeline comment, derived from its linked message metadata and
+ * delivery mode. Consumers (such as the host inbox) switch exhaustively on this union so adding a
+ * new comment kind forces an explicit user-notification decision at compile time.
+ */
+export const TASK_COMMENT_KINDS = [
+  "report",
+  "executor_progress",
+  "worker_message",
+  "leader_directive",
+  "leader_note",
+  "reviewer",
+  "general",
+] as const;
+export type TaskCommentKind = (typeof TASK_COMMENT_KINDS)[number];
+
+/** Typed task-owned metadata read from `MessageView.data`. */
+export interface TaskMessageMeta {
+  taskRole: TaskRole | null;
+  taskRunId: string | null;
+  taskReport: boolean;
+  progressForRunId: string | null;
+  progressForReplyId: string | null;
+  inputIds: string[];
+  sourceTaskId: string | null;
+  sourceTaskNumber: number | null;
+}
+
+/** Serializable task-owned fields written into `MessageView.data`. */
+export type TaskMessageData = {
+  taskRole?: TaskRole;
+  taskRunId?: string;
+  taskReport?: true;
+  progressForRunId?: string;
+  progressForReplyId?: string;
+  inputIds?: string[];
+  sourceTaskId?: string;
+  sourceTaskNumber?: number;
+  sourceProjectId?: string;
+  sourceProjectName?: string;
+  sourceMachineId?: string;
+};
+
+const nonEmptyString = (value: unknown): string | null =>
+  typeof value === "string" && value.length > 0 ? value : null;
+
+/** Parse task-owned metadata from a `MessageView.data` bag. */
+export function taskMessageMeta(
+  data: Record<string, unknown>,
+): TaskMessageMeta {
+  const role = data.taskRole;
+  return {
+    taskRole: (TASK_ROLES as readonly unknown[]).includes(role)
+      ? (role as TaskRole)
+      : null,
+    taskRunId: nonEmptyString(data.taskRunId),
+    taskReport: data.taskReport === true || data.taskReport === 1,
+    progressForRunId: nonEmptyString(data.progressForRunId),
+    progressForReplyId: nonEmptyString(data.progressForReplyId),
+    inputIds: Array.isArray(data.inputIds)
+      ? data.inputIds.filter(
+          (id): id is string => typeof id === "string" && id.length > 0,
+        )
+      : [],
+    sourceTaskId: nonEmptyString(data.sourceTaskId),
+    sourceTaskNumber:
+      typeof data.sourceTaskNumber === "number" &&
+      Number.isFinite(data.sourceTaskNumber)
+        ? data.sourceTaskNumber
+        : null,
+  };
+}
+
+/** Classify a task comment from its typed message metadata and delivery mode. */
+export function taskCommentKind(
+  meta: Pick<TaskMessageMeta, "taskRole" | "progressForRunId" | "taskReport">,
+  comment: Pick<TaskCommentEntry, "delivery">,
+): TaskCommentKind {
+  if (meta.taskReport) return "report";
+  if (meta.taskRole === "executor" && meta.progressForRunId !== null)
+    return "executor_progress";
+  if (meta.taskRole === "worker") return "worker_message";
+  if (meta.taskRole === "leader")
+    return comment.delivery === "record" ? "leader_note" : "leader_directive";
+  if (meta.taskRole === "reviewer") return "reviewer";
+  return "general";
+}
+
+/** Data written for an executor's in-run progress comment (`comment_task`). */
+export function executorProgressData(runId: string): TaskMessageData {
+  return { taskRole: "executor", progressForRunId: runId };
+}
+
+/** Data written for a Worker-to-Worker coordination message (`message_worker`). */
+export function workerMessageData(input: {
+  sourceTaskId: string;
+  sourceTaskNumber: number;
+  sourceProjectId?: string | undefined;
+  sourceProjectName?: string | undefined;
+  sourceMachineId?: string | undefined;
+}): TaskMessageData {
+  return {
+    taskRole: "worker",
+    sourceTaskId: input.sourceTaskId,
+    sourceTaskNumber: input.sourceTaskNumber,
+    ...(input.sourceProjectId === undefined
+      ? {}
+      : { sourceProjectId: input.sourceProjectId }),
+    ...(input.sourceProjectName === undefined
+      ? {}
+      : { sourceProjectName: input.sourceProjectName }),
+    ...(input.sourceMachineId === undefined
+      ? {}
+      : { sourceMachineId: input.sourceMachineId }),
+  };
+}
+
+/** Data written for a Global Leader comment on a task (`comment_task`). */
+export function leaderCommentData(): TaskMessageData {
+  return { taskRole: "leader" };
+}
+
+/** Data written for a task reviewer's comment. */
+export function reviewerCommentData(): TaskMessageData {
+  return { taskRole: "reviewer" };
+}
+
+/** Data written when `finish_task` records a task report on a reply or fallback comment. */
+export function taskReportData(runId?: string): TaskMessageData {
+  return {
+    taskRole: "executor",
+    taskReport: true,
+    ...(runId === undefined ? {} : { progressForRunId: runId }),
+  };
+}
+
+/** Data written on an executor run's reserved/failed reply row. */
+export function taskRunReplyData(
+  runId: string,
+  inputIds?: readonly string[],
+): TaskMessageData {
+  return {
+    taskRunId: runId,
+    taskRole: "executor",
+    ...(inputIds !== undefined && inputIds.length > 0
+      ? { inputIds: [...inputIds] }
+      : {}),
+  };
+}
+
+/**
+ * Keys on a linked chat message that belong to chat rendering/delivery rather than the public
+ * `TaskActivityView.data` payload.
+ */
+const INTERNAL_ACTIVITY_MESSAGE_KEYS: ReadonlySet<string> = new Set([
+  "joined",
+  "joinedReplies",
+  "blocks",
+  "woke",
+  "taskRole",
+  "progressForRunId",
+  "progressForReplyId",
+  "sourceTaskNumber",
+]);
+
+/**
+ * Project a linked chat message's `data` onto the public `TaskActivityView.data` wire shape.
+ * Report rows collapse to `{}`; internal execution/delivery keys are omitted without mutating
+ * the source object.
+ */
+export function stripTaskActivityMessageData(
+  data: Record<string, unknown>,
+): Record<string, unknown> {
+  if (data.taskReport === true || data.taskReport === 1) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(data)) {
+    if (!INTERNAL_ACTIVITY_MESSAGE_KEYS.has(key)) out[key] = value;
+  }
+  return out;
+}
+
 export interface TaskActivityView {
   id: string;
   kind: TaskActivityKind;
