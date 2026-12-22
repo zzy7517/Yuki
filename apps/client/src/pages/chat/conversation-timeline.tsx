@@ -196,10 +196,9 @@ export function ConversationTimeline(props: {
       "conversations",
       "globalLeader",
     );
-    const leaderIds = [
-      globalLeader?.agentId,
-      ...host.projects().map((one) => one.leaderAgentId),
-    ].filter((id): id is string => typeof id === "string" && id.length > 0);
+    const leaderIds = [globalLeader?.agentId].filter(
+      (id): id is string => typeof id === "string" && id.length > 0,
+    );
     return {
       isTask: true,
       executorId: props.members[0]?.agentId ?? taskReply.agentId ?? null,

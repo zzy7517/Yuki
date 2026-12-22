@@ -247,7 +247,6 @@ export class HostSchedules {
           runtimeId: rawRuntimeId ?? null,
           model: rawModel ?? null,
           thinkingLevel: rawThinking ?? null,
-          defaultAgentId: project.leaderAgentId ?? null,
         });
 
         const isolation = parseIsolation(args.raw("isolation"));
@@ -362,7 +361,7 @@ export class HostSchedules {
         let model = current.model;
         let thinkingLevel = current.thinkingLevel;
         if (executorChanged) {
-          const project = this.#deps.projects.require(projectId);
+          this.#deps.projects.require(projectId);
           const requestedAgentId =
             args.raw("agentId") !== undefined
               ? (args.nullableString("agentId") ?? null)
@@ -384,7 +383,6 @@ export class HostSchedules {
               args.raw("thinkingLevel") !== undefined
                 ? (args.nullableString("thinkingLevel") ?? null)
                 : current.thinkingLevel,
-            defaultAgentId: project.leaderAgentId ?? null,
           });
           agentId = resolved.agentId;
           runtimeId = resolved.runtimeId;
@@ -1445,7 +1443,6 @@ export class HostSchedules {
       runtimeId: string | null;
       model: string | null;
       thinkingLevel: string | null;
-      defaultAgentId: string | null;
     },
   ): Promise<{
     agentId: string | null;
@@ -1510,23 +1507,6 @@ export class HostSchedules {
         model: input.model?.trim() || resolvedAgent.model || null,
         thinkingLevel: thinkingLevel ?? resolvedAgent.thinkingLevel ?? null,
       };
-    }
-
-    if (input.defaultAgentId !== null) {
-      const agent = this.#deps.agents.get(input.defaultAgentId);
-      if (
-        agent &&
-        agent.systemRole === null &&
-        (agent.machineId ?? this.#deps.primaryMachineId) === machineId
-      ) {
-        return {
-          agentId: agent.id,
-          runtimeId: agent.runtime,
-          model: input.model?.trim() || agent.model || null,
-          thinkingLevel:
-            input.thinkingLevel?.trim() || agent.thinkingLevel || null,
-        };
-      }
     }
 
     // Fallback to the first available agent on the same machine.

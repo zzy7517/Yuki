@@ -63,9 +63,11 @@ function brain() {
   const restrictedAnswers: boolean[] = [];
   /** For `CHAIN`: the agents to ask, in order. Filled in once there are agents. */
   const order: string[] = [];
+  const projectByAgent = new Map<string, string>();
   let world: World | undefined;
   const projectOfLeader = (agentId: string): string | undefined =>
-    world!.projects().find((one) => one.leaderAgentId === agentId)?.name;
+    projectByAgent.get(agentId) ??
+    world!.projects().find((one) => one.kind === "project")?.name;
   const ask = (said: ScriptedTurn, asked: Record<string, unknown>) =>
     toolsOf(said).then(async (tools) => {
       const reply = await tools!.call("request_agent", asked);
@@ -184,6 +186,7 @@ function brain() {
     calls,
     restrictedAnswers,
     order,
+    projectByAgent,
     runtime: runtimeOf("claude", turn),
     attach: (to: World) => (world = to),
   };
@@ -232,13 +235,13 @@ async function requestIs(
 }
 
 /** A project whose runtime configuration is the named agent, in a directory of its own. */
-async function configuredProject(world: World, agentId: string) {
+async function configuredProject(world: World, _agentId?: string) {
   const { project } = await world.call<{ project: ProjectView }>(
     "projects",
     "create",
     { path: folder() },
   );
-  return (await world.setRuntime(project.id, agentId)).project;
+  return project;
 }
 
 /** The global Leader's door: the one chat its asks are asked from. */
@@ -587,11 +590,12 @@ describe("the global Leader asking agents of its projects", () => {
       { projectId: q.id, conversationId: qChat, status: "working" },
     );
 
-    // The other chat of the project says where Bob is, and is not written to.
-    expect(summaryOf(world, qSide.id)?.busy).toMatchObject({
-      conversationId: qChat,
+    // A message naming Bob in another chat of the project is refused while he answers.
+    const refusing = world.send({
+      conversationId: qSide.id,
+      text: "a word?",
+      mentions: [bob.id],
     });
-    const refusing = world.send({ conversationId: qSide.id, text: "a word?" });
     await refused(refusing, "agent_busy");
     await expect(refusing).rejects.toMatchObject({
       message: expect.stringContaining(
@@ -714,7 +718,11 @@ describe("the global Leader asking agents of its projects", () => {
     expect(model.calls.at(-1)).toMatchObject({ refused: true });
     expect(model.calls.at(-1)?.text).toContain("is answering another request");
     await refused(
-      world.send({ conversationId: qSide.id, text: "are you there?" }),
+      world.send({
+        conversationId: qSide.id,
+        text: "are you there?",
+        mentions: [bob.id],
+      }),
       "agent_busy",
     );
     expect(world.timeline(qSide.id)).toEqual([]);
@@ -937,13 +945,11 @@ describe("the global Leader asking agents of its projects", () => {
     chain.order.push(...agents.map((one) => one.id));
     const door = await doorOf(world, agents[0]!.id);
     // Each agent after Ada works in a project of its own, with its chat there to answer in.
-    for (const agent of agents.slice(1))
-      await chatIn(
-        world,
-        (await configuredProject(world, agent.id)).id,
-        agent.id,
-        "hello",
-      );
+    for (const agent of agents.slice(1)) {
+      const proj = await configuredProject(world, agent.id);
+      chain.projectByAgent.set(agent.id, proj.name);
+      await chatIn(world, proj.id, agent.id, "hello");
+    }
 
     // Ada asks Bob from the door; Bob's answering turn asks on — and no answering turn asks
     // anyone: only the global Leader asks, and it is not it in any answer's turn.
@@ -971,9 +977,7 @@ describe("the global Leader asking agents of its projects", () => {
     // refused before anything is kept.
     const before = kept(world).length;
     const start = chain.calls.length;
-    const bobsProject = world
-      .projects()
-      .find((one) => one.leaderAgentId === agents[1]!.id)!.name;
+    const bobsProject = chain.projectByAgent.get(agents[1]!.id)!;
     const six = await world.send({
       conversationId: door,
       text: `ASK6 ${agents[1]!.name} ${bobsProject}`,

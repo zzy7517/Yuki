@@ -1251,7 +1251,6 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
         "create",
         { path: dirA },
       );
-      await world.setRuntime(projA.id, agent.id);
       const mainA = (await world.workerChat(projA.id, agent.id)).id;
       world.host.store.run(
         "UPDATE conversation SET main = 1 WHERE id = ?",

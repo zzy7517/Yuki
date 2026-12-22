@@ -65,6 +65,7 @@ export class AgentCollaboration {
       | "board"
       | "agents"
       | "projects"
+      | "machineName"
     >,
   ) {
     return (who: Parameters<typeof collaborationTools>[1]) =>

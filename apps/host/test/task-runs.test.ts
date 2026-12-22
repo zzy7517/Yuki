@@ -3998,6 +3998,7 @@ describe("the host's tools", () => {
         "finish_task",
         "get_task",
         "list_agents",
+        "list_host_runtimes",
         "list_projects",
         "list_tasks",
         "message_worker",
@@ -4119,6 +4120,7 @@ describe("the host's tools", () => {
         "get_task",
         "inbox_unread",
         "list_agents",
+        "list_host_runtimes",
         "list_inbox",
         "list_projects",
         "list_tasks",
@@ -4474,9 +4476,8 @@ describe("the host's tools", () => {
       runtimes: [claude(ada.turn)],
     });
     try {
-      // The Worker does not hand the child to the configured agent unless asked.
-      const leader = await world.agent("Lead");
-      await world.setRuntime(project.id, leader.id);
+      // The Worker keeps its own child unless asked to delegate elsewhere.
+      await world.agent("Lead");
       const { tasks } = await world.call<TaskResults["create"]>(
         "tasks",
         "create",

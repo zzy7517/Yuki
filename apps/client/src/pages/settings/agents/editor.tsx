@@ -363,18 +363,6 @@ export function AgentEditor(props: AgentEditorProps) {
           borderColor: c().border,
         }}
       >
-        <If when={props.onFollow}>
-          <Button
-            label={localizedText("Follow Leader", "跟随 Leader")}
-            disabled={busy()}
-            tone="ghost"
-            onPress={() => {
-              props.onFollow?.();
-              close();
-            }}
-          />
-          <View style={{ flex: 1 }} />
-        </If>
         <Button
           label={uiText("cancel")}
           exit

@@ -1942,7 +1942,7 @@ test("the runtime picker on a historical main chat that can switch changes its a
   expect(app.shows("text:Looking at it now.")).toBe(true);
 });
 
-test("project runtime selection in settings can choose a named Leader and restore inheritance", async () => {
+test("project settings do not show a project default runtime picker", async () => {
   const app = await workspace({
     address: pendingPicker + "-runtime-mode",
     conversation: "main-site",
@@ -1950,24 +1950,10 @@ test("project runtime selection in settings can choose a named Leader and restor
   await app.waitFor("id:composer-agent-name >> text:Ada");
   await app.press(side + "label:Project actions >> nth=0");
   await app.press("label:Project settings…");
-  await app.press("id:runtime-picker");
-  expect(app.shows("label:Zed")).toBe(false);
-  await app.press("label:Ben");
-  await app.waitUntil(() =>
-    called(
-      app,
-      'call:projects.setRuntime {"projectId":"site","previousAgentId":"ada","agentId":"ben"}',
-    ),
-  );
-  await app.press("id:runtime-picker");
-  await app.press("label:Follow Leader");
-  await app.waitUntil(() =>
-    called(
-      app,
-      'call:projects.setRuntime {"projectId":"site","previousAgentId":"ben","agentId":null}',
-    ),
-  );
-  await app.waitFor("text:Following Leader");
+  await app.waitFor("id:project-share-reports");
+  expect(app.shows("id:runtime-picker")).toBe(false);
+  expect(app.shows("text:Following Leader")).toBe(false);
+  expect(app.shows("text:Project override")).toBe(false);
 });
 
 test("Leader settings offer a runtime and instructions in place of the roster", async () => {

@@ -211,7 +211,7 @@ export function productMemory({
 
     if (project?.kind === "project" && !project.archived) {
       const scope = projectScope(project.id);
-      if (chat && chat.main && project.leaderAgentId === context.agentId) {
+      if (chat && chat.main && directRecipient(chat) === context.agentId) {
         return {
           scopes: [PERSONAL, scope],
           writeScope: scope,
@@ -290,8 +290,7 @@ export function productMemory({
         project?.kind === "project" &&
         !project.archived &&
         chat.main &&
-        project.leaderAgentId &&
-        directRecipient(chat) === project.leaderAgentId
+        directRecipient(chat) !== null
       )
         return { ...entry, scope: projectScope(project.id) };
       return;
@@ -341,7 +340,7 @@ export function productMemory({
       (chat.taskId || directRecipient(chat) === agentId)
     ) {
       const scope = projectScope(project.id);
-      if (!chat.taskId && chat.main && project.leaderAgentId === agentId) {
+      if (!chat.taskId && chat.main && directRecipient(chat) === agentId) {
         return memory.note(
           [PERSONAL, scope],
           row?.text ?? "project preferences",

@@ -59,7 +59,7 @@ export function inspectRepository(
   return {
     name: "inspect_repository",
     description:
-      "Leader read-only inspection. Specify project from the global door, optionally a directory id and task number for its checkout. files lists paths, read needs a relative path, search needs a literal query (non-ignored files). Git status, log, diff (unstaged) and staged take no other arguments.",
+      "Leader read-only inspection. Specify project from the global door, optionally a directory path (or id) and task number for its checkout. files lists paths, read needs a relative path, search needs a literal query (non-ignored files). Git status, log, diff (unstaged) and staged take no other arguments.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -93,13 +93,21 @@ export function inspectRepository(
           throw new Error("Invalid repository operation, path or query");
         const holder = resolve(project);
         let root: string | undefined;
+        const matchedDirectory = directory
+          ? holder.directories.find(
+              (one) => one.id === directory || one.path === directory,
+            )
+          : undefined;
         if (task) {
           const record = board.find(task);
           if (!record || record.projectId !== holder.id)
             throw new Error("Task outside this project");
           const places = board.detail(record.id)?.workspaces;
           const place = directory
-            ? places?.find((one) => one.directoryId === directory)
+            ? places?.find(
+                (one) =>
+                  one.directoryId === (matchedDirectory?.id ?? directory),
+              )
             : places?.[0];
           const bound = holder.directories.find(
             (one) => one.id === place?.directoryId,
@@ -108,9 +116,7 @@ export function inspectRepository(
             root =
               place.mode === "local" ? bound.path : (place.path ?? undefined);
         } else {
-          root = directory
-            ? holder.directories.find((one) => one.id === directory)?.path
-            : holder.primary?.path;
+          root = directory ? matchedDirectory?.path : holder.primary?.path;
         }
         if (!root) throw new Error("No matching workspace");
         const machine = machineOf(holder.machineId);

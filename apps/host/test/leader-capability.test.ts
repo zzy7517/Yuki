@@ -133,9 +133,7 @@ describe("an agent says whether it can be a Leader", () => {
     );
     expect(vibe.prompts).toHaveLength(1);
 
-    // A project's chat is never a Leader's: configuring the project to this agent changes
-    // nothing about its chat, and the model is asked as any Worker's.
-    await world.setRuntime(project.id, agent.id);
+    // A project's chat is never a Leader's: the model is asked as any Worker's.
     const inProject = await world.send({
       conversationId: chat.id,
       text: "and in the project?",

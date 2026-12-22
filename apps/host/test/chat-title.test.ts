@@ -469,6 +469,7 @@ describe("a chat named through an agent", () => {
       const sent = await one.send({
         conversationId: topic.id,
         text: "Fix the login bug",
+        mentions: [ada.id],
       });
       await one.settled(topic.id, sent.replies[0]!.id, "done");
       const { conversation } = await one.call<
@@ -753,9 +754,6 @@ describe("a chat named through an agent", () => {
       // Picture-only chat with a manual name: refused, manual name and source untouched, no model call.
       const project = await one.project();
       const picChat = await one.legacyTopic(project.project.id);
-      // A message that names nobody reaches the project's configured agent now; a
-      // historical topic without one is refused.
-      await one.setRuntime(project.project.id, ada.id);
       await one.call("conversations", "attach", {
         conversationId: picChat.id,
         uploadId: "up-pic",
@@ -769,6 +767,7 @@ describe("a chat named through an agent", () => {
         conversationId: picChat.id,
         text: "",
         attachments: ["up-pic"],
+        mentions: [ada.id],
       });
       await one.settled(picChat.id, picSent.message.id, "done");
       await one.call("conversations", "update", {

@@ -236,7 +236,7 @@ describe("a reply that could not run", () => {
     }
   });
 
-  it("a project's chat takes another agent's part under a reply, its Leader changes without stopping anything, and with no Leader nobody answers nobody", async () => {
+  it("a historical project topic takes another agent's part under a reply, and with nobody named refuses without writing", async () => {
     const world = await World.start({
       runtimes: registryOf(runtimeOf("claude", WAITING)),
     });
@@ -248,6 +248,7 @@ describe("a reply that could not run", () => {
       const sent = await world.send({
         conversationId: conversation.id,
         text: "hold on",
+        mentions: [ada.id],
       });
       await world.settled(conversation.id, sent.replies[0]!.id, "working");
       const adaSession = await world.session(conversation.id, ada.id);
@@ -261,13 +262,6 @@ describe("a reply that could not run", () => {
       expect(
         invited.conversation.participants.map((member) => member.agentId),
       ).toEqual([ada.id, bob.id]);
-      // The configuration changes hands, and nobody is stopped or rebuilt for it: what was
-      // accepted stays with who it was given to.
-      await world.setRuntime(project.id, bob.id);
-      expect(
-        world.conversations().find((one) => one.id === conversation.id)
-          ?.stewardId,
-      ).toBe(bob.id);
       expect(world.row(conversation.id, sent.replies[0]!.id)?.status).toBe(
         "working",
       );
@@ -285,7 +279,7 @@ describe("a reply that could not run", () => {
         conversationId: conversation.id,
       });
       await world.settled(conversation.id, sent.replies[0]!.id, "stopped");
-      // Named, the agent it names answers; the new Leader answers what names nobody.
+      // Named, the agent it names answers.
       const toBob = await world.send({
         conversationId: conversation.id,
         text: "bob?",
@@ -297,17 +291,7 @@ describe("a reply that could not run", () => {
         conversationId: conversation.id,
       });
       await world.settled(conversation.id, toBob.replies[0]!.id, "stopped");
-      // No configuration at all: a message that names nobody wakes nobody — refused whole,
-      // nothing written — and says why. (Clearing it takes a global Leader: nulling the
-      // configuration follows the home Leader again, and clearing the Leader leaves the
-      // following projects with none.)
-      await world.call("conversations", "ensureGlobalLeader", {
-        agentId: ada.id,
-      });
-      await world.setRuntime(project.id, null);
-      await world.call("conversations", "setGlobalLeader", {
-        conversationId: null,
-      });
+      // Naming nobody in a historical topic wakes nobody — refused whole, nothing written.
       const rows = world.timeline(conversation.id).length;
       await refused(
         world.send({ conversationId: conversation.id, text: "anyone?" }),

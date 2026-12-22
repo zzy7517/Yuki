@@ -84,7 +84,6 @@ export const leaderMessages = {
     "A project's chat is the agent it is with. Open that agent's own chat instead.",
     "项目聊天属于它在的那位智能体。请打开那位智能体自己的聊天。",
   ],
-  projectRuntime: ["Runtime", "运行配置"],
   projectAgentInSettings: [
     "Changed in the project's settings",
     "在项目设置里更换",

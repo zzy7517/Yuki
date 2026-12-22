@@ -2,7 +2,6 @@ import {
   AGENT_RUNTIMES,
   type AgentView,
   type MachineView,
-  type ProjectView,
 } from "@yuki/client-contracts";
 import {
   Button,
@@ -41,7 +40,7 @@ import { AgentEditor } from "./editor";
 const choiceHeight = 224;
 interface PickerProps {
   /** Omit the purpose for an existing runtime configuration. */
-  purpose?: "leader" | "project" | "worker" | "chat" | undefined;
+  purpose?: "leader" | "worker" | "chat" | undefined;
   modelOverride?: string | undefined;
   current?: string | null | undefined;
   machineId?: string | undefined;
@@ -49,9 +48,8 @@ interface PickerProps {
   disabled?: boolean | undefined;
   memory?: boolean;
   /**
-   * The choice configures a Leader, as the home's and a project's do: an agent or runtime the
-   * host says cannot be one is left out, each saying why. A Worker's or a chat's choice leaves
-   * them all in.
+   * The choice configures the global Leader: an agent or runtime the host says cannot be one
+   * is left out, each saying why. A Worker's or a chat's choice leaves them all in.
    */
   leader?: boolean;
   /** The runtime name becomes its brand mark. */
@@ -59,15 +57,12 @@ interface PickerProps {
   /** When set, only this runtime id swaps its visible name for a mark. */
   markRuntimeId?: string;
   onSelect: (id: string) => void;
-  onFollow?: (() => void) | undefined;
 }
 
 function pickerTitle(purpose: PickerProps["purpose"]) {
   switch (purpose) {
     case "leader":
       return uiText("switchLeaderAgent");
-    case "project":
-      return localizedText("Choose project runtime", "选择项目运行配置");
     case "worker":
       return localizedText("Choose Worker", "指定 Worker");
     case "chat":
@@ -185,10 +180,7 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
   const host = useHost();
   const c = colors();
   const text = useText();
-  // Earlier hosts only accept runtime bindings for projects.setRuntime.
-  const supportsNamed =
-    !!props.purpose &&
-    (props.purpose !== "project" || host.can("conversations.setModelOverride"));
+  const supportsNamed = !!props.purpose;
   const page = signal<"choose" | "runtime" | "named">(
     supportsNamed ? "choose" : "runtime",
   );
@@ -367,17 +359,6 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
               icon="cpu"
               onPress={() => page.set("runtime")}
             />
-            <If when={props.onFollow}>
-              <Button
-                size={props.phone ? control.touch : undefined}
-                tone="ghost"
-                label={localizedText("Follow Leader", "跟随 Leader")}
-                onPress={() => {
-                  props.onFollow?.();
-                  props.onClose();
-                }}
-              />
-            </If>
           </View>
         </Modal>
       </If>
@@ -393,51 +374,10 @@ export function RuntimePicker(props: PickerProps & { onClose: () => void }) {
           fixedMachine={!!props.machineId}
           memory={!!props.memory}
           leader={forLeader()}
-          onFollow={!supportsNamed ? props.onFollow : undefined}
           onCreated={(agent) => select(agent.id)}
           onClose={props.onClose}
         />
       </If>
     </>
-  );
-}
-
-export function ProjectRuntime(props: {
-  project: ProjectView;
-  phone: boolean;
-}) {
-  const host = useHost();
-  const busy = signal(false);
-  async function change(agentId: string | null) {
-    const { id: projectId, leaderAgentId: previousAgentId } = props.project;
-    busy.set(true);
-    await host.action(() =>
-      host.call("projects", "setRuntime", {
-        projectId,
-        previousAgentId: previousAgentId ?? null,
-        agentId,
-      }),
-    );
-    busy.set(false);
-  }
-  return (
-    <View style={{ gap: space[4] }}>
-      <RuntimeButton
-        purpose="project"
-        current={props.project.leaderAgentId}
-        machineId={props.project.machineId}
-        disabled={props.project.archived || busy()}
-        phone={props.phone}
-        onSelect={(id) => void change(id)}
-        onFollow={
-          props.project.followsHome ? undefined : () => void change(null)
-        }
-      />
-      <Label variant="caption" tone="muted">
-        {props.project.followsHome
-          ? localizedText("Following Leader", "跟随 Leader")
-          : localizedText("Project override", "此项目单独配置")}
-      </Label>
-    </View>
   );
 }

@@ -194,7 +194,6 @@ describe("on-demand task session location and progressive disclosure", () => {
       "create",
       { path: repo },
     );
-    await world.setRuntime(project.id, codexWorkerId);
 
     const { globalLeader } = await world.call<
       ConversationResults["ensureGlobalLeader"]
@@ -497,7 +496,6 @@ describe("on-demand task session location and progressive disclosure", () => {
       updatedAt: 1,
       directories: [],
       primary: null,
-      leaderAgentId: null,
       shareReports: false,
       mainConversationId: null,
     } as unknown as ProjectView;

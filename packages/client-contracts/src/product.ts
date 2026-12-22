@@ -152,7 +152,6 @@ export interface ProjectDirectoryView {
  * Stewards belong to groups, not projects (`ConversationSummary.stewardId`).
  */
 export interface ProjectView {
-  followsHome?: boolean;
   id: string;
   /** The machine the project's directories are on. */
   machineId: string;
@@ -194,11 +193,8 @@ export interface ProjectView {
   /** The id of the directory `path` names; null while the project has none. Absent from an older host. */
   primaryDirectoryId?: string | null;
   /**
-   * The project's runtime configuration: the agent its tasks dispatch to by default, and who a
-   * message that names nobody reaches in one of its historical topics. Not a Leader: the project
-   * has none of its own, and management belongs to the global Leader. `followsHome` says it is
-   * the home Leader's own configuration. Null until one is set and for agent homes. Absent from a
-   * host older than this field.
+   * Deprecated: older hosts stored a project-level Leader / default runtime here.
+   * Modern hosts omit this field; projects have no default runtime of their own.
    */
   leaderAgentId?: string | null;
   /**
@@ -1470,11 +1466,6 @@ export interface NestedScan {
 }
 
 export interface ProjectArgs {
-  setRuntime: {
-    projectId: string;
-    previousAgentId: string | null;
-    agentId: string | null;
-  };
   /**
    * The machine defaults to the primary. The path is read by that machine's rules (`~`, drives,
    * backslashes: `places.resolve`) and must be an existing directory there. The project is at
@@ -1586,7 +1577,6 @@ export interface ProjectArgs {
   scanNested: { path: string; machineId?: string };
 }
 export interface ProjectResults {
-  setRuntime: { project: ProjectView };
   /** `existed` when the machine already had a project at that path: that one is returned. */
   create: { project: ProjectView; existed: boolean };
   /** `existed` when the directory, its root or its checkout was a project already: that one is returned. */

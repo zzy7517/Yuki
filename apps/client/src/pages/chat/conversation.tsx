@@ -466,10 +466,9 @@ export function Conversation(props: {
       "conversations",
       "globalLeader",
     );
-    const leaderIds = [
-      taskProject?.leaderAgentId,
-      globalLeader?.agentId,
-    ].filter((id): id is string => typeof id === "string" && id.length > 0);
+    const leaderIds = [globalLeader?.agentId].filter(
+      (id): id is string => typeof id === "string" && id.length > 0,
+    );
     return {
       isTask: true,
       executorId:

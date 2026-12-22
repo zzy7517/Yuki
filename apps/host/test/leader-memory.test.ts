@@ -93,7 +93,6 @@ it.each(["claude", "codex"])(
         "create",
         { path: world.dataDir },
       );
-      await world.setRuntime(project.id, agent.id);
       const projectChat = (await world.workerChat(project.id, agent.id)).id;
       // Personal memory meets the project's own in a project's historical main chat alone:
       // this chat is one, as the original API still could make (`conversations.create` with
@@ -766,7 +765,6 @@ it.each(["archived", "restored", "archived during provider setup"])(
         "create",
         { path: w.dataDir },
       );
-      await w.setRuntime(project.id, agent.id);
       const chat = (await w.workerChat(project.id, agent.id)).id;
       // A project keeps a queued message only from its historical main chat: mark this chat
       // one, as the original send to the main chat would have left the row.

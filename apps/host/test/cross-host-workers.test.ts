@@ -227,7 +227,6 @@ describe("workerRuntime cross-project machine check", () => {
                 kind: "project",
                 archived: false,
                 machineId: "ssh-machine-b",
-                leaderAgentId: null,
               } as ReturnType<Parameters<typeof workerRuntime>[2]["get"]>)
             : undefined,
       },
@@ -352,6 +351,7 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       ) {
         if (pingPongStep === 0) {
           replies.projects = await tools.call("list_projects", {});
+          replies.hostRuntimes = await tools.call("list_host_runtimes", {});
           replies.agentsAll = await tools.call("list_agents", {});
           replies.agentsP2 = await tools.call("list_agents", {
             project: "beta-repo",
@@ -456,8 +456,6 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       const { project: projArchived } = await world.project(dirArchived);
       const ada = await world.agent("Ada");
       const lin = await world.agent("Lin");
-      await world.setRuntime(projA.id, ada.id);
-      await world.setRuntime(projB.id, lin.id);
 
       // Prepare edge-case tasks in P2 and archived project.
       const createdHelpers = await world.call<TaskResults["create"]>(
@@ -570,13 +568,17 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       expect(replies.projects?.refused).toBe(false);
       expect(replies.projects?.text).toContain("alpha-repo");
       expect(replies.projects?.text).toContain("beta-repo");
-      expect(replies.projects?.text).toContain("Worker runtimes: claude");
+      expect(replies.projects?.text).not.toContain("Worker runtimes:");
+      expect(replies.projects?.text).not.toContain("default runtime");
       expect(replies.projects?.text).not.toContain("gamma-archived");
+
+      expect(replies.hostRuntimes?.refused).toBe(false);
+      expect(replies.hostRuntimes?.text).toContain("- claude");
 
       expect(replies.agentsP2?.refused).toBe(false);
       expect(replies.agentsP2?.text).toContain("Lin");
       expect(replies.agentsP2?.text).toContain('can work in "beta-repo"');
-      expect(replies.agentsP2?.text).toContain("Worker runtimes: claude");
+      expect(replies.agentsP2?.text).not.toContain("Worker runtimes:");
 
       expect(replies.tasksAll?.refused).toBe(false);
       expect(replies.tasksAll?.text).toContain("Build Beta API");
@@ -643,6 +645,7 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
         toolResults.directSub = await tools.call("create_subtask", {
           title: "Backend migration",
           project: projBId,
+          assignee: "Lin",
           goal: "Run migration in beta-repo.",
           acceptance: "Migration passes.",
         });
@@ -654,12 +657,14 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
         toolResults.draftSub = await tools.call("create_subtask", {
           title: "Backend draft subtask",
           project: projBId,
+          assignee: "Lin",
           goal: "Draft subtask in beta-repo.",
           acceptance: "Subtask passes.",
         });
         toolResults.draftTop = await tools.call("draft_task", {
           title: "Backend standalone task",
           project: projBId,
+          assignee: "Lin",
           goal: "Standalone work in beta-repo.",
           acceptance: "Tests pass.",
         });
@@ -685,8 +690,6 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       projBId = projB.id;
       const ada = await world.agent("Ada");
       const lin = await world.agent("Lin");
-      await world.setRuntime(projA.id, ada.id);
-      await world.setRuntime(projB.id, lin.id);
 
       // 1. Direct mode (`createTasksDirectly: true`).
       await world.call("tasks", "setSettings", { createTasksDirectly: true });
@@ -921,9 +924,6 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
         captain.id,
       );
       captainName = captain.name;
-      await world.setRuntime(projA.id, ada.id);
-      await world.setRuntime(projB.id, lin.id);
-      await world.setRuntime(projC.id, ada.id);
 
       // Prepare ask_user blocked task in projB.
       const askTask = (
@@ -1097,6 +1097,10 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
       const tools = (await toolsOf(said)) as Tools;
       if (said.input.includes("SSH-COORDINATE-DIRECT")) {
         replies.projects = await tools.call("list_projects", {});
+        replies.hosts = await tools.call("list_host_runtimes", {});
+        replies.remoteRuntimes = await tools.call("list_host_runtimes", {
+          host: "gpu-box",
+        });
         replies.agentsRemote = await tools.call("list_agents", {
           project: remoteProjectName,
         });
@@ -1141,10 +1145,17 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
       }
 
       if (said.input.includes("SSH-DRAFT-CHECK")) {
-        // Remote project now has remoteAgent as default -> omit assignee, resolves remote default.
-        replies.remoteDraft = await tools.call("draft_task", {
-          title: "Remote draft via default executor",
+        // Omitting both assignee and runtime across hosts is refused clearly.
+        replies.remoteImplicitRefused = await tools.call("draft_task", {
+          title: "Remote draft without executor",
           project: remoteProjectId,
+          goal: "Must require explicit runtime or assignee across hosts.",
+          acceptance: "Refused.",
+        });
+        replies.remoteDraft = await tools.call("draft_task", {
+          title: "Remote draft via remote agent",
+          project: remoteProjectId,
+          assignee: remoteAgentName,
           goal: "Confirm and execute on SSH Host B.",
           acceptance: "Runs on SSH Host B.",
         });
@@ -1222,8 +1233,18 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
       // 1. Cross-host discovery assertions.
       expect(replies.projects?.refused).toBe(false);
       expect(replies.projects?.text).toMatch(
-        /remote-svc.*on gpu-box \(online\).*Worker runtimes:.*scripted/,
+        /remote-svc, .*, on gpu-box \(online\)/,
       );
+      expect(replies.projects?.text).not.toContain("Worker runtimes:");
+      expect(replies.projects?.text).not.toContain("default runtime");
+
+      expect(replies.hosts?.refused).toBe(false);
+      expect(replies.hosts?.text).toContain("gpu-box (online)");
+      expect(replies.remoteRuntimes?.refused).toBe(false);
+      expect(replies.remoteRuntimes?.text).toContain(
+        "Available runtimes on gpu-box (online):",
+      );
+      expect(replies.remoteRuntimes?.text).toContain("- scripted");
 
       expect(replies.agentsRemote?.refused).toBe(false);
       expect(replies.agentsRemote?.text).toContain(
@@ -1232,7 +1253,7 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
       expect(replies.agentsRemote?.text).toContain(
         `can work in "remote-svc" on gpu-box`,
       );
-      expect(replies.agentsRemote?.text).toMatch(/Worker runtimes:.*scripted/);
+      expect(replies.agentsRemote?.text).not.toContain("Worker runtimes:");
 
       expect(replies.tasks?.refused).toBe(false);
       expect(replies.tasks?.text).toContain("Remote service daemon");
@@ -1286,8 +1307,7 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
       );
       expect(existsSync(remoteChildDetail.workspace.path!)).toBe(true);
 
-      // 5. Draft mode (`createTasksDirectly: false`) with remote project default executor.
-      await world.setRuntime(remoteProject.id, far.id);
+      // 5. Draft mode (`createTasksDirectly: false`) across SSH hosts.
       await world.call("tasks", "setSettings", { createTasksDirectly: false });
       const draftParent = (
         await world.call<TaskResults["create"]>("tasks", "create", {
@@ -1303,6 +1323,10 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
       ).tasks[0]!;
       const draftParentPage = await followTask(world, draftParent.id);
       await waitRun(world, draftParent.id, "completed");
+      expect(replies.remoteImplicitRefused?.refused).toBe(true);
+      expect(replies.remoteImplicitRefused?.text).toContain(
+        "list_host_runtimes",
+      );
       expect(replies.remoteDraft?.refused).toBe(false);
 
       const execChatId = draftParentPage.executionConversationId!;
@@ -1312,7 +1336,7 @@ describe("cross-host SSH Worker collaboration", { timeout: 180_000 }, () => {
         .find((row) => row.kind === "task_draft");
       expect(draftRow).toBeDefined();
       expect(draftRow!.data).toMatchObject({
-        title: "Remote draft via default executor",
+        title: "Remote draft via remote agent",
         projectId: remoteProject.id,
         assignee: far.id,
       });

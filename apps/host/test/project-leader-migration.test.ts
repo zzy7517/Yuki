@@ -250,6 +250,7 @@ describe("the migration that gives a project one Leader and an agent one context
         "0052-native-children",
         "0053-relay-devices-and-mutations",
         "0054-schedules",
+        "0055-remove-project-default-runtime",
       ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);
@@ -258,10 +259,10 @@ describe("the migration that gives a project one Leader and an agent one context
     }
   });
 
-  it("takes a Leader only where the old stewards name one agent that is still there", () => {
+  it("takes a Leader in 0038 only where old stewards name one agent, and clears project default runtime in 0055", () => {
     const db = oldHost();
     try {
-      applyMigrations(db, shipped);
+      applyMigrations(db, shipped.slice(0, at("0038-project-leader") + 1));
       const leaders = Object.fromEntries(
         db
           .prepare("SELECT id, leader_agent_id FROM project ORDER BY id")
@@ -285,6 +286,16 @@ describe("the migration that gives a project one Leader and an agent one context
         // An agent's own directory has no Leader: its chats go on as they did.
         home: null,
       });
+      // After applying all shipped migrations (including 0055), project default runtime is cleared.
+      applyMigrations(db, shipped);
+      const after = db
+        .prepare("SELECT leader_agent_id, follows_home FROM project")
+        .all() as { leader_agent_id: string | null; follows_home: number }[];
+      expect(
+        after.every(
+          (row) => row.leader_agent_id === null && row.follows_home === 0,
+        ),
+      ).toBe(true);
       // Nothing is shared until someone turns it on, and no old chat is made the main one.
       expect(
         db

@@ -16,6 +16,7 @@
  * conversation above it, and `create` says where it works as it does for a conversation's.
  */
 import { workerRuntime } from "./worker-runtime";
+import type { HostInfo, HostRuntimesReader } from "./discovery";
 import type { RuntimeBindings } from "../runtime-bindings";
 import type {
   InboxResponse,
@@ -340,7 +341,7 @@ function indexesOf(value: unknown, what: string): number[] | undefined {
 
 interface TasksDeps {
   bindings: RuntimeBindings;
-  runtimeIds: (machineId: string) => string[];
+  hostRuntimes: HostRuntimesReader;
   engine: Engine;
   showChat: (id: string) => () => void;
   store: Store;
@@ -1176,16 +1177,9 @@ export class Tasks {
     // The door's line is said even where nothing is open: it is also what tells the global
     // Leader, in this turn, that it is one.
     const shown = lines.slice(0, 10);
-    const runtimeOf = (projectId: string): string =>
-      this.#deps.agents.get(
-        this.#deps.projects.get(projectId)?.leaderAgentId ?? "",
-      )?.name ?? "no default runtime yet";
     return [
       `[projects — you are the global Leader in this chat, and see every project's tasks. ${shown
-        .map(
-          (row) =>
-            `"${row.one.name}" (default runtime ${runtimeOf(row.one.id)}): ${row.said}`,
-        )
+        .map((row) => `"${row.one.name}": ${row.said}`)
         .join(
           " | ",
         )}${lines.length > shown.length ? ` | and ${lines.length - shown.length} more projects with open tasks` : ""}${loose > 0 ? ` | ${loose} open with no project` : ""}${lines.length === 0 && loose === 0 ? "nothing is open anywhere" : `. In all: ${totals} open, ${running} running; the person's inbox holds ${inboxTotal} row${inboxTotal === 1 ? "" : "s"} that wait${inboxTotal === 1 ? "s" : ""} on them`}]`,
@@ -1238,7 +1232,19 @@ export class Tasks {
         this.#onThisHost(machineId) ||
         this.#deps.ssh?.standing(machineId) === "online",
       runtimeOnly: (id: string) => this.#deps.bindings.has(id),
-      runtimeIds: this.#deps.runtimeIds,
+      hosts: (): HostInfo[] => [
+        {
+          id: this.#deps.primary.id,
+          name: this.#deps.primary.name,
+          online: true,
+        },
+        ...(this.#deps.ssh?.list() ?? []).map((record) => ({
+          id: record.machineId,
+          name: this.#machineName(record.machineId),
+          online: this.#deps.ssh?.standing(record.machineId) === "online",
+        })),
+      ],
+      hostRuntimes: this.#deps.hostRuntimes,
       agentOf: (id: string) => this.#deps.agents.get(id),
       proposals: this.#proposals,
       ...(this.#deps.globalLeader === undefined
@@ -1548,7 +1554,6 @@ export class Tasks {
     } else {
       const preferredIds = [
         executorOf(task),
-        project.leaderAgentId,
         ...this.#deps.agents.list().map((one) => one.id),
       ].filter((id): id is string => typeof id === "string" && id.length > 0);
       for (const id of preferredIds) {

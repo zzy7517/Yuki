@@ -74,14 +74,14 @@ async function topic(
   return world.legacyTopic(projectId, name, directoryIds);
 }
 
-/** A project at the path whose runtime configuration is the named agent. */
-async function configured(world: World, agentId: string, path: string) {
+/** A project at the path. */
+async function configured(world: World, _agentId: string, path: string) {
   const { project } = await world.call<ProjectResults["create"]>(
     "projects",
     "create",
     { path },
   );
-  return (await world.setRuntime(project.id, agentId)).project;
+  return project;
 }
 
 /* ---------------------------------------------------------------- one directory, two chats */
@@ -126,6 +126,7 @@ describe("an agent's context across the chats of a project", () => {
     const there = await world.send({
       conversationId: other.id,
       text: "keep that in mind",
+      mentions: [ada.id],
     });
     await world.settled(other.id, there.replies[0]!.id, "done");
     expect(told[1]).toMatchObject({ resume: undefined });
@@ -178,6 +179,7 @@ describe("an agent's context across the chats of a project", () => {
     const there = await world.send({
       conversationId: other.id,
       text: "keep that in mind",
+      mentions: [ada.id],
     });
     await world.settled(other.id, there.replies[0]!.id, "done");
 
@@ -212,7 +214,7 @@ describe("an agent's context across the chats of a project", () => {
     );
   });
 
-  it("answers a message that names nobody with the Leader still, after another agent was named in a topic", async () => {
+  it("keeps each agent's context separate in a historical topic and requires naming an agent", async () => {
     world = await World.start({ runtimes: registryOf(runtime) });
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
@@ -233,9 +235,17 @@ describe("an agent's context across the chats of a project", () => {
     // Bob's context in the project is his own: he was told the topic as one new to it, and Ada's
     // later turns are told nothing of what only he was told.
     expect(told.at(-1)?.input).toContain("Bob, a note");
+    await refused(
+      world.send({
+        conversationId: other.id,
+        text: "and the convention is?",
+      }),
+      "leader_required",
+    );
     const next = await world.send({
       conversationId: other.id,
       text: "and the convention is?",
+      mentions: [ada.id],
     });
     await world.settled(other.id, next.replies[0]!.id, "done");
     expect(next.replies.map((reply) => reply.agentId)).toEqual([ada.id]);
@@ -257,7 +267,11 @@ describe("an agent's context across the chats of a project", () => {
       "Plans",
       (project.directories ?? []).map((one) => one.id),
     );
-    const there = await world.send({ conversationId: other.id, text: "two" });
+    const there = await world.send({
+      conversationId: other.id,
+      text: "two",
+      mentions: [ada.id],
+    });
     await world.settled(other.id, there.replies[0]!.id, "done");
     // One session, two chats: each turn's usage is its own chat's, not all of it the session's
     // first chat.
@@ -342,6 +356,7 @@ describe("a context across directories", () => {
     const one = await world.send({
       conversationId: wide.id,
       text: "ALPHA is the convention",
+      mentions: [ada.id],
     });
     await world.settled(wide.id, one.replies[0]!.id, "done");
     expect(told[0]).toMatchObject({ cwd: a, more: [b], resume: undefined });
@@ -351,6 +366,7 @@ describe("a context across directories", () => {
     const two_ = await world.send({
       conversationId: narrow.id,
       text: "BRAVO then",
+      mentions: [ada.id],
     });
     await world.settled(narrow.id, two_.replies[0]!.id, "done");
     expect(told[1]).toMatchObject({ cwd: b, more: [], resume: undefined });
@@ -375,6 +391,7 @@ describe("a context across directories", () => {
     const three = await world.send({
       conversationId: wide.id,
       text: "CHARLIE to finish",
+      mentions: [ada.id],
     });
     await world.settled(wide.id, three.replies[0]!.id, "done");
     expect(told[2]).toMatchObject({ cwd: a, more: [b] });
@@ -415,6 +432,7 @@ describe("a context across directories", () => {
     const one = await world.send({
       conversationId: chat.id,
       text: "from A and B",
+      mentions: [ada.id],
     });
     await world.settled(chat.id, one.replies[0]!.id, "done");
     expect(told[0]).toMatchObject({ cwd: a, more: [b] });
@@ -428,6 +446,7 @@ describe("a context across directories", () => {
     const two_ = await world.send({
       conversationId: chat.id,
       text: "now from B",
+      mentions: [ada.id],
     });
     await world.settled(chat.id, two_.replies[0]!.id, "done");
     expect(told[1]).toMatchObject({ cwd: b, more: [] });
@@ -440,6 +459,7 @@ describe("a context across directories", () => {
     const three = await world.send({
       conversationId: chat.id,
       text: "B then A",
+      mentions: [ada.id],
     });
     await world.settled(chat.id, three.replies[0]!.id, "done");
     expect(told[2]).toMatchObject({ cwd: b, more: [a] });
@@ -484,6 +504,7 @@ describe("a context across directories", () => {
     const one = await world.send({
       conversationId: wide.id,
       text: "ALPHA is the convention",
+      mentions: [ada.id],
     });
     await world.settled(wide.id, one.replies[0]!.id, "done");
 
@@ -509,6 +530,7 @@ describe("a context across directories", () => {
     const back = await world.send({
       conversationId: wide.id,
       text: "back in P",
+      mentions: [ada.id],
     });
     await world.settled(wide.id, back.replies[0]!.id, "done");
     expect(told.at(-1)?.input).not.toContain("QUEBEC");
@@ -516,7 +538,11 @@ describe("a context across directories", () => {
     // P's tasks are not Q's, by project and not by directory.
     // Work made in a chat is its project's, not the other project's that shares the directory.
     await world.call("tasks", "setSettings", { createTasksDirectly: true });
-    const inP = await world.send({ conversationId: wide.id, text: "MAKE one" });
+    const inP = await world.send({
+      conversationId: wide.id,
+      text: "MAKE one",
+      mentions: [ada.id],
+    });
     await world.settled(wide.id, inP.replies[0]!.id, "done");
     const inQ = await world.send({ conversationId: qChat, text: "MAKE one" });
     await world.settled(qChat, inQ.replies[0]!.id, "done");
@@ -567,6 +593,7 @@ describe("a context across directories", () => {
     const one = await world.send({
       conversationId: narrow.id,
       text: "MAKE one",
+      mentions: [ada.id],
     });
     await world.settled(narrow.id, one.replies[0]!.id, "done");
     expect(made[0]).toMatchObject({ refused: false });
@@ -588,6 +615,7 @@ describe("a context across directories", () => {
     const two_ = await world.send({
       conversationId: wide.id,
       text: "MAKE one",
+      mentions: [ada.id],
     });
     await world.settled(wide.id, two_.replies[0]!.id, "done");
     expect(made[1]).toMatchObject({ refused: false });

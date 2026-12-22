@@ -863,18 +863,13 @@ describe("a direct chat", () => {
         undefined,
         [agent.id, bob.id],
       );
-      // Bob took part in this chat too, and a slash command in a historical topic goes to the
-      // project's configured agent: it is Ada's commands, not nobody's.
-      await world.setRuntime(project.project.id, agent.id);
+      // Historical topics without a bound direct agent have no default recipient for slash commands.
       const shared = await world.call<{ commands: { name: string }[] }>(
         "conversations",
         "commands",
         { conversationId: group.id },
       );
-      expect(shared.commands.map((command) => command.name).sort()).toEqual([
-        "compact",
-        "ship",
-      ]);
+      expect(shared.commands).toEqual([]);
       // A project with no Leader yet has nobody a command could go to.
       const elsewhere = mkdtempSync(join(tmpdir(), "yuki-unled-"));
       const leaderless = await world.project(elsewhere);

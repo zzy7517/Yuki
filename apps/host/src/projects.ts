@@ -68,14 +68,6 @@ export interface ProjectRecord {
   name: string;
   kind: "project" | "agent_home";
   ownerAgentId: string | null;
-  /**
-   * The project's runtime configuration: the agent its tasks dispatch to by default, and who a
-   * message that names nobody reaches in one of its historical topics. Not a Leader; the project
-   * has none of its own. Null until the home Leader is chosen and for agent homes.
-   */
-  leaderAgentId: string | null;
-  /** Whether that configuration is the home Leader's own, re-read as the door changes. */
-  followsHome?: boolean;
   /** Whether the agents of the project are told, at the start of a turn of their own, of the task reports they have not seen. */
   shareReports: boolean;
   /** Project-level Rust build acceleration override: inherit host setting, enable, or disable. */
@@ -92,7 +84,7 @@ export interface ProjectRecord {
 }
 
 const COLUMNS =
-  "id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, leader_agent_id, share_reports, rust_acceleration, follows_home";
+  "id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, share_reports, rust_acceleration";
 
 const DIRECTORY_COLUMNS = "id, machine_id, path, git, created_at, updated_at";
 
@@ -125,8 +117,6 @@ function recordOf(row: Row, directories: DirectoryRecord[]): ProjectRecord {
     name: row.name as string,
     kind: row.kind as ProjectRecord["kind"],
     ownerAgentId: (row.owner_agent_id as string | null) ?? null,
-    leaderAgentId: (row.leader_agent_id as string | null) ?? null,
-    followsHome: Number(row.follows_home) === 1,
     shareReports: Number(row.share_reports) === 1,
     rustAcceleration:
       row.rust_acceleration === "enabled" ||
@@ -244,29 +234,6 @@ export class Projects {
   readonly #home: string;
   readonly #now: () => number;
   readonly #probe: Probe;
-  #homeLeader: () => string | null = () => null;
-
-  /** Refresh the routing index at startup and whenever the home Leader changes.
-   * 0039 moves the main marker without moving or copying any messages. */
-  followHomeLeader(read: () => string | null): string[] {
-    this.#homeLeader = read;
-    const id = read();
-    return this.#store
-      .all<{ id: string }>(
-        "UPDATE project SET leader_agent_id = ? WHERE kind = 'project' AND follows_home = 1 AND leader_agent_id IS NOT ? RETURNING id",
-        id,
-        id,
-      )
-      .map((row) => row.id);
-  }
-  followsHome(id: string): boolean {
-    return (
-      this.#store.value<number>(
-        "SELECT follows_home FROM project WHERE id = ? AND kind = 'project'",
-        id,
-      ) === 1
-    );
-  }
 
   constructor(store: Store, options: ProjectsOptions = {}) {
     this.#store = store;
@@ -909,19 +876,6 @@ export class Projects {
     return this.require(id);
   }
 
-  setRuntime(id: string, agentId: string | null) {
-    const current = this.require(id);
-    this.#checkEditable(current);
-    this.#store.run(
-      "UPDATE project SET leader_agent_id = ?, follows_home = ?, updated_at = ? WHERE id = ?",
-      agentId ?? this.#homeLeader(),
-      agentId === null ? 1 : 0,
-      this.#now(),
-      id,
-    );
-    return this.require(id);
-  }
-
   /* ---------------------------------------------------------------- a project's directories */
 
   /**
@@ -1208,17 +1162,12 @@ export class Projects {
     description: string;
   }): ProjectRecord {
     const now = this.#now();
-    // A project's runtime configuration follows the home Leader until one is set for it
-    // (`setRuntime`); an agent's own directory has none.
-    const followsHome = input.kind === "project";
     const record: ProjectRecord = {
       id: newId(),
       machineId: input.machineId,
       name: input.name,
       kind: input.kind,
       ownerAgentId: input.ownerAgentId,
-      leaderAgentId: followsHome ? this.#homeLeader() : null,
-      followsHome,
       shareReports: false,
       rustAcceleration: "inherit",
       archived: false,
@@ -1229,7 +1178,7 @@ export class Projects {
       updatedAt: now,
     };
     this.#store.run(
-      "INSERT INTO project (id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, leader_agent_id, share_reports, follows_home) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?)",
+      "INSERT INTO project (id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, leader_agent_id, share_reports, follows_home) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, 0, 0)",
       record.id,
       record.machineId,
       record.name,
@@ -1238,8 +1187,6 @@ export class Projects {
       record.description,
       record.createdAt,
       record.updatedAt,
-      record.leaderAgentId,
-      followsHome ? 1 : 0,
     );
     return record;
   }
@@ -1305,10 +1252,6 @@ export class Projects {
       name: record.name,
       kind: record.kind,
       ownerAgentId: record.ownerAgentId,
-      leaderAgentId: record.leaderAgentId,
-      ...(record.kind === "project"
-        ? { followsHome: record.followsHome ?? this.followsHome(record.id) }
-        : {}),
       shareReports: record.shareReports,
       rustAcceleration: record.rustAcceleration,
       archived: record.archived,

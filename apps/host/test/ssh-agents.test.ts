@@ -191,37 +191,15 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         agentId: local.id,
       });
       const { project } = await addProject(host.machineId, "~/repo");
-      const set = (agentId: string | null, previousAgentId: string) =>
-        world.call("projects", "setRuntime", {
-          projectId: project.id,
-          agentId,
-          previousAgentId,
-        });
-      await refused(set(local.id, local.id), "agent_other_machine");
-      const named = (
-        await world.call<AgentResults["create"]>("agents", "create", {
-          name: "Remote specialist",
-          runtime: "scripted",
-          machineId: host.machineId,
-        })
-      ).agent;
-      const here = await world.agent("Local specialist");
-      await refused(set(here.id, local.id), "agent_other_machine");
+      expect(project.leaderAgentId).toBeUndefined();
       const far = (await resolve("scripted", host.machineId)).agent;
       expect(far).toMatchObject({
         machineId: host.machineId,
         runtimeOnly: true,
       });
-      expect(await set(far.id, local.id)).toMatchObject({
-        project: { followsHome: false, leaderAgentId: far.id },
-      });
       await lab.disconnect(host.id);
       await lab.standing(host.id, "disconnected");
       await refused(resolve("scripted", host.machineId), "machine_offline");
-      await refused(set(named.id, far.id), "machine_offline");
-      expect(await set(null, far.id)).toMatchObject({
-        project: { followsHome: true, leaderAgentId: local.id },
-      });
     } finally {
       await close();
     }
@@ -239,7 +217,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         agentId: local.id,
       });
       const { project } = await addProject(host.machineId, "~/repo");
-      expect(project.leaderAgentId).toBe(local.id);
+      expect(project.leaderAgentId).toBeUndefined();
       await lab.disconnect(host.id);
       await lab.standing(host.id, "disconnected");
       // A main chat of the Leader version, kept as it was: with the home Leader as its recipient

@@ -48,7 +48,6 @@ import { TaskWorkspace } from "../tasks/task-workspace";
 import { projectFailure, type ProjectFailure } from "./project-failure";
 import { ProjectSkills } from "./project-skills";
 import { LayerPanel } from "../settings/layerfs-panel";
-import { ProjectRuntime } from "../settings/agents/runtime";
 import { ToggleSwitch } from "../../components/toggle-switch";
 import { CollaborationList } from "../chat/agent-request";
 import {
@@ -489,16 +488,6 @@ export function ProjectDetail(props: {
           paddingBottom: space[32],
         }}
       >
-        {/* What the project dispatches to by default, and what its agents are told */}
-        <If when={host.can("projects.setRuntime")}>
-          <RailSection
-            label={uiText("projectRuntime")}
-            folded={isFolded("runtime")}
-            onToggle={() => fold("runtime")}
-          >
-            <ProjectRuntime project={project()} phone={phone()} />
-          </RailSection>
-        </If>
         <If when={host.can("projects.update")}>
           <RailSection
             label={uiText("projectReportsSection")}

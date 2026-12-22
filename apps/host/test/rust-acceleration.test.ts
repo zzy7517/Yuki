@@ -227,12 +227,12 @@ describe("host rust acceleration management, project overrides, session injectio
       const { project: projA } = await world.call<ProjectResults["create"]>(
         "projects",
         "create",
-        { path: repoA, name: "Rust A", leaderAgentId: claudeAgent.id },
+        { path: repoA, name: "Rust A" },
       );
       const { project: projB } = await world.call<ProjectResults["create"]>(
         "projects",
         "create",
-        { path: repoB, name: "Rust B", leaderAgentId: claudeAgent.id },
+        { path: repoB, name: "Rust B" },
       );
       expect(projA.rustAcceleration).toBe("inherit");
 
@@ -593,7 +593,7 @@ describe("host rust acceleration management, project overrides, session injectio
       const { project } = await world.call<ProjectResults["create"]>(
         "projects",
         "create",
-        { path: repo, name: "Rust Repo", leaderAgentId: worker.id },
+        { path: repo, name: "Rust Repo" },
       );
 
       const sourceConv = await world.call<{

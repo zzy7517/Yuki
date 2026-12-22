@@ -145,7 +145,6 @@ async function stage(world: World, dataDir: string): Promise<Staged> {
     "create",
     { path: repo },
   );
-  await world.setRuntime(project.id, ada);
   const main = (await world.workerChat(project.id, ada)).id;
   const sent = await world.send({ conversationId: main, text: "hello" });
   await world.settled(main, sent.replies.at(-1)!.id, "done");
@@ -312,7 +311,7 @@ describe("what a project shares of its agents' task reports", () => {
       () => world.host.store.value(underWay) === 0,
       "nothing to be under way",
     );
-    const inWork = await askIn(world, work, "RAW");
+    const inWork = await askIn(world, work, "RAW", [ada]);
     expect(inWork).toContain("R5 wrote the release notes");
     expect(inWork).toContain(HEADER);
     expect(
@@ -469,7 +468,6 @@ describe("what a project shares of its agents' task reports", () => {
       "createEmpty",
       { name: "Q" },
     );
-    await world.setRuntime(other.id, bob);
     await world.call("projects", "addDirectory", {
       projectId: other.id,
       path: join(dataDir, "repo"),

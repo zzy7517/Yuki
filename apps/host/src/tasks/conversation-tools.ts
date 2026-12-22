@@ -23,8 +23,10 @@
  *   `list_tasks` reads `scope: "leading"` (by the role of the turn, never the model's word,
  *   `standing.ts`) and `view: "open"` (by where the work stands, paged by `cursor`); that scope is
  *   the global Leader's door only, and all task scopes stay within the projects of that role.
- *   `list_agents` and `list_projects` say which project each is the default runtime of and where
- *   each is working. The tools for asking another agent are `../collab/`.
+ *   `list_projects` says which code projects exist and which host each is on;
+ *   `list_host_runtimes` checks which runtimes are actually available on a host;
+ *   `list_agents` says which custom agents exist and where each is working. The tools for asking
+ *   another agent are `../collab/`.
  *
  * The words the model reads are where the discipline is: a model that is told only when
  * the user asked, and what a draft means, does not announce a task that nobody confirmed.
@@ -80,9 +82,13 @@ import {
 import type { MachineOf } from "../machine-work";
 import {
   activeCodeProjects,
+  collectKnownHosts,
   formatAgentsList,
   formatProjectsList,
+  listHostRuntimesTool,
   resolveCodeProject,
+  type HostInfo,
+  type HostRuntimesReader,
 } from "./discovery";
 import { inspectRepository } from "./inspect-repository";
 import {
@@ -95,7 +101,8 @@ import { readingTool } from "./tools";
 export interface ConversationToolDeps {
   workerRuntime?: WorkerRuntime;
   runtimeOnly?: (id: string) => boolean;
-  runtimeIds?: (machineId: string) => string[];
+  hosts?: () => readonly HostInfo[];
+  hostRuntimes?: HostRuntimesReader;
   machineOf?: MachineOf;
   board: Pick<
     TaskBoard,
@@ -187,15 +194,16 @@ export const DISPATCH_INSTRUCTIONS = [
     "entry files in `decided`, concrete verifiable `acceptance` criteria, and clear scope " +
     "boundaries (what to change and what not to touch). Keep tightly coupled changes in one " +
     "task; split only when boundaries are clean, using `depends_on` for order.",
-  "Default to the project executor. For a custom agent pass assignee and optionally a task-only model. For a fresh configuration pass runtime, model and thinkingLevel without assignee. " +
+  "For a fresh Worker configuration pass runtime (from list_host_runtimes) with optional model and thinkingLevel; for a custom agent pass assignee (from list_agents) and optionally a task-only model. " +
     "Ask which code project to use if unclear, even if only one exists. If the machines differ, " +
     "ask the user to choose a compatible project or executor. Never substitute either silently. " +
     "For external DMs, only report work requested here. Confirm drafts in Yuki.",
   "Look before you dispatch: list_projects says which code projects exist, their paths, and which " +
-    "machine each is on (required before draft_task when this chat is not bound to a project, or " +
-    "when dispatching to another project); list_agents says which agents exist, where they run and " +
-    "whether they can work in the target project, so you never guess a name; list_tasks and " +
-    "get_task say what is already open, so the same work is not dispatched twice. Always check " +
+    "host each is on (required before draft_task when this chat is not bound to a project, or " +
+    "when dispatching to another project); list_host_runtimes says which runtimes and models are " +
+    "installed and available on a given host; list_agents says which custom agents exist, where " +
+    "they run and whether they can work in the target project, so you never guess a name; " +
+    "list_tasks and get_task say what is already open, so the same work is not dispatched twice. Always check " +
     "current tool output rather than relying on earlier chat memory, and refer to tasks by plain " +
     "title as well as number when replying to the user. draft_task proposes the task, and its " +
     "answer says whether it waits for the user as a draft or was created at once; comment_task " +
@@ -388,7 +396,7 @@ export function conversationTools(
    * projects, missing projects, and ambiguous names (listing every candidate with its id).
    */
   const resolveProject = (asked: string): ProjectRecord =>
-    resolveCodeProject(deps.projects, asked);
+    resolveCodeProject(deps.projects, asked, deps.machineName);
 
   /**
    * Why an agent cannot take work here, or undefined when it can: it has to run on the machine of
@@ -445,10 +453,10 @@ export function conversationTools(
   const listProjects: HostTool = {
     name: "list_projects",
     description:
-      "The active code projects on this host: their id, name, path, machine, whether that " +
-      "machine is online, and who leads each (the agent a request for that project goes to). " +
-      "Read it before passing `project` to draft_task (required when this chat is not bound to a " +
-      "project) or to request_agent.",
+      "The active code projects on this host: their name, path, host, and whether that host is " +
+      "online. Read it before passing `project` to draft_task (required when this chat is not " +
+      "bound to a project) or to request_agent. Call list_host_runtimes with a host name to see " +
+      "available runtimes on that host.",
     inputSchema: schema({}, [], true),
     handler() {
       try {
@@ -460,10 +468,7 @@ export function conversationTools(
           projects: deps.projects,
           machineName: deps.machineName,
           isMachineOnline,
-          nameOf,
-          runtimeIds: deps.runtimeIds,
           showDirectories: inLed,
-          showRuntimes: inLed,
         });
       } catch (error) {
         return failure(error);
@@ -471,16 +476,31 @@ export function conversationTools(
     },
   };
 
+  const listHostRuntimes = listHostRuntimesTool({
+    hosts: () =>
+      deps.hosts?.() ??
+      collectKnownHosts({
+        primary: deps.primary,
+        projects: deps.projects,
+        agents,
+        machineName: deps.machineName,
+        isMachineOnline,
+      }),
+    hostRuntimes: deps.hostRuntimes,
+    before: () => {
+      place();
+    },
+  });
+
   const listAgents: HostTool = {
     name: "list_agents",
     description:
       "The agents of this host: their id, their name, the runtime they run on, the machine, " +
       "whether they can take work in this chat's project (or, in a general chat, which machine's " +
-      "projects they can work on), which project each is the default runtime of (the global " +
-      "Leader coordinates across projects), and where each is working now (an agent " +
-      "working in one chat of a project takes nothing else in that project until free). Read it " +
-      "before naming an assignee or asking another agent (request_agent), and read it again when " +
-      "the user says they made another agent: names, roles and machines change.",
+      "projects they can work on), whether one is the global Leader, and where each is working " +
+      "now (an agent working in one chat of a project takes nothing else in that project until " +
+      "free). Read it before naming an assignee or asking another agent (request_agent), and read " +
+      "it again when the user says they made another agent: names, roles and machines change.",
     inputSchema: schema({}, [], true),
     handler() {
       try {
@@ -899,8 +919,9 @@ export function conversationTools(
       "Propose work for a project: a task on the board, for a Worker to execute in its own " +
       "session and worktree. Call it when the user asks for code changes, bug fixes, tests, " +
       "deep investigation, or work to be handed to an agent, never on your own just to move a " +
-      "casual discussion along, and never for quick lookups you can answer yourself. Without " +
-      "assignee a fresh Worker uses the project configuration or the specified runtime/model/skills. In a general chat (not " +
+      "casual discussion along, and never for quick lookups you can answer yourself. Pass " +
+      "`runtime` (from list_host_runtimes) with optional model/thinkingLevel/skills, or pass a " +
+      "named `assignee` (from list_agents). In a general chat (not " +
       "bound to a project), pass `project` from list_projects. Its answer says whether it is a " +
       "draft the user confirms or, when they have turned drafts off in the settings, the task " +
       "itself. Write the goal, known facts/boundaries, and acceptance for a reader who knows " +
@@ -924,14 +945,14 @@ export function conversationTools(
         project: {
           type: "string",
           description:
-            "The target project, by id or name, as list_projects names them. Required when this " +
+            "The target project, by name, name@host, path, or id, as list_projects names them. Required when this " +
             "chat is not bound to a project; optional in a project chat to dispatch work to another project",
         },
         ...workerProperties,
         assignee: {
           type: "string",
           description:
-            "The agent to do it, by name or id, as list_agents names them. Leader defaults to the project executor. It has " +
+            "The agent to do it, by name or id, as list_agents names them. It has " +
             "to run on the machine of the target project: list_agents says which do",
         },
         workspace: {
@@ -1345,6 +1366,7 @@ export function conversationTools(
     leaderAtOpen === "global" && deps.sessionLocator !== undefined;
   const tools: HostTool[] = [
     listProjects,
+    listHostRuntimes,
     listAgents,
     listTasks,
     readingTool(

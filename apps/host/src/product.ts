@@ -676,24 +676,6 @@ export function registerProduct(deps: ProductDeps): Product {
 
   const checkIdle = (chat: ConversationRecord) =>
     engine.requireIdleProjectChat(chat.id);
-  /** The home Leader's own configuration is what every project that follows it dispatches to. */
-  const syncLeader = () =>
-    store.transaction(() =>
-      projects.followHomeLeader(() => globalLeader()?.agentId ?? null),
-    );
-  // A pre-Leader installation keeps its existing routes until the first home
-  // selection. Explicitly clearing that selection also clears project routes.
-  if (settings.get("leader.globalChat") !== undefined) syncLeader();
-  const refreshLeader = () => {
-    const changed = new Set(syncLeader());
-    if (!changed.size) return;
-    wire.pushNow("projects");
-    // A project's chats say who answers a message that names nobody in them.
-    for (const chat of engine.conversations.list()) {
-      if (changed.has(chat.projectId)) wire.pushNow(`conversations.${chat.id}`);
-    }
-    pushChats();
-  };
   const defaultAgent = () => settings.get("chat.defaultAgent");
   const channels = registerChannels({
     defaultAgent,
@@ -794,10 +776,10 @@ export function registerProduct(deps: ProductDeps): Product {
   const pricing = deps.pricing ?? new PriceCatalog();
   const tasks: Tasks = new Tasks({
     bindings,
-    runtimeIds: (machineId) =>
+    hostRuntimes: async (machineId) =>
       machineId === primary.id
-        ? [...runtimes.listed()]
-        : [...ssh.requireRuntimes(machineId).listed()],
+        ? await runtimes.rows()
+        : await ssh.requireRuntimes(machineId).infos(),
     engine,
     showChat: (id) => {
       showConversation(id);
@@ -843,6 +825,10 @@ export function registerProduct(deps: ProductDeps): Product {
       collaboration.tools({
         agents,
         projects,
+        machineName: (machineId) =>
+          machineId == null || machineId === primary.id
+            ? primary.name
+            : (machineNamed(machineId) ?? machineId),
         board: tasks.board,
         turnOf: (agentId, conversationId) =>
           engine.writingIn(conversationId, agentId),
@@ -1349,18 +1335,6 @@ export function registerProduct(deps: ProductDeps): Product {
       const agentId = args.string("agentId");
       bindings.checkEditable(agentId);
       agents.require(agentId);
-      // The agent a project's configuration dispatches to cannot be taken away and leave its
-      // tasks with nobody to run them: the projects are named, to choose another configuration
-      // for first. The global Leader's door is ended where it was chosen.
-      const configured = projects
-        .list()
-        .filter((one) => one.leaderAgentId === agentId);
-      if (configured.length > 0)
-        throw new Refusal(
-          "agent_is_leader",
-          `${agents.require(agentId).name} is the configuration of ${configured.map((one) => one.name).join(", ")}: choose another configuration for ${configured.length === 1 ? "it" : "them"} first.`,
-          { projects: configured.map((one) => one.id).join(",") },
-        );
       const door = globalLeader();
       if (door?.agentId === agentId)
         throw new Refusal(
@@ -1551,36 +1525,6 @@ export function registerProduct(deps: ProductDeps): Product {
       memory,
       projectMoved,
       now: deps.now ?? Date.now,
-    }),
-    op(wire, "projects", "setRuntime", (args) => {
-      const id = args.string("projectId");
-      const project = projects.require(id);
-      const agentId = args.nullableString("agentId");
-      if (
-        agentId === undefined ||
-        project.leaderAgentId !== args.nullableString("previousAgentId")
-      )
-        throw new Refusal("leader_changed", "Select the configuration again.");
-      if (project.archived)
-        throw new Refusal("project_archived", "Restore the project first.");
-      if (agentId === null && !globalLeader())
-        throw new Refusal("global_leader_required", "Configure Leader first.");
-      if (agentId !== null) {
-        if (agents.require(agentId).systemRole)
-          throw new Refusal("unknown_agent", "Choose a project agent.");
-        membersOn([project], [agentId]);
-      }
-      // Only the project's tasks and its historical topics read the configuration: no chat of
-      // it changes hands here, so none has to be idle.
-      const updated = store.transaction(() => projects.setRuntime(id, agentId));
-      projectMoved();
-      moved(
-        engine.conversations
-          .list()
-          .filter((one) => one.projectId === id)
-          .map((one) => one.id),
-      );
-      return { project: projects.view(updated) };
     }),
     /**
      * A directory the project works in: found as `projects.add` finds one (a work tree's root
@@ -2224,7 +2168,6 @@ export function registerProduct(deps: ProductDeps): Product {
         };
       });
       if (result.created) {
-        refreshLeader();
         engine.publishConversation(result.globalLeader.conversationId);
       }
       return { globalLeader: result.globalLeader };
@@ -2249,7 +2192,7 @@ export function registerProduct(deps: ProductDeps): Product {
         );
       const createdHome = projects.homeOf(next.id) === undefined;
       membersOn([agents.ensureHome(next.id)], [next.id]);
-      await engine.appoint(id, next.id, "idleOnly", refreshLeader);
+      await engine.appoint(id, next.id, "idleOnly");
       if (createdHome) wire.pushNow("projects");
       wire.pushNow("channels");
       moved([id]);
@@ -2268,7 +2211,6 @@ export function registerProduct(deps: ProductDeps): Product {
           { conversationId: asked },
         );
       settings.set("leader.globalChat", asked);
-      refreshLeader();
       pushChats();
       return { globalLeader: globalLeader() };
     }),

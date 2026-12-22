@@ -214,8 +214,6 @@ const project = (
 /** A project on the SSH host "dev", working in one folder there and following the home Leader. */
 const onDev = (id: string): Partial<ProjectView> => ({
   machineId: "m-dev",
-  leaderAgentId: codexLead,
-  followsHome: true,
   directories: [
     { ...directory("dir-" + id, `/workspace/${id}`), machineId: "m-dev" },
   ],

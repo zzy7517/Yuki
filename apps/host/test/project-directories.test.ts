@@ -403,7 +403,6 @@ describe("a project's directories", () => {
       const sdkPath = join(world.dataDir, "sdk");
       const ada = await world.agent("Ada");
       const ben = await world.agent("Ben");
-      await world.setRuntime(app.id, ada.id);
       const leader = (await world.workerChat(app.id, ada.id)).id;
       const sent = await world.send({
         conversationId: leader,

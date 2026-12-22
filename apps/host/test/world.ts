@@ -286,10 +286,15 @@ export class World {
       {
         directoryIds: directories.map((d) => d.id),
         name,
-        agentIds: [],
+        agentIds:
+          ownContext && participants.length === 1 ? [...participants] : [],
         ownContext,
       },
-      { project, directories, agentOf: () => undefined },
+      {
+        project,
+        directories,
+        agentOf: (id) => this.agents().find((one) => one.id === id),
+      },
     );
     for (const id of participants) engine.conversations.touch(chat.id, id);
     engine.publishConversation(chat.id);
@@ -301,38 +306,9 @@ export class World {
     return views.summary(chat);
   }
 
-  /**
-   * The original multi-agent API also selected the first member as the project's initial
-   * configuration: the agent its tasks dispatch to by default. The project has no Leader of its
-   * own now; this is the same field, set the way a client sets it (`projects.setRuntime`).
-   */
+  /** Create a historical multi-agent topic in a project. */
   async legacyGroup(projectId: string, agentIds: string[]) {
-    await this.setRuntime(projectId, agentIds[0]!);
     return this.legacyTopic(projectId, undefined, undefined, agentIds);
-  }
-
-  /**
-   * The project's runtime configuration: who its tasks dispatch to by default, and who a message
-   * that names nobody reaches in one of its historical topics. `previousAgentId` is read from
-   * the store when not named; a stale one is refused (`leader_changed`), as for a client.
-   */
-  async setRuntime(
-    projectId: string,
-    agentId: string | null,
-    previousAgentId?: string | null,
-  ): Promise<ProjectResults["setRuntime"]> {
-    const current =
-      previousAgentId ??
-      new Projects(this.host.store).require(projectId).leaderAgentId;
-    return await this.call<ProjectResults["setRuntime"]>(
-      "projects",
-      "setRuntime",
-      {
-        projectId,
-        previousAgentId: current,
-        agentId,
-      },
-    );
   }
 
   /** Open a Worker directly without making it the project's initial Leader. */

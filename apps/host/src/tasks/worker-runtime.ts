@@ -15,7 +15,7 @@ export const workerProperties = {
   runtime: {
     type: "string",
     description:
-      "Optional installed runtime on the project's machine. Omit for the project default. Do not combine with assignee.",
+      "Installed runtime on the project's machine (call list_host_runtimes to check). Do not combine with assignee.",
   },
   model: {
     type: "string",
@@ -82,21 +82,21 @@ export function workerRuntime(
       };
     }
     const project = projectId ? projects.get(projectId) : undefined;
-    const base = project?.leaderAgentId ?? proposer;
-    // The global Leader and cross-project Worker dispatches default to the target project's
-    // configured executor. A same-project named Worker keeps its own child unless it explicitly
-    // delegates or requests a runtime.
+    const base = proposer;
+    // Without a runtime override or runtime-binding proposer, a same-machine dispatch uses the
+    // proposing agent directly; cross-machine dispatch requires an explicit runtime or assignee.
     if (!override && !bindings.has(base)) {
-      if (!leaderRole) return undefined;
-      if (project !== undefined) {
-        const defaults = agents.get(base);
-        const defaultMachine = defaults ? machineOf(defaults) : null;
-        if (defaultMachine !== null && defaultMachine !== project.machineId)
-          throw new Error(
-            "Choose a runtime on the project's machine before dispatching.",
-          );
-      }
-      return { id: base };
+      const defaults = agents.get(base);
+      const defaultMachine = defaults ? machineOf(defaults) : null;
+      if (
+        project !== undefined &&
+        defaultMachine !== null &&
+        defaultMachine !== project.machineId
+      )
+        throw new Error(
+          "Choose a runtime on the project's machine (call list_host_runtimes) or a named assignee before dispatching.",
+        );
+      return leaderRole ? { id: base } : undefined;
     }
     if (!project || project.kind !== "project" || project.archived)
       throw new Error("Choose an active project for the Worker.");
@@ -108,7 +108,7 @@ export function workerRuntime(
       input.runtime === undefined
     )
       throw new Error(
-        "Choose a runtime on the project's machine before dispatching.",
+        "Choose a runtime on the project's machine (call list_host_runtimes) or a named assignee before dispatching.",
       );
     const read = (key: string) => {
       const value = input[key];
@@ -141,11 +141,7 @@ export function workerRuntime(
       thinkingLevel,
     });
     const latest = projects.get(project.id);
-    if (
-      !latest ||
-      latest.archived ||
-      latest.leaderAgentId !== project.leaderAgentId
-    )
+    if (!latest || latest.archived)
       throw new Error("Project changed. Retry the task.");
     return { id: agent.id };
   };

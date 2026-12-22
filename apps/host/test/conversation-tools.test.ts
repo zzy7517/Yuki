@@ -176,6 +176,8 @@ function depsOf(options: {
   conversation?: ConversationRecord;
   /** Whether a machine is online; absent treats all online. */
   machineOnline?: (machineId: string) => boolean;
+  hostRuntimes?: ConversationToolDeps["hostRuntimes"];
+  globalLeader?: ConversationToolDeps["globalLeader"];
   /** Whether a proposal becomes a task at once, as the setting would say. */
   direct?: boolean;
   /** The agent a task cannot be given to, and why, as the board says it. */
@@ -291,6 +293,12 @@ function depsOf(options: {
     ...(options.machineOnline === undefined
       ? {}
       : { machineOnline: options.machineOnline }),
+    ...(options.hostRuntimes === undefined
+      ? {}
+      : { hostRuntimes: options.hostRuntimes }),
+    ...(options.globalLeader === undefined
+      ? {}
+      : { globalLeader: options.globalLeader }),
     agentOf: (id) => people.find((one) => one.id === id),
     proposals: {
       direct: options.direct === true,
@@ -328,6 +336,7 @@ describe("the tools of a chat session", () => {
     const tools = conversationTools(depsOf({}), who);
     expect(tools.map((tool) => tool.name)).toEqual([
       "list_projects",
+      "list_host_runtimes",
       "list_agents",
       "list_tasks",
       "get_task",
@@ -545,7 +554,7 @@ describe("the tools of a chat session", () => {
     //    A project has no Leader of its own, so nobody holds that standing in its chats.
     const configuredDeps = depsOf({
       tasks,
-      projects: [{ ...project, leaderAgentId: "ada" } as ProjectRecord],
+      projects: [project],
     });
     const configuredTools = conversationTools(configuredDeps, {
       agentId: "ada",
@@ -568,7 +577,6 @@ describe("the tools of a chat session", () => {
       name: "Ada",
       kind: "agent_home",
       ownerAgentId: "ada",
-      leaderAgentId: null,
     } as unknown as ProjectRecord;
     const doorConversation: ConversationRecord = {
       ...conversation,
@@ -578,10 +586,7 @@ describe("the tools of a chat session", () => {
     const globalLeaderDeps = {
       ...depsOf({
         tasks,
-        projects: [
-          { ...project, leaderAgentId: "ada" } as ProjectRecord,
-          homeProject,
-        ],
+        projects: [project, homeProject],
         conversation: doorConversation,
       }),
       globalLeader: () => ({ conversationId: "door", agentId: "ada" }),
@@ -785,23 +790,151 @@ describe("the tools of a chat session", () => {
       kind: "project",
       archived: true,
     } as unknown as ProjectRecord;
+    const multiDir = {
+      id: "bad7bfaa-0405-4ecb-a1f4-5ad2e4007480",
+      name: "intl-payment",
+      machineId: HERE.id,
+      directories: [
+        directoryOf("176d4e87-dir", HERE.id, "/data/omi/intl-payment"),
+        directoryOf("3756c560-dir", HERE.id, "/data/omi/intl-order-base"),
+      ],
+      primary: directoryOf("176d4e87-dir", HERE.id, "/data/omi/intl-payment"),
+      kind: "project",
+      archived: false,
+    } as unknown as ProjectRecord;
     const tools = conversationTools(
       depsOf({
-        projects: [home, project, gpuRepo, oldRepo],
+        projects: [home, project, gpuRepo, multiDir, oldRepo],
         machineOnline: (id) => id !== FAR.id,
+        globalLeader: () => ({ conversationId: "chat", agentId: "ada" }),
       }),
       who,
     );
     const listed = await call(tools, "list_projects");
     expect(listed.refused).toBe(false);
     expect(listed.text).toContain(
-      "- Notes (notes), /home/lab/notes, on This computer (online)",
+      "- Notes, /home/lab/notes, on This computer (online)",
     );
     expect(listed.text).toContain(
-      "- Trainer (p-gpu), /srv/trainer, on gpu-box (offline)",
+      "- Trainer, /srv/trainer, on gpu-box (offline)",
+    );
+    expect(listed.text).toContain(
+      "- intl-payment, /data/omi/intl-payment, on This computer (online); directories: /data/omi/intl-payment, /data/omi/intl-order-base",
+    );
+    // No UUID noise, no default runtime, no per-project Worker runtimes, no duplicate single directory.
+    expect(listed.text).not.toContain("bad7bfaa-0405-4ecb-a1f4-5ad2e4007480");
+    expect(listed.text).not.toContain("176d4e87-dir");
+    expect(listed.text).not.toContain("3756c560-dir");
+    expect(listed.text).not.toContain("default runtime");
+    expect(listed.text).not.toContain("Worker runtimes");
+    expect(listed.text).not.toContain(
+      "Notes, /home/lab/notes, on This computer (online); directories:",
     );
     expect(listed.text).not.toContain("home-ada");
     expect(listed.text).not.toContain("Legacy");
+  });
+
+  it("queries actually available runtimes per host via list_host_runtimes and hides missing ones", async () => {
+    const gpuRepo = {
+      id: "p-gpu",
+      name: "Trainer",
+      machineId: FAR.id,
+      directories: [directoryOf("p-gpu", FAR.id, "/srv/trainer")],
+      primary: directoryOf("p-gpu", FAR.id, "/srv/trainer"),
+      kind: "project",
+      archived: false,
+    } as unknown as ProjectRecord;
+    const probed: string[] = [];
+    const tools = conversationTools(
+      depsOf({
+        projects: [project, gpuRepo],
+        machineOnline: () => true,
+        hostRuntimes: async (machineId) => {
+          probed.push(machineId);
+          if (machineId === FAR.id) {
+            return [
+              {
+                id: "codex",
+                label: "Codex",
+                status: "available",
+                models: [
+                  {
+                    id: "gpt-6.3-astra",
+                    name: "GPT 6.3 Astra",
+                    default: true,
+                    efforts: ["low", "high"],
+                  },
+                ],
+              },
+              {
+                id: "bottega",
+                label: "Bottega",
+                status: "missing",
+                models: [],
+              },
+              { id: "kimi", label: "Kimi", status: "missing", models: [] },
+              {
+                id: "cursor",
+                label: "Cursor",
+                status: "unauthenticated",
+                models: [],
+              },
+            ];
+          }
+          return [
+            {
+              id: "claude",
+              label: "Claude Code",
+              status: "available",
+              models: [],
+            },
+            { id: "devin", label: "Devin", status: "missing", models: [] },
+          ];
+        },
+      }),
+      who,
+    );
+
+    // Omitting host lists known hosts without probing any of them.
+    const hostList = await call(tools, "list_host_runtimes", {});
+    expect(hostList.refused).toBe(false);
+    expect(hostList.text).toContain("- This computer (online)");
+    expect(hostList.text).toContain("- gpu-box (online)");
+    expect(probed).toEqual([]);
+
+    // Querying by host name returns only available runtimes (plus unauthenticated note), omitting missing ones.
+    const onFar = await call(tools, "list_host_runtimes", { host: "gpu-box" });
+    expect(onFar.refused).toBe(false);
+    expect(onFar.text).toContain("Available runtimes on gpu-box (online):");
+    expect(onFar.text).toContain(
+      "- codex: gpt-6.3-astra (default; efforts: low, high)",
+    );
+    expect(onFar.text).toContain("Unauthenticated: cursor");
+    expect(onFar.text).not.toContain("bottega");
+    expect(onFar.text).not.toContain("kimi");
+    expect(probed).toEqual([FAR.id]);
+
+    // Unknown host is refused and lists known hosts.
+    const unknown = await call(tools, "list_host_runtimes", { host: "ghost" });
+    expect(unknown.refused).toBe(true);
+    expect(unknown.text).toContain("gpu-box");
+
+    // Offline host reports offline without probing.
+    const offlineTools = conversationTools(
+      depsOf({
+        projects: [project, gpuRepo],
+        machineOnline: (id) => id !== FAR.id,
+        hostRuntimes: async () => {
+          throw new Error("should not probe offline host");
+        },
+      }),
+      who,
+    );
+    const offlineReply = await call(offlineTools, "list_host_runtimes", {
+      host: "gpu-box",
+    });
+    expect(offlineReply.refused).toBe(false);
+    expect(offlineReply.text).toContain("offline");
   });
 
   it("handles general (agent_home) chats: truthful list_agents, requires project on draft_task, and dispatches by name or id", async () => {
@@ -870,7 +1003,7 @@ describe("the tools of a chat session", () => {
     expect(homeTarget.refused).toBe(true);
     expect(homeTarget.text).toContain("agent home directory");
 
-    // Ambiguous project name lists candidates with ids.
+    // Ambiguous project name lists candidates with name@host and path/id.
     const ambiguous = await call(tools, "draft_task", {
       title: "Fix bug",
       goal: "Fix it.",
@@ -879,8 +1012,8 @@ describe("the tools of a chat session", () => {
     });
     expect(ambiguous.refused).toBe(true);
     expect(ambiguous.text).toContain("ambiguous");
-    expect(ambiguous.text).toContain("p-web-1");
-    expect(ambiguous.text).toContain("p-web-2");
+    expect(ambiguous.text).toContain("Web@This computer");
+    expect(ambiguous.text).toContain("web@gpu-box");
 
     // Case-insensitive unique name succeeds and records projectId in TaskDraftData.
     const byName = await call(tools, "draft_task", {
@@ -900,15 +1033,15 @@ describe("the tools of a chat session", () => {
       projectId: "notes",
     });
 
-    // Exact id disambiguates and passes projectId to assigneeFits.
-    const byId = await call(tools, "draft_task", {
+    // `name@host` disambiguates duplicate names without needing a UUID.
+    const byNameAndHost = await call(tools, "draft_task", {
       title: "Remote fix",
       goal: "Fix remote.",
       acceptance: "Remote passes.",
-      project: "p-web-2",
+      project: "Web@gpu-box",
       assignee: "Bo",
     });
-    expect(byId.refused).toBe(false);
+    expect(byNameAndHost.refused).toBe(false);
     expect(deps.written[1]!.data.projectId).toBe("p-web-2");
     expect(deps.fitsCalls.at(-1)).toEqual({
       conversationId: "chat",
@@ -916,6 +1049,17 @@ describe("the tools of a chat session", () => {
       parentId: undefined,
       projectId: "p-web-2",
     });
+
+    // Exact id still disambiguates for backward compatibility.
+    const byId = await call(tools, "draft_task", {
+      title: "Local fix",
+      goal: "Fix local.",
+      acceptance: "Local passes.",
+      project: "p-web-1",
+      assignee: "Lin",
+    });
+    expect(byId.refused).toBe(false);
+    expect(deps.written[2]!.data.projectId).toBe("p-web-1");
   });
 
   it("guides Leaders to delegate execution to Workers with clear scope and acceptance", () => {

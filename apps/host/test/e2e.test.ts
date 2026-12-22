@@ -1229,15 +1229,14 @@ describe("a conversation", () => {
       const first = await world.agent("Ada");
       const second = await world.agent("Bob");
       const { project } = await world.project();
-      await world.setRuntime(project.id, first.id);
       const conversation = await world.legacyTopic(
         project.id,
         undefined,
         undefined,
         [first.id],
       );
-      // The bot's agent is who a message that names nobody goes to.
-      expect(conversation.stewardId).toBe(first.id);
+      // Historical topics have no project default runtime: messages name an agent with @.
+      expect(conversation.stewardId).toBeNull();
 
       const sent = await world.send({
         conversationId: conversation.id,
@@ -1265,13 +1264,14 @@ describe("a conversation", () => {
       const adas = world.row(conversation.id, sent.replies[0]!.id)!;
       expect(adas.mentions).toEqual([second.id]);
 
-      // Naming nobody still goes to the bot's one agent: it is the only reader.
-      const plain = await world.send({
-        conversationId: conversation.id,
-        text: "plain",
-      });
-      expect(plain.replies.map((row) => row.agentId)).toEqual([first.id]);
-      await world.settled(conversation.id, plain.replies[0]!.id, "done");
+      // Naming nobody in a historical topic is refused with leader_required.
+      await refused(
+        world.send({
+          conversationId: conversation.id,
+          text: "plain",
+        }),
+        "leader_required",
+      );
     } finally {
       await world.stop();
     }
@@ -1294,19 +1294,16 @@ describe("a conversation", () => {
       const ada = await world.agent("Ada");
       const bob = await world.agent("Bob");
       const { project } = await world.project();
-      await world.setRuntime(project.id, ada.id);
       const conversation = await world.legacyTopic(
         project.id,
         undefined,
         undefined,
         [ada.id],
       );
-      // The first agent an older client put in the chat is the project's Leader (`stewardId`
-      // says what `leaderId` does, for a page that reads the old field).
       const leaderOf = () =>
         world.conversations().find((one) => one.id === conversation.id)
           ?.stewardId;
-      expect(leaderOf()).toBe(ada.id);
+      expect(leaderOf()).toBeNull();
       // A second agent recorded as having taken part changes nothing about who answers.
       await world.call<ConversationResults["invite"]>(
         "conversations",
@@ -1316,7 +1313,7 @@ describe("a conversation", () => {
           agentId: bob.id,
         },
       );
-      expect(leaderOf()).toBe(ada.id);
+      expect(leaderOf()).toBeNull();
 
       // @Bob wakes Bob alone, and keeps who was named on the row.
       const named = await world.send({
@@ -1333,14 +1330,7 @@ describe("a conversation", () => {
           .some((row) => row.author === "agent" && row.agentId === ada.id),
       ).toBe(false);
 
-      // Naming nobody goes to the Leader. Who that is, is the project's to say and not the
-      // chat's: the old seat is not moved from here.
-      const plain = await world.send({
-        conversationId: conversation.id,
-        text: "unnamed",
-      });
-      expect(plain.replies.map((row) => row.agentId)).toEqual([ada.id]);
-      await world.settled(conversation.id, plain.replies[0]!.id, "done");
+      // setSteward is refused on a project chat.
       await refused(
         world.call("conversations", "setSteward", {
           conversationId: conversation.id,
@@ -1348,19 +1338,19 @@ describe("a conversation", () => {
         }),
         "leader_is_project_wide",
       );
-      expect(leaderOf()).toBe(ada.id);
 
       // A name in an agent's reply wakes who it names, and nobody else.
       const bringing = await world.send({
         conversationId: conversation.id,
         text: "bring Bob in",
+        mentions: [ada.id],
       });
       await world.settled(conversation.id, bringing.replies[0]!.id, "done");
       await until(
         () =>
           world
             .timeline(conversation.id)
-            .filter((row) => row.author === "agent").length === 4,
+            .filter((row) => row.author === "agent").length === 3,
         "Bob to be woken by the name in Ada's reply",
       );
       const adasReply = world.row(conversation.id, bringing.replies[0]!.id)!;
@@ -1373,18 +1363,8 @@ describe("a conversation", () => {
         data: { wokeBy: "mention" },
       });
 
-      // With no configuration at all, a message that names nobody is refused, and nothing is
-      // written or woken; one that names an agent still goes to that agent. (Clearing it takes
-      // a global Leader: nulling the configuration follows the home Leader, and clearing the
-      // Leader leaves the following projects with none.)
-      await world.call("conversations", "ensureGlobalLeader", {
-        agentId: ada.id,
-      });
-      await world.setRuntime(project.id, null);
-      await world.call("conversations", "setGlobalLeader", {
-        conversationId: null,
-      });
-      expect(leaderOf()).toBeNull();
+      // With no project default runtime, a message that names nobody is refused, and nothing is
+      // written or woken; one that names an agent still goes to that agent.
       const rows = world.timeline(conversation.id).length;
       const nobody = world.send({
         conversationId: conversation.id,
@@ -1419,7 +1399,6 @@ describe("a conversation", () => {
       const ada = await world.agent("Ada");
       const bob = await world.agent("Bob");
       const { project } = await world.project();
-      await world.setRuntime(project.id, ada.id);
       const conversation = await world.legacyTopic(
         project.id,
         undefined,
@@ -1429,6 +1408,7 @@ describe("a conversation", () => {
       const first = await world.send({
         conversationId: conversation.id,
         text: "hello",
+        mentions: [ada.id],
       });
       await world.settled(conversation.id, first.replies[0]!.id, "done");
       // Bob was never added: being named is what brings him in.

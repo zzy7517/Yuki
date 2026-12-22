@@ -71,9 +71,8 @@ export function directRecipient(
 }
 
 /**
- * The default recipient. Direct chats always keep their agent, even after a change of
- * configuration. A historical project topic with nobody named reaches for the project's
- * configured agent, the one its tasks dispatch to by default. This choice does not grant
+ * The default recipient. Direct chats always keep their agent. A historical project topic with no
+ * direct recipient has none (a message must name an agent with @). This choice does not grant
  * permissions.
  */
 export function leaderOf(
@@ -81,13 +80,13 @@ export function leaderOf(
     ConversationRecord,
     "taskId" | "workspaceTaskId" | "stewardId" | "directAgentId" | "ownContext"
   >,
-  project: Pick<ProjectRecord, "kind" | "leaderAgentId"> | undefined,
+  project: Pick<ProjectRecord, "kind"> | undefined,
 ): string | null {
   const type = chatType(conversation, project);
   if (type === "project")
-    return conversation.directAgentId
+    return conversation.directAgentId || conversation.ownContext
       ? directRecipient(conversation)
-      : (project?.leaderAgentId ?? null);
+      : null;
   return conversation.stewardId;
 }
 

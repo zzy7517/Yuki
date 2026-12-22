@@ -57,11 +57,14 @@ import { resolveAssignee } from "./assignee";
 import type { TaskBoard } from "./board";
 import { ARCHIVED_RULE, archivedNote, archivedSaid } from "./archived";
 import {
+  collectKnownHosts,
   formatAgentsList,
   formatProjectsList,
-  formatRuntimesSuffix,
+  listHostRuntimesTool,
   resolveCodeProject,
   type DiscoveryProjects,
+  type HostInfo,
+  type HostRuntimesReader,
 } from "./discovery";
 import {
   ASK_CONTEXT_MAX,
@@ -114,7 +117,8 @@ interface TaskToolDeps extends TaskReadingDeps {
   machineName?: ((machineId: string | null | undefined) => string) | undefined;
   machineOnline?: ((machineId: string) => boolean) | undefined;
   runtimeOnly?: ((id: string) => boolean) | undefined;
-  runtimeIds?: ((machineId: string) => string[]) | undefined;
+  hosts?: (() => readonly HostInfo[]) | undefined;
+  hostRuntimes?: HostRuntimesReader | undefined;
   globalLeader?:
     | (() => { conversationId: string; agentId: string } | null)
     | undefined;
@@ -551,9 +555,9 @@ function runTools(
     name: "list_projects",
     description:
       "List active (unarchived) code projects on this host and connected SSH hosts: each " +
-      "project's id, name, path, machine, online status, default runtime, and available Worker " +
-      "runtimes. Read this before passing `project` to create_subtask, draft_task, list_agents, " +
-      "or list_tasks.",
+      "project's name, path, host, and online status. Read this before passing `project` to " +
+      "create_subtask, draft_task, list_agents, or list_tasks. Use list_host_runtimes to check " +
+      "installed runtimes on a host.",
     inputSchema: schema({}, [], true),
     handler() {
       try {
@@ -562,8 +566,6 @@ function runTools(
           projects: deps.projects,
           machineName,
           isMachineOnline,
-          nameOf,
-          runtimeIds: deps.runtimeIds,
         });
       } catch (error) {
         return failure(error);
@@ -571,18 +573,32 @@ function runTools(
     },
   };
 
+  const listHostRuntimes = listHostRuntimesTool({
+    hosts: () =>
+      deps.hosts?.() ??
+      collectKnownHosts({
+        primary: deps.primary,
+        projects: deps.projects,
+        agents: deps.agents,
+        machineName,
+        isMachineOnline,
+      }),
+    hostRuntimes: deps.hostRuntimes,
+  });
+
   const listAgents: HostTool = {
     name: "list_agents",
     description:
       "List named agents on this host and connected SSH hosts with their id, name, runtime, " +
-      "machine, and availability. Optionally pass `project` (by id or name) to check which " +
-      "agents and Worker runtimes can run on that project's machine.",
+      "machine, and availability. Optionally pass `project` (by name, name@host, path, or id) " +
+      "to check which named agents can run on that project's machine. Call list_host_runtimes " +
+      "to check available Worker runtimes on a host.",
     inputSchema: schema(
       {
         project: {
           type: "string",
           description:
-            "Optional active project by id or name, as list_projects names them, to check compatibility and available runtimes on its machine.",
+            "Optional active project by name, name@host, path, or id, as list_projects names them, to check compatibility with its machine.",
         },
       },
       [],
@@ -596,8 +612,8 @@ function runTools(
         const target =
           askedProject === ""
             ? undefined
-            : resolveCodeProject(deps.projects, askedProject);
-        const listed = formatAgentsList({
+            : resolveCodeProject(deps.projects, askedProject, machineName);
+        return formatAgentsList({
           agents: deps.agents,
           projects: deps.projects,
           conversations: deps.conversations,
@@ -616,12 +632,6 @@ function runTools(
               : `online, can work in projects on ${machineName(machine)}`;
           },
         });
-        if (target === undefined) return listed;
-        const online = isMachineOnline(target.machineId);
-        const runtimes = online
-          ? formatRuntimesSuffix(target.machineId, true, deps.runtimeIds).trim()
-          : `Machine ${machineName(target.machineId)} is offline.`;
-        return runtimes === "" ? listed : `${listed}\n${runtimes}`;
       } catch (error) {
         return failure(error);
       }
@@ -670,7 +680,7 @@ function runTools(
           askedProject === ""
             ? undefined
             : deps.projects !== undefined
-              ? resolveCodeProject(deps.projects, askedProject)
+              ? resolveCodeProject(deps.projects, askedProject, machineName)
               : undefined;
         if (askedProject !== "" && filterProject === undefined)
           throw new Error(`no project is ${askedProject}`);
@@ -928,7 +938,7 @@ function runTools(
         `draft on the conversation's timeline, for the user to confirm, edit or discard, unless ` +
         `the user has turned drafts off in the settings, and then it is the task itself at once. ` +
         `Hand it to another agent with \`assignee\` or choose a \`runtime\` on the target ` +
-        `project's machine (see list_agents / list_projects). What stays here: reading, looking ` +
+        `project's machine (see list_host_runtimes / list_agents). What stays here: reading, looking ` +
         `things up, explaining. Write the goal and the acceptance for a reader who knows nothing ` +
         `else. ${ARCHIVED_RULE}`,
     inputSchema: schema(
@@ -950,13 +960,13 @@ function runTools(
         project: {
           type: "string",
           description:
-            "Optional target active project by id or name, as list_projects names them, to run in another project (including on another host). Omit to stay in this task's project.",
+            "Optional target active project by name, name@host, path, or id, as list_projects names them, to run in another project (including on another host). Omit to stay in this task's project.",
         },
         ...workerProperties,
         assignee: {
           type: "string",
           description:
-            "The agent to do it, by name or id; absent defaults to you in the same project, or the target project's default executor across projects. It has to run on the target project's machine (see list_agents). What the user's own task would be refused for is refused here, before anything is drafted",
+            "The agent to do it, by name or id; absent defaults to you on the same machine, or pass `runtime` (from list_host_runtimes) across hosts. It has to run on the target project's machine (see list_agents). What the user's own task would be refused for is refused here, before anything is drafted",
         },
         workspace: {
           type: "string",
@@ -997,7 +1007,7 @@ function runTools(
           askedProject === ""
             ? undefined
             : deps.projects !== undefined
-              ? resolveCodeProject(deps.projects, askedProject)
+              ? resolveCodeProject(deps.projects, askedProject, machineName)
               : undefined;
         if (askedProject !== "" && targetProject === undefined)
           throw new Error(`no project is ${askedProject}`);
@@ -1259,6 +1269,7 @@ function runTools(
   return [
     readingTool(deps, who.taskId),
     listProjects,
+    listHostRuntimes,
     listAgents,
     list,
     message,

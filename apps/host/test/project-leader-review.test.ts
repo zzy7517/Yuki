@@ -281,8 +281,17 @@ const saidOf = (world: World, conversationId: string) =>
     .map((row) => row.text);
 
 /** Say something in a chat the client follows, wait for the reply, and give it. */
-async function say(world: World, conversationId: string, text: string) {
-  const sent = await world.send({ conversationId, text });
+async function say(
+  world: World,
+  conversationId: string,
+  text: string,
+  mentions?: string[],
+) {
+  const sent = await world.send({
+    conversationId,
+    text,
+    ...(mentions === undefined ? {} : { mentions }),
+  });
   const reply = sent.replies.at(-1)!;
   await world.settled(conversationId, reply.id, "done");
   return {
@@ -292,10 +301,10 @@ async function say(world: World, conversationId: string, text: string) {
   };
 }
 
-/** A project whose runtime configuration is the named agent, working in a directory. */
+/** A project working in a directory. */
 async function configuredProject(
   world: World,
-  agentId: string,
+  _agentId: string,
   path = world.dataDir,
 ) {
   const { project } = await world.call<ProjectResults["create"]>(
@@ -303,7 +312,7 @@ async function configuredProject(
     "create",
     { path },
   );
-  return (await world.setRuntime(project.id, agentId)).project;
+  return project;
 }
 
 /** The global Leader's door: the one chat its asks are asked from. */
@@ -388,7 +397,7 @@ describe("what an agent's turn speaks for", () => {
     const q = await configuredProject(world, bob.id, folder());
     const qChat = await chatOf(world, q.id, bob.id, "first words of Q");
     const side = await topic(world, q.id, "In Q");
-    await say(world, side.id, "hello from the side");
+    await say(world, side.id, "hello from the side", [bob.id]);
     const sessions = world.host.product.sessions;
     const instance = sessions.contextOf(q.id, bob.id)!;
     // What the chat's member row said before anything was asked.
@@ -473,9 +482,9 @@ describe("what an agent's turn speaks for", () => {
     const { bob, door } = await stage(world);
     const q = await configuredProject(world, bob.id, folder());
     const first = await topic(world, q.id, "An old topic");
-    await say(world, first.id, "warm up");
+    await say(world, first.id, "warm up", [bob.id]);
     const second = await topic(world, q.id, "Another topic");
-    await say(world, second.id, "warm up two");
+    await say(world, second.id, "warm up two", [bob.id]);
     await world.call("tasks", "create", {
       conversationId: second.id,
       tasks: [{ title: "work of the other topic", assignee: bob.id }],
@@ -523,8 +532,8 @@ describe("what an agent's turn speaks for", () => {
     const p = await configuredProject(world, bob.id, folder());
     const a = await topic(world, p.id, "Topic A");
     const b = await topic(world, p.id, "Topic B");
-    await say(world, a.id, "hello A");
-    await say(world, b.id, "hello B");
+    await say(world, a.id, "hello A", [bob.id]);
+    await say(world, b.id, "hello B", [bob.id]);
     await world.call("tasks", "create", {
       conversationId: a.id,
       tasks: [{ title: "work said in topic A", assignee: bob.id }],
@@ -535,14 +544,14 @@ describe("what an agent's turn speaks for", () => {
 
     // The process goes away between the turns, and the runtime no longer has the session: the
     // next turn replaces the instance, and the turn after it is in another topic.
-    await say(world, a.id, "EXIT");
+    await say(world, a.id, "EXIT", [bob.id]);
     model.hooks.exit?.();
     await until(
       () => world.core(before.id)?.running === false,
       "the session to be idle",
     );
     flaky.lose();
-    await say(world, a.id, "after the loss");
+    await say(world, a.id, "after the loss", [bob.id]);
     await until(
       () => world.logs.join("\n").match(/no longer has session/g)?.length === 1,
       "the instance to be replaced",
@@ -551,11 +560,11 @@ describe("what an agent's turn speaks for", () => {
     expect(after.id).not.toBe(before.id);
 
     const listed = model.heard.tools.length;
-    await say(world, b.id, "list what is mine");
+    await say(world, b.id, "list what is mine", [bob.id]);
     expect(model.heard.tools[listed]?.text ?? "").not.toContain(
       "work said in topic A",
     );
-    await say(world, b.id, "draft made in topic B");
+    await say(world, b.id, "draft made in topic B", [bob.id]);
     expect(
       world.timeline(b.id).filter((row) => row.kind === "task_draft"),
     ).toHaveLength(1);
@@ -702,6 +711,7 @@ describe("a topic forked from a reply", () => {
     const first = await world.send({
       conversationId: branch,
       text: "said in the branch",
+      mentions: [bob.id],
     });
     await world.settled(branch, first.replies[0]!.id, "done");
 
@@ -751,7 +761,6 @@ describe("a topic forked from a reply", () => {
         path: a,
       })
     ).project;
-    await world.setRuntime(project.id, bob.id);
     await world.call("projects", "addDirectory", {
       projectId: project.id,
       path: b,
@@ -762,13 +771,13 @@ describe("a topic forked from a reply", () => {
     const branch = (
       await world.legacyTopic(p.id, "Branch", undefined, [bob.id], true)
     ).id;
-    await say(world, branch, "FORKONLY words of the branch");
+    await say(world, branch, "FORKONLY words of the branch", [bob.id]);
 
     // A topic that starts in the other directory gets another instance of the context, told what
     // the context got to in the project's chats: the agent's own chat's words, and not the
     // branch's.
     const narrow = await topic(world, p.id, "Narrow", [dirB!]);
-    await say(world, narrow.id, "BRAVO then");
+    await say(world, narrow.id, "BRAVO then", [bob.id]);
     const prompt = model.heard.prompts.find((one) =>
       one.includes("BRAVO then"),
     );
@@ -936,7 +945,7 @@ describe("a context migrated with two instances in one directory", () => {
     for (const id of ["c1", "c2", "c3"])
       world.client.wire.subscribe(`conversations.${id}`);
     const inChat = async (id: string, text: string) => {
-      await say(world, id, text);
+      await say(world, id, text, ["ada"]);
       return mark(world, id, "ada")?.session_id;
     };
     // A chat goes on in the session that knows it: c3, spoken in first, in its own (the current
@@ -1027,7 +1036,11 @@ describe("a message that could not join the turn it was sent into", () => {
         () => engine.busyAnywhere(p.id, ada.id) === undefined,
         "the agent to be free once its turn ended",
       );
-      await engine.send({ conversationId: side.id, text: "HOLD" });
+      await engine.send({
+        conversationId: side.id,
+        text: "HOLD",
+        mentions: [ada.id],
+      });
       return false;
     }) as typeof engine.trySteer;
     const sent = await world.send({

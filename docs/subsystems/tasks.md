@@ -8,13 +8,13 @@
 
 - 指定 `assignee`（名称或 ID）保留具名智能体身份和专属提示词。可附带同一运行时的 `model`，只覆盖本任务。不能再指定 `runtime` 或 `thinkingLevel`。
 - 直接指定 `runtime` 可附带 `model` 和 `thinkingLevel`。更换运行时时，未指定的模型和思考等级回到运行时默认值。更换模型时也会重置未指定的思考等级。
-- Leader 省略选择时使用项目默认执行者。同项目内默认使用具名智能体时，Worker 未点名的子任务仍由该 Worker 执行；跨项目派活（传 `project`）时，未点名则按目标项目的默认执行者或运行时解析，并按目标项目的 `machineId` 校验（本地智能体按主机器 ID 归一化，跨机不匹配时直接拒绝，绝不静默替换）。机器由目标项目决定，跨机器派活须选用目标项目所在机器上的智能体或运行方式。等待机器响应后，工具重新确认项目和调用者状态。两条路径的 `skills` 都只是任务要求中列出的技能名，沿用已有的安装和授权范围。
+- 省略 `assignee` 和 `runtime` 时，同机派活沿用调用者自身配置；跨机器派活（目标项目在另一台主机上）必须显式指定 `runtime`（通过 `list_host_runtimes` 查询目标主机实际可用的运行时）或目标机器上的具名 `assignee`，否则直接拒绝，绝不静默替换。等待机器响应后，工具重新确认项目和调用者状态。两条路径的 `skills` 都只是任务要求中列出的技能名，沿用已有的安装和授权范围。
 
 ## 跨项目与跨 Host Worker 协同
 
 Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与聊天工具共用只读发现逻辑（[`discovery.ts`](../../apps/host/src/tasks/discovery.ts)），支持跨项目、跨 SSH 主机只读发现、消息互通与派单，不在单 Worker 会话内直连另一台机器执行命令或暴露 SSH 凭据：
 
-- **只读发现**：`list_projects` 列出所有未归档代码项目（含路径、所在机器、在线状态、默认配置及在线机器上的可用 Worker 运行时）；`list_agents`（可选 `project`）列出具名智能体及其与目标项目机器的兼容性与可用运行时；`list_tasks`（可选 `project`）列出所有未归档项目的在办 Worker（附项目名与机器标识），不返回已归档项目、已关闭、待安排或仅汇总的计划任务。`get_task` 允许读取未归档代码项目中的未归档任务，已归档项目仍拒绝。
+- **只读发现**：`list_projects` 精简列出所有未归档代码项目（仅含名称、路径、所在主机与在线状态，不带项目/目录 UUID、项目默认运行配置或重复运行时清单）；`list_host_runtimes`（可选 `host`）按主机名或 ID 查询该机器实际已安装且可用的运行时与模型（自动过滤未安装的 `missing` 运行时；不传 `host` 且存在多台主机时先返回主机列表）；`list_agents`（可选 `project`）列出具名智能体及其与目标项目机器的兼容性；`list_tasks`（可选 `project`）列出所有未归档项目的在办 Worker（附项目名与机器标识），不返回已归档项目、已关闭、待安排或仅汇总的计划任务。`get_task` 允许读取未归档代码项目中的未归档任务，已归档项目仍拒绝。项目参数支持唯一名称、`name@host`、主目录路径或 ID。
 - **跨项目 / 跨 Host 通信**：`message_worker` 允许向所有未归档项目中在办且有执行者的 Worker 发消息（归档、已完成、已取消、待安排、无执行者、计划任务和自发仍拒绝）。默认走非打断的 `queue` 投递（避免默认 `steer` 打断对方运行中的轮次），消息头标明来源任务号、来源项目、来源机器以及非用户指令标识。主机侧通过 [`WorkerMessageGuard`](../../apps/host/src/tasks/worker-messages.ts) 统一执行重复消息、单目标/总发消息频控和双边乒乓防循环护栏。
 - **跨项目 / 跨 Host 派单**：`create_subtask` 与 `draft_task` 支持可选 `project` 参数（可指向另一台 SSH 主机上的未归档项目）。显式指定目标项目时，[`TaskBoard.whereTheyWork`](../../apps/host/src/tasks/board.ts) 优先采用目标项目及其目录（未指定时仍继承父任务项目与目录），保留父子任务关系与 `tasks.createTasksDirectly` 规则（草稿透传 `projectId`、确认时按同一机器规则复检）。跨仓库（不同 `directoryId`）时 [`TaskGraph.derivedBase`](../../apps/host/src/tasks/graph.ts) 不继承父任务或上游分支；目标 SSH 主机离线时任务按 `machine_offline` 排队，重连后自动启动。验证见 [`cross-host-workers.test.ts`](../../apps/host/test/cross-host-workers.test.ts)。
 
@@ -40,7 +40,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 1. 任务有了执行者，又处在能做的状态，`Tasks` 排一次运行。
 2. 本机：`workspace.ts` 在数据目录的 `worktrees/` 下准备任务目录，分支从 `gitEnv` 洗净的环境里问 git。SSH 主机上的活由远端程序按同一套 `@yuki/reposcan` 规则建在 `~/.yuki-remote/worktrees/`（见 [SSH 主机](ssh-hosts.md)）。
-3. 执行者的会话只属于这个任务。它调用 `get_task`、`list_projects`、`list_agents`、`list_tasks`、`message_worker`、`update_task`、`comment_task`、`ask_user`、`finish_task`（以及草稿和子任务那两个）。`finish_task` 把任务送进待验收。
+3. 执行者的会话只属于这个任务。它调用 `get_task`、`list_projects`、`list_host_runtimes`、`list_agents`、`list_tasks`、`message_worker`、`update_task`、`comment_task`、`ask_user`、`finish_task`（以及草稿和子任务那两个）。`finish_task` 把任务送进待验收。
 4. 完成、取消或归档时停运行。worktree 删不删由 `cleanup.ts` 的规则决定，不在删除过程中往同一个 worktree 里开新运行。
 
 [执行器](../../apps/host/src/tasks/runner.ts)逐个准备目录。中途停止时，保留正在准备的目录完成后的记录，下次运行可以复用，不再开始后续目录。本机与 SSH 重跑时，即使路径没变，也会按工作树返回的分支更新任务详情和依赖任务的起点。[任务记录](../../apps/host/src/tasks/store.ts)按目录记住分支是否变过。[清理](../../apps/host/src/tasks/cleanup.ts)只允许删除符合任务命名规则、没有记录到分支变更且清理前核对一致的分支。旧记录从升级时的分支开始跟踪。

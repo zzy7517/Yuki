@@ -317,7 +317,7 @@ const ENDED: ReadonlySet<MessageStatus> = new Set([
 /** Standing role guidance given to the global Leader in its home door chat. */
 const GLOBAL_LEADER_ROLE = [
   "You are the global Leader across projects. Use inspect_repository for read-only checks. Never edit or run commands in this chat, even on request. Use request_agent with project to consult or delegate directly to an agent working there.",
-  "Use list_projects and list_agents to pick the target project and a Worker on that project's machine, check list_tasks to avoid duplicates, and dispatch code changes, bug fixes, tests, or deep investigation via draft_task. If it is unclear which project a request belongs to, ask one short question first.",
+  "Use list_projects to see which host each project is on, list_host_runtimes to check available runtimes on a host, and list_agents for custom agents; check list_tasks to avoid duplicates, and dispatch code changes, bug fixes, tests, or deep investigation via draft_task. If it is unclear which project a request belongs to, ask one short question first.",
 ].join("\n");
 
 export class Engine {
@@ -529,9 +529,8 @@ export class Engine {
   }
 
   /**
-   * A direct chat has exactly one recipient. Historical topics can address agents by id and
-   * otherwise default to the project's configured runtime. Any invalid recipient refuses the
-   * message.
+   * A direct chat has exactly one recipient. Historical topics address agents by id.
+   * Any invalid recipient refuses the message.
    */
   #routeInProject(
     conversation: ConversationRecord,
@@ -550,14 +549,9 @@ export class Engine {
           "This conversation has one recipient.",
           { agentId: other },
         );
-      // The home Leader can coordinate another machine’s tasks from its own machine, and the
-      // historical main chats of the Leader version were its door into such a project: those
-      // keep crossing. No other direct recipient can cross a machine boundary.
-      if (
-        !conversation.main ||
-        project.leaderAgentId !== target ||
-        !this.#projects.followsHome(project.id)
-      )
+      // Historical main chats of the Leader version could target the home Leader across machines;
+      // no other direct recipient can cross a machine boundary.
+      if (!conversation.main || this.#globalLeader?.()?.agentId !== target)
         this.#addressableIn(project, target);
       return { targets: [target], named };
     }
@@ -565,17 +559,19 @@ export class Engine {
       for (const id of named) this.#addressableIn(project, id);
       return { targets: named, named };
     }
-    // A historical topic with nobody named reaches for the project's configured agent, the one
-    // its tasks dispatch to by default; where the project has none, an agent is named instead.
-    const configured = project.leaderAgentId;
-    if (configured === null || this.#agents.get(configured) === undefined)
-      throw new Refusal(
-        "leader_required",
-        `${project.name} has no configured agent yet: name one with @ to write here.`,
-        { projectId: project.id },
-      );
-    this.#addressableIn(project, configured);
-    return { targets: [configured], named: [] };
+    if (
+      conversation.ownContext &&
+      conversation.stewardId !== null &&
+      this.#agents.get(conversation.stewardId) !== undefined
+    ) {
+      this.#addressableIn(project, conversation.stewardId);
+      return { targets: [conversation.stewardId], named: [] };
+    }
+    throw new Refusal(
+      "leader_required",
+      `${project.name} has no bound agent in this topic: name one with @ to write here.`,
+      { projectId: project.id },
+    );
   }
 
   /**

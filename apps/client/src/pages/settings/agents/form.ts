@@ -67,7 +67,6 @@ export interface AgentEditorProps {
    * row saying why. Nothing else of the form changes.
    */
   leader?: boolean;
-  onFollow?: (() => void) | undefined;
   phone: boolean;
   tablet?: boolean;
   onClose: () => void;

@@ -10,10 +10,7 @@ import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { NotificationHost } from "../../src/components/notifications";
 import { SetLeaderButton } from "../../src/pages/chat/global-leader-home";
 import { AgentEditor } from "../../src/pages/settings/agents/editor";
-import {
-  ProjectRuntime,
-  RuntimeButton,
-} from "../../src/pages/settings/agents/runtime";
+import { RuntimeButton } from "../../src/pages/settings/agents/runtime";
 import { LeaderSettings } from "../../src/pages/settings/leader-settings";
 import { HomeLeaderUnsupported } from "../../src/pages/chat/leader-unsupported";
 import { createHost, Host } from "../../src/services/host";
@@ -91,7 +88,7 @@ const rows: AgentRuntimeInfo[] = [
   row("pi", "Pi", false, "pi-model"),
 ];
 
-const project = (leaderAgentId: string | null): ProjectView =>
+const project = (): ProjectView =>
   ({
     id: "solo",
     machineId: "m-home",
@@ -114,8 +111,6 @@ const project = (leaderAgentId: string | null): ProjectView =>
         updatedAt: 0,
       },
     ],
-    leaderAgentId,
-    ...(leaderAgentId === null ? { followsHome: true } : {}),
     shareReports: false,
     mainConversationId: null,
     createdAt: 0,
@@ -160,7 +155,7 @@ function Fixture() {
   const log: string[] = [];
   const calls = signal<string[]>([]);
   const people = signal<AgentView[]>(all() ? [vibe, pi] : [ada, ivy, vibe, pi]);
-  const solo = signal<ProjectView>(project(all() ? "pi" : "vibe"));
+  const solo = project();
   const globalLeader = signal<{ conversationId: string; agentId: string }>({
     conversationId: "home",
     agentId: all() ? "pi" : "vibe",
@@ -173,7 +168,6 @@ function Fixture() {
         "agents.runtimes",
         "agents.resolveRuntime",
         "agents.create",
-        "projects.setRuntime",
         "conversations.ensureGlobalLeader",
         "conversations.switchGlobalLeader",
         "conversations.setGlobalLeader",
@@ -184,7 +178,7 @@ function Fixture() {
         ...state.targets,
         agents: list(people()),
         machines: list(machines),
-        projects: list([solo()]),
+        projects: list([solo]),
         tasks: list([]),
         conversations: {
           sections: {
@@ -231,11 +225,6 @@ function Fixture() {
           runtimeOnly: true,
         },
       };
-    if (name === "projects" && action === "setRuntime") {
-      solo.set(project(args.agentId === null ? null : String(args.agentId)));
-      sync();
-      return { project: solo() };
-    }
     if (name === "conversations" && action === "switchGlobalLeader") {
       globalLeader.set({
         conversationId: "home",
@@ -255,9 +244,6 @@ function Fixture() {
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
         <Text>{calls().join("\n")}</Text>
-        <If when={shown === "project"}>
-          <ProjectRuntime project={solo()} phone={false} />
-        </If>
         <If when={shown === "home"}>
           <HomeLeaderUnsupported phone={false} />
           <LeaderSettings phone={false} />

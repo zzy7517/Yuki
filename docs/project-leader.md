@@ -1,6 +1,6 @@
 # 项目聊天、共享上下文与智能体协作：接口与不变量
 
-**2026-12-20 起独立项目 Leader 取消，产品只保留全局 Leader。** `project.leader_agent_id` 的语义改为**项目运行配置**：新任务的默认执行者、历史话题不点名消息的默认收件人。`projects.setRuntime` 仍改这一字段，但不再触碰任何聊天。主聊天不再创建（旧主聊天作为普通会话保留，见 §9）；`projects.setLeader`、`conversations.sendProjectMain` 和 `conversations.send` 的 `{projectId, main: true}` 寻址已从契约删除。下文写到的「项目 Leader」均按迁移 0038 时代的语义读。
+**2026-12-20 起独立项目 Leader 取消，产品只保留全局 Leader；2026-12-22 起项目默认运行配置（`projects.setRuntime`、`followsHome`、`project.leader_agent_id`）也一并移除（迁移 `0055-remove-project-default-runtime.sql` 清空历史值）。** 项目本身只记录名称、目录与所在机器，不再绑定默认运行配置；历史话题不再有默认收件人（发送时需显式 `@` 智能体）。主聊天不再创建（旧主聊天作为普通会话保留，见 §9）；`projects.setLeader`、`projects.setRuntime`、`conversations.sendProjectMain` 和 `conversations.send` 的 `{projectId, main: true}` 寻址已从契约删除。下文写到的「项目 Leader」均按迁移 0038 时代的语义读。
 
 [长期记忆](subsystems/memory.md)说明首页和项目聊天如何在独立会话中沿用个人偏好与项目决定。
 
@@ -13,10 +13,8 @@
 - 按 [ADR-0009](adr/0009-agent-and-runtime-selection.md)，新建自由聊天、发送项目首条消息前、指定新任务的 Worker 时可以选择智能体或运行方式。已有普通聊天和任务在输入框直接切换运行时、模型和思考等级。输入框触发按钮用运行时标志代替运行时名称，模型、思考等级和机器仍写出。使用自定义智能体时只显示头像和名称，预设在设置里修改。桌面侧栏的全局 Leader 行和设置里的默认 Leader 按钮，在当前配置是 Codex 运行方式时也用同一标志代替运行时名称；模型、思考等级和机器（按钮上原有的）仍写出，具名智能体的名称保留。其他运行方式、选择菜单和其他设置按钮仍写运行时名称。读屏名称仍包含原来的运行时名称。
 - 客户端不再提供临时模型按钮。旧草稿、待重试消息和旧客户端仍可携带模型覆盖。主机保留 `conversations.setModelOverride` 的接收者和空闲校验。启动参数验证见 [Leader 与 Worker 集成测试](../apps/host/test/leader-roles.test.ts)。
 - 全局 Leader 有独立聊天。提示词保存在主机的 `leader.instructions` 中，首页在普通对话轮次中读取它。更换配置不会改变记忆范围。任务单独接收要求，见[任务](subsystems/tasks.md)。
-- 项目默认跟随首页。在项目设置里可以固定配置，即使选的和首页一样；选择「跟随 Leader」恢复继承。运行配置只是默认值：输入框里换人不改它（换一条项目聊天的人走 `conversations.switchProjectAgent`，只动那一条聊天），改配置也不动任何聊天。
-- 首页可以从自己的机器协调 SSH 上的项目。跨机器时，派活要明确指定目标机器的运行时，或者先给该项目设置本机可用的配置。断线不会回退到本机。
+- 首页可以从自己的机器协调 SSH 上的项目。跨机器派活时，通过 `list_host_runtimes` 查询目标机器上实际可用的运行时后显式指定 `runtime`（或具名 `assignee`）。断线不会回退到本机。
 - [运行配置解析](../apps/host/src/runtime-bindings.ts)用机器、运行时、模型和思考等级复用内部记录。同一个记录可以用于多个任务，每个任务都有独立会话。新记录没有私人提示词。历史记录和明确点名的旧任务仍保留原来的 ID，旧客户端也能按原协议读取。运行配置不能通过旧接口改写或删除。
-- `projects.setRuntime` 检查调用者看到的上一个配置（`previousAgentId`），拒绝过期操作；清空配置（`agentId: null`）在没有全局 Leader 时拒绝 `global_leader_required`，配置了系统角色的智能体拒绝 `unknown_agent`。切换只改配置：不检查空闲、不移动任何聊天、不建任何新会话；已有任务沿用创建时的配置，历史话题的下一条不点名消息从切换之后给新的配置。回答 `agents.delete` 时，仍是某项目运行配置的智能体不能删（`agent_is_leader`）。
 
 没有提供运行配置接口的旧主机沿用原选人流程。历史话题和普通聊天继续遵循原来的路由。
 
@@ -128,7 +126,7 @@
 
 任务信息按渐进披露分层，默认上下文 [Tasks.overview](../apps/host/src/tasks/index.ts) 与 [list_tasks](../apps/host/src/tasks/conversation-tools.ts) 不注入会话 ID、原生文件路径或任务正文，并在返回中说明当前范围、未加载内容与下一步工具；[get_task](../apps/host/src/tasks/tools.ts) 支持 `detail: "summary"` 返回精简元信息与带编号、run ID、lane、机器和会话标记的执行索引；[locate_task_session](../apps/host/src/tasks/locate-session.ts) 仅对全局 Leader 入口开放，按显式 `run` 或默认规则（`lane: "executor"`, `selector: "latest_with_session"`）返回最小必要的位置元数据（`verified_file`、`cached_unverified`、`id_only`、`not_found`、`unavailable`、`forbidden`），绝不依据 `nativeId` 臆造路径、绝不为定位重启已退出进程，且不返回或授予任何会话正文读取权限。验证见 [task-session-locate.test.ts](../apps/host/test/task-session-locate.test.ts)。
 
-`inspect_repository` 接受 `operation`，全局入口必须给出项目名或 ID。默认读取主目录，可用 `list_projects` 返回的 `directory` ID 选择目录，或用 `task` 选择该项目已绑定的任务工作区。主机在所属机器上解析根目录。文件列表和文本预览使用工作区的受限读取，过滤符号链接并拒绝绝对路径、父目录和 Git 元数据。输出最多 48,000 字符。
+`inspect_repository` 接受 `operation`，全局入口必须给出项目名（或 `name@host`、主目录路径、ID）。默认读取主目录，可用 `list_projects` 返回的目录路径（或目录 ID）选择目录，或用 `task` 选择该项目已绑定的任务工作区。主机在所属机器上解析根目录。文件列表和文本预览使用工作区的受限读取，过滤符号链接并拒绝绝对路径、父目录和 Git 元数据。输出最多 48,000 字符。
 
 | 操作                              | 额外参数 | 结果                                                                 |
 | --------------------------------- | -------- | -------------------------------------------------------------------- |
@@ -440,11 +438,11 @@ A → B → A：A 的实例一直留着，回到 A 时续的还是原来那个�
 `list_tasks`（`apps/host/src/tasks/conversation-tools.ts`）在原有参数（`scope`：conversation / project / all，`status`、`assignee`、`search`、
 `include_closed`、`limit`）之上加三样。默认是 `conversation`。Leader 的所有查询都受 §1.3 的项目范围限制。
 
-| 加了什么           | 做法                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `scope: "leading"` | **本轮是全局 Leader（在自己的门聊天里）才能用**：每个未归档的代码项目，按项目分组，每组标题写着它的运行配置（`"name" (default runtime X)`，无配置时 `no default runtime yet`）。别的情形一律拒绝（`a project has no Leader of its own, and you are not the global Leader in this turn…` / `you are not the global Leader in this chat…`）：项目聊天里的智能体、谁在一条普通自由聊天里。身份由主机从本轮的聊天和门聊天读（`tasks/standing.ts` 的 `projectsLedBy`），不信模型传参 |
-| `view: "open"`     | 在办 = 没完成也没归档的任务（backlog / todo / in_progress / in_review / blocked），按**工作的真实状态**分组，顺序固定：正在运行（run 为 starting / running）→ 排队（run 为 queued，写明等什么：自己的上一轮、依赖的哪几个任务及其状态、机器离线）→ 等待（blocked，或有没解决的依赖）→ 上一次运行失败或被中断 → 待验收（in_review）→ 进行中但没有运行（有子任务的父任务，或运行结束了任务没完）→ 待办 → 积压。见 `standing.ts` 的 `standingOf()`                                 |
-| `cursor`           | 页按**编号**从新到旧（编号不会变），每页末尾写 `call again with cursor "<最后一行的编号>"`，一直能翻到底；第一行写一共多少条匹配，不把第一页当成全部                                                                                                                                                                                                                                                                                                                            |
+| 加了什么           | 做法                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scope: "leading"` | **本轮是全局 Leader（在自己的门聊天里）才能用**：每个未归档的代码项目，按项目分组。别的情形一律拒绝（`a project has no Leader of its own, and you are not the global Leader in this turn…` / `you are not the global Leader in this chat…`）：项目聊天里的智能体、谁在一条普通自由聊天里。身份由主机从本轮的聊天和门聊天读（`tasks/standing.ts` 的 `projectsLedBy`），不信模型传参                                                              |
+| `view: "open"`     | 在办 = 没完成也没归档的任务（backlog / todo / in_progress / in_review / blocked），按**工作的真实状态**分组，顺序固定：正在运行（run 为 starting / running）→ 排队（run 为 queued，写明等什么：自己的上一轮、依赖的哪几个任务及其状态、机器离线）→ 等待（blocked，或有没解决的依赖）→ 上一次运行失败或被中断 → 待验收（in_review）→ 进行中但没有运行（有子任务的父任务，或运行结束了任务没完）→ 待办 → 积压。见 `standing.ts` 的 `standingOf()` |
+| `cursor`           | 页按**编号**从新到旧（编号不会变），每页末尾写 `call again with cursor "<最后一行的编号>"`，一直能翻到底；第一行写一共多少条匹配，不把第一页当成全部                                                                                                                                                                                                                                                                                            |
 
 ``view: "open"`` 的每一行分开写，不混在一起：``#编号 [状态] 标题 — 执行者（是自己就写 you）— 运行（``run running since 2h``/``run queued``/``never run``/``last run failed``/``does not run itself: its status is its subtasks'``）
 — 等什么 — 子任务进度（``subtasks 2/5 done``）或是谁的子任务 — 来自哪条聊天（``said in the chat "…"``）— 最近变化（``changed 3h ago``）—
@@ -465,8 +463,8 @@ These are counts. An open task is not one that needs the person: the inbox's row
 **在办数不是「需要你处理」数**——后者只来自收件箱，两者分开写。`DISPATCH_INSTRUCTIONS`（每个会话给一次）告诉 Leader：被问「怎么样了 / 哪些需要我」
 时用 `view: "open"` + `scope: "leading"` 翻完每一页，先答等人处理的，再概括其余的；读任务不代表可以接管、批准或替别人回答。
 
-`list_agents` 每行多出：它是哪些项目的运行配置、是不是全局 Leader、此刻在哪个项目的哪条聊天里工作（`Engine.occupancies()`）。`list_projects` 每行多出运行配置。
-两者在归档的聊天里照旧拒绝（原有行为）。
+`list_projects` 精简列出每个未归档代码项目的名称、主目录路径与所在主机及在线状态（多目录项目在 Leader 视野下附带目录路径列表，不输出项目/目录 UUID、项目默认运行配置或每项目重复的运行时清单）；`list_host_runtimes` 按主机名或 ID 查询该机器上实际已安装且可用的运行时与模型（不传入 `host` 时在多主机下先列出全部已知主机及在线状态，自动过滤未安装的 `missing` 运行时）。`list_agents` 每行标明是不是全局 Leader、此刻在哪个项目的哪条聊天里工作（`Engine.occupancies()`）。
+这些工具在归档的聊天里照旧拒绝（原有行为）。
 
 读任务不唤醒任何 Worker、不改状态和已读、不授予接管或批准的权限（`leader-tasks.test.ts` 比对了读前读后的任务表和收件箱表；概况里的收件箱计数是直接查表，
 不走会唤醒延后行的 `TaskInbox.list()`）。

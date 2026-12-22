@@ -766,12 +766,7 @@ export function TaskPlanBoard(props: {
   const editing = createPlanEditing((parent) => {
     if (!host.can("agents.resolveRuntime")) return host.people()[0]?.id;
     const task = host.tasks().find((one) => one.id === parent);
-    const project = host.projects().find((one) => one.id === task?.projectId);
-    const leader = host.agent(project?.leaderAgentId);
-    return leader &&
-      (leader.machineId ?? host.primaryId()) === project?.machineId
-      ? leader.id
-      : (task?.assigneeAgentId ?? undefined);
+    return task?.assigneeAgentId ?? undefined;
   });
   /** The parents among the tasks, each with its children among them, and standalone chains; in one pass. */
   const groups = computed(() => {

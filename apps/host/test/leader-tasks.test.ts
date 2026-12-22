@@ -176,16 +176,14 @@ async function stage(world: World): Promise<Staged> {
     "create",
     { path: repo },
   );
-  await world.setRuntime(p.id, ada);
   // Q is another project that works in the same repository.
   const { project: q } = await world.call<{ project: ProjectView }>(
     "projects",
     "createEmpty",
     { name: "Q" },
   );
-  await world.setRuntime(q.id, bob);
   await world.call("projects", "addDirectory", { projectId: q.id, path: repo });
-  const main = await world.legacyTopic(p.id, "Main");
+  const main = await world.workerChat(p.id, ada);
   const topic = await world.legacyTopic(p.id, "Second topic");
   const qTopic = await world.legacyTopic(q.id, "Q's topic");
   const free = (
@@ -378,7 +376,9 @@ describe("a Leader's view of the project's tasks", () => {
       .map((one) => one.number);
     expect(own.sort((a, b) => a - b)).toEqual(mainOpen.sort((a, b) => a - b));
     const topicOwn = listed(
-      await askIn(world, topic, 'CALL list_tasks {"view":"open","limit":100}'),
+      await askIn(world, topic, 'CALL list_tasks {"view":"open","limit":100}', [
+        staged.ada,
+      ]),
     );
     expect(topicOwn.sort((a, b) => a - b)).toEqual(
       [...staged.topicTasks, ...staged.children]
@@ -390,13 +390,16 @@ describe("a Leader's view of the project's tasks", () => {
     // Leader's view: a project has no Leader of its own.
     expect(
       new Set(
-        (await readAll(world, { scope: "project" }, topic)).flatMap(listed),
+        (
+          await readAll(world, { scope: "project" }, topic, [staged.ada])
+        ).flatMap(listed),
       ),
     ).toEqual(staged.open);
     const refused = await askIn(
       world,
       topic,
       'CALL list_tasks {"scope":"leading","view":"open"}',
+      [staged.ada],
     );
     expect(refused).toContain("a project has no Leader of its own");
     expect(refused).toContain(
@@ -461,9 +464,6 @@ describe("a Leader's view of the project's tasks", () => {
       new Set([...staged.open, ...staged.elsewhere.map((one) => one.number)]),
     );
 
-    // The configuration changes: a message that names nobody is Cal's now, and Ada — still in
-    // the chat, no longer the project's configured agent — is as ordinary there.
-    await world.setRuntime(staged.p.id, staged.cal);
     const now = await askIn(
       world,
       main,
@@ -476,7 +476,6 @@ describe("a Leader's view of the project's tasks", () => {
         world,
         main,
         'CALL list_tasks {"scope":"leading","view":"open"}',
-        [staged.ada],
       ),
     ).toContain("a project has no Leader of its own");
   }, 60000);
@@ -607,7 +606,7 @@ describe("a Leader's view of the project's tasks", () => {
     );
   }, 60000);
 
-  it("opens only the global Leader's door with one line of counts, and the lists say what each is the default runtime of", async () => {
+  it("opens only the global Leader's door with one line of counts, without project default runtimes", async () => {
     world = await World.start({
       runtimes: registryOf(model.runtime),
       taskRuns: false,
@@ -619,13 +618,15 @@ describe("a Leader's view of the project's tasks", () => {
     const adaTopic = await newTopic(world, staged.p.id, "Ada's second");
     const calTopic = await newTopic(world, staged.p.id, "Cal's own");
 
-    // No turn of a project's chat opens with counts: a project has no Leader of its own,
-    // whoever is named in it and whichever agent the project is configured to.
-    for (const chat of [main, adaTopic]) {
-      const prompt = await askIn(world, chat, "RAW");
-      expect(prompt).not.toContain("[project tasks");
-      expect(prompt).not.toContain("[projects —");
-    }
+    // No turn of a project's chat opens with counts: a project has no Leader of its own.
+    expect(await askIn(world, main, "RAW")).not.toContain("[project tasks");
+    expect(await askIn(world, main, "RAW")).not.toContain("[projects —");
+    expect(await askIn(world, adaTopic, "RAW", [staged.ada])).not.toContain(
+      "[project tasks",
+    );
+    expect(await askIn(world, adaTopic, "RAW", [staged.ada])).not.toContain(
+      "[projects —",
+    );
     // A worker's turn in the same chats: nothing of it either.
     expect(await askIn(world, calTopic, "RAW", [staged.cal])).not.toContain(
       "[project tasks",
@@ -633,13 +634,14 @@ describe("a Leader's view of the project's tasks", () => {
     // A free chat that is not the door: nothing.
     expect(await askIn(world, free, "RAW")).not.toContain("[project tasks");
     expect(await askIn(world, free, "RAW")).not.toContain("[projects —");
-    // The door, for the global Leader: every project, each under its configured runtime.
+    // The door, for the global Leader: every project, without any default runtime field.
     const doorPrompt = await askIn(world, door, "RAW");
     expect(doorPrompt).toContain(
       "[projects — you are the global Leader in this chat",
     );
-    expect(doorPrompt).toContain(`\"${staged.p.name}\" (default runtime Ada)`);
-    expect(doorPrompt).toContain(`\"${staged.q.name}\" (default runtime Bob)`);
+    expect(doorPrompt).toContain(`\"${staged.p.name}\":`);
+    expect(doorPrompt).toContain(`\"${staged.q.name}\":`);
+    expect(doorPrompt).not.toContain("default runtime");
     expect(doorPrompt).toContain(
       `${staged.open.size} open: in progress 5, in review 4, blocked 2`,
     );
@@ -649,15 +651,14 @@ describe("a Leader's view of the project's tasks", () => {
     expect(doorPrompt).toContain(
       `In all: ${staged.open.size + 8} open, 0 running`,
     );
-    // Who is the default runtime of what, and where each is working: read while Ada's own turn
-    // is under way.
+    // Where each agent is working: read while Ada's own turn is under way.
     const agents = await askIn(world, qTopic, "CALL list_agents {}", [
       staged.ada,
     ]);
     const adaLine = agents
       .split("\n")
       .find((line) => line.includes(`(${staged.ada})`));
-    expect(adaLine).toContain(`default runtime of \"${staged.p.name}\"`);
+    expect(adaLine).not.toContain("default runtime");
     expect(adaLine).toMatch(/working in the chat \"Q's topic\" of \".*\" now/);
     expect(agents).toContain(
       "global Leader, in the free chat that is its door",
@@ -665,7 +666,10 @@ describe("a Leader's view of the project's tasks", () => {
     const projects = await askIn(world, qTopic, "CALL list_projects {}", [
       staged.ada,
     ]);
-    expect(projects).toContain(`default runtime Ada (${staged.ada})`);
+    expect(projects).toContain(`- ${staged.p.name},`);
+    expect(projects).not.toContain("default runtime");
+    expect(projects).not.toContain(staged.p.id);
+    expect(projects).not.toContain("Worker runtimes");
 
     // Reading wakes nobody and moves no mark: the board and the person's inbox are as they were.
     const tasksNow =
@@ -677,22 +681,6 @@ describe("a Leader's view of the project's tasks", () => {
     await readAll(world, { scope: "project" }, main);
     expect(world.host.store.all(tasksNow)).toEqual(before);
     expect(JSON.stringify(world.host.store.all(inbox))).toBe(inboxBefore);
-
-    // The configuration changed: the door's line says who the project dispatches to now, and
-    // still no turn of the project's chats opens with counts.
-    await world.setRuntime(staged.p.id, staged.cal);
-    const afterDoor = await askIn(world, door, "RAW");
-    expect(afterDoor).toContain(`\"${staged.p.name}\" (default runtime Cal)`);
-    const after = await newTopic(world, staged.p.id, "After the change");
-    expect(await askIn(world, after, "RAW")).not.toContain("[project tasks");
-    const afterNamed = await newTopic(
-      world,
-      staged.p.id,
-      "After the change, Ada named",
-    );
-    expect(await askIn(world, afterNamed, "RAW", [staged.ada])).not.toContain(
-      "[project tasks",
-    );
   }, 60000);
 
   it("reads a task's standing off its status, its run and what it waits for", () => {

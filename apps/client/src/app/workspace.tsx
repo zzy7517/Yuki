@@ -361,7 +361,7 @@ export function Workspace(props: {
       host.state().ops.length > 0 && !host.can("machines.rename")
         ? true
         : known("machines");
-    const inherited = project?.leaderAgentId ?? globalLeader()?.agentId;
+    const inherited = globalLeader()?.agentId;
     const runtime = host.can("agents.resolveRuntime");
     const people = host.people();
     return planDirectChat({

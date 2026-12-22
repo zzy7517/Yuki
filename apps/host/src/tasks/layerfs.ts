@@ -135,10 +135,7 @@ export async function installTask(
   const preferred = defaultAgent();
   const ids =
     selected === undefined
-      ? [
-          project.leaderAgentId,
-          typeof preferred === "string" ? preferred : null,
-        ]
+      ? [typeof preferred === "string" ? preferred : null]
       : [selected];
   let chosen;
   for (const id of new Set(ids)) {
@@ -165,9 +162,7 @@ export async function installTask(
     throw new Refusal("layer_project", "The installation project changed.");
   if (
     worker(chosen.id)?.runtime !== chosen.runtime ||
-    (!selected &&
-      (current.leaderAgentId !== project.leaderAgentId ||
-        preferred !== defaultAgent()))
+    (!selected && preferred !== defaultAgent())
   )
     return { kind: "worker", projectId: project.id };
   const [made] = board.make(

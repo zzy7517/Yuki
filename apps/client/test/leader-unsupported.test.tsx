@@ -118,39 +118,6 @@ test("a Leader's runtime form does not apply a runtime that cannot be a Leader, 
   await app.dispose();
 });
 
-test("a project's runtime is not a Leader: those that cannot be one are offered and chosen as any other", async () => {
-  const app = await page("project");
-  // The project's configured runtime is a default executor and recipient, not a Leader: the
-  // one that cannot be a Leader is no problem, and the picker leaves nothing out.
-  await app.press("id:runtime-picker");
-  await app.waitFor("role:radio[Vibe Worker]");
-  expect(app.texts().join("\n")).not.toContain(REASON);
-  expect(app.enabled("role:radio[Vibe Worker]")).toBe(true);
-  expect(app.enabled("role:radio[Pi]")).toBe(true);
-  expect(app.enabled("role:radio[Ada]")).toBe(true);
-  await app.press("role:radio[Ada]");
-  await app.waitUntil(() =>
-    calls(app).includes(
-      'call:projects.setRuntime {"projectId":"solo","previousAgentId":"vibe","agentId":"ada"}',
-    ),
-  );
-  await app.dispose();
-});
-
-test("a project's runtime can follow the home Leader again", async () => {
-  const app = await page("project");
-  await app.press("id:runtime-picker");
-  await app.waitFor("label:Follow Leader");
-  await app.press("label:Follow Leader");
-  await app.waitUntil(() =>
-    calls(app).includes(
-      'call:projects.setRuntime {"projectId":"solo","previousAgentId":"vibe","agentId":null}',
-    ),
-  );
-  await app.waitFor("text:Following Leader");
-  await app.dispose();
-});
-
 test("the home's Leader that cannot be one is said above its chat, and is changed from there", async () => {
   const app = await page("home");
   await app.waitFor("id:home-notice-leader-runtime");
@@ -207,28 +174,3 @@ test("a free chat is not offered as the Leader's chat while its agent cannot be 
   ).toHaveLength(1);
   await app.dispose();
 });
-
-test("a machine whose agents cannot be Leaders still offers them all as a project's runtime", async () => {
-  const app = await page("project-all");
-  await app.press("id:runtime-picker");
-  await app.waitFor("role:radio[Vibe Worker]");
-  expect(app.texts().join("\n")).not.toContain("No agent on This computer");
-  expect(app.enabled("role:radio[Vibe Worker]")).toBe(true);
-  expect(app.enabled("role:radio[Pi]")).toBe(true);
-  await app.dispose();
-});
-
-for (const [width, height] of [
-  [1024, 768],
-  [390, 844],
-] as const) {
-  test(`the project's runtime is chosen at ${width}`, async () => {
-    const app = await page("project", width, height);
-    await app.waitFor("id:runtime-picker");
-    await app.press("id:runtime-picker");
-    await app.waitFor("role:radio[Vibe Worker]");
-    expect(app.enabled("role:radio[Vibe Worker]")).toBe(true);
-    expect(app.shows("role:radio[Ada]")).toBe(true);
-    await app.dispose();
-  });
-}

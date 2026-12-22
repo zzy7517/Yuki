@@ -58,6 +58,7 @@ it.each(["settings", "project"])(
     });
     world = await World.start({ runtimes: registryOf(runtime) });
     const agent = await world.agent("Ada");
+    await world.call("agents", "setDefault", { agentId: agent.id });
     const path = join(world.dataDir, "business");
     mkdirSync(path);
     const { project } = await world.call<ProjectResults["create"]>(
@@ -65,7 +66,6 @@ it.each(["settings", "project"])(
       "create",
       { path },
     );
-    await world.setRuntime(project.id, agent.id);
     const machine = project.machineId;
     if (entry === "settings") {
       const { globalLeader } = await world.call<

@@ -124,13 +124,7 @@ export function NewTask(props: {
     if (picked && candidates.some((entry) => entry.id === picked))
       return picked;
     if (picked && host.can("agents.resolveRuntime")) return "";
-    if (host.can("agents.resolveRuntime")) {
-      const id = selectedParent()?.projectId ?? shownProjectId();
-      const leader = host
-        .projects()
-        .find((project) => project.id === id)?.leaderAgentId;
-      return candidates.find((entry) => entry.id === leader)?.id ?? "";
-    }
+    if (host.can("agents.resolveRuntime")) return "";
     if (free()) {
       const bound = leaderOf(effectiveGroup() ?? { stewardId: null });
       return !picked && bound && candidates.some((one) => one.id === bound)

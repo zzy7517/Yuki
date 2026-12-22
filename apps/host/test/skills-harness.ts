@@ -87,7 +87,6 @@ export function project(
     name: id,
     kind: "project",
     ownerAgentId: null,
-    leaderAgentId: null,
     shareReports: false,
     rustAcceleration: "inherit",
     archived: false,

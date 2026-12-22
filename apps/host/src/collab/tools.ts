@@ -40,6 +40,7 @@ export interface CollaborationDeps {
     get(id: string): ProjectRecord | undefined;
     list(): ProjectRecord[];
   };
+  machineName?: ((machineId: string | null | undefined) => string) | undefined;
   board: {
     find(
       ref: string,
@@ -147,22 +148,54 @@ export function collaborationTools(
     );
   };
 
-  /** A project by id, or by a name only one code project goes by. */
+  /** A project by id, primary path, `name@host`, or unique case-insensitive name. */
   const projectNamed = (asked: string): ProjectRecord => {
-    const byId = deps.projects.get(asked);
+    const trimmed = asked.trim();
+    const byId = deps.projects.get(trimmed);
     if (byId !== undefined && byId.kind === "project") return byId;
-    const lower = asked.toLowerCase();
-    const matches = deps.projects
+    const codeProjects = deps.projects
       .list()
-      .filter(
-        (one) => one.kind === "project" && one.name.toLowerCase() === lower,
+      .filter((one) => one.kind === "project");
+    const byPath = codeProjects.filter((one) => one.primary?.path === trimmed);
+    if (byPath.length === 1) return byPath[0]!;
+    const atIndex = trimmed.lastIndexOf("@");
+    if (atIndex > 0 && atIndex < trimmed.length - 1) {
+      const projectPart = trimmed.slice(0, atIndex).trim().toLowerCase();
+      const hostPart = trimmed
+        .slice(atIndex + 1)
+        .trim()
+        .toLowerCase();
+      const byNameAndHost = codeProjects.filter(
+        (one) =>
+          one.name.toLowerCase() === projectPart &&
+          (one.machineId.toLowerCase() === hostPart ||
+            (deps.machineName !== undefined &&
+              deps.machineName(one.machineId).toLowerCase() === hostPart)),
       );
+      if (byNameAndHost.length === 1) return byNameAndHost[0]!;
+      if (byNameAndHost.length > 1)
+        throw new Refusal(
+          "ambiguous_project",
+          `"${asked}" is the name of ${byNameAndHost.length} projects: pass its path or id (${byNameAndHost
+            .map((one) => `${one.name} (${one.primary?.path ?? one.id})`)
+            .join(", ")})`,
+          { asked },
+        );
+    }
+    const lower = trimmed.toLowerCase();
+    const matches = codeProjects.filter(
+      (one) => one.name.toLowerCase() === lower,
+    );
     if (matches.length === 1) return matches[0]!;
     if (matches.length > 1)
       throw new Refusal(
         "ambiguous_project",
-        `"${asked}" is the name of ${matches.length} projects: name one by id (${matches
-          .map((one) => `${one.name} ${one.id}`)
+        `"${asked}" is the name of ${matches.length} projects: pass "name@host", its path, or id (${matches
+          .map((one) => {
+            const host = deps.machineName?.(one.machineId);
+            const label = host ? `${one.name}@${host}` : one.name;
+            return `${label} (${one.primary?.path ?? one.id})`;
+          })
           .join(", ")})`,
         { asked },
       );
