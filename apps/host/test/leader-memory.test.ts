@@ -805,3 +805,80 @@ it.each(["archived", "restored", "archived during provider setup"])(
     }
   },
 );
+
+it("allows switching to sqlite with a stale missing agentId, bypasses preferenceText in sqlite note(), and surfaces sqlite sync failures in enqueue()", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sqlite-leader-mem-"));
+  const state = new Map<string, unknown>();
+  const settings = {
+    get: (k: string) => state.get(k),
+    set: (k: string, v: unknown) => {
+      state.set(k, v);
+    },
+    transaction: <T>(work: () => T) => work(),
+  };
+  let changes = 0;
+  const warnings: string[] = [];
+  let failSync = false;
+  const generate = vi.fn(async () => "YUKI_OK");
+  const memory = new LeaderMemory({
+    dir,
+    settings,
+    changed: () => {
+      changes += 1;
+    },
+    warn: (line) => warnings.push(line),
+    available: () => "missing",
+    generate,
+    entry: () => undefined,
+    sqlite: {
+      test: () => true,
+      sync: () => {
+        if (failSync) throw new Error("sqlite disk locked");
+      },
+      inspect: () => ({ text: "", hasMore: false }),
+      note: (_scopes, query) => `sqlite-note:${query}`,
+      onStateChange: () => {},
+      stop: () => {},
+    },
+  });
+  try {
+    // Store a stale missing agentId first (as when switching away from a removed Mastra agent)
+    memory.configure({
+      provider: "mastra",
+      agentId: "deleted-agent",
+      enabled: false,
+    });
+    // Switching to sqlite + enabling must succeed despite stale missing agentId
+    const enabled = memory.configure({ provider: "sqlite", enabled: true });
+    expect(enabled.provider).toBe("sqlite");
+    expect(enabled.enabled).toBe(true);
+    // Testing sqlite must succeed even if a stale agentId is passed, without calling generate()
+    expect(await memory.test("sqlite", "deleted-agent", undefined)).toBe(true);
+    expect(generate).not.toHaveBeenCalled();
+
+    // note() for sqlite must not be blocked by preferenceText() (e.g. slash commands or secret-like words)
+    expect(await memory.note([PERSONAL], "/compact")).toBe(
+      "sqlite-note:/compact\n\n",
+    );
+    expect(await memory.note([PERSONAL], "token = abc")).toBe(
+      "sqlite-note:token = abc\n\n",
+    );
+
+    // enqueue() must detect sync failure, set status=failed, warn, and notify changed(), then recover
+    const changesBefore = changes;
+    failSync = true;
+    memory.enqueue("msg-1");
+    expect(memory.view().status).toBe("failed");
+    expect(changes).toBeGreaterThan(changesBefore);
+    expect(warnings.some((w) => w.includes("sqlite disk locked"))).toBe(true);
+
+    const changesWhileFailed = changes;
+    failSync = false;
+    memory.enqueue("msg-2");
+    expect(memory.view().status).toBe("idle");
+    expect(changes).toBeGreaterThan(changesWhileFailed);
+  } finally {
+    memory.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

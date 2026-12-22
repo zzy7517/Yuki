@@ -574,8 +574,12 @@ export class E2eeSession {
     const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
     const counter = view.getBigUint64(34, false);
     const expected = this.#recvCounters.get(payloadType) ?? 0n;
-    if (counter < expected) {
-      fail("E2EE counter replay detected");
+    if (counter !== expected) {
+      fail(
+        counter < expected
+          ? "E2EE counter replay detected"
+          : "E2EE counter gap detected",
+      );
     }
     const header = copyBytes(frame.subarray(0, E2EE_HEADER_BYTES));
     const ciphertext = copyBytes(frame.subarray(E2EE_HEADER_BYTES));

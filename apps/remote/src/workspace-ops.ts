@@ -119,6 +119,14 @@ const BATCH_REPLY_BYTES_MAX = 2 * 1024 * 1024;
 const BATCH_GIT_STDOUT_MAX = 2 * 1024 * 1024;
 
 const REMOTE_PREFIX = "refs/remotes/";
+const DIFF_FORMAT_CONFIG = [
+  "-c",
+  "core.quotePath=false",
+  "-c",
+  "diff.noprefix=false",
+  "-c",
+  "diff.mnemonicPrefix=false",
+] as const;
 const COMPARE_DIFF_ARGS = [
   "diff",
   "--no-ext-diff",
@@ -1112,6 +1120,7 @@ export async function workspaceDiff(
       [
         "--literal-pathspecs",
         "--no-replace-objects",
+        ...DIFF_FORMAT_CONFIG,
         ...COMPARE_DIFF_ARGS,
         "--unified=3",
         range.base,
@@ -1133,8 +1142,7 @@ export async function workspaceDiff(
   const headReply = await deps.git(
     [
       "--literal-pathspecs",
-      "-c",
-      "core.quotePath=false",
+      ...DIFF_FORMAT_CONFIG,
       "diff",
       "--no-renames",
       "--no-ext-diff",
@@ -1289,6 +1297,7 @@ export async function workspaceDiffBatch(
         [
           "--literal-pathspecs",
           "--no-replace-objects",
+          ...DIFF_FORMAT_CONFIG,
           ...COMPARE_DIFF_ARGS,
           "--unified=3",
           range.base,
@@ -1320,6 +1329,7 @@ export async function workspaceDiffBatch(
           [
             "--literal-pathspecs",
             "--no-replace-objects",
+            ...DIFF_FORMAT_CONFIG,
             ...COMPARE_DIFF_ARGS,
             "--unified=3",
             range.base,
@@ -1369,8 +1379,7 @@ export async function workspaceDiffBatch(
   const headReply = await deps.git(
     [
       "--literal-pathspecs",
-      "-c",
-      "core.quotePath=false",
+      ...DIFF_FORMAT_CONFIG,
       "diff",
       "--no-renames",
       "--no-ext-diff",

@@ -612,7 +612,10 @@ export class TaskBoard {
         dependsOn: this.#dependenciesOf(entry.dependsOn),
         after: [...new Set(entry.after ?? [])],
         under: entry.under,
-        base: entry.base === undefined ? undefined : this.#baseOf(entry.base),
+        base:
+          entry.base === undefined
+            ? undefined
+            : this.#baseOf(entry.base, projectId),
       };
     });
     const parents = new Set<number>(
@@ -1253,12 +1256,22 @@ export class TaskBoard {
    * worktree starts is derived, as for a task that names none. One git would take for an option
    * of its own is refused.
    */
-  #baseOf(base: string): string | null {
+  #baseOf(base: string, targetProjectId?: string | null): string | null {
     const trimmed = base.trim();
     if (trimmed === "") return null;
     const mentioned = /^#?(\d+)$/.exec(trimmed);
-    if (mentioned !== null)
+    if (mentioned !== null) {
+      const target = this.find(mentioned[1]!);
+      if (
+        target !== undefined &&
+        targetProjectId !== undefined &&
+        target.projectId !== targetProjectId
+      )
+        throw new Error(
+          `base #${target.number} belongs to a different project; choose a branch or task in the target project`,
+        );
       return this.#branchNow(branchOf(Number(mentioned[1])));
+    }
     if (trimmed.startsWith("-"))
       throw new Error(
         "a base is a branch, a commit or a task's number (#N), not an option of git",

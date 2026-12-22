@@ -104,7 +104,9 @@ export function MemoryPage(props: { phone?: boolean }): JSX.Element {
       const result = await host.action(async () => {
         const answer = await host.call("conversations", "testMemory", {
           provider: value.provider,
-          ...(value.agentId !== null ? { agentId: value.agentId } : {}),
+          ...(!sqlite() && !cloud() && value.agentId !== null
+            ? { agentId: value.agentId }
+            : {}),
           ...(cloud() && key().trim() ? { apiKey: key().trim() } : {}),
         });
         return answer.ok;

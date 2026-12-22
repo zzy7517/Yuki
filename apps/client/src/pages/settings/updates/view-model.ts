@@ -187,6 +187,39 @@ export function completionText(status: UpgradeStatusView): string {
     : uiText("updateUnconfirmed");
 }
 
+/** Shared UpgradeStatusView.state-to-copy helper for Settings › Update row and full-screen overlay. */
+export function upgradeStateTitle(
+  status: UpgradeStatusView,
+  surface: "row" | "screen",
+): string {
+  switch (status.state) {
+    case "done":
+      return completionText(status);
+    case "failed":
+      return uiText("updateFailedStatus");
+    case "rolled-back":
+      return surface === "screen"
+        ? uiText("updateRolledBackScreenTitle", {
+            commit: shortCommit(status.to ?? status.from),
+          })
+        : uiText("updateRolledBackStatus", {
+            commit: shortCommit(status.from),
+          });
+    case "cancelled":
+      return uiText("updateCancelledStatus");
+    case "lost":
+      return uiText(
+        surface === "screen" ? "updateLostTitle" : "updateLostStatus",
+      );
+    case "broken":
+      return uiText(
+        surface === "screen" ? "updateBrokenTitle" : "updateBrokenStatus",
+      );
+    case "running":
+      return surface === "screen" ? "" : uiText("updateRunningNow");
+  }
+}
+
 /** Shared Standing-to-copy helper used by Settings › Update and the Settings overview row. */
 export function standingWord(
   standing: Standing,

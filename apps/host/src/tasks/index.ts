@@ -365,7 +365,7 @@ interface TasksDeps {
   /** Optional host-plugin session tools (e.g. SQLite memory log plugin) merged into the session server. */
   sessionTools?: (context: {
     agentId: string;
-    conversationId: string | null;
+    conversationId: string | null | (() => string | null);
     projectId?: string;
     taskId?: string;
   }) => { tools: readonly HostTool[]; instructions?: string };
@@ -892,22 +892,6 @@ export class Tasks {
     return out;
   }
 
-  /**
-   * An agent as a model named it: an id first, then a name (exact, else case-insensitive), the way
-   * `resolveAssignee` reads one. A draft must name an agent that exists before the user is asked
-   * to confirm it, so the tool resolves it here rather than at the board.
-   */
-  #agentNamed(name: string): { id: string; name: string } | undefined {
-    const wanted = name.trim();
-    if (wanted === "") return undefined;
-    const all = this.#deps.agents.list();
-    const found =
-      all.find((agent) => agent.id === wanted) ??
-      all.find((agent) => agent.name === wanted) ??
-      all.find((agent) => agent.name.toLowerCase() === wanted.toLowerCase());
-    return found === undefined ? undefined : { id: found.id, name: found.name };
-  }
-
   /** Validate a Worker proposal on its target project's machine and return the timeline for its draft. */
   #proposalConversation(
     taskId: string,
@@ -929,6 +913,9 @@ export class Tasks {
     if (!conversationId)
       throw new Error("This task has no conversation to hold a proposal.");
     resolveAssignee(agentId, this.#deps.agents);
+    const agent = this.#deps.agents.get(agentId);
+    if (!agent || agent.systemRole !== null)
+      throw new Error("Choose an ordinary agent.");
     const { projectId } = this.board.whereTheyWork({
       ...(subtask ? { parent: taskId } : {}),
       conversationId,
@@ -1269,7 +1256,6 @@ export class Tasks {
             runner: this.#runner,
             questions: this.#questions,
             messageGuard: this.#messageGuard,
-            agentNamed: (name) => this.#agentNamed(name),
             proposalConversation: (id, agent, subtask, projectId) =>
               this.#proposalConversation(id, agent, subtask, projectId),
           },
@@ -1324,7 +1310,7 @@ export class Tasks {
         );
     const extra = this.#deps.sessionTools?.({
       agentId,
-      conversationId: conversationIdOf(),
+      conversationId: scope === undefined ? conversationId : () => scope.chat(),
       ...(scope?.projectId === undefined ? {} : { projectId: scope.projectId }),
       ...(taskId === undefined ? {} : { taskId }),
     });
@@ -1895,6 +1881,8 @@ export class Tasks {
             {
               tasks: args.raw("tasks"),
               projectId: args.optionalString("projectId"),
+              directoryIds: args.raw("directoryIds"),
+              projectIds: args.raw("projectIds"),
               conversationId: args.optionalString("conversationId"),
               parent: args.optionalString("parent"),
               status: args.optionalString("status"),

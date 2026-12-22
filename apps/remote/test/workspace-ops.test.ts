@@ -266,6 +266,85 @@ describe("workspace-ops aggregated RPC helpers", () => {
     );
   });
 
+  it("overrides core.quotePath, diff.noprefix, and diff.mnemonicPrefix so committed and working diffs parse non-ASCII paths", async () => {
+    git(work, "config", "core.quotePath", "true");
+    git(work, "config", "diff.noprefix", "true");
+    git(work, "config", "diff.mnemonicPrefix", "true");
+
+    mkdirSync(join(work, "目录"), { recursive: true });
+    const utf8Path = "目录/中文.ts";
+    writeFileSync(join(work, utf8Path), "export const v = 1;\n");
+    writeFileSync(join(work, "a.ts"), "committed-a\nline2\n");
+    git(work, "add", ".");
+    git(work, "commit", "-qm", "add non-ascii file");
+
+    const statusReply = await workspaceStatus(
+      { root: work, scope: "s1" },
+      makeDeps(),
+    );
+    if (!("status" in statusReply)) throw new Error("expected status");
+    const snapshot = statusReply.status.comparison!.committed!.snapshot;
+
+    const singleCmds: string[] = [];
+    const singleCommitted = await workspaceDiff(
+      { root: work, scope: "s1", path: utf8Path, committed: snapshot },
+      makeDeps(singleCmds),
+    );
+    expect("diff" in singleCommitted).toBe(true);
+    if ("diff" in singleCommitted) {
+      expect(singleCommitted.diff.path).toBe(utf8Path);
+      expect(singleCommitted.diff.change).toBe("added");
+      expect(singleCommitted.diff.plus).toBe(1);
+    }
+    const singleDiffCmd = singleCmds.find((cmd) => cmd.includes("--unified=3"));
+    expect(singleDiffCmd).toContain("-c core.quotePath=false");
+    expect(singleDiffCmd).toContain("-c diff.noprefix=false");
+    expect(singleDiffCmd).toContain("-c diff.mnemonicPrefix=false");
+
+    const batchCmds: string[] = [];
+    const batchCommitted = await workspaceDiffBatch(
+      {
+        root: work,
+        scope: "s1",
+        committed: snapshot,
+        items: [{ path: utf8Path }, { path: "a.ts" }],
+      },
+      makeDeps(batchCmds),
+    );
+    expect("results" in batchCommitted).toBe(true);
+    if ("results" in batchCommitted) {
+      expect(batchCommitted.results[diffBatchKey(utf8Path)]).toMatchObject({
+        ok: true,
+        diff: { path: utf8Path, change: "added", plus: 1 },
+      });
+      expect(batchCommitted.results[diffBatchKey("a.ts")]).toMatchObject({
+        ok: true,
+        diff: { path: "a.ts", change: "modified", plus: 1, minus: 1 },
+      });
+    }
+    const batchDiffCmd = batchCmds.find((cmd) => cmd.includes("--unified=3"));
+    expect(batchDiffCmd).toContain("-c core.quotePath=false");
+    expect(batchDiffCmd).toContain("-c diff.noprefix=false");
+    expect(batchDiffCmd).toContain("-c diff.mnemonicPrefix=false");
+
+    writeFileSync(join(work, utf8Path), "export const v = 2;\n");
+    const workingBatch = await workspaceDiffBatch(
+      {
+        root: work,
+        scope: "s1",
+        items: [{ path: utf8Path }],
+      },
+      makeDeps(),
+    );
+    expect("results" in workingBatch).toBe(true);
+    if ("results" in workingBatch) {
+      expect(workingBatch.results[diffBatchKey(utf8Path)]).toMatchObject({
+        ok: true,
+        diff: { path: utf8Path, change: "modified", plus: 1, minus: 1 },
+      });
+    }
+  });
+
   it("counts empty, non-trailing-newline, and binary files accurately via fs", async () => {
     writeFileSync(join(work, "empty.txt"), "");
     writeFileSync(join(work, "no-nl.txt"), "a\nb");

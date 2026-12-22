@@ -18,12 +18,15 @@ import { describe, expect, it } from "vitest";
 import { TaskGraph } from "../src/tasks/graph";
 import {
   WORKER_MESSAGE_BURST_WINDOW_MS,
+  WORKER_MESSAGE_MAX_BODY_BYTES,
+  WORKER_MESSAGE_MAX_INBOUND_PER_TARGET,
   WORKER_MESSAGE_MAX_PAIR_EXCHANGES,
   WORKER_MESSAGE_MAX_PER_SENDER,
   WORKER_MESSAGE_MAX_PER_TARGET,
   WORKER_MESSAGE_PAIR_WINDOW_MS,
   WorkerMessageGuard,
 } from "../src/tasks/worker-messages";
+import { workerRuntime } from "../src/tasks/worker-runtime";
 import { farAgent, runIs as sshRunIs } from "./ssh-agents-helpers";
 import { repository, usual, yard as sshYard } from "./sshyard";
 import { toolsOf, type Tools } from "./tools";
@@ -156,6 +159,84 @@ describe("WorkerMessageGuard", () => {
     expect(() =>
       guard.claim("task-x", "task-y", "Fresh after cooldown", 20),
     ).not.toThrow();
+  });
+
+  it("detects non-consecutive duplicates, enforces per-target inbound burst limit, and rejects oversized bodies", () => {
+    let clock = 2_000_000;
+    const guard = new WorkerMessageGuard(() => clock);
+
+    // Non-consecutive duplicate: A -> B ("first"), A -> B ("second"), A -> B ("first") MUST be refused.
+    guard.claim("sender-1", "target-1", "First message", 10);
+    guard.claim("sender-1", "target-1", "Second message", 10);
+    expect(() =>
+      guard.claim("sender-1", "target-1", "  First   message  ", 10),
+    ).toThrow(/Duplicate message/);
+
+    // Oversized body (> 16 KiB) is refused immediately.
+    expect(() =>
+      guard.claim(
+        "sender-2",
+        "target-2",
+        "x".repeat(WORKER_MESSAGE_MAX_BODY_BYTES + 1),
+        20,
+      ),
+    ).toThrow(/too long/i);
+
+    // Per-target inbound rate limit across distinct senders.
+    for (let i = 0; i < WORKER_MESSAGE_MAX_INBOUND_PER_TARGET; i += 1) {
+      guard.claim(`flood-sender-${i}`, "victim-target", `Ping ${i}`, 42);
+    }
+    expect(() =>
+      guard.claim("flood-sender-extra", "victim-target", "One more", 42),
+    ).toThrow(/#42 has received too many messages/);
+  });
+});
+
+describe("workerRuntime cross-project machine check", () => {
+  it("refuses returning a proposer on a different machine when target project has no default leader and no override", async () => {
+    const resolve = workerRuntime(
+      {
+        has: () => false,
+        resolve: async () => {
+          throw new Error("should not resolve");
+        },
+      } as unknown as Parameters<typeof workerRuntime>[0],
+      {
+        get: (id: string) =>
+          id === "local-proposer"
+            ? {
+                id: "local-proposer",
+                name: "Ada",
+                runtime: "claude",
+                machineId: null,
+                model: null,
+                thinkingLevel: null,
+                systemRole: null,
+              }
+            : undefined,
+        require: () => {
+          throw new Error("unexpected require");
+        },
+        list: () => [],
+      } as unknown as Parameters<typeof workerRuntime>[1],
+      {
+        get: (id: string) =>
+          id === "remote-proj"
+            ? ({
+                id: "remote-proj",
+                kind: "project",
+                archived: false,
+                machineId: "ssh-machine-b",
+                leaderAgentId: null,
+              } as ReturnType<Parameters<typeof workerRuntime>[2]["get"]>)
+            : undefined,
+      },
+      "local-machine-a",
+    );
+
+    await expect(
+      resolve({}, "remote-proj", "local-proposer", "cross_project"),
+    ).rejects.toThrow(/Choose a runtime on the project's machine/);
   });
 });
 
@@ -714,6 +795,287 @@ describe("cross-project Worker discovery, messaging and delegation", () => {
       });
       await followTask(world, confirmedTop.task.id);
       await waitRun(world, confirmedTop.task.id, "completed");
+    } finally {
+      await world.stop();
+    }
+  }, 30_000);
+
+  it("enforces assignee ambiguity/systemRole, cross-project depth & base checks, archived same-project visibility, and no auto-wake on ask_user blocked targets", async () => {
+    const replies: Record<string, ToolReply> = {};
+    let projBId = "";
+    let projATaskNum = 0;
+    let askBlockedTaskNum = 0;
+    let deletedExecTaskNum = 0;
+    let archivedSameProjPeerNum = 0;
+    let captainName = "";
+
+    const turn = async (said: ScriptedTurn) => {
+      const tools = (await toolsOf(said)) as Tools;
+      if (said.input.includes("ASK-USER-TARGET")) {
+        await tools.call("ask_user", {
+          question: "Which schema version should we target?",
+        });
+        said.say("Waiting for user.");
+        return;
+      }
+      if (said.input.includes("CHECK-GUARDRAILS")) {
+        // 1. Ambiguous duplicate agent name in create_subtask -> refused.
+        replies.ambiguousAssignee = await tools.call("create_subtask", {
+          title: "Ambiguous worker",
+          assignee: "Twin",
+          goal: "Should refuse duplicate name.",
+          acceptance: "Refused.",
+        });
+        // 2. System role agent as assignee -> refused.
+        replies.systemRoleAssignee = await tools.call("create_subtask", {
+          title: "Captain worker",
+          assignee: captainName,
+          goal: "Should refuse system role.",
+          acceptance: "Refused.",
+        });
+        // 3. Cross-project base referencing task in another project -> refused.
+        replies.crossProjectBase = await tools.call("create_subtask", {
+          title: "Bad cross-project base",
+          project: projBId,
+          base: `#${projATaskNum}`,
+          goal: "Should refuse foreign task base.",
+          acceptance: "Refused.",
+        });
+        // 4. Oversized message_worker body -> refused.
+        replies.oversizedBody = await tools.call("message_worker", {
+          task: `#${askBlockedTaskNum}`,
+          body: "z".repeat(WORKER_MESSAGE_MAX_BODY_BYTES + 10),
+        });
+        // 5. Targeting a task whose executor agent was deleted -> refused.
+        replies.deletedExecMsg = await tools.call("message_worker", {
+          task: `#${deletedExecTaskNum}`,
+          body: "Hello deleted executor",
+        });
+        // 6. Targeting a task blocked on ask_user -> succeeds without waking a new run.
+        replies.msgAskBlocked = await tools.call("message_worker", {
+          task: `#${askBlockedTaskNum}`,
+          body: "FYI schema v2 is ready whenever user answers",
+        });
+        await tools.call("finish_task", { summary: "Checked guardrails." });
+        said.say("Checked guardrails.");
+        return;
+      }
+      if (said.input.includes("DEPTH-CHECK")) {
+        replies.depthExceeded = await tools.call("create_subtask", {
+          title: "Depth 5 child",
+          project: projBId,
+          goal: "Should hit depth limit.",
+          acceptance: "Refused.",
+        });
+        await tools.call("finish_task", { summary: "Depth checked." });
+        said.say("Depth checked.");
+        return;
+      }
+      if (said.input.includes("ARCHIVED-SAME-PROJECT")) {
+        replies.archivedPeerRead = await tools.call("get_task", {
+          task: `#${archivedSameProjPeerNum}`,
+        });
+        replies.archivedPeerMsg = await tools.call("message_worker", {
+          task: `#${archivedSameProjPeerNum}`,
+          body: "Should not reach peer in archived project",
+        });
+        await tools.call("finish_task", { summary: "Archived checked." });
+        said.say("Archived checked.");
+        return;
+      }
+      await tools.call("finish_task", { summary: "Done." });
+      said.say("Done.");
+    };
+
+    const world = await World.start({
+      runtimes: registryOf(runtimeOf("claude", turn)),
+      taskRuns: true,
+    });
+    try {
+      const dirA = join(world.dataDir, "guard-alpha");
+      const dirB = join(world.dataDir, "guard-beta");
+      const dirC = join(world.dataDir, "guard-archived");
+      initGitRepo(dirA);
+      initGitRepo(dirB);
+      initGitRepo(dirC);
+
+      const { project: projA } = await world.project(dirA);
+      const { project: projB } = await world.project(dirB);
+      const { project: projC } = await world.project(dirC);
+      projBId = projB.id;
+
+      const ada = await world.agent("Ada");
+      const lin = await world.agent("Lin");
+      await world.agent("Twin");
+      const twin2 = await world.agent("Twin2");
+      // Simulate a second agent sharing the same display name (e.g. from another host).
+      world.host.store.run(
+        "UPDATE agent SET name = ? WHERE id = ?",
+        "Twin",
+        twin2.id,
+      );
+      const ghost = await world.agent("Ghost");
+      const captain = await world.agent("SysCaptain");
+      world.host.store.run(
+        "UPDATE agent SET system_role = 'captain' WHERE id = ?",
+        captain.id,
+      );
+      captainName = captain.name;
+      await world.setRuntime(projA.id, ada.id);
+      await world.setRuntime(projB.id, lin.id);
+      await world.setRuntime(projC.id, ada.id);
+
+      // Prepare ask_user blocked task in projB.
+      const askTask = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: projB.id,
+          tasks: [
+            {
+              title: "Waiting on user",
+              description: "ASK-USER-TARGET",
+              assignee: lin.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      askBlockedTaskNum = askTask.number;
+      await followTask(world, askTask.id);
+      await waitRun(world, askTask.id, "completed", 0);
+      await until(
+        () => taskDetail(world, askTask.id)?.status === "blocked",
+        "askTask to become blocked",
+        10_000,
+      );
+
+      // Prepare task whose executor is deleted.
+      const ghostTask = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: projB.id,
+          status: "backlog",
+          tasks: [{ title: "Orphan executor task", assignee: ghost.id }],
+        })
+      ).tasks[0]!;
+      deletedExecTaskNum = ghostTask.number;
+      await world.call("tasks", "update", {
+        taskId: ghostTask.id,
+        status: "blocked",
+      });
+      world.host.store.run("DELETE FROM agent WHERE id = ?", ghost.id);
+
+      // Run main guardrail checker task in projA.
+      const mainTask = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: projA.id,
+          tasks: [
+            {
+              title: "Guardrail checker",
+              description: "CHECK-GUARDRAILS",
+              assignee: ada.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      projATaskNum = mainTask.number;
+      await followTask(world, mainTask.id);
+      await waitRun(world, mainTask.id, "completed", 0);
+
+      expect(replies.ambiguousAssignee?.refused).toBe(true);
+      expect(replies.ambiguousAssignee?.text).toMatch(/more than one agent/i);
+      if (captainName !== "") {
+        expect(replies.systemRoleAssignee?.refused).toBe(true);
+        expect(replies.systemRoleAssignee?.text).toMatch(/ordinary agent/i);
+      }
+      expect(replies.crossProjectBase?.refused).toBe(true);
+      expect(replies.crossProjectBase?.text).toMatch(/different project/i);
+      expect(replies.oversizedBody?.refused).toBe(true);
+      expect(replies.oversizedBody?.text).toMatch(/too long/i);
+      expect(replies.deletedExecMsg?.refused).toBe(true);
+      expect(replies.deletedExecMsg?.text).toMatch(
+        /Choose an open task with a Worker/,
+      );
+      expect(replies.msgAskBlocked?.refused).toBe(false);
+
+      // Verify askTask did NOT start a second run and remains blocked with its pending question.
+      expect(taskRuns(world, askTask.id)).toHaveLength(1);
+      expect(taskDetail(world, askTask.id)?.status).toBe("blocked");
+
+      // Board-level tasks.create also rejects base: "#N" from another project.
+      await expect(
+        world.call("tasks", "create", {
+          projectId: projB.id,
+          status: "backlog",
+          tasks: [
+            {
+              title: "Foreign base direct",
+              assignee: lin.id,
+              base: `#${projATaskNum}`,
+            },
+          ],
+        }),
+      ).rejects.toThrow(/different project/i);
+
+      // Depth limit: build a 4-ancestor chain (depth 0 -> 1 -> 2 -> 3 -> 4), then depth 4 tries cross-project create_subtask.
+      const chain = await world.call<TaskResults["create"]>("tasks", "create", {
+        projectId: projA.id,
+        status: "backlog",
+        tasks: [
+          { title: "D0", assignee: ada.id },
+          { title: "D1", assignee: ada.id, under: 0 },
+          { title: "D2", assignee: ada.id, under: 1 },
+          { title: "D3", assignee: ada.id, under: 2 },
+          {
+            title: "D4",
+            description: "DEPTH-CHECK",
+            assignee: ada.id,
+            under: 3,
+          },
+        ],
+      });
+      const d4 = chain.tasks[4]!;
+      await world.call("tasks", "update", { taskId: d4.id, status: "todo" });
+      await followTask(world, d4.id);
+      await waitRun(world, d4.id, "completed", 0);
+      expect(replies.depthExceeded?.refused).toBe(true);
+      expect(replies.depthExceeded?.text).toMatch(/depth limit/i);
+
+      // Same-project archived check: archive projC while a task runs in it (or before reading a peer).
+      const peerC = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: projC.id,
+          status: "backlog",
+          tasks: [{ title: "Peer in C", assignee: ada.id }],
+        })
+      ).tasks[0]!;
+      archivedSameProjPeerNum = peerC.number;
+      await world.call("tasks", "update", {
+        taskId: peerC.id,
+        status: "blocked",
+      });
+      const runnerC = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: projC.id,
+          status: "backlog",
+          tasks: [
+            {
+              title: "Runner in C",
+              description: "ARCHIVED-SAME-PROJECT",
+              assignee: ada.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      await world.call("projects", "update", {
+        projectId: projC.id,
+        archived: true,
+      });
+      await world.call("tasks", "update", {
+        taskId: runnerC.id,
+        status: "todo",
+      });
+      await followTask(world, runnerC.id);
+      await waitRun(world, runnerC.id, "completed", 0);
+      expect(replies.archivedPeerRead?.refused).toBe(true);
+      expect(replies.archivedPeerMsg?.refused).toBe(true);
     } finally {
       await world.stop();
     }

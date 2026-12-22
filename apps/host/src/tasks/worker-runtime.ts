@@ -86,8 +86,18 @@ export function workerRuntime(
     // The global Leader and cross-project Worker dispatches default to the target project's
     // configured executor. A same-project named Worker keeps its own child unless it explicitly
     // delegates or requests a runtime.
-    if (!override && !bindings.has(base))
-      return leaderRole ? { id: base } : undefined;
+    if (!override && !bindings.has(base)) {
+      if (!leaderRole) return undefined;
+      if (project !== undefined) {
+        const defaults = agents.get(base);
+        const defaultMachine = defaults ? machineOf(defaults) : null;
+        if (defaultMachine !== null && defaultMachine !== project.machineId)
+          throw new Error(
+            "Choose a runtime on the project's machine before dispatching.",
+          );
+      }
+      return { id: base };
+    }
     if (!project || project.kind !== "project" || project.archived)
       throw new Error("Choose an active project for the Worker.");
     const defaults = agents.require(base);

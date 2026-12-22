@@ -51,7 +51,9 @@ function parseArgs(argv: readonly string[]) {
     }
     if (key === "--port") {
       if (!/^\d+$/.test(val)) throw new Error(`invalid --port: ${val}`);
-      out.port = Number(val);
+      const port = Number(val);
+      if (port > 65535) throw new Error(`invalid --port: ${val}`);
+      out.port = port;
     } else if (key === "--host") {
       out.hostname = val;
     } else if (key === "--data-dir") {
@@ -106,7 +108,10 @@ async function main(): Promise<void> {
   }
   console.log(`  Data:  ${join(args.dataDir, "relay.sqlite")}`);
 
+  let stopping = false;
   const stop = (): void => {
+    if (stopping) return;
+    stopping = true;
     void relay.stop().finally(() => process.exit(0));
   };
   process.on("SIGINT", stop);

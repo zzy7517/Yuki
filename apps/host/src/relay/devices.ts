@@ -66,15 +66,21 @@ export class PairedDevices {
     name: string;
     pubKeyB64: string;
   }): PairedDeviceRecord {
+    const existing = this.get(input.id);
+    if (existing !== undefined) {
+      throw new Refusal(
+        existing.revokedAt !== null
+          ? "device_revoked"
+          : "device_already_paired",
+        existing.revokedAt !== null
+          ? `Device ${input.id} was revoked and cannot be re-registered`
+          : `Device ${input.id} is already registered`,
+      );
+    }
     const now = this.#now();
     this.#store.run(
       `INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at)
-       VALUES (?, ?, ?, ?, ?, NULL)
-       ON CONFLICT(id) DO UPDATE SET
-         name = excluded.name,
-         pub_key = excluded.pub_key,
-         last_seen_at = excluded.last_seen_at,
-         revoked_at = NULL`,
+       VALUES (?, ?, ?, ?, ?, NULL)`,
       input.id,
       input.name,
       input.pubKeyB64,
@@ -122,6 +128,14 @@ export class MutationDedup {
   readonly #store: Store;
   readonly #now: () => number;
   readonly #ttlMs: number;
+  readonly #inFlight = new Map<
+    string,
+    {
+      readonly op: string;
+      readonly payloadHash: string;
+      readonly promise: Promise<unknown>;
+    }
+  >();
 
   constructor(
     store: Store,
@@ -170,9 +184,31 @@ export class MutationDedup {
     const hash = this.#hash(payload);
     const cached = this.#lookup<T>(id, op, hash);
     if (cached !== undefined) return cached;
-    const result = await work();
-    this.#save(id, op, hash, result);
-    return result;
+
+    const existing = this.#inFlight.get(id);
+    if (existing !== undefined) {
+      if (existing.op !== op || existing.payloadHash !== hash) {
+        throw new Refusal(
+          "mutation_id_conflict",
+          `clientMutationId ${id} was already used for a different request`,
+        );
+      }
+      return (await existing.promise) as T;
+    }
+
+    const promise = (async (): Promise<T> => {
+      const result = await work();
+      this.#save(id, op, hash, result);
+      return result;
+    })();
+    this.#inFlight.set(id, { op, payloadHash: hash, promise });
+    try {
+      return await promise;
+    } finally {
+      if (this.#inFlight.get(id)?.promise === promise) {
+        this.#inFlight.delete(id);
+      }
+    }
   }
 
   #validateId(id: string): void {

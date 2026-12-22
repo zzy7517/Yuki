@@ -32,6 +32,27 @@ const execFileAsync = promisify(execFile);
 
 const MAX_OUTPUT_CHARS = 64 * 1024;
 const GIT_TIMEOUT_MS = 60_000;
+const DEFAULT_RUN_TIMEOUT_MS = 30 * 60_000;
+
+interface ActiveScheduleSession {
+  readonly cancel: (reason: string) => void;
+  readonly abort: () => Promise<void>;
+  readonly dispose: () => Promise<void>;
+}
+
+/** The model's own name out of an agent's `runtime:modelId`. */
+function modelIdOf(model: string | null): string | null {
+  if (model === null) return null;
+  const cut = model.indexOf(":");
+  const stripped = (cut <= 0 ? model : model.slice(cut + 1)).trim();
+  return stripped === "" ? null : stripped;
+}
+
+function formatTimeout(timeoutMs: number): string {
+  return timeoutMs >= 1_000
+    ? `${String(Math.round(timeoutMs / 1_000))}s`
+    : `${String(timeoutMs)}ms`;
+}
 
 interface PersistedState {
   readonly version: 1;
@@ -44,6 +65,7 @@ export interface RemoteSchedulesOptions {
   readonly registry: Registry;
   readonly login: LoginShellCapture;
   readonly now?: () => number;
+  readonly runTimeoutMs?: number;
   readonly log: (event: string, data?: Record<string, unknown>) => void;
   readonly onRunUpdated: (run: RemoteScheduleRun) => void;
 }
@@ -202,6 +224,7 @@ export function createRemoteSchedules(
   const schedules = new Map<string, RemoteScheduleSpec>();
   const pendingRuns = new Map<string, RemoteScheduleRun>();
   const runningIds = new Set<string>();
+  const activeSessions = new Set<ActiveScheduleSession>();
   const inFlightPromises = new Set<Promise<void>>();
   let stopped = false;
   let saveChain: Promise<void> = Promise.resolve();
@@ -232,7 +255,11 @@ export function createRemoteSchedules(
     try {
       raw = await readFile(stateFile, "utf8");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      const code =
+        typeof error === "object" && error !== null && "code" in error
+          ? error.code
+          : undefined;
+      if (code === "ENOENT") return;
       options.log("schedules.load_failed", {
         error: error instanceof Error ? error.message : String(error),
       });
@@ -242,10 +269,17 @@ export function createRemoteSchedules(
     try {
       parsed = JSON.parse(raw);
     } catch {
-      options.log("schedules.corrupt_state", { file: stateFile });
+      const backup = `${stateFile}.corrupt.${String(currentNow)}`;
+      await rename(stateFile, backup).catch(() => undefined);
+      options.log("schedules.corrupt_state", { file: stateFile, backup });
       return;
     }
-    if (!isObject(parsed)) return;
+    if (!isObject(parsed)) {
+      const backup = `${stateFile}.corrupt.${String(currentNow)}`;
+      await rename(stateFile, backup).catch(() => undefined);
+      options.log("schedules.corrupt_state", { file: stateFile, backup });
+      return;
+    }
     let dirty = false;
 
     if (Array.isArray(parsed.schedules)) {
@@ -310,6 +344,13 @@ export function createRemoteSchedules(
     error: string | null;
     nativeSessionId: string | null;
   }> => {
+    if (stopped) {
+      return {
+        output: null,
+        error: "Scheduled session aborted on shutdown",
+        nativeSessionId: null,
+      };
+    }
     const runtime = options.registry.get(spec.runtimeId);
     if (!runtime) {
       return {
@@ -319,9 +360,10 @@ export function createRemoteSchedules(
       };
     }
 
+    const model = modelIdOf(spec.model);
     const sessionOptions: SessionOptions = {
       cwd: effectiveCwd,
-      ...(spec.model !== null ? { model: spec.model } : {}),
+      ...(model !== null ? { model } : {}),
       ...(spec.thinkingLevel !== null ? { effort: spec.thinkingLevel } : {}),
       ...(Object.keys(options.login.overlay).length > 0
         ? { env: options.login.overlay }
@@ -333,6 +375,35 @@ export function createRemoteSchedules(
 
     let session: Session | null = null;
     let off: (() => void) | null = null;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let activeEntry: ActiveScheduleSession | null = null;
+    let abortPromise: Promise<void> | null = null;
+    const abortSession = (): Promise<void> => {
+      if (abortPromise !== null) return abortPromise;
+      const pending =
+        session === null
+          ? Promise.resolve()
+          : session.abort().then(
+              () => undefined,
+              () => undefined,
+            );
+      abortPromise = pending;
+      return pending;
+    };
+    let disposePromise: Promise<void> | null = null;
+    const disposeSession = (): Promise<void> => {
+      if (disposePromise !== null) return disposePromise;
+      const pending =
+        session === null
+          ? Promise.resolve()
+          : session.dispose().then(
+              () => undefined,
+              () => undefined,
+            );
+      disposePromise = pending;
+      return pending;
+    };
+
     try {
       const installation = await runtime.installation?.();
       if (!installation || installation.kind !== "available") {
@@ -342,10 +413,25 @@ export function createRemoteSchedules(
           nativeSessionId: null,
         };
       }
+      if (stopped) {
+        return {
+          output: null,
+          error: "Scheduled session aborted on shutdown",
+          nativeSessionId: null,
+        };
+      }
       session = await runtime.session(installation, sessionOptions);
       const rootId = session.id;
+      if (stopped) {
+        await abortSession();
+        return {
+          output: null,
+          error: "Scheduled session aborted on shutdown",
+          nativeSessionId: rootId,
+        };
+      }
       let textBuffer = "";
-      let settle!: (result: { error: string | null }) => void;
+      let settle: ((result: { error: string | null }) => void) | undefined;
       const done = new Promise<{ error: string | null }>((resolve) => {
         settle = resolve;
       });
@@ -353,8 +439,30 @@ export function createRemoteSchedules(
       const finish = (error: string | null): void => {
         if (settled) return;
         settled = true;
-        settle({ error });
+        if (timeoutTimer !== undefined) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = undefined;
+        }
+        settle?.({ error });
       };
+
+      activeEntry = {
+        cancel: (reason) => finish(reason),
+        abort: abortSession,
+        dispose: disposeSession,
+      };
+      activeSessions.add(activeEntry);
+
+      const timeoutMs = options.runTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
+      if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+        timeoutTimer = setTimeout(() => {
+          void abortSession();
+          finish(
+            `Scheduled session timed out after ${formatTimeout(timeoutMs)}`,
+          );
+        }, timeoutMs);
+        timeoutTimer.unref?.();
+      }
 
       off = session.events((event: Event) => {
         if (event.sessionId !== rootId || event.agentPath.length > 0) return;
@@ -365,7 +473,7 @@ export function createRemoteSchedules(
           return;
         }
         if (event.kind === "app_request") {
-          void session?.abort().catch(() => undefined);
+          void abortSession();
           finish("Scheduled session requested interactive input");
           return;
         }
@@ -389,11 +497,20 @@ export function createRemoteSchedules(
         }
       });
 
-      const outcome = await session.prompt(spec.prompt);
-      if (outcome.kind === "rejected") {
-        finish(`Runtime rejected prompt (${outcome.code}): ${outcome.reason}`);
-      }
+      const promptPromise = session
+        .prompt(spec.prompt)
+        .then((outcome) => {
+          if (outcome.kind === "rejected") {
+            finish(
+              `Runtime rejected prompt (${outcome.code}): ${outcome.reason}`,
+            );
+          }
+        })
+        .catch((error: unknown) => {
+          finish(error instanceof Error ? error.message : String(error));
+        });
       const result = await done;
+      void promptPromise;
       const trimmed = textBuffer.trim();
       return {
         output: trimmed === "" ? null : trimmed.slice(0, MAX_OUTPUT_CHARS),
@@ -407,10 +524,17 @@ export function createRemoteSchedules(
         nativeSessionId: session?.id ?? null,
       };
     } finally {
-      off?.();
-      if (session !== null) {
-        await session.dispose().catch(() => undefined);
+      if (timeoutTimer !== undefined) {
+        clearTimeout(timeoutTimer);
       }
+      off?.();
+      if (activeEntry !== null) {
+        activeSessions.delete(activeEntry);
+      }
+      if (abortPromise !== null) {
+        await abortPromise;
+      }
+      await disposeSession();
     }
   };
 
@@ -433,8 +557,9 @@ export function createRemoteSchedules(
     runningIds.add(scheduleId);
 
     // Advance nextRunAt immediately on scheduled claim to prevent overlapping ticks.
+    let nextAfterClaim: number | null = spec.nextRunAt;
     if (!manual) {
-      const nextAfterClaim =
+      nextAfterClaim =
         spec.maxRuns !== null && spec.runCount + 1 >= spec.maxRuns
           ? null
           : advanceCronRunPast(
@@ -480,7 +605,9 @@ export function createRemoteSchedules(
       if (!cwdExists) {
         const finishedAt = now();
         const latest = schedules.get(scheduleId);
-        const nextCount = (latest?.runCount ?? spec.runCount) + 1;
+        const nextCount = manual
+          ? (latest?.runCount ?? spec.runCount)
+          : (latest?.runCount ?? spec.runCount) + 1;
         if (latest) {
           schedules.set(scheduleId, {
             ...latest,
@@ -521,7 +648,9 @@ export function createRemoteSchedules(
       const result = await runPrompt(spec, effectiveCwd);
       const finishedAt = now();
       const latest = schedules.get(scheduleId);
-      const nextCount = (latest?.runCount ?? spec.runCount) + 1;
+      const nextCount = manual
+        ? (latest?.runCount ?? spec.runCount)
+        : (latest?.runCount ?? spec.runCount) + 1;
 
       let nextStatus = latest?.status ?? spec.status;
       let nextRunAt = latest?.nextRunAt ?? null;
@@ -530,12 +659,23 @@ export function createRemoteSchedules(
           nextStatus = "completed";
           nextRunAt = null;
         } else if (latest) {
-          nextRunAt = computeNextCronRunAt(
+          const computed = computeNextCronRunAt(
             latest.cron,
             latest.timezone,
             finishedAt,
           );
-          if (nextRunAt === null) nextStatus = "completed";
+          if (computed === null) {
+            nextRunAt = null;
+            nextStatus = "completed";
+          } else {
+            const sameCadence =
+              latest.cron === spec.cron && latest.timezone === spec.timezone;
+            const claimFloor = sameCadence
+              ? (latest.nextRunAt ?? nextAfterClaim)
+              : latest.nextRunAt;
+            nextRunAt =
+              claimFloor !== null ? Math.max(claimFloor, computed) : computed;
+          }
         }
       }
       if (latest) {
@@ -567,7 +707,7 @@ export function createRemoteSchedules(
       return finalRun;
     } finally {
       runningIds.delete(scheduleId);
-      if (cleanupPath !== null && spec.archiveOnFinish) {
+      if (cleanupPath !== null) {
         await cleanupWorktree(spec.cwd, cleanupPath, {
           ...process.env,
           ...options.login.overlay,
@@ -587,7 +727,8 @@ export function createRemoteSchedules(
         const spec = parseSpec(raw);
         seen.add(spec.id);
         const existing = schedules.get(spec.id);
-        // Preserve remote progress if the remote already ran while the host was offline.
+        // Preserve remote progress if the remote already ran while the host was offline,
+        // and preserve claimed nextRunAt while a run is currently executing.
         if (
           existing &&
           existing.updatedAt > spec.updatedAt &&
@@ -596,10 +737,18 @@ export function createRemoteSchedules(
         ) {
           schedules.set(spec.id, {
             ...spec,
-            runCount: existing.runCount,
+            runCount: Math.max(existing.runCount, spec.runCount),
             status: existing.status,
             nextRunAt: existing.nextRunAt,
             updatedAt: existing.updatedAt,
+          });
+        } else if (existing) {
+          schedules.set(spec.id, {
+            ...spec,
+            runCount: Math.max(existing.runCount, spec.runCount),
+            ...(runningIds.has(spec.id) && spec.status === "active"
+              ? { nextRunAt: existing.nextRunAt }
+              : {}),
           });
         } else {
           schedules.set(spec.id, spec);
@@ -716,6 +865,14 @@ export function createRemoteSchedules(
 
     async stop() {
       stopped = true;
+      await Promise.allSettled(
+        [...activeSessions].map(async (entry) => {
+          entry.cancel("Scheduled session aborted on shutdown");
+          await entry.abort();
+          await entry.dispose();
+        }),
+      );
+      activeSessions.clear();
       await Promise.allSettled([...inFlightPromises]);
       await saveChain.catch(() => undefined);
     },

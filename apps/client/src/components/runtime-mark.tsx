@@ -23,6 +23,8 @@ export function codexLeaderCaption(agent: {
   name: string;
   runtime: string;
   runtimeOnly?: boolean;
+  model?: string | null;
+  thinkingLevel?: string | null;
 }): { mark: "codex" | undefined; text: string } {
   if (
     agent.runtime !== "codex" ||
@@ -30,6 +32,13 @@ export function codexLeaderCaption(agent: {
     !runtimeHasMark(agent.runtime)
   )
     return { mark: undefined, text: agent.name };
+  const structured = [
+    shownRuntimeModel(agent.model),
+    agent.thinkingLevel?.trim() || undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  if (structured) return { mark: "codex", text: structured };
   for (const word of ["codex", "Codex"]) {
     if (agent.name === word) return { mark: "codex", text: "" };
     const prefix = word + " · ";

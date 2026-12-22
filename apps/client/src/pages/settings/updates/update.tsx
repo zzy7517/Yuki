@@ -23,7 +23,6 @@ import { UpdateConfirm } from "./confirm";
 import {
   appVersion,
   blockText,
-  completionText,
   nativeUpdateNote,
   checkoutName,
   commitTime,
@@ -31,6 +30,7 @@ import {
   shownCommits,
   standingOf,
   standingWord,
+  upgradeStateTitle,
   type Standing,
 } from "./view-model";
 
@@ -129,24 +129,7 @@ function remoteTone(
 
 /** How the last update ended, in a line: for the row that remembers it. */
 export function outcomeText(status: UpgradeStatusView): string {
-  switch (status.state) {
-    case "done":
-      return completionText(status);
-    case "failed":
-      return uiText("updateFailedStatus");
-    case "rolled-back":
-      return uiText("updateRolledBackStatus", {
-        commit: shortCommit(status.from),
-      });
-    case "cancelled":
-      return uiText("updateCancelledStatus");
-    case "lost":
-      return uiText("updateLostStatus");
-    case "broken":
-      return uiText("updateBrokenStatus");
-    case "running":
-      return uiText("updateRunningNow");
-  }
+  return upgradeStateTitle(status, "row");
 }
 
 /**

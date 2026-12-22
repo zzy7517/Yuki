@@ -47,6 +47,7 @@ export interface RelayServerOptions {
   readonly challengeTimeoutMs?: number;
   readonly attachDeadlineMs?: number;
   readonly inviteCooldownMs?: number;
+  readonly detachedHostTtlMs?: number;
   readonly stallWindowMs?: number;
   readonly stallMinBytesPerSec?: number;
   readonly warn?: (message: string) => void;
@@ -81,6 +82,11 @@ interface HostSession {
     string,
     { deviceId?: string; close: (code?: number, reason?: string) => void }
   >;
+}
+
+interface DetachedHost {
+  readonly session: HostSession;
+  readonly timer: ReturnType<typeof setTimeout>;
 }
 
 interface PendingAttach {
@@ -182,9 +188,19 @@ export function startRelayServer(
     options.attachDeadlineMs ?? RELAY_LIMITS.attachDeadlineMs;
   const inviteCooldownMs =
     options.inviteCooldownMs ?? RELAY_LIMITS.inviteCooldownMs;
+  const detachedHostTtlMs = options.detachedHostTtlMs ?? 30_000;
 
   const hosts = new Map<string, HostSession>();
+  const detachedHosts = new Map<string, DetachedHost>();
   const pendingAttaches = new Map<string, PendingAttach>();
+
+  const countHostConns = (relayHostId: string, host: HostSession): number => {
+    let pendingForHost = 0;
+    for (const p of pendingAttaches.values()) {
+      if (p.relayHostId === relayHostId) pendingForHost += 1;
+    }
+    return host.activeConns.size + pendingForHost;
+  };
   const budget: SpliceBudget = {
     usedBytes: 0,
     maxBytes: RELAY_LIMITS.spliceProcessBudgetBytes,
@@ -245,13 +261,49 @@ export function startRelayServer(
     }, firstFrameMs);
     firstTimer.unref();
 
+    let cleanedUp = false;
     const cleanup = (): void => {
+      if (cleanedUp) return;
+      cleanedUp = true;
       clearTimeout(firstTimer);
       if (pendingChallenge !== undefined) clearTimeout(pendingChallenge.timer);
       if (authedSession !== undefined) {
         const current = hosts.get(authedSession.relayHostId);
         if (current === authedSession) {
           hosts.delete(authedSession.relayHostId);
+          if (!draining) {
+            const existingDetached = detachedHosts.get(
+              authedSession.relayHostId,
+            );
+            if (existingDetached !== undefined) {
+              clearTimeout(existingDetached.timer);
+              for (const conn of existingDetached.session.activeConns.values()) {
+                conn.close(RelayCloseCode.PeerGone, "host_detached_replaced");
+              }
+              existingDetached.session.activeConns.clear();
+              detachedHosts.delete(authedSession.relayHostId);
+            }
+            const detachedSession = authedSession;
+            const timer = setTimeout(() => {
+              const entry = detachedHosts.get(detachedSession.relayHostId);
+              if (entry?.session !== detachedSession) return;
+              detachedHosts.delete(detachedSession.relayHostId);
+              for (const conn of detachedSession.activeConns.values()) {
+                conn.close(RelayCloseCode.HostOffline, "host_control_timeout");
+              }
+              detachedSession.activeConns.clear();
+            }, detachedHostTtlMs);
+            timer.unref();
+            detachedHosts.set(detachedSession.relayHostId, {
+              session: detachedSession,
+              timer,
+            });
+          } else {
+            for (const conn of authedSession.activeConns.values()) {
+              conn.close(RelayCloseCode.HostOffline, "host_disconnected");
+            }
+            authedSession.activeConns.clear();
+          }
         }
       }
     };
@@ -259,267 +311,311 @@ export function startRelayServer(
     socket.on("close", cleanup);
     socket.on("error", cleanup);
 
+    let recvChain: Promise<void> = Promise.resolve();
     socket.on("message", (raw) => {
-      void (async () => {
-        const obj = parseJsonObject(raw);
-        if (obj === undefined || typeof obj.type !== "string") {
-          closeWith(socket, RelayCloseCode.BadCredential, "bad_control_frame");
-          return;
-        }
-        const msg = obj as unknown as HostToRelayControl;
+      recvChain = recvChain
+        .then(async () => {
+          if (socket.readyState !== WebSocket.OPEN) return;
+          const obj = parseJsonObject(raw);
+          if (obj === undefined || typeof obj.type !== "string") {
+            closeWith(
+              socket,
+              RelayCloseCode.BadCredential,
+              "bad_control_frame",
+            );
+            return;
+          }
+          const msg = obj as unknown as HostToRelayControl;
 
-        if (authedSession === undefined) {
-          if (msg.type === "host-hello") {
-            clearTimeout(firstTimer);
-            if (msg.v !== RELAY_PROTOCOL_VERSION) {
-              closeWith(socket, RelayCloseCode.BadCredential, "bad_version");
-              return;
-            }
-            if (
-              options.joinSecret !== undefined &&
-              options.joinSecret !== "" &&
-              (typeof msg.joinSecret !== "string" ||
-                !safeEqual(msg.joinSecret, options.joinSecret))
-            ) {
-              closeWith(
-                socket,
-                RelayCloseCode.BadCredential,
-                "bad_join_secret",
-              );
-              return;
-            }
-            const derived = await deriveRelayHostId(msg.hostX25519PubB64).catch(
-              () => "",
-            );
-            if (derived === "" || derived !== msg.relayHostId) {
-              closeWith(
-                socket,
-                RelayCloseCode.BadCredential,
-                "relay_host_id_mismatch",
-              );
-              return;
-            }
-            const challengeId = randomTokenB64Url(16);
-            const nonceB64 = randomTokenB64Url(32);
-            const stored = store.getHost(msg.relayHostId);
-            const relayEpoch = Math.max(
-              1,
-              stored?.relayEpoch ?? msg.relayEpoch,
-            );
-            const expiresAt = Date.now() + challengeTimeoutMs;
-            const timer = setTimeout(() => {
-              if (authedSession === undefined) {
+          if (authedSession === undefined) {
+            if (msg.type === "host-hello") {
+              clearTimeout(firstTimer);
+              if (msg.v !== RELAY_PROTOCOL_VERSION) {
+                closeWith(socket, RelayCloseCode.BadCredential, "bad_version");
+                return;
+              }
+              if (
+                options.joinSecret !== undefined &&
+                options.joinSecret !== "" &&
+                (typeof msg.joinSecret !== "string" ||
+                  !safeEqual(msg.joinSecret, options.joinSecret))
+              ) {
                 closeWith(
                   socket,
                   RelayCloseCode.BadCredential,
-                  "challenge_timeout",
+                  "bad_join_secret",
                 );
+                return;
               }
-            }, challengeTimeoutMs);
-            timer.unref();
-            pendingChallenge = {
-              challengeId,
-              nonceB64,
-              relayHostId: msg.relayHostId,
-              relayEpoch,
-              hostX25519PubB64: msg.hostX25519PubB64,
-              hostEd25519PubB64: msg.hostEd25519PubB64,
-              ...(msg.controlResumeSecret === undefined
-                ? {}
-                : { controlResumeSecret: msg.controlResumeSecret }),
-              timer,
-            };
-            sendJson(socket, {
-              type: "host-challenge",
-              challengeId,
-              nonceB64,
-              relayEpoch,
-              expiresAt,
-            } satisfies RelayToHostControl);
-            return;
-          }
-
-          if (msg.type === "host-proof" && pendingChallenge !== undefined) {
-            const ch = pendingChallenge;
-            clearTimeout(ch.timer);
-            pendingChallenge = undefined;
-            if (msg.challengeId !== ch.challengeId) {
-              closeWith(
-                socket,
-                RelayCloseCode.BadCredential,
-                "bad_challenge_id",
+              const derived = await deriveRelayHostId(
+                msg.hostX25519PubB64,
+              ).catch(() => "");
+              if (derived === "" || derived !== msg.relayHostId) {
+                closeWith(
+                  socket,
+                  RelayCloseCode.BadCredential,
+                  "relay_host_id_mismatch",
+                );
+                return;
+              }
+              const challengeId = randomTokenB64Url(16);
+              const nonceB64 = randomTokenB64Url(32);
+              const stored = store.getHost(msg.relayHostId);
+              const relayEpoch = Math.max(
+                1,
+                stored?.relayEpoch ?? msg.relayEpoch,
               );
+              const expiresAt = Date.now() + challengeTimeoutMs;
+              const timer = setTimeout(() => {
+                if (authedSession === undefined) {
+                  closeWith(
+                    socket,
+                    RelayCloseCode.BadCredential,
+                    "challenge_timeout",
+                  );
+                }
+              }, challengeTimeoutMs);
+              timer.unref();
+              pendingChallenge = {
+                challengeId,
+                nonceB64,
+                relayHostId: msg.relayHostId,
+                relayEpoch,
+                hostX25519PubB64: msg.hostX25519PubB64,
+                hostEd25519PubB64: msg.hostEd25519PubB64,
+                ...(msg.controlResumeSecret === undefined
+                  ? {}
+                  : { controlResumeSecret: msg.controlResumeSecret }),
+                timer,
+              };
+              sendJson(socket, {
+                type: "host-challenge",
+                challengeId,
+                nonceB64,
+                relayEpoch,
+                expiresAt,
+              } satisfies RelayToHostControl);
               return;
             }
-            const pubKey = await importEd25519PublicKey(
-              ch.hostEd25519PubB64,
-            ).catch(() => undefined);
-            if (pubKey === undefined) {
-              closeWith(socket, RelayCloseCode.BadCredential, "bad_host_key");
-              return;
-            }
-            const transcript = buildHostProofTranscript({
-              relayHostId: ch.relayHostId,
-              relayEpoch: ch.relayEpoch,
-              challengeId: ch.challengeId,
-              nonceB64: ch.nonceB64,
-              hostX25519PubB64: ch.hostX25519PubB64,
-              hostEd25519PubB64: ch.hostEd25519PubB64,
-            });
-            const verified = await verifyEd25519(
-              pubKey,
-              msg.signatureB64,
-              transcript,
-            );
-            if (!verified) {
-              closeWith(socket, RelayCloseCode.BadCredential, "invalid_proof");
-              return;
-            }
-            let storedHost;
-            try {
-              storedHost = store.upsertHost({
+
+            if (msg.type === "host-proof" && pendingChallenge !== undefined) {
+              const ch = pendingChallenge;
+              clearTimeout(ch.timer);
+              pendingChallenge = undefined;
+              if (msg.challengeId !== ch.challengeId) {
+                closeWith(
+                  socket,
+                  RelayCloseCode.BadCredential,
+                  "bad_challenge_id",
+                );
+                return;
+              }
+              const pubKey = await importEd25519PublicKey(
+                ch.hostEd25519PubB64,
+              ).catch(() => undefined);
+              if (pubKey === undefined) {
+                closeWith(socket, RelayCloseCode.BadCredential, "bad_host_key");
+                return;
+              }
+              const transcript = buildHostProofTranscript({
+                relayHostId: ch.relayHostId,
+                relayEpoch: ch.relayEpoch,
+                challengeId: ch.challengeId,
+                nonceB64: ch.nonceB64,
+                hostX25519PubB64: ch.hostX25519PubB64,
+                hostEd25519PubB64: ch.hostEd25519PubB64,
+              });
+              const verified = await verifyEd25519(
+                pubKey,
+                msg.signatureB64,
+                transcript,
+              );
+              if (!verified) {
+                closeWith(
+                  socket,
+                  RelayCloseCode.BadCredential,
+                  "invalid_proof",
+                );
+                return;
+              }
+              let storedHost;
+              try {
+                storedHost = store.upsertHost({
+                  relayHostId: ch.relayHostId,
+                  hostX25519PubB64: ch.hostX25519PubB64,
+                  hostEd25519PubB64: ch.hostEd25519PubB64,
+                  relayEpoch: ch.relayEpoch,
+                });
+              } catch {
+                closeWith(
+                  socket,
+                  RelayCloseCode.BadCredential,
+                  "host_key_mismatch",
+                );
+                return;
+              }
+
+              const existing = hosts.get(ch.relayHostId);
+              const detached = detachedHosts.get(ch.relayHostId);
+              const prior = existing ?? detached?.session;
+              const resumed =
+                prior !== undefined &&
+                ch.controlResumeSecret !== undefined &&
+                safeEqual(
+                  await sha256B64Url(ch.controlResumeSecret),
+                  prior.controlResumeSecretHash,
+                );
+              if (detached !== undefined) {
+                clearTimeout(detached.timer);
+                detachedHosts.delete(ch.relayHostId);
+                if (existing !== undefined) {
+                  for (const conn of detached.session.activeConns.values()) {
+                    conn.close(RelayCloseCode.PeerGone, "host_replaced");
+                  }
+                  detached.session.activeConns.clear();
+                }
+              }
+              const generation = resumed ? prior.generation : nextGeneration++;
+              const activeConns = resumed
+                ? prior.activeConns
+                : new Map<
+                    string,
+                    {
+                      deviceId?: string;
+                      close: (code?: number, reason?: string) => void;
+                    }
+                  >();
+              if (prior !== undefined && !resumed) {
+                for (const conn of prior.activeConns.values()) {
+                  conn.close(RelayCloseCode.PeerGone, "host_replaced");
+                }
+                prior.activeConns.clear();
+              }
+
+              const controlResumeSecret = randomTokenB64Url(32);
+              const session: HostSession = {
                 relayHostId: ch.relayHostId,
                 hostX25519PubB64: ch.hostX25519PubB64,
                 hostEd25519PubB64: ch.hostEd25519PubB64,
-                relayEpoch: ch.relayEpoch,
-              });
-            } catch {
-              closeWith(
                 socket,
-                RelayCloseCode.BadCredential,
-                "host_key_mismatch",
-              );
+                generation,
+                relayEpoch: storedHost.relayEpoch,
+                controlResumeSecretHash:
+                  await sha256B64Url(controlResumeSecret),
+                lastHeardAt: Date.now(),
+                activeConns,
+              };
+              authedSession = session;
+              hosts.set(ch.relayHostId, session);
+              if (existing !== undefined) {
+                closeWith(
+                  existing.socket,
+                  RelayCloseCode.PeerGone,
+                  resumed ? "control_rebound" : "control_replaced",
+                );
+              }
+              sendJson(socket, {
+                type: "hello-ack",
+                generation,
+                relayEpoch: storedHost.relayEpoch,
+                controlResumeSecret,
+                pingIntervalMs,
+                silentTimeoutMs,
+                activeConnIds: [...activeConns.keys()],
+              } satisfies RelayToHostControl);
               return;
             }
 
-            const existing = hosts.get(ch.relayHostId);
-            const resumed =
-              existing !== undefined &&
-              ch.controlResumeSecret !== undefined &&
-              safeEqual(
-                await sha256B64Url(ch.controlResumeSecret),
-                existing.controlResumeSecretHash,
-              );
-            const generation = resumed ? existing.generation : nextGeneration++;
-            const activeConns = resumed
-              ? existing.activeConns
-              : new Map<
-                  string,
-                  {
-                    deviceId?: string;
-                    close: (code?: number, reason?: string) => void;
+            closeWith(socket, RelayCloseCode.BadCredential, "unexpected_frame");
+            return;
+          }
+
+          // Authenticated control-plane message
+          authedSession.lastHeardAt = Date.now();
+          switch (msg.type) {
+            case "pong":
+              return;
+            case "ping":
+              sendJson(socket, {
+                type: "pong",
+                ts: msg.ts,
+              } satisfies RelayToHostControl);
+              return;
+            case "invite-create": {
+              store.createInvite({
+                relayHostId: authedSession.relayHostId,
+                inviteTokenHash: msg.inviteTokenHash,
+                expiresAt: msg.expiresAt,
+                maxUses: msg.maxUses,
+              });
+              sendJson(socket, {
+                type: "invite-created",
+                reqId: msg.reqId,
+                ok: true,
+              } satisfies RelayToHostControl);
+              return;
+            }
+            case "credential-install": {
+              const installed = store.installCredential({
+                relayHostId: authedSession.relayHostId,
+                deviceId: msg.deviceId,
+                reqId: msg.reqId,
+                resumeTokenHash: msg.resumeTokenHash,
+                expiresAt: msg.expiresAt,
+                ...(msg.graceMs === undefined ? {} : { graceMs: msg.graceMs }),
+              });
+              if (installed.committed) {
+                if (typeof msg.connId === "string" && msg.connId !== "") {
+                  const targetConn = authedSession.activeConns.get(msg.connId);
+                  if (
+                    targetConn !== undefined &&
+                    targetConn.deviceId === undefined
+                  ) {
+                    targetConn.deviceId = msg.deviceId;
                   }
-                >();
-            if (existing !== undefined) {
-              if (!resumed) {
-                for (const conn of existing.activeConns.values()) {
-                  conn.close(RelayCloseCode.PeerGone, "host_replaced");
+                } else {
+                  const untracked = [
+                    ...authedSession.activeConns.values(),
+                  ].filter((conn) => conn.deviceId === undefined);
+                  if (untracked.length === 1 && untracked[0] !== undefined) {
+                    untracked[0].deviceId = msg.deviceId;
+                  }
                 }
-                existing.activeConns.clear();
               }
-              closeWith(
-                existing.socket,
-                RelayCloseCode.PeerGone,
-                resumed ? "control_rebound" : "control_replaced",
-              );
+              sendJson(socket, {
+                type: "credential-installed",
+                reqId: msg.reqId,
+                deviceId: msg.deviceId,
+                committed: installed.committed,
+                expiresAt: installed.expiresAt,
+                ...(installed.committed ? {} : { error: installed.error }),
+              } satisfies RelayToHostControl);
+              return;
             }
-
-            const controlResumeSecret = randomTokenB64Url(32);
-            const session: HostSession = {
-              relayHostId: ch.relayHostId,
-              hostX25519PubB64: ch.hostX25519PubB64,
-              hostEd25519PubB64: ch.hostEd25519PubB64,
-              socket,
-              generation,
-              relayEpoch: storedHost.relayEpoch,
-              controlResumeSecretHash: await sha256B64Url(controlResumeSecret),
-              lastHeardAt: Date.now(),
-              activeConns,
-            };
-            authedSession = session;
-            hosts.set(ch.relayHostId, session);
-            sendJson(socket, {
-              type: "hello-ack",
-              generation,
-              relayEpoch: storedHost.relayEpoch,
-              controlResumeSecret,
-              pingIntervalMs,
-              silentTimeoutMs,
-              activeConnIds: [...activeConns.keys()],
-            } satisfies RelayToHostControl);
-            return;
-          }
-
-          closeWith(socket, RelayCloseCode.BadCredential, "unexpected_frame");
-          return;
-        }
-
-        // Authenticated control-plane message
-        authedSession.lastHeardAt = Date.now();
-        switch (msg.type) {
-          case "pong":
-            return;
-          case "ping":
-            sendJson(socket, {
-              type: "pong",
-              ts: msg.ts,
-            } satisfies RelayToHostControl);
-            return;
-          case "invite-create": {
-            store.createInvite({
-              relayHostId: authedSession.relayHostId,
-              inviteTokenHash: msg.inviteTokenHash,
-              expiresAt: msg.expiresAt,
-              maxUses: msg.maxUses,
-            });
-            sendJson(socket, {
-              type: "invite-created",
-              reqId: msg.reqId,
-              ok: true,
-            } satisfies RelayToHostControl);
-            return;
-          }
-          case "credential-install": {
-            const installed = store.installCredential({
-              relayHostId: authedSession.relayHostId,
-              deviceId: msg.deviceId,
-              reqId: msg.reqId,
-              resumeTokenHash: msg.resumeTokenHash,
-              expiresAt: msg.expiresAt,
-              ...(msg.graceMs === undefined ? {} : { graceMs: msg.graceMs }),
-            });
-            sendJson(socket, {
-              type: "credential-installed",
-              reqId: msg.reqId,
-              deviceId: msg.deviceId,
-              committed: installed.committed,
-              expiresAt: installed.expiresAt,
-            } satisfies RelayToHostControl);
-            return;
-          }
-          case "device-revoke": {
-            store.revokeDevice(authedSession.relayHostId, msg.deviceId);
-            for (const [connId, conn] of [...authedSession.activeConns]) {
-              if (conn.deviceId === msg.deviceId) {
-                conn.close(RelayCloseCode.BadCredential, "device_revoked");
-                authedSession.activeConns.delete(connId);
+            case "device-revoke": {
+              store.revokeDevice(authedSession.relayHostId, msg.deviceId);
+              for (const [connId, conn] of [...authedSession.activeConns]) {
+                if (conn.deviceId === msg.deviceId) {
+                  conn.close(RelayCloseCode.BadCredential, "device_revoked");
+                  authedSession.activeConns.delete(connId);
+                }
               }
+              sendJson(socket, {
+                type: "device-revoked",
+                reqId: msg.reqId,
+                deviceId: msg.deviceId,
+                ok: true,
+              } satisfies RelayToHostControl);
+              return;
             }
-            sendJson(socket, {
-              type: "device-revoked",
-              reqId: msg.reqId,
-              deviceId: msg.deviceId,
-              ok: true,
-            } satisfies RelayToHostControl);
-            return;
+            default:
+              return;
           }
-          default:
-            return;
-        }
-      })().catch((error: unknown) => {
-        warn(`[relay] control message error: ${String(error)}`);
-        closeWith(socket, RelayCloseCode.PeerGone, "control_error");
-      });
+        })
+        .catch((error: unknown) => {
+          warn(`[relay] control message error: ${String(error)}`);
+          closeWith(socket, RelayCloseCode.PeerGone, "control_error");
+        });
     });
   }
 
@@ -549,7 +645,9 @@ export function startRelayServer(
         closeWith(socket, RelayCloseCode.HostOffline, "host_offline");
         return;
       }
-      if (currentHost.activeConns.size >= RELAY_LIMITS.maxConnsPerHost) {
+      if (
+        countHostConns(relayHostId, currentHost) >= RELAY_LIMITS.maxConnsPerHost
+      ) {
         closeWith(socket, RelayCloseCode.OverloadedOrWedged, "host_conn_limit");
         return;
       }
@@ -567,6 +665,18 @@ export function startRelayServer(
       const connId = `${relayHostId}.${randomTokenB64Url(12)}`;
       const connTicket = randomTokenB64Url(32);
       const connTicketHash = await sha256B64Url(connTicket);
+      if (socket.readyState !== WebSocket.OPEN) return;
+      const latestHost = hosts.get(relayHostId);
+      if (latestHost === undefined) {
+        closeWith(socket, RelayCloseCode.HostOffline, "host_offline");
+        return;
+      }
+      if (
+        countHostConns(relayHostId, latestHost) >= RELAY_LIMITS.maxConnsPerHost
+      ) {
+        closeWith(socket, RelayCloseCode.OverloadedOrWedged, "host_conn_limit");
+        return;
+      }
       const timer = setTimeout(() => {
         const stillPending = pendingAttaches.get(connId);
         if (stillPending !== undefined) {
@@ -584,7 +694,7 @@ export function startRelayServer(
         connId,
         relayHostId,
         connTicketHash,
-        generation: currentHost.generation,
+        generation: latestHost.generation,
         clientSocket: socket,
         credentialKind: verdict.kind,
         ...(verdict.kind === "resume"
@@ -594,7 +704,7 @@ export function startRelayServer(
               deviceId: verdict.deviceId,
             }
           : {}),
-        relayEpoch: currentHost.relayEpoch,
+        relayEpoch: latestHost.relayEpoch,
         timer,
       };
       pendingAttaches.set(connId, pending);
@@ -607,7 +717,7 @@ export function startRelayServer(
       socket.once("close", cancelPending);
       socket.once("error", cancelPending);
 
-      sendJson(currentHost.socket, {
+      sendJson(latestHost.socket, {
         type: "conn-open",
         connId,
         connTicket,
@@ -913,6 +1023,9 @@ export function startRelayServer(
         activeSplices: () => {
           let total = 0;
           for (const h of hosts.values()) total += h.activeConns.size;
+          for (const d of detachedHosts.values()) {
+            total += d.session.activeConns.size;
+          }
           return total;
         },
         drain(graceMs = 5_000, reason = "maintenance"): void {
@@ -953,6 +1066,14 @@ export function startRelayServer(
             closeWith(session.socket, RelayCloseCode.Draining, "shutdown");
           }
           hosts.clear();
+          for (const detached of detachedHosts.values()) {
+            clearTimeout(detached.timer);
+            for (const conn of detached.session.activeConns.values()) {
+              conn.close(RelayCloseCode.Draining, "shutdown");
+            }
+            detached.session.activeConns.clear();
+          }
+          detachedHosts.clear();
           controlWss.close();
           dataWss.close();
           await new Promise<void>((done) => server.close(() => done()));

@@ -27,13 +27,18 @@ export interface SessionMemoryScope {
   readonly role: "global_leader" | "project_chat" | "task_worker";
 }
 
+/** Static or dynamically-resolved conversation ID for a session tool context. */
+export type SessionConversationId = string | null | (() => string | null);
+
 /** Context supplied when assembling per-session MCP tools from enabled plugins. */
 export interface SessionToolContext {
   readonly agentId: string;
-  readonly conversationId: string | null;
+  readonly conversationId: SessionConversationId;
   readonly projectId?: string;
   readonly taskId?: string;
   readonly memoryScope?: SessionMemoryScope;
+  /** Resolve current authorized memory scope at tool invocation time. */
+  readonly resolveMemoryScope?: () => SessionMemoryScope | undefined;
 }
 
 export type SessionToolProvider = (

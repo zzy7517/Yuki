@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { codexLeaderCaption } from "../src/components/runtime-mark";
 import { avatar } from "../src/components/tokens";
 
 const fixture = "./fixtures/leader-codex-mark.tsx";
@@ -131,16 +132,98 @@ test("a narrow sidebar hides the Leader caption, and a long model truncates besi
   await app.dispose();
 });
 
-test("a phone Leader row shows the Codex mark and not the runtime word", async () => {
+test("a phone Leader row shows the Codex mark, keeps note in accessibilityLabel, and hides the runtime word", async () => {
   const app = await open(fixture, {
     platform: "web",
     width: 390,
     height: 844,
     locale: "en-US",
   });
-  await app.waitFor("label:Leader");
+  const phoneRow = "label:Leader · codex · gpt-6.3-astra · high";
+  await app.waitFor(phoneRow);
+  expect(app.accessibility(phoneRow)?.name).toBe(
+    "Leader · codex · gpt-6.3-astra · high",
+  );
   expect(app.count("id:global-leader-runtime-mark")).toBe(1);
   expect(app.shows("text:gpt-6.3-astra · high")).toBe(true);
-  expect(app.shows("label:Leader >> text:codex")).toBe(false);
+  expect(app.shows(`${phoneRow} >> text:codex`)).toBe(false);
   await app.dispose();
+});
+
+test("a tablet Leader row renders the Codex mark and model caption in the !phone branch", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 900,
+    height: 900,
+    locale: "en-US",
+  });
+  const tabletRow = "label:Leader · codex · gpt-6.3-astra · high";
+  await app.waitFor(tabletRow);
+  expect(app.count(list + "id:global-leader-runtime-mark")).toBe(1);
+  expect(app.shows(`${tabletRow} >> text:gpt-6.3-astra · high`)).toBe(true);
+  expect(app.shows(`${tabletRow} >> text:codex`)).toBe(false);
+  expect(app.shows(`${tabletRow} >> text:Codex`)).toBe(false);
+  await app.dispose();
+});
+
+test("codexLeaderCaption prefers structured model and thinkingLevel over agent.name prefix parsing", () => {
+  expect(
+    codexLeaderCaption({
+      name: "Localized Codex Label",
+      runtime: "codex",
+      runtimeOnly: true,
+      model: "codex:gpt-6.3-astra",
+      thinkingLevel: "high",
+    }),
+  ).toEqual({ mark: "codex", text: "gpt-6.3-astra · high" });
+
+  expect(
+    codexLeaderCaption({
+      name: "Localized Codex Label",
+      runtime: "codex",
+      runtimeOnly: true,
+      model: "codex:gpt-5",
+      thinkingLevel: null,
+    }),
+  ).toEqual({ mark: "codex", text: "gpt-5" });
+
+  expect(
+    codexLeaderCaption({
+      name: "Localized Codex Label",
+      runtime: "codex",
+      runtimeOnly: true,
+      model: null,
+      thinkingLevel: "medium",
+    }),
+  ).toEqual({ mark: "codex", text: "medium" });
+
+  expect(
+    codexLeaderCaption({
+      name: "Codex · fallback-model",
+      runtime: "codex",
+      runtimeOnly: true,
+      model: null,
+      thinkingLevel: null,
+    }),
+  ).toEqual({ mark: "codex", text: "fallback-model" });
+
+  expect(
+    codexLeaderCaption({
+      name: "codex",
+      runtime: "codex",
+      runtimeOnly: true,
+      model: null,
+      thinkingLevel: null,
+    }),
+  ).toEqual({ mark: "codex", text: "" });
+
+  expect(
+    codexLeaderCaption({
+      name: "Ada",
+      runtime: "codex",
+      runtimeOnly: false,
+      model: "codex:gpt-6.3-astra",
+      thinkingLevel: "high",
+    }),
+  ).toEqual({ mark: undefined, text: "Ada" });
 });

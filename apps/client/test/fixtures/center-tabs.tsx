@@ -226,6 +226,8 @@ function Fixture(props: {
   const activeTask = signal<"t2" | "t3">("t2");
   let broken = false;
   let failPackageDiffOnce = props.scenario === "changesCompare";
+  let statusCallCount = 0;
+  let releaseStatus: (() => void) | undefined;
   let pauseTerminal = false;
   let releaseTerminal: (() => void) | undefined;
   const restartState = signal("");
@@ -533,8 +535,12 @@ function Fixture(props: {
   if (props.scenario === "terminalOnly" || props.scenario === "none")
     ops.splice(ops.indexOf("taskWorkspace.sessionCreate"), 1);
   const detail = makeTask("t2");
-  if (props.scenario === "unmade" || props.scenario === "local") {
-    const mode = props.scenario === "local" ? "local" : "worktree";
+  if (
+    props.scenario === "unmade" ||
+    props.scenario === "local" ||
+    props.scenario === "coldFileLink"
+  ) {
+    const mode = props.scenario === "unmade" ? "worktree" : "local";
     targets["tasks.t2"].sections.task = {
       ...detail,
       workspace: { ...detail.workspace, mode, path: null },
@@ -544,8 +550,15 @@ function Fixture(props: {
         path: null,
       })),
     };
+    if (props.scenario === "coldFileLink") {
+      targets.projects = { sections: { list: [] } };
+    }
   }
-  if (props.scenario === "fastBatch") {
+  if (
+    props.scenario === "fastBatch" ||
+    props.scenario === "batchTerminalError" ||
+    props.scenario === "staleCacheRevalidate"
+  ) {
     ops.push("taskWorkspace.diffBatch");
   }
   if (props.scenario === "history") {
@@ -727,8 +740,38 @@ function Fixture(props: {
         });
       }
       if (action === "status") {
-        if (props.scenario === "fastBatch") record("ws.status");
+        statusCallCount += 1;
+        if (
+          props.scenario === "fastBatch" ||
+          props.scenario === "batchTerminalError" ||
+          props.scenario === "staleCacheRevalidate" ||
+          props.scenario === "coldFileLink"
+        ) {
+          record("ws.status");
+        }
+        if (props.scenario === "coldFileLink" && statusCallCount === 1) {
+          await new Promise<void>((resolve) => {
+            releaseStatus = resolve;
+          });
+        }
         if (taskId === "t3") return t3Status;
+        if (props.scenario === "staleCacheRevalidate" && statusCallCount >= 2) {
+          return {
+            ...t2Status,
+            changes: [
+              ...t2Status.changes,
+              {
+                path: "README.md",
+                from: null,
+                change: "modified",
+                staged: false,
+                plus: 1,
+                minus: 0,
+              },
+            ],
+            plus: t2Status.plus + 1,
+          } satisfies WorkspaceStatusView;
+        }
         if (props.scenario === "changesCompare") {
           return {
             ...t2Status,
@@ -769,9 +812,39 @@ function Fixture(props: {
       }
       if (action === "diff") {
         const path = String(args.path);
-        if (props.scenario === "fastBatch") record(`ws.diff:${path}`);
+        if (
+          props.scenario === "fastBatch" ||
+          props.scenario === "batchTerminalError" ||
+          props.scenario === "staleCacheRevalidate"
+        ) {
+          record(`ws.diff:${path}`);
+        }
         if (args.committed) {
           return { ...committedLoginDiff, path };
+        }
+        if (path === "README.md") {
+          return {
+            path: "README.md",
+            from: null,
+            change: "modified",
+            binary: false,
+            truncated: false,
+            hunks: [
+              {
+                oldStart: 1,
+                oldLines: 1,
+                newStart: 1,
+                newLines: 2,
+                heading: "README",
+                lines: [
+                  { kind: "context", text: "# Setsuna" },
+                  { kind: "add", text: "Revalidated readme change" },
+                ],
+              },
+            ],
+            plus: 1,
+            minus: 0,
+          };
         }
         if (path === "apps/host/package.json") {
           if (failPackageDiffOnce) {
@@ -786,8 +859,18 @@ function Fixture(props: {
       }
       if (action === "diffBatch") {
         const rawItems = Array.isArray(args.items) ? args.items : [];
-        if (props.scenario === "fastBatch")
+        if (
+          props.scenario === "fastBatch" ||
+          props.scenario === "batchTerminalError" ||
+          props.scenario === "staleCacheRevalidate"
+        ) {
           record(`ws.diffBatch:${rawItems.length}`);
+        }
+        if (props.scenario === "batchTerminalError") {
+          throw new WireError("server", "Comparison snapshot is stale", {
+            code: "stale_comparison",
+          });
+        }
         const results: Record<
           string,
           | { ok: true; diff: WorkspaceDiffView }
@@ -989,7 +1072,15 @@ function Fixture(props: {
         >
           <View style={{ flex: 1 }}>
             <If when={!props.capture}>
-              <View style={{ flexDirection: "row", gap: 8, padding: 4 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  flexWrap:
+                    props.scenario === "coldFileLink" ? "wrap" : "nowrap",
+                  gap: 8,
+                  padding: 4,
+                }}
+              >
                 <Text style={{ flex: 1 }}>{`Sent: ${sent().join(", ")}`}</Text>
                 <If when={props.scenario === "history"}>
                   <FreeChatsControl
@@ -1058,6 +1149,12 @@ function Fixture(props: {
                 </If>
                 <If when={props.scenario === "sending"}>
                   <Button label="Accept send" onPress={() => finishSend?.()} />
+                </If>
+                <If when={props.scenario === "coldFileLink"}>
+                  <Button
+                    label="Finish status"
+                    onPress={() => releaseStatus?.()}
+                  />
                 </If>
                 <Text>{restartState()}</Text>
               </View>

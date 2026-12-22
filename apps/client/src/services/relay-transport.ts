@@ -10,6 +10,7 @@ import {
   buildDeviceAuthMessage,
   bytesToBase64Url,
   commitRotation,
+  deriveRelayHostId,
   dialCandidates,
   discardRejectedPending,
   E2EE_VERSION,
@@ -71,6 +72,12 @@ export async function createRelayProfileFromOffer(
   offer: PairingOfferV2,
   deviceName = platform.os === "web" ? "Web Browser" : `Yuki (${platform.os})`,
 ): Promise<{ origin: string; relay: RelayHostProfile }> {
+  const derivedHostId = await deriveRelayHostId(offer.hostX25519PubB64).catch(
+    () => "",
+  );
+  if (derivedHostId === "" || derivedHostId !== offer.relayHostId) {
+    throw new Error("Pairing offer host ID does not match host public key.");
+  }
   const devPair = await generateEd25519KeyPair();
   const devSer = await exportKeyPair(devPair);
   const deviceId = randomTokenB64Url(12);
@@ -111,7 +118,7 @@ function encodeHeaderJson(value: object): string {
   return bytesToBase64Url(new TextEncoder().encode(JSON.stringify(value)));
 }
 
-function selectDialCredential(profile: RelayHostProfile): {
+export function selectDialCredential(profile: RelayHostProfile): {
   credential: string;
   mode: "pair" | "device";
   candidateKind: "invite" | "pending" | "current" | "grace";
@@ -122,11 +129,11 @@ function selectDialCredential(profile: RelayHostProfile): {
   // otherwise use the invite token.
   if (profile.pair !== undefined) {
     const first = candidates[0];
-    if (first !== undefined && first.kind === "current") {
+    if (first !== undefined && first.kind === "pending") {
       return {
         credential: first.token,
         mode: "device",
-        candidateKind: "current",
+        candidateKind: "pending",
       };
     }
     if (profile.pair.inviteExpiresAt > now) {
@@ -213,7 +220,8 @@ export function openRelaySocket(
           profile.resumeBundle,
           relayHello.resumeExpiresAt,
         );
-        updateProfile({ ...profile, resumeBundle: promoted });
+        const { pair: _done, ...rest } = profile;
+        updateProfile({ ...rest, resumeBundle: promoted });
       }
       const session = await E2eeSession.forClient({
         relayHostId: profile.relayHostId,
@@ -481,6 +489,16 @@ export function openRelaySocket(
   };
 }
 
+function createAbortError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error) return reason;
+  const err = new Error(
+    typeof reason === "string" && reason !== "" ? reason : "Aborted",
+  );
+  err.name = "AbortError";
+  return err;
+}
+
 /**
  * Fetch a full attachment over the encrypted Wire channel via chunked `attachments.readChunk`
  * calls (384 KiB per chunk), avoiding direct HTTP requests when connected through a Relay.
@@ -493,14 +511,37 @@ export async function readAttachmentOverWire(
   }) => Promise<AttachmentReadChunkResult>,
   attachmentId: string,
   onProgress?: (fraction: number) => void,
+  signal?: AbortSignal,
 ): Promise<{ contentType: string; name: string; bytes: Uint8Array }> {
   const chunks: Uint8Array[] = [];
   let offset = 0;
   let totalSize = 0;
   let contentType = "application/octet-stream";
   let name = "file";
+
+  const awaitWithAbort = <T>(work: Promise<T>): Promise<T> => {
+    if (signal === undefined) return work;
+    if (signal.aborted) return Promise.reject(createAbortError(signal));
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(createAbortError(signal));
+      signal.addEventListener("abort", onAbort, { once: true });
+      work.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (error: unknown) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+      );
+    });
+  };
+
   for (;;) {
-    const part = await readChunk({ attachmentId, offset });
+    if (signal?.aborted) throw createAbortError(signal);
+    const part = await awaitWithAbort(readChunk({ attachmentId, offset }));
+    if (signal?.aborted) throw createAbortError(signal);
     contentType = part.contentType;
     name = part.name;
     totalSize = part.size;

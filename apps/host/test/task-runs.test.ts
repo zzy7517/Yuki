@@ -4396,7 +4396,7 @@ describe("the host's tools", () => {
       expect(drafted[0]!.refused).toBe(false);
       expect(drafted[0]!.text).toContain('Drafted "Wave"');
       expect(drafted[2]!.refused).toBe(true);
-      expect(drafted[2]!.text).toContain("no agent is Nobody At All");
+      expect(drafted[2]!.text).toContain('no agent is "Nobody At All"');
 
       const rows = world.timeline(conversation.id);
       const drafts = rows.filter((row) => row.kind === "task_draft");

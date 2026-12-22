@@ -38,7 +38,7 @@ interface Configuration {
 }
 interface SqliteDelegate {
   test(): boolean;
-  sync(): void;
+  sync(): boolean | void;
   inspect(scope: string, page: number): { text: string; hasMore: boolean };
   note(scopes: readonly string[], query: string): string;
   onStateChange(view: MemorySettings): void;
@@ -202,11 +202,10 @@ export class LeaderMemory {
     const keyMissing = !key && !this.#keyUnreadable;
     if (
       enabled &&
-      (provider === "sqlite"
-        ? agentId !== null && this.#deps.available(agentId) === "missing"
-        : provider === "mastra"
-          ? agentId === null || this.#deps.available(agentId) === "missing"
-          : keyMissing)
+      provider !== "sqlite" &&
+      (provider === "mastra"
+        ? agentId === null || this.#deps.available(agentId) === "missing"
+        : keyMissing)
     ) {
       throw new Error("Choose a memory runtime or enter the service key first");
     }
@@ -283,16 +282,7 @@ export class LeaderMemory {
     ]);
     try {
       if (provider === "sqlite") {
-        const ok = this.#deps.sqlite?.test() ?? false;
-        if (!ok) return false;
-        if (agentId === undefined) return true;
-        if (this.#deps.available(agentId) !== "ready") return false;
-        const answer = await this.#deps.generate(
-          agentId,
-          "Reply with exactly YUKI_OK.",
-          signal,
-        );
-        return answer.trim() === "YUKI_OK";
+        return this.#deps.sqlite?.test() ?? false;
       }
       if (provider === "everos") {
         const key = apiKey?.trim() ?? (this.#key || this.#serviceKey());
@@ -330,10 +320,21 @@ export class LeaderMemory {
     }
     if (this.#config.provider === "sqlite") {
       try {
-        this.#deps.sqlite?.sync();
+        const result = this.#deps.sqlite?.sync();
+        if (result === false) {
+          throw new Error("SQLite memory sync failed");
+        }
+        if (this.#status === "failed") {
+          this.#status = "idle";
+          this.#deps.changed();
+        }
       } catch (error) {
+        const wasFailed = this.#status === "failed";
         this.#status = "failed";
         this.#deps.warn(`[memory] sqlite sync failed: ${messageOf(error)}`);
+        if (!wasFailed) {
+          this.#deps.changed();
+        }
       }
       return;
     }
@@ -478,12 +479,7 @@ export class LeaderMemory {
   }
 
   async note(scopes: string[], query: string): Promise<string> {
-    if (
-      !this.#config.enabled ||
-      this.#stopped ||
-      scopes.length === 0 ||
-      !preferenceText(query)
-    ) {
+    if (!this.#config.enabled || this.#stopped || scopes.length === 0) {
       return "";
     }
     if (this.#config.provider === "sqlite") {
@@ -493,6 +489,9 @@ export class LeaderMemory {
       } catch {
         return "";
       }
+    }
+    if (!preferenceText(query)) {
+      return "";
     }
     const { signal } = this.#controller;
     const until = AbortSignal.any([signal, AbortSignal.timeout(2500)]);

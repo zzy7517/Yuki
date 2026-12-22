@@ -16,6 +16,14 @@ import { Disclosure } from "../../ui";
 
 type Page = ConversationResults["readMemory"];
 
+function stripInlineHotCache(text: string): string {
+  if (!text.startsWith("L0 Hot Cache\n")) {
+    return text;
+  }
+  const splitIndex = text.indexOf("\n\n");
+  return splitIndex >= 0 ? text.slice(splitIndex + 2) : "";
+}
+
 export function memoryScope(
   host: ReturnType<typeof useHost>,
   id: string,
@@ -117,8 +125,10 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
   const failed = signal(false);
   const query = signal("");
   const searching = signal(false);
+  const searchFailed = signal(false);
   const hits = signal<MemorySearchHit[] | undefined>();
   const cacheEntries = signal<MemoryCacheEntry[]>([]);
+  const cacheLoaded = signal(false);
   let closed = false;
   const isClosed = (): boolean => closed;
   cleanup(() => {
@@ -144,9 +154,10 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
       });
       if (!isClosed()) {
         cacheEntries.set(answer.entries);
+        cacheLoaded.set(true);
       }
     } catch {
-      // Cache listing is auxiliary to the main memory read.
+      // Cache listing is auxiliary to the main memory read; keep inline L0 fallback visible.
     }
   }
 
@@ -157,9 +168,11 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
     }
     if (!trimmed) {
       hits.set(undefined);
+      searchFailed.set(false);
       return;
     }
     searching.set(true);
+    searchFailed.set(false);
     try {
       const answer = await host.call("conversations", "searchMemory", {
         conversationId: props.id,
@@ -168,10 +181,12 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
       });
       if (!isClosed()) {
         hits.set(answer.hits);
+        searchFailed.set(false);
       }
     } catch {
       if (!isClosed()) {
-        hits.set([]);
+        hits.set(undefined);
+        searchFailed.set(true);
       }
     } finally {
       if (!isClosed()) {
@@ -214,7 +229,7 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
       result.set(answer);
       page.set(number);
       if (answer.provider === "sqlite") {
-        void loadCache();
+        await loadCache();
       }
     } catch {
       if (!isClosed()) {
@@ -228,6 +243,15 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
   }
   void read(1);
 
+  const displayText = (): string => {
+    const raw = result()?.text ?? "";
+    if (isSqlite() && page() === 1 && cacheLoaded()) {
+      return stripInlineHotCache(raw);
+    }
+    return raw;
+  };
+  const hasContent = (): boolean =>
+    displayText() !== "" || (isSqlite() && cacheEntries().length > 0);
   const status = (): EmptyStatus => {
     if (failed()) {
       return "error";
@@ -289,7 +313,7 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
           {uiText("memoryPaused")}
         </Label>
       </If>
-      <If when={failed() || (result()?.text ?? "") === ""}>
+      <If when={failed() || !hasContent()}>
         <EmptyState
           size="row"
           status={status()}
@@ -298,7 +322,7 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
           empty={{ title: uiText("memoryEmpty") }}
         />
       </If>
-      <If when={result()?.text}>
+      <If when={displayText()}>
         {(text) => (
           <View selectable>
             <Label variant={props.phone ? "body" : "small"}>{text()}</Label>
@@ -352,7 +376,12 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
               onPress={() => void runSearch()}
             />
           </View>
-          <If when={hits() !== undefined}>
+          <If when={searchFailed()}>
+            <Label variant="small" tone="red">
+              {uiText("memoryReadFailed")}
+            </Label>
+          </If>
+          <If when={!searchFailed() && hits() !== undefined}>
             <If
               when={(hits()?.length ?? 0) > 0}
               else={

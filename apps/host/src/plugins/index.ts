@@ -6,6 +6,7 @@ export type {
   HostPluginManifest,
   HostPluginStatus,
   PromptNoteProvider,
+  SessionConversationId,
   SessionMemoryScope,
   SessionToolContext,
   SessionToolProvider,

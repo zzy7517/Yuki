@@ -4,7 +4,11 @@ import type { Agents } from "../agents";
 import type { Engine } from "../conversations/engine";
 import { directRecipient } from "../conversations/scope";
 import type { Wire } from "../pipe/wire-service";
-import { HostPluginManager, type SessionMemoryScope } from "../plugins";
+import {
+  HostPluginManager,
+  type SessionConversationId,
+  type SessionMemoryScope,
+} from "../plugins";
 import {
   MEMORY_LOG_PLUGIN_ID,
   MEMORY_LOG_TOOL_INSTRUCTIONS,
@@ -59,7 +63,7 @@ export function productMemory({
   memoryNote: Engine["memoryNote"];
   sessionMemoryTools: (context: {
     agentId: string;
-    conversationId: string | null;
+    conversationId: SessionConversationId;
     projectId?: string;
     taskId?: string;
   }) => SessionMemoryToolResult;
@@ -161,13 +165,21 @@ export function productMemory({
 
   const sessionMemoryScope = (context: {
     agentId: string;
-    conversationId: string | null;
+    conversationId: SessionConversationId;
     projectId?: string;
     taskId?: string;
   }): SessionMemoryScope | undefined => {
-    const chat = context.conversationId
-      ? engine.conversations.get(context.conversationId)
-      : undefined;
+    const resolvedConversationId =
+      typeof context.conversationId === "function"
+        ? context.conversationId()
+        : context.conversationId;
+    const chat =
+      resolvedConversationId !== null
+        ? engine.conversations.get(resolvedConversationId)
+        : undefined;
+    if (resolvedConversationId !== null && !chat) {
+      return undefined;
+    }
     if (chat?.workspaceTaskId !== undefined || chat?.archived) {
       return undefined;
     }
@@ -287,7 +299,7 @@ export function productMemory({
     sqlite: {
       test: () => memoryLog.test(),
       sync: () => {
-        memoryLog.sync();
+        memoryLog.syncStrict();
       },
       inspect: (scope, page) => memoryLog.inspect([scope], page),
       note: (scopes) =>
@@ -345,15 +357,17 @@ export function productMemory({
 
   function sessionMemoryTools(context: {
     agentId: string;
-    conversationId: string | null;
+    conversationId: SessionConversationId;
     projectId?: string;
     taskId?: string;
   }): SessionMemoryToolResult {
     if (!plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)) {
       return { tools: [] };
     }
-    const memoryScope = sessionMemoryScope(context);
-    if (!memoryScope) return { tools: [] };
+    const resolveMemoryScope = (): SessionMemoryScope | undefined =>
+      sessionMemoryScope(context);
+    const initialScope = resolveMemoryScope();
+    if (!initialScope) return { tools: [] };
     const tools = plugins.sessionTools({
       agentId: context.agentId,
       conversationId: context.conversationId,
@@ -361,7 +375,8 @@ export function productMemory({
         ? {}
         : { projectId: context.projectId }),
       ...(context.taskId === undefined ? {} : { taskId: context.taskId }),
-      memoryScope,
+      memoryScope: initialScope,
+      resolveMemoryScope,
     });
     if (tools.length === 0) return { tools: [] };
     return {

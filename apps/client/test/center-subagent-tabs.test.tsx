@@ -1,4 +1,6 @@
+import type { NativeChildStep } from "@yuki/client-contracts";
 import { expect, open, test } from "nsh/test";
+import { keyedNativeChildSteps } from "../src/pages/chat/center-subagent-tab";
 
 const fixture = "./fixtures/center-subagent-tabs.tsx";
 
@@ -47,6 +49,14 @@ test("opens two concurrent same-named subagents as read-only tabs, keeps tool fo
   await app.press("label:Push live");
   await app.waitFor("text:Live streamed update from subagent 1.");
 
+  // Mutating the streaming text step in place (advancing seq) keeps its list key stable and updates in place!
+  await app.press("label:Stream delta");
+  await app.waitFor("text:Live streamed update from subagent 1. +delta4");
+  await app.press("label:Stream delta");
+  await app.waitFor(
+    "text:Live streamed update from subagent 1. +delta4 +delta5",
+  );
+
   // Return to main conversation and open the SECOND "Explore" subagent (same name -> #1 / #2!).
   await app.press("id:center-tab-main");
   await app.waitFor("text:Main task conversation message.");
@@ -66,7 +76,9 @@ test("opens two concurrent same-named subagents as read-only tabs, keeps tool fo
   // Switch back to subagent 1 -> expanded ToolCallCard state is preserved via display:none keep-alive!
   await app.press("role:tab[Explore #1]");
   await app.waitFor("text:export function verifyToken() {}");
-  await app.waitFor("text:Live streamed update from subagent 1.");
+  await app.waitFor(
+    "text:Live streamed update from subagent 1. +delta4 +delta5",
+  );
 
   // Verify both stream targets are actively subscribed.
   expect(subs(app)).toContain("nativeChild.");
@@ -92,9 +104,44 @@ test("opens two concurrent same-named subagents as read-only tabs, keeps tool fo
   await app.press("role:button[子智能体 · 3 · 2 个运行中]");
   await app.waitFor("id:composer-tray-subagents");
   await app.press('id:native-child-open-["native-208","child-1"]');
-  await app.waitFor("text:Live streamed update from subagent 1.");
+  await app.waitFor(
+    "text:Live streamed update from subagent 1. +delta4 +delta5",
+  );
   expect(sent(app)).not.toContain("taskWorkspace.sessionCreate");
   expect(sent(app)).not.toContain("conversations.send");
+});
+
+test("keyedNativeChildSteps keeps text step keys stable when streaming deltas advance step.seq", () => {
+  const frame1: NativeChildStep[] = [
+    { seq: 1, round: 1, at: 100, kind: "text", text: "Hello" },
+    {
+      seq: 2,
+      round: 1,
+      at: 101,
+      kind: "tool",
+      callId: "c1",
+      name: "Read",
+      status: "completed",
+    },
+    { seq: 3, round: 1, at: 102, kind: "text", text: "Part " },
+  ];
+  const frame2: NativeChildStep[] = [
+    frame1[0]!,
+    frame1[1]!,
+    { seq: 8, round: 1, at: 102, kind: "text", text: "Part two streamed" },
+    { seq: 9, round: 2, at: 200, kind: "status", status: "running" },
+    { seq: 10, round: 2, at: 201, kind: "text", text: "Round two" },
+  ];
+  const keys1 = keyedNativeChildSteps(frame1).map((e) => e.key);
+  const keys2 = keyedNativeChildSteps(frame2).map((e) => e.key);
+  expect(keys1).toEqual(["text:1:0", "tool:1:c1", "text:1:1"]);
+  expect(keys2).toEqual([
+    "text:1:0",
+    "tool:1:c1",
+    "text:1:1",
+    "status:2:9",
+    "text:2:0",
+  ]);
 });
 
 test("shows summary_only / noTerminalEvent limitation for Mistral Vibe and respects host capability gating", async () => {

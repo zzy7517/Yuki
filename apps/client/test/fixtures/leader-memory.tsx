@@ -85,6 +85,10 @@ function Fixture() {
         hasMore: false,
       } as T;
     if (action === "testMemory") {
+      const testArgs = args as { provider?: string; agentId?: string };
+      if (testArgs.provider === "sqlite" && testArgs.agentId !== undefined) {
+        return { ok: false } as T;
+      }
       return { ok: true } as T;
     }
     const { apiKey, ...rest } = args as MemoryChange;

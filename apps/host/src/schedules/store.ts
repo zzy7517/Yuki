@@ -304,7 +304,7 @@ export class SchedulesStore {
   countCompletedRuns(scheduleId: string): number {
     return (
       this.#store.value<number>(
-        "SELECT COUNT(*) FROM schedule_run WHERE schedule_id = ? AND status != 'running'",
+        "SELECT COUNT(*) FROM schedule_run WHERE schedule_id = ? AND trigger = 'schedule' AND status != 'running'",
         scheduleId,
       ) ?? 0
     );
@@ -314,7 +314,7 @@ export class SchedulesStore {
     const out = new Map<string, ScheduleStats>();
     for (const row of this.#store.all<Row>(
       `SELECT schedule_id,
-              SUM(CASE WHEN status != 'running' THEN 1 ELSE 0 END) AS completed_count
+              SUM(CASE WHEN trigger = 'schedule' AND status != 'running' THEN 1 ELSE 0 END) AS completed_count
          FROM schedule_run
         GROUP BY schedule_id`,
     )) {
@@ -324,14 +324,17 @@ export class SchedulesStore {
       });
     }
     for (const row of this.#store.all<Row>(
-      `SELECT r.schedule_id, r.status
-         FROM schedule_run r
-         INNER JOIN (
-           SELECT schedule_id, MAX(started_at) AS max_started
+      `SELECT schedule_id, status
+         FROM (
+           SELECT schedule_id,
+                  status,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY schedule_id
+                    ORDER BY started_at DESC, rowid DESC
+                  ) AS rn
              FROM schedule_run
-            GROUP BY schedule_id
-         ) latest
-           ON latest.schedule_id = r.schedule_id AND latest.max_started = r.started_at`,
+         )
+        WHERE rn = 1`,
     )) {
       const id = row.schedule_id as string;
       const existing = out.get(id) ?? { runCount: 0, lastRunStatus: null };

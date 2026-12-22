@@ -87,6 +87,7 @@ export function createAttachmentFiles(host: ReturnType<typeof useHost>) {
           (args) => host.call("attachments", "readChunk", args),
           file.id,
           (fraction) => progress.update({ progress: fraction }),
+          controller.signal,
         );
         bytes = fetched.bytes;
       } else {

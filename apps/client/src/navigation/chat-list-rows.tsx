@@ -159,7 +159,16 @@ export function GroupRow(props: {
   const detailed = () => (
     <View
       role={archived() ? undefined : "button"}
-      accessibilityLabel={archived() ? undefined : props.group.name}
+      accessibilityLabel={
+        archived()
+          ? undefined
+          : props.leaderMark && props.note
+            ? `${props.group.name} · ${props.note}`
+            : props.group.name
+      }
+      accessibilityHint={
+        archived() || props.leaderMark ? undefined : props.note
+      }
       accessibilityState={archived() ? undefined : { selected: props.selected }}
       onPress={archived() ? undefined : () => props.onPress()}
       onPressDown={props.drag?.gesture.onPressDown}
@@ -326,9 +335,18 @@ export function GroupRow(props: {
           >
             {props.group.name}
           </Label>
-          <If when={props.note}>
+          <If when={props.leaderMark}>
+            {(runtime) => (
+              <RuntimeMark
+                runtime={runtime()}
+                size={avatar.sm}
+                testID="global-leader-runtime-mark"
+              />
+            )}
+          </If>
+          <If when={props.leaderMark ? props.leaderText : props.note}>
             <Label variant="caption" tone="muted" lines={1}>
-              {props.note}
+              {props.leaderMark ? props.leaderText : props.note}
             </Label>
           </If>
           <If when={props.linkedProjects}>

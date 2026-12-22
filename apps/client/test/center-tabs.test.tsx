@@ -816,7 +816,7 @@ test("View all isolates per-file diff failures with retry, separates committed v
   expect(phone.shows("id:workspace-panel")).toBe(false);
 });
 
-test("opening a central file tab and View all reuse cached status and use diffBatch without extra status RPCs", async () => {
+test("opening a central file tab and View all reuse cached status, use diffBatch, and silently revalidate status in the background", async () => {
   const app = await open(fixture, {
     width: 1440,
     height: 900,
@@ -828,18 +828,79 @@ test("opening a central file tab and View all reuse cached status and use diffBa
   const statusCalls = () => sent(app).split("ws.status").length - 1;
   expect(statusCalls()).toBe(1);
 
-  // Opening View all reuses the right panel's cached status and fetches both files in 1 diffBatch call.
+  // Opening View all paints immediately from cached status + 1 diffBatch call, and silently revalidates status once.
   await app.press("id:workspace-panel >> label:查看全部");
   await app.waitFor("id:center-changes-view");
   await app.waitFor("text:const user = await check(req.body.user);");
   await app.waitFor('text:"test": "vitest run"');
-  expect(statusCalls()).toBe(1);
-  expect(sent(app)).toContain("ws.diffBatch:2");
+  await app.waitUntil(() => statusCalls() === 2);
+  expect(sent(app).split("ws.diffBatch:2").length - 1).toBe(1);
   expect(sent(app)).not.toContain("ws.diff:");
 
-  // Opening a single file tab also reuses cached status (no second status RTT) and hits the diff cache.
+  // Opening a single file tab reuses cached status (no third status RTT) and hits the diff cache.
   await app.press("id:workspace-panel >> label:src/login.ts");
   await app.waitFor("id:center-file-path");
   await app.waitFor("text:const user = await check(req.body.user);");
-  expect(statusCalls()).toBe(1);
+  expect(statusCalls()).toBe(2);
+});
+
+test("View all reports stale_comparison from diffBatch directly without falling back to per-file diff RPCs", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 900,
+    locale: "zh-CN",
+    platform: "web",
+    storage: { scenario: "batchTerminalError" },
+  });
+  await app.waitFor("id:workspace-panel >> label:查看全部");
+  await app.press("id:workspace-panel >> label:查看全部");
+  await app.waitFor("id:center-changes-view");
+  await app.waitFor("text:比较范围已变动，请刷新后查看差异。");
+  expect(sent(app)).toContain("ws.diffBatch:2");
+  expect(sent(app)).not.toContain("ws.diff:");
+});
+
+test("View all silently revalidates cached status and renders newly changed files", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 900,
+    locale: "zh-CN",
+    platform: "web",
+    storage: { scenario: "staleCacheRevalidate" },
+  });
+  await app.waitFor("id:workspace-panel >> label:查看全部");
+  await app.press("id:workspace-panel >> label:查看全部");
+  await app.waitFor("id:center-changes-view");
+  await app.waitFor("text:Revalidated readme change");
+  expect(sent(app).split("ws.status").length - 1).toBe(2);
+});
+
+test("cold-cache central file tab waits for status rootPath before loading and binding draft scope", async () => {
+  // Phone width keeps the right workspace panel unmounted so statusCache and rootPath are both cold.
+  const app = await open(fixture, {
+    width: 390,
+    height: 844,
+    locale: "zh-CN",
+    platform: "web",
+    storage: { scenario: "coldFileLink" },
+  });
+  await app.waitFor("text:请查看 package.json 并核对依赖。");
+  await app.press("id:conversation-messages >> text:package.json");
+  await app.waitFor("id:center-file-view-apps/host/package.json");
+  await app.waitUntil(() => sent(app).includes("ws.status"));
+
+  // File read must wait until status resolves the checkout rootPath so draft scope never drifts.
+  expect(sent(app)).not.toContain("taskWorkspace.file apps/host/package.json");
+
+  await app.press("label:Finish status");
+  await app.waitFor("label:编辑");
+  await app.press("label:编辑");
+  await app.waitFor("label:文件内容");
+  await app.type("label:文件内容", "// cold-bound\n");
+  await app.press("label:Check drafts");
+  await app.waitFor("text:Dirty");
+  await app.press("label:保存");
+  await app.waitUntil(() => sent(app).includes("taskWorkspace.save"));
+  await app.press("label:Check drafts");
+  await app.waitFor("text:Clean");
 });

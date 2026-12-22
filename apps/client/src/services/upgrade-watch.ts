@@ -100,6 +100,20 @@ function storageKey(address: HostAddress): string | undefined {
   return hostStorageKey("yuki.upgrade-restart", address);
 }
 
+function sameUpgradeAddress(
+  a: HostAddress | undefined,
+  b: HostAddress,
+): boolean {
+  if (!a) return false;
+  return (
+    a.origin === b.origin &&
+    a.token === b.token &&
+    a.relay?.mode === b.relay?.mode &&
+    a.relay?.url === b.relay?.url &&
+    a.relay?.relayHostId === b.relay?.relayHostId
+  );
+}
+
 export function createUpgradeWatch(onFinished: () => void) {
   const status = signal<UpgradeStatusView>();
   const unreachable = signal(false);
@@ -250,12 +264,7 @@ export function createUpgradeWatch(onFinished: () => void) {
   }
 
   function start(address: HostAddress | null) {
-    if (
-      address &&
-      current?.address.origin === address.origin &&
-      current.address.token === address.token
-    )
-      return;
+    if (address && sameUpgradeAddress(current?.address, address)) return;
     current?.request?.abort();
     clearTimeout(current?.timer);
     current = address

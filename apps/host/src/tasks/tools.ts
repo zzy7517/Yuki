@@ -53,6 +53,7 @@ import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import { branchOf } from "@yuki/reposcan";
 import type { Agents } from "../agents";
 import type { Conversations } from "../conversations/store";
+import { resolveAssignee } from "./assignee";
 import type { TaskBoard } from "./board";
 import { ARCHIVED_RULE, archivedNote, archivedSaid } from "./archived";
 import {
@@ -79,7 +80,13 @@ import {
 import type { TaskRunner } from "./runner";
 import { workable } from "./status";
 import { executorOf, type TaskRecord } from "./store";
-import type { WorkerMessageGuard } from "./worker-messages";
+import {
+  WORKER_MESSAGE_MAX_BODY_BYTES,
+  type WorkerMessageGuard,
+} from "./worker-messages";
+
+/** Maximum ancestor depth allowed when delegating a subtask across projects. */
+export const MAX_CROSS_PROJECT_DELEGATION_DEPTH = 4;
 
 /** The MCP server the task tools are served under: what a runtime builds its spellings from. */
 export const TOOLS_SERVER = YUKI_MCP_BRIDGE_NAME;
@@ -141,13 +148,7 @@ interface TaskToolDeps extends TaskReadingDeps {
    */
   proposals: Pick<TaskProposals, "write" | "direct">;
   /** The questions an executor asks the user, and the rules of who is waiting (`questions.ts`). */
-  questions: Pick<TaskQuestions, "ask" | "cancelPendingOf">;
-  /**
-   * An agent as a model named it, an id first and then a name, as `tasks.create` reads an
-   * assignee: what a proposal that hands the work to someone else resolves before it is drafted,
-   * so the row says an agent that exists and the user reads a name they know.
-   */
-  agentNamed: (name: string) => { id: string; name: string } | undefined;
+  questions: Pick<TaskQuestions, "ask" | "cancelPendingOf" | "waiting">;
   /** The proposal's timeline, once its assignee is checked against the target project. */
   proposalConversation: (
     taskId: string,
@@ -358,8 +359,11 @@ function visibleToWorker(
   projects?: Pick<DiscoveryProjects, "get">,
 ): boolean {
   if (source.id === target.id) return true;
-  if (source.projectId !== null && source.projectId === target.projectId)
-    return true;
+  if (source.projectId !== null && source.projectId === target.projectId) {
+    if (projects === undefined) return true;
+    const project = projects.get(source.projectId);
+    return project === undefined || !project.archived;
+  }
   if (target.projectId == null || target.archivedAt != null) return false;
   if (projects === undefined) return false;
   const project = projects.get(target.projectId);
@@ -624,11 +628,21 @@ function runTools(
     },
   };
 
-  const isOpenWorker = (row: BoardTaskView): boolean =>
-    row.archivedAt == null &&
-    workable(row.status) &&
-    !board.isPlan(row.id) &&
-    executorOf(row) !== null;
+  const isOpenWorker = (row: BoardTaskView): boolean => {
+    const execId = executorOf(row);
+    if (
+      row.archivedAt != null ||
+      !workable(row.status) ||
+      board.isPlan(row.id) ||
+      execId === null
+    )
+      return false;
+    if (deps.agents !== undefined) {
+      const exec = deps.agents.get(execId);
+      if (exec === undefined || exec.systemRole !== null) return false;
+    }
+    return true;
+  };
 
   const list: HostTool = {
     name: "list_tasks",
@@ -731,15 +745,25 @@ function runTools(
           throw new Error("Choose a different Worker.");
         if (!visibleToWorker(source, target, deps.projects))
           throw new Error("Choose a Worker in an active project.");
+        const targetExecutorId = executorOf(target);
         if (
           board.isPlan(target.id) ||
           target.archivedAt != null ||
           !workable(target.status) ||
-          !executorOf(target)
+          !targetExecutorId
         )
           throw new Error("Choose an open task with a Worker.");
+        if (deps.agents !== undefined) {
+          const targetAgent = deps.agents.get(targetExecutorId);
+          if (targetAgent === undefined || targetAgent.systemRole !== null)
+            throw new Error("Choose an open task with a Worker.");
+        }
         const body = stringOf(input, "body")?.trim();
         if (!body) throw new Error("A Worker message needs text.");
+        if (Buffer.byteLength(body, "utf8") > WORKER_MESSAGE_MAX_BODY_BYTES)
+          throw new Error(
+            `Worker message is too long (maximum ${WORKER_MESSAGE_MAX_BODY_BYTES} bytes). Keep messages concise.`,
+          );
         const rawDelivery = stringOf(input, "delivery") ?? "queue";
         if (rawDelivery !== "queue" && rawDelivery !== "steer")
           throw new Error(
@@ -753,6 +777,9 @@ function runTools(
           sourceProject === undefined
             ? ""
             : ` (${sourceProject.name} on ${machineName(sourceProject.machineId)})`;
+        const waitingForUser =
+          target.status === "blocked" &&
+          deps.questions.waiting(target.id) !== null;
         const release = deps.messageGuard?.claim(
           source.id,
           target.id,
@@ -766,6 +793,7 @@ function runTools(
             actor,
             {
               delivery: rawDelivery,
+              ...(waitingForUser ? { wake: false } : {}),
               data: {
                 taskRole: "worker",
                 sourceTaskId: source.id,
@@ -975,6 +1003,21 @@ function runTools(
           throw new Error(`no project is ${askedProject}`);
         const crossProject =
           targetProject !== undefined && targetProject.id !== source.projectId;
+        if (subtask && crossProject) {
+          let depth = 0;
+          let current: TaskRecord | undefined = source;
+          const seen = new Set<string>([source.id]);
+          while (current?.parentId != null) {
+            if (seen.has(current.parentId)) break;
+            seen.add(current.parentId);
+            depth += 1;
+            current = board.find(current.parentId);
+          }
+          if (depth >= MAX_CROSS_PROJECT_DELEGATION_DEPTH)
+            throw new Error(
+              `Cross-project delegation depth limit (${MAX_CROSS_PROJECT_DELEGATION_DEPTH}) reached; finish this task or coordinate with an existing Worker instead.`,
+            );
+        }
         const explicitProjectId = crossProject ? targetProject.id : undefined;
         const effectiveProjectId = targetProject?.id ?? source.projectId;
         const selected = await deps.workerRuntime?.(
@@ -989,13 +1032,23 @@ function runTools(
           if (!latest || latest.kind !== "project" || latest.archived)
             throw new Error("Project changed. Retry the task.");
         }
-        const assignee = selected
-          ? { id: selected.id, name: nameOf(selected.id) }
-          : asked === ""
-            ? undefined
-            : deps.agentNamed(asked);
-        if (asked !== "" && assignee === undefined)
-          throw new Error(`no agent is ${asked}`);
+        let assignee: { id: string; name: string } | undefined;
+        if (selected) {
+          const selectedAgent = deps.agents?.get(selected.id);
+          if (selectedAgent !== undefined && selectedAgent.systemRole !== null)
+            throw new Error("Choose an ordinary agent.");
+          assignee = { id: selected.id, name: nameOf(selected.id) };
+        } else if (asked !== "") {
+          if (deps.agents === undefined)
+            throw new Error(`no agent is "${asked}"`);
+          const resolvedId = resolveAssignee(asked, deps.agents);
+          if (resolvedId === undefined)
+            throw new Error(`no agent is "${asked}"`);
+          const agent = deps.agents.get(resolvedId);
+          if (agent === undefined || agent.systemRole !== null)
+            throw new Error("Choose an ordinary agent.");
+          assignee = { id: agent.id, name: agent.name };
+        }
         // What the board would refuse when the user confirms the draft is said now, before a row
         // is left that cannot be made. Absent an assignee, the proposer does the work.
         const conversationId = deps.proposalConversation(
@@ -1016,6 +1069,19 @@ function runTools(
         if (status !== "todo" && status !== "backlog")
           throw new Error(`status is todo or backlog, not ${status}`);
         const base = stringOf(input, "base")?.trim();
+        if (base !== undefined && base !== "") {
+          const mentioned = /^#?(\d+)$/.exec(base);
+          if (mentioned !== null) {
+            const baseTask = board.find(mentioned[1]!);
+            if (
+              baseTask !== undefined &&
+              baseTask.projectId !== effectiveProjectId
+            )
+              throw new Error(
+                `base #${baseTask.number} belongs to a different project; choose a branch or task in the target project`,
+              );
+          }
+        }
         // Two tasks for one piece of work, in one project and under one parent, are one too
         // many: the one already open is named, unless the caller says it meant another.
         requireNoDuplicate({

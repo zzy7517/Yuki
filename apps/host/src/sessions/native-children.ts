@@ -860,6 +860,7 @@ export class NativeChildren {
           entry.seq += 1;
         }
       } else {
+        entry.rawToolInputs.clear();
         task.status = event.status;
         const cleanSummary = event.summary
           ? preview(sanitizeText(event.summary))
@@ -1222,25 +1223,14 @@ export class NativeChildren {
         };
       }
       case "tool_call_input": {
-        entry.rawToolInputs.set(event.callId, event.input);
+        const cappedRaw =
+          event.input.length > this.#limits.maxToolInputChars * 2
+            ? event.input.slice(0, this.#limits.maxToolInputChars * 2)
+            : event.input;
+        entry.rawToolInputs.set(event.callId, cappedRaw);
         const step = this.#findToolStep(entry, event.callId);
         if (step !== undefined) {
-          const beforeBytes = utf8Bytes(step);
-          const sanitized = sanitizeToolInput(
-            event.input,
-            this.#limits.maxToolInputChars,
-          );
-          if (sanitized !== undefined) {
-            step.input = sanitized.value;
-            if (sanitized.truncated) this.#addTruncation(entry, "size_limit");
-          }
-          entry.seq += 1;
-          step.seq = entry.seq;
-          const afterBytes = utf8Bytes(step);
-          entry.approxBytes = Math.max(
-            0,
-            entry.approxBytes + (afterBytes - beforeBytes),
-          );
+          this.#applyToolInput(entry, step, event.input);
         }
         return {
           childKey: entry.task.id,
@@ -1258,22 +1248,7 @@ export class NativeChildren {
         entry.rawToolInputs.set(event.callId, nextRaw);
         const step = this.#findToolStep(entry, event.callId);
         if (step !== undefined) {
-          const beforeBytes = utf8Bytes(step);
-          const sanitized = sanitizeToolInput(
-            nextRaw,
-            this.#limits.maxToolInputChars,
-          );
-          if (sanitized !== undefined) {
-            step.input = sanitized.value;
-            if (sanitized.truncated) this.#addTruncation(entry, "size_limit");
-          }
-          entry.seq += 1;
-          step.seq = entry.seq;
-          const afterBytes = utf8Bytes(step);
-          entry.approxBytes = Math.max(
-            0,
-            entry.approxBytes + (afterBytes - beforeBytes),
-          );
+          this.#applyToolInput(entry, step, nextRaw);
         }
         return {
           childKey: entry.task.id,
@@ -1352,6 +1327,54 @@ export class NativeChildren {
         };
       }
     }
+  }
+
+  #applyToolInput(
+    entry: Entry,
+    step: Extract<NativeChildStep, { kind: "tool" }>,
+    rawInput: string,
+  ): void {
+    const beforeBytes = utf8Bytes(step);
+    const baseBytes = Math.max(0, entry.approxBytes - beforeBytes);
+    const sanitized = sanitizeToolInput(
+      rawInput,
+      this.#limits.maxToolInputChars,
+    );
+    let truncated = sanitized?.truncated === true;
+    if (sanitized !== undefined) {
+      const candidate: Extract<NativeChildStep, { kind: "tool" }> = {
+        ...step,
+        input: sanitized.value,
+      };
+      if (baseBytes + utf8Bytes(candidate) <= this.#limits.maxTotalBytes) {
+        step.input = sanitized.value;
+      } else {
+        truncated = true;
+        const serialized =
+          typeof sanitized.value === "string"
+            ? sanitized.value
+            : JSON.stringify(sanitized.value);
+        let clipped = serialized;
+        while (
+          clipped.length > 0 &&
+          baseBytes +
+            utf8Bytes({
+              ...step,
+              input: { input: `${clipped}…`, truncated: true },
+            }) >
+            this.#limits.maxTotalBytes
+        ) {
+          clipped = clipped.slice(0, Math.floor(clipped.length / 2));
+        }
+        if (clipped.length > 0) {
+          step.input = { input: `${clipped}…`, truncated: true };
+        }
+      }
+    }
+    entry.seq += 1;
+    step.seq = entry.seq;
+    entry.approxBytes = Math.max(0, baseBytes + utf8Bytes(step));
+    if (truncated) this.#addTruncation(entry, "size_limit");
   }
 
   #viewOf(entry: Entry): NativeChildView {

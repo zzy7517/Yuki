@@ -184,6 +184,7 @@ export type HostToRelayControl =
       readonly resumeTokenHash: string;
       readonly expiresAt: number;
       readonly graceMs?: number;
+      readonly connId?: string;
     }
   | {
       readonly type: "device-revoke";
@@ -376,6 +377,14 @@ export function parsePairingOffer(text: string): PairingOfferV2 | undefined {
     r.inviteToken === "" ||
     typeof r.inviteExpiresAt !== "number"
   ) {
+    return undefined;
+  }
+  try {
+    const parsedUrl = new URL(r.url);
+    if (parsedUrl.protocol !== "ws:" && parsedUrl.protocol !== "wss:") {
+      return undefined;
+    }
+  } catch {
     return undefined;
   }
   const mode =

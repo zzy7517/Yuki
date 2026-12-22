@@ -3414,6 +3414,9 @@ export function registerProduct(deps: ProductDeps): Product {
           });
         }
       }
+      for (const run of schedules.runningLocal()) {
+        replies.push({ kind: "reply", name: run.name });
+      }
       return [...tasksAtWork, ...replies];
     },
     channels,

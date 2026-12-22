@@ -16,7 +16,7 @@ export const rowFocus = signal<{
 
 const HOUR = 60 * 60 * 1000;
 
-/** The same quiet-hours rule as the host: a day-long snooze landing between 22:00 and 06:00
+/** Client quiet-hours rule: a day-long snooze landing between 22:00 and 06:00
  * comes back at 09:00. An hour-long one is left as it falls. */
 export function snoozeUntil(
   choice: "1h" | "3h" | "1d" | "3d" | "1w",

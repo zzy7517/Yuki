@@ -108,23 +108,32 @@ describe("relay-contract crypto & E2EE v1", () => {
     // Replay rejected
     await expect(hostSession.decrypt(ct1)).rejects.toThrow(E2eeDecryptError);
 
-    // AAD header tamper rejected
+    // Dropped / skipped frame (counter gap > expected) rejected without advancing counter
     const ct3 = await clientSession.encrypt(
+      E2eePayloadType.WireText,
+      "frame 1",
+    );
+    const ct4 = await clientSession.encrypt(
       E2eePayloadType.WireText,
       "frame 2",
     );
+    await expect(hostSession.decrypt(ct4)).rejects.toThrow(/counter gap/i);
+
+    // AAD header tamper rejected
     const tampered = new Uint8Array(ct3);
     tampered[0] = (tampered[0] ?? 0) ^ 0xff;
     await expect(hostSession.decrypt(tampered)).rejects.toThrow(
       E2eeDecryptError,
     );
 
-    // Valid frame resets consecutive failure counter
+    // Valid next expected frames decrypt in strict order and reset failure count
     const okFrame = await hostSession.decrypt(ct3);
-    expect(hostSession.decodeText(okFrame)).toBe("frame 2");
+    expect(hostSession.decodeText(okFrame)).toBe("frame 1");
+    const okFrame2 = await hostSession.decrypt(ct4);
+    expect(hostSession.decodeText(okFrame2)).toBe("frame 2");
 
     // 5 consecutive failures trigger lockout
-    const bad = new Uint8Array(ct3);
+    const bad = new Uint8Array(ct4);
     bad[bad.byteLength - 1] = (bad[bad.byteLength - 1] ?? 0) ^ 0x01;
     for (let i = 0; i < RELAY_LIMITS.maxDecryptFailures - 1; i += 1) {
       await expect(hostSession.decrypt(bad)).rejects.toThrow(E2eeDecryptError);

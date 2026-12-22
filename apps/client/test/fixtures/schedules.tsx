@@ -207,9 +207,35 @@ const target = <T,>(sections: T) => ({
   version: 1,
 });
 
+const secondSchedule: ScheduleView = {
+  ...initialSchedule,
+  id: "sched-2",
+  name: "Fast schedule",
+  prompt: "Fast check",
+};
+
+const fastRuns: ScheduleRunView[] = [
+  {
+    ...initialRuns[0]!,
+    id: "run-fast-2",
+    scheduleId: "sched-2",
+    output: "Fast schedule output",
+  },
+];
+
+const staleSlowRuns: ScheduleRunView[] = [
+  {
+    ...initialRuns[0]!,
+    id: "run-slow-1",
+    scheduleId: "sched-1",
+    output: "Stale slow output",
+  },
+];
+
 function Fixture() {
   const variant = UrlScheme.url() ?? "";
   const legacy = variant.includes("legacy");
+  const runsRace = variant.includes("runs-race");
   const calls = signal<string[]>([]);
   const record = (name: string, payload: unknown) =>
     calls.update((list) => [
@@ -218,8 +244,11 @@ function Fixture() {
     ]);
 
   const host = createHost();
-  const list = signal<ScheduleView[]>([initialSchedule]);
+  const list = signal<ScheduleView[]>(
+    runsRace ? [initialSchedule, secondSchedule] : [initialSchedule],
+  );
   const inboxItems = signal<InboxItemView[]>([scheduleInboxItem]);
+  let releaseSlowRuns: (() => void) | undefined;
 
   const syncHost = () => {
     host.state.update((state) => ({
@@ -313,6 +342,22 @@ function Fixture() {
         return { deleted: true } as T;
       }
       if (action === "runs") {
+        if (runsRace) {
+          if (payload.id === "sched-1") {
+            return await new Promise<T>((resolve) => {
+              releaseSlowRuns = () => {
+                resolve({ runs: staleSlowRuns } as T);
+                setTimeout(() => record("runs.slow_resolved", {}), 20);
+              };
+            });
+          }
+          if (payload.id === "sched-2") {
+            setTimeout(() => {
+              releaseSlowRuns?.();
+            }, 30);
+            return { runs: fastRuns } as T;
+          }
+        }
         return { runs: initialRuns } as T;
       }
       if (action === "runNow") {

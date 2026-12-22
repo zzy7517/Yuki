@@ -24,6 +24,7 @@ import { showToast } from "../../components/toast";
 import { icon, radius, space, weight } from "../../components/tokens";
 import { uiText, useText } from "../../i18n";
 import { follow, relativeTime, useHost } from "../../services/host";
+import { shortDateTime } from "../../services/time-format";
 import { useLoadState } from "../../services/load-status";
 import { Badge } from "../../ui/badge";
 import { Empty } from "../../ui/empty";
@@ -35,17 +36,7 @@ type Bucket = "runnable" | "ended";
 const runsModalHeight = 520;
 
 function formatClock(ms: number | null): string {
-  if (ms === null) return "";
-  try {
-    return new Intl.DateTimeFormat(undefined, {
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    }).format(new Date(ms));
-  } catch {
-    return new Date(ms).toISOString();
-  }
+  return shortDateTime(ms);
 }
 
 export function Schedules(props: {
@@ -105,7 +96,16 @@ export function Schedules(props: {
     formOpen.set(true);
   }
 
+  let runsRequestSeq = 0;
+
+  function closeRuns() {
+    runsRequestSeq += 1;
+    runsFor.set(undefined);
+    runsLoading.set(false);
+  }
+
   async function openRuns(schedule: ScheduleView) {
+    const seq = ++runsRequestSeq;
     runsFor.set(schedule);
     runsList.set([]);
     runsLoading.set(true);
@@ -116,9 +116,12 @@ export function Schedules(props: {
           limit: 50,
         }),
       );
+      if (seq !== runsRequestSeq) return;
       if (result) runsList.set(result.runs);
     } finally {
-      runsLoading.set(false);
+      if (seq === runsRequestSeq) {
+        runsLoading.set(false);
+      }
     }
   }
 
@@ -272,10 +275,11 @@ export function Schedules(props: {
                       };
                       const timingLine = () => {
                         const parts: string[] = [];
-                        if (item().lastRunAt !== null) {
+                        const lastRunAt = item().lastRunAt;
+                        if (lastRunAt !== null) {
                           parts.push(
                             uiText("schedulesLastRun", {
-                              time: relativeTime(item().lastRunAt!),
+                              time: relativeTime(lastRunAt),
                             }),
                           );
                         } else {
@@ -423,7 +427,7 @@ export function Schedules(props: {
           height={runsModalHeight}
           phone={phone()}
           sheet={phone()}
-          onClose={() => runsFor.set(undefined)}
+          onClose={closeRuns}
         >
           <SmoothScroll style={{ flex: 1 }}>
             <View style={{ padding: space[16], gap: space[8] }}>
@@ -498,7 +502,7 @@ export function Schedules(props: {
                                   tone="ghost"
                                   onPress={() => {
                                     const convId = run().conversationId;
-                                    runsFor.set(undefined);
+                                    closeRuns();
                                     if (convId)
                                       props.onOpenConversation(convId);
                                   }}

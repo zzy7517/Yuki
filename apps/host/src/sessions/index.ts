@@ -61,6 +61,7 @@ import type {
   GenerationRate,
   MemberSpend,
   NativeChildDetail,
+  NativeChildStep,
   NativeChildView,
   RustSessionActivation,
   ThinkingLevel,
@@ -118,6 +119,15 @@ const TRANSCRIPT_WINDOW = 200;
 
 /** A picture is sent with a transcript up to this size; past it the view fetches it. */
 const INLINE_IMAGE_CHARS = 200_000;
+
+/** Maximum on-demand native subagent wire streams retained per host instance. */
+export const MAX_CHILD_STREAMS = 64;
+
+/** Revision token covering every step's `seq` so non-trailing updates are never missed. */
+export function childStepsRevision(steps: readonly NativeChildStep[]): string {
+  if (steps.length === 0) return "0";
+  return `${steps.length}:${steps.map((step) => step.seq).join(",")}`;
+}
 
 /** An idle runtime's process is let go after this long; the next turn resumes the conversation. */
 const IDLE_MS = UNATTENDED_SESSION_MS;
@@ -4965,10 +4975,25 @@ export class Sessions {
     return `${sessionId}\u0000${childKey}`;
   }
 
+  #evictChildStreams(limit = MAX_CHILD_STREAMS): void {
+    if (this.#childStreams.size < limit) return;
+    for (const [key, stream] of [...this.#childStreams]) {
+      if (this.#childStreams.size < limit) break;
+      if (this.#wire.state.watcherCount(stream.target) > 0) continue;
+      stream.off();
+      this.#childStreams.delete(key);
+    }
+  }
+
   #ensureChildStream(sessionId: string, childKey: string): string {
     const key = this.#childStreamKey(sessionId, childKey);
     const existing = this.#childStreams.get(key);
-    if (existing !== undefined) return existing.target;
+    if (existing !== undefined) {
+      this.#childStreams.delete(key);
+      this.#childStreams.set(key, existing);
+      return existing.target;
+    }
+    this.#evictChildStreams(MAX_CHILD_STREAMS);
     const target = `sessions.${sessionId}.nativeChild.${newId()}`;
     const off = this.#wire.stateOf(target, {
       project: () => {
@@ -5009,14 +5034,8 @@ export class Sessions {
           detail.live,
           detail.child.status,
         );
-        const committedRev =
-          committed.length === 0
-            ? "0"
-            : `${committed.length}:${committed[committed.length - 1]!.seq}`;
-        const tailRev =
-          tail.length === 0
-            ? "0"
-            : `${tail.length}:${tail[tail.length - 1]!.seq}`;
+        const committedRev = childStepsRevision(committed);
+        const tailRev = childStepsRevision(tail);
         const metaRev = `${detail.seq}:${detail.live ? 1 : 0}:${detail.child.status}:${detail.truncated ? 1 : 0}:${detail.truncationReasons.join(",")}`;
         return {
           sections: { meta, committed, tail },

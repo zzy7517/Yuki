@@ -115,6 +115,9 @@ function Fixture(props: { mode: string }) {
       }
       if (action === "searchMemory") {
         const query = String(args.query ?? "");
+        if (query === "boom") {
+          throw new Error("search backend error");
+        }
         return {
           hits: query.includes("repro")
             ? [
@@ -150,13 +153,22 @@ function Fixture(props: { mode: string }) {
       )
         throw new Error("secret diagnostic");
       const page = readArgs.page ?? 1;
+      const sqlitePageText =
+        page === 1
+          ? [
+              "L0 Hot Cache\n• merge_policy: Use squash merge [events 1]",
+              "L1 Session Directory (L2 Raw Log Index)\n• conv:alpha [seq 1..7, 7 events]: Alpha summary",
+            ].join("\n\n")
+          : "L1 Session Directory (L2 Raw Log Index)\n• conv:alpha-p2 [seq 1..2, 2 events]: Page 2";
       return {
         provider: memory.provider,
         enabled: memory.enabled,
         text:
           mode === "empty"
             ? ""
-            : readArgs.conversationId + " observation " + page,
+            : mode === "sqlite"
+              ? sqlitePageText
+              : readArgs.conversationId + " observation " + page,
         hasMore: memory.provider === "everos" && page === 1,
       } satisfies ConversationResults["readMemory"];
     },

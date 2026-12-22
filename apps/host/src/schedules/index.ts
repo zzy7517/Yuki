@@ -49,8 +49,29 @@ const execFileAsync = promisify(execFile);
 
 const TICK_INTERVAL_MS = 1_000;
 const GIT_TIMEOUT_MS = 60_000;
+const DEFAULT_RUN_TIMEOUT_MS = 30 * 60_000;
 const MAX_OUTPUT_CHARS = 64 * 1024;
 const MAX_DETAIL_CHARS = 240;
+
+interface ActiveScheduleSession {
+  readonly cancel: (reason: string) => void;
+  readonly abort: () => Promise<void>;
+  readonly dispose: () => Promise<void>;
+}
+
+/** The model's own name out of an agent's `runtime:modelId`. */
+function modelIdOf(model: string | null): string | null {
+  if (model === null) return null;
+  const cut = model.indexOf(":");
+  const stripped = (cut <= 0 ? model : model.slice(cut + 1)).trim();
+  return stripped === "" ? null : stripped;
+}
+
+function formatTimeout(timeoutMs: number): string {
+  return timeoutMs >= 1_000
+    ? `${String(Math.round(timeoutMs / 1_000))}s`
+    : `${String(timeoutMs)}ms`;
+}
 
 export interface LocalScheduleRunRequest {
   readonly schedule: ScheduleRecord;
@@ -83,6 +104,7 @@ export interface HostSchedulesDeps {
   readonly dataDir: string;
   readonly runtimeOf: (runtimeId: string) => Runtime | undefined;
   readonly localRunner?: LocalScheduleRunner | undefined;
+  readonly runTimeoutMs?: number | undefined;
   readonly now?: (() => number) | undefined;
   readonly timer?: boolean | undefined;
   readonly warn: (message: string) => void;
@@ -167,6 +189,7 @@ export class HostSchedules {
   readonly #deps: HostSchedulesDeps;
   readonly #now: () => number;
   readonly #runningLocalIds = new Set<string>();
+  readonly #activeSessions = new Set<ActiveScheduleSession>();
   readonly #inFlight = new Set<Promise<void>>();
   readonly #watchedMachines = new Set<string>();
   readonly #watchOffs: (() => void)[] = [];
@@ -340,15 +363,19 @@ export class HostSchedules {
         let thinkingLevel = current.thinkingLevel;
         if (executorChanged) {
           const project = this.#deps.projects.require(projectId);
+          const requestedAgentId =
+            args.raw("agentId") !== undefined
+              ? (args.nullableString("agentId") ?? null)
+              : current.agentId;
+          const requestedRuntimeId =
+            args.raw("runtimeId") !== undefined
+              ? (args.nullableString("runtimeId") ?? null)
+              : args.raw("agentId") !== undefined && requestedAgentId === null
+                ? null
+                : current.runtimeId;
           const resolved = await this.#resolveExecutor(machineId, {
-            agentId:
-              args.raw("agentId") !== undefined
-                ? (args.nullableString("agentId") ?? null)
-                : current.agentId,
-            runtimeId:
-              args.raw("runtimeId") !== undefined
-                ? (args.nullableString("runtimeId") ?? null)
-                : current.runtimeId,
+            agentId: requestedAgentId,
+            runtimeId: requestedRuntimeId,
             model:
               args.raw("model") !== undefined
                 ? (args.nullableString("model") ?? null)
@@ -385,11 +412,23 @@ export class HostSchedules {
 
         const cadenceChanged =
           cron !== current.cron || timezone !== current.timezone;
+        const maxRunsChanged = maxRuns !== current.maxRuns;
+        let status = current.status;
         let nextRunAt = current.nextRunAt;
-        if (
-          current.status === "active" &&
-          (cadenceChanged || nextRunAt === null)
-        ) {
+        if (maxRunsChanged) {
+          const completed = this.store.countCompletedRuns(id);
+          if (status === "active" && maxRuns !== null && completed >= maxRuns) {
+            status = "completed";
+            nextRunAt = null;
+          } else if (
+            status === "completed" &&
+            (maxRuns === null || completed < maxRuns)
+          ) {
+            status = "active";
+            nextRunAt = null;
+          }
+        }
+        if (status === "active" && (cadenceChanged || nextRunAt === null)) {
           nextRunAt = computeNextCronRunAt(cron, timezone, nowMs);
           if (nextRunAt === null) {
             throw new Refusal(
@@ -414,6 +453,7 @@ export class HostSchedules {
           isolation,
           archiveOnFinish,
           maxRuns,
+          status,
           nextRunAt,
           remoteSyncedAt: null,
           updatedAt: nowMs,
@@ -668,6 +708,25 @@ export class HostSchedules {
     }
     for (const off of this.#watchOffs.splice(0)) off();
     this.#watchedMachines.clear();
+    for (const entry of [...this.#activeSessions]) {
+      this.#activeSessions.delete(entry);
+      entry.cancel("Scheduled session aborted on shutdown");
+      void entry.abort().finally(() => {
+        void entry.dispose();
+      });
+    }
+  }
+
+  runningLocal(): { id: string; name: string }[] {
+    const out: { id: string; name: string }[] = [];
+    for (const id of this.#runningLocalIds) {
+      const record = this.store.get(id);
+      out.push({
+        id,
+        name: record ? titleFor(record) : id,
+      });
+    }
+    return out;
   }
 
   async waitForIdle(): Promise<void> {
@@ -726,6 +785,7 @@ export class HostSchedules {
         scheduledFor,
         {
           alreadyReserved: true,
+          nextAfterClaim,
         },
       )
         .then(() => undefined)
@@ -890,7 +950,10 @@ export class HostSchedules {
     schedule: ScheduleRecord,
     trigger: ScheduleRunTrigger,
     scheduledFor: number,
-    options?: { alreadyReserved?: boolean },
+    options?: {
+      alreadyReserved?: boolean;
+      nextAfterClaim?: number | null;
+    },
   ): Promise<ScheduleRunView> {
     if (!options?.alreadyReserved) {
       this.#runningLocalIds.add(schedule.id);
@@ -1039,12 +1102,24 @@ export class HostSchedules {
             nextStatus = "completed";
             nextRunAt = null;
           } else {
-            nextRunAt = computeNextCronRunAt(
+            const computed = computeNextCronRunAt(
               latest.cron,
               latest.timezone,
               finishedAt,
             );
-            if (nextRunAt === null) nextStatus = "completed";
+            if (computed === null) {
+              nextRunAt = null;
+              nextStatus = "completed";
+            } else {
+              const sameCadence =
+                latest.cron === schedule.cron &&
+                latest.timezone === schedule.timezone;
+              const claimFloor = sameCadence
+                ? (options?.nextAfterClaim ?? latest.nextRunAt)
+                : latest.nextRunAt;
+              nextRunAt =
+                claimFloor !== null ? Math.max(claimFloor, computed) : computed;
+            }
           }
         }
         this.store.update(schedule.id, {
@@ -1077,7 +1152,7 @@ export class HostSchedules {
       return updatedRun;
     } finally {
       this.#runningLocalIds.delete(schedule.id);
-      if (cleanupPath !== null && schedule.archiveOnFinish) {
+      if (cleanupPath !== null) {
         await cleanupLocalWorktree(repoHintCwd, cleanupPath);
       }
     }
@@ -1086,6 +1161,13 @@ export class HostSchedules {
   async #runLocalOarPrompt(
     request: LocalScheduleRunRequest,
   ): Promise<LocalScheduleRunOutcome> {
+    if (this.#stopped) {
+      return {
+        output: null,
+        error: "Scheduled session aborted on shutdown",
+        nativeSessionId: null,
+      };
+    }
     const runtime = this.#deps.runtimeOf(request.runtimeId);
     if (!runtime) {
       return {
@@ -1097,6 +1179,35 @@ export class HostSchedules {
 
     let session: Session | null = null;
     let off: (() => void) | null = null;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let activeEntry: ActiveScheduleSession | null = null;
+    let abortPromise: Promise<void> | null = null;
+    const abortSession = (): Promise<void> => {
+      if (abortPromise !== null) return abortPromise;
+      const pending =
+        session === null
+          ? Promise.resolve()
+          : session.abort().then(
+              () => undefined,
+              () => undefined,
+            );
+      abortPromise = pending;
+      return pending;
+    };
+    let disposePromise: Promise<void> | null = null;
+    const disposeSession = (): Promise<void> => {
+      if (disposePromise !== null) return disposePromise;
+      const pending =
+        session === null
+          ? Promise.resolve()
+          : session.dispose().then(
+              () => undefined,
+              () => undefined,
+            );
+      disposePromise = pending;
+      return pending;
+    };
+
     try {
       const installation = await runtime.installation?.();
       if (!installation || installation.kind !== "available") {
@@ -1106,9 +1217,17 @@ export class HostSchedules {
           nativeSessionId: null,
         };
       }
+      if (this.#stopped) {
+        return {
+          output: null,
+          error: "Scheduled session aborted on shutdown",
+          nativeSessionId: null,
+        };
+      }
+      const model = modelIdOf(request.model);
       const sessionOptions: SessionOptions = {
         cwd: request.cwd,
-        ...(request.model !== null ? { model: request.model } : {}),
+        ...(model !== null ? { model } : {}),
         ...(request.thinkingLevel !== null
           ? { effort: request.thinkingLevel }
           : {}),
@@ -1118,8 +1237,16 @@ export class HostSchedules {
       };
       session = await runtime.session(installation, sessionOptions);
       const rootId = session.id;
+      if (this.#stopped) {
+        await abortSession();
+        return {
+          output: null,
+          error: "Scheduled session aborted on shutdown",
+          nativeSessionId: rootId,
+        };
+      }
       let textBuffer = "";
-      let settle!: (error: string | null) => void;
+      let settle: ((error: string | null) => void) | undefined;
       const done = new Promise<string | null>((resolve) => {
         settle = resolve;
       });
@@ -1127,8 +1254,30 @@ export class HostSchedules {
       const finish = (error: string | null): void => {
         if (settled) return;
         settled = true;
-        settle(error);
+        if (timeoutTimer !== undefined) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = undefined;
+        }
+        settle?.(error);
       };
+
+      activeEntry = {
+        cancel: (reason) => finish(reason),
+        abort: abortSession,
+        dispose: disposeSession,
+      };
+      this.#activeSessions.add(activeEntry);
+
+      const timeoutMs = this.#deps.runTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
+      if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+        timeoutTimer = setTimeout(() => {
+          void abortSession();
+          finish(
+            `Scheduled session timed out after ${formatTimeout(timeoutMs)}`,
+          );
+        }, timeoutMs);
+        timeoutTimer.unref?.();
+      }
 
       off = session.events((event: Event) => {
         if (event.sessionId !== rootId || event.agentPath.length > 0) return;
@@ -1137,7 +1286,7 @@ export class HostSchedules {
           return;
         }
         if (event.kind === "app_request") {
-          void session?.abort().catch(() => undefined);
+          void abortSession();
           finish("Scheduled session requested interactive input");
           return;
         }
@@ -1161,11 +1310,20 @@ export class HostSchedules {
         }
       });
 
-      const outcome = await session.prompt(request.schedule.prompt);
-      if (outcome.kind === "rejected") {
-        finish(`Runtime rejected prompt (${outcome.code}): ${outcome.reason}`);
-      }
+      const promptPromise = session
+        .prompt(request.schedule.prompt)
+        .then((outcome) => {
+          if (outcome.kind === "rejected") {
+            finish(
+              `Runtime rejected prompt (${outcome.code}): ${outcome.reason}`,
+            );
+          }
+        })
+        .catch((error: unknown) => {
+          finish(error instanceof Error ? error.message : String(error));
+        });
       const error = await done;
+      void promptPromise;
       const trimmed = textBuffer.trim();
       return {
         output: trimmed === "" ? null : trimmed.slice(0, MAX_OUTPUT_CHARS),
@@ -1179,10 +1337,17 @@ export class HostSchedules {
         nativeSessionId: session?.id ?? null,
       };
     } finally {
-      off?.();
-      if (session !== null) {
-        await session.dispose().catch(() => undefined);
+      if (timeoutTimer !== undefined) {
+        clearTimeout(timeoutTimer);
       }
+      off?.();
+      if (activeEntry !== null) {
+        this.#activeSessions.delete(activeEntry);
+      }
+      if (abortPromise !== null) {
+        await abortPromise;
+      }
+      await disposeSession();
     }
   }
 
@@ -1264,6 +1429,9 @@ export class HostSchedules {
     this.#deps.engine.publishConversation(conversation.id);
     this.#deps.wire.pushNow("conversations");
     this.#deps.wire.pushNow(`conversations.${conversation.id}`);
+    if (schedule.archiveOnFinish) {
+      this.#deps.wire.pushNow("archivedConversations");
+    }
     return {
       conversationId: conversation.id,
       replyMessageId: replyRow.id,
@@ -1287,7 +1455,13 @@ export class HostSchedules {
   }> {
     if (input.agentId !== null && input.agentId.trim() !== "") {
       const agent = this.#deps.agents.require(input.agentId.trim());
-      if (agent.machineId && agent.machineId !== machineId) {
+      if (agent.systemRole !== null) {
+        throw new Refusal(
+          "bad_args",
+          "Choose a regular agent for this schedule",
+        );
+      }
+      if ((agent.machineId ?? this.#deps.primaryMachineId) !== machineId) {
         throw new Refusal(
           "agent_other_machine",
           "Choose an agent on the project's machine",
@@ -1340,7 +1514,11 @@ export class HostSchedules {
 
     if (input.defaultAgentId !== null) {
       const agent = this.#deps.agents.get(input.defaultAgentId);
-      if (agent && (!agent.machineId || agent.machineId === machineId)) {
+      if (
+        agent &&
+        agent.systemRole === null &&
+        (agent.machineId ?? this.#deps.primaryMachineId) === machineId
+      ) {
         return {
           agentId: agent.id,
           runtimeId: agent.runtime,
@@ -1354,7 +1532,11 @@ export class HostSchedules {
     // Fallback to the first available agent on the same machine.
     const fallback = this.#deps.agents
       .list()
-      .find((entry) => !entry.machineId || entry.machineId === machineId);
+      .find(
+        (entry) =>
+          entry.systemRole === null &&
+          (entry.machineId ?? this.#deps.primaryMachineId) === machineId,
+      );
     if (!fallback) {
       throw new Refusal(
         "bad_args",
@@ -1448,14 +1630,12 @@ export class HostSchedules {
         const run = params.run as RemoteScheduleRun | undefined;
         if (!run || typeof run.id !== "string") return;
         if (run.status === "running") return;
-        const ingested = this.ingestRemoteRun(machineId, run);
-        if (ingested) {
-          const program = this.#deps.ssh.program(machineId);
-          if (program?.hello.capabilities.includes("schedules.pullRuns")) {
-            void program
-              .request("schedules.pullRuns", { ackRunIds: [run.id] })
-              .catch(() => undefined);
-          }
+        this.ingestRemoteRun(machineId, run);
+        const program = this.#deps.ssh.program(machineId);
+        if (program?.hello.capabilities.includes("schedules.pullRuns")) {
+          void program
+            .request("schedules.pullRuns", { ackRunIds: [run.id] })
+            .catch(() => undefined);
         }
       });
       this.#watchedMachines.add(machineId);

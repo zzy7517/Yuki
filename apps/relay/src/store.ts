@@ -184,6 +184,7 @@ export class RelayStore {
   /**
    * Idempotent credential install with current + grace overlap.
    * Re-sending the same `reqId` returns the committed expiry without rotating twice.
+   * Refuses to re-activate or overwrite a revoked device.
    */
   installCredential(input: {
     relayHostId: string;
@@ -192,7 +193,9 @@ export class RelayStore {
     resumeTokenHash: string;
     expiresAt: number;
     graceMs?: number;
-  }): { committed: true; expiresAt: number } {
+  }):
+    | { committed: true; expiresAt: number }
+    | { committed: false; expiresAt: number; error: string } {
     const now = this.#now();
     const existing = this.#db
       .prepare(
@@ -202,11 +205,15 @@ export class RelayStore {
       | Record<string, unknown>
       | undefined;
 
-    if (
-      existing !== undefined &&
-      existing.last_req_id === input.reqId &&
-      existing.revoked_at === null
-    ) {
+    if (existing !== undefined && existing.revoked_at !== null) {
+      return {
+        committed: false,
+        expiresAt: 0,
+        error: "device_revoked",
+      };
+    }
+
+    if (existing !== undefined && existing.last_req_id === input.reqId) {
       return {
         committed: true,
         expiresAt: Number(existing.current_expires_at),
@@ -214,19 +221,27 @@ export class RelayStore {
     }
 
     const graceTtl = input.graceMs ?? RELAY_LIMITS.graceTtlMs;
-    const graceHash =
+    const sameHash =
       existing !== undefined &&
-      existing.revoked_at === null &&
-      String(existing.current_hash) !== input.resumeTokenHash &&
-      Number(existing.current_expires_at) > now
+      String(existing.current_hash) === input.resumeTokenHash;
+    const graceHash = sameHash
+      ? existing.grace_hash !== null &&
+        existing.grace_expires_at !== null &&
+        Number(existing.grace_expires_at) > now
+        ? String(existing.grace_hash)
+        : null
+      : existing !== undefined && Number(existing.current_expires_at) > now
         ? String(existing.current_hash)
         : null;
-    const graceExpiresAt =
-      graceHash !== null
-        ? Math.min(Number(existing!.current_expires_at), now + graceTtl)
+    const graceExpiresAt = sameHash
+      ? graceHash !== null && existing?.grace_expires_at !== null
+        ? Number(existing.grace_expires_at)
+        : null
+      : existing !== undefined && graceHash !== null
+        ? Math.min(Number(existing.current_expires_at), now + graceTtl)
         : null;
 
-    this.#db
+    const res = this.#db
       .prepare(
         `INSERT INTO device_credentials
           (relay_host_id, device_id, current_hash, current_expires_at, grace_hash, grace_expires_at, last_req_id, revoked_at, updated_at)
@@ -237,8 +252,8 @@ export class RelayStore {
           grace_hash = excluded.grace_hash,
           grace_expires_at = excluded.grace_expires_at,
           last_req_id = excluded.last_req_id,
-          revoked_at = NULL,
-          updated_at = excluded.updated_at`,
+          updated_at = excluded.updated_at
+         WHERE device_credentials.revoked_at IS NULL`,
       )
       .run(
         input.relayHostId,
@@ -250,6 +265,13 @@ export class RelayStore {
         input.reqId,
         now,
       );
+    if (Number(res.changes) === 0) {
+      return {
+        committed: false,
+        expiresAt: 0,
+        error: "device_revoked",
+      };
+    }
     return { committed: true, expiresAt: input.expiresAt };
   }
 
@@ -305,7 +327,7 @@ export class RelayStore {
           kind: "resume",
           deviceId: String(resume.device_id),
           acceptedAs: "grace",
-          expiresAt: Number(resume.current_expires_at),
+          expiresAt: Number(resume.grace_expires_at),
         };
       }
       return { ok: false, reason: "credential_expired" };
@@ -321,8 +343,10 @@ export class RelayStore {
     }
     if (Number(invite.expires_at) <= now) {
       this.#db
-        .prepare("DELETE FROM invites WHERE invite_hash = ?")
-        .run(credentialHash);
+        .prepare(
+          "DELETE FROM invites WHERE relay_host_id = ? AND invite_hash = ?",
+        )
+        .run(relayHostId, credentialHash);
       return { ok: false, reason: "invite_expired" };
     }
     const usesLeft = Number(invite.uses_left);
@@ -334,9 +358,9 @@ export class RelayStore {
     }
     this.#db
       .prepare(
-        "UPDATE invites SET uses_left = ?, cooldown_until = ? WHERE invite_hash = ?",
+        "UPDATE invites SET uses_left = ?, cooldown_until = ? WHERE relay_host_id = ? AND invite_hash = ?",
       )
-      .run(usesLeft - 1, now + cooldownMs, credentialHash);
+      .run(usesLeft - 1, now + cooldownMs, relayHostId, credentialHash);
     return { ok: true, kind: "invite" };
   }
 }

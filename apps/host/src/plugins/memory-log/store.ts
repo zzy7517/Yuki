@@ -49,7 +49,6 @@ const ALLOWED_SQL_FUNCTIONS = new Set([
   "max",
   "min",
   "nullif",
-  "printf",
   "replace",
   "round",
   "rtrim",
@@ -63,6 +62,18 @@ const ALLOWED_SQL_FUNCTIONS = new Set([
   "typeof",
   "unicode",
   "upper",
+]);
+
+const META_MSG_ROWID = "sync_cursor:message_rowid";
+const META_MSG_PENDING_ROWIDS = "sync_cursor:message_pending_rowids";
+const META_ENTRY_ROWID = "sync_cursor:session_entry_rowid";
+const META_ACTIVITY_ROWID = "sync_cursor:task_activity_rowid";
+const MAX_PENDING_MSG_ROWIDS = 500;
+const INFLIGHT_MESSAGE_STATUSES = new Set([
+  "queued",
+  "working",
+  "waiting_for_input",
+  "stopping",
 ]);
 
 export interface SessionMetaInput {
@@ -497,6 +508,7 @@ export class MemoryLogStore {
   readonly #path: string;
   readonly #db: DatabaseSync;
   #closed = false;
+  #savepointSeq = 0;
 
   constructor(path: string) {
     this.#path = path;
@@ -587,6 +599,14 @@ export class MemoryLogStore {
       );
       CREATE INDEX IF NOT EXISTS topic_pointers_scope_updated
         ON topic_pointers (scope, updated_at DESC);
+      DELETE FROM topic_pointers
+      WHERE rowid NOT IN (
+        SELECT MAX(rowid)
+        FROM topic_pointers
+        GROUP BY scope, topic, session_id
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS topic_pointers_scope_topic_session
+        ON topic_pointers (scope, topic, session_id);
 
       CREATE TABLE IF NOT EXISTS hot_cache (
         id TEXT PRIMARY KEY,
@@ -661,55 +681,64 @@ export class MemoryLogStore {
       if (existing) return existing.id;
     }
 
-    const seq =
-      input.seq ??
-      (
-        this.#db
-          .prepare(
-            "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events WHERE session_id = ?",
-          )
-          .get(input.sessionId) as { max_seq: number }
-      ).max_seq + 1;
+    const savepoint = `sp_append_${(this.#savepointSeq += 1)}`;
+    this.#db.exec(`SAVEPOINT ${savepoint}`);
+    try {
+      const seq =
+        input.seq ??
+        (
+          this.#db
+            .prepare(
+              "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events WHERE session_id = ?",
+            )
+            .get(input.sessionId) as { max_seq: number }
+        ).max_seq + 1;
 
-    const inserted = this.#db
-      .prepare(
-        `INSERT INTO events (
-          session_id, seq, ts, role, kind, tool_name, content,
-          source_table, source_id, redacted
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        input.sessionId,
-        seq,
-        input.ts,
-        input.role,
-        input.kind,
-        input.toolName ?? null,
-        text,
-        input.sourceTable ?? null,
-        input.sourceId ?? null,
-        redacted ? 1 : 0,
-      );
-    const eventId = Number(inserted.lastInsertRowid);
-    this.#db
-      .prepare(
-        "INSERT INTO events_fts_u61 (rowid, content, tool_name) VALUES (?, ?, ?)",
-      )
-      .run(eventId, text, input.toolName ?? "");
-    this.#db
-      .prepare(
-        "INSERT INTO events_fts_tri (rowid, content, tool_name) VALUES (?, ?, ?)",
-      )
-      .run(eventId, text, input.toolName ?? "");
-    this.#db
-      .prepare(
-        `UPDATE sessions
-         SET event_count = event_count + 1,
-             updated_at = MAX(updated_at, ?)
-         WHERE id = ?`,
-      )
-      .run(input.ts, input.sessionId);
-    return eventId;
+      const inserted = this.#db
+        .prepare(
+          `INSERT INTO events (
+            session_id, seq, ts, role, kind, tool_name, content,
+            source_table, source_id, redacted
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.sessionId,
+          seq,
+          input.ts,
+          input.role,
+          input.kind,
+          input.toolName ?? null,
+          text,
+          input.sourceTable ?? null,
+          input.sourceId ?? null,
+          redacted ? 1 : 0,
+        );
+      const eventId = Number(inserted.lastInsertRowid);
+      this.#db
+        .prepare(
+          "INSERT INTO events_fts_u61 (rowid, content, tool_name) VALUES (?, ?, ?)",
+        )
+        .run(eventId, text, input.toolName ?? "");
+      this.#db
+        .prepare(
+          "INSERT INTO events_fts_tri (rowid, content, tool_name) VALUES (?, ?, ?)",
+        )
+        .run(eventId, text, input.toolName ?? "");
+      this.#db
+        .prepare(
+          `UPDATE sessions
+           SET event_count = event_count + 1,
+               updated_at = MAX(updated_at, ?)
+           WHERE id = ?`,
+        )
+        .run(input.ts, input.sessionId);
+      this.#db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+      return eventId;
+    } catch (error) {
+      this.#db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+      this.#db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+      throw error;
+    }
   }
 
   /**
@@ -882,9 +911,35 @@ export class MemoryLogStore {
     return true;
   }
 
+  #getMetaNumber(key: string): number {
+    const row = this.#db
+      .prepare("SELECT value FROM meta WHERE key = ?")
+      .get(key) as { value: string } | undefined;
+    if (!row) return 0;
+    const parsed = Number(row.value);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+  }
+
+  #getMetaNumberArray(key: string): number[] {
+    const row = this.#db
+      .prepare("SELECT value FROM meta WHERE key = ?")
+      .get(key) as { value: string } | undefined;
+    if (!row) return [];
+    return parseJsonNumberArray(row.value).filter((n) => n > 0);
+  }
+
+  #setMeta(key: string, value: string): void {
+    this.#db
+      .prepare(
+        `INSERT INTO meta (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      )
+      .run(key, value);
+  }
+
   /**
    * Incrementally sync Yuki's host database (`message`, `session_entry`, `task_activity`) into L2
-   * and refresh L1 indexes for touched sessions.
+   * using rowid cursors persisted in `meta`, and refresh L1 indexes for touched sessions.
    */
   syncFromHost(
     hostDb: DB,
@@ -896,7 +951,7 @@ export class MemoryLogStore {
     const touched = new Set<string>();
     let syncedEvents = 0;
 
-    // 1. Reconcile conversation metadata (including archive/delete visibility).
+    // 1. Reconcile conversation metadata (including archive/delete/revoked visibility).
     const convRows = hostDb
       .prepare(
         `SELECT
@@ -931,9 +986,36 @@ export class MemoryLogStore {
     }[];
 
     const convScopes = new Map<string, string>();
+    const backfillConvIds = new Set<string>();
+    const hostConvSessionIds = new Set<string>();
+
     this.#db.exec("BEGIN");
     try {
+      const localConvs = new Map<
+        string,
+        { scope: string; archived: number; deleted: number }
+      >();
+      const localConvRows = this.#db
+        .prepare(
+          "SELECT id, scope, archived, deleted FROM sessions WHERE id LIKE 'conv:%'",
+        )
+        .all() as {
+        id: string;
+        scope: string;
+        archived: number;
+        deleted: number;
+      }[];
+      for (const row of localConvRows) {
+        localConvs.set(row.id, {
+          scope: row.scope,
+          archived: row.archived,
+          deleted: row.deleted,
+        });
+      }
+
       for (const c of convRows) {
+        const sessionId = `conv:${c.id}`;
+        hostConvSessionIds.add(sessionId);
         const scope = resolvers.conversationScope({
           id: c.id,
           projectId: c.project_id,
@@ -949,8 +1031,17 @@ export class MemoryLogStore {
           c.archived === 1 || c.deleted_at !== null || c.project_archived === 1;
         if (scope && !hidden) {
           convScopes.set(c.id, scope);
+          const prev = localConvs.get(sessionId);
+          if (
+            !prev ||
+            prev.archived === 1 ||
+            prev.deleted === 1 ||
+            prev.scope !== scope
+          ) {
+            backfillConvIds.add(c.id);
+          }
           this.upsertSession({
-            id: `conv:${c.id}`,
+            id: sessionId,
             scope,
             projectId: c.project_id,
             conversationId: c.id,
@@ -969,24 +1060,44 @@ export class MemoryLogStore {
             )
             .run(
               c.archived === 1 || c.project_archived === 1 ? 1 : 0,
-              c.deleted_at !== null ? 1 : 0,
-              `conv:${c.id}`,
+              c.deleted_at !== null || !scope ? 1 : 0,
+              sessionId,
             );
         }
       }
 
-      // 2. Sync finalized user & agent timeline messages.
-      const msgRows = hostDb
-        .prepare(
-          `SELECT id, conversation_id, seq, kind, author, text, data, created_at
-           FROM message
-           WHERE status = 'done'
-             AND kind IN ('message', 'mention')
-             AND author IN ('user', 'agent')
-             AND TRIM(text) <> ''
-           ORDER BY created_at ASC, seq ASC`,
-        )
-        .all() as {
+      // Mark conversations hard-deleted from the host DB as deleted = 1.
+      for (const [id, row] of localConvs) {
+        if (!hostConvSessionIds.has(id) && row.deleted === 0) {
+          this.#db
+            .prepare("UPDATE sessions SET deleted = 1 WHERE id = ?")
+            .run(id);
+        }
+      }
+
+      // 2. Incrementally fetch messages & session_entry rows, then merge-sort per session by timestamp.
+      interface PendingSessionEvent {
+        ts: number;
+        orderGroup: number;
+        subOrder: number;
+        subIndex: number;
+        input: AppendEventInput;
+      }
+      const pendingBySession = new Map<string, PendingSessionEvent[]>();
+      const pushPending = (
+        sessionId: string,
+        event: PendingSessionEvent,
+      ): void => {
+        const list = pendingBySession.get(sessionId);
+        if (list) {
+          list.push(event);
+        } else {
+          pendingBySession.set(sessionId, [event]);
+        }
+      };
+
+      type HostMessageRow = {
+        row_id: number;
         id: string;
         conversation_id: string;
         seq: number;
@@ -994,71 +1105,246 @@ export class MemoryLogStore {
         author: string;
         text: string;
         data: string;
+        status: string;
         created_at: number;
-      }[];
+      };
 
-      for (const m of msgRows) {
-        const scope = convScopes.get(m.conversation_id);
-        if (!scope) continue;
-        // Skip external channel messages per memory.md boundary.
-        if (m.data && m.data.includes('"channel"')) {
-          try {
-            const parsed = JSON.parse(m.data) as Record<string, unknown>;
-            if (parsed.channel) continue;
-          } catch {
-            // ignore malformed data
-          }
-        }
-        const sessionId = `conv:${m.conversation_id}`;
-        const existing = this.#db
+      const maxHostMsgRowid = (
+        hostDb
+          .prepare("SELECT COALESCE(MAX(rowid), 0) AS max_id FROM message")
+          .get() as { max_id: number }
+      ).max_id;
+      let msgCursor = this.#getMetaNumber(META_MSG_ROWID);
+      let prevPendingRowids = this.#getMetaNumberArray(META_MSG_PENDING_ROWIDS);
+      if (maxHostMsgRowid < msgCursor) {
+        msgCursor = 0;
+        prevPendingRowids = [];
+      }
+
+      const msgRows: HostMessageRow[] = [];
+      const seenMsgRowids = new Set<number>();
+      if (prevPendingRowids.length > 0) {
+        const pendingPlaceholders = prevPendingRowids.map(() => "?").join(", ");
+        const incRows = hostDb
           .prepare(
-            "SELECT id FROM events WHERE source_table = 'message' AND source_id = ?",
+            `SELECT rowid AS row_id, id, conversation_id, seq, kind, author, text, data, status, created_at
+             FROM message
+             WHERE rowid > ? OR rowid IN (${pendingPlaceholders})
+             ORDER BY rowid ASC`,
           )
-          .get(m.id);
-        if (existing) continue;
-        const id = this.appendEvent({
-          sessionId,
-          ts: m.created_at,
-          role: m.author === "user" ? "user" : "assistant",
-          kind: m.author === "user" ? "user_msg" : "assistant_msg",
-          content: m.text,
-          sourceTable: "message",
-          sourceId: m.id,
-        });
-        if (id !== null) {
-          syncedEvents += 1;
-          touched.add(sessionId);
+          .all(msgCursor, ...prevPendingRowids) as HostMessageRow[];
+        for (const r of incRows) {
+          seenMsgRowids.add(r.row_id);
+          msgRows.push(r);
+        }
+      } else {
+        const incRows = hostDb
+          .prepare(
+            `SELECT rowid AS row_id, id, conversation_id, seq, kind, author, text, data, status, created_at
+             FROM message
+             WHERE rowid > ?
+             ORDER BY rowid ASC`,
+          )
+          .all(msgCursor) as HostMessageRow[];
+        for (const r of incRows) {
+          seenMsgRowids.add(r.row_id);
+          msgRows.push(r);
         }
       }
 
-      // 3. Sync tool calls and tool outputs from `session_entry`.
-      const entryRows = hostDb
+      if (backfillConvIds.size > 0 && msgCursor > 0) {
+        const convList = [...backfillConvIds];
+        const convPlaceholders = convList.map(() => "?").join(", ");
+        const backRows = hostDb
+          .prepare(
+            `SELECT rowid AS row_id, id, conversation_id, seq, kind, author, text, data, status, created_at
+             FROM message
+             WHERE conversation_id IN (${convPlaceholders})
+               AND rowid <= ?
+               AND status = 'done'
+               AND kind IN ('message', 'mention')
+               AND author IN ('user', 'agent')
+               AND TRIM(text) <> ''
+             ORDER BY rowid ASC`,
+          )
+          .all(...convList, msgCursor) as HostMessageRow[];
+        for (const r of backRows) {
+          if (seenMsgRowids.has(r.row_id)) continue;
+          seenMsgRowids.add(r.row_id);
+          msgRows.push(r);
+        }
+      }
+
+      let nextMsgCursor = msgCursor;
+      const nextPendingRowids: number[] = [];
+      const msgExistsStmt = this.#db.prepare(
+        "SELECT id FROM events WHERE source_table = 'message' AND source_id = ?",
+      );
+
+      for (const m of msgRows) {
+        if (m.row_id > nextMsgCursor) {
+          nextMsgCursor = m.row_id;
+        }
+        if (INFLIGHT_MESSAGE_STATUSES.has(m.status)) {
+          nextPendingRowids.push(m.row_id);
+          continue;
+        }
+        if (
+          m.status !== "done" ||
+          (m.kind !== "message" && m.kind !== "mention") ||
+          (m.author !== "user" && m.author !== "agent") ||
+          !m.text.trim()
+        ) {
+          continue;
+        }
+        const scope = convScopes.get(m.conversation_id);
+        if (!scope) continue;
+        // Skip external channel messages per memory.md boundary (fail-closed on malformed metadata).
+        if (m.data && m.data !== "{}") {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(m.data);
+          } catch {
+            continue;
+          }
+          if (
+            typeof parsed !== "object" ||
+            parsed === null ||
+            Array.isArray(parsed)
+          ) {
+            continue;
+          }
+          if ("channel" in parsed && Boolean(parsed.channel)) {
+            continue;
+          }
+        }
+        if (msgExistsStmt.get(m.id)) continue;
+        const sessionId = `conv:${m.conversation_id}`;
+        pushPending(sessionId, {
+          ts: m.created_at,
+          orderGroup: m.author === "user" ? 0 : 3,
+          subOrder: m.seq,
+          subIndex: 0,
+          input: {
+            sessionId,
+            ts: m.created_at,
+            role: m.author === "user" ? "user" : "assistant",
+            kind: m.author === "user" ? "user_msg" : "assistant_msg",
+            content: m.text,
+            sourceTable: "message",
+            sourceId: m.id,
+          },
+        });
+      }
+
+      if (nextPendingRowids.length > MAX_PENDING_MSG_ROWIDS) {
+        const minPending = Math.min(...nextPendingRowids);
+        nextMsgCursor = Math.min(nextMsgCursor, Math.max(0, minPending - 1));
+        this.#setMeta(META_MSG_ROWID, String(nextMsgCursor));
+        this.#setMeta(META_MSG_PENDING_ROWIDS, "[]");
+      } else {
+        this.#setMeta(META_MSG_ROWID, String(nextMsgCursor));
+        this.#setMeta(
+          META_MSG_PENDING_ROWIDS,
+          JSON.stringify(nextPendingRowids),
+        );
+      }
+
+      // 3. Incrementally fetch tool calls and tool outputs from `session_entry`.
+      type HostEntryRow = {
+        row_id: number;
+        rt_session_id: string;
+        seq: number;
+        entry_id: string;
+        message: string;
+        created_at: number;
+        conversation_id: string | null;
+        task_id: string | null;
+        purpose: string | null;
+      };
+
+      const maxHostEntryRowid = (
+        hostDb
+          .prepare(
+            "SELECT COALESCE(MAX(rowid), 0) AS max_id FROM session_entry",
+          )
+          .get() as { max_id: number }
+      ).max_id;
+      let entryCursor = this.#getMetaNumber(META_ENTRY_ROWID);
+      if (maxHostEntryRowid < entryCursor) {
+        entryCursor = 0;
+      }
+
+      const entryRows: HostEntryRow[] = [];
+      const seenEntryRowids = new Set<number>();
+      const incEntries = hostDb
         .prepare(
           `SELECT
+            e.rowid AS row_id,
             e.session_id AS rt_session_id,
             e.seq,
             e.entry_id,
             e.message,
             e.created_at,
             s.conversation_id,
-            s.task_id
+            s.task_id,
+            s.purpose
           FROM session_entry e
-          JOIN session s ON s.id = e.session_id
-          WHERE s.purpose IN ('chat', 'task')
-            AND s.conversation_id IS NOT NULL
-          ORDER BY e.created_at ASC, e.seq ASC`,
+          LEFT JOIN session s ON s.id = e.session_id
+          WHERE e.rowid > ?
+          ORDER BY e.rowid ASC`,
         )
-        .all() as {
-        rt_session_id: string;
-        seq: number;
-        entry_id: string;
-        message: string;
-        created_at: number;
-        conversation_id: string;
-        task_id: string | null;
-      }[];
+        .all(entryCursor) as HostEntryRow[];
+      for (const r of incEntries) {
+        seenEntryRowids.add(r.row_id);
+        entryRows.push(r);
+      }
+
+      if (backfillConvIds.size > 0 && entryCursor > 0) {
+        const convList = [...backfillConvIds];
+        const convPlaceholders = convList.map(() => "?").join(", ");
+        const backEntries = hostDb
+          .prepare(
+            `SELECT
+              e.rowid AS row_id,
+              e.session_id AS rt_session_id,
+              e.seq,
+              e.entry_id,
+              e.message,
+              e.created_at,
+              s.conversation_id,
+              s.task_id,
+              s.purpose
+            FROM session_entry e
+            JOIN session s ON s.id = e.session_id
+            WHERE s.conversation_id IN (${convPlaceholders})
+              AND s.purpose IN ('chat', 'task')
+              AND e.rowid <= ?
+            ORDER BY e.rowid ASC`,
+          )
+          .all(...convList, entryCursor) as HostEntryRow[];
+        for (const r of backEntries) {
+          if (seenEntryRowids.has(r.row_id)) continue;
+          seenEntryRowids.add(r.row_id);
+          entryRows.push(r);
+        }
+      }
+
+      let nextEntryCursor = entryCursor;
+      const entryExistsStmt = this.#db.prepare(
+        "SELECT id FROM events WHERE source_table = 'session_entry' AND source_id = ?",
+      );
 
       for (const row of entryRows) {
+        if (row.row_id > nextEntryCursor) {
+          nextEntryCursor = row.row_id;
+        }
+        if (
+          (row.purpose !== "chat" && row.purpose !== "task") ||
+          !row.conversation_id
+        ) {
+          continue;
+        }
         const scope = convScopes.get(row.conversation_id);
         if (!scope) continue;
         const extracted = extractSessionEntryEvents(row.message);
@@ -1070,22 +1356,38 @@ export class MemoryLogStore {
           // assistant text is already stored cleanly in `message`.
           if (item.kind === "assistant_msg") continue;
           const sourceId = `${row.rt_session_id}:${row.seq}:${idx}`;
-          const existing = this.#db
-            .prepare(
-              "SELECT id FROM events WHERE source_table = 'session_entry' AND source_id = ?",
-            )
-            .get(sourceId);
-          if (existing) continue;
-          const id = this.appendEvent({
-            sessionId,
+          if (entryExistsStmt.get(sourceId)) continue;
+          pushPending(sessionId, {
             ts: row.created_at,
-            role: item.role,
-            kind: item.kind,
-            toolName: item.toolName,
-            content: item.content,
-            sourceTable: "session_entry",
-            sourceId,
+            orderGroup: item.kind === "tool_call" ? 1 : 2,
+            subOrder: row.seq,
+            subIndex: idx,
+            input: {
+              sessionId,
+              ts: row.created_at,
+              role: item.role,
+              kind: item.kind,
+              toolName: item.toolName,
+              content: item.content,
+              sourceTable: "session_entry",
+              sourceId,
+            },
           });
+        }
+      }
+      this.#setMeta(META_ENTRY_ROWID, String(nextEntryCursor));
+
+      // Merge-sort per-session messages and tool entries by timestamp before assigning seq.
+      for (const [sessionId, events] of pendingBySession) {
+        events.sort(
+          (a, b) =>
+            a.ts - b.ts ||
+            a.orderGroup - b.orderGroup ||
+            a.subOrder - b.subOrder ||
+            a.subIndex - b.subIndex,
+        );
+        for (const ev of events) {
+          const id = this.appendEvent(ev.input);
           if (id !== null) {
             syncedEvents += 1;
             touched.add(sessionId);
@@ -1093,7 +1395,7 @@ export class MemoryLogStore {
         }
       }
 
-      // 4. Sync task activity (descriptions, comments, run summaries) for project tasks.
+      // 4. Sync task metadata & incremental task_activity for project tasks.
       const taskRows = hostDb
         .prepare(
           `SELECT
@@ -1121,7 +1423,35 @@ export class MemoryLogStore {
         project_archived: number;
       }[];
 
+      const localTasks = new Map<
+        string,
+        { scope: string; archived: number; deleted: number }
+      >();
+      const localTaskRows = this.#db
+        .prepare(
+          "SELECT id, scope, archived, deleted FROM sessions WHERE id LIKE 'task:%'",
+        )
+        .all() as {
+        id: string;
+        scope: string;
+        archived: number;
+        deleted: number;
+      }[];
+      for (const row of localTaskRows) {
+        localTasks.set(row.id, {
+          scope: row.scope,
+          archived: row.archived,
+          deleted: row.deleted,
+        });
+      }
+
       const taskScopes = new Map<string, string>();
+      const backfillTaskIds = new Set<string>();
+      const hostTaskSessionIds = new Set<string>();
+      const descExistsStmt = this.#db.prepare(
+        "SELECT id FROM events WHERE source_table = 'task' AND source_id = ?",
+      );
+
       for (const t of taskRows) {
         const archived = t.archived_at !== null || t.project_archived === 1;
         const scope = resolvers.taskScope({
@@ -1132,8 +1462,18 @@ export class MemoryLogStore {
           projectArchived: t.project_archived,
         });
         const sessionId = `task:${t.id}`;
+        hostTaskSessionIds.add(sessionId);
         if (scope && !archived) {
           taskScopes.set(t.id, scope);
+          const prev = localTasks.get(sessionId);
+          if (
+            !prev ||
+            prev.archived === 1 ||
+            prev.deleted === 1 ||
+            prev.scope !== scope
+          ) {
+            backfillTaskIds.add(t.id);
+          }
           this.upsertSession({
             id: sessionId,
             scope,
@@ -1148,12 +1488,7 @@ export class MemoryLogStore {
           });
           if (t.description.trim()) {
             const descSourceId = `desc:${t.id}`;
-            const existing = this.#db
-              .prepare(
-                "SELECT id FROM events WHERE source_table = 'task' AND source_id = ?",
-              )
-              .get(descSourceId);
-            if (!existing) {
+            if (!descExistsStmt.get(descSourceId)) {
               const id = this.appendEvent({
                 sessionId,
                 ts: t.created_at,
@@ -1171,38 +1506,102 @@ export class MemoryLogStore {
           }
         } else {
           this.#db
-            .prepare("UPDATE sessions SET archived = 1 WHERE id = ?")
-            .run(sessionId);
+            .prepare(
+              "UPDATE sessions SET archived = ?, deleted = ? WHERE id = ?",
+            )
+            .run(archived ? 1 : 0, !scope ? 1 : 0, sessionId);
         }
       }
 
-      const activityRows = hostDb
-        .prepare(
-          `SELECT id, task_id, kind, actor, body, created_at
-           FROM task_activity
-           WHERE kind IN ('comment', 'run_completed', 'run_failed')
-             AND body IS NOT NULL
-             AND TRIM(body) <> ''
-           ORDER BY created_at ASC`,
-        )
-        .all() as {
+      // Mark tasks hard-deleted from the host DB as deleted = 1.
+      for (const [id, row] of localTasks) {
+        if (!hostTaskSessionIds.has(id) && row.deleted === 0) {
+          this.#db
+            .prepare("UPDATE sessions SET deleted = 1 WHERE id = ?")
+            .run(id);
+        }
+      }
+
+      type HostActivityRow = {
+        row_id: number;
         id: string;
         task_id: string;
         kind: string;
         actor: string;
-        body: string;
+        body: string | null;
         created_at: number;
-      }[];
+      };
+
+      const maxHostActRowid = (
+        hostDb
+          .prepare(
+            "SELECT COALESCE(MAX(rowid), 0) AS max_id FROM task_activity",
+          )
+          .get() as { max_id: number }
+      ).max_id;
+      let actCursor = this.#getMetaNumber(META_ACTIVITY_ROWID);
+      if (maxHostActRowid < actCursor) {
+        actCursor = 0;
+      }
+
+      const activityRows: HostActivityRow[] = [];
+      const seenActRowids = new Set<number>();
+      const incActivities = hostDb
+        .prepare(
+          `SELECT rowid AS row_id, id, task_id, kind, actor, body, created_at
+           FROM task_activity
+           WHERE rowid > ?
+           ORDER BY rowid ASC`,
+        )
+        .all(actCursor) as HostActivityRow[];
+      for (const r of incActivities) {
+        seenActRowids.add(r.row_id);
+        activityRows.push(r);
+      }
+
+      if (backfillTaskIds.size > 0 && actCursor > 0) {
+        const taskList = [...backfillTaskIds];
+        const taskPlaceholders = taskList.map(() => "?").join(", ");
+        const backActivities = hostDb
+          .prepare(
+            `SELECT rowid AS row_id, id, task_id, kind, actor, body, created_at
+             FROM task_activity
+             WHERE task_id IN (${taskPlaceholders})
+               AND rowid <= ?
+               AND kind IN ('comment', 'run_completed', 'run_failed')
+               AND body IS NOT NULL
+               AND TRIM(body) <> ''
+             ORDER BY rowid ASC`,
+          )
+          .all(...taskList, actCursor) as HostActivityRow[];
+        for (const r of backActivities) {
+          if (seenActRowids.has(r.row_id)) continue;
+          seenActRowids.add(r.row_id);
+          activityRows.push(r);
+        }
+      }
+
+      let nextActCursor = actCursor;
+      const actExistsStmt = this.#db.prepare(
+        "SELECT id FROM events WHERE source_table = 'task_activity' AND source_id = ?",
+      );
 
       for (const act of activityRows) {
+        if (act.row_id > nextActCursor) {
+          nextActCursor = act.row_id;
+        }
+        if (
+          (act.kind !== "comment" &&
+            act.kind !== "run_completed" &&
+            act.kind !== "run_failed") ||
+          act.body === null ||
+          !act.body.trim()
+        ) {
+          continue;
+        }
         const scope = taskScopes.get(act.task_id);
         if (!scope) continue;
-        const existing = this.#db
-          .prepare(
-            "SELECT id FROM events WHERE source_table = 'task_activity' AND source_id = ?",
-          )
-          .get(act.id);
-        if (existing) continue;
+        if (actExistsStmt.get(act.id)) continue;
         const sessionId = `task:${act.task_id}`;
         const id = this.appendEvent({
           sessionId,
@@ -1223,6 +1622,7 @@ export class MemoryLogStore {
           touched.add(sessionId);
         }
       }
+      this.#setMeta(META_ACTIVITY_ROWID, String(nextActCursor));
 
       for (const sessionId of touched) {
         this.rebuildSessionIndex(sessionId);
@@ -1251,8 +1651,10 @@ export class MemoryLogStore {
       params.push(options.sinceTs);
     }
     if (options?.query?.trim()) {
-      const pattern = `%${options.query.trim()}%`;
-      where += " AND (s.title LIKE ? OR COALESCE(i.summary, '') LIKE ?)";
+      const escaped = options.query.trim().replace(/[%_\\]/gu, "\\$&");
+      const pattern = `%${escaped}%`;
+      where +=
+        " AND (s.title LIKE ? ESCAPE '\\' OR COALESCE(i.summary, '') LIKE ? ESCAPE '\\')";
       params.push(pattern, pattern);
     }
     params.push(limit);
@@ -1559,6 +1961,7 @@ export class MemoryLogStore {
     const scopeIn = scopes.map(sqlLiteral).join(", ");
     const reader = new DatabaseSync(this.#path, { readOnly: true });
     try {
+      reader.exec("PRAGMA busy_timeout = 2000");
       reader.enableDefensive(true);
       reader.exec(`
         CREATE TEMP VIEW v_sessions AS
@@ -1587,10 +1990,7 @@ export class MemoryLogStore {
       `);
 
       reader.setAuthorizer((action, arg1, arg2, arg3, arg4) => {
-        if (
-          action === constants.SQLITE_SELECT ||
-          action === constants.SQLITE_RECURSIVE
-        ) {
+        if (action === constants.SQLITE_SELECT) {
           return constants.SQLITE_OK;
         }
         if (action === constants.SQLITE_FUNCTION) {
@@ -1761,36 +2161,76 @@ export class MemoryLogStore {
       startSeq: number;
       endSeq: number;
     },
+    allowedScopes?: readonly string[],
   ): TopicPointerRow {
-    const id = `tp_${randomUUID().slice(0, 12)}`;
-    const now = Date.now();
     const topic = input.topic.trim().slice(0, 120);
     const hint = input.hint.trim().slice(0, 300);
     if (!topic || !hint) throw new Error("Topic and hint are required");
+    if (
+      !Number.isFinite(input.startSeq) ||
+      !Number.isFinite(input.endSeq) ||
+      Math.floor(input.startSeq) < 1 ||
+      Math.floor(input.endSeq) < Math.floor(input.startSeq)
+    ) {
+      throw new Error(
+        `Invalid seq range: startSeq (${input.startSeq}) must be >= 1 and endSeq (${input.endSeq}) must be >= startSeq`,
+      );
+    }
+    const startSeq = Math.floor(input.startSeq);
+    const endSeq = Math.floor(input.endSeq);
+    const scopesToCheck =
+      allowedScopes && allowedScopes.length > 0 ? allowedScopes : [scope];
+    const placeholders = scopesToCheck.map(() => "?").join(", ");
+    const session = this.#db
+      .prepare(
+        `SELECT id FROM sessions
+         WHERE id = ? AND scope IN (${placeholders}) AND archived = 0 AND deleted = 0`,
+      )
+      .get(input.sessionId, ...scopesToCheck) as { id: string } | undefined;
+    if (!session) {
+      throw new Error(
+        `Session not found or outside authorized scope: ${input.sessionId}`,
+      );
+    }
+
+    const id = `tp_${randomUUID().slice(0, 12)}`;
+    const now = Date.now();
     this.#db
       .prepare(
         `INSERT INTO topic_pointers (id, scope, topic, hint, session_id, start_seq, end_seq, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(scope, topic, session_id) DO UPDATE SET
+           hint = excluded.hint,
+           start_seq = excluded.start_seq,
+           end_seq = excluded.end_seq,
+           updated_at = excluded.updated_at`,
       )
-      .run(
-        id,
-        scope,
-        topic,
-        hint,
-        input.sessionId,
-        Math.max(1, Math.floor(input.startSeq)),
-        Math.max(1, Math.floor(input.endSeq)),
-        now,
-      );
+      .run(id, scope, topic, hint, input.sessionId, startSeq, endSeq, now);
+    const saved = this.#db
+      .prepare(
+        `SELECT id, scope, topic, hint, session_id, start_seq, end_seq, updated_at
+         FROM topic_pointers
+         WHERE scope = ? AND topic = ? AND session_id = ?`,
+      )
+      .get(scope, topic, input.sessionId) as {
+      id: string;
+      scope: string;
+      topic: string;
+      hint: string;
+      session_id: string;
+      start_seq: number;
+      end_seq: number;
+      updated_at: number;
+    };
     return {
-      id,
-      scope,
-      topic,
-      hint,
-      sessionId: input.sessionId,
-      startSeq: Math.max(1, Math.floor(input.startSeq)),
-      endSeq: Math.max(1, Math.floor(input.endSeq)),
-      updatedAt: now,
+      id: saved.id,
+      scope: saved.scope,
+      topic: saved.topic,
+      hint: saved.hint,
+      sessionId: saved.session_id,
+      startSeq: saved.start_seq,
+      endSeq: saved.end_seq,
+      updatedAt: saved.updated_at,
     };
   }
 

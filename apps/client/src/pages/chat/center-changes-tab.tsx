@@ -54,7 +54,7 @@ import {
   splitAt,
 } from "./workspace-diff";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
-import { openedFailure, workspaceProblem } from "./workspace-policy";
+import { codeOf, openedFailure } from "./workspace-policy";
 import {
   getCachedWorkspaceDiff,
   getWorkspaceStatusSnapshot,
@@ -69,6 +69,43 @@ const estimated = space[20];
 
 function fileKeyOf(item: Pick<WorkspaceChangeView, "path" | "from">): string {
   return JSON.stringify([item.path, item.from]);
+}
+
+function sameChangeItem(
+  a: WorkspaceChangeView,
+  b: WorkspaceChangeView,
+): boolean {
+  return (
+    a.path === b.path &&
+    a.from === b.from &&
+    a.change === b.change &&
+    a.staged === b.staged &&
+    a.unstaged === b.unstaged &&
+    a.plus === b.plus &&
+    a.minus === b.minus
+  );
+}
+
+function sameChangeList(
+  a: readonly WorkspaceChangeView[],
+  b: readonly WorkspaceChangeView[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const left = a[i];
+    const right = b[i];
+    if (!left || !right || !sameChangeItem(left, right)) return false;
+  }
+  return true;
+}
+
+function isBatchTerminalWorkspaceError(error: unknown): boolean {
+  const code = codeOf(error);
+  return (
+    code === "stale_comparison" ||
+    code === "no_workspace" ||
+    code === "not_a_repository"
+  );
 }
 
 type WaterfallRow =
@@ -324,7 +361,7 @@ export function CenterChangesTabView(props: {
           return next;
         });
         for (const item of omitted) enqueueDiff(item, gen, committedSnapshot);
-      } catch {
+      } catch (error) {
         if (gen !== generation || !alive) return;
         for (const key of keys) inFlight.delete(key);
         loadingDiffs.update((set) => {
@@ -332,8 +369,111 @@ export function CenterChangesTabView(props: {
           for (const key of keys) next.delete(key);
           return next;
         });
+        if (isBatchTerminalWorkspaceError(error)) {
+          statusFailure.set(error);
+          return;
+        }
         for (const item of chunk) enqueueDiff(item, gen, committedSnapshot);
       }
+    }
+  }
+
+  async function revalidateStatus(
+    gen: number,
+    prevStatus: WorkspaceStatusView,
+    prevItems: readonly WorkspaceChangeView[],
+    prevTruncated: boolean,
+    prevSnapshot: string | undefined,
+    prevBaseline: string | undefined,
+  ) {
+    try {
+      const fresh = await host.call(
+        "taskWorkspace",
+        "status",
+        props.tab.target,
+      );
+      if (gen !== generation || !alive) return;
+      if (!Array.isArray(fresh?.changes)) return;
+      setWorkspaceStatusSnapshot(host, address, props.tab.target, fresh);
+      status.set(fresh);
+      if (fresh.path)
+        props.controller.rememberRootPath(props.tab.target, fresh.path);
+      const committedInfo = fresh.comparison?.committed;
+      const nextItems = isCommitted()
+        ? (committedInfo?.changes ?? [])
+        : fresh.changes;
+      const nextTruncated = isCommitted()
+        ? Boolean(committedInfo?.truncated)
+        : fresh.truncated;
+      const nextSnapshot = isCommitted()
+        ? (committedInfo?.snapshot ?? props.tab.committed)
+        : undefined;
+      const nextBaseline = isCommitted()
+        ? (fresh.comparison?.target ?? props.tab.baseline)
+        : undefined;
+      if (
+        fresh.path === prevStatus.path &&
+        nextTruncated === prevTruncated &&
+        nextSnapshot === prevSnapshot &&
+        nextBaseline === prevBaseline &&
+        sameChangeList(prevItems, nextItems)
+      ) {
+        return;
+      }
+      const nextGen = ++generation;
+      inFlight.clear();
+      pendingQueue.length = 0;
+      activeWorkers = 0;
+      statusFailure.set(undefined);
+      items.set(nextItems);
+      truncated.set(nextTruncated);
+      snapshot.set(nextSnapshot);
+      baseline.set(nextBaseline);
+      const prevByKey = new Map(
+        prevItems.map((item) => [fileKeyOf(item), item]),
+      );
+      const currentDiffs = diffs();
+      const nextDiffs = new Map<string, WorkspaceDiffView>();
+      const closed = collapsed();
+      const toFetch: WorkspaceChangeView[] = [];
+      const sameContext =
+        fresh.path === prevStatus.path && nextSnapshot === prevSnapshot;
+      for (const item of nextItems) {
+        const key = fileKeyOf(item);
+        if (closed.has(key)) continue;
+        const oldItem = sameContext ? prevByKey.get(key) : undefined;
+        const unchanged =
+          oldItem !== undefined && sameChangeItem(oldItem, item);
+        if (unchanged) {
+          const existing =
+            currentDiffs.get(key) ??
+            getCachedWorkspaceDiff(
+              host,
+              address,
+              props.tab.target,
+              fresh.path,
+              item.path,
+              nextSnapshot ?? null,
+              item.from,
+            );
+          if (existing) {
+            nextDiffs.set(key, existing);
+            continue;
+          }
+        }
+        toFetch.push(item);
+      }
+      diffs.set(nextDiffs);
+      diffErrors.set(new Map());
+      loadingDiffs.set(new Set());
+      if (!sameContext) expandedFolds.set(new Set());
+      if (host.can("taskWorkspace.diffBatch") && toFetch.length > 1) {
+        void loadItemsBatch(toFetch, nextGen, nextSnapshot, fresh.path);
+      } else {
+        for (const item of toFetch) enqueueDiff(item, nextGen, nextSnapshot);
+      }
+    } catch {
+      // Silent background revalidation: keep cached view intact on transient failure.
     }
   }
 
@@ -411,6 +551,16 @@ export function CenterChangesTabView(props: {
         void loadItemsBatch(toFetch, gen, nextSnapshot, answer.path);
       } else {
         for (const item of toFetch) enqueueDiff(item, gen, nextSnapshot);
+      }
+      if (canUseCached) {
+        void revalidateStatus(
+          gen,
+          answer,
+          nextItems,
+          nextTruncated,
+          nextSnapshot,
+          nextBaseline,
+        );
       }
     } catch (error) {
       if (gen !== generation || !alive) return;
@@ -906,8 +1056,8 @@ export function CenterChangesTabView(props: {
 
       <If when={status() !== undefined && statusFailure() !== undefined}>
         <FailureLine
-          text={workspaceProblem(statusFailure())}
-          retry={() => void loadAll()}
+          text={openedFailure(statusFailure())}
+          retry={() => void loadAll(true)}
         />
       </If>
 

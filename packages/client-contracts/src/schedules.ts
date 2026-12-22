@@ -182,6 +182,7 @@ export interface RemoteScheduleRun {
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 24 * 60 * MINUTE_MS;
+const FALLBACK_LOOKBACK_MS = 2 * 60 * MINUTE_MS;
 const GREGORIAN_CYCLE_DAYS = 146_097;
 
 export interface ParsedCronField {
@@ -462,12 +463,26 @@ export function computeNextCronRunAt(
     const end = day + DAY_MS;
     const startOffset = readOffset?.(start) ?? 0;
     const endOffset = readOffset?.(end - MINUTE_MS) ?? 0;
+    // Look back 2h before `start` so fall-back transitions occurring right before `start`
+    // (including across the UTC midnight boundary) still skip their repeated local wall-clock hour.
+    const lookbackStart = start - FALLBACK_LOOKBACK_MS;
+    const lookbackOffset = readOffset?.(lookbackStart) ?? startOffset;
+    const firstSkipLocalBefore =
+      readOffset && lookbackOffset > startOffset
+        ? findOffsetChange(lookbackStart, start, lookbackOffset, readOffset) +
+          lookbackOffset
+        : undefined;
     const change =
       readOffset && startOffset !== endOffset
         ? findOffsetChange(start, end - MINUTE_MS, startOffset, readOffset)
         : end;
 
-    const first = findInSegment(start, change, startOffset);
+    const first = findInSegment(
+      start,
+      change,
+      startOffset,
+      firstSkipLocalBefore,
+    );
     if (first !== null) return first;
 
     if (change < end) {

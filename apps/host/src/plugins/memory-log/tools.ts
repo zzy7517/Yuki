@@ -52,17 +52,24 @@ function numberArrayArg(input: Record<string, unknown>, key: string): number[] {
 
 /**
  * Build host-scoped MCP tools for a session. The allowed scopes are bound on the host side
- * and can never be widened by model arguments.
+ * and resolved fresh on every invocation so dynamic chats can never inherit stale scopes.
  */
 export function buildMemoryLogTools(deps: {
   store: () => MemoryLogStore;
   sync: () => void;
-  scope: SessionMemoryScope;
+  scope: SessionMemoryScope | (() => SessionMemoryScope | undefined);
+  isActive?: () => boolean;
 }): HostTool[] {
-  const { scope } = deps;
-  const readyStore = (): MemoryLogStore => {
+  const ready = (): { store: MemoryLogStore; scope: SessionMemoryScope } => {
+    if (deps.isActive && !deps.isActive()) {
+      throw new Error("Memory log plugin is inactive");
+    }
+    const scope = typeof deps.scope === "function" ? deps.scope() : deps.scope;
+    if (!scope || scope.scopes.length === 0) {
+      throw new Error("Memory access is outside authorized scope");
+    }
     deps.sync();
-    return deps.store();
+    return { store: deps.store(), scope };
   };
 
   const overview: HostTool = {
@@ -76,7 +83,8 @@ export function buildMemoryLogTools(deps: {
     },
     handler() {
       try {
-        const data = readyStore().overview(scope.scopes);
+        const { store, scope } = ready();
+        const data = store.overview(scope.scopes);
         return JSON.stringify(data, null, 2);
       } catch (error) {
         return failure(error);
@@ -109,10 +117,11 @@ export function buildMemoryLogTools(deps: {
     },
     handler(input) {
       try {
+        const { store, scope } = ready();
         const limit = numberArg(input, "limit");
         const query = stringArg(input, "query");
         const sinceTs = numberArg(input, "since_ts");
-        const sessions = readyStore().listSessions(scope.scopes, {
+        const sessions = store.listSessions(scope.scopes, {
           ...(limit === undefined ? {} : { limit }),
           ...(query === undefined ? {} : { query }),
           ...(sinceTs === undefined ? {} : { sinceTs }),
@@ -168,13 +177,14 @@ export function buildMemoryLogTools(deps: {
     },
     handler(input) {
       try {
+        const { store, scope } = ready();
         const query = stringArg(input, "query") ?? "";
         if (!query.trim()) throw new Error("query is required");
         const limit = numberArg(input, "limit");
         const role = stringArg(input, "role");
         const kind = stringArg(input, "kind");
         const sessionId = stringArg(input, "session_id");
-        const hits = readyStore().search(scope.scopes, query, {
+        const hits = store.search(scope.scopes, query, {
           ...(limit === undefined ? {} : { limit }),
           ...(role === undefined ? {} : { role }),
           ...(kind === undefined ? {} : { kind }),
@@ -219,12 +229,13 @@ export function buildMemoryLogTools(deps: {
     },
     handler(input) {
       try {
+        const { store, scope } = ready();
         const sessionId = stringArg(input, "session_id") ?? "";
         if (!sessionId.trim()) throw new Error("session_id is required");
         const fromSeq = numberArg(input, "from_seq") ?? 1;
         const toSeq = numberArg(input, "to_seq");
         const maxChars = numberArg(input, "max_chars");
-        const window = readyStore().readWindow(
+        const window = store.readWindow(
           scope.scopes,
           sessionId,
           fromSeq,
@@ -265,9 +276,10 @@ export function buildMemoryLogTools(deps: {
     },
     handler(input) {
       try {
+        const { store, scope } = ready();
         const sql = stringArg(input, "sql") ?? "";
         const maxRows = numberArg(input, "max_rows");
-        const result = readyStore().queryReadOnly(scope.scopes, sql, {
+        const result = store.queryReadOnly(scope.scopes, sql, {
           ...(maxRows === undefined ? {} : { maxRows }),
         });
         return JSON.stringify(result, null, 2);
@@ -322,31 +334,35 @@ export function buildMemoryLogTools(deps: {
     },
     handler(input) {
       try {
+        const { store, scope } = ready();
         const key = stringArg(input, "key") ?? "";
         const value = stringArg(input, "value") ?? "";
         const sourceEventIds = numberArrayArg(input, "source_event_ids");
         const expiresAt = numberArg(input, "expires_at");
-        const store = readyStore();
+        const pinSessionId = stringArg(input, "pin_session_id");
+        let pointer = null;
+        if (pinSessionId) {
+          pointer = store.upsertTopicPointer(
+            scope.writeScope,
+            {
+              topic: key,
+              hint: value,
+              sessionId: pinSessionId,
+              startSeq: numberArg(input, "pin_start_seq") ?? 1,
+              endSeq:
+                numberArg(input, "pin_end_seq") ??
+                numberArg(input, "pin_start_seq") ??
+                1,
+            },
+            scope.scopes,
+          );
+        }
         const entry = store.setHotCache(scope.writeScope, {
           key,
           value,
           sourceEventIds,
           ...(expiresAt === undefined ? {} : { expiresAt }),
         });
-        const pinSessionId = stringArg(input, "pin_session_id");
-        let pointer = null;
-        if (pinSessionId) {
-          pointer = store.upsertTopicPointer(scope.writeScope, {
-            topic: key,
-            hint: value,
-            sessionId: pinSessionId,
-            startSeq: numberArg(input, "pin_start_seq") ?? 1,
-            endSeq:
-              numberArg(input, "pin_end_seq") ??
-              numberArg(input, "pin_start_seq") ??
-              1,
-          });
-        }
         return JSON.stringify({ entry, pointer }, null, 2);
       } catch (error) {
         return failure(error);
@@ -357,7 +373,7 @@ export function buildMemoryLogTools(deps: {
   const cacheInvalidate: HostTool = {
     name: "memory_cache_invalidate",
     description:
-      "Invalidate an outdated or contradicted L0 hot cache entry by its id within the authorized scope.",
+      "Invalidate an outdated or contradicted L0 hot cache entry by its id within the current write scope.",
     inputSchema: {
       type: "object",
       properties: {
@@ -371,9 +387,10 @@ export function buildMemoryLogTools(deps: {
     },
     handler(input) {
       try {
+        const { store, scope } = ready();
         const id = stringArg(input, "id") ?? "";
         if (!id.trim()) throw new Error("id is required");
-        const invalidated = readyStore().invalidateHotCache(scope.scopes, id);
+        const invalidated = store.invalidateHotCache([scope.writeScope], id);
         return JSON.stringify({ id, invalidated }, null, 2);
       } catch (error) {
         return failure(error);

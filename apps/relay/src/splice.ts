@@ -37,6 +37,7 @@ interface DirectionState {
   paused: boolean;
   stallSince: number | null;
   drainedBytesDuringStall: number;
+  lastBufferedAmount: number;
 }
 
 function toBuffer(data: WebSocket.RawData): Buffer {
@@ -73,6 +74,7 @@ export function spliceSockets(
       paused: false,
       stallSince: null,
       drainedBytesDuringStall: 0,
+      lastBufferedAmount: hostLeg.bufferedAmount,
     },
     {
       source: hostLeg,
@@ -82,10 +84,32 @@ export function spliceSockets(
       paused: false,
       stallSince: null,
       drainedBytesDuringStall: 0,
+      lastBufferedAmount: clientLeg.bufferedAmount,
     },
   ];
 
   let closed = false;
+  let flushTimer: ReturnType<typeof setInterval> | undefined;
+
+  const needsFlush = (): boolean =>
+    directions.some((dir) => dir.queue.length > 0 || dir.paused);
+
+  const stopFlushTimer = (): void => {
+    if (flushTimer !== undefined) {
+      clearInterval(flushTimer);
+      flushTimer = undefined;
+    }
+  };
+
+  const pauseDirection = (dir: DirectionState): void => {
+    if (dir.paused) return;
+    dir.paused = true;
+    dir.stallSince = Date.now();
+    dir.drainedBytesDuringStall = 0;
+    dir.lastBufferedAmount = dir.target.bufferedAmount;
+    dir.source.pause();
+    ensureFlushTimer();
+  };
 
   const releaseQueues = (): void => {
     for (const dir of directions) {
@@ -122,7 +146,7 @@ export function spliceSockets(
   const endBoth = (code: number, reason: string): void => {
     if (closed) return;
     closed = true;
-    clearInterval(flushTimer);
+    stopFlushTimer();
     releaseQueues();
     closeSocket(clientLeg, code, reason);
     closeSocket(hostLeg, code, reason);
@@ -131,17 +155,20 @@ export function spliceSockets(
 
   const drainDirection = (dir: DirectionState): void => {
     if (closed) return;
+    const beforeBuffered = dir.target.bufferedAmount;
+    if (dir.stallSince !== null && beforeBuffered < dir.lastBufferedAmount) {
+      dir.drainedBytesDuringStall += dir.lastBufferedAmount - beforeBuffered;
+    }
+
     while (dir.queue.length > 0 && dir.target.readyState === WebSocket.OPEN) {
       if (dir.target.bufferedAmount >= highWater) break;
-      const frame = dir.queue.shift()!;
+      const frame = dir.queue.shift();
+      if (frame === undefined) break;
       dir.queuedBytes -= frame.data.byteLength;
       options.budget.usedBytes = Math.max(
         0,
         options.budget.usedBytes - frame.data.byteLength,
       );
-      if (dir.stallSince !== null) {
-        dir.drainedBytesDuringStall += frame.data.byteLength;
-      }
       try {
         dir.target.send(frame.data, { binary: frame.isBinary });
       } catch {
@@ -150,6 +177,7 @@ export function spliceSockets(
       }
     }
 
+    dir.lastBufferedAmount = dir.target.bufferedAmount;
     const totalBacklog = dir.queuedBytes + dir.target.bufferedAmount;
     if (dir.paused && totalBacklog <= lowWater) {
       dir.paused = false;
@@ -157,11 +185,38 @@ export function spliceSockets(
       dir.drainedBytesDuringStall = 0;
       dir.source.resume();
     } else if (!dir.paused && totalBacklog >= highWater) {
-      dir.paused = true;
-      dir.stallSince = Date.now();
-      dir.drainedBytesDuringStall = 0;
-      dir.source.pause();
+      pauseDirection(dir);
     }
+  };
+
+  const onFlushTick = (): void => {
+    if (closed) return;
+    const now = Date.now();
+    for (const dir of directions) {
+      drainDirection(dir);
+      if (closed) return;
+      if (dir.paused && dir.stallSince !== null) {
+        const elapsed = now - dir.stallSince;
+        if (elapsed >= stallWindowMs) {
+          const bps = (dir.drainedBytesDuringStall * 1000) / elapsed;
+          if (bps < stallMinBps) {
+            endBoth(RelayCloseCode.OverloadedOrWedged, "wedged_relay_link");
+            return;
+          }
+          dir.stallSince = now;
+          dir.drainedBytesDuringStall = 0;
+        }
+      }
+    }
+    if (!closed && !needsFlush()) {
+      stopFlushTimer();
+    }
+  };
+
+  const ensureFlushTimer = (): void => {
+    if (closed || flushTimer !== undefined) return;
+    flushTimer = setInterval(onFlushTick, 25);
+    flushTimer.unref();
   };
 
   for (const dir of directions) {
@@ -187,25 +242,18 @@ export function spliceSockets(
           endBoth(RelayCloseCode.PeerGone, "send_failed");
           return;
         }
-        if (dir.target.bufferedAmount >= highWater && !dir.paused) {
-          dir.paused = true;
-          dir.stallSince = Date.now();
-          dir.drainedBytesDuringStall = 0;
-          dir.source.pause();
+        if (dir.target.bufferedAmount >= highWater) {
+          pauseDirection(dir);
         }
         return;
       }
       dir.queue.push({ data: buf, isBinary });
       dir.queuedBytes += buf.byteLength;
       options.budget.usedBytes += buf.byteLength;
-      if (
-        !dir.paused &&
-        dir.queuedBytes + dir.target.bufferedAmount >= highWater
-      ) {
-        dir.paused = true;
-        dir.stallSince = Date.now();
-        dir.drainedBytesDuringStall = 0;
-        dir.source.pause();
+      if (dir.queuedBytes + dir.target.bufferedAmount >= highWater) {
+        pauseDirection(dir);
+      } else {
+        ensureFlushTimer();
       }
     });
 
@@ -216,27 +264,6 @@ export function spliceSockets(
       endBoth(RelayCloseCode.PeerGone, "peer_error"),
     );
   }
-
-  const flushTimer = setInterval(() => {
-    if (closed) return;
-    const now = Date.now();
-    for (const dir of directions) {
-      drainDirection(dir);
-      if (dir.paused && dir.stallSince !== null) {
-        const elapsed = now - dir.stallSince;
-        if (elapsed >= stallWindowMs) {
-          const bps = (dir.drainedBytesDuringStall * 1000) / elapsed;
-          if (bps < stallMinBps) {
-            endBoth(RelayCloseCode.OverloadedOrWedged, "wedged_relay_link");
-            return;
-          }
-          dir.stallSince = now;
-          dir.drainedBytesDuringStall = 0;
-        }
-      }
-    }
-  }, 25);
-  flushTimer.unref();
 
   return {
     close: (code = RelayCloseCode.PeerGone, reason = "closed") =>

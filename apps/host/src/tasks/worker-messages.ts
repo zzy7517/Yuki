@@ -11,8 +11,12 @@ export const WORKER_MESSAGE_PAIR_WINDOW_MS = 5 * 60_000;
 export const WORKER_MESSAGE_MAX_PER_TARGET = 3;
 /** Maximum messages one Worker may send across all targets within the burst window. */
 export const WORKER_MESSAGE_MAX_PER_SENDER = 6;
+/** Maximum total messages one target Worker may receive from all senders within the burst window. */
+export const WORKER_MESSAGE_MAX_INBOUND_PER_TARGET = 8;
 /** Maximum total messages exchanged between any pair of Workers within the pair window (2 round trips). */
 export const WORKER_MESSAGE_MAX_PAIR_EXCHANGES = 4;
+/** Maximum UTF-8 byte length for a single Worker-to-Worker message body (16 KiB). */
+export const WORKER_MESSAGE_MAX_BODY_BYTES = 16 * 1024;
 
 interface SentMessage {
   id: number;
@@ -52,6 +56,11 @@ export class WorkerMessageGuard {
     body: string,
     targetNumber: number,
   ): () => void {
+    if (Buffer.byteLength(body, "utf8") > WORKER_MESSAGE_MAX_BODY_BYTES)
+      throw new Error(
+        `Worker message is too long (maximum ${WORKER_MESSAGE_MAX_BODY_BYTES} bytes). Keep messages concise.`,
+      );
+
     const at = this.#now();
     this.#prune(at);
 
@@ -62,25 +71,30 @@ export class WorkerMessageGuard {
 
     let senderTotal = 0;
     let senderToTarget = 0;
+    let targetInbound = 0;
     let pairCount = 0;
-    let lastSameDirection: SentMessage | undefined;
+    let duplicateFound = false;
 
     for (const entry of this.#records) {
-      if (entry.at >= burstCutoff && entry.from === sourceTaskId) {
-        senderTotal += 1;
-        if (entry.to === targetTaskId) senderToTarget += 1;
+      if (entry.at >= burstCutoff) {
+        if (entry.from === sourceTaskId) {
+          senderTotal += 1;
+          if (entry.to === targetTaskId) senderToTarget += 1;
+        }
+        if (entry.to === targetTaskId) targetInbound += 1;
       }
       if (entry.at >= pairCutoff && entry.pair === pair) {
         pairCount += 1;
-        if (entry.from === sourceTaskId && entry.to === targetTaskId)
-          lastSameDirection = entry;
+        if (
+          entry.from === sourceTaskId &&
+          entry.to === targetTaskId &&
+          entry.normalizedBody === normalizedBody
+        )
+          duplicateFound = true;
       }
     }
 
-    if (
-      lastSameDirection !== undefined &&
-      lastSameDirection.normalizedBody === normalizedBody
-    )
+    if (duplicateFound)
       throw new Error(
         `Duplicate message to #${targetNumber} was already sent recently; wait for a reply instead of resending.`,
       );
@@ -93,6 +107,11 @@ export class WorkerMessageGuard {
     if (senderTotal >= WORKER_MESSAGE_MAX_PER_SENDER)
       throw new Error(
         "Rate limit reached: too many Worker messages sent in a short time. Wait before sending another.",
+      );
+
+    if (targetInbound >= WORKER_MESSAGE_MAX_INBOUND_PER_TARGET)
+      throw new Error(
+        `Rate limit reached: #${targetNumber} has received too many messages in a short time. Wait before sending another.`,
       );
 
     if (pairCount >= WORKER_MESSAGE_MAX_PAIR_EXCHANGES)

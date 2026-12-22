@@ -56,6 +56,7 @@ export function Connection(props: {
   const allowLocalHost = canStartHost && !inFlatpak;
   const draft = signal(shownAddress(props.initial?.origin));
   const token = signal(props.initial?.token ?? "");
+  const pendingRelay = signal<HostAddress["relay"]>(props.initial?.relay);
   const remote = signal(Boolean(props.initial?.origin) || !allowLocalHost);
   const scanned = signal(false);
   const scanFailure = signal<"unavailable" | "invalid" | undefined>(undefined);
@@ -99,6 +100,7 @@ export function Connection(props: {
     if (props.initial) {
       draft.set(shownAddress(props.initial.origin));
       token.set(props.initial.token ?? "");
+      pendingRelay.set(props.initial.relay);
       remote.set(true);
     }
   });
@@ -156,9 +158,11 @@ export function Connection(props: {
       return;
     }
     try {
+      const relay = pendingRelay();
       begin({
         origin: addressFrom(draft()),
         token: token().trim() || undefined,
+        ...(relay ? { relay } : {}),
       });
     } catch (cause) {
       error.set(problemText(cause));
@@ -207,6 +211,7 @@ export function Connection(props: {
       .then((profiled) => {
         draft.set(offer.relay.url);
         token.set("");
+        pendingRelay.set(profiled.relay);
         begin(profiled);
       })
       .catch(() => scanFailure.set("invalid"));
@@ -214,6 +219,7 @@ export function Connection(props: {
 
   function edit(set: (value: string) => void, value: string) {
     set(value);
+    pendingRelay.set(undefined);
     if (error()) error.set("");
     if (scanFailure()) scanFailure.set(undefined);
     if (problem() === "token") problem.set(undefined);
@@ -232,6 +238,7 @@ export function Connection(props: {
     change();
     draft.set("");
     token.set("");
+    pendingRelay.set(undefined);
   }
 
   const scanLabel = "Scan the code on your computer";

@@ -38,14 +38,21 @@ test("a phone switches to the key form in Chinese", async () => {
   expect(app.shows("label:保存密钥")).toBe(true);
 });
 
-test("SQLite raw log plugin can be tested and enabled without a model or API key", async () => {
+test("SQLite raw log plugin can be tested and enabled without a model or API key even after selecting an agent", async () => {
   const app = await open(fixture, {
     width: 1050,
     height: 780,
     platform: "macos",
     locale: "en-US",
   });
-  await app.waitFor("label:Memory service");
+  // First choose an agent under Mastra so agentId is populated before switching to SQLite
+  await app.waitFor("label:Memory model");
+  await app.press("label:Memory model");
+  const option = "devbox · Codex · test · low · Dev";
+  await app.waitFor(`label:${option}`);
+  await app.press(`label:${option}`);
+  await app.waitFor(`text:${option}`);
+
   await app.press("label:Memory service");
   await app.waitFor("label:SQLite · Raw log plugin");
   await app.press("label:SQLite · Raw log plugin");

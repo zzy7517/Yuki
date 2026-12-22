@@ -1,8 +1,10 @@
+import { createServer } from "node:http";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
-import { WebSocket } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import {
   buildDeviceAuthMessage,
   E2EE_VERSION,
@@ -26,11 +28,15 @@ import {
   type RelayClientHelloFrame,
 } from "@yuki/relay-contract";
 import { startRelayServer, type RelayServer } from "@yuki/relay/src/server";
+import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { startHost, type Host } from "../src/host";
+import { MutationDedup, PairedDevices } from "../src/relay/devices";
 import {
   KEYPAIR_FILENAME,
   loadOrCreateHostRelayIdentity,
 } from "../src/relay/keypair";
+import { Store } from "../src/store";
+import { Refusal } from "../src/wire";
 
 const cleanupDirs: string[] = [];
 const activeHosts: Host[] = [];
@@ -451,6 +457,18 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
     });
     expect(conflict.ok).toBe(false);
 
+    // Changing directoryIds or projectIds with the same clientMutationId is also rejected
+    const dirConflict = await client.call("tasks", "create", {
+      ...taskArgs,
+      directoryIds: ["dir-different"],
+    });
+    expect(dirConflict.ok).toBe(false);
+    const projIdsConflict = await client.call("tasks", "create", {
+      ...taskArgs,
+      projectIds: [projectId],
+    });
+    expect(projIdsConflict.ok).toBe(false);
+
     // 5. Revoke device: disconnects live data leg immediately and blocks reconnect with 4401
     const closedPromise = client.waitClose();
     const revokeRes = await host.relay!.revokeDevice(deviceId);
@@ -482,5 +500,346 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       deniedWs.once("close", (code) => resolve(code)),
     );
     expect(deniedClose).toBe(RelayCloseCode.BadCredential);
+  });
+
+  test("PairedDevices.register refuses overwriting existing or revoked devices and MutationDedup.runAsync deduplicates concurrent calls", async () => {
+    const db = openDatabase(":memory:");
+    try {
+      applyMigrations(
+        db,
+        loadMigrations(
+          fileURLToPath(new URL("../src/migrations/", import.meta.url)),
+        ),
+      );
+      const store = new Store(db);
+      const devices = new PairedDevices(store);
+
+      const first = devices.register({
+        id: "dev_alpha_1234",
+        name: "Phone A",
+        pubKeyB64: "pub-key-1",
+      });
+      expect(first.pubKeyB64).toBe("pub-key-1");
+
+      // Overwriting an active device is refused and preserves original key.
+      expect(() =>
+        devices.register({
+          id: "dev_alpha_1234",
+          name: "Attacker",
+          pubKeyB64: "pub-key-attacker",
+        }),
+      ).toThrow(Refusal);
+      expect(devices.get("dev_alpha_1234")?.pubKeyB64).toBe("pub-key-1");
+
+      // Revoking and attempting re-registration is refused and keeps revokedAt intact.
+      expect(devices.revoke("dev_alpha_1234")).toBe(true);
+      expect(() =>
+        devices.register({
+          id: "dev_alpha_1234",
+          name: "Resurrected",
+          pubKeyB64: "pub-key-2",
+        }),
+      ).toThrow(Refusal);
+      const after = devices.get("dev_alpha_1234");
+      expect(after?.revokedAt).not.toBeNull();
+      expect(after?.pubKeyB64).toBe("pub-key-1");
+
+      // MutationDedup.runAsync deduplicates concurrent in-flight calls and catches conflicting payloads.
+      const dedup = new MutationDedup(store);
+      let executions = 0;
+      let releaseFirst!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+
+      const slowWork = async () => {
+        executions += 1;
+        await gate;
+        return { createdId: `task-${executions}` };
+      };
+
+      const p1 = dedup.runAsync(
+        "mut-concurrent-1",
+        "tasks.create",
+        { title: "One" },
+        slowWork,
+      );
+      const p2 = dedup.runAsync(
+        "mut-concurrent-1",
+        "tasks.create",
+        { title: "One" },
+        slowWork,
+      );
+      const conflictP = dedup.runAsync(
+        "mut-concurrent-1",
+        "tasks.create",
+        { title: "Different" },
+        slowWork,
+      );
+
+      await expect(conflictP).rejects.toThrow(Refusal);
+      releaseFirst();
+      const [res1, res2] = await Promise.all([p1, p2]);
+      expect(executions).toBe(1);
+      expect(res1).toEqual({ createdId: "task-1" });
+      expect(res2).toEqual({ createdId: "task-1" });
+
+      // Failed in-flight work clears inFlight so a retry executes cleanly.
+      let attempt = 0;
+      await expect(
+        dedup.runAsync(
+          "mut-fail-1",
+          "tasks.create",
+          { title: "Retry" },
+          async () => {
+            attempt += 1;
+            throw new Error("transient failure");
+          },
+        ),
+      ).rejects.toThrow("transient failure");
+      const retryRes = await dedup.runAsync(
+        "mut-fail-1",
+        "tasks.create",
+        { title: "Retry" },
+        async () => {
+          attempt += 1;
+          return { ok: true };
+        },
+      );
+      expect(attempt).toBe(2);
+      expect(retryRes).toEqual({ ok: true });
+    } finally {
+      db.close();
+    }
+  });
+
+  test("rejects pairNonce reuse, malformed deviceId, and closes legs / preserves joinSecret across configure()", async () => {
+    const relay1Dir = tempDir("yuki-relay-1-");
+    const relay2Dir = tempDir("yuki-relay-2-");
+    const hostDir = tempDir("yuki-host-cfg-");
+
+    const relay1 = await startRelayServer({
+      port: 0,
+      dbPath: join(relay1Dir, "relay.sqlite"),
+      joinSecret: "keep-my-secret",
+      inviteCooldownMs: 0,
+    });
+    const relay2 = await startRelayServer({
+      port: 0,
+      dbPath: join(relay2Dir, "relay.sqlite"),
+      joinSecret: "keep-my-secret",
+      inviteCooldownMs: 0,
+    });
+    activeRelays.push(relay1, relay2);
+
+    const host = await startHost({
+      dataDir: hostDir,
+      port: 0,
+      timer: false,
+      taskRuns: false,
+      relay: { url: relay1.wsUrl, joinSecret: "keep-my-secret" },
+      isRepository: async () => false,
+    });
+    activeHosts.push(host);
+    await waitUntil(() => host.relay?.status().status === "connected");
+
+    const pairing = await host.relay!.createPairingCode({ mode: "relay-only" });
+    const offer = parsePairingOffer(pairing.uri)!;
+
+    // 1. Invalid deviceId (contains newline) is rejected before pairing consumes pairNonce.
+    const badKey = await generateEd25519KeyPair();
+    await expect(
+      dialRelayedHost({
+        offer,
+        deviceId: "bad-dev\ninjected",
+        deviceKeyPair: badKey,
+        credential: offer.relay.inviteToken,
+        mode: "pair",
+        resumeToken: randomTokenB64Url(32),
+      }),
+    ).rejects.toThrow(/closed (4401|4408)/);
+    expect(host.relay!.deviceViews()).toHaveLength(0);
+
+    // 2. Valid pairing succeeds and consumes pairNonce.
+    const dev1Id = randomTokenB64Url(12);
+    const dev1Key = await generateEd25519KeyPair();
+    const client1 = await dialRelayedHost({
+      offer,
+      deviceId: dev1Id,
+      deviceKeyPair: dev1Key,
+      credential: offer.relay.inviteToken,
+      mode: "pair",
+      resumeToken: randomTokenB64Url(32),
+    });
+    expect(host.relay!.status().activeClients).toBe(1);
+    expect(host.relay!.deviceViews().map((d) => d.id)).toEqual([dev1Id]);
+
+    // 3. Reusing the same pairNonce for a second device is rejected and does not register it.
+    const dev2Key = await generateEd25519KeyPair();
+    await expect(
+      dialRelayedHost({
+        offer,
+        deviceId: randomTokenB64Url(12),
+        deviceKeyPair: dev2Key,
+        credential: offer.relay.inviteToken,
+        mode: "pair",
+        resumeToken: randomTokenB64Url(32),
+      }),
+    ).rejects.toThrow(/closed (4401|4408)/);
+    expect(host.relay!.deviceViews().map((d) => d.id)).toEqual([dev1Id]);
+
+    // 4. configure(relay2.wsUrl) with joinSecret omitted preserves existing joinSecret and closes active legs.
+    const legClosed = client1.waitClose();
+    host.relay!.configure(relay2.wsUrl);
+    await legClosed;
+    expect(host.relay!.status().activeClients).toBe(0);
+    await waitUntil(() => host.relay?.status().status === "connected");
+    expect(relay2.hosts()).toBe(1);
+
+    // 4b. configure(null) also closes active data legs on the new relay.
+    const pairing2 = await host.relay!.createPairingCode({
+      mode: "relay-only",
+    });
+    const offer2 = parsePairingOffer(pairing2.uri)!;
+    const client2 = await dialRelayedHost({
+      offer: offer2,
+      deviceId: randomTokenB64Url(12),
+      deviceKeyPair: await generateEd25519KeyPair(),
+      credential: offer2.relay.inviteToken,
+      mode: "pair",
+      resumeToken: randomTokenB64Url(32),
+    });
+    expect(host.relay!.status().activeClients).toBe(1);
+    const leg2Closed = client2.waitClose();
+    host.relay!.configure(null);
+    await leg2Closed;
+    expect(host.relay!.status().activeClients).toBe(0);
+    expect(host.relay!.status().status).toBe("disabled");
+
+    // 5. Reconnect with secret, then explicit empty string clears joinSecret so relay2 rejects reconnect.
+    host.relay!.configure(relay2.wsUrl, "keep-my-secret");
+    await waitUntil(() => host.relay?.status().status === "connected");
+    host.relay!.configure(relay2.wsUrl, "");
+    await waitUntil(
+      () =>
+        host.relay?.status().status === "reconnecting" &&
+        (host.relay?.status().error?.includes("4401") ?? false),
+    );
+  });
+
+  test("ignores unsigned relay-moved, rejects pending control requests on disconnect, and keeps exponential backoff without resetting", async () => {
+    const warnings: string[] = [];
+    const server = createServer();
+    const wss = new WebSocketServer({ noServer: true });
+    let controlConnections = 0;
+    let mode: "move-and-stall" | "reject-immediately" = "move-and-stall";
+    const connectTimestamps: number[] = [];
+
+    server.on("upgrade", (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        controlConnections += 1;
+        connectTimestamps.push(Date.now());
+        if (mode === "reject-immediately") {
+          ws.close(RelayCloseCode.PeerGone, "down");
+          return;
+        }
+        ws.on("message", (raw) => {
+          const msg = JSON.parse(raw.toString("utf8")) as {
+            type: string;
+            challengeId?: string;
+          };
+          if (msg.type === "host-hello") {
+            ws.send(
+              JSON.stringify({
+                type: "host-challenge",
+                challengeId: "ch-fake-1",
+                nonceB64: randomTokenB64Url(32),
+                relayEpoch: 1,
+                expiresAt: Date.now() + 10_000,
+              }),
+            );
+          } else if (msg.type === "host-proof") {
+            ws.send(
+              JSON.stringify({
+                type: "hello-ack",
+                generation: 1,
+                relayEpoch: 1,
+                controlResumeSecret: randomTokenB64Url(32),
+                pingIntervalMs: 60_000,
+                silentTimeoutMs: 120_000,
+                activeConnIds: [],
+              }),
+            );
+            // Send unsigned relay-moved directive attempting to hijack config.
+            ws.send(
+              JSON.stringify({
+                type: "relay-moved",
+                relayUrl: "ws://127.0.0.1:19999",
+                relayEpoch: 99,
+              }),
+            );
+          }
+          // Intentionally ignore invite-create to leave a pending control request in flight.
+        });
+      });
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const addr = server.address();
+    const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+    const fakeUrl = `ws://127.0.0.1:${port}`;
+
+    try {
+      const hostDir = tempDir("yuki-host-fake-relay-");
+      const host = await startHost({
+        dataDir: hostDir,
+        port: 0,
+        timer: false,
+        taskRuns: false,
+        relay: { url: fakeUrl, joinSecret: "do-not-leak" },
+        warn: (m) => warnings.push(m),
+        isRepository: async () => false,
+      });
+      activeHosts.push(host);
+
+      await waitUntil(() => host.relay?.status().status === "connected");
+      await waitUntil(() =>
+        warnings.some((w) => w.includes("ignoring unsigned relay-moved")),
+      );
+
+      // Unsigned relay-moved must NOT alter configured URL or relayEpoch.
+      expect(host.relay!.status().url).toBe(fakeUrl);
+      expect(host.relay!.status().relayEpoch).toBe(1);
+      expect(controlConnections).toBe(1);
+
+      // Pending control request is rejected immediately when configure(null) disconnects control.
+      const startedAt = Date.now();
+      const pendingPair = host.relay!.createPairingCode({ mode: "relay-only" });
+      await new Promise((r) => setTimeout(r, 30));
+      host.relay!.configure(null);
+      await expect(pendingPair).rejects.toThrow(/relay control disconnected/i);
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+
+      // Exponential backoff must not reset when #connectedSince === 0 (never reached hello-ack).
+      mode = "reject-immediately";
+      connectTimestamps.length = 0;
+      const origRandom = Math.random;
+      Math.random = () => 0;
+      try {
+        host.relay!.configure(fakeUrl);
+        // Attempt 1 fails immediately -> retry 1 delay is 0ms -> Attempt 2 fails -> retry 2 delay is 2000ms.
+        await waitUntil(() => connectTimestamps.length >= 2, 2_000);
+        await new Promise((r) => setTimeout(r, 800));
+        // If #connectedSince === 0 falsely reset backoff, Attempt 3 would already have fired at 0ms.
+        expect(connectTimestamps.length).toBe(2);
+      } finally {
+        Math.random = origRandom;
+      }
+    } finally {
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

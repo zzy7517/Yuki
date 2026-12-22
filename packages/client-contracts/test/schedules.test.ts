@@ -78,6 +78,39 @@ describe("schedule cron engine", () => {
       firstFall!,
     );
     expect(new Date(nextFall!).toISOString()).toBe("2026-11-02T06:30:00.000Z");
+
+    // If afterMs lands inside the repeated 01:00 EST hour (after the 06:00Z fall-back),
+    // computeNextCronRunAt must still skip the repeated 01:30 EST occurrence at 06:30Z.
+    const fromInsideRepeated = computeNextCronRunAt(
+      "30 1 * * *",
+      "America/New_York",
+      Date.parse("2026-11-01T06:05:00.000Z"),
+    );
+    expect(new Date(fromInsideRepeated!).toISOString()).toBe(
+      "2026-11-02T06:30:00.000Z",
+    );
+
+    // Near UTC midnight fall-back (Asia/Jerusalem falls back +3 -> +2 at 2026-10-24T23:00Z,
+    // repeating local 01:00..01:59 during 23:00Z..24:00Z).
+    const jerusalemRepeated = computeNextCronRunAt(
+      "30 1 * * *",
+      "Asia/Jerusalem",
+      Date.parse("2026-10-24T23:05:00.000Z"),
+    );
+    expect(new Date(jerusalemRepeated!).toISOString()).toBe(
+      "2026-10-25T23:30:00.000Z",
+    );
+
+    // 2-hour fall-back (Antarctica/Troll falls back +2 -> 0 at 2026-10-25T01:00Z,
+    // repeating local 01:00..02:59 during 01:00Z..03:00Z).
+    const trollRepeated = computeNextCronRunAt(
+      "30 2 * * *",
+      "Antarctica/Troll",
+      Date.parse("2026-10-25T02:05:00.000Z"),
+    );
+    expect(new Date(trollRepeated!).toISOString()).toBe(
+      "2026-10-26T02:30:00.000Z",
+    );
   });
 
   it("finds leap days and returns null for impossible calendar dates", () => {

@@ -75,6 +75,7 @@ export interface RelayDeviceView {
 
 const SETTING_RELAY_URL = "relay.url";
 const SETTING_RELAY_JOIN_SECRET = "relay.joinSecret";
+const DEVICE_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
 
 function normalizeRelayWsUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, "");
@@ -240,9 +241,18 @@ export class RelayBridge {
     }));
   }
 
-  configure(url: string | null, joinSecret?: string): RelayStatusSnapshot {
+  configure(
+    url: string | null,
+    joinSecret?: string | null,
+  ): RelayStatusSnapshot {
+    const previousUrl = this.#config?.url ?? null;
+    const previousSecret = this.#config?.joinSecret;
     this.#disconnectControl();
     if (url === null || url.trim() === "") {
+      for (const leg of [...this.#activeLegs.values()]) {
+        leg.close(RelayCloseCode.PeerGone, "relay_reconfigured");
+      }
+      this.#activeLegs.clear();
       this.#settings.set(SETTING_RELAY_URL, null);
       this.#settings.set(SETTING_RELAY_JOIN_SECRET, null);
       this.#config = null;
@@ -252,15 +262,31 @@ export class RelayBridge {
       return this.status();
     }
     const normalized = normalizeRelayWsUrl(url);
+    if (previousUrl !== null && previousUrl !== normalized) {
+      for (const leg of [...this.#activeLegs.values()]) {
+        leg.close(RelayCloseCode.PeerGone, "relay_reconfigured");
+      }
+      this.#activeLegs.clear();
+    }
     this.#settings.set(SETTING_RELAY_URL, normalized);
-    if (joinSecret !== undefined && joinSecret !== "") {
-      this.#settings.set(SETTING_RELAY_JOIN_SECRET, joinSecret);
-    } else {
+    let nextSecret: string | undefined;
+    if (joinSecret === undefined) {
+      const rawSavedSecret = this.#settings.get(SETTING_RELAY_JOIN_SECRET);
+      const savedSecret =
+        typeof rawSavedSecret === "string" && rawSavedSecret !== ""
+          ? rawSavedSecret
+          : undefined;
+      nextSecret = previousSecret ?? savedSecret;
+    } else if (joinSecret === null || joinSecret === "") {
       this.#settings.set(SETTING_RELAY_JOIN_SECRET, null);
+      nextSecret = undefined;
+    } else {
+      this.#settings.set(SETTING_RELAY_JOIN_SECRET, joinSecret);
+      nextSecret = joinSecret;
     }
     this.#config = {
       url: normalized,
-      ...(joinSecret === undefined || joinSecret === "" ? {} : { joinSecret }),
+      ...(nextSecret === undefined ? {} : { joinSecret: nextSecret }),
     };
     this.#controlResumeSecret = undefined;
     this.#reconnectAttempts = 0;
@@ -399,7 +425,7 @@ export class RelayBridge {
       op(this.#wire, "relay", "configure", (args) =>
         this.configure(
           args.nullableString("url") ?? null,
-          args.optionalString("joinSecret"),
+          args.nullableString("joinSecret"),
         ),
       ),
       op(
@@ -580,10 +606,9 @@ export class RelayBridge {
       }
 
       case "relay-moved": {
-        if (msg.relayEpoch > this.#relayEpoch && this.#config !== null) {
-          this.#relayEpoch = msg.relayEpoch;
-          this.configure(msg.relayUrl, this.#config.joinSecret);
-        }
+        this.#warn(
+          `[relay] ignoring unsigned relay-moved directive to ${msg.relayUrl} (epoch ${msg.relayEpoch})`,
+        );
         return;
       }
     }
@@ -608,6 +633,8 @@ export class RelayBridge {
     clearTimeout(this.#stableTimer);
     this.#stableTimer = undefined;
     this.#controlWs = null;
+    const connectedSince = this.#connectedSince;
+    this.#connectedSince = 0;
 
     for (const [reqId, pending] of this.#pendingControl) {
       clearTimeout(pending.timer);
@@ -621,7 +648,7 @@ export class RelayBridge {
       return;
     }
 
-    if (Date.now() - this.#connectedSince >= 60_000) {
+    if (connectedSince > 0 && Date.now() - connectedSince >= 60_000) {
       this.#reconnectAttempts = 0;
     }
     this.#reconnectAttempts += 1;
@@ -658,6 +685,12 @@ export class RelayBridge {
     this.#livenessTimer = undefined;
     clearTimeout(this.#stableTimer);
     this.#stableTimer = undefined;
+    this.#connectedSince = 0;
+    for (const [reqId, pending] of this.#pendingControl) {
+      clearTimeout(pending.timer);
+      this.#pendingControl.delete(reqId);
+      pending.reject(new Error("relay control disconnected"));
+    }
     const ws = this.#controlWs;
     this.#controlWs = null;
     if (ws !== null) {
@@ -737,6 +770,7 @@ export class RelayBridge {
 
     let legClosed = false;
     let sendChain: Promise<void> = Promise.resolve();
+    let authTimer: ReturnType<typeof setTimeout> | undefined;
     const leg: ActiveDataLeg = {
       connId: open.connId,
       deviceId: open.deviceId,
@@ -745,6 +779,8 @@ export class RelayBridge {
       close: (code = RelayCloseCode.PeerGone, reason = "closed") => {
         if (legClosed) return;
         legClosed = true;
+        clearTimeout(authTimer);
+        authTimer = undefined;
         leg.connection?.close();
         leg.connection = undefined;
         if (
@@ -765,7 +801,7 @@ export class RelayBridge {
     this.#activeLegs.set(open.connId, leg);
     this.#push();
 
-    const authTimer = setTimeout(() => {
+    authTimer = setTimeout(() => {
       if (leg.connection === undefined) {
         leg.close(RelayCloseCode.BadCredential, "e2ee_auth_timeout");
       }
@@ -806,156 +842,165 @@ export class RelayBridge {
         : Array.isArray(raw)
           ? Buffer.concat(raw)
           : Buffer.from(raw);
-      recvChain = recvChain.then(async () => {
-        if (legClosed) return;
-        let decrypted;
-        try {
-          decrypted = await session.decrypt(buf);
-        } catch (error) {
-          if (session.lockedOut) {
-            leg.close(RelayCloseCode.BadCredential, "decrypt_lockout");
-          } else {
-            this.#warn(
-              `[relay] decrypt failure on ${open.connId}: ${String(error)}`,
-            );
-          }
-          return;
-        }
-        const text = session.decodeText(decrypted);
-
-        if (decrypted.payloadType === E2eePayloadType.AuthJson) {
-          let control: E2eeControlPayload;
+      recvChain = recvChain
+        .then(async () => {
+          if (legClosed) return;
+          let decrypted;
           try {
-            control = JSON.parse(text) as E2eeControlPayload;
-          } catch {
-            leg.close(RelayCloseCode.BadCredential, "bad_auth_json");
+            decrypted = await session.decrypt(buf);
+          } catch (error) {
+            if (session.lockedOut) {
+              leg.close(RelayCloseCode.BadCredential, "decrypt_lockout");
+            } else {
+              this.#warn(
+                `[relay] decrypt failure on ${open.connId}: ${String(error)}`,
+              );
+            }
             return;
           }
+          const text = session.decodeText(decrypted);
 
-          if (control.type === "e2ee-auth") {
-            if (leg.connection !== undefined) return;
-            const authed = await this.#verifyE2eeAuth(
-              control,
-              session.transcriptHashB64,
-            );
-            if (!authed.ok) {
-              leg.close(RelayCloseCode.BadCredential, authed.reason);
+          if (decrypted.payloadType === E2eePayloadType.AuthJson) {
+            let control: E2eeControlPayload;
+            try {
+              control = JSON.parse(text) as E2eeControlPayload;
+            } catch {
+              leg.close(RelayCloseCode.BadCredential, "bad_auth_json");
               return;
             }
-            clearTimeout(authTimer);
-            leg.deviceId = authed.deviceId;
 
-            const hostSig = await signEd25519(
-              this.#identity.ed25519PrivateKey,
-              `yuki-host-auth-v1\n${session.transcriptHashB64}\n${authed.deviceId}`,
-            );
-            const reply: E2eeAuthenticated = {
-              type: "e2ee-authenticated",
-              v: E2EE_VERSION,
-              transcriptHashB64: session.transcriptHashB64,
-              deviceId: authed.deviceId,
-              hostEd25519PubB64: this.#identity.hostEd25519PubB64,
-              hostSignatureB64: hostSig,
-              ...(authed.resumeCommitted === undefined
-                ? {}
-                : { resumeCommitted: authed.resumeCommitted }),
-              ...(authed.resumeExpiresAt === undefined
-                ? {}
-                : { resumeExpiresAt: authed.resumeExpiresAt }),
-            };
-            await sendEncrypted(
-              E2eePayloadType.AuthJson,
-              JSON.stringify(reply),
-            );
+            if (control.type === "e2ee-auth") {
+              if (leg.connection !== undefined) return;
+              const authed = await this.#verifyE2eeAuth(
+                control,
+                session.transcriptHashB64,
+                open.connId,
+              );
+              if (!authed.ok) {
+                leg.close(RelayCloseCode.BadCredential, authed.reason);
+                return;
+              }
+              clearTimeout(authTimer);
+              leg.deviceId = authed.deviceId;
 
-            // Attach directly to Host's Wire — emits Wire `hello` immediately!
-            leg.connection = this.#pipe.attach({
-              send: (frame) => {
-                void sendEncrypted(
-                  E2eePayloadType.WireText,
-                  JSON.stringify(frame),
+              const hostSig = await signEd25519(
+                this.#identity.ed25519PrivateKey,
+                `yuki-host-auth-v1\n${session.transcriptHashB64}\n${authed.deviceId}`,
+              );
+              const reply: E2eeAuthenticated = {
+                type: "e2ee-authenticated",
+                v: E2EE_VERSION,
+                transcriptHashB64: session.transcriptHashB64,
+                deviceId: authed.deviceId,
+                hostEd25519PubB64: this.#identity.hostEd25519PubB64,
+                hostSignatureB64: hostSig,
+                ...(authed.resumeCommitted === undefined
+                  ? {}
+                  : { resumeCommitted: authed.resumeCommitted }),
+                ...(authed.resumeExpiresAt === undefined
+                  ? {}
+                  : { resumeExpiresAt: authed.resumeExpiresAt }),
+              };
+              await sendEncrypted(
+                E2eePayloadType.AuthJson,
+                JSON.stringify(reply),
+              );
+
+              // Attach directly to Host's Wire — emits Wire `hello` immediately!
+              leg.connection = this.#pipe.attach({
+                send: (frame) => {
+                  void sendEncrypted(
+                    E2eePayloadType.WireText,
+                    JSON.stringify(frame),
+                  );
+                },
+              });
+              this.#push();
+              return;
+            }
+
+            if (
+              control.type === "e2ee-rotate-credential" &&
+              leg.connection !== undefined &&
+              leg.deviceId !== undefined
+            ) {
+              const dev = this.#devices.get(leg.deviceId);
+              if (dev === undefined || dev.revokedAt !== null) {
+                leg.close(RelayCloseCode.BadCredential, "device_revoked");
+                return;
+              }
+              const expiresAt = Date.now() + RELAY_LIMITS.resumeTtlMs;
+              try {
+                const res = await this.#controlRequest(control.reqId, {
+                  type: "credential-install",
+                  reqId: control.reqId,
+                  deviceId: leg.deviceId,
+                  resumeTokenHash: control.resumeTokenHash,
+                  expiresAt,
+                });
+                const out: E2eeRotateCredentialResult =
+                  res.type === "credential-installed" && res.committed
+                    ? {
+                        type: "e2ee-rotate-credential-result",
+                        reqId: control.reqId,
+                        ok: true,
+                        committed: true,
+                        expiresAt: res.expiresAt,
+                      }
+                    : {
+                        type: "e2ee-rotate-credential-result",
+                        reqId: control.reqId,
+                        ok: false,
+                        error: "relay did not commit rotation",
+                      };
+                await sendEncrypted(
+                  E2eePayloadType.AuthJson,
+                  JSON.stringify(out),
                 );
-              },
-            });
-            this.#push();
+              } catch (error) {
+                const out: E2eeRotateCredentialResult = {
+                  type: "e2ee-rotate-credential-result",
+                  reqId: control.reqId,
+                  ok: false,
+                  error: error instanceof Error ? error.message : String(error),
+                };
+                await sendEncrypted(
+                  E2eePayloadType.AuthJson,
+                  JSON.stringify(out),
+                );
+              }
+              return;
+            }
             return;
           }
 
           if (
-            control.type === "e2ee-rotate-credential" &&
-            leg.connection !== undefined &&
-            leg.deviceId !== undefined
+            decrypted.payloadType === E2eePayloadType.WireText &&
+            leg.connection !== undefined
           ) {
-            const dev = this.#devices.get(leg.deviceId);
-            if (dev === undefined || dev.revokedAt !== null) {
-              leg.close(RelayCloseCode.BadCredential, "device_revoked");
-              return;
+            if (leg.deviceId !== undefined) {
+              const dev = this.#devices.get(leg.deviceId);
+              if (dev === undefined || dev.revokedAt !== null) {
+                leg.close(RelayCloseCode.BadCredential, "device_revoked");
+                return;
+              }
             }
-            const expiresAt = Date.now() + RELAY_LIMITS.resumeTtlMs;
-            try {
-              const res = await this.#controlRequest(control.reqId, {
-                type: "credential-install",
-                reqId: control.reqId,
-                deviceId: leg.deviceId,
-                resumeTokenHash: control.resumeTokenHash,
-                expiresAt,
-              });
-              const out: E2eeRotateCredentialResult =
-                res.type === "credential-installed" && res.committed
-                  ? {
-                      type: "e2ee-rotate-credential-result",
-                      reqId: control.reqId,
-                      ok: true,
-                      committed: true,
-                      expiresAt: res.expiresAt,
-                    }
-                  : {
-                      type: "e2ee-rotate-credential-result",
-                      reqId: control.reqId,
-                      ok: false,
-                      error: "relay did not commit rotation",
-                    };
-              await sendEncrypted(
-                E2eePayloadType.AuthJson,
-                JSON.stringify(out),
-              );
-            } catch (error) {
-              const out: E2eeRotateCredentialResult = {
-                type: "e2ee-rotate-credential-result",
-                reqId: control.reqId,
-                ok: false,
-                error: error instanceof Error ? error.message : String(error),
-              };
-              await sendEncrypted(
-                E2eePayloadType.AuthJson,
-                JSON.stringify(out),
-              );
-            }
-            return;
+            await leg.connection.handle(text);
           }
-          return;
-        }
-
-        if (
-          decrypted.payloadType === E2eePayloadType.WireText &&
-          leg.connection !== undefined
-        ) {
-          if (leg.deviceId !== undefined) {
-            const dev = this.#devices.get(leg.deviceId);
-            if (dev === undefined || dev.revokedAt !== null) {
-              leg.close(RelayCloseCode.BadCredential, "device_revoked");
-              return;
-            }
-          }
-          await leg.connection.handle(text);
-        }
-      });
+        })
+        .catch((error: unknown) => {
+          this.#warn(
+            `[relay] data leg ${open.connId} message error: ${String(error)}`,
+          );
+          leg.close(RelayCloseCode.PeerGone, "data_leg_error");
+        });
     });
   }
 
   async #verifyE2eeAuth(
     auth: E2eeAuth,
     expectedTranscriptHashB64: string,
+    connId: string,
   ): Promise<
     | {
         ok: true;
@@ -971,12 +1016,21 @@ export class RelayBridge {
     ) {
       return { ok: false, reason: "transcript_mismatch" };
     }
+    if (
+      typeof auth.deviceId !== "string" ||
+      !DEVICE_ID_PATTERN.test(auth.deviceId)
+    ) {
+      return { ok: false, reason: "invalid_device_id" };
+    }
 
     if (auth.mode === "pair") {
       this.#sweepExpiredNonces();
       const pending = this.#pairNonces.get(auth.pairNonce);
       if (pending === undefined || pending.expiresAt <= Date.now()) {
         return { ok: false, reason: "invalid_pair_nonce" };
+      }
+      if (this.#devices.get(auth.deviceId) !== undefined) {
+        return { ok: false, reason: "device_id_exists" };
       }
       const pubKey = await importEd25519PublicKey(auth.devicePubKeyB64).catch(
         () => undefined,
@@ -991,6 +1045,9 @@ export class RelayBridge {
       if (!(await verifyEd25519(pubKey, auth.signatureB64, msg))) {
         return { ok: false, reason: "bad_device_signature" };
       }
+      if (!this.#pairNonces.has(auth.pairNonce)) {
+        return { ok: false, reason: "invalid_pair_nonce" };
+      }
 
       const expiresAt = Date.now() + RELAY_LIMITS.resumeTtlMs;
       const installed = await this.#controlRequest(auth.installReqId, {
@@ -999,16 +1056,25 @@ export class RelayBridge {
         deviceId: auth.deviceId,
         resumeTokenHash: auth.resumeTokenHash,
         expiresAt,
+        connId,
       });
       if (installed.type !== "credential-installed" || !installed.committed) {
         return { ok: false, reason: "credential_install_failed" };
       }
 
-      this.#devices.register({
-        id: auth.deviceId,
-        name: auth.deviceName.trim() || "Mobile device",
-        pubKeyB64: auth.devicePubKeyB64,
-      });
+      if (!this.#pairNonces.has(auth.pairNonce)) {
+        return { ok: false, reason: "invalid_pair_nonce" };
+      }
+      try {
+        this.#devices.register({
+          id: auth.deviceId,
+          name: auth.deviceName.trim() || "Mobile device",
+          pubKeyB64: auth.devicePubKeyB64,
+        });
+      } catch {
+        return { ok: false, reason: "device_id_exists" };
+      }
+      this.#pairNonces.delete(auth.pairNonce);
       return {
         ok: true,
         deviceId: auth.deviceId,

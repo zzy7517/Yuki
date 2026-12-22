@@ -15,8 +15,11 @@ export async function diagnose(
   const timeout = AbortSignal.timeout(3500);
   if (address.relay) {
     try {
-      const relayHttp = address.relay.url.replace(/^ws/, "http");
-      const up = await fetch(`${relayHttp}/up`, {
+      const relayUp = new URL(
+        "/up",
+        address.relay.url.replace(/^ws/i, "http"),
+      ).toString();
+      const up = await fetch(relayUp, {
         signal: timeout,
         redirect: "error",
       });

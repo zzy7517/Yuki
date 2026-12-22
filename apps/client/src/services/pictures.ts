@@ -97,6 +97,8 @@ function load(
       ? readAttachmentOverWire(
           (args) => host.call("attachments", "readChunk", args),
           id,
+          undefined,
+          AbortSignal.timeout(AUTHED_GET_TIMEOUTS.picture),
         ).then(({ bytes, contentType }) => {
           const type = contentType.split(";")[0];
           if (!isPictureType(type)) throw new Error(`${path}: not a picture`);

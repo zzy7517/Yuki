@@ -35,10 +35,18 @@ export function CenterFileTabView(props: {
   });
 
   // If no status snapshot was cached yet (e.g. opened directly from a chat file link),
-  // refresh status in the background without blocking the file/diff request.
-  if (!state.status()) void state.read();
-
+  // read status now. When `rootPath` is also absent, wait for `state.status()` before opening
+  // so `resolvedPath()` and the draft scope key cannot drift and orphan unsaved edits.
+  const needsInitialStatus = !state.status();
+  const waitStatusBeforeOpen = needsInitialStatus && !props.tab.rootPath;
+  const initialRead = needsInitialStatus ? state.read() : undefined;
+  let initialReadDone = !waitStatusBeforeOpen;
+  let alive = true;
   let lastJumpSeq = 0;
+
+  cleanup(() => {
+    alive = false;
+  });
 
   // Propagate resolved checkout root back to the tab controller for full-path & terminal labels.
   effect(() => {
@@ -68,13 +76,21 @@ export function CenterFileTabView(props: {
   }
 
   // Initial load and subsequent mode switches / line jumps for the same open file tab.
-  // Never block on `taskWorkspace.status`: `initialRootPath` and the shared status cache
-  // already supply the checkout scope so the diff/file request fires immediately.
+  // When `statusCache` is warm or `rootPath` is already known, fire the file/diff request
+  // immediately without blocking on `taskWorkspace.status`.
   effect(() => {
     const seq = props.tab.jumpSeq;
     if (seq === lastJumpSeq) return;
     lastJumpSeq = seq;
     const current = props.tab;
+    if (!initialReadDone && initialRead) {
+      void initialRead.then(() => {
+        initialReadDone = true;
+        if (!alive || props.tab.jumpSeq !== seq) return;
+        untracked(() => openRequested(props.tab));
+      });
+      return;
+    }
     untracked(() => openRequested(current));
   });
 

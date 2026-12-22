@@ -357,4 +357,414 @@ describe("standalone single-node relay server", () => {
     );
     expect((await waitClose(ws)).code).toBe(RelayCloseCode.Draining);
   });
+
+  test("refuses to re-activate a revoked device via credential-install", async () => {
+    const relay = await startRelayServer({ port: 0, dbPath: ":memory:" });
+    servers.push(relay);
+    const host = await connectHostControl(relay);
+
+    const token1 = randomTokenB64Url(32);
+    const token2 = randomTokenB64Url(32);
+    host.ws.send(
+      JSON.stringify({
+        type: "credential-install",
+        reqId: "req-1",
+        deviceId: "revoked-dev-1",
+        resumeTokenHash: await sha256B64Url(token1),
+        expiresAt: Date.now() + RELAY_LIMITS.resumeTtlMs,
+      }),
+    );
+    const installed1 = JSON.parse(
+      (await nextMessage(host.ws)).data.toString("utf8"),
+    ) as Extract<RelayToHostControl, { type: "credential-installed" }>;
+    expect(installed1.committed).toBe(true);
+
+    host.ws.send(
+      JSON.stringify({
+        type: "device-revoke",
+        reqId: "rev-1",
+        deviceId: "revoked-dev-1",
+      }),
+    );
+    await nextMessage(host.ws);
+
+    // Attempting to install a new credential for the revoked device must be refused.
+    host.ws.send(
+      JSON.stringify({
+        type: "credential-install",
+        reqId: "req-2",
+        deviceId: "revoked-dev-1",
+        resumeTokenHash: await sha256B64Url(token2),
+        expiresAt: Date.now() + RELAY_LIMITS.resumeTtlMs,
+      }),
+    );
+    const installed2 = JSON.parse(
+      (await nextMessage(host.ws)).data.toString("utf8"),
+    ) as Extract<RelayToHostControl, { type: "credential-installed" }>;
+    expect(installed2.committed).toBe(false);
+    expect(installed2.error).toBe("device_revoked");
+
+    // Token2 must not authenticate.
+    const verify = relay.store.verifyCredential(
+      host.relayHostId,
+      await sha256B64Url(token2),
+    );
+    expect(verify.ok).toBe(false);
+  });
+
+  test("supports detached host resume after control disconnect and closes splices on TTL expiry", async () => {
+    const relay = await startRelayServer({
+      port: 0,
+      dbPath: ":memory:",
+      detachedHostTtlMs: 250,
+    });
+    servers.push(relay);
+
+    const host = await connectHostControl(relay);
+    const resumeToken = randomTokenB64Url(32);
+    host.ws.send(
+      JSON.stringify({
+        type: "credential-install",
+        reqId: "req-det-1",
+        deviceId: "device-det-1",
+        resumeTokenHash: await sha256B64Url(resumeToken),
+        expiresAt: Date.now() + RELAY_LIMITS.resumeTtlMs,
+      }),
+    );
+    await nextMessage(host.ws);
+
+    const clientEph = await generateX25519KeyPair();
+    const e2eeHello: E2eeHello = {
+      v: E2EE_VERSION,
+      clientEphemeralPubB64: (await exportKeyPair(clientEph)).publicKeyB64,
+      clientNonceB64: randomTokenB64Url(32),
+    };
+    const clientWs = track(
+      new WebSocket(`${relay.wsUrl}/v1/connect/${host.relayHostId}`),
+    );
+    await new Promise<void>((r) => clientWs.once("open", () => r()));
+    clientWs.send(
+      JSON.stringify({
+        type: "relay-auth",
+        v: RELAY_PROTOCOL_VERSION,
+        credential: resumeToken,
+        e2eeHello,
+      }),
+    );
+    const connOpen = JSON.parse(
+      (await nextMessage(host.ws)).data.toString("utf8"),
+    ) as Extract<RelayToHostControl, { type: "conn-open" }>;
+
+    const hostEph = await generateX25519KeyPair();
+    const e2eeReady: E2eeReady = {
+      v: E2EE_VERSION,
+      sessionIdB64: randomTokenB64Url(32),
+      hostEphemeralPubB64: (await exportKeyPair(hostEph)).publicKeyB64,
+      hostNonceB64: randomTokenB64Url(32),
+    };
+    const hostDataWs = track(
+      new WebSocket(`${relay.wsUrl}/v1/host/data/${connOpen.connId}`, {
+        headers: {
+          "x-yuki-conn-ticket": connOpen.connTicket,
+          "x-yuki-generation": String(host.ack.generation),
+          "x-yuki-e2ee-ready": Buffer.from(
+            JSON.stringify(e2eeReady),
+            "utf8",
+          ).toString("base64url"),
+        },
+      }),
+    );
+    await new Promise<void>((r) => hostDataWs.once("open", () => r()));
+    await nextMessage(clientWs);
+    expect(relay.activeSplices()).toBe(1);
+
+    // Drop control WS completely BEFORE reconnecting -> host moves into detachedHosts.
+    const oldControlClosed = waitClose(host.ws);
+    host.ws.close();
+    await oldControlClosed;
+    expect(relay.hosts()).toBe(0);
+    expect(relay.activeSplices()).toBe(1);
+
+    // Reconnect within TTL using controlResumeSecret -> preserves generation and live splice.
+    const resumed = await connectHostControl(relay, {
+      controlResumeSecret: host.ack.controlResumeSecret,
+      x25519: host.x25519,
+      ed25519: host.ed25519,
+    });
+    expect(resumed.ack.generation).toBe(host.ack.generation);
+    expect(resumed.ack.activeConnIds).toContain(connOpen.connId);
+
+    // Splice still forwards frames cleanly.
+    clientWs.send(Buffer.from("still-alive"), { binary: true });
+    const echoed = await nextMessage(hostDataWs);
+    expect(echoed.data.toString("utf8")).toBe("still-alive");
+
+    // Now drop control WS and let detachedHostTtlMs expire -> active splice is torn down.
+    const clientClosed = waitClose(clientWs);
+    resumed.ws.close();
+    expect((await clientClosed).code).toBe(RelayCloseCode.HostOffline);
+    expect(relay.activeSplices()).toBe(0);
+
+    // Also verify stop() synchronously cleans up detached hosts with long TTLs.
+    const relayLongTtl = await startRelayServer({
+      port: 0,
+      dbPath: ":memory:",
+      detachedHostTtlMs: 30_000,
+    });
+    servers.push(relayLongTtl);
+    const host2 = await connectHostControl(relayLongTtl);
+    const tok2 = randomTokenB64Url(32);
+    host2.ws.send(
+      JSON.stringify({
+        type: "credential-install",
+        reqId: "req-stop-1",
+        deviceId: "device-stop-1",
+        resumeTokenHash: await sha256B64Url(tok2),
+        expiresAt: Date.now() + RELAY_LIMITS.resumeTtlMs,
+      }),
+    );
+    await nextMessage(host2.ws);
+    const client2 = track(
+      new WebSocket(`${relayLongTtl.wsUrl}/v1/connect/${host2.relayHostId}`),
+    );
+    await new Promise<void>((r) => client2.once("open", () => r()));
+    client2.send(
+      JSON.stringify({
+        type: "relay-auth",
+        v: RELAY_PROTOCOL_VERSION,
+        credential: tok2,
+        e2eeHello,
+      }),
+    );
+    const open2 = JSON.parse(
+      (await nextMessage(host2.ws)).data.toString("utf8"),
+    ) as Extract<RelayToHostControl, { type: "conn-open" }>;
+    const data2 = track(
+      new WebSocket(`${relayLongTtl.wsUrl}/v1/host/data/${open2.connId}`, {
+        headers: {
+          "x-yuki-conn-ticket": open2.connTicket,
+          "x-yuki-generation": String(host2.ack.generation),
+          "x-yuki-e2ee-ready": Buffer.from(
+            JSON.stringify(e2eeReady),
+            "utf8",
+          ).toString("base64url"),
+        },
+      }),
+    );
+    await new Promise<void>((r) => data2.once("open", () => r()));
+    await nextMessage(client2);
+    const detached2 = waitClose(host2.ws);
+    host2.ws.close();
+    await detached2;
+    expect(relayLongTtl.activeSplices()).toBe(1);
+
+    const client2Closed = waitClose(client2);
+    servers.splice(servers.indexOf(relayLongTtl), 1);
+    await relayLongTtl.stop();
+    expect((await client2Closed).code).toBe(RelayCloseCode.Draining);
+    expect(relayLongTtl.activeSplices()).toBe(0);
+  });
+
+  test("tracks deviceId on initial invite pairing splice upon credential-install so revoke kills it", async () => {
+    const relay = await startRelayServer({
+      port: 0,
+      dbPath: ":memory:",
+      inviteCooldownMs: 0,
+    });
+    servers.push(relay);
+    const host = await connectHostControl(relay);
+
+    const inviteToken = randomTokenB64Url(32);
+    host.ws.send(
+      JSON.stringify({
+        type: "invite-create",
+        reqId: "inv-1",
+        inviteTokenHash: await sha256B64Url(inviteToken),
+        expiresAt: Date.now() + 60_000,
+        maxUses: 2,
+      }),
+    );
+    await nextMessage(host.ws);
+
+    // Client connects with invite (so pending.deviceId is undefined).
+    const clientEph = await generateX25519KeyPair();
+    const e2eeHello: E2eeHello = {
+      v: E2EE_VERSION,
+      clientEphemeralPubB64: (await exportKeyPair(clientEph)).publicKeyB64,
+      clientNonceB64: randomTokenB64Url(32),
+    };
+    const clientWs = track(
+      new WebSocket(`${relay.wsUrl}/v1/connect/${host.relayHostId}`),
+    );
+    await new Promise<void>((r) => clientWs.once("open", () => r()));
+    clientWs.send(
+      JSON.stringify({
+        type: "relay-auth",
+        v: RELAY_PROTOCOL_VERSION,
+        credential: inviteToken,
+        e2eeHello,
+      }),
+    );
+    const connOpen = JSON.parse(
+      (await nextMessage(host.ws)).data.toString("utf8"),
+    ) as Extract<RelayToHostControl, { type: "conn-open" }>;
+    expect(connOpen.credentialKind).toBe("invite");
+    expect(connOpen.deviceId).toBeUndefined();
+
+    const hostEph = await generateX25519KeyPair();
+    const e2eeReady: E2eeReady = {
+      v: E2EE_VERSION,
+      sessionIdB64: randomTokenB64Url(32),
+      hostEphemeralPubB64: (await exportKeyPair(hostEph)).publicKeyB64,
+      hostNonceB64: randomTokenB64Url(32),
+    };
+    const hostDataWs = track(
+      new WebSocket(`${relay.wsUrl}/v1/host/data/${connOpen.connId}`, {
+        headers: {
+          "x-yuki-conn-ticket": connOpen.connTicket,
+          "x-yuki-generation": String(host.ack.generation),
+          "x-yuki-e2ee-ready": Buffer.from(
+            JSON.stringify(e2eeReady),
+            "utf8",
+          ).toString("base64url"),
+        },
+      }),
+    );
+    await new Promise<void>((r) => hostDataWs.once("open", () => r()));
+    await nextMessage(clientWs);
+
+    // Host installs credential during pairing (without passing connId -> matches unique untracked splice).
+    host.ws.send(
+      JSON.stringify({
+        type: "credential-install",
+        reqId: "pair-inst-1",
+        deviceId: "paired-phone-1",
+        resumeTokenHash: await sha256B64Url(randomTokenB64Url(32)),
+        expiresAt: Date.now() + RELAY_LIMITS.resumeTtlMs,
+      }),
+    );
+    const instAck = JSON.parse(
+      (await nextMessage(host.ws)).data.toString("utf8"),
+    ) as Extract<RelayToHostControl, { type: "credential-installed" }>;
+    expect(instAck.committed).toBe(true);
+
+    // Revoking paired-phone-1 must kill the live initial pairing splice immediately!
+    const clientClosed = waitClose(clientWs);
+    host.ws.send(
+      JSON.stringify({
+        type: "device-revoke",
+        reqId: "pair-rev-1",
+        deviceId: "paired-phone-1",
+      }),
+    );
+    await nextMessage(host.ws);
+    expect((await clientClosed).code).toBe(RelayCloseCode.BadCredential);
+    expect(relay.activeSplices()).toBe(0);
+  });
+
+  test("enforces maxConnsPerHost including pendingAttaches and serializes control frames", async () => {
+    const relay = await startRelayServer({
+      port: 0,
+      dbPath: ":memory:",
+      attachDeadlineMs: 10_000,
+    });
+    servers.push(relay);
+    const host = await connectHostControl(relay);
+
+    // Pipeline credential-install and device-revoke back-to-back in the same tick.
+    const receivedControl: RelayToHostControl[] = [];
+    const controlWaiters: Array<(msg: RelayToHostControl) => void> = [];
+    host.ws.on("message", (raw) => {
+      const parsed = JSON.parse(raw.toString("utf8")) as RelayToHostControl;
+      const waiter = controlWaiters.shift();
+      if (waiter !== undefined) waiter(parsed);
+      else receivedControl.push(parsed);
+    });
+    const nextControl = (): Promise<RelayToHostControl> => {
+      const queued = receivedControl.shift();
+      if (queued !== undefined) return Promise.resolve(queued);
+      return new Promise((resolve) => controlWaiters.push(resolve));
+    };
+
+    const revokedToken = randomTokenB64Url(32);
+    const activeToken = randomTokenB64Url(32);
+    host.ws.send(
+      JSON.stringify({
+        type: "credential-install",
+        reqId: "pipe-1",
+        deviceId: "pipe-dev-1",
+        resumeTokenHash: await sha256B64Url(revokedToken),
+        expiresAt: Date.now() + RELAY_LIMITS.resumeTtlMs,
+      }),
+    );
+    host.ws.send(
+      JSON.stringify({
+        type: "device-revoke",
+        reqId: "pipe-2",
+        deviceId: "pipe-dev-1",
+      }),
+    );
+    host.ws.send(
+      JSON.stringify({
+        type: "credential-install",
+        reqId: "pipe-3",
+        deviceId: "pipe-dev-2",
+        resumeTokenHash: await sha256B64Url(activeToken),
+        expiresAt: Date.now() + RELAY_LIMITS.resumeTtlMs,
+      }),
+    );
+    const r1 = await nextControl();
+    const r2 = await nextControl();
+    const r3 = await nextControl();
+    expect(r1.type).toBe("credential-installed");
+    expect(r2.type).toBe("device-revoked");
+    expect(r3.type).toBe("credential-installed");
+    expect(
+      relay.store.verifyCredential(
+        host.relayHostId,
+        await sha256B64Url(revokedToken),
+      ).ok,
+    ).toBe(false);
+
+    // Fill maxConnsPerHost slots purely with pendingAttaches (host does not attach data legs).
+    const clientEph = await generateX25519KeyPair();
+    const e2eeHello: E2eeHello = {
+      v: E2EE_VERSION,
+      clientEphemeralPubB64: (await exportKeyPair(clientEph)).publicKeyB64,
+      clientNonceB64: randomTokenB64Url(32),
+    };
+    for (let i = 0; i < RELAY_LIMITS.maxConnsPerHost; i += 1) {
+      const ws = track(
+        new WebSocket(`${relay.wsUrl}/v1/connect/${host.relayHostId}`),
+      );
+      await new Promise<void>((r) => ws.once("open", () => r()));
+      ws.send(
+        JSON.stringify({
+          type: "relay-auth",
+          v: RELAY_PROTOCOL_VERSION,
+          credential: activeToken,
+          e2eeHello,
+        }),
+      );
+      const openMsg = await nextControl();
+      expect(openMsg.type).toBe("conn-open");
+    }
+
+    // The (maxConnsPerHost + 1)-th connection must be rejected with 4429 host_conn_limit.
+    const overflowWs = track(
+      new WebSocket(`${relay.wsUrl}/v1/connect/${host.relayHostId}`),
+    );
+    await new Promise<void>((r) => overflowWs.once("open", () => r()));
+    overflowWs.send(
+      JSON.stringify({
+        type: "relay-auth",
+        v: RELAY_PROTOCOL_VERSION,
+        credential: activeToken,
+        e2eeHello,
+      }),
+    );
+    const overflowClose = await waitClose(overflowWs);
+    expect(overflowClose.code).toBe(RelayCloseCode.OverloadedOrWedged);
+    expect(overflowClose.reason).toBe("host_conn_limit");
+  });
 });

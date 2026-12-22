@@ -172,17 +172,31 @@ test("on phones the Leader memory opens from Conversation info", async () => {
   await app.waitFor("text:Memory of free-ada");
 });
 
-test("SQLite raw log plugin shows project memory on direct chats, lists L0 cache, invalidates entries, and searches L2 logs", async () => {
+test("SQLite raw log plugin shows project memory on direct chats, lists L0 cache without duplicating page-1 L0 text, invalidates entries, distinguishes search errors, and searches L2 logs", async () => {
   const app = await show("sqlite");
   await app.waitFor("label:Project memory");
   await app.press("label:Project memory");
   await app.waitFor("text:SQLite · Raw log plugin");
+  await app.waitFor(
+    "text:L1 Session Directory (L2 Raw Log Index)\n• conv:alpha [seq 1..7, 7 events]: Alpha summary",
+  );
   await app.waitFor("text:merge_policy: Use squash merge");
+  // Inline L0 section from page 1 must be stripped so L0 is never rendered twice
+  expect(
+    app.shows("text:L0 Hot Cache\n• merge_policy: Use squash merge [events 1]"),
+  ).toBe(false);
   await app.press("label:Invalidate");
   expect(app.shows("text:merge_policy: Use squash merge")).toBe(false);
+  // Failed search must display an error state rather than pretending there were no matches
+  await app.type("label:Search", "boom");
+  await app.press("label:Search");
+  await app.waitFor("text:Could not load memory");
+  expect(app.shows("text:No matching log entries")).toBe(false);
+  // Subsequent valid search clears the error and renders results
   await app.type("label:Search", "repro");
   await app.press("label:Search");
   await app.waitFor(
     "text:[conv:alpha#7] cargo test --release --test leak_repro",
   );
+  expect(app.shows("text:Could not load memory")).toBe(false);
 });

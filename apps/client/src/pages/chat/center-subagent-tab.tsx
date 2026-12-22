@@ -53,7 +53,7 @@ function toolBlockOf(
 ): ToolBlock {
   return {
     type: "tool",
-    id: `${step.round}:${step.callId}:${step.seq}`,
+    id: `${step.round}:${step.callId}`,
     name: step.name,
     status: step.status,
     input: step.input,
@@ -67,6 +67,32 @@ function toolBlockOf(
         }
       : {}),
   };
+}
+
+export interface KeyedNativeChildStep {
+  readonly key: string;
+  readonly step: NativeChildStep;
+}
+
+/**
+ * Assign stable list keys to native child steps so streaming `text_delta` updates
+ * (which advance `step.seq`) update `<Markdown>` in place instead of remounting it.
+ */
+export function keyedNativeChildSteps(
+  steps: readonly NativeChildStep[],
+): readonly KeyedNativeChildStep[] {
+  const textOrdinals = new Map<number, number>();
+  return steps.map((step) => {
+    if (step.kind === "tool") {
+      return { key: `tool:${step.round}:${step.callId}`, step };
+    }
+    if (step.kind === "text") {
+      const ordinal = textOrdinals.get(step.round) ?? 0;
+      textOrdinals.set(step.round, ordinal + 1);
+      return { key: `text:${step.round}:${ordinal}`, step };
+    }
+    return { key: `status:${step.round}:${step.seq}`, step };
+  });
 }
 
 function truncationMessages(
@@ -194,6 +220,8 @@ export function CenterSubagentTabView(props: {
     }
     return snap?.steps ?? [];
   });
+
+  const keyedSteps = computed(() => keyedNativeChildSteps(steps()));
 
   const isLive = () => currentMeta()?.live === true;
   const reasons = computed<NativeChildTruncationReason[]>(() => {
@@ -460,15 +488,9 @@ export function CenterSubagentTabView(props: {
                     </View>
                   }
                 >
-                  <Each
-                    of={steps()}
-                    key={(step) =>
-                      step.kind === "tool"
-                        ? `tool:${step.round}:${step.callId}`
-                        : `${step.kind}:${step.round}:${step.seq}`
-                    }
-                  >
-                    {(step, index) => {
+                  <Each of={keyedSteps()} key={(entry) => entry.key}>
+                    {(entry, index) => {
+                      const step = () => entry().step;
                       const round = () => roundDivider(index());
                       return (
                         <View style={{ gap: space[4] }}>

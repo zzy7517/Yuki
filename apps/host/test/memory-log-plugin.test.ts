@@ -1,18 +1,21 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type {
   ConversationResults,
   ProjectResults,
   TaskResults,
 } from "@yuki/client-contracts";
-import { assert, describe, expect, it } from "vitest";
+import { assert, describe, expect, it, vi } from "vitest";
 import { PERSONAL, projectScope } from "../src/memory";
 import { HostPluginManager } from "../src/plugins";
 import {
   MEMORY_LOG_PLUGIN_ID,
+  MemoryLogPlugin,
   MemoryLogStore,
 } from "../src/plugins/memory-log";
+import { redactEventText } from "../src/plugins/memory-log/redact";
 import { buildMemoryLogTools } from "../src/plugins/memory-log/tools";
 import { registryOf, runtimeOf, World } from "./world";
 
@@ -91,6 +94,103 @@ describe("HostPluginManager", () => {
       expect(
         manager.sessionTools({ agentId: "a1", conversationId: "c1" }),
       ).toHaveLength(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes concurrent enable/disable per plugin and isolates provider failures", async () => {
+    const dir = tempDir("yuki-plugin-lock-");
+    try {
+      const warnings: string[] = [];
+      const manager = new HostPluginManager({
+        dataDir: dir,
+        warn: (line) => warnings.push(line),
+      });
+      let activateCount = 0;
+      let deactivateCount = 0;
+      const gate = Promise.withResolvers<void>();
+
+      manager.register({
+        manifest: {
+          id: "test.slow",
+          name: "Slow",
+          version: "1.0.0",
+          description: "Slow async lifecycle plugin",
+          capabilities: ["mcp:tools"],
+        },
+        async activate() {
+          activateCount += 1;
+          await gate.promise;
+        },
+        deactivate() {
+          deactivateCount += 1;
+        },
+      });
+
+      const firstEnable = manager.enable("test.slow");
+      const secondEnable = manager.enable("test.slow");
+      const disableAfter = manager.disable("test.slow");
+      gate.resolve();
+      await Promise.all([firstEnable, secondEnable, disableAfter]);
+
+      expect(activateCount).toBe(1);
+      expect(deactivateCount).toBe(1);
+      expect(manager.isEnabled("test.slow")).toBe(false);
+
+      manager.register({
+        manifest: {
+          id: "test.bad",
+          name: "Bad",
+          version: "1.0.0",
+          description: "Throws in providers",
+          capabilities: ["mcp:tools", "prompt:note"],
+        },
+        activate(ctx) {
+          ctx.registerSessionTools(() => {
+            throw new Error("boom-tools");
+          });
+          ctx.registerPromptNote(() => {
+            throw new Error("boom-note");
+          });
+        },
+      });
+      manager.register({
+        manifest: {
+          id: "test.ok",
+          name: "Ok",
+          version: "1.0.0",
+          description: "Healthy plugin",
+          capabilities: ["mcp:tools", "prompt:note"],
+        },
+        activate(ctx) {
+          ctx.registerSessionTools(() => [
+            {
+              name: "healthy_tool",
+              description: "ok",
+              inputSchema: { type: "object", properties: {} },
+              handler: () => "ok",
+            },
+          ]);
+          ctx.registerPromptNote(() => "healthy-note");
+        },
+      });
+
+      await manager.enable("test.bad");
+      await manager.enable("test.ok");
+
+      const tools = manager.sessionTools({
+        agentId: "a1",
+        conversationId: "c1",
+      });
+      expect(tools.map((t) => t.name)).toEqual(["healthy_tool"]);
+      const notes = await manager.promptNotes(
+        { scopes: [PERSONAL], writeScope: PERSONAL, role: "global_leader" },
+        "q",
+      );
+      expect(notes).toEqual(["healthy-note"]);
+      expect(warnings.some((w) => w.includes("boom-tools"))).toBe(true);
+      expect(warnings.some((w) => w.includes("boom-note"))).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -318,6 +418,19 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
           "SELECT 1 FROM v_events; SELECT 2 FROM v_events",
         ),
       ).toThrow(/single SELECT/u);
+      // Recursive CTEs and printf() must be denied by SQLite authorizer
+      expect(() =>
+        store.queryReadOnly(
+          ["project-a"],
+          "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt WHERE x < 10) SELECT x FROM cnt",
+        ),
+      ).toThrow(/prohibited|not authorized/u);
+      expect(() =>
+        store.queryReadOnly(
+          ["project-a"],
+          "SELECT printf('%s', content) FROM v_events",
+        ),
+      ).toThrow(/prohibited|not authorized/u);
 
       // Verify MCP tool wrapper enforces the same scope isolation
       const tools = buildMemoryLogTools({
@@ -339,6 +452,552 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect((blocked as { isError?: boolean }).isError).toBe(true);
     } finally {
       store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("redacts JSON quoted secrets, unclosed PEMs, URL credentials, AWS/Slack tokens, and counts post-redaction truncation", () => {
+    const jsonPayload = JSON.stringify({
+      api_key: "super-secret-json-key",
+      db_password: "pass with spaces",
+      safe_count: 42,
+    });
+    const jsonRes = redactEventText(jsonPayload);
+    expect(jsonRes.redacted).toBe(true);
+    expect(jsonRes.text).not.toContain("super-secret-json-key");
+    expect(jsonRes.text).not.toContain("pass with spaces");
+    expect(JSON.parse(jsonRes.text)).toEqual({
+      api_key: "[REDACTED]",
+      db_password: "[REDACTED]",
+      safe_count: 42,
+    });
+
+    const unclosedPem = redactEventText(
+      "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAsecretdata",
+    );
+    expect(unclosedPem.redacted).toBe(true);
+    expect(unclosedPem.text).toBe("before\n[REDACTED_PRIVATE_KEY]");
+    expect(unclosedPem.text).not.toContain("MIIEpAIBAAKCAQEAsecretdata");
+
+    const urlCreds = redactEventText(
+      "connect postgres://admin:s3cr3tPass@db.internal:5432/app and redis://:onlypass@127.0.0.1:6379",
+    );
+    expect(urlCreds.redacted).toBe(true);
+    expect(urlCreds.text).toContain(
+      "postgres://admin:[REDACTED]@db.internal:5432/app",
+    );
+    expect(urlCreds.text).toContain("redis://:[REDACTED]@127.0.0.1:6379");
+    expect(urlCreds.text).not.toContain("s3cr3tPass");
+    expect(urlCreds.text).not.toContain("onlypass");
+
+    const fakeAwsKey = ["AKIA", "IOSFODNN7", "EXAMPLE"].join("");
+    const fakeSlackToken = [
+      "xoxb",
+      "1234567890",
+      "123456789012",
+      "AbCdEfGhIjKlMnOpQrStUvWx",
+    ].join("-");
+    const cloudTokens = redactEventText(
+      `aws ${fakeAwsKey} slack ${fakeSlackToken}`,
+    );
+    expect(cloudTokens.redacted).toBe(true);
+    expect(cloudTokens.text).toContain("[REDACTED_AWS_KEY]");
+    expect(cloudTokens.text).toContain("[REDACTED_SLACK_TOKEN]");
+    expect(cloudTokens.text).not.toContain(fakeAwsKey);
+    expect(cloudTokens.text).not.toContain("123456789012");
+
+    // Truncation count must reflect normalized/redacted text length, not raw CRLF length
+    const withCrlf = "a\r\n".repeat(8_500); // raw.length = 25500, normalized text.length = 17000
+    const clipped = redactEventText(withCrlf);
+    expect(clipped.redacted).toBe(true);
+    expect(clipped.text).toContain("[truncated 1000 chars]");
+    expect(clipped.text).not.toContain("[truncated 9500 chars]");
+  });
+
+  it("restricts cache invalidation to writeScope, validates and upserts topic pointers, escapes LIKE wildcards, and rolls back appendEvent atomically", () => {
+    const dir = tempDir("yuki-mem-scope-");
+    const dbPath = join(dir, "memory-log.db");
+    const store = new MemoryLogStore(dbPath);
+    try {
+      const now = 1_700_000_000_000;
+      store.upsertSession({
+        id: "conv:p1",
+        scope: "project-1",
+        title: "100% done foo_bar",
+        startedAt: now,
+      });
+      store.upsertSession({
+        id: "conv:p2",
+        scope: "project-1",
+        title: "1000 done fooXbar",
+        startedAt: now + 1,
+      });
+      store.upsertSession({
+        id: "conv:other",
+        scope: "project-2",
+        title: "Other project",
+        startedAt: now + 2,
+      });
+      store.appendEvent({
+        sessionId: "conv:p1",
+        ts: now + 10,
+        role: "user",
+        kind: "user_msg",
+        content: "hello p1",
+      });
+      store.appendEvent({
+        sessionId: "conv:p2",
+        ts: now + 11,
+        role: "user",
+        kind: "user_msg",
+        content: "hello p2",
+      });
+
+      // listSessions escapes LIKE % and _ wildcards
+      expect(
+        store.listSessions(["project-1"], { query: "100%" }).map((s) => s.id),
+      ).toEqual(["conv:p1"]);
+      expect(
+        store
+          .listSessions(["project-1"], { query: "foo_bar" })
+          .map((s) => s.id),
+      ).toEqual(["conv:p1"]);
+
+      // memory_cache_invalidate must only invalidate entries in scope.writeScope
+      const personalCache = store.setHotCache(PERSONAL, {
+        key: "global_pref",
+        value: "concise",
+      });
+      const projCache = store.setHotCache("project-1", {
+        key: "proj_pref",
+        value: "squash",
+      });
+      const tools = buildMemoryLogTools({
+        store: () => store,
+        sync: () => {},
+        scope: {
+          scopes: [PERSONAL, "project-1"],
+          writeScope: "project-1",
+          role: "project_chat",
+        },
+      });
+      const invTool = tools.find((t) => t.name === "memory_cache_invalidate");
+      assert.isDefined(invTool);
+      const crossResult = JSON.parse(
+        String(
+          invTool.handler(
+            { id: personalCache.id },
+            { signal: new AbortController().signal },
+          ),
+        ),
+      ) as { invalidated: boolean };
+      expect(crossResult.invalidated).toBe(false);
+      expect(store.listHotCache([PERSONAL])).toHaveLength(1);
+
+      const ownResult = JSON.parse(
+        String(
+          invTool.handler(
+            { id: projCache.id },
+            { signal: new AbortController().signal },
+          ),
+        ),
+      ) as { invalidated: boolean };
+      expect(ownResult.invalidated).toBe(true);
+
+      // upsertTopicPointer validates session ownership, endSeq >= startSeq, and true upsert
+      expect(() =>
+        store.upsertTopicPointer(
+          "project-1",
+          {
+            topic: "cross",
+            hint: "should fail",
+            sessionId: "conv:other",
+            startSeq: 1,
+            endSeq: 2,
+          },
+          ["project-1"],
+        ),
+      ).toThrow(/outside authorized scope/u);
+      expect(() =>
+        store.upsertTopicPointer(
+          "project-1",
+          {
+            topic: "bad_range",
+            hint: "should fail",
+            sessionId: "conv:p1",
+            startSeq: 5,
+            endSeq: 2,
+          },
+          ["project-1"],
+        ),
+      ).toThrow(/Invalid seq range/u);
+
+      const tp1 = store.upsertTopicPointer(
+        "project-1",
+        {
+          topic: "build_cmd",
+          hint: "initial hint",
+          sessionId: "conv:p1",
+          startSeq: 1,
+          endSeq: 3,
+        },
+        ["project-1"],
+      );
+      const tp2 = store.upsertTopicPointer(
+        "project-1",
+        {
+          topic: "build_cmd",
+          hint: "updated hint",
+          sessionId: "conv:p1",
+          startSeq: 2,
+          endSeq: 6,
+        },
+        ["project-1"],
+      );
+      expect(tp2.id).toBe(tp1.id);
+      expect(tp2.hint).toBe("updated hint");
+      expect(tp2.startSeq).toBe(2);
+      expect(tp2.endSeq).toBe(6);
+      expect(store.listTopicPointers(["project-1"])).toHaveLength(1);
+
+      // appendEvent rolls back atomically on partial failure
+      const rawDb = new DatabaseSync(dbPath);
+      try {
+        rawDb.exec(
+          "CREATE TRIGGER fail_session_update BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'session update blocked'); END",
+        );
+        expect(() =>
+          store.appendEvent({
+            sessionId: "conv:p1",
+            ts: now + 99,
+            role: "user",
+            kind: "user_msg",
+            content: "orphan-check-marker-999",
+          }),
+        ).toThrow(/session update blocked/u);
+        rawDb.exec("DROP TRIGGER fail_session_update");
+        const count = rawDb
+          .prepare(
+            "SELECT COUNT(*) AS c FROM events WHERE content LIKE '%orphan-check-marker-999%'",
+          )
+          .get() as { c: number };
+        const ftsCount = rawDb
+          .prepare(
+            "SELECT COUNT(*) AS c FROM events_fts_u61 WHERE events_fts_u61 MATCH '\"orphan\"'",
+          )
+          .get() as { c: number };
+        expect(count.c).toBe(0);
+        expect(ftsCount.c).toBe(0);
+      } finally {
+        rawDb.close();
+      }
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("syncs incrementally with rowid cursors, merges message & tool timestamps, handles delayed messages, fails closed on malformed data, and marks revoked/hard-deleted sessions", () => {
+    const dir = tempDir("yuki-mem-sync-");
+    const hostPath = join(dir, "host.db");
+    const memPath = join(dir, "memory-log.db");
+    const hostDb = new DatabaseSync(hostPath);
+    const store = new MemoryLogStore(memPath);
+    try {
+      hostDb.exec(`
+        CREATE TABLE project (
+          id TEXT PRIMARY KEY,
+          kind TEXT NOT NULL,
+          archived INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE conversation (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          task_id TEXT,
+          workspace_task_id TEXT,
+          name TEXT NOT NULL DEFAULT '',
+          main INTEGER NOT NULL DEFAULT 0,
+          archived INTEGER NOT NULL DEFAULT 0,
+          deleted_at INTEGER,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE message (
+          id TEXT PRIMARY KEY,
+          conversation_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          kind TEXT NOT NULL,
+          author TEXT NOT NULL,
+          text TEXT NOT NULL,
+          data TEXT NOT NULL DEFAULT '{}',
+          status TEXT NOT NULL DEFAULT 'done',
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE session (
+          id TEXT PRIMARY KEY,
+          purpose TEXT NOT NULL,
+          conversation_id TEXT,
+          task_id TEXT
+        );
+        CREATE TABLE session_entry (
+          session_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          entry_id TEXT NOT NULL,
+          message TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE task (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          archived_at INTEGER,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE task_activity (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          actor TEXT NOT NULL,
+          body TEXT,
+          created_at INTEGER NOT NULL
+        );
+      `);
+
+      hostDb
+        .prepare("INSERT INTO project (id, kind, archived) VALUES (?, ?, 0)")
+        .run("p1", "project");
+      hostDb
+        .prepare(
+          "INSERT INTO conversation (id, project_id, name, main, created_at, updated_at) VALUES (?, ?, ?, 0, 100, 500)",
+        )
+        .run("c1", "p1", "Chat 1");
+      hostDb
+        .prepare(
+          "INSERT INTO session (id, purpose, conversation_id) VALUES (?, 'chat', ?)",
+        )
+        .run("rt1", "c1");
+
+      // Insert user message (ts=1000), delayed inflight assistant message (ts=4000, working),
+      // finalized message (ts=4500), malformed data message, and tool_call/tool_result (ts=2000, 3000)
+      hostDb
+        .prepare(
+          "INSERT INTO message (id, conversation_id, seq, kind, author, text, data, status, created_at) VALUES (?, ?, ?, 'message', ?, ?, ?, ?, ?)",
+        )
+        .run("m1", "c1", 1, "user", "first user question", "{}", "done", 1000);
+      hostDb
+        .prepare(
+          "INSERT INTO message (id, conversation_id, seq, kind, author, text, data, status, created_at) VALUES (?, ?, ?, 'message', ?, ?, ?, ?, ?)",
+        )
+        .run("m2_delayed", "c1", 2, "agent", "", "{}", "working", 4000);
+      hostDb
+        .prepare(
+          "INSERT INTO message (id, conversation_id, seq, kind, author, text, data, status, created_at) VALUES (?, ?, ?, 'message', ?, ?, ?, ?, ?)",
+        )
+        .run(
+          "m3_bad",
+          "c1",
+          3,
+          "user",
+          "corrupted-meta-secret",
+          '{"channel":true',
+          "done",
+          4200,
+        );
+      hostDb
+        .prepare(
+          "INSERT INTO message (id, conversation_id, seq, kind, author, text, data, status, created_at) VALUES (?, ?, ?, 'message', ?, ?, ?, ?, ?)",
+        )
+        .run("m4", "c1", 4, "agent", "final answer", "{}", "done", 5000);
+
+      hostDb
+        .prepare(
+          "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .run(
+          "rt1",
+          1,
+          "e1",
+          JSON.stringify({
+            role: "assistant",
+            content: [
+              { type: "toolCall", name: "run_cmd", arguments: { cmd: "ls" } },
+            ],
+          }),
+          2000,
+        );
+      hostDb
+        .prepare(
+          "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .run(
+          "rt1",
+          2,
+          "e2",
+          JSON.stringify({
+            role: "toolResult",
+            toolName: "run_cmd",
+            content: [{ type: "text", text: "file.txt" }],
+          }),
+          3000,
+        );
+
+      hostDb
+        .prepare(
+          "INSERT INTO task (id, project_id, title, description, created_at, updated_at) VALUES (?, ?, ?, ?, 100, 200)",
+        )
+        .run("t1", "p1", "Task 1", "task desc");
+      hostDb
+        .prepare(
+          "INSERT INTO task_activity (id, task_id, kind, actor, body, created_at) VALUES (?, ?, 'comment', 'user', ?, 300)",
+        )
+        .run("act1", "t1", "initial task comment");
+
+      let allowConv = true;
+      const resolvers = {
+        conversationScope: () => (allowConv ? "project-p1" : undefined),
+        taskScope: () => "project-p1",
+      };
+
+      const first = store.syncFromHost(hostDb, resolvers);
+      expect(first.syncedEvents).toBe(6); // m1, tool_call, tool_result, m4, task desc, act1
+
+      // Verify message & session_entry are merge-sorted by timestamp within conv:c1
+      const win = store.readWindow(["project-p1"], "conv:c1", 1, 10);
+      assert.isNotNull(win);
+      expect(win.events.map((e) => [e.seq, e.kind, e.ts])).toEqual([
+        [1, "user_msg", 1000],
+        [2, "tool_call", 2000],
+        [3, "tool_result", 3000],
+        [4, "assistant_msg", 5000],
+      ]);
+      // Malformed m.data must fail closed (skipped)
+      expect(
+        store.search(["project-p1"], "corrupted-meta-secret"),
+      ).toHaveLength(0);
+
+      // Verify second sync with no new rows does NOT re-parse old session_entry rows
+      const parseSpy = vi.spyOn(JSON, "parse");
+      try {
+        const second = store.syncFromHost(hostDb, resolvers);
+        expect(second.syncedEvents).toBe(0);
+        // Only the meta pending_rowids JSON array is parsed (never old session_entry payloads)
+        const parsedSessionEntries = parseSpy.mock.calls.filter(
+          (call) => typeof call[0] === "string" && call[0].includes("toolCall"),
+        );
+        expect(parsedSessionEntries).toHaveLength(0);
+      } finally {
+        parseSpy.mockRestore();
+      }
+
+      // Now finalize the delayed inflight message (rowid < latest cursor) and ensure it is not missed
+      hostDb
+        .prepare("UPDATE message SET status = 'done', text = ? WHERE id = ?")
+        .run("delayed-finalized-reply", "m2_delayed");
+      const third = store.syncFromHost(hostDb, resolvers);
+      expect(third.syncedEvents).toBe(1);
+      expect(
+        store.search(["project-p1"], "delayed-finalized-reply"),
+      ).toHaveLength(1);
+
+      // Revoking scope on an unarchived/undeleted conversation marks deleted = 1
+      allowConv = false;
+      store.syncFromHost(hostDb, resolvers);
+      expect(store.readWindow(["project-p1"], "conv:c1", 1, 10)).toBeNull();
+      expect(store.search(["project-p1"], "first user question")).toHaveLength(
+        0,
+      );
+
+      // Restoring scope makes it visible again, then hard-deleting conv & task marks deleted = 1
+      allowConv = true;
+      store.syncFromHost(hostDb, resolvers);
+      expect(store.readWindow(["project-p1"], "conv:c1", 1, 10)).not.toBeNull();
+      expect(store.readWindow(["project-p1"], "task:t1", 1, 10)).not.toBeNull();
+
+      hostDb.prepare("DELETE FROM conversation WHERE id = ?").run("c1");
+      hostDb.prepare("DELETE FROM task WHERE id = ?").run("t1");
+      store.syncFromHost(hostDb, resolvers);
+      expect(store.readWindow(["project-p1"], "conv:c1", 1, 10)).toBeNull();
+      expect(store.readWindow(["project-p1"], "task:t1", 1, 10)).toBeNull();
+    } finally {
+      store.close();
+      hostDb.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks tool calls after deactivate without reopening the store and aborts refineSession across deactivate", async () => {
+    const dir = tempDir("yuki-mem-deact-");
+    const hostPath = join(dir, "host.db");
+    const hostDb = new DatabaseSync(hostPath);
+    const refineGate = Promise.withResolvers<string | null>();
+    try {
+      hostDb.exec(`
+        CREATE TABLE project (id TEXT PRIMARY KEY, kind TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE conversation (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT, workspace_task_id TEXT, name TEXT NOT NULL DEFAULT '', main INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE message (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, data TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'done', created_at INTEGER NOT NULL);
+        CREATE TABLE session (id TEXT PRIMARY KEY, purpose TEXT NOT NULL, conversation_id TEXT, task_id TEXT);
+        CREATE TABLE session_entry (session_id TEXT NOT NULL, seq INTEGER NOT NULL, entry_id TEXT NOT NULL, message TEXT NOT NULL, created_at INTEGER NOT NULL);
+        CREATE TABLE task (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', archived_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE task_activity (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, kind TEXT NOT NULL, actor TEXT NOT NULL, body TEXT, created_at INTEGER NOT NULL);
+      `);
+      hostDb.prepare("INSERT INTO project VALUES ('p1', 'project', 0)").run();
+      hostDb
+        .prepare(
+          "INSERT INTO conversation VALUES ('c1', 'p1', NULL, NULL, 'Chat', 0, 0, NULL, 100, 200)",
+        )
+        .run();
+      hostDb
+        .prepare(
+          "INSERT INTO message VALUES ('m1', 'c1', 1, 'message', 'user', 'hello refine', '{}', 'done', 150)",
+        )
+        .run();
+
+      const manager = new HostPluginManager({ dataDir: dir, warn: () => {} });
+      const plugin = new MemoryLogPlugin({
+        dataDir: dir,
+        hostDb,
+        warn: () => {},
+        resolvers: {
+          conversationScope: () => "project-p1",
+          taskScope: () => "project-p1",
+        },
+        refine: () => refineGate.promise,
+      });
+      manager.register(plugin);
+      await manager.enable(MEMORY_LOG_PLUGIN_ID);
+
+      const tools = manager.sessionTools({
+        agentId: "a1",
+        conversationId: "c1",
+        memoryScope: {
+          scopes: ["project-p1"],
+          writeScope: "project-p1",
+          role: "project_chat",
+        },
+      });
+      const overviewTool = tools.find((t) => t.name === "memory_overview");
+      assert.isDefined(overviewTool);
+
+      // Start refineSession, deactivate before await resolves, then resolve
+      const refining = plugin.refineSession("conv:c1");
+      await manager.disable(MEMORY_LOG_PLUGIN_ID);
+      refineGate.resolve("LLM summary after deactivate");
+      expect(await refining).toBe(false);
+
+      // Remove db file on disk; invoking a stale mounted tool must reject without recreating the file
+      const dbPath = join(dir, "memory-log.db");
+      rmSync(dbPath, { force: true });
+      const res = overviewTool.handler(
+        {},
+        { signal: new AbortController().signal },
+      );
+      expect(typeof res).toBe("object");
+      expect((res as { isError?: boolean }).isError).toBe(true);
+      expect(existsSync(dbPath)).toBe(false);
+    } finally {
+      hostDb.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -564,6 +1223,231 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       }
     } finally {
       await world.stop();
+    }
+  });
+
+  it("resolves SessionMemoryScope dynamically on each tool call for shared sessions and Global Leader", async () => {
+    const runtime = runtimeOf("claude", (turn) => {
+      turn.say("ok");
+    });
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    const dirA = tempDir("yuki-dyn-a-");
+    const dirB = tempDir("yuki-dyn-b-");
+    try {
+      const { agent, conversation: home } = await world.freeChat(
+        "Ada",
+        "claude",
+      );
+      await world.call("conversations", "setGlobalLeader", {
+        conversationId: home.id,
+      });
+      await world.call("conversations", "setMemory", {
+        provider: "sqlite",
+        enabled: true,
+      });
+
+      const { project: projA } = await world.call<ProjectResults["create"]>(
+        "projects",
+        "create",
+        { path: dirA },
+      );
+      await world.setRuntime(projA.id, agent.id);
+      const mainA = (await world.workerChat(projA.id, agent.id)).id;
+      world.host.store.run(
+        "UPDATE conversation SET main = 1 WHERE id = ?",
+        mainA,
+      );
+      const createdTask = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: projA.id,
+          tasks: [
+            {
+              title: "Dynamic scope task",
+              description: "Task in project A",
+              assignee: agent.id,
+              status: "backlog",
+            },
+          ],
+        },
+      );
+      const taskA = createdTask.tasks[0];
+      assert.isDefined(taskA);
+      const taskChatA = world.host.product.tasks.board.detail(
+        taskA.id,
+      )?.executionConversationId;
+      assert.isDefined(taskChatA);
+      expect(taskChatA).not.toBe(mainA);
+
+      const sendAndWait = async (conversationId: string, text: string) => {
+        const sent = await world.send({ conversationId, text });
+        const [reply] = sent.replies;
+        assert.isDefined(reply);
+        await world.settled(conversationId, reply.id, "done");
+      };
+      await sendAndWait(home.id, "personal-secret-marker-alpha");
+      await sendAndWait(mainA, "project-a-marker-beta");
+
+      // Shared session switching from mainA (has PERSONAL) -> workerA (no PERSONAL) -> archived
+      const callMcp = async (
+        server: { url: string; headers?: Record<string, string> },
+        name: string,
+        args: Record<string, unknown>,
+      ): Promise<{ text: string; isError: boolean }> => {
+        const res = await fetch(server.url, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(server.headers ?? {}),
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        });
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          result: {
+            content: { type: string; text?: string }[];
+            isError?: boolean;
+          };
+        };
+        return {
+          text: body.result.content.map((p) => p.text ?? "").join("\n"),
+          isError: body.result.isError === true,
+        };
+      };
+
+      let currentChat: string | null = mainA;
+      const sharedServer =
+        await world.host.product.tasks.serveConversationTools(agent.id, null, {
+          projectId: projA.id,
+          chat: () => currentChat,
+          request: () => null,
+        });
+      assert.isDefined(sharedServer);
+      try {
+        const fromMainRes = await callMcp(
+          sharedServer.server,
+          "memory_search",
+          {
+            query: "personal-secret-marker-alpha",
+          },
+        );
+        expect(fromMainRes.isError).toBe(false);
+        const fromMain = JSON.parse(fromMainRes.text) as { hits: unknown[] };
+        expect(fromMain.hits.length).toBeGreaterThan(0);
+
+        currentChat = taskChatA;
+        const fromTaskRes = await callMcp(
+          sharedServer.server,
+          "memory_search",
+          {
+            query: "personal-secret-marker-alpha",
+          },
+        );
+        expect(fromTaskRes.isError).toBe(false);
+        const fromTask = JSON.parse(fromTaskRes.text) as {
+          hits: unknown[];
+        };
+        expect(fromTask.hits).toHaveLength(0);
+
+        const fromTaskProjRes = await callMcp(
+          sharedServer.server,
+          "memory_search",
+          {
+            query: "project-a-marker-beta",
+          },
+        );
+        expect(fromTaskProjRes.isError).toBe(false);
+        const fromTaskProj = JSON.parse(fromTaskProjRes.text) as {
+          hits: unknown[];
+        };
+        expect(fromTaskProj.hits.length).toBeGreaterThan(0);
+
+        currentChat = mainA;
+        await world.call("conversations", "update", {
+          conversationId: mainA,
+          archived: true,
+        });
+        const fromArchived = await callMcp(
+          sharedServer.server,
+          "memory_search",
+          {
+            query: "project-a-marker-beta",
+          },
+        );
+        expect(fromArchived.isError).toBe(true);
+      } finally {
+        await sharedServer.close();
+      }
+
+      // Global Leader tools dynamically pick up newly created projects and drop archived/revoked ones
+      const leaderServer =
+        await world.host.product.tasks.serveConversationTools(
+          agent.id,
+          home.id,
+        );
+      assert.isDefined(leaderServer);
+      try {
+        const { project: projB } = await world.call<ProjectResults["create"]>(
+          "projects",
+          "create",
+          { path: dirB },
+        );
+        const chatB = (await world.workerChat(projB.id, agent.id)).id;
+        await sendAndWait(chatB, "dynamic-new-project-b-marker");
+
+        const seesNewRes = await callMcp(leaderServer.server, "memory_search", {
+          query: "dynamic-new-project-b-marker",
+        });
+        expect(seesNewRes.isError).toBe(false);
+        const seesNewProj = JSON.parse(seesNewRes.text) as { hits: unknown[] };
+        expect(seesNewProj.hits.length).toBeGreaterThan(0);
+
+        await world.call("projects", "update", {
+          projectId: projB.id,
+          archived: true,
+        });
+        const afterArchiveRes = await callMcp(
+          leaderServer.server,
+          "memory_search",
+          {
+            query: "dynamic-new-project-b-marker",
+          },
+        );
+        expect(afterArchiveRes.isError).toBe(false);
+        const afterArchiveProj = JSON.parse(afterArchiveRes.text) as {
+          hits: unknown[];
+        };
+        expect(afterArchiveProj.hits).toHaveLength(0);
+
+        // Revoking Global Leader from home immediately denies stale mounted leader tools
+        const { conversation: otherHome } = await world.freeChat(
+          "Bob",
+          "claude",
+        );
+        await world.call("conversations", "setGlobalLeader", {
+          conversationId: otherHome.id,
+        });
+        const afterRevoke = await callMcp(
+          leaderServer.server,
+          "memory_search",
+          {
+            query: "personal-secret-marker-alpha",
+          },
+        );
+        expect(afterRevoke.isError).toBe(true);
+      } finally {
+        await leaderServer.close();
+      }
+    } finally {
+      await world.stop();
+      rmSync(dirA, { recursive: true, force: true });
+      rmSync(dirB, { recursive: true, force: true });
     }
   });
 });

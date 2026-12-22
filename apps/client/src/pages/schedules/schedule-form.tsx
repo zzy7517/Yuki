@@ -1,4 +1,5 @@
 import type {
+  AgentView,
   MachineView,
   ScheduleIsolation,
   ScheduleView,
@@ -25,6 +26,7 @@ import { showToast } from "../../components/toast";
 import { ToggleSwitch } from "../../components/toggle-switch";
 import { radius, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { agentsForMachine } from "../../services/agent-machine";
 import { useHost } from "../../services/host";
 import { Segmented } from "../../ui/tabs";
 
@@ -52,6 +54,18 @@ function presetForCron(cron: string): string {
   const trimmed = cron.trim();
   const hit = SCHEDULE_CRON_PRESETS.find((entry) => entry.cron === trimmed);
   return hit ? hit.id : CUSTOM_PRESET;
+}
+
+export function scheduleFormAgents(
+  agents: readonly AgentView[],
+  machineId: string | undefined,
+  primaryId: string | undefined,
+): AgentView[] {
+  return agentsForMachine(
+    agents.filter((agent) => !agent.runtimeOnly && !agent.systemRole),
+    machineId,
+    primaryId,
+  );
 }
 
 export function ScheduleFormModal(props: {
@@ -87,15 +101,11 @@ export function ScheduleFormModal(props: {
   const selectedProject = () =>
     activeProjects().find((entry) => entry.id === projectId());
 
-  const machineAgents = () => {
-    const proj = selectedProject();
-    const machineId = proj?.machineId;
-    return host.agents().filter((agent) => {
-      if (agent.runtimeOnly) return false;
-      if (!machineId) return true;
-      return !agent.machineId || agent.machineId === machineId;
-    });
-  };
+  const agentsOnProjectMachine = (machineId: string | undefined) =>
+    scheduleFormAgents(host.agents(), machineId, host.primaryId());
+
+  const machineAgents = () =>
+    agentsOnProjectMachine(selectedProject()?.machineId);
 
   const machineLabel = (machineId: string): string => {
     const found = machines().find((entry) => entry.id === machineId);
@@ -240,15 +250,9 @@ export function ScheduleFormModal(props: {
                   const next = value ?? "";
                   projectId.set(next);
                   const proj = activeProjects().find((p) => p.id === next);
-                  const validAgent = host
-                    .agents()
-                    .find(
-                      (a) =>
-                        a.id === agentId() &&
-                        (!proj?.machineId ||
-                          !a.machineId ||
-                          a.machineId === proj.machineId),
-                    );
+                  const validAgent = agentsOnProjectMachine(
+                    proj?.machineId,
+                  ).find((a) => a.id === agentId());
                   if (!validAgent) agentId.set("");
                 }}
               />

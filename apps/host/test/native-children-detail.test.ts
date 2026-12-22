@@ -15,7 +15,12 @@ import { vibeTaskViews } from "@botiverse/oar/community";
 import { join } from "node:path";
 import { assert, describe, expect, it } from "vitest";
 import { section, until } from "./client";
-import { Live, type SessionRecord } from "../src/sessions";
+import {
+  childStepsRevision,
+  Live,
+  MAX_CHILD_STREAMS,
+  type SessionRecord,
+} from "../src/sessions";
 import {
   MAX_CHILD_STEPS,
   MAX_CHILD_TOTAL_BYTES,
@@ -23,6 +28,7 @@ import {
   NativeChildren,
   loadNativeChildRecord,
   loadNativeChildViews,
+  saveNativeChildRecord,
 } from "../src/sessions/native-children";
 import { puppet, registryOf, type Say, World } from "./world";
 import { fakeClaude, longTurns, standing } from "./ssh-agents-helpers";
@@ -1259,6 +1265,512 @@ describe("SSH reconnect: Ring replay, nativeWorkPrefix eviction, and session.gap
       expect(detail.truncationReasons).toContain("session_gap");
     } finally {
       await live.release();
+    }
+  });
+
+  it("enforces maxTotalBytes on tool_call_input / tool_call_input_delta and clears rawToolInputs on task_ended", () => {
+    const tracker = new NativeChildren("claude", {
+      limits: {
+        maxToolInputChars: 4000,
+        maxTotalBytes: 600,
+      },
+    });
+    tracker.see(
+      {
+        kind: "task_started",
+        taskId: "t-budget",
+        taskType: "agent",
+        toolCallId: "c-budget",
+        description: "Budget check",
+        sessionId: "root",
+        agentPath: [],
+        seq: 1,
+        receivedAt: 1000,
+      },
+      "root",
+    );
+    const id = tracker.view()[0]!.id;
+    tracker.see(
+      {
+        kind: "tool_call_started",
+        callId: "tc-full",
+        tool: "shell",
+        sessionId: "root",
+        agentPath: ["c-budget"],
+        seq: 2,
+        receivedAt: 1001,
+      },
+      "root",
+    );
+    tracker.see(
+      {
+        kind: "tool_call_input",
+        callId: "tc-full",
+        input: JSON.stringify({ cmd: "a".repeat(2000) }),
+        sessionId: "root",
+        agentPath: ["c-budget"],
+        seq: 3,
+        receivedAt: 1002,
+      },
+      "root",
+    );
+    const afterFull = tracker.detail("sess-1", id, "s1", true)!;
+    expect(
+      Buffer.byteLength(JSON.stringify(afterFull.steps), "utf8"),
+    ).toBeLessThanOrEqual(600);
+    expect(afterFull.truncated).toBe(true);
+    expect(afterFull.truncationReasons).toContain("size_limit");
+
+    // Verify tool_call_input_delta also respects maxTotalBytes.
+    const deltaTracker = new NativeChildren("claude", {
+      limits: {
+        maxToolInputChars: 4000,
+        maxTotalBytes: 600,
+      },
+    });
+    deltaTracker.see(
+      {
+        kind: "task_started",
+        taskId: "t-delta",
+        taskType: "agent",
+        toolCallId: "c-delta",
+        description: "Delta budget check",
+        sessionId: "root",
+        agentPath: [],
+        seq: 1,
+        receivedAt: 2000,
+      },
+      "root",
+    );
+    const deltaId = deltaTracker.view()[0]!.id;
+    deltaTracker.see(
+      {
+        kind: "tool_call_started",
+        callId: "tc-delta",
+        tool: "shell",
+        sessionId: "root",
+        agentPath: ["c-delta"],
+        seq: 2,
+        receivedAt: 2001,
+      },
+      "root",
+    );
+    deltaTracker.see(
+      {
+        kind: "tool_call_input_delta",
+        callId: "tc-delta",
+        delta: JSON.stringify({ cmd: "b".repeat(2000) }),
+        sessionId: "root",
+        agentPath: ["c-delta"],
+        seq: 3,
+        receivedAt: 2002,
+      },
+      "root",
+    );
+    const afterDelta = deltaTracker.detail("sess-1", deltaId, "s2", true)!;
+    expect(
+      Buffer.byteLength(JSON.stringify(afterDelta.steps), "utf8"),
+    ).toBeLessThanOrEqual(600);
+    expect(afterDelta.truncated).toBe(true);
+    expect(afterDelta.truncationReasons).toContain("size_limit");
+
+    // Verify task_ended clears rawToolInputs so a reopened round with the same callId starts clean.
+    const reuseTracker = new NativeChildren("codex");
+    reuseTracker.see(
+      {
+        kind: "task_started",
+        taskId: "thread-reuse",
+        childSessionId: "thread-reuse",
+        taskType: "agent",
+        description: "Reuse worker",
+        sessionId: "root",
+        agentPath: [],
+        seq: 1,
+        receivedAt: 3000,
+      },
+      "root",
+    );
+    const reuseId = reuseTracker.view()[0]!.id;
+    reuseTracker.see(
+      {
+        kind: "tool_call_started",
+        callId: "tc-reuse",
+        tool: "shell",
+        sessionId: "thread-reuse",
+        agentPath: [],
+        seq: 2,
+        receivedAt: 3001,
+      },
+      "root",
+    );
+    reuseTracker.see(
+      {
+        kind: "tool_call_input_delta",
+        callId: "tc-reuse",
+        delta: '{"stale":',
+        sessionId: "thread-reuse",
+        agentPath: [],
+        seq: 3,
+        receivedAt: 3002,
+      },
+      "root",
+    );
+    reuseTracker.see(
+      {
+        kind: "task_ended",
+        taskId: "thread-reuse",
+        status: "completed",
+        sessionId: "root",
+        agentPath: [],
+        seq: 4,
+        receivedAt: 3003,
+      },
+      "root",
+    );
+    reuseTracker.see(
+      {
+        kind: "task_updated",
+        taskId: "thread-reuse",
+        status: "running",
+        sessionId: "thread-reuse",
+        agentPath: [],
+        seq: 5,
+        receivedAt: 3004,
+      },
+      "root",
+    );
+    reuseTracker.see(
+      {
+        kind: "tool_call_started",
+        callId: "tc-reuse",
+        tool: "shell",
+        sessionId: "thread-reuse",
+        agentPath: [],
+        seq: 6,
+        receivedAt: 3005,
+      },
+      "root",
+    );
+    reuseTracker.see(
+      {
+        kind: "tool_call_input_delta",
+        callId: "tc-reuse",
+        delta: '{"fresh":true}',
+        sessionId: "thread-reuse",
+        agentPath: [],
+        seq: 7,
+        receivedAt: 3006,
+      },
+      "root",
+    );
+    const round2Tool = reuseTracker
+      .detail("sess-1", reuseId, "s3", true)!
+      .steps.find(
+        (step): step is Extract<NativeChildStep, { kind: "tool" }> =>
+          step.kind === "tool" &&
+          step.round === 2 &&
+          step.callId === "tc-reuse",
+      );
+    expect(round2Tool?.input).toEqual({ fresh: true });
+  });
+
+  it("recomputes tailRev and committedRev across every step so non-trailing running tool updates push patches", async () => {
+    const stepA1: NativeChildStep = {
+      seq: 10,
+      round: 1,
+      at: 1,
+      kind: "tool",
+      callId: "a",
+      name: "Read",
+      status: "running",
+    };
+    const stepB: NativeChildStep = {
+      seq: 11,
+      round: 1,
+      at: 2,
+      kind: "tool",
+      callId: "b",
+      name: "Bash",
+      status: "running",
+    };
+    const stepA2: NativeChildStep = {
+      ...stepA1,
+      seq: 12,
+      input: { path: "x" },
+    };
+    expect(childStepsRevision([stepA1, stepB])).not.toBe(
+      childStepsRevision([stepA2, stepB]),
+    );
+
+    const p = puppet("claude");
+    let say: (body: Say) => void = () => undefined;
+    p.play((emit) => {
+      say = emit;
+      emit({ kind: "tool_call_started", callId: "call-bg", tool: "Agent" });
+      emit({
+        kind: "task_started",
+        taskId: "bg-concurrent",
+        toolCallId: "call-bg",
+        taskType: "agent",
+        description: "Concurrent tools worker",
+        background: true,
+      });
+      emit({
+        kind: "tool_call_started",
+        agentPath: ["call-bg"],
+        callId: "tool-first",
+        tool: "Read",
+      });
+      emit({
+        kind: "tool_call_started",
+        agentPath: ["call-bg"],
+        callId: "tool-second",
+        tool: "Bash",
+      });
+      emit({
+        kind: "tool_call_ended",
+        callId: "call-bg",
+        content: [{ type: "text", text: "started" }],
+        result: "ok",
+      });
+      end(emit);
+    });
+
+    const world = await World.start({
+      timer: false,
+      taskRuns: true,
+      runtimes: registryOf(p.runtime),
+    });
+    try {
+      const { project } = await world.project();
+      const worker = await world.agent("Worker");
+      const created = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          workspace: "local",
+          tasks: [
+            {
+              title: "TailRev Task",
+              description: "check",
+              assignee: worker.id,
+            },
+          ],
+        },
+      );
+      const task = created.tasks[0]!;
+      await until(
+        () =>
+          world.host.store.value<string>(
+            "SELECT session_id FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+            task.id,
+          ) !== undefined,
+        "session created",
+        8000,
+      );
+      const sessionId = world.host.store.value<string>(
+        "SELECT session_id FROM task_run WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+        task.id,
+      )!;
+      await world.follow(`sessions.${sessionId}`);
+      await until(
+        () =>
+          (section<NativeChildView[]>(
+            world.client,
+            `sessions.${sessionId}`,
+            "nativeChildren",
+          )?.length ?? 0) === 1,
+        "child visible",
+        8000,
+      );
+      const childKey = section<NativeChildView[]>(
+        world.client,
+        `sessions.${sessionId}`,
+        "nativeChildren",
+      )![0]!.id;
+      const detail = await world.call<NativeChildDetail>(
+        "sessions",
+        "nativeChildDetail",
+        { session: sessionId, taskId: task.id, childKey },
+      );
+      await world.follow(detail.streamTarget);
+      await until(
+        () =>
+          (section<NativeChildStep[]>(world.client, detail.streamTarget, "tail")
+            ?.length ?? 0) === 2,
+        "both concurrent tools in tail",
+        5000,
+      );
+
+      // Update the FIRST (non-trailing) running tool while the second remains last in `tail`.
+      say({
+        kind: "tool_call_input",
+        agentPath: ["call-bg"],
+        callId: "tool-first",
+        input: '{"path":"non-trailing-updated.ts"}',
+      });
+      await until(
+        () => {
+          const tail =
+            section<NativeChildStep[]>(
+              world.client,
+              detail.streamTarget,
+              "tail",
+            ) ?? [];
+          const first = tail.find(
+            (step): step is Extract<NativeChildStep, { kind: "tool" }> =>
+              step.kind === "tool" && step.callId === "tool-first",
+          );
+          return (
+            typeof first?.input === "object" &&
+            first.input !== null &&
+            "path" in first.input &&
+            first.input.path === "non-trailing-updated.ts"
+          );
+        },
+        "non-trailing tool input patch delivered",
+        5000,
+      );
+
+      say({
+        kind: "task_ended",
+        taskId: "bg-concurrent",
+        status: "completed",
+      });
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("evicts least-recently-used inactive child streams past MAX_CHILD_STREAMS while preserving active watchers", async () => {
+    const p = puppet("claude");
+    const world = await World.start({
+      timer: false,
+      runtimes: registryOf(p.runtime),
+    });
+    try {
+      const { project } = await world.project();
+      const worker = await world.agent("Worker");
+      const created = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          workspace: "local",
+          status: "backlog",
+          tasks: [
+            { title: "LRU Streams", description: "cap", assignee: worker.id },
+          ],
+        },
+      );
+      const task = created.tasks[0]!;
+      const sessionId = "sess-lru-test";
+      world.host.store.run(
+        `INSERT INTO session (
+           id, agent_id, conversation_id, project_id, task_id, purpose, runtime,
+           native_id, cwd, model, retired, created_at, updated_at, last_seq
+         ) VALUES (?, ?, NULL, ?, ?, 'chat', 'claude', 'nat-lru', ?, NULL, 0, 1, 1, 0)`,
+        sessionId,
+        worker.id,
+        project.id,
+        task.id,
+        project.path,
+      );
+      world.host.store.run(
+        `INSERT INTO task_run (id, task_id, agent_id, session_id, status, created_at, started_at)
+         VALUES ('run-lru', ?, ?, ?, 'completed', 1, 1)`,
+        task.id,
+        worker.id,
+        sessionId,
+      );
+
+      const total = MAX_CHILD_STREAMS + 2;
+      for (let i = 0; i < total; i++) {
+        saveNativeChildRecord(
+          world.host.store,
+          sessionId,
+          {
+            childKey: `child-${i}`,
+            parentKey: null,
+            depth: 0,
+            name: `Worker ${i}`,
+            status: "completed",
+            capability: "live_stream",
+            noTerminalEvent: false,
+            rounds: 1,
+            stepCount: 0,
+            seq: 1,
+            sourceSeq: 1,
+            truncated: false,
+            truncationReasons: [],
+            steps: [],
+            address: `addr-${i}`,
+            startedAt: 1000 + i,
+            updatedAt: 1000 + i,
+          },
+          total + 10,
+        );
+      }
+
+      const targets: string[] = [];
+      for (let i = 0; i < MAX_CHILD_STREAMS; i++) {
+        const d = await world.call<NativeChildDetail>(
+          "sessions",
+          "nativeChildDetail",
+          { session: sessionId, taskId: task.id, childKey: `child-${i}` },
+        );
+        targets.push(d.streamTarget);
+      }
+
+      // Keep child-2 actively watched; touch child-0 so it becomes MRU (leaving child-1 as LRU inactive).
+      await world.follow(targets[2]!);
+      const touched0 = await world.call<NativeChildDetail>(
+        "sessions",
+        "nativeChildDetail",
+        { session: sessionId, taskId: task.id, childKey: "child-0" },
+      );
+      expect(touched0.streamTarget).toBe(targets[0]);
+
+      // Opening stream MAX_CHILD_STREAMS must evict child-1 (LRU inactive); opening one more skips watched child-2 and evicts child-3.
+      await world.call<NativeChildDetail>("sessions", "nativeChildDetail", {
+        session: sessionId,
+        taskId: task.id,
+        childKey: `child-${MAX_CHILD_STREAMS}`,
+      });
+      await world.call<NativeChildDetail>("sessions", "nativeChildDetail", {
+        session: sessionId,
+        taskId: task.id,
+        childKey: `child-${MAX_CHILD_STREAMS + 1}`,
+      });
+
+      const kept0 = await world.call<NativeChildDetail>(
+        "sessions",
+        "nativeChildDetail",
+        { session: sessionId, taskId: task.id, childKey: "child-0" },
+      );
+      const kept2 = await world.call<NativeChildDetail>(
+        "sessions",
+        "nativeChildDetail",
+        { session: sessionId, taskId: task.id, childKey: "child-2" },
+      );
+      expect(kept0.streamTarget).toBe(targets[0]);
+      expect(kept2.streamTarget).toBe(targets[2]);
+
+      const reopened1 = await world.call<NativeChildDetail>(
+        "sessions",
+        "nativeChildDetail",
+        { session: sessionId, taskId: task.id, childKey: "child-1" },
+      );
+      const reopened3 = await world.call<NativeChildDetail>(
+        "sessions",
+        "nativeChildDetail",
+        { session: sessionId, taskId: task.id, childKey: "child-3" },
+      );
+      expect(reopened1.streamTarget).not.toBe(targets[1]);
+      expect(reopened3.streamTarget).not.toBe(targets[3]);
+    } finally {
+      await world.stop();
     }
   });
 });

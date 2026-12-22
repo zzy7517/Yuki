@@ -512,6 +512,44 @@ function Fixture() {
     syncState();
   }
 
+  function pushTextDeltaInPlace() {
+    const key = child1.id;
+    const prev = stepsByKey.get(key) ?? [];
+    const last = prev[prev.length - 1];
+    if (!last || last.kind !== "text") return;
+    const nextSeq = (seqByKey.get(key) ?? last.seq) + 1;
+    seqByKey.set(key, nextSeq);
+    const updatedLast: NativeChildStep = {
+      ...last,
+      seq: nextSeq,
+      text: `${last.text} +delta${nextSeq}`,
+    };
+    const nextSteps = [...prev.slice(0, -1), updatedLast];
+    stepsByKey.set(key, nextSteps);
+    const streamTarget = streamTargetOf(key);
+    const updatedChild: NativeChildView = {
+      ...childrenByKey.get(key)!,
+      stepCount: nextSteps.length,
+    };
+    childrenByKey.set(key, updatedChild);
+    targets[streamTarget] = {
+      sections: {
+        meta: {
+          sessionId: "sess-208",
+          childKey: key,
+          child: updatedChild,
+          seq: nextSeq,
+          live: true,
+          truncated: false,
+          truncationReasons: [],
+        },
+        committed: nextSteps.slice(0, -1),
+        tail: nextSteps.slice(-1),
+      },
+    };
+    syncState();
+  }
+
   function setStatus(next: BoardTaskStatus, archived = false) {
     taskStatus.set(next);
     taskArchived.set(archived);
@@ -538,6 +576,11 @@ function Fixture() {
                   label="Push live"
                   tone="ghost"
                   onPress={pushLiveUpdate}
+                />
+                <Button
+                  label="Stream delta"
+                  tone="ghost"
+                  onPress={pushTextDeltaInPlace}
                 />
                 <Button
                   label="Set done"

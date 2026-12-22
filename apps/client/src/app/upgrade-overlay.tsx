@@ -10,11 +10,11 @@ import { control, icon, space, weight } from "../components/tokens";
 import { uiText } from "../i18n";
 import {
   busyName,
-  completionText,
   nativeUpdateNote,
   shortCommit,
   STEPS,
   stepOf,
+  upgradeStateTitle,
 } from "../pages/settings/updates/view-model";
 import { elapsedMinutesSeconds } from "../services/time-format";
 import { verifiedUpdate } from "../services/upgrade-watch";
@@ -170,24 +170,7 @@ function HostUpgradeOverlay(props: { layout: Layout }) {
         : uiText("updateScreenTitle");
     const result = at();
     if (result === undefined) return "";
-    switch (result.state) {
-      case "done":
-        return completionText(result);
-      case "failed":
-        return uiText("updateFailedStatus");
-      case "rolled-back":
-        return uiText("updateRolledBackScreenTitle", { commit: to() });
-      case "cancelled":
-        return uiText("updateCancelledStatus");
-      case "lost":
-        return uiText("updateLostTitle");
-      case "broken":
-        return uiText("updateBrokenTitle");
-      // Answered above when the status says the upgrade is running; `about` saying it too is
-      // not a headline of its own, and a state added to the contract fails to compile here.
-      case "running":
-        return "";
-    }
+    return upgradeStateTitle(result, "screen");
   };
   const body = (): string => {
     const result = at();

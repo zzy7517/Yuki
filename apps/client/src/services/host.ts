@@ -113,6 +113,90 @@ export function defaultAddress(): HostAddress | null {
   }
 }
 
+/**
+ * In "auto" mode, give the direct LAN origin a short head start and fall back to Relay.
+ * Suppresses callbacks from the superseded direct socket once fallback begins so closing
+ * the direct socket cannot tear down the relay socket or leak an orphan connection.
+ */
+export function openAutoRelaySocket(
+  address: HostAddress,
+  relayProfile: RelayHostProfile,
+  events: WireSocketEvents,
+  openDirect: (
+    directAddress: HostAddress,
+    directEvents: WireSocketEvents,
+  ) => WireSocket,
+  openRelay: (
+    profile: RelayHostProfile,
+    relayEvents: WireSocketEvents,
+  ) => WireSocket,
+  fallbackMs = 2_000,
+): WireSocket {
+  const directOrigin = relayProfile.directOrigins[0];
+  if (!directOrigin) {
+    return openRelay(relayProfile, events);
+  }
+  let active: WireSocket | undefined;
+  let directSocket: WireSocket | undefined;
+  let settled = false;
+  let usingRelay = false;
+  let closed = false;
+  const directAddress: HostAddress = {
+    origin: directOrigin,
+    ...(address.token ? { token: address.token } : {}),
+  };
+  const startRelay = () => {
+    if (closed || settled) return;
+    settled = true;
+    usingRelay = true;
+    clearTimeout(fallbackTimer);
+    const oldDirect = directSocket;
+    active = openRelay(relayProfile, events);
+    oldDirect?.close();
+  };
+  const fallbackTimer = setTimeout(startRelay, fallbackMs);
+  directSocket = openDirect(directAddress, {
+    open: () => {
+      if (closed || settled || usingRelay) return;
+      settled = true;
+      clearTimeout(fallbackTimer);
+      events.open();
+    },
+    message: (text) => {
+      if (!closed && !usingRelay) events.message(text);
+    },
+    close: () => {
+      clearTimeout(fallbackTimer);
+      if (closed || usingRelay) return;
+      if (!settled) {
+        startRelay();
+        return;
+      }
+      if (active !== directSocket) return;
+      events.close();
+    },
+  });
+  if (!usingRelay && !closed) {
+    active = directSocket;
+  } else if (active !== directSocket) {
+    directSocket.close();
+  }
+  return {
+    send: (text) => {
+      if (!active || closed) throw new Error("Not connected.");
+      active.send(text);
+    },
+    close: () => {
+      closed = true;
+      clearTimeout(fallbackTimer);
+      active?.close();
+      if (directSocket && directSocket !== active) {
+        directSocket.close();
+      }
+    },
+  };
+}
+
 function openSocket(
   address: HostAddress,
   events: WireSocketEvents,
@@ -130,57 +214,17 @@ function openSocket(
         ...(onProfileChange ? { onProfileChange } : {}),
       });
     }
-    // In "auto" mode, give the direct LAN origin a 2s head start and fall back to Relay.
-    let active: WireSocket | undefined;
-    let settled = false;
-    let closed = false;
-    const directAddress: HostAddress = {
-      origin: relayProfile.directOrigins[0]!,
-      ...(address.token ? { token: address.token } : {}),
-    };
-    const startRelay = () => {
-      if (closed || settled) return;
-      settled = true;
-      active?.close();
-      active = openRelaySocket(relayProfile, events, {
-        ...(onProfileChange ? { onProfileChange } : {}),
-      });
-    };
-    const fallbackTimer = setTimeout(startRelay, 2_000);
-    active = openSocket(
-      directAddress,
-      {
-        open: () => {
-          if (closed || settled) return;
-          settled = true;
-          clearTimeout(fallbackTimer);
-          events.open();
-        },
-        message: (text) => {
-          if (!closed) events.message(text);
-        },
-        close: () => {
-          clearTimeout(fallbackTimer);
-          if (!closed && !settled) {
-            startRelay();
-            return;
-          }
-          if (!closed) events.close();
-        },
-      },
-      deferList,
+    return openAutoRelaySocket(
+      address,
+      relayProfile,
+      events,
+      (directAddress, directEvents) =>
+        openSocket(directAddress, directEvents, deferList),
+      (profile, relayEvents) =>
+        openRelaySocket(profile, relayEvents, {
+          ...(onProfileChange ? { onProfileChange } : {}),
+        }),
     );
-    return {
-      send: (text) => {
-        if (!active || closed) throw new Error("Not connected.");
-        active.send(text);
-      },
-      close: () => {
-        closed = true;
-        clearTimeout(fallbackTimer);
-        active?.close();
-      },
-    };
   }
 
   const url =

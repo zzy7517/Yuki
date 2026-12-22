@@ -17,12 +17,19 @@ import { StatusDot } from "../../../components/status-dot";
 /** Rendered QR image dimensions on desktop and mobile. */
 const qrImageSize = 200;
 
-/** Encode a pairing URI as a high-contrast QR code data URL for `<Image>`. */
-export function pairingQrDataUrl(uri: string): string {
-  const qr = qrcode(0, "M");
-  qr.addData(uri);
-  qr.make();
-  return qr.createDataURL(4, 16);
+/** Encode a pairing URI as a high-contrast QR code data URL for `<Image>`, or null if too long. */
+export function pairingQrDataUrl(uri: string): string | null {
+  for (const level of ["M", "L"] as const) {
+    try {
+      const qr = qrcode(0, level);
+      qr.addData(uri);
+      qr.make();
+      return qr.createDataURL(4, 16);
+    } catch {
+      // Retry with lower error correction or fall back to copyable URI text.
+    }
+  }
+  return null;
 }
 
 function statusColor(
@@ -76,10 +83,12 @@ export function RelayPanel(props: { phone?: boolean }) {
   const pairing = signal<RelayPairingCodeView | undefined>(undefined);
   const failure = signal("");
 
+  let lastSyncedUrl: string | undefined;
   effect(() => {
-    const currentUrl = status()?.url;
-    if (currentUrl && urlDraft() === "") {
-      urlDraft.set(currentUrl);
+    const currentUrl = status()?.url ?? "";
+    if (currentUrl !== lastSyncedUrl) {
+      lastSyncedUrl = currentUrl;
+      if (currentUrl) urlDraft.set(currentUrl);
     }
   });
 
@@ -91,6 +100,8 @@ export function RelayPanel(props: { phone?: boolean }) {
       await host.call("relay", "configure", { url: nextUrl });
       if (nextUrl === null) {
         urlDraft.set("");
+        pairing.set(undefined);
+      } else if (nextUrl !== status()?.url) {
         pairing.set(undefined);
       }
     } catch (problem) {
@@ -121,8 +132,12 @@ export function RelayPanel(props: { phone?: boolean }) {
   async function copyPairingLink() {
     const uri = pairing()?.uri;
     if (!uri) return;
-    await Clipboard.writeText(uri).catch(() => {});
-    showToast({ title: uiText("copied") });
+    try {
+      await Clipboard.writeText(uri);
+      showToast({ title: uiText("copied") });
+    } catch (problem) {
+      failure.set(problemText(problem, host.names));
+    }
   }
 
   async function revoke(deviceId: string) {
@@ -228,15 +243,19 @@ export function RelayPanel(props: { phone?: boolean }) {
                     borderRadius: radius.md,
                   }}
                 >
-                  <Image
-                    src={pairingQrDataUrl(code().uri)}
-                    fadeDuration={0}
-                    style={{
-                      width: qrImageSize,
-                      height: qrImageSize,
-                      borderRadius: radius.sm,
-                    }}
-                  />
+                  <If when={pairingQrDataUrl(code().uri)}>
+                    {(src) => (
+                      <Image
+                        src={src()}
+                        fadeDuration={0}
+                        style={{
+                          width: qrImageSize,
+                          height: qrImageSize,
+                          borderRadius: radius.sm,
+                        }}
+                      />
+                    )}
+                  </If>
                   <Label variant="small" tone="muted">
                     {uiText("relayScanHint")}
                   </Label>

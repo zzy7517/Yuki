@@ -78,11 +78,26 @@ export class MemoryLogPlugin implements HostPlugin {
     }
 
     ctx.registerSessionTools((sessionCtx) => {
-      if (!this.#active || !sessionCtx.memoryScope) return [];
+      if (!this.#active) return [];
+      const resolveScope =
+        sessionCtx.resolveMemoryScope ??
+        (sessionCtx.memoryScope ? () => sessionCtx.memoryScope : undefined);
+      if (!resolveScope) return [];
       return buildMemoryLogTools({
-        store: () => this.#ensureStore(),
-        sync: () => this.sync(),
-        scope: sessionCtx.memoryScope,
+        isActive: () => this.#active,
+        store: () => {
+          if (!this.#active) {
+            throw new Error("Memory log plugin is inactive");
+          }
+          return this.#ensureStore();
+        },
+        sync: () => {
+          if (!this.#active) {
+            throw new Error("Memory log plugin is inactive");
+          }
+          this.sync();
+        },
+        scope: resolveScope,
       });
     });
 
@@ -100,14 +115,20 @@ export class MemoryLogPlugin implements HostPlugin {
     this.#store = null;
   }
 
+  /** Sync new host records into L2/L1 and propagate errors to callers tracking sync health. */
+  syncStrict(): { syncedEvents: number; touchedSessions: string[] } {
+    if (!this.#active) return { syncedEvents: 0, touchedSessions: [] };
+    return this.#ensureStore().syncFromHost(
+      this.#deps.hostDb,
+      this.#deps.resolvers,
+    );
+  }
+
   /** Sync new host records into L2/L1 when the plugin is active. */
   sync(): { syncedEvents: number; touchedSessions: string[] } {
     if (!this.#active) return { syncedEvents: 0, touchedSessions: [] };
     try {
-      return this.#ensureStore().syncFromHost(
-        this.#deps.hostDb,
-        this.#deps.resolvers,
-      );
+      return this.syncStrict();
     } catch (error) {
       this.#deps.warn(
         `[plugin:${this.id}] sync failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -119,6 +140,7 @@ export class MemoryLogPlugin implements HostPlugin {
   /** Optional LLM-assisted L1 directory refinement that preserves exact L2 seq bounds. */
   async refineSession(sessionId: string): Promise<boolean> {
     if (!this.#active || !this.#deps.refine) return false;
+    const controller = this.#controller;
     this.sync();
     const store = this.#ensureStore();
     const scope = store.getSessionScope(sessionId);
@@ -134,8 +156,16 @@ export class MemoryLogPlugin implements HostPlugin {
     const refined = await this.#deps.refine(
       sessionId,
       transcript,
-      this.#controller.signal,
+      controller.signal,
     );
+    if (
+      !this.#active ||
+      controller.signal.aborted ||
+      this.#controller.signal.aborted ||
+      this.#store !== store
+    ) {
+      return false;
+    }
     if (!refined || !refined.trim()) return false;
     return store.refineSessionIndex(sessionId, refined);
   }
