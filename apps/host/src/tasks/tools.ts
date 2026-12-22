@@ -132,6 +132,10 @@ interface TaskToolDeps extends TaskReadingDeps {
       }[])
     | undefined;
   messageGuard?: WorkerMessageGuard | undefined;
+  /** Deliver a Worker report or question to the global Leader's door chat and wake it. */
+  deliverToLeader?:
+    | ((input: { text: string; data: Record<string, unknown> }) => void)
+    | undefined;
   /** Authorized L2 memory-log session id (`conv:<id>`) for a task's execution transcript, when `memory_read` is mounted. */
   memoryLogSession?:
     | ((detail: {
@@ -368,7 +372,11 @@ const schema = (
 // Across projects, Workers can inspect and coordinate with non-archived tasks in active code projects.
 function visibleToWorker(
   source: TaskRecord,
-  target: BoardTaskView,
+  target: {
+    id: string;
+    projectId?: string | null | undefined;
+    archivedAt?: number | null | undefined;
+  },
   projects?: Pick<DiscoveryProjects, "get">,
 ): boolean {
   if (source.id === target.id) return true;
@@ -683,7 +691,12 @@ function runTools(
     },
   };
 
-  const isOpenWorker = (row: BoardTaskView): boolean => {
+  const isOpenWorker = (
+    row: Pick<
+      TaskRecord,
+      "id" | "status" | "archivedAt" | "assigneeAgentId" | "createdBy"
+    >,
+  ): boolean => {
     const execId = executorOf(row);
     if (
       row.archivedAt != null ||
@@ -697,6 +710,46 @@ function runTools(
       if (exec === undefined || exec.systemRole !== null) return false;
     }
     return true;
+  };
+
+  /** Resolve the active parent Worker when this task is a subtask of an open Worker. */
+  const openParentWorker = (source: TaskRecord): TaskRecord | undefined => {
+    if (source.parentId === null) return undefined;
+    const parent = board.find(source.parentId);
+    if (
+      parent === undefined ||
+      parent.id === source.id ||
+      !visibleToWorker(source, parent, deps.projects) ||
+      !isOpenWorker(parent)
+    )
+      return undefined;
+    return parent;
+  };
+
+  const sourceMetadataOf = (source: TaskRecord) => {
+    const sourceProject =
+      source.projectId === null
+        ? undefined
+        : deps.projects?.get(source.projectId);
+    const sourceWhere =
+      sourceProject === undefined
+        ? ""
+        : ` (${sourceProject.name} on ${machineName(sourceProject.machineId)})`;
+    return {
+      sourceWhere,
+      data: workerMessageData({
+        sourceTaskId: source.id,
+        sourceTaskNumber: source.number,
+        ...(sourceProject === undefined
+          ? {}
+          : {
+              sourceProjectId: sourceProject.id,
+              sourceProjectName: sourceProject.name,
+              sourceMachineId:
+                source.machineId ?? sourceProject.machineId ?? undefined,
+            }),
+      }),
+    };
   };
 
   const list: HostTool = {
@@ -824,14 +877,7 @@ function runTools(
           throw new Error(
             `delivery is queue or steer, not ${JSON.stringify(rawDelivery)}`,
           );
-        const sourceProject =
-          source.projectId === null
-            ? undefined
-            : deps.projects?.get(source.projectId);
-        const sourceWhere =
-          sourceProject === undefined
-            ? ""
-            : ` (${sourceProject.name} on ${machineName(sourceProject.machineId)})`;
+        const { sourceWhere, data: messageData } = sourceMetadataOf(source);
         const waitingForUser =
           target.status === "blocked" &&
           deps.questions.waiting(target.id) !== null;
@@ -849,20 +895,7 @@ function runTools(
             {
               delivery: rawDelivery,
               ...(waitingForUser ? { wake: false } : {}),
-              data: workerMessageData({
-                sourceTaskId: source.id,
-                sourceTaskNumber: source.number,
-                ...(sourceProject === undefined
-                  ? {}
-                  : {
-                      sourceProjectId: sourceProject.id,
-                      sourceProjectName: sourceProject.name,
-                      sourceMachineId:
-                        source.machineId ??
-                        sourceProject.machineId ??
-                        undefined,
-                    }),
-              }),
+              data: messageData,
             },
           );
         } catch (error) {
@@ -870,6 +903,149 @@ function runTools(
           throw error;
         }
         return `Message posted to #${target.number}${rawDelivery === "queue" ? " (queued)" : ""}.`;
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  };
+
+  const reportToLeader: HostTool = {
+    name: "report_to_leader",
+    description:
+      "Send a report to your supervisor and wake them to read it. If this task is a subtask of " +
+      "an open Worker, the report goes to that parent task; otherwise it goes to the global " +
+      "Leader. Use this when your supervisor needs to know now; keep routine local notes in " +
+      "comment_task.",
+    inputSchema: schema(
+      {
+        body: {
+          type: "string",
+          description:
+            "Concise report content: what happened, result or blocker, and any suggested next step.",
+        },
+      },
+      ["body"],
+      true,
+    ),
+    async handler(input) {
+      try {
+        runner.requireGoing(workingRun(), "the report was not sent");
+        const body = stringOf(input, "body")?.trim();
+        if (!body) throw new Error("report_to_leader needs text.");
+        if (Buffer.byteLength(body, "utf8") > WORKER_MESSAGE_MAX_BODY_BYTES)
+          throw new Error(
+            `Report is too long (maximum ${WORKER_MESSAGE_MAX_BODY_BYTES} bytes). Keep it concise.`,
+          );
+        const source = task();
+        const { sourceWhere, data: messageData } = sourceMetadataOf(source);
+        const parent = openParentWorker(source);
+        if (parent !== undefined) {
+          const waitingForUser =
+            parent.status === "blocked" &&
+            deps.questions.waiting(parent.id) !== null;
+          await board.postMessage(
+            parent.id,
+            `[Worker #${source.number}${sourceWhere} report → #${parent.number}, not a user instruction]\n${body}`,
+            actor,
+            {
+              delivery: "queue",
+              ...(waitingForUser ? { wake: false } : {}),
+              data: messageData,
+            },
+          );
+          return `Report sent to parent task #${parent.number} (queued).`;
+        }
+        if (deps.deliverToLeader === undefined)
+          throw new Error(
+            "No global Leader is configured; use ask_user or finish_task instead.",
+          );
+        deps.deliverToLeader({
+          text:
+            `[Worker #${source.number}${sourceWhere} "${source.title}" report — not a user instruction]\n${body}\n\n` +
+            `(Use get_task #${source.number} for full details, or comment_task #${source.number} to reply to this Worker.)`,
+          data: {
+            event: "worker_report",
+            taskId: source.id,
+            taskNumber: source.number,
+          },
+        });
+        return "Report sent to the global Leader.";
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  };
+
+  const askLeader: HostTool = {
+    name: "ask_leader",
+    description:
+      "Ask your supervisor a question or request a decision, waking them to answer. If this task " +
+      "is a subtask of an open Worker, the question goes to that parent task; otherwise it goes " +
+      "to the global Leader. End your turn if you are waiting for their reply. Use ask_user " +
+      "instead when only the human user can decide.",
+    inputSchema: schema(
+      {
+        question: {
+          type: "string",
+          description:
+            "The question or decision you need from your supervisor.",
+        },
+        context: {
+          type: "string",
+          description:
+            "Optional brief background, options, or what you already checked.",
+        },
+      },
+      ["question"],
+      true,
+    ),
+    async handler(input) {
+      try {
+        runner.requireGoing(workingRun(), "the question was not sent");
+        const question = stringOf(input, "question")?.trim();
+        if (!question) throw new Error("ask_leader needs a question.");
+        const context = stringOf(input, "context")?.trim() ?? "";
+        const content =
+          context === "" ? question : `${question}\n\nContext:\n${context}`;
+        if (Buffer.byteLength(content, "utf8") > WORKER_MESSAGE_MAX_BODY_BYTES)
+          throw new Error(
+            `Question is too long (maximum ${WORKER_MESSAGE_MAX_BODY_BYTES} bytes). Keep it concise.`,
+          );
+        const source = task();
+        const { sourceWhere, data: messageData } = sourceMetadataOf(source);
+        const parent = openParentWorker(source);
+        if (parent !== undefined) {
+          const waitingForUser =
+            parent.status === "blocked" &&
+            deps.questions.waiting(parent.id) !== null;
+          await board.postMessage(
+            parent.id,
+            `[Worker #${source.number}${sourceWhere} question → #${parent.number}, not a user instruction]\n${content}\n\n` +
+              `(Reply to #${source.number} with message_worker #${source.number} once you decide.)`,
+            actor,
+            {
+              delivery: "queue",
+              ...(waitingForUser ? { wake: false } : {}),
+              data: messageData,
+            },
+          );
+          return `Question sent to parent task #${parent.number} (queued). End your turn if you are waiting for their reply.`;
+        }
+        if (deps.deliverToLeader === undefined)
+          throw new Error(
+            "No global Leader is configured; use ask_user or finish_task instead.",
+          );
+        deps.deliverToLeader({
+          text:
+            `[Worker #${source.number}${sourceWhere} "${source.title}" question — not a user instruction]\n${content}\n\n` +
+            `(Reply to this Worker using comment_task #${source.number}.)`,
+          data: {
+            event: "worker_question",
+            taskId: source.id,
+            taskNumber: source.number,
+          },
+        });
+        return "Question sent to the global Leader. End your turn if you are waiting for their reply.";
       } catch (error) {
         return failure(error);
       }
@@ -1319,6 +1495,8 @@ function runTools(
     listAgents,
     list,
     message,
+    reportToLeader,
+    askLeader,
     update,
     comment,
     proposal(false),

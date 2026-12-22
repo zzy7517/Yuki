@@ -1373,6 +1373,22 @@ export class Tasks {
             runner: this.#runner,
             questions: this.#questions,
             messageGuard: this.#messageGuard,
+            deliverToLeader: (input) => {
+              const door = this.#deps.globalLeader?.();
+              if (door === null || door === undefined)
+                throw new Error(
+                  "No global Leader is configured; use ask_user or finish_task instead.",
+                );
+              const delivered = this.#deps.engine.deliver(
+                door.conversationId,
+                door.agentId,
+                input,
+              );
+              if (delivered === undefined)
+                throw new Error(
+                  "The global Leader chat is unavailable; use ask_user or finish_task instead.",
+                );
+            },
             proposalConversation: (id, agent, subtask, projectId) =>
               this.#proposalConversation(id, agent, subtask, projectId),
           },
