@@ -62,6 +62,7 @@ import { mkdir } from "node:fs/promises";
 import type { AgentSnapshot } from "../agents";
 import type { Attachments } from "../attachments";
 import type { MachineRecord } from "../machines";
+import type { Store } from "../store";
 import { settlesWithin, type Engine } from "../conversations/engine";
 import { Unavailable, type Sessions } from "../sessions";
 import { messageOf } from "../store";
@@ -136,6 +137,7 @@ const nameOfDirectory = (directory: { path: string }): string =>
 type Task = TaskRecord;
 
 interface TaskRunnerDeps extends ReportDelivery {
+  store?: Pick<Store, "transaction"> | undefined;
   dataDir: string;
   chats: Pick<TaskChats, "reserveReply">;
   engine: Engine;
@@ -237,6 +239,7 @@ interface TaskRunnerDeps extends ReportDelivery {
 export class TaskRunner implements TaskRuns {
   readonly #deps: TaskRunnerDeps;
   readonly #live = new Map<string, TaskConversation>();
+  readonly #executing = new Map<string, Promise<void>>();
   /**
    * The runs that went on on SSH machines while no host read them (the host started again), by
    * id: each is taken up as its machine is linked, or ended where the machine is down.
@@ -430,31 +433,20 @@ export class TaskRunner implements TaskRuns {
     return this.#deps.board.detail(task.id)!;
   }
 
-  /** The task is done or cancelled: its runs stop, and so does anything waiting to wake one. */
-  stop(taskId: string, why: string): void {
-    this.#inputs.forget(taskId);
-    for (const run of this.#deps.runs.openOf(taskId)) this.#stop(run, why);
+  /** Wait for an open run's execution promise to settle (after `interrupt`). */
+  settled(runId: string): Promise<void> {
+    return this.#executing.get(runId) ?? Promise.resolve();
   }
 
-  /**
-   * An agent is being deleted: fail all open runs belonging to it (either as a review lane or as
-   * the task executor) and clear any parked comments waiting to wake it.
-   */
-  stopAgent(agentId: string, reason: string): void {
-    for (const lane of this.#inputs.lanes()) {
-      if (lane.agentId === agentId) {
-        this.#inputs.clear(lane);
-        continue;
-      }
-      if (lane.agentId === null) {
-        const task = this.#deps.tasks.get(lane.taskId);
-        if (task !== undefined && executorOf(task) === agentId)
-          this.#inputs.clear(lane);
-      }
+  /** The task is done or cancelled: its runs stop, and so does anything waiting to wake one. */
+  stop(taskId: string, why: string): void {
+    const open = this.#deps.runs.openOf(taskId);
+    let anyLive = false;
+    for (const run of open) {
+      if (this.#live.has(run.id)) anyLive = true;
+      this.#stop(run, why);
     }
-    const open = this.#deps.runs.openOfAgent(agentId);
-    for (const run of open) this.#failOpen(run, reason);
-    if (open.length > 0) this.pump();
+    if (!anyLive) this.#inputs.forget(taskId);
   }
 
   /**
@@ -698,7 +690,6 @@ export class TaskRunner implements TaskRuns {
       { kind: "agent", agentId },
       { wake: false, data: reviewerCommentData() },
     );
-    live.reported = true;
     this.#deps.runs.reported(run.id);
     return `Your answer is in the thread of #${task.number}.`;
   }
@@ -736,13 +727,21 @@ export class TaskRunner implements TaskRuns {
     const executor: TaskActor = { kind: "agent", agentId: executorId };
     const summary = submission.summary.trim();
     if (summary === "") throw new Error("finish_task needs a summary");
-    this.#deps.board.report(task.id, run.id, summary, executor);
-    // A manual plan takes its status from the children. A delegating Worker reports independently.
     const split = this.#deps.board.isPlan(task.id);
-    if (!split)
-      this.#deps.board.update(task.id, { status: submission.status }, executor);
-    live.reported = true;
-    this.#deps.runs.reported(run.id);
+    const runTx = this.#deps.store
+      ? <T>(fn: () => T) => this.#deps.store!.transaction(fn)
+      : <T>(fn: () => T) => fn();
+    runTx(() => {
+      this.#deps.board.report(task.id, run.id, summary, executor);
+      // A manual plan takes its status from the children. A delegating Worker reports independently.
+      if (!split)
+        this.#deps.board.update(
+          task.id,
+          { status: submission.status },
+          executor,
+        );
+      this.#deps.runs.reported(run.id);
+    });
     const review = deliverReport(
       this.#deps,
       task,
@@ -963,6 +962,8 @@ export class TaskRunner implements TaskRuns {
    * the board's entry next to it says why, in the reader's language.
    */
   #stop(run: RunRecord, why?: string): void {
+    const lane = laneOf(run);
+    const throughSeq = this.#inputs.maxSeq(lane);
     const live = this.#live.get(run.id);
     if (live === undefined) {
       // It never started: it never will. Finish and record the run event before
@@ -974,16 +975,17 @@ export class TaskRunner implements TaskRuns {
           kind: "run_interrupted",
           runId: run.id,
           body: why,
+          data: { throughSeq },
           ...(actorOf(run) === undefined ? {} : { actor: actorOf(run) }),
         });
-        this.#inputs.clear(laneOf(run));
+        this.#inputs.clear(lane, false, throughSeq);
         this.pump();
       } else {
-        this.#inputs.clear(laneOf(run));
+        this.#inputs.clear(lane, false, throughSeq);
       }
       return;
     }
-    live.stop("interrupt", why);
+    live.stop("interrupt", why, throughSeq);
   }
 
   /**
@@ -999,26 +1001,6 @@ export class TaskRunner implements TaskRuns {
     }
   }
 
-  /**
-   * Fail an open run immediately because its agent is gone, aborting any live session and
-   * recording the failure synchronously so nothing remains queued/starting/running.
-   */
-  #failOpen(run: RunRecord, reason: string): void {
-    const live = this.#live.get(run.id);
-    if (live !== undefined) {
-      live.stop("failed", reason);
-    }
-    if (this.#deps.runs.finish(run.id, "failed", reason) !== undefined) {
-      this.#deps.board.runEvent(run.taskId, {
-        kind: "run_failed",
-        runId: run.id,
-        body: reason,
-        ...(actorOf(run) === undefined ? {} : { actor: actorOf(run) }),
-      });
-    }
-    this.#inputs.clear(laneOf(run));
-  }
-
   /* ---------------------------------------------------------------- a run */
 
   /** Fresh and resumed work share one lifetime. Only fresh work prepares a checkout. */
@@ -1030,17 +1012,28 @@ export class TaskRunner implements TaskRuns {
       () => this.#closing,
       resume,
     );
+    live.clearThroughSeq = this.#inputs.maxSeq(laneOf(run));
     this.#live.set(run.id, live);
-    let ended: Ended;
+    const execution = (async () => {
+      let ended: Ended;
+      try {
+        ended = (await this.#drive(run, live, resume)).ended;
+      } catch (error) {
+        this.#deps.warn(
+          `[tasks] run ${run.id} of task ${run.taskId} could not be carried out: ${messageOf(error)}`,
+        );
+        ended = { status: "failed", error: THE_RUN_FAILED };
+      }
+      await this.#end(run, live, ended);
+    })();
+    this.#executing.set(run.id, execution);
     try {
-      ended = (await this.#drive(run, live, resume)).ended;
-    } catch (error) {
-      this.#deps.warn(
-        `[tasks] run ${run.id} of task ${run.taskId} could not be carried out: ${messageOf(error)}`,
-      );
-      ended = { status: "failed", error: THE_RUN_FAILED };
+      await execution;
+    } finally {
+      if (this.#executing.get(run.id) === execution) {
+        this.#executing.delete(run.id);
+      }
     }
-    await this.#end(run, live, ended);
   }
 
   /** A run's end, as both a run that started here and one taken up again come to it. */
@@ -1086,10 +1079,14 @@ export class TaskRunner implements TaskRuns {
       ended.failure,
     );
     if (done !== undefined) {
+      const eventData: Record<string, unknown> = {
+        ...(done.errorCode === "pi_no_answer" ? { code: done.errorCode } : {}),
+        ...(live.clearThroughSeq === undefined
+          ? {}
+          : { throughSeq: live.clearThroughSeq }),
+      };
       this.#deps.board.runEvent(run.taskId, {
-        ...(done.errorCode === "pi_no_answer"
-          ? { data: { code: done.errorCode } }
-          : {}),
+        ...(Object.keys(eventData).length === 0 ? {} : { data: eventData }),
         kind: `run_${ended.status}` as
           | "run_completed"
           | "run_failed"
@@ -1106,10 +1103,15 @@ export class TaskRunner implements TaskRuns {
       });
     }
     // Closing preserves undelivered messages. An explicit stop or failed
-    // startup drops the old request so it cannot wake the same run forever.
+    // startup drops only inputs up to `clearThroughSeq` so newly queued messages
+    // arriving during startup failure or stop unwind are never wiped (ADR-0001).
     const lane = laneOf(run);
     if (live.stopped !== "closing" && (live.stopped || !live.inputStarted))
-      this.#inputs.clear(lane, live.stopped === "interrupt");
+      this.#inputs.clear(
+        lane,
+        live.stopped === "interrupt",
+        live.clearThroughSeq,
+      );
     // A comment left unread, a run that has now ended, a task still being worked on: that is a run.
     this.pump();
   }
@@ -1358,11 +1360,19 @@ export class TaskRunner implements TaskRuns {
                   wantedBranch: crossMachineDepBranch,
                 });
                 base = resolved.baseRef;
-              } catch {
+              } catch (depErr) {
+                const detail =
+                  depErr instanceof Error ? depErr.message : String(depErr);
+                const missingBranchOnly =
+                  /not found on remote|does not exist on remote|couldn't find remote ref/i.test(
+                    detail,
+                  );
                 return {
                   ended: {
                     status: "failed",
-                    error: `Upstream task branch ${crossMachineDepBranch} was created on another machine and is not pushed to remote ${remoteName}. Push it first, or run this task on that machine.`,
+                    error: missingBranchOnly
+                      ? `Upstream task branch ${crossMachineDepBranch} was created on another machine and is not pushed to remote ${remoteName}. Push it first, or run this task on that machine.`
+                      : `Could not fetch upstream task branch ${crossMachineDepBranch} from remote ${remoteName}: ${detail}`,
                   },
                 };
               }

@@ -439,10 +439,14 @@ export class RustAccelerationService {
     if (machineId === null) {
       return { desired: false, signature: "off" };
     }
-    const mode =
+    const machineMode =
       project.mode === "git"
-        ? (project.machineConfigs.find((one) => one.machineId === machineId)
-            ?.rustAcceleration ?? project.rustAcceleration)
+        ? project.machineConfigs.find((one) => one.machineId === machineId)
+            ?.rustAcceleration
+        : undefined;
+    const mode =
+      machineMode !== undefined && machineMode !== "inherit"
+        ? machineMode
         : project.rustAcceleration;
     const desired =
       mode === "enabled"

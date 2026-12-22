@@ -968,9 +968,11 @@ export class MemoryLogStore {
           c.updated_at,
           p.kind AS project_kind,
           p.archived AS project_archived,
-          p.deleted_at AS project_deleted_at
+          p.deleted_at AS project_deleted_at,
+          et.archived_at AS task_archived_at
         FROM conversation c
-        JOIN project p ON p.id = c.project_id`,
+        JOIN project p ON p.id = c.project_id
+        LEFT JOIN task et ON et.id = c.task_id`,
       )
       .all() as {
       id: string;
@@ -986,6 +988,7 @@ export class MemoryLogStore {
       project_kind: string;
       project_archived: number;
       project_deleted_at: number | null;
+      task_archived_at: number | null;
     }[];
 
     const convScopes = new Map<string, string>();
@@ -1030,8 +1033,10 @@ export class MemoryLogStore {
           projectKind: c.project_kind,
           projectArchived: c.project_archived,
         });
+        const taskArchived = c.task_id !== null && c.task_archived_at !== null;
         const hidden =
           c.archived === 1 ||
+          taskArchived ||
           c.deleted_at !== null ||
           c.project_archived === 1 ||
           c.project_deleted_at !== null;
@@ -1065,7 +1070,9 @@ export class MemoryLogStore {
               "UPDATE sessions SET archived = ?, deleted = ? WHERE id = ?",
             )
             .run(
-              c.archived === 1 || c.project_archived === 1 ? 1 : 0,
+              c.archived === 1 || c.project_archived === 1 || taskArchived
+                ? 1
+                : 0,
               c.deleted_at !== null || c.project_deleted_at !== null || !scope
                 ? 1
                 : 0,

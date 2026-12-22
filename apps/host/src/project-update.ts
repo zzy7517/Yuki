@@ -11,6 +11,7 @@ export function registerProjectUpdate({
   settings,
   memory,
   projectMoved,
+  onArchived,
   now,
 }: {
   wire: Wire;
@@ -18,6 +19,7 @@ export function registerProjectUpdate({
   settings: Pick<Settings, "set" | "transaction">;
   memory: Pick<LeaderMemory, "discardProject">;
   projectMoved: () => void;
+  onArchived?: ((projectId: string) => void) | undefined;
   now: () => number;
 }): () => void {
   return op(wire, "projects", "update", (args) => {
@@ -28,6 +30,7 @@ export function registerProjectUpdate({
     const archived = args.optionalBoolean("archived");
     const shareReports = args.optionalBoolean("shareReports");
     const rustAcceleration = args.optionalString("rustAcceleration");
+    let becameArchived = false;
     const project = settings.transaction(() => {
       const before = projects.require(id);
       const updated = projects.update(id, {
@@ -41,10 +44,13 @@ export function registerProjectUpdate({
       // what agents were already told is not taken back (`tasks/shared-reports.ts`).
       if (!before.shareReports && updated.shareReports)
         settings.set(`reports.since.${updated.id}`, now());
-      if (!before.archived && updated.archived)
+      if (!before.archived && updated.archived) {
         memory.discardProject(updated.id);
+        becameArchived = true;
+      }
       return updated;
     });
+    if (becameArchived) onArchived?.(project.id);
     projectMoved();
     return { project: projects.view(project) };
   });

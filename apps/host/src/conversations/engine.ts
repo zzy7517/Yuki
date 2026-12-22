@@ -57,6 +57,7 @@ import { Agents, type AgentSnapshot } from "../agents";
 import { hasPendingRequestFrom } from "../collab";
 import {
   agentOtherMachine,
+  effectiveDirectoriesOf,
   machineCheckoutMissing,
   type DirectoryRecord,
   type ProjectRecord,
@@ -769,10 +770,10 @@ export class Engine {
       this.inContext(projectId, agentId, async () => {
         const project = this.#projects.get(projectId);
         if (!project) return undefined;
-        if (!chat) this.#projects.requirePrimary(project);
+        if (!chat) this.#projects.requireEffectivePrimary(project);
         const directories = chat
           ? this.#directoriesOf(chat, project)
-          : project.directories;
+          : effectiveDirectoriesOf(project);
         if (!directories.length) return undefined;
         const location = await this.#location(
           project,
@@ -1416,39 +1417,13 @@ export class Engine {
     const stopped = await this.#stopRows(rows);
     if (messageId === undefined) {
       const pendingStopped =
-        this.#scheduleFor(conversation)?.stopPending?.() ?? [];
+        (await this.#scheduleFor(conversation)?.stopPending?.()) ?? [];
       for (const row of pendingStopped) {
         if (!stopped.some((one) => one.id === row.id)) stopped.push(row);
       }
     }
     if (stopped.length > 0) this.#changed([conversationId]);
     return stopped;
-  }
-
-  /**
-   * When every reply of an agent, everywhere, has ended and its lane is empty: what a caller that
-   * takes the agent away waits for, so no reply is written after it is gone.
-   */
-  async drained(agentId: string): Promise<void> {
-    const suffix = `\u0000${agentId}`;
-    for (let guard = 0; guard < 20; guard++) {
-      const chains = [...this.#chains]
-        .filter(([key]) => key.endsWith(suffix))
-        .map(([, chain]) => chain.catch(() => undefined));
-      if (chains.length === 0) return;
-      await Promise.all(chains);
-    }
-  }
-
-  /** Stop everything an agent has in flight, everywhere. */
-  async stopAgent(agentId: string): Promise<void> {
-    const stopped = await this.#stopRows(
-      this.#timeline
-        .active()
-        .filter((row) => row.agentId === agentId && !this.#scheduleOf(row)),
-    );
-    if (stopped.length)
-      this.#changed([...new Set(stopped.map((row) => row.conversationId))]);
   }
 
   /* ---------------------------------------------------------------- context */
@@ -2134,10 +2109,10 @@ export class Engine {
     };
     check();
     if (previous === next) return;
-    this.#projects.requirePrimary(project);
+    this.#projects.requireEffectivePrimary(project);
     const location = await this.#location(
       project,
-      project.directories,
+      effectiveDirectoriesOf(project),
       true,
       agent,
     );
@@ -2961,8 +2936,9 @@ export class Engine {
     conversation: ConversationRecord,
     project: ProjectRecord,
   ): DirectoryRecord[] {
-    if (conversation.directAgentId) return project.directories;
-    const held = new Map(project.directories.map((one) => [one.id, one]));
+    const all = effectiveDirectoriesOf(project);
+    if (conversation.directAgentId) return all;
+    const held = new Map(all.map((one) => [one.id, one]));
     return conversation.directoryIds
       .map((id) => held.get(id))
       .filter((one): one is DirectoryRecord => one !== undefined);

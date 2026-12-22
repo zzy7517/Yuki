@@ -406,3 +406,73 @@ export function formatAgentsList(options: {
     ? "This host has no agents."
     : `Agents of this host:\n${lines.join("\n")}`;
 }
+
+/**
+ * Shared agent-to-project eligibility check across chat tools (`conversation-tools.ts`) and Worker
+ * tools (`tools.ts`), supporting both local-mode projects and cross-machine Git projects.
+ */
+export function whyAgentIneligibleForProject(options: {
+  project: ProjectRecord | undefined;
+  agentMachineId: string;
+  machineName: (machineId: string | null | undefined) => string;
+  isMachineOnline: (machineId: string) => boolean;
+  chatContext?: boolean | undefined;
+}): string | undefined {
+  const { project, agentMachineId, machineName, isMachineOnline } = options;
+  if (project !== undefined && project.kind !== "agent_home") {
+    if (project.mode === "git") {
+      if (
+        !(project.checkouts ?? []).some((c) => c.machineId === agentMachineId)
+      ) {
+        return options.chatContext
+          ? `${machineName(agentMachineId)} has no bound checkout for Git project ${project.name}`
+          : `has no bound checkout on ${machineName(agentMachineId)}`;
+      }
+    } else if (project.machineId !== agentMachineId) {
+      return options.chatContext
+        ? `${machineName(agentMachineId)} is where it runs, and this chat works in ${project.name} on ${machineName(project.machineId)}`
+        : `runs on ${machineName(agentMachineId)} instead of ${machineName(project.machineId)}`;
+    }
+  }
+  if (!isMachineOnline(agentMachineId)) {
+    return `${machineName(agentMachineId)} is offline`;
+  }
+  return undefined;
+}
+
+/** Effective execution machine id for a task in a local or cross-machine Git project. */
+export function effectiveTaskMachineId(
+  taskMachineId: string | null | undefined,
+  project: ProjectRecord | undefined,
+): string | null {
+  if (taskMachineId !== null && taskMachineId !== undefined) {
+    return taskMachineId;
+  }
+  if (project === undefined) return null;
+  if (project.mode === "git") {
+    const machines = [
+      ...new Set((project.checkouts ?? []).map((c) => c.machineId)),
+    ];
+    return machines.length === 1 ? machines[0]! : null;
+  }
+  return project.machineId;
+}
+
+/** Human-readable machine phrase (`on <host>` / `on <h1>, <h2>`) for a project or task on it. */
+export function formatProjectMachineWhere(
+  project: ProjectRecord,
+  taskMachineId: string | null | undefined,
+  machineName: (machineId: string | null | undefined) => string,
+): string {
+  if (taskMachineId !== null && taskMachineId !== undefined) {
+    return `on ${machineName(taskMachineId)}`;
+  }
+  if (project.mode === "git") {
+    const machines = [
+      ...new Set((project.checkouts ?? []).map((c) => c.machineId)),
+    ];
+    if (machines.length === 0) return "with no machine bound yet";
+    return `on ${machines.map((id) => machineName(id)).join(", ")}`;
+  }
+  return `on ${machineName(project.machineId)}`;
+}

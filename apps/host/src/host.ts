@@ -590,6 +590,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
     );
   }
   placements.changed = (agentId) => skills?.agentChanged(agentId);
+  placements.projectDeleted = (project) => skills?.projectDeleted(project);
 
   // The port.
   const site = createSite({

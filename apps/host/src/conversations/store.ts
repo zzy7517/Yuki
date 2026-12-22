@@ -525,9 +525,10 @@ export class Conversations {
     },
   ): ConversationRecord {
     const project = deps.project;
-    const directories = input.directAgentId
-      ? project.directories
-      : deps.directories;
+    const directories =
+      input.directAgentId && project.mode !== "git"
+        ? project.directories
+        : deps.directories;
     const known = [...new Set(input.agentIds)];
     for (const id of known)
       if (deps.agentOf(id) === undefined)

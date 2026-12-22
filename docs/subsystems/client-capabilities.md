@@ -74,4 +74,4 @@
 - `pnpm test:client`（nsh）和 `pnpm lint:client`。
 - 更新：`apps/host/test/upgrade-check.test.ts`、`apps/client/test/update-settings.test.tsx`、`apps/client/test/upgrade-overlay.test.tsx`。
 - 双端更新走 `apps/client/test/mac-update.test.tsx`、`apps/client/test/task-workspace.test.tsx` 和 `apps/host/test/upgrade-run.test.ts`。发布脚本用 `pnpm exec node --test scripts/mac-release.test.mjs` 验证。
-- 契约：`packages/client-contracts/test/wire.test.ts`。
+- 契约：`packages/client-contracts/test/wire.test.ts`、`packages/client-contracts/test/operations.test.ts`、`packages/client-contracts/test/state-targets.test.ts`（核对主机 `publish` / `stateOf` 状态目标及 section 名称与 `packages/client-contracts/src/state-targets.ts` 登记表一致）。

@@ -4,29 +4,27 @@
  */
 import type { CallFrame } from "@yuki/client-wire-proto";
 import type {
+  KnownStateTarget,
   OperationActions,
   OperationArgsOf,
   OperationResultOf,
   OperationTarget,
+  StateSectionReaders,
 } from "@yuki/client-contracts";
 import type { OpMeta } from "./pipe/types";
 import type { Wire } from "./pipe/wire-service";
 import { createHash } from "node:crypto";
 
 /**
- * A target whose sections are plain reads of the database.
- *
- * A section's revision is the hash of what it reads, so it can never disagree with the data: a
- * write only has to say that the target moved (`wire.push`), and the pipe sends the sections
- * whose content really changed and nothing when none did. There is no version to bump and so
- * none to forget.
+ * Low-level state projection helper over `wire.stateOf` without product catalog bounds (used by
+ * generic pipe transport tests, analogous to `wire.handle` vs `op`). Product modules use `publish`.
  */
-export function publish(
+export function publishRaw(
   wire: Wire,
   target: string,
   sections:
-    | Record<string, () => unknown>
-    | (() => Record<string, () => unknown>),
+    | Record<string, (() => unknown) | undefined>
+    | (() => Record<string, (() => unknown) | undefined>),
   options: { eager?: boolean } = {},
 ): () => void {
   return wire.stateOf(target, {
@@ -37,6 +35,7 @@ export function publish(
       // A factory can share a single database read across sections of this projection.
       const reads = typeof sections === "function" ? sections() : sections;
       for (const [name, read] of Object.entries(reads)) {
+        if (read === undefined) continue;
         const value = read();
         values[name] = value;
         revisions[name] = revisionOf(value);
@@ -44,6 +43,28 @@ export function publish(
       return { sections: values, revisions };
     },
   });
+}
+
+/**
+ * A catalogued product target whose sections are plain reads of the database.
+ *
+ * The target and every section key must be declared in `@yuki/client-contracts`
+ * (`STATE_TARGET_SECTIONS` / `DYNAMIC_STATE_TARGET_SECTIONS`), matching `op()` on the action half.
+ */
+export function publish<T extends KnownStateTarget>(
+  wire: Wire,
+  target: T,
+  sections: StateSectionReaders<T> | (() => StateSectionReaders<T>),
+  options: { eager?: boolean } = {},
+): () => void {
+  return publishRaw(
+    wire,
+    target,
+    sections as
+      | Record<string, (() => unknown) | undefined>
+      | (() => Record<string, (() => unknown) | undefined>),
+    options,
+  );
 }
 
 /** A cheap signature of a section's content: equal means the section did not change. */

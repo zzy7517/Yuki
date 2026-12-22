@@ -6,7 +6,7 @@ import type { ServerFrame } from "@yuki/client-wire-proto";
 import { describe, expect, it } from "vitest";
 import { createConnection } from "../src/pipe/connection";
 import { createWire } from "../src/pipe/wire-service";
-import { publish, Refusal } from "../src/wire";
+import { publish, publishRaw, Refusal } from "../src/wire";
 
 type Wire = ReturnType<typeof createWire>;
 
@@ -80,8 +80,8 @@ describe("hello", () => {
       wire.handle("things", "make", () => ({ result: 1 }), {
         description: "Make one.",
       });
-      publish(wire, "shown", { count: () => 3 }, { eager: true });
-      publish(wire, "quiet", { count: () => 4 });
+      publishRaw(wire, "shown", { count: () => 3 }, { eager: true });
+      publishRaw(wire, "quiet", { count: () => 4 });
     });
     const peer = connect(7);
     const hello = peer.hello;
@@ -242,7 +242,7 @@ describe("state", () => {
   it("sends a target's state to whoever subscribed, and only what changed", async () => {
     let count = 1;
     const { wire, connect } = host((wire) => {
-      publish(wire, "thing", { count: () => count, fixed: () => "kept" });
+      publishRaw(wire, "thing", { count: () => count, fixed: () => "kept" });
     });
     const watcher = connect(7);
     const stranger = connect(8);
@@ -316,7 +316,7 @@ describe("state", () => {
     let count = 0;
     let off: () => void = () => undefined;
     const { wire, connect } = host((wire) => {
-      off = publish(wire, "thing", { count: () => count });
+      off = publishRaw(wire, "thing", { count: () => count });
     });
     const peer = connect(7);
     await peer.connection.handle(
@@ -328,7 +328,7 @@ describe("state", () => {
       { type: "event", target: "thing", name: "target:missing", data: null },
     ]);
     // Registered again: the one still following it is told, from now on.
-    publish(wire, "thing", { count: () => ++count });
+    publishRaw(wire, "thing", { count: () => ++count });
     wire.pushNow("thing");
     expect(peer.fresh()).toEqual([
       expect.objectContaining({ type: "state", target: "thing" }),
@@ -341,7 +341,9 @@ describe("state", () => {
 
   it("keeps the host up when a section cannot be read", () => {
     const peer = host((wire) => {
-      publish(
+      // @ts-expect-error Catalogued `publish` rejects targets absent from `STATE_TARGET_SECTIONS`.
+      if (false) publish(wire, "unlistedTarget", { count: () => 0 });
+      publishRaw(
         wire,
         "broken",
         {

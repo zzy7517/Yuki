@@ -75,7 +75,30 @@ export class ConversationQueue {
     );
   }
 
-  clear(lane: TaskLane, keepFresh = false) {
+  maxSeq(lane: TaskLane): number {
+    return Number(
+      this.store.value<number>(
+        `SELECT COALESCE(MAX(seq), 0) FROM conversation_input
+         WHERE conversation_id=(SELECT id FROM conversation WHERE task_id=?)
+           AND reviewer_id IS ? AND reply_id IS NULL`,
+        lane.taskId,
+        lane.agentId,
+      ) ?? 0,
+    );
+  }
+
+  clear(lane: TaskLane, keepFresh = false, through?: number) {
+    if (through !== undefined) {
+      this.store.run(
+        `DELETE FROM conversation_input WHERE conversation_id=(SELECT id FROM conversation WHERE task_id=?)
+        AND reviewer_id IS ? AND reply_id IS NULL AND (?=0 OR fresh=0) AND seq<=?`,
+        lane.taskId,
+        lane.agentId,
+        Number(keepFresh),
+        through,
+      );
+      return;
+    }
     this.store.run(
       `DELETE FROM conversation_input WHERE conversation_id=(SELECT id FROM conversation WHERE task_id=?)
       AND reviewer_id IS ? AND reply_id IS NULL AND (?=0 OR fresh=0)`,
@@ -85,7 +108,20 @@ export class ConversationQueue {
     );
   }
 
-  inputs(conversationId: string, reviewerId: string | null) {
+  inputs(conversationId: string, reviewerId: string | null, through?: number) {
+    if (through !== undefined) {
+      return this.store.all<{
+        seq: number;
+        message_id: string | null;
+        note: string | null;
+      }>(
+        `SELECT seq,message_id,note FROM conversation_input
+         WHERE conversation_id=? AND reviewer_id IS ? AND reply_id IS NULL AND seq<=? ORDER BY seq`,
+        conversationId,
+        reviewerId,
+        through,
+      );
+    }
     return this.store.all<{
       seq: number;
       message_id: string | null;

@@ -60,10 +60,13 @@ import type { TaskBoard } from "./board";
 import { ARCHIVED_RULE, archivedNote, archivedSaid } from "./archived";
 import {
   collectKnownHosts,
+  effectiveTaskMachineId,
   formatAgentsList,
+  formatProjectMachineWhere,
   formatProjectsList,
   listHostRuntimesTool,
   resolveCodeProject,
+  whyAgentIneligibleForProject,
   type DiscoveryProjects,
   type HostInfo,
   type HostRuntimesReader,
@@ -141,6 +144,7 @@ interface TaskToolDeps extends TaskReadingDeps {
   memoryLogSession?:
     | ((detail: {
         projectId?: string | null | undefined;
+        archivedAt?: number | null | undefined;
         executionConversationId?: string | undefined;
       }) => string | undefined)
     | undefined;
@@ -403,6 +407,7 @@ export function readingTool(
     memoryLogSession?:
       | ((detail: {
           projectId?: string | null | undefined;
+          archivedAt?: number | null | undefined;
           executionConversationId?: string | undefined;
         }) => string | undefined)
       | undefined;
@@ -677,10 +682,18 @@ function runTools(
           globalLeader: deps.globalLeader,
           occupied: deps.occupied,
           availabilityOf: (_agent, machine) => {
-            if (target !== undefined && machine !== target.machineId)
-              return `cannot work in "${target.name}", runs on ${machineName(machine)} instead of ${machineName(target.machineId)}`;
-            if (!isMachineOnline(machine))
-              return `${machineName(machine)} is offline`;
+            const why = whyAgentIneligibleForProject({
+              project: target,
+              agentMachineId: machine,
+              machineName,
+              isMachineOnline,
+            });
+            if (why !== undefined) {
+              return target !== undefined &&
+                why !== `${machineName(machine)} is offline`
+                ? `cannot work in "${target.name}", ${why}`
+                : why;
+            }
             return target !== undefined
               ? `can work in "${target.name}" on ${machineName(machine)}`
               : `online, can work in projects on ${machineName(machine)}`;
@@ -732,10 +745,14 @@ function runTools(
       source.projectId === null
         ? undefined
         : deps.projects?.get(source.projectId);
+    const effectiveMachine = effectiveTaskMachineId(
+      source.machineId,
+      sourceProject,
+    );
     const sourceWhere =
       sourceProject === undefined
         ? ""
-        : ` (${sourceProject.name} on ${machineName(sourceProject.machineId)})`;
+        : ` (${sourceProject.name} ${formatProjectMachineWhere(sourceProject, source.machineId, machineName)})`;
     return {
       sourceWhere,
       data: workerMessageData({
@@ -746,8 +763,9 @@ function runTools(
           : {
               sourceProjectId: sourceProject.id,
               sourceProjectName: sourceProject.name,
-              sourceMachineId:
-                source.machineId ?? sourceProject.machineId ?? undefined,
+              ...(effectiveMachine === null
+                ? {}
+                : { sourceMachineId: effectiveMachine }),
             }),
       }),
     };
@@ -785,12 +803,14 @@ function runTools(
           throw new Error(`no project is ${askedProject}`);
         const { line } = reading(deps);
         const projectSuffix = (
+          taskId: string,
           projectId: string | null | undefined,
         ): string => {
           if (projectId == null || deps.projects === undefined) return "";
           const project = deps.projects.get(projectId);
           if (project === undefined) return "";
-          return `; project "${project.name}" on ${machineName(project.machineId)}`;
+          const rowMachineId = board.find(taskId)?.machineId;
+          return `; project "${project.name}" ${formatProjectMachineWhere(project, rowMachineId, machineName)}`;
         };
         const rows = board.list({ usage: false }).filter((row) => {
           if (filterProject !== undefined && row.projectId !== filterProject.id)
@@ -807,11 +827,13 @@ function runTools(
         const header = `You are the Worker for #${source.number}${
           sourceProject === undefined
             ? ""
-            : ` in "${sourceProject.name}" on ${machineName(sourceProject.machineId)}`
+            : ` in "${sourceProject.name}" ${formatProjectMachineWhere(sourceProject, source.machineId, machineName)}`
         }.`;
         return [
           header,
-          ...rows.map((row) => `${line(row)}${projectSuffix(row.projectId)}`),
+          ...rows.map(
+            (row) => `${line(row)}${projectSuffix(row.id, row.projectId)}`,
+          ),
         ].join("\n");
       } catch (error) {
         return failure(error);

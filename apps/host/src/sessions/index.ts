@@ -3820,6 +3820,40 @@ export class Sessions {
   }
 
   /**
+   * Release any open runtime processes belonging to a soft-deleted project (shared project
+   * contexts, project chats, or tasks of the project), keeping persisted session rows intact.
+   */
+  async releaseProject(projectId: string): Promise<void> {
+    const convIds = new Set(
+      this.#store
+        .all<{ id: string }>(
+          "SELECT id FROM conversation WHERE project_id = ?",
+          projectId,
+        )
+        .map((row) => row.id),
+    );
+    const taskIds = new Set(
+      this.#store
+        .all<{ id: string }>(
+          "SELECT id FROM task WHERE project_id = ?",
+          projectId,
+        )
+        .map((row) => row.id),
+    );
+    await Promise.all(
+      [...this.#live.values()]
+        .filter(
+          (one) =>
+            one.record.projectId === projectId ||
+            (one.record.conversationId !== null &&
+              convIds.has(one.record.conversationId)) ||
+            (one.record.taskId !== null && taskIds.has(one.record.taskId)),
+        )
+        .map((one) => this.#letGo(one)),
+    );
+  }
+
+  /**
    * Start a conversation's sides over, each with an empty context: every session that holds one
    * is let go and retired, and each member's next wake opens a new one. What was said in them
    * stays where it is. Names the sessions that were cleared.

@@ -49,7 +49,11 @@ import {
 } from "@yuki/reposcan";
 import { jsonArray } from "../json-columns";
 import { newId, type Row, type Store } from "../store";
-import type { DirectoryRecord, ProjectRecord } from "../projects";
+import {
+  effectiveDirectoriesOf,
+  type DirectoryRecord,
+  type ProjectRecord,
+} from "../projects";
 import type { Settings } from "../settings";
 import { basename } from "node:path";
 import type { TaskRecord } from "./store";
@@ -236,6 +240,8 @@ interface WorkspaceCleanupDeps {
   /** Every task, archived or not: a worktree is a `path` of one of its workspaces. */
   tasks: () => readonly TaskRecord[];
   projects: () => readonly ProjectRecord[];
+  /** Direct lookup by directory id, covering Git checkouts and soft-deleted projects. */
+  directory?: ((id: string) => DirectoryRecord | undefined) | undefined;
   /** A run is going in this task, on any lane. */
   running: (taskId: string) => boolean;
   /**
@@ -477,9 +483,12 @@ export class WorkspaceCleanup {
 
   /** The directory a workspace is of, by its id: its machine, its path, and the project that lists it. */
   #directory(id: string): DirectoryRecord | undefined {
-    for (const project of this.#deps.projects())
-      for (const one of project.directories) if (one.id === id) return one;
-    return undefined;
+    for (const project of this.#deps.projects()) {
+      for (const one of effectiveDirectoriesOf(project)) {
+        if (one.id === id) return one;
+      }
+    }
+    return this.#deps.directory?.(id);
   }
 
   /** The worktrees every task claims, one per project it works in. */

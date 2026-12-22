@@ -142,11 +142,17 @@ const DIRECTORY_COLUMNS =
 const REPO_COLUMNS =
   "id, project_id, position, name, remote_url, canonical_key, default_branch, created_at, updated_at";
 
-/** A project is listed unless it was soft-deleted or its machine is an SSH host that was forgotten (`ssh_host.removed_at`). */
-const LISTED = `project.deleted_at IS NULL AND (project.machine_id IS NULL OR NOT EXISTS (
-  SELECT 1 FROM machine m LEFT JOIN ssh_host s ON s.machine_id = m.id
-  WHERE m.id = project.machine_id AND m.kind = 'ssh' AND (s.id IS NULL OR s.removed_at IS NOT NULL)
-))`;
+/** A project is listed unless it was soft-deleted, belongs to a soft-deleted agent's home, or its machine is an SSH host that was forgotten (`ssh_host.removed_at`). */
+const LISTED = `project.deleted_at IS NULL
+  AND (
+    project.kind != 'agent_home'
+    OR project.owner_agent_id IS NULL
+    OR EXISTS (SELECT 1 FROM agent a WHERE a.id = project.owner_agent_id AND a.deleted_at IS NULL)
+  )
+  AND (project.machine_id IS NULL OR NOT EXISTS (
+    SELECT 1 FROM machine m LEFT JOIN ssh_host s ON s.machine_id = m.id
+    WHERE m.id = project.machine_id AND m.kind = 'ssh' AND (s.id IS NULL OR s.removed_at IS NOT NULL)
+  ))`;
 
 const CHECKOUT_MACHINE_LISTED = `NOT EXISTS (
   SELECT 1 FROM machine m LEFT JOIN ssh_host s ON s.machine_id = m.id
@@ -250,6 +256,58 @@ export function remoteKey(raw: string, os: string | null | undefined): string {
   const value = raw.normalize("NFC");
   const path = value === "/" ? value : value.replace(/\/+$/, "");
   return os === "darwin" ? path.toLowerCase() : path;
+}
+
+/**
+ * Unified active working directories of a project across `local` (`project_directory`) and
+ * `git` (`project_repo_checkout`) modes, optionally filtered to a single execution machine.
+ */
+export function effectiveDirectoriesOf(
+  project:
+    | Pick<ProjectRecord, "mode" | "directories" | "checkouts">
+    | undefined,
+  machineId?: string | null,
+): DirectoryRecord[] {
+  if (project === undefined) return [];
+  if (project.mode === "local") {
+    if (machineId === undefined || machineId === null)
+      return [...project.directories];
+    return project.directories.filter((one) => one.machineId === machineId);
+  }
+  const seen = new Set<string>();
+  const out: DirectoryRecord[] = [];
+  for (const checkout of project.checkouts) {
+    if (
+      machineId !== undefined &&
+      machineId !== null &&
+      checkout.machineId !== machineId
+    )
+      continue;
+    if (seen.has(checkout.directory.id)) continue;
+    seen.add(checkout.directory.id);
+    out.push(checkout.directory);
+  }
+  return out;
+}
+
+/** Unified primary working directory of a project across `local` and `git` modes. */
+export function effectivePrimaryOf(
+  project:
+    | Pick<ProjectRecord, "mode" | "directories" | "primary" | "checkouts">
+    | undefined,
+  machineId?: string | null,
+): DirectoryRecord | undefined {
+  if (project === undefined) return undefined;
+  if (project.mode === "local") {
+    if (machineId === undefined || machineId === null)
+      return project.primary ?? project.directories[0];
+    return project.directories.find((one) => one.machineId === machineId);
+  }
+  if (machineId !== undefined && machineId !== null) {
+    return project.checkouts.find((one) => one.machineId === machineId)
+      ?.directory;
+  }
+  return project.checkouts[0]?.directory;
 }
 
 /** What a project's tasks say of it: how many are on the board, how many of those are done, and when one last moved. */
@@ -388,6 +446,25 @@ export class Projects {
     return this.#store.value<string>(
       "SELECT name FROM project WHERE id = ?",
       id,
+    );
+  }
+
+  /** Whether a project id exists in SQLite with `deleted_at IS NOT NULL`. */
+  isDeleted(id: string): boolean {
+    return (
+      this.#store.value<number>(
+        "SELECT 1 FROM project WHERE id = ? AND deleted_at IS NOT NULL",
+        id,
+      ) === 1
+    );
+  }
+
+  /** Clear dangling per-machine default agent pointers when an agent is soft-deleted. */
+  clearDeletedAgent(agentId: string): void {
+    this.#store.run(
+      "UPDATE project_machine_config SET default_agent_id = NULL, updated_at = ? WHERE default_agent_id = ?",
+      this.#now(),
+      agentId,
     );
   }
 
@@ -796,11 +873,35 @@ export class Projects {
     return directory;
   }
 
-  /** The projects that work in a directory: its ids are not a project's, since a directory may be shared. */
+  /**
+   * The effective primary directory of a local or Git project (optionally scoped to `machineId`),
+   * or a `project_has_no_directory` refusal.
+   */
+  requireEffectivePrimary(
+    project: Pick<
+      ProjectRecord,
+      "id" | "name" | "mode" | "directories" | "primary" | "checkouts"
+    >,
+    machineId?: string | null,
+  ): DirectoryRecord {
+    const directory = effectivePrimaryOf(project, machineId);
+    if (directory === undefined)
+      throw new Refusal(
+        "project_has_no_directory",
+        `${project.name} works in no directory: add one to the project before working in it.`,
+        { projectId: project.id },
+      );
+    return directory;
+  }
+
+  /** The projects that work in a directory (across both `project_directory` and `project_repo_checkout`). */
   projectsOfDirectory(directoryId: string): ProjectRecord[] {
     return this.#store
       .all<Row>(
-        "SELECT project_id FROM project_directory WHERE directory_id = ?",
+        `SELECT project_id FROM project_directory WHERE directory_id = ?
+         UNION
+         SELECT project_id FROM project_repo_checkout WHERE directory_id = ?`,
+        directoryId,
         directoryId,
       )
       .map((row) => this.get(row.project_id as string))
@@ -2039,7 +2140,7 @@ export class Projects {
   }
 
   #activeTasksInDirectory(projectId: string, directoryId: string): number {
-    return Number(
+    const tasks = Number(
       this.#store.value<number>(
         `SELECT COUNT(*) FROM task_workspace w
            JOIN task t ON t.id = w.task_id
@@ -2051,6 +2152,15 @@ export class Projects {
         directoryId,
       ) ?? 0,
     );
+    const schedules = Number(
+      this.#store.value<number>(
+        `SELECT COUNT(*) FROM schedule
+          WHERE project_id = ? AND directory_id = ? AND status = 'active'`,
+        projectId,
+        directoryId,
+      ) ?? 0,
+    );
+    return tasks + schedules;
   }
 
   /**
@@ -2072,10 +2182,10 @@ export class Projects {
         { projectId: project.id, directoryId: directory.id },
       );
     const uses = this.usesOf(project.id, directory.id);
-    if (uses.conversations > 0 || uses.tasks > 0) {
+    if (uses.conversations > 0 || uses.tasks > 0 || uses.schedules > 0) {
       throw new Refusal(
         "directory_in_use",
-        `${directory.path} is where ${uses.conversations} conversation(s) and ${uses.tasks} task(s) of ${project.name} work.`,
+        `${directory.path} is where ${uses.conversations} conversation(s), ${uses.tasks} task(s), and ${uses.schedules} schedule(s) of ${project.name} work.`,
         { projectId: project.id, directoryId: directory.id, ...uses },
       );
     }
@@ -2165,7 +2275,7 @@ export class Projects {
   usesOf(
     projectId: string,
     directoryId: string,
-  ): { conversations: number; tasks: number } {
+  ): { conversations: number; tasks: number; schedules: number } {
     return {
       conversations: Number(
         this.#store.value<number>(
@@ -2185,6 +2295,14 @@ export class Projects {
           directoryId,
         ) ?? 0,
       ),
+      schedules: Number(
+        this.#store.value<number>(
+          `SELECT COUNT(*) FROM schedule
+            WHERE project_id = ? AND directory_id = ? AND status = 'active'`,
+          projectId,
+          directoryId,
+        ) ?? 0,
+      ),
     };
   }
 
@@ -2192,14 +2310,19 @@ export class Projects {
 
   /**
    * The directories a project works in for one call: the ones it names, in that order (each has
-   * to be one of the project's), or the project's primary directory alone. A project with no
-   * directory says so (`project_has_no_directory`).
+   * to be one of the project's), or the project's effective primary directory alone. A project with
+   * no directory says so (`project_has_no_directory`).
    */
-  selection(projectId: string, named?: readonly string[]): DirectoryRecord[] {
+  selection(
+    projectId: string,
+    named?: readonly string[],
+    machineId?: string | null,
+  ): DirectoryRecord[] {
     const project = this.require(projectId);
     const asked = [...new Set((named ?? []).filter((id) => id !== ""))];
-    if (asked.length === 0) return [this.requirePrimary(project)];
-    const held = project.directories;
+    if (asked.length === 0)
+      return [this.requireEffectivePrimary(project, machineId)];
+    const held = effectiveDirectoriesOf(project, machineId);
     return asked.map((id) => {
       const one = held.find((directory) => directory.id === id);
       if (one === undefined) {

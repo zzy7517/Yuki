@@ -600,6 +600,7 @@ export class Tasks {
       machines: () => this.#machines(),
       tasks: () => tasks.list(),
       projects: () => deps.projects.list(),
+      directory: (id) => deps.projects.directory(id),
       running: (taskId) => this.#runner.active(taskId),
       // The runner is made below, and asked when a worktree is done being taken: a run it kept
       // waiting for that starts then.
@@ -654,6 +655,7 @@ export class Tasks {
       ...(deps.now === undefined ? {} : { now: deps.now }),
     });
     this.#runner = new TaskRunner({
+      store: deps.store,
       dataDir: deps.dataDir,
       chats: this.#chats,
       engine: deps.engine,
@@ -1347,19 +1349,28 @@ export class Tasks {
     )
       throw new Error("The conversation is gone.");
     const taskId = conversation?.taskId;
-    const extra = this.#deps.sessionTools?.({
+    const toolContext = {
       agentId,
       conversationId: scope === undefined ? conversationId : () => scope.chat(),
       ...(scope?.projectId === undefined ? {} : { projectId: scope.projectId }),
       ...(taskId === undefined ? {} : { taskId }),
-    });
-    const hasMemoryRead =
-      extra?.tools.some((tool) => tool.name === "memory_read") === true;
+    };
+    const extra = this.#deps.sessionTools?.(toolContext);
+    const hasMemoryReadNow = (): boolean =>
+      this.#deps
+        .sessionTools?.(toolContext)
+        ?.tools.some((tool) => tool.name === "memory_read") === true;
     const memoryLogSession = (detail: {
       projectId?: string | null | undefined;
+      archivedAt?: number | null | undefined;
       executionConversationId?: string | undefined;
     }): string | undefined => {
-      if (!hasMemoryRead || !detail.executionConversationId) return undefined;
+      if (
+        detail.archivedAt != null ||
+        !detail.executionConversationId ||
+        !hasMemoryReadNow()
+      )
+        return undefined;
       const execChat = this.#deps.conversations.get(
         detail.executionConversationId,
       );
@@ -1556,11 +1567,6 @@ export class Tasks {
       ...(projectId === undefined ? {} : { projectId }),
     });
     this.#executorOn(agentId, place.projectId);
-  }
-
-  /** An agent is going away: its runs end, saying why. */
-  stopAgent(agentId: string, reason: string): void {
-    this.#runner.stopAgent(agentId, reason);
   }
 
   /**
@@ -1880,15 +1886,23 @@ export class Tasks {
         const runId = taskMessageMeta(reply.data).taskRunId;
         return runId !== null && this.#runs.isOpen(taskId, runId);
       },
-      stopPending: () => {
+      stopPending: async () => {
         const beforeSeq =
           this.#deps.engine.conversations.get(conversationId)?.lastSeq ?? 0;
+        const interruptedIds: string[] = [];
         for (const run of this.#runs.openOf(taskId)) {
           if (
             run.agentId === null &&
             (run.status === "queued" || run.status === "starting")
-          )
+          ) {
             this.#runner.interrupt(taskId, run.id);
+            interruptedIds.push(run.id);
+          }
+        }
+        if (interruptedIds.length > 0) {
+          await Promise.all(
+            interruptedIds.map((runId) => this.#runner.settled(runId)),
+          );
         }
         return this.#deps.engine.timeline
           .after(conversationId, beforeSeq)
@@ -1978,6 +1992,7 @@ export class Tasks {
       });
       hourly = setInterval(
         () => {
+          this.#dedup.sweep();
           // A crashed client cannot release its in-memory draft targets.
           const cutoff =
             (this.#deps.now?.() ?? Date.now()) - DRAFT_ATTACHMENT_TTL;

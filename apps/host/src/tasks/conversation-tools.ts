@@ -85,6 +85,7 @@ import {
   formatProjectsList,
   listHostRuntimesTool,
   resolveCodeProject,
+  whyAgentIneligibleForProject,
   type HostInfo,
   type HostRuntimesReader,
 } from "./discovery";
@@ -168,6 +169,7 @@ export interface ConversationToolDeps {
   memoryLogSession?:
     | ((detail: {
         projectId?: string | null | undefined;
+        archivedAt?: number | null | undefined;
         executionConversationId?: string | undefined;
       }) => string | undefined)
     | undefined;
@@ -410,23 +412,14 @@ export function conversationTools(
    */
   const whyNotEligible = (agent: {
     machineId: string | null;
-  }): string | undefined => {
-    const machine = machineOf(agent);
-    // A general chat lives in its agent's own directory, which is no machine's project: work
-    // proposed from it is a code project's, and the board asks of that one.
-    const project = boundProject();
-    if (project !== undefined && project.kind !== "agent_home") {
-      if (project.mode === "git") {
-        if (!project.checkouts.some((c) => c.machineId === machine))
-          return `${deps.machineName(machine)} has no bound checkout for Git project ${project.name}`;
-      } else if (project.machineId !== machine) {
-        return `${deps.machineName(machine)} is where it runs, and this chat works in ${project.name} on ${deps.machineName(project.machineId)}`;
-      }
-    }
-    if (!isMachineOnline(machine))
-      return `${deps.machineName(machine)} is offline`;
-    return undefined;
-  };
+  }): string | undefined =>
+    whyAgentIneligibleForProject({
+      project: boundProject(),
+      agentMachineId: machineOf(agent),
+      machineName: deps.machineName,
+      isMachineOnline,
+      chatContext: true,
+    });
 
   const ledProjects = () => {
     const at = place();

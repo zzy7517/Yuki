@@ -93,10 +93,11 @@ export class TaskConversation {
   #execution?: Execution;
   inputStarted = false;
   remote = false;
-  reported: boolean;
   asked: boolean;
   stopped?: "interrupt" | "closing" | "failed";
   stopError?: string | undefined;
+  /** High-water `conversation_input.seq` captured when this run began or was stopped. */
+  clearThroughSeq?: number | undefined;
 
   constructor(
     private readonly deps: Dependencies,
@@ -105,10 +106,14 @@ export class TaskConversation {
     private readonly closing: () => boolean,
     resume: boolean,
   ) {
-    this.reported = run.reported;
     this.asked = run.asked;
     this.remote = resume;
     this.inputStarted = resume;
+  }
+
+  /** Single source of truth from `task_run.reported` (`TaskRuns.isReported`). */
+  get reported(): boolean {
+    return this.deps.runs.isReported(this.run.id);
   }
 
   get nativeId() {
@@ -117,7 +122,14 @@ export class TaskConversation {
   get opened() {
     return !!this.#execution;
   }
-  stop(reason: "interrupt" | "closing" | "failed", error?: string) {
+  stop(
+    reason: "interrupt" | "closing" | "failed",
+    error?: string,
+    throughSeq?: number,
+  ) {
+    if (this.stopped === undefined && throughSeq !== undefined) {
+      this.clearThroughSeq = throughSeq;
+    }
     this.stopped ??= reason;
     this.stopError ??= error;
     this.#execution?.active?.stop();
@@ -256,6 +268,7 @@ export class TaskConversation {
         );
         const nextThrough = inputs.at(-1)?.seq;
         through = nextThrough;
+        if (nextThrough !== undefined) this.clearThroughSeq = nextThrough;
         return { prompt, images, inputIds, through: nextThrough };
       };
       return await this.#turn(

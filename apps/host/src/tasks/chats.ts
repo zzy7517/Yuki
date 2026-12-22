@@ -10,7 +10,11 @@ import {
 import type { Agents } from "../agents";
 import { IN_FLIGHT, type MessageRecord } from "../conversations/store";
 import type { Engine } from "../conversations/engine";
-import type { Projects } from "../projects";
+import {
+  effectiveDirectoriesOf,
+  effectivePrimaryOf,
+  type Projects,
+} from "../projects";
 import { newId, type Store } from "../store";
 import { legacyHistory, taskRequest } from "./history";
 import { executorOf, type TaskRecord, type TaskStore } from "./store";
@@ -23,7 +27,8 @@ export class TaskChats {
     private readonly tasks: TaskStore,
     private readonly engine: Engine,
     private readonly agents: Agents,
-    private readonly projects: Pick<Projects, "get">,
+    private readonly projects: Pick<Projects, "get"> &
+      Partial<Pick<Projects, "directory">>,
   ) {}
 
   id(taskId: string) {
@@ -45,11 +50,17 @@ export class TaskChats {
     const project =
       task.projectId === null ? undefined : this.projects.get(task.projectId);
     if (project === undefined) return;
+    const allDirs = effectiveDirectoriesOf(project);
     const directories = task.workspaces
-      .map((w) => project.directories.find((one) => one.id === w.directoryId))
+      .map(
+        (w) =>
+          allDirs.find((one) => one.id === w.directoryId) ??
+          this.projects.directory?.(w.directoryId),
+      )
       .filter((one) => one !== undefined);
-    if (directories.length === 0 && project.primary !== null)
-      directories.push(project.primary);
+    const fallbackPrimary = effectivePrimaryOf(project, task.machineId);
+    if (directories.length === 0 && fallbackPrimary !== undefined)
+      directories.push(fallbackPrimary);
     if (directories.length === 0) return;
     const member =
       executor &&
@@ -312,10 +323,14 @@ export class TaskChats {
     if (!event.body) return;
     if (event.kind === "run_failed" && last?.status === "failed") return;
     if (event.kind === "run_interrupted" && last !== undefined) return;
+    const throughSeq =
+      typeof event.data?.throughSeq === "number"
+        ? event.data.throughSeq
+        : undefined;
     const pendingInputIds = last
       ? []
       : this.engine.queue
-          .inputs(id, null)
+          .inputs(id, null, throughSeq)
           .flatMap((row) => (row.message_id ? [row.message_id] : []));
     const lastInputIds = last ? taskMessageMeta(last.data).inputIds : [];
     const inputIds = lastInputIds.length > 0 ? lastInputIds : pendingInputIds;

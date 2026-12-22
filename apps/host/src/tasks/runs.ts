@@ -327,6 +327,18 @@ export class TaskRunStore {
     );
   }
 
+  /** Whether a run has already recorded its formal task report (`task_run.reported = 1`). */
+  isReported(id: string): boolean {
+    return (
+      Number(
+        this.#store.value<number>(
+          "SELECT reported FROM task_run WHERE id = ?",
+          id,
+        ) ?? 0,
+      ) === 1
+    );
+  }
+
   /** The run reported on its task (`runner.ts`, at the `finish_task` that was written). */
   reported(id: string): void {
     this.#store.run(

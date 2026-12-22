@@ -106,9 +106,13 @@ function checkedDraftTimeout(
 
 /** The board's settings as stored; anything unreadable is the default. */
 export function boardSettings(
-  settings: Pick<Settings, "get">,
+  settings: Pick<Settings, "get"> & Partial<Pick<Settings, "has">>,
 ): TaskBoardSettings {
   const stored = settings.get(ARCHIVE_AFTER_SETTING);
+  const hasStoredKey =
+    typeof settings.has === "function"
+      ? settings.has(ARCHIVE_AFTER_SETTING)
+      : stored !== undefined;
   const reactToResults = settings.get(REACT_TO_RESULTS_SETTING) === true;
   const autoAnswerAsks = settings.get(AUTO_ANSWER_ASKS_SETTING) === true;
   const createTasksDirectly =
@@ -122,10 +126,18 @@ export function boardSettings(
       createTasksDirectly,
       draftTimeout,
     };
+  if ((TASK_ARCHIVE_DAYS as readonly unknown[]).includes(stored)) {
+    return {
+      archiveAfterDays: stored as TaskArchiveDays,
+      reactToResults,
+      autoAnswerAsks,
+      createTasksDirectly,
+      draftTimeout,
+    };
+  }
+  // Never-configured uses the default (7 days); unreadable or unrecognized stored values fail closed (`null`).
   return {
-    archiveAfterDays: (TASK_ARCHIVE_DAYS as readonly unknown[]).includes(stored)
-      ? (stored as TaskArchiveDays)
-      : DEFAULT_TASK_ARCHIVE_DAYS,
+    archiveAfterDays: hasStoredKey ? null : DEFAULT_TASK_ARCHIVE_DAYS,
     reactToResults,
     autoAnswerAsks,
     createTasksDirectly,

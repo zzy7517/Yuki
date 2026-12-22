@@ -53,7 +53,11 @@ import { gitEnv } from "@yuki/reposcan";
 import type { AgentRecord } from "../agents";
 import { runGit } from "../git";
 import type { Wire } from "../pipe/wire-service";
-import type { ProjectRecord } from "../projects";
+import {
+  effectiveDirectoriesOf,
+  type DirectoryRecord,
+  type ProjectRecord,
+} from "../projects";
 import { messageOf, type Store } from "../store";
 import { type Args, op, publish, Refusal } from "../wire";
 import { Backups, stampOf } from "./backups";
@@ -178,6 +182,8 @@ export interface SkillsService {
    * is ticked for is looked at again, in the background.
    */
   agentChanged(agentId: string): void;
+  /** Clean up placed skill links and git excludes for a soft-deleted project. */
+  projectDeleted(project: ProjectRecord): Promise<void>;
   /** Take the target and its calls off the wire. */
   stop(): void;
 }
@@ -271,11 +277,16 @@ export class Library {
     return skillRoots(this.deps.home, this.deps.env);
   }
 
-  /** The projects on this machine: the only ones a skill is placed in. */
+  /** Local directories on this host machine for a local or Git project. */
+  #localDirectoriesOf(project: ProjectRecord): DirectoryRecord[] {
+    return effectiveDirectoriesOf(project, this.deps.primary);
+  }
+
+  /** The projects with local working directories on this machine: the only ones a skill is placed in. */
   projectsHere(): ProjectRecord[] {
     return this.deps.projects
       .list()
-      .filter((project) => project.machineId === this.deps.primary);
+      .filter((project) => this.#localDirectoriesOf(project).length > 0);
   }
 
   agentsById(): Map<string, AgentRecord> {
@@ -374,10 +385,11 @@ export class Library {
     const out: Wanted[] = [];
     for (const projectId of projects) {
       const project = this.deps.projects.get(projectId);
-      if (project === undefined || project.machineId !== this.deps.primary)
-        continue;
-      // Every directory the project works in: a skill is placed where the work is done.
-      for (const directory of project.directories)
+      if (project === undefined) continue;
+      const localDirs = this.#localDirectoriesOf(project);
+      if (localDirs.length === 0) continue;
+      // Every local directory the project works in: a skill is placed where the work is done.
+      for (const directory of localDirs)
         for (const { dir, runtime } of PROJECT_DIRS)
           out.push({
             where: projectWhere(projectId, dir),
@@ -626,7 +638,7 @@ export class Library {
       await take(join(root.directory, name), `${root.runtime}-${name}`);
     }
     for (const project of this.projectsHere())
-      for (const directory of project.directories)
+      for (const directory of this.#localDirectoriesOf(project))
         for (const { dir } of PROJECT_DIRS) {
           if (skip(projectWhere(project.id, dir))) continue;
           await take(join(directory.path, dir, name), `project-${name}`);
@@ -662,10 +674,56 @@ export class Library {
     await Promise.all(this.#catalog.list().map((row) => this.settle(row.id)));
   }
 
-  /** An agent's runtime or machine changed, or it is gone: what is placed for the skills it is ticked for is looked at again. */
+  /** Reconcile every skill ticked for an agent whose runtime, machine, or existence changed. */
   agentChanged(agentId: string): void {
     for (const row of this.#catalog.list())
       if (row.agents.includes(agentId)) void this.settle(row.id);
+  }
+
+  /** Clean up placed skill links and git excludes for a project being soft-deleted. */
+  async projectDeleted(project: ProjectRecord): Promise<void> {
+    const localDirs = this.#localDirectoriesOf(project);
+    const skillIds = this.#catalog.givenIn(project.id);
+    if (skillIds.length === 0) return;
+    for (const skillId of skillIds) {
+      await this.serial(skillId, async () => {
+        const row = this.#catalog.get(skillId);
+        if (row !== undefined && localDirs.length > 0) {
+          const folder = this.folderOf(skillId);
+          for (const directory of localDirs) {
+            for (const { dir } of PROJECT_DIRS) {
+              await takeAway(
+                skillId,
+                folder,
+                join(directory.path, dir, row.name),
+                this.toBackups(`project-${row.name}`),
+              ).catch(() => undefined);
+            }
+          }
+        }
+        this.#catalog.unkeep(
+          skillId,
+          PROJECT_DIRS.map(({ dir }) => projectWhere(project.id, dir)),
+        );
+        this.#catalog.takeBack(project.id, skillId);
+      });
+    }
+    if (localDirs.length > 0) {
+      for (const directory of localDirs) {
+        try {
+          const file = await excludeFileOf(
+            this.#run,
+            gitEnv(this.deps.env),
+            directory.path,
+            this.#askMs,
+          );
+          if (file !== undefined) await writeBlock(file, []);
+        } catch {
+          // Best-effort cleanup on soft-delete.
+        }
+      }
+    }
+    this.changed();
   }
 
   /* ---------------------------------------------------------------- the project's git */
@@ -680,9 +738,10 @@ export class Library {
 
   async excludeOf(projectId: string): Promise<void> {
     const project = this.deps.projects.get(projectId);
-    if (project === undefined || project.machineId !== this.deps.primary)
-      return;
-    for (const directory of project.directories) {
+    if (project === undefined) return;
+    const localDirs = this.#localDirectoriesOf(project);
+    if (localDirs.length === 0) return;
+    for (const directory of localDirs) {
       const entries: string[] = [];
       for (const skillId of this.#catalog.givenIn(projectId)) {
         const row = this.#catalog.get(skillId);
@@ -1571,7 +1630,11 @@ export class Library {
         throw new Refusal("unknown_project", `no project is ${projectId}`, {
           projectId,
         });
-      if (project.machineId !== this.deps.primary)
+      const onThisMachine =
+        project.mode === "git"
+          ? this.#localDirectoriesOf(project).length > 0
+          : project.machineId === this.deps.primary;
+      if (!onThisMachine)
         throw new Refusal(
           "remoteProject",
           `${project.primary?.path ?? project.name} is on another machine, where its skills are given`,
@@ -1598,8 +1661,8 @@ export class Library {
       const project = this.deps.projects.get(projectId);
       // Both folders, this host's own only. A project that is gone has none here to look in.
       const failures: string[] = [];
-      if (project !== undefined && project.machineId === this.deps.primary)
-        for (const directory of project.directories)
+      if (project !== undefined)
+        for (const directory of this.#localDirectoriesOf(project))
           for (const { dir } of PROJECT_DIRS) {
             const target = join(directory.path, dir, row.name);
             try {
@@ -1784,6 +1847,7 @@ export async function startSkills(deps: SkillsDeps): Promise<SkillsService> {
   return {
     reconcileAll: () => library.reconcileAll(),
     agentChanged: (agentId) => library.agentChanged(agentId),
+    projectDeleted: (project: ProjectRecord) => library.projectDeleted(project),
     stop(): void {
       for (const off of offs.reverse()) off();
     },
