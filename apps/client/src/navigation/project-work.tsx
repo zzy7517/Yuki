@@ -4,7 +4,16 @@ import type {
   ProjectView,
 } from "@yuki/client-contracts";
 import { executorOf, isExecutingRunStatus } from "@yuki/client-contracts";
-import { computed, View } from "nsh";
+import type { MotionSpec } from "nsh";
+import {
+  cleanup,
+  computed,
+  createMotion,
+  effect,
+  Image,
+  reduceMotion,
+  View,
+} from "nsh";
 import {
   ActionItem,
   colors,
@@ -14,7 +23,7 @@ import {
   sizes,
 } from "../components";
 import { MenuFrame } from "../components/menu";
-import { hoverFade } from "../components/motion";
+import { hoverFade, motion } from "../components/motion";
 import { runtimeHasMark, RuntimeMark } from "../components/runtime-mark";
 import { StatusDot } from "../components/status-dot";
 import { avatar, icon, radius, space, weight } from "../components/tokens";
@@ -103,6 +112,65 @@ export function ProjectWorkSummary(props: {
   );
 }
 
+/** One full revolution of the active output arc, at an even speed. */
+const outputRingTurn: MotionSpec = {
+  keyframes: { rotate: [0, 360] },
+  duration: motion.spin,
+  easing: "linear",
+};
+
+/**
+ * Active streaming indicator for an expanded project task row: preserves the exact `icon.sm`
+ * footprint of `StatusDot` while smoothly rotating a short bright arc on the blue ring whenever
+ * the task's current executor is outputting new message content. Under reduced motion it stands
+ * still with an inner dot so active output stays distinguishable from a quiet running ring.
+ */
+function TaskStreamingRing(props: {
+  size: number;
+  color: string;
+  testID: string;
+}) {
+  const spin = createMotion();
+  effect(() => {
+    if (reduceMotion()) {
+      spin.stop();
+      spin.reset();
+      return;
+    }
+    void spin.play({ ...outputRingTurn, iterations: "infinite" });
+  });
+  cleanup(() => spin.stop());
+  const src = () => {
+    const color = props.color;
+    const svg = reduceMotion()
+      ? `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.25" fill="none" stroke="${color}" stroke-opacity="0.3" stroke-width="1.5"/><path d="M8 1.75A6.25 6.25 0 0 1 14.25 8" fill="none" stroke="${color}" stroke-width="1.8" stroke-linecap="round"/><circle cx="8" cy="8" r="2.2" fill="${color}"/></svg>`
+      : `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.25" fill="none" stroke="${color}" stroke-opacity="0.28" stroke-width="1.5"/><path d="M8 1.75A6.25 6.25 0 0 1 14.25 8" fill="none" stroke="${color}" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+    return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+  };
+  return (
+    <View
+      testID={props.testID}
+      accessibilityElementsHidden
+      style={{
+        width: props.size,
+        height: props.size,
+        flexShrink: 0,
+        ...spin.style,
+      }}
+    >
+      <Image
+        src={src()}
+        fadeDuration={0}
+        style={{
+          width: props.size,
+          height: props.size,
+          flexShrink: 0,
+        }}
+      />
+    </View>
+  );
+}
+
 function ProjectTask(props: {
   task: BoardTaskView;
   selected: boolean;
@@ -112,6 +180,7 @@ function ProjectTask(props: {
   const host = useHost();
   const title = () => `#${props.task.number} ${props.task.title}`;
   const runtime = () => taskExecutorRuntime(props.task, host.agent);
+  const streaming = () => running(props.task) && host.taskStreaming(props.task);
   const state = () => {
     const { status, runStatus } = props.task;
     return status === "in_progress" && runStatus
@@ -147,17 +216,35 @@ function ProjectTask(props: {
     >
       <View style={{ width: icon.sm, alignItems: "center", flexShrink: 0 }}>
         <If
-          when={
-            running(props.task) ||
-            (props.task.status === "in_progress" && problem(props.task))
+          when={streaming()}
+          else={
+            <If
+              when={
+                running(props.task) ||
+                (props.task.status === "in_progress" && problem(props.task))
+              }
+              else={
+                <TaskGlyph
+                  status={props.task.status}
+                  size={icon.sm}
+                  testID={`task-status-glyph-${props.task.id}`}
+                />
+              }
+            >
+              <StatusDot
+                size={icon.sm}
+                color={problem(props.task) ? c().red : c().blue}
+                running={running(props.task)}
+                failed={problem(props.task)}
+                testID={`task-status-dot-${props.task.id}`}
+              />
+            </If>
           }
-          else={<TaskGlyph status={props.task.status} size={icon.sm} />}
         >
-          <StatusDot
+          <TaskStreamingRing
             size={icon.sm}
-            color={problem(props.task) ? c().red : c().blue}
-            running={running(props.task)}
-            failed={problem(props.task)}
+            color={c().blue}
+            testID={`task-streaming-${props.task.id}`}
           />
         </If>
       </View>

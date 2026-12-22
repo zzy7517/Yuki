@@ -50,6 +50,7 @@ import {
 } from "./problem-text";
 import { createMacUpdate, type MacInstaller } from "./mac-update";
 import { openRelaySocket, type RelayHostProfile } from "./relay-transport";
+import { createTaskOutput } from "./task-output";
 import { createUpgradeWatch, isUpgradeFailure } from "./upgrade-watch";
 
 export interface HostAddress {
@@ -330,6 +331,8 @@ export function createHost(options: HostOptions = {}) {
   const paused = signal(false);
   const lastOnline = signal<number | null>(null);
   const upgrades = createUpgradeWatch(recheckUpgrade);
+  const taskOutput = createTaskOutput();
+  cleanup(taskOutput.dispose);
   const upgradeChecking = signal(false);
   let checkGeneration = 0;
   let recheckPending = false;
@@ -359,6 +362,14 @@ export function createHost(options: HostOptions = {}) {
   cleanup(mac.reset);
   let wire: Wire | undefined;
   const subscriptionWire = signal<Wire | undefined>(undefined);
+
+  // Drop stale live-output indicators whenever a connected host leaves `"open"`.
+  let wasOpen = false;
+  effect(() => {
+    const openNow = state().status === "open";
+    if (!openNow && wasOpen) taskOutput.reset();
+    wasOpen = openNow;
+  });
 
   // `reconnecting` that has lasted the grace period: what the app shows as disconnected.
   const disconnected = signal(false);
@@ -424,6 +435,7 @@ export function createHost(options: HostOptions = {}) {
   ) {
     wire?.close();
     wire = undefined;
+    taskOutput.reset();
     void cache?.flush();
     cache = undefined;
     if (!options.keepWorkspace) everConnected.set(false);
@@ -493,6 +505,7 @@ export function createHost(options: HostOptions = {}) {
       },
       observer: {
         hello: () => {
+          taskOutput.reset();
           lastOnline.set(Date.now());
           hasConnected.set(true);
           everConnected.set(true);
@@ -503,7 +516,10 @@ export function createHost(options: HostOptions = {}) {
             if (recheckPending) recheckUpgrade();
           }
         },
-        dropped: upgrades.refresh,
+        dropped: () => {
+          taskOutput.reset();
+          upgrades.refresh();
+        },
         attemptFailed: () => {
           const count = untracked(failures) + 1;
           if (count === 1 && untracked(hasConnected))
@@ -521,6 +537,7 @@ export function createHost(options: HostOptions = {}) {
       },
     });
     wire = connection;
+    connection.onEvent("tasks", taskOutput.receiveWireEvent);
     subscriptionWire.set(connection);
     if (open) connection.connect();
     else {
@@ -768,6 +785,8 @@ export function createHost(options: HostOptions = {}) {
     call,
     onEvent: (target: string, listener: (event: WireEvent) => void) =>
       wire?.onEvent(target, listener) ?? (() => {}),
+    taskStreaming: taskOutput.streaming,
+    receiveTaskOutput: taskOutput.receive,
     action,
     optimistic,
     mac,

@@ -152,6 +152,7 @@ const dependencyOf = (row: DependencyRow): DependencyRecord => ({
 
 interface TaskRow extends Row {
   number: number;
+  run_id: string | null;
   run_status: string | null;
   run_started_at: number | null;
   run_queue_reason: string | null;
@@ -354,6 +355,7 @@ const recordOf = (
   worktreePath: row.worktree_path,
   worktreeBranch: row.worktree_branch,
   originConversationId: row.origin_conversation_id,
+  runId: row.run_id ?? null,
   runStatus: (row.run_status as TaskRunStatus | null) ?? null,
   runStartedAt:
     row.run_started_at === null || row.run_started_at === undefined
@@ -424,6 +426,9 @@ const SELECT_TASK = `
   SELECT t.*,
          (SELECT MAX(a.created_at) FROM task_activity a WHERE a.task_id = t.id) AS last_activity_at,
          (SELECT COUNT(*) FROM task_activity a WHERE a.task_id = t.id AND a.kind = 'comment') AS comments,
+         (SELECT r.id FROM task_run r
+           WHERE r.task_id = t.id AND r.agent_id IS NULL ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1)
+           AS run_id,
          (SELECT r.status FROM task_run r
            WHERE r.task_id = t.id AND r.agent_id IS NULL ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1)
            AS run_status,

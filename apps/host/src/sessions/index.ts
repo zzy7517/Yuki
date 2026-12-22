@@ -114,6 +114,7 @@ import {
   parseChargedBaseline,
   type RunEnd,
 } from "./fold";
+import type { SessionTaskOutputSignal } from "../tasks/output";
 
 /** Rows of a transcript a client is sent; older ones are paged for with `sessions.history`. */
 const TRANSCRIPT_WINDOW = 200;
@@ -717,6 +718,7 @@ interface LiveOptions extends LiveStart {
   onNativeChildChange?:
     | ((live: Live, change: NativeChildChange) => void)
     | undefined;
+  onTaskOutput?: ((signal: SessionTaskOutputSignal) => void) | undefined;
   onEnd?: (live: Live, turn: Turn, end: RunEnd) => Promise<void>;
   onSpan?: (thread: string, span: string, run: string) => void;
   onIdle: (live: Live) => void;
@@ -781,6 +783,9 @@ export class Live {
   readonly #onNativeChildChange:
     | ((live: Live, change: NativeChildChange) => void)
     | undefined;
+  readonly #onTaskOutput:
+    | ((signal: SessionTaskOutputSignal) => void)
+    | undefined;
   readonly #onEnd:
     | ((live: Live, turn: Turn, end: RunEnd) => Promise<void>)
     | undefined;
@@ -807,6 +812,8 @@ export class Live {
    * the transcript stands there, since what went into the message is in no row until it closes.
    */
   #beforeOpen: number | null;
+  /** True only during synchronous cursor replay in the constructor; replayed text never triggers live output signals. */
+  #replaying = false;
   /** Let go of without being ended: the host is stopping, and the session goes on where it is. */
   #detached = false;
   /** The turn taken up with the session (a host that started again): its end; null where none was under way. */
@@ -923,6 +930,7 @@ export class Live {
       options.skipBefore === undefined ? -1 : (options.record.usageSeq ?? -1);
     this.#onChange = options.onChange;
     this.#onNativeChildChange = options.onNativeChildChange;
+    this.#onTaskOutput = options.onTaskOutput;
     this.#onIdle = options.onIdle;
     const record = options.record;
     this.#model = record.model;
@@ -977,30 +985,35 @@ export class Live {
         : undefined;
     for (const event of options.nativeWorkPrefix ?? [])
       this.#observeWorkPrefix(event);
-    this.#off = promptEvents(
-      options.session,
-      record.runtime,
-      (event) => {
-        // An observer that throws is inside the runtime's reader: it must not take it down.
-        try {
-          this.#see(event);
-        } catch (error) {
-          options.warn(
-            `[sessions] folding an event failed: ${messageOf(error)}`,
-          );
-        }
-      },
-      cursor,
-      (event) => {
-        try {
-          this.#observeWork(event);
-        } catch (error) {
-          options.warn(
-            `[sessions] reading session work failed: ${messageOf(error)}`,
-          );
-        }
-      },
-    );
+    this.#replaying = true;
+    try {
+      this.#off = promptEvents(
+        options.session,
+        record.runtime,
+        (event) => {
+          // An observer that throws is inside the runtime's reader: it must not take it down.
+          try {
+            this.#see(event);
+          } catch (error) {
+            options.warn(
+              `[sessions] folding an event failed: ${messageOf(error)}`,
+            );
+          }
+        },
+        cursor,
+        (event) => {
+          try {
+            this.#observeWork(event);
+          } catch (error) {
+            options.warn(
+              `[sessions] reading session work failed: ${messageOf(error)}`,
+            );
+          }
+        },
+      );
+    } finally {
+      this.#replaying = false;
+    }
     this.#armIdle();
   }
 
@@ -1208,6 +1221,7 @@ export class Live {
     if (delivered.landed === "steered") {
       const turn = this.#turn;
       if (turn !== undefined) {
+        this.#emitTaskOutput(turn, "idle");
         turn.fold.user(hold.text);
         this.#commit(turn);
         this.#onChange(this);
@@ -1457,6 +1471,7 @@ export class Live {
       return false;
     }
     if (taken.kind === "rejected") return false;
+    this.#emitTaskOutput(turn, "idle");
     turn.fold.user(text);
     this.#commit(turn);
     this.#onChange(this);
@@ -1470,6 +1485,7 @@ export class Live {
     // Asked already: once is enough, and the second ask would be refused as nothing to stop.
     if (this.#stopping === turn) return;
     this.#stopping = turn;
+    this.#emitTaskOutput(turn, "idle");
     let code: string | undefined;
     try {
       const outcome = await this.session.abort();
@@ -1524,6 +1540,7 @@ export class Live {
     this.#offClosed?.();
     this.#offGap?.();
     if (turn !== undefined && this.#turn === turn) {
+      this.#emitTaskOutput(turn, "idle");
       turn.fold.end({ status: "aborted" });
       turn.settle({ status: "aborted" });
     }
@@ -1730,6 +1747,18 @@ export class Live {
       return;
     }
     turn.fold.see(event);
+    if (event.kind === "text_delta") {
+      if (event.text.length > 0)
+        this.#emitTaskOutput(turn, "active", event.text.trim() !== "");
+    } else if (
+      event.kind === "tool_call_started" ||
+      event.kind === "reasoning" ||
+      event.kind === "app_request" ||
+      event.kind === "compaction_started" ||
+      event.kind === "retry"
+    ) {
+      this.#emitTaskOutput(turn, "idle");
+    }
     // A message opened with this record: the transcript stands at the one before it, as the
     // next commit says.
     if (turn.fold.open !== undefined && turn.fold.open !== openBefore)
@@ -1855,7 +1884,24 @@ export class Live {
     tell(ask);
   }
 
+  #emitTaskOutput(
+    turn: Turn | undefined,
+    state: "active" | "idle",
+    hasVisibleText = false,
+  ): void {
+    if (this.#replaying) return;
+    if (state === "active" && turn !== undefined && this.#stopping === turn)
+      return;
+    const taskId = this.record.taskId;
+    const runId = turn?.taskRunId ?? null;
+    if (taskId === null || runId === null) return;
+    if (state === "active")
+      this.#onTaskOutput?.({ taskId, runId, state: "active", hasVisibleText });
+    else this.#onTaskOutput?.({ taskId, runId, state: "idle" });
+  }
+
   #finish(turn: Turn, end: RunEnd): void {
+    this.#emitTaskOutput(turn, "idle");
     this.#onAsk = undefined;
     this.#asking = undefined;
     // A turn the user asked to stop is stopped, however the machine ends it: by its own abort,
@@ -2007,6 +2053,9 @@ export class Sessions {
   readonly #now: () => number;
   readonly #pricing: PriceCatalog;
   readonly #onUsage: ((record: SessionRecord) => void) | undefined;
+  readonly #taskOutputListeners = new Set<
+    (signal: SessionTaskOutputSignal) => void
+  >();
   readonly #live = new Map<string, Live>();
   /** The host is going away: held inputs are begun in no session from here on, in this host. */
   #closing = false;
@@ -4649,6 +4698,15 @@ export class Sessions {
     );
   }
 
+  onTaskOutput(
+    listener: (signal: SessionTaskOutputSignal) => void,
+  ): () => void {
+    this.#taskOutputListeners.add(listener);
+    return () => {
+      this.#taskOutputListeners.delete(listener);
+    };
+  }
+
   #makeLive(
     record: SessionRecord,
     remote: RemoteRuntimes | null,
@@ -4667,6 +4725,9 @@ export class Sessions {
       onChange: (open) => this.#changed(open.record.id),
       onNativeChildChange: (open, change) =>
         this.#onNativeChildChange(open, change),
+      onTaskOutput: (signal) => {
+        for (const listener of this.#taskOutputListeners) listener(signal);
+      },
       onIdle: (open) => void this.#letGo(open),
       onContext: (open, saved) => this.#saveContext(open.record, saved),
       onTitle: this.#onTitle,

@@ -491,6 +491,7 @@ describe("the task board", () => {
         projectIds: [project.id],
         directoryIds: [project.primaryDirectoryId],
         workspaceMode: "local",
+        runId: null,
         runStatus: null,
         runStartedAt: null,
         // Nothing has run, so nothing is waited for.

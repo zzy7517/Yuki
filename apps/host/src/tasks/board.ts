@@ -276,6 +276,7 @@ const viewOf = (task: TaskRecord, graph: TaskGraph): BoardTaskView => ({
     ? {}
     : { directoryIds: task.workspaces.map((one) => one.directoryId) }),
   workspaceMode: task.workspaceMode,
+  ...(task.runId !== undefined ? { runId: task.runId } : {}),
   runStatus: task.runStatus,
   ...(task.runStartedAt !== undefined
     ? { runStartedAt: task.runStartedAt }

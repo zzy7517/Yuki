@@ -156,6 +156,28 @@ export function executorOf(task: {
   return task.assigneeAgentId ?? task.createdBy?.agentId ?? null;
 }
 
+/**
+ * Lightweight live output signal emitted on the `tasks` target (`retain: false`) so sidebars can
+ * show when a task's current executor is actively streaming message text without subscribing to
+ * every execution conversation's transcript.
+ */
+export const TASK_OUTPUT_EVENT = "output" as const;
+
+/** Minimum interval between repeated `"active"` refresh frames while a run streams continuously. */
+export const TASK_OUTPUT_REFRESH_MS = 250;
+
+/** Silence window after the last text delta before the host settles an active stream to `"idle"`. */
+export const TASK_OUTPUT_IDLE_MS = 1_000;
+
+/** Client-side fallback silence window when an explicit `"idle"` frame never arrives. */
+export const TASK_OUTPUT_CLIENT_IDLE_MS = 1_300;
+
+export interface TaskOutputEvent {
+  taskId: string;
+  runId: string;
+  state: "active" | "idle";
+}
+
 /** A task as the board lists it. */
 export interface BoardTaskView {
   id: string;
@@ -210,6 +232,8 @@ export interface BoardTaskView {
   /** The Captain instruction that authorized this task, when it came from one. */
   captainAssignmentId?: string | null;
   captainMessageId?: string | null;
+  /** The id of its executor's newest run; null before the first. Absent from an older host. */
+  runId?: string | null;
   /** The status of its newest run; null before the first. */
   runStatus: TaskRunStatus | null;
   /**

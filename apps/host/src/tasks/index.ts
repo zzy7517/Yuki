@@ -39,7 +39,12 @@ import type {
   WorkspacesScanResult,
   WorkspacesSetSettingsResult,
 } from "@yuki/client-contracts";
-import { TASK_ARCHIVED_FILTERS, taskMessageMeta } from "@yuki/client-contracts";
+import {
+  isExecutingRunStatus,
+  TASK_ARCHIVED_FILTERS,
+  TASK_OUTPUT_EVENT,
+  taskMessageMeta,
+} from "@yuki/client-contracts";
 import {
   DepsTidy,
   depsRoot,
@@ -116,6 +121,7 @@ import { FINISHED_SQL } from "./status";
 import { executorOf, type TaskRecord, TaskStore } from "./store";
 import { TaskRunStore, viewOf as runViewOf } from "./runs";
 import { TaskRunner } from "./runner";
+import { TaskOutputTracker } from "./output";
 import type { RunSessions } from "./conversation";
 import { gitHere } from "./workspace";
 import { taskTools, TOOLS_SERVER } from "./tools";
@@ -418,6 +424,7 @@ interface TasksDeps {
       | "letGoTask"
       | "takesImages"
       | "probeNativeFile"
+      | "onTaskOutput"
     >;
   runtimeLabel(id: string, machineId?: string | null): string;
   /** This machine, the primary: where a run of a project on it works. */
@@ -1833,7 +1840,28 @@ export class Tasks {
       this.#syncInbox(task.id);
     this.#scanDrafts();
 
+    const outputTracker = new TaskOutputTracker({
+      emit: (event) => wire.event("tasks", TASK_OUTPUT_EVENT, event, false),
+      isExecutorRun: (taskId, runId) => {
+        const run = this.#runs.get(runId);
+        if (
+          run === undefined ||
+          run.taskId !== taskId ||
+          run.agentId !== null ||
+          !isExecutingRunStatus(run.status) ||
+          run.reported ||
+          run.asked
+        )
+          return false;
+        const task = board.find(taskId);
+        return task !== undefined && task.status === "in_progress";
+      },
+      ...(this.#deps.now === undefined ? {} : { now: this.#deps.now }),
+    });
+
     const offs = [
+      this.#deps.sessions.onTaskOutput((signal) => outputTracker.note(signal)),
+      () => outputTracker.dispose(),
       publish(
         wire,
         "tasks",
@@ -1863,12 +1891,22 @@ export class Tasks {
       board.onChange(({ taskId, kind }) => {
         if (kind === "created") show(taskId, "new");
         if (kind === "removed") {
+          outputTracker.clearTask(taskId);
           for (const id of this.#workspaceDrafts.keys())
             this.#discardWorkspaceDraft(taskId, id);
           shown.get(taskId)?.();
           shown.delete(taskId);
           this.#inbox.archive([taskId]);
-        } else this.#syncInbox(taskId);
+        } else {
+          const current = board.find(taskId);
+          if (
+            current === undefined ||
+            current.status !== "in_progress" ||
+            !isExecutingRunStatus(current.runStatus)
+          )
+            outputTracker.clearTask(taskId);
+          this.#syncInbox(taskId);
+        }
         wire.pushNow("tasks");
         if (kind !== "removed") {
           wire.pushNow(`tasks.${taskId}`);
