@@ -165,78 +165,83 @@ export function TokenMeter(props: {
 
 /** The context window is a snapshot. Cumulative spend has a different denominator. */
 export function TokenBreakdown(props: { details: SessionDetails }) {
-  return (
-    <ContextTray session={props.details.session()}>
-      <View style={{ gap: space[12] }}>
-        <If when={props.details.context()}>
-          {(current) => (
-            <View style={{ gap: space[4] }}>
-              <View
-                style={{
-                  ...row,
-                  justifyContent: "space-between",
-                  flexWrap: "wrap",
-                  columnGap: space[8],
-                }}
-              >
-                <Label variant="small">{uiText("usageContextLabel")}</Label>
-                <Label variant="caption" tone="muted">
-                  {current().detail}
-                </Label>
-              </View>
-              <Meter
-                linear
-                value={current().fraction}
-                max={1}
-                tone={
-                  current().fraction < 0.7
-                    ? "ink"
-                    : contextMetricTone(current().fraction)
-                }
+  const content = () => (
+    <View style={{ gap: space[12] }}>
+      <If
+        when={props.details.showContext() ? props.details.context() : undefined}
+      >
+        {(current) => (
+          <View style={{ gap: space[4] }}>
+            <View
+              style={{
+                ...row,
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                columnGap: space[8],
+              }}
+            >
+              <Label variant="small">{uiText("usageContextLabel")}</Label>
+              <Label variant="caption" tone="muted">
+                {current().detail}
+              </Label>
+            </View>
+            <Meter
+              linear
+              value={current().fraction}
+              max={1}
+              tone={
+                current().fraction < 0.7
+                  ? "ink"
+                  : contextMetricTone(current().fraction)
+              }
+            />
+          </View>
+        )}
+      </If>
+      <If when={props.details.usage()}>
+        {(u) => (
+          <View style={{ gap: space[4] }}>
+            <View
+              style={{
+                ...row,
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                columnGap: space[8],
+              }}
+            >
+              <Label variant="small">{uiText("usageSpendLabel")}</Label>
+              <Label variant="small" weight={weight.medium}>
+                {uiText("usageExact", {
+                  count: exactTokens(u().total, formatLocale()),
+                })}
+              </Label>
+            </View>
+            <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
+              <UsageValue label={uiText("usageInput")} count={u().input} />
+              <UsageValue label={uiText("usageOutput")} count={u().output} />
+              <UsageValue
+                label={uiText("usageCache")}
+                count={u().cacheRead + u().cacheWrite}
               />
             </View>
-          )}
-        </If>
-        <If when={props.details.usage()}>
-          {(u) => (
-            <View style={{ gap: space[4] }}>
-              <View
-                style={{
-                  ...row,
-                  justifyContent: "space-between",
-                  flexWrap: "wrap",
-                  columnGap: space[8],
-                }}
-              >
-                <Label variant="small">{uiText("usageSpendLabel")}</Label>
-                <Label variant="small" weight={weight.medium}>
-                  {uiText("usageExact", {
-                    count: exactTokens(u().total, formatLocale()),
-                  })}
-                </Label>
-              </View>
-              <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
-                <UsageValue label={uiText("usageInput")} count={u().input} />
-                <UsageValue label={uiText("usageOutput")} count={u().output} />
-                <UsageValue
-                  label={uiText("usageCache")}
-                  count={u().cacheRead + u().cacheWrite}
-                />
-              </View>
-              <View style={{ ...row, flexWrap: "wrap", columnGap: space[16] }}>
-                <Each of={usageFacts(u())} key="index">
-                  {(fact) => (
-                    <Label variant="caption" tone="muted">
-                      {fact()}
-                    </Label>
-                  )}
-                </Each>
-              </View>
+            <View style={{ ...row, flexWrap: "wrap", columnGap: space[16] }}>
+              <Each of={usageFacts(u())} key="index">
+                {(fact) => (
+                  <Label variant="caption" tone="muted">
+                    {fact()}
+                  </Label>
+                )}
+              </Each>
             </View>
-          )}
-        </If>
-      </View>
-    </ContextTray>
+          </View>
+        )}
+      </If>
+    </View>
+  );
+  return (
+    <If when={props.details.showContext()} else={content()}>
+      <ContextTray session={props.details.session()}>{content()}</ContextTray>
+    </If>
   );
 }
 

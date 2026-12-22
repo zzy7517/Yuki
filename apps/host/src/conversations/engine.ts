@@ -1443,20 +1443,22 @@ export class Engine {
         switchAgent: false,
         address: false,
       };
+    const temp = conversation.workspaceTaskId !== undefined;
     const shared = ownsContext(conversation, project);
     return {
       // Editing a message and running it again starts the agent over from there: with a context
       // the project's other chats share, that would take back what it learned in them too.
       edit: !shared && !conversation.directAgentId && !conversation.archived,
-      reset: shared ? "project" : "chat",
+      reset: temp ? "none" : shared ? "project" : "chat",
       retry: true,
       slash: true,
-      switchAgent:
-        type === "free" ||
-        (type === "project" &&
-          !!conversation.directAgentId &&
-          !!directRecipient(conversation) &&
-          !conversation.archived),
+      switchAgent: temp
+        ? !conversation.archived
+        : type === "free" ||
+          (type === "project" &&
+            !!conversation.directAgentId &&
+            !!directRecipient(conversation) &&
+            !conversation.archived),
       address: type === "project" && !conversation.directAgentId,
     };
   }
@@ -2254,7 +2256,8 @@ export class Engine {
     // the one leaving held there goes with it.
     const replacing =
       agentId !== null &&
-      this.#conversations.directChat(conversationId) &&
+      (conversation.workspaceTaskId !== undefined ||
+        this.#conversations.directChat(conversationId)) &&
       this.#conversations.participant(conversationId, agentId) === undefined;
     let nextProject: ProjectRecord | undefined;
     if (replacing && agentId !== null) {

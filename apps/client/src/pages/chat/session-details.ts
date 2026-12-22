@@ -6,7 +6,7 @@ import type {
 import { computed } from "nsh";
 import { useContextUsage } from "../../components/context-ring";
 import { uiText } from "../../i18n";
-import { useHost } from "../../services/host";
+import { followSession, useHost } from "../../services/host";
 import type { Goal } from "./native-goal";
 
 export type SessionPillKind = "steps" | "subagents" | "goal";
@@ -18,10 +18,16 @@ export function useSessionDetails(
   conversationId: string,
   agentId: () => string | undefined,
   session: () => string | undefined,
+  showContext: () => boolean = () => true,
 ) {
   const host = useHost();
-  const reading = useContextUsage(session);
+  const reading = useContextUsage(() =>
+    showContext() ? session() : undefined,
+  );
+  // Keep steps, subagents, and goals subscribed when context display is suppressed.
+  followSession(() => (showContext() ? undefined : session()));
   const context = computed(() => {
+    if (!showContext()) return undefined;
     const current = reading();
     return current && current.shortLabel !== "N/A" ? current : undefined;
   });
@@ -93,6 +99,7 @@ export function useSessionDetails(
   return {
     agentId,
     session,
+    showContext,
     context,
     usage,
     steps,

@@ -379,10 +379,10 @@ export function CenterTabBar(props: {
                               CenterTab,
                               { kind: "session" }
                             >;
-                            const agentId = sessionAgentId(current);
+                            const agentId = () => sessionAgentId(current);
                             return (
                               <If
-                                when={agentId}
+                                when={agentId()}
                                 else={
                                   <Icon
                                     name="chat"

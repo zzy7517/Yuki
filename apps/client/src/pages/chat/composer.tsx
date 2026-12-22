@@ -101,7 +101,9 @@ interface ComposerProps {
   deferFocus?: boolean;
   autoFocus?: boolean;
   hasTaskTabs?: (() => boolean) | undefined;
-  agentPicker?: "leader" | "project" | "task" | "chat" | undefined;
+  agentPicker?: "leader" | "project" | "task" | "chat" | "temp" | undefined;
+  /** Whether to show context usage metrics and the context-sources tray (disabled for task temporary sessions). */
+  showContext?: boolean | undefined;
   taskProject?: ProjectView | undefined;
   modelOverride?: string | undefined;
   draft?: ReturnType<typeof openComposerDraft>;
@@ -987,6 +989,7 @@ function ComposerBody(
     conversationId,
     activeAgentId,
     contextSessionId,
+    () => props.showContext !== false,
   );
   const expandedDetail = signal<SessionPillKind | null>(null);
   // A status or output patch replaces the member row, not the session.
@@ -1351,6 +1354,7 @@ function ComposerBody(
                 current={props.leader}
                 leader={props.agentPicker === "leader"}
                 projectChat={props.agentPicker === "project"}
+                tempSession={props.agentPicker === "temp"}
                 taskProject={props.taskProject}
                 workspaceMachineId={props.workspaceMachineId}
                 modelOverride={props.modelOverride}

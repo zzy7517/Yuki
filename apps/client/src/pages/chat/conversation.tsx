@@ -326,7 +326,7 @@ export function Conversation(props: {
   const agentPicker = () => {
     if (taskProject()) return "task";
     if (!capabilities().chooseAgent) return undefined;
-    if (props.access?.kind === "temp") return "chat";
+    if (props.access?.kind === "temp") return "temp";
     if (directAgent())
       return host.can("conversations.switchProjectAgent")
         ? "project"
@@ -1054,22 +1054,6 @@ export function Conversation(props: {
               >
                 {props.embeddedDirectory || uiText("centerTempSessionHint")}
               </Label>
-              <If when={canResetContext()}>
-                <Button
-                  label={uiText("clearContextAction")}
-                  tooltip={phone() ? undefined : uiText("clearContextTooltip")}
-                  icon="refresh"
-                  iconOnly
-                  tone="ghost"
-                  labelTone="muted"
-                  hoverTone="ink"
-                  size={control.sm}
-                  iconSize={icon.sm}
-                  busy={clearingContext()}
-                  disabled={clearingContext() || archived()}
-                  onPress={() => void resetContextNow()}
-                />
-              </If>
             </View>
           </If>
           {props.phoneStatus?.()}
@@ -1413,9 +1397,12 @@ export function Conversation(props: {
                   autoFocus={props.focusComposer}
                   deferFocus={!!firstAsk() || !!firstProposal()}
                   agentPicker={agentPicker()}
+                  showContext={props.access?.kind !== "temp"}
                   workspaceMachineId={
                     props.access?.kind === "temp"
-                      ? props.access.machineId
+                      ? props.access.machineId ||
+                        project()?.machineId ||
+                        host.primaryId()
                       : undefined
                   }
                   modelOverride={props.taskModel ?? summary()?.modelOverride}
@@ -1660,6 +1647,7 @@ export function Conversation(props: {
               session={member()!.session}
               agentId={member()!.id}
               phone={phone()}
+              hideContext={props.access?.kind === "temp"}
               reply={messages().findLast(
                 (message) =>
                   message.author === "agent" &&

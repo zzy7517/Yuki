@@ -102,7 +102,7 @@ Paseo 的终端（`packages/server/src/terminal/`）走的是另一条路线，�
 
 ### 任务临时会话何时保存
 
-点标题栏「＋」里的「临时会话」后，[主机](../../apps/host/src/tasks/index.ts)用 `taskWorkspace.sessionCreate` 核对当前任务、目录和机器，返回带 `draft: true` 的内存草稿（[契约](../../packages/client-contracts/src/task-workspace.ts)）。草稿可以选同机智能体，输入内容只留在[客户端内存](../../apps/client/src/pages/chat/composer-draft.ts)。切换中央标签保留草稿。关闭标签或离开任务页时，客户端用 `sessionDiscard` 释放未发送的草稿。直接退出应用也没有会话记录，主机定期释放超过一天且无人订阅的草稿。
+点标题栏「＋」里的「临时会话」后，[主机](../../apps/host/src/tasks/index.ts)用 `taskWorkspace.sessionCreate` 核对当前任务、目录和机器，返回带 `draft: true` 的内存草稿（[契约](../../packages/client-contracts/src/task-workspace.ts)）。草稿与已保存的临时会话都可在输入框中更换同机可用智能体或运行配置，输入内容只留在[客户端内存](../../apps/client/src/pages/chat/composer-draft.ts)。临时会话不展示上下文占比、上下文来源与清空上下文入口。切换中央标签保留草稿。关闭标签或离开任务页时，客户端用 `sessionDiscard` 释放未发送的草稿。直接退出应用也没有会话记录，主机定期释放超过一天且无人订阅的草稿。
 
 [会话引擎](../../apps/host/src/conversations/engine.ts)在接受首条用户消息的事务里写入会话、成员、附件归属、消息和待回复记录。只有附件也可以发送。拒收时一起回滚，留在标签里可以重试，重试沿用消息 ID。在途关闭不撤销投递，也不因迟到的回执重开标签。主机重启后，仍打开的草稿可按原 ID 和绑定重新校验，未发送的附件可能需要重新添加。
 

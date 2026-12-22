@@ -931,3 +931,77 @@ test("fetching remote in the right sidebar refreshes open committed diff tabs an
   await app.press("id:center-file-path >> label:差异");
   await app.waitFor("text:committed v2");
 });
+
+test("temp sessions hide all context UI while main task keeps context, and support switching same-machine agents in draft and persisted states", async () => {
+  const app = await scenarioApp("runtimeContext");
+  await app.waitFor("id:center-tab-add");
+
+  // 1. Main task conversation still displays context metric & context sources tray.
+  await app.waitFor("id:composer-metric-context >> text:50%");
+  await app.hover("id:composer-metric-context");
+  await app.waitFor("label:上下文来源");
+  await app.press("label:关闭");
+
+  // 2. Open a temporary session in draft state.
+  await openTemp(app);
+  expect(app.shows("id:temp-session-bar >> label:新会话")).toBe(false);
+  expect(app.shows("id:composer-metric-context")).toBe(false);
+  expect(app.shows("id:composer-agent-name")).toBe(false);
+  await app.waitFor("id:runtime-picker");
+
+  // 3. Switch agent in draft state via RuntimePicker: shows "换一位", filters to same-machine agents only.
+  await app.press("id:runtime-picker");
+  await app.waitFor("text:换一位");
+  expect(app.shows("text:新建聊天")).toBe(false);
+  expect(app.shows("role:radio[Bo]")).toBe(true);
+  expect(app.shows("role:radio[RemoteZed]")).toBe(false);
+  await app.press("role:radio[Bo]");
+  await app.waitUntil(() => sent(app).includes("conversations.setSteward"));
+  await app.waitFor("id:runtime-picker >> text:Bo · gpt-5 · 本机");
+  await app.waitFor("text:和 Bo 聊天");
+
+  // 4. Send a message so the temp session becomes persisted with session context + usage.
+  await app.type(composerInput, "草稿换人后的首条消息");
+  await app.keyboard.press("enter");
+  await app.waitFor(
+    "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：草稿换人后的首条消息",
+  );
+
+  // 5. After sending messages, temp session STILL hides context ring, context sources, and reset-context button.
+  expect(app.shows("id:temp-session-bar >> label:新会话")).toBe(false);
+  expect(app.shows("id:composer-metric-context")).toBe(false);
+  await app.waitFor("id:composer-metric-usage");
+  await app.hover("id:composer-token-meter");
+  await app.waitFor("text:累计消耗");
+  expect(app.shows("text:当前上下文")).toBe(false);
+  expect(app.shows("label:上下文来源")).toBe(false);
+  await app.press("label:关闭");
+
+  // 6. Slash /clear does not invoke conversations.resetContext in a temporary session.
+  await app.type(composerInput, "/clear");
+  await app.keyboard.press("enter");
+  await app.waitFor(
+    "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：/clear",
+  );
+  expect(sent(app)).not.toContain("conversations.resetContext");
+
+  // 7. After sending messages, temp session can STILL switch agents (both named agent and runtime binding).
+  expect(app.shows("id:composer-agent-name")).toBe(false);
+  await app.press("id:runtime-picker");
+  await app.waitFor("text:换一位");
+  await app.press("role:radio[Ada]");
+  await app.waitFor("id:runtime-picker >> text:Ada · claude-sonnet · 本机");
+  await app.press("id:runtime-picker");
+  await app.waitFor("label:选择运行时和模型");
+  await app.press("label:选择运行时和模型");
+  await app.waitFor("label:应用配置");
+  await app.press("label:应用配置");
+  await app.waitUntil(() => sent(app).includes("agents.resolveRuntime"));
+  expect(
+    sent(app).split("conversations.setSteward").length,
+  ).toBeGreaterThanOrEqual(4);
+
+  // 8. Returning to main task conversation still shows its context metric untouched.
+  await app.press("id:center-tab-main");
+  await app.waitFor("id:composer-metric-context >> text:50%");
+});
