@@ -63,7 +63,12 @@ import { attachmentBytes, DRAFT_ATTACHMENT_TTL } from "../attachments";
 import type { Attachments } from "../attachments";
 import type { Engine } from "../conversations/engine";
 import { TaskChats } from "./chats";
-import { deliverCompletion } from "./report";
+import { jsonObject } from "../json-columns";
+import {
+  type CompletionCandidate,
+  deliverCompletion,
+  selectCompletionDelivery,
+} from "./report";
 import { workable } from "./status";
 import type { ConversationRecord, Conversations } from "../conversations/store";
 import type { ConversationSchedule } from "../conversations/execution";
@@ -465,6 +470,8 @@ interface TasksDeps {
     agentId: string;
     taskId: string;
     text: string;
+    sourceMessageId?: string | undefined;
+    sourceRevision?: number | undefined;
   }) => void;
   /** False, and tasks do not run: the board alone, for a test of it. */
   runs?: boolean | undefined;
@@ -2878,36 +2885,87 @@ export class Tasks {
     )
       return;
     const chatId = this.#chats.id(task.id);
-    const latest = chatId
-      ? (this.#deps.store.get<{ agent_id: string | null; text: string }>(
-          `SELECT agent_id, text FROM message
-            WHERE conversation_id = ?
-              AND author = 'agent'
-              AND json_extract(data, '$.taskReport') = 1
-            ORDER BY seq DESC LIMIT 1`,
-          chatId,
-        ) ??
-        this.#deps.store.get<{ agent_id: string | null; text: string }>(
-          `SELECT agent_id, text FROM message
-            WHERE conversation_id = ?
-              AND author = 'agent'
-              AND status != 'failed'
-              AND trim(text) != ''
-            ORDER BY seq DESC LIMIT 1`,
-          chatId,
-        ))
+    const parseData = (
+      raw: string,
+      messageId: string,
+    ): Record<string, unknown> | undefined => {
+      try {
+        return jsonObject(raw) ?? {};
+      } catch (error) {
+        this.#deps.warn(
+          `[tasks] task ${task.id} message ${messageId} has unreadable data: ${messageOf(error)}`,
+        );
+        return undefined;
+      }
+    };
+    const selected = chatId
+      ? (() => {
+          const runAgentById = new Map<string, string | null>(
+            this.#deps.store
+              .all<{ id: string; agent_id: string | null }>(
+                "SELECT id, agent_id FROM task_run WHERE task_id = ?",
+                task.id,
+              )
+              .map((run) => [run.id, run.agent_id]),
+          );
+          const rows = this.#deps.store.all<{
+            id: string;
+            seq: number;
+            revision: number;
+            kind: string;
+            author: string;
+            agent_id: string | null;
+            status: string;
+            text: string;
+            thinking: string;
+            data: string;
+          }>(
+            `SELECT id, seq, revision, kind, author, agent_id, status, text, thinking, data
+               FROM message
+              WHERE conversation_id = ?
+                AND kind = 'message'
+                AND author = 'agent'
+                AND status = 'done'
+              ORDER BY seq DESC`,
+            chatId,
+          );
+          const candidates: CompletionCandidate[] = [];
+          for (const row of rows) {
+            const data = parseData(row.data, row.id);
+            if (data === undefined) continue;
+            const runId = taskMessageMeta(data).taskRunId;
+            candidates.push({
+              id: row.id,
+              seq: Number(row.seq),
+              revision: Number(row.revision),
+              kind: row.kind,
+              author: row.author,
+              agentId: row.agent_id,
+              status: row.status,
+              text: row.text,
+              thinking: row.thinking,
+              data,
+              runAgentId: runId === null ? undefined : runAgentById.get(runId),
+            });
+          }
+          return selectCompletionDelivery(candidates);
+        })()
       : undefined;
     const agentId =
-      latest?.agent_id ?? executorOf(task) ?? task.createdBy.agentId;
+      selected?.agentId ?? executorOf(task) ?? task.createdBy.agentId;
     if (!agentId) return;
-    const summary = latest?.text?.trim() ?? "";
+    const summary = selected?.summary ?? "";
     deliverCompletion(
       {
         post: this.#deps.post,
         warn: this.#deps.warn,
-        alreadyDelivered: (conversationId, taskId, text) => {
-          const lastPosted = this.#deps.store.get<{ text: string }>(
-            `SELECT text FROM message
+        alreadyDelivered: (conversationId, taskId, text, source) => {
+          const lastPosted = this.#deps.store.get<{
+            id: string;
+            text: string;
+            data: string;
+          }>(
+            `SELECT id, text, data FROM message
               WHERE conversation_id = ?
                 AND json_extract(data, '$.event') = 'task_result'
                 AND json_extract(data, '$.taskId') = ?
@@ -2915,12 +2973,36 @@ export class Tasks {
             conversationId,
             taskId,
           );
-          return lastPosted?.text === text;
+          if (!lastPosted) return false;
+          if (source !== undefined) {
+            const postedData = parseData(lastPosted.data, lastPosted.id);
+            const postedId =
+              postedData && typeof postedData.sourceMessageId === "string"
+                ? postedData.sourceMessageId
+                : undefined;
+            const postedRev =
+              postedData && typeof postedData.sourceRevision === "number"
+                ? postedData.sourceRevision
+                : undefined;
+            if (postedId !== undefined) {
+              return (
+                postedId === source.messageId &&
+                (postedRev === undefined || postedRev === source.revision)
+              );
+            }
+          }
+          return lastPosted.text === text;
         },
       },
       task,
       agentId,
       summary,
+      selected === undefined
+        ? undefined
+        : {
+            source: selected.source,
+            hasEarlierReport: selected.hasEarlierReport,
+          },
     );
   }
 }

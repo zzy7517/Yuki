@@ -1,3 +1,8 @@
+import {
+  savedBlocks,
+  splitReply,
+  taskMessageMeta,
+} from "@yuki/client-contracts";
 import { messageOf } from "../store";
 import type { TaskRecord } from "./store";
 
@@ -6,6 +11,147 @@ export interface Submission {
   summary: string;
   /** Where the task goes: to review (the work is done) or `blocked` (the user must act). */
   status: Extract<TaskRecord["status"], "in_review" | "blocked">;
+}
+
+/** Source execution-chat message that a Global Leader `task_result` was derived from. */
+export interface CompletionSource {
+  messageId: string;
+  revision: number;
+}
+
+/** One candidate message row from a task's execution conversation. */
+export interface CompletionCandidate {
+  id: string;
+  seq: number;
+  revision: number;
+  kind: string;
+  author: string;
+  agentId: string | null;
+  status: string;
+  text: string;
+  thinking: string;
+  data: Record<string, unknown>;
+  /** `task_run.agent_id` for `data.taskRunId` when known (`null` = executor run, string = reviewer run). */
+  runAgentId?: string | null | undefined;
+}
+
+/** Selected executor delivery for a Global Leader completion notice. */
+export interface CompletionSelection {
+  agentId: string | null;
+  summary: string;
+  source: CompletionSource;
+  isReport: boolean;
+  /** True when the selected delivery is a newer ordinary reply after an earlier formal `taskReport`. */
+  hasEarlierReport: boolean;
+}
+
+function trailingAnswerText(candidate: CompletionCandidate): string {
+  return splitReply(
+    savedBlocks({ thinking: candidate.thinking, data: candidate.data }),
+  )
+    .answer.flatMap((block) => (block.type === "text" ? [block.text] : []))
+    .join("\n\n")
+    .trim();
+}
+
+function deliveryTextOf(
+  candidate: CompletionCandidate,
+  isReport: boolean,
+): string {
+  const text = candidate.text.trim();
+  if (text !== "") return text;
+  return isReport ? trailingAnswerText(candidate) : "";
+}
+
+/**
+ * Pick the newest completed executor delivery from a task's execution conversation.
+ *
+ * Excludes non-message rows (`task_draft`, `task_card`), incomplete/stopped/failed turns,
+ * mid-run progress notes (`comment_task`), questions (`ask_user`), and non-executor messages
+ * (`leader`, `reviewer`, `worker`). When the latest turn has no usable reply, falls back to
+ * the newest earlier valid executor turn. Falls back to legacy pre-run rows only when no
+ * structured executor delivery exists.
+ */
+export function selectCompletionDelivery(
+  candidates: readonly CompletionCandidate[],
+): CompletionSelection | undefined {
+  const completed = candidates
+    .filter(
+      (row) =>
+        row.kind === "message" &&
+        row.author === "agent" &&
+        row.status === "done",
+    )
+    .sort((a, b) => b.seq - a.seq);
+
+  const primary: {
+    row: CompletionCandidate;
+    isReport: boolean;
+    text: string;
+  }[] = [];
+
+  for (const row of completed) {
+    const meta = taskMessageMeta(row.data);
+    if (
+      meta.taskRole === "leader" ||
+      meta.taskRole === "reviewer" ||
+      meta.taskRole === "worker"
+    )
+      continue;
+    if (row.runAgentId !== null && row.runAgentId !== undefined) continue;
+    if (!meta.taskReport && meta.taskRunId === null) continue;
+    const text = deliveryTextOf(row, meta.taskReport);
+    if (text === "") continue;
+    primary.push({ row, isReport: meta.taskReport, text });
+  }
+
+  const chosen = primary[0];
+  if (chosen !== undefined) {
+    const hasEarlierReport =
+      !chosen.isReport &&
+      primary.some((entry) => entry.isReport && entry.row.seq < chosen.row.seq);
+    return {
+      agentId: chosen.row.agentId,
+      summary: chosen.text,
+      source: { messageId: chosen.row.id, revision: chosen.row.revision },
+      isReport: chosen.isReport,
+      hasEarlierReport,
+    };
+  }
+
+  for (const row of completed) {
+    const meta = taskMessageMeta(row.data);
+    if (
+      meta.taskRole === "leader" ||
+      meta.taskRole === "reviewer" ||
+      meta.taskRole === "worker"
+    )
+      continue;
+    if (
+      meta.progressForRunId !== null ||
+      meta.progressForReplyId !== null ||
+      meta.taskQuestion
+    )
+      continue;
+    if (
+      row.data.delivery !== undefined ||
+      row.data.joined !== undefined ||
+      row.data.woke !== undefined
+    )
+      continue;
+    if (row.text.startsWith("[Worker #")) continue;
+    const text = row.text.trim();
+    if (text === "") continue;
+    return {
+      agentId: row.agentId,
+      summary: text,
+      source: { messageId: row.id, revision: row.revision },
+      isReport: false,
+      hasEarlierReport: false,
+    };
+  }
+
+  return undefined;
 }
 
 export interface ReportDelivery {
@@ -19,6 +165,8 @@ export interface ReportDelivery {
     agentId: string;
     taskId: string;
     text: string;
+    sourceMessageId?: string | undefined;
+    sourceRevision?: number | undefined;
   }) => void;
   warn: (message: string) => void;
   /** Whether a finished task wakes its maker (`tasks.reactToResults`); asked at each `finish_task`. */
@@ -77,30 +225,46 @@ export function deliverReport(
  */
 export function deliverCompletion(
   deps: Pick<ReportDelivery, "post" | "warn"> & {
-    /** Whether this exact completion text was already posted to `conversationId` for `taskId`. */
+    /** Whether this completion delivery was already posted to `conversationId` for `taskId`. */
     alreadyDelivered: (
       conversationId: string,
       taskId: string,
       text: string,
+      source?: CompletionSource,
     ) => boolean;
   },
   task: TaskRecord,
   executorId: string,
   summary: string,
+  options?: {
+    source?: CompletionSource | undefined;
+    hasEarlierReport?: boolean | undefined;
+  },
 ): void {
   const conversationId = task.originConversationId;
   if (conversationId === null) return;
-  const body = summary.trim();
+  const trimmed = summary.trim();
+  const body =
+    trimmed && options?.hasEarlierReport
+      ? `${trimmed}\n\n(Latest executor reply; an earlier formal report is also on #${task.number} — use get_task #${task.number} if you need it.)`
+      : trimmed;
   const text = body
     ? `#${task.number} ${task.title}\n\n${body}`
     : `#${task.number} ${task.title}`;
-  if (deps.alreadyDelivered(conversationId, task.id, text)) return;
+  if (deps.alreadyDelivered(conversationId, task.id, text, options?.source))
+    return;
   try {
     deps.post({
       conversationId,
       agentId: executorId,
       taskId: task.id,
       text,
+      ...(options?.source === undefined
+        ? {}
+        : {
+            sourceMessageId: options.source.messageId,
+            sourceRevision: options.source.revision,
+          }),
     });
   } catch (error) {
     deps.warn(

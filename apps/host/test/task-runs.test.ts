@@ -5128,6 +5128,315 @@ describe("the host's tools", () => {
       await world.stop();
     }
   });
+
+  it("delivers the latest ordinary executor reply instead of a stale earlier finish_task report on done", async () => {
+    const leader = model(
+      async (turn) => turn.say("Ready."),
+      async (turn) => turn.say("Noted."),
+    );
+    const worker = model(
+      async (turn, tools) => {
+        await served(tools).call("comment_task", {
+          body: "Checking deployment status first.",
+        });
+        await served(tools).call("finish_task", {
+          summary:
+            "Round 1 investigation report: switch looks disabled (speculative).",
+        });
+        turn.say("Submitted initial report.");
+      },
+      async (turn) => {
+        turn.say("Checking the actual master switch value first.");
+        await turn.tool(
+          "Bash",
+          JSON.stringify({ cmd: "git grep TrialPopupQueueBoostEnabled" }),
+          () => "TrialPopupQueueBoostEnabled: false\nINTERNAL_TOOL_OUTPUT_ONLY",
+        );
+        turn.say(
+          "Switch is off on master. Enabled prod switch and opened PR #121.",
+        );
+      },
+    );
+    const { world, project, agent, others } = await yard({
+      runtimes: [claude(leader.turn), codex(worker.turn)],
+      others: [{ name: "Worker", runtime: "codex" }],
+      plain: true,
+    });
+    try {
+      const executor = others[0]!;
+      const opened = await world.call<{
+        globalLeader: { conversationId: string; agentId: string };
+      }>("conversations", "ensureGlobalLeader", { agentId: agent.id });
+      const doorId = opened.globalLeader.conversationId;
+      await world.follow(`conversations.${doorId}`);
+
+      await world.send({ conversationId: doorId, text: "Start checking." });
+      await until(
+        () =>
+          world
+            .timeline(doorId)
+            .some((row) => row.author === "agent" && row.status === "done"),
+        "leader first turn to settle",
+      );
+
+      const made = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          conversationId: doorId,
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Investigate prod switch",
+              description: "Check whether the boost switch is enabled.",
+              assignee: executor.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      await page(world, made.id);
+      await runIs(world, made.id, "completed", 0);
+      expect(await taskIs(world, made.id, "in_review")).toMatchObject({
+        runStatus: "completed",
+      });
+
+      await world.sendTask(made.id, {
+        text: "If it is off on master, turn it on and open a PR.",
+      });
+      await runIs(world, made.id, "completed", 1);
+      expect(heldTask(world, made.id)?.status).toBe("in_progress");
+      expect(
+        world
+          .timeline(doorId)
+          .filter((row) => row.data.event === "task_result"),
+      ).toHaveLength(0);
+
+      await world.call("tasks", "update", {
+        taskId: made.id,
+        status: "done",
+      });
+      await until(
+        () =>
+          world
+            .timeline(doorId)
+            .some(
+              (row) =>
+                row.data.event === "task_result" && row.data.taskId === made.id,
+            ),
+        "latest reply completion notice to reach Global Leader chat",
+      );
+      const delivered = world
+        .timeline(doorId)
+        .filter((row) => row.data.event === "task_result");
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]!.text).toContain(
+        "Switch is off on master. Enabled prod switch and opened PR #121.",
+      );
+      expect(delivered[0]!.text).toContain(`get_task #${made.number}`);
+      expect(delivered[0]!.text).not.toContain("Round 1 investigation report");
+      expect(delivered[0]!.text).not.toContain(
+        "Checking the actual master switch value first.",
+      );
+      expect(delivered[0]!.text).not.toContain("INTERNAL_TOOL_OUTPUT_ONLY");
+
+      await world.send({
+        conversationId: doorId,
+        text: "What was the outcome?",
+      });
+      await until(() => leader.told.length >= 2, "leader briefing turn");
+      expect(leader.told[1]!.input).toContain("Since you last looked:");
+      expect(leader.told[1]!.input).toContain("PR #121");
+      expect(leader.told[1]!.input).not.toContain(
+        "Round 1 investigation report",
+      );
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("ignores progress notes, subtask drafts, non-executor notes, and interrupted follow-ups when picking completion delivery", async () => {
+    const leader = model(async (turn) => turn.say("Ready."));
+    const worker = model(async (turn, tools) => {
+      await served(tools).call("comment_task", {
+        body: "Progress note that has a higher seq than the reply row.",
+      });
+      await served(tools).call("create_subtask", {
+        title: "Follow-up subtask draft title",
+        goal: "Handle historical backfill.",
+        acceptance: "Backfill complete.",
+      });
+      turn.say("Final executor delivery: prod switch enabled in PR #121.");
+    }, holds);
+    const { world, project, agent, others } = await yard({
+      runtimes: [claude(leader.turn), codex(worker.turn)],
+      others: [{ name: "Worker", runtime: "codex" }],
+      plain: true,
+    });
+    try {
+      const executor = others[0]!;
+      const opened = await world.call<{
+        globalLeader: { conversationId: string; agentId: string };
+      }>("conversations", "ensureGlobalLeader", { agentId: agent.id });
+      const doorId = opened.globalLeader.conversationId;
+      await world.follow(`conversations.${doorId}`);
+
+      const made = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          conversationId: doorId,
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Enable switch cleanly",
+              description: "Turn on prod switch.",
+              assignee: executor.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      await page(world, made.id);
+      await runIs(world, made.id, "completed", 0);
+
+      // Leader records a non-waking note after the executor finishes.
+      await world.host.product.tasks.board.postMessage(
+        made.id,
+        "Leader note: will close shortly.",
+        { kind: "agent", agentId: agent.id },
+        { delivery: "record", data: { taskRole: "leader" } },
+      );
+
+      // User starts an extra follow-up turn and interrupts it (`status = "stopped"`).
+      await world.sendTask(made.id, { text: "Check one more thing." });
+      const secondRun = await runIs(world, made.id, "running", 1);
+      await world.call("tasks", "interrupt", {
+        taskId: made.id,
+        runId: secondRun.id,
+      });
+      await runIs(world, made.id, "interrupted", 1);
+
+      await world.call("tasks", "update", {
+        taskId: made.id,
+        status: "done",
+      });
+      await until(
+        () =>
+          world
+            .timeline(doorId)
+            .some(
+              (row) =>
+                row.data.event === "task_result" && row.data.taskId === made.id,
+            ),
+        "filtered completion notice to reach Global Leader chat",
+      );
+      const delivered = world
+        .timeline(doorId)
+        .filter((row) => row.data.event === "task_result");
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]!.text).toBe(
+        `#${made.number} Enable switch cleanly\n\nFinal executor delivery: prod switch enabled in PR #121.`,
+      );
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("keeps the submitted finish_task report without trailing sign-off and deduplicates repeat done by source message", async () => {
+    const worker = model(
+      async (turn, tools) => {
+        await served(tools).call("finish_task", {
+          summary: "Formal report: prod switch enabled in PR #121.",
+        });
+        turn.say("Submitted the report above.");
+      },
+      async (turn) => {
+        turn.say("Second delivery after reopen: worker deployed to prod.");
+      },
+    );
+    const { world, project, agent } = await yard({
+      runtimes: [claude(worker.turn)],
+      plain: true,
+    });
+    try {
+      const opened = await world.call<{
+        globalLeader: { conversationId: string; agentId: string };
+      }>("conversations", "ensureGlobalLeader", { agentId: agent.id });
+      const doorId = opened.globalLeader.conversationId;
+      await world.follow(`conversations.${doorId}`);
+
+      const made = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          conversationId: doorId,
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Roll out boost switch",
+              description: "Open PR and roll out.",
+              assignee: agent.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      await page(world, made.id);
+      await runIs(world, made.id, "completed", 0);
+
+      await world.call("tasks", "update", { taskId: made.id, status: "done" });
+      await until(
+        () =>
+          world
+            .timeline(doorId)
+            .some(
+              (row) =>
+                row.data.event === "task_result" && row.data.taskId === made.id,
+            ),
+        "first completion delivery",
+      );
+      const first = world
+        .timeline(doorId)
+        .filter((row) => row.data.event === "task_result");
+      expect(first).toHaveLength(1);
+      expect(first[0]!.text).toBe(
+        `#${made.number} Roll out boost switch\n\nFormal report: prod switch enabled in PR #121.`,
+      );
+      expect(typeof first[0]!.data.sourceMessageId).toBe("string");
+
+      // Reopen, edit title without running a new turn, and mark done again: still deduplicated.
+      await world.call("tasks", "update", {
+        taskId: made.id,
+        title: "Roll out boost switch (renamed)",
+        status: "in_review",
+      });
+      await world.call("tasks", "update", { taskId: made.id, status: "done" });
+      expect(
+        world
+          .timeline(doorId)
+          .filter((row) => row.data.event === "task_result"),
+      ).toHaveLength(1);
+
+      // Reopen, run a follow-up turn, and mark done again: delivers the new completion notice.
+      await world.call("tasks", "update", {
+        taskId: made.id,
+        status: "in_progress",
+      });
+      await world.sendTask(made.id, { text: "Deploy worker too." });
+      await runIs(world, made.id, "completed", 1);
+      await world.call("tasks", "update", { taskId: made.id, status: "done" });
+      await until(
+        () =>
+          world
+            .timeline(doorId)
+            .filter((row) => row.data.event === "task_result").length === 2,
+        "second completion delivery after new run",
+      );
+      const both = world
+        .timeline(doorId)
+        .filter((row) => row.data.event === "task_result");
+      expect(both[1]!.text).toContain(
+        "Second delivery after reopen: worker deployed to prod.",
+      );
+      expect(both[1]!.data.sourceMessageId).not.toBe(
+        both[0]!.data.sourceMessageId,
+      );
+    } finally {
+      await world.stop();
+    }
+  });
 });
 
 /* ---------------------------------------------------------------- the agent at work */

@@ -860,6 +860,7 @@ export interface TaskMessageMeta {
   taskRole: TaskRole | null;
   taskRunId: string | null;
   taskReport: boolean;
+  taskQuestion: boolean;
   progressForRunId: string | null;
   progressForReplyId: string | null;
   inputIds: string[];
@@ -872,6 +873,7 @@ export type TaskMessageData = {
   taskRole?: TaskRole;
   taskRunId?: string;
   taskReport?: true;
+  taskQuestion?: true;
   progressForRunId?: string;
   progressForReplyId?: string;
   inputIds?: string[];
@@ -896,6 +898,7 @@ export function taskMessageMeta(
       : null,
     taskRunId: nonEmptyString(data.taskRunId),
     taskReport: data.taskReport === true || data.taskReport === 1,
+    taskQuestion: data.taskQuestion === true || data.taskQuestion === 1,
     progressForRunId: nonEmptyString(data.progressForRunId),
     progressForReplyId: nonEmptyString(data.progressForReplyId),
     inputIds: Array.isArray(data.inputIds)
@@ -966,6 +969,11 @@ export function reviewerCommentData(): TaskMessageData {
   return { taskRole: "reviewer" };
 }
 
+/** Data written when `ask_user` posts a question onto the task timeline. */
+export function taskQuestionData(): TaskMessageData {
+  return { taskRole: "executor", taskQuestion: true };
+}
+
 /** Data written when `finish_task` records a task report on a reply or fallback comment. */
 export function taskReportData(runId?: string): TaskMessageData {
   return {
@@ -999,6 +1007,7 @@ const INTERNAL_ACTIVITY_MESSAGE_KEYS: ReadonlySet<string> = new Set([
   "blocks",
   "woke",
   "taskRole",
+  "taskQuestion",
   "progressForRunId",
   "progressForReplyId",
   "sourceTaskNumber",

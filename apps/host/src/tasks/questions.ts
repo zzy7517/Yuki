@@ -26,7 +26,11 @@ import type {
   InteractionView,
   TaskActor,
 } from "@yuki/client-contracts";
-import { commentEntry, commentForExecutor } from "@yuki/client-contracts";
+import {
+  commentEntry,
+  commentForExecutor,
+  taskQuestionData,
+} from "@yuki/client-contracts";
 import { jsonObject, jsonStrings } from "../json-columns";
 import { type Row, type Store, newId } from "../store";
 import type { TaskBoard } from "./board";
@@ -318,7 +322,7 @@ export class TaskQuestions {
         task.id,
         askedText(prompt, context, options, input.multi === true),
         actor,
-        { deliver: false },
+        { deliver: false, data: taskQuestionData() },
       );
       board.update(task.id, { status: "blocked" }, actor);
     } catch (error) {

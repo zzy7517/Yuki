@@ -881,7 +881,16 @@ export function registerProduct(deps: ProductDeps): Product {
         author: "agent",
         agentId: input.agentId,
         text: input.text,
-        data: { event: "task_result", taskId: input.taskId },
+        data: {
+          event: "task_result",
+          taskId: input.taskId,
+          ...(input.sourceMessageId === undefined
+            ? {}
+            : { sourceMessageId: input.sourceMessageId }),
+          ...(input.sourceRevision === undefined
+            ? {}
+            : { sourceRevision: input.sourceRevision }),
+        },
       });
       moved([row.conversationId]);
     },

@@ -18,6 +18,7 @@ import {
   stripTaskActivityMessageData,
   taskCommentKind,
   taskMessageMeta,
+  taskQuestionData,
   taskReportData,
   taskRunReplyData,
   titleData,
@@ -192,6 +193,16 @@ describe("task message metadata and comment classification", () => {
       "general",
     );
 
+    const question = taskQuestionData();
+    expect(taskMessageMeta(question)).toMatchObject({
+      taskRole: "executor",
+      taskQuestion: true,
+      taskReport: false,
+    });
+    expect(
+      taskCommentKind(taskMessageMeta(question), commentEntry(question)),
+    ).toBe("general");
+
     const reply = taskRunReplyData("run-2", ["m1", "m2"]);
     expect(taskMessageMeta(reply)).toMatchObject({
       taskRunId: "run-2",
@@ -216,6 +227,7 @@ describe("task message metadata and comment classification", () => {
       taskRole: null,
       taskRunId: null,
       taskReport: false,
+      taskQuestion: false,
       progressForRunId: null,
       progressForReplyId: null,
       inputIds: ["ok"],
@@ -228,6 +240,7 @@ describe("task message metadata and comment classification", () => {
     expect(
       stripTaskActivityMessageData({
         ...executorProgressData("run-1"),
+        ...taskQuestionData(),
         progressForReplyId: "rep-1",
         joined: ["ada"],
         joinedReplies: { ada: "rep-1" },
