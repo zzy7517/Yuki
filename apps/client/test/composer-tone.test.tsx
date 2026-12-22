@@ -19,8 +19,14 @@ test("desktop with right sidebar closed shows agent switcher, speed, current-age
   expect(app.shows("id:panel-strip")).toBe(false);
   expect(app.shows("id:composer-agent-picker")).toBe(true);
   expect(app.shows("id:composer-metric-rate")).toBe(true);
-  expect(app.texts()).toContain("114.2M tok · $1.285 · 缓存命中 98%");
-  expect(app.shows("id:composer-metric-context >> text:64%")).toBe(true);
+  expect(app.texts()).toContain("114.2M tok · $1.285 · Cache 98%");
+  expect(app.shows("id:composer-metric-context")).toBe(true);
+  expect(app.shows("id:composer-metric-context >> text:64%")).toBe(false);
+  expect(
+    app.shows(
+      "id:composer-metric-context >> label:上下文 64% · 128.0K / 200.0K tokens",
+    ),
+  ).toBe(true);
 
   // Toggle right sidebar open: no duplicate member usage card, composer stays aligned without overlap.
   await app.press("label:展开面板");
@@ -45,8 +51,9 @@ test("switching agent resets in-chat usage and metrics to the new agent without 
     urlScheme: "yuki://fixture/idle",
   });
   await app.waitFor("id:composer-metric-usage");
-  expect(app.texts()).toContain("114.2M tok · $1.285 · 缓存命中 98%");
-  expect(app.shows("id:composer-metric-context >> text:64%")).toBe(true);
+  expect(app.texts()).toContain("114.2M tok · $1.285 · Cache 98%");
+  expect(app.shows("id:composer-metric-context")).toBe(true);
+  expect(app.shows("id:composer-metric-context >> text:64%")).toBe(false);
 
   // Switch active agent from Ada to Bo via the composer agent picker.
   await app.press("id:composer-agent-picker");
@@ -69,9 +76,15 @@ test("switching agent resets in-chat usage and metrics to the new agent without 
   // Once Bo replies, only Bo's own usage and context show up (Ada's 114.2M stays out of chat bar).
   await app.press("label:Record Bo reply");
   await app.waitFor("id:composer-metric-usage");
-  expect(app.texts()).toContain("12.0k tok · $0.0300");
-  expect(app.texts()).not.toContain("114.2M tok · $1.285 · 缓存命中 98%");
-  expect(app.shows("id:composer-metric-context >> text:8%")).toBe(true);
+  expect(app.texts()).toContain("12.0K tok · $0.0300");
+  expect(app.texts()).not.toContain("114.2M tok · $1.285 · Cache 98%");
+  expect(app.shows("id:composer-metric-context")).toBe(true);
+  expect(app.shows("id:composer-metric-context >> text:8%")).toBe(false);
+  expect(
+    app.shows(
+      "id:composer-metric-context >> label:上下文 8% · 16.0K / 200.0K tokens",
+    ),
+  ).toBe(true);
 });
 
 test("active session steps, subagents, and native goal expand from the composer status bar", async () => {
@@ -165,17 +178,23 @@ test("switching conversations updates drafts, active agent and metrics cleanly",
     platform: "web",
     urlScheme: "yuki://fixture/idle",
   });
-  await app.waitFor("id:composer-metric-context >> text:64%");
+  await app.waitFor(
+    "id:composer-metric-context >> label:上下文 64% · 128.0K / 200.0K tokens",
+  );
   await app.type(input, "草稿 A");
   await app.press("label:Switch chat");
 
-  await app.waitFor("id:composer-metric-context >> text:12%");
+  await app.waitFor(
+    "id:composer-metric-context >> label:上下文 12% · 24.0K / 200.0K tokens",
+  );
   expect(app.shows(`${composer} >> text:Bo`)).toBe(true);
   expect(app.shows("id:composer-metric-usage")).toBe(false);
   expect(app.value(input)).not.toContain("草稿 A");
 
   await app.press("label:Switch chat");
-  await app.waitFor("id:composer-metric-context >> text:64%");
+  await app.waitFor(
+    "id:composer-metric-context >> label:上下文 64% · 128.0K / 200.0K tokens",
+  );
   expect(app.shows(`${composer} >> text:Ada`)).toBe(true);
   expect(app.value(input)).toContain("草稿 A");
 });
@@ -190,10 +209,11 @@ test("narrow phone viewport folds secondary cache and cost details and keeps all
       urlScheme: `yuki://fixture/${variant}`,
     });
     await app.waitFor("id:composer-status-bar");
-    // Narrow width folds cache hit rate and cost, keeping total tokens and context %.
+    // Narrow width folds cache hit rate and cost, keeping total tokens and context ring.
     expect(app.shows("id:composer-metric-usage >> text:114.2M tok")).toBe(true);
-    expect(app.shows("id:composer-metric-usage >> text:缓存命中")).toBe(false);
-    expect(app.shows("id:composer-metric-context >> text:64%")).toBe(true);
+    expect(app.shows("id:composer-metric-usage >> text:Cache")).toBe(false);
+    expect(app.shows("id:composer-metric-context")).toBe(true);
+    expect(app.shows("id:composer-metric-context >> text:64%")).toBe(false);
 
     const actionsBox = app.layout("id:composer-actions")!;
     const statusBox = app.layout("id:composer-status-bar")!;
@@ -282,7 +302,7 @@ test("unavailable context sources retain the live reading and totals", async () 
   await app.press("id:composer-token-meter");
   await app.press("label:Context sources");
   await app.waitFor("text:No source details from this session");
-  expect(app.texts()).toContain("114,200,000 tokens");
+  expect(app.texts()).toContain("114.2M tokens");
   expect(app.shows("id:context-sources")).toBe(false);
 });
 
@@ -305,7 +325,11 @@ test("hovering usage or context opens one interactive tray without moving the ed
   expect(app.texts().join("")).not.toContain("in 2,100,000 · out 180,000");
   expect(app.shows("id:composer-tray-steps")).toBe(true);
   expect(app.layout(input)).toEqual(before);
-  expect(app.texts()).toContain("114,200,000 tokens");
+  expect(app.texts()).toContain("64% · 128.0K / 200.0K tokens");
+  expect(app.texts()).toContain("114.2M tokens");
+  expect(app.texts()).toContain("2.1M");
+  expect(app.texts()).toContain("180.0K");
+  expect(app.texts()).toContain("111.9M");
   await app.press("id:composer-token-meter");
   expect(app.count(tray)).toBe(1);
   await app.hover("label:Context sources");
@@ -345,9 +369,37 @@ test("touch toggles the same usage tray and switching chats clears it", async ()
   await app.press(meter);
   await app.waitFor(tray);
   await app.press("label:Switch chat");
-  await app.waitFor("id:composer-metric-context >> text:12%");
+  await app.waitFor(
+    "id:composer-metric-context >> label:Context 12% · 24.0K / 200.0K tokens",
+  );
   expect(app.shows(tray)).toBe(false);
   await app.press(meter);
   await app.waitFor(tray);
-  expect(app.texts()).not.toContain("114,200,000 tokens");
+  expect(app.texts()).not.toContain("114.2M tokens");
+});
+
+test("composer usage pill and popover preserve tiny non-zero costs, integer <1000 counts, and omit last-checked timestamps", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 820,
+    locale: "zh-CN",
+    platform: "macos",
+    urlScheme: "yuki://fixture/tiny-metrics",
+  });
+  await app.waitFor("id:composer-token-meter");
+  expect(app.texts()).toContain("932 tok · $0.0007 · Cache 96%");
+  expect(app.shows("id:composer-metric-context")).toBe(true);
+  expect(app.shows("id:composer-metric-context >> text:28%")).toBe(false);
+
+  await app.hover("id:composer-metric-context");
+  await app.waitFor("id:composer-tray-usage");
+  const joined = app.texts().join("\n");
+  expect(joined).toContain("28% · 56.0K / 200.0K tokens");
+  expect(joined).not.toContain("上次查询");
+  expect(joined).toContain("932 tokens");
+  expect(app.texts()).toContain("512");
+  expect(app.texts()).toContain("240");
+  expect(app.texts()).toContain("180");
+  expect(joined).toContain("费用: $0.0007");
+  expect(joined).toContain("缓存节省: $0.003");
 });

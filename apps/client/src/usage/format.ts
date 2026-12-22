@@ -23,6 +23,21 @@ export function tokens(count: number | null | undefined): string {
   return String(Math.round(count));
 }
 
+/**
+ * Compact uppercase K/M/B token abbreviation for chat usage surfaces:
+ * 1 decimal place for >= 1,000, integer for < 1,000, "—" for null/undefined.
+ */
+export function compactTokens(count: number | null | undefined): string {
+  if (count === null || count === undefined || !Number.isFinite(count))
+    return "—";
+  const sign = count < 0 ? "-" : "";
+  const abs = Math.abs(count);
+  if (abs >= 999_950_000) return `${sign}${(abs / 1_000_000_000).toFixed(1)}B`;
+  if (abs >= 999_950) return `${sign}${(abs / 1_000_000).toFixed(1)}M`;
+  if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(1)}K`;
+  return String(Math.round(count));
+}
+
 /** Exact grouped integer count (for hovers and drilldowns). */
 export function exactTokens(
   count: number | null | undefined,
@@ -72,6 +87,41 @@ export function formatCost(
   locale?: string,
 ): string {
   return formatUsd(cost, { partial: unpriced > 0, locale });
+}
+
+/**
+ * Format a USD amount for chat usage surfaces: values under $0.01 keep precision down to the
+ * first non-zero significant digit (e.g. `0.0007` -> `"$0.0007"`, `0.003` -> `"$0.003"`) instead
+ * of truncating to `"$0.00"` or collapsing to `"<$0.01"`. Values >= $0.01 reuse `formatUsd`.
+ */
+export function formatCompactUsd(
+  cost: number | null | undefined,
+  options?: FormatUsdOptions,
+): string {
+  if (cost === null || cost === undefined || !Number.isFinite(cost)) return "—";
+  const plus = options?.partial === true ? "+" : "";
+  if (cost === 0) return `$0.00${plus}`;
+  const sign = cost < 0 ? "-" : "";
+  const abs = Math.abs(cost);
+  if (abs < 0.01) {
+    if (abs < 1e-12) return `${sign}$0.00${plus}`;
+    const [mantissa, expText] = abs.toExponential(0).split("e");
+    const exp = Number(expText);
+    if (exp >= -2) {
+      return `${sign}$${(Number(mantissa) * 10 ** exp).toFixed(2)}${plus}`;
+    }
+    return `${sign}$0.${"0".repeat(-exp - 1)}${mantissa}${plus}`;
+  }
+  return formatUsd(cost, options);
+}
+
+/** Compact chat USD cost formatter with `+` suffix when unpriced requests are included. */
+export function formatCompactCost(
+  cost: number | null | undefined,
+  unpriced = 0,
+  locale?: string,
+): string {
+  return formatCompactUsd(cost, { partial: unpriced > 0, locale });
 }
 
 /**

@@ -23,11 +23,10 @@ import { taskSessionLabel } from "./task-sessions";
 import { workspaceProblem } from "./workspace-policy";
 import { targetKey, type CenterTabsController } from "./center-tabs-state";
 
-/** Anchored popup width for the `+` menu. */
-// design-value: action menu popup width for terminal and temporary session labels
-const addMenuWidth = 220;
+/** Anchored popup widths for the `+` menu (compact for primary actions, wider with session names). */
+const addMenuWidth = 184;
+const addMenuWideWidth = 220;
 const sheetRowHeight = 52;
-const desktopRowHeight = 32;
 
 export function CenterAddMenu(props: {
   controller: CenterTabsController;
@@ -50,6 +49,9 @@ export function CenterAddMenu(props: {
   const canTempSession = () =>
     Boolean(props.target()?.taskId) && host.can("taskWorkspace.sessionCreate");
   const showAddMenu = () => canTerminal() || canTempSession();
+  // When opening a terminal is the only possible action, click directly instead of showing a
+  // single-item popup menu.
+  const directTerminal = () => canTerminal() && !canTempSession();
 
   const listedScope = signal("");
   const sameScope = () => {
@@ -152,107 +154,137 @@ export function CenterAddMenu(props: {
     ...row,
     gap: space[8],
     paddingHorizontal: inSheet() ? space[16] : space[12],
-    minHeight: inSheet()
-      ? sheetRowHeight
-      : touchScreen
-        ? touchRow
-        : desktopRowHeight,
+    minHeight: inSheet() ? sheetRowHeight : touchScreen ? touchRow : control.lg,
+  });
+
+  const triggerStyle = (pressed: boolean) => ({
+    width: control.md,
+    height: control.md,
+    borderRadius: radius.md,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    backgroundColor: pressed ? c().selected : "transparent",
+    cursor: creating() ? ("default" as const) : ("pointer" as const),
+    flexShrink: 0,
   });
 
   return (
     <If when={showAddMenu()}>
-      <MenuFrame
-        align="end"
-        disabled={creating()}
-        onOpenChange={(open) => {
-          addOpen.set(open);
-          if (open) void refreshAddMenu();
-        }}
-        popupStyle={{
-          width: addMenuWidth,
-          paddingVertical: space[4],
-          borderWidth: 1,
-          borderColor: c().strong,
-          backgroundColor: c().canvas,
-        }}
-        trigger={
+      <If
+        when={!directTerminal()}
+        else={
           <View
             testID="center-tab-add"
             role="button"
-            accessibilityLabel={uiText("centerTabAdd")}
-            tooltip={hint(uiText("centerTabAdd"), c)}
+            accessibilityLabel={uiText("centerNewTerminal")}
+            tooltip={hint(uiText("centerNewTerminal"), c)}
             accessibilityState={{
-              expanded: addOpen(),
               disabled: creating(),
             }}
             hitSlop={touchSlop(control.md)}
             hoverStyle={
-              canHover ? { backgroundColor: c().selectedSoft } : undefined
+              canHover && !creating()
+                ? { backgroundColor: c().selectedSoft }
+                : undefined
             }
             focusVisibleStyle={focusRing(c())}
-            style={{
-              width: control.md,
-              height: control.md,
-              borderRadius: radius.md,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: addOpen() ? c().selected : "transparent",
-              cursor: creating() ? "default" : "pointer",
-              flexShrink: 0,
-            }}
+            onPress={() => void openNewTerminal()}
+            style={triggerStyle(false)}
           >
-            <Icon name="plus" size={icon.md} tone="mutedInk" />
+            <Icon name="terminal" size={icon.md} tone="mutedInk" />
           </View>
         }
       >
-        <If when={canTerminal()}>
-          <MenuRow
-            label={uiText("centerAddTerminal")}
-            style={menuRowStyle()}
-            onSelect={() => void openNewTerminal()}
-          >
-            <Icon name="terminal" size={icon.md} tone="muted" />
-            <Label variant="small" style={{ flex: 1 }}>
-              {uiText("centerAddTerminal")}
-            </Label>
-          </MenuRow>
-        </If>
-        <If when={canTempSession()}>
-          <MenuRow
-            label={uiText("centerAddTempSession")}
-            style={menuRowStyle()}
-            onSelect={() => void openNewTempSession()}
-          >
-            <Icon name="chat" size={icon.md} tone="muted" />
-            <Label variant="small" style={{ flex: 1 }}>
-              {uiText("centerAddTempSession")}
-            </Label>
-          </MenuRow>
-        </If>
-        <If when={detachedSessions().length > 0}>
-          <MenuRule style={{ height: 1, backgroundColor: c().border }} />
-          <Each of={detachedSessions()} key={(item) => item.conversationId}>
-            {(item) => {
-              const text = () =>
-                uiText("centerReopenTempSession", {
-                  name: taskSessionLabel(host, item()),
-                });
-              return (
-                <MenuRow
-                  label={text()}
-                  style={menuRowStyle()}
-                  onSelect={() => props.controller.openSession(item())}
-                >
-                  <Icon name="chat" size={icon.sm} tone="muted" />
-                  <Label variant="small" lines={1} style={{ flex: 1 }}>
-                    {text()}
-                  </Label>
-                </MenuRow>
-              );
-            }}
-          </Each>
-        </If>
-      </MenuFrame>
+        <MenuFrame
+          align="end"
+          offset={space[4]}
+          margin={space[8]}
+          disabled={creating()}
+          onOpenChange={(open) => {
+            addOpen.set(open);
+            if (open) void refreshAddMenu();
+          }}
+          popupStyle={{
+            width:
+              detachedSessions().length > 0 ? addMenuWideWidth : addMenuWidth,
+            paddingVertical: space[4],
+          }}
+          trigger={
+            <View
+              testID="center-tab-add"
+              role="button"
+              accessibilityLabel={uiText("centerTabAdd")}
+              tooltip={hint(uiText("centerTabAdd"), c)}
+              accessibilityState={{
+                expanded: addOpen(),
+                disabled: creating(),
+              }}
+              hitSlop={touchSlop(control.md)}
+              hoverStyle={
+                canHover ? { backgroundColor: c().selectedSoft } : undefined
+              }
+              focusVisibleStyle={focusRing(c())}
+              style={triggerStyle(addOpen())}
+            >
+              <Icon name="plus" size={icon.md} tone="mutedInk" />
+            </View>
+          }
+        >
+          <If when={canTerminal()}>
+            <MenuRow
+              label={uiText("centerAddTerminal")}
+              style={menuRowStyle()}
+              onSelect={() => void openNewTerminal()}
+            >
+              <Icon name="terminal" size={icon.sm} tone="muted" />
+              <Label variant="small" style={{ flex: 1 }}>
+                {uiText("centerAddTerminal")}
+              </Label>
+            </MenuRow>
+          </If>
+          <If when={canTempSession()}>
+            <MenuRow
+              label={uiText("centerAddTempSession")}
+              style={menuRowStyle()}
+              onSelect={() => void openNewTempSession()}
+            >
+              <Icon name="chat" size={icon.sm} tone="muted" />
+              <Label variant="small" style={{ flex: 1 }}>
+                {uiText("centerAddTempSession")}
+              </Label>
+            </MenuRow>
+          </If>
+          <If when={detachedSessions().length > 0}>
+            <MenuRule
+              style={{
+                height: 1,
+                marginVertical: space[4],
+                backgroundColor: c().border,
+              }}
+            />
+            <Each of={detachedSessions()} key={(item) => item.conversationId}>
+              {(item) => {
+                const text = () =>
+                  uiText("centerReopenTempSession", {
+                    name: taskSessionLabel(host, item()),
+                  });
+                return (
+                  <MenuRow
+                    label={text()}
+                    style={menuRowStyle()}
+                    onSelect={() => props.controller.openSession(item())}
+                  >
+                    <Icon name="chat" size={icon.sm} tone="muted" />
+                    <Label variant="small" lines={1} style={{ flex: 1 }}>
+                      {text()}
+                    </Label>
+                  </MenuRow>
+                );
+              }}
+            </Each>
+          </If>
+        </MenuFrame>
+      </If>
     </If>
   );
 }

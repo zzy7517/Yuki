@@ -1,5 +1,8 @@
 export {
+  compactTokens,
   exactTokens,
+  formatCompactCost,
+  formatCompactUsd,
   formatConversationUsageLine,
   formatCost,
   formatDelta,

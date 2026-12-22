@@ -45,7 +45,7 @@ it("distinguishes no report, an explicit zero and partial coverage", () => {
   );
 });
 
-it("labels a last observation with its original time and requires a run id for live readings", () => {
+it("abbreviates context usage with K/M/B, omits last-checked timestamps, and requires a run id for live readings", () => {
   const { runId: _runId, ...older } = sample;
   const use = { ...older, used: 19_010 };
   const restored = displayContext(
@@ -54,11 +54,15 @@ it("labels a last observation with its original time and requires a run id for l
     "zh",
   );
   expect(restored.shortLabel).toBe("15%");
-  expect(restored.label).toBe("15% · 上次查询");
-  expect(restored.detail).toContain(
-    new Date(sample.observedAt).toLocaleString("zh-CN"),
-  );
+  expect(restored.label).toBe("15%");
+  expect(restored.detail).toBe("15% · 19.0K / 128.0K tokens");
+  expect(restored.detail).not.toContain("上次查询");
+  expect(restored.detail).not.toContain("Last checked");
   expect(displayContext({ ...use, observation: "live" }, "a", "zh").label).toBe(
     "N/A",
   );
+  expect(
+    displayContext({ ...sample, used: 512, window: 2_000_000 }, "a", "en")
+      .detail,
+  ).toBe("0% · 512 / 2.0M tokens");
 });

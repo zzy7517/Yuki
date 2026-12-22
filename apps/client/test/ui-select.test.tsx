@@ -120,3 +120,48 @@ test("ModelSelect keeps desktop popup behavior on linux", async () => {
   await app.press("label:GPT-5");
   await app.waitFor("text:desktop-model:llm:gpt-5");
 });
+
+test("searchable LayoutSelect uses Tone UI SearchField + MenuRow with single-line truncation, filtering and keyboard selection", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    platform: "web",
+  });
+  expect(app.shows("text:branch:origin/main")).toBe(true);
+
+  await app.press("label:Branch select");
+  await app.waitFor("id:select-search-header");
+  expect(app.shows("label:Search branches")).toBe(true);
+
+  // Selected item carries checked accessibility state and long branch stays single-line.
+  expect(app.accessibility("role:menuitemradio[origin/main]")?.checked).toBe(
+    "true",
+  );
+  const longRow = app.layout(
+    "role:menuitemradio[origin/feature/very-long-branch-name-that-must-truncate-on-one-line]",
+  );
+  expect(longRow).not.toBeNull();
+  expect(longRow!.height).toBe(32);
+
+  // Search filtering narrows rows and shows empty state when nothing matches.
+  await app.type("label:Search branches", "nope-missing");
+  await app.waitFor("text:No matching remote branches");
+  await app.press("label:Clear search");
+  await app.waitFor("role:menuitemradio[origin/release-2.0]");
+
+  // Keyboard filtering + arrow navigation + Enter selects the highlighted row and closes.
+  await app.type("label:Search branches", "origin/");
+  await app.keyboard.press("down");
+  await app.keyboard.press("down");
+  await app.keyboard.press("enter");
+  await app.waitFor("text:branch:origin/release-2.0");
+  await app.waitUntil(() => !app.shows("id:select-search-header"));
+
+  // Escape closes without changing the selection.
+  await app.press("label:Branch select");
+  await app.waitFor("id:select-search-header");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:select-search-header"));
+  expect(app.shows("text:branch:origin/release-2.0")).toBe(true);
+});

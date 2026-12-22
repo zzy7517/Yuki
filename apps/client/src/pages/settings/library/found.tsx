@@ -291,9 +291,6 @@ export function BringInMenu(props: {
       popupStyle={{
         width: pickerWidth,
         paddingVertical: space[4],
-        borderWidth: border.hair,
-        borderColor: c().strong,
-        backgroundColor: c().canvas,
       }}
       sheetStyle={{ minHeight: sheetMinHeight }}
       sheetHeader={

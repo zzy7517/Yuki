@@ -37,7 +37,7 @@ export function Popover(props: {
       popupStyle={{
         borderWidth: 1,
         borderColor: c().border,
-        borderRadius: radius.lg,
+        borderRadius: radius.md,
         backgroundColor: c().canvas,
         boxShadow:
           props.elevation === "popover" ? shadow().popover : shadow().float,

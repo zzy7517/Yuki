@@ -47,6 +47,7 @@ export const taskWorkspaceMessages = {
   workspaceBaseline: ["Comparison branch", "比较分支"],
   workspaceAutomatic: ["Reset to automatic", "重置为自动选择"],
   workspaceSelectBranch: ["Choose a remote branch", "选择远端分支"],
+  workspaceSearchBranches: ["Search branches", "搜索分支"],
   workspaceFetch: ["Fetch remote", "刷新远端"],
   workspaceCached: ["Local snapshot · may be stale", "本地快照 · 可能过期"],
   workspaceFetched: ["Fetched", "已刷新"],
@@ -305,6 +306,7 @@ export const taskWorkspaceMessages = {
   centerTaskChat: ["Back to task conversation", "回到任务对话"],
   centerMainSession: ["Main session", "主会话"],
   centerTabAdd: ["New tab", "新建标签"],
+  centerNewTerminal: ["New terminal", "新建终端"],
   centerAddTerminal: ["Terminal", "终端"],
   chatAndTaskSessions: [
     "Free chats and temporary sessions",

@@ -249,9 +249,7 @@ export function StewardMenu(props: {
           onOpenChange={open.set}
           popupStyle={{
             width: menuWidth,
-            borderWidth: 1,
-            borderColor: c().strong,
-            backgroundColor: c().canvas,
+            paddingVertical: space[4],
           }}
           trigger={
             inComposer() ? (

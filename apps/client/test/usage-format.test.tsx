@@ -2,6 +2,9 @@ import type { UsageHourBucket } from "@yuki/client-contracts";
 import { describe, expect, test } from "nsh/test";
 import {
   buildUsageDashboard,
+  compactTokens,
+  formatCompactCost,
+  formatCompactUsd,
   formatConversationUsageLine,
   formatCost,
   formatDelta,
@@ -62,6 +65,33 @@ describe("usage formatting and additive contract", () => {
     expect(formatCost(10.88756, 0)).toBe("$10.89");
     expect(formatCost(12.346, 2)).toBe("$12.35+");
     expect(formatCost(null, 2)).toBe("—");
+  });
+
+  test("compactTokens and formatCompactUsd format K/M/B counts and tiny decimals to first non-zero digit", () => {
+    expect(compactTokens(null)).toBe("—");
+    expect(compactTokens(undefined)).toBe("—");
+    expect(compactTokens(0)).toBe("0");
+    expect(compactTokens(512)).toBe("512");
+    expect(compactTokens(999)).toBe("999");
+    expect(compactTokens(1_000)).toBe("1.0K");
+    expect(compactTokens(12_345)).toBe("12.3K");
+    expect(compactTokens(999_949)).toBe("999.9K");
+    expect(compactTokens(999_950)).toBe("1.0M");
+    expect(compactTokens(2_431_906)).toBe("2.4M");
+    expect(compactTokens(1_500_000_000)).toBe("1.5B");
+
+    expect(formatCompactUsd(null)).toBe("—");
+    expect(formatCompactUsd(undefined)).toBe("—");
+    expect(formatCompactUsd(0)).toBe("$0.00");
+    expect(formatCompactUsd(0.0007)).toBe("$0.0007");
+    expect(formatCompactUsd(0.00074)).toBe("$0.0007");
+    expect(formatCompactUsd(0.00076)).toBe("$0.0008");
+    expect(formatCompactUsd(0.003)).toBe("$0.003");
+    expect(formatCompactUsd(0.0096)).toBe("$0.01");
+    expect(formatCompactUsd(0.0007, { partial: true })).toBe("$0.0007+");
+    expect(formatCompactCost(0.003, 0)).toBe("$0.003");
+    expect(formatCompactCost(0.003, 1)).toBe("$0.003+");
+    expect(formatCompactCost(1.285, 0)).toBe("$1.285");
   });
 
   test("formatHitRate excludes unreported rows and never lies at 0% / 100% boundaries", () => {

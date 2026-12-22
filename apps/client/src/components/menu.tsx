@@ -1,4 +1,4 @@
-import type { JSX, ViewStyle } from "nsh";
+import type { JSX, ViewRef, ViewStyle } from "nsh";
 import type { Layout } from "./theme";
 import {
   cleanup,
@@ -180,6 +180,8 @@ export function MenuFrame(props: {
   sheetStyle?: ViewStyle;
   /** Drawn under the sheet's grabber, such as a title row. */
   sheetHeader?: JSX.Element;
+  /** Pinned above the scrollable rows in both popups and sheets (e.g. a search field). */
+  header?: JSX.Element;
   align?: "start" | "end";
   /** Open beside a vertical rail. Use Menu's keyboard navigation on the web too. */
   sideMenu?: boolean;
@@ -237,15 +239,28 @@ export function MenuFrame(props: {
   const bottomInset = () => Math.max(safeArea().bottom, surfaceInsets().bottom);
   // A popup grows out of its trigger's corner and goes back into it.
   const rise = () => menuMotion(props.align ?? "start", reduceMotion());
-  // A popup floats, whoever opens it: it has the corner and the shadow of what floats
-  // (DESIGN §7, §8), and its caller says the rest. A phone's sheet keeps its own edge.
+  // A popup floats, whoever opens it: crisp Tone UI menu corner (`radius.md`), subtle hairline
+  // border (`border`), canvas surface, and popover shadow. A phone's sheet keeps its own edge.
   const popupStyle = (): ViewStyle => ({
-    borderRadius: radius.lg,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: c().border,
+    backgroundColor: c().canvas,
     overflow: "hidden",
     boxShadow: shadow().popover,
     ...props.popupStyle,
     ...rise().style,
   });
+  const popupMaxHeight = () => {
+    const available = room();
+    const explicit =
+      typeof props.popupStyle?.maxHeight === "number"
+        ? props.popupStyle.maxHeight
+        : undefined;
+    if (available !== undefined && explicit !== undefined)
+      return Math.min(available, explicit);
+    return available ?? explicit;
+  };
   const sheetStyle = (): ViewStyle => {
     const baseBottom =
       typeof props.sheetStyle?.paddingBottom === "number"
@@ -267,37 +282,29 @@ export function MenuFrame(props: {
     return id ? pages.get(id) : undefined;
   };
   const contentBody = (native: boolean) => (
-    <>
-      <If when={sheet()}>
-        <Grabber />
-        <If when={shown()} else={props.sheetHeader}>
-          {(shown) => <MenuBack title={shown().title} onBack={back} />}
+    <Compact>
+      {/* The root stays mounted while a page is shown, so its `MenuSub`s keep their pages
+          here; it is only not drawn. */}
+      <View
+        testID="menu-root"
+        style={{ display: shown() ? "none" : undefined }}
+      >
+        {props.children}
+        <If when={props.empty}>
+          {(text) => <MenuEmpty text={text()} native={native} />}
         </If>
+      </View>
+      <If when={page()}>
+        {(id) => (
+          <View testID={`menu-page:${id()}`}>
+            <If when={!sheet()}>
+              <MenuBack title={pages.get(id()!)?.title ?? ""} onBack={back} />
+            </If>
+            {pages.get(id()!)?.content()}
+          </View>
+        )}
       </If>
-      <Compact>
-        {/* The root stays mounted while a page is shown, so its `MenuSub`s keep their pages
-            here; it is only not drawn. */}
-        <View
-          testID="menu-root"
-          style={{ display: shown() ? "none" : undefined }}
-        >
-          {props.children}
-          <If when={props.empty}>
-            {(text) => <MenuEmpty text={text()} native={native} />}
-          </If>
-        </View>
-        <If when={page()}>
-          {(id) => (
-            <View testID={`menu-page:${id()}`}>
-              <If when={!sheet()}>
-                <MenuBack title={pages.get(id()!)?.title ?? ""} onBack={back} />
-              </If>
-              {pages.get(id()!)?.content()}
-            </View>
-          )}
-        </If>
-      </Compact>
-    </>
+    </Compact>
   );
   const host = (native: boolean) => ({
     native,
@@ -319,8 +326,8 @@ export function MenuFrame(props: {
     <Menu
       placement={props.sideMenu ? "right" : "bottom"}
       align={props.align ?? "start"}
-      offset={props.offset ?? 3}
-      margin={props.margin}
+      offset={props.offset ?? space[4]}
+      margin={props.margin ?? space[8]}
       open={props.disabled ? false : props.open}
       onOpenChange={(event) => asked(event.open)}
       popupStyle={sheet() ? sheetStyle() : popupStyle()}
@@ -337,19 +344,26 @@ export function MenuFrame(props: {
       <Popover
         placement="bottom"
         align={props.align ?? "start"}
-        offset={props.offset ?? 3}
-        margin={props.margin ?? 8}
+        offset={props.offset ?? space[4]}
+        margin={props.margin ?? space[8]}
         open={opened()}
         onOpenChange={(event) => asked(event.open)}
         onPosition={(event) => room.set(event.available.height)}
-        popupStyle={popupStyle()}
+        popupStyle={{ ...popupStyle(), maxHeight: popupMaxHeight() }}
         popupStartingStyle={rise().starting}
         popupEndingStyle={rise().ending}
         trigger={props.trigger}
       >
+        <If when={!shown() && props.header}>
+          <Compact>{props.header}</Compact>
+        </If>
         <SmoothScroll
           role="menu"
-          style={{ maxHeight: room(), flexShrink: 1 }}
+          style={{
+            maxHeight: props.header ? undefined : popupMaxHeight(),
+            flexShrink: 1,
+            minHeight: 0,
+          }}
           scrollbar={props.scroll === true}
         >
           {contentBody(false)}
@@ -379,9 +393,16 @@ export function MenuFrame(props: {
           popupStyle={{ ...sheetStyle(), maxHeight: sheetMaxHeight }}
           backdropStyle={{ backgroundColor: c().sheetScrim }}
         >
+          <Grabber />
+          <If when={shown()} else={props.sheetHeader}>
+            {(shown) => <MenuBack title={shown().title} onBack={back} />}
+          </If>
+          <If when={!shown() && props.header}>
+            <Compact>{props.header}</Compact>
+          </If>
           <SmoothScroll
             role="menu"
-            style={{ flexShrink: 1 }}
+            style={{ flexShrink: 1, minHeight: 0 }}
             scrollbar={props.scroll === true}
           >
             {contentBody(false)}
@@ -487,6 +508,7 @@ export function MenuRow(props: {
   disabled?: boolean;
   /** Choosing it closes the menu (yes, unless it opens something of the menu's own). */
   closeOnSelect?: boolean;
+  ref?: (node: ViewRef | null) => void;
   style: ViewStyle;
   onSelect: () => void;
   children?: JSX.Element;
@@ -494,13 +516,14 @@ export function MenuRow(props: {
   const c = colors();
   const host = MenuHost();
   const hover = canHover ? { backgroundColor: c().selected } : undefined;
-  const fill = { backgroundColor: c().selected, borderRadius: radius.md };
+  const fill = { backgroundColor: c().selected, borderRadius: radius.sm };
   const pad = props.style.paddingHorizontal;
   const chip =
-    !host.native && !host.sheet && typeof pad === "number"
+    !host.sheet && typeof pad === "number"
       ? {
           paddingHorizontal: Math.max(pad - chipInset, 0),
           marginHorizontal: chipInset,
+          borderRadius: radius.sm,
         }
       : {};
   return (
@@ -508,6 +531,7 @@ export function MenuRow(props: {
       when={host.native}
       else={
         <View
+          ref={props.ref}
           role={props.role ?? "menuitem"}
           accessibilityLabel={props.label}
           accessibilityDescription={props.description}
@@ -536,8 +560,8 @@ export function MenuRow(props: {
         closeOnSelect={props.closeOnSelect}
         accessibilityLabel={props.label}
         accessibilityDescription={props.description}
-        style={props.style}
-        hoverStyle={hover}
+        style={{ ...props.style, ...chip }}
+        hoverStyle={canHover ? fill : undefined}
         indicatorStyle={{ width: 0 }}
         onSelect={props.onSelect}
       >

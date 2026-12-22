@@ -34,9 +34,6 @@ export function ViewMenu(props: { phone?: boolean; tablet?: boolean }) {
       popupStyle={{
         width: menuWidth,
         paddingVertical: space[4],
-        borderWidth: 1,
-        borderColor: c().strong,
-        backgroundColor: c().canvas,
       }}
       sheetHeader={
         <View

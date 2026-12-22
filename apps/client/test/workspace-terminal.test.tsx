@@ -18,7 +18,7 @@ const sent = (app: Awaited<ReturnType<typeof openAt>>) =>
 test("the terminal tab is not drawn where the host declared no terminal ops", async () => {
   const app = await openAt("changes");
   await app.waitFor("id:workspace-panel");
-  await app.waitFor("label:src/login.ts");
+  await app.waitFor("label:Files");
   // The changes and files tabs are there; the terminal tab is not.
   expect(app.shows("text:Changes")).toBe(true);
   expect(app.shows("text:Files")).toBe(true);
@@ -27,14 +27,15 @@ test("the terminal tab is not drawn where the host declared no terminal ops", as
 });
 
 for (const scenario of ["terminal", "group-terminal"]) {
-  test(`${scenario} opens a terminal only through the header, even before any file tab`, async () => {
+  test(`${scenario} opens a terminal directly from the header when terminal is the only add action`, async () => {
     const app = await openAt(scenario);
     await app.waitFor("id:center-tab-add");
     expect(app.shows("id:center-tab-bar")).toBe(false);
     expect(app.shows("id:workspace-panel >> label:Terminal")).toBe(false);
     expect(sent(app)).not.toContain("taskWorkspace.terminal");
+    expect(app.accessibility("id:center-tab-add")?.label).toBe("New terminal");
     await app.press("id:center-tab-add");
-    await app.press("role:menuitem[Terminal]");
+    expect(app.shows("role:menuitem[Terminal]")).toBe(false);
     await app.waitUntil(() =>
       sent(app).includes("taskWorkspace.terminalAttach"),
     );
@@ -56,7 +57,6 @@ test("sizes and keys go to the one terminal the panel attached", async () => {
   const app = await openAt("terminal");
   await app.waitFor("id:workspace-panel");
   await app.press("id:center-tab-add");
-  await app.press("role:menuitem[Terminal]");
   await app.waitUntil(() => sent(app).includes("taskWorkspace.terminalAttach"));
   // The nsh Terminal reports its laid-out size; the panel sends it to the host (debounced).
   await app.waitUntil(() => sent(app).includes("taskWorkspace.terminalResize"));

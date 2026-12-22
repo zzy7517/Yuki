@@ -57,7 +57,9 @@ function IslandRowLine(props: {
         ...row,
         gap: space[8],
         paddingVertical: space[8],
-        paddingHorizontal: space[12],
+        paddingHorizontal: space[8],
+        marginHorizontal: space[4],
+        borderRadius: radius.sm,
         cursor: opens() ? "pointer" : undefined,
       }}
     >
