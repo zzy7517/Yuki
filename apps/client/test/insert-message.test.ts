@@ -936,3 +936,223 @@ test("only pre-start records pass a reserved reply, with insert jumps on the rep
     ]);
   }
 });
+
+test("legacy pre-reserved reply places all pre-start message types (steer, queue, record, user) above the reply (#239)", () => {
+  const request = msg("request", { seq: 1, createdAt: 10 });
+  const reply = msg("reply", {
+    seq: 2,
+    author: "agent",
+    agentId: "pi",
+    replyToId: request.id,
+    rootMessageId: request.id,
+    createdAt: 10,
+    updatedAt: 90,
+    status: "working",
+    data: { taskRunId: "run-239", taskRole: "executor" },
+  });
+  const leaderSteer = msg("leader-steer", {
+    seq: 3,
+    author: "agent",
+    agentId: "codex",
+    rootMessageId: "leader-steer",
+    createdAt: 15,
+    data: { taskRole: "leader", joined: [] },
+  });
+  const legacyLeaderSteer = msg("legacy-leader-steer", {
+    seq: 4,
+    author: "agent",
+    agentId: "codex",
+    rootMessageId: "legacy-leader-steer",
+    createdAt: 18,
+    data: {},
+  });
+  const leaderRecord = msg("leader-record", {
+    seq: 5,
+    author: "agent",
+    agentId: "codex",
+    rootMessageId: "leader-record",
+    createdAt: 20,
+    data: { taskRole: "leader", delivery: "record" },
+  });
+  const leaderQueue = msg("leader-queue", {
+    seq: 6,
+    author: "agent",
+    agentId: "codex",
+    rootMessageId: "leader-queue",
+    createdAt: 22,
+    data: { taskRole: "leader", delivery: "queue" },
+  });
+  const preUser = msg("pre-user", {
+    seq: 7,
+    author: "user",
+    rootMessageId: "pre-user",
+    createdAt: 25,
+    data: { woke: ["pi"], joined: [] },
+  });
+  const midSteer = msg("mid-steer", {
+    seq: 8,
+    author: "user",
+    createdAt: 40,
+    data: { joined: ["pi"], joinedReplies: { pi: reply.id }, woke: [] },
+  });
+  const postStartRecord = msg("post-record", {
+    seq: 9,
+    author: "agent",
+    agentId: "codex",
+    rootMessageId: "post-record",
+    createdAt: 50,
+    data: { taskRole: "leader", delivery: "record" },
+  });
+
+  const history = [
+    request,
+    reply,
+    leaderSteer,
+    legacyLeaderSteer,
+    leaderRecord,
+    leaderQueue,
+    preUser,
+    midSteer,
+    postStartRecord,
+  ];
+  const starts = new Map([["run-239", 30]]);
+  const live = indexInserts(history, starts);
+  expect(live.rows.map((row) => row.id)).toEqual([
+    "request",
+    "leader-steer",
+    "legacy-leader-steer",
+    "leader-record",
+    "leader-queue",
+    "pre-user",
+    "reply",
+    "post-record",
+  ]);
+  expect(live.processInserts.get(reply.id)?.map((row) => row.id)).toEqual([
+    "mid-steer",
+  ]);
+  expect(live.foldedTo.get("mid-steer")).toBe(reply.id);
+  expect(live.recipients.get(request.id)).toEqual(["pi"]);
+
+  // Finished reopen preserves the exact same order and never folds legacy pre-start steer.
+  const finished = indexInserts(
+    [
+      request,
+      {
+        ...reply,
+        status: "done",
+        data: {
+          taskRunId: "run-239",
+          taskRole: "executor",
+          process: [{ type: "thinking", text: "a" }, { type: "steer" }],
+        },
+      },
+      leaderSteer,
+      legacyLeaderSteer,
+      leaderRecord,
+      leaderQueue,
+      preUser,
+      midSteer,
+      postStartRecord,
+    ],
+    starts,
+  );
+  expect(finished.rows.map((row) => row.id)).toEqual(
+    live.rows.map((row) => row.id),
+  );
+  expect(finished.processInserts.get(reply.id)?.map((row) => row.id)).toEqual([
+    "mid-steer",
+  ]);
+});
+
+test("new causal host model needs no display reordering across pre-start comments, mid-run steers, and multi-run history", () => {
+  const request = msg("request", { seq: 1, createdAt: 10 });
+  const preSteer = msg("pre-steer", {
+    seq: 2,
+    author: "agent",
+    agentId: "codex",
+    rootMessageId: "pre-steer",
+    createdAt: 15,
+    data: { taskRole: "leader", joined: [] },
+  });
+  const preUser = msg("pre-user", {
+    seq: 3,
+    author: "user",
+    rootMessageId: "pre-user",
+    createdAt: 20,
+    data: { woke: ["pi"], joined: [] },
+  });
+  const reply1 = msg("reply1", {
+    seq: 4,
+    author: "agent",
+    agentId: "pi",
+    replyToId: preUser.id,
+    rootMessageId: preUser.id,
+    createdAt: 30,
+    updatedAt: 50,
+    status: "done",
+    data: { taskRunId: "run-1", taskRole: "executor", taskReport: true },
+  });
+  const midSteer = msg("mid-steer", {
+    seq: 5,
+    author: "user",
+    createdAt: 40,
+    data: { joined: ["pi"], joinedReplies: { pi: reply1.id }, woke: [] },
+  });
+  const round2User = msg("round2-user", {
+    seq: 6,
+    author: "user",
+    rootMessageId: "round2-user",
+    createdAt: 60,
+    data: { woke: ["pi"], joined: [] },
+  });
+  const round2PreLeader = msg("round2-pre-leader", {
+    seq: 7,
+    author: "agent",
+    agentId: "codex",
+    rootMessageId: "round2-pre-leader",
+    createdAt: 65,
+    data: { taskRole: "leader", delivery: "queue" },
+  });
+  const reply2 = msg("reply2", {
+    seq: 8,
+    author: "agent",
+    agentId: "pi",
+    replyToId: round2User.id,
+    rootMessageId: round2User.id,
+    createdAt: 70,
+    updatedAt: 80,
+    status: "working",
+    data: { taskRunId: "run-2", taskRole: "executor" },
+  });
+
+  const result = indexInserts(
+    [
+      request,
+      preSteer,
+      preUser,
+      reply1,
+      midSteer,
+      round2User,
+      round2PreLeader,
+      reply2,
+    ],
+    new Map([
+      ["run-1", 30],
+      ["run-2", 70],
+    ]),
+  );
+  expect(result.rows.map((row) => row.id)).toEqual([
+    "request",
+    "pre-steer",
+    "pre-user",
+    "reply1",
+    "round2-user",
+    "round2-pre-leader",
+    "reply2",
+  ]);
+  expect(result.processInserts.get("reply1")?.map((row) => row.id)).toEqual([
+    "mid-steer",
+  ]);
+  expect(result.foldedTo.get("mid-steer")).toBe("reply1");
+  expect(result.recipients.get("round2-user")).toEqual(["pi"]);
+});

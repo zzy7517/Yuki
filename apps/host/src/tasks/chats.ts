@@ -223,38 +223,55 @@ export class TaskChats {
     return id ? this.engine.timeline.get(id) : undefined;
   }
 
-  #request(conversationId: string, previous?: MessageRecord) {
+  #request(
+    conversationId: string,
+    previous?: MessageRecord,
+    inputIds: readonly string[] = [],
+  ): MessageRecord | undefined {
     const timeline = this.engine.timeline;
+    for (let i = inputIds.length - 1; i >= 0; i--) {
+      const id = inputIds[i];
+      if (id === undefined) continue;
+      const candidate = timeline.get(id);
+      if (
+        candidate?.conversationId === conversationId &&
+        candidate.author === "user"
+      )
+        return candidate;
+    }
     if (previous?.replyToId) {
       const original = timeline.get(previous.replyToId);
       if (original?.conversationId === conversationId) return original;
     }
-    // A steer belongs to the turn it joined, never to the next one.
+    // A steer belongs to the turn it joined, and a message still queued for a
+    // later run belongs to that run, never to an earlier one.
     const id = this.store.value<string>(
       `SELECT id FROM message WHERE conversation_id = ? AND author = 'user'
        AND coalesce(json_array_length(data, '$.joined'), 0) = 0
+       AND id NOT IN (
+         SELECT message_id FROM conversation_input
+         WHERE conversation_id = ? AND message_id IS NOT NULL
+       )
        ORDER BY seq DESC LIMIT 1`,
       conversationId,
+      conversationId,
     );
-    return id ? timeline.get(id) : undefined;
+    return (
+      (id ? timeline.get(id) : undefined) ??
+      timeline.firstUserMessage(conversationId)
+    );
   }
 
-  /** Reuse the reserved reply, including on SSH reattachment. */
+  /** Create the execution reply at turn start, or reuse an in-flight row on
+   * SSH reattachment (or an upgraded database's legacy queued row). */
   reserveReply(
     conversationId: string,
     agentId: string,
     runId: string,
-    phase: "queued" | { inputIds: readonly string[] },
-  ) {
-    // At run_queued there is no earlier turn to search for. At turn
-    // start (including SSH reattachment) the reserved row is authoritative.
-    const previous =
-      phase === "queued"
-        ? this.engine.timeline
-            .active(conversationId)
-            .find((row) => taskMessageMeta(row.data).taskRunId === runId)
-        : this.#lastReply(conversationId, runId);
-    const trigger = this.#request(conversationId, previous);
+    options: { inputIds: readonly string[] },
+  ): { reply: MessageRecord; seen: number } | undefined {
+    const previous = this.#lastReply(conversationId, runId);
+    const trigger = this.#request(conversationId, previous, options.inputIds);
     if (!trigger) return;
     const reply =
       previous && IN_FLIGHT.includes(previous.status)
@@ -262,64 +279,63 @@ export class TaskChats {
         : this.engine.timeline.reply(conversationId, agentId, trigger);
     this.engine.timeline.setData(reply.id, {
       ...reply.data,
-      ...taskRunReplyData(
-        runId,
-        phase !== "queued" ? phase.inputIds : undefined,
-      ),
+      ...taskRunReplyData(runId, options.inputIds),
     });
     return {
-      reply,
+      reply: this.engine.timeline.get(reply.id) ?? reply,
       seen: trigger.seq,
     };
   }
 
-  /** Reserve the reply as soon as the scheduler queues the work, before opening
-   * the worktree. This also gives a failed start or a cancelled wait a visible end. */
-  runEvent(taskId: string, event: TaskActivityView) {
+  /** Record terminal run outcomes on the execution timeline. Runs no longer
+   * reserve a reply row at `run_queued`, so messages arriving before start keep
+   * their true causal `seq` ahead of the execution reply. */
+  runEvent(taskId: string, event: TaskActivityView): void {
     if (!event.runId || event.actor.kind === "agent") return;
     const id = this.id(taskId);
     if (!id) return;
     const timeline = this.engine.timeline;
-    if (event.kind === "run_queued") {
-      const agent = this.engine.conversations.require(id).stewardId;
-      if (agent) this.reserveReply(id, agent, event.runId, "queued");
-    } else if (
-      event.kind === "run_failed" ||
-      event.kind === "run_interrupted"
-    ) {
-      const last = this.#lastReply(id, event.runId);
-      const reply = last && IN_FLIGHT.includes(last.status) ? last : undefined;
-      if (reply && taskMessageMeta(reply.data).taskReport)
-        timeline.finish(reply.id, { status: "done" });
-      else if (reply)
-        timeline.finish(reply.id, {
-          status: event.kind === "run_failed" ? "failed" : "stopped",
-          text: event.body ?? "",
-        });
-      else if (event.kind === "run_failed" && event.body) {
-        // The runtime may have finished successfully without submitting a report.
-        if (last?.status !== "failed") {
-          const request = this.#request(id, last);
-          const lastInputIds = last ? taskMessageMeta(last.data).inputIds : [];
-          timeline.append({
-            conversationId: id,
-            replyToId: request?.id ?? null,
-            rootMessageId: request?.rootMessageId ?? request?.id ?? null,
-            kind: "message",
-            author: "agent",
-            agentId: this.engine.conversations.require(id).stewardId,
-            status: "failed",
-            text: event.body,
-            createdAt: event.createdAt,
-            data: {
-              ...taskRunReplyData(event.runId, lastInputIds),
-              ...(event.data.code === "pi_no_answer"
-                ? { code: event.data.code }
-                : {}),
-            },
-          });
-        }
-      }
+    if (event.kind !== "run_failed" && event.kind !== "run_interrupted") return;
+    const last = this.#lastReply(id, event.runId);
+    const reply = last && IN_FLIGHT.includes(last.status) ? last : undefined;
+    if (reply && taskMessageMeta(reply.data).taskReport) {
+      timeline.finish(reply.id, { status: "done" });
+      return;
     }
+    if (reply) {
+      timeline.finish(reply.id, {
+        status: event.kind === "run_failed" ? "failed" : "stopped",
+        text: event.body ?? "",
+      });
+      return;
+    }
+    if (!event.body) return;
+    if (event.kind === "run_failed" && last?.status === "failed") return;
+    if (event.kind === "run_interrupted" && last !== undefined) return;
+    const pendingInputIds = last
+      ? []
+      : this.engine.queue
+          .inputs(id, null)
+          .flatMap((row) => (row.message_id ? [row.message_id] : []));
+    const lastInputIds = last ? taskMessageMeta(last.data).inputIds : [];
+    const inputIds = lastInputIds.length > 0 ? lastInputIds : pendingInputIds;
+    const request = this.#request(id, last, pendingInputIds);
+    timeline.append({
+      conversationId: id,
+      replyToId: request?.id ?? null,
+      rootMessageId: request?.rootMessageId ?? request?.id ?? null,
+      kind: "message",
+      author: "agent",
+      agentId: this.engine.conversations.require(id).stewardId,
+      status: event.kind === "run_failed" ? "failed" : "stopped",
+      text: event.body,
+      createdAt: event.createdAt,
+      data: {
+        ...taskRunReplyData(event.runId, inputIds),
+        ...(event.data.code === "pi_no_answer"
+          ? { code: event.data.code }
+          : {}),
+      },
+    });
   }
 }

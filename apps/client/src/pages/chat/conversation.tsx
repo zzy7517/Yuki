@@ -15,6 +15,7 @@ import type {
   WorkspaceTarget,
 } from "@yuki/client-contracts";
 import type { JSX, ViewRef } from "nsh";
+import type { PendingTaskRun } from "../tasks/task-detail-state";
 import type { Layout } from "../../components";
 import type { PanelTab } from "./conversation-panel";
 import { computed, effect, signal, View, windowSize } from "nsh";
@@ -195,6 +196,7 @@ export function Conversation(props: {
   layout: Layout;
   access?: ConversationAccess;
   taskRunStarts?: ReadonlyMap<string, number>;
+  pendingTaskRun?: PendingTaskRun | undefined;
   focusComposer?: boolean;
   taskHeader?: () => JSX.Element;
   contextTitle?: string;
@@ -641,6 +643,13 @@ export function Conversation(props: {
       }),
     );
   }
+  const visiblePendingRun = computed(() => {
+    const run = props.pendingTaskRun;
+    if (!run) return undefined;
+    if (messages().some((message) => message.data.taskRunId === run.runId))
+      return undefined;
+    return run;
+  });
   /** Retry the last failed turn in place. Editing and older hosts use rewind only in ordinary chats. */
   function retryFor(reply: MessageView) {
     if (reply.status !== "failed") return;
@@ -648,7 +657,7 @@ export function Conversation(props: {
       conversationId: props.id,
       byId: indexed().byId,
       latestId: indexed().rows.at(-1)?.id,
-      running: runningReplies(),
+      running: runningReplies() || Boolean(visiblePendingRun()),
       capabilities: capabilities(),
     });
     if (!action) return;
@@ -1228,6 +1237,7 @@ export function Conversation(props: {
                   onReadDraft={props.onReadDraft}
                   rows={indexed().rows}
                   taskRunStarts={props.taskRunStarts}
+                  pendingTaskRun={visiblePendingRun()}
                   additions={indexed().additions}
                   processInserts={indexed().processInserts}
                   processProgress={indexed().processProgress}

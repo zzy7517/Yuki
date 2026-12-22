@@ -926,9 +926,8 @@ export class TaskRunner implements TaskRuns {
   #stop(run: RunRecord, why?: string): void {
     const live = this.#live.get(run.id);
     if (live === undefined) {
-      // It never started: it never will. Nothing is going to read what was left for it, and the
-      // user asked for the task to stop, so the words stay on the timeline and the queue is clear.
-      this.#inputs.clear(laneOf(run));
+      // It never started: it never will. Finish and record the run event before
+      // clearing queued inputs so `TaskChats.runEvent` can preserve `inputIds`.
       if (
         this.#deps.runs.finish(run.id, "interrupted", why ?? null) !== undefined
       ) {
@@ -938,7 +937,10 @@ export class TaskRunner implements TaskRuns {
           body: why,
           ...(actorOf(run) === undefined ? {} : { actor: actorOf(run) }),
         });
+        this.#inputs.clear(laneOf(run));
         this.pump();
+      } else {
+        this.#inputs.clear(laneOf(run));
       }
       return;
     }
@@ -963,7 +965,6 @@ export class TaskRunner implements TaskRuns {
    * recording the failure synchronously so nothing remains queued/starting/running.
    */
   #failOpen(run: RunRecord, reason: string): void {
-    this.#inputs.clear(laneOf(run));
     const live = this.#live.get(run.id);
     if (live !== undefined) {
       live.stop("failed", reason);
@@ -976,6 +977,7 @@ export class TaskRunner implements TaskRuns {
         ...(actorOf(run) === undefined ? {} : { actor: actorOf(run) }),
       });
     }
+    this.#inputs.clear(laneOf(run));
   }
 
   /* ---------------------------------------------------------------- a run */

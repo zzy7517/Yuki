@@ -4,6 +4,7 @@ import type {
   MessageView,
 } from "@yuki/client-contracts";
 import type { JSX, ListRef, ViewRef } from "nsh";
+import type { PendingTaskRun } from "../tasks/task-detail-state";
 import type { ReadingPosition } from "../../services/chat-cache";
 import type { DeliveryActions } from "./composer-delivery";
 import type { TaskRoleContext } from "./task-role";
@@ -33,6 +34,7 @@ import {
 } from "../../components";
 import { AgentFace } from "../../components/agent-face";
 import { EmptyState } from "../../components/empty-state";
+import { faceColor } from "../../components/face-color";
 import { settled, shownWhile } from "../../components/pending";
 import { animateFollow, wheelScroll } from "../../components/scroll-follow";
 import { Spinner } from "../../components/spinner";
@@ -49,9 +51,11 @@ import { useHost } from "../../services/host";
 import { rowFocus } from "../../services/inbox-trail";
 import { useLoadState } from "../../services/load-status";
 import { taskReplyStart } from "./insert-message";
-import { Message } from "./message";
+import { Message, SenderIdentity } from "./message";
+import { messageTime } from "./message-time";
 import { questionRowIndex } from "./question-row";
 import { createQuoteSelection, QuoteSelectionOverlay } from "./quote-selection";
+import { ReasoningPanel } from "./reasoning-panel";
 import { isSystemNotice, SystemNotice } from "./system-notice";
 import { TaskDraftDetail } from "./task-draft-detail";
 
@@ -76,6 +80,8 @@ export function ConversationTimeline(props: {
   onReadDraft?: () => void;
   rows: MessageView[];
   taskRunStarts?: ReadonlyMap<string, number>;
+  /** An open queued/starting task run shown at the tail until its real reply row opens. */
+  pendingTaskRun?: PendingTaskRun | undefined;
   additions: Map<string, MessageView[]>;
   /** Inserts drawn between a reply's processes, by that reply's id. */
   processInserts?: Map<string, MessageView[]>;
@@ -691,15 +697,26 @@ export function ConversationTimeline(props: {
             </If>
           )}
           footer={() => (
-            <If when={props.detached}>
-              <Button
-                label={uiText("loadNewerMessages")}
-                tone="ghost"
-                size={control.sm}
-                disabled={props.paging}
-                onPress={() => props.onPageNewer?.()}
-              />
-            </If>
+            <>
+              <If when={!props.detached ? props.pendingTaskRun : undefined}>
+                {(run) => (
+                  <PendingTaskRunRow
+                    run={run}
+                    phone={phone()}
+                    compact={props.compact}
+                  />
+                )}
+              </If>
+              <If when={props.detached}>
+                <Button
+                  label={uiText("loadNewerMessages")}
+                  tone="ghost"
+                  size={control.sm}
+                  disabled={props.paging}
+                  onPress={() => props.onPageNewer?.()}
+                />
+              </If>
+            </>
           )}
           empty={() =>
             !props.captain && greetingOf() ? (
@@ -885,6 +902,88 @@ export function ConversationTimeline(props: {
         </If>
       </View>
     </If>
+  );
+}
+
+/**
+ * Tail indicator for a task run that is `queued` or `starting` before its reply
+ * row is persisted at `run_started`. Keeps pre-start messages above it and lets
+ * the user interrupt the waiting run directly.
+ */
+function PendingTaskRunRow(props: {
+  run: () => PendingTaskRun;
+  phone: boolean;
+  compact?: boolean;
+}) {
+  const host = useHost();
+  const c = colors();
+  const open = signal(true);
+  const stopping = signal(false);
+  let previousRunId: string | undefined;
+  effect(() => {
+    const id = props.run().runId;
+    if (id !== previousRunId) {
+      open.set(true);
+      stopping.set(false);
+      previousRunId = id;
+    }
+  });
+  const name = () => host.agent(props.run().agentId)?.name ?? uiText("agent");
+  const color = () =>
+    faceColor(
+      host.agent(props.run().agentId)?.avatarSeed ?? props.run().agentId,
+      c().canvas,
+    );
+  const status = () =>
+    props.run().status === "starting" ? uiText("starting") : uiText("queued");
+  const supportsInterrupt = () =>
+    host.state().ops.length === 0 || host.can("tasks.interrupt");
+  const canStop = () => host.state().status === "open" && supportsInterrupt();
+  function stopRun() {
+    if (stopping() || !canStop()) return;
+    const { taskId, runId } = props.run();
+    stopping.set(true);
+    void host
+      .action(() => host.call("tasks", "interrupt", { taskId, runId }))
+      .then((result) => {
+        if (result === undefined) stopping.set(false);
+      });
+  }
+  return (
+    <View
+      testID="pending-task-run"
+      style={{
+        alignSelf: "stretch",
+        gap: space[8],
+        paddingVertical: props.phone ? 0 : space[16],
+        paddingHorizontal: props.phone || props.compact ? 0 : space[16],
+      }}
+    >
+      <View
+        testID="reply-meta"
+        style={{ ...row, minHeight: control.md, gap: space[8] }}
+      >
+        <SenderIdentity
+          agentId={props.run().agentId}
+          name={name}
+          role={() => "executor"}
+          color={color}
+        />
+        <Label variant="caption" tone="muted" lines={1}>
+          {messageTime(props.run().createdAt, props.phone)}
+        </Label>
+      </View>
+      <ReasoningPanel
+        steps={() => []}
+        open={open}
+        onOpenChange={open.set}
+        live={() => true}
+        status={status}
+        stopBusy={stopping}
+        stopDisabled={() => stopping() || !canStop()}
+        onStop={supportsInterrupt() ? stopRun : undefined}
+      />
+    </View>
   );
 }
 

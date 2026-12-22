@@ -1408,7 +1408,7 @@ export class Engine {
     conversationId: string,
     messageId?: string,
   ): Promise<MessageView[]> {
-    this.#conversations.require(conversationId);
+    const conversation = this.#conversations.require(conversationId);
     const rows =
       messageId === undefined
         ? this.#timeline.active(conversationId)
@@ -1419,6 +1419,13 @@ export class Engine {
               IN_FLIGHT.includes(row.status),
           );
     const stopped = await this.#stopRows(rows);
+    if (messageId === undefined) {
+      const pendingStopped =
+        this.#scheduleFor(conversation)?.stopPending?.() ?? [];
+      for (const row of pendingStopped) {
+        if (!stopped.some((one) => one.id === row.id)) stopped.push(row);
+      }
+    }
     if (stopped.length > 0) this.#changed([conversationId]);
     return stopped;
   }
@@ -1507,6 +1514,7 @@ export class Engine {
       const lane = `${conversation.id}\u0000`;
       if (
         this.#timeline.active(conversation.id).length > 0 ||
+        this.#scheduleFor(conversation)?.busy?.() ||
         [...this.#chains.keys()].some((key) => key.startsWith(lane))
       )
         throw new Refusal(
@@ -1599,6 +1607,7 @@ export class Engine {
     const lane = `${conversation.id}\u0000`;
     if (
       this.#timeline.active(conversation.id).length > 0 ||
+      this.#scheduleFor(conversation)?.busy?.() ||
       [...this.#chains.keys()].some((key) => key.startsWith(lane))
     )
       return { retracted: false };
@@ -1676,12 +1685,14 @@ export class Engine {
     if (
       this.#timeline
         .repliesTo(source.id)
-        .some((reply) => reply.seq > failed.seq)
+        .some((reply) => reply.seq > failed.seq) ||
+      scheduler?.retried?.(failed)
     )
       return this.#sent(source);
     if (
       conversation.lastSeq !== failed.seq ||
-      this.#timeline.active(conversationId).length
+      this.#timeline.active(conversationId).length ||
+      scheduler?.busy?.()
     )
       throw new Refusal("busy", "Only the latest failed reply can be retried.");
     this.#wakeThere(conversation);
@@ -1796,6 +1807,7 @@ export class Engine {
     );
     if (
       this.#timeline.active(conversation.id).length > 0 ||
+      this.#scheduleFor(conversation)?.busy?.() ||
       [...this.#chains.keys()].some((key) => key.startsWith(lane))
     )
       throw new Refusal(
@@ -2712,6 +2724,8 @@ export class Engine {
           reply: MessageRecord;
           agent: AgentSnapshot;
           seen: number | undefined;
+          /** Called synchronously once the reply is `working` and `work.active` is registered, before broadcasting. */
+          onWorking?: (() => void) | undefined;
         },
   ): Promise<RunOutcome & { failureText?: string }> {
     const { session, agent, name } = work;
@@ -2751,6 +2765,7 @@ export class Engine {
     const key = target && laneKey(target.conversation.id, agent.id);
     if (target && key) {
       this.#running.set(key, running);
+      target.onWorking?.();
       this.#changed([target.conversation.id]);
       if (!this.#scheduleFor(target.conversation))
         this.#onWorking?.(

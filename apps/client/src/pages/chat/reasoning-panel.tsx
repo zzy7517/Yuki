@@ -22,7 +22,7 @@ export function ReasoningPanel(props: {
   status: () => string;
   stopBusy: () => boolean;
   stopDisabled: () => boolean;
-  onStop: () => void;
+  onStop?: () => void;
   /** A one-seat chat can deliver this queued input now. Absent on any other reply. */
   onSendNow?: () => void;
   sendNowBusy?: () => boolean;
@@ -115,7 +115,7 @@ export function ReasoningPanel(props: {
               onPress={() => props.onSendNow?.()}
             />
           </If>
-          <If when={props.live()}>
+          <If when={props.live() && props.onStop}>
             <Button
               label={uiText("stop")}
               tone="ghost"
@@ -133,7 +133,7 @@ export function ReasoningPanel(props: {
               }}
               disabled={props.stopDisabled()}
               busy={props.stopBusy()}
-              onPress={props.onStop}
+              onPress={() => props.onStop?.()}
             />
           </If>
         </View>

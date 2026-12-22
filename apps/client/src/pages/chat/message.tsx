@@ -222,7 +222,7 @@ function attachmentsOf(message: MessageView): AttachmentView[] {
     : [];
 }
 
-function SenderIdentity(props: {
+export function SenderIdentity(props: {
   agentId: string;
   name: () => string;
   role?: () => TaskMessageRole | undefined;
