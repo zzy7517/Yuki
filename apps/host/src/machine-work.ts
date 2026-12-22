@@ -15,7 +15,7 @@ import {
   workspaceFile,
   type WorkspaceOp,
   type WorkspaceReply,
-} from "@yuki/remote/workspace-file";
+} from "@yuki/reposcan/workspace-file";
 import {
   workspaceDiff,
   workspaceDiffBatch,
@@ -27,7 +27,7 @@ import {
   type WorkspaceOpsDeps,
   type WorkspaceStatusReply,
   type WorkspaceStatusRequest,
-} from "@yuki/remote/workspace-ops";
+} from "@yuki/reposcan/workspace-ops";
 import type { MachinePlaceOp } from "@yuki/client-contracts";
 import type { PathRules } from "@yuki/places";
 import type { NestedScan } from "@yuki/client-contracts";
@@ -42,7 +42,7 @@ import {
   nodeProjectFilesFs,
   workspaceFilesFs,
   walkProjectFiles,
-} from "@yuki/remote/project-files";
+} from "@yuki/reposcan/project-files";
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { AskGit } from "./git";

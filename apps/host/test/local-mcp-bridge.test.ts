@@ -7,14 +7,21 @@
 import { spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import type { McpServer } from "@botiverse/oar";
+import {
+  UnsupportedOptionError,
+  type McpServer,
+  type Runtime,
+  type SessionOptions,
+} from "@botiverse/oar";
 import { serveMcpTools } from "@botiverse/oar/mcp";
+import { scriptedRuntime } from "@botiverse/oar/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   bridgeLocalMcpServers,
   bridgeLocalTools,
   type LocalMcpServerConfig,
 } from "../src/mcp/local-bridge";
+import { World, registryOf } from "./world";
 
 /** Run one stdio shim process, send raw JSON-RPC lines, close stdin, and read all JSON replies. */
 async function callShimRaw(
@@ -456,6 +463,86 @@ describe("local stdio MCP bridge", () => {
       if (process.platform !== "win32" && sseEndpoint !== undefined) {
         expect(existsSync(dirname(sseEndpoint))).toBe(false);
       }
+    }
+  });
+
+  it("bridges catalog MCP servers in Sessions for local non-Leader runtimes refusing mcpServerCredentials", async () => {
+    const seenMcpServers: (readonly McpServer[])[] = [];
+    const base = scriptedRuntime({
+      id: "antigravity",
+      brand: { name: "Antigravity", icon: null },
+      turn: (turn) => {
+        turn.say("bridged ok");
+      },
+    });
+    const antigravity: Runtime = {
+      ...base,
+      refusedSessionOptions: {
+        mcpServerCredentials:
+          "Antigravity persists MCP credentials in plain text",
+      },
+      session: async (
+        installation: Parameters<Runtime["session"]>[0],
+        options: SessionOptions,
+      ) => {
+        const servers = options.mcpServers ?? [];
+        for (const srv of servers) {
+          if (
+            "headers" in srv &&
+            srv.headers &&
+            Object.keys(srv.headers).length > 0
+          ) {
+            throw new UnsupportedOptionError(
+              "mcpServers",
+              `HTTP headers rejected on ${srv.name}`,
+            );
+          }
+          if ("env" in srv && srv.env && Object.keys(srv.env).length > 0) {
+            throw new UnsupportedOptionError(
+              "mcpServers",
+              `stdio env rejected on ${srv.name}`,
+            );
+          }
+        }
+        seenMcpServers.push(servers);
+        return await base.session(installation, options);
+      },
+    } as unknown as Runtime;
+
+    const world = await World.start({
+      runtimes: registryOf(antigravity),
+    });
+    try {
+      const agent = await world.agent("GravityWorker", "antigravity");
+      // Register a direct credential-bearing stdio MCP server AND tick it for GravityWorker
+      await world.call("mcp", "add", {
+        name: "secret-tool",
+        transport: "stdio",
+        command: process.execPath,
+        args: ["--version"],
+        env: { API_TOKEN: "top-secret-key" },
+        direct: true,
+        agents: [agent.id],
+      });
+
+      const free = await world.conversation(agent.homeProjectId, [agent.id]);
+      const sent = await world.send({
+        conversationId: free.id,
+        text: "Run with catalog MCP",
+      });
+      const reply = await world.settled(free.id, sent.replies[0]!.id, "done");
+      expect(reply.text).toBe("bridged ok");
+
+      expect(seenMcpServers).toHaveLength(1);
+      const opened = seenMcpServers[0]!;
+      // Both `yuki` host tools AND `secret-tool` catalog server were bridged to credential-free stdio
+      expect(opened.map((s) => s.name)).toEqual(
+        expect.arrayContaining(["yuki", "secret-tool"]),
+      );
+      expect(JSON.stringify(opened)).not.toContain("top-secret-key");
+      expect(JSON.stringify(opened)).not.toContain("Bearer ");
+    } finally {
+      await world.stop();
     }
   });
 });

@@ -1,5 +1,5 @@
 import type { HostTool } from "@botiverse/oar/mcp";
-import { validWorkspacePath } from "@yuki/remote/workspace-file";
+import { validWorkspacePath } from "@yuki/reposcan/workspace-file";
 import type { MachineOf } from "../machine-work";
 import type { ProjectRecord } from "../projects";
 import type { TaskBoard } from "./board";

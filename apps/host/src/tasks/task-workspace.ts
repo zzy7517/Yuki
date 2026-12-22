@@ -3,11 +3,11 @@
 import {
   validWorkspacePath,
   type WorkspaceReply,
-} from "@yuki/remote/workspace-file";
+} from "@yuki/reposcan/workspace-file";
 import {
   diffBatchKey,
   type WorkspaceOpError,
-} from "@yuki/remote/workspace-ops";
+} from "@yuki/reposcan/workspace-ops";
 import type {
   TaskWorkspaceCommitResult,
   TaskWorkspaceDiffBatchEntry,

@@ -8,7 +8,7 @@
 
 ## 事实来源
 
-- 登记、连接状态、重连和「这台机器有什么」：`SshHosts`（`apps/host/src/ssh/hosts.ts`）。
+- 登记、连接状态、重连和「这台机器有什么」：`SshHosts`（`apps/host/src/ssh/hosts.ts`，`~/.ssh/config` 解析与无守护进程 shell 目录回退位于同目录 `config-hosts.ts`、`shell-places.ts`）。
 - 留着的主连接和一次 `ssh` 子进程：`apps/host/src/ssh/run.ts`。
 - 把远端程序送上去并接上：`apps/host/src/ssh/deploy.ts`。
 - 本机这边看远端运行时的瘦客户端：`ThinRuntime`、`RemoteRuntimes`（`apps/host/src/ssh/runtimes.ts`）。
@@ -18,7 +18,7 @@
 
 1. 用户点连接。`SshHosts` 起一条没有命令的 `ssh -N` 主连接（`run.ts`）。要口令时经 askpass 问到页面上，答案不落盘。
 2. 连上之后 `deploy.ts` 按阶段把远端程序放到 `~/.yuki-remote/versions/`，核对哈希，再脱离这条 SSH 会话启动守护进程。远端程序由这份检出构建（`scripts/remote.mjs`）；一次构建失败不留到下次连接，再连接会重新构建。经连接传过去的文件最多等十五分钟，机器不再接收时按没送到收场：连接照常建立，页面上说明原因。
-3. 之后的目录、仓库和 worktree 由守护进程在那台机器上答，规则与本机同一份 `@yuki/reposcan`。工作区状态、单文件差异与批量差异在守护进程声明 `workspace.status`、`workspace.diff`、`workspace.diffBatch` 能力（[工作区聚合操作](../../apps/remote/src/workspace-ops.ts)）时单次 RPC 在远端本地并发完成，并直接用 Node `fs` 统计未跟踪文件行数与 `readdir(..., { withFileTypes: true })`（[目录遍历](../../apps/remote/src/project-files.ts)）跳过不必要的 `lstat`；连接旧守护进程时主机自动回落到并行化的 `git.run` 路径。`places.serve` 在执行前登记并在结束时清理，客户端断连时立即取消在途扫描。
+3. 之后的目录、仓库和 worktree 由守护进程在那台机器上答，规则与本机同一份 `@yuki/reposcan`。工作区状态、单文件差异与批量差异在守护进程声明 `workspace.status`、`workspace.diff`、`workspace.diffBatch` 能力（[工作区聚合操作](../../packages/reposcan/src/workspace-ops.ts)）时单次 RPC 在远端本地并发完成，并直接用 Node `fs` 统计未跟踪文件行数与 `readdir(..., { withFileTypes: true })`（[目录遍历](../../packages/reposcan/src/project-files.ts)）跳过不必要的 `lstat`；连接旧守护进程时主机自动回落到并行化的 `git.run` 路径。`places.serve` 在执行前登记并在结束时清理，客户端断连时立即取消在途扫描。
 4. 在那边建的智能体，会话在那边开。主机这边的 `ThinRuntime` 只转发，`--version` 和安装情况都在那边问。
 5. 点断开不打断正在跑的会话。主机自己停时先收掉它起的 ssh 主连接。
 
@@ -58,7 +58,7 @@
 
 [远端资源库](../../apps/remote/src/daemon/library.ts) 在远端根目录的 `library` 下保存自己的 SQLite 数据库和技能文件。发现、检查、登录、启动 MCP 和放置技能都使用该机器的环境。设置页的运行时选择在原有 `agents` 字段保存为 `runtime:<id>`。已有本机智能体分配保留原范围，取消对应运行时也会清掉旧分配。项目级技能仍由项目页管理。
 
-普通 SSH 会话启动时由[远端程序](../../apps/remote/src/daemon/daemon.ts) 按运行时加入远端的 MCP。主机的任务工具仍走桥接，本机资源库不会转发。Leader 和命名会话不接入远端资源库。改动共享的主机资源库或迁移会使远端打包缓存失效。
+普通 SSH 会话启动时由[远端程序](../../apps/remote/src/daemon/daemon.ts) 按运行时加入远端的 MCP（对拒绝明文凭据 `mcpServerCredentials` 的运行时自动经本地私有 socket 无凭据 stdio 桥接转发，与本机 [Sessions](../../apps/host/src/sessions/index.ts) 的 `bridgeLocalMcpServers` 对齐）。主机的任务工具仍走桥接，本机资源库不会转发。Leader 和命名会话不接入远端资源库。改动共享的主机资源库或迁移会使远端打包缓存失效。
 
 验证用 `pnpm exec vitest run apps/remote/test/library.test.ts apps/remote/test/daemon.test.ts apps/host/test/mcp.test.ts` 和 `pnpm test:client test/machine-library.test.tsx`。
 

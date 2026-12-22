@@ -52,7 +52,7 @@ import {
 } from "@botiverse/oar";
 import { userQuestionOf } from "@botiverse/oar/observe";
 import { leaderOptions, SessionWork } from "@yuki/runtimes";
-import { bridgeLocalTools } from "../mcp/local-bridge";
+import { bridgeLocalMcpServers, bridgeLocalTools } from "../mcp/local-bridge";
 import { mergeMcpServers, type SessionMcp } from "../mcp/session";
 import type { LocalDaemon } from "../local-daemon";
 import type {
@@ -248,9 +248,9 @@ export interface TaskToolServer {
   close(): Promise<void>;
 }
 
-/** What a live session holds for its host tools: HTTP directly, or a local credential-free stdio bridge. */
+/** What a live session holds for its host tools and/or local credential-free stdio MCP bridges. */
 interface SessionTools {
-  server: McpServer;
+  server?: McpServer | undefined;
   close(): Promise<void>;
 }
 
@@ -2396,15 +2396,13 @@ export class Sessions {
       machine,
     );
     const refused = refusalsOf(runtime, installation);
-    // On a daemon-hosted machine (SSH or local SessionBroker) the host's tools cross as a stdio
-    // server the daemon starts (`ssh/runtimes.ts`). In direct local mode, a runtime that refuses
-    // MCP credentials but takes stdio MCP receives a credential-free local stdio bridge.
+    // On a daemon-hosted machine (SSH or local SessionBroker) HTTP MCP servers cross as
+    // credential-free stdio shims, and remote/local library credentialed servers are bridged
+    // over private local sockets (`mcp/local-bridge.ts`, `remote/daemon/daemon.ts`).
     if (
-      machine === null &&
-      this.#localDaemon === undefined &&
-      (refused.mcpServers !== undefined ||
-        refused.mcpServerCredentials === undefined ||
-        !supportsStdioMcp(runtime, installation))
+      refused.mcpServers !== undefined ||
+      refused.mcpServerCredentials === undefined ||
+      !supportsStdioMcp(runtime, installation)
     )
       return refused;
     const cleared = { ...refused };
@@ -4368,18 +4366,56 @@ export class Sessions {
     if (leader && first.purpose === "chat" && !rawTools)
       throw new Unavailable("Leader sessions require the host tools.");
     let tools: SessionTools | undefined = rawTools;
+    let catalogServers: readonly McpServer[] = leader
+      ? []
+      : (this.#mcp?.serversFor(agent.id, first.runtime) ?? []);
     if (
-      remote === null &&
-      rawTools !== undefined &&
+      machineId === null &&
       refused.mcpServers === undefined &&
       refused.mcpServerCredentials !== undefined &&
       supportsStdioMcp(runtime, installation)
     ) {
-      try {
-        tools = await bridgeLocalTools(rawTools, this.#warn);
-      } catch (error) {
-        await rawTools.close().catch(() => undefined);
-        throw unavailable(first, error);
+      if (remote === null && rawTools !== undefined) {
+        try {
+          tools = await bridgeLocalTools(rawTools, this.#warn);
+        } catch (error) {
+          await rawTools.close().catch(() => undefined);
+          throw unavailable(first, error);
+        }
+      }
+      const isCredentialedStdio = (srv: McpServer): boolean =>
+        "command" in srv &&
+        srv.env !== undefined &&
+        Object.keys(srv.env).length > 0;
+      const toBridge =
+        remote === null
+          ? catalogServers
+          : catalogServers.filter(isCredentialedStdio);
+      if (toBridge.length > 0) {
+        const keepForBroker =
+          remote === null
+            ? []
+            : catalogServers.filter((srv) => !isCredentialedStdio(srv));
+        try {
+          const bridgedCatalog = await bridgeLocalMcpServers(
+            toBridge,
+            this.#warn,
+          );
+          catalogServers = [...keepForBroker, ...bridgedCatalog.servers];
+          const prevTools = tools;
+          tools = {
+            server: prevTools?.server,
+            async close() {
+              await Promise.allSettled([
+                ...(prevTools === undefined ? [] : [prevTools.close()]),
+                bridgedCatalog.close(),
+              ]);
+            },
+          };
+        } catch (error) {
+          await tools?.close().catch(() => undefined);
+          throw unavailable(first, error);
+        }
       }
     }
     this.#keepLaunchModel(first, agent.model);
@@ -4391,6 +4427,7 @@ export class Sessions {
       name,
       askEffort,
       tools,
+      catalogServers,
       leader,
       hostQuestions,
       directories,
@@ -4428,6 +4465,7 @@ export class Sessions {
           name,
           askEffort,
           tools,
+          catalogServers,
           leader,
           hostQuestions,
           directories,
@@ -4522,6 +4560,7 @@ export class Sessions {
     name: string,
     effort: string | undefined,
     tools: SessionTools | undefined,
+    catalogServers: readonly McpServer[],
     leader: boolean,
     hostQuestions: boolean,
     directories: readonly string[],
@@ -4538,7 +4577,7 @@ export class Sessions {
   } {
     const refused = refusalsOf(runtime, installation);
     // A task's session that would be opened without its tools could never report: it is not opened.
-    if (record.taskId !== null && tools === undefined)
+    if (record.taskId !== null && tools?.server === undefined)
       throw new Unavailable(
         `a session on ${runtime.brand?.name ?? runtime.id} cannot be given the host's tools`,
       );
@@ -4620,10 +4659,7 @@ export class Sessions {
           kept.userQuestions &&
           refused.userQuestions === undefined;
         const disallowed = disallowedToolsFor(record.runtime, refused, asks);
-        const mcpServers = mergeMcpServers(
-          tools?.server,
-          leader ? [] : (this.#mcp?.serversFor(agent.id, record.runtime) ?? []),
-        );
+        const mcpServers = mergeMcpServers(tools?.server, catalogServers);
         const leaderExtra = leader
           ? leaderOptions(record.runtime, refused, asks)
           : undefined;

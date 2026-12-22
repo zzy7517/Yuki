@@ -3,12 +3,15 @@ import type {
   WorkspaceComparison,
 } from "@yuki/client-contracts";
 import {
+  isValidBranchRef,
   parseAheadBehind,
   selectAutomaticComparisonTarget,
-} from "@yuki/remote/workspace-ops";
+} from "@yuki/reposcan/workspace-ops";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
 import { CHANGES_MAX, readDiff, rowsOf, type Checkout } from "./workspace-git";
+
+export { isValidBranchRef };
 
 type Repository = Checkout & {
   base: string | null;
@@ -79,25 +82,6 @@ function automatic(
 }
 
 // Network access only on a deliberate refresh. Never honor configured fetch
-/**
- * Reject client-supplied branch names that cannot safely be placed inside a git refspec
- * (`git check-ref-format` rules plus no leading `-`, no `:`, no glob/whitespace/control chars).
- */
-export function isValidBranchRef(branch: string): boolean {
-  if (branch === "" || branch.startsWith("-") || branch.startsWith("/"))
-    return false;
-  if (branch.endsWith("/") || branch.endsWith(".") || branch.endsWith(".lock"))
-    return false;
-  if (
-    branch.includes("..") ||
-    branch.includes("//") ||
-    branch.includes("@{") ||
-    branch.includes("/.")
-  )
-    return false;
-  return !/[\u0000-\u0020\u007f~^:?*[\\]/.test(branch);
-}
-
 // destinations (which can point at local heads), prune or write FETCH_HEAD.
 async function fetchRemote(where: Checkout, target: string | null) {
   const remotes = rowsOf(await git(where, "remote")).filter((name) =>
