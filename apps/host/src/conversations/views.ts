@@ -3,15 +3,16 @@
  * members, and its timeline. Each is a read of the database at the moment it is asked for.
  *
  */
-import type {
-  ChatAbilities,
-  ConversationArgs,
-  ConversationInfo,
-  ConversationSummary,
-  HistoryResult,
-  MemberView,
-  MessageView,
-  TimelineSection,
+import {
+  taskMessageMeta,
+  type ChatAbilities,
+  type ConversationArgs,
+  type ConversationInfo,
+  type ConversationSummary,
+  type HistoryResult,
+  type MemberView,
+  type MessageView,
+  type TimelineSection,
 } from "@yuki/client-contracts";
 import type { Projects } from "../projects";
 import { chatType, leaderOf } from "./scope";
@@ -24,8 +25,9 @@ const TASK_PAGE_BYTES = 2 * 1024 * 1024;
 /** Page rows are fresh copies. Keep the order, steer boundaries, folded
  * call labels, public assistant text and inline widgets. Defer private details. */
 function foldTaskProcess(row: MessageView) {
-  const { activity, process, taskRunId } = row.data;
-  if (!taskRunId || row.author !== "agent") return;
+  const { activity, process } = row.data;
+  if (taskMessageMeta(row.data).taskRunId === null || row.author !== "agent")
+    return;
   if (!row.thinking && !Array.isArray(activity) && !Array.isArray(process))
     return;
   row.data.processDeferred = true;

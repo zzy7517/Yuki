@@ -1,6 +1,7 @@
 import {
   savedBlocks,
   splitReply,
+  taskMessageMeta,
   type ChatAbilities,
   type MessageView,
   type RunBlock,
@@ -139,11 +140,13 @@ export function retryAction(
     reply.conversationId !== conversationId
   )
     return;
+  const replyMeta = taskMessageMeta(reply.data);
   if (
     capabilities.retry === "turn" &&
     (reply.id !== latestId ||
       running ||
-      (capabilities.task && (!reply.data.taskRunId || reply.data.taskReport)))
+      (capabilities.task &&
+        (replyMeta.taskRunId === null || replyMeta.taskReport)))
   )
     return;
   for (const id of [reply.replyToId, reply.rootMessageId]) {
@@ -178,7 +181,7 @@ export function replyContent(
   const tail = joined.trim() ? joined : "";
   const text = message.text;
   if (message.status === "failed") return { steps };
-  if (message.data.taskReport === true) {
+  if (taskMessageMeta(message.data).taskReport) {
     const finish = steps.findLastIndex(
       (step) =>
         step.type === "tool" &&

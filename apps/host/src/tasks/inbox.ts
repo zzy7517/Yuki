@@ -12,7 +12,11 @@
  * run or a new question brings it back early. Accepting, cancelling, or archiving the task
  * archives the row. A later event opens a new unread row. Nothing is deleted.
  */
-import type { InboxItemKind, InboxItemView } from "@yuki/client-contracts";
+import type {
+  InboxItemKind,
+  InboxItemView,
+  TaskCommentKind,
+} from "@yuki/client-contracts";
 import {
   commentEntry,
   commentForExecutor,
@@ -38,12 +42,8 @@ export interface InboxActivity {
   agentId: string | null;
   body: string | null;
   data: Record<string, unknown>;
-  /** Role recorded on the linked chat message (`executor`, `leader`, `worker`, `reviewer`). */
-  taskRole?: string | null | undefined;
-  /** Run id recorded on an executor progress note (`comment_task`), when present. */
-  progressForRunId?: string | null | undefined;
-  /** Whether the linked chat message is a `finish_task` summary report. */
-  taskReport?: boolean | undefined;
+  /** Semantic comment category classified from the linked chat message (`taskCommentKind`). */
+  commentKind?: TaskCommentKind | undefined;
   at: number;
 }
 
@@ -88,28 +88,22 @@ const isExecutorRunStart = (activity: InboxActivity): boolean =>
   (activity.kind === "run_queued" || activity.kind === "run_started");
 
 /**
- * Whether an agent comment is routine execution traffic rather than something that needs the
- * user's attention: an executor's in-run progress note (`comment_task`), a Worker-to-Worker
- * coordination message (`message_worker`), or a Leader comment delivered to the executor
- * (`steer`/`queue`/`restart`). Explicit `finish_task` reports, reviewer comments, `record` notes,
- * and untagged legacy comments still surface in the inbox.
+ * Exhaustive decision on whether a comment category is routine execution traffic rather than
+ * something that needs the user's attention. Switching over `TaskCommentKind` forces every new
+ * comment kind added to `@yuki/client-contracts` to be explicitly classified here.
  */
-function isRoutineAgentComment(activity: InboxActivity): boolean {
-  if (activity.kind !== "comment" || activity.actor !== "agent") return false;
-  if (activity.taskReport === true) return false;
-  if (
-    activity.taskRole === "executor" &&
-    typeof activity.progressForRunId === "string" &&
-    activity.progressForRunId !== ""
-  )
-    return true;
-  if (activity.taskRole === "worker") return true;
-  if (
-    activity.taskRole === "leader" &&
-    commentEntry(activity.data).delivery !== "record"
-  )
-    return true;
-  return false;
+function isRoutineCommentKind(kind: TaskCommentKind): boolean {
+  switch (kind) {
+    case "executor_progress":
+    case "worker_message":
+    case "leader_directive":
+      return true;
+    case "report":
+    case "leader_note":
+    case "reviewer":
+    case "general":
+      return false;
+  }
 }
 
 const isExecutorRunEnd = (activity: InboxActivity): boolean =>
@@ -226,7 +220,7 @@ function noteOf(
     activity.kind === "comment" &&
     activity.actor === "agent" &&
     !isQuestionComment(activity) &&
-    !isRoutineAgentComment(activity)
+    !isRoutineCommentKind(activity.commentKind ?? "general")
   ) {
     return {
       ...base,

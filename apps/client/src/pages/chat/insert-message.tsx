@@ -3,6 +3,7 @@ import {
   captainOutcomeOperationId,
   captainProposalOf,
   isCaptainOutcome,
+  taskMessageMeta,
 } from "@yuki/client-contracts";
 import { effect, signal, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
@@ -44,8 +45,7 @@ function isTaskRunReply(message: MessageView): boolean {
     message.kind === "message" &&
     typeof message.agentId === "string" &&
     message.agentId.length > 0 &&
-    typeof message.data.taskRunId === "string" &&
-    message.data.taskRunId.length > 0
+    taskMessageMeta(message.data).taskRunId !== null
   );
 }
 
@@ -67,7 +67,7 @@ function isLegacyTaskComment(message: MessageView): boolean {
     message.agentId.length > 0 &&
     message.replyToId === null &&
     message.rootMessageId === message.id &&
-    typeof message.data.taskRunId !== "string" &&
+    taskMessageMeta(message.data).taskRunId === null &&
     message.data.delivery === undefined &&
     message.data.joined === undefined &&
     message.data.woke === undefined &&
@@ -102,7 +102,7 @@ function savedSteerCount(message: MessageView): number {
 
 function isExecuting(reply: MessageView): boolean {
   return (
-    reply.data.taskReport !== true &&
+    !taskMessageMeta(reply.data).taskReport &&
     (reply.status === "working" ||
       reply.status === "waiting_for_input" ||
       reply.status === "stopping")
@@ -148,9 +148,8 @@ export function taskReplyStart(
   reply: MessageView,
   starts?: ReadonlyMap<string, number>,
 ): number | undefined {
-  const runId = reply.data.taskRunId;
-  if (!starts || typeof runId !== "string" || !isTaskRunReply(reply))
-    return undefined;
+  const runId = taskMessageMeta(reply.data).taskRunId;
+  if (!starts || runId === null || !isTaskRunReply(reply)) return undefined;
   const started = starts.get(runId);
   return started !== undefined && started >= reply.createdAt
     ? started
@@ -168,8 +167,9 @@ export function indexInserts(
     const proposal = captainProposalOf(message);
     if (proposal !== undefined)
       proposalByOpId.set(proposal.operationId, message.id);
-    if (isTaskRunReply(message))
-      taskReplyByRunId.set(message.data.taskRunId as string, message);
+    const runId = taskMessageMeta(message.data).taskRunId;
+    if (isTaskRunReply(message) && runId !== null)
+      taskReplyByRunId.set(runId, message);
   }
   const hasTaskRuns = taskReplyByRunId.size > 0;
   const anchors = new Set(
@@ -248,15 +248,21 @@ export function indexInserts(
   const resolveProgressTarget = (
     message: MessageView,
   ): MessageView | undefined => {
+    const meta = taskMessageMeta(message.data);
     if (
       message.author !== "agent" ||
       message.kind !== "message" ||
       isTaskRunReply(message) ||
-      message.data.taskReport === true
+      meta.taskReport
     )
       return undefined;
-    const role = message.data.taskRole;
-    if (typeof role === "string" && role !== "executor") return undefined;
+    if (meta.taskRole !== null && meta.taskRole !== "executor")
+      return undefined;
+    if (
+      typeof message.data.taskRole === "string" &&
+      message.data.taskRole !== "executor"
+    )
+      return undefined;
     if (
       message.data.into !== undefined ||
       message.data.joined !== undefined ||
@@ -267,8 +273,8 @@ export function indexInserts(
       return undefined;
 
     // 1. Explicit host link written by executor `comment_task`.
-    if (typeof message.data.progressForReplyId === "string") {
-      const reply = byId.get(message.data.progressForReplyId);
+    if (meta.progressForReplyId !== null) {
+      const reply = byId.get(meta.progressForReplyId);
       if (
         reply !== undefined &&
         isTaskRunReply(reply) &&
@@ -276,8 +282,8 @@ export function indexInserts(
       )
         return reply;
     }
-    if (typeof message.data.progressForRunId === "string") {
-      const reply = taskReplyByRunId.get(message.data.progressForRunId);
+    if (meta.progressForRunId !== null) {
+      const reply = taskReplyByRunId.get(meta.progressForRunId);
       if (reply !== undefined && reply.seq < message.seq) return reply;
     }
 
@@ -331,7 +337,7 @@ export function indexInserts(
   };
   const resolveLegacyTaskSteer = (message: MessageView): string | undefined => {
     if (!isLegacyTaskComment(message)) return undefined;
-    if (message.data.taskRole === "executor") return undefined;
+    if (taskMessageMeta(message.data).taskRole === "executor") return undefined;
     let latest: MessageView | undefined;
     for (const reply of lastTaskReplyByAgent.values()) {
       if (

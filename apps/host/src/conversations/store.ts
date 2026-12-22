@@ -9,14 +9,15 @@
  * The table shape and the reading rules say what counts as unread, where a member stands, and
  * how a reply a dead process left in flight ends.
  */
-import type {
-  ChatNameSource,
-  MessageKind,
-  MessageStatus,
-  MessageView,
-  MemberStatus,
-  MemberView,
-  OccupancyView,
+import {
+  taskMessageMeta,
+  type ChatNameSource,
+  type MessageKind,
+  type MessageStatus,
+  type MessageView,
+  type MemberStatus,
+  type MemberView,
+  type OccupancyView,
 } from "@yuki/client-contracts";
 import type { AgentSnapshot } from "../agents";
 import type { DirectoryRecord, ProjectRecord } from "../projects";
@@ -1524,7 +1525,8 @@ export class Timeline {
   ): OccupancyView[] {
     const out: OccupancyView[] = [];
     for (const row of this.active()) {
-      if (row.agentId === null || row.data.taskRunId !== undefined) continue;
+      if (row.agentId === null || taskMessageMeta(row.data).taskRunId !== null)
+        continue;
       const projectId = projectOf(row.conversationId);
       if (projectId === undefined) continue;
       const status =

@@ -43,6 +43,8 @@ import type {
 import {
   archivedEntry,
   dependencyEntry,
+  executorProgressData,
+  workerMessageData,
   parentEntry,
   statusEntry,
   subtaskEntry,
@@ -804,8 +806,7 @@ function runTools(
             {
               delivery: rawDelivery,
               ...(waitingForUser ? { wake: false } : {}),
-              data: {
-                taskRole: "worker",
+              data: workerMessageData({
                 sourceTaskId: source.id,
                 sourceTaskNumber: source.number,
                 ...(sourceProject === undefined
@@ -815,7 +816,7 @@ function runTools(
                       sourceProjectName: sourceProject.name,
                       sourceMachineId: sourceProject.machineId,
                     }),
-              },
+              }),
             },
           );
         } catch (error) {
@@ -894,10 +895,7 @@ function runTools(
           actor,
           {
             deliver: false,
-            data: {
-              taskRole: "executor",
-              progressForRunId: run.id,
-            },
+            data: executorProgressData(run.id),
           },
         );
         return `Commented on #${taskOf(who.taskId).number}.${archived?.after() ?? ""}`;

@@ -1,4 +1,4 @@
-import type { MessageView } from "@yuki/client-contracts";
+import { taskMessageMeta, type MessageView } from "@yuki/client-contracts";
 import { uiText } from "../../i18n";
 
 export type TaskMessageRole = "leader" | "executor";
@@ -34,28 +34,23 @@ export function resolveTaskMessageRole(
 ): TaskMessageRole | undefined {
   if (message.author !== "agent" || !message.agentId) return undefined;
 
-  const explicit = message.data.taskRole;
-  if (explicit === "leader" || explicit === "executor") return explicit;
+  const meta = taskMessageMeta(message.data);
+  if (meta.taskRole === "leader" || meta.taskRole === "executor")
+    return meta.taskRole;
   // Another explicit role (e.g. cross-worker message or reviewer) must not be coerced.
-  if (typeof explicit === "string" && explicit.length > 0) return undefined;
+  if (meta.taskRole !== null) return undefined;
+  const rawRole = message.data.taskRole;
+  if (typeof rawRole === "string" && rawRole.length > 0) return undefined;
 
-  const hasTaskSignal =
-    context?.isTask === true ||
-    typeof message.data.taskRunId === "string" ||
-    message.data.taskReport === true ||
-    typeof message.data.progressForRunId === "string" ||
-    typeof message.data.progressForReplyId === "string" ||
+  const hasExecutorSignal =
+    meta.taskRunId !== null ||
+    meta.taskReport ||
+    meta.progressForRunId !== null ||
+    meta.progressForReplyId !== null ||
     options?.progress === true;
-  if (!hasTaskSignal) return undefined;
+  if (context?.isTask !== true && !hasExecutorSignal) return undefined;
 
-  if (
-    typeof message.data.taskRunId === "string" ||
-    message.data.taskReport === true ||
-    typeof message.data.progressForRunId === "string" ||
-    typeof message.data.progressForReplyId === "string" ||
-    options?.progress === true
-  )
-    return "executor";
+  if (hasExecutorSignal) return "executor";
 
   if (message.text.startsWith("[Worker #")) return undefined;
 

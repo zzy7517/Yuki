@@ -55,3 +55,39 @@ it("shows a description's files, and an entry's data, as none when the column ho
   expect(said).toHaveLength(3);
   db.close();
 });
+
+it("degrades malformed linked message data gracefully without crashing activity or inbox classification", () => {
+  const db = openDatabase(":memory:");
+  applyMigrations(
+    db,
+    loadMigrations(
+      fileURLToPath(new URL("../src/migrations/", import.meta.url)),
+    ),
+  );
+  const store = new Store(db);
+  db.exec(`
+    INSERT INTO machine(id,kind,name,created_at) VALUES('local','primary','Local',1);
+  `);
+  projectRows(db, { id: "p", machineId: "local", path: "/work", name: "Work" });
+  db.exec(`
+    INSERT INTO conversation(id,name,kind,project_id,created_at,updated_at)
+      VALUES('c1','Chat','group','p',1,1);
+    INSERT INTO task(id,title,status,project_id,created_at,updated_at)
+      VALUES('t1','Corrupt message data','in_progress','p',1,1);
+    INSERT INTO message(id,conversation_id,seq,kind,author,agent_id,text,data,created_at,updated_at)
+      VALUES('m1','c1',1,'message','agent','ada','Working','{corrupt',1,1);
+    INSERT INTO task_activity (id, task_id, run_id, kind, actor, actor_agent, body, data, created_at, message_id)
+      VALUES ('a1','t1',NULL,'comment','agent','ada',NULL,'{}',1,'m1');
+  `);
+  const said: string[] = [];
+  const tasks = new TaskStore(store, (line) => said.push(line));
+  expect(tasks.activity("t1")).toMatchObject([
+    { id: "a1", body: "Working", data: {} },
+  ]);
+  expect(tasks.inboxActivities("t1")).toMatchObject([
+    { id: "a1", body: "Working", data: {}, commentKind: "general" },
+  ]);
+  expect(said).toHaveLength(1);
+  expect(said[0]).toContain("a1");
+  db.close();
+});

@@ -38,7 +38,7 @@ import {
 } from "@yuki/client-contracts";
 import type { TaskChats } from "./chats";
 import type { TaskLane as Lane } from "../conversations/queue";
-import { commentEntry } from "@yuki/client-contracts";
+import { commentEntry, reviewerCommentData } from "@yuki/client-contracts";
 import type {
   BoardTaskDetail,
   CommentDelivery,
@@ -665,7 +665,7 @@ export class TaskRunner implements TaskRuns {
       task.id,
       body,
       { kind: "agent", agentId },
-      { wake: false, data: { taskRole: "reviewer" } },
+      { wake: false, data: reviewerCommentData() },
     );
     live.reported = true;
     this.#deps.runs.reported(run.id);

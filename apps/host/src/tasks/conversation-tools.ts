@@ -51,6 +51,7 @@ import {
   COMMENT_DELIVERIES,
   INBOX_ITEM_KINDS,
   isExecutingRunStatus,
+  leaderCommentData,
   TASK_STATUSES,
 } from "@yuki/client-contracts";
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
@@ -1162,7 +1163,7 @@ export function conversationTools(
           { kind: "agent", agentId: who.agentId },
           {
             delivery: asked,
-            ...(isLeader ? { data: { taskRole: "leader" } } : {}),
+            ...(isLeader ? { data: leaderCommentData() } : {}),
           },
         );
         return `Commented on #${task.number} in your name${asked === "steer" ? "" : ` (${asked})`}.${archived?.after() ?? ""}`;

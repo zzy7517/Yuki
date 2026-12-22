@@ -51,11 +51,9 @@ function activity(
     agentId: extra.agentId ?? null,
     body: extra.body ?? null,
     data: extra.data ?? {},
-    ...(extra.taskRole === undefined ? {} : { taskRole: extra.taskRole }),
-    ...(extra.progressForRunId === undefined
+    ...(extra.commentKind === undefined
       ? {}
-      : { progressForRunId: extra.progressForRunId }),
-    ...(extra.taskReport === undefined ? {} : { taskReport: extra.taskReport }),
+      : { commentKind: extra.commentKind }),
     at,
   };
 }
@@ -342,8 +340,7 @@ describe("what opens an inbox row", () => {
             activity("p1", "comment", "agent", 5, {
               agentId: "ada",
               body: "Starting investigation...",
-              taskRole: "executor",
-              progressForRunId: "r1",
+              commentKind: "executor_progress",
             }),
           ],
         }),
@@ -360,7 +357,7 @@ describe("what opens an inbox row", () => {
             activity("w1", "comment", "agent", 5, {
               agentId: "bo",
               body: "[Worker #2 -> #12, not a user instruction]\nAPI schema is ready.",
-              taskRole: "worker",
+              commentKind: "worker_message",
             }),
           ],
         }),
@@ -377,7 +374,7 @@ describe("what opens an inbox row", () => {
             activity("l1", "comment", "agent", 5, {
               agentId: "leader",
               body: "Focus on the host path first.",
-              taskRole: "leader",
+              commentKind: "leader_directive",
             }),
           ],
         }),
@@ -402,7 +399,7 @@ describe("what opens an inbox row", () => {
           activity("w2", "comment", "agent", 7, {
             agentId: "bo",
             body: "[Worker #2 -> #12, not a user instruction]\nFYI",
-            taskRole: "worker",
+            commentKind: "worker_message",
           }),
         ],
       }),
@@ -421,9 +418,7 @@ describe("what opens an inbox row", () => {
           activity("rep", "comment", "agent", 5, {
             agentId: "ada",
             body: "Blocked on missing credentials.",
-            taskRole: "executor",
-            progressForRunId: "r1",
-            taskReport: true,
+            commentKind: "report",
           }),
           activity("blk", "status", "agent", 6, {
             agentId: "ada",
@@ -445,7 +440,7 @@ describe("what opens an inbox row", () => {
           activity("rev", "comment", "agent", 5, {
             agentId: "reviewer",
             body: "Looks good with one minor nit.",
-            taskRole: "reviewer",
+            commentKind: "reviewer",
           }),
         ],
       }),
@@ -463,7 +458,7 @@ describe("what opens an inbox row", () => {
           activity("lr", "comment", "agent", 5, {
             agentId: "leader",
             body: "Note for user review.",
-            taskRole: "leader",
+            commentKind: "leader_note",
             data: { delivery: "record" },
           }),
         ],
@@ -1184,8 +1179,7 @@ describe("the inbox table", () => {
           activity("p1", "comment", "agent", now, {
             agentId: "ada",
             body: "Starting work...",
-            taskRole: "executor",
-            progressForRunId: "r1",
+            commentKind: "executor_progress",
           }),
         ],
       }),

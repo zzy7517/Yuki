@@ -1,6 +1,7 @@
-import type {
-  ConversationSummary,
-  TimelineSection,
+import {
+  taskMessageMeta,
+  type ConversationSummary,
+  type TimelineSection,
 } from "@yuki/client-contracts";
 import { Storage } from "nsh";
 import type { HostAddress } from "./host";
@@ -115,11 +116,17 @@ export function createChatCache(address: HostAddress) {
       // to tool output. Only the serialized preview loses those details.
       if (
         size > remaining &&
-        chat.timeline?.messages.some((row) => row.data.taskRunId)
+        chat.timeline?.messages.some(
+          (row) => taskMessageMeta(row.data).taskRunId !== null,
+        )
       ) {
         const messages = chat.timeline.messages.map((row) => {
           const { activity } = row.data;
-          if (!row.data.taskRunId || !Array.isArray(activity)) return row;
+          if (
+            taskMessageMeta(row.data).taskRunId === null ||
+            !Array.isArray(activity)
+          )
+            return row;
           return {
             ...row,
             data: {
