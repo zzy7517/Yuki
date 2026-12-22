@@ -1188,11 +1188,6 @@ function runTools(
           description:
             "The agent to do it, by name or id; absent defaults to you on the same machine, or pass `runtime` (from list_host_runtimes) across hosts. It has to run on the target project's machine (see list_agents). What the user's own task would be refused for is refused here, before anything is drafted",
         },
-        workspace: {
-          type: "string",
-          description:
-            "worktree (its own checkout) or local (the project's directory); absent is this task's in the same project, or the target project's default across projects",
-        },
         status: {
           type: "string",
           description:
@@ -1287,14 +1282,10 @@ function runTools(
           subtask,
           explicitProjectId,
         );
-        const defaultWorkspace = crossProject
-          ? targetProject.primary?.git === false
-            ? "local"
-            : "worktree"
-          : source.workspaceMode;
-        const workspace = stringOf(input, "workspace") ?? defaultWorkspace;
-        if (workspace !== "worktree" && workspace !== "local")
-          throw new Error(`workspace is worktree or local, not ${workspace}`);
+        if (input.workspace !== undefined)
+          throw new Error(
+            "workspace is chosen automatically by the host (isolated worktree for Git repositories) and cannot be specified",
+          );
         const status = stringOf(input, "status") ?? "todo";
         if (status !== "todo" && status !== "backlog")
           throw new Error(`status is todo or backlog, not ${status}`);
@@ -1327,7 +1318,6 @@ function runTools(
         const data: TaskDraftData = {
           title,
           description,
-          workspace,
           status,
           ...(assignee === undefined ? {} : { assignee: assignee.id }),
           ...(selected?.modelOverride
@@ -1340,11 +1330,13 @@ function runTools(
           ...(subtask ? { parentId: who.taskId, delegated: true } : {}),
         };
         // A draft for the user, or, with the setting on, the task itself (`proposals.ts`).
-        const written = deps.proposals.write({
+        const written = await deps.proposals.write({
           conversationId,
           agentId: who.agentId,
           data,
           allowDuplicate: input.allow_duplicate === true,
+          beforeCreate: () =>
+            runner.requireGoing(run, "the draft was not written"),
         });
         return (
           proposalSaid({

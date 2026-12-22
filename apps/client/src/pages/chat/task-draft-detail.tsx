@@ -5,7 +5,6 @@ import type {
   TaskDraftData,
   TaskDraftStatus,
   TaskResults,
-  TaskWorkspaceMode,
 } from "@yuki/client-contracts";
 import { Banner, Descriptions, FormField } from "../../ui";
 import { draftStatus } from "@yuki/client-contracts";
@@ -85,13 +84,12 @@ export function TaskDraftDetail(props: {
       : props.message.text;
   const title = signal(initialTitle.trim());
   const status = signal<TaskDraftStatus>(draftStatus(data()));
-  // Who does the work and where, as the draft proposed them: the two things a reader of a draft
-  // may still want to change before it is a task (the executor is not fixed until then).
+  // Who does the work, as the draft proposed it: what a reader of a draft may still want to change
+  // before it is a task (the executor is not fixed until then).
   const assignee = signal<string>(
     data().assignee ?? props.message.agentId ?? "",
   );
   const override = signal<string | null>(data().modelOverride ?? null);
-  const workspace = signal<TaskWorkspaceMode>(data().workspace ?? "worktree");
   /** The machines the draft's projects are on: who can run the task has to run on every one of them. */
   const projectMachineIds = () => {
     const projects = host.projects();
@@ -190,13 +188,11 @@ export function TaskDraftDetail(props: {
             title: title().trim(),
             description: text,
             status: status(),
-            // Who does it and where, as the form now shows them: the draft's own are kept when
-            // they were not touched.
+            // Who does it, as the form now shows it: the draft's own is kept when untouched.
             ...(assignee() === "" ? {} : { assignee: assignee() }),
             ...(override() || data().modelOverride
               ? { modelOverride: override() }
               : {}),
-            workspace: workspace(),
             ...(data().projectId ? { projectId: data().projectId } : {}),
           },
         },
@@ -388,18 +384,6 @@ export function TaskDraftDetail(props: {
                     }}
                   />
                 </If>
-              </View>
-            </FormField>
-            <FormField label={uiText("draftWorkspace")}>
-              <View style={{ ...row }}>
-                <Segmented
-                  options={[
-                    { value: "worktree", label: uiText("draftWorktree") },
-                    { value: "local", label: uiText("draftLocal") },
-                  ]}
-                  value={workspace()}
-                  onChange={workspace.set}
-                />
               </View>
             </FormField>
             <If when={execution().length}>

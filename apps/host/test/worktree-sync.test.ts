@@ -393,9 +393,9 @@ describe("automatic worktree base-branch sync on task creation", {
       expect(git(webWs.path!, "rev-parse", "HEAD")).toBe(remoteTip);
       expect(detailOf(world, task.id).workspace.baseCommit).toBe(remoteTip);
 
-      // Local mode task never fetches even when remote URL is broken.
-      const localTask = (
-        await world.call<TaskResults["create"]>("tasks", "create", {
+      // Legacy local-mode task never fetches even when remote URL is broken.
+      const localTask = world.host.product.tasks.board.make(
+        {
           projectId: project.id,
           workspace: "local",
           tasks: [
@@ -405,8 +405,9 @@ describe("automatic worktree base-branch sync on task creation", {
               assignee: agent.id,
             },
           ],
-        })
-      ).tasks[0]!;
+        },
+        { kind: "user", agentId: null },
+      )[0]!;
       const localRun = await waitRun(world, localTask.id, "completed");
       expect(localRun.workspace).toBe(web.repo);
       expect(detailOf(world, localTask.id).workspace.baseSync).toBeUndefined();

@@ -248,7 +248,6 @@ describe("one agent as global Leader and task executor", () => {
             title,
             goal: "REPORT in_review complete",
             acceptance: "done",
-            workspace: "local",
             ...selection,
           }),
       );

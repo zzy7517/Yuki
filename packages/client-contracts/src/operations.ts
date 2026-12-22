@@ -53,7 +53,6 @@ import type {
   TaskDraftTimeout,
   TaskFields,
   TaskResults,
-  TaskWorkspaceMode,
 } from "./tasks";
 import type { SessionHistoryResult, SessionImage } from "./types";
 import type { NativeChildDetail } from "./runtime-inventory";
@@ -559,7 +558,8 @@ export interface TaskArgs {
     /** Repositories of a Git project this task works in, in order; defaults to primary repo. */
     repoIds?: string[];
     status?: BoardTaskStatus;
-    workspace?: TaskWorkspaceMode;
+    /** Legacy callers may still pass `"worktree"`; `"local"` is no longer accepted. Omit to let the host decide from the project directory. */
+    workspace?: "worktree";
     /** Optional idempotency key so retries over flaky/relayed links never duplicate tasks. */
     clientMutationId?: string;
   };

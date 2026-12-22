@@ -260,12 +260,13 @@ function fieldsOf(args: Args<TaskFields>): FieldsInput {
 
 /**
  * What a call edits on its way to the board: the fields a draft's user may change, and who does the
- * work and where, which a confirmed draft is the only place to say (`TaskDraftEdits`).
+ * work and which project it targets (`TaskDraftEdits`). Older clients may still send
+ * `edits.workspace: "worktree"` which is ignored in favor of host detection; `"local"` and unknown
+ * values are explicitly refused.
  */
 function draftEditsOf(args: Args): FieldsInput & {
   assignee?: string | undefined;
   modelOverride?: string | null | undefined;
-  workspace?: TaskWorkspaceMode | undefined;
   projectId?: string | undefined;
 } {
   const raw = args.raw("edits");
@@ -278,21 +279,15 @@ function draftEditsOf(args: Args): FieldsInput & {
     action: "confirmDraft",
     args: raw,
   });
-  const workspace = edits.optionalString("workspace");
-  if (
-    workspace !== undefined &&
-    workspace !== "worktree" &&
-    workspace !== "local"
-  )
+  if (raw.workspace !== undefined && raw.workspace !== "worktree")
     throw new TypeError(
-      `tasks.confirmDraft: edits.workspace is worktree or local, not ${JSON.stringify(workspace)}`,
+      `tasks.confirmDraft: edits.workspace cannot be ${JSON.stringify(raw.workspace)}; Git repositories always use an isolated worktree`,
     );
   const projectId = edits.optionalString("projectId");
   return {
     ...fieldsOf(edits),
     assignee: edits.optionalString("assignee"),
     modelOverride: edits.nullableString("modelOverride"),
-    ...(workspace === undefined ? {} : { workspace }),
     ...(projectId === undefined ? {} : { projectId }),
   };
 }
@@ -562,6 +557,13 @@ export class Tasks {
       board: this.board,
       drafts: deps.drafts,
       directly: () => createTasksDirectly(deps.settings),
+      workspaceFor: (projectId, directoryIds) =>
+        this.workspaceFor(projectId, directoryIds),
+      machineForAgent: (agentId) => {
+        const resolved = resolveAssignee(agentId, deps.agents);
+        if (resolved === undefined) return undefined;
+        return deps.agents.get(resolved)?.machineId ?? deps.primary.id;
+      },
     });
     // The worktrees of every machine, and the rules that take them away (`cleanup.ts`): what was
     // the runner's own cleanup, now on the wire, with the rules the user switches on.
@@ -2109,13 +2111,9 @@ export class Tasks {
               const parent = args.optionalString("parent");
               const conversationId = args.optionalString("conversationId");
               const asked = args.optionalString("workspace");
-              if (
-                asked !== undefined &&
-                asked !== "local" &&
-                asked !== "worktree"
-              )
+              if (asked !== undefined && asked !== "worktree")
                 throw new TypeError(
-                  "tasks.create: workspace is local or worktree",
+                  `tasks.create: workspace cannot be ${JSON.stringify(asked)}; Git repositories always use an isolated worktree`,
                 );
               // A task made from a project's page belongs to the project it names; under a parent or
               // in a project chat the project is theirs. A free chat supplies only the source.
@@ -2181,19 +2179,10 @@ export class Tasks {
               );
               const workspace =
                 asked ??
-                (parent !== undefined
-                  ? undefined
-                  : conversationId !== undefined
-                    ? await this.workspaceFor(
-                        places.projectId,
-                        places.directoryIds,
-                      )
-                    : owns
-                      ? await this.workspaceFor(
-                          places.projectId,
-                          places.directoryIds,
-                        )
-                      : undefined);
+                (await this.workspaceFor(
+                  places.projectId,
+                  places.directoryIds,
+                ));
               return {
                 tasks: board.make(
                   {
@@ -2221,118 +2210,160 @@ export class Tasks {
       // board still makes it as the user's (`board.make`), in the proposing agent's name. A
       // second confirm of the same row returns the same task, since a second click must not make
       // a second one; a row already discarded is refused (`drafts.ts`).
-      op(wire, "tasks", "confirmDraft", (args): TaskResults["confirmDraft"] => {
-        const conversationId = args.string("conversationId");
-        const messageId = args.string("messageId");
-        const edits = draftEditsOf(args);
-        // A click that arrived twice confirms the same row again: it returns the task the first
-        // one made, rather than a second task from one proposal.
-        const already = this.#deps.drafts.madeBy(conversationId, messageId);
-        if (already !== undefined) {
-          const made = this.board.detail(already.taskId);
-          if (made === undefined)
-            throw new Refusal(
-              "unknown_task",
-              `the task this draft made is gone: ${already.taskId}`,
-              { id: already.taskId },
-            );
-          return { task: made, message: already.row };
-        }
-        const { row, data } = this.#deps.drafts.require(
-          conversationId,
-          messageId,
-        );
-        // Who does it: the user's own choice in the form, else the draft's, else the agent that
-        // proposed it, which does the work itself.
-        const assignee = edits.assignee ?? data.assignee ?? row.agentId ?? "";
-        if (assignee === "")
-          throw new Refusal(
-            "draft_no_executor",
-            "this draft names no executor",
-            {
-              id: messageId,
-            },
-          );
-        const targetProjectId = edits.projectId ?? data.projectId;
-        if (targetProjectId !== undefined) {
-          const targetProject = this.#deps.projects.get(targetProjectId);
-          if (targetProject === undefined)
-            throw new Refusal(
-              "unknown_project",
-              `no project is ${targetProjectId}`,
-              { id: targetProjectId },
-            );
-          if (targetProject.kind === "agent_home" || targetProject.archived)
-            throw new Refusal(
-              "invalid_project",
-              "Choose an active code project outside the agent home directory.",
-              { id: targetProjectId },
-            );
-        } else if (data.parentId === undefined) {
-          const conv = this.#deps.conversations.get(conversationId);
-          const first =
-            conv === undefined
-              ? undefined
-              : this.#deps.projects.get(conv.projectId);
-          if (first?.kind === "agent_home")
-            throw new Refusal(
-              "project_required",
-              "this chat is not bound to a project; choose a target project before creating a task",
-              { id: messageId },
-            );
-        }
-        const [task] = this.board.make(
-          {
-            tasks: [
-              {
-                title: edits.title ?? data.title,
-                description: edits.description ?? data.description,
-                assignee,
-                modelOverride:
-                  edits.modelOverride === undefined
-                    ? assignee === data.assignee
-                      ? data.modelOverride
-                      : undefined
-                    : (edits.modelOverride ?? undefined),
-                ...(data.base === undefined ? {} : { base: data.base }),
-                ...(data.dependsOn === undefined
-                  ? {}
-                  : {
-                      dependsOn: data.dependsOn.map(
-                        (edge): DependencyInput => ({
-                          task: edge.taskId,
-                          requireDone: edge.requireDone,
-                        }),
-                      ),
-                    }),
-              },
-            ],
+      op(
+        wire,
+        "tasks",
+        "confirmDraft",
+        async (args): Promise<TaskResults["confirmDraft"]> => {
+          const conversationId = args.string("conversationId");
+          const messageId = args.string("messageId");
+          const edits = draftEditsOf(args);
+          // A click that arrived twice confirms the same row again: it returns the task the first
+          // one made, rather than a second task from one proposal.
+          const already = this.#deps.drafts.madeBy(conversationId, messageId);
+          if (already !== undefined) {
+            const made = this.board.detail(already.taskId);
+            if (made === undefined)
+              throw new Refusal(
+                "unknown_task",
+                `the task this draft made is gone: ${already.taskId}`,
+                { id: already.taskId },
+              );
+            return { task: made, message: already.row };
+          }
+          const { row, data } = this.#deps.drafts.require(
             conversationId,
-            ...(data.parentId === undefined
-              ? {}
-              : { parent: data.parentId, delegated: data.delegated }),
+            messageId,
+          );
+          // Who does it: the user's own choice in the form, else the draft's, else the agent that
+          // proposed it, which does the work itself.
+          const assignee = edits.assignee ?? data.assignee ?? row.agentId ?? "";
+          if (assignee === "")
+            throw new Refusal(
+              "draft_no_executor",
+              "this draft names no executor",
+              {
+                id: messageId,
+              },
+            );
+          const targetProjectId = edits.projectId ?? data.projectId;
+          if (targetProjectId !== undefined) {
+            const targetProject = this.#deps.projects.get(targetProjectId);
+            if (targetProject === undefined)
+              throw new Refusal(
+                "unknown_project",
+                `no project is ${targetProjectId}`,
+                { id: targetProjectId },
+              );
+            if (targetProject.kind === "agent_home" || targetProject.archived)
+              throw new Refusal(
+                "invalid_project",
+                "Choose an active code project outside the agent home directory.",
+                { id: targetProjectId },
+              );
+          } else if (data.parentId === undefined) {
+            const conv = this.#deps.conversations.get(conversationId);
+            const first =
+              conv === undefined
+                ? undefined
+                : this.#deps.projects.get(conv.projectId);
+            if (first?.kind === "agent_home")
+              throw new Refusal(
+                "project_required",
+                "this chat is not bound to a project; choose a target project before creating a task",
+                { id: messageId },
+              );
+          }
+          const resolvedAssignee = resolveAssignee(assignee, this.#deps.agents);
+          const inferredMachineId =
+            resolvedAssignee === undefined
+              ? undefined
+              : (this.#deps.agents.get(resolvedAssignee)?.machineId ??
+                this.#deps.primary.id);
+          const places = this.board.whereTheyWork({
+            ...(data.parentId === undefined ? {} : { parent: data.parentId }),
+            conversationId,
             ...(targetProjectId === undefined
               ? {}
               : { projectId: targetProjectId }),
-            // A task starts in todo or backlog; the draft says which, and the user may say.
-            status: landingStatus(
-              data,
-              edits.status === "backlog" ? "backlog" : "todo",
-            ),
-            // Where it works: what the user chose in the form, else the draft's own.
-            workspace: edits.workspace ?? data.workspace,
-            ...(row.agentId === null ? {} : { madeBy: row.agentId }),
-          },
-          USER,
-        );
-        if (task === undefined)
-          throw new Refusal("draft_no_task", "the draft made no task", {
-            id: messageId,
+            machineId: inferredMachineId,
           });
-        const message = this.#deps.drafts.confirmed(row, task);
-        wire.pushNow(`conversations.${conversationId}`);
-        return { task, message };
-      }),
+          const workspace = await this.workspaceFor(
+            places.projectId,
+            places.directoryIds,
+          );
+          // Re-check after awaiting directory probing so concurrent clicks never duplicate the task.
+          const raceMade = this.#deps.drafts.madeBy(conversationId, messageId);
+          if (raceMade !== undefined) {
+            const made = this.board.detail(raceMade.taskId);
+            if (made === undefined)
+              throw new Refusal(
+                "unknown_task",
+                `the task this draft made is gone: ${raceMade.taskId}`,
+                { id: raceMade.taskId },
+              );
+            return { task: made, message: raceMade.row };
+          }
+          const latest = this.#deps.drafts.require(conversationId, messageId);
+          const [task] = this.board.make(
+            {
+              tasks: [
+                {
+                  title: edits.title ?? latest.data.title,
+                  description: edits.description ?? latest.data.description,
+                  assignee,
+                  modelOverride:
+                    edits.modelOverride === undefined
+                      ? assignee === latest.data.assignee
+                        ? latest.data.modelOverride
+                        : undefined
+                      : (edits.modelOverride ?? undefined),
+                  ...(latest.data.base === undefined
+                    ? {}
+                    : { base: latest.data.base }),
+                  ...(latest.data.dependsOn === undefined
+                    ? {}
+                    : {
+                        dependsOn: latest.data.dependsOn.map(
+                          (edge): DependencyInput => ({
+                            task: edge.taskId,
+                            requireDone: edge.requireDone,
+                          }),
+                        ),
+                      }),
+                },
+              ],
+              conversationId,
+              ...(latest.data.parentId === undefined
+                ? {}
+                : {
+                    parent: latest.data.parentId,
+                    delegated: latest.data.delegated,
+                  }),
+              ...(targetProjectId === undefined
+                ? {}
+                : { projectId: targetProjectId }),
+              // A task starts in todo or backlog; the draft says which, and the user may say.
+              status: landingStatus(
+                latest.data,
+                edits.status === "backlog" ? "backlog" : "todo",
+              ),
+              workspace,
+              ...(latest.row.agentId === null
+                ? {}
+                : { madeBy: latest.row.agentId }),
+            },
+            USER,
+          );
+          if (task === undefined)
+            throw new Refusal("draft_no_task", "the draft made no task", {
+              id: messageId,
+            });
+          const message = this.#deps.drafts.confirmed(latest.row, task);
+          wire.pushNow(`conversations.${conversationId}`);
+          return { task, message };
+        },
+      ),
 
       // The user said no: the row stays on the timeline, saying it makes no task.
       op(wire, "tasks", "discardDraft", (args): TaskResults["discardDraft"] => {
@@ -2584,8 +2615,18 @@ export class Tasks {
         "workspaceFor",
         async (args): Promise<TaskResults["workspaceFor"]> => {
           const parent = args.optionalString("parent");
-          if (parent !== undefined && parent.trim() !== "")
+          if (parent !== undefined && parent.trim() !== "") {
+            const task = board.find(parent);
+            if (task?.projectId && task.workspaces.length > 0) {
+              return {
+                mode: await this.workspaceFor(
+                  task.projectId,
+                  task.workspaces.map((one) => one.directoryId),
+                ),
+              };
+            }
             return { mode: board.workspaceOf(parent) };
+          }
           const conversationId = args.optionalString("conversationId");
           if (conversationId === undefined)
             throw new TypeError(

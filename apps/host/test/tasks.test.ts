@@ -1919,10 +1919,17 @@ describe("the task board", () => {
       await expect(
         make(world, {
           conversationId: groups.repo,
+          workspace: "local",
+          tasks: one("Local refused"),
+        }),
+      ).rejects.toThrow(/workspace cannot be "local"/);
+      await expect(
+        make(world, {
+          conversationId: groups.repo,
           workspace: "elsewhere",
           tasks: one("Elsewhere"),
         }),
-      ).rejects.toThrow(/workspace is local or worktree/);
+      ).rejects.toThrow(/workspace cannot be "elsewhere"/);
       // Asked for nothing, the repository decides. The worktree itself is a run's to make.
       const [inRepo] = (
         await make(world, {
