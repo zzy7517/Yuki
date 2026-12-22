@@ -287,6 +287,7 @@ export type AskGit = (
   args: readonly string[],
   cwd: string,
   what: string,
+  limitMs?: number,
 ) => Promise<GitReply>;
 
 /**

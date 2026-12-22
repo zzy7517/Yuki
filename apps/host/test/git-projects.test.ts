@@ -14,6 +14,7 @@ import {
 } from "@yuki/client-contracts";
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -23,10 +24,18 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { prepareGitRemoteBase } from "../src/git-remotes";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+  classifyRemoteBranchFailure,
+  listMachineRemoteBranches,
+  parseLsRemoteHeads,
+  prepareGitRemoteBase,
+  queryRemoteBranches,
+} from "../src/git-remotes";
+import { bundleOf } from "../src/ssh/deploy";
 import { gitHere } from "../src/tasks/workspace";
 import { section, until } from "./client";
+import { yard } from "./sshyard";
 import { CLAUDE, World, refused, registryOf } from "./world";
 
 const WHO = ["-c", "user.name=Tests", "-c", "user.email=tests@example.invalid"];
@@ -420,5 +429,408 @@ describe("Git projects host operations", () => {
       await world.stop();
     }
     void shallowDest;
+  });
+});
+
+const repoRoot = join(import.meta.dirname, "..", "..", "..");
+
+function makeBareWithBranches(
+  root: string,
+  name: string,
+  branches: readonly string[],
+  defaultBranch: string,
+): string {
+  const bare = join(root, `${name}.git`);
+  const seed = join(root, `${name}-seed`);
+  git(root, "init", "--quiet", "--bare", bare);
+  mkdirSync(seed, { recursive: true });
+  git(seed, "init", "--quiet", "-b", defaultBranch);
+  writeFileSync(join(seed, "README.md"), `# ${name}\n`);
+  git(seed, "add", ".");
+  git(seed, "commit", "--quiet", "-m", "initial");
+  git(seed, "remote", "add", "origin", bare);
+  git(seed, "push", "--quiet", "origin", defaultBranch);
+  for (const branch of branches) {
+    if (branch === defaultBranch) continue;
+    git(seed, "checkout", "--quiet", "-b", branch, defaultBranch);
+    writeFileSync(
+      join(seed, `${branch.replaceAll("/", "-")}.txt`),
+      `${branch}\n`,
+    );
+    git(seed, "add", ".");
+    git(seed, "commit", "--quiet", "-m", `branch ${branch}`);
+    git(seed, "push", "--quiet", "origin", branch);
+  }
+  git(bare, "symbolic-ref", "HEAD", `refs/heads/${defaultBranch}`);
+  return bare;
+}
+
+describe("Remote branch parsing, safety, and cross-machine listing", () => {
+  beforeAll(async () => {
+    await bundleOf(repoRoot)();
+  }, 120_000);
+
+  it("parses ls-remote symref and heads with default branch first, deduplicated and sorted", () => {
+    const out = [
+      "ref: refs/heads/develop\tHEAD",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tHEAD",
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/heads/release/2.0",
+      "cccccccccccccccccccccccccccccccccccccccc\trefs/heads/develop",
+      "dddddddddddddddddddddddddddddddddddddddd\trefs/heads/feat/branch-picker",
+      "cccccccccccccccccccccccccccccccccccccccc\trefs/heads/develop",
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\trefs/tags/v1.0.0",
+      "ffffffffffffffffffffffffffffffffffffffff\trefs/heads/main",
+    ].join("\n");
+
+    expect(parseLsRemoteHeads(out)).toEqual({
+      defaultBranch: "develop",
+      branches: ["develop", "feat/branch-picker", "main", "release/2.0"],
+    });
+    expect(parseLsRemoteHeads("")).toEqual({
+      defaultBranch: null,
+      branches: [],
+    });
+  });
+
+  it("classifies timeout, auth, not-found, unreachable, and scrubs credentials in detail", () => {
+    expect(
+      classifyRemoteBranchFailure({
+        ok: false,
+        why: "timeout",
+        said: "list remote branches (no answer in 15000 ms)",
+      }).code,
+    ).toBe("remote_branch_timeout");
+
+    expect(
+      classifyRemoteBranchFailure({
+        ok: false,
+        why: "refused",
+        said: "Permission denied (publickey).\nfatal: Could not read from remote repository.",
+      }).code,
+    ).toBe("remote_branch_auth");
+
+    const authWithCreds = classifyRemoteBranchFailure({
+      ok: false,
+      why: "refused",
+      said: "fatal: Authentication failed for 'https://alice:topsecret@git.example/org/repo.git'",
+    });
+    expect(authWithCreds.code).toBe("remote_branch_auth");
+    expect(authWithCreds.detail).not.toContain("topsecret");
+    expect(authWithCreds.detail).toContain("https://***@git.example");
+
+    expect(
+      classifyRemoteBranchFailure({
+        ok: false,
+        why: "refused",
+        said: "remote: Repository not found.\nfatal: repository 'https://github.com/org/private.git/' not found",
+      }).code,
+    ).toBe("remote_branch_not_found");
+
+    expect(
+      classifyRemoteBranchFailure({
+        ok: false,
+        why: "refused",
+        said: "fatal: unable to access 'https://git.internal/org/repo.git/': Could not resolve host: git.internal",
+      }).code,
+    ).toBe("remote_branch_unreachable");
+
+    expect(
+      classifyRemoteBranchFailure({
+        ok: false,
+        why: "missing",
+        said: "git could not be run",
+      }).code,
+    ).toBe("no_git");
+  });
+
+  it("rejects option-like remote targets and passes -- separator and protocol.ext.allow=never", async () => {
+    const calls: (readonly string[])[] = [];
+    const fakeGit = async (args: readonly string[]) => {
+      calls.push(args);
+      return {
+        ok: true as const,
+        stdout:
+          "ref: refs/heads/main\tHEAD\n1111111111111111111111111111111111111111\trefs/heads/main\n",
+      };
+    };
+
+    const bad = await queryRemoteBranches(fakeGit, {
+      cwd: "/tmp",
+      target: "--upload-pack=sh -c id",
+    });
+    expect(bad.ok).toBe(false);
+    expect(calls).toHaveLength(0);
+
+    const good = await queryRemoteBranches(fakeGit, {
+      cwd: "/tmp",
+      target: "origin",
+    });
+    expect(good).toEqual({
+      ok: true,
+      branches: ["main"],
+      defaultBranch: "main",
+    });
+    expect(calls[0]).toEqual([
+      "-c",
+      "protocol.ext.allow=never",
+      "ls-remote",
+      "--symref",
+      "--",
+      "origin",
+      "HEAD",
+      "refs/heads/*",
+    ]);
+  });
+
+  it("falls back from HTTPS auth failure to SSH URL on the same machine, but stops early on timeout", async () => {
+    const seenTargets: string[] = [];
+    const authFallbackGit = async (args: readonly string[]) => {
+      const target = args[args.indexOf("--") + 1]!;
+      seenTargets.push(target);
+      if (target.startsWith("https://")) {
+        return {
+          ok: false as const,
+          why: "refused" as const,
+          said: "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+        };
+      }
+      return {
+        ok: true as const,
+        stdout:
+          "ref: refs/heads/main\tHEAD\n1111111111111111111111111111111111111111\trefs/heads/main\n2222222222222222222222222222222222222222\trefs/heads/feat/ssh-fallback\n",
+      };
+    };
+
+    const ok = await listMachineRemoteBranches(authFallbackGit, {
+      fallbackCwd: "/tmp",
+      repoRemoteUrl: "https://github.com/org/private.git",
+    });
+    expect(ok).toEqual({
+      ok: true,
+      branches: ["main", "feat/ssh-fallback"],
+      defaultBranch: "main",
+    });
+    expect(seenTargets).toEqual([
+      "https://github.com/org/private.git",
+      "git@github.com:org/private.git",
+    ]);
+
+    const timeoutTargets: string[] = [];
+    const timeoutGit = async (args: readonly string[]) => {
+      timeoutTargets.push(args[args.indexOf("--") + 1]!);
+      return {
+        ok: false as const,
+        why: "timeout" as const,
+        said: "list remote branches (no answer in 15000 ms)",
+      };
+    };
+    const timedOut = await listMachineRemoteBranches(timeoutGit, {
+      fallbackCwd: "/tmp",
+      repoRemoteUrl: "https://github.com/org/slow.git",
+      checkout: { path: "/tmp/repo", remoteName: "origin" },
+    });
+    expect(timedOut.ok).toBe(false);
+    if (!timedOut.ok)
+      expect(timedOut.failure.code).toBe("remote_branch_timeout");
+    expect(timeoutTargets).toEqual(["origin"]);
+  });
+
+  it("lists remote branches read-only from a bound local checkout without modifying dirty files", async () => {
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+    });
+    try {
+      const root = tempDir("yuki-branches-local-");
+      const bare = makeBareWithBranches(
+        root,
+        "demo",
+        ["main", "develop", "feat/search", "release/1.0"],
+        "main",
+      );
+      const checkout = join(root, "checkout");
+      const remoteUrl = "https://127.0.0.1:1/org/demo.git";
+      makeRepoWithRemote(checkout, remoteUrl);
+      writeFileSync(join(checkout, "README.md"), "dirty local work\n");
+
+      const { project } = await world.call<ProjectResults["createGit"]>(
+        "projects",
+        "createGit",
+        { repos: [{ remoteUrl }] },
+      );
+      const repoId = project.repos![0]!.id;
+      await world.call<ProjectResults["bindCheckout"]>(
+        "projects",
+        "bindCheckout",
+        { projectId: project.id, repoId, path: checkout },
+      );
+      // Rewrite the remote URL locally after binding so real `git ls-remote` queries the local bare repo offline.
+      git(checkout, "config", `url.${bare}.insteadOf`, remoteUrl);
+
+      const listed = await world.call<ProjectResults["listRemoteBranches"]>(
+        "projects",
+        "listRemoteBranches",
+        { projectId: project.id, repoId },
+      );
+      expect(listed.repoId).toBe(repoId);
+      expect(listed.defaultBranch).toBe("main");
+      expect(listed.branches).toEqual([
+        "main",
+        "develop",
+        "feat/search",
+        "release/1.0",
+      ]);
+      expect(readFileSync(join(checkout, "README.md"), "utf8")).toBe(
+        "dirty local work\n",
+      );
+
+      // Local non-git project and unknown repoId are rejected
+      const localDir = join(root, "plain-local");
+      mkdirSync(localDir, { recursive: true });
+      const { project: localProj } = await world.call<ProjectResults["add"]>(
+        "projects",
+        "add",
+        { path: localDir },
+      );
+      await refused(
+        world.call("projects", "listRemoteBranches", {
+          projectId: localProj.id,
+          repoId: "r-any",
+        }),
+        "not_git_project",
+      );
+      await refused(
+        world.call("projects", "listRemoteBranches", {
+          projectId: project.id,
+          repoId: "r-missing",
+        }),
+        "unknown_repo",
+      );
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("queries remote branches via an online bound SSH machine when primary is unbound, and reports offline bound machine clearly", async () => {
+    const bareRoot = tempDir("yuki-branches-ssh-bare-");
+    const remoteUrl = "https://127.0.0.1:1/org/intl-moderation.git";
+    const bare = makeBareWithBranches(
+      bareRoot,
+      "intl-moderation",
+      ["main", "staging", "feat/ssh-remote-branches"],
+      "main",
+    );
+
+    const lab = await yard({}, (remoteHome) => {
+      const remoteRepo = join(remoteHome, "intl-moderation");
+      makeRepoWithRemote(remoteRepo, remoteUrl);
+    });
+    try {
+      const added = await lab.lab({ name: "dev" });
+      await lab.connect(added.host.id);
+      await lab.standing(added.host.id, "connected");
+
+      const { project } = await lab.world.call<ProjectResults["createGit"]>(
+        "projects",
+        "createGit",
+        { repos: [{ remoteUrl }] },
+      );
+      const repoId = project.repos![0]!.id;
+
+      // Bind checkout ONLY on remote SSH machine `dev` (primary remains unbound!)
+      const remoteRepo = join(lab.home, "intl-moderation");
+      await lab.world.call<ProjectResults["bindCheckout"]>(
+        "projects",
+        "bindCheckout",
+        {
+          projectId: project.id,
+          repoId,
+          machineId: added.host.machineId,
+          path: remoteRepo,
+        },
+      );
+      // Point the bound remote checkout at our local bare repo so `dev`'s daemon queries real git offline.
+      git(remoteRepo, "config", `url.${bare}.insteadOf`, remoteUrl);
+
+      // Querying without specifying machineId prefers the bound online SSH machine `dev`
+      const listed = await lab.world.call<ProjectResults["listRemoteBranches"]>(
+        "projects",
+        "listRemoteBranches",
+        { projectId: project.id, repoId },
+      );
+      expect(listed).toEqual({
+        repoId,
+        defaultBranch: "main",
+        branches: ["main", "feat/ssh-remote-branches", "staging"],
+        machineId: added.host.machineId,
+      });
+
+      // Disconnect `dev`: explicit machineId refuses with machine_offline, and default query reports remote_branch_bound_offline
+      await lab.disconnect(added.host.id);
+      await lab.standing(added.host.id, "disconnected");
+
+      await refused(
+        lab.world.call("projects", "listRemoteBranches", {
+          projectId: project.id,
+          repoId,
+          machineId: added.host.machineId,
+        }),
+        "machine_offline",
+      );
+
+      await expect(
+        lab.world.call("projects", "listRemoteBranches", {
+          projectId: project.id,
+          repoId,
+        }),
+      ).rejects.toMatchObject({
+        problem: {
+          code: "remote_branch_bound_offline",
+          params: { machines: "dev" },
+        },
+      });
+    } finally {
+      await lab.close();
+    }
+  });
+
+  it("returns classified auth error when scripted git fails authentication", async () => {
+    const binDir = tempDir("yuki-fake-git-");
+    const fakeGit = join(binDir, "git");
+    writeFileSync(
+      fakeGit,
+      [
+        "#!/bin/sh",
+        'echo "Permission denied (publickey)." >&2',
+        'echo "fatal: Could not read from remote repository." >&2',
+        "exit 128",
+      ].join("\n"),
+    );
+    chmodSync(fakeGit, 0o755);
+
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+      git: fakeGit,
+    });
+    try {
+      const { project } = await world.call<ProjectResults["createGit"]>(
+        "projects",
+        "createGit",
+        { repos: [{ remoteUrl: "git@127.0.0.1:org/secret.git" }] },
+      );
+      const repoId = project.repos![0]!.id;
+      await expect(
+        world.call("projects", "listRemoteBranches", {
+          projectId: project.id,
+          repoId,
+        }),
+      ).rejects.toMatchObject({
+        problem: {
+          code: "remote_branch_auth",
+          params: { detail: expect.stringContaining("Permission denied") },
+        },
+      });
+    } finally {
+      await world.stop();
+    }
   });
 });

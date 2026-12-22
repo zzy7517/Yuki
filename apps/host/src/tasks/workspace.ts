@@ -17,6 +17,7 @@
  */
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import type { AskGit } from "../git";
 import {
   type GitReply,
   type GitRunner,
@@ -43,12 +44,17 @@ const TIMEOUT_MS = 60_000;
  * answered and not as asked, a git that refused, with what it said for the log — its own words, or
  * when it said nothing the question and its exit code, or that it could not be run.
  */
-export const gitHere = (git: string, limitMs = TIMEOUT_MS): GitRunner => ({
+export const gitHere = (
+  git: string,
+  limitMs = TIMEOUT_MS,
+): GitRunner & { ask: AskGit } => ({
   build: "host",
-  async ask(args, cwd, what): Promise<GitReply> {
+  async ask(args, cwd, what, callLimitMs?: number): Promise<GitReply> {
+    const effectiveLimit = callLimitMs ?? limitMs;
     try {
       const out = await run(git, ["-C", cwd, ...args], {
-        timeout: limitMs,
+        timeout: effectiveLimit,
+        maxBuffer: 4 * 1024 * 1024,
         env: gitEnv(process.env),
       });
       return { ok: true, stdout: out.stdout };
@@ -64,11 +70,17 @@ export const gitHere = (git: string, limitMs = TIMEOUT_MS): GitRunner => ({
           why: "missing",
           said: `git could not be run: ${failure.message}`,
         };
+      if (failure.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
+        return {
+          ok: false,
+          why: "refused",
+          said: `${what}: Git output exceeds the local buffer limit`,
+        };
       if (failure.killed === true)
         return {
           ok: false,
           why: "timeout",
-          said: `${what} (no answer in ${limitMs} ms)`,
+          said: `${what} (no answer in ${effectiveLimit} ms)`,
         };
       const words = (failure.stderr ?? "").trim();
       return {

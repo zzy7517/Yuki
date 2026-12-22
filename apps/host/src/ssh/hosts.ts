@@ -796,6 +796,7 @@ export class SshHosts {
     machineId: string,
     args: readonly string[],
     cwd: string,
+    limitMs?: number,
   ): Promise<{
     code: number | null;
     stdout: string;
@@ -806,11 +807,14 @@ export class SshHosts {
   }> {
     const program = this.requireProgram(machineId);
     const isFetch = args.find((arg) => !arg.startsWith("-")) === "fetch";
+    const gitLimit = limitMs ?? (isFetch ? 60_000 : undefined);
+    const rpcLimit =
+      limitMs !== undefined ? limitMs + 10_000 : isFetch ? 70_000 : undefined;
     try {
       return await program.request(
         "git.run",
-        { args, cwd, ...(isFetch ? { limitMs: 60_000 } : {}) },
-        isFetch ? 70_000 : undefined,
+        { args, cwd, ...(gitLimit === undefined ? {} : { limitMs: gitLimit }) },
+        rpcLimit,
       );
     } catch (error) {
       throw this.#unreached(error);
