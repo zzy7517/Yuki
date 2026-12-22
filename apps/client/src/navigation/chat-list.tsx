@@ -234,13 +234,19 @@ export function ChatList(
   const create = () => props.onCreate();
   const createLabel = () =>
     singleLeader(host) ? uiText("newFreeChat") : text("newGroup");
+  const deletedProjectIds = computed(
+    () => new Set(host.deletedProjects().map((project) => project.id)),
+  );
   /** The live groups (`kind` is `group`: Captain's own row is elsewhere). */
   const live = () =>
     host
       .conversations()
       .filter(
         (group) =>
-          !group.archived && group.kind === "group" && !pinned(group.id),
+          !group.archived &&
+          group.kind === "group" &&
+          !pinned(group.id) &&
+          !deletedProjectIds().has(chatFolderId(group, projects())),
       );
   const attention = computed(() =>
     groupAttention(

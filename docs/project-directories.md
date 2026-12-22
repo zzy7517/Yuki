@@ -156,6 +156,7 @@ interface BoardTaskDetail extends BoardTaskView {
 | `projects.add` / `projects.createFresh` | 原有：加一个已有目录 / 造一个新仓库再加。                                  |
 | `projects.createEmpty`                  | 按名称和机器创建独立项目，可以稍后关联任意已有目录。                       |
 | `projects.update`                       | 改名、描述、归档（原有）。                                                 |
+| `projects.delete`                       | 对已归档的普通/Git 项目进行逻辑删除（`deleted_at`），支持单条与批量。      |
 | `projects.addDirectory`                 | **新增**：把一个目录加进项目的列表（末尾），别的项目已在用就是共享。       |
 | `projects.removeDirectory`              | 从项目解除关联。使用中的目录会被拒绝，保留会话和任务原有的工作目录。       |
 | `projects.reorderDirectories`           | **新增**：给出完整的新顺序，第一项成为主目录。                             |
@@ -261,18 +262,20 @@ const { tasks } = await call("tasks", "create", {
 
 ## 5. 错误码
 
-| code                            | 什么时候                                                                      | 页面怎么说                         |
-| ------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------- |
-| `unknown_project`               | 项目 id/名字不存在                                                            | 项目没了，刷新列表                 |
-| `unknown_directory`             | 目录 id 不存在（被删/旧值）                                                   | 那个目录没了，重新选               |
-| `directory_not_in_project`      | 目录存在，但不是这个项目的                                                    | “这个目录不属于该项目”             |
-| `directory_in_use`              | 解绑的目录还有会话或任务在用（`params.conversations` / `params.tasks`）       | 提示数量，保留关联                 |
-| `directories_incomplete`        | `reorderDirectories` 没列全（`params.missing`）                               | 内部错误式提示，重发完整列表       |
-| `directory_other_machine`       | 目录在另一台机器（项目的目录必须同机）                                        | “只能加这台机器上的目录”           |
-| `directory_not_in_conversation` | 任务的目录不在它的会话目录里（`params.conversationId`、`params.directoryId`） | “这个会话不在那个目录工作”         |
-| `project_has_no_directory`      | 项目还没有目录却要建群聊/建任务                                               | “先给项目加一个目录”               |
-| `project_other_machine`         | 旧客户端把两个不同机器的项目塞进一个群聊（`params.projectId`）                | 升级提示：一个群聊只能在一台机器上 |
-| `agent_other_machine`           | 执行者不在项目的机器上（原有）                                                | 选这台机器上的智能体               |
+| code                            | 什么时候                                                                       | 页面怎么说                         |
+| ------------------------------- | ------------------------------------------------------------------------------ | ---------------------------------- |
+| `unknown_project`               | 项目 id/名字不存在                                                             | 项目没了，刷新列表                 |
+| `unknown_directory`             | 目录 id 不存在（被删/旧值）                                                    | 那个目录没了，重新选               |
+| `directory_not_in_project`      | 目录存在，但不是这个项目的                                                     | “这个目录不属于该项目”             |
+| `directory_in_use`              | 解绑的目录还有会话或任务在用（`params.conversations` / `params.tasks`）        | 提示数量，保留关联                 |
+| `directories_incomplete`        | `reorderDirectories` 没列全（`params.missing`）                                | 内部错误式提示，重发完整列表       |
+| `directory_other_machine`       | 目录在另一台机器（项目的目录必须同机）                                         | “只能加这台机器上的目录”           |
+| `directory_not_in_conversation` | 任务的目录不在它的会话目录里（`params.conversationId`、`params.directoryId`）  | “这个会话不在那个目录工作”         |
+| `project_has_no_directory`      | 项目还没有目录却要建群聊/建任务                                                | “先给项目加一个目录”               |
+| `project_other_machine`         | 旧客户端把两个不同机器的项目塞进一个群聊（`params.projectId`）                 | 升级提示：一个群聊只能在一台机器上 |
+| `agent_other_machine`           | 执行者不在项目的机器上（原有）                                                 | 选这台机器上的智能体               |
+| `project_not_archived`          | 尝试逻辑删除未归档的项目                                                       | “请先归档该项目再删除”             |
+| `project_in_use`                | 尝试逻辑删除仍有在途运行工作（聊天回复/任务运行/待答问题/协作/定时运行）的项目 | “等待完成或停止后再删除”           |
 
 ---
 
@@ -325,3 +328,13 @@ const { tasks } = await call("tasks", "create", {
 - **发现、校验与浅克隆**：首次在某机器使用时，先经 `projects.discoverCheckouts` 只读检索同源目录（按 `canonical_key` 跨 HTTPS/SSH 匹配），再经 `projects.bindCheckout` 校验 Git 根与远端一致性；需要克隆时经用户确认调用 `places.clone({ branch, shallow: true })`（[`packages/places/src/clone.ts`](../packages/places/src/clone.ts) 传 `--depth 1 --single-branch`），完成后自动绑定。
 - **派工与工作树基线**：`tasks.create` / `board.make` 校验目标机器与执行者同机且已绑定检出（缺失时返回 `machine_checkout_missing`），并将执行机记录在 `task.machine_id`。任务首次创建隔离工作树前，[`prepareGitRemoteBase`](../apps/host/src/git-remotes.ts) 对目标机主检出执行只读 `git fetch`（不碰工作区），默认从 `origin/<默认分支>` 建工作树；跨机依赖分支未推送时明确拒绝而不静默回退；浅克隆仓库在 [`cleanup.ts`](../packages/reposcan/src/cleanup.ts) 的历史合并证明中保守保留分支。
 - **能力门禁与兼容**：新增操作 `projects.createGit`、`addRepo`、`updateRepo`、`removeRepo`、`discoverCheckouts`、`bindCheckout`、`unbindCheckout`、`setMachineConfig`、`convertToGit`；旧主机不声明时客户端保持原有本地项目界面。
+
+---
+
+## 9. 已归档项目的逻辑删除（`0058-project-soft-delete.sql`）
+
+为 `project` 表增加 `deleted_at INTEGER` 列，支持通过 `projects.delete`（单条 `projectId` 或批量 `projectIds`）对已归档的普通本地项目和跨机 Git 项目进行逻辑删除：
+
+- **前置校验**：仅允许逻辑删除 `archived = 1` 的普通/Git 项目；拒绝未归档项目（`project_not_archived`）、智能体主目录（`not_your_home`）以及仍存在在途运行工作（聊天回复、任务运行、待答问题、智能体协作请求或正在运行的定时任务，`project_in_use`）的项目。批量删除在事务内全量校验并原子写入。
+- **数据与文件边界**：仅写入 `project.deleted_at`，不物理删表记录、不触碰磁盘目录/Git 仓库/worktree。`Projects.get`、`Projects.list`、`list_projects`、侧栏和选择器自动过滤 `deleted_at IS NULL`；删除后重新添加同路径目录或同 Git 仓库时复用既有 `directory` 并创建新项目，不触发唯一键冲突。
+- **历史展示**：主机在 `projects` 目标上同时发布 `deleted: DeletedProjectView[]`，客户端经 `host.projectDisplay` / `host.deletedProjects` 为历史任务、归档聊天、消息草稿与定时任务保留项目名称展示，且不崩溃。`memory-log` 同步将已软删除项目的会话和任务标为隐藏与删除。

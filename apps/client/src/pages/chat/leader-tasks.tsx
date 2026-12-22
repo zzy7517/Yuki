@@ -145,7 +145,11 @@ export function LeaderTasks(props: {
   );
 
   const projects = computed(
-    () => new Map(host.projects().map((p) => [p.id, p.name])),
+    () =>
+      new Map([
+        ...host.deletedProjects().map((p) => [p.id, p.name] as const),
+        ...host.projects().map((p) => [p.id, p.name] as const),
+      ]),
   );
 
   const hasLive = () =>

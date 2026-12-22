@@ -33,6 +33,7 @@ import {
 } from "../../components/tokens";
 import { CheckControl } from "../../components/check-control";
 import { showToast } from "../../components/toast";
+import { ConfirmDialog } from "../../ui";
 import { createDataTable, DataTableToolbar } from "../../ui/data-table";
 import { uiText, useText } from "../../i18n";
 import { follow, relativeTime, useHost } from "../../services/host";
@@ -154,6 +155,11 @@ export function Projects(props: {
   const adding = signal(false);
   const list = createProjectListState();
   const opened = () => host.projects().find((entry) => entry.id === open());
+  effect(() => {
+    if (open() !== "" && !opened() && host.state().status === "open") {
+      open.set("");
+    }
+  });
   effect(() => props.onDetailChange?.(!!opened()));
   /** The project whose page was shown before the last change. */
   let page = "";
@@ -452,6 +458,46 @@ function ProjectList(props: {
   const selectedProjects = () =>
     all().filter((entry) => selected().includes(entry.id));
   const toggleSelected = (id: string) => toggleIn(selected, id);
+  const canDelete = () => host.can("projects.delete");
+  const confirmingDelete = signal<string[]>([]);
+  const deleting = signal(false);
+  const deleteError = signal<string | undefined>(undefined);
+  const closeDelete = () => {
+    confirmingDelete.set([]);
+    deleteError.set(undefined);
+  };
+  const askDelete = (ids: string[]) => {
+    if (!ids.length) return;
+    deleteError.set(undefined);
+    confirmingDelete.set(ids);
+  };
+  /** Soft-delete one or more archived projects; keeps local files and historical references intact. */
+  async function deleteProjects() {
+    const ids = confirmingDelete();
+    if (!canDelete() || deleting() || !ids.length) return;
+    deleting.set(true);
+    deleteError.set(undefined);
+    try {
+      const result = await host.call(
+        "projects",
+        "delete",
+        ids.length === 1 ? { projectId: ids[0]! } : { projectIds: ids },
+      );
+      const removed = new Set(result?.deleted ?? ids);
+      selected.set(selected().filter((one) => !removed.has(one)));
+      closeDelete();
+      showToast({
+        title:
+          removed.size === 1
+            ? uiText("projectDeleted")
+            : uiText("projectsDeleted", { count: removed.size }),
+      });
+    } catch (problem) {
+      deleteError.set(projectFailure(problem).text);
+    } finally {
+      deleting.set(false);
+    }
+  }
   /** Put a project away, or bring it back; a refusal is said, and the row stays where it was. */
   async function archiveOne(id: string, archived: boolean) {
     try {
@@ -792,7 +838,7 @@ function ProjectList(props: {
         <View
           style={{
             ...grow,
-            paddingBottom: selected().length > 0 ? listBottomRoom : 0,
+            paddingBottom: selectedProjects().length > 0 ? listBottomRoom : 0,
           }}
         >
           <If
@@ -803,9 +849,11 @@ function ProjectList(props: {
                 else={
                   <PhoneRows
                     items={listed()}
+                    canDelete={canDelete()}
                     onOpen={props.onOpen}
                     onSettings={props.onSettings}
                     onArchive={(id, archived) => void archiveOne(id, archived)}
+                    onDelete={(id) => askDelete([id])}
                   />
                 }
               >
@@ -817,6 +865,7 @@ function ProjectList(props: {
                   selected={selected()}
                   sorting={sort()}
                   newestFirst={newestFirst()}
+                  canDelete={canDelete()}
                   onSort={(field) => {
                     if (sort() === field) newestFirst.set(!newestFirst());
                     else chooseSort(field);
@@ -825,27 +874,61 @@ function ProjectList(props: {
                   onOpen={props.onOpen}
                   onSettings={props.onSettings}
                   onArchive={(id, archived) => void archiveOne(id, archived)}
+                  onDelete={(id) => askDelete([id])}
                 />
               </If>
             }
           >
             <ProjectBoard
               columns={groups()}
+              canDelete={canDelete()}
               onOpen={props.onOpen}
               onSettings={props.onSettings}
               onArchive={(id, archived) => void archiveOne(id, archived)}
+              onDelete={(id) => askDelete([id])}
               selected={selected()}
               onToggle={toggleSelected}
             />
           </If>
         </View>
       </If>
-      <If when={selected().length > 0}>
+      <If when={selectedProjects().length > 0}>
         <BatchBar
-          count={selected().length}
+          count={selectedProjects().length}
           archived={selectedProjects().every((entry) => entry.archived)}
+          canDelete={canDelete()}
           onClear={() => selected.set([])}
           onArchive={(archived) => void archiveSelected(archived)}
+          onDelete={() =>
+            askDelete(selectedProjects().map((entry) => entry.id))
+          }
+        />
+      </If>
+      <If when={canDelete() && confirmingDelete().length > 0}>
+        <ConfirmDialog
+          phone={phone()}
+          title={
+            confirmingDelete().length === 1
+              ? uiText("projectDeleteTitle")
+              : uiText("projectDeleteBatchTitle", {
+                  count: confirmingDelete().length,
+                })
+          }
+          description={
+            confirmingDelete().length === 1
+              ? uiText("projectDeleteDescription")
+              : uiText("projectDeleteBatchDescription")
+          }
+          confirmLabel={
+            confirmingDelete().length === 1
+              ? uiText("projectDelete")
+              : uiText("projectDeleteMany")
+          }
+          tone="danger"
+          busy={deleting()}
+          error={deleteError()}
+          onConfirm={() => void deleteProjects()}
+          onClose={closeDelete}
         />
       </If>
     </View>
@@ -1158,8 +1241,10 @@ function RowCheck(props: {
 /** A row's menu: what can be done to the project without opening it. */
 function RowMenu(props: {
   project: ProjectView;
+  canDelete: boolean;
   onSettings: (id: string) => void;
   onArchive: (archived: boolean) => void;
+  onDelete: () => void;
 }) {
   const c = colors();
   return (
@@ -1192,6 +1277,12 @@ function RowMenu(props: {
             label={uiText("projectRestore")}
             onSelect={() => props.onArchive(false)}
           />
+          <If when={props.canDelete}>
+            <ActionItem
+              label={uiText("projectDelete")}
+              onSelect={props.onDelete}
+            />
+          </If>
         </If>
       </ActionMenu>
     </View>
@@ -1238,11 +1329,13 @@ function ProjectTable(props: {
   selected: string[];
   sorting: SortField;
   newestFirst: boolean;
+  canDelete: boolean;
   onSort: (field: SortField) => void;
   onToggle: (id: string) => void;
   onOpen: (id: string) => void;
   onSettings: (id: string) => void;
   onArchive: (id: string, archived: boolean) => void;
+  onDelete: (id: string) => void;
 }) {
   const c = colors();
   const layout = () => (props.tablet ? "tablet" : "desktop");
@@ -1355,8 +1448,10 @@ function ProjectTable(props: {
       </View>
       <RowMenu
         project={project}
+        canDelete={props.canDelete}
         onSettings={props.onSettings}
         onArchive={(archived) => props.onArchive(project.id, archived)}
+        onDelete={() => props.onDelete(project.id)}
       />
     </View>
   );
@@ -1445,9 +1540,11 @@ function ProjectTable(props: {
 /** The list on a phone: three lines in a row, the tasks' bar under them, and the row's menu. */
 function PhoneRows(props: {
   items: ProjectView[];
+  canDelete: boolean;
   onOpen: (id: string) => void;
   onSettings: (id: string) => void;
   onArchive: (id: string, archived: boolean) => void;
+  onDelete: (id: string) => void;
 }) {
   const c = colors();
   return (
@@ -1543,10 +1640,12 @@ function PhoneRows(props: {
             >
               <RowMenu
                 project={project()}
+                canDelete={props.canDelete}
                 onSettings={props.onSettings}
                 onArchive={(archived) =>
                   props.onArchive(project().id, archived)
                 }
+                onDelete={() => props.onDelete(project().id)}
               />
             </View>
           </View>
@@ -1560,10 +1659,12 @@ function PhoneRows(props: {
 function BoardCard(props: {
   project: ProjectView;
   selected: boolean;
+  canDelete: boolean;
   onToggle: (id: string) => void;
   onOpen: (id: string) => void;
   onSettings: (id: string) => void;
   onArchive: (archived: boolean) => void;
+  onDelete: () => void;
 }) {
   const c = colors();
   return (
@@ -1652,8 +1753,10 @@ function BoardCard(props: {
         />
         <RowMenu
           project={props.project}
+          canDelete={props.canDelete}
           onSettings={props.onSettings}
           onArchive={props.onArchive}
+          onDelete={props.onDelete}
         />
       </View>
     </View>
@@ -1664,10 +1767,12 @@ function BoardCard(props: {
 function ProjectBoard(props: {
   columns: Group[];
   selected: string[];
+  canDelete: boolean;
   onToggle: (id: string) => void;
   onOpen: (id: string) => void;
   onSettings: (id: string) => void;
   onArchive: (id: string, archived: boolean) => void;
+  onDelete: (id: string) => void;
 }) {
   const c = colors();
   return (
@@ -1733,12 +1838,14 @@ function ProjectBoard(props: {
                       <BoardCard
                         project={project()}
                         selected={props.selected.includes(project().id)}
+                        canDelete={props.canDelete}
                         onToggle={props.onToggle}
                         onOpen={props.onOpen}
                         onSettings={props.onSettings}
                         onArchive={(archived) =>
                           props.onArchive(project().id, archived)
                         }
+                        onDelete={() => props.onDelete(project().id)}
                       />
                     )}
                   </Each>
@@ -1771,8 +1878,10 @@ function ProjectBoard(props: {
 function BatchBar(props: {
   count: number;
   archived: boolean;
+  canDelete: boolean;
   onClear: () => void;
   onArchive: (archived: boolean) => void;
+  onDelete: () => void;
 }) {
   const c = colors();
   return (
@@ -1830,6 +1939,19 @@ function BatchBar(props: {
           size={control.sm}
           onPress={() => props.onArchive(!props.archived)}
         />
+        <If when={props.archived && props.canDelete}>
+          <Button
+            label={
+              props.count === 1
+                ? uiText("projectDelete")
+                : uiText("projectDeleteMany")
+            }
+            icon="trash"
+            tone="ghost"
+            size={control.sm}
+            onPress={props.onDelete}
+          />
+        </If>
       </View>
     </View>
   );

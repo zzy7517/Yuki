@@ -196,3 +196,15 @@ it("exposes sessions.nativeChildDetail with session + childKey ownership scope",
   expect(args.session).toBe("sess-1");
   expect(args.childKey).toBe('["root","child-1"]');
 });
+
+it("declares projects.delete for single and batch archived project soft-delete", () => {
+  type ProjectOps = import("../src/operations").OperationArgs["projects"];
+  type ProjectRes = import("../src/operations").OperationResults["projects"];
+  expect(OPERATION_ACTIONS.projects).toContain("delete");
+  const single: ProjectOps["delete"] = { projectId: "p-1" };
+  const batch: ProjectOps["delete"] = { projectIds: ["p-1", "p-2"] };
+  const result: ProjectRes["delete"] = { deleted: ["p-1", "p-2"] };
+  expect(single.projectId).toBe("p-1");
+  expect(batch.projectIds).toEqual(["p-1", "p-2"]);
+  expect(result.deleted).toEqual(["p-1", "p-2"]);
+});

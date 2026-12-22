@@ -1098,12 +1098,13 @@ function DispatchTelemetryPanel(props: {
 
   const projectNames = computed(
     () =>
-      new Map(
-        host
+      new Map([
+        ...host.deletedProjects().map((p) => [p.id, p.name] as const),
+        ...host
           .projects()
           .filter((p) => p.kind === "project")
-          .map((p) => [p.id, p.name]),
-      ),
+          .map((p) => [p.id, p.name] as const),
+      ]),
   );
 
   // Aggregate real board-wide token metrics (only from tasks with real `usage.tokens`, never faked!)

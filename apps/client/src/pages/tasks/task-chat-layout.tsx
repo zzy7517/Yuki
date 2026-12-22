@@ -140,7 +140,12 @@ export function TaskChatLayout(props: {
     if (item.workspace.branch != null) return item.workspace.branch;
     if (item.workspace.mode === "worktree") return uiText("draftWorktree");
     const project = host.projects().find((p) => p.id === item.projectId);
-    return project?.name || project?.path || "";
+    return (
+      project?.name ||
+      project?.path ||
+      host.deletedProject(item.projectId)?.name ||
+      ""
+    );
   };
   // A cancelled task has no composer. Let the user pick who will run it before reopening.
   const cancelledProject = () => {

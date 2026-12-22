@@ -238,10 +238,7 @@ export function TaskDraftDetail(props: {
     const explicit = data().projectId;
     const names =
       typeof explicit === "string" && explicit !== ""
-        ? [
-            host.projects().find((entry) => entry.id === explicit)?.name ??
-              explicit,
-          ]
+        ? [host.projectDisplay(explicit)?.name ?? explicit]
         : (props.projectNames ?? []);
     const items = names.map((name, at) => ({
       label:

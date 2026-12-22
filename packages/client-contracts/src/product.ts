@@ -290,6 +290,18 @@ export interface ProjectView {
 }
 
 /**
+ * Display metadata for a soft-deleted project, published on `projects.deleted` so historical
+ * tasks, chats, messages, and schedules keep showing the project name without listing it in
+ * active/archived pickers or lists.
+ */
+export interface DeletedProjectView {
+  id: string;
+  name: string;
+  mode: ProjectMode;
+  deletedAt: number;
+}
+
+/**
  * `group`, or `captain` for Captain's own conversation, which is not a row of `conversations.list`
  * and is reached through `captain.direct`.
  *
@@ -1594,6 +1606,15 @@ export interface ProjectArgs {
     /** Project-level Rust build acceleration mode: inherit host setting, enable, or disable. */
     rustAcceleration?: RustAccelerationMode;
   };
+  /**
+   * Soft-delete one or more archived projects: hides them from Yuki lists while keeping
+   * historical tasks, conversations, sessions, and disk files intact. Refuses active
+   * (unarchived) projects, agent home directories, and projects with work in flight.
+   */
+  delete: {
+    projectId?: string;
+    projectIds?: string[];
+  };
   createEmpty: { name: string; machineId?: string };
   /**
    * A directory the project works in: one that is there (found as `add` finds one, the root of a
@@ -1716,6 +1737,8 @@ export interface ProjectResults {
   /** `existed` only when the target was a project already, before anything was made. */
   createFresh: { project: ProjectView; existed: boolean };
   update: { project: ProjectView };
+  /** The project ids that were soft-deleted. */
+  delete: { deleted: string[] };
   createEmpty: { project: ProjectView };
   /** `existed` when the project already worked in that directory: it lists it once. */
   addDirectory: {

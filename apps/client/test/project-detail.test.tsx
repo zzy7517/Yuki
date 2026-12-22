@@ -555,3 +555,56 @@ test("installs directly from the project overview and refreshes the SSH machine"
     'layerfs.guide {"machineId":"m-lab"}',
   ]);
 });
+
+test("deleting an archived project from its detail page returns safely to the project list", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+  });
+  await opened(app);
+  // Active project header menu does not offer Delete project.
+  await app.press("label:Project actions");
+  await app.waitFor("label:Remove project");
+  expect(app.shows("label:Delete project")).toBe(false);
+  // Archive Notes first -> returns to list.
+  await app.press("label:Remove project");
+  await app.waitFor("text:Remove this project?");
+  await app.press("label:Remove project");
+  await app.waitFor("label:Add project");
+
+  // Reopen archived Notes and delete it from its detail page.
+  await app.press("label:Notes");
+  await app.waitFor("text:Properties");
+  await app.press("label:Project actions");
+  await app.waitFor("label:Delete project");
+  await app.press("label:Delete project");
+  await app.waitFor("text:Delete this archived project?");
+  await app.press("label:Delete project");
+
+  // Safely back on the list and Notes is gone.
+  await app.waitFor("label:Add project");
+  expect(app.shows("text:Notes")).toBe(false);
+  expect(hasCall(app, 'projects.delete {"projectId":"p-notes"}')).toBe(true);
+});
+
+test("project detail hides Delete project when host does not declare projects.delete", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/no-delete",
+  });
+  await opened(app);
+  await app.press("label:Project actions");
+  await app.press("label:Remove project");
+  await app.waitFor("text:Remove this project?");
+  await app.press("label:Remove project");
+  await app.waitFor("label:Add project");
+
+  await app.press("label:Notes");
+  await app.waitFor("text:Properties");
+  await app.press("label:Project actions");
+  await app.waitFor("label:Restore project");
+  expect(app.shows("label:Delete project")).toBe(false);
+});

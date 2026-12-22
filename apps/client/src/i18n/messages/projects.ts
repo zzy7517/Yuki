@@ -149,12 +149,44 @@ export const projectsMessages = {
     "The description is too long: at most {{max}} characters.",
     "描述太长了：最多 {{max}} 个字符。",
   ],
+  projectNotArchived: [
+    "Archive this project before deleting it.",
+    "请先归档该项目再删除。",
+  ],
+  projectHomeProtected: [
+    "An agent's home directory cannot be deleted.",
+    "智能体的主目录不能删除。",
+  ],
+  projectInUse: [
+    "This project still has active work in flight. Wait for it to finish or stop it first.",
+    "该项目仍有正在运行的工作，请先等待完成或停止后再删除。",
+  ],
 
   /* The project's page */
   projectOverview: ["Overview", "概述"],
   projectRename: ["Rename", "重命名"],
   projectRemove: ["Remove project", "移除项目"],
   projectRestore: ["Restore project", "恢复项目"],
+  projectDelete: ["Delete project", "删除项目"],
+  projectDeleteMany: ["Delete projects", "删除项目"],
+  projectDeleteTitle: [
+    "Delete this archived project?",
+    "删除这个已归档的项目？",
+  ],
+  projectDeleteBatchTitle: [
+    "Delete {{count}} archived projects?",
+    "删除 {{count}} 个已归档的项目？",
+  ],
+  projectDeleteDescription: [
+    "Yuki will hide this project and keep its history. Local folders and Git files are not deleted, and you cannot restore it from the list",
+    "该项目将在 Yuki 中隐藏，历史记录仍会保留。不会删除本地目录或 Git 文件，删除后无法从列表恢复",
+  ],
+  projectDeleteBatchDescription: [
+    "Yuki will hide these projects and keep their history. Local folders and Git files are not deleted, and you cannot restore them from the list",
+    "这些项目将在 Yuki 中隐藏，历史记录仍会保留。不会删除本地目录或 Git 文件，删除后无法从列表恢复",
+  ],
+  projectDeleted: ["Project deleted", "项目已删除"],
+  projectsDeleted: ["Deleted {{count}} projects", "已删除 {{count}} 个项目"],
   projectRemoveTitle: ["Remove this project?", "移除这个项目？"],
   projectRemoveDescription: [
     "It leaves the list. Nothing is deleted from the disk, and its tasks and conversations stay.",

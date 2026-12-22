@@ -1,6 +1,8 @@
-import type { ProjectView } from "@yuki/client-contracts";
-import { mount, signal, Text, View, windowSize } from "nsh";
+import type { DeletedProjectView, ProjectView } from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
+import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { Button } from "../../src/components";
+import { NotificationHost } from "../../src/components/notifications";
 import { Projects } from "../../src/pages/projects/projects";
 import { createHost, Host } from "../../src/services/host";
 
@@ -59,21 +61,38 @@ const projects: ProjectView[] = [
 function Fixture() {
   const host = createHost();
   const created = signal("");
+  const variant = UrlScheme.url() ?? "";
+  const canDelete = !variant.includes("no-delete");
+  const deleteFails = variant.includes("delete-fails");
+  let deleted: DeletedProjectView[] = [];
   const list = (entries: ProjectView[]) =>
     host.state.update((state) => ({
       ...state,
       targets: {
         ...state.targets,
-        projects: { version: 1, revisions: {}, sections: { list: entries } },
+        projects: {
+          version: 1,
+          revisions: {},
+          sections: { list: entries, deleted },
+        },
       },
     }));
   host.state.update((state) => ({
     ...state,
     status: "open",
-    ops: ["projects.add", "projects.createFresh", "tasks.create"],
+    ops: [
+      "projects.add",
+      "projects.createFresh",
+      "tasks.create",
+      ...(canDelete ? ["projects.delete"] : []),
+    ],
     targets: {
       ...state.targets,
-      projects: { version: 1, revisions: {}, sections: { list: projects } },
+      projects: {
+        version: 1,
+        revisions: {},
+        sections: { list: projects, deleted: [] },
+      },
       tasks: {
         version: 1,
         revisions: {},
@@ -97,6 +116,32 @@ function Fixture() {
           one.id === id ? { ...one, archived: input.archived as boolean } : one,
         );
       list(current);
+    }
+    if (target === "projects" && action === "delete") {
+      if (deleteFails) {
+        throw new WireError("server", "still busy", {
+          code: "project_in_use",
+          params: {},
+        });
+      }
+      const one = typeof input.projectId === "string" ? [input.projectId] : [];
+      const many = Array.isArray(input.projectIds)
+        ? (input.projectIds as string[])
+        : [];
+      const ids = [...new Set([...one, ...many])];
+      const removed = current.filter((entry) => ids.includes(entry.id));
+      deleted = [
+        ...deleted,
+        ...removed.map((entry) => ({
+          id: entry.id,
+          name: entry.name,
+          mode: entry.mode ?? ("local" as const),
+          deletedAt: now,
+        })),
+      ];
+      current = current.filter((entry) => !ids.includes(entry.id));
+      list(current);
+      return { deleted: removed.map((entry) => entry.id) } as T;
     }
     return undefined as T;
   };
@@ -127,6 +172,7 @@ function Fixture() {
           onNewTopic={() => {}}
         />
       </View>
+      <NotificationHost />
     </Host.Provider>
   );
 }

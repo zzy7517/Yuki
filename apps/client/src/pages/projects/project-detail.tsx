@@ -310,7 +310,7 @@ export function ProjectDetail(props: {
   /** The rail stands beside the tasks instead of a tab of its own, so a wide page has no
    * Overview tab; a phone, which has no room for the rail, keeps it as one. */
   const railBeside = () => props.layout !== "phone";
-  const dialog = signal<"" | "rename" | "remove">("");
+  const dialog = signal<"" | "rename" | "remove" | "delete">("");
   /** The rail's sections that are folded away; one not named here is open. */
   const folded = signal<string[]>([]);
   const fold = (key: string) =>
@@ -441,6 +441,20 @@ export function ProjectDetail(props: {
       dialog.set("");
       // Taken out of the list: back to it, where it is under what was put away.
       if (archived) leave();
+    } catch (problem) {
+      failure.set(projectFailure(problem));
+    } finally {
+      removing.set(false);
+    }
+  }
+  async function deleteProject() {
+    removing.set(true);
+    failure.set(undefined);
+    try {
+      await host.call("projects", "delete", { projectId: project().id });
+      dialog.set("");
+      showToast({ title: uiText("projectDeleted") });
+      leave();
     } catch (problem) {
       failure.set(projectFailure(problem));
     } finally {
@@ -954,6 +968,15 @@ export function ProjectDetail(props: {
                 label={uiText("projectRestore")}
                 onSelect={() => void archive(false)}
               />
+              <If when={host.can("projects.delete")}>
+                <ActionItem
+                  label={uiText("projectDelete")}
+                  onSelect={() => {
+                    failure.set(undefined);
+                    dialog.set("delete");
+                  }}
+                />
+              </If>
             </If>
           </ActionMenu>
         }
@@ -1117,6 +1140,22 @@ export function ProjectDetail(props: {
           busy={removing()}
           error={failure()?.text}
           onConfirm={() => void archive(true)}
+          onClose={() => {
+            dialog.set("");
+            failure.set(undefined);
+          }}
+        />
+      </If>
+      <If when={dialog() === "delete"}>
+        <ConfirmDialog
+          title={uiText("projectDeleteTitle")}
+          description={uiText("projectDeleteDescription")}
+          confirmLabel={uiText("projectDelete")}
+          tone="danger"
+          phone={phone()}
+          busy={removing()}
+          error={failure()?.text}
+          onConfirm={() => void deleteProject()}
           onClose={() => {
             dialog.set("");
             failure.set(undefined);

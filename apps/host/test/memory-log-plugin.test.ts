@@ -708,7 +708,8 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         CREATE TABLE project (
           id TEXT PRIMARY KEY,
           kind TEXT NOT NULL,
-          archived INTEGER NOT NULL DEFAULT 0
+          archived INTEGER NOT NULL DEFAULT 0,
+          deleted_at INTEGER
         );
         CREATE TABLE conversation (
           id TEXT PRIMARY KEY,
@@ -934,7 +935,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
     const refineGate = Promise.withResolvers<string | null>();
     try {
       hostDb.exec(`
-        CREATE TABLE project (id TEXT PRIMARY KEY, kind TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE project (id TEXT PRIMARY KEY, kind TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER);
         CREATE TABLE conversation (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT, workspace_task_id TEXT, name TEXT NOT NULL DEFAULT '', main INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
         CREATE TABLE message (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, data TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'done', created_at INTEGER NOT NULL);
         CREATE TABLE session (id TEXT PRIMARY KEY, purpose TEXT NOT NULL, conversation_id TEXT, task_id TEXT);
@@ -942,7 +943,11 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         CREATE TABLE task (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', archived_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
         CREATE TABLE task_activity (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, kind TEXT NOT NULL, actor TEXT NOT NULL, body TEXT, created_at INTEGER NOT NULL);
       `);
-      hostDb.prepare("INSERT INTO project VALUES ('p1', 'project', 0)").run();
+      hostDb
+        .prepare(
+          "INSERT INTO project (id, kind, archived) VALUES ('p1', 'project', 0)",
+        )
+        .run();
       hostDb
         .prepare(
           "INSERT INTO conversation VALUES ('c1', 'p1', NULL, NULL, 'Chat', 0, 0, NULL, 100, 200)",

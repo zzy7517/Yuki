@@ -69,7 +69,7 @@ export function Schedules(props: {
     );
 
   const projectName = (projectId: string): string =>
-    host.projects().find((entry) => entry.id === projectId)?.name ?? projectId;
+    host.projectDisplay(projectId)?.name ?? projectId;
 
   const agentName = (schedule: ScheduleView): string => {
     if (schedule.agentId) {

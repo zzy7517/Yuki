@@ -175,6 +175,7 @@ export const OPERATION_ACTIONS = {
     "add",
     "createFresh",
     "update",
+    "delete",
     "createEmpty",
     "addDirectory",
     "removeDirectory",
