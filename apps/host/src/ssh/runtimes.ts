@@ -32,6 +32,12 @@
  * is asked of the machine (`runtime.inventory`): each CLI's own `--version` runs there, not here.
  */
 import { promptEvents } from "../sessions/prompt-events";
+import {
+  DEFAULT_BRIDGE_FETCH_TIMEOUT_MS,
+  forwardJsonRpcOverHttp,
+  jsonRpcErrorLines,
+  jsonRpcIdsOf,
+} from "../mcp/jsonrpc-bridge";
 import { createHash, randomUUID } from "node:crypto";
 import {
   createSessionKernel,
@@ -429,7 +435,7 @@ export class McpBridge {
   /** The CLI's MCP client wrote a line (through the daemon): post it to the host's tools; answer with a line. */
   async fromRemote(bridgeId: string, data: string): Promise<void> {
     const entry = this.#served.get(bridgeId);
-    const ids = idsOf(data);
+    const ids = jsonRpcIdsOf(data);
     if (entry === undefined) {
       this.#answerError(
         bridgeId,
@@ -454,7 +460,7 @@ export class McpBridge {
         return;
       }
     }
-    const work = this.#forward(bridgeId, entry, data, ids, callKey);
+    const work = this.#forward(bridgeId, entry, data, callKey);
     if (callKey !== null) {
       this.#inFlight.set(callKey, work);
       try {
@@ -477,47 +483,30 @@ export class McpBridge {
       mcpSessionId: string | null;
     },
     data: string,
-    ids: (number | string)[],
     callKey: string | null,
   ): Promise<void> {
-    try {
-      const response = await this.#fetch(entry.url, {
-        method: "POST",
-        headers: {
-          ...entry.headers,
-          "content-type": "application/json",
-          accept: "application/json, text/event-stream",
-          ...(entry.mcpSessionId === null
-            ? {}
-            : { "mcp-session-id": entry.mcpSessionId }),
-        },
-        body: data,
-      });
-      const session = response.headers.get("mcp-session-id");
-      if (session !== null) entry.mcpSessionId = session;
-      // 202: a notification, or a request answered on a stream (a stdio server has none): nothing to say.
-      if (response.status === 202) return;
-      const text = await response.text();
-      if (text === "") {
-        this.#answerError(
-          bridgeId,
-          ids,
-          `the host's tool server answered ${response.status} with an empty body`,
-          ErrorCode.bridge_disconnected,
-        );
-        return;
-      }
-      if (callKey !== null && response.ok) {
-        this.#idempotency?.set(callKey, text);
-      }
-      this.#toRemote(bridgeId, text);
-    } catch (error) {
-      this.#answerError(
-        bridgeId,
-        ids,
-        `the host's tool server could not be reached: ${error instanceof Error ? error.message : String(error)}`,
-        ErrorCode.bridge_disconnected,
-      );
+    const forwarded = await forwardJsonRpcOverHttp({
+      fetchImpl: this.#fetch,
+      url: entry.url,
+      headers: entry.headers,
+      mcpSessionId: entry.mcpSessionId,
+      line: data,
+      timeoutMs: DEFAULT_BRIDGE_FETCH_TIMEOUT_MS,
+      errorCode: ErrorCode.bridge_disconnected,
+    });
+    entry.mcpSessionId = forwarded.mcpSessionId;
+    if (forwarded.warning !== undefined) {
+      this.#warn(`[ssh] bridge ${bridgeId.slice(0, 8)}: ${forwarded.warning}`);
+    }
+    if (
+      callKey !== null &&
+      forwarded.ok === true &&
+      forwarded.lines.length === 1
+    ) {
+      this.#idempotency?.set(callKey, `${forwarded.lines[0]!}\n`);
+    }
+    for (const line of forwarded.lines) {
+      this.#toRemote(bridgeId, `${line}\n`);
     }
   }
 
@@ -525,19 +514,17 @@ export class McpBridge {
     this.#out?.("mcp.write", { bridgeId, data });
   }
 
-  /** A failure the CLI's client must hear as a JSON-RPC error, never as silence. */
+  /** A failure the CLI's client must hear as a JSON-RPC error for every request id, never as silence. */
   #answerError(
     bridgeId: string,
-    ids: (number | string)[],
+    ids: readonly (number | string)[],
     message: string,
     code: number,
   ): void {
     this.#warn(`[ssh] bridge ${bridgeId.slice(0, 8)}: ${message}`);
-    if (ids.length === 0) return;
-    this.#toRemote(
-      bridgeId,
-      `${JSON.stringify({ jsonrpc: "2.0", id: ids[0], error: { code, message } })}\n`,
-    );
+    for (const line of jsonRpcErrorLines(ids, code, message)) {
+      this.#toRemote(bridgeId, `${line}\n`);
+    }
   }
 }
 
@@ -555,24 +542,6 @@ function toolCallIdempotencyKey(bridgeId: string, line: string): string | null {
   if (typeof record.id !== "number" && typeof record.id !== "string")
     return null;
   return `${bridgeId}:${String(record.id)}`;
-}
-
-function idsOf(line: string): (number | string)[] {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(line);
-  } catch {
-    return [];
-  }
-  const one = (value: unknown): (number | string)[] =>
-    typeof value === "object" &&
-    value !== null &&
-    "id" in value &&
-    (typeof (value as { id: unknown }).id === "number" ||
-      typeof (value as { id: unknown }).id === "string")
-      ? [(value as { id: number | string }).id]
-      : [];
-  return Array.isArray(parsed) ? parsed.flatMap(one) : one(parsed);
 }
 
 /** One remote runtime, as thin as the `Runtime` contract allows. */

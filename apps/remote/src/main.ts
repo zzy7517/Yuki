@@ -187,9 +187,17 @@ async function main(): Promise<void> {
       return;
     }
     case "mcp": {
+      const localSocket = option("--local-socket");
+      if (localSocket !== undefined) {
+        const { runLocalSocketShim } = await import("./mcp-shim");
+        await runLocalSocketShim({ endpoint: localSocket });
+        return;
+      }
       const bridgeId = option("--bridge");
       if (bridgeId === undefined) {
-        process.stderr.write("mcp needs --bridge <id>\n");
+        process.stderr.write(
+          "mcp needs --bridge <id> or --local-socket <endpoint>\n",
+        );
         process.exit(2);
       }
       const { runMcpShim } = await import("./mcp-shim");

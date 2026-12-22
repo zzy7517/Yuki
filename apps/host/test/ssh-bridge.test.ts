@@ -63,4 +63,41 @@ describe("McpBridge", () => {
       error: { code: ErrorCode.unknown_bridge },
     });
   });
+
+  it("answers every request id in a JSON-RPC batch when the bridge is unknown or the tool server fails", async () => {
+    const sent: { method: string; params: Record<string, unknown> }[] = [];
+    const bridge = new McpBridge(
+      () => undefined,
+      (async () => new Response("", { status: 502 })) as typeof fetch,
+    );
+    bridge.out = (method, params) => {
+      sent.push({ method, params });
+    };
+
+    const batch = JSON.stringify([
+      { jsonrpc: "2.0", id: 10, method: "tools/list" },
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { jsonrpc: "2.0", id: "req-20", method: "ping" },
+    ]);
+
+    // 1. Unknown bridge replies error for both ids 10 and "req-20".
+    await bridge.fromRemote("missing-bridge", batch);
+    expect(
+      sent.map((entry) => JSON.parse(String(entry.params.data))),
+    ).toMatchObject([
+      { id: 10, error: { code: ErrorCode.unknown_bridge } },
+      { id: "req-20", error: { code: ErrorCode.unknown_bridge } },
+    ]);
+
+    // 2. Registered bridge with upstream empty 502 replies error for both ids 10 and "req-20".
+    sent.length = 0;
+    bridge.register("bridge-batch", bridge.served(SERVER)!);
+    await bridge.fromRemote("bridge-batch", batch);
+    expect(
+      sent.map((entry) => JSON.parse(String(entry.params.data))),
+    ).toMatchObject([
+      { id: 10, error: { code: ErrorCode.bridge_disconnected } },
+      { id: "req-20", error: { code: ErrorCode.bridge_disconnected } },
+    ]);
+  });
 });

@@ -44,6 +44,8 @@ import type { WorkspaceOp } from "@yuki/reposcan/workspace-file";
  */
 import { machineLibrary } from "./library";
 import { createRemoteSchedules } from "./schedules";
+import { bridgeLocalMcpServers } from "../../../host/src/mcp/local-bridge";
+import { jsonRpcIdsOf } from "../../../host/src/mcp/jsonrpc-bridge";
 import { nativeUsage, isLeaderLaunch, SessionWork } from "@yuki/runtimes";
 import { execFile } from "node:child_process";
 import {
@@ -96,7 +98,14 @@ import {
   type WorktreeMethod,
 } from "../protocol";
 import { loginShellEnvironment, type LoginShellCapture } from "../login-env";
-import { identity, logLine, ownProcess, type Paths, selfPath } from "../self";
+import {
+  identity,
+  isBundledBuild,
+  logLine,
+  ownProcess,
+  type Paths,
+  selfPath,
+} from "../self";
 import {
   badRequest,
   Refused,
@@ -175,6 +184,8 @@ interface Entry {
   readonly ops: Map<string, { fingerprint: string; result: unknown }>;
   /** The bridges the host asked for it (`mcp` of its `session.start`): the session's, closed with it. */
   readonly bridges: readonly string[];
+  /** Per-session local credential-free stdio socket bridges for remote library MCP servers. */
+  closeLocalMcp: (() => Promise<void>) | undefined;
   readonly ring: Ring;
   /** Unresolved `toApp` interactive requests (user questions / approvals) waiting for a host answer. */
   readonly pendingRequests: Map<string, RawEvent>;
@@ -730,6 +741,11 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       if (shim !== null && !shim.closed)
         notify(shim, "mcp.close", { bridgeId, reason });
     }
+    const closeLocal = entry.closeLocalMcp;
+    entry.closeLocalMcp = undefined;
+    if (closeLocal !== undefined) {
+      void closeLocal().catch(() => undefined);
+    }
   };
 
   const markDead = (entry: Entry, reason: string): void => {
@@ -932,6 +948,16 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           : found.withPlacement(placement as "auto" | "shared" | "isolated");
       if (params.installation === undefined)
         throw badRequest("session.start needs the installation");
+      const installation = params.installation as oar.AvailableInstallation;
+      const refused =
+        runtime.sessionCapabilities === undefined
+          ? (runtime.refusedSessionOptions ?? {})
+          : (oar.installedSessionCapabilities(runtime as never, installation)
+              .refusedSessionOptions ?? {});
+      const mcpTransports =
+        runtime.sessionCapabilities?.(installation)?.mcpTransports;
+      const supportsStdio =
+        mcpTransports === undefined || mcpTransports.includes("stdio");
       const given = (params.options ?? {}) as SessionOptions;
       const mcp = (params.mcp ?? []) as { name: string; bridgeId: string }[];
       // The host's tools come back over the bridge: a stdio MCP server the CLI starts.
@@ -953,239 +979,269 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
                 ],
         }),
       );
-      if (params.runtimeLibrary === true && !isLeaderLaunch(given)) {
-        const catalog = await library.servers(runtimeId);
-        bridged.push(...catalog);
-      }
-      const baseOptions: SessionOptions = machineOptions(given, bridged);
-      const rustReq = rustAccelerationOf(params.rustAcceleration);
-      let rustActivation: RustSessionActivation = { status: "off" };
-      let options: SessionOptions = baseOptions;
-      let rustEnvInjected = false;
-      if (rustReq?.enabled === true) {
-        const installation = params.installation as oar.AvailableInstallation;
-        const refused =
-          runtime.sessionCapabilities === undefined
-            ? (runtime.refusedSessionOptions ?? {})
-            : (oar.installedSessionCapabilities(runtime as never, installation)
-                .refusedSessionOptions ?? {});
-        if (refused.env !== undefined) {
-          rustActivation = {
-            status: "runtime_unsupported",
-            reason: refused.env,
-          };
-        } else {
-          const resolved = await resolveRustSessionEnv({
-            toolRoot: at.rustCargoFork,
-            env: process.env,
-          });
-          if (!resolved.ok) {
-            rustActivation = {
-              status: "missing",
-              reason: resolved.reason,
-            };
-          } else {
-            rustEnvInjected = true;
-            rustActivation = {
-              status: "active",
-              version: resolved.version,
-              binaryPath: resolved.binaryPath,
-              pathShadowed: resolved.pathShadowed,
-              loginShellCargoPath: resolved.loginShellCargoPath,
-            };
-            const note =
-              rustReq.includePromptHint !== false &&
-              refused.appendSystemPrompt === undefined &&
-              (resolved.pathShadowed || runtimeId === "codex")
-                ? rustAccelerationPromptNote(
-                    resolved.binaryPath,
-                    resolved.pathShadowed,
-                  )
-                : undefined;
-            options = {
-              ...baseOptions,
-              env: {
-                ...resolved.env,
-                ...(baseOptions.env ?? {}),
+      let closeLocalMcp: (() => Promise<void>) | undefined;
+      let handedOffLocalMcp = false;
+      try {
+        if (params.runtimeLibrary === true && !isLeaderLaunch(given)) {
+          const catalog = await library.servers(runtimeId);
+          if (
+            catalog.length > 0 &&
+            refused.mcpServers === undefined &&
+            refused.mcpServerCredentials !== undefined &&
+            supportsStdio
+          ) {
+            const localBridged = await bridgeLocalMcpServers(
+              catalog,
+              (message) => {
+                void log("mcp", message);
               },
-              ...(note === undefined
-                ? {}
-                : {
-                    appendSystemPrompt: baseOptions.appendSystemPrompt
-                      ? `${baseOptions.appendSystemPrompt}\n\n${note}`
-                      : note,
-                  }),
-            };
+              isBundledBuild()
+                ? {
+                    shimArgs: (endpoint) => [
+                      selfPath(),
+                      "mcp",
+                      "--local-socket",
+                      endpoint,
+                    ],
+                  }
+                : {},
+            );
+            closeLocalMcp = localBridged.close;
+            bridged.push(...localBridged.servers);
+          } else {
+            bridged.push(...catalog);
           }
         }
-      }
-      // The bridges are the daemon's from here, before the CLI starts: its MCP server (this program)
-      // may ask for its bridge while the session is still being opened, as one that is resumed waits
-      // for the CLI's own readbacks, and a CLI that starts its servers first waits for theirs.
-      for (const each of mcp) {
-        bridges.set(each.bridgeId, {
-          bridgeId: each.bridgeId,
-          name: each.name,
-          hostId,
-          owner: client,
-          shim: null,
-          claimed: true,
-          disconnectedAt: null,
-          pending: new Map(),
-          held: new Map(),
-          heldNotifications: [],
-        });
-        client.bridges.add(each.bridgeId);
-      }
-      const began = Date.now();
-      let session: Session;
-      try {
-        try {
-          session = await runtime.session(
-            params.installation as never,
-            options,
-          );
-        } catch (error) {
-          if (
-            rustEnvInjected &&
-            baseOptions.env === undefined &&
-            error instanceof oar.UnsupportedOptionError &&
-            error.option === "env"
-          ) {
-            log(
-              "session",
-              "runtime refused env for Rust acceleration; retrying without it",
-              { hostId, runtimeId, message: error.message },
-            );
+        const baseOptions: SessionOptions = machineOptions(given, bridged);
+        const rustReq = rustAccelerationOf(params.rustAcceleration);
+        let rustActivation: RustSessionActivation = { status: "off" };
+        let options: SessionOptions = baseOptions;
+        let rustEnvInjected = false;
+        if (rustReq?.enabled === true) {
+          if (refused.env !== undefined) {
             rustActivation = {
               status: "runtime_unsupported",
-              reason: error.message,
+              reason: refused.env,
             };
-            session = await runtime.session(
-              params.installation as never,
-              baseOptions,
-            );
           } else {
-            throw error;
+            const resolved = await resolveRustSessionEnv({
+              toolRoot: at.rustCargoFork,
+              env: process.env,
+            });
+            if (!resolved.ok) {
+              rustActivation = {
+                status: "missing",
+                reason: resolved.reason,
+              };
+            } else {
+              rustEnvInjected = true;
+              rustActivation = {
+                status: "active",
+                version: resolved.version,
+                binaryPath: resolved.binaryPath,
+                pathShadowed: resolved.pathShadowed,
+                loginShellCargoPath: resolved.loginShellCargoPath,
+              };
+              const note =
+                rustReq.includePromptHint !== false &&
+                refused.appendSystemPrompt === undefined &&
+                (resolved.pathShadowed || runtimeId === "codex")
+                  ? rustAccelerationPromptNote(
+                      resolved.binaryPath,
+                      resolved.pathShadowed,
+                    )
+                  : undefined;
+              options = {
+                ...baseOptions,
+                env: {
+                  ...resolved.env,
+                  ...(baseOptions.env ?? {}),
+                },
+                ...(note === undefined
+                  ? {}
+                  : {
+                      appendSystemPrompt: baseOptions.appendSystemPrompt
+                        ? `${baseOptions.appendSystemPrompt}\n\n${note}`
+                        : note,
+                    }),
+              };
+            }
           }
         }
-      } catch (error) {
-        // Nothing was opened for the bridges: a server that asked for one already is told so.
+        // The bridges are the daemon's from here, before the CLI starts: its MCP server (this program)
+        // may ask for its bridge while the session is still being opened, as one that is resumed waits
+        // for the CLI's own readbacks, and a CLI that starts its servers first waits for theirs.
         for (const each of mcp) {
-          const bridge = bridges.get(each.bridgeId);
-          if (
-            bridge !== undefined &&
-            bridge.shim !== null &&
-            !bridge.shim.closed
-          )
-            notify(bridge.shim, "mcp.close", {
-              bridgeId: each.bridgeId,
-              reason:
-                "the session this server was started for could not be opened",
-            });
-          bridges.delete(each.bridgeId);
-          client.bridges.delete(each.bridgeId);
+          bridges.set(each.bridgeId, {
+            bridgeId: each.bridgeId,
+            name: each.name,
+            hostId,
+            owner: client,
+            shim: null,
+            claimed: true,
+            disconnectedAt: null,
+            pending: new Map(),
+            held: new Map(),
+            heldNotifications: [],
+          });
+          client.bridges.add(each.bridgeId);
         }
-        const shaped = remoteError(error);
-        log("session", "open failed", {
+        const began = Date.now();
+        let session: Session;
+        try {
+          try {
+            session = await runtime.session(
+              params.installation as never,
+              options,
+            );
+          } catch (error) {
+            if (
+              rustEnvInjected &&
+              baseOptions.env === undefined &&
+              error instanceof oar.UnsupportedOptionError &&
+              error.option === "env"
+            ) {
+              log(
+                "session",
+                "runtime refused env for Rust acceleration; retrying without it",
+                { hostId, runtimeId, message: error.message },
+              );
+              rustActivation = {
+                status: "runtime_unsupported",
+                reason: error.message,
+              };
+              session = await runtime.session(
+                params.installation as never,
+                baseOptions,
+              );
+            } else {
+              throw error;
+            }
+          }
+        } catch (error) {
+          // Nothing was opened for the bridges: a server that asked for one already is told so.
+          for (const each of mcp) {
+            const bridge = bridges.get(each.bridgeId);
+            if (
+              bridge !== undefined &&
+              bridge.shim !== null &&
+              !bridge.shim.closed
+            )
+              notify(bridge.shim, "mcp.close", {
+                bridgeId: each.bridgeId,
+                reason:
+                  "the session this server was started for could not be opened",
+              });
+            bridges.delete(each.bridgeId);
+            client.bridges.delete(each.bridgeId);
+          }
+          const shaped = remoteError(error);
+          log("session", "open failed", {
+            hostId,
+            runtimeId,
+            ms: Date.now() - began,
+            error: shaped.data,
+            message: shaped.message,
+          });
+          throw new Refused(shaped.code, shaped.message, shaped.data);
+        }
+        const initial = session.records();
+        // A record too large for the connection (a picture the agent read, a tool's whole output) is
+        // left out in the ring; the host is told as it happens, and reads it of the record in its place.
+        entries.get(session.id)?.ring.forget();
+        const safeSessionDir = session.id.replace(/[^a-zA-Z0-9._-]/g, "_");
+        const ring = new Ring(
+          retainBytes,
+          (seq, bytes, record) => {
+            log("session", "a record too large for the connection was left out", {
+              sessionId: session.id,
+              seq,
+              bytes,
+              kind: record.kind,
+            });
+            for (const client of hostClients())
+              if (client.attached.has(session.id))
+                notify(client, "session.record_left_out", {
+                  sessionId: session.id,
+                  seq,
+                  bytes,
+                  kind: record.kind,
+                });
+          },
+          journalBytes > 0
+            ? { dir: join(at.journal, safeSessionDir), maxBytes: journalBytes }
+            : undefined,
+        );
+        const work = new SessionWork(runtimeId);
+        const pendingRequests = new Map<string, RawEvent>();
+        for (const record of initial) {
+          work.seeRecord(record);
+          ring.push(record);
+        }
+        const entry: Entry = {
+          work,
+          restricted: isLeaderLaunch(given),
+          additionalDirectories: given.additionalDirectories ?? [],
+          rustSignature:
+            typeof params.rustSignature === "string"
+              ? params.rustSignature
+              : "off",
+          gaps: new WeakMap(),
+          sessionId: session.id,
+          hostId,
+          runtimeId,
+          session,
+          startedAt: began,
+          cwd: typeof given.cwd === "string" ? given.cwd : null,
+          ops: new Map(),
+          bridges: mcp.map((each) => each.bridgeId),
+          closeLocalMcp,
+          ring,
+          pendingRequests,
+          dead: false,
+          diedAt: null,
+          reason: null,
+          unsubscribe: () => undefined,
+          quietSince: null,
+          lettingGo: false,
+          readTo: -1,
+        };
+        for (const record of initial) trackPendingRequest(entry, record);
+        handedOffLocalMcp = true;
+        entries.set(entry.sessionId, entry);
+        observe(entry);
+        client.attached.set(entry.sessionId, -1);
+        log("session", "opened", {
+          sessionId: entry.sessionId,
           hostId,
           runtimeId,
           ms: Date.now() - began,
-          error: shaped.data,
-          message: shaped.message,
+          records: ring.length,
+          bridges: mcp.map((each) => each.name),
         });
-        throw new Refused(shaped.code, shaped.message, shaped.data);
+        idleSince = null;
+        const targetSeq = ring.lastSeq;
+        return {
+          sessionId: entry.sessionId,
+          targetSeq,
+          reply: () => {
+            return {
+              sessionId: entry.sessionId,
+              hostId,
+              runtimeId,
+              capabilities: session.capabilities,
+              placement: session.placement,
+              members: membersOf(entry),
+              lastSeq: entry.ring.lastSeq,
+              rustAcceleration: rustActivation,
+            };
+          },
+        };
+      } finally {
+        if (!handedOffLocalMcp && closeLocalMcp !== undefined) {
+          await closeLocalMcp().catch(() => undefined);
+        }
       }
-      const initial = session.records();
-      // A record too large for the connection (a picture the agent read, a tool's whole output) is
-      // left out in the ring; the host is told as it happens, and reads it of the record in its place.
-      entries.get(session.id)?.ring.forget();
-      const safeSessionDir = session.id.replace(/[^a-zA-Z0-9._-]/g, "_");
-      const ring = new Ring(
-        retainBytes,
-        (seq, bytes, record) => {
-          log("session", "a record too large for the connection was left out", {
-            sessionId: session.id,
-            seq,
-            bytes,
-            kind: record.kind,
-          });
-          for (const client of hostClients())
-            if (client.attached.has(session.id))
-              notify(client, "session.record_left_out", {
-                sessionId: session.id,
-                seq,
-                bytes,
-                kind: record.kind,
-              });
-        },
-        journalBytes > 0
-          ? { dir: join(at.journal, safeSessionDir), maxBytes: journalBytes }
-          : undefined,
-      );
-      const work = new SessionWork(runtimeId);
-      const pendingRequests = new Map<string, RawEvent>();
-      for (const record of initial) {
-        work.seeRecord(record);
-        ring.push(record);
-      }
-      const entry: Entry = {
-        work,
-        restricted: isLeaderLaunch(given),
-        additionalDirectories: given.additionalDirectories ?? [],
-        rustSignature:
-          typeof params.rustSignature === "string"
-            ? params.rustSignature
-            : "off",
-        gaps: new WeakMap(),
-        sessionId: session.id,
-        hostId,
-        runtimeId,
-        session,
-        startedAt: began,
-        cwd: typeof given.cwd === "string" ? given.cwd : null,
-        ops: new Map(),
-        bridges: mcp.map((each) => each.bridgeId),
-        ring,
-        pendingRequests,
-        dead: false,
-        diedAt: null,
-        reason: null,
-        unsubscribe: () => undefined,
-        quietSince: null,
-        lettingGo: false,
-        readTo: -1,
-      };
-      for (const record of initial) trackPendingRequest(entry, record);
-      entries.set(entry.sessionId, entry);
-      observe(entry);
-      client.attached.set(entry.sessionId, -1);
-      log("session", "opened", {
-        sessionId: entry.sessionId,
-        hostId,
-        runtimeId,
-        ms: Date.now() - began,
-        records: ring.length,
-        bridges: mcp.map((each) => each.name),
-      });
-      idleSince = null;
-      const targetSeq = ring.lastSeq;
-      return {
-        sessionId: entry.sessionId,
-        targetSeq,
-        reply: () => {
-          return {
-            sessionId: entry.sessionId,
-            hostId,
-            runtimeId,
-            capabilities: session.capabilities,
-            placement: session.placement,
-            members: membersOf(entry),
-            lastSeq: entry.ring.lastSeq,
-            rustAcceleration: rustActivation,
-          };
-        },
-      };
     } finally {
       startingHostIds.delete(hostId);
     }
@@ -1527,15 +1583,6 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     return entry;
   };
 
-  const parseMcp = (data: string): { id?: number | string } | null => {
-    try {
-      const parsed = JSON.parse(data) as { id?: number | string };
-      return typeof parsed === "object" && parsed !== null ? parsed : null;
-    } catch {
-      return null;
-    }
-  };
-
   const toShimError = (
     shim: Client,
     bridgeId: string,
@@ -1562,6 +1609,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     id: number | string,
     data: string,
     why: "disconnected" | "offline",
+    allIds: readonly (number | string)[] = [id],
   ): void => {
     const existing = bridge.held.get(id);
     if (existing !== undefined) clearTimeout(existing.timer);
@@ -1572,24 +1620,28 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     );
     if (remainingMs <= 0) {
       if (bridge.shim !== null && !bridge.shim.closed) {
-        toShimError(
-          bridge.shim,
-          bridge.bridgeId,
-          id,
-          bridgeOfflineMessage(why),
-        );
+        for (const eachId of allIds) {
+          toShimError(
+            bridge.shim,
+            bridge.bridgeId,
+            eachId,
+            bridgeOfflineMessage(why),
+          );
+        }
       }
       return;
     }
     const timer = setTimeout(() => {
       bridge.held.delete(id);
       if (bridge.shim !== null && !bridge.shim.closed) {
-        toShimError(
-          bridge.shim,
-          bridge.bridgeId,
-          id,
-          bridgeOfflineMessage(why),
-        );
+        for (const eachId of allIds) {
+          toShimError(
+            bridge.shim,
+            bridge.bridgeId,
+            eachId,
+            bridgeOfflineMessage(why),
+          );
+        }
       }
     }, remainingMs);
     timer.unref?.();
@@ -1663,23 +1715,25 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       const bridgeId = String(params.bridgeId ?? "");
       const bridge = bridges.get(bridgeId);
       const data = String(params.data ?? "");
+      const ids = jsonRpcIdsOf(data);
       if (bridge === undefined) {
-        const parsed = parseMcp(data);
-        if (parsed?.id !== undefined && client.kind === "shim")
-          toShimError(client, bridgeId, parsed.id, `no bridge ${bridgeId}`);
+        if (client.kind === "shim") {
+          for (const id of ids) {
+            toShimError(client, bridgeId, id, `no bridge ${bridgeId}`);
+          }
+        }
         return;
       }
       if (client.kind === "shim") {
-        const parsed = parseMcp(data);
         if (bridge.owner === null || bridge.owner.closed || !bridge.claimed) {
-          if (parsed?.id !== undefined) {
-            holdBridgeRequest(bridge, parsed.id, data, "offline");
+          if (ids.length > 0) {
+            holdBridgeRequest(bridge, ids[0]!, data, "offline", ids);
           } else if (mcpHoldMs > 0 && bridge.heldNotifications.length < 32) {
             bridge.heldNotifications.push(data);
           }
           return;
         }
-        if (parsed?.id !== undefined) bridge.pending.set(parsed.id, data);
+        if (ids.length > 0) bridge.pending.set(ids[0]!, data);
         notify(bridge.owner, "mcp.write", { bridgeId, data });
         return;
       }
@@ -1687,8 +1741,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       bridge.owner = client;
       bridge.claimed = true;
       client.bridges.add(bridgeId);
-      const parsed = parseMcp(data);
-      if (parsed?.id !== undefined) bridge.pending.delete(parsed.id);
+      for (const id of ids) bridge.pending.delete(id);
       if (bridge.shim === null || bridge.shim.closed) {
         notify(client, "mcp.close", {
           bridgeId,
@@ -2562,6 +2615,13 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       liveSessions().map((entry) => entry.session.dispose()),
     );
     for (const bridge of bridges.values()) clearHeldBridge(bridge);
+    await Promise.allSettled(
+      [...entries.values()].flatMap((entry) => {
+        const fn = entry.closeLocalMcp;
+        entry.closeLocalMcp = undefined;
+        return fn === undefined ? [] : [fn()];
+      }),
+    );
     for (const entry of entries.values()) {
       entry.unsubscribe();
       entry.ring.forget();

@@ -93,6 +93,11 @@ export function version(): string {
   );
 }
 
+/** True when running from the bundled single-file `yuki-remote.cjs` executable (`scripts/remote.mjs`). */
+export function isBundledBuild(): boolean {
+  return typeof __REMOTE_VERSION__ === "string";
+}
+
 /** What the program says of itself and of the machine (`--version`, `hello`). */
 export function identity() {
   return {
