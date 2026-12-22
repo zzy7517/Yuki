@@ -132,6 +132,7 @@ export class Agents {
         requireRuntimes(machineId: string): { get(id: string): unknown };
       }
     | undefined;
+  readonly #hasBrokerRuntime: (runtime: string) => boolean;
   readonly #now: () => number;
 
   constructor(
@@ -160,6 +161,8 @@ export class Agents {
             requireRuntimes(machineId: string): { get(id: string): unknown };
           }
         | undefined;
+      /** Whether a runtime is registered on the local SessionBroker (including custom/scripted runtimes). */
+      hasBrokerRuntime?: ((runtime: string) => boolean) | undefined;
       now?: () => number;
     },
   ) {
@@ -170,6 +173,7 @@ export class Agents {
     this.#installed = deps.installed;
     this.#refused = deps.refused;
     this.#ssh = deps.ssh;
+    this.#hasBrokerRuntime = deps.hasBrokerRuntime ?? (() => false);
     this.#now = deps.now ?? Date.now;
   }
 
@@ -606,7 +610,10 @@ export class Agents {
     }
     const runtime = had(fields.runtime, current?.runtime ?? "");
     if (machineId === this.#primary.id) {
-      if (!isAgentRuntime(runtime) || !this.#installed(runtime))
+      if (
+        !this.#installed(runtime) ||
+        (!isAgentRuntime(runtime) && !this.#hasBrokerRuntime(runtime))
+      )
         throw new Refusal(
           "unknown_runtime",
           `this machine has no runtime ${runtime}`,

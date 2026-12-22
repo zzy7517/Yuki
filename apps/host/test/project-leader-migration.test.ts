@@ -258,6 +258,8 @@ describe("the migration that gives a project one Leader and an agent one context
         "0057-agent-soft-delete",
         "0058-project-soft-delete",
         "0059-unified-free-chats",
+        "0060-mcp-tool-idempotency",
+        "0061-manual-children",
       ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);

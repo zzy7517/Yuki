@@ -19,6 +19,7 @@
  *
  * It owns nothing on the machine: when the ssh under it ends, the daemon and every session stay.
  */
+import type { Socket } from "node:net";
 import type { SshRemoteInfo } from "@yuki/client-contracts";
 import {
   decodeAllFrames,
@@ -101,6 +102,15 @@ export interface RemoteOptions {
   readonly requestMs?: number;
 }
 
+export interface SocketRemoteOptions {
+  /** Optional expected daemon `sha256` (omitted when connecting to a local SessionBroker). */
+  readonly sha256?: string;
+  readonly timeoutMs?: number;
+  readonly keepaliveMs?: number;
+  readonly requestMs?: number;
+  readonly helloMs?: number;
+}
+
 /** The last few lines of what ssh said, for the Details. */
 function lastLines(text: string): string {
   const said = text
@@ -119,10 +129,13 @@ interface Waiting {
   reject: (error: Error) => void;
 }
 
+/** Minimal bidirectional framed transport shared by SSH relays and local broker sockets. */
+type DaemonTransport = Pick<SshStream, "stdin" | "stdout" | "done" | "kill">;
+
 /** The client of one daemon over one connection. */
 export class RemoteProgram {
   #hello: Hello | null = null;
-  readonly #stream: SshStream;
+  readonly #stream: DaemonTransport;
   readonly #timings: {
     timeoutMs: number;
     keepaliveMs: number;
@@ -130,6 +143,7 @@ export class RemoteProgram {
   };
   readonly #decoder = new FrameDecoder();
   readonly #sentinel = new SentinelReader();
+  readonly #skipSentinel: boolean;
   /** The sentinel read: the bytes after it, or a refusal in its place. */
   readonly #ready = Promise.withResolvers<void>();
   #id = 0;
@@ -151,12 +165,14 @@ export class RemoteProgram {
   readonly #sessions: Map<string, RemoteSession>;
 
   private constructor(
-    stream: SshStream,
-    options: RemoteOptions,
+    stream: DaemonTransport,
+    options: SocketRemoteOptions,
     sessions: Map<string, RemoteSession>,
+    skipSentinel = false,
   ) {
     this.#stream = stream;
     this.#sessions = sessions;
+    this.#skipSentinel = skipSentinel;
     this.#timings = {
       timeoutMs: options.timeoutMs ?? TIMEOUT_MS,
       keepaliveMs: options.keepaliveMs ?? KEEPALIVE_MS,
@@ -370,6 +386,93 @@ export class RemoteProgram {
   }
 
   /**
+   * Connect directly to a local SessionBroker over a Unix domain socket or Windows named pipe
+   * without SSH or the `relay` sentinel wrapper.
+   */
+  static async openSocket(
+    socket: Socket,
+    options: SocketRemoteOptions = {},
+    sessions: Map<string, RemoteSession> = new Map(),
+  ): Promise<RemoteProgram> {
+    const done = new Promise<{ code: number; stdout: string; stderr: string }>(
+      (resolve) => {
+        let settled = false;
+        const finish = (stderr = ""): void => {
+          if (settled) return;
+          settled = true;
+          resolve({ code: 0, stdout: "", stderr });
+        };
+        socket.once("close", () => finish());
+        socket.once("error", (error) => finish(error.message));
+      },
+    );
+    const stream: DaemonTransport = {
+      stdin: socket,
+      stdout: socket,
+      done,
+      kill: () => {
+        socket.destroy();
+      },
+    };
+    const client = new RemoteProgram(stream, options, sessions, true);
+    client.#ready.resolve();
+    socket.on("data", (chunk: Buffer) => client.#read(chunk));
+    socket.on("end", () => {
+      client.#end({
+        why: "the local session broker closed the socket",
+        code: 0,
+        stderr: "",
+      });
+    });
+    socket.on("close", () => {
+      client.#end({
+        why: "the connection to the local session broker closed",
+        code: 0,
+        stderr: "",
+      });
+    });
+    socket.on("error", (error) => {
+      client.#end({
+        why: `local session broker socket error: ${error.message}`,
+        code: null,
+        stderr: error.message,
+      });
+    });
+    client.notify("client.hello", { kind: "local", pid: process.pid });
+    const helloMs = options.helloMs ?? SENTINEL_MS;
+    let hello: Hello;
+    try {
+      hello = await client.request("hello", {}, helloMs);
+    } catch (error) {
+      client.close();
+      throw error;
+    }
+    if (hello.protocol !== PROTOCOL) {
+      client.close();
+      throw new RemoteRefusal(
+        -1,
+        `local session broker protocol mismatch (${String(hello.protocol)} != ${PROTOCOL})`,
+        { hello },
+      );
+    }
+    if (options.sha256 !== undefined && hello.sha256 !== options.sha256) {
+      client.close();
+      throw new RemoteRefusal(
+        -1,
+        `a different build of the daemon answered (${hello.sha256.slice(0, 12)} for ${options.sha256.slice(0, 12)})`,
+        { sha256: hello.sha256 },
+      );
+    }
+    client.#hello = hello;
+    client.#keepalive = setInterval(
+      () => client.#tick(),
+      client.#timings.keepaliveMs,
+    );
+    client.#keepalive.unref?.();
+    return client;
+  }
+
+  /**
    * A request answered with its result, its name and shapes from the protocol's one catalog
    * (`@yuki/remote/protocol`, `Methods`); a refusal as the daemon made it; the end of the client
    * otherwise.
@@ -536,6 +639,28 @@ export class RemoteProgram {
       try {
         await this.attach(session.sessionId, limitMs);
       } catch (error) {
+        if (
+          error instanceof RemoteRefusal &&
+          error.remoteCode === ErrorCode.gap
+        ) {
+          const earliest = (error.data as { earliestSeq?: number } | undefined)
+            ?.earliestSeq;
+          if (
+            earliest !== undefined &&
+            Number.isSafeInteger(earliest) &&
+            earliest > 0
+          ) {
+            session.lastSeq = earliest - 1;
+            for (const handler of this.#handlers.get("session.gap") ?? [])
+              handler({
+                sessionId: session.sessionId,
+                earliestSeq: earliest,
+                lastSeq: (error.data as { lastSeq?: number } | undefined)
+                  ?.lastSeq,
+              });
+            continue;
+          }
+        }
         // Not known there any more (the daemon restarted, or forgot it), or what it kept is gone:
         // the host's record of the session is nothing now either way, and the consumer is told by the closed one.
         if (
@@ -587,10 +712,10 @@ export class RemoteProgram {
     }
   }
 
-  /** What came from the daemon: the sentinel first, then frames. */
+  /** What came from the daemon: the sentinel first (unless direct socket), then frames. */
   #read(chunk: Buffer): void {
     if (this.#ended !== null) return;
-    if (!this.#sentinel.done) {
+    if (!this.#skipSentinel && !this.#sentinel.done) {
       const read = this.#sentinel.feed(chunk);
       if (read.kind === "waiting") return;
       if (read.kind === "refused") {

@@ -200,6 +200,10 @@ interface ServiceOptions {
   readonly login: LoginShellCapture;
   /** A module of runtimes to add to oar's own (a test's scripted CLI); given the oar namespace, returning runtimes. */
   readonly withRuntimes?: string | undefined;
+  /** Runtime offering build flavor: `"remote"` omits Pi SDK; `"host"` includes all local runtimes. */
+  readonly build?: "host" | "remote" | undefined;
+  /** Optional pre-built runtime registry (used by local daemon tests with scripted runtimes). */
+  readonly registry?: Registry | undefined;
   /** Where a line about the work goes (the daemon's log). Nothing here fails a request because of one. */
   readonly warn?: ((message: string) => void) | undefined;
   readonly oar: typeof import("@botiverse/oar");
@@ -247,7 +251,11 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
   }
   // What this machine offers: oar's, less the SDKs this build leaves out, plus Cursor CLI and
   // whatever the host handed in (`--with-runtimes`).
-  const offer = offered({ build: "remote", extra });
+  const offer = offered({
+    build: options.build ?? "remote",
+    extra,
+    ...(options.registry === undefined ? {} : { registry: options.registry }),
+  });
   const registry = offer.registry;
   const admin = new RuntimeAdmin();
   const machine = new Places({ home: homedir(), os: process.platform });

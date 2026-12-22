@@ -34,6 +34,8 @@ export interface Paths {
   readonly runtimes: string;
   readonly run: string;
   readonly logs: string;
+  /** Segmented disk WAL journals per session (`journal/<sessionId>/`). */
+  readonly journal: string;
   /** A task's worktrees: `worktrees/task-<N>`, as the host's data directory has them. */
   readonly worktrees: string;
   /** Yuki-managed huacnlee/cargo binaries (`tools/cargo-fork`), isolated from ~/.cargo/bin. */
@@ -50,6 +52,7 @@ export function paths(overrideRoot?: string): Paths {
     runtimes: join(root, "runtimes"),
     run: join(root, "run"),
     logs: join(root, "logs"),
+    journal: join(root, "journal"),
     worktrees: join(root, "worktrees"),
     rustCargoFork: join(root, "tools", "cargo-fork"),
     socket: join(root, "run", AGENT_SOCKET_NAME),

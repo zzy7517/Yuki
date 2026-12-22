@@ -67,6 +67,14 @@ import { fileURLToPath } from "node:url";
 /** How long each thing may take, in milliseconds. A test shortens some by the environment. */
 function timings() {
   const over = Number(process.env.YUKI_SUPERVISOR_HOLD_MS);
+  const envMs = (name, fallback) => {
+    const value = Number(process.env[name]);
+    return Number.isFinite(value) && value >= 0 ? value : fallback;
+  };
+  const envCount = (name, fallback) => {
+    const value = Number(process.env[name]);
+    return Number.isInteger(value) && value > 0 ? value : fallback;
+  };
   return {
     /** The old host, from the hand-off to its end, before it is made to stop. */
     exitMs: 60_000,
@@ -82,6 +90,13 @@ function timings() {
     /** Anything git is asked here. */
     gitMs: 120_000,
     backups: 3,
+    /** Sliding window and max crash count before the circuit breaker gives up. */
+    crashWindowMs: envMs("YUKI_SUPERVISOR_CRASH_WINDOW_MS", 60_000),
+    crashLimit: envCount("YUKI_SUPERVISOR_CRASH_LIMIT", 3),
+    /** Exponential backoff bounds for restarting a crashed host. */
+    restartBaseMs: envMs("YUKI_SUPERVISOR_RESTART_BASE_MS", 1_000),
+    restartMaxMs: envMs("YUKI_SUPERVISOR_RESTART_MAX_MS", 15_000),
+    autoRestart: process.env.YUKI_SUPERVISOR_AUTO_RESTART !== "0",
   };
 }
 
@@ -373,6 +388,12 @@ let held = false;
 /** The restart under way, from the hand-off to its end. */
 let restarting;
 let heldSignals = 0;
+/** True once an intentional stop signal was requested for this supervisor. */
+let stopping = false;
+/** Timestamps of unexpected crashes within the circuit-breaker window. */
+let crashes = [];
+/** Pending backoff timer before respawning a crashed host. */
+let respawnTimer;
 
 function sayHeld(name) {
   if (heldSignals++ === 0)
@@ -422,6 +443,12 @@ function stopSignal() {
 for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(name, () => {
     if (held) return sayHeld(name);
+    stopping = true;
+    if (respawnTimer !== undefined) {
+      clearTimeout(respawnTimer);
+      respawnTimer = undefined;
+      process.exit(0);
+    }
     // No host and no restart under way: nothing is left to stop, and nothing would end this.
     if (child === undefined) process.exit(0);
     // A signal sent to this process alone (a `kill`, a process manager) is the host's too; one
@@ -478,16 +505,49 @@ function startHost() {
       say(
         `the host ended during an update (${status.phase}): say "pnpm start" again to run what is on disk, and check for updates once it is up`,
       );
+    const exitCode = code ?? (signal === null ? 1 : 128);
+    const crashed =
+      !stopping &&
+      TIME.autoRestart &&
+      status?.state !== "running" &&
+      (code !== 0 || signal !== null);
+    const finish = () => {
+      if (!crashed) {
+        process.exit(exitCode);
+        return;
+      }
+      const now = Date.now();
+      crashes = crashes.filter((at) => now - at < TIME.crashWindowMs);
+      crashes.push(now);
+      if (crashes.length >= TIME.crashLimit) {
+        say(
+          `the host crashed ${crashes.length} times within ${Math.max(1, Math.round(TIME.crashWindowMs / 1000))} s (last: ${signal ?? `code ${code}`}): stopping supervisor`,
+        );
+        process.exit(exitCode);
+        return;
+      }
+      const delay = Math.min(
+        TIME.restartBaseMs * 2 ** (crashes.length - 1),
+        TIME.restartMaxMs,
+      );
+      say(
+        `the host ended unexpectedly (${signal ?? `code ${code}`}): restarting in ${delay} ms (attempt ${crashes.length}/${TIME.crashLimit - 1})`,
+      );
+      respawnTimer = setTimeout(() => {
+        respawnTimer = undefined;
+        if (stopping || restarting !== undefined) return;
+        startHost();
+      }, delay);
+    };
     // 128 and the signal's number, as a shell writes it. A host pnpm left behind (a pnpm that
     // is a script, ended by a signal of its own) is stopped first, and waited for: nothing of
     // the host's outlives this.
-    const end = () => process.exit(code ?? (signal === null ? 1 : 128));
     if (hostPid !== undefined && alive(hostPid)) {
       say("pnpm ended and left the host running: stopping it");
-      stopHost().then(end, end);
+      stopHost().then(finish, finish);
       return;
     }
-    end();
+    finish();
   });
   return started;
 }
@@ -729,6 +789,7 @@ async function restart(request) {
     if (heldSignals > 0) {
       say("taking the stop asked for during the restart");
       heldSignals = 0;
+      stopping = true;
       stopSignal();
     }
   }

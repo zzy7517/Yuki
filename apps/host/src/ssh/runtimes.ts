@@ -107,6 +107,7 @@ import {
   YUKI_MCP_BRIDGE_NAME,
 } from "@yuki/runtimes";
 import { Refusal } from "../wire";
+import type { McpIdempotency } from "../mcp/idempotency";
 import { RemoteProgram, RemoteRefusal } from "./remote";
 
 /** The daemon no longer has the records after `afterSeq`: the host must open the conversation again, not resume. */
@@ -196,6 +197,8 @@ export class Mirror {
    * began, and comes again in it.
    */
   #first: number | null;
+  #seqOffset: number;
+  #kernelCount = 0;
   /** Records came with a seq past what was expected: never applied, and the session is not to be read on. */
   gap: GapError | null = null;
 
@@ -204,13 +207,23 @@ export class Mirror {
     /** The seq of the first record this is to take, for a stream read again from its start. */
     first: number | null = null,
   ) {
+    this.#seqOffset = first ?? 0;
     // The kernel numbers locally from zero. Restore the daemon's numbering before
     // retention and observer delivery so persisted cursors still refer to the same events.
-    this.kernel = createSessionKernel(
-      sessionId,
-      first ? (record) => ({ ...record, seq: record.seq + first }) : undefined,
+    this.kernel = createSessionKernel(sessionId, (record) =>
+      this.#seqOffset === 0
+        ? record
+        : { ...record, seq: record.seq + this.#seqOffset },
     );
     this.#first = first;
+  }
+
+  /** Re-align this mirror to accept records starting at `earliestSeq` after a `session.gap`. */
+  resync(earliestSeq: number): void {
+    this.#seqOffset = earliestSeq - this.#kernelCount;
+    this.#first = earliestSeq;
+    this.gap = null;
+    this.#wake();
   }
 
   /** The last record applied (-1 before the first). */
@@ -250,6 +263,7 @@ export class Mirror {
     else if (record.kind === "request")
       this.kernel.request(record.direction, record.body, at);
     else this.kernel.respond(record.requestId, record.body, at);
+    this.#kernelCount += 1;
     this.#lastSeq = record.seq;
     this.#wake();
     return true;
@@ -347,6 +361,8 @@ export class McpBridge {
     }
   >();
   readonly #fetch: typeof fetch;
+  readonly #idempotency: McpIdempotency | undefined;
+  readonly #inFlight = new Map<string, Promise<void>>();
   #warn: (message: string) => void;
   /** How lines go out: over the machine's client of the moment. */
   #out: ((method: string, params: Record<string, unknown>) => void) | null =
@@ -355,9 +371,11 @@ export class McpBridge {
   constructor(
     warn: (message: string) => void,
     fetchImpl: typeof fetch = fetch,
+    idempotency?: McpIdempotency,
   ) {
     this.#warn = warn;
     this.#fetch = fetchImpl;
+    this.#idempotency = idempotency;
   }
 
   /** The client the bridge's lines travel on from now on; null when the machine is not connected. */
@@ -421,6 +439,47 @@ export class McpBridge {
       );
       return;
     }
+    const callKey = toolCallIdempotencyKey(bridgeId, data);
+    if (callKey !== null) {
+      const cached = this.#idempotency?.get(callKey);
+      if (cached !== undefined) {
+        this.#toRemote(bridgeId, cached);
+        return;
+      }
+      const running = this.#inFlight.get(callKey);
+      if (running !== undefined) {
+        await running;
+        const after = this.#idempotency?.get(callKey);
+        if (after !== undefined) this.#toRemote(bridgeId, after);
+        return;
+      }
+    }
+    const work = this.#forward(bridgeId, entry, data, ids, callKey);
+    if (callKey !== null) {
+      this.#inFlight.set(callKey, work);
+      try {
+        await work;
+      } finally {
+        if (this.#inFlight.get(callKey) === work) {
+          this.#inFlight.delete(callKey);
+        }
+      }
+    } else {
+      await work;
+    }
+  }
+
+  async #forward(
+    bridgeId: string,
+    entry: {
+      url: string;
+      headers: Readonly<Record<string, string>>;
+      mcpSessionId: string | null;
+    },
+    data: string,
+    ids: (number | string)[],
+    callKey: string | null,
+  ): Promise<void> {
     try {
       const response = await this.#fetch(entry.url, {
         method: "POST",
@@ -447,6 +506,9 @@ export class McpBridge {
           ErrorCode.bridge_disconnected,
         );
         return;
+      }
+      if (callKey !== null && response.ok) {
+        this.#idempotency?.set(callKey, text);
       }
       this.#toRemote(bridgeId, text);
     } catch (error) {
@@ -477,6 +539,22 @@ export class McpBridge {
       `${JSON.stringify({ jsonrpc: "2.0", id: ids[0], error: { code, message } })}\n`,
     );
   }
+}
+
+function toolCallIdempotencyKey(bridgeId: string, line: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+    return null;
+  const record = parsed as { method?: unknown; id?: unknown };
+  if (record.method !== "tools/call") return null;
+  if (typeof record.id !== "number" && typeof record.id !== "string")
+    return null;
+  return `${bridgeId}:${String(record.id)}`;
 }
 
 function idsOf(line: string): (number | string)[] {
@@ -686,6 +764,18 @@ export class ThinRuntime implements Runtime {
     options: SessionOptions,
   ): Promise<Session> =>
     await this.runtimes.open(this, installation, options, randomUUID());
+
+  /** Return a ThinRuntime view that opens sessions under a deterministic `hostId` (used for tracked manual subagents). */
+  forHostId(hostId: string): Runtime {
+    const base = this;
+    return Object.assign(Object.create(base) as ThinRuntime, {
+      session: async (
+        installation: AvailableInstallation,
+        options: SessionOptions,
+      ): Promise<Session> =>
+        await base.runtimes.open(base, installation, options, hostId),
+    });
+  }
 }
 
 /** What comes of taking a session up again (`RemoteRuntimes.resume`). */
@@ -701,6 +791,8 @@ export interface Taken {
   readonly reason: string | null;
   /** A turn is under way on the machine, after the records replayed: whoever takes the session up folds what it says from here. */
   readonly underWay: boolean;
+  /** Unresolved `toApp` interactive requests (user questions / approvals) reported by the daemon. */
+  readonly pendingRequests: readonly RawEvent[];
 }
 
 /**
@@ -772,11 +864,15 @@ export class RemoteRuntimes {
 
   constructor(
     readonly machineId: string,
-    options: { warn: (message: string) => void; now?: () => number },
+    options: {
+      warn: (message: string) => void;
+      now?: () => number;
+      idempotency?: McpIdempotency;
+    },
   ) {
     this.#warn = options.warn;
     this.#now = options.now ?? Date.now;
-    this.#bridge = new McpBridge(options.warn);
+    this.#bridge = new McpBridge(options.warn, fetch, options.idempotency);
   }
 
   /** The machine's runtimes, by id; none before a client of its daemon was joined. */
@@ -850,6 +946,15 @@ export class RemoteRuntimes {
       program.on("session.gap", (params) => {
         const sessionId = String(params.sessionId);
         for (const handler of [...this.#gapped]) handler(sessionId);
+        const earliestSeq = Number(params.earliestSeq);
+        if (
+          this.#mirrors.has(sessionId) &&
+          Number.isSafeInteger(earliestSeq) &&
+          earliestSeq > 0
+        ) {
+          void this.#resyncAfterGap(program, sessionId, earliestSeq);
+          return;
+        }
         this.#ended(sessionId, "what the machine kept of it was lost");
       }),
       program.on(
@@ -870,6 +975,33 @@ export class RemoteRuntimes {
         }
       }),
     );
+  }
+
+  async #resyncAfterGap(
+    program: RemoteProgram,
+    sessionId: string,
+    earliestSeq: number,
+  ): Promise<void> {
+    const mirror = this.#mirrors.get(sessionId);
+    if (mirror === undefined || this.#program !== program) return;
+    try {
+      mirror.resync(earliestSeq);
+      const attached = await this.rpc(
+        "session.attach",
+        { sessionId, afterSeq: earliestSeq - 1 },
+        60_000,
+      );
+      if (this.#program !== program) return;
+      program.adopt(sessionId, attached.hostId, attached.dead, attached.reason);
+      await mirror.until(attached.toSeq);
+      if (attached.dead) {
+        this.#ended(sessionId, attached.reason ?? "closed");
+      }
+    } catch {
+      if (this.#program === program) {
+        this.#ended(sessionId, "what the machine kept of it was lost");
+      }
+    }
   }
 
   /** The machine's session is over, or cannot be read on from: whoever holds a face over it is told. */
@@ -1177,10 +1309,16 @@ export class RemoteRuntimes {
   }
 
   /** Install the replay boundary before attaching: records can precede the RPC answer. */
-  async #replay(sessionId: string) {
+  async #replay(sessionId: string, claimBridges = false) {
     const program = this.require();
     const attach = async (afterSeq: number): Promise<Attached> =>
-      await this.rpc("session.attach", { sessionId, afterSeq }, 120_000);
+      await this.rpc(
+        "session.attach",
+        claimBridges
+          ? { sessionId, afterSeq, claimBridges: true }
+          : { sessionId, afterSeq },
+        120_000,
+      );
     try {
       const attached = await attach(-1).catch((error: unknown) => {
         if (
@@ -1227,7 +1365,11 @@ export class RemoteRuntimes {
         >
       | undefined,
   ): Promise<Taken> {
-    const { mirror, attached } = await this.#replay(sessionId);
+    const hasCustomBridges = served !== undefined || (named?.size ?? 0) > 0;
+    const { mirror, attached } = await this.#replay(
+      sessionId,
+      hasCustomBridges,
+    );
     // The host's tools the session was opened with are served from here again (a host that started
     // again has new ones), or, with none to serve them, answer nothing.
     const again = served ?? null;
@@ -1240,6 +1382,9 @@ export class RemoteRuntimes {
         named === undefined ? again : (named.get(bridge.name) ?? null);
       if (match === null) this.#bridge.forget(bridge.bridgeId);
       else this.#bridge.register(bridge.bridgeId, match);
+    }
+    if (hasCustomBridges && attached.bridges.length > 0) {
+      this.#program?.notify?.("mcp.claim", { sessionId });
     }
     const session = sealMirror(
       mirror,
@@ -1255,6 +1400,7 @@ export class RemoteRuntimes {
       dead: attached.dead,
       reason: attached.reason,
       underWay: turnUnderWay(session, attached.runtimeId),
+      pendingRequests: attached.pendingRequests ?? [],
     };
   }
 

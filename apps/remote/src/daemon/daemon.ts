@@ -55,7 +55,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { createConnection, createServer, type Socket } from "node:net";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 import * as oar from "@botiverse/oar";
 import * as kernel from "@botiverse/oar/kernel";
 import type {
@@ -76,6 +76,8 @@ import {
 } from "../rust-acceleration";
 import {
   DAEMON_IDLE_MS,
+  DEFAULT_JOURNAL_BYTES,
+  DEFAULT_MCP_HOLD_MS,
   decodeAllFrames,
   encodeFrame,
   encodeJson,
@@ -103,7 +105,7 @@ import {
   type RefusalShape,
 } from "./errors";
 import { machineOptions } from "./permissions";
-import { leftOut, Ring } from "./records";
+import { leftOut, Ring, sweepJournals } from "./records";
 import { makeServices } from "./services";
 import { Writer } from "./writer";
 
@@ -117,8 +119,21 @@ export interface DaemonOptions {
    * lets an idle one go. Default ten minutes.
    */
   readonly unattendedMs?: number;
-  /** The bytes of records kept per session for a host that comes back. Default 32 MiB. */
+  /** The bytes of records kept in hot memory per session. Default 32 MiB. */
   readonly retainBytes?: number;
+  /** Disk WAL journal budget per session (0 disables disk journal). Defaults to 256 MiB unless `retainBytes` is explicitly overridden without `journalBytes`. */
+  readonly journalBytes?: number;
+  /** Grace window (ms) to hold MCP tool calls while the Yuki host is reconnecting/restarting. Default 25 s; 0 fails immediately. */
+  readonly mcpHoldMs?: number;
+  /** Runtime offering build flavor: `"remote"` omits Pi SDK; `"host"` includes all local runtimes (including Pi). */
+  readonly build?: "host" | "remote";
+  /** Optional pre-built runtime registry (used by local daemon tests with scripted runtimes). */
+  readonly registry?: import("@yuki/runtimes").Registry;
+  /** Custom stdio MCP shim launcher (used by local SessionBroker when running outside the bundled yuki-remote.cjs). */
+  readonly mcpShim?: {
+    readonly command: string;
+    readonly args: (bridgeId: string, paths: Paths) => string[];
+  };
   /** Records in flight (`sent - ack`) a host may have before the pump waits for its ack. 0: no window. */
   readonly ackWindow?: number;
   /** Capture the login shell's environment for the CLIs (default on). */
@@ -157,6 +172,8 @@ interface Entry {
   /** The bridges the host asked for it (`mcp` of its `session.start`): the session's, closed with it. */
   readonly bridges: readonly string[];
   readonly ring: Ring;
+  /** Unresolved `toApp` interactive requests (user questions / approvals) waiting for a host answer. */
+  readonly pendingRequests: Map<string, RawEvent>;
   dead: boolean;
   diedAt: number | null;
   reason: string | null;
@@ -182,14 +199,28 @@ interface Deferred {
   readonly run: (gap?: RefusalShape) => void;
 }
 
+interface HeldMcp {
+  readonly data: string;
+  readonly timer: ReturnType<typeof setTimeout>;
+  readonly why: "disconnected" | "offline";
+}
+
 interface Bridge {
   readonly bridgeId: string;
   readonly name: string;
   readonly hostId: string;
   owner: Client | null;
   shim: Client | null;
-  /** Request ids the CLI's MCP client is waiting on, to answer with an error when the host is gone. */
-  readonly pending: Set<number | string>;
+  /** True once the current owner has registered its local bridge handlers and is ready to receive traffic. */
+  claimed: boolean;
+  /** Timestamp when the host disconnected; bounds the grace hold window across sequential calls. */
+  disconnectedAt: number | null;
+  /** Request ids forwarded to the host, mapped to their raw JSON-RPC line so they can be replayed if the host drops mid-call. */
+  readonly pending: Map<number | string, string>;
+  /** Requests held during the reconnect grace window (`mcpHoldMs`) waiting for a host to return. */
+  readonly held: Map<number | string, HeldMcp>;
+  /** Notifications (no JSON-RPC id) queued while the host is away. */
+  readonly heldNotifications: string[];
 }
 
 interface Client {
@@ -305,11 +336,20 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   const idleMs = options.idleMs ?? DAEMON_IDLE_MS;
   const unattendedMs = options.unattendedMs ?? UNATTENDED_SESSION_MS;
   const retainBytes = options.retainBytes ?? 32 * 1024 * 1024;
+  const journalBytes =
+    options.journalBytes ??
+    (options.retainBytes !== undefined ? 0 : DEFAULT_JOURNAL_BYTES);
+  const mcpHoldMs =
+    options.mcpHoldMs !== undefined
+      ? Math.max(0, options.mcpHoldMs)
+      : Math.min(DEFAULT_MCP_HOLD_MS, unattendedMs);
+  const mcpShim = options.mcpShim;
   const ackWindow = options.ackWindow ?? 0;
   const logFile = options.logFile ?? `${at.logs}/daemon.log`;
   await mkdir(at.run, { recursive: true, mode: 0o700 });
   await mkdir(at.logs, { recursive: true, mode: 0o700 });
   await chmod(at.run, 0o700).catch(() => undefined);
+  sweepJournals(at.journal);
   const sink = (line: string): Promise<void> =>
     appendFile(logFile, line).catch(() => undefined);
   const log = (
@@ -364,8 +404,11 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       { pidFile: at.pidFile, pid, run: run.slice(0, 200) },
     );
   }
-  // A socket file left by a daemon that died: nothing answers on it.
-  await rm(at.socket, { force: true }).catch(() => undefined);
+  // A socket file left by a daemon that died: nothing answers on it (named pipes on Windows are not filesystem paths).
+  const isNamedPipe = at.socket.startsWith("\\\\.\\pipe\\");
+  if (!isNamedPipe) {
+    await rm(at.socket, { force: true }).catch(() => undefined);
+  }
 
   const started = Date.now();
   const pidText = `${process.pid} ${started} ${self.sha256}\n`;
@@ -410,6 +453,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     paths: at,
     login,
     withRuntimes: options.withRuntimes,
+    build: options.build,
+    registry: options.registry,
     // What the dependencies of a worktree came to (`reposcan/deps.ts`): a line in the daemon's log
     // and nothing more, since a machine that cannot install them leaves the executor to it.
     warn: (message) => {
@@ -591,9 +636,29 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
 
   /* ---------------------------------------------------------------- sessions */
 
+  const trackPendingRequest = (entry: Entry, record: RawEvent): void => {
+    if (record.kind === "request" && record.direction === "toApp") {
+      entry.pendingRequests.set(record.id, record);
+      return;
+    }
+    if (record.kind === "response") {
+      entry.pendingRequests.delete(record.requestId);
+      return;
+    }
+    if (
+      record.sessionId === entry.sessionId &&
+      record.agentPath.length === 0 &&
+      record.kind === "frame" &&
+      record.body.events.some((event) => event.kind === "turn_ended")
+    ) {
+      entry.pendingRequests.clear();
+    }
+  };
+
   const observe = (entry: Entry): void => {
     entry.unsubscribe = entry.session.rawEvents((record) => {
       entry.work.seeRecord(record);
+      trackPendingRequest(entry, record);
       entry.ring.push(record);
       const root =
         record.sessionId === entry.sessionId && record.agentPath.length === 0;
@@ -613,6 +678,12 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     });
   };
 
+  const clearHeldBridge = (bridge: Bridge): void => {
+    for (const item of bridge.held.values()) clearTimeout(item.timer);
+    bridge.held.clear();
+    bridge.heldNotifications.length = 0;
+  };
+
   /**
    * The session's end takes its bridges with it: the host that served the tools is told, and the
    * CLI's MCP server, when one is still there, is told too and goes. Nothing is served for a
@@ -626,7 +697,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       const shim = bridge.shim;
       bridge.owner = null;
       bridge.shim = null;
+      bridge.claimed = false;
       bridge.pending.clear();
+      clearHeldBridge(bridge);
       bridges.delete(bridgeId);
       owner?.bridges.delete(bridgeId);
       shim?.bridges.delete(bridgeId);
@@ -641,6 +714,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     if (entry.dead) return;
     entry.dead = true;
     entry.diedAt = Date.now();
+    entry.pendingRequests.clear();
     // One the daemon is letting go says so to the host that comes back, and not the signal its
     // going came by.
     entry.reason = entry.lettingGo ? LET_GO : reason;
@@ -838,20 +912,23 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         throw badRequest("session.start needs the installation");
       const given = (params.options ?? {}) as SessionOptions;
       const mcp = (params.mcp ?? []) as { name: string; bridgeId: string }[];
-      // The host's tools come back over the bridge: a stdio MCP server the CLI starts, which is this program.
-      // It is told the root the daemon was, so that it finds this daemon's socket and not the default one's.
+      // The host's tools come back over the bridge: a stdio MCP server the CLI starts.
+      // It is told the root (or socket) of this daemon so it connects to the right listener.
       const bridged: import("@botiverse/oar").McpServer[] = mcp.map(
         (entry) => ({
           name: entry.name,
-          command: process.execPath,
-          args: [
-            selfPath(),
-            "mcp",
-            "--bridge",
-            entry.bridgeId,
-            "--root",
-            at.root,
-          ],
+          command: mcpShim?.command ?? process.execPath,
+          args:
+            mcpShim !== undefined
+              ? mcpShim.args(entry.bridgeId, at)
+              : [
+                  selfPath(),
+                  "mcp",
+                  "--bridge",
+                  entry.bridgeId,
+                  "--root",
+                  at.root,
+                ],
         }),
       );
       if (params.runtimeLibrary === true && !isLeaderLaunch(given)) {
@@ -930,7 +1007,11 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           hostId,
           owner: client,
           shim: null,
-          pending: new Set(),
+          claimed: true,
+          disconnectedAt: null,
+          pending: new Map(),
+          held: new Map(),
+          heldNotifications: [],
         });
         client.bridges.add(each.bridgeId);
       }
@@ -996,23 +1077,32 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       const initial = session.records();
       // A record too large for the connection (a picture the agent read, a tool's whole output) is
       // left out in the ring; the host is told as it happens, and reads it of the record in its place.
-      const ring = new Ring(retainBytes, (seq, bytes, record) => {
-        log("session", "a record too large for the connection was left out", {
-          sessionId: session.id,
-          seq,
-          bytes,
-          kind: record.kind,
-        });
-        for (const client of hostClients())
-          if (client.attached.has(session.id))
-            notify(client, "session.record_left_out", {
-              sessionId: session.id,
-              seq,
-              bytes,
-              kind: record.kind,
-            });
-      });
+      entries.get(session.id)?.ring.forget();
+      const safeSessionDir = session.id.replace(/[^a-zA-Z0-9._-]/g, "_");
+      const ring = new Ring(
+        retainBytes,
+        (seq, bytes, record) => {
+          log("session", "a record too large for the connection was left out", {
+            sessionId: session.id,
+            seq,
+            bytes,
+            kind: record.kind,
+          });
+          for (const client of hostClients())
+            if (client.attached.has(session.id))
+              notify(client, "session.record_left_out", {
+                sessionId: session.id,
+                seq,
+                bytes,
+                kind: record.kind,
+              });
+        },
+        journalBytes > 0
+          ? { dir: join(at.journal, safeSessionDir), maxBytes: journalBytes }
+          : undefined,
+      );
       const work = new SessionWork(runtimeId);
+      const pendingRequests = new Map<string, RawEvent>();
       for (const record of initial) {
         work.seeRecord(record);
         ring.push(record);
@@ -1035,6 +1125,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         ops: new Map(),
         bridges: mcp.map((each) => each.bridgeId),
         ring,
+        pendingRequests,
         dead: false,
         diedAt: null,
         reason: null,
@@ -1043,6 +1134,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         lettingGo: false,
         readTo: -1,
       };
+      for (const record of initial) trackPendingRequest(entry, record);
       entries.set(entry.sessionId, entry);
       observe(entry);
       client.attached.set(entry.sessionId, -1);
@@ -1357,12 +1449,16 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       ...(!entry.dead && entry.work.hasTasks
         ? { nativeWork: true, restricted: entry.restricted }
         : {}),
+      ...(!entry.dead && entry.pendingRequests.size > 0
+        ? { pendingRequests: entry.pendingRequests.size }
+        : {}),
       // …and whether it said what no host has read (kept for the host that comes back).
       unread: unread(entry),
       reason: entry.reason,
       startedAt: entry.startedAt,
       records: entry.ring.length,
       bytes: entry.ring.bytes,
+      diskBytes: entry.ring.diskBytes,
       firstSeq: entry.ring.firstSeq,
       lastSeq: entry.ring.lastSeq,
       ageMs: Date.now() - entry.startedAt,
@@ -1375,6 +1471,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       connected: bridge.owner !== null && !bridge.owner.closed,
       shim: bridge.shim !== null && !bridge.shim.closed,
       pending: bridge.pending.size,
+      held: bridge.held.size,
     })),
     clients: [...clients].map((client) => ({
       id: client.id,
@@ -1433,6 +1530,70 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     });
   };
 
+  const bridgeOfflineMessage = (why: "disconnected" | "offline"): string =>
+    why === "disconnected"
+      ? "the Yuki host disconnected before answering; its tools cannot be reached"
+      : "the Yuki host is not connected to this machine right now; its tools cannot be reached until it reconnects";
+
+  const holdBridgeRequest = (
+    bridge: Bridge,
+    id: number | string,
+    data: string,
+    why: "disconnected" | "offline",
+  ): void => {
+    const existing = bridge.held.get(id);
+    if (existing !== undefined) clearTimeout(existing.timer);
+    if (bridge.disconnectedAt === null) bridge.disconnectedAt = Date.now();
+    const remainingMs = Math.max(
+      0,
+      bridge.disconnectedAt + mcpHoldMs - Date.now(),
+    );
+    if (remainingMs <= 0) {
+      if (bridge.shim !== null && !bridge.shim.closed) {
+        toShimError(
+          bridge.shim,
+          bridge.bridgeId,
+          id,
+          bridgeOfflineMessage(why),
+        );
+      }
+      return;
+    }
+    const timer = setTimeout(() => {
+      bridge.held.delete(id);
+      if (bridge.shim !== null && !bridge.shim.closed) {
+        toShimError(
+          bridge.shim,
+          bridge.bridgeId,
+          id,
+          bridgeOfflineMessage(why),
+        );
+      }
+    }, remainingMs);
+    timer.unref?.();
+    bridge.held.set(id, { data, timer, why });
+  };
+
+  const flushBridge = (bridge: Bridge): void => {
+    const owner = bridge.owner;
+    if (owner === null || owner.closed || !bridge.claimed) return;
+    bridge.disconnectedAt = null;
+    const notes = bridge.heldNotifications.splice(0);
+    for (const data of notes) {
+      notify(owner, "mcp.write", { bridgeId: bridge.bridgeId, data });
+    }
+    const held = [...bridge.held.entries()];
+    bridge.held.clear();
+    for (const [id, item] of held) {
+      clearTimeout(item.timer);
+      bridge.pending.set(id, item.data);
+      notify(owner, "mcp.write", {
+        bridgeId: bridge.bridgeId,
+        data: item.data,
+      });
+    }
+  };
+
   /**
    * What the daemon does for each notification of the host's (`Notifications`), by name: one it
    * does not know is a line in the log, as it always was.
@@ -1467,6 +1628,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       // What the server before it was waiting on ended with it: the ids it knew are not the
       // ones this one will write.
       bridge.pending.clear();
+      clearHeldBridge(bridge);
       client.bridges.add(bridgeId);
       log("mcp", "shim connected", {
         bridgeId,
@@ -1487,22 +1649,21 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       }
       if (client.kind === "shim") {
         const parsed = parseMcp(data);
-        if (parsed?.id !== undefined) bridge.pending.add(parsed.id);
-        if (bridge.owner === null || bridge.owner.closed) {
-          if (parsed?.id !== undefined)
-            toShimError(
-              client,
-              bridgeId,
-              parsed.id,
-              "the Yuki host is not connected to this machine right now; its tools cannot be reached until it reconnects",
-            );
+        if (bridge.owner === null || bridge.owner.closed || !bridge.claimed) {
+          if (parsed?.id !== undefined) {
+            holdBridgeRequest(bridge, parsed.id, data, "offline");
+          } else if (mcpHoldMs > 0 && bridge.heldNotifications.length < 32) {
+            bridge.heldNotifications.push(data);
+          }
           return;
         }
+        if (parsed?.id !== undefined) bridge.pending.set(parsed.id, data);
         notify(bridge.owner, "mcp.write", { bridgeId, data });
         return;
       }
       // The host's answer: the bridge speaks over the connection that last wrote for it.
       bridge.owner = client;
+      bridge.claimed = true;
       client.bridges.add(bridgeId);
       const parsed = parseMcp(data);
       if (parsed?.id !== undefined) bridge.pending.delete(parsed.id);
@@ -1514,6 +1675,20 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         return;
       }
       notify(bridge.shim, "mcp.write", { bridgeId, data });
+    },
+    "mcp.claim": (client, params) => {
+      const sessionId = String(params.sessionId ?? "");
+      const entry = entries.get(sessionId);
+      if (entry === undefined) return;
+      for (const bridgeId of entry.bridges) {
+        const bridge = bridges.get(bridgeId);
+        if (bridge === undefined) continue;
+        bridge.owner?.bridges.delete(bridge.bridgeId);
+        bridge.owner = client;
+        bridge.claimed = true;
+        client.bridges.add(bridge.bridgeId);
+        flushBridge(bridge);
+      }
     },
     "mcp.close": (client, params) => {
       const bridgeId = String(params.bridgeId ?? "");
@@ -1530,11 +1705,18 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             bridgeId,
             reason: String(params.reason ?? "the CLI closed its MCP server"),
           });
-        log("mcp", "shim closed", { bridgeId, pending: bridge.pending.size });
+        log("mcp", "shim closed", {
+          bridgeId,
+          pending: bridge.pending.size,
+          held: bridge.held.size,
+        });
         bridge.pending.clear();
+        clearHeldBridge(bridge);
         return;
       }
       bridge.owner = null;
+      bridge.claimed = false;
+      clearHeldBridge(bridge);
       if (bridge.shim !== null && !bridge.shim.closed)
         notify(bridge.shim, "mcp.close", {
           bridgeId,
@@ -1767,12 +1949,16 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         );
       }
       // The session's bridges speak over the newest connection that attached to it.
+      const claimBridges = params.claimBridges === true;
       let tookOver = 0;
+      const ownedBridges: Bridge[] = [];
       for (const bridge of bridges.values()) {
         if (bridge.hostId !== entry.hostId) continue;
         bridge.owner?.bridges.delete(bridge.bridgeId);
         bridge.owner = client;
+        bridge.claimed = !claimBridges;
         client.bridges.add(bridge.bridgeId);
+        ownedBridges.push(bridge);
         tookOver += 1;
       }
       entry.gaps.delete(client);
@@ -1820,10 +2006,16 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
               bridgeId: bridge.bridgeId,
               name: bridge.name,
             })),
+          ...(entry.pendingRequests.size > 0
+            ? { pendingRequests: [...entry.pendingRequests.values()] }
+            : {}),
         },
         sessionId,
         toSeq,
       );
+      if (!claimBridges) {
+        for (const bridge of ownedBridges) flushBridge(bridge);
+      }
     },
     "session.control": async (client, id, params) => {
       const entry = requireEntry(params);
@@ -2160,6 +2352,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         if (bridge === undefined || bridge.shim !== client) continue;
         bridge.shim = null;
         bridge.pending.clear();
+        clearHeldBridge(bridge);
         if (bridge.owner !== null && !bridge.owner.closed)
           notify(bridge.owner, "mcp.close", {
             bridgeId,
@@ -2171,19 +2364,20 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         const bridge = bridges.get(bridgeId);
         if (bridge === undefined) continue;
         bridge.owner = null;
-        // Calls the CLI is waiting on must not hang until a reconnect that may never come.
+        bridge.claimed = false;
+        bridge.disconnectedAt = Date.now();
+        // Hold in-flight calls for the bounded reconnect window (`mcpHoldMs`) so a brief host
+        // restart can replay them seamlessly; when `mcpHoldMs === 0` or the window expires, they
+        // fail cleanly with `bridge_disconnected`.
+        const pending = [...bridge.pending.entries()];
+        bridge.pending.clear();
         if (bridge.shim !== null && !bridge.shim.closed) {
-          for (const pending of bridge.pending)
-            toShimError(
-              bridge.shim,
-              bridgeId,
-              pending,
-              "the Yuki host disconnected before answering; its tools cannot be reached",
-            );
+          for (const [reqId, data] of pending) {
+            holdBridgeRequest(bridge, reqId, data, "disconnected");
+          }
           // The shim stays: it is the CLI's MCP server, and the CLI's turn may outlive this connection.
           notify(bridge.shim, "mcp.hostLost", { bridgeId });
         }
-        bridge.pending.clear();
       }
     }
     client.bridges.clear();
@@ -2292,7 +2486,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     const kept = await readFile(at.pidFile, "utf8").catch(() => "");
     if (kept !== pidText) return;
     await rm(at.pidFile, { force: true }).catch(() => undefined);
-    await rm(at.socket, { force: true }).catch(() => undefined);
+    if (!isNamedPipe) {
+      await rm(at.socket, { force: true }).catch(() => undefined);
+    }
   };
 
   const shutdown = async (why: string, force: boolean): Promise<void> => {
@@ -2312,7 +2508,11 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     await Promise.allSettled(
       liveSessions().map((entry) => entry.session.dispose()),
     );
-    for (const entry of entries.values()) entry.unsubscribe();
+    for (const bridge of bridges.values()) clearHeldBridge(bridge);
+    for (const entry of entries.values()) {
+      entry.unsubscribe();
+      entry.ring.forget();
+    }
     for (const client of [...clients]) {
       notify(client, "daemon.stopping", { why });
       client.socket.end();
@@ -2359,7 +2559,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     await takeAway();
     return ended.promise;
   }
-  await chmod(at.socket, 0o600).catch(() => undefined);
+  if (!isNamedPipe) {
+    await chmod(at.socket, 0o600).catch(() => undefined);
+  }
   log("daemon", "listening", {
     socket: at.socket,
     pidFile: at.pidFile,

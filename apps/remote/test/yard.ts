@@ -82,6 +82,8 @@ export interface DaemonOptions {
   /** After this long with no host connected, a session with nothing under way is let go (default ten minutes). */
   readonly unattendedMs?: number;
   readonly retainBytes?: number;
+  readonly journalBytes?: number;
+  readonly mcpHoldMs?: number;
   readonly ackWindow?: number;
   /** Capture the login shell's environment (off: the daemon starts without asking a shell). */
   readonly loginShell?: boolean;
@@ -141,6 +143,12 @@ export async function startDaemon(
     ...(options.retainBytes === undefined
       ? []
       : ["--retain-bytes", String(options.retainBytes)]),
+    ...(options.journalBytes === undefined
+      ? []
+      : ["--journal-bytes", String(options.journalBytes)]),
+    ...(options.mcpHoldMs === undefined
+      ? []
+      : ["--mcp-hold-ms", String(options.mcpHoldMs)]),
     ...(options.ackWindow === undefined
       ? []
       : ["--ack-window", String(options.ackWindow)]),

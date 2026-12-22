@@ -128,6 +128,10 @@ async function daemon(): Promise<void> {
     ...(has("--retain-bytes")
       ? { retainBytes: number("--retain-bytes", 0) }
       : {}),
+    ...(has("--journal-bytes")
+      ? { journalBytes: number("--journal-bytes", 0) }
+      : {}),
+    ...(has("--mcp-hold-ms") ? { mcpHoldMs: number("--mcp-hold-ms", 0) } : {}),
     ...(has("--ack-window") ? { ackWindow: number("--ack-window", 0) } : {}),
     loginShell: !has("--no-login-shell"),
     loginTimeoutMs: number("--login-timeout-ms", 5_000),

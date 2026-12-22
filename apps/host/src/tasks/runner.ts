@@ -181,7 +181,11 @@ interface TaskRunnerDeps extends ReportDelivery {
       | undefined;
   };
   conversations: { get(id: string): { id: string; name: string } | undefined };
-  sessions: RunSessions & Pick<Sessions, "refusedOf" | "takesImages">;
+  sessions: RunSessions &
+    Pick<
+      Sessions,
+      "refusedOf" | "takesImages" | "isDaemonHosted" | "isLocalBrokerOnline"
+    >;
   /**
    * The SSH machines tasks work on too (`ssh/hosts.ts`): how each stands, and when one moves. Left
    * out, tasks work on this machine alone.
@@ -276,16 +280,23 @@ export class TaskRunner implements TaskRuns {
   #lookAgain(): void {
     for (const runId of [...this.#away]) {
       const run = this.#deps.runs.get(runId);
-      if (run === undefined || run.status !== "running") {
+      if (
+        run === undefined ||
+        (run.status !== "running" && run.status !== "starting")
+      ) {
         this.#away.delete(runId);
         continue;
       }
       const machineId = run.machineId;
-      if (!this.#elsewhere(machineId)) {
+      if (!this.#survivesRestart(machineId)) {
         this.#away.delete(runId);
         continue;
       }
-      const standing = this.#deps.ssh?.standing(machineId) ?? "down";
+      const standing = this.#elsewhere(machineId)
+        ? (this.#deps.ssh?.standing(machineId) ?? "down")
+        : this.#deps.sessions.isLocalBrokerOnline()
+          ? "online"
+          : "down";
       if (standing === "trying") continue;
       this.#away.delete(runId);
       if (standing === "down") {
@@ -343,7 +354,23 @@ export class TaskRunner implements TaskRuns {
    * their machines are linked (`#lookAgain`).
    */
   recover(): void {
-    const goesOn = (run: RunRecord): boolean => this.#elsewhere(run.machineId);
+    const goesOn = (run: RunRecord): boolean => {
+      if (!this.#survivesRestart(run.machineId)) return false;
+      // On primary machine with local broker, only keep runs if the existing broker is actually alive.
+      if (
+        !this.#elsewhere(run.machineId) &&
+        !this.#deps.sessions.isLocalBrokerOnline()
+      ) {
+        return false;
+      }
+      if (run.status === "running") return true;
+      // A daemon-hosted `starting` run can only resume if its daemon session already opened.
+      if (run.status === "starting" && run.sessionId !== null) {
+        const session = this.#deps.sessions.get(run.sessionId);
+        return session?.nativeId != null;
+      }
+      return false;
+    };
     for (const run of this.#deps.runs.recover(RUN_RESTART_TEXT, goesOn)) {
       if (run.sessionId)
         void this.#deps.sessions.recoverUsage(
@@ -358,7 +385,7 @@ export class TaskRunner implements TaskRuns {
       });
     }
     for (const run of this.#deps.runs.open())
-      if (goesOn(run) && run.status === "running") this.#away.add(run.id);
+      if (goesOn(run)) this.#away.add(run.id);
   }
 
   /* ---------------------------------------------------------------- asking for runs */
@@ -899,9 +926,21 @@ export class TaskRunner implements TaskRuns {
    * for, whose queue waits for its host to be linked, and whose session the host is a thin client
    * of (`agent-files.ts` says which machine is this one's).
    */
-  /** Whether a run's machine is an SSH host's, whose runs go on through a stop of the host. */
+  /** Whether a run's machine is an SSH host's. */
   onAnotherMachine(machineId: string | null): boolean {
     return this.#elsewhere(machineId);
+  }
+
+  /** Whether a run on `machineId` is hosted by an out-of-process daemon and survives host restarts. */
+  survivesRestart(machineId: string | null): boolean {
+    return this.#survivesRestart(machineId);
+  }
+
+  #survivesRestart(machineId: string | null): boolean {
+    return (
+      this.#elsewhere(machineId) ||
+      this.#deps.sessions.isDaemonHosted(machineId)
+    );
   }
 
   #elsewhere(machineId: string | null): machineId is string {
@@ -1194,9 +1233,8 @@ export class TaskRunner implements TaskRuns {
           error: `${agent.name} runs on another machine than this task's execution machine.`,
         },
       };
-    // On an SSH machine the session is the machine's, and the host's a thin client of it
-    // (`ssh/runtimes.ts`): as the host stops, the run goes on there.
-    const remote = this.#elsewhere(machineId);
+    // On a daemon-hosted machine (SSH or local SessionBroker) the session outlives a host stop.
+    const remote = this.#survivesRestart(machineId);
     live.remote = remote;
 
     // A runtime that takes no tools from the host cannot be told to report on the task, and a run
@@ -1488,7 +1526,8 @@ export class TaskRunner implements TaskRuns {
     } finally {
       clearInterval(timer);
       await pending;
-      saved = (this.#closing && this.#elsewhere(machineId)) || (await save());
+      saved =
+        (this.#closing && this.#survivesRestart(machineId)) || (await save());
     }
     if (!saved && result.ended.status === "completed")
       return {

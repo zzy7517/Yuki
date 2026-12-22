@@ -8,6 +8,10 @@
   "exports": {
     ".": "./src/index.ts",
     "./protocol": "./src/protocol.ts",
+    "./daemon": "./src/daemon/daemon.ts",
+    "./records": "./src/daemon/records.ts",
+    "./self": "./src/self.ts",
+    "./mcp-shim": "./src/mcp-shim.ts",
     "./library-migrations": "./src/library-migrations.ts",
     "./workspace-file": "./src/workspace-file.ts",
     "./workspace-ops": "./src/workspace-ops.ts",

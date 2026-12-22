@@ -1872,7 +1872,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
   });
 
   it("carries the CLI's MCP server to the host over the bridge, answers a call left hanging when the host goes, and speaks again when it is back", async () => {
-    const one = await daemon();
+    const one = await daemon({ mcpHoldMs: 0 });
     const host = await Client.open(one.paths.socket);
     const started = await host.ask<{ sessionId: string }>(
       "session.start",

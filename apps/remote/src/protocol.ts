@@ -102,6 +102,10 @@ export const SENTINEL_MS = 15_000;
 export const UNATTENDED_SESSION_MS = 10 * 60_000;
 /** How long a remote daemon with no sessions and no connected host stays alive before exiting. */
 export const DAEMON_IDLE_MS = 15 * 60_000;
+/** Default disk WAL journal capacity per session (256 MiB). */
+export const DEFAULT_JOURNAL_BYTES = 256 * 1024 * 1024;
+/** Default grace window to hold MCP tool calls while the Yuki host is reconnecting/restarting. */
+export const DEFAULT_MCP_HOLD_MS = 25_000;
 
 export const HEADER = 13;
 export const FrameType = { Regular: 1, Handshake: 2, KeepAlive: 9 } as const;
@@ -275,7 +279,12 @@ export interface Methods {
   >;
   /** Read a session's stream again from `afterSeq`: what came since is replayed, or refused `gap`. */
   readonly "session.attach": Method<
-    { readonly sessionId: string; readonly afterSeq: number },
+    {
+      readonly sessionId: string;
+      readonly afterSeq: number;
+      /** When true, the daemon waits for `mcp.claim` before flushing held bridge traffic. */
+      readonly claimBridges?: boolean;
+    },
     Attached,
     typeof ErrorCode.gap | typeof ErrorCode.unknown_session
   >;
@@ -500,6 +509,8 @@ export interface Notifications {
   /** A JSON-RPC line of that server's, on its way to the host's tools (and back). */
   readonly "mcp.write": { readonly bridgeId: string; readonly data: string };
   readonly "mcp.close": { readonly bridgeId: string; readonly reason?: string };
+  /** Sent by the host after registering its local MCP bridges on `session.attach`, flushing held calls. */
+  readonly "mcp.claim": { readonly sessionId: string };
   /** A place op the host no longer waits for. */
   readonly "places.cancel": { readonly callId: string };
 }
@@ -561,6 +572,8 @@ export interface RemoteSessionStatus {
   readonly nativeWork?: boolean;
   /** Reported together with nativeWork, so a new host need not infer the role. */
   readonly restricted?: boolean;
+  /** Number of unresolved `toApp` interactive requests (questions/approvals) waiting on this session. */
+  readonly pendingRequests?: number;
   /** Whether it said what no host has read yet: kept on the machine until one does (the same builds say it). */
   readonly unread?: boolean;
   readonly reason: string | null;
@@ -642,6 +655,8 @@ export interface Attached {
     readonly bridgeId: string;
     readonly name: string;
   }[];
+  /** Unresolved `toApp` interactive requests (user questions / approvals) waiting for a host answer. */
+  readonly pendingRequests?: readonly RawEvent[];
 }
 
 /** What `session.members` answers. */

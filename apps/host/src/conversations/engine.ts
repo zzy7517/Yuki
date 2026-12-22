@@ -234,7 +234,12 @@ interface EngineDeps {
    * before it is written.
    */
   machines?:
-    | { primaryId: string; online(machineId: string): boolean }
+    | {
+        primaryId: string;
+        online(machineId: string): boolean;
+        standing?(machineId: string): "online" | "trying" | "down";
+        daemonHosted?(machineId: string | null): boolean;
+      }
     | undefined;
   /** A reply reached `done`: a channel sends it back to the person it answers. */
   onReply?:
@@ -344,8 +349,23 @@ export class Engine {
   readonly #changed: (conversationIds: readonly string[]) => void;
   readonly #stopGraceMs: number;
   readonly #machines:
-    | { primaryId: string; online(machineId: string): boolean }
+    | {
+        primaryId: string;
+        online(machineId: string): boolean;
+        standing?(machineId: string): "online" | "trying" | "down";
+        daemonHosted?(machineId: string | null): boolean;
+      }
     | undefined;
+  /** Ordinary chat replies left running on a daemon-hosted machine when the host restarted. */
+  readonly #awayChats = new Map<
+    string,
+    {
+      conversationId: string;
+      agentId: string;
+      machineId: string;
+      sessionId: string;
+    }
+  >();
   /** Whether a member's files are on this host, and what its runtime makes of them (`agent-files.ts`). */
   readonly #files: AgentFiles;
   readonly #onReply:
@@ -1139,25 +1159,152 @@ export class Engine {
     return;
   }
 
-  /** A queued input or a scheduler may still own the reply. Apply the
+  /** Whether an in-flight non-task chat reply can be rejoined on a daemon-hosted machine after restart. */
+  #canRejoinChat(row: MessageRecord): {
+    conversationId: string;
+    agentId: string;
+    machineId: string;
+    sessionId: string;
+  } | null {
+    if (
+      (row.status !== "working" && row.status !== "waiting_for_input") ||
+      row.agentId === null ||
+      this.#scheduleOf(row)
+    )
+      return null;
+    const agent = this.#agents.get(row.agentId);
+    if (!agent) return null;
+    const machineId = agent.machineId ?? this.#machines?.primaryId ?? null;
+    if (
+      machineId === null ||
+      this.#machines?.daemonHosted?.(machineId) !== true
+    )
+      return null;
+    const participant = this.#conversations.participant(
+      row.conversationId,
+      row.agentId,
+    );
+    const session =
+      participant?.sessionId == null
+        ? undefined
+        : this.#sessions.get(participant.sessionId);
+    if (!session || session.retired || session.nativeId === null) return null;
+    return {
+      conversationId: row.conversationId,
+      agentId: row.agentId,
+      machineId,
+      sessionId: session.id,
+    };
+  }
+
+  /** A queued input, a scheduler, or a daemon-hosted chat reply may still own the reply. Apply the
    * same recovery rule on graceful shutdown and after an abrupt exit. */
   #failInterrupted() {
     return this.#timeline.failInterrupted(
       RESTART_TEXT,
       (row) =>
         (row.status === "queued" && this.queue.pending(row.id)) ||
-        (this.#scheduleOf(row)?.recovers(row) ?? false),
+        (this.#scheduleOf(row)?.recovers(row) ?? false) ||
+        this.#canRejoinChat(row) !== null,
     );
   }
 
-  /** Recover only explicit single-agent queue entries. A group or a reply
-   * already handed to a runtime retains the normal interruption semantics. */
+  /** Recover explicit single-agent queue entries and register daemon-hosted chat replies for reattach. */
   recover() {
     const touched = this.#failInterrupted();
     if (touched.length) this.#changed(touched);
+    for (const row of this.#timeline.active()) {
+      const info = this.#canRejoinChat(row);
+      if (info !== null) this.#awayChats.set(row.id, info);
+    }
     for (const row of this.queue.replies())
       this.#schedule(row.conversation_id, row.agent_id, row.id);
     this.#onRecover?.();
+  }
+
+  /** Rejoin any ordinary chat turns left running on `machineId` once its daemon is online. */
+  rejoinMachine(machineId: string): void {
+    if (this.#closing) return;
+    const standing =
+      this.#machines?.standing?.(machineId) ??
+      (this.#machines?.online(machineId) ? "online" : "down");
+    if (standing === "trying") return;
+    for (const [replyId, info] of [...this.#awayChats]) {
+      if (info.machineId !== machineId) continue;
+      this.#awayChats.delete(replyId);
+      if (standing === "down") {
+        const reply = this.#timeline.get(replyId);
+        if (
+          reply !== undefined &&
+          (reply.status === "working" || reply.status === "waiting_for_input")
+        ) {
+          this.#failed(reply, new Error(RESTART_TEXT));
+          this.#changed([reply.conversationId]);
+        }
+        continue;
+      }
+      void this.#rejoinChatReply(replyId, info).catch((error: unknown) =>
+        this.#warn(
+          `[conversations] could not rejoin chat reply ${replyId}: ${messageOf(error)}`,
+        ),
+      );
+    }
+  }
+
+  async #rejoinChatReply(
+    replyId: string,
+    info: {
+      conversationId: string;
+      agentId: string;
+      machineId: string;
+      sessionId: string;
+    },
+  ): Promise<void> {
+    await this.inSequence(info.conversationId, info.agentId, async () => {
+      if (this.#closing) return;
+      const reply = this.#timeline.get(replyId);
+      if (
+        reply === undefined ||
+        (reply.status !== "working" && reply.status !== "waiting_for_input")
+      )
+        return;
+      const conversation = this.#conversations.get(info.conversationId);
+      const agent = this.#agents.get(info.agentId);
+      const session = this.#sessions.get(info.sessionId);
+      if (!conversation || !agent || !session) {
+        this.#failed(reply, new Error(RESTART_TEXT));
+        this.#changed([reply.conversationId]);
+        return;
+      }
+      const taken = await this.#sessions.resumeChat(session, agent);
+      if ("gone" in taken) {
+        this.#failed(reply, new Error(RESTART_TEXT));
+        this.#changed([conversation.id]);
+        return;
+      }
+      const direct = conversation.directAgentId !== undefined;
+      await this.turn(
+        {
+          agent,
+          name: conversation.name,
+          session,
+          live: taken.live,
+          resumed: taken.outcome,
+        },
+        {
+          prompt: "",
+          images: [],
+          options: { hostQuestions: direct },
+          go: () => !this.#closing,
+        },
+        {
+          reply,
+          conversation,
+          agent,
+          seen: undefined,
+        },
+      );
+    });
   }
 
   /** Recheck the same turn after loading files. A report, stop, or new
@@ -2542,6 +2689,7 @@ export class Engine {
       };
       let outcome: RunOutcome;
       if (work.resumed !== undefined) {
+        work.live?.watchAsk(hooks.onAsk);
         const resumed = work.resumed;
         if (resumed && !input.go()) running.stop();
         work.resumed = undefined;
@@ -2610,7 +2758,10 @@ export class Engine {
           outcome = { ...answer, rows: [...outcome.rows, ...answer.rows] };
         }
       }
-      if (work.live?.detached && outcome.end.status === "aborted")
+      if (
+        (work.live?.detached || outcome.detached) &&
+        outcome.end.status === "aborted"
+      )
         return outcome;
       const failure =
         outcome.end.status === "failed"
@@ -3400,12 +3551,21 @@ export class Engine {
       ),
       this.#stopGraceMs,
     );
+    // Detach daemon-hosted sessions before stopping local replies so their turns continue on the
+    // daemon untouched and their rows stay `working` for the next host start to rejoin.
+    this.#sessions.detachRemote();
     // And no session begins a held input from here on, whatever a runtime still delivers.
     this.#sessions.closing();
     const touched = new Set<string>();
     for (const row of this.#timeline.active()) {
       // Queued inputs belong to their lane. Task runs stop through the scheduler.
-      if (row.status === "queued" || this.#scheduleOf(row)) continue;
+      // Daemon-hosted replies stay alive on their daemon and are rejoined on next startup.
+      if (
+        row.status === "queued" ||
+        this.#scheduleOf(row) ||
+        this.#canRejoinChat(row) !== null
+      )
+        continue;
       if (this.#stopRow(row).length > 0) touched.add(row.conversationId);
     }
     const drained = Promise.all([...this.#chains.values()]);

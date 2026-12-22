@@ -137,6 +137,7 @@ import type { HostPluginManager } from "./plugins";
 import type { MemoryLogPlugin } from "./plugins/memory-log";
 import { registerProjectUpdate } from "./project-update";
 import { productMemory } from "./memory/product";
+import type { LocalDaemon } from "./local-daemon";
 import type { SshHosts } from "./ssh/hosts";
 import { shellQuote } from "./ssh/run";
 import { messageOf, newId, type Store } from "./store";
@@ -220,6 +221,8 @@ interface ProductDeps {
   pricing?: PriceCatalog | undefined;
   /** The SSH hosts, whose folders are walked and added as projects. */
   ssh: SshHosts;
+  /** Optional local SessionBroker hosting primary-machine sessions out of process. */
+  localDaemon?: LocalDaemon | undefined;
   /** Optional per-host Rust build acceleration (huacnlee/cargo). */
   rustAcceleration: RustAccelerationService;
 }
@@ -572,7 +575,15 @@ export function registerProduct(deps: ProductDeps): Product {
     changed: moved,
     machines: {
       primaryId: primary.id,
-      online: (machineId) => ssh.online(machineId),
+      online: (machineId) =>
+        machineId === primary.id ? true : ssh.online(machineId),
+      standing: (machineId) =>
+        machineId === primary.id
+          ? deps.localDaemon
+            ? deps.localDaemon.standing()
+            : "online"
+          : ssh.standing(machineId),
+      daemonHosted: (machineId) => sessions.isDaemonHosted(machineId),
     },
     onReply: (reply, conversation) => deliver?.(reply, conversation),
     onWorking: (reply, conversation) => working?.(reply, conversation),
@@ -3600,16 +3611,19 @@ export function registerProduct(deps: ProductDeps): Product {
             throw new Refusal("task_too_long", "Task too long");
           const machine = agent.machineId ?? primary.id;
           const runtimeId = args.optionalString("runtime") ?? source.runtime;
-          const runtime =
-            machine === primary.id
-              ? runtimes.seats.get(runtimeId)?.runtime
-              : ssh.requireRuntimes(machine).get(runtimeId);
+          const runtime = await sessions.runtimeForSubagent(machine, runtimeId);
           if (!runtime) throw new Refusal("unknown_runtime", "Unknown runtime");
           const id = await live.children.spawn(
             runtime,
             source.cwd,
             runtimeId === source.runtime ? source.model : null,
             task,
+            runtime instanceof ThinRuntime
+              ? {
+                  forHostId: (childId) =>
+                    runtime.forHostId(`subagent:${source.id}:${childId}`),
+                }
+              : undefined,
           );
           return { id };
         }
@@ -4389,7 +4403,10 @@ export function registerProduct(deps: ProductDeps): Product {
           if (
             conversation === undefined ||
             conversation.taskId !== undefined ||
-            !onThisMachine(agents.get(row.agentId ?? "")?.machineId ?? null)
+            !onThisMachine(agents.get(row.agentId ?? "")?.machineId ?? null) ||
+            sessions.isDaemonHosted(
+              agents.get(row.agentId ?? "")?.machineId ?? null,
+            )
           )
             return [];
           return [{ kind: "reply" as const, name: conversation.name }];

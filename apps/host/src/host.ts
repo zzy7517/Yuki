@@ -25,6 +25,7 @@ import { createAccess } from "./access";
 import { Agents } from "./agents";
 import { applyMigrations, type DB, loadMigrations, openDatabase } from "./db";
 import { createSite } from "./http";
+import { LocalDaemon, type LocalDaemonOptions } from "./local-daemon";
 import { Machines } from "./machines";
 import { createWire } from "./pipe/wire-service";
 import { type PipeServer, servePipe } from "./pipe/serve";
@@ -155,6 +156,8 @@ export interface HostOptions {
         busy?: (() => UpgradeBusy[]) | undefined;
       }
     | undefined;
+  /** Optional local SessionBroker configuration. Enabled by default unless `runtimes` override is passed or `false`. */
+  localDaemon?: boolean | LocalDaemonOptions | undefined;
   /** Optional local Rust acceleration overrides (e.g. custom downloader/env in tests). */
   rustAcceleration?: LocalRustOptions | undefined;
   /** Optional Yuki Relay endpoint (same-Wi-Fi LAN or public VPS) to connect outbound to. */
@@ -178,6 +181,8 @@ export interface Host {
   readonly product: Product;
   /** The SSH hosts (`ssh/hosts.ts`): their machines, and the remote program on them. */
   readonly ssh: SshHosts;
+  /** Optional local SessionBroker hosting primary-machine sessions across host restarts. */
+  readonly localDaemon: LocalDaemon | undefined;
   /** Optional per-host Rust build acceleration (huacnlee/cargo). */
   readonly rustAcceleration: RustAccelerationService;
   /** The update of the checkout (`upgrade/`): what it says, and the one under way. */
@@ -302,10 +307,33 @@ export async function startHost(options: HostOptions): Promise<Host> {
       ? {}
       : { remote: options.ssh.remote }),
   });
+  const useLocalDaemon =
+    options.localDaemon !== false &&
+    process.env.YUKI_LOCAL_DAEMON !== "0" &&
+    (options.localDaemon !== undefined || options.runtimes === undefined);
+  const localDaemon = useLocalDaemon
+    ? new LocalDaemon({
+        dataDir,
+        primaryId: primary.id,
+        store,
+        warn,
+        now: options.now,
+        options:
+          typeof options.localDaemon === "object"
+            ? options.localDaemon
+            : undefined,
+      })
+    : undefined;
+  const hadLocalBroker =
+    localDaemon !== undefined ? await localDaemon.tryConnectExisting() : false;
   const agents = new Agents(store, projects, {
     primary,
     home: agentsHome,
-    installed: (runtime) => runtimes.seats.has(runtime),
+    installed: (runtime) =>
+      runtimes.seats.has(runtime) ||
+      localDaemon?.runtimes.get(runtime) !== undefined,
+    hasBrokerRuntime: (runtime) =>
+      localDaemon?.runtimes.get(runtime) !== undefined,
     // What a runtime declares it refuses at open, as a page is told whether an agent can be a
     // Leader: this computer's from the inventory, an SSH host's from what it has said.
     refused: (runtime, machineId) =>
@@ -372,6 +400,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
     // This machine: an agent pinned to any other has its sessions there, over SSH.
     primary,
     remote: (machineId) => ssh.runtimes(machineId),
+    localDaemon,
     warn,
     pricing,
     onUsage: (record) => usageHook.onUsage(record),
@@ -436,12 +465,30 @@ export async function startHost(options: HostOptions): Promise<Host> {
     usageHook,
     pricing,
     ssh,
+    localDaemon,
     rustAcceleration,
   });
   // Replies a process that went away left in flight are ended, as interrupted. (Runs of tasks
-  // were too, by the board when it registered, save those on SSH machines, which go on there and
-  // are read again as the machines are linked.)
+  // and daemon-hosted chats are spared so they can be rejoined once their daemon is linked.)
   product.recover();
+  ssh.onChange((machineId) => {
+    product.engine.rejoinMachine(machineId);
+  });
+  for (const record of ssh.list()) {
+    product.engine.rejoinMachine(record.machineId);
+  }
+  if (localDaemon !== undefined) {
+    product.engine.rejoinMachine(primary.id);
+    if (hadLocalBroker) {
+      void sessions
+        .rejoinBackground(primary.id)
+        .catch((error) =>
+          warn(
+            `[sessions] checking local broker background work: ${messageOf(error)}`,
+          ),
+        );
+    }
+  }
   // The update of the checkout (`upgrade/`), before the port: `/version` says what commit is
   // running, read now, since the disk moves under this process during an update.
   const upgrade: Upgrader = new Upgrader({
@@ -643,6 +690,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
       await product.engine
         .shutdown()
         .catch((error: unknown) => warn(`[host] ${String(error)}`));
+      // Close only the client socket to the local SessionBroker so local agents keep running.
+      localDaemon?.detach();
       product.places.cancelAll();
       await mcp
         .stop()
@@ -665,6 +714,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
     store,
     product,
     ssh,
+    localDaemon,
     rustAcceleration,
     skills,
     relay,

@@ -28,7 +28,9 @@
 
 用户在 SSH 主机详情点击安装时，[主机](../../apps/host/src/product.ts) 核对远端程序声明的 `worktree.layerfs` 和平台，先查询执行机状态，仅在缺少程序且条件满足时选择该平台的[安装包](../layerfs-release.md)。传输前后确认仍是原远端程序，断线不会改投本机或新连接。离线包由 [sendLayerPackage](../../apps/host/src/ssh/deploy.ts) 通过 SSH 传到远端用户目录。在线包由[远端服务](../../apps/remote/src/daemon/services.ts)下载。两者都会在远端校验 SHA-256 并试挂载。旧程序提示重连，离线时不能安装。[SSH 测试](../../apps/host/test/layerfs.test.ts)覆盖传输和两端设置隔离。
 
-主机重启接回会话或同一会话 ID 重新开流时，[RemoteRuntimes](../../apps/host/src/ssh/runtimes.ts) 从守护进程保留的第一条记录回放，保留远端序号与转录进度对齐。回放过程中出现断号、提前关闭或等不到目标记录时，主机会报告恢复失败。若回放未结束，远端缓冲区已淘汰下一条记录，[守护进程](../../apps/remote/src/daemon/daemon.ts)会通知该连接 `session.gap`，并以 `gap` 拒绝仍在等待这些记录的响应。该连接成功重新接入后恢复控制，其他连接不受影响。已经发出的操作可能已在远端执行。
+主机重启接回会话或同一会话 ID 重新开流时，[RemoteRuntimes](../../apps/host/src/ssh/runtimes.ts) 从守护进程保留的第一条记录回放，保留远端序号与转录进度对齐。守护进程 [Ring](../../apps/remote/src/daemon/records.ts) 默认使用热内存环形缓冲叠加磁盘分段 WAL 日志（`<root>/journal/`，默认 256 MiB），大幅降低离线高输出触发断号的概率，并在启动时清理遗留目录。若仍发生 `session.gap`，主机标记 `session_gap` 并通过 `Mirror.resync` 按 `earliestSeq` 降级重对齐继续流式接收，仅在重对齐失败时才终止会话。
+
+主机短暂重启或断连期间，守护进程对 MCP 工具调用（`mcp.write`）启用有界等待窗口（默认 `mcpHoldMs = 25s`，且以断线时刻为统一起点、受 `unattendedMs` 约束，避免顺序调用叠加超时）；主机重连注册本地桥接后发送 `mcp.claim` 冲刷挂起请求，主机侧 [SqliteMcpIdempotency](../../apps/host/src/mcp/idempotency.ts)（[迁移 0060](../../apps/host/src/migrations/0060-mcp-tool-idempotency.sql)）按 `(bridgeId, jsonRpcId)` 对 `tools/call` 去重，防止重启重放造成重复写入。超时仍未重连则以 `ErrorCode.bridge_disconnected`（`-32009`）拒绝。守护进程同时追踪未决 `toApp` 交互请求并随 `session.attach` 返回 `pendingRequests`。验证见 [resilience.test.ts](../../apps/remote/test/resilience.test.ts) 与 [ssh-agents-restart.test.ts](../../apps/host/test/ssh-agents-restart.test.ts)。
 
 ## 交互式终端
 

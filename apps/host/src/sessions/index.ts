@@ -54,10 +54,12 @@ import { userQuestionOf } from "@botiverse/oar/observe";
 import { leaderOptions, SessionWork } from "@yuki/runtimes";
 import { bridgeLocalTools } from "../mcp/local-bridge";
 import { mergeMcpServers, type SessionMcp } from "../mcp/session";
+import type { LocalDaemon } from "../local-daemon";
 import type {
   AgentMessage,
   AssistantMessage,
   ChatAsk,
+  ChildView,
   ContextReading,
   GenerationRate,
   MemberSpend,
@@ -280,6 +282,8 @@ export interface RunOutcome {
   controlText?: string;
   forkPoint?: { session: string; anchor: string };
   structuredOutput?: unknown;
+  /** True when the turn was detached on host shutdown while continuing on an out-of-process daemon. */
+  detached?: boolean;
   end: RunEnd;
   rows: AgentMessage[];
 }
@@ -751,6 +755,10 @@ interface LiveOptions extends LiveStart {
     taskRunId: string | null,
   ) => void;
   onChange: (live: Live) => void;
+  persistedManualChildren?: readonly ChildView[] | undefined;
+  onManualChildrenPersist?:
+    | ((sessionId: string, views: readonly ChildView[]) => void)
+    | undefined;
   onNativeChildChange?:
     | ((live: Live, change: NativeChildChange) => void)
     | undefined;
@@ -795,10 +803,7 @@ export class Live {
       (this.running || this.children.busy || this.#work.busy(this.session))
     );
   }
-  readonly children = new Children(() => {
-    this.#onChange(this);
-    this.#armIdle();
-  });
+  readonly children: Children;
   readonly record: SessionRecord;
   readonly session: Session;
   /** The conversation was continued, not begun. */
@@ -890,6 +895,8 @@ export class Live {
   #onAsk: ((ask: ChatAsk | null) => void) | undefined;
   /** The request the person is being asked about, while one is. */
   #asking: string | undefined;
+  /** The full pending question payload, kept so a late-attached `watchAsk` (e.g. after rejoin) sees it immediately. */
+  #pendingAsk: ChatAsk | null = null;
   /** Inputs held for a later turn, in the order they will run. */
   readonly #holds: Hold[] = [];
   /**
@@ -912,6 +919,23 @@ export class Live {
 
   constructor(options: LiveOptions) {
     this.record = options.record;
+    this.children = new Children(
+      () => {
+        this.#onChange(this);
+        this.#armIdle();
+      },
+      {
+        ...(options.persistedManualChildren === undefined
+          ? {}
+          : { persisted: options.persistedManualChildren }),
+        ...(options.onManualChildrenPersist === undefined
+          ? {}
+          : {
+              onPersist: (views) =>
+                options.onManualChildrenPersist?.(options.record.id, views),
+            }),
+      },
+    );
     this.#work = new SessionWork(options.record.runtime);
     this.nativeChildren = new NativeChildren(options.record.runtime, {
       reattaching: options.skipBefore !== undefined,
@@ -1062,6 +1086,9 @@ export class Live {
   /** The turn under way tells this when the runtime asks the person something. */
   watchAsk(handler: ((ask: ChatAsk | null) => void) | undefined): void {
     this.#onAsk = handler;
+    if (handler !== undefined && this.#pendingAsk !== null) {
+      handler(this.#pendingAsk);
+    }
   }
 
   /** The runtime's native goal, once it has reported one. */
@@ -1366,6 +1393,7 @@ export class Live {
   ): Promise<RunOutcome> {
     const runFrom = this.record.lastSeq;
     if (this.#gone) throw new Gone();
+    if (this.#detached) return { end: { status: "aborted" }, rows: [] };
     if (this.#turn !== undefined)
       throw new Unavailable("the session already has a turn under way");
     this.#disarmIdle();
@@ -1394,6 +1422,7 @@ export class Live {
         inputOptions(this.#images ? images : [], origin),
       );
     } catch (error) {
+      if (this.#detached) return await this.#outcome(turn);
       fold.take();
       this.#finish(turn, {
         status: "failed",
@@ -1401,6 +1430,7 @@ export class Live {
       });
       return await this.#outcome(turn);
     }
+    if (this.#detached) return await this.#outcome(turn);
     if (taken.kind === "rejected") {
       fold.take();
       this.#finish(turn, {
@@ -1430,6 +1460,7 @@ export class Live {
       return this.prompt(text, onStart, [], origin);
     const runFrom = this.record.lastSeq;
     if (this.#gone) throw new Gone();
+    if (this.#detached) return { end: { status: "aborted" }, rows: [] };
     if (this.#turn !== undefined)
       throw new Unavailable("the session already has a turn under way");
     this.#disarmIdle();
@@ -1580,7 +1611,7 @@ export class Live {
    * it knows better than to take that for its end (`#detached`).
    */
   detach(): void {
-    void this.children.close();
+    this.children.detach();
     const turn = this.#turn;
     this.#detached = true;
     this.#disarmIdle();
@@ -1915,6 +1946,7 @@ export class Live {
     ) {
       if (this.#asking !== event.requestId) return;
       this.#asking = undefined;
+      this.#pendingAsk = null;
       this.#emitTaskOutput(this.#turn, "active");
       tell?.(null);
       return;
@@ -1923,6 +1955,7 @@ export class Live {
     const ask = questionOf(this.session, event);
     if (ask === null) return;
     this.#asking = event.requestId;
+    this.#pendingAsk = ask;
     this.#emitTaskOutput(this.#turn, "idle");
     tell?.(ask);
   }
@@ -1945,6 +1978,7 @@ export class Live {
     this.#emitTaskOutput(turn, "idle");
     this.#onAsk = undefined;
     this.#asking = undefined;
+    this.#pendingAsk = null;
     // A turn the user asked to stop is stopped, however the machine ends it: by its own abort,
     // by the runtime going with its session (as from the SSH host's page), or by an error on the
     // way to either. Never failed: nothing was left for the model to fail at.
@@ -1984,6 +2018,7 @@ export class Live {
     return {
       end,
       rows: turn.rows,
+      ...(this.#detached && end.status === "aborted" ? { detached: true } : {}),
       ...(turn.forkPoint ? { forkPoint: turn.forkPoint } : {}),
       ...(turn.structuredOutput === undefined
         ? {}
@@ -2090,6 +2125,8 @@ export class Sessions {
   readonly #primary: { id: string };
   /** The runtimes of an SSH machine, as thin clients of its remote program (`ssh/runtimes.ts`). */
   readonly #remote: (machineId: string) => RemoteRuntimes;
+  /** Optional local SessionBroker hosting primary-machine sessions out of process. */
+  readonly #localDaemon: LocalDaemon | undefined;
   readonly #warn: (message: string) => void;
   readonly #now: () => number;
   readonly #pricing: PriceCatalog;
@@ -2101,6 +2138,7 @@ export class Sessions {
   /** The host is going away: held inputs are begun in no session from here on, in this host. */
   #closing = false;
   readonly #opening = new Map<string, Promise<Live>>();
+  readonly #attaching = new Set<string>();
   /** Processes being let go, by session: the next one waits for them. */
   readonly #lettingGo = new Map<string, Promise<void>>();
   readonly #shown = new Map<string, () => void>();
@@ -2170,6 +2208,8 @@ export class Sessions {
       /** This machine: an agent pinned to any other has its sessions there, over SSH. */
       primary: { id: string };
       remote: (machineId: string) => RemoteRuntimes;
+      /** Optional local SessionBroker hosting primary-machine sessions out of process. */
+      localDaemon?: LocalDaemon | undefined;
       warn: (message: string) => void;
       now?: () => number;
       pricing?: PriceCatalog | undefined;
@@ -2199,6 +2239,7 @@ export class Sessions {
     this.#agentOf = options.agentOf;
     this.#primary = options.primary;
     this.#remote = options.remote;
+    this.#localDaemon = options.localDaemon;
     this.#warn = options.warn;
     this.#now = options.now ?? Date.now;
     this.#pricing = options.pricing ?? new PriceCatalog();
@@ -2330,7 +2371,15 @@ export class Sessions {
   ): Promise<RefusedSessionOptions> {
     // This machine's is asked as this machine's, whatever name it was given.
     const machine = this.#machineNamed(machineId);
-    const runtime = this.#runtimeOf(runtimeId, machine);
+    let runtime = this.#runtimeOf(runtimeId, machine);
+    if (
+      runtime === undefined &&
+      machine === null &&
+      this.#localDaemon !== undefined
+    ) {
+      await this.#localDaemon.ensureConnected();
+      runtime = this.#localDaemon.runtimes.get(runtimeId);
+    }
     if (runtime === undefined) return {};
     const installation = await this.#installed(
       runtime,
@@ -2338,11 +2387,12 @@ export class Sessions {
       machine,
     );
     const refused = refusalsOf(runtime, installation);
-    // On an SSH machine the host's tools cross as a stdio server the machine starts
-    // (`ssh/runtimes.ts`). Locally, a runtime that refuses MCP credentials but takes stdio MCP
-    // receives a credential-free local stdio bridge (`mcp/local-bridge.ts`).
+    // On a daemon-hosted machine (SSH or local SessionBroker) the host's tools cross as a stdio
+    // server the daemon starts (`ssh/runtimes.ts`). In direct local mode, a runtime that refuses
+    // MCP credentials but takes stdio MCP receives a credential-free local stdio bridge.
     if (
       machine === null &&
+      this.#localDaemon === undefined &&
       (refused.mcpServers !== undefined ||
         refused.mcpServerCredentials === undefined ||
         !supportsStdioMcp(runtime, installation))
@@ -2351,6 +2401,27 @@ export class Sessions {
     const cleared = { ...refused };
     delete cleared.mcpServerCredentials;
     return cleared;
+  }
+
+  /** Return the daemon `RemoteRuntimes` backing `machineId` (SSH or local SessionBroker), or null in direct mode. */
+  #daemonFor(machineId: string | null | undefined): RemoteRuntimes | null {
+    const sshId = this.#machineNamed(machineId);
+    if (sshId !== null) return this.#remote(sshId);
+    return this.#localDaemon?.runtimes ?? null;
+  }
+
+  /** Resolve a runtime for spawning a manual subagent on `machineId`, ensuring the local broker is up when used. */
+  async runtimeForSubagent(
+    machineId: string | null | undefined,
+    runtimeId: string,
+  ): Promise<Runtime | undefined> {
+    const sshId = this.#machineNamed(machineId);
+    if (sshId !== null) return this.#remote(sshId).get(runtimeId);
+    if (this.#localDaemon !== undefined) {
+      await this.#localDaemon.ensureConnected();
+      return this.#localDaemon.runtimes.get(runtimeId);
+    }
+    return this.#runtimes.seats.get(runtimeId)?.runtime;
   }
 
   /**
@@ -3241,15 +3312,37 @@ export class Sessions {
    * (a session with nothing under way is let go there when no host is connected). Nothing runs in
    * that session again: the next turn opens the conversation where it stood.
    */
-  async resumeTask(record: SessionRecord, agent: AgentSnapshot, runId: string) {
-    return this.#attach(record, agent, runId);
+  /** Whether sessions on `machineId` are hosted by an out-of-process daemon that survives host restarts. */
+  isDaemonHosted(machineId: string | null | undefined): boolean {
+    return this.#daemonFor(machineId) !== null;
   }
 
-  /** Restore only processes this host still owns. Active runs have their own
+  /** Whether the local SessionBroker is currently connected (used by startup recovery). */
+  isLocalBrokerOnline(): boolean {
+    return this.#localDaemon?.connected === true;
+  }
+
+  /**
+   * Take up a task session on a daemon-hosted machine after host restart.
+   */
+  async resumeTask(record: SessionRecord, agent: AgentSnapshot, runId: string) {
+    return this.#attach(record, agent, { taskRunId: runId, observe: false });
+  }
+
+  /**
+   * Take up an ordinary chat session on a daemon-hosted machine after host restart.
+   */
+  async resumeChat(record: SessionRecord, agent: AgentSnapshot) {
+    return this.#attach(record, agent, { taskRunId: null, observe: false });
+  }
+
+  /** Restore only processes this host still owns. Active runs and chats have their own
    * reader. Merely observing a child must not create a turn, run or message. */
   async rejoinBackground(machineId: string): Promise<void> {
-    const remote = this.#remote(machineId);
+    const remote = this.#daemonFor(machineId);
+    if (remote === null) return;
     const program = remote.joined;
+    if (program === null) return;
     const entries = await remote.sessionsOf();
     for (const entry of entries) {
       if (this.#closing || remote.joined !== program) return;
@@ -3258,7 +3351,8 @@ export class Sessions {
         !entry.nativeWork ||
         !entry.hostId ||
         this.#live.has(entry.hostId) ||
-        this.#opening.has(entry.hostId)
+        this.#opening.has(entry.hostId) ||
+        this.#attaching.has(entry.hostId)
       )
         continue;
       const record = this.get(entry.hostId);
@@ -3271,19 +3365,30 @@ export class Sessions {
         this.#store.value(
           "SELECT 1 FROM task_run WHERE session_id=? AND status IN ('starting','running') LIMIT 1",
           record.id,
-        )
+        ) ||
+        this.#store.value(
+          "SELECT 1 FROM participant p JOIN message m ON m.conversation_id = p.conversation_id AND m.agent_id = p.agent_id WHERE p.session_id = ? AND m.author = 'agent' AND m.status IN ('working','waiting_for_input') LIMIT 1",
+          record.id,
+        ) ||
+        (record.conversationId !== null &&
+          this.#store.value(
+            "SELECT 1 FROM message WHERE conversation_id=? AND agent_id=? AND author='agent' AND status IN ('working','waiting_for_input') LIMIT 1",
+            record.conversationId,
+            record.agentId,
+          ))
       )
         continue;
       const agent = this.#agentOf(record.agentId);
+      const agentMachine = agent?.machineId ?? this.#primary.id;
       if (
         !agent ||
-        agent.machineId !== machineId ||
+        agentMachine !== machineId ||
         agent.runtime !== record.runtime ||
         entry.restricted !== this.isLeader(record) ||
         record.cwd !== entry.cwd
       )
         continue;
-      const opening = this.#attach(record, agent)
+      const opening = this.#attach(record, agent, { observe: true })
         .then((result) => {
           if ("gone" in result) throw new Unavailable(result.why);
           return result.live;
@@ -3296,14 +3401,30 @@ export class Sessions {
     }
   }
 
-  async #attach(record: SessionRecord, agent: AgentSnapshot, runId?: string) {
-    const tools = await this.#toolsFor(record);
+  async #attach(
+    record: SessionRecord,
+    agent: AgentSnapshot,
+    options?: {
+      readonly taskRunId?: string | null | undefined;
+      readonly observe?: boolean | undefined;
+    },
+  ) {
+    this.#attaching.add(record.id);
+    let tools: TaskToolServer | undefined;
     let attached = false;
     try {
-      const taken = await this.#rejoin(record, agent, tools, runId);
+      tools = await this.#toolsFor(record);
+      const taken = await this.#rejoin(
+        record,
+        agent,
+        tools,
+        options?.taskRunId,
+        options?.observe === true,
+      );
       attached = !("gone" in taken);
       return taken;
     } finally {
+      this.#attaching.delete(record.id);
       if (!attached) await tools?.close().catch(() => undefined);
     }
   }
@@ -3313,19 +3434,31 @@ export class Sessions {
     agent: AgentSnapshot,
     tools?: TaskToolServer | undefined,
     taskRunId?: string | null | undefined,
+    observing = false,
   ): Promise<
     | { live: Live; outcome: Promise<RunOutcome> | null }
     | { gone: true; why: string }
   > {
-    const machineId = this.#machineNamed(agent.machineId);
-    if (machineId === null || record.nativeId === null)
-      return { gone: true, why: "the session is not on an SSH machine" };
-    const remote = this.#remote(machineId);
+    const sshId = this.#machineNamed(agent.machineId);
+    if (sshId === null && this.#localDaemon !== undefined) {
+      if (
+        !this.#localDaemon.connected &&
+        !(await this.#localDaemon.tryConnectExisting())
+      ) {
+        return {
+          gone: true,
+          why: "the local session broker is no longer running",
+        };
+      }
+    }
+    const remote = this.#daemonFor(agent.machineId);
+    if (remote === null || record.nativeId === null)
+      return { gone: true, why: "the session is not on a daemon machine" };
     const runtime = remote.get(record.runtime);
     if (runtime === undefined)
       return {
         gone: true,
-        why: `${record.runtime} is not a runtime that SSH host has`,
+        why: `${record.runtime} is not a runtime that machine has`,
       };
     let taken: Taken;
     const named = new Map<
@@ -3356,7 +3489,6 @@ export class Sessions {
     const over = taken.reason ?? "the session is over on the machine";
     if (this.#closing || this.get(record.id)?.nativeId !== record.nativeId)
       return { gone: true, why: "the owner of the session changed" };
-    const observing = taskRunId === undefined;
     const ended =
       !observing &&
       turnEndedIn(taken.session, record.remoteSeq, record.runtime);
@@ -4126,8 +4258,14 @@ export class Sessions {
     if (again !== undefined) return again;
 
     const machineId = this.#machineNamed(agent.machineId);
-    const remote = machineId === null ? null : this.#remote(machineId);
-    const runtime = this.#runtimeOf(first.runtime, machineId);
+    if (machineId === null && this.#localDaemon !== undefined) {
+      await this.#localDaemon.ensureConnected();
+    }
+    const remote = this.#daemonFor(agent.machineId);
+    const runtime =
+      remote !== null
+        ? remote.get(first.runtime)
+        : this.#runtimeOf(first.runtime, null);
     if (runtime === undefined)
       throw new Unavailable(
         machineId === null
@@ -4359,11 +4497,14 @@ export class Sessions {
       !this.#titles?.followsSession(record)
         ? sessionName(name)
         : undefined;
-    // Resolve local Rust acceleration activation up front; remote sessions resolve on the SSH host.
+    // Resolve local Rust acceleration activation up front; SSH sessions resolve on the SSH host.
     let localRustEnv: Readonly<Record<string, string>> | undefined;
     let localRustNote: string | undefined;
     let initialRustActivation: RustSessionActivation = { status: "off" };
-    if (rust.desired && !(runtime instanceof ThinRuntime)) {
+    const isSshRuntime =
+      runtime instanceof ThinRuntime &&
+      runtime.runtimes.machineId !== this.#primary.id;
+    if (rust.desired && !isSshRuntime) {
       if (refused.env !== undefined) {
         initialRustActivation = {
           status: "runtime_unsupported",
@@ -4410,11 +4551,9 @@ export class Sessions {
       canDropRustEnv: localRustEnv !== undefined && !leader,
       build: (kept) => {
         const model = modelForLaunch(record.model, agent.model);
-        // SSH tasks can be reattached after a restart. Keep their questions
-        // on the durable task path until pending native requests can reattach too.
+        // Pending native `toApp` requests are tracked by the daemon and replayed on reattach.
         const asks =
           hostQuestions &&
-          (record.taskId === null || !(runtime instanceof ThinRuntime)) &&
           kept.userQuestions &&
           refused.userQuestions === undefined;
         const disallowed = disallowedToolsFor(record.runtime, refused, asks);
@@ -4510,9 +4649,12 @@ export class Sessions {
     instructed: boolean;
     rustActivation: RustSessionActivation;
   }> {
-    // On an SSH machine the session is the machine's, opened for this record of it by name.
+    // On a daemon-hosted machine (SSH or local SessionBroker) the session is opened by hostId.
+    const isSsh =
+      runtime instanceof ThinRuntime &&
+      runtime.runtimes.machineId !== this.#primary.id;
     const remoteRust =
-      rust.desired && runtime instanceof ThinRuntime
+      rust.desired && isSsh
         ? {
             rustAcceleration: {
               enabled: true,
@@ -4527,7 +4669,7 @@ export class Sessions {
               ...remoteRust,
               rustSignature: rust.signature,
               runtimeLibrary:
-                record.purpose !== "naming" && !this.isLeader(record),
+                isSsh && record.purpose !== "naming" && !this.isLeader(record),
             })
         : (built: SessionOptions) => runtime.session(installation, built);
     const kept: Kept = {
@@ -4543,7 +4685,7 @@ export class Sessions {
     for (;;) {
       try {
         const session = await open(options.build(kept));
-        if (runtime instanceof ThinRuntime) {
+        if (isSsh && runtime instanceof ThinRuntime) {
           rustActivation =
             runtime.runtimes.rustActivationOf(session.id) ??
             (rust.desired
@@ -4795,9 +4937,13 @@ export class Sessions {
     const persistedNativeChildren =
       options.persistedNativeChildren ??
       loadNativeChildRecords(this.#store, record.id);
+    const persistedManualChildren = this.#loadManualChildren(record.id);
     return new Live({
       ...options,
       persistedNativeChildren,
+      persistedManualChildren,
+      onManualChildrenPersist: (sessionId, views) =>
+        this.#saveManualChildren(sessionId, views),
       record,
       remote: remote !== null,
       warn: this.#warn,
@@ -4953,12 +5099,8 @@ export class Sessions {
       this.#live.get(sessionId)?.running
     )
       return;
-    const machine = this.#machineNamed(machineId);
-    await this.reconcile(
-      record,
-      runId,
-      machine === null ? null : this.#remote(machine),
-    );
+    const remote = this.#daemonFor(machineId);
+    await this.reconcile(record, runId, remote?.joined ? remote : null);
   }
 
   /** Commit the transcript and the independently drained request deltas atomically. */
@@ -5089,7 +5231,9 @@ export class Sessions {
         rate: () => this.#live.get(record.id)?.rate() ?? null,
         tasks: () => this.#live.get(record.id)?.tasks() ?? [],
         nativeChildren: () => this.nativeChildrenView(record.id),
-        subagents: () => this.#live.get(record.id)?.children.view() ?? [],
+        subagents: () =>
+          this.#live.get(record.id)?.children.view() ??
+          this.#loadManualChildren(record.id),
         nativeGoal: () => this.#live.get(record.id)?.nativeGoal() ?? null,
         ledger: () => this.#live.get(record.id)?.ledger() ?? null,
         liveFacts: () => {
@@ -5104,6 +5248,59 @@ export class Sessions {
         },
       }),
     );
+  }
+
+  #loadManualChildren(sessionId: string): ChildView[] {
+    const rows = this.#store.all<{
+      id: string;
+      runtime: string;
+      task: string;
+      state: string;
+      report_json: string | null;
+    }>(
+      "SELECT id, runtime, task, state, report_json FROM session_manual_child WHERE session_id = ? ORDER BY updated_at ASC",
+      sessionId,
+    );
+    return rows.map((row) => {
+      let report: ChildView["report"];
+      if (row.report_json !== null) {
+        try {
+          report = JSON.parse(row.report_json) as ChildView["report"];
+        } catch {
+          report = undefined;
+        }
+      }
+      return {
+        id: row.id,
+        runtime: row.runtime,
+        task: row.task,
+        state: row.state as ChildView["state"],
+        ...(report === undefined ? {} : { report }),
+      };
+    });
+  }
+
+  #saveManualChildren(sessionId: string, views: readonly ChildView[]): void {
+    const now = this.#now();
+    this.#store.transaction(() => {
+      this.#store.run(
+        "DELETE FROM session_manual_child WHERE session_id = ?",
+        sessionId,
+      );
+      for (const view of views) {
+        this.#store.run(
+          `INSERT INTO session_manual_child (id, session_id, runtime, task, state, report_json, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          view.id,
+          sessionId,
+          view.runtime,
+          view.task,
+          view.state,
+          view.report === undefined ? null : JSON.stringify(view.report),
+          now,
+        );
+      }
+    });
   }
 
   #hide(sessionId: string): void {

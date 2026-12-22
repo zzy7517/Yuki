@@ -437,6 +437,8 @@ export async function yard(
     retainBytes?: number;
     /** How long a session with nothing under way stays open there with no host connected (ten minutes, as the host starts it). */
     unattendedMs?: number;
+    /** Grace window to hold MCP calls while the host reconnects. */
+    mcpHoldMs?: number;
     /** How the Node brought to a machine is fetched and kept; a test scripts it. */
     node?: NodeOptions;
     /** Custom local runtimes for the host; defaults to `CLAUDE`. */
@@ -485,6 +487,9 @@ export async function yard(
           ...(options.unattendedMs === undefined
             ? []
             : ["--unattended-ms", String(options.unattendedMs)]),
+          ...(options.mcpHoldMs === undefined
+            ? []
+            : ["--mcp-hold-ms", String(options.mcpHoldMs)]),
           // A session of a test's runs the scripted CLI, never a real one.
           "--with-runtimes",
           join(

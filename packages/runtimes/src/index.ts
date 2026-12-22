@@ -38,3 +38,8 @@ export {
   type MagpieUnread,
 } from "./magpie-usage";
 export { SessionWork } from "./session-work";
+export {
+  guardProcessGroup,
+  stopProcessGroup,
+  type ProcessGuard,
+} from "./process";

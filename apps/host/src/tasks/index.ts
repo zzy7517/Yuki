@@ -459,6 +459,8 @@ interface TasksDeps {
       | "takesImages"
       | "probeNativeFile"
       | "onTaskOutput"
+      | "isDaemonHosted"
+      | "isLocalBrokerOnline"
     >;
   runtimeLabel(id: string, machineId?: string | null): string;
   /** This machine, the primary: where a run of a project on it works. */
@@ -1576,7 +1578,7 @@ export class Tasks {
   localRuns(): { taskId: string; machineId: string | null }[] {
     return this.#runs
       .open()
-      .filter((run) => !this.#runner.onAnotherMachine(run.machineId))
+      .filter((run) => !this.#runner.survivesRestart(run.machineId))
       .map((run) => ({ taskId: run.taskId, machineId: run.machineId }));
   }
 

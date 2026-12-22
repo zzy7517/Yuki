@@ -46,7 +46,11 @@ import {
   type HeldInput,
   type SessionKernel,
 } from "@botiverse/oar/kernel";
-import { stopProcessGroup } from "./process";
+import {
+  guardProcessGroup,
+  stopProcessGroup,
+  type ProcessGuard,
+} from "./process";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { StringDecoder } from "node:string_decoder";
@@ -309,6 +313,7 @@ function startSession(ready: {
 /** One open chat. A turn is one `cursor-agent` process; the chat id outlives it. */
 class Live {
   #child: ChildProcess | undefined;
+  #guard: ProcessGuard | undefined;
   #turn = false;
   #ended = false;
   #aborted = false;
@@ -431,6 +436,8 @@ class Live {
           this.#disposed = true;
           this.#clearLinger();
           kill(this.#child);
+          this.#guard?.release();
+          this.#guard = undefined;
           this.ready.hooks?.close();
           rmSync(this.ready.home, { recursive: true, force: true });
         }),
@@ -480,6 +487,8 @@ class Live {
       };
     }
     this.#child = child;
+    this.#guard?.release();
+    this.#guard = guardProcessGroup(child);
     child.stdin?.on("error", () => undefined);
     child.stdin?.end(prompt);
     void this.#pump(child);
@@ -592,6 +601,8 @@ class Live {
       );
     }
     this.#clearLinger();
+    this.#guard?.release();
+    this.#guard = undefined;
     this.#pending = undefined;
     this.#child = undefined;
     this.#turn = false;

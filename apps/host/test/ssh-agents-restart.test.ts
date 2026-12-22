@@ -281,8 +281,8 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
     }
   });
 
-  it("reads into the transcript the turn that ended on the machine while the host was stopped, and the run goes on from it", async () => {
-    const lab = await yard({ runs: true }, usual);
+  it("reads into the transcript the turn that ended on the machine while the host was stopped past the MCP hold window, and the run goes on from it", async () => {
+    const lab = await yard({ runs: true, mcpHoldMs: 500 }, usual);
     const { world, addProject } = lab;
     let next: World | undefined;
     try {
@@ -323,6 +323,73 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
       await until(
         () => pieces(next!, sessionId).length >= 8,
         "the recovered turn on the page",
+        10_000,
+      );
+      expect(pieces(next, sessionId)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    } finally {
+      await next?.stop();
+      await lab.stopDaemon();
+      rmSync(lab.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("holds an offline finish_task MCP call across a brief host restart and completes the task once reconnected", async () => {
+    const lab = await yard({ runs: true }, usual);
+    const { world, addProject } = lab;
+    let next: World | undefined;
+    try {
+      // Short turn that finishes and invokes `finish_task` while the host is restarting.
+      longTurns(join(lab.home, "repo"), 8);
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const { project } = await addProject(host.machineId, "~/repo");
+      const far = await farAgent(world, host.machineId);
+      const made = await world.call<TaskResults["create"]>("tasks", "create", {
+        projectId: project.id,
+        tasks: [
+          {
+            title: "HoldFinish",
+            description: "Be quick and finish.",
+            assignee: far.id,
+          },
+        ],
+      });
+      const task = made.tasks[0]!;
+      await until(
+        () => runOf(world, task.id)?.session_id != null,
+        "the run's session",
+      );
+      const sessionId = runOf(world, task.id)!.session_id!;
+      await world.follow(`sessions.${sessionId}`);
+      await until(
+        () => pieces(world, sessionId).length >= 1,
+        "the first piece",
+        20_000,
+      );
+      // Host restarts for ~3s (well within the default 25s MCP hold window).
+      await world.halt();
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      next = await lab.again();
+      await standing(next, host.id, "connected");
+      await next.follow(`sessions.${sessionId}`);
+      const run = await runIs(next, task.id, "completed");
+      expect(run).toMatchObject({
+        error: null,
+        reported: 1,
+        session_id: sessionId,
+      });
+      await until(
+        () =>
+          next!.host.store.value<string>(
+            "SELECT status FROM task WHERE id = ?",
+            task.id,
+          ) === "in_review",
+        "the task to reach in_review via held finish_task",
+      );
+      await until(
+        () => pieces(next!, sessionId).length >= 8,
+        "the full recovered turn on the page",
         10_000,
       );
       expect(pieces(next, sessionId)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);

@@ -76,6 +76,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, posix } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Wire } from "../pipe/wire-service";
+import { SqliteMcpIdempotency } from "../mcp/idempotency";
 import type { Row, Store } from "../store";
 import { newId } from "../store";
 import { op, publish, Refusal } from "../wire";
@@ -488,9 +489,12 @@ export class SshHosts {
   runtimes(machineId: string): RemoteRuntimes {
     let runtimes = this.#runtimes.get(machineId);
     if (runtimes === undefined) {
+      const idempotency = new SqliteMcpIdempotency(this.#store, this.#now);
+      idempotency.sweep();
       runtimes = new RemoteRuntimes(machineId, {
         warn: this.#warn,
         now: this.#now,
+        idempotency,
       });
       this.#runtimes.set(machineId, runtimes);
       const program = this.program(machineId);
