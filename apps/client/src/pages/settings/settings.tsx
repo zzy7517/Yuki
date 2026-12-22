@@ -40,6 +40,7 @@ import {
 } from "./navigation";
 import { NotificationSettings } from "./notifications";
 import { useSettingsOverview } from "./overview";
+import { RemoteAccessSettings } from "./remote-access";
 import { RuntimeList } from "./runtimes/runtime-list";
 import { ChannelsSettings } from "./channels/channels";
 import { emptyStyle, SectionHeader } from "./section";
@@ -85,8 +86,11 @@ export function Settings(
     (name === "Agents" && !host.can("agents.resolveRuntime"));
   const sectionCount = (name: SettingsSection) =>
     (roster(name) ? people().length : undefined) || undefined;
-  const sectionHint = (name: SettingsSection) =>
-    name === "Runtimes" ? uiText("runtimesHint") : undefined;
+  const sectionHint = (name: SettingsSection) => {
+    if (name === "Runtimes") return uiText("runtimesHint");
+    if (name === "Remote access") return uiText("relayDescription");
+    return undefined;
+  };
   /** Panes that draw their own header instead of the section header. */
   const ownHeader = (name: SettingsSection) =>
     name === "Machines" ||
@@ -249,6 +253,9 @@ export function Settings(
                   phone={phone()}
                   onBack={() => section.set(undefined)}
                 />
+              </If>
+              <If when={current() === "Remote access"}>
+                <RemoteAccessSettings phone={phone()} />
               </If>
               <If when={current() === "MCP servers"}>
                 <MachineLibrary

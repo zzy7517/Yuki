@@ -17,7 +17,7 @@ import {
   selectDialCredential,
 } from "../src/services/relay-transport";
 import { createUpgradeWatch } from "../src/services/upgrade-watch";
-import { pairingQrDataUrl } from "../src/pages/settings/machines/relay-panel";
+import { pairingQrDataUrl } from "../src/pages/settings/remote-access";
 
 async function makeValidOffer(
   overrides: Partial<PairingOfferV2> = {},

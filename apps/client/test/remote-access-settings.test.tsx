@@ -1,0 +1,258 @@
+import { expect, open, test } from "nsh/test";
+
+const fixture = "./fixtures/remote-access-settings.tsx";
+
+type App = Awaited<ReturnType<typeof open>>;
+
+const calls = (app: App) => app.texts().flatMap((line) => line.split("\n"));
+
+async function openSettings(options: {
+  mode: string;
+  initial?: string;
+  width?: number;
+  height?: number;
+  locale?: "en-US" | "zh-CN";
+}) {
+  const query = options.initial
+    ? `?initial=${encodeURIComponent(options.initial)}`
+    : "";
+  const app = await open(fixture, {
+    platform: "linux",
+    width: options.width ?? 1280,
+    height: options.height ?? 900,
+    locale: options.locale ?? "en-US",
+    urlScheme: `yuki://fixture/${options.mode}${query}`,
+  });
+  return app;
+}
+
+for (const [layout, width, height] of [
+  ["desktop", 1280, 900],
+  ["tablet", 900, 900],
+  ["phone", 390, 844],
+] as const) {
+  test(`Remote access is a top-level Settings page and works across ${layout} layout`, async () => {
+    const app = await openSettings({
+      mode: "connected",
+      width,
+      height,
+    });
+    await app.waitFor("label:Remote access");
+    if (layout === "phone") {
+      // Phone settings directory displays the current Relay status summary.
+      expect(app.texts()).toContain("Connected");
+    }
+    await app.press("label:Remote access");
+    await app.waitFor("id:remote-access-settings");
+    expect(app.shows("id:relay-status-row")).toBe(true);
+    expect(app.texts()).toContain("ws://192.168.1.10:8799 · 1 active");
+    expect(app.shows("label:New pairing QR")).toBe(true);
+    expect(app.shows("text:iPhone 16")).toBe(true);
+    expect(app.shows("text:iPad mini")).toBe(true);
+    // Revoked devices are filtered out of the active list.
+    expect(app.shows("text:Old Android")).toBe(false);
+    if (layout === "phone") {
+      await app.press("label:Back");
+      await app.waitFor("label:Remote access");
+    }
+    app.dispose();
+  });
+}
+
+test("connects a Relay address, generates QR in both modes, copies link, and disconnects", async () => {
+  const app = await openSettings({
+    mode: "disabled",
+    initial: "Remote access",
+  });
+  await app.waitFor("id:remote-access-settings");
+  expect(app.shows("id:relay-pairing-disabled")).toBe(true);
+  expect(app.shows("id:relay-devices-empty")).toBe(true);
+  expect(app.enabled("label:Connect relay")).toBe(false);
+
+  // Enter Relay URL and connect.
+  await app.type("label:Relay address", "ws://192.168.1.20:8799");
+  expect(app.enabled("label:Connect relay")).toBe(true);
+  await app.press("label:Connect relay");
+  await app.waitFor("label:New pairing QR");
+  expect(
+    calls(app).some((line) =>
+      line.includes('relay.configure {"url":"ws://192.168.1.20:8799"}'),
+    ),
+  ).toBe(true);
+  expect(app.shows("label:Disconnect")).toBe(true);
+
+  // Default mode is force relay ("relay-only").
+  await app.press("label:New pairing QR");
+  await app.waitFor("id:relay-pairing-qr");
+  expect(
+    calls(app).some((line) =>
+      line.includes('relay.createPairingCode {"mode":"relay-only"}'),
+    ),
+  ).toBe(true);
+  expect(app.shows("label:Copy link")).toBe(true);
+  await app.press("label:Copy link");
+  await app.waitFor("label:Copied");
+
+  // Switch off force relay route -> creates an "auto" mode pairing code.
+  await app.press("label:Force relay route");
+  await app.press("label:New pairing QR");
+  await app.waitUntil(() =>
+    calls(app).some((line) =>
+      line.includes('relay.createPairingCode {"mode":"auto"}'),
+    ),
+  );
+
+  // Disconnect clears configuration and hides pairing controls.
+  await app.press("label:Disconnect");
+  await app.waitFor("id:relay-pairing-disabled");
+  expect(
+    calls(app).some((line) => line.includes('relay.configure {"url":null}')),
+  ).toBe(true);
+  expect(app.shows("id:relay-pairing-qr")).toBe(false);
+  expect(app.shows("label:Disconnect")).toBe(false);
+  app.dispose();
+});
+
+test("revoking a paired device asks for confirmation and removes it", async () => {
+  const app = await openSettings({
+    mode: "connected",
+    initial: "Remote access",
+  });
+  await app.waitFor("id:relay-device-dev-iphone");
+  await app.press("label:Revoke iPhone 16");
+  await app.waitFor("text:Revoke iPhone 16?");
+  await app.press("label:Revoke device");
+  await app.waitUntil(() => !app.shows("id:relay-device-dev-iphone"));
+  expect(
+    calls(app).some((line) =>
+      line.includes('relay.revokeDevice {"deviceId":"dev-iphone"}'),
+    ),
+  ).toBe(true);
+  expect(app.shows("id:relay-device-dev-ipad")).toBe(true);
+  app.dispose();
+});
+
+test("displays host Relay errors, configure failures, and oversized QR fallback", async () => {
+  const errored = await openSettings({
+    mode: "error",
+    initial: "Remote access",
+  });
+  await errored.waitFor("id:relay-error");
+  expect(errored.shows("text:Relay server refused connection")).toBe(true);
+  expect(errored.shows("label:Reconnect")).toBe(true);
+  errored.dispose();
+
+  const failedConfigure = await openSettings({
+    mode: "configure-fail",
+    initial: "Remote access",
+  });
+  await failedConfigure.waitFor("id:remote-access-settings");
+  await failedConfigure.type("label:Relay address", "ftp://bad-scheme");
+  await failedConfigure.press("label:Connect relay");
+  await failedConfigure.waitFor("id:relay-error");
+  expect(
+    failedConfigure.shows(
+      "text:Relay URL must use ws://, wss://, http://, or https://",
+    ),
+  ).toBe(true);
+  failedConfigure.dispose();
+
+  const failedRevoke = await openSettings({
+    mode: "revoke-fail",
+    initial: "Remote access",
+  });
+  await failedRevoke.waitFor("id:relay-device-dev-iphone");
+  await failedRevoke.press("label:Revoke iPhone 16");
+  await failedRevoke.waitFor("text:Revoke iPhone 16?");
+  await failedRevoke.press("label:Revoke device");
+  await failedRevoke.waitFor("text:Could not revoke device");
+  expect(failedRevoke.shows("id:relay-device-dev-iphone")).toBe(true);
+  failedRevoke.dispose();
+
+  const oversized = await openSettings({
+    mode: "oversized-qr",
+    initial: "Remote access",
+  });
+  await oversized.waitFor("label:New pairing QR");
+  await oversized.press("label:New pairing QR");
+  await oversized.waitFor("id:relay-pairing-code");
+  expect(oversized.shows("id:relay-pairing-qr")).toBe(false);
+  expect(
+    oversized.shows(
+      "text:This pairing link is too long for a QR code. Copy the link below instead",
+    ),
+  ).toBe(true);
+  expect(oversized.shows("label:Copy link")).toBe(true);
+  oversized.dispose();
+});
+
+test("capability gating hides Remote access on unsupported hosts and shows unavailable state if opened directly", async () => {
+  const nav = await openSettings({ mode: "unsupported", initial: "Agents" });
+  await nav.waitFor("label:Machines");
+  expect(nav.shows("label:Remote access")).toBe(false);
+  nav.dispose();
+
+  const direct = await openSettings({
+    mode: "unsupported",
+    initial: "Remote access",
+  });
+  await direct.waitFor("text:This host does not support remote access yet");
+  expect(direct.shows("label:Connect relay")).toBe(false);
+  expect(direct.shows("label:New pairing QR")).toBe(false);
+  direct.dispose();
+
+  // Partial capability: host supports pairing but not configure/revoke.
+  const pairOnly = await openSettings({
+    mode: "pair-only",
+    initial: "Remote access",
+  });
+  await pairOnly.waitFor("label:New pairing QR");
+  expect(pairOnly.shows("label:Connect relay")).toBe(false);
+  expect(pairOnly.shows("label:Revoke iPhone 16")).toBe(false);
+  pairOnly.dispose();
+});
+
+test("MachineDetail no longer renders a duplicate Relay panel", async () => {
+  const app = await openSettings({ mode: "connected", initial: "Machines" });
+  await app.waitFor("label:studio");
+  await app.press("label:studio");
+  await app.waitFor("text:Running on this machine");
+  expect(app.shows("label:Relay address")).toBe(false);
+  expect(app.shows("label:New pairing QR")).toBe(false);
+  expect(app.shows("label:Connect relay")).toBe(false);
+  app.dispose();
+});
+
+test("renders complete Chinese copy on desktop and phone", async () => {
+  const desktop = await openSettings({
+    mode: "connected",
+    width: 1280,
+    height: 900,
+    locale: "zh-CN",
+  });
+  await desktop.waitFor("label:手机远程连接");
+  await desktop.press("label:手机远程连接");
+  await desktop.waitFor("id:remote-access-settings");
+  for (const label of [
+    "中转连接",
+    "连接状态",
+    "中转地址",
+    "手机配对",
+    "强制走中转",
+    "生成配对二维码",
+    "已配对设备",
+  ]) {
+    expect(desktop.texts().some((line) => line.includes(label))).toBe(true);
+  }
+  desktop.dispose();
+
+  const phone = await openSettings({
+    mode: "connected",
+    width: 390,
+    height: 844,
+    locale: "zh-CN",
+  });
+  await phone.waitFor("label:手机远程连接");
+  expect(phone.texts()).toContain("已连接");
+  phone.dispose();
+});
