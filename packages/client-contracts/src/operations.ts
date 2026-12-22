@@ -308,6 +308,7 @@ export const OPERATION_ACTIONS = {
   taskWorkspace: [
     "status",
     "setComparison",
+    "syncBranch",
     "diff",
     "diffBatch",
     "file",

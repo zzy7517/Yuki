@@ -1914,6 +1914,16 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
                     ? params.base
                     : null,
               }),
+          ...(params.defaultBranch === undefined
+            ? {}
+            : {
+                defaultBranch:
+                  typeof params.defaultBranch === "string" ||
+                  params.defaultBranch === null
+                    ? params.defaultBranch
+                    : null,
+              }),
+          ...(params.explicitBase === true ? { explicitBase: true } : {}),
           ...(params.savedComparison === undefined
             ? {}
             : {
@@ -1943,6 +1953,16 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
                     ? params.base
                     : null,
               }),
+          ...(params.defaultBranch === undefined
+            ? {}
+            : {
+                defaultBranch:
+                  typeof params.defaultBranch === "string" ||
+                  params.defaultBranch === null
+                    ? params.defaultBranch
+                    : null,
+              }),
+          ...(params.explicitBase === true ? { explicitBase: true } : {}),
           ...(params.savedComparison === undefined
             ? {}
             : {
@@ -1987,6 +2007,16 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
                     ? params.base
                     : null,
               }),
+          ...(params.defaultBranch === undefined
+            ? {}
+            : {
+                defaultBranch:
+                  typeof params.defaultBranch === "string" ||
+                  params.defaultBranch === null
+                    ? params.defaultBranch
+                    : null,
+              }),
+          ...(params.explicitBase === true ? { explicitBase: true } : {}),
           ...(params.savedComparison === undefined
             ? {}
             : {

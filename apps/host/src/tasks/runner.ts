@@ -1263,6 +1263,17 @@ export class TaskRunner implements TaskRuns {
         const asked = board.baseFor(task, one.directoryId);
         const why = asked.why;
         let base = asked.base;
+        const gitCheckout =
+          project.mode === "git"
+            ? project.checkouts.find(
+                (item) => item.directoryId === directory.id,
+              )
+            : undefined;
+        const gitRepo = gitCheckout
+          ? project.repos.find((item) => item.id === gitCheckout.repoId)
+          : undefined;
+        const defaultBranch =
+          gitRepo?.defaultBranch ?? directory.gitDefaultBranch ?? null;
         // For cross-machine Git projects creating a fresh worktree, run a read-only `git fetch`
         // (never touching the machine's checkout) and resolve `origin/<defaultBranch>` (or the
         // remote branch of a cross-machine upstream task, refusing to fall back silently).
@@ -1271,14 +1282,8 @@ export class TaskRunner implements TaskRuns {
           (before?.path === null || before?.path === undefined) &&
           (before?.branch === null || before?.branch === undefined)
         ) {
-          const checkout = project.checkouts.find(
-            (item) => item.directoryId === directory.id,
-          );
-          const repo = checkout
-            ? project.repos.find((item) => item.id === checkout.repoId)
-            : undefined;
-          if (checkout !== undefined && repo !== undefined) {
-            const remoteName = checkout.remoteName || "origin";
+          if (gitCheckout !== undefined && gitRepo !== undefined) {
+            const remoteName = gitCheckout.remoteName || "origin";
             const remotePrefix = `${remoteName}/`;
             // Check whether an explicit/derived task branch came from another machine.
             let crossMachineDepBranch: string | null = null;
@@ -1300,7 +1305,7 @@ export class TaskRunner implements TaskRuns {
                 const resolved = await prepareGitRemoteBase(machine.git, {
                   checkoutPath: directory.path,
                   remoteName,
-                  defaultBranch: repo.defaultBranch,
+                  defaultBranch: gitRepo.defaultBranch,
                   wantedBranch: crossMachineDepBranch,
                 });
                 base = resolved.baseRef;
@@ -1317,13 +1322,16 @@ export class TaskRunner implements TaskRuns {
                 const resolved = await prepareGitRemoteBase(machine.git, {
                   checkoutPath: directory.path,
                   remoteName,
-                  defaultBranch: repo.defaultBranch,
+                  defaultBranch: gitRepo.defaultBranch,
                 });
-                base = resolved.baseRef;
                 if (resolved.fetchFailed) {
                   this.#deps.warn(
-                    `[tasks] task #${task.number}: git fetch failed on ${directory.path}, using cached ref ${base}: ${resolved.fetchError ?? ""}`,
+                    `[tasks] task #${task.number}: git fetch failed on ${directory.path}, using cached ref ${resolved.baseRef}: ${resolved.fetchError ?? ""}`,
                   );
+                  // Leave `base` null so `prepareWorktree` uses its offline-safe cached remote fallback.
+                  if (resolved.baseRef === "HEAD") base = null;
+                } else {
+                  base = resolved.baseRef;
                 }
               } catch (fetchErr) {
                 return {
@@ -1341,7 +1349,7 @@ export class TaskRunner implements TaskRuns {
                 const resolved = await prepareGitRemoteBase(machine.git, {
                   checkoutPath: directory.path,
                   remoteName,
-                  defaultBranch: repo.defaultBranch,
+                  defaultBranch: gitRepo.defaultBranch,
                   wantedBranch: base.slice(remotePrefix.length),
                 });
                 base = resolved.baseRef;
@@ -1366,6 +1374,7 @@ export class TaskRunner implements TaskRuns {
             projectId: directory.id,
             number: task.number,
             base,
+            defaultBranch,
             known: before?.branch ?? null,
             primary: at === 0,
             place: before?.path ?? null,

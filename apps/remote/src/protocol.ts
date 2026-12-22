@@ -754,8 +754,10 @@ export type WorktreeMaking = {
   readonly projectId: string;
   readonly number: number;
   readonly root?: string;
-  /** The branch (or commit) it starts at; absent, the project's checkout HEAD. */
+  /** The branch (or commit) it starts at; absent resolves the default remote branch (or HEAD). */
   readonly base?: string;
+  /** Project-configured default branch name, preferred when `base` is omitted. */
+  readonly defaultBranch?: string;
   /** The branch an earlier run of the task made its worktree on, where it was there and is gone. */
   readonly known?: string;
   /** False for a project after the task's first: its directory is `task-<N>-<mark>`. */

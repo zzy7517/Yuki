@@ -60,8 +60,10 @@ export interface WorktreeWanted {
   readonly projectPath: string;
   readonly projectId: string;
   readonly number: number;
-  /** What it starts at; nothing is the checkout's HEAD. */
+  /** What it starts at; nothing resolves the project's default remote branch (or checkout HEAD). */
   readonly base?: string | null | undefined;
+  /** Project-configured default branch name, preferred when `base` is omitted. */
+  readonly defaultBranch?: string | null | undefined;
   /** The branch an earlier run made, when its worktree is gone: made again on it. */
   readonly known?: string | null | undefined;
   /** The task's first project. Another project of the same number takes a marked directory. */
@@ -344,6 +346,9 @@ function there(
         number: wanted.number,
         // No base is the checkout's HEAD, as it is here: said as nothing, not as a word.
         ...(wanted.base == null ? {} : { base: wanted.base }),
+        ...(wanted.defaultBranch == null
+          ? {}
+          : { defaultBranch: wanted.defaultBranch }),
         // The branch an earlier run made: made again on it, were its worktree gone.
         ...(wanted.known == null ? {} : { known: wanted.known }),
         ...(wanted.primary === false ? { primary: false } : {}),

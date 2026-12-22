@@ -205,9 +205,10 @@ test("code changing on refresh marks the selection stale, preserves feedback, an
   await app.waitFor("id:workspace-annotation-box");
   await app.type("label:Feedback", "Still relevant after refresh");
 
-  // Mutate underlying diff on disk and refresh workspace.
+  // Mutate underlying diff on disk and trigger auto-refresh via agent step completion.
+  expect(app.shows("id:workspace-refresh")).toBe(false);
   await app.press("label:Mutate diff");
-  await app.press("id:workspace-refresh");
+  await app.press("label:Finish step");
   await app.waitFor("text:  const user = await verifyV2(req.body?.user);");
   await app.waitFor(
     "text:The diff changed since these lines were selected. Reselect lines before sending",
@@ -240,7 +241,7 @@ test("code changing on refresh marks the selection stale, preserves feedback, an
   await app.waitFor("id:workspace-annotation-box");
   await app.type("label:Feedback", "Keep even if diff vanishes");
   await app.press("label:Drop diff");
-  await app.press("id:workspace-refresh");
+  await app.press("label:Finish step");
   await app.waitFor("text:This file has no change to show");
   expect(app.shows("id:workspace-annotation-box")).toBe(true);
   expect(app.value("label:Feedback")).toBe("Keep even if diff vanishes");

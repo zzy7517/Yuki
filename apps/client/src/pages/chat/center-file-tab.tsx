@@ -5,7 +5,7 @@
  * scroll-place cache, external-modification conflict protection, split/unified diff viewer,
  * and task diff line annotations as the right-side `WorkspacePanel`.
  */
-import { cleanup, effect, untracked, View } from "nsh";
+import { cleanup, effect, lifecycle, untracked, View } from "nsh";
 import { Button, colors, grow, Label, row } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { control, space } from "../../components/tokens";
@@ -20,13 +20,20 @@ import { DiffCounts, WorkspaceDiff } from "./workspace-diff";
 import { WorkspaceEditor } from "./workspace-editor";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { openedFailure, opensOnDiff } from "./workspace-policy";
-import { createWorkspaceState } from "./workspace-state";
+import {
+  createWorkspaceState,
+  workspaceActivitySignature,
+  workspaceMutationSignal,
+  workspaceTargetKey,
+} from "./workspace-state";
+import { useHost } from "../../services/host";
 
 export function CenterFileTabView(props: {
   tab: CenterFileTab;
   controller: CenterTabsController;
   active: () => boolean;
 }) {
+  const host = useHost();
   const c = colors();
   const state = createWorkspaceState(props.tab.target, [], {
     stayInEditorOnSave: true,
@@ -107,6 +114,72 @@ export function CenterFileTabView(props: {
     props.controller.hooks.refreshFile.delete(props.tab.id);
     props.controller.hooks.isFileDirty.delete(props.tab.id);
     props.controller.hooks.discardFileDraft.delete(props.tab.id);
+  });
+
+  // Auto-refresh this file/diff tab on foreground return, agent completion, or workspace mutation
+  // (skipped while unsaved local edits exist so drafts are never disturbed).
+  let autoTimer: ReturnType<typeof setTimeout> | undefined;
+  const cancelAuto = () => {
+    if (autoTimer !== undefined) {
+      clearTimeout(autoTimer);
+      autoTimer = undefined;
+    }
+  };
+  cleanup(cancelAuto);
+  const scheduleRefresh = () => {
+    if (
+      !alive ||
+      host.state().status !== "open" ||
+      state.dirty() ||
+      state.saving()
+    )
+      return;
+    cancelAuto();
+    autoTimer = setTimeout(() => {
+      autoTimer = undefined;
+      if (
+        !alive ||
+        host.state().status !== "open" ||
+        state.dirty() ||
+        state.saving()
+      )
+        return;
+      void state.refresh();
+    }, 200);
+  };
+
+  let wasActive = untracked(lifecycle) === "active";
+  effect(() => {
+    const now = lifecycle() === "active";
+    if (now && !wasActive && props.active()) {
+      untracked(scheduleRefresh);
+    }
+    wasActive = now;
+  });
+
+  const targetKey = workspaceTargetKey(props.tab.target);
+  const mutationSig = workspaceMutationSignal(host);
+  let lastMutationSeq = untracked(mutationSig).seq;
+  effect(() => {
+    const event = mutationSig();
+    if (event.seq === lastMutationSeq) return;
+    lastMutationSeq = event.seq;
+    if (event.source === state.instanceId || event.targetKey !== targetKey)
+      return;
+    if (!state.dirty() && !state.saving())
+      untracked(() => void state.refresh());
+  });
+
+  let lastActivity: string | undefined;
+  effect(() => {
+    const sig = workspaceActivitySignature(host, props.tab.target);
+    if (lastActivity === undefined) {
+      lastActivity = sig;
+      return;
+    }
+    if (sig === lastActivity) return;
+    lastActivity = sig;
+    if (props.active()) untracked(scheduleRefresh);
   });
 
   const resolvedRoot = () =>

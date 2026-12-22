@@ -217,13 +217,14 @@ test("a commit sends its message, then reads the workspace again", async () => {
   await app.waitUntil(() => !app.shows("id:workspace-commit"));
 });
 
-test("the refresh reads the workspace again", async () => {
+test("the panel omits the redundant manual refresh button and auto-refreshes when an agent step finishes", async () => {
   const app = await openAt("changes");
   await app.waitFor("label:src/login.ts");
-  await app.press("id:workspace-refresh");
+  expect(app.shows("id:workspace-refresh")).toBe(false);
+  await app.press("label:Finish step");
   await app.waitUntil(
     () =>
-      sent(app) ===
+      sent(app).replace("conversations.read, ", "") ===
       "Sent: taskWorkspace.status, taskWorkspace.tree, taskWorkspace.status, taskWorkspace.tree",
   );
 });
@@ -282,15 +283,16 @@ test("in a folder that is no repository the files are all there, and open on the
   expect(app.shows("label:Commit message")).toBe(false);
 });
 
-test("the refresh reads the files again too, once they were asked for", async () => {
+test("auto-refresh reads the files again too, once they were asked for", async () => {
   const app = await openAt("changes");
   await app.waitFor("label:Files");
   await app.press("label:Files");
   await app.waitFor("label:src/util.ts");
-  await app.press("id:workspace-refresh");
+  expect(app.shows("id:workspace-refresh")).toBe(false);
+  await app.press("label:Finish step");
   await app.waitUntil(
     () =>
-      sent(app) ===
+      sent(app).replace("conversations.read, ", "") ===
       "Sent: taskWorkspace.status, taskWorkspace.tree, taskWorkspace.status, taskWorkspace.tree",
   );
 });
@@ -890,4 +892,49 @@ test("an ordinary Worker switches runtime on its own machine without choosing an
   expect(sent(app)).toContain('"machineId":"dev"');
   expect(sent(app)).not.toContain("projects.setRuntime");
   expect(sent(app)).not.toContain("agents.update");
+});
+
+test("branch sync offers fast-forward, rebase/merge, dirty guard, and safe conflict feedback", async () => {
+  // 1. Behind-only branch offers Fast-forward and updates to merged with 0 behind.
+  const ff = await openAt("sync-ff");
+  await ff.waitFor("label:Changes");
+  await ff.press("label:Changes");
+  await ff.waitFor("label:Fast-forward");
+  expect(ff.shows("label:Rebase")).toBe(false);
+  await ff.press("label:Fast-forward");
+  await ff.waitUntil(() => sent(ff).includes("taskWorkspace.syncBranch"));
+  await ff.waitUntil(() => !ff.shows("label:Fast-forward"));
+
+  // 2. Diverged clean branch offers Rebase and Merge; Rebase clears stale committed list.
+  const rebase = await openAt("sync-rebase");
+  await rebase.waitFor("label:Changes");
+  await rebase.press("label:Changes");
+  await rebase.waitFor("label:Rebase");
+  expect(rebase.shows("label:Merge")).toBe(true);
+  await rebase.press("label:Rebase");
+  await rebase.waitUntil(() =>
+    sent(rebase).includes("taskWorkspace.syncBranch"),
+  );
+  await rebase.waitUntil(() => !rebase.shows("label:Rebase"));
+  await rebase.waitFor("text:Merged · target contains HEAD");
+
+  // 3. Conflicting sync surfaces an inline warning naming the conflicted file.
+  const conflict = await openAt("sync-conflict");
+  await conflict.waitFor("label:Changes");
+  await conflict.press("label:Changes");
+  await conflict.waitFor("label:Rebase");
+  await conflict.press("label:Rebase");
+  await conflict.waitFor(
+    "text:Rebase hit conflicts in src/login.ts and was safely aborted. Working tree restored.",
+  );
+
+  // 4. Dirty working tree disables sync controls and shows a clear hint.
+  const dirty = await openAt("sync-dirty");
+  await dirty.waitFor("label:Changes");
+  await dirty.press("label:Changes");
+  await dirty.waitFor("label:Rebase");
+  await dirty.waitFor(
+    "text:Commit or discard uncommitted changes before syncing",
+  );
+  await expect(dirty.press("label:Rebase")).rejects.toThrow("is disabled");
 });

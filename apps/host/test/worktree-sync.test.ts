@@ -609,4 +609,101 @@ exec "${realGit}" "$@"
       await world.stop();
     }
   });
+
+  it("cuts new tasks from latest origin/main even when project checkout sits on an old task branch or detached HEAD, and falls back to cached origin/main offline", async () => {
+    const dir = scratch();
+    const { repo, peer } = makeTrackedRepo(dir, "setsuna", "main", "origin");
+    git(repo, "remote", "set-head", "origin", "main");
+    const remoteTip = commitFile(
+      peer,
+      "app.txt",
+      "latest-origin-main\n",
+      "Advance origin/main",
+    );
+    git(peer, "push", "--quiet", "origin", "main");
+
+    // Leave main checkout on an old task branch `yuki/task-245` with its own commits and remote ref.
+    git(repo, "checkout", "--quiet", "-b", "yuki/task-245");
+    const staleTip = commitFile(
+      repo,
+      "stale-245.txt",
+      "should-not-leak\n",
+      "Old task 245 work",
+    );
+    git(repo, "push", "--quiet", "-u", "origin", "yuki/task-245");
+
+    const worker = workerTurn(async (_turn, tools) => {
+      await tools.call("finish_task", { summary: "Done." });
+    });
+
+    const world = await World.start({
+      runtimes: registryOf(claude(worker)),
+    });
+    try {
+      const agent = await world.agent("Ada");
+      const { project } = await world.project(repo);
+
+      // 1. Create new task while project checkout is on `yuki/task-245`:
+      //    must start at latest `origin/main` and compare against `origin/main` with 0 committed diff.
+      const first = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Fresh task on origin/main",
+              description: "Verify clean baseline.",
+              assignee: agent.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      const run1 = await waitRun(world, first.id, "completed");
+      expect(git(run1.workspace!, "rev-parse", "HEAD")).toBe(remoteTip);
+      expect(existsSync(join(run1.workspace!, "stale-245.txt"))).toBe(false);
+      expect(git(repo, "symbolic-ref", "--short", "HEAD")).toBe(
+        "yuki/task-245",
+      );
+      expect(git(repo, "rev-parse", "HEAD")).toBe(staleTip);
+
+      const status1 = await world.call<TaskWorkspaceResults["status"]>(
+        "taskWorkspace",
+        "status",
+        { taskId: first.id },
+      );
+      expect(status1.comparison).toMatchObject({
+        target: "origin/main",
+        targetOid: remoteTip,
+        state: "merged",
+        ahead: 0,
+        behind: 0,
+        committed: { changes: [] },
+      });
+
+      // 2. Detach HEAD and take origin offline: new task safely falls back to cached origin/main.
+      git(repo, "checkout", "--quiet", "--detach", staleTip);
+      git(repo, "remote", "set-url", "origin", join(dir, "offline.git"));
+      const second = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Offline fallback task",
+              description: "Verify offline cached fallback.",
+              assignee: agent.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      const run2 = await waitRun(world, second.id, "completed");
+      expect(git(run2.workspace!, "rev-parse", "HEAD")).toBe(remoteTip);
+      expect(detailOf(world, second.id).workspace.baseSync).toMatchObject({
+        status: "cached_remote",
+        baseRef: "origin/main",
+        upstream: "origin/main",
+        startCommit: remoteTip,
+      });
+    } finally {
+      await world.stop();
+    }
+  });
 });

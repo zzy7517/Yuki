@@ -12,6 +12,7 @@ import {
   cleanup,
   computed,
   effect,
+  lifecycle,
   List,
   type ListRef,
   Scroll,
@@ -61,6 +62,9 @@ import {
   getWorkspaceStatusSnapshot,
   rememberWorkspaceDiff,
   setWorkspaceStatusSnapshot,
+  workspaceActivitySignature,
+  workspaceMutationSignal,
+  workspaceTargetKey,
 } from "./workspace-state";
 import { baseName, changeLetter, countsOf } from "./workspace-tree";
 
@@ -587,6 +591,59 @@ export function CenterChangesTabView(props: {
     props.controller.hooks.refreshFile.delete(props.tab.id);
   });
 
+  // Auto-refresh on foreground return, workspace mutation, or agent run/tool completion.
+  let autoTimer: ReturnType<typeof setTimeout> | undefined;
+  const cancelAuto = () => {
+    if (autoTimer !== undefined) {
+      clearTimeout(autoTimer);
+      autoTimer = undefined;
+    }
+  };
+  cleanup(cancelAuto);
+  const scheduleReload = (immediate = false) => {
+    if (!alive || host.state().status !== "open") return;
+    cancelAuto();
+    const run = () => {
+      autoTimer = undefined;
+      if (!alive || host.state().status !== "open") return;
+      void loadAll(true);
+    };
+    if (immediate) run();
+    else autoTimer = setTimeout(run, 200);
+  };
+
+  let wasActive = untracked(lifecycle) === "active";
+  effect(() => {
+    const now = lifecycle() === "active";
+    if (now && !wasActive && props.active()) {
+      untracked(() => scheduleReload());
+    }
+    wasActive = now;
+  });
+
+  const targetKey = workspaceTargetKey(props.tab.target);
+  const mutationSig = workspaceMutationSignal(host);
+  let lastMutationSeq = untracked(mutationSig).seq;
+  effect(() => {
+    const event = mutationSig();
+    if (event.seq === lastMutationSeq) return;
+    lastMutationSeq = event.seq;
+    if (event.targetKey !== targetKey) return;
+    untracked(() => scheduleReload(true));
+  });
+
+  let lastActivity: string | undefined;
+  effect(() => {
+    const sig = workspaceActivitySignature(host, props.tab.target);
+    if (lastActivity === undefined) {
+      lastActivity = sig;
+      return;
+    }
+    if (sig === lastActivity) return;
+    lastActivity = sig;
+    if (props.active()) untracked(() => scheduleReload());
+  });
+
   const totals = computed(() => {
     let plus = 0;
     let minus = 0;
@@ -949,18 +1006,6 @@ export function CenterChangesTabView(props: {
             boldActive
           />
         </If>
-        <Button
-          label={uiText("workspaceRefresh")}
-          tooltip={uiText("workspaceRefresh")}
-          icon="refresh"
-          iconOnly
-          tone="ghost"
-          size={control.md}
-          iconSize={icon.md}
-          iconTestID="center-changes-refresh"
-          busy={readingStatus()}
-          onPress={() => void loadAll(true)}
-        />
       </View>
 
       <If when={items().length > 1}>

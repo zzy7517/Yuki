@@ -28,6 +28,7 @@ import {
 let dir = "";
 let native = false;
 const project = () => join(dir, "project");
+const bareOrigin = () => join(dir, "origin.git");
 const root = () => join(dir, "workspaces");
 const home = () => join(root(), ".layerfs", "runtime");
 const git = (cwd: string, ...args: string[]) =>
@@ -85,14 +86,10 @@ beforeEach(() => {
   writeFileSync(join(project(), ".gitignore"), ".env\n");
   git(project(), "add", ".");
   git(project(), "commit", "-qm", "base");
-  git(
-    project(),
-    "remote",
-    "add",
-    "origin",
-    "git@example.invalid:sample/app.git",
-  );
-  git(project(), "update-ref", "refs/remotes/origin/main", "HEAD");
+  git(dir, "init", "--bare", "-q", "-b", "main", bareOrigin());
+  git(project(), "remote", "add", "origin", bareOrigin());
+  git(project(), "push", "-q", "origin", "main");
+  git(project(), "remote", "set-head", "origin", "main");
   writeFileSync(join(project(), ".env"), "private");
   writeFileSync(join(project(), "f"), "dirty");
 });
@@ -110,9 +107,7 @@ it.skipIf(process.platform === "win32")(
   async () => {
     const [a, b] = await Promise.all([make(1), make(2)]);
     expect(git(a.path, "rev-parse", "--git-common-dir")).toBe(".git");
-    expect(git(a.path, "remote", "get-url", "origin")).toBe(
-      "git@example.invalid:sample/app.git",
-    );
+    expect(git(a.path, "remote", "get-url", "origin")).toBe(bareOrigin());
     expect(git(a.path, "rev-parse", "origin/main")).toBe(
       git(project(), "rev-parse", "HEAD"),
     );
@@ -175,7 +170,7 @@ it.skipIf(process.platform === "win32")(
     expect(git(second.path, "rev-parse", "HEAD")).toBe(sha);
     expect(readdirSync(join(home(), "tasks"))).toHaveLength(1);
     // Advance remote refs and delete a stale one: reusing the same project must sync refs and HEAD.
-    git(project(), "update-ref", "refs/remotes/origin/main", nextSha);
+    git(project(), "push", "-q", "origin", "main");
     git(project(), "update-ref", "refs/remotes/origin/added", nextSha);
     git(project(), "update-ref", "-d", "refs/remotes/origin/old");
     const third = await make(3, "yuki/task-99");
@@ -205,6 +200,7 @@ it.skipIf(process.platform === "win32")(
     writeFileSync(join(project(), "pnpm-lock.yaml"), "lockfileVersion: '9.0'");
     git(project(), "add", "package.json", "pnpm-lock.yaml");
     git(project(), "commit", "-qm", "deps-v1");
+    git(project(), "push", "-q", "origin", "main");
     mkdirSync(join(project(), "node_modules"));
     writeFileSync(join(project(), "node_modules", "library"), "v1");
     await prepareDeps({
@@ -223,6 +219,7 @@ it.skipIf(process.platform === "win32")(
     writeFileSync(join(project(), "f"), "code-v2");
     git(project(), "add", "f");
     git(project(), "commit", "-qm", "code-v2");
+    git(project(), "push", "-q", "origin", "main");
     const second = await make(2);
     expect(readFileSync(join(second.path, "f"), "utf8")).toBe("code-v2");
     expect(
@@ -233,6 +230,7 @@ it.skipIf(process.platform === "win32")(
     writeFileSync(join(project(), "pnpm-lock.yaml"), "lockfileVersion: '9.1'");
     git(project(), "add", "pnpm-lock.yaml");
     git(project(), "commit", "-qm", "deps-v2");
+    git(project(), "push", "-q", "origin", "main");
     const third = await make(3);
     expect(existsSync(join(third.path, "node_modules"))).toBe(false);
     expect(readdirSync(join(home(), "tasks"))).toHaveLength(2);
@@ -273,6 +271,7 @@ it.skipIf(process.platform === "win32")(
     );
     writeFileSync(join(project(), "f"), "after-many-refs");
     git(project(), "commit", "-qam", "after-many-refs");
+    git(project(), "push", "-q", "origin", "main");
     const second = await prepareWorktree(spyingRunner, {
       projectPath: project(),
       root: root(),
@@ -297,6 +296,7 @@ it.skipIf(process.platform === "win32")(
     writeFileSync(join(project(), "pnpm-lock.yaml"), "lockfileVersion: '9.0'");
     git(project(), "add", "package.json", "pnpm-lock.yaml");
     git(project(), "commit", "-qm", "deps");
+    git(project(), "push", "-q", "origin", "main");
     mkdirSync(join(project(), "node_modules"));
     writeFileSync(join(project(), "node_modules", "library"), "kept");
     await prepareDeps({
@@ -389,11 +389,67 @@ it.skipIf(process.platform === "win32")(
       "remote",
       "set-url",
       "origin",
-      "https://user:secret@example.invalid/app.git",
+      "https://user:secret@127.0.0.1:1/app.git",
     );
     await expect(make(8)).rejects.toThrow();
     expect(existsSync(home())).toBe(false);
   },
+);
+
+it.skipIf(process.platform === "win32")(
+  "cuts new LayerFS tasks from latest origin/main even when project checkout is on an old task branch or detached HEAD, and falls back to cached remote when offline",
+  async () => {
+    const peer = join(dir, "peer");
+    git(dir, "clone", "-q", bareOrigin(), peer);
+    writeFileSync(join(peer, "f"), "from-origin-main");
+    git(peer, "add", "f");
+    git(peer, "commit", "-qm", "advance origin main");
+    git(peer, "push", "-q", "origin", "main");
+    const remoteTip = git(peer, "rev-parse", "HEAD");
+
+    // Put the project's main checkout on an old task branch with its own extra commit.
+    git(project(), "checkout", "-q", "-b", "yuki/task-245");
+    writeFileSync(join(project(), "stale.txt"), "old-task-work");
+    git(project(), "add", "stale.txt");
+    git(project(), "commit", "-qm", "old task commit");
+    const staleTip = git(project(), "rev-parse", "HEAD");
+
+    const fresh = await make(250);
+    expect(fresh.layerfs).toBe(true);
+    expect(fresh.baseSync).toMatchObject({
+      status: "fast_forwarded",
+      baseRef: "origin/main",
+      upstream: "origin/main",
+      startCommit: remoteTip,
+    });
+    expect(git(fresh.path, "rev-parse", "HEAD")).toBe(remoteTip);
+    expect(existsSync(join(fresh.path, "stale.txt"))).toBe(false);
+    // Main checkout remains untouched on yuki/task-245.
+    expect(git(project(), "symbolic-ref", "--short", "HEAD")).toBe(
+      "yuki/task-245",
+    );
+    expect(git(project(), "rev-parse", "HEAD")).toBe(staleTip);
+
+    // Offline fallback on detached HEAD: uses cached origin/main without failing.
+    git(project(), "checkout", "-q", "--detach", staleTip);
+    git(
+      project(),
+      "remote",
+      "set-url",
+      "origin",
+      join(dir, "missing-origin.git"),
+    );
+    const offline = await make(251);
+    expect(offline.layerfs).toBe(true);
+    expect(offline.baseSync).toMatchObject({
+      status: "cached_remote",
+      baseRef: "origin/main",
+      upstream: "origin/main",
+      startCommit: remoteTip,
+    });
+    expect(git(offline.path, "rev-parse", "HEAD")).toBe(remoteTip);
+  },
+  20000,
 );
 
 it.skipIf(process.platform === "win32")(
@@ -420,6 +476,7 @@ it.skipIf(process.platform === "win32")(
     );
     git(project(), "fetch", "origin");
     git(project(), "merge", "--ff-only", "origin/" + first.branch);
+    git(project(), "push", "-q", "origin", "main");
     expect(git((await make(2)).path, "rev-parse", "HEAD")).toBe(tip);
     git(project(), "commit", "--allow-empty", "-qm", "later");
     const facts = await inspectWorktree(runner, {

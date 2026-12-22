@@ -13,11 +13,13 @@ import type {
   TaskWorkspaceDiffBatchEntry,
   TaskWorkspaceDiffBatchItem,
   TaskWorkspaceDiffBatchResult,
+  TaskWorkspaceSyncBranchResult,
   TaskWorkspaceTreeResult,
   WorkspaceDiffLine,
   WorkspaceDiffView,
   WorkspaceFileView,
   WorkspaceStatusView,
+  WorkspaceSyncStrategy,
 } from "@yuki/client-contracts";
 import { executorOf } from "@yuki/client-contracts";
 import { describeConversation } from "../conversations/scope";
@@ -28,6 +30,7 @@ import {
   refreshComparisonRemote,
   remoteRefs,
 } from "./workspace-comparison";
+import { syncCheckoutBranch } from "./workspace-sync";
 import type { MachineOf } from "../machine-work";
 import { Refusal } from "../wire";
 import { layerTaskDirectory } from "./layerfs";
@@ -68,15 +71,34 @@ interface ProjectOnMachine {
   machineId: string | null;
   kind?: string;
   ownerAgentId?: string | null;
-  directories: readonly { id: string; machineId: string; path: string }[];
+  directories: readonly {
+    id: string;
+    machineId: string;
+    path: string;
+    gitDefaultBranch?: string | null;
+  }[];
+  repos?: readonly {
+    id: string;
+    defaultBranch?: string | null;
+  }[];
   checkouts?: readonly {
-    directory: { id: string; machineId: string; path: string };
+    repoId?: string;
+    directory: {
+      id: string;
+      machineId: string;
+      path: string;
+      gitDefaultBranch?: string | null;
+    };
   }[];
 }
 
 export type BoundCheckout = Checkout & {
   key: string;
   base: string | null;
+  /** Project/directory configured default branch name, if any. */
+  defaultBranch?: string | null;
+  /** Whether `base` came from an explicit user-supplied `task.baseBranch`. */
+  explicitBase?: boolean;
   /** The binding's own key: what its terminals are listed and reached by. */
   scope: string;
   /** The directory id this checkout resolved to. */
@@ -191,6 +213,45 @@ export class TaskWorkspace {
     return this.#statusFast(where, false);
   }
 
+  /**
+   * Synchronize the workspace's current branch with its comparison target via rebase or merge.
+   * Requires a clean working tree and aborts atomically on conflict without losing user changes.
+   */
+  async syncBranch(
+    owner: Owner,
+    strategy: WorkspaceSyncStrategy,
+    options: {
+      directoryId?: string | undefined;
+      target?: string | undefined;
+      fetchRemote?: boolean | undefined;
+    } = {},
+  ): Promise<TaskWorkspaceSyncBranchResult> {
+    const where = await this.#where(owner, options.directoryId);
+    if (where.repository === false)
+      throw new Refusal("not_a_repository", "No repository here");
+    const saved = this.#deps.settings?.get(where.key);
+    const result = await syncCheckoutBranch(where, {
+      strategy,
+      savedComparison: saved,
+      target: options.target,
+      fetchRemote: options.fetchRemote,
+    });
+    if (
+      result.outcome === "synced" &&
+      typeof owner === "string" &&
+      this.#deps.tasks().find((one) => one.id === owner)?.workspaceMode ===
+        "worktree"
+    ) {
+      await where.machine.checkpoint?.(where.path).catch((error) => {
+        this.#warn(
+          "[tasks] could not checkpoint the synced workspace: " + String(error),
+        );
+      });
+    }
+    const status = await this.#statusFast(where, false);
+    return { ...result, status };
+  }
+
   async #statusFast(
     where: BoundCheckout,
     refreshRemote: boolean,
@@ -201,6 +262,8 @@ export class TaskWorkspace {
         root: where.path,
         scope: where.scope,
         base: where.base,
+        defaultBranch: where.defaultBranch ?? null,
+        ...(where.explicitBase ? { explicitBase: true } : {}),
         ...(typeof saved === "string" ? { savedComparison: saved } : {}),
         ...(refreshRemote ? { refreshRemote: true } : {}),
       });
@@ -269,6 +332,8 @@ export class TaskWorkspace {
         path,
         ...(from !== undefined ? { from } : {}),
         base: where.base,
+        defaultBranch: where.defaultBranch ?? null,
+        ...(where.explicitBase ? { explicitBase: true } : {}),
         ...(typeof saved === "string" ? { savedComparison: saved } : {}),
         ...(committed !== undefined ? { committed } : {}),
       });
@@ -297,6 +362,8 @@ export class TaskWorkspace {
         scope: where.scope,
         items,
         base: where.base,
+        defaultBranch: where.defaultBranch ?? null,
+        ...(where.explicitBase ? { explicitBase: true } : {}),
         ...(typeof saved === "string" ? { savedComparison: saved } : {}),
         ...(committed !== undefined ? { committed } : {}),
       });
@@ -589,10 +656,16 @@ export class TaskWorkspace {
     const unavailable = () =>
       new Refusal("no_workspace", "This workspace is unavailable");
     let project: ProjectOnMachine;
-    let directory: { id: string; machineId: string; path: string };
+    let directory: {
+      id: string;
+      machineId: string;
+      path: string;
+      gitDefaultBranch?: string | null;
+    };
     let path: string;
     let agents: string[];
     let base: string | null = null;
+    let explicitBase = false;
     const same = (one: ProjectOnMachine | undefined, id: string) =>
       one !== undefined && dirsOf(one).some((held) => held.id === id);
     if (typeof owner === "string") {
@@ -615,9 +688,14 @@ export class TaskWorkspace {
         !same(holder, id)
       )
         throw unavailable();
-      if (bound?.baseSync?.upstream) base = bound.baseSync.upstream;
-      else if (bound?.baseRef) base = bound.baseRef;
-      else if (id === first) base = task.baseBranch ?? null;
+      if (id === first && task.baseBranch) {
+        base = task.baseBranch;
+        explicitBase = true;
+      } else if (bound?.baseSync?.upstream) {
+        base = bound.baseSync.upstream;
+      } else if (bound?.baseRef) {
+        base = bound.baseRef;
+      }
       project = holder;
       directory = found;
       const agent = executorOf(task);
@@ -691,11 +769,21 @@ export class TaskWorkspace {
       agents.some((id) => machineFor(id) !== directory.machineId)
     )
       throw unavailable();
+    const matchedCheckout = project.checkouts?.find(
+      (one) => one.directory.id === directory.id,
+    );
+    const matchedRepo = matchedCheckout?.repoId
+      ? project.repos?.find((one) => one.id === matchedCheckout.repoId)
+      : undefined;
+    const defaultBranch =
+      matchedRepo?.defaultBranch ?? directory.gitDefaultBranch ?? null;
     const machine = this.#deps.machineOf(directory.machineId);
     const scope = JSON.stringify([owner, directory.id, directory.machineId]);
     const where: BoundCheckout = {
       key: "workspace.compare." + JSON.stringify([project.id, directory.id]),
       base,
+      defaultBranch,
+      explicitBase,
       scope,
       directoryId: directory.id,
       path,
@@ -708,8 +796,8 @@ export class TaskWorkspace {
     if (machine.workspace) {
       where.machine = {
         ...machine,
-        git: (args, cwd, what) =>
-          machine.git(["--literal-pathspecs", ...args], cwd, what),
+        git: (args, cwd, what, limitMs) =>
+          machine.git(["--literal-pathspecs", ...args], cwd, what, limitMs),
       };
       if (options.probe !== false) await this.#probe(where);
     }

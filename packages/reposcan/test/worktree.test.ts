@@ -978,4 +978,109 @@ exec "${realGit}" "$@"
     expect(existsSync(join(root, "task-1"))).toBe(false);
     expect(existsSync(join(root, "task-2"))).toBe(false);
   });
+
+  it("cuts new tasks from project default remote branch even when checkout is on an old task branch, detached HEAD, or diverged local main, and falls back to cached remote when offline", async () => {
+    const { dir, project, peer, root, initial } = trackedPair("main", "origin");
+    gitOut(project, "remote", "set-head", "origin", "main");
+    const remoteTip = commitFile(
+      peer,
+      "app.txt",
+      "v2-origin-main\n",
+      "Advance origin/main",
+    );
+    gitOut(peer, "push", "--quiet", "origin", "main");
+
+    // 1. Main checkout is on an old task branch (`yuki/task-245`) with extra commits and dirty files.
+    gitOut(project, "checkout", "--quiet", "-b", "yuki/task-245");
+    const staleTaskTip = commitFile(
+      project,
+      "old-task.txt",
+      "stale\n",
+      "Task 245 work",
+    );
+    writeFileSync(join(project, "dirty.txt"), "keep-me\n");
+
+    const fromOldBranch = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 250,
+      root,
+    });
+    expect(fromOldBranch.baseSync).toMatchObject({
+      status: "fast_forwarded",
+      baseRef: "origin/main",
+      upstream: "origin/main",
+      startCommit: remoteTip,
+      previousCommit: initial,
+    });
+    expect(gitOut(fromOldBranch.path, "rev-parse", "HEAD")).toBe(remoteTip);
+    expect(existsSync(join(fromOldBranch.path, "old-task.txt"))).toBe(false);
+    // Main checkout HEAD and dirty files are completely untouched.
+    expect(gitOut(project, "symbolic-ref", "--short", "HEAD")).toBe(
+      "yuki/task-245",
+    );
+    expect(gitOut(project, "rev-parse", "HEAD")).toBe(staleTaskTip);
+    expect(readFileSync(join(project, "dirty.txt"), "utf8")).toBe("keep-me\n");
+
+    // 2. Main checkout is on detached HEAD: still starts from origin/main.
+    gitOut(project, "checkout", "--quiet", "--detach", staleTaskTip);
+    const fromDetached = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 251,
+      root,
+    });
+    expect(fromDetached.baseSync).toMatchObject({
+      status: "up_to_date",
+      baseRef: "origin/main",
+      upstream: "origin/main",
+      startCommit: remoteTip,
+    });
+    expect(gitOut(fromDetached.path, "rev-parse", "HEAD")).toBe(remoteTip);
+
+    // 3. Configured project `defaultBranch` takes priority over `origin/HEAD` (`origin/main`).
+    gitOut(peer, "checkout", "--quiet", "-b", "release/v3", remoteTip);
+    const releaseTip = commitFile(
+      peer,
+      "release.txt",
+      "v3\n",
+      "Release v3 tip",
+    );
+    gitOut(peer, "push", "--quiet", "origin", "release/v3");
+    const fromConfigured = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 252,
+      root,
+      defaultBranch: "release/v3",
+    });
+    expect(fromConfigured.baseSync).toMatchObject({
+      baseRef: "origin/release/v3",
+      upstream: "origin/release/v3",
+      startCommit: releaseTip,
+    });
+    expect(gitOut(fromConfigured.path, "rev-parse", "HEAD")).toBe(releaseTip);
+
+    // 4. Offline / unreachable remote: safely falls back to cached `origin/main` without failing.
+    gitOut(
+      project,
+      "remote",
+      "set-url",
+      "origin",
+      join(dir, "unreachable-origin.git"),
+    );
+    const offline = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 253,
+      root,
+    });
+    expect(offline.baseSync).toMatchObject({
+      status: "cached_remote",
+      baseRef: "origin/main",
+      upstream: "origin/main",
+      startCommit: remoteTip,
+    });
+    expect(gitOut(offline.path, "rev-parse", "HEAD")).toBe(remoteTip);
+  });
 });

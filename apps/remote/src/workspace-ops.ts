@@ -30,6 +30,8 @@ export type WorkspaceStatusRequest = {
   readonly root: string;
   readonly scope: string;
   readonly base?: string | null;
+  readonly defaultBranch?: string | null;
+  readonly explicitBase?: boolean;
   readonly savedComparison?: string | null;
   readonly refreshRemote?: boolean;
 };
@@ -44,6 +46,8 @@ export type WorkspaceDiffRequest = {
   readonly path: string;
   readonly from?: string;
   readonly base?: string | null;
+  readonly defaultBranch?: string | null;
+  readonly explicitBase?: boolean;
   readonly savedComparison?: string | null;
   readonly committed?: string;
 };
@@ -62,6 +66,8 @@ export type WorkspaceDiffBatchRequest = {
   readonly scope: string;
   readonly items: readonly WorkspaceDiffBatchItem[];
   readonly base?: string | null;
+  readonly defaultBranch?: string | null;
+  readonly explicitBase?: boolean;
   readonly savedComparison?: string | null;
   readonly committed?: string;
 };
@@ -481,24 +487,85 @@ function parseRemoteRefs(out: string) {
   return { refs, defaults };
 }
 
-function automaticTarget(
-  { refs, defaults }: ReturnType<typeof parseRemoteRefs>,
-  base: string | null | undefined,
+function isTaskBranchRefName(name: string): boolean {
+  if (/^yuki\/task-\d+(?:[/-]|$)/.test(name)) return true;
+  const slash = name.indexOf("/");
+  return slash > 0 && /^yuki\/task-\d+(?:[/-]|$)/.test(name.slice(slash + 1));
+}
+
+/**
+ * Shared automatic comparison branch selector used by both host and remote daemon.
+ * Aligns with the project's default remote branch (`defaultBranch` / `origin/HEAD` / `<remote>/HEAD`
+ * / `origin/main` / `origin/master`) ahead of non-explicit recorded base hints, and never lets a
+ * task branch (`yuki/task-*`) hijack the automatic baseline.
+ */
+export function selectAutomaticComparisonTarget(
+  available: {
+    readonly refs: ReadonlyMap<string, string>;
+    readonly defaults: ReadonlyMap<string, string>;
+  },
+  options?: {
+    readonly defaultBranch?: string | null | undefined;
+    readonly base?: string | null | undefined;
+    readonly explicitBase?: boolean | undefined;
+  },
 ): string | null {
-  const hint = base?.replace(/^refs\/(heads|remotes)\//, "");
+  const { refs, defaults } = available;
+  const clean = (raw: string | null | undefined): string | undefined => {
+    const trimmed = raw?.trim();
+    if (!trimmed) return undefined;
+    return trimmed.replace(/^refs\/(heads|remotes)\//, "");
+  };
+  const expand = (name: string | undefined): string[] => {
+    if (!name) return [];
+    const list = [name];
+    if (!name.includes("/")) {
+      list.push("origin/" + name);
+      for (const ref of refs.keys()) {
+        if (ref.endsWith("/" + name) && ref !== "origin/" + name)
+          list.push(ref);
+      }
+    }
+    return list;
+  };
+  const configured = clean(options?.defaultBranch);
+  const hint = clean(options?.base);
+  const safeHint = hint && !isTaskBranchRefName(hint) ? hint : undefined;
   const candidates = [
-    ...(hint ? [hint, "origin/" + hint] : []),
+    ...(options?.explicitBase && safeHint ? expand(safeHint) : []),
+    ...expand(configured),
     defaults.get("origin/HEAD"),
     ...defaults.values(),
     "origin/main",
     "origin/master",
     ...[...refs.keys()].filter((name) => /^[^/]+\/(main|master)$/.test(name)),
+    ...(safeHint ? expand(safeHint) : []),
   ];
-  return (
-    candidates.find((name): name is string =>
-      Boolean(name && refs.has(name)),
-    ) ?? (refs.size === 1 ? ([...refs.keys()][0] ?? null) : null)
+  const chosen = candidates.find((name): name is string =>
+    Boolean(name && refs.has(name)),
   );
+  if (chosen) return chosen;
+  const nonTask = [...refs.keys()].filter((name) => !isTaskBranchRefName(name));
+  if (nonTask.length === 1) return nonTask[0] ?? null;
+  return refs.size === 1 ? ([...refs.keys()][0] ?? null) : null;
+}
+
+/** Parse `git rev-list --left-right --count <target>...<head>` output (`<behind>\t<ahead>`). */
+export function parseAheadBehind(
+  out: string,
+): { ahead: number; behind: number } | undefined {
+  const parts = out.trim().split(/\s+/);
+  if (parts.length !== 2) return undefined;
+  const behind = Number(parts[0]);
+  const ahead = Number(parts[1]);
+  if (
+    !Number.isSafeInteger(behind) ||
+    !Number.isSafeInteger(ahead) ||
+    behind < 0 ||
+    ahead < 0
+  )
+    return undefined;
+  return { ahead, behind };
 }
 
 function parseNumstat(
@@ -663,7 +730,11 @@ async function refreshRemoteLocal(
       const target =
         typeof saved === "string"
           ? saved
-          : automaticTarget(available, req.base);
+          : selectAutomaticComparisonTarget(available, {
+              defaultBranch: req.defaultBranch,
+              base: req.base,
+              explicitBase: req.explicitBase,
+            });
       const fetched = await fetchRemoteLocal(req.root, target, deps);
       return fetched ? "fetched" : "failed";
     } catch (error) {
@@ -829,7 +900,11 @@ export async function workspaceStatus(
       const pickTarget = () =>
         typeof saved === "string"
           ? saved
-          : automaticTarget(available, req.base);
+          : selectAutomaticComparisonTarget(available, {
+              defaultBranch: req.defaultBranch,
+              base: req.base,
+              explicitBase: req.explicitBase,
+            });
       view.target = pickTarget();
       view.branches = [...available.refs.keys()];
       const oid = view.target ? available.refs.get(view.target) : undefined;
@@ -878,8 +953,8 @@ export async function workspaceStatus(
         base !== head &&
         base !== oid;
 
-      // Wave 3: compute committed changes (and tree comparison in parallel if diverged).
-      const [changesReply, treesReply] = await Promise.all([
+      // Wave 3: compute committed changes, ahead/behind counts, and tree comparison in parallel.
+      const [changesReply, treesReply, countsReply] = await Promise.all([
         base === head
           ? Promise.resolve({ ok: true, stdout: "", said: "" })
           : deps.git(
@@ -910,8 +985,29 @@ export async function workspaceStatus(
               "comparing branches",
             )
           : Promise.resolve(undefined),
+        oid === head
+          ? Promise.resolve({ ok: true, stdout: "0\t0", said: "" })
+          : deps.git(
+              [
+                "--literal-pathspecs",
+                "--no-replace-objects",
+                "rev-list",
+                "--left-right",
+                "--count",
+                `${oid}...${head}`,
+              ],
+              req.root,
+              "counting commits",
+            ),
       ]);
       if (!changesReply.ok) throw new Error(`diff: ${changesReply.said}`);
+      const counts = countsReply.ok
+        ? parseAheadBehind(countsReply.stdout)
+        : undefined;
+      if (counts !== undefined) {
+        view.ahead = counts.ahead;
+        view.behind = counts.behind;
+      }
       const committedChanges =
         base === head ? [] : parseRawAndNumstat(changesReply.stdout);
       view.committed = {
@@ -988,6 +1084,8 @@ export async function workspaceStatus(
 async function resolveComparisonRange(
   root: string,
   baseHint: string | null | undefined,
+  defaultBranch: string | null | undefined,
+  explicitBase: boolean | undefined,
   saved: string | null | undefined,
   deps: WorkspaceOpsDeps,
 ): Promise<
@@ -1021,7 +1119,13 @@ async function resolveComparisonRange(
   if (!refsReply.ok || !headReply.ok) return undefined;
   const available = parseRemoteRefs(refsReply.stdout);
   const target =
-    typeof saved === "string" ? saved : automaticTarget(available, baseHint);
+    typeof saved === "string"
+      ? saved
+      : selectAutomaticComparisonTarget(available, {
+          defaultBranch,
+          base: baseHint,
+          explicitBase,
+        });
   const oid = target ? available.refs.get(target) : undefined;
   if (!oid || !target) return undefined;
   const head = headReply.stdout.trim();
@@ -1120,6 +1224,8 @@ export async function workspaceDiff(
     const range = await resolveComparisonRange(
       req.root,
       req.base,
+      req.defaultBranch,
+      req.explicitBase,
       req.savedComparison,
       deps,
     );
@@ -1287,6 +1393,8 @@ export async function workspaceDiffBatch(
     const range = await resolveComparisonRange(
       req.root,
       req.base,
+      req.defaultBranch,
+      req.explicitBase,
       req.savedComparison,
       deps,
     );
