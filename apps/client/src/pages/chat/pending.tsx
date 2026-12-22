@@ -28,7 +28,7 @@ import { AgentFace } from "../../components/agent-face";
 import { EmptyState } from "../../components/empty-state";
 import { ListSkeleton } from "../../components/loading-skeleton";
 import { MenuFrame } from "../../components/menu";
-import { CloseButton } from "../../components/navigation-buttons";
+import { CloseButton } from "../../ui/button";
 import { StatusDot } from "../../components/status-dot";
 import { RollingNumber } from "../../components/rolling-number";
 import { showToast, undoMs } from "../../components/toast";
@@ -390,7 +390,7 @@ export function Pending(props: {
                     backgroundColor: current()
                       ? c().selected
                       : item().taskId && justCompleted(item().taskId!)
-                        ? c().greenFill
+                        ? c().greenFill // design-value: momentary completion flash before inbox row leaves
                         : undefined,
                     cursor: "pointer",
                     ...hoverFade(),

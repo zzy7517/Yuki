@@ -6,7 +6,7 @@ import { chosenEdge, palette } from "../src/components/theme";
 // count.
 const fixture = "./fixtures/brand.tsx";
 const modes = [
-  ["light", "#1c1b18"],
+  ["light", "#09090b"],
   ["dark", "#fafafa"],
 ] as const;
 

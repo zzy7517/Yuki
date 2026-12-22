@@ -6,6 +6,7 @@ import type {
   RuntimeAction,
 } from "@yuki/client-contracts";
 import { cleanup, openUrl, signal, View } from "nsh";
+import { SearchField } from "../../../ui";
 import { Button, Field, Label, row, Selectable } from "../../../components";
 import { space, control } from "../../../components/tokens";
 import { localizedText as tr, uiText } from "../../../i18n";
@@ -237,7 +238,7 @@ export function RuntimeAdminPanel(props: {
           </View>
         </If>
         <If when={choices() && !confirm()}>
-          <Field
+          <SearchField
             label={tr("Find a provider", "搜索供应商")}
             value={filter()}
             onChange={filter.set}

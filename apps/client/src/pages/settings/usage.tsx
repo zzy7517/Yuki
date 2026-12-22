@@ -30,7 +30,7 @@ import {
 } from "../../components";
 import { useMachineUsage } from "./machine-usage";
 import { UsageRanking } from "./usage-ranking";
-import { ToggleSwitch } from "../../components/toggle-switch";
+import { ToggleSwitch } from "../../ui/selection-controls";
 import { control, space, weight } from "../../components/tokens";
 
 import { formatLocale, uiText } from "../../i18n";

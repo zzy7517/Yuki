@@ -9,7 +9,7 @@ import {
   Label,
   row,
 } from "../../../components";
-import { CheckControl } from "../../../components/check-control";
+import { CheckControl } from "../../../ui/selection-controls";
 import { StatusDot } from "../../../components/status-dot";
 import { control, icon, space, weight } from "../../../components/tokens";
 import { localizedText, uiText } from "../../../i18n";

@@ -11,10 +11,7 @@ import {
   SmoothScroll,
 } from "../../../components";
 import { AgentFace } from "../../../components/agent-face";
-import {
-  BackButton,
-  CloseButton,
-} from "../../../components/navigation-buttons";
+import { BackButton, CloseButton } from "../../../ui/button";
 import {
   avatar,
   border,

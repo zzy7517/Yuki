@@ -4,6 +4,7 @@ import { Button, colors, Label, row } from "../../components";
 import { control, radius, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { Disclosure } from "../../ui/disclosure";
+import { ThinkingShimmer } from "../../ui/thinking-shimmer";
 import { ProcessStep, ProcessWindow } from "./process-step";
 
 /** Reserving the process window keeps the answer still as steps arrive. */
@@ -68,14 +69,26 @@ export function ReasoningPanel(props: {
             label={uiText("thinkingProcess")}
             style={{ paddingRight: space[8], flex: 1, minWidth: 0 }}
           >
-            <Label
-              variant="caption"
-              tone="muted"
-              lines={1}
-              style={{ flexShrink: 1 }}
+            <If
+              when={props.live()}
+              else={
+                <Label
+                  variant="caption"
+                  tone="muted"
+                  lines={1}
+                  style={{ flexShrink: 1 }}
+                >
+                  {title()}
+                </Label>
+              }
             >
-              {title()}
-            </Label>
+              <ThinkingShimmer
+                text={title()}
+                active={props.live()}
+                lines={1}
+                style={{ flexShrink: 1 }}
+              />
+            </If>
             <If when={failures() > 0}>
               <Label variant="caption" tone="red">
                 {uiText("processFailures", { count: failures() })}

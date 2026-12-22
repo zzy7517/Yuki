@@ -1,7 +1,7 @@
 import { View } from "nsh";
 import { row } from "../components/theme";
-import { space, weight } from "../components/tokens";
-import { Caption, Label } from "./text";
+import { icon, space, weight } from "../components/tokens";
+import { Caption, Icon, Label } from "./text";
 import { HintBox } from "./hint-box";
 
 /** The comparison stays with its time reference, even in a two-column phone grid. */
@@ -10,8 +10,17 @@ export function KpiCard(props: {
   value: string;
   sub: string;
   delta?: string;
+  /** Optional directional glyph aligned with Tone UI v1.3 chromeless 1.5px KPI delta arrows. */
+  deltaDirection?: "up" | "down" | "flat";
+  deltaTone?: "mutedInk" | "green" | "red" | "warningInk";
   hint?: string[];
 }) {
+  const deltaGlyph = (): "arrowUp" | "down" | undefined =>
+    props.deltaDirection === "up"
+      ? "arrowUp"
+      : props.deltaDirection === "down"
+        ? "down"
+        : undefined;
   return (
     <View
       tooltip={props.hint ? <HintBox lines={props.hint} /> : undefined}
@@ -35,9 +44,24 @@ export function KpiCard(props: {
         </Label>
         <If when={props.delta}>
           {(delta) => (
-            <Label variant="caption" tone="mutedInk" style={{ flexShrink: 1 }}>
-              {delta()}
-            </Label>
+            <View style={{ ...row, gap: space[2], flexShrink: 1 }}>
+              <If when={deltaGlyph()}>
+                {(glyph) => (
+                  <Icon
+                    name={glyph()}
+                    size={icon.sm}
+                    tone={props.deltaTone ?? "mutedInk"}
+                  />
+                )}
+              </If>
+              <Label
+                variant="caption"
+                tone={props.deltaTone ?? "mutedInk"}
+                style={{ flexShrink: 1 }}
+              >
+                {delta()}
+              </Label>
+            </View>
           )}
         </If>
       </View>

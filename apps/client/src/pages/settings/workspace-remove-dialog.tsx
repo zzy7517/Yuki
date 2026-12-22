@@ -17,7 +17,7 @@ import type {
 import { signal, View } from "nsh";
 import { Label, row } from "../../components";
 import { atRiskOf, keptText } from "../../components/workspace-text";
-import { ToggleSwitch } from "../../components/toggle-switch";
+import { ToggleSwitch } from "../../ui/selection-controls";
 import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";

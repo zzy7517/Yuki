@@ -17,8 +17,8 @@ import {
   row,
   SmoothScroll,
 } from "../../components";
-import { ModelSelect } from "../../components/model-select";
-import { CloseButton } from "../../components/navigation-buttons";
+import { ModelSelect } from "../../ui/select";
+import { CloseButton } from "../../ui/button";
 import { icon, space } from "../../components/tokens";
 import { chromeBackdrop, chromeSurface } from "../../ui/desktop-frame";
 import { uiText } from "../../i18n";

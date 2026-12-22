@@ -155,7 +155,7 @@ export function QuestionFrame(props: {
         borderRadius: radius.lg,
         overflow: "hidden",
         boxShadow: shadow().card,
-        // A jump from the strip above the transcript lights the card up for a moment.
+        // design-value: momentary jump highlight flash when scrolling to an off-screen question
         backgroundColor: questionLit(props.id) ? c().warningFill : c().canvas,
         transitionProperty: "background-color",
         transitionDuration:

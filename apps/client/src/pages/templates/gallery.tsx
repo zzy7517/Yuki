@@ -16,11 +16,11 @@ import {
   textStyle,
 } from "../../components";
 import { AgentFace } from "../../components/agent-face";
-import { BackButton } from "../../components/navigation-buttons";
+import { BackButton } from "../../ui/button";
 import { avatar, control, icon, space } from "../../components/tokens";
 import { localizedText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { ModelSelect, useModels } from "../../ui";
+import { ModelSelect, SearchField, useModels } from "../../ui";
 import { templates, templateSource } from "./catalog";
 import {
   fillTemplate,
@@ -142,12 +142,12 @@ export function TemplateGallery(props: TemplateGalleryProps) {
           borderColor: c().border,
         }}
       >
-        <Field
+        <SearchField
           label={localizedText("Search templates", "搜索模版")}
           placeholder={localizedText("Search templates", "搜索模版")}
           value={query()}
           onChange={(value) => query.set(value)}
-          style={fieldStyle()}
+          inputStyle={fieldStyle()}
         />
         <View style={{ ...row, flexWrap: "wrap", gap: space[4] }}>
           <Button

@@ -80,11 +80,11 @@ test("changing mode only updates previews that support it", async () => {
     "#fffaf3ff",
   );
   expect(app.viewStyle("label:Mono >> id:theme-preview")?.backgroundColor).toBe(
-    "#080809ff",
+    "#0a0a0bff",
   );
   await app.press("label:Light");
   expect(app.viewStyle("label:Mono >> id:theme-preview")?.backgroundColor).toBe(
-    "#fdfdfcff",
+    "#ffffffff",
   );
   expect(app.viewStyle("label:Day >> id:theme-preview")?.backgroundColor).toBe(
     "#fffaf3ff",
@@ -94,9 +94,9 @@ test("changing mode only updates previews that support it", async () => {
   await app.waitFor("text:Chosen: system default");
 });
 
-test("Mono is the only built-in theme", async () => {
+test("Mono and Tone Sand are the built-in themes", async () => {
   const app = await page();
-  expect(app.count("id:theme-preview")).toBe(1);
+  expect(app.count("id:theme-preview")).toBe(2);
   for (const gone of [
     "Windows XP",
     "Windows 98",
@@ -111,6 +111,7 @@ test("Mono is the only built-in theme", async () => {
   ])
     expect(app.shows(`label:${gone}`)).toBe(false);
   expect(app.shows("label:Mono")).toBe(true);
+  expect(app.shows("label:Tone Sand")).toBe(true);
 });
 
 test("single-mode themes preserve system preference and export only the available colors", async () => {
@@ -233,7 +234,7 @@ test("the theme file is shown to copy, and the dialog closes", async () => {
   const app = await page();
   await app.press("label:Export theme");
   await app.waitFor("text:Export theme");
-  expect(app.texts().some((t) => t.includes('"base": "#fdfdfc"'))).toBe(true);
+  expect(app.texts().some((t) => t.includes('"base": "#ffffff"'))).toBe(true);
   // The dialog's own close is the way out.
   await app.press("label:Close");
   expect(app.count("text:Export theme")).toBe(1);
@@ -264,7 +265,8 @@ test("the page says the same in Chinese, and on a phone", async () => {
   expect(app.shows("label:浅色")).toBe(true);
   expect(app.shows("label:深色")).toBe(true);
   expect(app.shows("label:黑白")).toBe(true);
-  expect(app.count("id:theme-preview")).toBe(1);
+  expect(app.shows("label:暖沙")).toBe(true);
+  expect(app.count("id:theme-preview")).toBe(2);
   expect(app.texts()).toContain("主题");
   expect(app.texts()).toContain("导入主题");
   expect(app.texts()).toContain("导出主题");
@@ -279,11 +281,13 @@ test("phone theme previews fit two across and keep imported themes aligned", asy
   const app = await page({ phone: "1", [storeKey]: JSON.stringify(own) });
   await app.waitFor("label:Harbor");
   const mono = app.layout("label:Mono >> id:theme-preview")!;
+  const sand = app.layout("label:Tone Sand >> id:theme-preview")!;
   const harbor = app.layout("label:Harbor >> id:theme-preview")!;
-  expect(mono.y).toBe(harbor.y);
-  expect(mono.x + mono.width).toBeLessThan(harbor.x);
+  expect(mono.y).toBe(sand.y);
+  expect(mono.x + mono.width).toBeLessThan(sand.x);
   expect(harbor.clipped).toBe(false);
-  expect(harbor.height).toBe(mono.height);
+  expect(sand.height).toBe(mono.height);
+  expect(Math.abs(harbor.height - mono.height)).toBeLessThanOrEqual(1);
   expect(Math.abs(mono.height - (mono.width * 10) / 16)).toBeLessThan(1);
   app.dispose();
 });

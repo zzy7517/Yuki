@@ -24,7 +24,7 @@ import {
 } from "../../components/local-themes";
 import { onlyMode } from "../../components/palettes";
 import { showToast, undoMs } from "../../components/toast";
-import { ToggleSwitch } from "../../components/toggle-switch";
+import { ToggleSwitch } from "../../ui/selection-controls";
 import { control, icon, space } from "../../components/tokens";
 import { languageChoices, LanguageSettings, uiText, useText } from "../../i18n";
 import { pictureModes, PictureModes } from "../../services/picture-mode";
@@ -195,9 +195,10 @@ export function Appearance(props: AppearanceProps & { phone: boolean }) {
   const chosenFile = (): LocalTheme =>
     localTheme(props.paletteId) ?? {
       id: "local-export",
-      name: text("paletteMono"),
-      light: rolesOf(palette("light")),
-      dark: rolesOf(palette("dark")),
+      name:
+        props.paletteId === "sand" ? text("paletteSand") : text("paletteMono"),
+      light: rolesOf(palette("light", props.paletteId)),
+      dark: rolesOf(palette("dark", props.paletteId)),
     };
   async function importTheme() {
     const read = await pickThemeFile();
@@ -232,7 +233,7 @@ export function Appearance(props: AppearanceProps & { phone: boolean }) {
   }
   const mode = () => (props.theme === "system" ? colorScheme() : props.theme);
   const tiles = () => {
-    const built = (
+    const built = [
       <ThemeTile
         label={text("paletteMono")}
         id="default"
@@ -240,8 +241,16 @@ export function Appearance(props: AppearanceProps & { phone: boolean }) {
         selected={props.paletteId === "default"}
         phone={phone}
         onPress={() => props.onPalette("default")}
-      />
-    );
+      />,
+      <ThemeTile
+        label={text("paletteSand")}
+        id="sand"
+        mode={mode()}
+        selected={props.paletteId === "sand"}
+        phone={phone}
+        onPress={() => props.onPalette("sand")}
+      />,
+    ];
     const own = localThemes().map((theme) => (
       <ThemeTile
         label={theme.name}
@@ -254,7 +263,7 @@ export function Appearance(props: AppearanceProps & { phone: boolean }) {
         onRemove={() => removeTheme(theme)}
       />
     ));
-    return [built, ...own];
+    return [...built, ...own];
   };
   return (
     <SmoothScroll style={grow} scrollbar={false}>

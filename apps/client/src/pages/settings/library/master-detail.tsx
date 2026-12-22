@@ -256,8 +256,8 @@ export function ProblemPill(props: { label: string }): JSX.Element {
         paddingVertical: space[2],
         borderRadius: radius.pill,
         borderWidth: border.hair,
-        borderColor: c().warningLine,
-        backgroundColor: c().warningFill,
+        borderColor: c().border,
+        backgroundColor: c().surface,
         flexShrink: 0,
       }}
     >
@@ -278,23 +278,23 @@ export function StatusTagPill(props: StatusTag): JSX.Element {
     <View
       style={{
         ...row,
+        gap: space[4],
         paddingHorizontal: space[8],
         paddingVertical: space[1],
         borderRadius: radius.pill,
         borderWidth: border.hair,
-        borderColor: isWarn()
-          ? c().warningLine
-          : isRed()
-            ? c().red
-            : c().border,
-        backgroundColor: isWarn()
-          ? c().warningFill
-          : isRed()
-            ? c().redFill
-            : c().surface,
+        borderColor: isRed() ? c().red : c().border,
+        backgroundColor: c().surface,
         flexShrink: 0,
       }}
     >
+      <If when={isWarn() || isRed()}>
+        <Icon
+          name="warning"
+          size={icon.sm}
+          tone={isRed() ? "red" : "warningInk"}
+        />
+      </If>
       <Label
         variant="caption"
         tone={isWarn() ? "warningInk" : isRed() ? "red" : "muted"}

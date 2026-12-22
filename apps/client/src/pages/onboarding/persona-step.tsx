@@ -8,7 +8,7 @@ import {
   SkeletonBar,
   SkeletonReveal,
 } from "../../components";
-import { CheckControl } from "../../components/check-control";
+import { CheckControl } from "../../ui/selection-controls";
 import { EmptyState } from "../../components/empty-state";
 import { settled } from "../../components/pending";
 import { icon, opacity, space, weight } from "../../components/tokens";

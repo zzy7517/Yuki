@@ -75,6 +75,7 @@ export function ConfirmDialog(props: {
             >
               <Button
                 label={props.cancelLabel ?? uiText("cancel")}
+                tone="ghost"
                 size={control.md}
                 exit
                 disabled={props.busy}
@@ -118,6 +119,7 @@ export function ConfirmDialog(props: {
         >
           <Button
             label={props.cancelLabel ?? uiText("cancel")}
+            tone="ghost"
             size={control.touch}
             exit
             disabled={props.busy}
@@ -218,6 +220,7 @@ export function FieldDialog(props: {
             >
               <Button
                 label={uiText("cancel")}
+                tone="ghost"
                 exit
                 size={control.md}
                 style={{ paddingHorizontal: space[8] }}
@@ -259,6 +262,7 @@ export function FieldDialog(props: {
           />
           <Button
             label={uiText("cancel")}
+            tone="ghost"
             exit
             size={control.touch}
             disabled={props.busy}

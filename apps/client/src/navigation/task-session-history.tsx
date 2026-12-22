@@ -3,14 +3,8 @@ import type {
   WorkspaceSessionInfo,
 } from "@yuki/client-contracts";
 import { cleanup, computed, signal, View } from "nsh";
-import {
-  Field,
-  colors,
-  focusRing,
-  Label,
-  row,
-  SmoothScroll,
-} from "../components";
+import { SearchField } from "../ui";
+import { colors, focusRing, Label, row, SmoothScroll } from "../components";
 import { EmptyState } from "../components/empty-state";
 import { hoverFade } from "../components/motion";
 import { space, weight } from "../components/tokens";
@@ -74,7 +68,7 @@ export function TaskSessionHistory(props: {
     <>
       <If when={items().length > 0}>
         <View style={{ paddingHorizontal: space[12], paddingTop: space[8] }}>
-          <Field
+          <SearchField
             compact
             label={uiText("searchTitleOrNumber")}
             placeholder={uiText("searchTitleOrNumber")}

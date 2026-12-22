@@ -3,13 +3,13 @@ import { computed, Scroll, signal, View } from "nsh";
 import { uiText } from "../../i18n";
 import {
   Button,
+  CloseButton,
   CopyButton,
   Label,
   NativeDialog,
   Segmented,
   Selectable,
 } from "../../ui";
-import { CloseButton } from "../navigation-buttons";
 import { screenInsets } from "../safe-area";
 import { colors, fill, row } from "../theme";
 import { border, control, icon, radius, space, weight } from "../tokens";

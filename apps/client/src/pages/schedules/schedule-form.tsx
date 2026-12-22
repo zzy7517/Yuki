@@ -21,14 +21,12 @@ import {
   row,
   SmoothScroll,
 } from "../../components";
-import { LayoutSelect } from "../../components/select";
 import { showToast } from "../../components/toast";
-import { ToggleSwitch } from "../../components/toggle-switch";
-import { radius, space, weight } from "../../components/tokens";
+import { space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { agentsForMachine } from "../../services/agent-machine";
 import { useHost } from "../../services/host";
-import { Segmented } from "../../ui/tabs";
+import { Callout, LayoutSelect, Segmented, ToggleSwitch } from "../../ui";
 
 const modalHeight = 620;
 const selectMenuWidth = 300;
@@ -367,17 +365,7 @@ export function ScheduleFormModal(props: {
             />
 
             <If when={formError() !== ""}>
-              <View
-                style={{
-                  padding: space[8],
-                  borderRadius: radius.md,
-                  backgroundColor: c().redFill,
-                }}
-              >
-                <Label variant="caption" tone="red">
-                  {formError()}
-                </Label>
-              </View>
+              <Callout tone="danger" title={formError()} />
             </If>
           </View>
         </SmoothScroll>

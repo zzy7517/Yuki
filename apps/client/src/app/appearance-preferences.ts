@@ -41,6 +41,7 @@ const paletteKey = "yuki.appearance.palette";
 
 /** Resolve retired candidates on read, without rewriting the user's original preference. */
 export function storedPalette(stored: string | null): PaletteId {
+  if (stored === "sand") return "sand";
   return stored && isLocalId(stored) ? stored : "default";
 }
 

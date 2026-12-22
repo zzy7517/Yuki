@@ -1,6 +1,6 @@
 import { Notifications } from "nsh";
 import { grow, SmoothScroll } from "../../components";
-import { ToggleSwitch } from "../../components/toggle-switch";
+import { ToggleSwitch } from "../../ui/selection-controls";
 import { uiText } from "../../i18n";
 import { NotificationPreferences } from "../../services/notification-preferences";
 import { SettingGroup, SettingRow } from "../../ui";

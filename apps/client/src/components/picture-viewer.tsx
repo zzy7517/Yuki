@@ -3,7 +3,7 @@ import { Image, keymap, Scroll, signal, View, windowSize } from "nsh";
 import { uiText } from "../i18n";
 import { NativeDialog, Tooltip } from "../ui";
 import { Button } from "../ui/button";
-import { CloseButton } from "./navigation-buttons";
+import { CloseButton } from "../ui/button";
 import { screenInsets } from "./safe-area";
 import { Label } from "./text";
 import { colors, fill, Fonts, monoFontFamily, row } from "./theme";

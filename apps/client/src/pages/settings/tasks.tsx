@@ -17,7 +17,7 @@ import {
   Screen,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { ToggleSwitch } from "../../components/toggle-switch";
+import { ToggleSwitch } from "../../ui/selection-controls";
 import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { hasProjectChats } from "../../services/project-chats";

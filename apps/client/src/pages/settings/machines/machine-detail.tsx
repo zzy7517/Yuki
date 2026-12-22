@@ -24,10 +24,10 @@ import { follow, relativeTime, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
 import { TaskGlyph } from "../../tasks/status";
 import { EntityRow, leadingBoxWidth, SectionHeader } from "../section";
+import { Icon, ListRow } from "../../../ui";
 import { LayerPanel } from "../layerfs-panel";
 import { RelayPanel } from "./relay-panel";
 import { RustAccelerationPanel } from "../rust-acceleration-panel";
-import { SettingRow } from "../setting-row";
 import { RemoveMachine } from "./machine-dialogs";
 
 /** A machine's detail dialog off phones. */
@@ -200,8 +200,8 @@ export function MachineDetail(props: {
                   <If
                     when={props.phone}
                     else={
-                      <SettingRow
-                        icon="tasks"
+                      <ListRow
+                        leading={<Icon name="tasks" />}
                         title={item().title}
                         detail={uiText("workingWithCount", {
                           number: item().number,

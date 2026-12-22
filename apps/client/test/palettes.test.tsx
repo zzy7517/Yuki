@@ -6,8 +6,8 @@ import { palette, textSmoothing } from "../src/components/theme";
 
 const modes = ["light", "dark"] as const;
 
-test("Appearance offers just the neutral default", () => {
-  expect([...paletteIds]).toEqual(["default"]);
+test("Appearance offers Pure Neutral default and optional Tone Sand", () => {
+  expect([...paletteIds]).toEqual(["default", "sand"]);
   for (const id of paletteIds) expect(storedPalette(id)).toBe(id);
   for (const retired of [
     "win98",
@@ -23,7 +23,7 @@ test("Appearance offers just the neutral default", () => {
   expect(storedPalette("local:local-paper")).toBe("local:local-paper");
 });
 
-test("default uses restrained neutral surfaces and ink, with obsidian dark center over elevated chrome", () => {
+test("default uses Pure Architectural Neutral surfaces and ink, and Tone Sand stays warm-neutral", () => {
   const channels = (hex: string) =>
     [1, 3, 5].map((at) => Number.parseInt(hex.slice(at, at + 2), 16));
   const neutrals = [
@@ -46,12 +46,18 @@ test("default uses restrained neutral surfaces and ink, with obsidian dark cente
     for (const role of neutrals) {
       const [r, g, b] = channels(c[role]);
       const spread = Math.max(r, g, b) - Math.min(r, g, b);
-      // Light keeps Tone Sand warm-neutral; dark uses crisp neutral/obsidian.
+      expect([mode, role, spread <= 10]).toEqual([mode, role, true]);
+    }
+    const sand = palette(mode, "sand");
+    for (const role of neutrals) {
+      const [r, g, b] = channels(sand[role]);
+      const spread = Math.max(r, g, b) - Math.min(r, g, b);
       expect([
+        "sand",
         mode,
         role,
-        mode === "light" ? spread <= 12 && r >= b : spread <= 10,
-      ]).toEqual([mode, role, true]);
+        mode === "light" ? spread <= 12 && r >= b : spread <= 12,
+      ]).toEqual(["sand", mode, role, true]);
     }
   }
   const lightPalette = palette("light", "default");
@@ -119,6 +125,18 @@ test("every palette reads, in both modes: its text, its four states and its bran
       ] as const)
         reads(`an explanation on the ${name}`, c.muted, ground, 4.5);
       reads("the faint on the page", c.faint, c.canvas, 3);
+      reads(
+        "tactile control border on page (WCAG 1.4.11)",
+        c.strong,
+        c.canvas,
+        3,
+      );
+      reads(
+        "tactile control border on shell (WCAG 1.4.11)",
+        c.strong,
+        c.surface,
+        3,
+      );
       for (const [state, colour] of [
         ["blue", c.blue],
         ["green", c.green],

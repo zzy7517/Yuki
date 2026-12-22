@@ -1,9 +1,7 @@
 import type { SshHostView } from "@yuki/client-contracts";
-import { View } from "nsh";
+import { Banner } from "../ui/banner";
 import { Button } from "../ui/button";
-import { Icon, Label } from "../ui/text";
-import { colors, row } from "./theme";
-import { control, icon, space } from "./tokens";
+import { control } from "./tokens";
 import { uiText } from "../i18n";
 import { useHost } from "../services/host";
 import { sshNeverUp, sshUp, useSshHosts } from "../services/ssh-hosts";
@@ -73,39 +71,26 @@ export function MachineLinkNote(props: {
   what: MachineLinkWhat;
 }) {
   const host = useHost();
-  const c = colors();
   const link = () => props.link;
   return (
-    <View
-      role="alert"
-      style={{
-        ...row,
-        alignItems: "center",
-        paddingVertical: space[8],
-        paddingHorizontal: space[16],
-        gap: space[8],
-        backgroundColor: c().warningFill,
-        borderBottomWidth: 1,
-        borderColor: c().warning,
-      }}
-    >
-      <Icon name="warning" tone="warningInk" size={icon.md} />
-      <Label variant="small" tone="warningInk" style={{ flex: 1 }}>
-        {machineLinkText(link(), props.what)}
-      </Label>
-      <If when={!link().reconnecting && host.can("sshHosts.connect")}>
-        <Button
-          label={uiText("connect")}
-          tone="plain"
-          size={control.sm}
-          onPress={() =>
-            void host.action(() =>
-              host.call("sshHosts", "connect", { hostId: link().host.id }),
-            )
-          }
-        />
-      </If>
-    </View>
+    <Banner
+      tone="warning"
+      text={machineLinkText(link(), props.what)}
+      action={
+        <If when={!link().reconnecting && host.can("sshHosts.connect")}>
+          <Button
+            label={uiText("connect")}
+            tone="plain"
+            size={control.sm}
+            onPress={() =>
+              void host.action(() =>
+                host.call("sshHosts", "connect", { hostId: link().host.id }),
+              )
+            }
+          />
+        </If>
+      }
+    />
   );
 }
 

@@ -23,7 +23,6 @@ import {
   textFaces,
   textStyle,
 } from "../../components";
-import { DownloadProgressBar } from "../../components/download-progress";
 import { shownWhile } from "../../components/pending";
 import { Spinner } from "../../components/spinner";
 import { showToast } from "../../components/toast";
@@ -37,7 +36,7 @@ import {
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
-import { Callout, Disclosure, Segmented } from "../../ui";
+import { Callout, Disclosure, DownloadProgressBar, Segmented } from "../../ui";
 import { FormField } from "../../ui/input";
 import { useHostChoices } from "../hosts/host-choices";
 import { useHostConnect } from "../hosts/host-list";

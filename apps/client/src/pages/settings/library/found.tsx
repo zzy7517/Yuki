@@ -28,6 +28,7 @@ import {
   ActionMenu,
   Button,
   CheckControl,
+  FloatingBar,
   Icon,
   Label,
 } from "../../../ui";
@@ -401,36 +402,29 @@ export function PickBar(props: {
   onAll: (on: boolean) => void;
   onBring: () => void;
 }) {
-  const c = colors();
   const all = uiText("libraryPickAll");
   return (
-    <View
-      style={{
-        ...row,
-        minHeight: touchScreen ? control.touch : space[32],
-        gap: space[8],
-        paddingHorizontal: space[12],
-        paddingVertical: space[4],
-        borderBottomWidth: border.hair,
-        borderColor: c().border,
-        backgroundColor: c().surface,
-      }}
+    <FloatingBar
+      inline
+      count={props.picked}
+      label={uiText("libraryPicked", { count: props.picked })}
+      leading={
+        <>
+          <CheckControl
+            label={all}
+            checked={props.allShownPicked}
+            size={control.md}
+            onChange={props.onAll}
+          />
+          <Label
+            variant="small"
+            weight={props.allShownPicked ? weight.strong : weight.regular}
+          >
+            {all}
+          </Label>
+        </>
+      }
     >
-      <CheckControl
-        label={all}
-        checked={props.allShownPicked}
-        size={control.md}
-        onChange={props.onAll}
-      />
-      <Label
-        variant="small"
-        weight={props.allShownPicked ? weight.strong : weight.regular}
-      >
-        {all}
-      </Label>
-      <Label variant="small" tone="muted" style={grow} lines={1}>
-        {uiText("libraryPicked", { count: props.picked })}
-      </Label>
       <Button
         label={props.label}
         tone="primary"
@@ -439,7 +433,7 @@ export function PickBar(props: {
         disabled={props.disabled || props.picked === 0}
         onPress={props.onBring}
       />
-    </View>
+    </FloatingBar>
   );
 }
 
