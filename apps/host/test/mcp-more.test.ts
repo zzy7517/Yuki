@@ -216,6 +216,12 @@ afterEach(async () => {
     rmSync(folder, { recursive: true, force: true });
 });
 
+function emptyHome(): string {
+  const dir = mkdtempSync(join(tmpdir(), "yuki-mcp-empty-home-"));
+  folders.push(dir);
+  return dir;
+}
+
 describe("asking servers for their tools", () => {
   it("says of each how it went, in the words of why; a session's listing counts too; the tools come with their switches", async () => {
     const wire = createWire();
@@ -231,6 +237,8 @@ describe("asking servers for their tools", () => {
       wire,
       spawn: fake.spawn,
       clock: new ManualClock(),
+      home: emptyHome(),
+      env: {},
     });
     running.push(mcp);
     const good = await add(wire, { name: "good", command: "good" });
@@ -346,6 +354,8 @@ describe("asking servers for their tools", () => {
       wire,
       spawn: fake.spawn,
       clock: new ManualClock(),
+      home: emptyHome(),
+      env: {},
     });
     running.push(mcp);
     const echo = await add(wire, {
@@ -414,7 +424,7 @@ describe("asking servers for their tools", () => {
 });
 
 describe("the servers the runtimes have of their own", () => {
-  it("are read from their configuration files and brought in as a copy, ticked for the agents that did not already have it; their files are not written", async () => {
+  it("merges native runtime servers into the unified list and syncs cross-runtime directly via update without deleting user-owned configs", async () => {
     const home = mkdtempSync(join(tmpdir(), "yuki-mcp-home-"));
     folders.push(home);
     const claude = join(home, ".claude.json");
@@ -451,6 +461,11 @@ describe("the servers the runtimes have of their own", () => {
     ].join("\n");
     writeFileSync(codex, codexText);
     const wire = createWire();
+    const agentList = [
+      { id: "ada", runtime: "claude" },
+      { id: "bob", runtime: "codex" },
+      { id: "pia", runtime: "pi" },
+    ];
     const mcp = await startMcp({
       store: database(),
       wire,
@@ -459,104 +474,97 @@ describe("the servers the runtimes have of their own", () => {
       home,
       env: {},
       agents: {
-        list: () =>
-          [
-            { id: "ada", runtime: "claude" },
-            { id: "bob", runtime: "codex" },
-            { id: "pia", runtime: "pi" },
-          ] as never,
+        list: () => agentList as never,
+        get: (id) => agentList.find((one) => one.id === id) as never,
       },
     });
     running.push(mcp);
-    const found = async () =>
-      (await call<{ servers: McpFoundLike[] }>(wire, "found", {})).servers;
-    const first = await found();
+    const list = () =>
+      (wire.snapshot("mcp")?.sections.list ?? []) as McpServerView[];
+    const first = list();
     const linear = first.find((one) => one.name === "linear");
     const shared = first.find((one) => one.name === "shared");
     const fetcher = first.find((one) => one.name === "fetch");
-    // The same server in two files is one, said to be in both.
+    const keyed = first.find((one) => one.name === "keyed");
+
+    // All native servers appear directly in the single unified list.
     expect(linear).toMatchObject({
+      origin: "native",
       transport: "stdio",
       command: "npx",
       args: ["-y", "mcp-remote", "https://mcp.linear.app/mcp"],
-      from: [{ runtime: "claude", file: claude }],
+      nativeRuntimes: [{ runtime: "claude", file: claude, name: "linear" }],
     });
-    expect(shared?.from).toEqual([
-      { runtime: "claude", file: claude },
-      { runtime: "codex", file: codex },
+    expect(shared?.nativeRuntimes).toEqual([
+      { runtime: "claude", file: claude, name: "shared" },
+      { runtime: "codex", file: codex, name: "shared" },
     ]);
     expect(fetcher).toMatchObject({
+      origin: "native",
       command: "uvx",
       args: ["mcp-server-fetch"],
     });
-    // Each says which agents already have it, through their own runtime.
-    expect(Object.fromEntries(first.map((one) => [one.name, one.has]))).toEqual(
-      {
-        linear: ["ada"],
-        shared: ["ada", "bob"],
-        fetch: ["bob"],
-        keyed: ["ada"],
-      },
-    );
-    // The values stay on the host: only the names come out.
+    // Native owners are lit in `agents` right away.
+    expect(linear?.agents).toContain("runtime:claude");
+    expect(linear?.agents).toContain("ada");
+    expect(shared?.agents).toContain("runtime:claude");
+    expect(shared?.agents).toContain("runtime:codex");
+    // Secrets never leave the host.
     expect(JSON.stringify(first)).not.toContain("never-shown-value-9");
-    expect(first.find((one) => one.name === "keyed")?.envNames).toEqual([
-      "TOKEN",
-    ]);
+    expect(keyed?.envNames).toEqual(["TOKEN"]);
 
-    // A catalog row that starts the same server takes it off the list.
+    // Adding a catalog row with the same launch merges with the native entry (no duplicate row).
     await add(wire, {
       name: "mine",
       command: "uvx",
       args: ["mcp-server-fetch"],
     });
-    expect((await found()).map((one) => one.name)).not.toContain("fetch");
+    expect(list().filter((one) => one.command === "uvx")).toHaveLength(1);
+    expect(named(wire, "mine").nativeRuntimes).toEqual([
+      { runtime: "codex", file: codex, name: "fetch" },
+    ]);
 
-    // Brought in: a copy of the launch, ticked for the agents whose runtime did not already have it.
-    if (shared === undefined) throw new Error("shared was not found");
-    const brought = await call<{ server: McpServerView }>(wire, "import", {
-      key: shared.key,
+    // Directly share `keyed` (from Claude) to Pi by calling `update` on its native id!
+    if (keyed === undefined) throw new Error("keyed was not listed");
+    const sharedOut = await call<{ server: McpServerView }>(wire, "update", {
+      id: keyed.id,
+      agents: ["runtime:claude", "runtime:pi"],
     });
-    expect(brought.server).toMatchObject({
-      name: "shared",
-      command: "npx",
-      args: ["-y", "@scope/shared"],
-      agents: ["pia"],
-      enabled: true,
+    expect(sharedOut.server).toMatchObject({
+      origin: "catalog",
+      name: "keyed",
+      envNames: ["TOKEN"],
+      syncedRuntimes: ["pi"],
     });
-    // Or for those asked for.
-    if (linear === undefined) throw new Error("linear was not found");
-    const chosen = await call<{ server: McpServerView }>(wire, "import", {
-      key: linear.key,
-      agents: ["ada"],
-    });
-    expect(chosen.server.agents).toEqual(["ada"]);
-    // The keyed one's value came along, and is still nowhere a page looks. Asked for nobody,
-    // it is ticked for nobody, which is not the default.
-    const keyed = first.find((one) => one.name === "keyed");
-    if (keyed === undefined) throw new Error("keyed was not found");
-    const nobody = await call<{ server: McpServerView }>(wire, "import", {
-      key: keyed.key,
-      agents: [],
-    });
-    expect(nobody.server.agents).toEqual([]);
-    expect(named(wire, "keyed").envNames).toEqual(["TOKEN"]);
     expect(JSON.stringify(wire.snapshot("mcp"))).not.toContain(
       "never-shown-value-9",
     );
-    // In the catalog now, so no longer found.
-    expect((await found()).map((one) => one.name)).toEqual([]);
-    // Their own files are as they were.
-    expect(readFileSync(claude, "utf8")).toContain('"linear"');
+    // Pi's native mcp.json received the synced server with its env preserved on the host.
+    const piFile = join(home, ".pi", "agent", "mcp.json");
+    expect(JSON.parse(readFileSync(piFile, "utf8")).mcpServers.keyed).toEqual({
+      command: "keyed",
+      args: [],
+      env: { TOKEN: "never-shown-value-9" },
+    });
+
+    // Unchecking Pi removes ONLY Yuki's entry in Pi's mcp.json and leaves Claude's original intact.
+    const unshared = await call<{ server: McpServerView }>(wire, "update", {
+      id: sharedOut.server.id,
+      agents: ["runtime:claude"],
+    });
+    expect(unshared.server.syncedRuntimes).toEqual([]);
+    expect(
+      JSON.parse(readFileSync(piFile, "utf8")).mcpServers.keyed,
+    ).toBeUndefined();
+    expect(readFileSync(claude, "utf8")).toContain('"keyed"');
     expect(readFileSync(codex, "utf8")).toBe(codexText);
   });
 
-  it("says which of their files are there and could not be read to the end, with what was read of the others", async () => {
+  it("publishes unread configuration files in the mcp target while listing servers parsed before the error", async () => {
     const home = mkdtempSync(join(tmpdir(), "yuki-mcp-home-"));
     folders.push(home);
     mkdirSync(join(home, ".codex"));
     const codex = join(home, ".codex", "config.toml");
-    // Cut off in its second server: the first is listed, the half of the second is not.
     writeFileSync(
       codex,
       [
@@ -578,17 +586,19 @@ describe("the servers the runtimes have of their own", () => {
       env: {},
     });
     running.push(mcp);
-    const answer = await call<{
-      servers: McpFoundLike[];
-      unread: { runtime: string; file: string }[];
-    }>(wire, "found", {});
-    expect(answer.servers.map((one) => [one.name, one.command])).toEqual([
+    const snap = wire.snapshot("mcp");
+    const servers = (snap?.sections.list ?? []) as McpServerView[];
+    const unread = (snap?.sections.unread ?? []) as {
+      runtime: string;
+      file: string;
+    }[];
+    expect(servers.map((one) => [one.name, one.command])).toEqual([
       ["whole", "uvx"],
     ]);
-    expect(answer.unread).toEqual([{ runtime: "codex", file: codex }]);
+    expect(unread).toEqual([{ runtime: "codex", file: codex }]);
   });
 
-  it("does not say an agent on another machine has what was found on this one, and ticks it when that is brought in", async () => {
+  it("does not mark an agent on another machine as owning a server found on the primary machine", async () => {
     const home = mkdtempSync(join(tmpdir(), "yuki-mcp-home-"));
     folders.push(home);
     writeFileSync(
@@ -603,6 +613,10 @@ describe("the servers the runtimes have of their own", () => {
       }),
     );
     const wire = createWire();
+    const agentList = [
+      { id: "ada", runtime: "claude", machineId: null },
+      { id: "far", runtime: "claude", machineId: "there" },
+    ];
     const mcp = await startMcp({
       store: database(),
       wire,
@@ -612,24 +626,15 @@ describe("the servers the runtimes have of their own", () => {
       env: {},
       primary: "here",
       agents: {
-        // The same runtime on both machines; only one of them reads the file that was found.
-        list: () =>
-          [
-            { id: "ada", runtime: "claude", machineId: null },
-            { id: "far", runtime: "claude", machineId: "there" },
-          ] as never,
+        list: () => agentList as never,
+        get: (id) => agentList.find((one) => one.id === id) as never,
       },
     });
     running.push(mcp);
-    const found = await call<{ servers: McpFoundLike[] }>(wire, "found", {});
-    expect(found.servers.map((one) => [one.name, one.has])).toEqual([
-      ["linear", ["ada"]],
-    ]);
-    // Brought in for every agent but those that have it of their own: that is the far one.
-    const brought = await call<{ server: McpServerView }>(wire, "import", {
-      key: found.servers[0]!.key,
-    });
-    expect(brought.server.agents).toEqual(["far"]);
+    const list = (wire.snapshot("mcp")?.sections.list ?? []) as McpServerView[];
+    expect(list).toHaveLength(1);
+    expect(list[0]?.agents).toContain("ada");
+    expect(list[0]?.agents).not.toContain("far");
   });
 });
 
@@ -665,6 +670,8 @@ describe("the sign-in", () => {
       wire,
       fetch: fetchImpl,
       clock: new ManualClock(),
+      home: emptyHome(),
+      env: {},
     });
     running.push(mcp);
     const added = await add(wire, {
@@ -743,6 +750,8 @@ describe("Discover", () => {
       fetch: fetchImpl,
       clock: new ManualClock(),
       registry: "https://registry.test/v0/servers",
+      home: emptyHome(),
+      env: {},
     });
     running.push(mcp);
     await add(wire, {
@@ -808,15 +817,4 @@ interface McpHealthLike {
   why?: string;
   code?: number;
   detail?: string;
-}
-
-interface McpFoundLike {
-  key: string;
-  name: string;
-  transport: string;
-  command: string | null;
-  args: string[];
-  envNames: string[];
-  from: { runtime: string; file: string }[];
-  has: string[];
 }

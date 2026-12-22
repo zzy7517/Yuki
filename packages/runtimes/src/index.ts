@@ -43,3 +43,18 @@ export {
   stopProcessGroup,
   type ProcessGuard,
 } from "./process";
+export {
+  envVar,
+  NATIVE_MCP_SPECS,
+  NATIVE_SKILL_SPECS,
+  nativeMcpFiles,
+  nativeSkillRoots,
+  primaryMcpFile,
+  sharedSkillsDirectory,
+  type NativeMcpFile,
+  type NativeMcpFormat,
+  type NativeMcpSpec,
+  type NativeSkillSpec,
+  type ResolvedSkillRoot,
+  type RuntimeEnv,
+} from "./native-library";

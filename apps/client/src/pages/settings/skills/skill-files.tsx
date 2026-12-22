@@ -44,13 +44,13 @@ const sizeOf = (size: number): string =>
  */
 export function SkillFiles(props: {
   skillId: string;
-  onEdit: () => void;
+  onEdit?: () => void;
   onRead: (path: string) => void;
 }): JSX.Element {
   const host = useHost();
   const files = signal<readonly SkillFileView[] | undefined>(undefined);
   const open = (path: string): void => {
-    if (path === "SKILL.md") props.onEdit();
+    if (path === "SKILL.md" && props.onEdit !== undefined) props.onEdit();
     else props.onRead(path);
   };
   effect(() => {
@@ -70,7 +70,7 @@ export function SkillFiles(props: {
           {(one) => (
             <FileRow
               file={one()}
-              edited={one().path === "SKILL.md"}
+              edited={props.onEdit !== undefined && one().path === "SKILL.md"}
               onOpen={() => open(one().path)}
             />
           )}

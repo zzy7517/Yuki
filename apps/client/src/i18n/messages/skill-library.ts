@@ -1,14 +1,13 @@
-// Settings › Skills: the host's library of skills, each a folder with a `SKILL.md`, ticked for
-// agents and placed in the skills folder each runtime already reads (docs/DESIGN.md §13).
+// Settings › Skills: unified cross-runtime skills list and symlink sharing (docs/DESIGN.md §13).
 export const skillLibraryMessages = {
   // The pane.
   libraryHintRuntime: [
-    "Select runtimes to install skills on this machine",
-    "选择运行时，将技能安装到这台主机",
+    "Click runtime icons on any skill to share it across runtimes on this machine",
+    "点击任意技能下方的运行时图标，即可跨运行时直接共享软链",
   ],
   libraryHint: [
-    "Keep skills in one place and tick the agents whose new sessions read them",
-    "技能放在一处，勾上要用它的智能体，新会话就能读到",
+    "Click agent icons on any skill to share it across runtimes on this host",
+    "点击任意技能下方的智能体图标，即可跨运行时共享",
   ],
   libraryAdd: ["Add skill", "添加技能"],
   librarySelectPrompt: [
@@ -24,19 +23,20 @@ export const skillLibraryMessages = {
     "Your changes to SKILL.md haven't been saved yet",
     "对 SKILL.md 的修改尚未保存",
   ],
-  libraryEmptyTitle: ["No skills in the library yet", "资源库里还没有技能"],
+  libraryEmptyTitle: ["No skills yet", "还没有技能"],
   libraryEmptyHintRuntime: [
-    "Create a skill or import from a folder or Git repository",
-    "新建技能，或从文件夹或 Git 仓库导入",
+    "Create a skill, add one from a folder or Git repository, or pick one from Discover",
+    "新建技能、从文件夹或 Git 仓库添加，或从「发现」挑选并在运行时之间共享",
   ],
   libraryEmptyHint: [
-    "Add one from a folder or a repository, bring in one your agents already have, make a new one, or take one from Discover below",
-    "从文件夹或仓库添加一个、带进智能体本来就有的、新建一个，或者从下面的「发现」里挑一个",
+    "Add one from a folder or repository, make a new one, or take one from Discover",
+    "从文件夹或仓库添加一个、新建一个，或者从「发现」里挑一个",
   ],
   libraryLoading: ["Loading skills…", "正在加载技能…"],
   libraryDidNotLoad: ["Skills didn't load", "技能没加载出来"],
   // A row of the list.
   librarySourceFolder: ["Local folder", "本地文件夹"],
+  librarySourceShared: ["~/.agents/skills", "~/.agents/skills"],
   libraryNoAgents: ["No agent ticked", "未勾选智能体"],
   libraryNoDescription: ["No description", "没有描述"],
   // What in a skill asks to be looked at.
@@ -45,6 +45,16 @@ export const skillLibraryMessages = {
   libraryMarkConflict: ["Conflict", "冲突"],
   libraryMarkCopy: ["Copy", "副本"],
   libraryMarkMissing: ["Folder gone", "文件夹不见了"],
+  libraryNativeOriginal: ["Original", "原件"],
+  librarySharedDir: ["Shared folder", "共享目录"],
+  libraryOwnCannotRemove: [
+    "Original lives in {{runtime}}; Yuki never deletes original skills",
+    "原件位于 {{runtime}} 目录，Yuki 不会删除原件",
+  ],
+  librarySharedCannotRemove: [
+    "{{runtime}} reads this directly from ~/.agents/skills",
+    "{{runtime}} 直接从 ~/.agents/skills 读取，无需单独链接",
+  ],
   // The add dialog.
   libraryWayFolder: ["Local folder", "本地文件夹"],
   libraryWayGit: ["Git", "Git"],
@@ -52,12 +62,11 @@ export const skillLibraryMessages = {
   libraryFolderPlaceholder: ["~/skills/my-skill", "~/skills/my-skill"],
   libraryFolderHint: [
     "A folder with a SKILL.md in it, on the computer the library is on",
-    "里面有 SKILL.md 的文件夹，在资源库所在的电脑上",
+    "里面有 SKILL.md 的文件夹，在当前主机上",
   ],
-  // The same folder browser that adds a project with, saying what it chooses for a skill.
   libraryChosenNote: [
-    "Copies into the library · {{path}}",
-    "将复制进资源库 · {{path}}",
+    "Copies into Yuki · {{path}}",
+    "将复制到 Yuki · {{path}}",
   ],
   libraryBrowserFile: [
     "A file is not a folder of a skill",
@@ -72,15 +81,14 @@ export const skillLibraryMessages = {
   librarySubPathPlaceholder: ["skills/my-skill", "skills/my-skill"],
   libraryRefField: ["Branch or tag", "分支或标签"],
   libraryRefPlaceholder: ["main", "main"],
-  // Of the two fields above it.
   libraryGitOptionalHint: [
     "Both are optional. Left empty, the repository's top folder is taken at its current head",
     "两项都可不填。留空就取仓库的顶层文件夹和它当前的分支",
   ],
-  // The skill dialog.
+  // The skill detail pane.
   libraryAgentsHintRuntime: [
-    "New sessions read skills from the selected runtime folders",
-    "新会话会从选中的运行时目录读取技能",
+    "Unchecking removes only links created by Yuki; originals and ~/.agents/skills stay untouched",
+    "取消勾选只会移除 Yuki 创建的软链，原件与 ~/.agents/skills 保持不动",
   ],
   libraryAgentsHint: [
     "New sessions of the ticked agents read it. Sessions already open do not",
@@ -121,12 +129,12 @@ export const skillLibraryMessages = {
     "那里已经有一个同名的链接，不是 Yuki 放的",
   ],
   libraryKeptNote: [
-    "What stands there was kept. The library's skill is not placed here",
-    "留着的是原来的东西，资源库里的技能没有放进来",
+    "What stands there was kept. Yuki's skill is not placed here",
+    "留着的是原来的东西，Yuki 的技能没有放进来",
   ],
   libraryCopyHint: [
-    "A copy does not follow the library. It is written again when the skill is saved or updated",
-    "副本不会跟着资源库变，技能保存或更新时会重新写一份",
+    "A copy does not follow the source. It is written again when the skill is saved or updated",
+    "副本不会自动跟随原件变化，技能保存或更新时会重新写一份",
   ],
   libraryProjects: ["Projects", "项目"],
   libraryActions: ["Actions", "操作"],
@@ -146,22 +154,22 @@ export const skillLibraryMessages = {
     "替换在这里改过的这一份？",
   ],
   libraryUpdateEditedBody: [
-    "What was changed in the library goes to the backups first. Then the update takes its place",
-    "资源库里改过的这一份会先放进备份，再换成更新后的",
+    "What was changed goes to the backups first. Then the update takes its place",
+    "改过的这一份会先放进备份，再换成更新后的",
   ],
   libraryRemove: ["Remove skill", "移除技能"],
   libraryRemoveTitle: ["Remove {{name}}?", "移除 {{name}}？"],
   libraryRemoveBodyRuntime: [
-    "Remove this skill from the library and its runtime folders on this machine",
-    "从这台主机的资源库和已安装的运行时目录中移除此技能",
+    "Remove this skill and its Yuki-created links on this machine. Original files in other folders stay untouched",
+    "将移除此技能及 Yuki 在这台主机上创建的软链。其他目录中的原件保持不动",
   ],
   libraryRemoveBody: [
-    "It leaves the library and every agent it was placed for. What Yuki did not put there stays",
-    "它会从资源库和放过它的每个智能体那里拿走。不是 Yuki 放的东西不动",
+    "It leaves Yuki and every agent it was placed for. What Yuki did not put there stays",
+    "它会从 Yuki 和放过它的每个智能体那里拿走。不是 Yuki 放的东西不动",
   ],
   libraryMissingNote: [
-    "Its folder is gone from the library. Add it again, or remove it here",
-    "它的文件夹已经不在资源库里了。重新添加，或在这里移除",
+    "Its folder is gone from disk. Add it again, or remove it here",
+    "它的文件夹已经不在磁盘上了。重新添加，或在这里移除",
   ],
   libraryUnreadableNote: [
     "The top of SKILL.md could not be read, so it goes by its folder's name and says nothing of itself",
@@ -181,7 +189,7 @@ export const skillLibraryMessages = {
   ],
   libraryProjectNoLibrary: [
     "This host has no skill library",
-    "这台主机没有资源库",
+    "这台主机不支持技能管理",
   ],
   libraryProjectPickTitle: [
     "Add a skill to {{project}}",
@@ -191,23 +199,19 @@ export const skillLibraryMessages = {
     "Every skill of the library is already given",
     "资源库里的技能都已经给了这个项目",
   ],
-  libraryProjectPickNone: [
-    "The library has no skills yet",
-    "资源库里还没有技能",
-  ],
+  libraryProjectPickNone: ["No skills yet", "还没有技能"],
   libraryRemoveFromProject: [
     "Remove {{name}} from this project",
     "从这个项目移除 {{name}}",
   ],
-  // What the host refuses, by its code (services/skill-refusal.ts). Where the host left out the
-  // name it would have given, the same is said without it.
+  // Refusal messages.
   skillRefusalNameTaken: [
-    "A skill named {{name}} is already in the library",
-    "资源库里已经有叫 {{name}} 的技能",
+    "A skill named {{name}} already exists",
+    "已经有叫 {{name}} 的技能",
   ],
   skillRefusalNameTakenUnnamed: [
-    "A skill of that name is already in the library",
-    "资源库里已经有同名的技能",
+    "A skill of that name already exists",
+    "已经有同名的技能",
   ],
   skillRefusalNameUnusable: [
     "That name cannot be the name of a skill's folder",
@@ -220,23 +224,23 @@ export const skillLibraryMessages = {
   skillRefusalGitAddress: ["That is not a git address", "这不是一个 git 地址"],
   skillRefusalGitFailed: ["Git could not fetch it", "git 没能取下来"],
   skillRefusalNotFound: [
-    "It is not in the library any more",
-    "它已经不在资源库里了",
+    "That skill is no longer available",
+    "这个技能已经不在了",
   ],
   skillRefusalNotGit: ["It did not come from git", "它不是从 git 来的"],
   skillRefusalEdited: [
-    "It was changed in the library. Look at it again, then update. The changed copy goes to the backups",
-    "它在资源库里被改过。看过再更新，改过的那份会放进备份",
+    "It was changed locally. Look at it again, then update. The changed copy goes to backups",
+    "它在本地被改过。看过再更新，改过的那份会放进备份",
   ],
   skillRefusalRemoteProject: [
     "That project is on another machine. Its skills are given there",
     "那个项目在另一台机器上，技能要在那边给",
   ],
   skillRefusalMissing: [
-    "The skill's folder is gone from the library",
-    "技能的文件夹已经不在资源库里了",
+    "The skill's folder is gone from disk",
+    "技能的文件夹已经不在磁盘上了",
   ],
-  // The library as one library (docs/DESIGN.md §17): what is added to it, and from where.
+  // Creating / searching / updating.
   libraryNew: ["New skill", "新建技能"],
   libraryNewName: ["Name", "名字"],
   libraryNewPlaceholder: ["release-notes", "release-notes"],
@@ -250,8 +254,8 @@ export const skillLibraryMessages = {
     "一句话，会说给能用它的智能体",
   ],
   libraryNewHint: [
-    "A folder is made in the library with a SKILL.md that says this much; the rest is written in the editor",
-    "资源库里会建好文件夹和写了这两项的 SKILL.md，其余的在编辑器里写",
+    "Creates a skill folder with a SKILL.md; edit the rest in the editor",
+    "会建好文件夹和包含这两项的 SKILL.md，其余的在编辑器里写",
   ],
   libraryMake: ["Make skill", "创建技能"],
   librarySearch: ["Search skills", "搜索技能"],
@@ -266,7 +270,7 @@ export const skillLibraryMessages = {
     "{{count}} found in {{where}}",
     "在 {{where}} 里找到 {{count}} 个",
   ],
-  libraryAlreadyIn: ["Already in the library", "资源库里已经有了"],
+  libraryAlreadyIn: ["Already in the library", "已经在资源库里"],
   libraryAddCount: ["Add {{count}} skills", "添加 {{count}} 个技能"],
   librarySourceNew: ["Made here", "在这里新建的"],
   libraryCheckAll: ["Check for updates", "检查全部更新"],
@@ -281,23 +285,6 @@ export const skillLibraryMessages = {
     "Each of these is opened by pressing it, and updated from there",
     "点开它，在里面更新",
   ],
-  libraryInAgentsRuntime: ["Installed on this machine", "主机上已有的技能"],
-  libraryInAgents: ["In your agents", "智能体自己就有的"],
-  libraryInAgentsHintRuntime: [
-    "Import skills from runtime folders and leave links in their place",
-    "从运行时目录导入技能，并在原处保留链接",
-  ],
-  libraryInAgentsHint: [
-    "Skills in the agents' own skills folders. Brought in, the library keeps it and a link stands where it was",
-    "在各智能体自己的技能目录里。带进来后由资源库保管，原地换成链接",
-  ],
-  libraryBringIn: ["Bring in", "带进来"],
-  libraryBringAllIn: ["Bring all in", "全部带进来"],
-  // Said in the picker of an agent that already reads it.
-  libraryReadsIt: [
-    "Reads it in its own skills folder",
-    "本来就能在自己的技能目录里读到",
-  ],
   libraryNoneForAgent: ["{{agent}} has no skill", "{{agent}} 没有技能"],
   librarySearchRegistry: ["Search skills.sh", "搜索 skills.sh"],
   libraryDiscoverNothing: [
@@ -310,8 +297,8 @@ export const skillLibraryMessages = {
   libraryFileEdit: ["Edit {{path}}", "编辑 {{path}}"],
   libraryFileRead: ["Read {{path}}", "阅读 {{path}}"],
   libraryFileReadOnly: [
-    "Read only: the skill's own file is the one that is edited",
-    "只读：能改的只有技能自己的那个文件",
+    "Read only: only SKILL.md can be edited here",
+    "只读：这里只能编辑 SKILL.md",
   ],
   libraryNoFiles: ["Only SKILL.md is in it", "里面只有 SKILL.md"],
 } as const;

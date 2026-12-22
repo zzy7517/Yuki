@@ -1,6 +1,4 @@
-import { createFoundSelection } from "../library/found-selection";
 import {
-  createLatestRequest,
   createLibrarySelection,
   createPendingReconciler,
   sameStringSet,
@@ -8,10 +6,11 @@ import {
 import type {
   AgentRuntimeInfo,
   McpArgs,
-  McpFoundView,
   McpMarketView,
+  McpNativeOrigin,
   McpServerView,
   McpToolView,
+  McpUnreadFile,
 } from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import type { Layout } from "../../../components";
@@ -19,11 +18,10 @@ import { cleanup, effect, signal, untracked, View } from "nsh";
 import { colors, grow, row } from "../../../components";
 import { StatusDot } from "../../../components/status-dot";
 import { EmptyState } from "../../../components/empty-state";
-import { touchScreen } from "../../../components/menu";
 import { showToast } from "../../../components/toast";
 import { control, space, weight } from "../../../components/tokens";
 import { uiText, useText } from "../../../i18n";
-import { problemDetail, problemText } from "../../../services/problem-text";
+import { problemDetail } from "../../../services/problem-text";
 import { follow, useHost } from "../../../services/host";
 import { useLoadState } from "../../../services/load-status";
 import { runtimeName } from "../../../services/machine-refusal";
@@ -31,7 +29,6 @@ import {
   Button,
   Callout,
   Card,
-  CheckControl,
   ConfirmDialog,
   Empty,
   FieldDialog,
@@ -41,20 +38,19 @@ import {
   SettingCell,
   SettingGroup,
   ToggleSwitch,
-  WarningLine,
 } from "../../../ui";
 import {
   AgentChip,
   assignedTo,
   type ChipAgent,
+  type ShareTargetState,
   withoutTarget,
 } from "../library/agent-chips";
 import { Discover, type DiscoverItem } from "../library/discover";
 import {
-  AgentFaces,
   AgentFilter,
-  BringInMenu,
-  PickBar,
+  BatchShareBar,
+  createBatchSelection,
 } from "../library/found";
 import {
   CommandBox,
@@ -69,7 +65,7 @@ import {
   useSplitMode,
 } from "../library/master-detail";
 import { reasonText, runtimeReason } from "../runtimes/status";
-import { emptyStyle, LetterBox } from "../section";
+import { emptyStyle } from "../section";
 import type { LibraryTarget } from "../skills/library";
 import { detailOf, statusOf } from "./health";
 import {
@@ -111,17 +107,36 @@ const transportLabel = (transport: McpServerView["transport"]): string =>
   transport === "http" ? "HTTP" : transport === "sse" ? "SSE" : "stdio";
 
 const serverHasProblem = (server: McpServerView): boolean =>
-  server.enabled &&
-  (server.auth === "needs_login" ||
-    server.health?.state === "auth" ||
-    server.health?.state === "error");
+  (server.enabled &&
+    (server.auth === "needs_login" ||
+      server.health?.state === "auth" ||
+      server.health?.state === "error")) ||
+  Object.keys(server.syncErrors ?? {}).length > 0;
+
+function runtimeOfTarget(
+  target: ChipAgent,
+  hostAgent: (id: string) => { runtime: string } | undefined,
+): string | undefined {
+  if (target.id.startsWith("runtime:")) return target.id.slice(8);
+  if (target.runtime !== undefined) return target.runtime;
+  return hostAgent(target.id)?.runtime;
+}
+
+function nativeOriginFor(
+  server: McpServerView,
+  runtime: string | undefined,
+): McpNativeOrigin | undefined {
+  if (runtime === undefined) return undefined;
+  return server.nativeRuntimes?.find((one) => one.runtime === runtime);
+}
 
 /**
- * Settings › MCP servers: master-detail split view.
- * Left column (~30%): compact list of servers with transport glyph, protocol, enabled agent
- * icons, and problem badge, plus search/filter, unimported local runtime servers, and Discover
- * entry. Right column (~70%): selected server header, Rename/Remove, Definition card with safe
- * copy, error/OAuth boxes, Runtimes/Agents switches, and Tools switches.
+ * Settings › MCP servers: unified single-list master-detail view.
+ * Left column (~30%): single merged list of native runtime servers and Yuki-added servers with
+ * direct clickable runtime sharing chips underneath every row, plus search, runtime filter,
+ * batch sharing, and Discover entry.
+ * Right column (~70%): selected server details, Definition card with source paths, per-runtime
+ * native sync switches with ownership protection, and Tools controls.
  */
 export function McpSettings(props: {
   picker?: JSX.Element | undefined;
@@ -137,6 +152,7 @@ export function McpSettings(props: {
   const phone = () => props.layout === "phone";
   const { split, onLayout } = useSplitMode(() => props.layout);
   const servers = () => host.list<McpServerView>("mcp");
+  const unread = () => host.section<McpUnreadFile[]>("mcp", "unread") ?? [];
   const agents = () => props.targets ?? host.people();
   const load = useLoadState({ targets: () => ["mcp"] });
 
@@ -156,6 +172,7 @@ export function McpSettings(props: {
       }
     | undefined
   >(undefined);
+
   const pending = createPendingReconciler<McpServerView, Pending>(
     servers,
     (now, wait) =>
@@ -175,12 +192,17 @@ export function McpSettings(props: {
 
   const search = () => query().trim().toLowerCase();
   const matches = (one: McpServerView): boolean =>
-    [one.name, lineOf(one), one.about ?? ""]
+    [
+      one.name,
+      lineOf(one),
+      one.about ?? "",
+      ...(one.nativeRuntimes?.map((n) => runtimeName(n.runtime)) ?? []),
+    ]
       .join("\n")
       .toLowerCase()
       .includes(search());
 
-  // Ask each enabled, assigned server for its tools once per update or due retry.
+  // Ask each enabled, assigned catalog server for its tools once per update or due retry.
   const asked = new Map<string, string>();
   const clock = signal(Date.now());
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -192,7 +214,13 @@ export function McpSettings(props: {
   effect(() => {
     if (!host.can("mcp.check")) return;
     const due = servers().filter((one) => {
-      if (!one.enabled || one.checking || one.agents.length === 0) return false;
+      if (
+        one.origin === "native" ||
+        !one.enabled ||
+        one.checking ||
+        one.agents.length === 0
+      )
+        return false;
       const slot =
         one.health === null
           ? `w${one.updatedAt}`
@@ -216,52 +244,15 @@ export function McpSettings(props: {
   });
   cleanup(() => clearTimeout(timer));
 
-  // Servers configured in runtimes' own files.
-  const found = signal<McpFoundView[]>([]);
-  // Their files that are there and could not be read to the end: a server of theirs is not
-  // among those found, and nothing else would say so. An older host says nothing of them.
-  const unread = signal<UnreadFile[]>([]);
-  const foundFailure = signal<string | undefined>(undefined);
-  const foundRequest = createLatestRequest();
-  effect(() => {
-    if (!host.can("mcp.found")) return;
-    void servers()
-      .map((one) => one.updatedAt)
-      .join(",");
-    const token = foundRequest.next();
-    untracked(
-      () =>
-        void host.call("mcp", "found", {}).then(
-          (result) => {
-            if (!foundRequest.isLatest(token)) return;
-            foundFailure.set(undefined);
-            unread.set(result.unread ?? []);
-            found.set(
-              props.targets
-                ? result.servers.map((one) => ({
-                    ...one,
-                    has: one.from.map((place) => "runtime:" + place.runtime),
-                  }))
-                : result.servers,
-            );
-          },
-          (problem: unknown) => {
-            if (!foundRequest.isLatest(token)) return;
-            foundFailure.set(problemText(problem, host.names));
-          },
-        ),
-    );
-  });
-
-  const theirs = (ids: readonly string[]): boolean =>
-    whose() === undefined ||
-    assignedTo(
-      agents().find((target) => target.id === whose()),
-      ids,
-    );
-  const shown = () =>
-    servers().filter((one) => matches(one) && theirs(one.agents));
-  const foundShown = () => found().filter((one) => theirs(one.has));
+  const theirs = (one: McpServerView): boolean => {
+    const id = whose();
+    if (id === undefined) return true;
+    const target = agents().find((t) => t.id === id);
+    if (assignedTo(target, one.agents)) return true;
+    const rt = target ? runtimeOfTarget(target, host.agent) : undefined;
+    return nativeOriginFor(one, rt) !== undefined;
+  };
+  const shown = () => servers().filter((one) => matches(one) && theirs(one));
 
   effect(() => {
     const ids = agents().map((one) => one.id);
@@ -285,18 +276,19 @@ export function McpSettings(props: {
     split,
   });
 
-  const whoseOf = (): number =>
-    servers().filter((one) => theirs(one.agents)).length;
-  const rowsOf = (id: string | undefined): number =>
-    servers().filter(
+  const batch = createBatchSelection(servers, shown);
+
+  const whoseOf = (): number => servers().filter(theirs).length;
+  const rowsOf = (id: string | undefined): number => {
+    if (id === undefined) return servers().length;
+    const target = agents().find((t) => t.id === id);
+    const rt = target ? runtimeOfTarget(target, host.agent) : undefined;
+    return servers().filter(
       (one) =>
-        id === undefined ||
-        assignedTo(
-          agents().find((target) => target.id === id),
-          one.agents,
-        ),
-    ).length +
-    found().filter((one) => id === undefined || one.has.includes(id)).length;
+        assignedTo(target, one.agents) ||
+        nativeOriginFor(one, rt) !== undefined,
+    ).length;
+  };
   const nothing = (): string =>
     search() !== ""
       ? uiText("mcpSearchNothing")
@@ -304,73 +296,100 @@ export function McpSettings(props: {
           agent: agents().find((one) => one.id === whose())?.name ?? "",
         });
 
-  const names = (ids: readonly string[]): string =>
-    agents()
-      .filter((one) => ids.includes(one.id))
-      .map((one) => one.name)
-      .join(", ");
-  const said = (name: string, given: readonly string[]): void => {
-    const who = names(given);
-    showToast({
-      title:
-        who === ""
-          ? uiText("libraryBrought", { name })
-          : uiText("libraryBroughtFor", { name, agents: who }),
-    });
-  };
-  const importOne = (one: McpFoundView, given?: string[]) =>
-    host.call("mcp", "import", {
-      key: one.key,
-      ...(props.targets
-        ? {
-            agents:
-              given ??
-              agents()
-                .map((t) => t.id)
-                .filter((id) => !one.has.includes(id)),
-          }
-        : given === undefined
-          ? {}
-          : { agents: given }),
-    });
-  const bring = async (one: McpFoundView, given?: string[]): Promise<void> => {
-    try {
-      const { server } = await importOne(one, given);
-      selectedId.set(server.id);
-      detailMode.set("item");
-      said(server.name, given ?? server.agents);
-    } catch (error: unknown) {
-      showToast({ title: problemDetail(error) });
-    }
-  };
-  const bringMany = async (ones: readonly McpFoundView[]): Promise<void> => {
-    const taken = await Promise.allSettled(ones.map((one) => importOne(one)));
-    for (const one of taken)
-      if (one.status === "rejected")
-        showToast({ title: problemDetail(one.reason) });
-    const fulfilled = taken.flatMap((one) =>
-      one.status === "fulfilled" ? [one.value.server] : [],
-    );
-    if (fulfilled[0]) {
-      selectedId.set(fulfilled[0].id);
-      detailMode.set("item");
-    }
-    if (fulfilled.length > 0)
-      showToast({
-        title: uiText("libraryBroughtSome", { count: fulfilled.length }),
-      });
+  const shareStateOf = (
+    one: McpServerView,
+    target: ChipAgent,
+  ): ShareTargetState => {
+    const rt = runtimeOfTarget(target, host.agent);
+    const nativeOrigin = nativeOriginFor(one, rt);
+    const syncError = rt !== undefined ? one.syncErrors?.[rt] : undefined;
+    const active =
+      nativeOrigin !== undefined || assignedTo(target, tickedOf(one));
+    return {
+      active,
+      locked: nativeOrigin !== undefined ? "native" : undefined,
+      error: syncError,
+    };
   };
 
-  const {
-    picking,
-    picked,
-    bringing,
-    toggle,
-    pickAll,
-    endPicking,
-    bringPicked,
-    allShownPicked,
-  } = createFoundSelection(found, foundShown, bringMany);
+  const writeServer = async (
+    id: string,
+    body: Change,
+    patch: Pending,
+    undo?: () => void,
+  ): Promise<McpServerView | undefined> => {
+    const previous = pendingOf(id);
+    setPending(id, { ...previous, ...patch });
+    try {
+      const result = await host.call("mcp", "update", { ...body, id });
+      if (result.server.id !== id) {
+        setPending(id, undefined);
+        if (selectedId() === id) selectedId.set(result.server.id);
+      }
+      return result.server;
+    } catch (error) {
+      setPending(id, undefined);
+      undo?.();
+      showToast({ title: problemDetail(error) });
+      return undefined;
+    }
+  };
+
+  const toggleTargetOnServer = (
+    one: McpServerView,
+    target: ChipAgent,
+    checked: boolean,
+  ): void => {
+    if (!host.can("mcp.update")) return;
+    const current = tickedOf(one);
+    const next = checked
+      ? assignedTo(target, current)
+        ? [...current]
+        : [...current, target.id]
+      : withoutTarget(target, current);
+    void writeServer(one.id, { agents: next }, { agents: next });
+  };
+
+  const notifyLocked = (target: ChipAgent): void => {
+    showToast({
+      title: uiText("mcpOwnCannotRemove", { runtime: target.name }),
+    });
+  };
+
+  const batchShare = async (target: ChipAgent, on: boolean): Promise<void> => {
+    const selected = batch.selectedItems();
+    if (selected.length === 0 || !host.can("mcp.update")) return;
+    batch.busy.set(true);
+    let updated = 0;
+    try {
+      const rt = runtimeOfTarget(target, host.agent);
+      for (const one of selected) {
+        if (!on && nativeOriginFor(one, rt) !== undefined) continue;
+        const current = tickedOf(one);
+        const already = assignedTo(target, current);
+        if (on === already) continue;
+        const next = on
+          ? [...current, target.id]
+          : withoutTarget(target, current);
+        const res = await writeServer(
+          one.id,
+          { agents: next },
+          { agents: next },
+        );
+        if (res !== undefined) updated += 1;
+      }
+      if (updated > 0) {
+        showToast({
+          title: uiText(on ? "libraryBatchShared" : "libraryBatchUnshared", {
+            count: updated,
+            runtime: target.name,
+          }),
+        });
+      }
+    } finally {
+      batch.busy.set(false);
+    }
+  };
 
   // Discover: Registry search & featured servers.
   const featured = signal<readonly MarketCard[]>([]);
@@ -391,23 +410,6 @@ export function McpSettings(props: {
     one.have !== null || servers().some((mine) => mine.name === one.name);
   const openEditor = (one: McpServerView): void =>
     editor.set({ draft: draftOf(one), existing: one });
-
-  const writeServer = async (
-    id: string,
-    body: Change,
-    patch: Pending,
-    undo?: () => void,
-  ): Promise<void> => {
-    const previous = pendingOf(id);
-    setPending(id, { ...previous, ...patch });
-    try {
-      await host.call("mcp", "update", { ...body, id });
-    } catch (error) {
-      setPending(id, undefined);
-      undo?.();
-      showToast({ title: problemDetail(error) });
-    }
-  };
 
   async function saveRename(): Promise<void> {
     const state = renaming();
@@ -430,7 +432,13 @@ export function McpSettings(props: {
     }
     renaming.set({ ...state, busy: true, error: undefined });
     try {
-      await host.call("mcp", "update", { id: state.item.id, name: trimmed });
+      const res = await host.call("mcp", "update", {
+        id: state.item.id,
+        name: trimmed,
+      });
+      if (res.server.id !== state.item.id && selectedId() === state.item.id) {
+        selectedId.set(res.server.id);
+      }
       renaming.set(undefined);
     } catch (error) {
       renaming.set({
@@ -478,6 +486,16 @@ export function McpSettings(props: {
   const hasToolbar = () =>
     servers().length > 0 || query().trim() !== "" || agents().length > 1;
 
+  const rowKindText = (one: McpServerView): string => {
+    const proto = transportLabel(one.transport);
+    const origins = one.nativeRuntimes ?? [];
+    if (origins.length === 0) return proto;
+    const from = [...new Set(origins.map((n) => runtimeName(n.runtime)))].join(
+      ", ",
+    );
+    return `${proto} · ${from}`;
+  };
+
   return (
     <View style={grow}>
       <LibraryMasterDetail
@@ -499,6 +517,32 @@ export function McpSettings(props: {
         onCloseDetail={closeMobileDetail}
         listActions={
           <>
+            <If
+              when={
+                shown().length > 0 &&
+                agents().length > 0 &&
+                host.can("mcp.update")
+              }
+            >
+              <If
+                when={batch.picking()}
+                else={
+                  <Button
+                    label={uiText("libraryPick")}
+                    tone="ghost"
+                    size={control.sm}
+                    onPress={() => batch.picking.set(true)}
+                  />
+                }
+              >
+                <Button
+                  label={uiText("done")}
+                  tone="plain"
+                  size={control.sm}
+                  onPress={batch.endPicking}
+                />
+              </If>
+            </If>
             <If when={host.can("mcp.market")}>
               <Button
                 label={uiText("mcpDiscover")}
@@ -550,6 +594,19 @@ export function McpSettings(props: {
                 />
               </If>
             </>
+          ) : undefined
+        }
+        subHeader={
+          batch.picking() ? (
+            <BatchShareBar
+              picked={batch.picked().size}
+              allShownPicked={batch.allShownPicked()}
+              agents={agents()}
+              busy={batch.busy()}
+              disabled={!host.can("mcp.update")}
+              onAll={batch.pickAll}
+              onShare={(target, on) => void batchShare(target, on)}
+            />
           ) : undefined
         }
         listContent={
@@ -614,10 +671,25 @@ export function McpSettings(props: {
                             <ProblemPill label={uiText("mcpHasProblem")} />
                           ) : undefined
                         }
-                        kindText={transportLabel(one().transport)}
+                        kindText={rowKindText(one())}
                         agents={agents()}
-                        ticked={tickedOf(one())}
-                        unenabledLabel={uiText("mcpUnenabled")}
+                        shareStateOf={(target) => shareStateOf(one(), target)}
+                        shareDisabled={!host.can("mcp.update")}
+                        shareTestID={(agentId) =>
+                          `mcp-row-chip-${one().id}-${agentId}`
+                        }
+                        onShareToggle={(target, next) =>
+                          toggleTargetOnServer(one(), target, next)
+                        }
+                        onShareLocked={(target) => notifyLocked(target)}
+                        picking={
+                          batch.picking()
+                            ? {
+                                checked: batch.picked().has(one().id),
+                                onToggle: () => batch.toggle(one().id),
+                              }
+                            : undefined
+                        }
                         selected={
                           detailMode() === "item" &&
                           (split()
@@ -633,111 +705,8 @@ export function McpSettings(props: {
                 </View>
               </If>
             </If>
-
-            <If when={foundShown().length > 0}>
-              <View style={{ paddingTop: space[12], gap: space[8] }}>
-                <View
-                  style={{
-                    ...row,
-                    flexWrap: "wrap",
-                    gap: space[8],
-                    paddingHorizontal: space[4],
-                  }}
-                >
-                  <View style={{ ...row, gap: space[8], flex: 1, minWidth: 0 }}>
-                    <Label variant="small" weight={weight.strong} lines={1}>
-                      {uiText(
-                        host.can("agents.library")
-                          ? "mcpInAgentsRuntime"
-                          : "mcpInAgents",
-                      )}
-                    </Label>
-                    <Label variant="caption" tone="muted">
-                      {String(foundShown().length)}
-                    </Label>
-                  </View>
-                  <View style={{ ...row, gap: space[4] }}>
-                    <If
-                      when={picking()}
-                      else={
-                        <>
-                          <If when={host.can("mcp.import")}>
-                            <Button
-                              label={uiText("libraryPick")}
-                              size={control.sm}
-                              onPress={() => picking.set(true)}
-                            />
-                          </If>
-                          <Button
-                            label={uiText("mcpBringAll")}
-                            size={control.sm}
-                            disabled={!host.can("mcp.import")}
-                            onPress={() => void bringMany(foundShown())}
-                          />
-                        </>
-                      }
-                    >
-                      <Button
-                        label={uiText("done")}
-                        size={control.sm}
-                        onPress={endPicking}
-                      />
-                    </If>
-                  </View>
-                </View>
-                <Label
-                  variant="caption"
-                  tone="muted"
-                  style={{ paddingHorizontal: space[4] }}
-                >
-                  {uiText(
-                    host.can("agents.library")
-                      ? "mcpInAgentsHintRuntime"
-                      : "mcpInAgentsHint",
-                  )}
-                </Label>
-                <Card>
-                  <If when={picking()}>
-                    <PickBar
-                      picked={picked().size}
-                      allShownPicked={allShownPicked()}
-                      label={uiText("mcpBringIn")}
-                      busy={bringing()}
-                      disabled={!host.can("mcp.import")}
-                      onAll={pickAll}
-                      onBring={() => void bringPicked()}
-                    />
-                  </If>
-                  <Each of={foundShown()} key={(one) => one.key}>
-                    {(one) => (
-                      <FoundRow
-                        item={one()}
-                        agents={agents()}
-                        picking={
-                          picking()
-                            ? {
-                                checked: picked().has(one().key),
-                                onToggle: () => toggle(one().key),
-                              }
-                            : undefined
-                        }
-                        last={
-                          foundShown()[foundShown().length - 1]?.key ===
-                          one().key
-                        }
-                        disabled={!host.can("mcp.import")}
-                        onBring={(given) => void bring(one(), given)}
-                      />
-                    )}
-                  </Each>
-                </Card>
-              </View>
-            </If>
             <If when={unread().length > 0 ? unread() : undefined}>
               {(files) => <UnreadFiles files={files()} />}
-            </If>
-            <If when={foundFailure()}>
-              {(why) => <WarningLine text={why()} />}
             </If>
           </>
         }
@@ -779,10 +748,13 @@ export function McpSettings(props: {
                       runtimes={props.runtimes}
                       narrow={!split()}
                       canEdit={host.can("mcp.update")}
-                      canRemove={host.can("mcp.remove")}
-                      onWrite={(body, patch, undo) =>
-                        writeServer(one().id, body, patch, undo)
+                      canRemove={
+                        host.can("mcp.remove") && one().origin !== "native"
                       }
+                      onWrite={async (body, patch, undo) => {
+                        await writeServer(one().id, body, patch, undo);
+                      }}
+                      onLocked={notifyLocked}
                       onEdit={() => openEditor(one())}
                       onRename={() =>
                         renaming.set({
@@ -837,7 +809,7 @@ export function McpSettings(props: {
             }}
             onClose={() => editor.set(undefined)}
             onRemove={
-              opened().existing
+              opened().existing?.origin === "catalog"
                 ? () => removing.set(opened().existing)
                 : undefined
             }
@@ -883,6 +855,7 @@ function ServerDetail(props: {
   canEdit: boolean;
   canRemove: boolean;
   onWrite: (body: Change, patch: Pending, undo?: () => void) => Promise<void>;
+  onLocked: (target: ChipAgent) => void;
   onEdit: () => void;
   onRename: () => void;
   onRemove: () => void;
@@ -891,6 +864,7 @@ function ServerDetail(props: {
   const c = colors();
   const text = useText();
   const item = () => props.item;
+  const isNativeOnly = () => item().origin === "native";
   const tools = signal<readonly McpToolView[] | undefined>(undefined);
   const loading = signal(false);
   const off = signal(new Set<string>(props.item.disabledTools));
@@ -910,9 +884,10 @@ function ServerDetail(props: {
     if (toolTimer === undefined) off.set(new Set(saved));
   });
 
-  // Load tools automatically for the selected server when enabled and healthy/unchecked.
+  // Load tools automatically for catalog servers when enabled and healthy/unchecked.
   effect(() => {
     const one = item();
+    if (one.origin === "native") return;
     const state = one.health?.state;
     if (one.checking || !one.enabled) return;
     if (state !== "ok" && one.health !== null) return;
@@ -921,6 +896,7 @@ function ServerDetail(props: {
   });
 
   async function loadTools(): Promise<void> {
+    if (isNativeOnly()) return;
     loading.set(true);
     try {
       const result = await host.call("mcp", "tools", { id: item().id });
@@ -933,6 +909,7 @@ function ServerDetail(props: {
   }
 
   async function reconnect(): Promise<void> {
+    if (isNativeOnly()) return;
     reconnecting.set(true);
     tools.set(undefined);
     try {
@@ -960,8 +937,16 @@ function ServerDetail(props: {
   };
   cleanup(() => clearTimeout(toolTimer));
 
+  const isTargetActive = (target: ChipAgent): boolean => {
+    const rt = runtimeOfTarget(target, host.agent);
+    return (
+      nativeOriginFor(item(), rt) !== undefined ||
+      assignedTo(target, props.ticked)
+    );
+  };
+
   const enabledCount = () =>
-    props.targets.filter((target) => assignedTo(target, props.ticked)).length;
+    props.targets.filter((target) => isTargetActive(target)).length;
 
   const isRuntimeMode = () =>
     props.targets.some((one) => one.id.startsWith("runtime:")) ||
@@ -988,12 +973,23 @@ function ServerDetail(props: {
     return enabledCount() > 0 ? c().green : c().faint;
   };
 
+  const editableTargets = () =>
+    props.targets.filter((target) => {
+      const rt = runtimeOfTarget(target, host.agent);
+      return nativeOriginFor(item(), rt) === undefined;
+    });
+
   const everyone = () =>
     props.targets.length > 0 &&
-    props.targets.every((target) => assignedTo(target, props.ticked));
+    props.targets.every((target) => isTargetActive(target));
 
   const toggleTarget = (target: ChipAgent, checked: boolean): void => {
     if (!props.canEdit) return;
+    const rt = runtimeOfTarget(target, host.agent);
+    if (!checked && nativeOriginFor(item(), rt) !== undefined) {
+      props.onLocked(target);
+      return;
+    }
     const next = checked
       ? assignedTo(target, props.ticked)
         ? [...props.ticked]
@@ -1004,7 +1000,16 @@ function ServerDetail(props: {
 
   const toggleAll = (): void => {
     if (!props.canEdit) return;
-    const next = everyone() ? [] : props.targets.map((one) => one.id);
+    // Preserve native owners while turning all non-native targets on or off.
+    const nativeTargets = props.targets
+      .filter((t) => {
+        const rt = runtimeOfTarget(t, host.agent);
+        return nativeOriginFor(item(), rt) !== undefined;
+      })
+      .map((t) => t.id);
+    const next = everyone()
+      ? nativeTargets
+      : props.targets.map((one) => one.id);
     void props.onWrite({ agents: next }, { agents: next });
   };
 
@@ -1014,77 +1019,105 @@ function ServerDetail(props: {
     name: string;
     tags: StatusTag[];
     detail: string;
+    monoDetail: boolean;
     checked: boolean;
     disabled: boolean;
+    nativeOwned: boolean;
     target?: ChipAgent | undefined;
   }
 
   const agentEntries = (): AgentEntry[] => {
+    const syncedSet = new Set(item().syncedRuntimes ?? []);
+    const errors = item().syncErrors ?? {};
+
+    const buildEntry = (
+      key: string,
+      name: string,
+      rtId: string | undefined,
+      target: ChipAgent | undefined,
+      rtInfo?: AgentRuntimeInfo,
+    ): AgentEntry => {
+      const nativeOrigin = nativeOriginFor(item(), rtId);
+      const isSynced = rtId !== undefined && syncedSet.has(rtId);
+      const syncErr = rtId !== undefined ? errors[rtId] : undefined;
+      const checked =
+        nativeOrigin !== undefined ||
+        assignedTo(target ?? { id: key, name }, props.ticked);
+      const tags: StatusTag[] = [];
+      if (rtInfo !== undefined) {
+        const reason = runtimeReason(rtInfo);
+        if (reason !== undefined) {
+          tags.push({
+            label: uiText(reasonText[reason]),
+            tone:
+              reason === "timeout" || reason === "failed"
+                ? "red"
+                : reason === "unauthenticated"
+                  ? "warning"
+                  : "neutral",
+          });
+        }
+      }
+      if (nativeOrigin !== undefined) {
+        tags.push({ label: uiText("mcpNativeSource") });
+      } else if (syncErr !== undefined) {
+        tags.push({ label: uiText("mcpSyncFailed"), tone: "red" });
+      } else if (isSynced) {
+        tags.push({ label: uiText("mcpSynced") });
+      }
+
+      let detail: string;
+      let monoDetail = false;
+      if (syncErr !== undefined) {
+        detail = syncErr;
+      } else if (nativeOrigin !== undefined) {
+        detail = uiText("mcpOwnConfigAt", { file: nativeOrigin.file });
+        monoDetail = true;
+      } else if (isSynced) {
+        detail = uiText("mcpSyncedConfig");
+      } else if (checked) {
+        detail = item().direct
+          ? uiText("mcpDirectSession")
+          : uiText("mcpSharedRouter");
+      } else if (target === undefined && rtInfo?.detail) {
+        detail = rtInfo.detail;
+      } else {
+        detail = uiText("mcpUnenabled");
+      }
+
+      if (rtInfo === undefined && !key.startsWith("runtime:")) {
+        const person = host.agent(key);
+        if (person) {
+          detail = `${runtimeName(person.runtime)} · ${detail}`;
+          monoDetail = false;
+        }
+      }
+
+      return {
+        key,
+        faceId: key,
+        name,
+        tags,
+        detail,
+        monoDetail,
+        checked,
+        disabled:
+          !props.canEdit || target === undefined || nativeOrigin !== undefined,
+        nativeOwned: nativeOrigin !== undefined,
+        target,
+      };
+    };
+
     if (props.runtimes !== undefined) {
       const targetById = new Map(props.targets.map((t) => [t.id, t]));
       return props.runtimes.map((rt) => {
         const key = "runtime:" + rt.id;
-        const target = targetById.get(key);
-        const checked = assignedTo(
-          target ?? { id: key, name: rt.label },
-          props.ticked,
-        );
-        const reason = runtimeReason(rt);
-        const tags: StatusTag[] =
-          reason === undefined
-            ? []
-            : [
-                {
-                  label: uiText(reasonText[reason]),
-                  tone:
-                    reason === "timeout" || reason === "failed"
-                      ? "red"
-                      : reason === "unauthenticated"
-                        ? "warning"
-                        : "neutral",
-                },
-              ];
-        const delivery = checked
-          ? item().direct
-            ? uiText("mcpDirectSession")
-            : uiText("mcpSharedRouter")
-          : target === undefined
-            ? (rt.detail ?? uiText("mcpUnenabled"))
-            : uiText("mcpUnenabled");
-        return {
-          key,
-          faceId: key,
-          name: rt.label,
-          tags,
-          detail: delivery,
-          checked,
-          disabled: !props.canEdit || target === undefined,
-          target,
-        };
+        return buildEntry(key, rt.label, rt.id, targetById.get(key), rt);
       });
     }
     return props.targets.map((target) => {
-      const checked = assignedTo(target, props.ticked);
-      const person = target.id.startsWith("runtime:")
-        ? undefined
-        : host.agent(target.id);
-      const delivery = checked
-        ? item().direct
-          ? uiText("mcpDirectSession")
-          : uiText("mcpSharedRouter")
-        : uiText("mcpUnenabled");
-      return {
-        key: target.id,
-        faceId: target.id,
-        name: target.name,
-        tags: [],
-        detail: person
-          ? `${runtimeName(person.runtime)} · ${delivery}`
-          : delivery,
-        checked,
-        disabled: !props.canEdit,
-        target,
-      };
+      const rt = runtimeOfTarget(target, host.agent);
+      return buildEntry(target.id, target.name, rt, target);
     });
   };
 
@@ -1093,6 +1126,11 @@ function ServerDetail(props: {
       <LibraryDetailHeader
         glyph={item().transport === "stdio" ? "terminal" : "globe"}
         title={item().name}
+        badges={
+          isNativeOnly() ? (
+            <StatusTagPill label={uiText("mcpNativeSource")} />
+          ) : undefined
+        }
         subtitle={
           <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
             <Label variant="small" mono tone="muted">
@@ -1122,7 +1160,7 @@ function ServerDetail(props: {
                 {props.on ? enabledSummary() : uiText("mcpOff")}
               </Label>
             </View>
-            <If when={props.on}>
+            <If when={props.on && !isNativeOnly()}>
               <Label variant="small" tone="faint">
                 ·
               </Label>
@@ -1143,15 +1181,17 @@ function ServerDetail(props: {
         }
         actions={
           <>
-            <ToggleSwitch
-              testID={`mcp-enable-${item().id}`}
-              label={uiText("mcpEnabled")}
-              checked={props.on}
-              disabled={!props.canEdit}
-              onChange={(value) =>
-                void props.onWrite({ enabled: value }, { enabled: value })
-              }
-            />
+            <If when={!isNativeOnly()}>
+              <ToggleSwitch
+                testID={`mcp-enable-${item().id}`}
+                label={uiText("mcpEnabled")}
+                checked={props.on}
+                disabled={!props.canEdit}
+                onChange={(value) =>
+                  void props.onWrite({ enabled: value }, { enabled: value })
+                }
+              />
+            </If>
             <Button
               label={uiText("mcpRename")}
               icon="pencil"
@@ -1159,13 +1199,14 @@ function ServerDetail(props: {
               disabled={!props.canEdit}
               onPress={props.onRename}
             />
-            <Button
-              label={uiText("mcpRemoveEllipsis")}
-              icon="trash"
-              size={control.md}
-              disabled={!props.canRemove}
-              onPress={props.onRemove}
-            />
+            <If when={props.canRemove}>
+              <Button
+                label={uiText("mcpRemoveEllipsis")}
+                icon="trash"
+                size={control.md}
+                onPress={props.onRemove}
+              />
+            </If>
           </>
         }
       />
@@ -1316,6 +1357,32 @@ function ServerDetail(props: {
             </If>
           </>
         </If>
+        <If when={(item().nativeRuntimes?.length ?? 0) > 0}>
+          <DefinitionRow
+            label={uiText("mcpNativeOriginLabel")}
+            stack={props.narrow}
+          >
+            <View style={{ gap: space[4], paddingTop: space[2] }}>
+              <Each
+                of={item().nativeRuntimes ?? []}
+                key={(origin) => `${origin.runtime}:${origin.file}`}
+              >
+                {(origin) => (
+                  <View style={{ gap: space[1] }}>
+                    <Label variant="small" weight={weight.medium}>
+                      {runtimeName(origin().runtime)}
+                    </Label>
+                    <Selectable>
+                      <Label variant="caption" mono tone="muted">
+                        {origin().file}
+                      </Label>
+                    </Selectable>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </DefinitionRow>
+        </If>
       </SettingGroup>
 
       {/* Agents / Runtimes */}
@@ -1323,7 +1390,7 @@ function ServerDetail(props: {
         <SettingGroup
           title={text(isRuntimeMode() ? "runtimes" : "agents")}
           actions={
-            props.targets.length > 1 ? (
+            editableTargets().length > 0 && props.targets.length > 1 ? (
               <AgentChip
                 testID={`mcp-chip-${item().id}-all`}
                 label={uiText("libraryEveryAgent")}
@@ -1341,6 +1408,7 @@ function ServerDetail(props: {
                 name={entry().name}
                 tags={entry().tags}
                 detail={entry().detail}
+                monoDetail={entry().monoDetail}
                 checked={entry().checked}
                 disabled={entry().disabled}
                 testID={`mcp-chip-${item().id}-${entry().key}`}
@@ -1351,6 +1419,18 @@ function ServerDetail(props: {
               />
             )}
           </Each>
+          <If when={(item().nativeRuntimes?.length ?? 0) > 0}>
+            <SettingCell
+              style={{
+                paddingHorizontal: space[16],
+                paddingVertical: space[8],
+              }}
+            >
+              <Label variant="caption" tone="muted">
+                {uiText("mcpNativeRemoveHint")}
+              </Label>
+            </SettingCell>
+          </If>
         </SettingGroup>
       </If>
 
@@ -1358,7 +1438,7 @@ function ServerDetail(props: {
       <SettingGroup
         title={uiText("mcpTools")}
         actions={
-          props.on ? (
+          props.on && !isNativeOnly() ? (
             <Button
               label={uiText("mcpReload")}
               icon="refresh"
@@ -1369,14 +1449,21 @@ function ServerDetail(props: {
           ) : undefined
         }
       >
-        <If when={!props.on}>
+        <If when={isNativeOnly()}>
+          <SettingCell style={{ padding: space[16] }}>
+            <Label variant="small" tone="muted">
+              {uiText("mcpToolsNeedSave")}
+            </Label>
+          </SettingCell>
+        </If>
+        <If when={!isNativeOnly() && !props.on}>
           <SettingCell style={{ padding: space[16] }}>
             <Label variant="small" tone="muted">
               {uiText("mcpOffHint")}
             </Label>
           </SettingCell>
         </If>
-        <If when={props.on && item().checking}>
+        <If when={!isNativeOnly() && props.on && item().checking}>
           <SettingCell style={{ padding: space[16] }}>
             <Label variant="small" tone="muted">
               {uiText("mcpAsking")}
@@ -1384,7 +1471,12 @@ function ServerDetail(props: {
           </SettingCell>
         </If>
         <If
-          when={props.on && !item().checking && item().health?.state === "ok"}
+          when={
+            !isNativeOnly() &&
+            props.on &&
+            !item().checking &&
+            item().health?.state === "ok"
+          }
         >
           <If when={detailOf(item()) !== undefined}>
             <SettingCell
@@ -1461,6 +1553,7 @@ function ServerDetail(props: {
         </If>
         <If
           when={
+            !isNativeOnly() &&
             props.on &&
             !item().checking &&
             item().health !== null &&
@@ -1479,110 +1572,9 @@ function ServerDetail(props: {
 }
 
 /**
- * A server one of the runtimes has in its own file, to be brought into the catalog.
+ * The runtimes' configuration files that exist on disk and could not be read to the end.
  */
-function FoundRow(props: {
-  item: McpFoundView;
-  agents: readonly ChipAgent[];
-  picking?: { checked: boolean; onToggle: () => void } | undefined;
-  last: boolean;
-  disabled: boolean;
-  onBring: (agents: string[] | undefined) => void;
-}) {
-  const host = useHost();
-  const c = colors();
-  const item = () => props.item;
-  const line = () =>
-    item().transport === "stdio"
-      ? [item().command ?? "", ...item().args].join(" ")
-      : (item().url ?? "");
-  const from = () =>
-    [...new Set(item().from.map((one) => runtimeName(one.runtime)))].join(", ");
-  const unticked = () =>
-    props.agents.flatMap((one) =>
-      item().has.includes(one.id) ? [] : [one.id],
-    );
-  return (
-    <View
-      style={{
-        ...row,
-        alignItems: "flex-start",
-        gap: space[8],
-        paddingHorizontal: space[12],
-        paddingVertical: space[8],
-        borderBottomWidth: props.last ? 0 : 1,
-        borderColor: c().border,
-      }}
-    >
-      <If when={props.picking} else={<LetterBox name={item().name} />}>
-        {(picking) => (
-          <View
-            style={{
-              width: space[24],
-              height: space[24],
-              flexShrink: 0,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <CheckControl
-              label={item().name}
-              checked={picking().checked}
-              size={touchScreen ? control.md : space[24]}
-              onChange={() => picking().onToggle()}
-            />
-          </View>
-        )}
-      </If>
-      <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-        <Label weight={weight.medium} lines={1}>
-          {item().name}
-        </Label>
-        <Label variant="caption" tone="muted" lines={1}>
-          {uiText("mcpFoundIn", { agents: from() })}
-        </Label>
-        <Selectable>
-          <Label variant="caption" mono tone="muted" lines={1}>
-            {line()}
-          </Label>
-        </Selectable>
-        <If when={props.agents.length > 0}>
-          <AgentFaces
-            agents={props.agents}
-            has={item().has}
-            testID={(id) => `mcp-has-${item().key}-${id}`}
-          />
-        </If>
-      </View>
-      <If when={!props.picking}>
-        <BringInMenu
-          label={uiText("mcpBringIn")}
-          agents={props.agents}
-          has={item().has}
-          ticked={unticked()}
-          how={(one) =>
-            uiText("mcpHasOwn", {
-              runtime: one.id.startsWith("runtime:")
-                ? one.name
-                : runtimeName(host.agent(one.id)?.runtime ?? ""),
-            })
-          }
-          disabled={props.disabled}
-          testID={(id) => `mcp-pick-${item().key}-${id}`}
-          onBring={props.onBring}
-        />
-      </If>
-    </View>
-  );
-}
-
-type UnreadFile = { runtime: string; file: string };
-
-/**
- * The runtimes' configuration files that are there and could not be read to the end, each by
- * the runtime that keeps it and where it is.
- */
-function UnreadFiles(props: { files: UnreadFile[] }) {
+function UnreadFiles(props: { files: readonly McpUnreadFile[] }) {
   const c = colors();
   const files = () => props.files;
   return (
@@ -1602,22 +1594,19 @@ function UnreadFiles(props: { files: UnreadFile[] }) {
             <View
               testID={`mcp-unread-row-${one().runtime}`}
               style={{
-                ...row,
-                alignItems: "center",
-                flexShrink: 1,
-                gap: space[8],
                 paddingHorizontal: space[12],
                 paddingVertical: space[8],
+                gap: space[2],
                 borderBottomWidth:
                   files()[files().length - 1]?.file === one().file ? 0 : 1,
                 borderColor: c().border,
               }}
             >
-              <Label variant="small" tone="muted" style={{ flexShrink: 0 }}>
+              <Label variant="small" weight={weight.medium} lines={1}>
                 {runtimeName(one().runtime)}
               </Label>
-              <Selectable style={{ flex: 1, minWidth: 0 }}>
-                <Label variant="small" mono tone="muted" lines={2}>
+              <Selectable>
+                <Label variant="caption" mono tone="muted" lines={1}>
                   {one().file}
                 </Label>
               </Selectable>

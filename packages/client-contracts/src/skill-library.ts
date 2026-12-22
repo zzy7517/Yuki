@@ -1,15 +1,13 @@
 /**
- * The `skills` target: the host's own list of skills, as the settings page sees it.
+ * The `skills` target: unified cross-runtime skills list and symlink sharing view.
  *
- * A skill is a folder with a `SKILL.md`, kept once on the host (the library). It is ticked for
- * agents, and placed for each runtime those agents run on, in the skills folder that runtime
- * already reads: a link to the library's folder, so a change made once is what every one of
- * them reads next; a copy where a link cannot be made. A project can be given skills too, in
- * its own folder. Something of the same name that the host did not put there is never touched:
- * the placement says so, and the user chooses.
+ * One unified list merges skills managed by Yuki (added from a folder/Git or created here) with
+ * skills discovered in runtimes' own skills folders and `~/.agents/skills`. Toggling a runtime
+ * directly symlinks (or marked-copies where symlinks are unsupported) the skill into that
+ * runtime's skills directory while honoring `~/.agents/skills` deduplication rules. Unchecking
+ * removes only links/copies that Yuki created and never deletes originals.
  *
- * The target is `skills`. The client's `plugins` flag used to turn on for any `skills.*` op, and
- * plugin pages with their market came with it; it now follows only a `plugins` target
+ * The target is `skills`. The client's `plugins` flag follows only a `plugins` target
  * (`services/features.ts`), so this library brings neither with it.
  */
 
@@ -35,7 +33,7 @@ export interface SkillUpdate {
 }
 
 /**
- * How a placement stands. `linked` and `copied`: the library's skill is there. `conflict`:
+ * How a placement stands. `linked` and `copied`: Yuki's link/copy is there. `conflict`:
  * something of that name is, which the host did not put. `kept`: the user chose to leave that
  * something where it is. `error`: the host could not look or could not write there.
  */
@@ -69,6 +67,12 @@ export interface SkillPlacementView {
   detail: string | null;
 }
 
+/** One native folder where an existing skill already lives (`where` is runtime id or `"agents"`). */
+export interface SkillNativePlace {
+  where: string;
+  path: string;
+}
+
 export interface SkillView {
   id: string;
   /** What the skill is called, and so the name of its folder in an agent's skills folder. */
@@ -89,6 +93,20 @@ export interface SkillView {
   placements: SkillPlacementView[];
   /** The projects it is given to, by id. */
   projects: string[];
+  /**
+   * `native`: original lives in a runtime's skills directory or `~/.agents/skills`; Yuki shares it
+   * by symlinking from that original without moving or deleting it.
+   * `catalog`: managed inside Yuki's `<dataDir>/skills/<id>` folder.
+   */
+  origin?: "catalog" | "native";
+  /** Native places where the skill's original already stands (never deleted by Yuki). */
+  nativePlaces?: SkillNativePlace[];
+  /** Runtimes that originally own this skill in their own skills directory (never unlinked by Yuki). */
+  nativeRuntimes?: string[];
+  /** Runtimes that already read this skill via `~/.agents/skills` (no duplicate link created). */
+  sharedRuntimes?: string[];
+  /** Runtimes where Yuki currently synced a link or marked copy (safe to unlink on toggle off). */
+  syncedRuntimes?: string[];
 }
 
 /** A runtime that can be given a skill, and the folder it reads skills from. */
@@ -96,6 +114,8 @@ export interface SkillRuntimeRoot {
   runtime: string;
   /** The folder, absolute. */
   directory: string;
+  /** Whether this runtime also reads `~/.agents/skills` natively. */
+  readsShared?: boolean;
 }
 
 /** Who can be given a skill: an agent on this machine, whose runtime is among these. */
@@ -103,6 +123,8 @@ export interface SkillRootsView {
   /** The machine the library is on. */
   machineId: string;
   runtimes: SkillRuntimeRoot[];
+  /** Absolute path to `~/.agents/skills`. */
+  sharedDirectory?: string;
 }
 
 /** A skill a project is given. Its name and description are in the library's list. */
@@ -125,7 +147,7 @@ export interface SkillCandidateView {
   key: string;
   name: string;
   description: string;
-  /** A skill of the library already goes by this name. */
+  /** A skill already goes by this name. */
   inLibrary: boolean;
 }
 
@@ -133,30 +155,6 @@ export interface SkillCandidateView {
 export interface SkillProbeView {
   from: SkillFrom;
   candidates: SkillCandidateView[];
-}
-
-/** One folder a found skill is in: a runtime's own, by its name, or `agents` for `~/.agents/skills`. */
-export interface SkillFoundPlace {
-  where: string;
-  /** The path, as it stands in that folder: the skill's own, or a link to it. */
-  path: string;
-}
-
-/**
- * A skill the agents already have in a skills folder of their own, which the library does not:
- * not this host's own placement, and no skill of the library goes by its name.
- */
-export interface SkillFoundView {
-  /** The skill's own folder, absolute; passed back to `importSkill` as it came. */
-  key: string;
-  name: string;
-  description: string;
-  in: SkillFoundPlace[];
-  /**
-   * The agents that already read it where it is: each of a runtime one of those folders belongs
-   * to, on the computer the library is on. They are always ticked when it is brought in.
-   */
-  has: string[];
 }
 
 /** A file of a skill's folder. */
@@ -175,7 +173,7 @@ export interface SkillMarketView {
   /** The repository it is in, as `owner/repo`. */
   by: string | null;
   installs: number | null;
-  /** The name of the one in the library that is this same skill; null when there is none. */
+  /** The name of the one already listed that is this same skill; null when there is none. */
   have: string | null;
   /** One of the most installed, which the host names before anything is searched. */
   featured: boolean;
@@ -189,8 +187,6 @@ export interface SkillLibraryResults {
     skills: SkillView[];
     failed: { key: string; why: string }[];
   };
-  found: { skills: SkillFoundView[] };
-  importSkill: { skill: SkillView };
   create: { skill: SkillView };
   files: { files: SkillFileView[] };
   readFile: { path: string; text: string };
@@ -202,7 +198,7 @@ export interface SkillLibraryResults {
   /** `error` says why skills.sh's part of the answer is missing. */
   market: { skills: SkillMarketView[]; error: string | null };
   remove: { id: string };
-  /** `SKILL.md` as it is in the library. */
+  /** `SKILL.md` as it is on disk. */
   read: { text: string };
   save: { skill: SkillView };
   setAgents: { skill: SkillView };
@@ -227,9 +223,9 @@ export interface SkillLibraryArgs {
   read: { id: string };
   /** Writes `SKILL.md`. What the skill is called is read again from it. */
   save: { id: string; text: string };
-  /** The whole list, as it stands after the call. */
+  /** The whole list of agents / runtime:<id> targets shared with this skill (catalog or native). */
   setAgents: { id: string; agents: string[] };
-  /** `library`: what stands there goes to the backups, and the library's skill takes its place.
+  /** `library`: what stands there goes to the backups, and the skill takes its place.
    * `keep`: it is left where it is. */
   resolve: { id: string; where: string; choice: "library" | "keep" };
   checkUpdate: { id: string };
@@ -241,16 +237,8 @@ export interface SkillLibraryArgs {
   /** `where`: a folder on this computer (with `~` as the home), `owner/repo`, or any address a
    * repository is fetched from. */
   probe: { where: string };
-  /** Those of a probe's candidates to bring in, by their `key`; a key already in the library is
-   * skipped. */
+  /** Those of a probe's candidates to install, by their `key`; a key already listed is skipped. */
   install: { from: SkillFrom; keys: string[] };
-  found: Record<string, never>;
-  /**
-   * The skill is copied into the library; what stood in the agents' folders goes to the
-   * originals (`<data dir>/skill-origins`), and a link to the library's copy stands where it was.
-   * The agents that already read it (`has`) are ticked, and so is each of `agents`.
-   */
-  importSkill: { key: string; agents?: string[] };
   /** A skill's folder is made in the library, with a `SKILL.md` that says its name and what it
    * is for. */
   create: { name: string; description?: string };

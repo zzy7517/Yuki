@@ -173,15 +173,14 @@ const bundle = (entry, out, bannerText, licenses) =>
     external,
     define: {
       ...defines(licenses),
-      __LIBRARY_SQL__: JSON.stringify(
-        libraryMigrations
-          .map((name) =>
-            readFileSync(
-              join(root, "apps/host/src/migrations", name + ".sql"),
-              "utf8",
-            ),
-          )
-          .join("\n"),
+      __LIBRARY_MIGRATIONS__: JSON.stringify(
+        libraryMigrations.map((name) => ({
+          name,
+          sql: readFileSync(
+            join(root, "apps/host/src/migrations", name + ".sql"),
+            "utf8",
+          ),
+        })),
       ),
     },
     minify,

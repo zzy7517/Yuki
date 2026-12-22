@@ -19,7 +19,7 @@ import { control } from "../src/components/tokens";
 import { testThemes, themeStorage } from "./theme-storage";
 
 // Settings › MCP servers: master-detail split view, selection switching, Definition & safe copy,
-// agent switches & rollback, tools, OAuth sign-in, Rename/Remove, "In your agents", Discover,
+// agent switches & rollback, tools, OAuth sign-in, Rename/Remove, unified native sharing, Discover,
 // Form/JSON editor, and narrow-screen list -> detail -> Back preservation.
 
 const fixture = "./fixtures/mcp-library.tsx";
@@ -279,7 +279,7 @@ test("wide split view shows compact rows on the left (~30%) and selected server 
 
   const texts = app.texts();
   expect(texts).toContain("Has an issue");
-  expect(texts).toContain("Not enabled");
+  expect(texts).toContain("Off");
   expect(texts).toContain("Definition");
   expect(texts).toContain("$ npx -y @upstash/context7-mcp");
   expect(texts).toContain("DEFAULT_MINIMUM_TOKENS");
@@ -524,146 +524,95 @@ test("a server that asks for a sign-in is signed in from its detail pane: browse
   await app.waitUntil(() => called(app, 'mcp.logout {"id":"s-figma"}'));
 });
 
-const faceLit = (app: App, id: string): boolean =>
-  app.viewStyle(`id:${id}`)?.opacity === 1;
 const ticked = (app: App, selector: string): boolean =>
   String(app.accessibility(selector)?.checked) === "true";
-const menuSays = (app: App): string[] => {
-  const texts = app.texts();
-  return texts.slice(texts.indexOf("Who gets it"));
-};
-const foundSays = (app: App): string[] => {
-  const texts = app.texts();
-  const from = texts.indexOf("In your agents");
-  const end = texts.indexOf("context7", from);
-  return texts.slice(from, end === -1 ? undefined : end);
-};
 
-test("what the agents have of their own is listed under the library, each saying who already has it, and brought in one at a time or all at once", async () => {
+test("unified single list merges native runtime servers with clickable runtime sharing chips and protects user-owned configs", async () => {
   const app = await page();
-  await app.waitFor("label:Bring in");
-  expect(foundSays(app)).toEqual([
-    "In your agents",
-    "2",
-    "Select",
-    "Bring all in",
-    "Found in the agents' own configuration. Bring one in and a copy is kept here; their files are not touched, and the agents that already have it are left unticked",
-    "L",
-    "linear",
-    "In Claude Code, Codex",
-    "npx -y mcp-remote https://mcp.linear.app/mcp",
-    "Bring in",
-    "B",
-    "browser",
-    "In Claude Code",
-    "npx -y @agent-infra/mcp-server-browser",
-    "Bring in",
-  ]);
-  expect(faceLit(app, "mcp-has-k-linear-ada")).toBe(true);
-  expect(faceLit(app, "mcp-has-k-linear-bob")).toBe(true);
-  expect(faceLit(app, "mcp-has-k-browser-ada")).toBe(true);
-  expect(faceLit(app, "mcp-has-k-browser-bob")).toBe(false);
+  await app.waitFor("id:mcp-row-native:k-browser");
 
-  await app.press("label:Bring in >> nth=1");
-  await app.waitFor("role:menu");
-  await app.press("role:menu >> label:Bring in");
-  await app.waitUntil(() =>
-    called(app, 'mcp.import {"key":"k-browser","agents":["bob"]}'),
-  );
-  await app.waitFor("text:browser is in the library now, for Bob");
-  // Newly imported server is automatically selected in the detail pane.
-  expect(lit(app, "id:mcp-row-s-browser")).toBe(true);
-
-  await app.waitUntil(() => app.count("label:Bring in") === 1);
-  await app.press("label:Bring all in");
-  await app.waitUntil(() => called(app, 'mcp.import {"key":"k-linear"}'));
-  await app.waitFor("text:1 brought in");
-  await app.waitUntil(() => app.count("label:Bring all in") === 0);
+  // Single unified list: no "In your agents", no "Bring in", no "Bring all in".
+  const initialTexts = app.texts();
+  expect(initialTexts).not.toContain("In your agents");
+  expect(initialTexts).not.toContain("Bring in");
+  expect(initialTexts).not.toContain("Bring all in");
+  expect(app.shows("id:mcp-row-native:k-linear")).toBe(true);
+  expect(app.shows("id:mcp-row-native:k-browser")).toBe(true);
   expect(app.texts()).toContain("7");
-});
 
-test("Bring in asks first who gets it: those that already have it stand ticked and take no press", async () => {
-  const app = await page();
-  await app.press("label:Bring in >> nth=1");
-  await app.waitFor("role:menu");
-  expect(menuSays(app)).toEqual([
-    "Who gets it",
-    "Ada",
-    "Already in Claude Code's own configuration",
-    "Bob",
-    "Bring in",
-  ]);
-  expect(app.enabled("role:menu >> label:Ada")).toBe(false);
-  await app.press("role:menu >> label:Bob");
-  expect(ticked(app, "role:menu >> label:Bob")).toBe(false);
-  await app.keyboard.press("escape");
-  await app.waitUntil(() => !app.shows("role:menu"));
-  expect(count(app, "mcp.import")).toBe(0);
+  // Native owners are naturally lit on the row's inline chips; non-owners are unlit.
+  expect(lit(app, "id:mcp-row-chip-native:k-linear-ada")).toBe(true);
+  expect(lit(app, "id:mcp-row-chip-native:k-linear-bob")).toBe(true);
+  expect(lit(app, "id:mcp-row-chip-native:k-browser-ada")).toBe(true);
+  expect(lit(app, "id:mcp-row-chip-native:k-browser-bob")).toBe(false);
 
-  await app.press("label:Bring in >> nth=1");
-  await app.waitFor("role:menu");
-  expect(ticked(app, "role:menu >> label:Bob")).toBe(true);
-  await app.press("role:menu >> label:Bob");
-  await app.press("role:menu >> label:Bring in");
-  await app.waitUntil(() =>
-    called(app, 'mcp.import {"key":"k-browser","agents":[]}'),
+  // Clicking the native owner chip explains that Yuki never deletes original configs.
+  await app.press("id:mcp-row-chip-native:k-browser-ada");
+  await app.waitFor(
+    "text:Configured natively in Ada; Yuki keeps original files untouched",
   );
-  await app.waitFor("text:browser is in the library now");
+  expect(count(app, "mcp.update")).toBe(0);
+
+  // Clicking Bob's chip directly underneath `browser` immediately shares it to Bob without any Bring in menu!
+  await app.press("id:mcp-row-chip-native:k-browser-bob");
+  await app.waitUntil(() =>
+    called(app, 'mcp.update {"agents":["ada","bob"],"id":"native:k-browser"}'),
+  );
+  // After promotion, clicking Bob again unshares cleanly while Ada remains lit.
+  await app.waitFor("id:mcp-row-s-browser");
+  expect(lit(app, "id:mcp-row-chip-s-browser-bob")).toBe(true);
+  await app.press("id:mcp-row-chip-s-browser-bob");
+  await app.waitUntil(() =>
+    called(app, 'mcp.update {"agents":["ada"],"id":"s-browser"}'),
+  );
+  expect(lit(app, "id:mcp-row-chip-s-browser-ada")).toBe(true);
+  expect(lit(app, "id:mcp-row-chip-s-browser-bob")).toBe(false);
 });
 
-test("Select picks several to bring in together, and with nothing left picking ends", async () => {
-  const app = await page({ variant: "stubborn" });
-  await app.waitFor("label:Bring in");
-  await app.press("label:Select");
-  expect(app.enabled("label:Bring in")).toBe(false);
-  await app.press("label:browser");
-  await app.press("label:linear");
-  await app.waitUntil(() => app.texts().includes("2 picked"));
-  expect(ticked(app, "label:Select all")).toBe(true);
-  await app.press("label:Bring in");
-  await app.waitUntil(() => called(app, 'mcp.import {"key":"k-linear"}'));
-  await app.waitUntil(() => called(app, 'mcp.import {"key":"k-browser"}'));
-  await app.waitFor("text:1 brought in");
-  await app.waitFor("text:the browser's server could not be read");
+test("selecting a native server shows its source config file and locks native owner switch in detail pane", async () => {
+  const app = await page();
+  await app.press("id:mcp-row-native:k-browser");
+  await app.waitFor("text:Own config");
+  expect(app.texts()).toContain("/home/dev/.claude.json");
+  expect(app.texts()).toContain(
+    "Original configurations stay untouched; only Yuki-synced entries are removed",
+  );
+  // Ada is native owner (checked & disabled); Bob is toggleable directly from detail too.
+  expect(sw(app, "id:mcp-chip-native:k-browser-ada")).toBe(true);
+  expect(app.accessibility("id:mcp-chip-native:k-browser-ada")?.disabled).toBe(
+    true,
+  );
+  expect(sw(app, "id:mcp-chip-native:k-browser-bob")).toBe(false);
+  expect(app.accessibility("id:mcp-chip-native:k-browser-bob")?.disabled).toBe(
+    false,
+  );
+});
+
+test("batch mode selects multiple servers across the unified list and shares them to a runtime", async () => {
+  const app = await page();
+  await app.press("label:Batch");
+  await app.waitFor("label:Select all");
+  await app.press("id:mcp-row-native:k-browser");
+  await app.press("id:mcp-row-s-old");
+  await app.waitFor("text:2 selected");
+
+  await app.press("label:Share to");
+  await app.waitFor("role:menu");
+  await app.press("role:menu >> label:Bob");
+  await app.waitUntil(() =>
+    called(app, 'mcp.update {"agents":["ada","bob"],"id":"native:k-browser"}'),
+  );
+  await app.waitUntil(() =>
+    called(app, 'mcp.update {"agents":["bob"],"id":"s-old"}'),
+  );
+  await app.waitFor("text:Shared 2 items with Bob");
+
   await app.press("label:Done");
   expect(app.count("label:Select all")).toBe(0);
-
-  const all = await page();
-  await all.press("label:Select");
-  await all.press("label:Select all");
-  await all.press("label:Bring in");
-  await all.waitUntil(() => count(all, "mcp.import") === 2);
-  await all.waitFor("text:2 brought in");
-  await all.waitUntil(() => all.count("label:Done") === 0);
 });
 
-test("Select all tracks only Bob's visible rows and preserves hidden selections", async () => {
+test("filtering by agent updates the unified list and preserves counts cleanly", async () => {
   const app = await page();
-  await app.waitFor("label:Bring in");
-  await app.press("label:Select");
-  await app.press("label:browser");
-  await app.press("label:Filter by agent");
-  await app.waitFor("role:menu");
-  await app.press("role:menu >> label:Bob");
-  await app.waitUntil(() => !app.shows("role:menu"));
-  expect(app.shows("label:browser")).toBe(false);
-  expect(ticked(app, "label:Select all")).toBe(false);
-  await app.press("label:Select all");
-  await app.waitFor("text:2 picked");
-  expect(ticked(app, "label:linear")).toBe(true);
-  await app.press("label:Select all");
-  await app.waitFor("text:1 picked");
-  await app.press("label:Filter by agent");
-  await app.waitFor("role:menu");
-  await app.press("role:menu >> label:All agents");
-  await app.waitUntil(() => !app.shows("role:menu"));
-  expect(ticked(app, "label:browser")).toBe(true);
-  expect(ticked(app, "label:linear")).toBe(false);
-});
-
-test("filtering by agent updates the list and detail selection cleanly", async () => {
-  const app = await page();
-  await app.waitFor("label:Bring in");
   await app.press("label:Filter by agent");
   await app.waitFor("role:menu");
   const menu = app.texts();
@@ -680,6 +629,8 @@ test("filtering by agent updates the list and detail selection cleanly", async (
   expect(app.shows("id:mcp-row-s-figma")).toBe(false);
   expect(app.shows("id:mcp-row-s-context7")).toBe(true);
   expect(app.shows("id:mcp-row-s-notes")).toBe(true);
+  expect(app.shows("id:mcp-row-native:k-linear")).toBe(true);
+  expect(app.shows("id:mcp-row-native:k-browser")).toBe(false);
 
   const many = await page({ variant: "many" });
   await many.press("label:Filter by agent");
@@ -691,14 +642,11 @@ test("filtering by agent updates the list and detail selection cleanly", async (
   await many.waitUntil(() => many.texts().includes("No server matches"));
 });
 
-test("with no agent there is nobody to choose from: no filter, no faces, and Bring in brings it in directly", async () => {
+test("with no agent there is no filter and no inline chips", async () => {
   const app = await page({ variant: "alone" });
-  await app.waitFor("label:Bring in");
+  await app.waitFor("id:mcp-row-native:k-browser");
   expect(app.count("label:Filter by agent")).toBe(0);
-  await app.press("label:Bring in >> nth=1");
-  await app.waitUntil(() => called(app, 'mcp.import {"key":"k-browser"}'));
-  expect(app.shows("role:menu")).toBe(false);
-  expect(app.texts()).toContain("browser is in the library now");
+  expect(app.count("label:Batch")).toBe(0);
 });
 
 test("Discover opens in the detail pane, lays cards in columns without overflow, validates required env, and selects added server", async () => {
@@ -861,7 +809,7 @@ test("narrow screen navigates from list to detail and back, preserving selection
   const app = await page({ width: 390, variant: "many" });
   // Starts on the list, not inside detail.
   expect(app.shows("id:library-detail-pane")).toBe(false);
-  await app.scroll("id:mcp-list-scroll", 360);
+  await app.scroll("id:mcp-list-scroll", 700);
   const beforeOffset =
     app.layout("id:mcp-row-s-10")!.y - app.layout("id:mcp-list-scroll")!.y;
   expect(beforeOffset).toBeLessThan(500);
@@ -891,30 +839,39 @@ test("narrow screen navigates from list to detail and back, preserving selection
   expect(app.value("label:Search servers")).toBe("server-12");
   expect(lit(app, "id:mcp-row-s-11")).toBe(true);
 
-  // Chinese phone layout & bottom-sheet picker stay within 390px.
+  // Chinese phone layout renders the single unified list cleanly with inline chips and no Bring in copy.
   const zh = await page({ width: 390, locale: "zh-CN" });
-  for (const said of [
-    "MCP 服务器",
-    "有问题",
-    "未启用",
-    "全部 Agent",
-    "智能体自己就有的",
-    "选择",
-    "全部带进来",
-  ])
+  for (const said of ["MCP 服务器", "有问题", "全部 Agent", "批量"])
     expect(zh.texts()).toContain(said);
-  await zh.press("label:带进来 >> nth=1");
-  await zh.waitFor("id:menu-grabber");
-  const menu = zh.layout("role:menu")!;
-  expect(menu.x + menu.width).toBeLessThanOrEqual(390);
-  for (const name of ["Ada", "Bob", "带进来"]) {
-    expect(
-      zh.layout(`role:menu >> label:${name}`)!.height,
-    ).toBeGreaterThanOrEqual(control.touch);
-  }
+  for (const gone of ["带进来", "全部带进来", "智能体自己就有的"])
+    expect(zh.texts()).not.toContain(gone);
+  // Tapping an inline chip on a phone toggles sharing directly without pushing the detail screen!
+  await zh.scroll("id:mcp-list-scroll", 400);
+  await zh.waitFor("id:mcp-row-chip-native:k-browser-bob");
+  await zh.press("id:mcp-row-chip-native:k-browser-bob");
+  await zh.waitUntil(() =>
+    called(zh, 'mcp.update {"agents":["ada","bob"],"id":"native:k-browser"}'),
+  );
+  // Tablet layout (900px) renders master-detail side by side and supports direct inline chip sharing.
+  const tablet = await page({ width: 900 });
+  await tablet.waitFor("id:library-detail-pane");
+  expect(tablet.texts()).not.toContain("In your agents");
+  expect(tablet.texts()).not.toContain("Bring in");
+  const listBox = tablet.layout("id:mcp-list-scroll")!;
+  const detailBox = tablet.layout("id:library-detail-pane")!;
+  expect(detailBox.x).toBeGreaterThanOrEqual(listBox.x + listBox.width - 2);
+  expect(detailBox.x + detailBox.width).toBeLessThanOrEqual(900);
+  await tablet.press("id:mcp-row-chip-native:k-browser-bob");
+  await tablet.waitUntil(() =>
+    called(
+      tablet,
+      'mcp.update {"agents":["ada","bob"],"id":"native:k-browser"}',
+    ),
+  );
+  tablet.dispose();
 });
 
-test("a configuration file the host could not read to the end is said under what was found, by runtime and path, in every skin; on a phone in Chinese it stays inside the screen", async () => {
+test("a configuration file the host could not read to the end is said under the unified list, by runtime and path, in every skin; on a phone in Chinese it stays inside the screen", async () => {
   const sentence =
     "These configuration files could not be read to the end, so a server of theirs may be missing:";
   const said: Record<string, string[]> = {};
@@ -930,8 +887,8 @@ test("a configuration file the host could not read to the end is said under what
     await app.waitFor("id:mcp-unread");
     const texts = app.texts();
     const at = texts.indexOf(sentence);
-    // After what was found of the other files, and before the detail pane.
-    expect(at).toBeGreaterThan(texts.indexOf("In your agents"));
+    // After the list rows, and before the detail pane.
+    expect(at).toBeGreaterThan(texts.indexOf("browser"));
     expect(at).toBeLessThan(texts.indexOf("Definition"));
     said[skin] = texts.slice(at, at + 5);
     app.dispose();
@@ -950,8 +907,7 @@ test("a configuration file the host could not read to the end is said under what
   expect(phone.texts()).toContain(
     "这些配置文件没读到头，里面的服务器可能没列全：",
   );
-  // Down to it: the path's row ends inside the screen (the path is cut to two lines, not run out).
-  await phone.scroll("id:mcp-list-scroll", 400);
+  await phone.scroll("id:mcp-list-scroll", 600);
   await phone.waitUntil(() => phone.shows("id:mcp-unread-row-codex"));
   const row = phone.layout("id:mcp-unread-row-codex")!;
   expect(row.x).toBeGreaterThan(0);
