@@ -1,6 +1,7 @@
 import type { App } from "nsh/test";
 import { expect, open, test } from "nsh/test";
-import { sizes } from "../src/components/tokens";
+import { palette } from "../src/components/theme";
+import { sizes, weight } from "../src/components/tokens";
 
 // The workspace on the new version's host (`fixtures/leader-workspace.tsx`): a project's name in
 // the sidebar is a title (the arrow folds it, "+" makes a chat of it, "…" its settings), and its
@@ -22,6 +23,7 @@ async function workspace(
     conversation?: string;
     address?: string;
     locale?: string;
+    colorScheme?: "light" | "dark";
   } = {},
 ) {
   const conversation = options.conversation
@@ -32,6 +34,7 @@ async function workspace(
     width: options.width ?? 1440,
     height: options.height ?? 900,
     locale: options.locale ?? "en-US",
+    ...(options.colorScheme ? { colorScheme: options.colorScheme } : {}),
     urlScheme: `yuki://fixture/leader${options.address ?? ""}/${conversation}`,
   });
   await app.waitFor(`${side}label:site`);
@@ -2101,4 +2104,136 @@ test("the global chat button opens an archived task's session after worktree cle
     expect(called(app, "call:taskWorkspace.sessionCreate")).toBe(false);
     app.dispose();
   }
+});
+
+for (const mode of ["light", "dark"] as const)
+  test(`desktop sidebar project rows keep consistent resting and highlight states (${mode})`, async () => {
+    const c = palette(mode);
+    const app = await workspace({
+      address:
+        "direct-project-single-leader-global-home-bound-sidebar-work-tree",
+      colorScheme: mode,
+    });
+    await app.waitFor("text:Hi.");
+
+    const title = (id: string) =>
+      app.spanStyle(`${side}label:${id} >> text:${id}`);
+    const rowBg = (id: string) =>
+      app.viewStyle(`${side}id:project-heading-${id}`)?.backgroundColor;
+    const isTransparent = (bg: string | null | undefined) =>
+      bg == null || bg === "#00000000";
+
+    // Resting folded projects with no unread (with active task, with chats only, empty)
+    // share the exact same resting typography and transparent background.
+    for (const id of ["api", "duo", "bare"]) {
+      expect(title(id).fontWeight).toBe(weight.regular);
+      expect(title(id).color).toBe(`${c.mutedInk}ff`);
+      expect(isTransparent(rowBg(id))).toBe(true);
+    }
+
+    // Folded project with unread chats highlights text weight and tone without selected background.
+    expect(title("site").fontWeight).toBe(weight.strong);
+    expect(title("site").color).toBe(`${c.ink}ff`);
+    expect(isTransparent(rowBg("site"))).toBe(true);
+
+    // Expanding an unselected project does not highlight its heading.
+    await app.press(`${side}label:Expand duo`);
+    await app.waitFor(`${side}label:duo main`);
+    expect(title("duo").fontWeight).toBe(weight.regular);
+    expect(title("duo").color).toBe(`${c.mutedInk}ff`);
+    expect(isTransparent(rowBg("duo"))).toBe(true);
+
+    // Selecting a child chat highlights the child row, not the expanded project heading;
+    // folding the project transfers the selected highlight to the folded project heading.
+    await app.press(`${side}label:duo main`);
+    await app.waitFor("text:On it.");
+    expect(selected(app, `${side}label:duo main`)).toBe(true);
+    expect(title("duo").fontWeight).toBe(weight.regular);
+    expect(title("duo").color).toBe(`${c.mutedInk}ff`);
+    expect(isTransparent(rowBg("duo"))).toBe(true);
+
+    await app.press(`${side}label:Fold duo`);
+    expect(app.shows(`${side}label:duo main`)).toBe(false);
+    expect(title("duo").fontWeight).toBe(weight.medium);
+    expect(title("duo").color).toBe(`${c.ink}ff`);
+    expect(rowBg("duo")).toBe(`${c.selected}ff`);
+
+    await app.press(`${side}label:Expand duo`);
+    expect(selected(app, `${side}label:duo main`)).toBe(true);
+    expect(title("duo").fontWeight).toBe(weight.regular);
+    expect(title("duo").color).toBe(`${c.mutedInk}ff`);
+    expect(isTransparent(rowBg("duo"))).toBe(true);
+
+    // Selecting a child task follows the exact same expanded/folded highlight rule as a chat.
+    await app.press(`${side}label:Expand api`);
+    await app.waitFor(`${side}id:project-task-task-api`);
+    expect(title("api").fontWeight).toBe(weight.regular);
+    expect(title("api").color).toBe(`${c.mutedInk}ff`);
+    expect(isTransparent(rowBg("api"))).toBe(true);
+
+    await app.press(`${side}id:project-task-task-api`);
+    await app.waitUntil(
+      () => selected(app, `${side}id:project-task-task-api`) === true,
+    );
+    expect(title("api").fontWeight).toBe(weight.regular);
+    expect(title("api").color).toBe(`${c.mutedInk}ff`);
+    expect(isTransparent(rowBg("api"))).toBe(true);
+
+    await app.press(`${side}label:Fold api`);
+    expect(app.shows(`${side}id:project-task-task-api`)).toBe(false);
+    expect(title("api").fontWeight).toBe(weight.medium);
+    expect(title("api").color).toBe(`${c.ink}ff`);
+    expect(rowBg("api")).toBe(`${c.selected}ff`);
+
+    // Returning to Leader clears the folded project's selected highlight.
+    await app.press(`${side}label:Leader`);
+    await app.waitFor("text:Hi.");
+    expect(title("api").fontWeight).toBe(weight.regular);
+    expect(title("api").color).toBe(`${c.mutedInk}ff`);
+    expect(isTransparent(rowBg("api"))).toBe(true);
+
+    app.dispose();
+  });
+
+test("legacy host project headings follow the same expanded, folded and unread highlight rules", async () => {
+  const c = palette("light");
+  const app = await workspace({
+    address: "legacy-host",
+    conversation: "main-site",
+    colorScheme: "light",
+  });
+  await app.waitFor("text:Looking at it now.");
+
+  const title = (id: string) =>
+    app.spanStyle(`${side}label:${id} >> text:${id}`);
+  const rowBg = (id: string) =>
+    app.viewStyle(`${side}id:project-heading-${id}`)?.backgroundColor;
+  const isTransparent = (bg: string | null | undefined) =>
+    bg == null || bg === "#00000000";
+
+  // Expanded project with selected chat and unread uses unread title emphasis without selected background.
+  expect(title("site").fontWeight).toBe(weight.strong);
+  expect(title("site").color).toBe(`${c.ink}ff`);
+  expect(isTransparent(rowBg("site"))).toBe(true);
+
+  // Unselected folded project stays in resting state.
+  expect(title("duo").fontWeight).toBe(weight.regular);
+  expect(title("duo").color).toBe(`${c.mutedInk}ff`);
+  expect(isTransparent(rowBg("duo"))).toBe(true);
+
+  // Opening a chat in duo highlights the child when expanded and the heading when folded.
+  await app.press(`${side}label:On B only`);
+  await app.waitFor("text:Only B here.");
+  expect(selected(app, `${side}label:On B only`)).toBe(true);
+  expect(title("duo").fontWeight).toBe(weight.regular);
+  expect(title("duo").color).toBe(`${c.mutedInk}ff`);
+  expect(isTransparent(rowBg("duo"))).toBe(true);
+
+  await app.press(`${side}label:Fold duo`);
+  expect(app.shows(`${side}label:On B only`)).toBe(false);
+  expect(title("duo").fontWeight).toBe(weight.medium);
+  expect(title("duo").color).toBe(`${c.ink}ff`);
+  expect(rowBg("duo")).toBe(`${c.selected}ff`);
+
+  app.dispose();
 });

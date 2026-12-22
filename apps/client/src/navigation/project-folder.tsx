@@ -91,6 +91,7 @@ function FoldArrow(props: {
 export function ProjectHeading(props: {
   folder: ChatFolder;
   open: boolean;
+  /** The project is folded while holding the active chat or task. */
   selected: boolean;
   hasTopics: boolean;
   work?: BoardTaskView[];
@@ -148,17 +149,13 @@ export function ProjectHeading(props: {
         <Label
           variant={props.work ? "body" : "small"}
           weight={
-            props.work && (props.open || props.selected || props.work.length)
+            props.unread > 0
               ? weight.strong
               : props.selected
                 ? weight.medium
                 : weight.regular
           }
-          tone={
-            props.work || props.selected || props.unread > 0
-              ? "ink"
-              : "mutedInk"
-          }
+          tone={props.selected || props.unread > 0 ? "ink" : "mutedInk"}
           lines={1}
         >
           {props.folder.name}
@@ -192,6 +189,7 @@ export function ProjectHeading(props: {
   );
   return (
     <View
+      testID={`project-heading-${id()}`}
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
       onFocusIn={() => focused.set(true)}
