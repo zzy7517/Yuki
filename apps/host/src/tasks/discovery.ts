@@ -60,7 +60,11 @@ export function resolveCodeProject(
     return byId;
   }
   const active = activeCodeProjects(projects);
-  const byPath = active.filter((one) => one.primary?.path === wanted);
+  const byPath = active.filter((one) =>
+    one.mode === "git"
+      ? (one.checkouts ?? []).some((c) => c.directory.path === wanted)
+      : one.primary?.path === wanted,
+  );
   if (byPath.length === 1) return byPath[0]!;
 
   const atIndex = wanted.lastIndexOf("@");
@@ -70,12 +74,17 @@ export function resolveCodeProject(
       .slice(atIndex + 1)
       .trim()
       .toLowerCase();
+    const matchesHost = (machineId: string | null): boolean =>
+      machineId !== null &&
+      (machineId.toLowerCase() === hostPart ||
+        (machineName !== undefined &&
+          machineName(machineId).toLowerCase() === hostPart));
     const byNameAndHost = active.filter(
       (one) =>
         one.name.toLowerCase() === projectPart &&
-        (one.machineId.toLowerCase() === hostPart ||
-          (machineName !== undefined &&
-            machineName(one.machineId).toLowerCase() === hostPart)),
+        (one.mode === "git"
+          ? (one.checkouts ?? []).some((c) => matchesHost(c.machineId))
+          : matchesHost(one.machineId)),
     );
     if (byNameAndHost.length === 1) return byNameAndHost[0]!;
     if (byNameAndHost.length > 1) {
@@ -119,7 +128,27 @@ export function formatProjectsList(options: {
   const all = activeCodeProjects(options.projects);
   if (all.length === 0) return "This host has no projects.";
   const lines = all.map((one) => {
-    const online = options.isMachineOnline(one.machineId);
+    if (one.mode === "git") {
+      const reposSummary = one.repos.map((r) => r.canonicalKey).join(", ");
+      const byMachine = new Map<string, string[]>();
+      for (const c of one.checkouts) {
+        const list = byMachine.get(c.machineId) ?? [];
+        list.push(c.directory.path);
+        byMachine.set(c.machineId, list);
+      }
+      const boundSummary =
+        byMachine.size === 0
+          ? "no machine bound yet"
+          : [...byMachine.entries()]
+              .map(
+                ([m, dirs]) =>
+                  `${options.machineName(m)} (${options.isMachineOnline(m) ? "online" : "offline"}: ${dirs.join(", ")})`,
+              )
+              .join("; ");
+      return `- ${one.name} [git: ${reposSummary}], checkouts: ${boundSummary}`;
+    }
+    const online =
+      one.machineId !== null && options.isMachineOnline(one.machineId);
     const dirs =
       options.showDirectories?.(one) && one.directories.length > 1
         ? "; directories: " + one.directories.map((dir) => dir.path).join(", ")
@@ -225,7 +254,10 @@ export function collectKnownHosts(options: {
     });
   };
   if (options.primary) add(options.primary.id, options.primary.name);
-  for (const project of options.projects?.list() ?? []) add(project.machineId);
+  for (const project of options.projects?.list() ?? []) {
+    if (project.machineId) add(project.machineId);
+    for (const c of project.checkouts ?? []) add(c.machineId);
+  }
   for (const agent of options.agents?.list() ?? [])
     if (agent.machineId) add(agent.machineId);
   return [...byId.values()];

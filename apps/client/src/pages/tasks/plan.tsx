@@ -517,14 +517,14 @@ function createPlanEditing(owner: (parent: string) => string | undefined) {
   >(undefined);
   const stepTitle = signal("");
   const picked = signal<string>();
-  const machine = () =>
-    host
-      .projects()
-      .find(
-        (p) =>
-          p.id ===
-          host.tasks().find((t) => t.id === adding()?.parent)?.projectId,
-      )?.machineId;
+  const machine = () => {
+    const parentTask = host.tasks().find((t) => t.id === adding()?.parent);
+    if (parentTask?.machineId) return parentTask.machineId;
+    return (
+      host.projects().find((p) => p.id === parentTask?.projectId)?.machineId ??
+      undefined
+    );
+  };
 
   const connecting = signal<{ tasks: BoardTaskView[] } | undefined>(undefined);
   const prerequisite = signal("");

@@ -610,6 +610,8 @@ export class Places {
     await clone({
       url: op.url,
       ...(op.protocol === undefined ? {} : { protocol: op.protocol }),
+      ...(op.branch === undefined ? {} : { branch: op.branch }),
+      ...(op.shallow === undefined ? {} : { shallow: op.shallow }),
       target,
       cwd: parent,
       useGh: gh === "ready",

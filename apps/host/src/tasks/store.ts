@@ -67,6 +67,8 @@ export interface TaskRecord extends BoardTaskView {
   descriptionAttachments: AttachmentView[];
   /** The project it belongs to: where its tasks are counted. Null for a note with no project. */
   projectId: string | null;
+  /** The machine this task runs on; null for legacy/unassigned notes. */
+  machineId?: string | null;
   /** Every directory it works in, in its order; empty for a task with no project. */
   workspaces: TaskWorkspaceRecord[];
   layerMachineId?: string;
@@ -101,6 +103,8 @@ export interface NewTask {
   conversationId?: string | undefined;
   /** The project it belongs to. */
   projectId?: string | undefined;
+  /** The machine this task runs on (required for Git projects). */
+  machineId?: string | null | undefined;
   /** Every directory it works in, the first one first; absent is none. */
   directoryIds?: string[] | undefined;
   layerMachineId?: string | undefined;
@@ -159,6 +163,7 @@ interface TaskRow extends Row {
   created_by_agent: string | null;
   conversation_id: string | null;
   project_id: string | null;
+  machine_id: string | null;
   layerfs_machine_id: string | null;
   workspace_mode: string;
   base_branch: string | null;
@@ -322,6 +327,7 @@ const recordOf = (
   ),
   status: row.status as BoardTaskStatus,
   projectId: row.project_id,
+  ...(row.machine_id ? { machineId: row.machine_id } : {}),
   // A task with a project always has a row for it, written with the task; one that predates them
   // is read as the project its own column names.
   workspaces:
@@ -480,8 +486,8 @@ export class TaskStore {
       this.#store.run(
         `INSERT INTO task
            (id, title, description, description_attachments, status, created_by_agent, assignee_agent, model_override, conversation_id, origin_conversation_id,
-            project_id, layerfs_machine_id, workspace_mode, base_branch, parent_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            project_id, machine_id, layerfs_machine_id, workspace_mode, base_branch, parent_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id,
         input.title,
         input.description ?? "",
@@ -493,6 +499,7 @@ export class TaskStore {
         input.conversationId ?? null,
         input.conversationId ?? null,
         projectId,
+        input.machineId ?? null,
         input.layerMachineId ?? null,
         input.workspaceMode ?? "local",
         input.baseBranch ?? null,

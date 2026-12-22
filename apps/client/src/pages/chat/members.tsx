@@ -178,7 +178,7 @@ export function StewardMenu(props: {
     const machineId =
       props.workspaceMachineId ??
       (project && project.kind !== "agent_home"
-        ? project.machineId
+        ? (project.machineId ?? undefined)
         : undefined);
     const seen = new Set<string>();
     const ids: string[] = [];
@@ -275,7 +275,9 @@ export function StewardMenu(props: {
           machineId={
             props.workspaceMachineId ??
             props.taskProject?.machineId ??
-            (props.projectChat ? project()?.machineId : undefined)
+            (props.projectChat
+              ? (project()?.machineId ?? undefined)
+              : undefined)
           }
           onSelect={choose}
         />
@@ -441,7 +443,7 @@ export function InviteAgents(props: {
       ? host.projects().find((entry) => entry.id === conversation.projectId)
       : undefined;
     return project && project.kind !== "agent_home"
-      ? project.machineId
+      ? (project.machineId ?? undefined)
       : undefined;
   };
   const machines = () => host.list<MachineView>("machines");

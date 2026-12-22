@@ -74,6 +74,8 @@ import type { TaskBoard, TaskRuns } from "./board";
 import type { RunRecord, TaskRunStore } from "./runs";
 import { type Worktree, WorktreeFailure } from "./workspace";
 import type { WorkspaceCleanup } from "./cleanup";
+import { prepareGitRemoteBase } from "../git-remotes";
+import type { ProjectRecord } from "../projects";
 
 /** What a run says when the agent that is to execute the task is not in the registry. */
 function executorGoneText(task: {
@@ -161,19 +163,21 @@ interface TaskRunnerDeps extends ReportDelivery {
   machineOf: MachineOf;
   /** The projects tasks work in, and the directories of them: paths, and what the user wrote. */
   projects: {
-    get(id: string):
-      | {
-          id: string;
-          name: string;
-          machineId: string;
-          archived?: boolean;
-          description?: string | undefined;
-          directories: readonly {
-            id: string;
-            machineId: string;
-            path: string;
-          }[];
-        }
+    get(
+      id: string,
+    ):
+      | Pick<
+          ProjectRecord,
+          | "id"
+          | "name"
+          | "mode"
+          | "machineId"
+          | "archived"
+          | "description"
+          | "directories"
+          | "repos"
+          | "checkouts"
+        >
       | undefined;
   };
   conversations: { get(id: string): { id: string; name: string } | undefined };
@@ -780,12 +784,15 @@ export class TaskRunner implements TaskRuns {
         ? runs.lastSessionOf(task.id, agentId)
         : undefined;
     // Where it works: its agent's machine (every agent of this host's is on one), else the
-    // project's.
+    // task's or project's machine.
     const laneAgentId = agentId ?? executorOf(task);
     const machineId =
       (laneAgentId === null
         ? undefined
-        : this.#deps.agents.get(laneAgentId)?.machineId) ?? project.machineId;
+        : this.#deps.agents.get(laneAgentId)?.machineId) ??
+      task.machineId ??
+      project.machineId ??
+      this.#deps.machine().id;
     // The executor's run that starts the work (a first run, a rerun) waits for the task's
     // dependencies; one woken by a comment carries on work that started, and a reviewer
     // only answers.
@@ -1095,13 +1102,18 @@ export class TaskRunner implements TaskRuns {
       return {
         ended: { status: "failed", error: "The task's project is gone." },
       };
+    const machineId = agent.machineId ?? this.#deps.machine().id;
+    const expectedMachineId =
+      project.mode === "git"
+        ? (task.machineId ?? machineId)
+        : (project.machineId ?? machineId);
     if (
       task.layerMachineId &&
       (task.layerMachineId !== this.#deps.machine().id ||
-        project.machineId !== task.layerMachineId ||
+        expectedMachineId !== task.layerMachineId ||
         task.workspaceMode !== "local" ||
         project.archived ||
-        (agent.machineId ?? this.#deps.machine().id) !== task.layerMachineId)
+        machineId !== task.layerMachineId)
     )
       return {
         ended: {
@@ -1114,7 +1126,7 @@ export class TaskRunner implements TaskRuns {
         task.workspaceMode === "worktree"
           ? task.workspaces.flatMap((one) => (one.path ? [one.path] : []))
           : [];
-      return this.#withCheckpoints(project.machineId, paths, () =>
+      return this.#withCheckpoints(expectedMachineId, paths, () =>
         live.start(task, agent, { resume: true }),
       );
     }
@@ -1127,7 +1139,13 @@ export class TaskRunner implements TaskRuns {
     // Every directory it works in, the first first: each has to be there, and on the machine this
     // run works on, since one session has one machine under it. Built here, and filled with the
     // worktrees below.
-    const paths = new Map(project.directories.map((d) => [d.id, d]));
+    const projectDirs =
+      project.mode === "git"
+        ? project.checkouts
+            .filter((one) => one.machineId === expectedMachineId)
+            .map((one) => one.directory)
+        : project.directories;
+    const paths = new Map(projectDirs.map((d) => [d.id, d]));
     const where: Where[] = [];
     for (const one of task.workspaces) {
       const directory = paths.get(one.directoryId);
@@ -1136,14 +1154,16 @@ export class TaskRunner implements TaskRuns {
           ended: {
             status: "failed",
             error:
-              "A directory this task works in is no longer one of its project's.",
+              project.mode === "git"
+                ? "A directory this task works in is no longer bound to this Git project on its machine."
+                : "A directory this task works in is no longer one of its project's.",
           },
         };
-      if (directory.machineId !== project.machineId)
+      if (directory.machineId !== expectedMachineId)
         return {
           ended: {
             status: "failed",
-            error: `${nameOfDirectory(directory)} is on another machine than this task's project: a task's worktrees are all on one machine.`,
+            error: `${nameOfDirectory(directory)} is on another machine than this task's execution machine: a task's worktrees are all on one machine.`,
           },
         };
       where.push({
@@ -1163,14 +1183,13 @@ export class TaskRunner implements TaskRuns {
           error: "The task's project works in no directory: add one to it.",
         },
       };
-    // Whoever is to work in a project is to run on the machine it is on (the page is told so as
+    // Whoever is to work in a project is to run on the machine it targets (the page is told so as
     // the task is made): stood by here, where the run starts.
-    const machineId = agent.machineId ?? this.#deps.machine().id;
-    if (machineId !== project.machineId)
+    if (machineId !== expectedMachineId)
       return {
         ended: {
           status: "failed",
-          error: `${agent.name} runs on another machine than this task's project: whoever is to work in a project is to run on the machine it is on.`,
+          error: `${agent.name} runs on another machine than this task's execution machine.`,
         },
       };
     // On an SSH machine the session is the machine's, and the host's a thin client of it
@@ -1241,7 +1260,103 @@ export class TaskRunner implements TaskRuns {
         // `prepareWorktree`), the same here and over ssh; the worktree says when it was so.
         const asked = board.baseFor(task, one.directoryId);
         const why = asked.why;
-        const base = asked.base;
+        let base = asked.base;
+        // For cross-machine Git projects creating a fresh worktree, run a read-only `git fetch`
+        // (never touching the machine's checkout) and resolve `origin/<defaultBranch>` (or the
+        // remote branch of a cross-machine upstream task, refusing to fall back silently).
+        if (
+          project.mode === "git" &&
+          (before?.path === null || before?.path === undefined) &&
+          (before?.branch === null || before?.branch === undefined)
+        ) {
+          const checkout = project.checkouts.find(
+            (item) => item.directoryId === directory.id,
+          );
+          const repo = checkout
+            ? project.repos.find((item) => item.id === checkout.repoId)
+            : undefined;
+          if (checkout !== undefined && repo !== undefined) {
+            const remoteName = checkout.remoteName || "origin";
+            const remotePrefix = `${remoteName}/`;
+            // Check whether an explicit/derived task branch came from another machine.
+            let crossMachineDepBranch: string | null = null;
+            if (base !== null && /^yuki\/task-\d+/.test(base)) {
+              const num = Number(/^yuki\/task-(\d+)/.exec(base)?.[1] ?? "0");
+              const upstream =
+                num > 0 ? this.#deps.tasks.find(String(num)) : undefined;
+              if (
+                upstream !== undefined &&
+                upstream.machineId !== undefined &&
+                upstream.machineId !== null &&
+                upstream.machineId !== machineId
+              ) {
+                crossMachineDepBranch = base;
+              }
+            }
+            if (crossMachineDepBranch !== null) {
+              try {
+                const resolved = await prepareGitRemoteBase(machine.git, {
+                  checkoutPath: directory.path,
+                  remoteName,
+                  defaultBranch: repo.defaultBranch,
+                  wantedBranch: crossMachineDepBranch,
+                });
+                base = resolved.baseRef;
+              } catch {
+                return {
+                  ended: {
+                    status: "failed",
+                    error: `Upstream task branch ${crossMachineDepBranch} was created on another machine and is not pushed to remote ${remoteName}. Push it first, or run this task on that machine.`,
+                  },
+                };
+              }
+            } else if (base === null) {
+              try {
+                const resolved = await prepareGitRemoteBase(machine.git, {
+                  checkoutPath: directory.path,
+                  remoteName,
+                  defaultBranch: repo.defaultBranch,
+                });
+                base = resolved.baseRef;
+                if (resolved.fetchFailed) {
+                  this.#deps.warn(
+                    `[tasks] task #${task.number}: git fetch failed on ${directory.path}, using cached ref ${base}: ${resolved.fetchError ?? ""}`,
+                  );
+                }
+              } catch (fetchErr) {
+                return {
+                  ended: {
+                    status: "failed",
+                    error:
+                      fetchErr instanceof Error
+                        ? fetchErr.message
+                        : `Could not prepare remote baseline on ${remoteName}.`,
+                  },
+                };
+              }
+            } else if (base.startsWith(remotePrefix)) {
+              try {
+                const resolved = await prepareGitRemoteBase(machine.git, {
+                  checkoutPath: directory.path,
+                  remoteName,
+                  defaultBranch: repo.defaultBranch,
+                  wantedBranch: base.slice(remotePrefix.length),
+                });
+                base = resolved.baseRef;
+              } catch (fetchErr) {
+                return {
+                  ended: {
+                    status: "failed",
+                    error:
+                      fetchErr instanceof Error
+                        ? fetchErr.message
+                        : `Could not fetch requested base branch ${base}.`,
+                  },
+                };
+              }
+            }
+          }
+        }
         let made: Worktree;
         try {
           made = await machine.worktree({

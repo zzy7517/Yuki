@@ -67,6 +67,7 @@ import type { MachineRecord } from "../machines";
 import type { Wire } from "../pipe/wire-service";
 import {
   agentOtherMachine,
+  machineCheckoutMissing,
   type DirectoryRecord,
   type ProjectRecord,
   type Projects,
@@ -349,7 +350,16 @@ interface TasksDeps {
   agents: Agents;
   /** The files a comment carries (`attachments.ts`): claimed by the board, told by the runner. */
   attachments: Attachments;
-  projects: Pick<Projects, "get" | "list" | "directory" | "legacyDirectories">;
+  projects: Pick<
+    Projects,
+    | "get"
+    | "list"
+    | "directory"
+    | "legacyDirectories"
+    | "resolveGitWorkspaces"
+    | "touchMachineUsed"
+    | "checkoutsOnMachine"
+  >;
   conversations: Pick<Conversations, "get" | "participants">;
   /** The drafts an agent proposes, and what becomes of them (`drafts.ts`). */
   drafts: TaskDrafts;
@@ -521,6 +531,7 @@ export class Tasks {
       agents: deps.agents,
       attachments: deps.attachments,
       projects: deps.projects,
+      primaryMachineId: deps.primary.id,
       // Whoever is to work in a project is to run on the machine it is on (`#executorOn`).
       executorFits: (agentId, projectId) =>
         this.#executorOn(agentId, projectId),
@@ -724,9 +735,13 @@ export class Tasks {
    * A project on an SSH host needs its host linked (`machine_offline`): the worktree of its
    * tasks is made there, and their sessions run there.
    */
-  #onThisMachine(project: ProjectRecord | undefined): void {
-    if (project !== undefined && !this.#onThisHost(project.machineId))
-      this.#deps.ssh?.requireRuntimes(project.machineId);
+  #onThisMachine(
+    project: ProjectRecord | undefined,
+    targetMachineId?: string | null,
+  ): void {
+    const machineId = targetMachineId ?? project?.machineId ?? null;
+    if (machineId !== null && !this.#onThisHost(machineId))
+      this.#deps.ssh?.requireRuntimes(machineId);
   }
 
   /** A task a call names, before anything is read or written: a refusal when there is none. */
@@ -740,18 +755,50 @@ export class Tasks {
    * (`agent_other_machine`), and the project's SSH host, if it is one's, is to be linked
    * (`machine_offline`). Asked as a task is made, before anything is written.
    */
-  #executorOn(agentId: string, projectId: string): void {
-    this.#agentOn(agentId, projectId);
-    this.#onThisMachine(this.#deps.projects.get(projectId));
+  #executorOn(
+    agentId: string,
+    projectId: string,
+    targetMachineId?: string,
+  ): void {
+    this.#agentOn(agentId, projectId, targetMachineId);
+    const agentMachine =
+      this.#deps.agents.get(agentId)?.machineId ?? this.#deps.primary.id;
+    const project = this.#deps.projects.get(projectId);
+    this.#onThisMachine(
+      project,
+      project?.mode === "git"
+        ? (targetMachineId ?? agentMachine)
+        : project?.machineId,
+    );
   }
 
   /** Whether the agent runs on the project's machine (`agent_other_machine`); nothing is said of a project or an agent that is not there, which the board speaks of. */
-  #agentOn(agentId: string, projectId: string | null): void {
+  #agentOn(
+    agentId: string,
+    projectId: string | null,
+    targetMachineId?: string,
+  ): void {
     const project =
       projectId === null ? undefined : this.#deps.projects.get(projectId);
     const agent = this.#deps.agents.get(agentId);
     if (project === undefined || agent === undefined) return;
     const machineId = agent.machineId ?? this.#deps.primary.id;
+    if (project.mode === "git") {
+      if (targetMachineId !== undefined && machineId !== targetMachineId) {
+        throw agentOtherMachine(agent, targetMachineId);
+      }
+      if (
+        this.#deps.projects.checkoutsOnMachine(project.id, machineId).length ===
+        0
+      ) {
+        throw machineCheckoutMissing(
+          project,
+          machineId,
+          project.repos.map((one) => one.id),
+        );
+      }
+      return;
+    }
     if (machineId !== project.machineId)
       throw agentOtherMachine(agent, machineId);
   }
@@ -760,11 +807,15 @@ export class Tasks {
    * Every executor of a batch runs on the project's machine: asked of the page's call before
    * the project's host is (so an agent of another machine's is refused as that, whatever stands).
    */
-  #executorsOn(tasks: readonly NewTaskInput[], projectId: string): void {
+  #executorsOn(
+    tasks: readonly NewTaskInput[],
+    projectId: string,
+    targetMachineId?: string,
+  ): void {
     for (const entry of tasks) {
       const agentId = resolveAssignee(entry.assignee, this.#deps.agents);
       if (agentId === undefined) continue;
-      this.#agentOn(agentId, projectId);
+      this.#agentOn(agentId, projectId, targetMachineId);
     }
   }
 
@@ -773,15 +824,15 @@ export class Tasks {
    * machine's own git is asked, through its remote program.
    */
   async workspaceIn(
-    project: ProjectRecord,
+    _project: ProjectRecord,
     directory: DirectoryRecord,
   ): Promise<TaskWorkspaceMode> {
     let git: boolean | undefined;
     try {
       git =
-        this.#onThisHost(project.machineId) || this.#deps.ssh === undefined
+        this.#onThisHost(directory.machineId) || this.#deps.ssh === undefined
           ? await this.#isRepository(directory.path)
-          : (await this.#deps.ssh.probe(project.machineId, directory.path))
+          : (await this.#deps.ssh.probe(directory.machineId, directory.path))
               .repository;
     } catch {
       git = undefined;
@@ -1889,6 +1940,8 @@ export class Tasks {
               projectId: args.optionalString("projectId"),
               directoryIds: args.raw("directoryIds"),
               projectIds: args.raw("projectIds"),
+              machineId: args.optionalString("machineId"),
+              repoIds: args.raw("repoIds"),
               conversationId: args.optionalString("conversationId"),
               parent: args.optionalString("parent"),
               status: args.optionalString("status"),
@@ -1940,6 +1993,18 @@ export class Tasks {
                 (conversationId === undefined || free);
               const askedDirectories = args.strings("directoryIds");
               const legacy = args.strings("projectIds");
+              const askedMachineId = args.optionalString("machineId");
+              const askedRepoIds = args.strings("repoIds");
+              const firstAssigneeId = resolveAssignee(
+                tasks[0]?.assignee,
+                this.#deps.agents,
+              );
+              const inferredMachineId =
+                askedMachineId ??
+                (firstAssigneeId === undefined
+                  ? undefined
+                  : (this.#deps.agents.get(firstAssigneeId)?.machineId ??
+                    this.#deps.primary.id));
               const places = board.whereTheyWork({
                 parent,
                 conversationId,
@@ -1949,9 +2014,14 @@ export class Tasks {
                   : this.#deps.projects
                       .legacyDirectories(legacy)
                       .map((one) => one.id),
+                machineId: inferredMachineId,
+                ...(askedRepoIds.length > 0 ? { repoIds: askedRepoIds } : {}),
               });
-              this.#executorsOn(tasks, places.projectId);
-              this.#onThisMachine(this.#deps.projects.get(places.projectId));
+              this.#executorsOn(tasks, places.projectId, places.machineId);
+              this.#onThisMachine(
+                this.#deps.projects.get(places.projectId),
+                places.machineId,
+              );
               const workspace =
                 asked ??
                 (parent !== undefined
@@ -1975,6 +2045,10 @@ export class Tasks {
                     conversationId,
                     ...(owns ? { projectId: project.id } : {}),
                     directoryIds: places.directoryIds,
+                    machineId: places.machineId,
+                    ...(askedRepoIds.length > 0
+                      ? { repoIds: askedRepoIds }
+                      : {}),
                     status: args.optionalString("status"),
                     workspace,
                   },
@@ -2157,7 +2231,7 @@ export class Tasks {
         const override = args.nullableString("modelOverride");
         if (previous !== next || override !== undefined) {
           const model = scopedModel(agents.require(next), override);
-          this.#executorOn(next, project.id);
+          this.#executorOn(next, project.id, task.machineId ?? undefined);
           store.transaction(() => {
             store.run(
               "UPDATE task SET assignee_agent = ?, model_override = ?, updated_at = ? WHERE id = ?",

@@ -66,7 +66,7 @@ it.each(["settings", "project"])(
       "create",
       { path },
     );
-    const machine = project.machineId;
+    const machine = project.machineId!;
     if (entry === "settings") {
       const { globalLeader } = await world.call<
         ConversationResults["ensureGlobalLeader"]
@@ -177,7 +177,7 @@ it("filters unusable project directories, rejects offline machines and does not 
   };
   const one = await add("one");
   const two = await add("two");
-  const machine = one.machineId;
+  const machine = one.machineId!;
   const gone = await add("gone");
   rmdirSync(gone.path);
   await expect(request(machine, gone.id)).rejects.toThrow(/inaccessible/);
@@ -246,7 +246,7 @@ it("leaves the SSH global Leader and its chat alone and rejects remote targets, 
   const away = await lab.addProject(remote, "~/repo");
   const local = await world.agent("Here");
   const { project } = await world.project();
-  const here = project.machineId;
+  const here = project.machineId!;
   await expect(request(remote)).rejects.toThrow();
   await expect(request(here, away.project.id)).rejects.toThrow();
   await expect(request(here, project.id, far.id)).rejects.toThrow();
@@ -285,9 +285,11 @@ it("does not enqueue a Worker that refuses host tools", async () => {
   });
   const { project } = await world.project();
   const agent = await world.agent("NoTools");
-  expect(await request(project.machineId, project.id, agent.id)).toMatchObject({
-    kind: "worker",
-  });
+  expect(await request(project.machineId!, project.id, agent.id)).toMatchObject(
+    {
+      kind: "worker",
+    },
+  );
   expect(count()).toBe(0);
 });
 
@@ -310,13 +312,13 @@ it("reopens the same task when the creating socket closes after commit but befor
     await clicking.greeted;
     await expect(
       clicking.wire.call("layerfs", "installTask", {
-        machineId: project.machineId,
+        machineId: project.machineId!,
         title: "Install LayerFS",
         description: "Ask before changing anything",
       }),
     ).rejects.toMatchObject({ code: "disconnected" });
     expect(saved).toBeDefined();
-    expect(await request(project.machineId, project.id)).toEqual({
+    expect(await request(project.machineId!, project.id)).toEqual({
       kind: "task",
       created: false,
       taskId: saved,

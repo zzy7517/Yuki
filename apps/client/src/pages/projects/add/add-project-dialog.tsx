@@ -24,7 +24,13 @@ import {
 import { shownWhile } from "../../../components/pending";
 import { Spinner } from "../../../components/spinner";
 import { StatusDot } from "../../../components/status-dot";
-import { control, opacity, space, weight } from "../../../components/tokens";
+import {
+  control,
+  icon,
+  opacity,
+  space,
+  weight,
+} from "../../../components/tokens";
 import { Callout, Caption } from "../../../ui";
 import { CheckControl } from "../../../ui/selection-controls";
 import { uiText } from "../../../i18n";
@@ -145,6 +151,8 @@ export function AddProjectDialog(props: {
   const cloning = signal(false);
   /** A way's form is replaced by the folder browser, which is taller than the form. */
   const picking = signal(false);
+  /** Optional opt-in to create a cross-machine Git project when adding a local Git folder. */
+  const saveAsGit = signal(false);
 
   const choice = () => {
     const all = choices();
@@ -233,11 +241,12 @@ export function AddProjectDialog(props: {
     folder: PlaceRef,
     machine: string | undefined,
     label: string,
+    asGit = false,
   ) {
     busy.set({ label });
     failure.set(undefined);
     try {
-      await adding.add(folder, machine, props.onAdded);
+      await adding.add(folder, machine, props.onAdded, asGit);
     } catch (problem) {
       busy.set(undefined);
       step.set("add");
@@ -281,7 +290,7 @@ export function AddProjectDialog(props: {
     }
     if (!looking) return;
     if (found.itself) {
-      await addFolder(folder, machine, uiText("apOpening"));
+      await addFolder(folder, machine, uiText("apOpening"), saveAsGit());
       return;
     }
     busy.set(undefined);
@@ -387,12 +396,29 @@ export function AddProjectDialog(props: {
           />
         </If>
         <If when={step() === "browse"}>
-          <FolderBrowser
-            machineId={place()}
-            phone={phone()}
-            onPick={(folder) => void picked(folder)}
-            onCancel={back}
-          />
+          <View style={grow}>
+            <FolderBrowser
+              machineId={place()}
+              phone={phone()}
+              onPick={(folder) => void picked(folder)}
+              onCancel={back}
+            />
+            <If when={host.can("projects.createGit")}>
+              <View
+                style={{
+                  paddingHorizontal: space[16],
+                  paddingBottom: space[12],
+                }}
+              >
+                <CheckControl
+                  size={icon.md}
+                  checked={saveAsGit()}
+                  label={uiText("apSaveAsGitProject")}
+                  onChange={saveAsGit.set}
+                />
+              </View>
+            </If>
+          </View>
         </If>
         <If when={step() === "clone"}>
           <CloneStep

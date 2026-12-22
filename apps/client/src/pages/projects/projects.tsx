@@ -61,8 +61,13 @@ const activityOf = (project: ProjectView) =>
   project.lastActivityAt ?? project.updatedAt;
 /** What kind of directory it is, as the list says it. */
 const kindOf = (project: ProjectView) =>
-  project.git === true ? uiText("projectKindGit") : uiText("projectKindFolder");
-const isGit = (project: ProjectView) => project.git === true;
+  project.mode === "git"
+    ? uiText("projectKindGitProject")
+    : project.git === true
+      ? uiText("projectKindGit")
+      : uiText("projectKindFolder");
+const isGit = (project: ProjectView) =>
+  project.mode === "git" || project.git === true;
 /** How far its tasks are: not started, under way, or all of them done. */
 const progressOf = (project: ProjectView) => {
   const total = totalOf(project);
@@ -309,7 +314,9 @@ function ProjectList(props: {
       .filter(
         (entry) =>
           withoutMachines().length === 0 ||
-          !withoutMachines().includes(entry.machineId),
+          (entry.machineId === null
+            ? !withoutMachines().includes("__git__")
+            : !withoutMachines().includes(entry.machineId)),
       ),
   );
   const listed = createDataTable({
@@ -338,7 +345,9 @@ function ProjectList(props: {
    * host calls its own — `machineId` of the projects that no SSH host claims.
    */
   const localMachine = () => {
-    const one = all().find((entry) => !machineName(entry.machineId));
+    const one = all().find(
+      (entry) => entry.machineId !== null && !machineName(entry.machineId),
+    );
     return one?.machineId ?? "";
   };
   /** The board's columns: every value of the field, in its own order, and the empty ones too. */
@@ -382,8 +391,10 @@ function ProjectList(props: {
         );
       else if (field === "machine")
         add(
-          project.machineId,
-          machineName(project.machineId) ?? uiText("projectThisMachine"),
+          project.machineId ?? "__git__",
+          project.machineId === null
+            ? uiText("projectKindGitProject")
+            : (machineName(project.machineId) ?? uiText("projectThisMachine")),
           project,
         );
       else if (field === "progress") {
@@ -987,29 +998,60 @@ function TaskProgress(props: {
 /** The machine a project is on, as a capsule beside its name; nothing for one on this machine. */
 function MachineCapsule(props: { project: ProjectView }) {
   const sshHosts = useSshHosts();
-  const where = () => sshHostOf(sshHosts(), props.project.machineId);
+  const isGitProject = () => props.project.mode === "git";
+  const boundMachines = () =>
+    new Set((props.project.checkouts ?? []).map((one) => one.machineId)).size;
+  const where = () =>
+    props.project.machineId
+      ? sshHostOf(sshHosts(), props.project.machineId)
+      : undefined;
   const c = colors();
   return (
-    <If when={where()}>
-      {(host) => (
-        <View
-          style={{
-            ...row,
-            alignItems: "center",
-            gap: space[4],
-            height: space[16],
-            paddingHorizontal: space[4],
-            borderRadius: radius.sm,
-            backgroundColor: c().surface,
-            flexShrink: 0,
-          }}
-        >
-          <Icon name="monitor" size={icon.sm} tone="muted" />
-          <Label variant="caption" tone="muted" lines={1}>
-            {host().name}
-          </Label>
-        </View>
-      )}
+    <If
+      when={isGitProject()}
+      else={
+        <If when={where()}>
+          {(host) => (
+            <View
+              style={{
+                ...row,
+                alignItems: "center",
+                gap: space[4],
+                height: space[16],
+                paddingHorizontal: space[4],
+                borderRadius: radius.sm,
+                backgroundColor: c().surface,
+                flexShrink: 0,
+              }}
+            >
+              <Icon name="monitor" size={icon.sm} tone="muted" />
+              <Label variant="caption" tone="muted" lines={1}>
+                {host().name}
+              </Label>
+            </View>
+          )}
+        </If>
+      }
+    >
+      <View
+        style={{
+          ...row,
+          alignItems: "center",
+          gap: space[4],
+          height: space[16],
+          paddingHorizontal: space[4],
+          borderRadius: radius.sm,
+          backgroundColor: c().surface,
+          flexShrink: 0,
+        }}
+      >
+        <Icon name="gitBranch" size={icon.sm} tone="muted" />
+        <Label variant="caption" tone="muted" lines={1}>
+          {boundMachines() > 0
+            ? uiText("projectGitMachinesBound", { count: boundMachines() })
+            : uiText("projectGitUnbound")}
+        </Label>
+      </View>
     </If>
   );
 }

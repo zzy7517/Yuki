@@ -32,6 +32,7 @@ import { SshHostForm } from "../../settings/ssh/ssh-host-form";
 import { isHostChoice, useHostChoices } from "../../hosts/host-choices";
 import { HostList, hostRowHeight, useHostConnect } from "../../hosts/host-list";
 import { type AddWay, AddProjectDialog } from "./add-project-dialog";
+import { GitProjectDialog } from "../git-project-dialog";
 
 /** The menu's width (orca's `w-60`): a name, and the host it adds on. */
 const menuWidth = 264;
@@ -39,14 +40,35 @@ const menuWidth = 264;
 const sheetMaxHeight = "80%";
 
 /** The ways, as the menu lists them. */
-const ways = (): {
-  way: AddWay | "empty";
+const ways = (
+  supportsGitProject: boolean,
+): {
+  way: AddWay | "empty" | "git";
   label: string;
-  icon: "folder" | "globe" | "plus";
+  icon: "folder" | "globe" | "plus" | "gitBranch";
   enter: boolean;
 }[] => [
+  ...(supportsGitProject
+    ? [
+        {
+          way: "git" as const,
+          label: uiText("apNewGitProjectMenu"),
+          icon: "gitBranch" as const,
+          enter: false,
+        },
+      ]
+    : []),
   { way: "browse", label: uiText("apBrowseMenu"), icon: "folder", enter: true },
-  { way: "clone", label: uiText("apCloneMenu"), icon: "globe", enter: false },
+  ...(!supportsGitProject
+    ? [
+        {
+          way: "clone" as const,
+          label: uiText("apCloneMenu"),
+          icon: "globe" as const,
+          enter: false,
+        },
+      ]
+    : []),
   { way: "create", label: uiText("apCreateMenu"), icon: "plus", enter: false },
   {
     way: "empty",
@@ -76,6 +98,7 @@ export function AddProjectMenu(props: {
 }) {
   const host = useHost();
   const empty = signal(false);
+  const gitOpen = signal(false);
   const name = signal("");
   const busy = signal(false);
   const error = signal<string | undefined>(undefined);
@@ -119,10 +142,12 @@ export function AddProjectMenu(props: {
     if (!next) page.set("ways");
     open.set(next);
   }
-  function choose(way: AddWay | "empty") {
+  function choose(way: AddWay | "empty" | "git") {
     open.set(false);
     page.set("ways");
-    if (way === "empty") {
+    if (way === "git") {
+      gitOpen.set(true);
+    } else if (way === "empty") {
       name.set("");
       error.set(undefined);
       empty.set(true);
@@ -182,7 +207,7 @@ export function AddProjectMenu(props: {
       </View>
       {rule()}
       <Each
-        of={ways().filter(
+        of={ways(host.can("projects.createGit")).filter(
           (one) => one.way !== "empty" || host.can("projects.createEmpty"),
         )}
         key={(one) => one.way}
@@ -350,6 +375,16 @@ export function AddProjectMenu(props: {
             {content()}
           </SmoothScroll>
         </Sheet>
+      </If>
+      <If when={gitOpen()}>
+        <GitProjectDialog
+          phone={phone()}
+          onAdded={(id) => {
+            gitOpen.set(false);
+            props.onAdded(id);
+          }}
+          onClose={() => gitOpen.set(false)}
+        />
       </If>
       <If when={empty()}>
         <FieldDialog

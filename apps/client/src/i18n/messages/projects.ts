@@ -230,4 +230,135 @@ export const projectsMessages = {
   projectFilter: ["Project: {{value1}}", "项目：{{value1}}"],
   allProjects: ["All projects", "全部项目"],
   noProjectTasksYet: ["No project has tasks yet", "还没有带任务的项目"],
+
+  /* Cross-machine Git projects */
+  projectKindGitProject: ["Git project", "Git 项目"],
+  projectGitMachinesBound: ["{{count}} machines", "{{count}} 台机器"],
+  projectGitUnbound: ["No machine bound", "未绑定机器"],
+  gitReposSection: ["Git repositories", "Git 仓库"],
+  gitRepoDefaultBranch: ["Default branch: {{branch}}", "默认分支：{{branch}}"],
+  gitRepoFollowDefault: ["Follow remote default", "跟随远端默认分支"],
+  gitAddRepo: ["Add repository", "添加仓库"],
+  gitRemoveRepo: ["Remove repository", "移除仓库"],
+  gitEditBranch: ["Set default branch", "配置默认分支"],
+  gitSaveBranch: ["Save branch", "保存分支"],
+  gitMachinesSection: ["Machines and checkouts", "机器与目录"],
+  gitMachinesSummary: [
+    "{{ready}} ready, {{unbound}} unbound",
+    "已就绪 {{ready}} 台，未绑定 {{unbound}} 台",
+  ],
+  gitMachineUnbound: ["Not bound", "未绑定"],
+  gitMachineOffline: ["Offline", "离线"],
+  gitBindOrClone: ["Bind or clone folder", "关联或克隆目录"],
+  gitConnectMachine: ["Connect {{name}}", "连接 {{name}}"],
+  gitMachineConfigTitle: ["{{name}} settings", "{{name}} 机器配置"],
+  gitChangeCheckout: ["Change folder", "更换目录"],
+  gitDefaultExecutor: ["Default executor", "默认执行者"],
+  gitUnbindCheckout: ["Unbind folder", "解除目录绑定"],
+  gitUnbindCheckoutTitle: ["Unbind {{name}}?", "解除 {{name}} 的目录绑定？"],
+  gitUnbindCheckoutNote: [
+    "Unbind {{path}} from this project? Files on {{name}} will not be deleted.",
+    "仅解除 Yuki 中此项目与 {{path}} 的关联，不会删除 {{name}} 上的文件。",
+  ],
+  gitConvertToGit: ["Convert to Git project", "转为 Git 项目"],
+  gitConvertTitle: ["Convert to a Git project?", "转为 Git 项目？"],
+  gitConvertNote: [
+    "Save repository remote info so this project can be used on other machines. Existing tasks, chats, and this machine's checkout stay intact.",
+    "将保存当前仓库远端信息，之后可在其他机器关联或克隆使用。已有任务、聊天与本机目录绑定全部保留。",
+  ],
+  gitConvertConfirm: ["Convert to Git project", "转为 Git 项目"],
+  gitConverted: ["Converted to Git project", "已转为 Git 项目"],
+
+  /* First-time checkout binding / shallow clone */
+  gitPrepareTitle: ["Prepare on {{name}}", "在 {{name}} 上准备目录"],
+  gitDiscovering: ["Checking existing folders…", "正在检查已有目录…"],
+  gitFoundExisting: [
+    "Found an existing checkout of this repository on {{name}}",
+    "在 {{name}} 上发现了同一仓库的已有目录，可直接复用",
+  ],
+  gitUseThisFolder: ["Use this folder", "使用此目录"],
+  gitOtherFolderOrClone: [
+    "Choose another folder or clone",
+    "选择其他已有目录，或克隆新目录",
+  ],
+  gitCloneNoExisting: [
+    "No checkout of this repository was found on {{name}}. Choose an existing folder or clone it here.",
+    "{{name}} 上还没有此仓库的目录。你可以选择已有位置，或浅克隆到这里。",
+  ],
+  gitCloneTab: ["Clone to {{name}}", "克隆到 {{name}}"],
+  gitBrowseTab: ["Browse folders", "浏览已有目录"],
+  gitRepoSource: ["Repository", "仓库来源"],
+  gitCloneProtocol: ["Protocol", "克隆方式"],
+  gitProtocolHttps: ["HTTPS", "HTTPS"],
+  gitProtocolSsh: ["SSH", "SSH"],
+  gitCloneBranch: ["Branch", "检出分支"],
+  gitCloneShallowNote: [
+    "Uses shallow clone on {{name}} with that machine's own Git credentials",
+    "将在 {{name}} 上优先使用浅克隆，并使用该机器本机的 Git 凭据",
+  ],
+  gitCloneStart: ["Start clone", "开始克隆"],
+  gitCloneCancel: ["Cancel clone", "取消克隆"],
+  gitCheckoutBound: ["Checkout bound", "已关联目录"],
+  gitClonedAndBound: ["Cloned and bound", "已克隆并关联目录"],
+  gitSwitchToHttps: ["Retry with HTTPS", "切换为 HTTPS 重试"],
+  gitSwitchToSsh: ["Retry with SSH", "切换为 SSH 重试"],
+  gitOfflinePrepareNote: [
+    "{{name}} is offline. Connect it first or choose an online machine.",
+    "{{name}} 当前离线，无法检查目录或克隆仓库。",
+  ],
+
+  /* New task machine & repo selection */
+  taskMachine: ["Machine", "执行机器"],
+  taskMachinePick: ["Choose machine", "选择机器"],
+  taskMachineUnboundNote: [
+    "{{name}} has no checkout bound for this Git project yet",
+    "{{name}} 上还没有此 Git 项目的目录绑定",
+  ],
+  taskMachineSetupAction: [
+    "Prepare folder on {{name}}",
+    "在 {{name}} 上准备目录",
+  ],
+  taskRepos: ["Repositories", "目标仓库"],
+  taskBaseRemoteNote: [
+    "Starts a new worktree from {{ref}}",
+    "将从 {{ref}} 创建独立工作树",
+  ],
+
+  /* Git project refusal messages */
+  gitInvalidRemote: [
+    "Enter a valid Git repository URL or GitHub owner/repo",
+    "请输入有效的 Git 仓库地址或 GitHub 简写（如 org/repo）",
+  ],
+  gitRemoteHasCredentials: [
+    "Remove tokens or passwords from the repository URL; each machine uses its own Git credentials",
+    "请移除仓库地址中的密码或令牌，各机器使用本机 Git 凭据认证",
+  ],
+  gitUnsupportedProtocol: [
+    "Git projects require a remote HTTPS, SSH, or Git URL",
+    "Git 项目需要远端 HTTPS、SSH 或 Git 地址",
+  ],
+  gitRemoteMismatch: [
+    "This folder's remote ({{actual}}) does not match {{expected}}",
+    "此目录的远端是 {{actual}}，与项目仓库 {{expected}} 不一致",
+  ],
+  gitNoRemote: [
+    "This Git repository has no valid remote URL configured",
+    "此 Git 仓库未配置有效的远端地址",
+  ],
+  gitNotRepository: [
+    "This folder is not a Git repository",
+    "此目录不是 Git 仓库",
+  ],
+  gitDuplicateRepo: [
+    "This repository is already listed in the project",
+    "该仓库已经在这个项目中",
+  ],
+  gitCheckoutMissing: [
+    "Bind or clone this repository on the target machine first",
+    "请先在目标机器上关联或克隆此仓库目录",
+  ],
+  gitInvalidBranch: [
+    "Enter a valid Git branch name",
+    "请输入有效的 Git 分支名",
+  ],
 } as const;

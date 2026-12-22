@@ -236,6 +236,11 @@ export class Places {
             },
           );
         const protocol = asked;
+        const branchRaw = args.optionalString("branch")?.trim();
+        const branch = branchRaw && branchRaw !== "" ? branchRaw : undefined;
+        if (branch !== undefined && branch.startsWith("-"))
+          throw new Refusal("invalid_branch", "Enter a valid Git branch name.");
+        const shallow = args.optionalBoolean("shallow");
         const remote = this.#remote(args);
         // On an SSH host the machine reads the parent and clones there (`ssh/hosts.ts`): a path
         // is joined by POSIX rules, as every SSH host's are.
@@ -270,6 +275,7 @@ export class Places {
                 (await this.#ssh!.facts(this.#ssh!.requireMachine(remote)))
                   .home,
               ),
+              { branch, shallow },
             ),
           };
         }
@@ -282,7 +288,12 @@ export class Places {
             "there is already something at that path",
             { path: target },
           );
-        return { clone: this.#startClone(url, protocol, target) };
+        return {
+          clone: this.#startClone(url, protocol, target, undefined, undefined, {
+            branch,
+            shallow,
+          }),
+        };
       }),
       op(this.#wire, "places", "cancelClone", (args) => ({
         cancelled: this.#cancelClone(args.string("cloneId")),
@@ -460,6 +471,7 @@ export class Places {
     target: string,
     remote?: string,
     rules?: PathRules,
+    options?: { branch?: string | undefined; shallow?: boolean | undefined },
   ): CloneView {
     const view: CloneView = {
       id: newId(),
@@ -484,6 +496,8 @@ export class Places {
       url,
       target,
       ...(protocol === undefined ? {} : { protocol }),
+      ...(options?.branch === undefined ? {} : { branch: options.branch }),
+      ...(options?.shallow === undefined ? {} : { shallow: options.shallow }),
     };
     const asked: Promise<MachinePlaceReply> =
       remote === undefined

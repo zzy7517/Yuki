@@ -166,4 +166,37 @@ export const addProjectMessages = {
   apAddedAlready: ["Project already added", "项目之前就添加过"],
   apAddedOnHost: ["Project added on SSH host", "已添加 SSH 主机上的项目"],
   apFolderAdded: ["Folder added", "已添加目录"],
+
+  /* Cross-machine Git project creation */
+  apNewGitProjectMenu: ["New Git project…", "新建 Git 项目…"],
+  apGitProjectTitle: ["New Git project", "新建 Git 项目"],
+  apGitRepoAddress: ["Repository URL", "仓库地址"],
+  apGitRepoAddressPlaceholder: [
+    "https://github.com/org/repo.git or org/repo",
+    "https://github.com/org/repo.git 或 org/repo",
+  ],
+  apGitRepoAddressHint: [
+    "Stores only the repository URL, without credentials. Use on any machine later",
+    "仅保存仓库地址，不含账号密码。可在任意机器按需使用",
+  ],
+  apGitDefaultBranch: ["Default branch", "默认分支"],
+  apGitDefaultBranchPlaceholder: [
+    "Follow repository default",
+    "跟随仓库默认分支",
+  ],
+  apGitMoreOptions: ["More options", "更多选项"],
+  apGitDuplicateTitle: [
+    "Project “{{name}}” already uses this repository",
+    "已有项目「{{name}}」使用同一仓库",
+  ],
+  apGitDuplicateHint: [
+    "Open it directly or continue creating an independent project",
+    "你可以直接打开它，或继续创建独立项目",
+  ],
+  apGitOpenExisting: ["Open existing project", "打开已有项目"],
+  apGitCreated: ["Git project created", "已创建 Git 项目"],
+  apSaveAsGitProject: [
+    "Save Git repository info to use across machines",
+    "保存 Git 仓库信息，允许在其他机器使用",
+  ],
 } as const;

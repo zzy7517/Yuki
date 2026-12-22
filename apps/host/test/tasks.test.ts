@@ -487,6 +487,7 @@ describe("the task board", () => {
         originConversationId: conversation.id,
         // Said on the board's rows too, so a page can pick a project's tasks out.
         projectId: project.id,
+        machineId: project.machineId,
         projectIds: [project.id],
         directoryIds: [project.primaryDirectoryId],
         workspaceMode: "local",

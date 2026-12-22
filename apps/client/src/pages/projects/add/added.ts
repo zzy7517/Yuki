@@ -64,10 +64,12 @@ export function useAddProject() {
     folder: PlaceRef,
     machineId: string | undefined,
     onAdded: (id: string) => void,
+    asGit = false,
   ) {
     const result = await host.call<ProjectResults["add"]>("projects", "add", {
       machineId,
       path: folder.path,
+      ...(asGit ? { asGit: true } : {}),
     });
     toastAdded(result.project, result.existed, remote(machineId));
     // Remembered as used, so that what is made new is offered beside it; nothing turns on this.

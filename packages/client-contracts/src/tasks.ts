@@ -186,6 +186,10 @@ export interface BoardTaskView {
    * task works in; absent from a host that does not say it here.
    */
   projectId?: string | null;
+  /** The execution machine this task runs on (especially relevant for cross-machine Git projects). */
+  machineId?: string | null;
+  /** Repository ids of a Git project that this task targets, in order. */
+  repoIds?: string[];
   /**
    * Every project it works in, the first one first, for a client older than `directoryIds`. A
    * task belongs to one project now, so this holds that one (`projectId`).

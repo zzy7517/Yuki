@@ -57,6 +57,7 @@ import { Agents, type AgentSnapshot } from "../agents";
 import { hasPendingRequestFrom } from "../collab";
 import {
   agentOtherMachine,
+  machineCheckoutMissing,
   type DirectoryRecord,
   type ProjectRecord,
   type Projects,
@@ -197,7 +198,10 @@ interface EngineDeps {
     agentId: string,
     messageId?: string,
   ) => Promise<string>;
-  projectWorkspace(project: ProjectRecord): Promise<ProjectWorkspace>;
+  projectWorkspace(
+    project: ProjectRecord,
+    machineId?: string,
+  ): Promise<ProjectWorkspace>;
   workspaceLocation?: (
     taskId: string,
     directoryId: string | undefined,
@@ -486,7 +490,7 @@ export class Engine {
     const target = recipient ? this.#agents.get(recipient) : undefined;
     const machineId = target
       ? (target.machineId ?? machines.primaryId)
-      : project.machineId;
+      : (project.machineId ?? machines.primaryId);
     if (machineId !== machines.primaryId && !machines.online(machineId))
       throw offline(machineId);
   }
@@ -496,11 +500,14 @@ export class Engine {
     const machines = this.#machines;
     return this.#agents
       .list()
-      .filter(
-        (one) =>
-          machines === undefined ||
-          (one.machineId ?? machines.primaryId) === project.machineId,
-      )
+      .filter((one) => {
+        if (machines === undefined) return true;
+        const m = one.machineId ?? machines.primaryId;
+        if (project.mode === "git") {
+          return project.checkouts.some((c) => c.machineId === m);
+        }
+        return m === project.machineId;
+      })
       .map((one) => ({ id: one.id, name: one.name }));
   }
 
@@ -519,6 +526,11 @@ export class Engine {
     const machines = this.#machines;
     if (machines === undefined) return;
     const machineId = agent.machineId ?? machines.primaryId;
+    if (project.mode === "git") {
+      if (machineId !== machines.primaryId && !machines.online(machineId))
+        throw offline(machineId);
+      return;
+    }
     if (machineId !== project.machineId)
       throw agentOtherMachine(agent, project.machineId);
     if (
@@ -2981,6 +2993,55 @@ export class Engine {
     agent: AgentSnapshot,
   ) {
     const machineId = agent.machineId ?? this.#machines?.primaryId;
+    if (project.mode === "git") {
+      const bound = machineId
+        ? this.#projects.directoriesOnMachine(project.id, machineId)
+        : [];
+      if (bound.length === 0) {
+        const isLeader = this.#globalLeader?.()?.agentId === agent.id;
+        if (isLeader) {
+          const home = this.#projects.homeOf(agent.id);
+          if (!home || (machineId && home.machineId !== machineId)) {
+            throw machineCheckoutMissing(
+              project,
+              machineId ?? "",
+              project.repos.map((one) => one.id),
+            );
+          }
+          const boundMachines = [
+            ...new Set(project.checkouts.map((c) => c.machineId)),
+          ];
+          return {
+            cwd: this.#projects.requirePrimary(home).path,
+            additionalDirectories: [],
+            note: `[Coordination only. Your machine: ${machineId}. Git project "${project.name}" (${project.id}) has no local checkout bound on your machine (bound machines: ${boundMachines.join(", ") || "none"}). Your cwd is your own home, not the project. Do not use local files or shell for the project. Use task tools to dispatch work to a machine with a bound checkout.]\n\n`,
+          };
+        }
+        throw machineCheckoutMissing(
+          project,
+          machineId ?? "",
+          project.repos.map((one) => one.id),
+        );
+      }
+      if (direct && bound.length > 1) {
+        const { cwd, links } = await this.#projectWorkspace(project, machineId);
+        const lines = links.map(({ name, path }) => `- ${name} — ${path}`);
+        return {
+          cwd,
+          additionalDirectories: links.map((one) => one.path),
+          note: `[Project workspace: ${cwd}]\nEach link below points to an original project directory. Edits affect the originals. Check branches separately in each repository. When asked where you work, include the workspace and the linked paths.\n${lines.join("\n")}\n\n`,
+        };
+      }
+      const lines = bound.map((one) => `- ${basename(one.path)} — ${one.path}`);
+      return {
+        cwd: bound[0]!.path,
+        additionalDirectories: bound.slice(1).map((one) => one.path),
+        note:
+          bound.length < 2
+            ? ""
+            : `[directories in this chat: ${bound.length}. Your session starts in the first; the others are reached by their paths.]\n${lines.join("\n")}\n\n`,
+      };
+    }
     if (machineId && machineId !== project.machineId) {
       const home = this.#projects.homeOf(agent.id);
       if (!home || home.machineId !== machineId)
@@ -2994,7 +3055,7 @@ export class Engine {
       };
     }
     if (direct && directories.length > 1) {
-      const { cwd, links } = await this.#projectWorkspace(project);
+      const { cwd, links } = await this.#projectWorkspace(project, machineId);
       const lines = links.map(({ name, path }) => `- ${name} — ${path}`);
       return {
         cwd,

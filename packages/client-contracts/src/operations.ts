@@ -182,6 +182,15 @@ export const OPERATION_ACTIONS = {
     "setPrimaryDirectory",
     "files",
     "scanNested",
+    "createGit",
+    "addRepo",
+    "updateRepo",
+    "removeRepo",
+    "discoverCheckouts",
+    "bindCheckout",
+    "unbindCheckout",
+    "setMachineConfig",
+    "convertToGit",
   ],
   layerfs: [
     "status",
@@ -542,6 +551,10 @@ export interface TaskArgs {
      * (`project_has_no_directory`).
      */
     directoryIds?: string[];
+    /** Target machine for a cross-machine Git project; inferred from assignee when omitted. */
+    machineId?: string;
+    /** Repositories of a Git project this task works in, in order; defaults to primary repo. */
+    repoIds?: string[];
     status?: BoardTaskStatus;
     workspace?: TaskWorkspaceMode;
     /** Optional idempotency key so retries over flaky/relayed links never duplicate tasks. */
@@ -766,6 +779,8 @@ export interface PlaceArgs {
     parent: string;
     name?: string;
     protocol?: "https" | "ssh";
+    branch?: string;
+    shallow?: boolean;
     machineId?: string | null;
   };
   cancelClone: { cloneId: string };

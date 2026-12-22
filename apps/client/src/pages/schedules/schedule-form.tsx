@@ -104,8 +104,12 @@ export function ScheduleFormModal(props: {
   const agentsOnProjectMachine = (machineId: string | undefined) =>
     scheduleFormAgents(host.agents(), machineId, host.primaryId());
 
-  const machineAgents = () =>
-    agentsOnProjectMachine(selectedProject()?.machineId);
+  const machineAgents = () => {
+    const proj = selectedProject();
+    return agentsOnProjectMachine(
+      proj?.machineId ?? proj?.checkouts?.[0]?.machineId ?? undefined,
+    );
+  };
 
   const machineLabel = (machineId: string): string => {
     const found = machines().find((entry) => entry.id === machineId);
@@ -251,7 +255,9 @@ export function ScheduleFormModal(props: {
                   projectId.set(next);
                   const proj = activeProjects().find((p) => p.id === next);
                   const validAgent = agentsOnProjectMachine(
-                    proj?.machineId,
+                    proj?.machineId ??
+                      proj?.checkouts?.[0]?.machineId ??
+                      undefined,
                   ).find((a) => a.id === agentId());
                   if (!validAgent) agentId.set("");
                 }}

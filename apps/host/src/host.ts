@@ -380,7 +380,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
     rustAcceleration: async (record) => {
       const pid = projectIdForSession(record);
       const project = pid === null ? null : (projects.get(pid) ?? null);
-      return await rustAcceleration.resolveForProject(project);
+      const agentMachine = agents.get(record.agentId)?.machineId ?? primary.id;
+      return await rustAcceleration.resolveForProject(project, agentMachine);
     },
   });
   // A session ended from an SSH host's page has its turn stopped first, as a Stop does, so that

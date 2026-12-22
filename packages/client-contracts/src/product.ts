@@ -111,6 +111,56 @@ export interface MachineView {
 }
 
 type ProjectKind = "project" | "agent_home";
+export type ProjectMode = "local" | "git";
+
+/** A repository definition belonging to a cross-machine Git project. */
+export interface ProjectRepoView {
+  id: string;
+  position: number;
+  name: string;
+  /** Sanitized remote URL without embedded credentials. */
+  remoteUrl: string;
+  /** Protocol-independent identity such as `github.com/org/repo`. */
+  canonicalKey: string;
+  /** Optional target default branch (e.g. `main`); null follows remote HEAD. */
+  defaultBranch: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** A machine-specific local checkout bound to one repository of a Git project. */
+export interface ProjectCheckoutView {
+  repoId: string;
+  machineId: string;
+  directory: ProjectDirectoryView;
+  remoteName: string;
+  preferredRemoteUrl: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** Per-machine default settings for a Git project. */
+export interface ProjectMachineConfigView {
+  machineId: string;
+  defaultAgentId: string | null;
+  rustAcceleration: RustAccelerationMode;
+  lastUsedAt: number | null;
+  updatedAt: number;
+}
+
+/** A matching local checkout found on a machine when binding a Git project. */
+export interface DiscoveredCheckoutView {
+  repoId: string;
+  machineId: string;
+  path: string;
+  display: string;
+  remoteName: string;
+  remoteUrl: string;
+  canonicalKey: string;
+  branch: string | null;
+  clean: boolean | null;
+  knownDirectoryId: string | null;
+}
 
 /**
  * The most a project's description may hold: a host refuses a longer one (`description_too_long`,
@@ -152,9 +202,11 @@ export interface ProjectDirectoryView {
  * Stewards belong to groups, not projects (`ConversationSummary.stewardId`).
  */
 export interface ProjectView {
+  /** `local` (pinned to one machine) or `git` (cross-machine Git project). Absent reads as `local`. */
+  mode?: ProjectMode;
   id: string;
-  /** The machine the project's directories are on. */
-  machineId: string;
+  /** The machine a local project is pinned to; null for a cross-machine Git project. */
+  machineId: string | null;
   /** The primary directory's path; `""` while the project has no directory. */
   path: string;
   /**
@@ -192,6 +244,12 @@ export interface ProjectView {
   directories?: ProjectDirectoryView[];
   /** The id of the directory `path` names; null while the project has none. Absent from an older host. */
   primaryDirectoryId?: string | null;
+  /** Repositories defined for a Git project, in order (position 0 is primary). */
+  repos?: ProjectRepoView[];
+  /** Per-machine checkout bindings for a Git project. */
+  checkouts?: ProjectCheckoutView[];
+  /** Per-machine preferences (default executor, Rust acceleration, last used) for a Git project. */
+  machineConfigs?: ProjectMachineConfigView[];
   /**
    * Deprecated: older hosts stored a project-level Leader / default runtime here.
    * Modern hosts omit this field; projects have no default runtime of their own.
@@ -1489,6 +1547,8 @@ export interface ProjectArgs {
     path: string;
     machineId?: string;
     name?: string;
+    /** When true and the directory has a valid Git remote, create a cross-machine Git project bound here. */
+    asGit?: boolean;
   };
   /**
    * A new project (Yuki's own, after orca's `repos:create`): a directory `name` under
@@ -1575,6 +1635,65 @@ export interface ProjectArgs {
    * an SSH host, that host has to be connected (`not_connected`).
    */
   scanNested: { path: string; machineId?: string };
+  /** Create a cross-machine Git project without requiring a machine binding up front. */
+  createGit: {
+    name?: string;
+    repos: {
+      remoteUrl: string;
+      defaultBranch?: string | null;
+      name?: string;
+    }[];
+  };
+  /** Add another repository to a Git project. */
+  addRepo: {
+    projectId: string;
+    remoteUrl: string;
+    defaultBranch?: string | null;
+    name?: string;
+  };
+  /** Update a repository's name, default branch, or sanitized remote URL. */
+  updateRepo: {
+    projectId: string;
+    repoId: string;
+    name?: string;
+    remoteUrl?: string;
+    defaultBranch?: string | null;
+  };
+  /** Remove a repository from a Git project when no checkout or active task uses it. */
+  removeRepo: {
+    projectId: string;
+    repoId: string;
+  };
+  /** Read-only discovery of existing checkouts matching a Git project's repositories on one machine. */
+  discoverCheckouts: {
+    projectId: string;
+    machineId?: string;
+  };
+  /** Verify and bind an existing directory on a machine to a repository of a Git project. */
+  bindCheckout: {
+    projectId: string;
+    repoId: string;
+    machineId?: string;
+    path: string;
+    preferredRemoteUrl?: string | null;
+  };
+  /** Unbind a directory from a Git project on one machine (never deletes files). */
+  unbindCheckout: {
+    projectId: string;
+    repoId: string;
+    machineId?: string;
+  };
+  /** Configure per-machine default executor or Rust acceleration for a Git project. */
+  setMachineConfig: {
+    projectId: string;
+    machineId?: string;
+    defaultAgentId?: string | null;
+    rustAcceleration?: RustAccelerationMode;
+  };
+  /** Convert an existing local Git project into a cross-machine Git project in place. */
+  convertToGit: {
+    projectId: string;
+  };
 }
 export interface ProjectResults {
   /** `existed` when the machine already had a project at that path: that one is returned. */
@@ -1598,6 +1717,18 @@ export interface ProjectResults {
   /** `truncated` when more files exist than were returned. */
   files: { files: string[]; truncated: boolean };
   scanNested: NestedScan;
+  createGit: { project: ProjectView };
+  addRepo: { project: ProjectView; repo: ProjectRepoView };
+  updateRepo: { project: ProjectView; repo: ProjectRepoView };
+  removeRepo: { project: ProjectView };
+  discoverCheckouts: {
+    machineId: string;
+    candidates: DiscoveredCheckoutView[];
+  };
+  bindCheckout: { project: ProjectView; checkout: ProjectCheckoutView };
+  unbindCheckout: { project: ProjectView };
+  setMachineConfig: { project: ProjectView };
+  convertToGit: { project: ProjectView };
 }
 
 /* ------------------------------------------------------------------ conversations */

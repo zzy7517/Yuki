@@ -55,7 +55,11 @@ export function projectContacts(
   const primary = host
     .list<MachineView>("machines")
     .find((machine) => machine.kind === "primary")?.id;
-  const agents = addressableAgents(host.people(), project.machineId, primary);
+  const agents = addressableAgents(
+    host.people(),
+    project.machineId ?? undefined,
+    primary,
+  );
   const byAgent = new Map(
     chats
       .filter((chat) => chat.directAgentId)

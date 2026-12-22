@@ -92,9 +92,14 @@ export function inspectRepository(
         )
           throw new Error("Invalid repository operation, path or query");
         const holder = resolve(project);
+        const allDirs =
+          holder.mode === "git"
+            ? holder.checkouts.map((c) => c.directory)
+            : holder.directories;
         let root: string | undefined;
+        let targetMachineId: string | null = holder.machineId;
         const matchedDirectory = directory
-          ? holder.directories.find(
+          ? allDirs.find(
               (one) => one.id === directory || one.path === directory,
             )
           : undefined;
@@ -109,17 +114,23 @@ export function inspectRepository(
                   one.directoryId === (matchedDirectory?.id ?? directory),
               )
             : places?.[0];
-          const bound = holder.directories.find(
-            (one) => one.id === place?.directoryId,
-          );
-          if (bound && place?.projectId === holder.id)
+          const bound = allDirs.find((one) => one.id === place?.directoryId);
+          if (bound && place?.projectId === holder.id) {
             root =
               place.mode === "local" ? bound.path : (place.path ?? undefined);
+            targetMachineId = bound.machineId;
+          }
         } else {
-          root = directory ? matchedDirectory?.path : holder.primary?.path;
+          const picked = directory
+            ? matchedDirectory
+            : (holder.primary ?? allDirs[0]);
+          if (picked) {
+            root = picked.path;
+            targetMachineId = picked.machineId;
+          }
         }
-        if (!root) throw new Error("No matching workspace");
-        const machine = machineOf(holder.machineId);
+        if (!root || !targetMachineId) throw new Error("No matching workspace");
+        const machine = machineOf(targetMachineId);
         const binding = { op: "workspace" as const, root, scope: holder.id };
         if (!machine.workspace)
           throw new Error("Confined workspace inspection unavailable");

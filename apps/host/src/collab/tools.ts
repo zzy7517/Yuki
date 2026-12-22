@@ -156,7 +156,11 @@ export function collaborationTools(
     const codeProjects = deps.projects
       .list()
       .filter((one) => one.kind === "project");
-    const byPath = codeProjects.filter((one) => one.primary?.path === trimmed);
+    const byPath = codeProjects.filter((one) =>
+      one.mode === "git"
+        ? one.checkouts.some((c) => c.directory.path === trimmed)
+        : one.primary?.path === trimmed,
+    );
     if (byPath.length === 1) return byPath[0]!;
     const atIndex = trimmed.lastIndexOf("@");
     if (atIndex > 0 && atIndex < trimmed.length - 1) {
@@ -165,12 +169,17 @@ export function collaborationTools(
         .slice(atIndex + 1)
         .trim()
         .toLowerCase();
+      const matchesHost = (machineId: string | null): boolean =>
+        machineId !== null &&
+        (machineId.toLowerCase() === hostPart ||
+          (deps.machineName !== undefined &&
+            deps.machineName(machineId).toLowerCase() === hostPart));
       const byNameAndHost = codeProjects.filter(
         (one) =>
           one.name.toLowerCase() === projectPart &&
-          (one.machineId.toLowerCase() === hostPart ||
-            (deps.machineName !== undefined &&
-              deps.machineName(one.machineId).toLowerCase() === hostPart)),
+          (one.mode === "git"
+            ? one.checkouts.some((c) => matchesHost(c.machineId))
+            : matchesHost(one.machineId)),
       );
       if (byNameAndHost.length === 1) return byNameAndHost[0]!;
       if (byNameAndHost.length > 1)

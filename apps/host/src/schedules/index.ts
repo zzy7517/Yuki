@@ -228,21 +228,30 @@ export class HostSchedules {
         if (project.archived)
           throw new Refusal("bad_args", "Choose an active project");
         const requestedDirId = args.optionalString("directoryId");
+        const projectDirs =
+          project.mode === "git"
+            ? project.checkouts.map((c) => c.directory)
+            : project.directories;
         const directory =
           requestedDirId !== undefined
-            ? project.directories.find((entry) => entry.id === requestedDirId)
-            : this.#deps.projects.requirePrimary(project);
+            ? projectDirs.find((entry) => entry.id === requestedDirId)
+            : project.mode === "git"
+              ? projectDirs[0]
+              : this.#deps.projects.requirePrimary(project);
         if (!directory)
           throw new Refusal(
             "bad_args",
-            "Directory does not belong to the selected project",
+            project.mode === "git"
+              ? "Git project has no bound checkout directory yet"
+              : "Directory does not belong to the selected project",
           );
+        const targetMachineId = directory.machineId;
 
         const rawAgentId = args.nullableString("agentId");
         const rawRuntimeId = args.nullableString("runtimeId");
         const rawModel = args.nullableString("model");
         const rawThinking = args.nullableString("thinkingLevel");
-        const resolved = await this.#resolveExecutor(project.machineId, {
+        const resolved = await this.#resolveExecutor(targetMachineId, {
           agentId: rawAgentId ?? null,
           runtimeId: rawRuntimeId ?? null,
           model: rawModel ?? null,
@@ -266,7 +275,7 @@ export class HostSchedules {
           prompt,
           projectId: project.id,
           directoryId: directory.id,
-          machineId: project.machineId,
+          machineId: targetMachineId,
           agentId: resolved.agentId,
           runtimeId: resolved.runtimeId,
           model: resolved.model,
@@ -312,22 +321,33 @@ export class HostSchedules {
           if (project.archived)
             throw new Refusal("bad_args", "Choose an active project");
           const requestedDir = args.optionalString("directoryId");
+          const projectDirs =
+            project.mode === "git"
+              ? project.checkouts.map((c) => c.directory)
+              : project.directories;
           const directory =
             requestedDir !== undefined
-              ? project.directories.find((entry) => entry.id === requestedDir)
+              ? projectDirs.find((entry) => entry.id === requestedDir)
               : nextProjectId === current.projectId
-                ? (project.directories.find(
+                ? (projectDirs.find(
                     (entry) => entry.id === current.directoryId,
-                  ) ?? this.#deps.projects.requirePrimary(project))
-                : this.#deps.projects.requirePrimary(project);
+                  ) ??
+                  (project.mode === "git"
+                    ? projectDirs[0]
+                    : this.#deps.projects.requirePrimary(project)))
+                : project.mode === "git"
+                  ? projectDirs[0]
+                  : this.#deps.projects.requirePrimary(project);
           if (!directory)
             throw new Refusal(
               "bad_args",
-              "Directory does not belong to the selected project",
+              project.mode === "git"
+                ? "Git project has no bound checkout directory yet"
+                : "Directory does not belong to the selected project",
             );
           projectId = project.id;
           directoryId = directory.id;
-          machineId = project.machineId;
+          machineId = directory.machineId;
         }
 
         const prompt =

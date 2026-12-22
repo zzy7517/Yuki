@@ -131,13 +131,15 @@ export function projectRecipients(
   const primary = host
     .list<MachineView>("machines")
     .find((item) => item.kind === "primary")?.id;
-  return addressableAgents(host.people(), project.machineId, primary).map(
-    ({ id, name }) => {
-      const topic = busy.get(id);
-      if (topic === undefined) return { id, name };
-      return { id, name, busyIn: topic?.name ?? "", busyTopic: topic?.id };
-    },
-  );
+  return addressableAgents(
+    host.people(),
+    project.machineId ?? undefined,
+    primary,
+  ).map(({ id, name }) => {
+    const topic = busy.get(id);
+    if (topic === undefined) return { id, name };
+    return { id, name, busyIn: topic?.name ?? "", busyTopic: topic?.id };
+  });
 }
 
 /**

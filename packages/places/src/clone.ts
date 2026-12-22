@@ -73,6 +73,8 @@ export function classifyCloneFailure(stderr: string): PlaceError {
 export async function clone(input: {
   url: string;
   protocol?: "https" | "ssh";
+  branch?: string;
+  shallow?: boolean;
   target: string;
   cwd: string;
   /** `gh` is signed in: an `owner/repo` with no protocol is cloned with its login. */
@@ -87,6 +89,9 @@ export async function clone(input: {
   const typed = input.url.trim();
   // Neither a remote git can clone nor `owner/repo` (an option dressed as a URL included).
   if (!isCloneable(typed)) throw new PlaceError("invalid");
+  const branch = input.branch?.trim();
+  if (branch !== undefined && branch !== "" && branch.startsWith("-"))
+    throw new PlaceError("invalid");
   const shorthand = !isGitRemote(typed);
   const viaGh = shorthand && input.protocol === undefined && input.useGh;
   let protocol = input.protocol;
@@ -124,10 +129,17 @@ export async function clone(input: {
       input.onProgress?.({ phase: stage, percent: progress });
     },
   }).env(cloneEnv());
+  const cloneArgs: string[] = [];
+  if (input.shallow === true) {
+    cloneArgs.push("--depth", "1", "--single-branch");
+  }
+  if (branch !== undefined && branch !== "") {
+    cloneArgs.push("--branch", branch);
+  }
   // Reserve the destination exclusively, after all asynchronous capability checks.
   await input.fs.mkdir(input.target);
   try {
-    await git.clone(url, input.target);
+    await git.clone(url, input.target, cloneArgs);
   } catch (error) {
     // Git cleans its own checkout. Keep anything another writer put here.
     await input.fs.remove(input.target).catch(() => undefined);
