@@ -120,10 +120,11 @@ const outputRingTurn: MotionSpec = {
 };
 
 /**
- * Active streaming indicator for an expanded project task row: preserves the exact `icon.sm`
+ * Active work indicator for an expanded project task row: preserves the exact `icon.sm`
  * footprint of `StatusDot` while smoothly rotating a short bright arc on the blue ring whenever
- * the task's current executor is outputting new message content. Under reduced motion it stands
- * still with an inner dot so active output stays distinguishable from a quiet running ring.
+ * the task's current executor is actively working (thinking, calling tools, streaming output, or
+ * running remotely). Under reduced motion it stands still with an inner dot so active work stays
+ * distinguishable from a paused running ring.
  */
 function TaskStreamingRing(props: {
   size: number;

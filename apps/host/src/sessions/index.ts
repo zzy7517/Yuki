@@ -656,6 +656,28 @@ const HELD_KINDS = new Set([
   "turn_ended",
 ]);
 
+const ACTIVE_WORK_KINDS = new Set<Event["kind"]>([
+  "reasoning",
+  "tool_call_started",
+  "tool_call_input",
+  "tool_call_input_delta",
+  "tool_call_progress",
+  "tool_call_ended",
+  "compaction_started",
+  "compaction_ended",
+  "retry",
+  "turn_active",
+  "task_started",
+  "task_updated",
+  "task_ended",
+]);
+
+/** True when a session event indicates the agent is actively doing work in a turn. */
+function isActiveWorkEvent(event: Event): boolean {
+  if (event.kind === "text_delta") return event.text.length > 0;
+  return ACTIVE_WORK_KINDS.has(event.kind);
+}
+
 /** What one turn of a conversation asks of the session it opens. */
 export interface TurnOpen {
   /** Present only on the first open of a new chat copied from a native session. */
@@ -1028,6 +1050,12 @@ export class Live {
     } finally {
       this.#replaying = false;
     }
+    if (
+      this.#turn !== undefined &&
+      this.#asking === undefined &&
+      this.#stopping !== this.#turn
+    )
+      this.#emitTaskOutput(this.#turn, "active");
     this.#armIdle();
   }
 
@@ -1235,10 +1263,10 @@ export class Live {
     if (delivered.landed === "steered") {
       const turn = this.#turn;
       if (turn !== undefined) {
-        this.#emitTaskOutput(turn, "idle");
         turn.fold.user(hold.text);
         this.#commit(turn);
         this.#onChange(this);
+        this.#emitTaskOutput(turn, "active");
       }
       this.#dropHold(holdId, { end: { status: "aborted" }, rows: [] });
       return "steered";
@@ -1351,6 +1379,7 @@ export class Live {
     const done = new Promise<RunEnd>((resolve) => (settle = resolve));
     const turn: Turn = { id: newId(), fold, rows: [], done, settle, taskRunId };
     this.#turn = turn;
+    this.#emitTaskOutput(turn, "active");
     // The briefing waits in the fold: it is written only once the runtime has taken it.
     // A host request for a missing answer is not a user interjection.
     if (origin?.kind !== "automation" || origin.source !== "task-final-answer")
@@ -1381,6 +1410,7 @@ export class Live {
     } else {
       this.#context.start(turn.id);
       this.#commit(turn);
+      this.#emitTaskOutput(turn, "active");
       onStart?.({ runFrom, sessionId: this.record.id });
     }
     return await this.#outcome(turn);
@@ -1490,10 +1520,10 @@ export class Live {
       return false;
     }
     if (taken.kind === "rejected") return false;
-    this.#emitTaskOutput(turn, "idle");
     turn.fold.user(text);
     this.#commit(turn);
     this.#onChange(this);
+    this.#emitTaskOutput(turn, "active");
     return true;
   }
 
@@ -1686,6 +1716,7 @@ export class Live {
         if (root !== this.session.id) return;
         this.#span(active, event);
         active.fold.child(event, parents.get(event.sessionId)!);
+        this.#emitTaskOutput(active, "active");
         this.#commit(active);
         return;
       }
@@ -1694,6 +1725,8 @@ export class Live {
     // Only the root agent is the transcript; a subagent's steps ride on the call they work in.
     if (event.agentPath.length > 0) {
       this.#turn?.fold.see(event);
+      if (active !== undefined && isActiveWorkEvent(event))
+        this.#emitTaskOutput(active, "active");
       if (active && event.kind === "usage") this.#commit(active);
       return;
     }
@@ -1766,18 +1799,7 @@ export class Live {
       return;
     }
     turn.fold.see(event);
-    if (event.kind === "text_delta") {
-      if (event.text.length > 0)
-        this.#emitTaskOutput(turn, "active", event.text.trim() !== "");
-    } else if (
-      event.kind === "tool_call_started" ||
-      event.kind === "reasoning" ||
-      event.kind === "app_request" ||
-      event.kind === "compaction_started" ||
-      event.kind === "retry"
-    ) {
-      this.#emitTaskOutput(turn, "idle");
-    }
+    if (isActiveWorkEvent(event)) this.#emitTaskOutput(turn, "active");
     // A message opened with this record: the transcript stands at the one before it, as the
     // next commit says.
     if (turn.fold.open !== undefined && turn.fold.open !== openBefore)
@@ -1886,37 +1908,37 @@ export class Live {
   /** A runtime→app request that is a question for the person, or the runtime taking one back. */
   #notice(event: Event): void {
     const tell = this.#onAsk;
-    if (tell === undefined || this.#turn === undefined) return;
+    if (this.#turn === undefined) return;
     if (
       event.kind === "app_request_cancelled" ||
       event.kind === "app_answered"
     ) {
       if (this.#asking !== event.requestId) return;
       this.#asking = undefined;
-      tell(null);
+      this.#emitTaskOutput(this.#turn, "active");
+      tell?.(null);
       return;
     }
     if (event.kind !== "app_request") return;
     const ask = questionOf(this.session, event);
     if (ask === null) return;
     this.#asking = event.requestId;
-    tell(ask);
+    this.#emitTaskOutput(this.#turn, "idle");
+    tell?.(ask);
   }
 
-  #emitTaskOutput(
-    turn: Turn | undefined,
-    state: "active" | "idle",
-    hasVisibleText = false,
-  ): void {
+  #emitTaskOutput(turn: Turn | undefined, state: "active" | "idle"): void {
     if (this.#replaying) return;
-    if (state === "active" && turn !== undefined && this.#stopping === turn)
+    if (
+      state === "active" &&
+      (this.#asking !== undefined ||
+        (turn !== undefined && this.#stopping === turn))
+    )
       return;
     const taskId = this.record.taskId;
     const runId = turn?.taskRunId ?? null;
     if (taskId === null || runId === null) return;
-    if (state === "active")
-      this.#onTaskOutput?.({ taskId, runId, state: "active", hasVisibleText });
-    else this.#onTaskOutput?.({ taskId, runId, state: "idle" });
+    this.#onTaskOutput?.({ taskId, runId, state });
   }
 
   #finish(turn: Turn, end: RunEnd): void {
