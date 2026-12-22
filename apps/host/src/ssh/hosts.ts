@@ -31,8 +31,6 @@ import type {
   MachinePlaceReply,
   MachineView,
   NestedScan,
-  PlaceEntry,
-  PlaceFailure,
   PlaceListing,
   PlaceRef,
   PlaceResolved,
@@ -84,22 +82,22 @@ import type { Row, Store } from "../store";
 import { newId } from "../store";
 import { op, publish, Refusal } from "../wire";
 import { Askpass, type Channel, type Word } from "./askpass";
+import { type SshConfigHost } from "./config";
+import {
+  aliasIsKnownInConfig,
+  importSshConfigHosts,
+  listSshConfigHosts,
+  loadUserSshConfig,
+  resolveSshConfigHost,
+  sshConfigWorldOf,
+} from "./config-hosts";
+import { type Link, Links, MASTER, TIMINGS, type Timings } from "./connection";
 import { bundleOf, Deployer, type Machine, type RemoteBundle } from "./deploy";
+import { SshRefused, UNREADABLE } from "./failure";
+import { KnownHosts } from "./knownhosts";
 import type { NodeOptions } from "./node-runtime";
 import { RemoteProgram, RemoteRefusal, type RemoteOptions } from "./remote";
 import {
-  configWorld,
-  loadSshConfig,
-  normalizeSshConfigAlias,
-  parseSshGOutput,
-  type SshConfigHost,
-} from "./config";
-import { type Link, Links, MASTER, TIMINGS, type Timings } from "./connection";
-import { SshRefused, UNREADABLE } from "./failure";
-import { KnownHosts } from "./knownhosts";
-import {
-  CONFIG_MS,
-  configArgs,
   CONNECTION_FAILED,
   controlSocket,
   EXIT_MS,
@@ -107,17 +105,24 @@ import {
   failureOfRun,
   type HostKeys,
   remoteCommand,
-  RESOLVE_MS,
   type SshOptions,
   type SshRoute,
   type SshRun,
   type SshRunError,
   RUN_MS,
   runSsh,
-  shellQuote,
   sshArgs,
 } from "./run";
 import { RemoteRuntimes } from "./runtimes";
+import {
+  buildFactsProbeScript,
+  parseFactsProbeOutput,
+  placeRefusal,
+  probeShellRepository,
+  type RemoteFacts,
+  reportedPath,
+  walkShellPlace,
+} from "./shell-places";
 import { DEFAULT_PORT, hostOf, isValidPort, parseSshHostInput } from "./target";
 
 /** A host as it is kept. Nothing here is a secret: the identity file is a path. */
@@ -138,14 +143,6 @@ export interface SshHostRecord {
   createdAt: number;
   updatedAt: number;
   lastTest: SshHostView["lastTest"];
-}
-
-/** What a host said of itself, once connected. */
-interface RemoteFacts {
-  home: string;
-  /** `uname -s`, lower-cased: `linux`, `darwin`, ... */
-  os: string;
-  git: boolean;
 }
 
 /** How the remote program is put on machines and joined; a test gives a scripted Node and shorter times. */
@@ -185,25 +182,12 @@ process.once("exit", () => {
 
 /** The most a name may be long. */
 const MAX_LABEL = 200;
-/** The most a directory may list, as `@yuki/places` lists of this machine. */
-const MAX_LISTED = 1000;
-/** The most folders, and the most files, a listing reads of a host, and the most entries it looks at for them: past any, the host says there is more. */
-const MAX_READ = 2001;
-const MAX_LOOKED = 20_000;
 /** How long a host that could not be reached is not asked again by a call that only passes by it. */
 const FAILED_MS = 5_000;
 /** What is waited for `worktree.create` beyond the install it may do: the copy of what it installed, on a disk without copy-on-write. */
 const WORKTREE_CREATE_MARGIN_MS = 5 * 60 * 1000;
-/** The most a path a host reports of itself may be long: a longer one is not a path. */
-const MAX_REPORTED = 4096;
-/** What a host may call its system (`uname -s`, lower-cased); anything else was not said. */
-const OS_OK = /^[a-z0-9_.-]{1,32}$/;
-/** The most `ssh -G` asked at once when hosts are imported, or the picker tells which aliases are added (orca's `RESOLVE_CONCURRENCY`). */
-const RESOLVE_CONCURRENCY = 4;
 /** What a name of the user's may not hold: not a space, and not a control character either (each goes to ssh as one argument). */
 const CONTROL = /[\s\u0000-\u001f\u007f]/;
-/** What the script prints first: an answer comes after it, a banner before it. */
-const FENCE = "@@yuki@@";
 /** The most a host's Details keep, in lines and in characters, the oldest line going first. */
 const MAX_KEPT = 300;
 const MAX_KEPT_CHARS = 64 * 1024;
@@ -307,7 +291,7 @@ export class SshHosts {
       file: join(this.#socketDir, "known_hosts"),
       program: () => this.#program(),
       options,
-      world: () => this.#world(),
+      world: () => sshConfigWorldOf(this.#options.configDir),
     });
     const remote = options.remote ?? {};
     this.#deployer = new Deployer({
@@ -762,24 +746,15 @@ export class SshHosts {
    * the program, and is refused as that is (`#noProgram`).
    */
   async #walked(record: SshHostRecord, op: MachinePlaceOp): Promise<unknown> {
-    switch (op.op) {
-      case "capabilities": {
-        const facts = await this.facts(record);
-        return {
-          flavor: "posix",
-          home: facts.home,
-          git: facts.git,
-          gh: "missing",
-          mkdir: false,
-        };
-      }
-      case "resolve":
-        return await this.#resolvedThere(record, op.path);
-      case "list":
-        return await this.#listedThere(record, op.path, op.files === true);
-      default:
+    return await walkShellPlace(op, {
+      facts: () => this.facts(record),
+      rules: () => this.rules(record),
+      run: (script) => this.run(record, script),
+      command: (script) => this.command(record, script),
+      onUnsupported: () => {
         throw this.#noProgram(record);
-    }
+      },
+    });
   }
 
   /** A machine's answer of its own (`ok: false` being its failure), turned into the refusal this machine's would throw. */
@@ -813,7 +788,7 @@ export class SshHosts {
     tooMuch?: boolean;
   }> {
     const program = this.requireProgram(machineId);
-    const isFetch = args.find((arg) => !arg.startsWith("-")) === "fetch";
+    const isFetch = gitSubcommandOf(args) === "fetch";
     const gitLimit = limitMs ?? (isFetch ? 60_000 : undefined);
     const rpcLimit =
       limitMs !== undefined ? limitMs + 10_000 : isFetch ? 70_000 : undefined;
@@ -1061,14 +1036,24 @@ export class SshHosts {
               // An instance of an agent's context in a project is no one chat's (`SessionRecord.projectId`):
               // the page is taken to one it works in, the main chat before a topic.
               `SELECT s.id, s.agent_id,
-                 COALESCE(c.task_id, s.task_id) AS task_id,
-                 COALESCE(s.conversation_id, (
-                   SELECT p.conversation_id FROM participant p
-                     JOIN conversation own ON own.id = p.conversation_id
-                    WHERE p.session_id = s.id AND own.scope != 'task' AND own.deleted_at IS NULL
-                    ORDER BY own.main DESC, own.archived, own.created_at LIMIT 1
-                 )) AS conversation_id
-                 FROM session s LEFT JOIN conversation c ON c.id = s.conversation_id
+                 COALESCE(c.task_id, c.workspace_task_id, s.task_id) AS task_id,
+                 COALESCE(
+                   CASE
+                     WHEN c.id IS NOT NULL AND c.workspace_task_id IS NULL THEN c.id
+                     ELSE NULL
+                   END,
+                   (
+                     SELECT p.conversation_id FROM participant p
+                       JOIN conversation own ON own.id = p.conversation_id
+                      WHERE p.session_id = s.id
+                        AND own.scope != 'task'
+                        AND own.workspace_task_id IS NULL
+                        AND own.deleted_at IS NULL
+                      ORDER BY own.main DESC, own.archived, own.created_at LIMIT 1
+                   )
+                 ) AS conversation_id
+                 FROM session s
+                 LEFT JOIN conversation c ON c.id = s.conversation_id AND c.deleted_at IS NULL
                 WHERE s.id = ?`,
               one.hostId,
             );
@@ -1185,7 +1170,7 @@ export class SshHosts {
     const source = input.configHost === undefined ? "manual" : "ssh-config";
     const configHost =
       input.configHost ??
-      (this.#aliasIsKnown(fields.host, config) ? fields.host : null);
+      (aliasIsKnownInConfig(fields.host, config) ? fields.host : null);
     const now = this.#now();
     const existing = this.#endpoint(fields, false);
     if (existing !== undefined) return { record: existing, existed: true };
@@ -1331,7 +1316,7 @@ export class SshHosts {
         { hostId: other.id },
       );
     const configHost = moved
-      ? this.#aliasIsKnown(fields.host, this.#config())
+      ? aliasIsKnownInConfig(fields.host, this.#config())
         ? fields.host
         : null
       : current.configHost;
@@ -1437,348 +1422,45 @@ export class SshHosts {
 
   /* ---------------------------------------------------------------- ~/.ssh/config */
 
-  #configPath(): string {
-    return join(this.#options.configDir ?? join(homedir(), ".ssh"), "config");
-  }
-
-  #world() {
-    // The home the tokens of a config expand to: the one `~/.ssh` is under.
-    const dir = this.#options.configDir ?? join(homedir(), ".ssh");
-    return configWorld(join(dir, ".."));
-  }
-
   #config(): SshConfigHost[] {
-    return loadSshConfig(this.#configPath(), this.#world());
+    return loadUserSshConfig(this.#options.configDir);
   }
 
-  /**
-   * The aliases of the config that stand for a host the user has forgotten: it was brought from the
-   * config (or named as one of its aliases), and removed since. The config still names it, so the
-   * picker still lists it (marked `previouslyRemoved`) for the user to re-fill and add again, while
-   * a sync or bulk import does not bring back what was removed on purpose.
-   */
-  #forgottenAliases(): Set<string> {
-    return new Set(
-      this.#store
-        .all<{ config_host: string }>(
-          "SELECT config_host FROM ssh_host WHERE removed_at IS NOT NULL AND config_host IS NOT NULL",
-        )
-        .map((one) => normalizeSshConfigAlias(one.config_host)),
-    );
+  #configEnv() {
+    return {
+      program: this.#program(),
+      options: this.#options,
+      configDir: this.#options.configDir,
+    };
   }
 
-  /**
-   * The config's concrete aliases, with what their own blocks say of them, and which are added
-   * already: an alias is added when a host is its alias, or when a host there is already is its
-   * route, as an import would find it (`routeKey`): two names for one way in are one host, and
-   * the picker says so rather than offering to import what would come to nothing. A route that
-   * could not be read is compared by alias alone. An alias of a host forgotten since is still
-   * listed with `previouslyRemoved: true` (`#forgottenAliases`) so the user can pick and re-add
-   * it from the form while sync skips it. Nothing is connected to: `ssh -G` only reads the config,
-   * and is asked only while there is a host to compare a route with.
-   */
   async configHosts(): Promise<{
     hosts: SshConfigHostView[];
     configPath: string | null;
   }> {
-    const path = this.#configPath();
-    const seen = new Set<string>();
-    const forgotten = this.#forgottenAliases();
-    const entries: SshConfigHost[] = [];
-    for (const entry of this.#config()) {
-      const key = normalizeSshConfigAlias(entry.host);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      entries.push(entry);
-    }
-    const existing = this.list();
-    const routes =
-      existing.length === 0
-        ? undefined
-        : await this.#routeKeys(entries, existing);
-    const byAlias = new Set(
-      existing.map((one) => normalizeSshConfigAlias(one.host)),
-    );
-    const byRoute = new Set(
-      (routes?.existing ?? []).filter((key) => key !== ""),
-    );
-    /** Whether a host there is already is the alias's way in, as `ssh -G` said of both; never when it could not. */
-    const sameWay = (at: number): boolean => {
-      const key = routes?.wanted[at] ?? "";
-      return key !== "" && byRoute.has(key);
-    };
-    const hosts = entries.map((entry, at) => {
-      const key = normalizeSshConfigAlias(entry.host);
-      const alreadyAdded = byAlias.has(key) || sameWay(at);
-      return {
-        alias: entry.host,
-        hostname: entry.hostname || entry.host,
-        port: entry.port ?? DEFAULT_PORT,
-        username: entry.user ?? "",
-        ...(entry.identityFile === undefined
-          ? {}
-          : { identityFile: entry.identityFile }),
-        ...(entry.proxyCommand === undefined
-          ? {}
-          : { proxyCommand: entry.proxyCommand }),
-        ...(entry.proxyJump === undefined ? {} : { jumpHost: entry.proxyJump }),
-        alreadyAdded,
-        ...(!alreadyAdded && forgotten.has(key)
-          ? { previouslyRemoved: true }
-          : {}),
-      };
+    return await listSshConfigHosts({
+      ...this.#configEnv(),
+      store: this.#store,
+      existing: this.list(),
     });
-    return { hosts, configPath: existsSync(path) ? path : null };
   }
 
   /** An alias as `ssh -G` resolves it: everything effective, Includes and `Match` included. */
   async resolveConfigHost(raw: string): Promise<SshConfigHostResolved> {
-    const entry = this.#configEntry(raw);
-    const run = await runSsh(
-      this.#program(),
-      configArgs(entry.host, this.#options),
-      CONFIG_MS,
-    ).catch((error: unknown) => {
-      throw error instanceof SshRefused
-        ? error
-        : new SshRefused(failureOfRun(error as SshRunError));
-    });
-    const resolved =
-      run.code === 0 ? parseSshGOutput(run.stdout, this.#world()) : undefined;
-    if (resolved === undefined || resolved.hostname === "")
-      throw new Refusal(
-        "config_unresolved",
-        "ssh could not read its configuration for that alias",
-      );
-    return {
-      alias: entry.host,
-      hostname: resolved.hostname,
-      port: isValidPort(resolved.port) ? resolved.port : DEFAULT_PORT,
-      username: resolved.user,
-      identityFiles: resolved.identityFiles,
-      proxyCommand: resolved.proxyCommand,
-      jumpHost: resolved.proxyJump,
-    };
+    return await resolveSshConfigHost(raw, this.#configEnv());
   }
 
-  /**
-   * Add the hosts of these aliases as the config describes them; nothing is connected to. An
-   * alias a host is already, by that alias as the host is named (as the picker reads it), is
-   * that host (`existed`), whatever its route, and is not asked of ssh: a host typed by hand as
-   * the alias and the alias imported would be two records dialing one alias. So is one whose
-   * route is the route of a host there is already, or of an alias added earlier in this call:
-   * two names for one way in are one host (orca's `sshRouteKey`, `routeKey` below). A route
-   * that could not be read, or was not read in time, is never the same as another, and its
-   * alias is added as the alias says, as every one was. An alias the config does not name
-   * refuses the whole call (`unknown_alias`) before anything is added or asked of ssh: one
-   * import is all of it or none. An alias of a host the user forgot is passed over, as nothing to
-   * add (`#forgottenAliases`): a sync brings back no host that was removed on purpose.
-   */
   async importConfig(aliases: readonly string[]): Promise<{
     records: SshHostRecord[];
     added: number;
     existed: number;
   }> {
-    // Read once for the whole call, and given to each add: every alias was re-reading it.
-    const config = this.#config();
-    const known = new Map<string, SshConfigHost>();
-    for (const entry of config) {
-      const key = normalizeSshConfigAlias(entry.host);
-      if (!known.has(key)) known.set(key, entry);
-    }
-    const entries = aliases.map((alias) => {
-      const entry = known.get(normalizeSshConfigAlias(alias));
-      if (entry === undefined)
-        throw new Refusal(
-          "unknown_alias",
-          `~/.ssh/config has no host ${alias}`,
-          {
-            alias,
-          },
-        );
-      return entry;
+    return await importSshConfigHosts(aliases, {
+      ...this.#configEnv(),
+      store: this.#store,
+      list: () => this.list(),
+      add: (input, config) => this.add(input, config),
     });
-    // An alias of a host the user forgot is passed over, asked of nothing and added by nothing.
-    const forgotten = this.#forgottenAliases();
-    const kept = entries.filter(
-      (entry) => !forgotten.has(normalizeSshConfigAlias(entry.host)),
-    );
-    const existing = this.list();
-    /** What became of an alias: a host there is already by it, the first there is. */
-    const done = new Map<string, SshHostRecord>();
-    for (const one of existing) {
-      const key = normalizeSshConfigAlias(one.host);
-      if (!done.has(key)) done.set(key, one);
-    }
-    // Only the aliases no host is already are asked of ssh.
-    const asked = kept.flatMap((entry, at) =>
-      done.has(normalizeSshConfigAlias(entry.host)) ? [] : [at],
-    );
-    const routes = await this.#routeKeys(
-      asked.map((at) => kept[at]!),
-      existing,
-    );
-    /** The host a route is already, by its key; the first there is. */
-    const byRoute = new Map<string, SshHostRecord>();
-    routes.existing.forEach((key, at) => {
-      if (key !== "") byRoute.set(key, existing[at]!);
-    });
-    /** The route of each alias asked of ssh, by its place among the entries; empty where none was read. */
-    const keyOf = new Map(asked.map((at, i) => [at, routes.wanted[i] ?? ""]));
-    const records: SshHostRecord[] = [];
-    let added = 0;
-    let existed = 0;
-    for (const [at, entry] of kept.entries()) {
-      const key = keyOf.get(at) ?? "";
-      const same =
-        done.get(normalizeSshConfigAlias(entry.host)) ??
-        (key === "" ? undefined : byRoute.get(key));
-      const result =
-        same === undefined
-          ? this.add(
-              {
-                host: entry.host,
-                port: entry.port ?? DEFAULT_PORT,
-                username: entry.user ?? "",
-                identityFile: entry.identityFile ?? "",
-                proxyCommand: entry.proxyCommand ?? "",
-                jumpHost: entry.proxyJump ?? "",
-                configHost: entry.host,
-              },
-              config,
-            )
-          : { record: same, existed: true };
-      records.push(result.record);
-      if (result.existed) existed += 1;
-      else added += 1;
-      done.set(normalizeSshConfigAlias(entry.host), result.record);
-      if (key !== "") byRoute.set(key, result.record);
-    }
-    return { records, added, existed };
-  }
-
-  /**
-   * The routes of the aliases to add and of the hosts there are, for telling one way in from
-   * another (`routeKey`): an alias as `ssh -G` resolves it; a host that came from the config by
-   * the same, read for its alias; one described by hand by what its record says, which is what
-   * ssh is given for it. Empty where the route is not known. Nothing is asked of ssh when there
-   * is one alone, and at most `RESOLVE_CONCURRENCY` `ssh -G` run at once. All the asking
-   * together has `resolveMs` (an import is an ordered call, and a config's `Match exec` may
-   * hold `ssh -G` up): what is not answered by then is not known.
-   */
-  async #routeKeys(
-    wanted: readonly SshConfigHost[],
-    existing: readonly SshHostRecord[],
-  ): Promise<{ wanted: string[]; existing: string[] }> {
-    const keys = {
-      wanted: wanted.map(() => ""),
-      existing: existing.map((one) => {
-        if (one.source === "ssh-config" && one.configHost !== null) return "";
-        return routeKey({
-          alias: one.host,
-          host: one.host,
-          port: one.port,
-          username: one.username,
-          proxy: proxyOf(one.proxyCommand, one.jumpHost),
-        });
-      }),
-    };
-    /** What is asked of `ssh -G`: an alias to add, or the alias a host of the config's is. */
-    const asks: { side: "wanted" | "existing"; at: number; alias: string }[] = [
-      ...wanted.map((entry, at) => ({
-        side: "wanted" as const,
-        at,
-        alias: entry.host,
-      })),
-      ...existing.flatMap((one, at) =>
-        one.source === "ssh-config" && one.configHost !== null
-          ? [{ side: "existing" as const, at, alias: one.configHost }]
-          : [],
-      ),
-    ];
-    // Nothing is asked of ssh when a route is of no use here: no alias left to place, or one
-    // thing alone to compare.
-    if (wanted.length === 0 || wanted.length + existing.length < 2) return keys;
-    /** What `ssh -G` says of an alias in this call: an alias is asked once, whoever it is for (a host of the config's is usually among the aliases). */
-    const heard = new Map<string, Promise<string>>();
-    const keyOf = (alias: string): Promise<string> => {
-      const key = normalizeSshConfigAlias(alias);
-      let asking = heard.get(key);
-      if (asking === undefined) {
-        asking = this.#resolvedKey(alias);
-        heard.set(key, asking);
-      }
-      return asking;
-    };
-    let next = 0;
-    // The asking together has its time; a `ssh -G` that is not answered by then is left unknown
-    // (and stopped by its own time, `CONFIG_MS`), and none is started after it.
-    let over = false;
-    let stop: (() => void) | undefined;
-    const budget = new Promise<null>((done) => {
-      const timer = setTimeout(() => {
-        over = true;
-        done(null);
-      }, this.#options.resolveMs ?? RESOLVE_MS);
-      timer.unref?.();
-      stop = () => clearTimeout(timer);
-    });
-    const worker = async (): Promise<void> => {
-      while (next < asks.length) {
-        const ask = asks[next++]!;
-        keys[ask.side][ask.at] = over
-          ? ""
-          : ((await Promise.race([keyOf(ask.alias), budget])) ?? "");
-      }
-    };
-    await Promise.all(
-      Array.from(
-        { length: Math.min(RESOLVE_CONCURRENCY, asks.length) },
-        worker,
-      ),
-    );
-    stop?.();
-    return keys;
-  }
-
-  /** The route of an alias as `ssh -G` resolves it; empty when ssh could not say. */
-  async #resolvedKey(alias: string): Promise<string> {
-    const run = await runSsh(
-      this.#program(),
-      configArgs(alias, this.#options),
-      CONFIG_MS,
-    ).catch(() => undefined);
-    if (run === undefined || run.code !== 0) return "";
-    const resolved = parseSshGOutput(run.stdout, this.#world());
-    if (resolved.hostname === "") return "";
-    return routeKey({
-      alias,
-      host: resolved.hostname,
-      port: isValidPort(resolved.port) ? resolved.port : DEFAULT_PORT,
-      username: resolved.user,
-      proxy: proxyOf(resolved.proxyCommand, resolved.proxyJump),
-    });
-  }
-
-  /** The config's entry for an alias, spelled as the config spells it; `unknown_alias` when there is none. */
-  #configEntry(alias: string): SshConfigHost {
-    const key = normalizeSshConfigAlias(alias);
-    const entry = this.#config().find(
-      (one) => normalizeSshConfigAlias(one.host) === key,
-    );
-    if (entry === undefined)
-      throw new Refusal("unknown_alias", `~/.ssh/config has no host ${alias}`, {
-        alias,
-      });
-    return entry;
-  }
-
-  #aliasIsKnown(host: string, config: readonly SshConfigHost[]): boolean {
-    const key = normalizeSshConfigAlias(host);
-    return (
-      key !== "" &&
-      config.some((one) => normalizeSshConfigAlias(one.host) === key)
-    );
   }
 
   /* ---------------------------------------------------------------- on the host */
@@ -1851,26 +1533,9 @@ export class SshHosts {
     run: (script: string) => Promise<SshRun> = (script) =>
       this.run(record, script),
   ): Promise<RemoteFacts> {
-    const script = [
-      `printf '%s\\n' ${shellQuote(FENCE)}`,
-      `printf 'home=%s\\n' "\${HOME:-$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)}"`,
-      `printf 'os=%s\\n' "$(uname -s 2>/dev/null)"`,
-      "if command -v git >/dev/null 2>&1; then printf 'git=yes\\n'; else printf 'git=no\\n'; fi",
-      // What the machine has, for putting the remote program on it (`ssh/deploy.ts`): one asking.
-      ...Deployer.PROBE,
-    ].join("\n");
-    const answered = await run(script);
-    const lines = afterFence(answered.code === 0 ? answered.stdout : "");
-    const home = reportedPath(
-      lines.find((line) => line.startsWith("home="))?.slice(5),
-    );
-    if (home === null) throw new SshRefused(UNREADABLE, false);
-    const facts: RemoteFacts = {
-      home,
-      os: reportedOs(lines.find((line) => line.startsWith("os="))?.slice(3)),
-      git: lines.includes("git=yes"),
-    };
-    this.#machines.set(record.id, Deployer.machine(lines));
+    const answered = await run(buildFactsProbeScript());
+    const { facts, machine } = parseFactsProbeOutput(answered);
+    this.#machines.set(record.id, machine);
     // Asked of the host as it was when the call came. If the record was forgotten or changed
     // meanwhile, what came of it is not said of the machine.
     const now = this.get(record.id);
@@ -1898,39 +1563,7 @@ export class SshHosts {
     }) as Promise<PlaceResolved>;
   }
 
-  /**
-   * `resolve` of a machine walked with `sh -c` alone: the path by the host's POSIX rules, and
-   * whether a directory, something else or nothing is there.
-   */
-  async #resolvedThere(
-    record: SshHostRecord,
-    raw: string,
-  ): Promise<PlaceResolved> {
-    const rules = await this.rules(record);
-    const resolved = rules.resolve(raw);
-    if (!resolved.ok)
-      throw new Refusal(
-        resolved.failure.code,
-        "that is not a path on the host",
-      );
-    const run = await this.run(
-      record,
-      [
-        `printf '%s\\n' ${shellQuote(FENCE)}`,
-        `p=${shellQuote(resolved.path)}`,
-        'if [ -d "$p" ]; then printf "d\\n"; elif [ -e "$p" ] || [ -L "$p" ]; then printf "f\\n"; else printf "n\\n"; fi',
-      ].join("\n"),
-    );
-    const there = afterFence(run.stdout)[0];
-    return {
-      path: resolved.path,
-      display: rules.display(resolved.path),
-      exists: there === "d" || there === "f",
-      directory: there === "d",
-    };
-  }
-
-  /** One level of a directory on the host, its home when none is named: `place` of a `list` op, answered as `#listedThere` says. */
+  /** One level of a directory on the host, its home when none is named: `place` of a `list` op. */
   listing(
     machineId: string,
     raw?: string,
@@ -1941,115 +1574,6 @@ export class SshHosts {
       ...(raw === undefined ? {} : { path: raw }),
       files,
     }) as Promise<PlaceListing>;
-  }
-
-  /**
-   * One level of a directory on the host, its home when none is named: the folders, each said
-   * to hold a `.git` or not, as this machine's are (`@yuki/places`); with `files`, what is beside
-   * them that is not a folder too, after them, under the same cap. A name with a newline in it
-   * is not listed as itself. Past the cap the ones not hidden come first, as they do here
-   * (`Places.list`): what is left out is what the list does not show by default.
-   *
-   * This is `listing` of a machine walked with `sh -c` alone; where the program runs, it is the
-   * machine's own answer (`Places.list` there).
-   */
-  async #listedThere(
-    record: SshHostRecord,
-    raw: string | undefined,
-    files: boolean,
-  ): Promise<PlaceListing> {
-    const rules = await this.rules(record);
-    const resolved = rules.resolve(raw ?? "~");
-    if (!resolved.ok)
-      throw new Refusal(
-        resolved.failure.code,
-        "that is not a path on the host",
-      );
-    const path = resolved.path;
-    // The statuses are 3 nothing there, 4 not a directory, 5 not to be entered. `command ls`
-    // is the system's own, not an alias (orca's writing). The loop runs in a subshell (the last
-    // part of a pipeline), so what it has to say is printed: `more` when it stopped before the
-    // end. The folders are counted apart from the files, so that one kind never keeps the other
-    // from being read. What is not a folder counts as a file only when asked for and when it is
-    // there: a piece of a name with a newline in it is nothing.
-    const run = await this.command(
-      record,
-      [
-        `d=${shellQuote(path)}`,
-        `w=${files ? 1 : 0}`,
-        'if [ ! -e "$d" ] && [ ! -L "$d" ]; then exit 3; fi',
-        'if [ ! -d "$d" ]; then exit 4; fi',
-        'cd "$d" 2>/dev/null || exit 5',
-        "[ -r . ] || exit 5",
-        `printf '%s\\n' ${shellQuote(FENCE)}`,
-        "command ls -1A 2>/dev/null | {",
-        "  n=0; m=0; e=0; o=0",
-        "  while IFS= read -r f; do",
-        `    e=$((e+1)); if [ "$e" -gt ${MAX_LOOKED} ]; then o=1; break; fi`,
-        '    if [ -d "$f" ]; then',
-        `      n=$((n+1)); if [ "$n" -gt ${MAX_READ} ]; then o=1; continue; fi`,
-        '      if [ -e "$f/.git" ]; then printf "dg %s\\n" "$f"; else printf "d %s\\n" "$f"; fi',
-        '    elif [ "$w" = 1 ] && { [ -e "$f" ] || [ -L "$f" ]; }; then',
-        `      m=$((m+1)); if [ "$m" -gt ${MAX_READ} ]; then o=1; continue; fi`,
-        '      printf "f %s\\n" "$f"',
-        "    fi",
-        "  done",
-        "  if [ \"$o\" = 1 ]; then printf 'more\\n'; fi",
-        "}",
-      ].join("\n"),
-    );
-    const lines = afterFence(run.stdout);
-    // The host stopped before the end: there is more than it said.
-    const more = lines.at(-1) === "more";
-    const found: { name: string; git: boolean; file: boolean }[] = [];
-    for (const line of more ? lines.slice(0, -1) : lines) {
-      // `d name` for a folder, `dg name` for one that holds a `.git`, `f name` for a file.
-      const git = line.startsWith("dg ");
-      const file = !git && line.startsWith("f ");
-      if (!git && !file && !line.startsWith("d ")) continue;
-      found.push({ name: line.slice(git ? 3 : 2), git, file });
-    }
-    // The folders before the files; within each, the ones not hidden first, so the cap cuts
-    // what the list hides by default.
-    found.sort(
-      (left, right) =>
-        Number(left.file) - Number(right.file) ||
-        Number(left.name.startsWith(".")) -
-          Number(right.name.startsWith(".")) ||
-        byName(left, right),
-    );
-    const entries: PlaceEntry[] = found.slice(0, MAX_LISTED).map((one) => {
-      const at = rules.join(path, one.name);
-      return {
-        path: at,
-        display: rules.display(at),
-        name: one.name,
-        // A file is never a project, and holds no repository.
-        ...(one.file ? { kind: "file" as const } : {}),
-        hidden: one.name.startsWith("."),
-        git: one.git,
-        projectId: null,
-      };
-    });
-    // As they are shown here: by name within each kind, the folders first.
-    entries.sort(
-      (left, right) =>
-        Number(left.kind === "file") - Number(right.kind === "file") ||
-        byName(left, right),
-    );
-    const parent = rules.parent(path);
-    return {
-      path,
-      display: rules.display(path),
-      parent:
-        parent === null
-          ? null
-          : { path: parent, display: rules.display(parent) },
-      crumbs: rules.crumbs(path),
-      entries,
-      truncated: more || found.length > MAX_LISTED,
-      drives: [],
-    };
   }
 
   /**
@@ -2084,47 +1608,9 @@ export class SshHosts {
         throw this.#unreached(error);
       }
     }
-    const rules = await this.rules(record);
-    const resolved = rules.resolve(raw);
-    if (!resolved.ok)
-      throw new Refusal(
-        resolved.failure.code,
-        "that is not a path on the host",
-      );
-    const run = await this.command(
-      record,
-      [
-        `d=${shellQuote(resolved.path)}`,
-        'if [ ! -e "$d" ] && [ ! -L "$d" ]; then exit 3; fi',
-        'if [ ! -d "$d" ]; then exit 4; fi',
-        'cd "$d" 2>/dev/null || exit 5',
-        `printf '%s\\n' ${shellQuote(FENCE)}`,
-        "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX",
-        "export GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0",
-        'root="$d"; repo=no',
-        "if command -v git >/dev/null 2>&1; then",
-        '  if r=$(git rev-parse --show-toplevel 2>/dev/null); then root="$r"; repo=yes; fi',
-        "fi",
-        'if [ "$repo" = no ]; then',
-        '  p="$d"',
-        "  while :; do",
-        '    if [ -e "$p/.git" ]; then root="$p"; repo=yes; break; fi',
-        '    [ "$p" = "/" ] && break',
-        '    p=$(dirname -- "$p")',
-        "  done",
-        "fi",
-        `printf 'root=%s\\nrepo=%s\\n' "$root" "$repo"`,
-      ].join("\n"),
+    return await probeShellRepository(await this.rules(record), raw, (script) =>
+      this.command(record, script),
     );
-    const lines = afterFence(run.stdout);
-    return {
-      // What the host's git said the root is, when that is a path: else the directory asked for.
-      root:
-        reportedPath(
-          lines.find((line) => line.startsWith("root="))?.slice(5),
-        ) ?? resolved.path,
-      repository: lines.includes("repo=yes"),
-    };
   }
 
   /* ---------------------------------------------------------------- running */
@@ -2795,133 +2281,40 @@ const sameFields = (fields: Fields, record: SshHostRecord): boolean =>
     jumpHost: record.jumpHost,
   });
 
-/** How a host is reached besides by its address: through a proxy command, or through a jump host. */
-type SshProxy =
-  | { kind: "proxy-command"; command: string }
-  | { kind: "jump-host"; jumpHost: string };
-
-/** The way in through something else, as a record or `ssh -G` says it: undefined is none, null is both at once, which is no one way in (ssh takes one). */
-function proxyOf(
-  proxyCommand: string,
-  jumpHost: string,
-): SshProxy | null | undefined {
-  if (proxyCommand !== "" && jumpHost !== "") return null;
-  if (proxyCommand !== "")
-    return { kind: "proxy-command", command: proxyCommand };
-  return jumpHost === "" ? undefined : { kind: "jump-host", jumpHost };
-}
-
-/** A way in to a host, as `routeKey` reads it: where it connects, as whose, and through what. */
-interface SshWay {
-  /** The name it is called by on the way (`%n`): an alias, or the host as typed. */
-  alias: string;
-  host: string;
-  port: number;
-  username: string;
-  proxy?: SshProxy | null | undefined;
-}
+/**
+ * Git global options that consume the following argv token when passed without `=`.
+ */
+const GIT_VALUE_GLOBAL_FLAGS = new Set([
+  "-c",
+  "-C",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--config-env",
+  "--attr-source",
+]);
 
 /**
- * Where a host really connects, for telling one way in from another (orca's `sshRouteKey`,
- * for system `ssh` alone): the host name whatever its case, the port, the user as spelled
- * (SSH users are case-sensitive), and the proxy with OpenSSH's `%h %p %r %n %%` expanded.
- * Empty when the route cannot be known, so that it never matches another: no host name, two
- * ways in at once, or a token in the proxy that only ssh can expand.
+ * Identify the true git subcommand in `args` after skipping global flags and their values
+ * (such as `-c protocol.ext.allow=never`, `-C /path`, `--git-dir /path`).
  */
-function routeKey(route: SshWay): string {
-  const host = route.host.trim().toLowerCase();
-  if (host === "") return "";
-  let proxy = "";
-  if (route.proxy !== undefined && route.proxy !== null) {
-    const raw =
-      route.proxy.kind === "proxy-command"
-        ? route.proxy.command
-        : route.proxy.jumpHost;
-    const tokens: Record<string, string> = {
-      h: route.host.trim(),
-      p: String(route.port),
-      r: route.username,
-      n: route.alias,
-      "%": "%",
-    };
-    let unknown = false;
-    // One pass, as OpenSSH expands: what a token became is not read again.
-    const expanded = raw.replace(/%(.)/g, (token: string) => {
-      const name = token.slice(1);
-      if (Object.hasOwn(tokens, name)) return tokens[name]!;
-      unknown = true;
-      return "";
-    });
-    if (unknown) return "";
-    proxy = `${route.proxy.kind}:${expanded.trim()}`;
+export function gitSubcommandOf(args: readonly string[]): string | undefined {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "--") {
+      return args[i + 1];
+    }
+    if (GIT_VALUE_GLOBAL_FLAGS.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      continue;
+    }
+    return arg;
   }
-  return [host, route.port, route.username.trim(), proxy].join("\u0000");
-}
-
-/**
- * A path a host reported of itself (its home, the root of a work tree), when it is one: a POSIX
- * path, short enough to be one, with no control character in it. Else null: what a host prints
- * is anyone's, and a path is where a command is run.
- */
-function reportedPath(raw: string | undefined): string | null {
-  return raw !== undefined &&
-    raw.length <= MAX_REPORTED &&
-    !/[\u0000-\u001f\u007f]/.test(raw) &&
-    posix.isAbsolute(raw)
-    ? raw
-    : null;
-}
-
-/** What a machine's own failure of a place op is called here, as a page shows it (`PlaceProblem`, in this host's words). */
-const PLACE_SAID: Record<PlaceFailure["code"], string> = {
-  offline: "The SSH host is not connected right now.",
-  timeout: "The SSH host did not answer in time.",
-  unsupported: "That cannot be done on that SSH host.",
-  not_found: "There is nothing at that path on the SSH host.",
-  denied: "The SSH host did not allow that.",
-  not_directory: "That path on the SSH host is not a folder.",
-  exists: "There is something at that path on the SSH host already.",
-  invalid: "That is not a path, or a folder's name, on the SSH host.",
-  not_absolute: "That path is relative to nothing on the SSH host.",
-  auth: "The SSH host could not sign in to the repository.",
-  network: "The SSH host could not reach the repository.",
-  repo_not_found: "The repository was not found from the SSH host.",
-  cancelled: "It was stopped.",
-  no_git: "Git is not installed on the SSH host.",
-  gh_signed_out: "The gh on the SSH host is not signed in.",
-  other: "The SSH host could not do that.",
-};
-
-/** A machine's failure as this machine's own would be thrown: the code, and what the machine said in the detail. */
-function placeRefusal(failure: PlaceFailure): Refusal {
-  return new Refusal(
-    failure.code,
-    PLACE_SAID[failure.code] ?? PLACE_SAID.other!,
-    failure.detail === undefined
-      ? undefined
-      : { detail: failure.detail.slice(0, 300) },
-  );
-}
-
-/** The system a host said it has (`uname -s`), lower-cased; "" when it is not a name. */
-function reportedOs(raw: string | undefined): string {
-  const os = (raw ?? "").toLowerCase();
-  return OS_OK.test(os) ? os : "";
-}
-
-/** The lines after the fence: what the script said, a login banner left out. */
-function afterFence(stdout: string): string[] {
-  const lines = stdout.split("\n");
-  const at = lines.indexOf(FENCE);
-  return at === -1 ? [] : lines.slice(at + 1).filter((line) => line !== "");
-}
-
-/** Whatever the case, the order a person reads; the raw name settles a tie (as `@yuki/places`). */
-function byName(left: { name: string }, right: { name: string }): number {
-  const a = left.name.toLowerCase();
-  const b = right.name.toLowerCase();
-  if (a !== b) return a < b ? -1 : 1;
-  return left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
+  return undefined;
 }
 
 /** The last few lines of what ssh said, for the log: never more than a screen's worth. */

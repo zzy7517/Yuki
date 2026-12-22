@@ -1,0 +1,346 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import { createWire } from "../src/pipe/wire-service";
+import { proxyOf, routeKey } from "../src/ssh/config-hosts";
+import { gitSubcommandOf, SshHosts } from "../src/ssh/hosts";
+import type { RemoteProgram } from "../src/ssh/remote";
+import type { RemoteRuntimes } from "../src/ssh/runtimes";
+import {
+  afterFence,
+  FENCE,
+  placeRefusal,
+  reportedOs,
+  reportedPath,
+} from "../src/ssh/shell-places";
+import { Store } from "../src/store";
+
+const MIGRATIONS = loadMigrations(
+  join(import.meta.dirname, "..", "src", "migrations"),
+);
+
+describe("SshHosts decomposed modules, git subcommand detection, and session SQL", () => {
+  const dirs: string[] = [];
+
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function makeTestHost() {
+    const dir = mkdtempSync(join(tmpdir(), "yuki-ssh-unit-"));
+    dirs.push(dir);
+    const db = openDatabase(join(dir, "host.sqlite"));
+    applyMigrations(db, MIGRATIONS);
+    const store = new Store(db);
+    const wire = createWire({ warn: () => undefined });
+    const hosts = new SshHosts(store, {
+      wire,
+      dataDir: dir,
+      configDir: join(dir, "empty-ssh"),
+      warn: () => undefined,
+    });
+    return { dir, db, store, hosts };
+  }
+
+  it("identifies the real git subcommand past -c, -C, --git-dir, and other global flags", () => {
+    expect(gitSubcommandOf(["fetch", "origin"])).toBe("fetch");
+    expect(
+      gitSubcommandOf([
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "core.sshCommand=ssh -o BatchMode=yes",
+        "fetch",
+        "--quiet",
+        "--no-write-fetch-head",
+        "--",
+        "origin",
+      ]),
+    ).toBe("fetch");
+    expect(
+      gitSubcommandOf([
+        "-C",
+        "/work/repo",
+        "--git-dir",
+        "/work/repo/.git",
+        "--work-tree",
+        "/work/repo",
+        "--no-pager",
+        "fetch",
+        "origin",
+      ]),
+    ).toBe("fetch");
+    expect(
+      gitSubcommandOf([
+        "--git-dir=/work/repo/.git",
+        "-cprotocol.ext.allow=never",
+        "ls-remote",
+        "--symref",
+        "origin",
+      ]),
+    ).toBe("ls-remote");
+    expect(gitSubcommandOf(["-c", "fetch"])).toBeUndefined();
+    expect(gitSubcommandOf(["--", "fetch"])).toBe("fetch");
+  });
+
+  it("applies the 60s/70s fetch timeout in SshHosts.git() even when global -c flags precede fetch", async () => {
+    const { db, hosts } = makeTestHost();
+    try {
+      const { record } = hosts.add({ host: "box.example", username: "dev" });
+      const calls: {
+        method: string;
+        params: Record<string, unknown>;
+        rpcLimit: number | undefined;
+      }[] = [];
+      const fakeProgram = {
+        request: async (
+          method: string,
+          params: Record<string, unknown>,
+          rpcLimit?: number,
+        ) => {
+          calls.push({ method, params, rpcLimit });
+          return {
+            code: 0,
+            stdout: "",
+            stderr: "",
+            missing: false,
+            timedOut: false,
+          };
+        },
+      } as unknown as RemoteProgram;
+
+      vi.spyOn(hosts, "requireProgram").mockReturnValue(fakeProgram);
+
+      await hosts.git(
+        record.machineId,
+        [
+          "-c",
+          "protocol.ext.allow=never",
+          "-c",
+          "core.sshCommand=ssh -o BatchMode=yes",
+          "fetch",
+          "--quiet",
+          "origin",
+        ],
+        "/remote/repo",
+      );
+      await hosts.git(
+        record.machineId,
+        ["-c", "protocol.ext.allow=never", "status", "--porcelain"],
+        "/remote/repo",
+      );
+
+      expect(calls).toHaveLength(2);
+      expect(calls[0]).toMatchObject({
+        method: "git.run",
+        params: { limitMs: 60_000, cwd: "/remote/repo" },
+        rpcLimit: 70_000,
+      });
+      expect(calls[1]?.params.limitMs).toBeUndefined();
+      expect(calls[1]?.rpcLimit).toBeUndefined();
+    } finally {
+      hosts.dispose();
+      db.close();
+    }
+  });
+
+  it("excludes soft-deleted and task temporary workspace conversations from SshHosts.sessions() ordinary chat links", async () => {
+    const { db, store, hosts } = makeTestHost();
+    try {
+      const { record } = hosts.add({ host: "box.example", username: "dev" });
+      const now = 1_700_000_000_000;
+
+      store.run(
+        "INSERT INTO agent (id, name, runtime, machine_id, instructions, created_at, updated_at) VALUES (?, ?, ?, ?, '', ?, ?)",
+        "agent-1",
+        "Coder",
+        "claude",
+        record.machineId,
+        now,
+        now,
+      );
+      store.run(
+        "INSERT INTO project (id, machine_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        "proj-1",
+        record.machineId,
+        "Demo",
+        now,
+        now,
+      );
+      store.run(
+        "INSERT INTO task (number, id, title, description, status, project_id, created_at, updated_at) VALUES (1, ?, 'Task 1', '', 'in_progress', 'proj-1', ?, ?)",
+        "task-1",
+        now,
+        now,
+      );
+
+      // 1. Soft-deleted main project chat (would win ORDER BY main DESC if deleted_at were ignored)
+      store.run(
+        "INSERT INTO conversation (id, scope, project_id, kind, name, main, own_context, archived, created_at, updated_at, deleted_at) VALUES (?, 'project', 'proj-1', 'group', 'Deleted Main', 1, 0, 0, ?, ?, ?)",
+        "conv-deleted",
+        now,
+        now,
+        now + 10,
+      );
+      // 2. Task temporary workspace chat (`scope = 'free'`, `workspace_task_id = 'task-1'`, earlier created_at than conv-alive)
+      store.run(
+        "INSERT INTO conversation (id, scope, workspace_task_id, project_id, kind, name, main, own_context, archived, created_at, updated_at) VALUES (?, 'free', 'task-1', 'proj-1', 'group', 'Temp Workspace Chat', 0, 0, 0, ?, ?)",
+        "conv-temp-task",
+        now + 1,
+        now + 1,
+      );
+      // 3. Alive ordinary project chat
+      store.run(
+        "INSERT INTO conversation (id, scope, project_id, kind, name, main, own_context, archived, created_at, updated_at) VALUES (?, 'project', 'proj-1', 'group', 'Alive Chat', 0, 0, 0, ?, ?)",
+        "conv-alive",
+        now + 2,
+        now + 2,
+      );
+
+      // Shared context session (`conversation_id IS NULL`) participating in all three conversations
+      store.run(
+        "INSERT INTO session (id, agent_id, conversation_id, project_id, purpose, runtime, cwd, created_at, updated_at) VALUES (?, 'agent-1', NULL, 'proj-1', 'chat', 'claude', '/remote/demo', ?, ?)",
+        "sess-shared",
+        now,
+        now,
+      );
+      for (const convId of ["conv-deleted", "conv-temp-task", "conv-alive"]) {
+        store.run(
+          "INSERT INTO participant (conversation_id, agent_id, session_id, invited_at) VALUES (?, 'agent-1', 'sess-shared', ?)",
+          convId,
+          now,
+        );
+      }
+
+      // Session directly bound to a task temporary workspace chat (`s.conversation_id = 'conv-temp-task'`)
+      store.run(
+        "INSERT INTO session (id, agent_id, conversation_id, project_id, purpose, runtime, cwd, created_at, updated_at) VALUES (?, 'agent-1', 'conv-temp-task', 'proj-1', 'chat', 'claude', '/remote/demo', ?, ?)",
+        "sess-temp-direct",
+        now,
+        now,
+      );
+
+      // Session directly bound to a soft-deleted chat with no alive fallback
+      store.run(
+        "INSERT INTO session (id, agent_id, conversation_id, project_id, purpose, runtime, cwd, created_at, updated_at) VALUES (?, 'agent-1', 'conv-deleted', 'proj-1', 'chat', 'claude', '/remote/demo', ?, ?)",
+        "sess-deleted-only",
+        now,
+        now,
+      );
+
+      vi.spyOn(hosts, "requireRuntimes").mockReturnValue({
+        sessionsOf: async () => [
+          {
+            sessionId: "remote-1",
+            hostId: "sess-shared",
+            runtimeId: "claude",
+            cwd: "/remote/demo",
+            live: true,
+            startedAt: now,
+            ageMs: 100,
+          },
+          {
+            sessionId: "remote-2",
+            hostId: "sess-temp-direct",
+            runtimeId: "claude",
+            cwd: "/remote/demo",
+            live: true,
+            startedAt: now,
+            ageMs: 100,
+          },
+          {
+            sessionId: "remote-3",
+            hostId: "sess-deleted-only",
+            runtimeId: "claude",
+            cwd: "/remote/demo",
+            live: true,
+            startedAt: now,
+            ageMs: 100,
+          },
+        ],
+      } as unknown as RemoteRuntimes);
+
+      const listed = await hosts.sessions(record.id);
+      expect(listed).toEqual([
+        {
+          sessionId: "remote-1",
+          hostId: "sess-shared",
+          agentId: "agent-1",
+          taskId: null,
+          conversationId: "conv-alive",
+          runtimeId: "claude",
+          cwd: "/remote/demo",
+          live: true,
+          startedAt: now,
+        },
+        {
+          sessionId: "remote-2",
+          hostId: "sess-temp-direct",
+          agentId: "agent-1",
+          taskId: "task-1",
+          conversationId: null,
+          runtimeId: "claude",
+          cwd: "/remote/demo",
+          live: true,
+          startedAt: now,
+        },
+        {
+          sessionId: "remote-3",
+          hostId: "sess-deleted-only",
+          agentId: "agent-1",
+          taskId: null,
+          conversationId: null,
+          runtimeId: "claude",
+          cwd: "/remote/demo",
+          live: true,
+          startedAt: now,
+        },
+      ]);
+    } finally {
+      hosts.dispose();
+      db.close();
+    }
+  });
+
+  it("preserves config-hosts routeKey expansion and shell-places fence/path parsing", () => {
+    expect(proxyOf("nc %h %p", "bastion")).toBeNull();
+    expect(
+      routeKey({
+        alias: "devbox",
+        host: "Box.Example",
+        port: 2222,
+        username: "Alice",
+        proxy: proxyOf("nc %h %p %r %n %%", ""),
+      }),
+    ).toBe(
+      "box.example\u00002222\u0000Alice\u0000proxy-command:nc Box.Example 2222 Alice devbox %",
+    );
+    expect(
+      routeKey({
+        alias: "devbox",
+        host: "box.example",
+        port: 22,
+        username: "alice",
+        proxy: proxyOf("nc %C", ""),
+      }),
+    ).toBe("");
+
+    expect(
+      afterFence(`Welcome banner!\n${FENCE}\nhome=/home/dev\nos=Linux\n`),
+    ).toEqual(["home=/home/dev", "os=Linux"]);
+    expect(reportedPath("/home/dev")).toBe("/home/dev");
+    expect(reportedPath("relative/path")).toBeNull();
+    expect(reportedPath("/bad\npath")).toBeNull();
+    expect(reportedOs("Darwin")).toBe("darwin");
+    expect(reportedOs("weird os!")).toBe("");
+    expect(
+      placeRefusal({ code: "not_found", detail: "missing" }),
+    ).toMatchObject({
+      problem: { code: "not_found", params: { detail: "missing" } },
+    });
+  });
+});
