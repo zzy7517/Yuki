@@ -437,6 +437,8 @@ export function createHost(options: HostOptions = {}) {
   ) {
     wire?.close();
     wire = undefined;
+    clearAhead();
+    stubOpenedSessions.delete(api);
     taskOutput.reset();
     void cache?.flush();
     cache = undefined;
@@ -519,6 +521,7 @@ export function createHost(options: HostOptions = {}) {
           }
         },
         dropped: () => {
+          openedSessions.delete(connection);
           taskOutput.reset();
           upgrades.refresh();
         },
@@ -580,8 +583,21 @@ export function createHost(options: HostOptions = {}) {
   /** Each change ahead of the host by row, so an older one's answer does not undo a newer one. */
   let aheadTurn = 0;
   const aheadTurns = new Map<string, number>();
+  const aheadTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  function clearAhead() {
+    for (const timer of aheadTimers.values()) clearTimeout(timer);
+    aheadTimers.clear();
+    aheadTurns.clear();
+    if (Object.keys(untracked(ahead)).length > 0) ahead.set({});
+  }
+  cleanup(clearAhead);
   function dropAhead(id: string, turn: number) {
     if (aheadTurns.get(id) !== turn) return;
+    const timer = aheadTimers.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      aheadTimers.delete(id);
+    }
     aheadTurns.delete(id);
     ahead.update((rows) => {
       const { [id]: _, ...rest } = rows;
@@ -601,6 +617,11 @@ export function createHost(options: HostOptions = {}) {
     work: () => Promise<T>,
   ): Promise<T> {
     const turn = ++aheadTurn;
+    const previousTimer = aheadTimers.get(id);
+    if (previousTimer !== undefined) {
+      clearTimeout(previousTimer);
+      aheadTimers.delete(id);
+    }
     aheadTurns.set(id, turn);
     // The fields that decide which list a row is in, rather than what it says: the list it
     // leaves and the one it joins make way for it before it moves.
@@ -610,7 +631,9 @@ export function createHost(options: HostOptions = {}) {
     try {
       const result = await work();
       // The host's copy is in by now, or is a moment away.
-      setTimeout(dropAhead, optimisticHold, id, turn);
+      if (aheadTurns.get(id) === turn) {
+        aheadTimers.set(id, setTimeout(dropAhead, optimisticHold, id, turn));
+      }
       return result;
     } catch (problem) {
       dropAhead(id, turn);
@@ -984,8 +1007,10 @@ export function follow(target: () => string | undefined) {
   };
 }
 
-/** Sessions a host has been asked to open, per host. */
-const openedSessions = new WeakMap<object, Set<string>>();
+/** Sessions a connection has asked the host to open, keyed by `Wire` generation (like `keptReleases`). */
+const openedSessions = new WeakMap<Wire, Set<string>>();
+/** Fallback for unit-test stub hosts that populate `state` without opening a `Wire`. */
+const stubOpenedSessions = new WeakMap<object, Set<string>>();
 
 /**
  * Follow a session's view (`sessions.<id>`). A session the host has not opened since it started
@@ -994,23 +1019,48 @@ const openedSessions = new WeakMap<object, Set<string>>();
  */
 export function followSession(session: () => string | undefined) {
   const host = useHost();
-  const opened = openedSessions.get(host) ?? new Set<string>();
-  openedSessions.set(host, opened);
   const ready = signal<string | undefined>(undefined);
   effect(() => {
     const id = session();
-    if (!id || opened.has(id)) {
+    const wire = host.subscriptionWire();
+    const isOpen = host.state().status === "open";
+    if (!id || !isOpen) {
+      ready.set(undefined);
+      return;
+    }
+    let opened = wire ? openedSessions.get(wire) : stubOpenedSessions.get(host);
+    if (!opened) {
+      opened = new Set<string>();
+      if (wire) openedSessions.set(wire, opened);
+      else stubOpenedSessions.set(host, opened);
+    }
+    if (opened.has(id)) {
       ready.set(id);
       return;
     }
+    ready.set(undefined);
+    const currentOpened = opened;
     void host
       .call("sessions", "resync", { session: id })
       .then(
-        () => opened.add(id),
+        () => {
+          if (
+            untracked(host.subscriptionWire) === wire &&
+            untracked(host.state).status === "open"
+          ) {
+            currentOpened.add(id);
+          }
+        },
         () => {},
       )
       .finally(() => {
-        if (untracked(session) === id) ready.set(id);
+        if (
+          untracked(session) === id &&
+          untracked(host.subscriptionWire) === wire &&
+          untracked(host.state).status === "open"
+        ) {
+          ready.set(id);
+        }
       });
   });
   follow(() => {
