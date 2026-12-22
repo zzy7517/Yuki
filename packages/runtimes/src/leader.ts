@@ -2,21 +2,21 @@ import type { RefusedSessionOptions, SessionOptions } from "@botiverse/oar";
 import { AGENT_RUNTIMES } from "@yuki/client-contracts";
 
 type BuiltinRuntime = (typeof AGENT_RUNTIMES)[number];
-type LeaderRuntime = "claude" | "codex";
+type LeaderRuntime = "claude" | "codex" | "antigravity";
 
 const KNOWN_RUNTIMES = new Set<string>(AGENT_RUNTIMES);
 
-/** Compile-time exhaustive narrowing for built-in runtimes that support Leader restrictions. */
+/** Compile-time exhaustive narrowing for built-in runtimes that support Leader sessions. */
 function leaderRuntimeOf(runtime: string): LeaderRuntime | undefined {
   if (!KNOWN_RUNTIMES.has(runtime)) return undefined;
   const id = runtime as BuiltinRuntime;
   switch (id) {
     case "claude":
     case "codex":
+    case "antigravity":
       return id;
     case "opencode":
     case "pi":
-    case "antigravity":
     case "grok":
     case "qwen":
     case "cursor":
@@ -43,6 +43,10 @@ export const YUKI_MCP_BRIDGE_NAME = "yuki";
 // Deliberately invalid in stock OAR. An older SSH adapter must reject this
 // instead of opening a thread that inherited the user's MCP servers.
 const leaderDeny = "yuki:leader";
+
+// Marker carried in `SessionOptions.env` for runtimes without native CLI deny
+// flags (Antigravity), so SSH permission checks still recognize a Leader launch.
+const leaderEnv = "YUKI_LEADER";
 
 const codexDisabled = [
   "shell_tool",
@@ -75,6 +79,12 @@ export function leaderRefusal(
   refused: RefusedSessionOptions | undefined,
 ): string | undefined {
   const leader = leaderRuntimeOf(runtime);
+  if (leader === "antigravity") {
+    const reason = refused?.mcpServers ?? refused?.env;
+    if (reason !== undefined)
+      return `Leader restrictions unavailable on ${runtime}: ${reason}`;
+    return undefined;
+  }
   const reason =
     refused?.launchArgs ??
     refused?.disallowedTools ??
@@ -83,7 +93,7 @@ export function leaderRefusal(
   if (reason !== undefined)
     return `Leader restrictions unavailable on ${runtime}: ${reason}`;
   if (leader !== undefined) return undefined;
-  return `Leader restrictions unavailable on ${runtime}. Choose Claude Code or Codex.`;
+  return `Leader restrictions unavailable on ${runtime}. Choose Claude Code, Codex, or Antigravity.`;
 }
 
 export function leaderOptions(
@@ -95,6 +105,12 @@ export function leaderOptions(
   if (refusal !== undefined) throw new Error(refusal);
   const leader = leaderRuntimeOf(runtime)!;
   switch (leader) {
+    case "antigravity":
+      return {
+        // agy acp exposes no verified native tool-denial or user-configuration
+        // exclusion; mark the launch in env so SSH checks still recognize it.
+        env: { [leaderEnv]: "1" },
+      };
     case "codex":
       return {
         // OAR also sends this sandbox explicitly in thread/resume and thread/fork.
@@ -146,6 +162,7 @@ export function leaderOptions(
 export function isLeaderLaunch(options: SessionOptions): boolean {
   return (
     options.launchArgs?.includes("--restricted") === true ||
-    options.disallowedTools?.includes(leaderDeny) === true
+    options.disallowedTools?.includes(leaderDeny) === true ||
+    options.env?.[leaderEnv] === "1"
   );
 }

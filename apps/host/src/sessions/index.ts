@@ -52,6 +52,7 @@ import {
 } from "@botiverse/oar";
 import { userQuestionOf } from "@botiverse/oar/observe";
 import { leaderOptions, SessionWork } from "@yuki/runtimes";
+import { bridgeLocalTools } from "../mcp/local-bridge";
 import { mergeMcpServers, type SessionMcp } from "../mcp/session";
 import type {
   AgentMessage,
@@ -241,6 +242,12 @@ const COLUMNS = `id, agent_id, conversation_id, project_id,
 /** The host's tools of one task session, served over MCP: what a runtime session is opened with, and how to stop serving them. */
 export interface TaskToolServer {
   server: Extract<McpServer, { type: "http" }>;
+  close(): Promise<void>;
+}
+
+/** What a live session holds for its host tools: HTTP directly, or a local credential-free stdio bridge. */
+interface SessionTools {
+  server: McpServer;
   close(): Promise<void>;
 }
 
@@ -493,8 +500,16 @@ function refusalsOf(
         .refusedSessionOptions ?? {});
 }
 
-/**
- * Whether this runtime takes images with a prompt. False when it says nothing of them, or the
+/** Whether this runtime accepts stdio MCP entries at this installation (assumed true when undeclared). */
+function supportsStdioMcp(
+  runtime: Runtime,
+  installation: AvailableInstallation,
+): boolean {
+  const transports = runtime.sessionCapabilities?.(installation)?.mcpTransports;
+  return transports === undefined || transports.includes("stdio");
+}
+
+/** Whether this runtime takes images with a prompt. False when it says nothing of them, or the
  * declaration cannot be read without an installation in hand: a turn is never failed for an image
  * it would refuse (`capabilities.images` false rejects the prompt).
  */
@@ -670,7 +685,7 @@ interface LiveStart {
   resumed: boolean;
   leader?: boolean;
   instructed: boolean;
-  tools?: TaskToolServer | undefined;
+  tools?: SessionTools | undefined;
   /** The machine's record the transcript stood at, for a session of an SSH machine taken up again. */
   skipBefore?: number | undefined;
   /** A turn is under way on the machine there: it is this host's from the first record replayed. */
@@ -778,7 +793,7 @@ export class Live {
   readonly #off: () => void;
   readonly #offFrames: (() => void) | undefined;
   /** The host's tools the session was opened with; they stop being served with it. */
-  readonly #tools: TaskToolServer | undefined;
+  readonly #tools: SessionTools | undefined;
   /**
    * The machine's record the transcript stood at when this was taken up, on a session of an SSH
    * machine that a host starting again found there: what it said up to it is folded already, and
@@ -2182,7 +2197,8 @@ export class Sessions {
       const refused = refusalsOf(runtime, installed);
       return (
         refused.mcpServers === undefined &&
-        refused.mcpServerCredentials === undefined
+        (refused.mcpServerCredentials === undefined ||
+          supportsStdioMcp(runtime, installed))
       );
     } catch {
       return false;
@@ -2212,9 +2228,15 @@ export class Sessions {
     );
     const refused = refusalsOf(runtime, installation);
     // On an SSH machine the host's tools cross as a stdio server the machine starts
-    // (`ssh/runtimes.ts`): a runtime that takes those, and no credentials with them, is given
-    // them all the same.
-    if (machine === null) return refused;
+    // (`ssh/runtimes.ts`). Locally, a runtime that refuses MCP credentials but takes stdio MCP
+    // receives a credential-free local stdio bridge (`mcp/local-bridge.ts`).
+    if (
+      machine === null &&
+      (refused.mcpServers !== undefined ||
+        refused.mcpServerCredentials === undefined ||
+        !supportsStdioMcp(runtime, installation))
+    )
+      return refused;
     const cleared = { ...refused };
     delete cleared.mcpServerCredentials;
     return cleared;
@@ -4012,9 +4034,24 @@ export class Sessions {
         throw new Unavailable(messageOf(error));
       }
     }
-    const tools = await this.#toolsFor(first);
-    if (leader && first.purpose === "chat" && !tools)
+    const rawTools = await this.#toolsFor(first);
+    if (leader && first.purpose === "chat" && !rawTools)
       throw new Unavailable("Leader sessions require the host tools.");
+    let tools: SessionTools | undefined = rawTools;
+    if (
+      remote === null &&
+      rawTools !== undefined &&
+      refused.mcpServers === undefined &&
+      refused.mcpServerCredentials !== undefined &&
+      supportsStdioMcp(runtime, installation)
+    ) {
+      try {
+        tools = await bridgeLocalTools(rawTools, this.#warn);
+      } catch (error) {
+        await rawTools.close().catch(() => undefined);
+        throw unavailable(first, error);
+      }
+    }
     this.#keepLaunchModel(first, agent.model);
     const options = this.#options(
       runtime,
@@ -4154,7 +4191,7 @@ export class Sessions {
     agent: AgentSnapshot,
     name: string,
     effort: string | undefined,
-    tools: TaskToolServer | undefined,
+    tools: SessionTools | undefined,
     leader: boolean,
     hostQuestions: boolean,
     directories: readonly string[],

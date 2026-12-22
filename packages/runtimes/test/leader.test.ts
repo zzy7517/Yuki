@@ -4,7 +4,7 @@
  * that is the host's to say when the session opens.
  */
 import { describe, expect, it } from "vitest";
-import { leaderOptions, leaderRefusal } from "../src/leader";
+import { isLeaderLaunch, leaderOptions, leaderRefusal } from "../src/leader";
 
 /** What blocks a Leader session, per runtime: the option `leaderOptions` cannot do without. */
 const blocking = [
@@ -16,13 +16,25 @@ const blocking = [
   ["codex", "disallowedTools"],
   ["codex", "mcpServers"],
   ["codex", "env"],
+  ["antigravity", "mcpServers"],
+  ["antigravity", "env"],
 ] as const;
 
 describe("what may be a Leader", () => {
-  it("opens Claude Code and Codex as a Leader, and no other runtime", () => {
+  it("opens Claude Code, Codex, and Antigravity as a Leader, and no other runtime", () => {
     expect(leaderRefusal("claude", undefined)).toBeUndefined();
     expect(leaderRefusal("claude", {})).toBeUndefined();
     expect(leaderRefusal("codex", {})).toBeUndefined();
+    expect(leaderRefusal("antigravity", undefined)).toBeUndefined();
+    expect(
+      leaderRefusal("antigravity", {
+        disallowedTools: "agy CLI ACP exposes no verified tool-denial channel",
+        userConfiguration:
+          "antigravity has no verified separation of user configuration from its native login",
+        mcpServerCredentials:
+          "antigravity stores MCP headers in plain text in its conversation database",
+      }),
+    ).toBeUndefined();
     // Mistral Vibe: vibe-acp takes no launch argument, so nothing confines it to the host's tools.
     expect(
       leaderRefusal("vibe", {
@@ -31,12 +43,12 @@ describe("what may be a Leader", () => {
     ).toBe(
       "Leader restrictions unavailable on vibe: vibe-acp takes no launch arguments",
     );
-    // One that declares nothing still cannot: only those two open with restrictions.
+    // One that declares nothing still cannot: only Claude Code, Codex, and Antigravity open as one.
     expect(leaderRefusal("pi", {})).toBe(
-      "Leader restrictions unavailable on pi. Choose Claude Code or Codex.",
+      "Leader restrictions unavailable on pi. Choose Claude Code, Codex, or Antigravity.",
     );
     expect(leaderRefusal("acp.mine", undefined)).toBe(
-      "Leader restrictions unavailable on acp.mine. Choose Claude Code or Codex.",
+      "Leader restrictions unavailable on acp.mine. Choose Claude Code, Codex, or Antigravity.",
     );
   });
 
@@ -53,11 +65,31 @@ describe("what may be a Leader", () => {
   it.each([
     ["codex", "userConfiguration"],
     ["claude", "env"],
+    ["antigravity", "disallowedTools"],
+    ["antigravity", "userConfiguration"],
+    ["antigravity", "launchArgs"],
+    ["antigravity", "mcpServerCredentials"],
   ] as const)("is not kept from %s by a refusal of %s", (runtime, key) => {
-    // Codex keeps its configuration (its own switches close it); Claude Code needs no env.
+    // Codex keeps its configuration (its own switches close it); Claude Code needs no env;
+    // Antigravity opens with soft prompt guidance and a credential-free stdio bridge.
     expect(
       leaderRefusal(runtime, { [key]: "this one is refused" }),
     ).toBeUndefined();
+  });
+
+  it("marks Antigravity Leader launches via env without Claude or Codex flags", () => {
+    const options = leaderOptions(
+      "antigravity",
+      {
+        disallowedTools: "no deny channel",
+        userConfiguration: "no exclusion",
+        mcpServerCredentials: "no headers",
+      },
+      false,
+    );
+    expect(options).toEqual({ env: { YUKI_LEADER: "1" } });
+    expect(isLeaderLaunch({ cwd: "/tmp", ...options })).toBe(true);
+    expect(isLeaderLaunch({ cwd: "/tmp" })).toBe(false);
   });
 
   it("names the first of what is lacking in a fixed order", () => {
@@ -86,6 +118,7 @@ describe("what may be a Leader", () => {
     ])[] = [
       ["claude", undefined],
       ["codex", {}],
+      ["antigravity", { disallowedTools: "no deny channel" }],
       ["vibe", { launchArgs: "vibe-acp takes no launch arguments" }],
       ["pi", {}],
       ...blocking.map(
