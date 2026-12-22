@@ -12,10 +12,15 @@ import {
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+import { bundleOf } from "../src/ssh/deploy";
 import { TaskOutputTracker } from "../src/tasks/output";
 import { connect, section, until } from "./client";
+import { farAgent, longTurns, runIs } from "./ssh-agents-helpers";
+import { usual, yard } from "./sshyard";
 import { registryOf, runtimeOf, World } from "./world";
+
+const repoRoot = join(import.meta.dirname, "..", "..", "..");
 
 function latch() {
   let open!: () => void;
@@ -36,217 +41,136 @@ function waitOrAbort(turn: ScriptedTurn, gate: { wait: Promise<void> }) {
 
 function fakeClock() {
   let now = 1_000;
-  let nextId = 1;
-  const scheduled = new Map<number, { due: number; fn: () => void }>();
   return {
     now: () => now,
-    schedule: (fn: () => void, ms: number) => {
-      const id = nextId++;
-      scheduled.set(id, { due: now + ms, fn });
-      return id as unknown as ReturnType<typeof setTimeout>;
-    },
-    unschedule: (timer: ReturnType<typeof setTimeout>) => {
-      scheduled.delete(timer as unknown as number);
-    },
     advance: (ms: number) => {
-      const target = now + ms;
-      for (;;) {
-        let next: [number, { due: number; fn: () => void }] | undefined;
-        for (const entry of scheduled.entries()) {
-          if (entry[1].due > target) continue;
-          if (!next || entry[1].due < next[1].due) next = entry;
-        }
-        if (!next) break;
-        scheduled.delete(next[0]);
-        now = next[1].due;
-        next[1].fn();
-      }
-      now = target;
+      now += ms;
     },
-    pendingCount: () => scheduled.size,
   };
 }
 
 describe("TaskOutputTracker", () => {
-  it("starts immediately on visible text, throttles refreshes, settles on silence, and resumes smoothly", () => {
+  it("starts immediately on active work, throttles refreshes, stays active across long pauses, and stops on explicit idle", () => {
     const clock = fakeClock();
     const emitted: TaskOutputEvent[] = [];
     const tracker = new TaskOutputTracker({
       emit: (event) => emitted.push(event),
       isExecutorRun: () => true,
       now: clock.now,
-      schedule: clock.schedule,
-      unschedule: clock.unschedule,
     });
 
-    // Leading whitespace-only deltas do not falsely start an active stream.
-    tracker.note({
-      taskId: "t1",
-      runId: "r1",
-      state: "active",
-      hasVisibleText: false,
-    });
-    expect(emitted).toEqual([]);
-
-    // First visible delta starts immediately.
-    tracker.note({
-      taskId: "t1",
-      runId: "r1",
-      state: "active",
-      hasVisibleText: true,
-    });
+    // Any active signal (turn start, thinking, tool call, text) starts immediately.
+    tracker.note({ taskId: "t1", runId: "r1", state: "active" });
     expect(emitted).toEqual([{ taskId: "t1", runId: "r1", state: "active" }]);
 
-    // Rapid deltas within the refresh window reset the silence timer without spamming frames.
+    // Rapid signals within the refresh window do not spam wire frames.
     clock.advance(100);
-    tracker.note({
-      taskId: "t1",
-      runId: "r1",
-      state: "active",
-      hasVisibleText: false,
-    });
+    tracker.note({ taskId: "t1", runId: "r1", state: "active" });
     expect(emitted).toHaveLength(1);
 
     clock.advance(TASK_OUTPUT_REFRESH_MS);
-    tracker.note({
-      taskId: "t1",
-      runId: "r1",
-      state: "active",
-      hasVisibleText: true,
-    });
+    tracker.note({ taskId: "t1", runId: "r1", state: "active" });
     expect(emitted).toEqual([
       { taskId: "t1", runId: "r1", state: "active" },
       { taskId: "t1", runId: "r1", state: "active" },
     ]);
 
-    // Still active just before the silence window elapses.
-    clock.advance(TASK_OUTPUT_IDLE_MS - 1);
+    // Long silence (e.g. tool execution or model inference >10s) must NOT auto-settle to idle.
+    clock.advance(TASK_OUTPUT_IDLE_MS * 30);
     expect(emitted).toHaveLength(2);
 
-    // Silence reaches TASK_OUTPUT_IDLE_MS -> settles to idle.
-    clock.advance(1);
+    // Explicit idle stops immediately, and duplicate idle is deduplicated.
+    tracker.note({ taskId: "t1", runId: "r1", state: "idle" });
+    tracker.note({ taskId: "t1", runId: "r1", state: "idle" });
     expect(emitted).toEqual([
       { taskId: "t1", runId: "r1", state: "active" },
       { taskId: "t1", runId: "r1", state: "active" },
       { taskId: "t1", runId: "r1", state: "idle" },
     ]);
-    expect(clock.pendingCount()).toBe(0);
 
-    // Resumed output starts immediately again, and explicit idle stops immediately without duplicate timeout idle.
-    tracker.note({
-      taskId: "t1",
-      runId: "r1",
-      state: "active",
-      hasVisibleText: true,
-    });
-    tracker.note({ taskId: "t1", runId: "r1", state: "idle" });
-    clock.advance(TASK_OUTPUT_IDLE_MS * 2);
-    expect(emitted.slice(3)).toEqual([
-      { taskId: "t1", runId: "r1", state: "active" },
-      { taskId: "t1", runId: "r1", state: "idle" },
-    ]);
-    expect(clock.pendingCount()).toBe(0);
+    // Resumed work emits active immediately again.
+    tracker.note({ taskId: "t1", runId: "r1", state: "active" });
+    expect(emitted[3]).toEqual({ taskId: "t1", runId: "r1", state: "active" });
+
+    // clearTask settles active tasks to idle once.
+    tracker.clearTask("t1");
+    tracker.clearTask("t1");
+    expect(emitted[4]).toEqual({ taskId: "t1", runId: "r1", state: "idle" });
+    expect(emitted).toHaveLength(5);
+
     tracker.dispose();
   });
 
-  it("isolates tasks and runs, ignores non-executor runs, and ignores stale run idle", () => {
+  it("isolates tasks and runs, forwards immediate idle for executing runs, and ignores non-executor or stale runs", () => {
     const clock = fakeClock();
     const emitted: TaskOutputEvent[] = [];
-    const allowed = new Set<string>(["t1:r1", "t2:r2"]);
+    const allowed = new Set<string>(["t1:r1", "t2:r2", "t3:r3"]);
     const tracker = new TaskOutputTracker({
       emit: (event) => emitted.push(event),
       isExecutorRun: (taskId, runId) => allowed.has(`${taskId}:${runId}`),
       now: clock.now,
-      schedule: clock.schedule,
-      unschedule: clock.unschedule,
     });
 
-    // Reviewer or ended run is ignored.
-    tracker.note({
-      taskId: "t1",
-      runId: "review-1",
-      state: "active",
-      hasVisibleText: true,
-    });
+    // Reviewer or ended run is ignored for both active and idle.
+    tracker.note({ taskId: "t1", runId: "review-1", state: "active" });
+    tracker.note({ taskId: "t1", runId: "review-1", state: "idle" });
     expect(emitted).toEqual([]);
 
-    tracker.note({
-      taskId: "t1",
-      runId: "r1",
-      state: "active",
-      hasVisibleText: true,
-    });
-    tracker.note({
-      taskId: "t2",
-      runId: "r2",
-      state: "active",
-      hasVisibleText: true,
-    });
+    // An executing run pausing before any active signal still forwards its idle frame once.
+    tracker.note({ taskId: "t3", runId: "r3", state: "idle" });
+    tracker.note({ taskId: "t3", runId: "r3", state: "idle" });
+    expect(emitted).toEqual([{ taskId: "t3", runId: "r3", state: "idle" }]);
+
+    tracker.note({ taskId: "t1", runId: "r1", state: "active" });
+    tracker.note({ taskId: "t2", runId: "r2", state: "active" });
     // Stopping t1 leaves t2 active.
     tracker.note({ taskId: "t1", runId: "r1", state: "idle" });
-    expect(emitted).toEqual([
+    expect(emitted.slice(1)).toEqual([
       { taskId: "t1", runId: "r1", state: "active" },
       { taskId: "t2", runId: "r2", state: "active" },
       { taskId: "t1", runId: "r1", state: "idle" },
     ]);
 
-    // A new run on t2 supersedes r2; a late idle from r2 must not clear r3.
-    allowed.add("t2:r3");
-    tracker.note({
-      taskId: "t2",
-      runId: "r3",
-      state: "active",
-      hasVisibleText: true,
-    });
+    // A new run on t2 supersedes r2; a late idle from r2 must not clear r4.
+    allowed.add("t2:r4");
+    tracker.note({ taskId: "t2", runId: "r4", state: "active" });
     tracker.note({ taskId: "t2", runId: "r2", state: "idle" });
-    expect(emitted.slice(3)).toEqual([
+    expect(emitted.slice(4)).toEqual([
       { taskId: "t2", runId: "r2", state: "idle" },
-      { taskId: "t2", runId: "r3", state: "active" },
+      { taskId: "t2", runId: "r4", state: "active" },
     ]);
 
     tracker.dispose();
-    expect(clock.pendingCount()).toBe(0);
   });
 });
 
-describe("task output wire events", () => {
-  it("streams active/idle for an unopened task, ignores silent/tool/thinking work, isolates tasks, and does not replay on reconnect", async () => {
-    const startSpeakA = latch();
+describe("task output wire events", { timeout: 15_000 }, () => {
+  it("stays active across thinking, long tool execution, streaming text, and steering for unopened background tasks, then settles on end", async () => {
     const startToolA = latch();
     const endToolA = latch();
-    const resumeSpeakA = latch();
+    const startSpeakA = latch();
     const finishA = latch();
 
-    const startSpeakB = latch();
     const finishB = latch();
 
     const runtimes = registryOf(
+      runtimeOf("antigravity", async (turn) => {
+        // Pure thinking phase without any text output must emit active immediately.
+        turn.think("Planning changes across host and client.");
+        await waitOrAbort(turn, startToolA);
+        // Tool execution phase must stay active (never emit idle on tool_call_started or silence).
+        await turn.tool("run_cmd", '{"cmd":"pnpm test"}', async () => {
+          await waitOrAbort(turn, endToolA);
+          return "ok";
+        });
+        await waitOrAbort(turn, startSpeakA);
+        turn.say("Applying the sidebar animation fix.");
+        await waitOrAbort(turn, finishA);
+        turn.say("Checked dark mode as requested.");
+      }),
       runtimeOf("claude", async (turn) => {
-        if (turn.input.includes("Task Alpha")) {
-          // Silent + reasoning + tool call before any visible message must NOT trigger output activity.
-          turn.think("Planning internally before speaking.");
-          await turn.tool("read_file", '{"path":"README.md"}', () => "ok");
-          await waitOrAbort(turn, startSpeakA);
-          // Public progress commentary / streaming message arrives -> active.
-          turn.say("Inspecting ");
-          turn.say("the workspace.");
-          await waitOrAbort(turn, startToolA);
-          // Tool call starts -> immediately idle even while running.
-          await turn.tool(
-            "run_cmd",
-            '{"cmd":"pnpm test"}',
-            async () => await waitOrAbort(turn, endToolA),
-          );
-          await waitOrAbort(turn, resumeSpeakA);
-          // Resumed visible output -> active again.
-          turn.say("All checks pass.");
-          await waitOrAbort(turn, finishA);
-          return;
-        }
-        // Task Beta stays quiet until released.
-        turn.think("Beta thinking quietly.");
-        await waitOrAbort(turn, startSpeakB);
-        turn.say("Beta streaming response.");
+        // Unopened background task that only thinks until finished.
+        turn.think("Auditing UI surfaces quietly.");
         await waitOrAbort(turn, finishB);
       }),
     );
@@ -258,12 +182,12 @@ describe("task output wire events", () => {
     try {
       const folder = join(world.dataDir, "plain");
       mkdirSync(folder, { recursive: true });
-      const ada = await world.agent("Ada", "claude");
+      const neon = await world.agent("Neon", "antigravity");
       const mira = await world.agent("Mira", "claude");
       const { project } = await world.project(folder);
-      const chat = await world.conversation(project.id, [ada.id]);
+      const chat = await world.conversation(project.id, [neon.id]);
 
-      // Subscribe ONLY to `tasks` — never open or subscribe to the tasks' execution conversations!
+      // Subscribe ONLY to `tasks` — never open or subscribe to the tasks' execution conversations.
       world.client.wire.subscribe("tasks");
       const events: TaskOutputEvent[] = [];
       const off = world.client.wire.onEvent("tasks", (event) => {
@@ -277,7 +201,7 @@ describe("task output wire events", () => {
         {
           conversationId: chat.id,
           tasks: [
-            { title: "Task Alpha", assignee: ada.id },
+            { title: "Task Alpha", assignee: neon.id },
             { title: "Task Beta", assignee: mira.id },
           ],
         },
@@ -302,12 +226,7 @@ describe("task output wire events", () => {
       const alphaRunId = taskRow(alpha.id)!.runId!;
       const betaRunId = taskRow(beta.id)!.runId!;
 
-      // Wait briefly while both tasks only think / run tools -> zero output events!
-      await new Promise((resolve) => setTimeout(resolve, 80));
-      expect(events).toEqual([]);
-
-      // Alpha begins streaming message text -> active arrives for Alpha only.
-      startSpeakA.open();
+      // Both tasks emit active during pure thinking without any text_delta.
       await until(
         () =>
           events.some(
@@ -315,12 +234,32 @@ describe("task output wire events", () => {
               e.taskId === alpha.id &&
               e.runId === alphaRunId &&
               e.state === "active",
+          ) &&
+          events.some(
+            (e) =>
+              e.taskId === beta.id &&
+              e.runId === betaRunId &&
+              e.state === "active",
           ),
-        "Alpha active output event",
+        "both thinking tasks to emit active",
       );
-      expect(events.some((e) => e.taskId === beta.id)).toBe(false);
+      expect(events.some((e) => e.state === "idle")).toBe(false);
 
-      // A newly connected client subscribing to `tasks` must NOT receive replayed historical output events.
+      // Entering a long-running tool call must NOT emit idle even past the old 1s silence window.
+      startToolA.open();
+      await new Promise((resolve) =>
+        setTimeout(resolve, TASK_OUTPUT_IDLE_MS + 150),
+      );
+      expect(
+        events.some((e) => e.taskId === alpha.id && e.state === "idle"),
+      ).toBe(false);
+      expect(
+        events.some((e) => e.taskId === beta.id && e.state === "idle"),
+      ).toBe(false);
+      expect(taskRow(alpha.id)?.runStatus).toBe("running");
+
+      // A newly connected client subscribing to `tasks` sees the running task snapshot immediately
+      // without relying on replayed transient events.
       const late = connect(`${world.host.url.replace("http://", "ws://")}/ws`);
       await until(() => late.state().status === "open", "late client open");
       const lateEvents: TaskOutputEvent[] = [];
@@ -332,15 +271,48 @@ describe("task output wire events", () => {
       await until(
         () =>
           (section<TaskListSections["list"]>(late, "tasks", "list") ?? []).some(
-            (row) => row.id === alpha.id,
+            (row) => row.id === alpha.id && row.runStatus === "running",
           ),
-        "late client to receive tasks snapshot",
+        "late client to receive running task snapshot",
       );
-      await new Promise((resolve) => setTimeout(resolve, 60));
       expect(lateEvents).toEqual([]);
 
-      // Alpha enters a tool call -> immediately idle while still running.
-      startToolA.open();
+      // Finish tool call, stream text, and steer: Alpha stays active throughout (no false idle).
+      endToolA.open();
+      startSpeakA.open();
+      const executionConversationId = world.host.store.value<string>(
+        "SELECT id FROM conversation WHERE task_id = ?",
+        alpha.id,
+      );
+      expect(typeof executionConversationId).toBe("string");
+      await world.call("conversations", "send", {
+        conversationId: executionConversationId!,
+        text: "Please also check dark mode",
+        mode: "steer",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(
+        events.some((e) => e.taskId === alpha.id && e.state === "idle"),
+      ).toBe(false);
+
+      // Ending Beta (thinking-only run without report/text ends as failed) emits idle for Beta only while Alpha remains active.
+      finishB.open();
+      await until(
+        () =>
+          events.some(
+            (e) =>
+              e.taskId === beta.id &&
+              e.runId === betaRunId &&
+              e.state === "idle",
+          ) && taskRow(beta.id)?.runStatus === "failed",
+        "Beta idle and failed",
+      );
+      expect(
+        events.some((e) => e.taskId === alpha.id && e.state === "idle"),
+      ).toBe(false);
+
+      // Ending Alpha emits idle and completes its run.
+      finishA.open();
       await until(
         () =>
           events.some(
@@ -348,64 +320,8 @@ describe("task output wire events", () => {
               e.taskId === alpha.id &&
               e.runId === alphaRunId &&
               e.state === "idle",
-          ),
-        "Alpha immediate idle on tool_call_started",
-      );
-      expect(taskRow(alpha.id)?.runStatus).toBe("running");
-
-      // Beta starts streaming independently while Alpha is quiet in its tool call.
-      startSpeakB.open();
-      await until(
-        () =>
-          events.some(
-            (e) =>
-              e.taskId === beta.id &&
-              e.runId === betaRunId &&
-              e.state === "active",
-          ),
-        "Beta active output event",
-      );
-
-      // Alpha finishes tool call and resumes speaking -> active again.
-      const beforeResume = events.length;
-      endToolA.open();
-      resumeSpeakA.open();
-      await until(
-        () =>
-          events
-            .slice(beforeResume)
-            .some(
-              (e) =>
-                e.taskId === alpha.id &&
-                e.runId === alphaRunId &&
-                e.state === "active",
-            ),
-        "Alpha resumed active event",
-      );
-
-      // Both turns end -> idle emitted immediately for each.
-      const beforeEnd = events.length;
-      finishA.open();
-      finishB.open();
-      await until(
-        () =>
-          events
-            .slice(beforeEnd)
-            .some(
-              (e) =>
-                e.taskId === alpha.id &&
-                e.runId === alphaRunId &&
-                e.state === "idle",
-            ) &&
-          events
-            .slice(beforeEnd)
-            .some(
-              (e) =>
-                e.taskId === beta.id &&
-                e.runId === betaRunId &&
-                e.state === "idle",
-            ),
-        "both tasks to emit idle on turn end",
+          ) && taskRow(alpha.id)?.runStatus === "completed",
+        "Alpha idle and completed",
       );
 
       off();
@@ -414,33 +330,25 @@ describe("task output wire events", () => {
       await world.halt();
     }
   });
+});
 
-  it("settles to idle after silence without explicit end, resumes on next delta, and clears on user steer", async () => {
-    const resumeAfterSilence = latch();
-    const finishTurn = latch();
+describe("SSH remote task output wire events", { timeout: 120_000 }, () => {
+  beforeAll(async () => {
+    await bundleOf(repoRoot)();
+  }, 120_000);
 
-    const runtimes = registryOf(
-      runtimeOf("claude", async (turn) => {
-        turn.say("First streaming update.");
-        // Stay silent while still running until the test confirms silence-triggered idle.
-        await waitOrAbort(turn, resumeAfterSilence);
-        turn.say("Resumed streaming update.");
-        await waitOrAbort(turn, finishTurn);
-        turn.say("Checked dark mode as requested.");
-      }),
-    );
-
-    const world = await World.start({
-      runtimes,
-      isRepository: async () => false,
-    });
+  it("emits active while an unopened SSH remote task executes and idle when it completes", async () => {
+    const lab = await yard({ runs: true }, usual);
+    const { world, addProject } = lab;
     try {
-      const folder = join(world.dataDir, "plain");
-      mkdirSync(folder, { recursive: true });
-      const ada = await world.agent("Ada", "claude");
-      const { project } = await world.project(folder);
-      const chat = await world.conversation(project.id, [ada.id]);
+      longTurns(join(lab.home, "repo"), 6);
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const { project } = await addProject(host.machineId, "~/repo");
+      const far = await farAgent(world, host.machineId);
 
+      // Subscribe ONLY to `tasks` — never open the remote task page or session stream.
       world.client.wire.subscribe("tasks");
       const events: TaskOutputEvent[] = [];
       const off = world.client.wire.onEvent("tasks", (event) => {
@@ -452,86 +360,35 @@ describe("task output wire events", () => {
         "tasks",
         "create",
         {
-          conversationId: chat.id,
-          tasks: [{ title: "Silent pause task", assignee: ada.id }],
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Remote SSH task",
+              description: "Run work on remote host.",
+              assignee: far.id,
+            },
+          ],
         },
       );
       const task = created.tasks[0]!;
-      const board = () =>
-        section<TaskListSections["list"]>(world.client, "tasks", "list") ?? [];
-      const row = () => board().find((item) => item.id === task.id);
 
       await until(
-        () =>
-          events.some((e) => e.taskId === task.id && e.state === "active") &&
-          typeof row()?.runId === "string",
-        "initial active event",
-      );
-      const runId = row()!.runId!;
-
-      // Without an explicit end event, host settles to idle after ~1s of silence while still running.
-      await until(
-        () =>
-          events.some(
-            (e) =>
-              e.taskId === task.id && e.runId === runId && e.state === "idle",
-          ),
-        "silence timeout idle event",
-      );
-      expect(row()?.runStatus).toBe("running");
-
-      // Next text delta resumes active immediately.
-      const beforeResume = events.length;
-      resumeAfterSilence.open();
-      await until(
-        () =>
-          events
-            .slice(beforeResume)
-            .some(
-              (e) =>
-                e.taskId === task.id &&
-                e.runId === runId &&
-                e.state === "active",
-            ),
-        "resumed active event after silence",
+        () => events.some((e) => e.taskId === task.id && e.state === "active"),
+        "SSH remote task active event",
+        30_000,
       );
 
-      // Steering a user message cuts the stream (immediate idle) and does not emit active.
-      const executionConversationId = world.host.store.value<string>(
-        "SELECT id FROM conversation WHERE task_id = ?",
-        task.id,
-      );
-      expect(typeof executionConversationId).toBe("string");
-      const beforeSteer = events.length;
-      await world.call("conversations", "send", {
-        conversationId: executionConversationId!,
-        text: "Please also check dark mode",
-        mode: "steer",
-      });
+      await runIs(world, task.id, "completed");
       await until(
-        () =>
-          events
-            .slice(beforeSteer)
-            .some(
-              (e) =>
-                e.taskId === task.id && e.runId === runId && e.state === "idle",
-            ),
-        "immediate idle on user steer",
+        () => events.some((e) => e.taskId === task.id && e.state === "idle"),
+        "SSH remote task idle event after completion",
+        20_000,
       );
-      expect(
-        events
-          .slice(beforeSteer)
-          .some((e) => e.taskId === task.id && e.state === "active"),
-      ).toBe(false);
 
-      finishTurn.open();
-      await until(
-        () => row()?.runStatus === "completed",
-        "task run to complete",
-      );
       off();
+      await lab.disconnect(host.id);
     } finally {
-      await world.halt();
+      await lab.close();
     }
   });
 });

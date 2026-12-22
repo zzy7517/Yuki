@@ -157,19 +157,20 @@ export function executorOf(task: {
 }
 
 /**
- * Lightweight live output signal emitted on the `tasks` target (`retain: false`) so sidebars can
- * show when a task's current executor is actively streaming message text without subscribing to
- * every execution conversation's transcript.
+ * Lightweight live activity signal emitted on the `tasks` target (`retain: false`) so sidebars
+ * reflect when a task's current executor is actively working (thinking, tool calls, streaming
+ * text, subagents, local or SSH remote) versus paused for user input or stopped, without
+ * subscribing to every execution conversation's transcript.
  */
 export const TASK_OUTPUT_EVENT = "output" as const;
 
-/** Minimum interval between repeated `"active"` refresh frames while a run streams continuously. */
+/** Minimum interval between repeated `"active"` refresh frames while a run emits live events. */
 export const TASK_OUTPUT_REFRESH_MS = 250;
 
-/** Silence window after the last text delta before the host settles an active stream to `"idle"`. */
+/** Legacy silence window constant retained for older protocol consumers. */
 export const TASK_OUTPUT_IDLE_MS = 1_000;
 
-/** Client-side fallback silence window when an explicit `"idle"` frame never arrives. */
+/** Legacy client silence window constant retained for older protocol consumers. */
 export const TASK_OUTPUT_CLIENT_IDLE_MS = 1_300;
 
 export interface TaskOutputEvent {

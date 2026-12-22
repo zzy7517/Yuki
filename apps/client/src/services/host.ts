@@ -786,7 +786,22 @@ export function createHost(options: HostOptions = {}) {
     call,
     onEvent: (target: string, listener: (event: WireEvent) => void) =>
       wire?.onEvent(target, listener) ?? (() => {}),
-    taskStreaming: taskOutput.streaming,
+    taskStreaming: (
+      task: Pick<
+        BoardTaskView,
+        "id" | "status" | "runStatus" | "runId" | "usage"
+      >,
+    ) => {
+      if (state().status !== "open" || !taskOutput.streaming(task))
+        return false;
+      const liveSession = task.usage?.liveSessionId;
+      if (
+        liveSession &&
+        api.pending().some((item) => item.sessionId === liveSession)
+      )
+        return false;
+      return true;
+    },
     receiveTaskOutput: taskOutput.receive,
     action,
     optimistic,

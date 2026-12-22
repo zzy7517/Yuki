@@ -1944,10 +1944,14 @@ export class Tasks {
           this.#inbox.archive([taskId]);
         } else {
           const current = board.find(taskId);
+          const currentRun =
+            current?.runId == null ? undefined : this.#runs.get(current.runId);
           if (
             current === undefined ||
             current.status !== "in_progress" ||
-            !isExecutingRunStatus(current.runStatus)
+            !isExecutingRunStatus(current.runStatus) ||
+            currentRun?.reported === true ||
+            currentRun?.asked === true
           )
             outputTracker.clearTask(taskId);
           this.#syncInbox(taskId);
