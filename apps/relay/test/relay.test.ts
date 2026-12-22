@@ -22,6 +22,7 @@ import {
   type SubtleKeyPair,
 } from "@yuki/relay-contract";
 import { startRelayServer, type RelayServer } from "../src/server";
+import { RelayStore } from "../src/store";
 
 const servers: RelayServer[] = [];
 const openSockets: WebSocket[] = [];
@@ -766,5 +767,139 @@ describe("standalone single-node relay server", () => {
     const overflowClose = await waitClose(overflowWs);
     expect(overflowClose.code).toBe(RelayCloseCode.OverloadedOrWedged);
     expect(overflowClose.reason).toBe("host_conn_limit");
+  });
+
+  test("preserves 24h grace credential across same-hash replay, writes revoke tombstones, and sweeps expired rows", async () => {
+    let now = 1_000_000;
+    const store = new RelayStore(":memory:", () => now);
+    try {
+      store.upsertHost({
+        relayHostId: "host_alpha_12345",
+        hostX25519PubB64: "x-pub-1",
+        hostEd25519PubB64: "ed-pub-1",
+        relayEpoch: 1,
+      });
+
+      // 1. Install token A, rotate to token B (A moves into 24h grace), then replay token B with a new reqId.
+      const hashA = await sha256B64Url("resume-token-A");
+      const hashB = await sha256B64Url("resume-token-B");
+      expect(
+        store.installCredential({
+          relayHostId: "host_alpha_12345",
+          deviceId: "dev-grace-1",
+          reqId: "req-a",
+          resumeTokenHash: hashA,
+          expiresAt: now + RELAY_LIMITS.resumeTtlMs,
+        }).committed,
+      ).toBe(true);
+
+      now += 5_000;
+      const expectedGraceExpiry = now + RELAY_LIMITS.graceTtlMs;
+      expect(
+        store.installCredential({
+          relayHostId: "host_alpha_12345",
+          deviceId: "dev-grace-1",
+          reqId: "req-b1",
+          resumeTokenHash: hashB,
+          expiresAt: now + RELAY_LIMITS.resumeTtlMs,
+        }).committed,
+      ).toBe(true);
+
+      // Replay same resumeTokenHash (hashB) under a different reqId (req-b2): grace_hash/grace_expires_at MUST survive!
+      now += 1_000;
+      expect(
+        store.installCredential({
+          relayHostId: "host_alpha_12345",
+          deviceId: "dev-grace-1",
+          reqId: "req-b2",
+          resumeTokenHash: hashB,
+          expiresAt: now + RELAY_LIMITS.resumeTtlMs,
+        }).committed,
+      ).toBe(true);
+
+      const verifyGrace = store.verifyCredential("host_alpha_12345", hashA);
+      expect(verifyGrace).toEqual({
+        ok: true,
+        kind: "resume",
+        deviceId: "dev-grace-1",
+        acceptedAs: "grace",
+        expiresAt: expectedGraceExpiry,
+      });
+      const verifyCurrent = store.verifyCredential("host_alpha_12345", hashB);
+      expect(verifyCurrent.ok).toBe(true);
+
+      // 2. Revoking a device before any device_credentials row exists writes a tombstone and blocks subsequent install.
+      expect(store.revokeDevice("unknown_host_id", "dev-pre-revoked")).toBe(
+        false,
+      );
+      expect(store.revokeDevice("host_alpha_12345", "dev-pre-revoked")).toBe(
+        true,
+      );
+      // Second revoke on an already-revoked device returns false.
+      expect(store.revokeDevice("host_alpha_12345", "dev-pre-revoked")).toBe(
+        false,
+      );
+      const blockedInstall = store.installCredential({
+        relayHostId: "host_alpha_12345",
+        deviceId: "dev-pre-revoked",
+        reqId: "req-late-pair",
+        resumeTokenHash: await sha256B64Url("late-pair-token"),
+        expiresAt: now + RELAY_LIMITS.resumeTtlMs,
+      });
+      expect(blockedInstall).toEqual({
+        committed: false,
+        expiresAt: 0,
+        error: "device_revoked",
+      });
+
+      // 3. sweepExpired removes expired invites & fully expired credentials while retaining active grace and recent tombstones.
+      const invExpired = await sha256B64Url("inv-expired");
+      const invActive = await sha256B64Url("inv-active");
+      store.createInvite({
+        relayHostId: "host_alpha_12345",
+        inviteTokenHash: invExpired,
+        expiresAt: now + 10_000,
+        maxUses: 2,
+      });
+      store.createInvite({
+        relayHostId: "host_alpha_12345",
+        inviteTokenHash: invActive,
+        expiresAt: now + 100_000,
+        maxUses: 2,
+      });
+      const hashExpiring = await sha256B64Url("expiring-token");
+      store.installCredential({
+        relayHostId: "host_alpha_12345",
+        deviceId: "dev-short-ttl",
+        reqId: "req-short",
+        resumeTokenHash: hashExpiring,
+        expiresAt: now + 20_000,
+      });
+
+      now += 25_000;
+      const swept1 = store.sweepExpired(now);
+      expect(swept1).toEqual({ invites: 1, credentials: 1 });
+      // Active invite, active grace device, and recent tombstone must still be intact.
+      expect(store.verifyCredential("host_alpha_12345", invActive, 0).ok).toBe(
+        true,
+      );
+      expect(store.verifyCredential("host_alpha_12345", hashA).ok).toBe(true);
+      expect(
+        store.installCredential({
+          relayHostId: "host_alpha_12345",
+          deviceId: "dev-pre-revoked",
+          reqId: "req-still-blocked",
+          resumeTokenHash: await sha256B64Url("still-blocked"),
+          expiresAt: now + RELAY_LIMITS.resumeTtlMs,
+        }).committed,
+      ).toBe(false);
+
+      // Once resumeTtlMs passes beyond all expiries & tombstone age, remaining expired rows sweep cleanly.
+      now += RELAY_LIMITS.resumeTtlMs + RELAY_LIMITS.graceTtlMs + 1_000;
+      const swept2 = store.sweepExpired(now);
+      expect(swept2).toEqual({ invites: 1, credentials: 2 });
+    } finally {
+      store.close();
+    }
   });
 });

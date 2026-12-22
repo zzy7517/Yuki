@@ -35,6 +35,32 @@ export type CredentialVerification =
       readonly reason: string;
     };
 
+interface HostRow {
+  readonly relay_host_id: string;
+  readonly host_x25519_pub: string;
+  readonly host_ed25519_pub: string;
+  readonly relay_epoch: number;
+  readonly registered_at: number;
+  readonly last_seen_at: number;
+}
+
+interface DeviceCredentialRow {
+  readonly device_id: string;
+  readonly current_hash: string;
+  readonly current_expires_at: number;
+  readonly grace_hash: string | null;
+  readonly grace_expires_at: number | null;
+  readonly last_req_id: string | null;
+  readonly revoked_at: number | null;
+}
+
+interface InviteRow {
+  readonly invite_hash: string;
+  readonly expires_at: number;
+  readonly uses_left: number;
+  readonly cooldown_until: number;
+}
+
 export class RelayStore {
   readonly #db: DatabaseSync;
   readonly #now: () => number;
@@ -96,15 +122,15 @@ export class RelayStore {
       .prepare(
         "SELECT relay_host_id, host_x25519_pub, host_ed25519_pub, relay_epoch, registered_at, last_seen_at FROM hosts WHERE relay_host_id = ?",
       )
-      .get(relayHostId) as Record<string, unknown> | undefined;
+      .get(relayHostId) as HostRow | undefined;
     if (row === undefined) return undefined;
     return {
-      relayHostId: String(row.relay_host_id),
-      hostX25519PubB64: String(row.host_x25519_pub),
-      hostEd25519PubB64: String(row.host_ed25519_pub),
-      relayEpoch: Number(row.relay_epoch),
-      registeredAt: Number(row.registered_at),
-      lastSeenAt: Number(row.last_seen_at),
+      relayHostId: row.relay_host_id,
+      hostX25519PubB64: row.host_x25519_pub,
+      hostEd25519PubB64: row.host_ed25519_pub,
+      relayEpoch: row.relay_epoch,
+      registeredAt: row.registered_at,
+      lastSeenAt: row.last_seen_at,
     };
   }
 
@@ -199,10 +225,12 @@ export class RelayStore {
     const now = this.#now();
     const existing = this.#db
       .prepare(
-        "SELECT current_hash, current_expires_at, last_req_id, revoked_at FROM device_credentials WHERE relay_host_id = ? AND device_id = ?",
+        `SELECT device_id, current_hash, current_expires_at, grace_hash, grace_expires_at, last_req_id, revoked_at
+         FROM device_credentials
+         WHERE relay_host_id = ? AND device_id = ?`,
       )
       .get(input.relayHostId, input.deviceId) as
-      | Record<string, unknown>
+      | DeviceCredentialRow
       | undefined;
 
     if (existing !== undefined && existing.revoked_at !== null) {
@@ -216,29 +244,30 @@ export class RelayStore {
     if (existing !== undefined && existing.last_req_id === input.reqId) {
       return {
         committed: true,
-        expiresAt: Number(existing.current_expires_at),
+        expiresAt: existing.current_expires_at,
       };
     }
 
     const graceTtl = input.graceMs ?? RELAY_LIMITS.graceTtlMs;
     const sameHash =
-      existing !== undefined &&
-      String(existing.current_hash) === input.resumeTokenHash;
+      existing !== undefined && existing.current_hash === input.resumeTokenHash;
     const graceHash = sameHash
       ? existing.grace_hash !== null &&
         existing.grace_expires_at !== null &&
-        Number(existing.grace_expires_at) > now
-        ? String(existing.grace_hash)
+        existing.grace_expires_at > now
+        ? existing.grace_hash
         : null
-      : existing !== undefined && Number(existing.current_expires_at) > now
-        ? String(existing.current_hash)
+      : existing !== undefined &&
+          existing.current_hash !== "" &&
+          existing.current_expires_at > now
+        ? existing.current_hash
         : null;
     const graceExpiresAt = sameHash
       ? graceHash !== null && existing?.grace_expires_at !== null
-        ? Number(existing.grace_expires_at)
+        ? existing.grace_expires_at
         : null
       : existing !== undefined && graceHash !== null
-        ? Math.min(Number(existing.current_expires_at), now + graceTtl)
+        ? Math.min(existing.current_expires_at, now + graceTtl)
         : null;
 
     const res = this.#db
@@ -276,13 +305,48 @@ export class RelayStore {
   }
 
   revokeDevice(relayHostId: string, deviceId: string): boolean {
+    if (this.getHost(relayHostId) === undefined) return false;
     const now = this.#now();
     const res = this.#db
       .prepare(
-        "UPDATE device_credentials SET revoked_at = ?, updated_at = ? WHERE relay_host_id = ? AND device_id = ? AND revoked_at IS NULL",
+        `INSERT INTO device_credentials
+          (relay_host_id, device_id, current_hash, current_expires_at, grace_hash, grace_expires_at, last_req_id, revoked_at, updated_at)
+         VALUES (?, ?, '', 0, NULL, NULL, NULL, ?, ?)
+         ON CONFLICT(relay_host_id, device_id) DO UPDATE SET
+          grace_hash = NULL,
+          grace_expires_at = NULL,
+          revoked_at = excluded.revoked_at,
+          updated_at = excluded.updated_at
+         WHERE device_credentials.revoked_at IS NULL`,
       )
-      .run(now, now, relayHostId, deviceId);
+      .run(relayHostId, deviceId, now, now);
     return Number(res.changes) > 0;
+  }
+
+  /**
+   * Sweep expired invites and expired device credentials that have no remaining valid grace window.
+   * Revoked tombstones are retained for `resumeTtlMs` so late pairing/install replays remain blocked.
+   */
+  sweepExpired(now: number = this.#now()): {
+    readonly invites: number;
+    readonly credentials: number;
+  } {
+    const inviteRes = this.#db
+      .prepare("DELETE FROM invites WHERE expires_at <= ?")
+      .run(now);
+    const tombstoneCutoff = now - RELAY_LIMITS.resumeTtlMs;
+    const credRes = this.#db
+      .prepare(
+        `DELETE FROM device_credentials
+         WHERE current_expires_at <= ?
+           AND (grace_expires_at IS NULL OR grace_expires_at <= ?)
+           AND (revoked_at IS NULL OR revoked_at <= ?)`,
+      )
+      .run(now, now, tombstoneCutoff);
+    return {
+      invites: Number(inviteRes.changes),
+      credentials: Number(credRes.changes),
+    };
   }
 
   /**
@@ -293,41 +357,44 @@ export class RelayStore {
     credentialHash: string,
     cooldownMs: number = RELAY_LIMITS.inviteCooldownMs,
   ): CredentialVerification {
+    if (credentialHash === "") {
+      return { ok: false, reason: "unknown_credential" };
+    }
     const now = this.#now();
     const resume = this.#db
       .prepare(
-        `SELECT device_id, current_hash, current_expires_at, grace_hash, grace_expires_at
+        `SELECT device_id, current_hash, current_expires_at, grace_hash, grace_expires_at, last_req_id, revoked_at
          FROM device_credentials
          WHERE relay_host_id = ? AND revoked_at IS NULL AND (current_hash = ? OR grace_hash = ?)`,
       )
       .get(relayHostId, credentialHash, credentialHash) as
-      | Record<string, unknown>
+      | DeviceCredentialRow
       | undefined;
 
     if (resume !== undefined) {
       if (
         resume.current_hash === credentialHash &&
-        Number(resume.current_expires_at) > now
+        resume.current_expires_at > now
       ) {
         return {
           ok: true,
           kind: "resume",
-          deviceId: String(resume.device_id),
+          deviceId: resume.device_id,
           acceptedAs: "current",
-          expiresAt: Number(resume.current_expires_at),
+          expiresAt: resume.current_expires_at,
         };
       }
       if (
         resume.grace_hash === credentialHash &&
         resume.grace_expires_at !== null &&
-        Number(resume.grace_expires_at) > now
+        resume.grace_expires_at > now
       ) {
         return {
           ok: true,
           kind: "resume",
-          deviceId: String(resume.device_id),
+          deviceId: resume.device_id,
           acceptedAs: "grace",
-          expiresAt: Number(resume.grace_expires_at),
+          expiresAt: resume.grace_expires_at,
         };
       }
       return { ok: false, reason: "credential_expired" };
@@ -337,11 +404,11 @@ export class RelayStore {
       .prepare(
         "SELECT invite_hash, expires_at, uses_left, cooldown_until FROM invites WHERE relay_host_id = ? AND invite_hash = ?",
       )
-      .get(relayHostId, credentialHash) as Record<string, unknown> | undefined;
+      .get(relayHostId, credentialHash) as InviteRow | undefined;
     if (invite === undefined) {
       return { ok: false, reason: "unknown_credential" };
     }
-    if (Number(invite.expires_at) <= now) {
+    if (invite.expires_at <= now) {
       this.#db
         .prepare(
           "DELETE FROM invites WHERE relay_host_id = ? AND invite_hash = ?",
@@ -349,11 +416,11 @@ export class RelayStore {
         .run(relayHostId, credentialHash);
       return { ok: false, reason: "invite_expired" };
     }
-    const usesLeft = Number(invite.uses_left);
+    const usesLeft = invite.uses_left;
     if (usesLeft <= 0) {
       return { ok: false, reason: "invite_exhausted" };
     }
-    if (Number(invite.cooldown_until) > now) {
+    if (invite.cooldown_until > now) {
       return { ok: false, reason: "invite_cooldown" };
     }
     this.#db

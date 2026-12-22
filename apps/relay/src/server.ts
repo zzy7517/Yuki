@@ -48,6 +48,7 @@ export interface RelayServerOptions {
   readonly attachDeadlineMs?: number;
   readonly inviteCooldownMs?: number;
   readonly detachedHostTtlMs?: number;
+  readonly sweepIntervalMs?: number;
   readonly stallWindowMs?: number;
   readonly stallMinBytesPerSec?: number;
   readonly warn?: (message: string) => void;
@@ -189,6 +190,9 @@ export function startRelayServer(
   const inviteCooldownMs =
     options.inviteCooldownMs ?? RELAY_LIMITS.inviteCooldownMs;
   const detachedHostTtlMs = options.detachedHostTtlMs ?? 30_000;
+  const sweepIntervalMs = options.sweepIntervalMs ?? 60_000;
+  let lastSweepAt = Date.now();
+  store.sweepExpired(lastSweepAt);
 
   const hosts = new Map<string, HostSession>();
   const detachedHosts = new Map<string, DetachedHost>();
@@ -220,6 +224,14 @@ export function startRelayServer(
   // ----------------------------------------------------------------- Control-plane liveness loop
   const livenessTimer = setInterval(() => {
     const now = Date.now();
+    if (now - lastSweepAt >= sweepIntervalMs) {
+      lastSweepAt = now;
+      try {
+        store.sweepExpired(now);
+      } catch (error: unknown) {
+        warn(`[relay] sweepExpired failed: ${String(error)}`);
+      }
+    }
     for (const session of hosts.values()) {
       if (now - session.lastHeardAt > silentTimeoutMs) {
         closeWith(session.socket, RelayCloseCode.PeerGone, "control_silent");
