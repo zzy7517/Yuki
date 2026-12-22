@@ -1720,7 +1720,10 @@ function Fixture(props: { skin: PaletteId }) {
   // The skin storage names (`yuki.appearance.palette`), as the app wears it. The default is what
   // the app reads without a provider of its own. The tree is made where it is put: a provider is
   // found through the place its children were made in.
-  return skin() === "default" && !withUsage && !panel ? (
+  return skin() === "default" &&
+    colorScheme() === "light" &&
+    !withUsage &&
+    !panel ? (
     tree()
   ) : (
     <Palette.Provider value={() => palette(colorScheme(), skin())}>

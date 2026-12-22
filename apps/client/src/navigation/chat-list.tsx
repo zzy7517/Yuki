@@ -631,11 +631,18 @@ export function ChatList(
     <Each of={folders()} key={(folder) => folder.id}>
       {(folder) => {
         const chats = () => folder().chats;
-        const headingSelected = () =>
-          chats().some((chat) => chat.id === props.selected) &&
-          !props.selectedTask;
+        const open = () => folderOpen(folder().id);
         const byAgent = () => direct() && !!folder().project;
         const tasks = () => projectTasks().get(folder().id) ?? [];
+        const hasSelectedTask = () =>
+          !!props.selectedTask &&
+          tasks().some((task) => task.id === props.selectedTask);
+        const hasSelectedChat = () =>
+          (!props.selectedTask || !singleLeader(host)) &&
+          chats().some((chat) => chat.id === props.selected);
+        // Only a folded project carries the selected highlight; expanded, the active child row does.
+        const headingSelected = () =>
+          !open() && (hasSelectedTask() || hasSelectedChat());
         const ids = () => chats().map((chat) => chat.id);
         const drag = groupRowsDrag(ids, (id, to) =>
           setGroupsOrder(arrangeAfterDrop(groupsOrder(), ids(), id, to)),
@@ -647,7 +654,7 @@ export function ChatList(
           <>
             <ProjectHeading
               folder={folder()}
-              open={folderOpen(folder().id)}
+              open={open()}
               selected={headingSelected()}
               direct={byAgent()}
               work={showProjectWork(folder()) ? tasks() : undefined}
@@ -663,7 +670,7 @@ export function ChatList(
               onCreate={props.onCreate}
               onManageProject={props.onManageProject}
             />
-            <If when={folderOpen(folder().id) && byAgent()}>
+            <If when={open() && byAgent()}>
               <If when={showProjectWork(folder())}>
                 <ProjectWork
                   tasks={tasks()}
@@ -699,7 +706,7 @@ export function ChatList(
               </If>
               {projectRows(folder)}
             </If>
-            <If when={folderOpen(folder().id) && !byAgent()}>
+            <If when={open() && !byAgent()}>
               <Each of={chats()} key={(chat) => chat.id}>
                 {(chat) => rowOf(chat, true, true, drag)}
               </Each>
