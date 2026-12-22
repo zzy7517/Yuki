@@ -4,7 +4,7 @@ import { signal, View } from "nsh";
 import { Caption, colors, Label, SmoothScroll } from "../../components";
 import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { Disclosure } from "../../ui";
+import { Disclosure, Selectable } from "../../ui";
 import { ToolCallCard } from "./run/tool-trace-step";
 
 export function ProcessStep(props: { value: RunBlock }) {
@@ -54,9 +54,11 @@ function Thought(props: { id: string; text: string }) {
         <Disclosure.Content
           style={{ paddingHorizontal: space[12], paddingBottom: space[8] }}
         >
-          <Label variant="small" tone="muted">
-            {props.text}
-          </Label>
+          <Selectable>
+            <Label variant="small" tone="muted">
+              {props.text}
+            </Label>
+          </Selectable>
         </Disclosure.Content>
       </Disclosure.Root>
     </View>

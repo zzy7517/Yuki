@@ -1,6 +1,13 @@
 import type { AgentRuntimeInfo } from "@yuki/client-contracts";
 import { View } from "nsh";
-import { Button, Fonts, Label, monoFontFamily, row } from "../../../components";
+import {
+  Button,
+  Fonts,
+  Label,
+  monoFontFamily,
+  row,
+  Selectable,
+} from "../../../components";
 import { control, space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { WarningLine } from "../section";
@@ -10,13 +17,15 @@ import { LOGIN_COMMANDS } from "./status";
 export function RuntimeWords(props: { children: string }) {
   const fonts = Fonts();
   return (
-    <Label
-      variant="small"
-      tone="muted"
-      style={{ fontFamily: monoFontFamily(fonts()) }}
-    >
-      {props.children}
-    </Label>
+    <Selectable>
+      <Label
+        variant="small"
+        tone="muted"
+        style={{ fontFamily: monoFontFamily(fonts()) }}
+      >
+        {props.children}
+      </Label>
+    </Selectable>
   );
 }
 
@@ -135,9 +144,11 @@ export function RuntimeHints(props: {
         </If>
         <If when={props.error}>
           {(error) => (
-            <Label variant="small" tone="mutedInk">
-              {error()}
-            </Label>
+            <Selectable>
+              <Label variant="small" tone="mutedInk">
+                {error()}
+              </Label>
+            </Selectable>
           )}
         </If>
       </View>

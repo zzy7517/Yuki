@@ -4,7 +4,14 @@ import type {
   ChatAskQuestion,
 } from "@yuki/client-contracts";
 import { effect, signal, View } from "nsh";
-import { Field, Label, row, textFaces, textStyle } from "../../components";
+import {
+  Field,
+  Label,
+  row,
+  Selectable,
+  textFaces,
+  textStyle,
+} from "../../components";
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
@@ -127,16 +134,18 @@ export function AskCard(props: {
       <Each of={props.ask.questions}>
         {(question) => (
           <View style={{ paddingHorizontal: space[12], paddingTop: space[8] }}>
-            <If when={question().header}>
-              {(header) => (
-                <Label variant="caption" tone="muted">
-                  {header()}
-                </Label>
-              )}
-            </If>
-            <Label style={{ paddingVertical: space[4] }}>
-              {question().question}
-            </Label>
+            <Selectable>
+              <If when={question().header}>
+                {(header) => (
+                  <Label variant="caption" tone="muted">
+                    {header()}
+                  </Label>
+                )}
+              </If>
+              <Label style={{ paddingVertical: space[4] }}>
+                {question().question}
+              </Label>
+            </Selectable>
             <View
               style={{
                 ...row,

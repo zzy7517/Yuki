@@ -4,7 +4,7 @@ import { Button, Label, Modal, row, SmoothScroll } from "../../components";
 import { control, space } from "../../components/tokens";
 import { keptText } from "../../components/workspace-text";
 import { formatLocale, uiText } from "../../i18n";
-import { MasterDetailNav, TimelineItem } from "../../ui";
+import { MasterDetailNav, Selectable, TimelineItem } from "../../ui";
 import { formatDuration } from "../../usage/format";
 
 type Runs = WorkspaceSections["report"]["runs"];
@@ -83,7 +83,9 @@ export function WorkspaceHistory(props: {
               <SmoothScroll style={{ flexShrink: 1 }}>
                 <Each of={run().rows} key={(entry) => entry.key}>
                   {(entry) => (
-                    <View style={{ paddingVertical: space[8], gap: space[4] }}>
+                    <Selectable
+                      style={{ paddingVertical: space[8], gap: space[4] }}
+                    >
                       <Label mono variant="small">
                         {entry().key}
                       </Label>
@@ -97,7 +99,7 @@ export function WorkspaceHistory(props: {
                             ? uiText("cleanupRemoved")
                             : keptText(entry())}
                       </Label>
-                    </View>
+                    </Selectable>
                   )}
                 </Each>
               </SmoothScroll>

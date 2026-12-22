@@ -19,7 +19,15 @@ import {
   View,
 } from "nsh";
 import { onWindows } from "../../app/platform";
-import { Button, colors, focusRing, grow, Label, row } from "../../components";
+import {
+  Button,
+  colors,
+  focusRing,
+  grow,
+  Label,
+  row,
+  Selectable,
+} from "../../components";
 import { wheelScroll } from "../../components/scroll-follow";
 import { border, control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
@@ -151,7 +159,12 @@ export function DiffLine(props: {
       variant="caption"
       mono
       tone={chosen() ? "ink" : "faint"}
-      style={{ width: numberWidth, textAlign: "right", flexShrink: 0 }}
+      style={{
+        width: numberWidth,
+        textAlign: "right",
+        flexShrink: 0,
+        userSelect: "none",
+      }}
     >
       {value() === null ? "" : String(value())}
     </Label>
@@ -162,7 +175,7 @@ export function DiffLine(props: {
       mono
       weight={weight.strong}
       tone={added() ? "green" : removed() ? "red" : "faint"}
-      style={{ width: signWidth, flexShrink: 0 }}
+      style={{ width: signWidth, flexShrink: 0, userSelect: "none" }}
     >
       {props.line.sign}
     </Label>
@@ -227,11 +240,46 @@ export function DiffLine(props: {
       <If
         when={props.onAnnotate}
         else={
-          <>
-            <If when={props.side !== "new"}>{number(() => props.line.old)}</If>
-            <If when={props.side !== "old"}>{number(() => props.line.new)}</If>
-            {signLabel()}
-          </>
+          <If
+            when={props.onEdit}
+            else={
+              <>
+                <If when={props.side !== "new"}>
+                  {number(() => props.line.old)}
+                </If>
+                <If when={props.side !== "old"}>
+                  {number(() => props.line.new)}
+                </If>
+                {signLabel()}
+              </>
+            }
+          >
+            {(onEdit) => (
+              <View
+                role="button"
+                accessibilityLabel={uiText("workspaceOpen")}
+                onPress={() => onEdit()()}
+                hoverStyle={{ backgroundColor: c().selected }}
+                focusVisibleStyle={focusRing(c(), "inset")}
+                style={{
+                  ...row,
+                  alignItems: "baseline",
+                  gap: space[8],
+                  flexShrink: 0,
+                  cursor: "pointer",
+                  userSelect: "none",
+                }}
+              >
+                <If when={props.side !== "new"}>
+                  {number(() => props.line.old)}
+                </If>
+                <If when={props.side !== "old"}>
+                  {number(() => props.line.new)}
+                </If>
+                {signLabel()}
+              </View>
+            )}
+          </If>
         }
       >
         {(onAnnotate) => (
@@ -249,6 +297,7 @@ export function DiffLine(props: {
               gap: space[8],
               flexShrink: 0,
               cursor: "pointer",
+              userSelect: "none",
             }}
           >
             <If when={props.side !== "new"}>{number(() => props.line.old)}</If>
@@ -257,33 +306,7 @@ export function DiffLine(props: {
           </View>
         )}
       </If>
-      <If when={props.onEdit} else={codeLabel()}>
-        {(onEdit) => (
-          <View
-            onPress={() => onEdit()()}
-            hoverStyle={{ backgroundColor: c().selected }}
-            style={
-              props.wrap
-                ? {
-                    ...row,
-                    alignItems: "baseline",
-                    flex: 1,
-                    minWidth: 0,
-                    cursor: "pointer",
-                  }
-                : {
-                    ...row,
-                    alignItems: "baseline",
-                    flexGrow: 1,
-                    flexShrink: 0,
-                    cursor: "pointer",
-                  }
-            }
-          >
-            {codeLabel()}
-          </View>
-        )}
-      </If>
+      {codeLabel()}
     </View>
   );
 }
@@ -938,25 +961,13 @@ function Lines(props: {
                         );
                       return (
                         <View
-                          onPress={
-                            !canAnnotate && canEdit()
-                              ? () => editAt(pair().target)
-                              : undefined
-                          }
                           style={{
                             ...row,
                             alignItems: "stretch",
                             ...(wrap
                               ? { width: "100%" }
                               : { minWidth: "100%" }),
-                            cursor:
-                              !canAnnotate && canEdit() ? "pointer" : undefined,
                           }}
-                          hoverStyle={
-                            !canAnnotate
-                              ? { backgroundColor: c().selected }
-                              : undefined
-                          }
                         >
                           <If
                             when={split}
@@ -984,7 +995,7 @@ function Lines(props: {
                                         : undefined
                                     }
                                     onEdit={
-                                      canAnnotate && canEdit()
+                                      canEdit()
                                         ? () => editAt(pair().target)
                                         : undefined
                                     }
@@ -1025,7 +1036,7 @@ function Lines(props: {
                                         : undefined
                                     }
                                     onEdit={
-                                      canAnnotate && canEdit()
+                                      canEdit()
                                         ? () => editAt(pair().target)
                                         : undefined
                                     }
@@ -1058,7 +1069,7 @@ function Lines(props: {
                                         : undefined
                                     }
                                     onEdit={
-                                      canAnnotate && canEdit()
+                                      canEdit()
                                         ? () =>
                                             editAt(right().new ?? pair().target)
                                         : undefined
@@ -1124,16 +1135,18 @@ function Lines(props: {
   // A gesture over a line must reach the vertical scroller first, including when
   // the horizontal range is zero. Let the outer viewport handle wide code.
   return (
-    <If
-      when={wrap}
-      else={
-        <Scroll horizontal style={{ ...grow, minHeight: 0 }}>
-          {rows()}
-        </Scroll>
-      }
-    >
-      {rows()}
-    </If>
+    <Selectable style={{ ...grow, minHeight: 0 }}>
+      <If
+        when={wrap}
+        else={
+          <Scroll horizontal style={{ ...grow, minHeight: 0 }}>
+            {rows()}
+          </Scroll>
+        }
+      >
+        {rows()}
+      </If>
+    </Selectable>
   );
 }
 

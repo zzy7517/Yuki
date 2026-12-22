@@ -14,6 +14,7 @@ import { ConnectMachineButton } from "./machine-link";
 import { Host } from "../services/host";
 import { Button } from "../ui/button";
 import { CopyButton } from "../ui/copy-button";
+import { Selectable } from "../ui/selectable";
 import { Regular } from "./density";
 import { hasVisibleProgress, ProgressStack } from "./progress-notification";
 import { screenInsets } from "./safe-area";
@@ -116,9 +117,11 @@ function HostErrorAlert(props: {
             gap: space[4],
           }}
         >
-          <Label variant="small" weight={weight.strong}>
-            {props.host.error()}
-          </Label>
+          <Selectable>
+            <Label variant="small" weight={weight.strong}>
+              {props.host.error()}
+            </Label>
+          </Selectable>
           <If when={props.phone() && props.host.errorDetail()}>
             <Button
               label={
@@ -190,14 +193,13 @@ function HostErrorAlert(props: {
             backgroundColor: c().selectedSoft,
           }}
         >
-          <Label
-            variant="caption"
-            tone="mutedInk"
-            mono
+          <Selectable
             style={{ flex: 1, minWidth: 0, paddingVertical: space[4] }}
           >
-            {props.host.errorDetail()}
-          </Label>
+            <Label variant="caption" tone="mutedInk" mono>
+              {props.host.errorDetail()}
+            </Label>
+          </Selectable>
           <CopyButton
             value={() => props.host.errorDetail()}
             label={uiText("copy")}

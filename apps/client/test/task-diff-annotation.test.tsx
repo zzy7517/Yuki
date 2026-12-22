@@ -53,9 +53,10 @@ test("unified diff: added, deleted, and context lines locate accurately, preview
   await app.press("id:workspace-annotate-3");
   expect(app.value("label:Message preview")).toContain("After, lines 15-16");
 
-  // Existing click-to-edit on code text still works and returning via Diff keeps the annotation draft.
+  // Switching to Edit via the toolbar button works while leaving code text selectable,
+  // and returning via Diff keeps the annotation draft.
   await app.type("label:Feedback", "Guard null body before verify.");
-  await app.press("text:  return sign(user);");
+  await app.press("id:workspace-edit");
   await app.waitFor("label:File contents");
   await app.press("label:Diff");
   await app.waitFor("id:workspace-annotation-box");

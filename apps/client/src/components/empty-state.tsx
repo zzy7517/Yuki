@@ -18,6 +18,7 @@ import {
   problemHasDetail,
 } from "../services/problem-text";
 import { Button } from "../ui/button";
+import { Selectable } from "../ui/selectable";
 import { motion } from "./motion";
 import { Icon, Label } from "./text";
 import { Fonts, monoFontFamily, row } from "./theme";
@@ -404,16 +405,15 @@ function Details(props: { problem?: unknown; size: EmptySize }) {
           onPress={() => open.set(!open())}
         />
         <If when={open()}>
-          <Label
-            variant="caption"
-            tone="muted"
-            style={{
-              fontFamily: monoFontFamily(fonts()),
-              maxWidth: emptyWidth.wide,
-            }}
-          >
-            {detail()}
-          </Label>
+          <Selectable style={{ maxWidth: emptyWidth.wide }}>
+            <Label
+              variant="caption"
+              tone="muted"
+              style={{ fontFamily: monoFontFamily(fonts()) }}
+            >
+              {detail()}
+            </Label>
+          </Selectable>
         </If>
       </View>
     </If>

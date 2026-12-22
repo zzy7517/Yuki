@@ -48,6 +48,8 @@ export function Chip(props: {
   /** Determinate 0..1 inline 4px progress bar along the bottom edge without changing chip size. */
   progress?: number;
   accessibilityLabel: string;
+  /** Text emitted in place of this chip when selected across in a `TextView`. */
+  copyText?: string;
   onPress?: () => void;
   onRemove?: () => void;
   removeLabel?: string;
@@ -78,6 +80,7 @@ export function Chip(props: {
     !!props.onRemove && (!canHover || hovered() || !!props.selected);
   return (
     <View
+      copyText={props.copyText}
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
       style={{
@@ -261,14 +264,23 @@ export function MentionChip(props: {
       {`@${props.label}`}
     </Text>
   );
+  const copyText = () => `@${props.label}`;
   return (
     <If
       when={props.onPress}
-      else={<View accessibilityLabel={props.accessibilityLabel}>{chip()}</View>}
+      else={
+        <View
+          accessibilityLabel={props.accessibilityLabel}
+          copyText={copyText()}
+        >
+          {chip()}
+        </View>
+      }
     >
       <View
         role="button"
         accessibilityLabel={props.accessibilityLabel}
+        copyText={copyText()}
         onPress={props.onPress}
         onMouseEnter={() => hovered.set(true)}
         onMouseLeave={() => hovered.set(false)}

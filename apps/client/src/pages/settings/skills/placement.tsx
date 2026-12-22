@@ -1,7 +1,7 @@
 import type { SkillPlacementView } from "@yuki/client-contracts";
 import type { JSX, ViewStyle } from "nsh";
 import { View } from "nsh";
-import { Button, colors, Label, row } from "../../../components";
+import { Button, colors, Label, row, Selectable } from "../../../components";
 import { StatusDot } from "../../../components/status-dot";
 import { control, space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
@@ -70,9 +70,11 @@ export function PlacementLine(props: {
         </If>
       </View>
       <If when={!props.brief}>
-        <Label variant="small" tone="muted" mono lines={2}>
-          {one().directory}
-        </Label>
+        <Selectable>
+          <Label variant="small" tone="muted" mono lines={2}>
+            {one().directory}
+          </Label>
+        </Selectable>
         <If when={names() !== ""}>
           <Label variant="small" tone="muted" lines={1}>
             {names()}
@@ -97,9 +99,11 @@ export function PlacementLine(props: {
       <If when={one().state === "error"}>
         <If when={detail()}>
           {(why) => (
-            <Label variant="small" tone="muted" mono>
-              {why()}
-            </Label>
+            <Selectable>
+              <Label variant="small" tone="muted" mono>
+                {why()}
+              </Label>
+            </Selectable>
           )}
         </If>
       </If>

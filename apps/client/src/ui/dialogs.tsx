@@ -6,6 +6,7 @@ import { uiText } from "../i18n";
 import { Button } from "./button";
 import { Modal } from "./dialog";
 import { Field } from "./input";
+import { Selectable } from "./selectable";
 import { Label } from "./text";
 
 /**
@@ -37,9 +38,11 @@ export function ConfirmDialog(props: {
       </If>
       {props.children}
       <If when={props.error}>
-        <Label variant="small" tone="red">
-          {props.error}
-        </Label>
+        <Selectable>
+          <Label variant="small" tone="red">
+            {props.error}
+          </Label>
+        </Selectable>
       </If>
     </>
   );

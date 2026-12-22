@@ -5,7 +5,7 @@ import { colors, Fonts, Label, monoFontFamily, row } from "../../components";
 import { StatusDot } from "../../components/status-dot";
 import { space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { Disclosure } from "../../ui";
+import { Disclosure, Selectable } from "../../ui";
 import { useHost } from "../../services/host";
 
 interface CaptainReviewItem {
@@ -188,7 +188,9 @@ function Observation(props: {
           {props.item.kind}
         </Label>
       </View>
-      <Label tone={ordinary() ? "muted" : "ink"}>{props.item.body}</Label>
+      <Selectable>
+        <Label tone={ordinary() ? "muted" : "ink"}>{props.item.body}</Label>
+      </Selectable>
       <If when={context().length}>
         <View style={{ ...row, gap: space[4], paddingTop: space[2] }}>
           <Each of={context()}>
@@ -223,17 +225,19 @@ function Observation(props: {
             </Label>
           </Disclosure.Trigger>
           <Disclosure.Content>
-            <Label
-              variant="small"
-              tone="muted"
-              style={{
-                padding: space[8],
-                backgroundColor: c().surface,
-                fontFamily: monoFontFamily(fonts()),
-              }}
-            >
-              {props.item.detail}
-            </Label>
+            <Selectable>
+              <Label
+                variant="small"
+                tone="muted"
+                style={{
+                  padding: space[8],
+                  backgroundColor: c().surface,
+                  fontFamily: monoFontFamily(fonts()),
+                }}
+              >
+                {props.item.detail}
+              </Label>
+            </Selectable>
           </Disclosure.Content>
         </Disclosure.Root>
       </If>

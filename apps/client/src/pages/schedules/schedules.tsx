@@ -17,6 +17,7 @@ import {
   Label,
   Modal,
   row,
+  Selectable,
   SmoothScroll,
 } from "../../components";
 import { ListSkeleton } from "../../components/loading-skeleton";
@@ -388,16 +389,20 @@ export function Schedules(props: {
                             </ActionMenu>
                           </View>
 
-                          <Label variant="caption" tone="mutedInk" lines={1}>
-                            {metaLine()}
-                          </Label>
+                          <Selectable>
+                            <Label variant="caption" tone="mutedInk" lines={1}>
+                              {metaLine()}
+                            </Label>
+                          </Selectable>
                           <Label variant="caption" tone="muted" lines={1}>
                             {timingLine()}
                           </Label>
                           <If when={item().lastError !== null}>
-                            <Label variant="caption" tone="red" lines={2}>
-                              {item().lastError ?? ""}
-                            </Label>
+                            <Selectable>
+                              <Label variant="caption" tone="red" lines={2}>
+                                {item().lastError ?? ""}
+                              </Label>
+                            </Selectable>
                           </If>
                         </View>
                       );
@@ -487,13 +492,14 @@ export function Schedules(props: {
                                 run().output !== null || run().error !== null
                               }
                             >
-                              <Label
-                                variant="caption"
-                                tone={run().error ? "red" : "mutedInk"}
-                                lines={3}
-                              >
-                                {run().error ?? run().output ?? ""}
-                              </Label>
+                              <Selectable>
+                                <Label
+                                  variant="caption"
+                                  tone={run().error ? "red" : "mutedInk"}
+                                >
+                                  {run().error ?? run().output ?? ""}
+                                </Label>
+                              </Selectable>
                             </If>
                             <If when={run().conversationId !== null}>
                               <View style={{ ...row }}>

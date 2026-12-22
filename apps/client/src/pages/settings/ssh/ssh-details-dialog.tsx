@@ -25,6 +25,7 @@ import {
   CodeBlock,
   Descriptions,
   dotSize,
+  Selectable,
   StatusDot,
 } from "../../../ui";
 import { LayerPanel } from "../layerfs-panel";
@@ -154,9 +155,11 @@ function SessionRow(props: {
             {`· ${runtimeName(props.item.runtimeId)}`}
           </Label>
         </If>
-        <Label variant="caption" mono tone="muted" lines={1}>
-          {where(props.item.cwd)}
-        </Label>
+        <Selectable style={{ flexShrink: 1, minWidth: 0 }}>
+          <Label variant="caption" mono tone="muted" lines={1}>
+            {where(props.item.cwd)}
+          </Label>
+        </Selectable>
       </View>
       <If when={props.asking}>
         <View

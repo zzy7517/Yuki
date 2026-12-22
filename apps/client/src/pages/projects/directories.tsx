@@ -15,7 +15,7 @@ import { control, space, icon } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { hasProjectChats } from "../../services/project-chats";
 import { useHost } from "../../services/host";
-import { ConfirmDialog } from "../../ui";
+import { ConfirmDialog, Selectable } from "../../ui";
 import { FolderBrowser } from "./add/folder-browser";
 import { projectFailure } from "./project-failure";
 import type { createDirectoryChoice } from "./directory-choice";
@@ -170,9 +170,11 @@ export function ProjectDirectories(props: {
                   </Label>
                 </If>
               </View>
-              <Label variant="caption" tone="muted" mono lines={1}>
-                {d().display}
-              </Label>
+              <Selectable>
+                <Label variant="caption" tone="muted" mono lines={1}>
+                  {d().display}
+                </Label>
+              </Selectable>
             </View>
             <ActionMenu label={uiText("manageDirectory", { name: d().name })}>
               <If when={index() > 0}>
@@ -207,9 +209,11 @@ export function ProjectDirectories(props: {
         )}
       </Each>
       <If when={error() && !removing()}>
-        <Label variant="small" tone="red">
-          {error()}
-        </Label>
+        <Selectable>
+          <Label variant="small" tone="red">
+            {error()}
+          </Label>
+        </Selectable>
       </If>
       <Button
         label={uiText("linkDirectory")}

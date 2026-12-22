@@ -4,6 +4,7 @@ import type { light } from "../components/theme";
 import { View } from "nsh";
 import { colors, row } from "../components/theme";
 import { icon, radius, space, weight } from "../components/tokens";
+import { Selectable } from "./selectable";
 import { Icon, Label } from "./text";
 
 type CalloutTone = "info" | "success" | "warning" | "danger" | "neutral";
@@ -67,20 +68,40 @@ export function Callout(props: {
           <Icon name={glyph()!} size={icon.sm} tone={palette().icon} />
         </View>
       </If>
-      <View style={{ flex: 1, minWidth: 0, gap: space[4] }}>
-        <Label
-          variant={props.inline ? "body" : "small"}
-          weight={props.description ? weight.strong : weight.regular}
-          tone={palette().text}
-        >
-          {props.title}
-        </Label>
-        <If when={props.description}>
-          <Label variant="small" tone="muted">
-            {props.description}
+      <If
+        when={isAlert()}
+        else={
+          <View style={{ flex: 1, minWidth: 0, gap: space[4] }}>
+            <Label
+              variant={props.inline ? "body" : "small"}
+              weight={props.description ? weight.strong : weight.regular}
+              tone={palette().text}
+            >
+              {props.title}
+            </Label>
+            <If when={props.description}>
+              <Label variant="small" tone="muted">
+                {props.description}
+              </Label>
+            </If>
+          </View>
+        }
+      >
+        <Selectable style={{ flex: 1, minWidth: 0, gap: space[4] }}>
+          <Label
+            variant={props.inline ? "body" : "small"}
+            weight={props.description ? weight.strong : weight.regular}
+            tone={palette().text}
+          >
+            {props.title}
           </Label>
-        </If>
-      </View>
+          <If when={props.description}>
+            <Label variant="small" tone="muted">
+              {props.description}
+            </Label>
+          </If>
+        </Selectable>
+      </If>
       {props.actions}
     </View>
   );
@@ -107,9 +128,11 @@ export function WarningLine(props: { text: string; outline?: boolean }) {
           tone="warning"
         />
       </View>
-      <Label variant="small" tone="warningInk" style={{ flex: 1, minWidth: 0 }}>
-        {props.text}
-      </Label>
+      <Selectable style={{ flex: 1, minWidth: 0 }}>
+        <Label variant="small" tone="warningInk">
+          {props.text}
+        </Label>
+      </Selectable>
     </View>
   );
 }

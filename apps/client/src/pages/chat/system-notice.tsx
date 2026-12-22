@@ -2,7 +2,7 @@ import type { MessageView } from "@yuki/client-contracts";
 import { captainProposalOf, systemNoticeOf } from "@yuki/client-contracts";
 import { View } from "nsh";
 import { AgentFace } from "../../components/agent-face";
-import { colors, Label, row, Screen } from "../../components";
+import { colors, Label, row, Screen, Selectable } from "../../components";
 import { avatar, border, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
@@ -152,7 +152,7 @@ export function SystemNotice(props: { item: MessageView; phone: boolean }) {
                 </View>
               )}
             </If>
-            <View selectable style={{ flexShrink: 1, maxWidth: noticeWidth }}>
+            <Selectable style={{ flexShrink: 1, maxWidth: noticeWidth }}>
               <Label
                 variant="caption"
                 tone="muted"
@@ -160,7 +160,7 @@ export function SystemNotice(props: { item: MessageView; phone: boolean }) {
               >
                 {text()}
               </Label>
-            </View>
+            </Selectable>
           </View>
         </If>
       }

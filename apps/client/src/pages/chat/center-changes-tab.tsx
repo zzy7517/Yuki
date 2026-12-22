@@ -28,6 +28,7 @@ import {
   Icon,
   Label,
   row,
+  Selectable,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { wheelScroll } from "../../components/scroll-follow";
@@ -1090,358 +1091,370 @@ export function CenterChangesTabView(props: {
       </If>
 
       <If when={status() !== undefined && items().length > 0}>
-        <List
-          each={rows()}
-          keyExtractor={(entry) => entry.key}
-          estimatedItemSize={estimated}
-          testID="center-changes-list"
-          ref={(node) => {
-            listNode = node;
-          }}
-          scrollEventThrottle={onWindows ? 16 : undefined}
-          onScroll={onWindows ? glide.onScroll : undefined}
-          style={{ ...grow, minHeight: 0 }}
-          contentStyle={{ paddingVertical: space[4] }}
-        >
-          {(entry) => {
-            const rowView = (
-              <>
-                <If when={entry().kind === "file-header"}>
-                  {() => {
-                    const header = () =>
-                      entry() as Extract<WaterfallRow, { kind: "file-header" }>;
-                    const item = () => header().item;
-                    const isClosed = () => collapsed().has(header().fileKey);
-                    const counts = () => countsOf(item());
-                    const mark = () => changeLetter(item().change);
-                    const isDeleted = () => item().change === "deleted";
-                    const stage = () =>
-                      isCommitted()
-                        ? uiText("workspaceBranchChanges")
-                        : uiText(
-                            item().change === "untracked"
-                              ? "workspaceNew"
-                              : item().change === "conflicted"
-                                ? "workspaceConflict"
-                                : item().staged
-                                  ? item().unstaged
-                                    ? "workspaceBoth"
-                                    : "workspaceStaged"
-                                  : "workspaceUnstaged",
-                          );
-                    return (
-                      <View
-                        testID={`center-changes-file-${item().path}`}
-                        style={{
-                          ...row,
-                          alignItems: "center",
-                          gap: space[8],
-                          minHeight: space[32],
-                          paddingHorizontal: space[12],
-                          paddingVertical: space[4],
-                          backgroundColor: c().surface,
-                          borderTopWidth: border.hair,
-                          borderBottomWidth: border.hair,
-                          borderColor: c().border,
-                        }}
-                      >
+        <Selectable style={{ ...grow, minHeight: 0 }}>
+          <List
+            each={rows()}
+            keyExtractor={(entry) => entry.key}
+            estimatedItemSize={estimated}
+            testID="center-changes-list"
+            ref={(node) => {
+              listNode = node;
+            }}
+            scrollEventThrottle={onWindows ? 16 : undefined}
+            onScroll={onWindows ? glide.onScroll : undefined}
+            style={{ ...grow, minHeight: 0 }}
+            contentStyle={{ paddingVertical: space[4] }}
+          >
+            {(entry) => {
+              const rowView = (
+                <>
+                  <If when={entry().kind === "file-header"}>
+                    {() => {
+                      const header = () =>
+                        entry() as Extract<
+                          WaterfallRow,
+                          { kind: "file-header" }
+                        >;
+                      const item = () => header().item;
+                      const isClosed = () => collapsed().has(header().fileKey);
+                      const counts = () => countsOf(item());
+                      const mark = () => changeLetter(item().change);
+                      const isDeleted = () => item().change === "deleted";
+                      const stage = () =>
+                        isCommitted()
+                          ? uiText("workspaceBranchChanges")
+                          : uiText(
+                              item().change === "untracked"
+                                ? "workspaceNew"
+                                : item().change === "conflicted"
+                                  ? "workspaceConflict"
+                                  : item().staged
+                                    ? item().unstaged
+                                      ? "workspaceBoth"
+                                      : "workspaceStaged"
+                                    : "workspaceUnstaged",
+                            );
+                      return (
                         <View
-                          role="button"
-                          testID={`center-changes-toggle-${item().path}`}
-                          accessibilityLabel={item().path}
-                          accessibilityState={{ expanded: !isClosed() }}
-                          onPress={() => toggleFile(item())}
-                          hoverStyle={{ backgroundColor: c().selectedSoft }}
-                          focusVisibleStyle={focusRing(c(), "inset")}
+                          testID={`center-changes-file-${item().path}`}
                           style={{
                             ...row,
                             alignItems: "center",
-                            flex: 1,
-                            minWidth: 0,
                             gap: space[8],
-                            paddingVertical: space[2],
-                            borderRadius: radius.sm,
-                            cursor: "pointer",
+                            minHeight: space[32],
+                            paddingHorizontal: space[12],
+                            paddingVertical: space[4],
+                            backgroundColor: c().surface,
+                            borderTopWidth: border.hair,
+                            borderBottomWidth: border.hair,
+                            borderColor: c().border,
+                            userSelect: "none",
                           }}
-                        >
-                          <Icon
-                            name={isClosed() ? "right" : "down"}
-                            size={icon.sm}
-                            tone="muted"
-                          />
-                          <Label
-                            mono
-                            variant="caption"
-                            weight={weight.strong}
-                            tone={
-                              mark() === "D"
-                                ? "red"
-                                : mark() === "A"
-                                  ? "green"
-                                  : "warning"
-                            }
-                          >
-                            {mark()}
-                          </Label>
-                          <Label
-                            variant="small"
-                            mono
-                            weight={weight.strong}
-                            lines={1}
-                            style={{ flex: 1, minWidth: 0 }}
-                          >
-                            {(item().from ? `${item().from} → ` : "") +
-                              item().path}
-                          </Label>
-                          <If when={item().staged}>
-                            <Label variant="caption" tone="muted">
-                              {stage()}
-                            </Label>
-                          </If>
-                        </View>
-                        <If when={item().plus > 0}>
-                          <Label
-                            variant="caption"
-                            mono
-                            weight={weight.strong}
-                            tone="green"
-                            style={{ flexShrink: 0 }}
-                          >
-                            {`+${counts().plus}`}
-                          </Label>
-                        </If>
-                        <If when={item().minus > 0}>
-                          <Label
-                            variant="caption"
-                            mono
-                            weight={weight.strong}
-                            tone="red"
-                            style={{ flexShrink: 0 }}
-                          >
-                            {`−${counts().minus}`}
-                          </Label>
-                        </If>
-                        <Button
-                          label={uiText("workspaceReview")}
-                          tone="ghost"
-                          size={control.sm}
-                          onPress={() => openInDiffTab(item())}
-                        />
-                        <If when={!isDeleted()}>
-                          <Button
-                            label={uiText("workspaceFilesTab")}
-                            icon="file"
-                            tone="ghost"
-                            size={control.sm}
-                            onPress={() => openInFileTab(item())}
-                          />
-                        </If>
-                      </View>
-                    );
-                  }}
-                </If>
-                <If when={entry().kind === "file-loading"}>
-                  <Label
-                    variant="caption"
-                    tone="muted"
-                    style={{
-                      paddingHorizontal: space[12],
-                      paddingVertical: space[8],
-                    }}
-                  >
-                    {uiText("workspaceLoading")}
-                  </Label>
-                </If>
-                <If when={entry().kind === "file-error"}>
-                  {() => {
-                    const failed = () =>
-                      entry() as Extract<WaterfallRow, { kind: "file-error" }>;
-                    return (
-                      <FailureLine
-                        text={openedFailure(failed().error)}
-                        retry={() => retryFile(failed().item)}
-                      />
-                    );
-                  }}
-                </If>
-                <If when={entry().kind === "file-notice"}>
-                  {() => {
-                    const notice = () =>
-                      entry() as Extract<WaterfallRow, { kind: "file-notice" }>;
-                    return (
-                      <Label
-                        variant="caption"
-                        tone="muted"
-                        style={{
-                          paddingHorizontal: space[12],
-                          paddingVertical: space[8],
-                        }}
-                      >
-                        {notice().text}
-                      </Label>
-                    );
-                  }}
-                </If>
-                <If when={entry().kind === "diff-heading"}>
-                  {() => {
-                    const heading = () =>
-                      entry() as Extract<
-                        WaterfallRow,
-                        { kind: "diff-heading" }
-                      >;
-                    return (
-                      <View
-                        style={{
-                          flexDirection: "row",
-                          backgroundColor: c().surface,
-                          width: "100%",
-                        }}
-                      >
-                        <Label
-                          variant="caption"
-                          mono
-                          tone="muted"
-                          style={{
-                            flex: 1,
-                            minWidth: 0,
-                            paddingHorizontal: space[8],
-                            paddingVertical: space[2],
-                          }}
-                        >
-                          {heading().heading}
-                        </Label>
-                      </View>
-                    );
-                  }}
-                </If>
-                <If when={entry().kind === "diff-fold"}>
-                  {() => {
-                    const fold = () =>
-                      entry() as Extract<WaterfallRow, { kind: "diff-fold" }>;
-                    return (
-                      <Button
-                        label={uiText("workspaceExpandLines", {
-                          count: fold().hidden,
-                        })}
-                        icon="expandAll"
-                        size={control.md}
-                        tone="ghost"
-                        labelVariant="caption"
-                        onPress={() =>
-                          expandedFolds.update((set) =>
-                            new Set(set).add(fold().foldKey),
-                          )
-                        }
-                      />
-                    );
-                  }}
-                </If>
-                <If when={entry().kind === "diff-pair"}>
-                  {() => {
-                    const current = () =>
-                      entry() as Extract<WaterfallRow, { kind: "diff-pair" }>;
-                    const canEdit = () =>
-                      !current().deleted && !current().binary;
-                    const pair = () => current().pair;
-                    const openAt = (lineNumber: number) => {
-                      if (!canEdit()) return;
-                      openInFileTab(current().item, lineNumber);
-                    };
-                    return (
-                      <View
-                        style={{
-                          ...row,
-                          alignItems: "stretch",
-                          width: "100%",
-                        }}
-                      >
-                        <If
-                          when={current().split}
-                          else={
-                            <If when={pair().left}>
-                              {(left) => (
-                                <DiffLine
-                                  line={left()}
-                                  wrap
-                                  testID={`center-changes-line-${current().item.path}-${pair().index}`}
-                                  onEdit={
-                                    canEdit()
-                                      ? () => openAt(pair().target)
-                                      : undefined
-                                  }
-                                />
-                              )}
-                            </If>
-                          }
                         >
                           <View
+                            role="button"
+                            testID={`center-changes-toggle-${item().path}`}
+                            accessibilityLabel={item().path}
+                            accessibilityState={{ expanded: !isClosed() }}
+                            onPress={() => toggleFile(item())}
+                            hoverStyle={{ backgroundColor: c().selectedSoft }}
+                            focusVisibleStyle={focusRing(c(), "inset")}
+                            style={{
+                              ...row,
+                              alignItems: "center",
+                              flex: 1,
+                              minWidth: 0,
+                              gap: space[8],
+                              paddingVertical: space[2],
+                              borderRadius: radius.sm,
+                              cursor: "pointer",
+                            }}
+                          >
+                            <Icon
+                              name={isClosed() ? "right" : "down"}
+                              size={icon.sm}
+                              tone="muted"
+                            />
+                            <Label
+                              mono
+                              variant="caption"
+                              weight={weight.strong}
+                              tone={
+                                mark() === "D"
+                                  ? "red"
+                                  : mark() === "A"
+                                    ? "green"
+                                    : "warning"
+                              }
+                            >
+                              {mark()}
+                            </Label>
+                            <Label
+                              variant="small"
+                              mono
+                              weight={weight.strong}
+                              lines={1}
+                              style={{ flex: 1, minWidth: 0 }}
+                            >
+                              {(item().from ? `${item().from} → ` : "") +
+                                item().path}
+                            </Label>
+                            <If when={item().staged}>
+                              <Label variant="caption" tone="muted">
+                                {stage()}
+                              </Label>
+                            </If>
+                          </View>
+                          <If when={item().plus > 0}>
+                            <Label
+                              variant="caption"
+                              mono
+                              weight={weight.strong}
+                              tone="green"
+                              style={{ flexShrink: 0 }}
+                            >
+                              {`+${counts().plus}`}
+                            </Label>
+                          </If>
+                          <If when={item().minus > 0}>
+                            <Label
+                              variant="caption"
+                              mono
+                              weight={weight.strong}
+                              tone="red"
+                              style={{ flexShrink: 0 }}
+                            >
+                              {`−${counts().minus}`}
+                            </Label>
+                          </If>
+                          <Button
+                            label={uiText("workspaceReview")}
+                            tone="ghost"
+                            size={control.sm}
+                            onPress={() => openInDiffTab(item())}
+                          />
+                          <If when={!isDeleted()}>
+                            <Button
+                              label={uiText("workspaceFilesTab")}
+                              icon="file"
+                              tone="ghost"
+                              size={control.sm}
+                              onPress={() => openInFileTab(item())}
+                            />
+                          </If>
+                        </View>
+                      );
+                    }}
+                  </If>
+                  <If when={entry().kind === "file-loading"}>
+                    <Label
+                      variant="caption"
+                      tone="muted"
+                      style={{
+                        paddingHorizontal: space[12],
+                        paddingVertical: space[8],
+                      }}
+                    >
+                      {uiText("workspaceLoading")}
+                    </Label>
+                  </If>
+                  <If when={entry().kind === "file-error"}>
+                    {() => {
+                      const failed = () =>
+                        entry() as Extract<
+                          WaterfallRow,
+                          { kind: "file-error" }
+                        >;
+                      return (
+                        <FailureLine
+                          text={openedFailure(failed().error)}
+                          retry={() => retryFile(failed().item)}
+                        />
+                      );
+                    }}
+                  </If>
+                  <If when={entry().kind === "file-notice"}>
+                    {() => {
+                      const notice = () =>
+                        entry() as Extract<
+                          WaterfallRow,
+                          { kind: "file-notice" }
+                        >;
+                      return (
+                        <Label
+                          variant="caption"
+                          tone="muted"
+                          style={{
+                            paddingHorizontal: space[12],
+                            paddingVertical: space[8],
+                          }}
+                        >
+                          {notice().text}
+                        </Label>
+                      );
+                    }}
+                  </If>
+                  <If when={entry().kind === "diff-heading"}>
+                    {() => {
+                      const heading = () =>
+                        entry() as Extract<
+                          WaterfallRow,
+                          { kind: "diff-heading" }
+                        >;
+                      return (
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            backgroundColor: c().surface,
+                            width: "100%",
+                          }}
+                        >
+                          <Label
+                            variant="caption"
+                            mono
+                            tone="muted"
                             style={{
                               flex: 1,
                               minWidth: 0,
-                              borderRightWidth: border.hair,
-                              borderColor: c().border,
+                              paddingHorizontal: space[8],
+                              paddingVertical: space[2],
                             }}
                           >
-                            <If when={pair().left}>
-                              {(left) => (
-                                <DiffLine
-                                  line={left()}
-                                  side="old"
-                                  wrap
-                                  testID={`center-changes-left-${current().item.path}-${pair().index}`}
-                                  onEdit={
-                                    canEdit()
-                                      ? () => openAt(pair().target)
-                                      : undefined
-                                  }
-                                />
-                              )}
-                            </If>
-                          </View>
-                          <View style={{ flex: 1, minWidth: 0 }}>
-                            <If when={pair().right}>
-                              {(right) => (
-                                <DiffLine
-                                  line={right()}
-                                  side="new"
-                                  wrap
-                                  testID={`center-changes-right-${current().item.path}-${pair().index}`}
-                                  onEdit={
-                                    canEdit()
-                                      ? () =>
-                                          openAt(right().new ?? pair().target)
-                                      : undefined
-                                  }
-                                />
-                              )}
-                            </If>
-                          </View>
-                        </If>
-                      </View>
-                    );
-                  }}
-                </If>
-                <If when={entry().kind === "file-spacer"}>
-                  <View style={{ height: space[12] }} />
-                </If>
-                <If when={entry().kind === "truncated"}>
-                  <Label
-                    variant="caption"
-                    tone="muted"
-                    style={{ padding: space[12] }}
-                  >
-                    {uiText("workspaceMoreChanges")}
-                  </Label>
-                </If>
-              </>
-            );
-            return onWindows ? (
-              <View onWheel={glide.onWheel}>{rowView}</View>
-            ) : (
-              rowView
-            );
-          }}
-        </List>
+                            {heading().heading}
+                          </Label>
+                        </View>
+                      );
+                    }}
+                  </If>
+                  <If when={entry().kind === "diff-fold"}>
+                    {() => {
+                      const fold = () =>
+                        entry() as Extract<WaterfallRow, { kind: "diff-fold" }>;
+                      return (
+                        <Button
+                          label={uiText("workspaceExpandLines", {
+                            count: fold().hidden,
+                          })}
+                          icon="expandAll"
+                          size={control.md}
+                          tone="ghost"
+                          labelVariant="caption"
+                          onPress={() =>
+                            expandedFolds.update((set) =>
+                              new Set(set).add(fold().foldKey),
+                            )
+                          }
+                        />
+                      );
+                    }}
+                  </If>
+                  <If when={entry().kind === "diff-pair"}>
+                    {() => {
+                      const current = () =>
+                        entry() as Extract<WaterfallRow, { kind: "diff-pair" }>;
+                      const canEdit = () =>
+                        !current().deleted && !current().binary;
+                      const pair = () => current().pair;
+                      const openAt = (lineNumber: number) => {
+                        if (!canEdit()) return;
+                        openInFileTab(current().item, lineNumber);
+                      };
+                      return (
+                        <View
+                          style={{
+                            ...row,
+                            alignItems: "stretch",
+                            width: "100%",
+                          }}
+                        >
+                          <If
+                            when={current().split}
+                            else={
+                              <If when={pair().left}>
+                                {(left) => (
+                                  <DiffLine
+                                    line={left()}
+                                    wrap
+                                    testID={`center-changes-line-${current().item.path}-${pair().index}`}
+                                    onEdit={
+                                      canEdit()
+                                        ? () => openAt(pair().target)
+                                        : undefined
+                                    }
+                                  />
+                                )}
+                              </If>
+                            }
+                          >
+                            <View
+                              style={{
+                                flex: 1,
+                                minWidth: 0,
+                                borderRightWidth: border.hair,
+                                borderColor: c().border,
+                              }}
+                            >
+                              <If when={pair().left}>
+                                {(left) => (
+                                  <DiffLine
+                                    line={left()}
+                                    side="old"
+                                    wrap
+                                    testID={`center-changes-left-${current().item.path}-${pair().index}`}
+                                    onEdit={
+                                      canEdit()
+                                        ? () => openAt(pair().target)
+                                        : undefined
+                                    }
+                                  />
+                                )}
+                              </If>
+                            </View>
+                            <View style={{ flex: 1, minWidth: 0 }}>
+                              <If when={pair().right}>
+                                {(right) => (
+                                  <DiffLine
+                                    line={right()}
+                                    side="new"
+                                    wrap
+                                    testID={`center-changes-right-${current().item.path}-${pair().index}`}
+                                    onEdit={
+                                      canEdit()
+                                        ? () =>
+                                            openAt(right().new ?? pair().target)
+                                        : undefined
+                                    }
+                                  />
+                                )}
+                              </If>
+                            </View>
+                          </If>
+                        </View>
+                      );
+                    }}
+                  </If>
+                  <If when={entry().kind === "file-spacer"}>
+                    <View style={{ height: space[12] }} />
+                  </If>
+                  <If when={entry().kind === "truncated"}>
+                    <Label
+                      variant="caption"
+                      tone="muted"
+                      style={{ padding: space[12] }}
+                    >
+                      {uiText("workspaceMoreChanges")}
+                    </Label>
+                  </If>
+                </>
+              );
+              return onWindows ? (
+                <View onWheel={glide.onWheel}>{rowView}</View>
+              ) : (
+                rowView
+              );
+            }}
+          </List>
+        </Selectable>
       </If>
     </View>
   );

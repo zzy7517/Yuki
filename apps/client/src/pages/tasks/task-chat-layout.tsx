@@ -14,7 +14,7 @@ import {
   Label,
   row,
 } from "../../components";
-import { hint, Popover } from "../../ui";
+import { hint, Popover, Selectable } from "../../ui";
 import { CenterAddMenu } from "../chat/center-add-menu";
 import { showToast } from "../../components/toast";
 import { control, icon, space, weight } from "../../components/tokens";
@@ -217,10 +217,12 @@ export function TaskChatLayout(props: {
             }
           >
             <View style={{ padding: space[12], gap: space[8] }}>
-              <Label weight={weight.strong}>{title()}</Label>
-              <Label variant="small" tone="muted">
-                {context()}
-              </Label>
+              <Selectable style={{ gap: space[8] }}>
+                <Label weight={weight.strong}>{title()}</Label>
+                <Label variant="small" tone="muted">
+                  {context()}
+                </Label>
+              </Selectable>
               <If when={cancelledProject()}>
                 {(project) => (
                   <StewardMenu
@@ -322,9 +324,11 @@ export function TaskChatLayout(props: {
       </Header>
       <If when={state.statusError()}>
         <View style={{ ...row, gap: space[4], paddingHorizontal: space[12] }}>
-          <Label variant="caption" tone="red" style={{ flex: 1 }}>
-            {state.statusError()}
-          </Label>
+          <Selectable style={{ flex: 1, minWidth: 0 }}>
+            <Label variant="caption" tone="red">
+              {state.statusError()}
+            </Label>
+          </Selectable>
           <Button
             label={uiText("retry")}
             tone="ghost"

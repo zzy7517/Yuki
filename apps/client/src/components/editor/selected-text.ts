@@ -40,7 +40,11 @@ function inlinePieces(nodes: readonly TextViewInline[], out: Piece[]) {
   }
 }
 
-function blockPieces(nodes: readonly TextViewBlock[], out: Piece[]) {
+function blockPieces(
+  nodes: readonly TextViewBlock[],
+  out: Piece[],
+  state: { hasList: boolean },
+) {
   for (const node of nodes) {
     switch (node.type) {
       case "paragraph":
@@ -48,10 +52,11 @@ function blockPieces(nodes: readonly TextViewBlock[], out: Piece[]) {
         inlinePieces(node.content, out);
         break;
       case "blockquote":
-        blockPieces(node.children, out);
+        blockPieces(node.children, out, state);
         break;
       case "list":
-        for (const item of node.items) blockPieces(item.children, out);
+        state.hasList = true;
+        for (const item of node.items) blockPieces(item.children, out, state);
         break;
       case "codeBlock":
         out.push({ text: node.code });
@@ -71,7 +76,7 @@ function blockPieces(nodes: readonly TextViewBlock[], out: Piece[]) {
       case "details":
         inlinePieces(node.summary, out);
         out.push({ text: "\n" });
-        blockPieces(node.children, out);
+        blockPieces(node.children, out, state);
         break;
       case "custom":
         out.push({ text: node.text ?? "", drawn: true });
@@ -83,8 +88,9 @@ function blockPieces(nodes: readonly TextViewBlock[], out: Piece[]) {
   }
 }
 
-/** A list's marker as a platform's selection gives it: a tab, then a bullet or a number. */
-const MARKER = /\t(?:[•◦▪‣]|\d+[.)])/g;
+/** A list's marker as a platform's selection gives it: native tab markers (`\t•`, `\t1.`)
+ * and Web line-start markers (`• `, `1. `). */
+const MARKER = /(?:^|\n)[ \t]*(?:[•◦▪‣]|\d+[.)])[ \t]+|\t(?:[•◦▪‣]|\d+[.)])/g;
 
 /**
  * `selected` (a selection's text, as a platform gives it) as it reads in `document`: what a block
@@ -97,7 +103,8 @@ export function selectedText(
   document: TextViewDocument,
 ): string | undefined {
   const pieces: Piece[] = [];
-  blockPieces(document.blocks, pieces);
+  const state = { hasList: false };
+  blockPieces(document.blocks, pieces, state);
   // The characters that count (no spaces or lines), where each is, and which drawn block it is in.
   const whole: string[] = [];
   const from: number[] = [];
@@ -115,55 +122,63 @@ export function selectedText(
       text += char;
     }
   });
-  const wanted = [...selected.replace(MARKER, "")].filter(
-    (char) => !/\s/.test(char),
-  );
-  if (!wanted.length) return undefined;
   const blockEnd = (at: number) => {
     let end = at;
     while (end < whole.length && block[end] === block[at]) end++;
     return end;
   };
-  // Where `wanted` from `next` ends when matched from `at`: a drawn block matches whole, or is
-  // passed over (the selection left it out).
-  const match = (at: number, next: number): number | undefined => {
-    while (next < wanted.length) {
-      if (at >= whole.length) return undefined;
-      if (block[at]! >= 0) {
-        const end = blockEnd(at);
-        let read = next;
-        let all = true;
-        for (let char = at; char < end; char++, read++)
-          if (whole[char] !== wanted[read]) {
-            all = false;
-            break;
+  const find = (candidate: string): string | undefined => {
+    const wanted = [...candidate].filter((char) => !/\s/.test(char));
+    if (!wanted.length) return undefined;
+    // Where `wanted` from `next` ends when matched from `at`: a drawn block matches whole, or is
+    // passed over (the selection left it out).
+    const match = (at: number, next: number): number | undefined => {
+      while (next < wanted.length) {
+        if (at >= whole.length) return undefined;
+        if (block[at]! >= 0) {
+          const end = blockEnd(at);
+          let read = next;
+          let all = true;
+          for (let char = at; char < end; char++, read++)
+            if (whole[char] !== wanted[read]) {
+              all = false;
+              break;
+            }
+          if (all) {
+            const found = match(end, read);
+            if (found !== undefined) return found;
           }
-        if (all) {
-          const found = match(end, read);
-          if (found !== undefined) return found;
+          at = end;
+          continue;
         }
-        at = end;
-        continue;
+        if (whole[at] !== wanted[next]) return undefined;
+        at++;
+        next++;
       }
-      if (whole[at] !== wanted[next]) return undefined;
-      at++;
-      next++;
+      return at;
+    };
+    for (let start = 0; start < whole.length; start++) {
+      if (block[start]! >= 0) {
+        // A selection starts in a drawn block only when it has all of it.
+        if (block[start - 1] === block[start]) continue;
+        const end = blockEnd(start);
+        if (
+          whole.slice(start, end).join("") !==
+          wanted.slice(0, end - start).join("")
+        )
+          continue;
+      }
+      const end = match(start, 0);
+      if (end !== undefined) return text.slice(from[start], to[end - 1]);
     }
-    return at;
+    return undefined;
   };
-  for (let start = 0; start < whole.length; start++) {
-    if (block[start]! >= 0) {
-      // A selection starts in a drawn block only when it has all of it.
-      if (block[start - 1] === block[start]) continue;
-      const end = blockEnd(start);
-      if (
-        whole.slice(start, end).join("") !==
-        wanted.slice(0, end - start).join("")
-      )
-        continue;
+  if (state.hasList) {
+    const stripped = selected.replace(MARKER, "");
+    if (stripped !== selected) {
+      const hit = find(stripped);
+      if (hit !== undefined) return hit;
     }
-    const end = match(start, 0);
-    if (end !== undefined) return text.slice(from[start], to[end - 1]);
   }
-  return undefined;
+  return find(selected);
 }

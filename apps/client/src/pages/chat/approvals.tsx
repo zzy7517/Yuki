@@ -27,7 +27,7 @@ import { StatusDot } from "../../components/status-dot";
 import { control, radius, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { relativeTime, useHost } from "../../services/host";
-import { Descriptions, Disclosure } from "../../ui";
+import { Descriptions, Disclosure, Selectable } from "../../ui";
 import { bindCardKeys, CardKeys } from "./card-keys";
 
 /** Height of the proposal header. */
@@ -109,14 +109,16 @@ function SheetQuestion(props: {
                 .join(" · ")}
             </Label>
           </If>
-          <Label>{props.item.prompt}</Label>
-          <If when={props.item.context}>
-            {(text) => (
-              <Label variant="small" tone="muted">
-                {text()}
-              </Label>
-            )}
-          </If>
+          <Selectable style={{ gap: props.sheet ? space[12] : space[8] }}>
+            <Label>{props.item.prompt}</Label>
+            <If when={props.item.context}>
+              {(text) => (
+                <Label variant="small" tone="muted">
+                  {text()}
+                </Label>
+              )}
+            </If>
+          </Selectable>
           <View
             style={
               props.sheet
@@ -548,22 +550,24 @@ function QuestionCard(props: { item: InteractionView; keys?: boolean }) {
       testID={`question-${props.item.id}`}
       agentId={props.item.agentId}
     >
-      <Label
-        style={{ paddingVertical: space[8], paddingHorizontal: space[12] }}
-      >
-        {props.item.prompt}
-      </Label>
-      <If when={props.item.context}>
-        {(text) => (
-          <Label
-            variant="small"
-            tone="muted"
-            style={{ paddingHorizontal: space[12], paddingBottom: space[8] }}
-          >
-            {text()}
-          </Label>
-        )}
-      </If>
+      <Selectable>
+        <Label
+          style={{ paddingVertical: space[8], paddingHorizontal: space[12] }}
+        >
+          {props.item.prompt}
+        </Label>
+        <If when={props.item.context}>
+          {(text) => (
+            <Label
+              variant="small"
+              tone="muted"
+              style={{ paddingHorizontal: space[12], paddingBottom: space[8] }}
+            >
+              {text()}
+            </Label>
+          )}
+        </If>
+      </Selectable>
       <View
         style={{
           ...row,
@@ -809,9 +813,11 @@ function ProposalCard(props: {
                       : undefined
                   }
                 >
-                  <Label variant="small" tone={failed() ? "red" : "ink"}>
-                    {result()}
-                  </Label>
+                  <Selectable>
+                    <Label variant="small" tone={failed() ? "red" : "ink"}>
+                      {result()}
+                    </Label>
+                  </Selectable>
                 </View>
               </If>
             </View>

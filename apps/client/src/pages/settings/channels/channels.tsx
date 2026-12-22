@@ -19,6 +19,7 @@ import {
   Header,
   Label,
   row,
+  Selectable,
   SmoothScroll,
 } from "../../../components";
 import { ToggleSwitch } from "../../../components/toggle-switch";
@@ -266,19 +267,22 @@ function ChannelRow(props: {
           </Label>
         </If>
       </View>
-      <Label
-        tone={
-          props.item.status === "error" || props.item.status === "needs_reauth"
-            ? "warning"
-            : "muted"
-        }
-      >
-        {uiText(statusLabel[props.item.status])}
-        {props.item.lastError ? ` · ${props.item.lastError}` : ""}
-        {props.item.droppedCount > 0
-          ? ` · ${uiText("channelsDropped", { count: props.item.droppedCount })}`
-          : ""}
-      </Label>
+      <Selectable>
+        <Label
+          tone={
+            props.item.status === "error" ||
+            props.item.status === "needs_reauth"
+              ? "warning"
+              : "muted"
+          }
+        >
+          {uiText(statusLabel[props.item.status])}
+          {props.item.lastError ? ` · ${props.item.lastError}` : ""}
+          {props.item.droppedCount > 0
+            ? ` · ${uiText("channelsDropped", { count: props.item.droppedCount })}`
+            : ""}
+        </Label>
+      </Selectable>
       <If
         when={
           props.item.status === "error" || props.item.status === "needs_reauth"
@@ -349,7 +353,9 @@ function ChannelRow(props: {
                 else={
                   <>
                     <Label variant="small">{uiText("channelsCode")}</Label>
-                    <Label weight={weight.strong}>{pair().code}</Label>
+                    <Selectable>
+                      <Label weight={weight.strong}>{pair().code}</Label>
+                    </Selectable>
                   </>
                 }
               >
@@ -402,9 +408,11 @@ function ChannelRow(props: {
       </Label>
       <If when={props.item.replyError}>
         {(reason) => (
-          <Label tone="warning">
-            {uiText("channelsFailed", { reason: reason() })}
-          </Label>
+          <Selectable>
+            <Label tone="warning">
+              {uiText("channelsFailed", { reason: reason() })}
+            </Label>
+          </Selectable>
         )}
       </If>
       <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>

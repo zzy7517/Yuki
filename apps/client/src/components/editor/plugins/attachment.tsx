@@ -150,6 +150,7 @@ function ShownFileChip(props: {
     <>
       <Chip
         label={props.file.name}
+        copyText={props.file.name}
         icon={picture()?.src() ? undefined : "file"}
         thumbnail={picture()?.src()}
         detail={image() ? undefined : fileSize(props.file.size)}
@@ -194,6 +195,7 @@ export function SavedFileChip(props: {
   return (
     <Chip
       label={props.file.name}
+      copyText={props.file.name}
       icon="file"
       detail={fileSize(props.file.size)}
       status={files?.busy() === props.file.id ? uiText("saving") : undefined}

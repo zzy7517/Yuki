@@ -31,6 +31,7 @@ import {
   FieldDialog,
   Label,
   SearchField,
+  Selectable,
   SettingCell,
   SettingGroup,
   ToggleSwitch,
@@ -1604,9 +1605,11 @@ function FoundRow(props: {
         <Label variant="caption" tone="muted" lines={1}>
           {uiText("mcpFoundIn", { agents: from() })}
         </Label>
-        <Label variant="caption" mono tone="muted" lines={1}>
-          {line()}
-        </Label>
+        <Selectable>
+          <Label variant="caption" mono tone="muted" lines={1}>
+            {line()}
+          </Label>
+        </Selectable>
         <If when={props.agents.length > 0}>
           <AgentFaces
             agents={props.agents}
@@ -1677,15 +1680,11 @@ function UnreadFiles(props: { files: UnreadFile[] }) {
               <Label variant="small" tone="muted" style={{ flexShrink: 0 }}>
                 {runtimeName(one().runtime)}
               </Label>
-              <Label
-                variant="small"
-                mono
-                tone="muted"
-                lines={2}
-                style={{ flex: 1, minWidth: 0 }}
-              >
-                {one().file}
-              </Label>
+              <Selectable style={{ flex: 1, minWidth: 0 }}>
+                <Label variant="small" mono tone="muted" lines={2}>
+                  {one().file}
+                </Label>
+              </Selectable>
             </View>
           )}
         </Each>

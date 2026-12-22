@@ -8,7 +8,14 @@ import type { Signal } from "nsh";
 import type { ShownPicture } from "../../../components/picture-cards";
 import { fileSize } from "@yuki/client-contracts/composer-draft";
 import { computed, signal, View } from "nsh";
-import { Caption, colors, Label, Markdown, row } from "../../../components";
+import {
+  Caption,
+  colors,
+  Label,
+  Markdown,
+  row,
+  Selectable,
+} from "../../../components";
 import { SavedFileChip } from "../../../components/editor/plugins/attachment";
 import { PictureCards, PictureChip } from "../../../components/picture-cards";
 import { Lightbox } from "../../../components/picture-viewer";
@@ -54,18 +61,20 @@ export function TranscriptLine(props: {
           }}
         >
           <If when={props.block.type === "error"}>
-            <Label variant="small" tone="red">
-              {props.block.type === "error"
-                ? [
-                    props.block.aborted
-                      ? uiText("runStopped")
-                      : uiText("runFailed"),
-                    props.block.text,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")
-                : ""}
-            </Label>
+            <Selectable>
+              <Label variant="small" tone="red">
+                {props.block.type === "error"
+                  ? [
+                      props.block.aborted
+                        ? uiText("runStopped")
+                        : uiText("runFailed"),
+                      props.block.text,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")
+                  : ""}
+              </Label>
+            </Selectable>
           </If>
           <If
             when={

@@ -1,6 +1,6 @@
 import type { StoredTask, TaskStatus } from "@yuki/client-contracts";
 import { signal, View } from "nsh";
-import { Button, Label, row } from "../../components";
+import { Button, Label, row, Selectable } from "../../components";
 import { control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
@@ -62,7 +62,7 @@ export function AgentPlan(props: {
           return (
             <View style={{ ...row, minHeight: control.md, gap: space[8] }}>
               <TaskGlyph status={status().glyph} />
-              <View selectable style={{ flex: 1, minWidth: 0 }}>
+              <Selectable style={{ flex: 1, minWidth: 0 }}>
                 <Label
                   variant="small"
                   weight={active() ? weight.medium : weight.regular}
@@ -75,7 +75,7 @@ export function AgentPlan(props: {
                 >
                   {step().content}
                 </Label>
-              </View>
+              </Selectable>
               <Label variant="caption" tone={active() ? "blue" : "muted"}>
                 {uiText(status().label)}
               </Label>

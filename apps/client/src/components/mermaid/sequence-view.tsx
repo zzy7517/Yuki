@@ -1,7 +1,7 @@
 import type { MermaidRenderer } from "./renderer";
 import type { SequenceLayout } from "./sequence-layout";
 import { Image, View } from "nsh";
-import { Label } from "../../ui";
+import { Label, Selectable } from "../../ui";
 import { colors } from "../theme";
 import { border, radius, space, weight } from "../tokens";
 import {
@@ -145,7 +145,7 @@ function SequenceDiagramStage(props: { layout: SequenceLayout }) {
       <Each of={props.layout.participants} key={(p) => p.id}>
         {(participant) => (
           <>
-            <View
+            <Selectable
               testID="mermaid-participant"
               style={{
                 position: "absolute",
@@ -171,8 +171,8 @@ function SequenceDiagramStage(props: { layout: SequenceLayout }) {
               >
                 {participant().lines.join("\n")}
               </Label>
-            </View>
-            <View
+            </Selectable>
+            <Selectable
               style={{
                 position: "absolute",
                 left: participant().boxX,
@@ -197,7 +197,7 @@ function SequenceDiagramStage(props: { layout: SequenceLayout }) {
               >
                 {participant().lines.join("\n")}
               </Label>
-            </View>
+            </Selectable>
           </>
         )}
       </Each>
@@ -205,7 +205,7 @@ function SequenceDiagramStage(props: { layout: SequenceLayout }) {
       {/* 6. Notes. */}
       <Each of={props.layout.notes} key={(note) => note.key}>
         {(note) => (
-          <View
+          <Selectable
             testID="mermaid-note"
             style={{
               position: "absolute",
@@ -225,7 +225,7 @@ function SequenceDiagramStage(props: { layout: SequenceLayout }) {
             <Label variant="caption" tone="ink">
               {note().lines.join("\n")}
             </Label>
-          </View>
+          </Selectable>
         )}
       </Each>
 
@@ -233,9 +233,8 @@ function SequenceDiagramStage(props: { layout: SequenceLayout }) {
       <Each of={props.layout.messages} key={(msg) => msg.key}>
         {(msg) => (
           <If when={msg().lines.length > 0 && msg().lines.some(Boolean)}>
-            <View
+            <Selectable
               testID="mermaid-message-label"
-              selectable
               style={{
                 position: "absolute",
                 left: msg().labelX,
@@ -256,7 +255,7 @@ function SequenceDiagramStage(props: { layout: SequenceLayout }) {
               >
                 {msg().lines.join("\n")}
               </Label>
-            </View>
+            </Selectable>
           </If>
         )}
       </Each>

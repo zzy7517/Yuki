@@ -1,7 +1,14 @@
 import type { MermaidRenderer, PreparedMermaidDiagram } from "./renderer";
 import { computed, Scroll, signal, View } from "nsh";
 import { uiText } from "../../i18n";
-import { Button, CopyButton, Label, NativeDialog, Segmented } from "../../ui";
+import {
+  Button,
+  CopyButton,
+  Label,
+  NativeDialog,
+  Segmented,
+  Selectable,
+} from "../../ui";
 import { CloseButton } from "../navigation-buttons";
 import { screenInsets } from "../safe-area";
 import { colors, fill, row } from "../theme";
@@ -38,11 +45,11 @@ function MermaidSourceBody(props: { code: string }) {
       style={{ width: "100%", maxWidth: "100%" }}
       contentStyle={{ padding: space[12] }}
     >
-      <View testID="mermaid-source-code" selectable>
+      <Selectable testID="mermaid-source-code">
         <Label variant="small" mono tone="ink">
           {props.code}
         </Label>
-      </View>
+      </Selectable>
     </Scroll>
   );
 }

@@ -6,7 +6,7 @@ import type {
   RuntimeAction,
 } from "@yuki/client-contracts";
 import { cleanup, openUrl, signal, View } from "nsh";
-import { Button, Field, Label, row } from "../../../components";
+import { Button, Field, Label, row, Selectable } from "../../../components";
 import { space, control } from "../../../components/tokens";
 import { localizedText as tr, uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
@@ -326,10 +326,14 @@ export function RuntimeAdminPanel(props: {
                 }
               </If>
               <If when={login().instructions}>
-                <Label variant="small">{login().instructions}</Label>
+                <Selectable>
+                  <Label variant="small">{login().instructions}</Label>
+                </Selectable>
               </If>
               <If when={login().code}>
-                <Label variant="small">{login().code}</Label>
+                <Selectable>
+                  <Label variant="small">{login().code}</Label>
+                </Selectable>
               </If>
               <If when={login().prompt}>
                 {(ask) => (
@@ -380,9 +384,11 @@ export function RuntimeAdminPanel(props: {
           </Label>
         </If>
         <If when={error()}>
-          <Label variant="small" tone="warning">
-            {error()}
-          </Label>
+          <Selectable>
+            <Label variant="small" tone="warning">
+              {error()}
+            </Label>
+          </Selectable>
         </If>
       </View>
     </If>

@@ -1,0 +1,9 @@
+id: no-raw-selectable-view
+valid:
+  - "<Selectable><Label>ok</Label></Selectable>"
+  - '<TextView selectable markdown="ok" />'
+  - "<View style={{ flex: 1 }}><Label>ok</Label></View>"
+invalid:
+  - "<View selectable><Label>nope</Label></View>"
+  - '<View testID="x" selectable style={{ flex: 1 }}><Label>nope</Label></View>'
+  - "<View selectable={true}><Label>nope</Label></View>"

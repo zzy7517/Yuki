@@ -19,7 +19,7 @@ import {
 import { elapsedMinutesSeconds } from "../services/time-format";
 import { verifiedUpdate } from "../services/upgrade-watch";
 import { hasWorkspaceDrafts } from "../pages/chat/workspace-state";
-import { Modal } from "../ui";
+import { Modal, Selectable } from "../ui";
 import { useHost } from "../services/host";
 
 /*
@@ -259,11 +259,11 @@ function HostUpgradeOverlay(props: { layout: Layout }) {
             </Label>
           </If>
           <If when={detail() !== ""}>
-            <View testID="upgrade-detail">
+            <Selectable testID="upgrade-detail">
               <Label variant="small" tone="mutedInk" lines={3}>
                 {detail()}
               </Label>
-            </View>
+            </Selectable>
           </If>
           <View style={{ gap: space[4], width: "100%" }}>
             <Each of={STEPS} key={(entry) => entry[0]}>
@@ -316,7 +316,7 @@ function HostUpgradeOverlay(props: { layout: Layout }) {
           <If when={log().length > 0}>
             {/* As high as these lines unwrapped. A line that wraps takes the room of more,
                 and what no longer fits goes from the top: the newest stays in view. */}
-            <View
+            <Selectable
               testID="upgrade-log"
               style={{
                 width: "100%",
@@ -328,7 +328,7 @@ function HostUpgradeOverlay(props: { layout: Layout }) {
               <Label variant="small" tone="muted" mono>
                 {log().join("\n")}
               </Label>
-            </View>
+            </Selectable>
           </If>
           <If when={running() && !away()}>
             <Label variant="small" tone="muted">

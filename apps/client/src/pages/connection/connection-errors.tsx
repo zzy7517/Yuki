@@ -11,6 +11,7 @@ import {
   Label,
   monoFontFamily,
   row,
+  Selectable,
 } from "../../components";
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
@@ -20,13 +21,15 @@ import { cardWidth } from "./visuals";
 function Mono(props: { children?: string }) {
   const fonts = Fonts();
   return (
-    <Label
-      variant="small"
-      tone="muted"
-      style={{ fontFamily: monoFontFamily(fonts()) }}
-    >
-      {props.children}
-    </Label>
+    <Selectable>
+      <Label
+        variant="small"
+        tone="muted"
+        style={{ fontFamily: monoFontFamily(fonts()) }}
+      >
+        {props.children}
+      </Label>
+    </Selectable>
   );
 }
 

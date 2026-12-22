@@ -1,6 +1,13 @@
 import type { NativeChildView } from "@yuki/client-contracts";
 import { View } from "nsh";
-import { colors, focusRing, Icon, Label, row } from "../../components";
+import {
+  colors,
+  focusRing,
+  Icon,
+  Label,
+  row,
+  Selectable,
+} from "../../components";
 import { canHover, touchScreen } from "../../components/menu";
 import { StatusDot } from "../../components/status-dot";
 import {
@@ -178,11 +185,11 @@ export function AgentTree(props: {
               </If>
               <If when={node().summary}>
                 {(summary) => (
-                  <View selectable>
+                  <Selectable>
                     <Label variant="small" tone="muted">
                       {summary()}
                     </Label>
-                  </View>
+                  </Selectable>
                 )}
               </If>
               <If when={!canOpen() ? node().output : undefined}>
@@ -211,9 +218,9 @@ export function AgentTree(props: {
                       />
                     </View>
                     <Disclosure.Content>
-                      <View selectable>
+                      <Selectable>
                         <Label variant="small">{output()}</Label>
-                      </View>
+                      </Selectable>
                     </Disclosure.Content>
                   </Disclosure.Root>
                 )}

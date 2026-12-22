@@ -7,7 +7,7 @@ import type {
 import type { JSX } from "nsh";
 import type { RuntimeListing } from "./listing";
 import { computed, signal, View } from "nsh";
-import { Button, colors, Label, row } from "../../../components";
+import { Button, colors, Label, row, Selectable } from "../../../components";
 import { EmptyState } from "../../../components/empty-state";
 import { ListSkeleton } from "../../../components/loading-skeleton";
 import { StatusDot } from "../../../components/status-dot";
@@ -98,20 +98,22 @@ function AccountParts(props: {
                 />
               }
             >
-              <Label variant="small" tone="muted">
-                {[
-                  uiText("runtimeSignedIn"),
-                  ...(value().kind === "logged_in"
-                    ? [
-                        (value() as { email?: string }).email,
-                        (value() as { plan?: string }).plan,
-                        (value() as { method?: string }).method,
-                      ]
-                    : []),
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </Label>
+              <Selectable>
+                <Label variant="small" tone="muted">
+                  {[
+                    uiText("runtimeSignedIn"),
+                    ...(value().kind === "logged_in"
+                      ? [
+                          (value() as { email?: string }).email,
+                          (value() as { plan?: string }).plan,
+                          (value() as { method?: string }).method,
+                        ]
+                      : []),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </Label>
+              </Selectable>
             </If>
           </Part>
         )}
@@ -122,20 +124,22 @@ function AccountParts(props: {
             <If
               when={value().kind === "available" ? value() : undefined}
               else={
-                <Label variant="small" tone="muted">
-                  {value().kind === "error"
-                    ? (value() as { detail: string }).detail
-                    : [
-                        uiText(
-                          value().kind === "reauth_required"
-                            ? "runtimeReauthRequired"
-                            : "runtimeUsageUnsupported",
-                        ),
-                        (value() as { reason?: string }).reason,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                </Label>
+                <Selectable>
+                  <Label variant="small" tone="muted">
+                    {value().kind === "error"
+                      ? (value() as { detail: string }).detail
+                      : [
+                          uiText(
+                            value().kind === "reauth_required"
+                              ? "runtimeReauthRequired"
+                              : "runtimeUsageUnsupported",
+                          ),
+                          (value() as { reason?: string }).reason,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                  </Label>
+                </Selectable>
               }
             >
               {(available) => {
@@ -240,11 +244,13 @@ function RuntimeDetail(props: {
         <If
           when={account()?.state === "ready" ? account() : undefined}
           else={
-            <Label variant="small" tone="muted">
-              {account()?.state === "error"
-                ? (account() as { message: string }).message
-                : uiText("modelReadLoading")}
-            </Label>
+            <Selectable>
+              <Label variant="small" tone="muted">
+                {account()?.state === "error"
+                  ? (account() as { message: string }).message
+                  : uiText("modelReadLoading")}
+              </Label>
+            </Selectable>
           }
         >
           {(ready) => (
@@ -284,24 +290,26 @@ function RuntimeDetail(props: {
             </Label>
           }
         >
-          <Each of={props.runtime.models} key={(model) => model.id}>
-            {(model) => (
-              <Label variant="small" tone="muted">
-                {[
-                  model().name,
-                  model().name === model().id ? undefined : model().id,
-                  model().default ? uiText("runtimeDefaultModel") : undefined,
-                  model().efforts.length
-                    ? uiText("runtimeEfforts", {
-                        levels: model().efforts.join(" / "),
-                      })
-                    : undefined,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </Label>
-            )}
-          </Each>
+          <Selectable style={{ gap: space[2] }}>
+            <Each of={props.runtime.models} key={(model) => model.id}>
+              {(model) => (
+                <Label variant="small" tone="muted">
+                  {[
+                    model().name,
+                    model().name === model().id ? undefined : model().id,
+                    model().default ? uiText("runtimeDefaultModel") : undefined,
+                    model().efforts.length
+                      ? uiText("runtimeEfforts", {
+                          levels: model().efforts.join(" / "),
+                        })
+                      : undefined,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </Label>
+              )}
+            </Each>
+          </Selectable>
         </If>
       </Part>
       <If when={props.runtime.detail}>

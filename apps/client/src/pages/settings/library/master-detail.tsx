@@ -23,7 +23,7 @@ import {
   space,
   weight,
 } from "../../../components/tokens";
-import { CopyButton, SettingCell, ToggleSwitch } from "../../../ui";
+import { CopyButton, Selectable, SettingCell, ToggleSwitch } from "../../../ui";
 import {
   createDismissable,
   createPressable,
@@ -540,11 +540,11 @@ export function CommandBox(props: {
         backgroundColor: c().surface,
       }}
     >
-      <View selectable style={{ flex: 1, minWidth: 0, paddingTop: space[2] }}>
+      <Selectable style={{ flex: 1, minWidth: 0, paddingTop: space[2] }}>
         <Label variant="small" mono>
           {props.display}
         </Label>
-      </View>
+      </Selectable>
       <CopyButton
         value={props.copyValue}
         label={props.copyLabel}

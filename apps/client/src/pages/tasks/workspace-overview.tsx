@@ -36,6 +36,7 @@ import {
   Icon,
   Label,
   row,
+  Selectable,
   SmoothScroll,
 } from "../../components";
 import { AgentFace } from "../../components/agent-face";
@@ -1555,9 +1556,11 @@ function DispatchTelemetryPanel(props: {
                       }}
                     >
                       <View style={{ ...row, gap: space[8], minWidth: 0 }}>
-                        <Label variant="small" weight={weight.strong} mono>
-                          {`#${sel().number}`}
-                        </Label>
+                        <Selectable>
+                          <Label variant="small" weight={weight.strong} mono>
+                            {`#${sel().number}`}
+                          </Label>
+                        </Selectable>
                         <TaskStatus task={sel()} />
                       </View>
                       <Button
@@ -1571,16 +1574,20 @@ function DispatchTelemetryPanel(props: {
                       />
                     </View>
 
-                    <Label variant="body" weight={weight.strong}>
-                      {sel().title}
-                    </Label>
+                    <Selectable>
+                      <Label variant="body" weight={weight.strong}>
+                        {sel().title}
+                      </Label>
+                    </Selectable>
 
                     <View style={{ ...row, gap: space[12], flexWrap: "wrap" }}>
                       <View style={{ ...row, gap: space[4] }}>
                         <Icon name="folder" size={icon.sm} tone="muted" />
-                        <Label variant="caption" tone="mutedInk">
-                          {projectName()}
-                        </Label>
+                        <Selectable>
+                          <Label variant="caption" tone="mutedInk">
+                            {projectName()}
+                          </Label>
+                        </Selectable>
                       </View>
                       <View style={{ ...row, gap: space[4] }}>
                         <If
@@ -1593,9 +1600,11 @@ function DispatchTelemetryPanel(props: {
                             <RuntimeMark runtime={runtime()} size={icon.sm} />
                           )}
                         </If>
-                        <Label variant="caption" tone="ink">
-                          {executorLabelOf(sel(), host.agent)}
-                        </Label>
+                        <Selectable>
+                          <Label variant="caption" tone="ink">
+                            {executorLabelOf(sel(), host.agent)}
+                          </Label>
+                        </Selectable>
                       </View>
                       <If when={tok()}>
                         {(totals) => (
@@ -1638,11 +1647,13 @@ function DispatchTelemetryPanel(props: {
                             gap: space[8],
                           }}
                         >
-                          <Label variant="caption" tone="red">
-                            {uiText("taskBlockedReason", {
-                              title: prereq().title,
-                            })}
-                          </Label>
+                          <Selectable>
+                            <Label variant="caption" tone="red">
+                              {uiText("taskBlockedReason", {
+                                title: prereq().title,
+                              })}
+                            </Label>
+                          </Selectable>
                           <Button
                             label={uiText("stopWaitingStartNow")}
                             tone="plain"

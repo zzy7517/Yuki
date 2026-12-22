@@ -26,6 +26,7 @@ export {
   type ProgressRingTone,
 } from "./progress-ring";
 export { SearchField } from "./search-field";
+export { Selectable } from "./selectable";
 export { LayoutSelect, ModelSelect, useModels } from "./select";
 export {
   settingChoiceWidth,
