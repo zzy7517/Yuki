@@ -54,8 +54,10 @@ interface PickerProps {
    * them all in.
    */
   leader?: boolean;
-  /** Composer trigger: the runtime name becomes its brand mark. */
+  /** The runtime name becomes its brand mark. */
   markRuntime?: boolean;
+  /** When set, only this runtime id swaps its visible name for a mark. */
+  markRuntimeId?: string;
   onSelect: (id: string) => void;
   onFollow?: (() => void) | undefined;
 }
@@ -98,7 +100,11 @@ export function RuntimeButton(props: PickerProps) {
   const current = () => host.agent(props.current);
   const marked = () => {
     const agent = current();
-    return !!props.markRuntime && !!agent && runtimeHasMark(agent.runtime);
+    if (!props.markRuntime || !agent || !runtimeHasMark(agent.runtime))
+      return false;
+    return (
+      props.markRuntimeId === undefined || agent.runtime === props.markRuntimeId
+    );
   };
   const label = () => {
     const agent = current();

@@ -33,6 +33,7 @@ import { uiText, useText } from "../i18n";
 import { follow, useHost } from "../services/host";
 import { useLoadState } from "../services/load-status";
 import { Disclosure } from "../ui";
+import { codexLeaderCaption } from "../components/runtime-mark";
 import { projectsOf } from "../services/bindings";
 import {
   hasProjectChats,
@@ -200,6 +201,10 @@ export function ChatList(
     host.section<GlobalLeaderView | null>("conversations", "globalLeader");
   const door = () => globalLeader()?.conversationId;
   const pinned = (id: string) => home() && door() === id;
+  const leaderCaption = () => {
+    const one = host.agent(globalLeader()?.agentId);
+    return one ? codexLeaderCaption(one) : undefined;
+  };
   // Only a navigation event can undo a manual fold or change a user's filter.
   let followed = "";
   let lastJump: ChatListProps["locate"];
@@ -499,6 +504,12 @@ export function ChatList(
             : door() === group().id
               ? uiText("globalLeader")
               : undefined
+        }
+        leaderMark={pinned(group().id) ? leaderCaption()?.mark : undefined}
+        leaderText={
+          pinned(group().id) && leaderCaption()?.mark
+            ? leaderCaption()?.text
+            : undefined
         }
         selected={props.selected === group().id}
         onPress={() => props.onConversation(group().id)}
