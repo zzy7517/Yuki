@@ -13,11 +13,13 @@ function layoutOf(width: number): Layout {
 import { Settings } from "../../src/pages/settings/settings";
 import { UsageSettings } from "../../src/pages/settings/usage";
 import { createHost, Host } from "../../src/services/host";
+import { localDayKey } from "../../src/usage/model";
 
-const now = Date.now();
+export const FIXED_USAGE_NOW = Date.UTC(2026, 10, 27, 19, 5, 0);
 const hourFloor = (ms: number) => Math.floor(ms / 3_600_000) * 3_600_000;
 
 function bucket(
+  now: number,
   hoursAgo: number,
   overrides: Partial<UsageHourBucket>,
 ): UsageHourBucket {
@@ -47,67 +49,70 @@ function bucket(
   };
 }
 
-const initialHourly: UsageHourBucket[] = [
-  // Today: Ada on claude-opus-5 (110k total, 35k without cache reads, $0.35)
-  bucket(0, {}),
-  // 2 days ago: Bo on glm-5.4 + an unpriced custom model
-  bucket(48, {
-    agentId: "bo",
-    provider: "zhipuai",
-    model: "glm-5.4",
-    requests: 3,
-    input: 30_000,
-    output: 10_000,
-    cacheRead: 60_000,
-    cacheWrite: 0,
-    cacheWrite1h: 0,
-    total: 100_000,
-    cacheReportedRequests: 3,
-    cacheReportedPrompt: 90_000,
-    cacheReportedRead: 60_000,
-    cost: 0.12,
-    cacheSavings: 0.05,
-  }),
-  bucket(49, {
-    agentId: "bo",
-    provider: "custom",
-    model: "local-ft-model",
-    requests: 1,
-    input: 8_000,
-    output: 2_000,
-    cacheRead: 0,
-    cacheWrite: 0,
-    cacheWrite1h: 0,
-    total: 10_000,
-    cacheReportedRequests: 0,
-    cacheReportedPrompt: 0,
-    cacheReportedRead: 0,
-    cost: 0,
-    unpriced: 1,
-    unpricedTokens: 10_000,
-    cacheSavings: 0,
-  }),
-  // 10 days ago (visible in 14d / 30d, plus prior comparison for 7d!)
-  bucket(240, {
-    agentId: "ada",
-    provider: "claude",
-    model: "claude-opus-5",
-    requests: 1,
-    input: 40_000,
-    output: 10_000,
-    cacheRead: 0,
-    cacheWrite: 0,
-    cacheWrite1h: 0,
-    total: 50_000,
-    cacheReportedRequests: 1,
-    cacheReportedPrompt: 40_000,
-    cacheReportedRead: 0,
-    cost: 0.45,
-    cacheSavings: 0,
-  }),
-];
+function makeInitialHourly(now: number): UsageHourBucket[] {
+  return [
+    // Today: Ada on claude-opus-5 (110k total, 35k without cache reads, $0.35)
+    bucket(now, 0, {}),
+    // 2 days ago: Bo on glm-5.4 + an unpriced custom model
+    bucket(now, 48, {
+      agentId: "bo",
+      provider: "zhipuai",
+      model: "glm-5.4",
+      requests: 3,
+      input: 30_000,
+      output: 10_000,
+      cacheRead: 60_000,
+      cacheWrite: 0,
+      cacheWrite1h: 0,
+      total: 100_000,
+      cacheReportedRequests: 3,
+      cacheReportedPrompt: 90_000,
+      cacheReportedRead: 60_000,
+      cost: 0.12,
+      cacheSavings: 0.05,
+    }),
+    bucket(now, 49, {
+      agentId: "bo",
+      provider: "custom",
+      model: "local-ft-model",
+      requests: 1,
+      input: 8_000,
+      output: 2_000,
+      cacheRead: 0,
+      cacheWrite: 0,
+      cacheWrite1h: 0,
+      total: 10_000,
+      cacheReportedRequests: 0,
+      cacheReportedPrompt: 0,
+      cacheReportedRead: 0,
+      cost: 0,
+      unpriced: 1,
+      unpricedTokens: 10_000,
+      cacheSavings: 0,
+    }),
+    // 10 days ago (visible in 14d / 30d, plus prior comparison for 7d!)
+    bucket(now, 240, {
+      agentId: "ada",
+      provider: "claude",
+      model: "claude-opus-5",
+      requests: 1,
+      input: 40_000,
+      output: 10_000,
+      cacheRead: 0,
+      cacheWrite: 0,
+      cacheWrite1h: 0,
+      total: 50_000,
+      cacheReportedRequests: 1,
+      cacheReportedPrompt: 40_000,
+      cacheReportedRead: 0,
+      cost: 0.45,
+      cacheSavings: 0,
+    }),
+  ];
+}
 
 function Fixture() {
+  const now = Date.now();
   const host = createHost();
   const variant = UrlScheme.url() ?? "";
   const scoped = variant.includes("machines");
@@ -115,7 +120,7 @@ function Fixture() {
   const noop = () => {};
   const calls = signal<string[]>([]);
   const customPrices = signal<CustomModelPrice[]>([]);
-  const hourly = signal<UsageHourBucket[]>(initialHourly);
+  const hourly = signal<UsageHourBucket[]>(makeInitialHourly(now));
 
   const pushUsage = () => {
     const pricing: UsagePricingStatus = {
@@ -176,8 +181,8 @@ function Fixture() {
             days: variant.includes("legacy")
               ? [
                   {
-                    ...bucket(0, {}),
-                    day: new Date(now).toISOString().slice(0, 10),
+                    ...bucket(now, 0, {}),
+                    day: localDayKey(now),
                   },
                 ]
               : [],

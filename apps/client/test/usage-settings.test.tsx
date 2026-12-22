@@ -1,9 +1,28 @@
 import { expect, open, test } from "nsh/test";
+import { FIXED_USAGE_NOW } from "./fixtures/usage-settings";
 
 const fixture = "./fixtures/usage-settings.tsx";
 
+function openUsage(options: {
+  width: number;
+  height: number;
+  locale?: "en-US" | "zh-CN";
+  platform?: "web";
+  urlScheme?: string;
+  time?: number;
+}) {
+  return open(fixture, {
+    width: options.width,
+    height: options.height,
+    locale: options.locale ?? "en-US",
+    ...(options.platform ? { platform: options.platform } : {}),
+    ...(options.urlScheme ? { urlScheme: options.urlScheme } : {}),
+    clock: { time: options.time ?? FIXED_USAGE_NOW },
+  });
+}
+
 test("Settings › Usage links range, include cache reads toggle, cross-filters, and custom pricing on desktop", async () => {
-  const app = await open(fixture, {
+  const app = await openUsage({
     width: 768,
     height: 900,
     locale: "en-US",
@@ -65,7 +84,7 @@ test("Settings › Usage links range, include cache reads toggle, cross-filters,
 });
 
 test("Settings › Usage renders cleanly on phone and saves custom model price", async () => {
-  const app = await open(fixture, {
+  const app = await openUsage({
     width: 390,
     height: 844,
     locale: "en-US",
@@ -87,7 +106,7 @@ test("Settings › Usage renders cleanly on phone and saves custom model price",
 
 for (const width of [1440, 834, 390]) {
   test(`Host selection filters usage and agents together at ${width}`, async () => {
-    const app = await open(fixture, {
+    const app = await openUsage({
       width,
       height: 900,
       locale: "en-US",
@@ -124,7 +143,7 @@ for (const width of [1440, 834, 390]) {
 }
 
 test("a legacy usage total is never attributed to a single host", async () => {
-  const app = await open(fixture, {
+  const app = await openUsage({
     width: 1440,
     height: 900,
     locale: "en-US",
@@ -138,7 +157,7 @@ test("a legacy usage total is never attributed to a single host", async () => {
 });
 
 test("Leader settings stay global when usage is filtered by host", async () => {
-  const app = await open(fixture, {
+  const app = await openUsage({
     width: 390,
     height: 900,
     locale: "en-US",

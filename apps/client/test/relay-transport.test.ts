@@ -39,6 +39,36 @@ import {
 import { createUpgradeWatch } from "../src/services/upgrade-watch";
 import { pairingQrDataUrl } from "../src/pages/settings/remote-access";
 
+async function withPatchedFetch<T>(
+  replacement: typeof fetch,
+  run: () => Promise<T>,
+): Promise<T> {
+  const previous = globalThis.fetch;
+  globalThis.fetch = replacement;
+  try {
+    return await run();
+  } finally {
+    globalThis.fetch = previous;
+  }
+}
+
+async function withPatchedWebSocket<T>(
+  webSocketCtor: unknown,
+  run: () => Promise<T>,
+): Promise<T> {
+  const previousOs = platform.os;
+  const globals = globalThis as { WebSocket?: unknown };
+  const previousWebSocket = globals.WebSocket;
+  (platform as { os: string }).os = "web";
+  globals.WebSocket = webSocketCtor;
+  try {
+    return await run();
+  } finally {
+    (platform as { os: string }).os = previousOs;
+    globals.WebSocket = previousWebSocket;
+  }
+}
+
 async function makeValidOffer(
   overrides: Partial<PairingOfferV2> = {},
 ): Promise<PairingOfferV2> {
@@ -293,39 +323,37 @@ test("createUpgradeWatch restarts probe when relay mode or relay URL changes on 
   const offer = await makeValidOffer({ mode: "relay-only" });
   const built = await createRelayProfileFromOffer(offer, "Watch Test");
 
-  const origFetch = globalThis.fetch;
   let fetchCalls = 0;
-  globalThis.fetch = (async () => {
-    fetchCalls += 1;
-    return new Response(null, { status: 204 });
-  }) as typeof fetch;
+  await withPatchedFetch(
+    (async () => {
+      fetchCalls += 1;
+      return new Response(null, { status: 204 });
+    }) as typeof fetch,
+    async () => {
+      const watch = createUpgradeWatch(() => {});
 
-  try {
-    const watch = createUpgradeWatch(() => {});
+      // Start in relay-only mode -> must NOT poll HTTP.
+      watch.start(built);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(fetchCalls).toBe(0);
 
-    // Start in relay-only mode -> must NOT poll HTTP.
-    watch.start(built);
-    await new Promise((r) => setTimeout(r, 20));
-    expect(fetchCalls).toBe(0);
+      // Switch to direct mode on the SAME origin -> address change must be detected and poll HTTP!
+      const directSameOrigin: HostAddress = { origin: built.origin };
+      watch.start(directSameOrigin);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(fetchCalls).toBe(1);
 
-    // Switch to direct mode on the SAME origin -> address change must be detected and poll HTTP!
-    const directSameOrigin: HostAddress = { origin: built.origin };
-    watch.start(directSameOrigin);
-    await new Promise((r) => setTimeout(r, 20));
-    expect(fetchCalls).toBe(1);
+      // Switch back to relayed mode on the SAME origin -> must reset and stop HTTP polling.
+      watch.start({
+        ...built,
+        relay: { ...built.relay, mode: "auto", url: "ws://192.168.1.99:8799" },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(fetchCalls).toBe(1);
 
-    // Switch back to relayed mode on the SAME origin -> must reset and stop HTTP polling.
-    watch.start({
-      ...built,
-      relay: { ...built.relay, mode: "auto", url: "ws://192.168.1.99:8799" },
-    });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(fetchCalls).toBe(1);
-
-    watch.start(null);
-  } finally {
-    globalThis.fetch = origFetch;
-  }
+      watch.start(null);
+    },
+  );
 });
 
 test("openRelaySocket automatically rotates expiring resume credentials over E2EE and commits current + grace", async () => {
@@ -360,9 +388,6 @@ test("openRelaySocket automatically rotates expiring resume credentials over E2E
     mode: "relay-only",
   };
 
-  const origOs = platform.os;
-  const globals = globalThis as { WebSocket?: unknown };
-  const origWebSocket = globals.WebSocket;
   const profileUpdates: RelayHostProfile[] = [];
   let rotatedTokenHash: string | undefined;
   const newExpiresAt = now + RELAY_LIMITS.resumeTtlMs;
@@ -487,9 +512,7 @@ test("openRelaySocket automatically rotates expiring resume credentials over E2E
     }
   }
 
-  (platform as { os: string }).os = "web";
-  globals.WebSocket = FakeRelayWebSocket;
-  try {
+  await withPatchedWebSocket(FakeRelayWebSocket, async () => {
     let opened = false;
     const sock = openRelaySocket(
       initialProfile,
@@ -523,106 +546,101 @@ test("openRelaySocket automatically rotates expiring resume credentials over E2E
       rotatedTokenHash,
     );
     expect(committed.resumeBundle.grace?.token).toBe(oldCurrentToken);
-  } finally {
-    (platform as { os: string }).os = origOs;
-    globals.WebSocket = origWebSocket;
-  }
+  });
 });
 
 test("createUpgradeWatch polls upgrade.status over Wire for relayed hosts and diagnose distinguishes ok/not-yuki/unreachable", async () => {
   const offer = await makeValidOffer({ mode: "relay-only", directOrigins: [] });
   const built = await createRelayProfileFromOffer(offer, "Wire Upgrade Test");
 
-  const origFetch = globalThis.fetch;
   let fetchCalls = 0;
   let relayUpMode: "ok" | "wrong" | "down" = "ok";
-  globalThis.fetch = (async () => {
-    fetchCalls += 1;
-    if (relayUpMode === "down") throw new Error("network down");
-    if (relayUpMode === "wrong") {
-      return new Response("<html>not yuki</html>", { status: 200 });
-    }
-    return new Response("ok\n", { status: 200 });
-  }) as typeof fetch;
+  await withPatchedFetch(
+    (async () => {
+      fetchCalls += 1;
+      if (relayUpMode === "down") throw new Error("network down");
+      if (relayUpMode === "wrong") {
+        return new Response("<html>not yuki</html>", { status: 200 });
+      }
+      return new Response("ok\n", { status: 200 });
+    }) as typeof fetch,
+    async () => {
+      expect(await diagnose(built)).toBe("lost");
+      relayUpMode = "wrong";
+      expect(await diagnose(built)).toBe("not-yuki");
+      relayUpMode = "down";
+      expect(await diagnose(built)).toBe("address");
 
-  try {
-    expect(await diagnose(built)).toBe("lost");
-    relayUpMode = "wrong";
-    expect(await diagnose(built)).toBe("not-yuki");
-    relayUpMode = "down";
-    expect(await diagnose(built)).toBe("address");
-
-    const httpCallsBeforeWatch = fetchCalls;
-    let finishedCount = 0;
-    const wireStatuses: Array<
-      | {
+      const httpCallsBeforeWatch = fetchCalls;
+      let finishedCount = 0;
+      const wireStatuses: Array<
+        | {
+            status: {
+              id: string;
+              state: "running" | "done";
+              phase: "restarting" | "verifying";
+              from: string;
+              to: string;
+              startedAt: number;
+              log: string[];
+            } | null;
+          }
+        | "unavailable"
+      > = [
+        {
           status: {
-            id: string;
-            state: "running" | "done";
-            phase: "restarting" | "verifying";
-            from: string;
-            to: string;
-            startedAt: number;
-            log: string[];
-          } | null;
-        }
-      | "unavailable"
-    > = [
-      {
-        status: {
-          id: "upg-relay-1",
-          state: "running",
-          phase: "restarting",
-          from: "1111111",
-          to: "2222222",
-          startedAt: 1000,
-          log: ["restarting over relay"],
+            id: "upg-relay-1",
+            state: "running",
+            phase: "restarting",
+            from: "1111111",
+            to: "2222222",
+            startedAt: 1000,
+            log: ["restarting over relay"],
+          },
         },
-      },
-      "unavailable",
-      {
-        status: {
-          id: "upg-relay-1",
-          state: "done",
-          phase: "verifying",
-          from: "1111111",
-          to: "2222222",
-          startedAt: 1000,
-          log: ["done over relay"],
+        "unavailable",
+        {
+          status: {
+            id: "upg-relay-1",
+            state: "done",
+            phase: "verifying",
+            from: "1111111",
+            to: "2222222",
+            startedAt: 1000,
+            log: ["done over relay"],
+          },
         },
-      },
-    ];
+      ];
 
-    const watch = createUpgradeWatch(
-      () => {
-        finishedCount += 1;
-      },
-      async () => wireStatuses.shift() ?? { status: null },
-    );
+      const watch = createUpgradeWatch(
+        () => {
+          finishedCount += 1;
+        },
+        async () => wireStatuses.shift() ?? { status: null },
+      );
 
-    watch.start(built);
-    await new Promise((r) => setTimeout(r, 20));
-    expect(fetchCalls).toBe(httpCallsBeforeWatch);
-    expect(watch.status()?.id).toBe("upg-relay-1");
-    expect(watch.status()?.state).toBe("running");
-    expect(watch.unreachable()).toBe(false);
+      watch.start(built);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(fetchCalls).toBe(httpCallsBeforeWatch);
+      expect(watch.status()?.id).toBe("upg-relay-1");
+      expect(watch.status()?.state).toBe("running");
+      expect(watch.unreachable()).toBe(false);
 
-    // Host goes down mid-restart -> unreachable becomes true while keeping running status.
-    watch.refresh();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(watch.unreachable()).toBe(true);
-    expect(watch.status()?.state).toBe("running");
+      // Host goes down mid-restart -> unreachable becomes true while keeping running status.
+      watch.refresh();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(watch.unreachable()).toBe(true);
+      expect(watch.status()?.state).toBe("running");
 
-    // Host reconnects and reports done -> unreachable clears, onFinished fires, outcome is set.
-    watch.refresh();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(watch.unreachable()).toBe(false);
-    expect(watch.status()?.state).toBe("done");
-    expect(watch.outcome()?.id).toBe("upg-relay-1");
-    expect(finishedCount).toBe(1);
+      // Host reconnects and reports done -> unreachable clears, onFinished fires, outcome is set.
+      watch.refresh();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(watch.unreachable()).toBe(false);
+      expect(watch.status()?.state).toBe("done");
+      expect(watch.outcome()?.id).toBe("upg-relay-1");
+      expect(finishedCount).toBe(1);
 
-    watch.start(null);
-  } finally {
-    globalThis.fetch = origFetch;
-  }
+      watch.start(null);
+    },
+  );
 });

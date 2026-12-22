@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
 import {
   buildDeviceAuthMessage,
@@ -45,6 +45,7 @@ const activeRelays: RelayServer[] = [];
 const activeSockets: WebSocket[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const ws of activeSockets.splice(0)) ws.terminate();
   for (const host of activeHosts.splice(0)) await host.stop();
   for (const relay of activeRelays.splice(0)) await relay.stop();
@@ -833,8 +834,7 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
       // Exponential backoff must not reset when #connectedSince === 0 (never reached hello-ack).
       mode = "reject-immediately";
       connectTimestamps.length = 0;
-      const origRandom = Math.random;
-      Math.random = () => 0;
+      const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0);
       try {
         host.relay!.configure(fakeUrl);
         // Attempt 1 fails immediately -> retry 1 delay is 0ms -> Attempt 2 fails -> retry 2 delay is 2000ms.
@@ -843,7 +843,7 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
         // If #connectedSince === 0 falsely reset backoff, Attempt 3 would already have fired at 0ms.
         expect(connectTimestamps.length).toBe(2);
       } finally {
-        Math.random = origRandom;
+        randomSpy.mockRestore();
       }
     } finally {
       wss.close();

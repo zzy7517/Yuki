@@ -194,138 +194,147 @@ describe("task output wire events", { timeout: 15_000 }, () => {
         if (event.name === TASK_OUTPUT_EVENT)
           events.push(event.data as TaskOutputEvent);
       });
+      try {
+        const created = await world.call<TaskResults["create"]>(
+          "tasks",
+          "create",
+          {
+            conversationId: chat.id,
+            tasks: [
+              { title: "Task Alpha", assignee: neon.id },
+              { title: "Task Beta", assignee: mira.id },
+            ],
+          },
+        );
+        const alpha = created.tasks[0]!;
+        const beta = created.tasks[1]!;
 
-      const created = await world.call<TaskResults["create"]>(
-        "tasks",
-        "create",
-        {
-          conversationId: chat.id,
-          tasks: [
-            { title: "Task Alpha", assignee: neon.id },
-            { title: "Task Beta", assignee: mira.id },
-          ],
-        },
-      );
-      const alpha = created.tasks[0]!;
-      const beta = created.tasks[1]!;
+        const board = () =>
+          section<TaskListSections["list"]>(world.client, "tasks", "list") ??
+          [];
+        const taskRow = (id: string): BoardTaskView | undefined =>
+          board().find((row) => row.id === id);
 
-      const board = () =>
-        section<TaskListSections["list"]>(world.client, "tasks", "list") ?? [];
-      const taskRow = (id: string): BoardTaskView | undefined =>
-        board().find((row) => row.id === id);
+        await until(
+          () =>
+            taskRow(alpha.id)?.runStatus === "running" &&
+            taskRow(beta.id)?.runStatus === "running" &&
+            typeof taskRow(alpha.id)?.runId === "string" &&
+            typeof taskRow(beta.id)?.runId === "string",
+          "both tasks to be running with runIds on the board",
+        );
 
-      await until(
-        () =>
-          taskRow(alpha.id)?.runStatus === "running" &&
-          taskRow(beta.id)?.runStatus === "running" &&
-          typeof taskRow(alpha.id)?.runId === "string" &&
-          typeof taskRow(beta.id)?.runId === "string",
-        "both tasks to be running with runIds on the board",
-      );
+        const alphaRunId = taskRow(alpha.id)!.runId!;
+        const betaRunId = taskRow(beta.id)!.runId!;
 
-      const alphaRunId = taskRow(alpha.id)!.runId!;
-      const betaRunId = taskRow(beta.id)!.runId!;
+        // Both tasks emit active during pure thinking without any text_delta.
+        await until(
+          () =>
+            events.some(
+              (e) =>
+                e.taskId === alpha.id &&
+                e.runId === alphaRunId &&
+                e.state === "active",
+            ) &&
+            events.some(
+              (e) =>
+                e.taskId === beta.id &&
+                e.runId === betaRunId &&
+                e.state === "active",
+            ),
+          "both thinking tasks to emit active",
+        );
+        expect(events.some((e) => e.state === "idle")).toBe(false);
 
-      // Both tasks emit active during pure thinking without any text_delta.
-      await until(
-        () =>
-          events.some(
-            (e) =>
-              e.taskId === alpha.id &&
-              e.runId === alphaRunId &&
-              e.state === "active",
-          ) &&
-          events.some(
-            (e) =>
-              e.taskId === beta.id &&
-              e.runId === betaRunId &&
-              e.state === "active",
-          ),
-        "both thinking tasks to emit active",
-      );
-      expect(events.some((e) => e.state === "idle")).toBe(false);
+        // Entering a long-running tool call must NOT emit idle even past the old 1s silence window.
+        startToolA.open();
+        await new Promise((resolve) =>
+          setTimeout(resolve, TASK_OUTPUT_IDLE_MS + 150),
+        );
+        expect(
+          events.some((e) => e.taskId === alpha.id && e.state === "idle"),
+        ).toBe(false);
+        expect(
+          events.some((e) => e.taskId === beta.id && e.state === "idle"),
+        ).toBe(false);
+        expect(taskRow(alpha.id)?.runStatus).toBe("running");
 
-      // Entering a long-running tool call must NOT emit idle even past the old 1s silence window.
-      startToolA.open();
-      await new Promise((resolve) =>
-        setTimeout(resolve, TASK_OUTPUT_IDLE_MS + 150),
-      );
-      expect(
-        events.some((e) => e.taskId === alpha.id && e.state === "idle"),
-      ).toBe(false);
-      expect(
-        events.some((e) => e.taskId === beta.id && e.state === "idle"),
-      ).toBe(false);
-      expect(taskRow(alpha.id)?.runStatus).toBe("running");
+        // A newly connected client subscribing to `tasks` sees the running task snapshot immediately
+        // without relying on replayed transient events.
+        const late = connect(
+          `${world.host.url.replace("http://", "ws://")}/ws`,
+        );
+        try {
+          await until(() => late.state().status === "open", "late client open");
+          const lateEvents: TaskOutputEvent[] = [];
+          late.wire.onEvent("tasks", (event) => {
+            if (event.name === TASK_OUTPUT_EVENT)
+              lateEvents.push(event.data as TaskOutputEvent);
+          });
+          late.wire.subscribe("tasks");
+          await until(
+            () =>
+              (
+                section<TaskListSections["list"]>(late, "tasks", "list") ?? []
+              ).some(
+                (row) => row.id === alpha.id && row.runStatus === "running",
+              ),
+            "late client to receive running task snapshot",
+          );
+          expect(lateEvents).toEqual([]);
 
-      // A newly connected client subscribing to `tasks` sees the running task snapshot immediately
-      // without relying on replayed transient events.
-      const late = connect(`${world.host.url.replace("http://", "ws://")}/ws`);
-      await until(() => late.state().status === "open", "late client open");
-      const lateEvents: TaskOutputEvent[] = [];
-      late.wire.onEvent("tasks", (event) => {
-        if (event.name === TASK_OUTPUT_EVENT)
-          lateEvents.push(event.data as TaskOutputEvent);
-      });
-      late.wire.subscribe("tasks");
-      await until(
-        () =>
-          (section<TaskListSections["list"]>(late, "tasks", "list") ?? []).some(
-            (row) => row.id === alpha.id && row.runStatus === "running",
-          ),
-        "late client to receive running task snapshot",
-      );
-      expect(lateEvents).toEqual([]);
+          // Finish tool call, stream text, and steer: Alpha stays active throughout (no false idle).
+          endToolA.open();
+          startSpeakA.open();
+          const executionConversationId = world.host.store.value<string>(
+            "SELECT id FROM conversation WHERE task_id = ?",
+            alpha.id,
+          );
+          expect(typeof executionConversationId).toBe("string");
+          await world.call("conversations", "send", {
+            conversationId: executionConversationId!,
+            text: "Please also check dark mode",
+            mode: "steer",
+          });
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          expect(
+            events.some((e) => e.taskId === alpha.id && e.state === "idle"),
+          ).toBe(false);
 
-      // Finish tool call, stream text, and steer: Alpha stays active throughout (no false idle).
-      endToolA.open();
-      startSpeakA.open();
-      const executionConversationId = world.host.store.value<string>(
-        "SELECT id FROM conversation WHERE task_id = ?",
-        alpha.id,
-      );
-      expect(typeof executionConversationId).toBe("string");
-      await world.call("conversations", "send", {
-        conversationId: executionConversationId!,
-        text: "Please also check dark mode",
-        mode: "steer",
-      });
-      await new Promise((resolve) => setTimeout(resolve, 80));
-      expect(
-        events.some((e) => e.taskId === alpha.id && e.state === "idle"),
-      ).toBe(false);
+          // Ending Beta (thinking-only run without report/text ends as failed) emits idle for Beta only while Alpha remains active.
+          finishB.open();
+          await until(
+            () =>
+              events.some(
+                (e) =>
+                  e.taskId === beta.id &&
+                  e.runId === betaRunId &&
+                  e.state === "idle",
+              ) && taskRow(beta.id)?.runStatus === "failed",
+            "Beta idle and failed",
+          );
+          expect(
+            events.some((e) => e.taskId === alpha.id && e.state === "idle"),
+          ).toBe(false);
 
-      // Ending Beta (thinking-only run without report/text ends as failed) emits idle for Beta only while Alpha remains active.
-      finishB.open();
-      await until(
-        () =>
-          events.some(
-            (e) =>
-              e.taskId === beta.id &&
-              e.runId === betaRunId &&
-              e.state === "idle",
-          ) && taskRow(beta.id)?.runStatus === "failed",
-        "Beta idle and failed",
-      );
-      expect(
-        events.some((e) => e.taskId === alpha.id && e.state === "idle"),
-      ).toBe(false);
-
-      // Ending Alpha emits idle and completes its run.
-      finishA.open();
-      await until(
-        () =>
-          events.some(
-            (e) =>
-              e.taskId === alpha.id &&
-              e.runId === alphaRunId &&
-              e.state === "idle",
-          ) && taskRow(alpha.id)?.runStatus === "completed",
-        "Alpha idle and completed",
-      );
-
-      off();
-      late.close();
+          // Ending Alpha emits idle and completes its run.
+          finishA.open();
+          await until(
+            () =>
+              events.some(
+                (e) =>
+                  e.taskId === alpha.id &&
+                  e.runId === alphaRunId &&
+                  e.state === "idle",
+              ) && taskRow(alpha.id)?.runStatus === "completed",
+            "Alpha idle and completed",
+          );
+        } finally {
+          late.close();
+        }
+      } finally {
+        off();
+      }
     } finally {
       await world.halt();
     }
@@ -355,37 +364,39 @@ describe("SSH remote task output wire events", { timeout: 120_000 }, () => {
         if (event.name === TASK_OUTPUT_EVENT)
           events.push(event.data as TaskOutputEvent);
       });
+      try {
+        const created = await world.call<TaskResults["create"]>(
+          "tasks",
+          "create",
+          {
+            projectId: project.id,
+            tasks: [
+              {
+                title: "Remote SSH task",
+                description: "Run work on remote host.",
+                assignee: far.id,
+              },
+            ],
+          },
+        );
+        const task = created.tasks[0]!;
 
-      const created = await world.call<TaskResults["create"]>(
-        "tasks",
-        "create",
-        {
-          projectId: project.id,
-          tasks: [
-            {
-              title: "Remote SSH task",
-              description: "Run work on remote host.",
-              assignee: far.id,
-            },
-          ],
-        },
-      );
-      const task = created.tasks[0]!;
+        await until(
+          () =>
+            events.some((e) => e.taskId === task.id && e.state === "active"),
+          "SSH remote task active event",
+          30_000,
+        );
 
-      await until(
-        () => events.some((e) => e.taskId === task.id && e.state === "active"),
-        "SSH remote task active event",
-        30_000,
-      );
-
-      await runIs(world, task.id, "completed");
-      await until(
-        () => events.some((e) => e.taskId === task.id && e.state === "idle"),
-        "SSH remote task idle event after completion",
-        20_000,
-      );
-
-      off();
+        await runIs(world, task.id, "completed");
+        await until(
+          () => events.some((e) => e.taskId === task.id && e.state === "idle"),
+          "SSH remote task idle event after completion",
+          20_000,
+        );
+      } finally {
+        off();
+      }
       await lab.disconnect(host.id);
     } finally {
       await lab.close();

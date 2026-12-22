@@ -19,6 +19,7 @@ import { createHost } from "../../src/services/host";
 // picker: one host in every state a connection has (connected, connecting, deploying,
 // reconnecting, a refused sign-in, a reconnecting that gave up, an error, and one simply not
 // connected), in the two groups they come by.
+export const FIXED_SSH_NOW = Date.UTC(2026, 10, 28, 12, 0, 0);
 const now = Date.now();
 
 const studio: MachineView = {

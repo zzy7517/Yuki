@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { forgetKeyCommand } from "../src/pages/settings/ssh/forget-key";
+import { FIXED_SSH_NOW } from "./fixtures/ssh-fake";
 
 const fixture = "./fixtures/ssh-hosts.tsx";
 
@@ -38,8 +39,8 @@ async function pane(
     locale?: "en-US" | "zh-CN";
     urlScheme?: string;
     platform?: "web";
-    /** A manual clock, which the test moves. */
-    clock?: {};
+    /** A manual or pinned clock, which the test moves or pins. */
+    clock?: { time?: number };
     /** What the page shows once it is drawn; a host's name unless it has none to list. */
     ready?: string;
   } = {},
@@ -274,7 +275,7 @@ const times = (app: App, text: string) =>
   app.texts().filter((one) => one === text).length;
 
 test("a connection that comes up at once never says it is being brought up; the button is not to be pressed from the press", async () => {
-  const app = await pane({ clock: {} });
+  const app = await pane({ clock: { time: FIXED_SSH_NOW } });
   // `edge`, being brought up already, is the one row that says so; `box` is simply not connected.
   expect(times(app, "Connecting…")).toBe(1);
   const connect = "id:ssh-host-action-s-box >> label:Connect";
@@ -297,7 +298,7 @@ test("a connection that comes up at once never says it is being brought up; the 
 test("a connection that lasts is said to be only once it has lasted a moment; until then the row is as it stood, its button closed", async () => {
   const app = await pane({
     urlScheme: "yuki://fixture/connect-slow",
-    clock: {},
+    clock: { time: FIXED_SSH_NOW },
   });
   const row = "id:ssh-host-row-s-nas";
   const again = "id:ssh-host-action-s-nas >> label:Reconnect";
@@ -342,7 +343,10 @@ test("a connection that lasts is said to be only once it has lasted a moment; un
 });
 
 test("a test is said to be under way only once it has lasted a moment; the menu is closed to it from the first moment", async () => {
-  const app = await pane({ urlScheme: "yuki://fixture/slow", clock: {} });
+  const app = await pane({
+    urlScheme: "yuki://fixture/slow",
+    clock: { time: FIXED_SSH_NOW },
+  });
   await menu(app, "box");
   await settled(app, "label:Test connection");
   await app.press("label:Test connection");
@@ -457,12 +461,14 @@ async function details(
   locale: "en-US" | "zh-CN" = "en-US",
   width = 1440,
   height = 1000,
+  time = FIXED_SSH_NOW,
 ) {
   const app = await pane({
     urlScheme: `yuki://fixture/${scheme}`,
     locale,
     width,
     height,
+    clock: { time },
   });
   if (locale === "zh-CN") {
     await app.press("label:lab 的操作");
@@ -589,6 +595,22 @@ test("Details list the sessions on the computer: what runs, where, since when, a
     app.texts().indexOf("/home/lab/old"),
   );
   expect(count(app, "sshHosts.sessions")).toBe(1);
+});
+
+test("Details format session start times deterministically across midnight boundaries", async () => {
+  const justAfterMidnight = new Date(2026, 10, 28, 0, 3, 0).getTime();
+  const app = await details("sessions", "en-US", 1440, 1000, justAfterMidnight);
+  await app.waitFor("text:Claude Code");
+  // Running sessions (now - 5m and now - 3h) crossed midnight into yesterday -> include Nov 27.
+  const runningShown = app.texts().join("\n");
+  expect(runningShown).toContain("Nov 27");
+  expect(/[0-9]{10,}/.test(runningShown)).toBe(false);
+  // Ended session rs-4 (now - 2m = 00:01 today) stays on today -> time alone without month prefix.
+  await app.press("label:Show ended (2)");
+  await app.waitFor("label:Hide ended (2)");
+  const allShown = app.texts().join("\n");
+  expect(/started \d/.test(allShown)).toBe(true);
+  app.dispose();
 });
 
 test("where the host says whose a session is, the row names the agent and its task or its group; a task's is asked about before it is ended", async () => {
