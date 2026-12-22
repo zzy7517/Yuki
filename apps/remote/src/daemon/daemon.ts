@@ -1153,12 +1153,16 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         const ring = new Ring(
           retainBytes,
           (seq, bytes, record) => {
-            log("session", "a record too large for the connection was left out", {
-              sessionId: session.id,
-              seq,
-              bytes,
-              kind: record.kind,
-            });
+            log(
+              "session",
+              "a record too large for the connection was left out",
+              {
+                sessionId: session.id,
+                seq,
+                bytes,
+                kind: record.kind,
+              },
+            );
             for (const client of hostClients())
               if (client.attached.has(session.id))
                 notify(client, "session.record_left_out", {

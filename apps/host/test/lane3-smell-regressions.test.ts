@@ -260,7 +260,7 @@ describe("Lane 3 architecture & smell regressions", () => {
     }
   }, 20_000);
 
-  it("clears project_machine_config.default_agent_id, hides deleted agent_home, and pauses agent schedules on agent soft-delete", async () => {
+  it("clears project_machine_config.default_agent_id, preserves historical agent_home, and pauses agent schedules on agent soft-delete", async () => {
     const world = await World.start({
       runtimes: registryOf(CLAUDE),
     });
@@ -298,10 +298,10 @@ describe("Lane 3 architecture & smell regressions", () => {
         agentId: ada.id,
       });
 
-      // 1. Deleted agent's home project is no longer returned in projects.list
-      expect(world.projects().some((p) => p.id === ada.homeProjectId)).toBe(
-        false,
-      );
+      // 1. Deleted agent's home project stays intact for historical DM chats (#251)
+      expect(
+        world.projects().find((p) => p.id === ada.homeProjectId)?.ownerAgentId,
+      ).toBe(ada.id);
 
       // 2. project_machine_config.default_agent_id was cleared to null
       const updatedProject = world.projects().find((p) => p.id === project.id)!;

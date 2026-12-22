@@ -142,13 +142,8 @@ const DIRECTORY_COLUMNS =
 const REPO_COLUMNS =
   "id, project_id, position, name, remote_url, canonical_key, default_branch, created_at, updated_at";
 
-/** A project is listed unless it was soft-deleted, belongs to a soft-deleted agent's home, or its machine is an SSH host that was forgotten (`ssh_host.removed_at`). */
+/** A project is listed unless it was soft-deleted or its machine is an SSH host that was forgotten (`ssh_host.removed_at`). */
 const LISTED = `project.deleted_at IS NULL
-  AND (
-    project.kind != 'agent_home'
-    OR project.owner_agent_id IS NULL
-    OR EXISTS (SELECT 1 FROM agent a WHERE a.id = project.owner_agent_id AND a.deleted_at IS NULL)
-  )
   AND (project.machine_id IS NULL OR NOT EXISTS (
     SELECT 1 FROM machine m LEFT JOIN ssh_host s ON s.machine_id = m.id
     WHERE m.id = project.machine_id AND m.kind = 'ssh' AND (s.id IS NULL OR s.removed_at IS NOT NULL)
@@ -269,14 +264,14 @@ export function effectiveDirectoriesOf(
   machineId?: string | null,
 ): DirectoryRecord[] {
   if (project === undefined) return [];
-  if (project.mode === "local") {
-    if (machineId === undefined || machineId === null)
-      return [...project.directories];
-    return project.directories.filter((one) => one.machineId === machineId);
+  if (project.mode !== "git") {
+    const dirs = project.directories ?? [];
+    if (machineId === undefined || machineId === null) return [...dirs];
+    return dirs.filter((one) => one.machineId === machineId);
   }
   const seen = new Set<string>();
   const out: DirectoryRecord[] = [];
-  for (const checkout of project.checkouts) {
+  for (const checkout of project.checkouts ?? []) {
     if (
       machineId !== undefined &&
       machineId !== null &&
@@ -298,16 +293,17 @@ export function effectivePrimaryOf(
   machineId?: string | null,
 ): DirectoryRecord | undefined {
   if (project === undefined) return undefined;
-  if (project.mode === "local") {
+  if (project.mode !== "git") {
+    const dirs = project.directories ?? [];
     if (machineId === undefined || machineId === null)
-      return project.primary ?? project.directories[0];
-    return project.directories.find((one) => one.machineId === machineId);
+      return project.primary ?? dirs[0];
+    return dirs.find((one) => one.machineId === machineId);
   }
+  const checkouts = project.checkouts ?? [];
   if (machineId !== undefined && machineId !== null) {
-    return project.checkouts.find((one) => one.machineId === machineId)
-      ?.directory;
+    return checkouts.find((one) => one.machineId === machineId)?.directory;
   }
-  return project.checkouts[0]?.directory;
+  return checkouts[0]?.directory;
 }
 
 /** What a project's tasks say of it: how many are on the board, how many of those are done, and when one last moved. */

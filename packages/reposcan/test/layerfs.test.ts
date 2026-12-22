@@ -559,6 +559,7 @@ it.skipIf(process.platform === "win32")(
     writeFileSync(join(project(), "pnpm-lock.yaml"), "lockfileVersion: '9.0'");
     git(project(), "add", "package.json", "pnpm-lock.yaml");
     git(project(), "commit", "-qm", "deps");
+    git(project(), "push", "-q", "origin", "main");
     mkdirSync(join(project(), "node_modules"));
     writeFileSync(join(project(), "node_modules", "library"), "cached");
     await prepareDeps({

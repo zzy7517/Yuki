@@ -1012,7 +1012,6 @@ export class TaskRunner implements TaskRuns {
       () => this.#closing,
       resume,
     );
-    live.clearThroughSeq = this.#inputs.maxSeq(laneOf(run));
     this.#live.set(run.id, live);
     const execution = (async () => {
       let ended: Ended;
@@ -1072,6 +1071,12 @@ export class TaskRunner implements TaskRuns {
       ended = { status: "interrupted", error: STOPPED_OUTSIDE };
     }
     this.#live.delete(run.id);
+    const lane = laneOf(run);
+    const clearThroughSeq =
+      live.clearThroughSeq ??
+      (!live.inputStarted && live.stopped !== "closing"
+        ? this.#inputs.maxSeq(lane)
+        : undefined);
     const done = this.#deps.runs.finish(
       run.id,
       ended.status,
@@ -1081,9 +1086,9 @@ export class TaskRunner implements TaskRuns {
     if (done !== undefined) {
       const eventData: Record<string, unknown> = {
         ...(done.errorCode === "pi_no_answer" ? { code: done.errorCode } : {}),
-        ...(live.clearThroughSeq === undefined
+        ...(clearThroughSeq === undefined
           ? {}
-          : { throughSeq: live.clearThroughSeq }),
+          : { throughSeq: clearThroughSeq }),
       };
       this.#deps.board.runEvent(run.taskId, {
         ...(Object.keys(eventData).length === 0 ? {} : { data: eventData }),
@@ -1102,16 +1107,12 @@ export class TaskRunner implements TaskRuns {
             : { body: ended.error }),
       });
     }
-    // Closing preserves undelivered messages. An explicit stop or failed
-    // startup drops only inputs up to `clearThroughSeq` so newly queued messages
-    // arriving during startup failure or stop unwind are never wiped (ADR-0001).
-    const lane = laneOf(run);
+    // Closing preserves undelivered messages. An explicit stop freezes
+    // `clearThroughSeq` at the moment stop was requested so newly queued
+    // messages arriving during stop unwind (or a `delivery: "restart"` follow-up)
+    // are never wiped; an unstopped startup failure claims inputs up to failure time.
     if (live.stopped !== "closing" && (live.stopped || !live.inputStarted))
-      this.#inputs.clear(
-        lane,
-        live.stopped === "interrupt",
-        live.clearThroughSeq,
-      );
+      this.#inputs.clear(lane, live.stopped === "interrupt", clearThroughSeq);
     // A comment left unread, a run that has now ended, a task still being worked on: that is a run.
     this.pump();
   }

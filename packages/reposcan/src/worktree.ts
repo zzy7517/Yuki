@@ -41,6 +41,7 @@ import {
 import { isWorktreeCheckout } from "./markers";
 import {
   classifyRemoteGitFailure,
+  classifyRemoteGitOutput,
   isValidBranchRef,
   nonInteractiveRemoteGitArgs,
 } from "./remote-git";
@@ -819,7 +820,8 @@ async function syncDefaultRemoteTarget(
     const isMissingGit =
       error instanceof WorktreeFailure && error.message === GIT_MISSING;
     const isAuthFailure =
-      error instanceof WorktreeFailure && AUTH_FAILURE.test(error.said);
+      error instanceof WorktreeFailure &&
+      classifyRemoteGitOutput(error.said) === "auth";
     // Missing git or explicit authentication errors must surface rather than silently masking them.
     // Otherwise (offline/network unreachable/timeout), safely fall back to the cached tracking ref.
     if (beforeOid !== undefined && !isMissingGit && !isAuthFailure) {
@@ -916,7 +918,8 @@ async function resolveBaseSync(
         // fall through to `origin/HEAD` / `origin/main` / `origin/master` when available.
         const isFatal =
           error instanceof WorktreeFailure &&
-          (error.message === GIT_MISSING || AUTH_FAILURE.test(error.said));
+          (error.message === GIT_MISSING ||
+            classifyRemoteGitOutput(error.said) === "auth");
         if (
           primary.configured === true &&
           !isFatal &&

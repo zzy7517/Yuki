@@ -7,7 +7,7 @@ import type {
   TaskWorkspaceSyncBranchResult,
   WorkspaceSyncStrategy,
 } from "@yuki/client-contracts";
-import { selectAutomaticComparisonTarget } from "@yuki/remote/workspace-ops";
+import { selectAutomaticComparisonTarget } from "@yuki/reposcan/workspace-ops";
 import { NO_AUTHOR } from "../git";
 import { Refusal } from "../wire";
 import { isValidBranchRef, remoteRefs } from "./workspace-comparison";
