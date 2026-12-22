@@ -40,7 +40,7 @@ import { AgentEditor } from "./editor";
 const choiceHeight = 224;
 interface PickerProps {
   /** Omit the purpose for an existing runtime configuration. */
-  purpose?: "leader" | "worker" | "chat" | undefined;
+  purpose?: "leader" | "worker" | "chat" | "switch" | undefined;
   modelOverride?: string | undefined;
   current?: string | null | undefined;
   machineId?: string | undefined;
@@ -67,6 +67,8 @@ function pickerTitle(purpose: PickerProps["purpose"]) {
       return localizedText("Choose Worker", "指定 Worker");
     case "chat":
       return localizedText("New chat", "新建聊天");
+    case "switch":
+      return uiText("switchAgent");
     default:
       return localizedText("Choose runtime", "选择运行配置");
   }

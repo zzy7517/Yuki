@@ -28,6 +28,7 @@ export function MemberInspect(props: {
   session: string;
   agentId: string;
   phone: boolean;
+  hideContext?: boolean;
   reply?: MessageView;
   onClose: () => void;
 }) {
@@ -51,7 +52,7 @@ export function MemberInspect(props: {
   return (
     <View style={grow}>
       {/* On a phone the page header holds the title and Back; the tabs sit under it. */}
-      <If when={props.phone}>
+      <If when={props.phone && !props.hideContext}>
         <View
           style={{
             ...row,
@@ -64,14 +65,14 @@ export function MemberInspect(props: {
         </View>
       </If>
       <If
-        when={tab() === "context"}
+        when={!props.hideContext && tab() === "context"}
         else={
           <MemberRun
             session={props.session}
             agentId={props.agentId}
             phone={props.phone}
             reply={props.reply}
-            tabs={props.phone ? undefined : tabs()}
+            tabs={props.phone || props.hideContext ? undefined : tabs()}
             onClose={props.onClose}
           />
         }

@@ -13,6 +13,7 @@
  */
 import type {
   BoardTaskDetail,
+  ConversationInfo,
   TaskWorkspaceResults,
   ConversationSummary,
   MemberView,
@@ -412,6 +413,29 @@ describe("task temporary sessions", () => {
       // 2. Multi-turn chat in Temp Session 1: verify real worktree cwd, unique file, and zero MCP task tools.
       world.client.wire.subscribe(`conversations.${s1.conversationId}`);
       world.client.wire.subscribe(`conversations.${s2.conversationId}`);
+      await until(
+        () =>
+          Boolean(
+            section<ConversationInfo>(
+              world.client,
+              `conversations.${s1.conversationId}`,
+              "info",
+            ),
+          ),
+        "temp session 1 draft info to arrive",
+      );
+      const s1DraftInfo = section<ConversationInfo>(
+        world.client,
+        `conversations.${s1.conversationId}`,
+        "info",
+      )!;
+      expect(s1DraftInfo.abilities?.reset).toBe("none");
+      expect(s1DraftInfo.abilities?.switchAgent).toBe(true);
+      await expect(
+        world.call("conversations", "resetContext", {
+          conversationId: s1.conversationId,
+        }),
+      ).rejects.toMatchObject({ problem: { code: "task_chat" } });
       const turnsBefore = turns.length;
 
       await world.call("conversations", "send", {
@@ -481,12 +505,48 @@ describe("task temporary sessions", () => {
       )!.messages.filter((m): m is MessageView => m.author === "agent");
       expect(s1Replies[0]!.text).toContain("ONLY_IN_TASK_1");
       expect(s1Replies[1]!.text).toContain("turn-2-followup");
+      // Persisted temp sessions keep reset disabled and switchAgent enabled.
+      const s1SavedInfo = section<ConversationInfo>(
+        world.client,
+        `conversations.${s1.conversationId}`,
+        "info",
+      )!;
+      expect(s1SavedInfo.abilities?.reset).toBe("none");
+      expect(s1SavedInfo.abilities?.switchAgent).toBe(true);
+      await expect(
+        world.call("conversations", "resetContext", {
+          conversationId: s1.conversationId,
+        }),
+      ).rejects.toMatchObject({ problem: { code: "task_chat" } });
 
-      // 3. Switch agent/runtime on Temp Session 2 (same machine) and verify isolation from Temp Session 1 & main task.
+      // 3. Switch agent/runtime on Temp Session 2 in draft state AND after sending a message.
       await world.call("conversations", "setSteward", {
         conversationId: s2.conversationId,
         agentId: helper.id,
       });
+      await until(
+        () =>
+          section<ConversationInfo>(
+            world.client,
+            `conversations.${s2.conversationId}`,
+            "info",
+          )?.stewardId === helper.id,
+        "temp session 2 draft info to reflect switched agent",
+      );
+      expect(
+        section<ConversationInfo>(
+          world.client,
+          `conversations.${s2.conversationId}`,
+          "info",
+        )?.leaderId,
+      ).toBe(helper.id);
+      expect(
+        section<MemberView[]>(
+          world.client,
+          `conversations.${s2.conversationId}`,
+          "members",
+        )?.[0]?.agentId,
+      ).toBe(helper.id);
       await world.call("conversations", "send", {
         conversationId: s2.conversationId,
         text: "s2-independent",
@@ -501,6 +561,7 @@ describe("task temporary sessions", () => {
           tl?.messages.some(
             (m) =>
               m.author === "agent" &&
+              m.agentId === helper.id &&
               m.status === "done" &&
               m.text.includes("s2-independent"),
           ),
@@ -517,6 +578,58 @@ describe("task temporary sessions", () => {
       expect(s2SessionId).not.toBe(s1SessionId);
       expect(s2SessionId).not.toBe(mainSessionId);
       expect(s2Turn.mcpCount).toBe(0);
+
+      // Switch agent AGAIN after sending messages (persisted temp session) and verify next reply runs as the new agent.
+      await world.call("conversations", "setSteward", {
+        conversationId: s2.conversationId,
+        agentId: worker.id,
+      });
+      await until(
+        () =>
+          section<ConversationInfo>(
+            world.client,
+            `conversations.${s2.conversationId}`,
+            "info",
+          )?.stewardId === worker.id,
+        "temp session 2 persisted info to reflect switched agent",
+      );
+      expect(
+        section<MemberView[]>(
+          world.client,
+          `conversations.${s2.conversationId}`,
+          "members",
+        )?.[0]?.agentId,
+      ).toBe(worker.id);
+      await world.call("conversations", "send", {
+        conversationId: s2.conversationId,
+        text: "s2-after-switch",
+      });
+      await until(() => {
+        const tl = section<TimelineSection>(
+          world.client,
+          `conversations.${s2.conversationId}`,
+          "timeline",
+        );
+        return Boolean(
+          tl?.messages.some(
+            (m) =>
+              m.author === "agent" &&
+              m.agentId === worker.id &&
+              m.status === "done" &&
+              m.text.includes("s2-after-switch"),
+          ),
+        );
+      }, "temp session 2 post-switch turn to finish");
+      const s2PostSwitchTurn = turns.at(-1)!;
+      expect(s2PostSwitchTurn.cwd).toBe(wt1);
+      expect(s2PostSwitchTurn.mcpCount).toBe(0);
+      expect(
+        section<MemberView[]>(
+          world.client,
+          `conversations.${s2.conversationId}`,
+          "members",
+        )![0]!.sessionId,
+      ).not.toBe(s2SessionId);
 
       // Verify Task 1's main execution chat, executor, and task status were NEVER modified!
       const mainDetailAfter = section<BoardTaskDetail>(
@@ -716,13 +829,41 @@ describe("task temporary sessions", () => {
       expect(session.machineId).toBe(host.machineId);
       expect(session.agentId).toBe(remoteAgent.id);
 
-      // Refuses switching to a local-machine agent.
+      // Refuses switching to a local-machine agent in draft state.
       await expect(
         lab.world.call("conversations", "setSteward", {
           conversationId: session.conversationId,
           agentId: localAgent.id,
         }),
       ).rejects.toMatchObject({ problem: { code: "agent_other_machine" } });
+
+      // Persists on send and still refuses switching to a local-machine agent afterwards.
+      const remoteAgent2 = (
+        await lab.world.call<{ agent: { id: string } }>("agents", "create", {
+          name: "RemoteHelper",
+          runtime: "claude",
+          machineId: host.machineId,
+        })
+      ).agent;
+      await lab.world.call("conversations", "send", {
+        conversationId: session.conversationId,
+        text: "ssh-first-turn",
+      });
+      await expect(
+        lab.world.call("conversations", "setSteward", {
+          conversationId: session.conversationId,
+          agentId: localAgent.id,
+        }),
+      ).rejects.toMatchObject({ problem: { code: "agent_other_machine" } });
+      await lab.world.call("conversations", "setSteward", {
+        conversationId: session.conversationId,
+        agentId: remoteAgent2.id,
+      });
+      expect(
+        lab.world.host.product.engine.conversations.require(
+          session.conversationId,
+        ).stewardId,
+      ).toBe(remoteAgent2.id);
 
       // Disconnect the SSH host: both creating a new temp session and sending to the existing one
       // must fail with not_connected / machine_offline and never fall back to local.

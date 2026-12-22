@@ -406,6 +406,19 @@ function Fixture(props: {
             systemRole: null,
             status: "idle",
           },
+          ...(props.scenario === "runtimeContext"
+            ? [
+                {
+                  id: "remote-zed",
+                  name: "RemoteZed",
+                  runtime: "claude",
+                  model: "claude-sonnet",
+                  machineId: "m2",
+                  systemRole: null,
+                  status: "idle",
+                },
+              ]
+            : []),
         ],
       },
     },
@@ -571,6 +584,46 @@ function Fixture(props: {
     });
     targets["tasks.t2"].sections.task = archived;
   }
+  if (props.scenario === "runtimeContext") {
+    ops.push(
+      "agents.resolveRuntime",
+      "agents.runtimes",
+      "sessions.breakdown",
+      "sessions.resync",
+    );
+    (targets.machines.sections.list as unknown[]).push({
+      id: "m2",
+      name: "Remote box",
+      kind: "ssh",
+      status: "online",
+    });
+    targets["sessions.s-main-2"] = {
+      sections: {
+        context: {
+          session: "s-main-2",
+          source: "oar",
+          model: "claude-sonnet",
+          used: 100_000,
+          window: 200_000,
+          observedAt: now,
+          compactedAt: null,
+          reason: null,
+          runId: "run-1",
+          observation: "live",
+        },
+      },
+    };
+    targets["conversations.exec-t2"].sections.usage = {
+      total: 4200,
+      input: 3000,
+      output: 1200,
+      cacheRead: 0,
+      cacheWrite: 0,
+      cost: 0.05,
+      unpriced: 0,
+      requests: 1,
+    };
+  }
   let hostStatus: "open" | "reconnecting" = "open";
   const pushState = (status: "open" | "reconnecting" = hostStatus) => {
     hostStatus = status;
@@ -578,17 +631,54 @@ function Fixture(props: {
       ...targets,
     };
     for (const [id, info] of convInfos) {
+      const members = convMembers.get(id) ?? [];
       nextTargets[`conversations.${id}`] = {
         sections: {
           info,
-          members: convMembers.get(id) ?? [],
+          members,
           timeline: {
             messages: [...(convTimelines.get(id) ?? [])],
             hasMore: false,
             held: [],
           },
+          ...(props.scenario === "runtimeContext" &&
+          (convTimelines.get(id)?.length ?? 0) > 0
+            ? {
+                usage: {
+                  total: 1800,
+                  input: 1200,
+                  output: 600,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  cost: 0.02,
+                  unpriced: 0,
+                  requests: 1,
+                },
+              }
+            : {}),
         },
       };
+      if (props.scenario === "runtimeContext") {
+        for (const member of members) {
+          if (!member.sessionId) continue;
+          nextTargets[`sessions.${member.sessionId}`] = {
+            sections: {
+              context: {
+                session: member.sessionId,
+                source: "oar",
+                model: "claude-sonnet",
+                used: 100_000,
+                window: 200_000,
+                observedAt: now,
+                compactedAt: null,
+                reason: null,
+                runId: "run-temp",
+                observation: "live",
+              },
+            },
+          };
+        }
+      }
     }
     host.state.set({
       ...initialWireState(),
@@ -617,6 +707,70 @@ function Fixture(props: {
             ? `${target}.${action} ${String(args.conversationId)}`
             : `${target}.${action}`;
     record(label);
+
+    if (target === "sessions") {
+      if (action === "resync") return { ok: true };
+      if (action === "breakdown") {
+        return {
+          breakdown: {
+            tokens: 100_000,
+            contextWindow: 200_000,
+            categories: [
+              { name: "System prompt", kind: "used", tokens: 100_000 },
+            ],
+          },
+        };
+      }
+      return { ok: true };
+    }
+
+    if (target === "agents") {
+      if (action === "runtimes") {
+        const all = [
+          {
+            id: "claude",
+            label: "Claude Code",
+            status: "available",
+            version: "1.0",
+            models: [{ id: "claude-sonnet", name: "Claude Sonnet" }],
+          },
+          {
+            id: "codex",
+            label: "Codex",
+            status: "available",
+            version: "1.0",
+            models: [{ id: "gpt-5", name: "GPT-5" }],
+          },
+        ];
+        const requested =
+          typeof args.runtime === "string" ? args.runtime : undefined;
+        return {
+          runtimes: requested ? all.filter((one) => one.id === requested) : all,
+        };
+      }
+      if (action === "resolveRuntime") {
+        const runtime = String(args.runtime ?? "codex");
+        const model = String(args.model ?? "codex:gpt-5");
+        const id = `rt-${runtime}`;
+        const list = targets.agents.sections.list as Record<string, unknown>[];
+        let found = list.find((item) => item.id === id);
+        if (!found) {
+          found = {
+            id,
+            name: `${runtime} · ${model}`,
+            runtime,
+            model,
+            machineId: String(args.machineId ?? "m1"),
+            systemRole: null,
+            runtimeOnly: true,
+            status: "idle",
+          };
+          list.push(found);
+          pushState();
+        }
+        return { agent: found };
+      }
+    }
 
     if (target === "conversations") {
       if (action === "read") return { ok: true };

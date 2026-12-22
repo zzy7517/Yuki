@@ -75,6 +75,8 @@ export function StewardMenu(props: {
   phone?: boolean;
   leader?: boolean;
   projectChat?: boolean;
+  /** Task temporary session: always allows switching to any agent/runtime on the workspace machine. */
+  tempSession?: boolean | undefined;
   taskProject?: ProjectView | undefined;
   /** Pin agent/runtime choices to this machine (for task temporary sessions). */
   workspaceMachineId?: string | undefined;
@@ -128,11 +130,14 @@ export function StewardMenu(props: {
             previousAgentId,
             agentId,
           })
-        : host.optimistic(props.conversationId, { stewardId: agentId }, () =>
-            host.call("conversations", "setSteward", {
-              conversationId: props.conversationId,
-              agentId,
-            }),
+        : host.optimistic(
+            props.conversationId,
+            { stewardId: agentId, leaderId: agentId },
+            () =>
+              host.call("conversations", "setSteward", {
+                conversationId: props.conversationId,
+                agentId,
+              }),
           );
     void request
       .then(() => {
@@ -234,10 +239,154 @@ export function StewardMenu(props: {
   const answering = () => activeSteward() ?? props.members[0]?.agentId;
   const answeringName = () => host.agent(answering())?.name ?? uiText("agent");
 
-  if (runtime())
-    return (
+  return (
+    <If
+      when={runtime()}
+      else={
+        <MenuFrame
+          scroll
+          disabled={props.disabled}
+          align="start"
+          onOpenChange={open.set}
+          popupStyle={{
+            width: menuWidth,
+            borderWidth: 1,
+            borderColor: c().strong,
+            backgroundColor: c().canvas,
+          }}
+          trigger={
+            inComposer() ? (
+              <View
+                testID="composer-agent-picker"
+                accessibilityLabel={uiText(
+                  props.leader ? "switchLeaderAgent" : "switchAgent",
+                )}
+                accessibilityState={{ disabled: !!props.disabled }}
+                focusVisibleStyle={focusRing(c())}
+                hoverStyle={
+                  canHover ? { backgroundColor: c().selected } : undefined
+                }
+                style={{
+                  ...row,
+                  height: props.phone ? control.touch : control.md,
+                  minWidth: props.phone ? control.touch : 0,
+                  maxWidth: menuWidth,
+                  flexShrink: 1,
+                  paddingHorizontal: space[8],
+                  gap: space[4],
+                  borderRadius: radius.md,
+                  backgroundColor: open() ? c().selected : undefined,
+                  opacity: props.disabled ? opacity.disabled : 1,
+                  cursor: props.disabled ? "default" : "pointer",
+                }}
+              >
+                <AgentFace id={answering()} size={avatar.sm} />
+                <Label
+                  variant="small"
+                  lines={1}
+                  style={{ flexShrink: 1, minWidth: 0 }}
+                >
+                  {answeringName()}
+                </Label>
+                <Icon name="down" size={icon.sm} tone="muted" />
+              </View>
+            ) : (
+              <View
+                accessibilityLabel={uiText("steward2")}
+                hitSlop={touchSlop(control.sm)}
+                onMouseEnter={() => hovered.set(canHover)}
+                onMouseLeave={() => hovered.set(false)}
+                hoverStyle={canHover ? { borderColor: c().strong } : undefined}
+                expandedStyle={{ borderColor: c().strong }}
+                focusVisibleStyle={focusRing(c())}
+                style={{
+                  ...row,
+                  height: control.sm,
+                  gap: space[4],
+                  paddingHorizontal: space[8],
+                  borderWidth: 1,
+                  borderRadius: radius.md,
+                  borderColor: open() ? c().strong : c().border,
+                  flexShrink: 1,
+                  minWidth: 0,
+                  cursor: "pointer",
+                }}
+              >
+                <If when={activeSteward()}>
+                  <AgentFace id={activeSteward()} size={avatar.sm} />
+                </If>
+                <Label
+                  variant="small"
+                  tone={tone()}
+                  lines={1}
+                  style={{ flexShrink: 1 }}
+                >
+                  {host.agent(activeSteward())?.name ?? uiText("steward2")}
+                </Label>
+                <Icon name="down" size={icon.sm} tone={tone()} />
+              </View>
+            )
+          }
+        >
+          <Each of={choices()} key={(id) => id}>
+            {(id) => (
+              <MenuRow
+                role="menuitemradio"
+                checked={id() === activeSteward()}
+                description={location(id())}
+                disabled={offline(id()) || props.disabled}
+                label={host.agent(id())?.name ?? uiText("agent")}
+                style={itemStyle()}
+                onSelect={() => choose(id())}
+              >
+                <AgentFace id={id()} size={avatar.sm} />
+                <Label
+                  variant="caption"
+                  lines={1}
+                  style={{ flex: 1, minWidth: 0 }}
+                >
+                  {host.agent(id())?.name ?? uiText("agent")}
+                </Label>
+                <If when={location(id())}>
+                  <Label
+                    variant="caption"
+                    tone="muted"
+                    lines={1}
+                    style={{ flexShrink: 1 }}
+                  >
+                    {location(id())}
+                  </Label>
+                </If>
+                <If when={id() === activeSteward()}>
+                  <Icon name="check" size={icon.sm} />
+                </If>
+              </MenuRow>
+            )}
+          </Each>
+          {/* A bot has one agent, and clearing its seat would leave nobody to answer. */}
+          <If when={plural()}>
+            <MenuRule style={{ height: 1, backgroundColor: c().border }} />
+            <MenuRow
+              role="menuitemradio"
+              checked={!activeSteward()}
+              label={uiText("noSteward")}
+              style={itemStyle()}
+              onSelect={() => choose(null)}
+            >
+              <Label variant="caption" style={{ flex: 1 }}>
+                {uiText("noSteward")}
+              </Label>
+              <If when={!activeSteward()}>
+                <Icon name="check" size={icon.sm} />
+              </If>
+            </MenuRow>
+          </If>
+        </MenuFrame>
+      }
+    >
       <If
         when={
+          props.tempSession ||
           props.workspaceMachineId !== undefined ||
           host.agent(answering())?.runtimeOnly
         }
@@ -265,7 +414,11 @@ export function StewardMenu(props: {
         }
       >
         <RuntimeButton
-          purpose={props.workspaceMachineId !== undefined ? "chat" : undefined}
+          purpose={
+            props.tempSession || props.workspaceMachineId !== undefined
+              ? "switch"
+              : undefined
+          }
           leader={choosesLeader()}
           markRuntime
           modelOverride={props.modelOverride}
@@ -282,143 +435,7 @@ export function StewardMenu(props: {
           onSelect={choose}
         />
       </If>
-    );
-  return (
-    <MenuFrame
-      scroll
-      disabled={props.disabled}
-      align="start"
-      onOpenChange={open.set}
-      popupStyle={{
-        width: menuWidth,
-        borderWidth: 1,
-        borderColor: c().strong,
-        backgroundColor: c().canvas,
-      }}
-      trigger={
-        inComposer() ? (
-          <View
-            testID="composer-agent-picker"
-            accessibilityLabel={uiText(
-              props.leader ? "switchLeaderAgent" : "switchAgent",
-            )}
-            accessibilityState={{ disabled: !!props.disabled }}
-            focusVisibleStyle={focusRing(c())}
-            hoverStyle={
-              canHover ? { backgroundColor: c().selected } : undefined
-            }
-            style={{
-              ...row,
-              height: props.phone ? control.touch : control.md,
-              minWidth: props.phone ? control.touch : 0,
-              maxWidth: menuWidth,
-              flexShrink: 1,
-              paddingHorizontal: space[8],
-              gap: space[4],
-              borderRadius: radius.md,
-              backgroundColor: open() ? c().selected : undefined,
-              opacity: props.disabled ? opacity.disabled : 1,
-              cursor: props.disabled ? "default" : "pointer",
-            }}
-          >
-            <AgentFace id={answering()} size={avatar.sm} />
-            <Label
-              variant="small"
-              lines={1}
-              style={{ flexShrink: 1, minWidth: 0 }}
-            >
-              {answeringName()}
-            </Label>
-            <Icon name="down" size={icon.sm} tone="muted" />
-          </View>
-        ) : (
-          <View
-            accessibilityLabel={uiText("steward2")}
-            hitSlop={touchSlop(control.sm)}
-            onMouseEnter={() => hovered.set(canHover)}
-            onMouseLeave={() => hovered.set(false)}
-            hoverStyle={canHover ? { borderColor: c().strong } : undefined}
-            expandedStyle={{ borderColor: c().strong }}
-            focusVisibleStyle={focusRing(c())}
-            style={{
-              ...row,
-              height: control.sm,
-              gap: space[4],
-              paddingHorizontal: space[8],
-              borderWidth: 1,
-              borderRadius: radius.md,
-              borderColor: open() ? c().strong : c().border,
-              flexShrink: 1,
-              minWidth: 0,
-              cursor: "pointer",
-            }}
-          >
-            <If when={activeSteward()}>
-              <AgentFace id={activeSteward()} size={avatar.sm} />
-            </If>
-            <Label
-              variant="small"
-              tone={tone()}
-              lines={1}
-              style={{ flexShrink: 1 }}
-            >
-              {host.agent(activeSteward())?.name ?? uiText("steward2")}
-            </Label>
-            <Icon name="down" size={icon.sm} tone={tone()} />
-          </View>
-        )
-      }
-    >
-      <Each of={choices()} key={(id) => id}>
-        {(id) => (
-          <MenuRow
-            role="menuitemradio"
-            checked={id() === activeSteward()}
-            description={location(id())}
-            disabled={offline(id()) || props.disabled}
-            label={host.agent(id())?.name ?? uiText("agent")}
-            style={itemStyle()}
-            onSelect={() => choose(id())}
-          >
-            <AgentFace id={id()} size={avatar.sm} />
-            <Label variant="caption" lines={1} style={{ flex: 1, minWidth: 0 }}>
-              {host.agent(id())?.name ?? uiText("agent")}
-            </Label>
-            <If when={location(id())}>
-              <Label
-                variant="caption"
-                tone="muted"
-                lines={1}
-                style={{ flexShrink: 1 }}
-              >
-                {location(id())}
-              </Label>
-            </If>
-            <If when={id() === activeSteward()}>
-              <Icon name="check" size={icon.sm} />
-            </If>
-          </MenuRow>
-        )}
-      </Each>
-      {/* A bot has one agent, and clearing its seat would leave nobody to answer. */}
-      <If when={plural()}>
-        <MenuRule style={{ height: 1, backgroundColor: c().border }} />
-        <MenuRow
-          role="menuitemradio"
-          checked={!activeSteward()}
-          label={uiText("noSteward")}
-          style={itemStyle()}
-          onSelect={() => choose(null)}
-        >
-          <Label variant="caption" style={{ flex: 1 }}>
-            {uiText("noSteward")}
-          </Label>
-          <If when={!activeSteward()}>
-            <Icon name="check" size={icon.sm} />
-          </If>
-        </MenuRow>
-      </If>
-    </MenuFrame>
+    </If>
   );
 }
 

@@ -56,14 +56,16 @@ export function conversationCapabilities(input: {
     (given
       ? (!access || temp) && given.edit
       : (!access || temp) && !input.direct);
-  const resetScope: ChatAbilities["reset"] = given
-    ? !access || temp
-      ? given.reset
-      : "none"
-    : // legacy: clearing the context belongs to an ordinary chat that is not Captain's.
-      legacyGroup && !captain
-      ? "chat"
-      : "none";
+  const resetScope: ChatAbilities["reset"] = temp
+    ? "none"
+    : given
+      ? !access
+        ? given.reset
+        : "none"
+      : // legacy: clearing the context belongs to an ordinary chat that is not Captain's.
+        legacyGroup && !captain
+        ? "chat"
+        : "none";
   return {
     /** Other agents can be addressed in this chat (and so several may answer). */
     group: given
@@ -80,9 +82,10 @@ export function conversationCapabilities(input: {
     rewrite,
     edit: rewrite && connected && !archived,
     reset:
+      !temp &&
       !input.readOnly &&
       (given
-        ? (!access || temp) && resetScope !== "none" && input.reset
+        ? !access && resetScope !== "none" && input.reset
         : !input.direct && resetScope === "chat" && input.reset),
     /** What clearing the context reaches: this chat, or every chat its agent shares it with. */
     resetScope,

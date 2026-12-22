@@ -1023,7 +1023,10 @@ export function registerProduct(deps: ProductDeps): Product {
     return id;
   };
   const nonWorkspaceSession = (id: string) => {
-    if (engine.conversations.get(id)?.workspaceTaskId !== undefined)
+    if (
+      tasks.workspaceDraft(id)?.chat.workspaceTaskId !== undefined ||
+      engine.conversations.get(id)?.workspaceTaskId !== undefined
+    )
       throw new Refusal(
         "task_chat",
         "This temporary session is managed by its task.",
@@ -1174,13 +1177,7 @@ export function registerProduct(deps: ProductDeps): Product {
       publish(wire, `conversations.${id}`, {
         info: () => {
           const draft = tasks.workspaceDraft(id);
-          if (draft) {
-            const info = views.info(draft.chat);
-            return {
-              ...info,
-              abilities: { ...info.abilities, reset: "none" as const },
-            };
-          }
+          if (draft) return views.info(draft.chat);
           const conversation = engine.conversations.get(id);
           return conversation === undefined ? null : views.info(conversation);
         },
@@ -2550,6 +2547,8 @@ export function registerProduct(deps: ProductDeps): Product {
       const agentId = args.nullableString("agentId") ?? null;
       let createdHome = false;
       if (asked.workspaceTaskId !== undefined) {
+        if (asked.archived)
+          throw new Refusal("archived", "This conversation is archived.");
         if (agentId === null)
           throw new Refusal(
             "bad_args",
@@ -2573,6 +2572,7 @@ export function registerProduct(deps: ProductDeps): Product {
               "Choose the owner of this directory.",
             );
           asked.stewardId = agentId;
+          asked.updatedAt = deps.now?.() ?? Date.now();
           wire.pushNow(`conversations.${id}`);
           return {
             conversation: {
@@ -2829,7 +2829,7 @@ export function registerProduct(deps: ProductDeps): Product {
           scope,
         });
       return await engine.resetContext(
-        editableChat(args.string("conversationId")),
+        nonWorkspaceSession(editableChat(args.string("conversationId"))),
         scope,
       );
     }),
