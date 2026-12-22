@@ -74,6 +74,7 @@ import {
   createAttachmentFiles,
 } from "./src/services/attachment-files";
 import { createHost, defaultAddress, Host } from "./src/services/host";
+import { shouldPersistHostAddress } from "./src/services/host-storage-key";
 import { createRelayProfileFromOffer } from "./src/services/relay-transport";
 import { createPictureMode, PictureModes } from "./src/services/picture-mode";
 import {
@@ -134,6 +135,7 @@ function App() {
       !!page &&
       !forcedConnect() &&
       !userConnecting() &&
+      !host.address()?.relay &&
       host.address()?.origin === new URL(page).origin &&
       host.failures() === 0 &&
       !host.hasConnected()
@@ -254,10 +256,17 @@ function App() {
     return () => clearTimeout(timer);
   });
   effect(() => {
-    if (platform.os !== "web" && host.hasConnected() && host.address())
-      void Storage.setItem(connectKey, JSON.stringify(host.address())).catch(
-        () => {},
-      );
+    const current = host.address();
+    if (
+      shouldPersistHostAddress(current, {
+        os: platform.os,
+        hasConnected: host.hasConnected(),
+        pageUrl: UrlScheme.url(),
+        secureContext: (globalThis as { isSecureContext?: boolean })
+          .isSecureContext,
+      })
+    )
+      void Storage.setItem(connectKey, JSON.stringify(current)).catch(() => {});
   });
   const c = computed(() => palette(colorScheme(), paletteId()));
   // The connection and loading screens use the same frame as the workspace.

@@ -114,7 +114,14 @@ function sameUpgradeAddress(
   );
 }
 
-export function createUpgradeWatch(onFinished: () => void) {
+export type WireUpgradeStatusReader = (
+  signal: AbortSignal,
+) => Promise<{ status: unknown } | "unavailable" | "unknown">;
+
+export function createUpgradeWatch(
+  onFinished: () => void,
+  readOverWire?: WireUpgradeStatusReader,
+) {
   const status = signal<UpgradeStatusView>();
   const unreachable = signal(false);
   let current: Probe | undefined;
@@ -194,8 +201,8 @@ export function createUpgradeWatch(onFinished: () => void) {
   }
 
   async function read(probe: Probe) {
-    // Relayed hosts have no direct HTTP origin reachable from the client; skip HTTP polling.
-    if (probe.address.relay) {
+    // Relayed hosts have no direct HTTP origin reachable from the client; query over Wire when wired up.
+    if (probe.address.relay && !readOverWire) {
       unreachable.set(false);
       return;
     }
@@ -205,7 +212,24 @@ export function createUpgradeWatch(onFinished: () => void) {
       () => request.abort(),
       AUTHED_GET_TIMEOUTS.probe,
     );
-    const reply = await readUpgradeStatus(probe.address, request.signal);
+    let reply: { status: UpgradeStatusView | null } | "unavailable" | "unknown";
+    if (probe.address.relay) {
+      try {
+        const raw = await readOverWire!(request.signal);
+        if (raw === "unavailable" || raw === "unknown") {
+          reply = raw;
+        } else {
+          reply =
+            raw.status === null || isUpgradeStatus(raw.status)
+              ? { status: raw.status }
+              : "unknown";
+        }
+      } catch {
+        reply = "unavailable";
+      }
+    } else {
+      reply = await readUpgradeStatus(probe.address, request.signal);
+    }
     clearTimeout(timeout);
     if (current !== probe) return;
     probe.request = undefined;

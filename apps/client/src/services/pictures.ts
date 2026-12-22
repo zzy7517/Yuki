@@ -7,6 +7,7 @@ import { fileSize } from "@yuki/client-contracts/composer-draft";
 import { platform, signal } from "nsh";
 import { AUTHED_GET_TIMEOUTS, authedGet } from "./authed-fetch";
 import { useHost } from "./host";
+import { hostIdentity } from "./host-storage-key";
 import { readAttachmentOverWire } from "./relay-transport";
 
 /** A Markdown image whose `src` is a host attachment (`/attachments/<id>`). */
@@ -88,7 +89,7 @@ function load(
   id: string,
   host?: ReturnType<typeof useHost>,
 ) {
-  const key = keyOf(address.origin, id);
+  const key = keyOf(hostIdentity(address) ?? address.origin, id);
   const entry = entryOf(key);
   if (entry.request) return;
   const path = attachmentPicturePath(id);
@@ -146,7 +147,11 @@ export function useAttachmentPictures() {
   ): ViewedPicture & { load: () => void } => {
     const state = () => {
       const address = host.address();
-      return address ? entryOf(keyOf(address.origin, file.id)).state() : {};
+      return address
+        ? entryOf(
+            keyOf(hostIdentity(address) ?? address.origin, file.id),
+          ).state()
+        : {};
     };
     return {
       key: file.id,

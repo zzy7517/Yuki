@@ -21,6 +21,7 @@ import {
   generateX25519KeyPair,
   importEd25519PrivateKey,
   importEd25519PublicKey,
+  needsRotation,
   promoteAcceptedPending,
   randomTokenB64Url,
   RELAY_LIMITS,
@@ -31,7 +32,10 @@ import {
   verifyEd25519,
   type E2eeAuth,
   type E2eeAuthenticated,
+  type E2eeControlPayload,
   type E2eeHello,
+  type E2eePayloadTypeValue,
+  type E2eeRotateCredentialRequest,
   type PairingOfferV2,
   type RelayClientAuthFrame,
   type RelayClientHelloFrame,
@@ -174,10 +178,66 @@ export function openRelaySocket(
   let sendQueue: Promise<void> = Promise.resolve();
   let sendRawBinary: ((bytes: Uint8Array) => Promise<void>) | undefined;
   let closeRaw: (() => void) | undefined;
+  let rotating = false;
 
   const updateProfile = (next: RelayHostProfile) => {
     profile = next;
     options?.onProfileChange?.(next);
+  };
+
+  const enqueueEncrypted = (
+    payloadType: E2eePayloadTypeValue,
+    plaintext: string,
+    fatalOnError: boolean,
+  ) => {
+    if (closed || cipher === undefined || !sendRawBinary) return;
+    const activeCipher = cipher;
+    const activeSend = sendRawBinary;
+    sendQueue = sendQueue
+      .then(async () => {
+        if (closed) return;
+        const sealed = await activeCipher.encrypt(payloadType, plaintext);
+        if (!closed) await activeSend(sealed);
+      })
+      .catch(() => {
+        if (fatalOnError) end(RelayCloseCode.PeerGone, "send_failed");
+      });
+  };
+
+  const maybeRotateCredential = async (): Promise<void> => {
+    if (
+      closed ||
+      !authenticated ||
+      rotating ||
+      profile.pair !== undefined ||
+      !needsRotation(profile.resumeBundle, Date.now())
+    ) {
+      return;
+    }
+    rotating = true;
+    try {
+      const pending = profile.resumeBundle.pending ?? {
+        reqId: randomTokenB64Url(12),
+        token: randomTokenB64Url(32),
+        createdAt: Date.now(),
+      };
+      if (profile.resumeBundle.pending === undefined) {
+        updateProfile({
+          ...profile,
+          resumeBundle: beginRotation(profile.resumeBundle, pending),
+        });
+      }
+      const resumeTokenHash = await sha256B64Url(pending.token);
+      if (closed || !authenticated) return;
+      const req: E2eeRotateCredentialRequest = {
+        type: "e2ee-rotate-credential",
+        reqId: pending.reqId,
+        resumeTokenHash,
+      };
+      enqueueEncrypted(E2eePayloadType.AuthJson, JSON.stringify(req), false);
+    } catch {
+      rotating = false;
+    }
   };
 
   const end = (code: number | null = null, reason = "") => {
@@ -294,43 +354,76 @@ export function openRelaySocket(
       const decrypted = await cipher.decrypt(bytes);
       const text = cipher.decodeText(decrypted);
       if (decrypted.payloadType === E2eePayloadType.AuthJson) {
-        const msg = JSON.parse(text) as E2eeAuthenticated;
-        if (
-          msg.type !== "e2ee-authenticated" ||
-          msg.v !== E2EE_VERSION ||
-          msg.transcriptHashB64 !== cipher.transcriptHashB64 ||
-          msg.deviceId !== profile.deviceId ||
-          msg.hostEd25519PubB64 !== profile.hostEd25519PubB64
-        ) {
-          end(RelayCloseCode.BadCredential, "host_key_mismatch");
-          return;
-        }
-        const hostEdPub = await importEd25519PublicKey(
-          profile.hostEd25519PubB64,
-        );
-        const validSig = await verifyEd25519(
-          hostEdPub,
-          msg.hostSignatureB64,
-          `yuki-host-auth-v1\n${cipher.transcriptHashB64}\n${profile.deviceId}`,
-        );
-        if (!validSig) {
-          end(RelayCloseCode.BadCredential, "host_signature_invalid");
-          return;
-        }
-        if (
-          msg.resumeCommitted === true &&
-          profile.resumeBundle.pending !== undefined
-        ) {
-          const committed = commitRotation(
-            profile.resumeBundle,
-            profile.resumeBundle.pending.reqId,
-            msg.resumeExpiresAt ?? Date.now() + RELAY_LIMITS.resumeTtlMs,
+        if (!authenticated) {
+          const msg = JSON.parse(text) as E2eeAuthenticated;
+          if (
+            msg.type !== "e2ee-authenticated" ||
+            msg.v !== E2EE_VERSION ||
+            msg.transcriptHashB64 !== cipher.transcriptHashB64 ||
+            msg.deviceId !== profile.deviceId ||
+            msg.hostEd25519PubB64 !== profile.hostEd25519PubB64
+          ) {
+            end(RelayCloseCode.BadCredential, "host_key_mismatch");
+            return;
+          }
+          const hostEdPub = await importEd25519PublicKey(
+            profile.hostEd25519PubB64,
           );
-          const { pair: _done, ...rest } = profile;
-          updateProfile({ ...rest, resumeBundle: committed });
+          const validSig = await verifyEd25519(
+            hostEdPub,
+            msg.hostSignatureB64,
+            `yuki-host-auth-v1\n${cipher.transcriptHashB64}\n${profile.deviceId}`,
+          );
+          if (!validSig) {
+            end(RelayCloseCode.BadCredential, "host_signature_invalid");
+            return;
+          }
+          if (
+            msg.resumeCommitted === true &&
+            profile.resumeBundle.pending !== undefined
+          ) {
+            const committed = commitRotation(
+              profile.resumeBundle,
+              profile.resumeBundle.pending.reqId,
+              msg.resumeExpiresAt ?? Date.now() + RELAY_LIMITS.resumeTtlMs,
+            );
+            const { pair: _done, ...rest } = profile;
+            updateProfile({ ...rest, resumeBundle: committed });
+          }
+          authenticated = true;
+          events.open();
+          void maybeRotateCredential();
+          return;
         }
-        authenticated = true;
-        events.open();
+
+        const control = JSON.parse(text) as E2eeControlPayload;
+        if (control.type === "e2ee-rotate-credential-result") {
+          rotating = false;
+          if (
+            control.ok &&
+            control.committed === true &&
+            typeof control.expiresAt === "number" &&
+            profile.resumeBundle.pending?.reqId === control.reqId
+          ) {
+            updateProfile({
+              ...profile,
+              resumeBundle: commitRotation(
+                profile.resumeBundle,
+                control.reqId,
+                control.expiresAt,
+                Date.now(),
+              ),
+            });
+          } else if (
+            !control.ok &&
+            profile.resumeBundle.pending?.reqId === control.reqId
+          ) {
+            updateProfile({
+              ...profile,
+              resumeBundle: discardRejectedPending(profile.resumeBundle),
+            });
+          }
+        }
         return;
       }
       if (decrypted.payloadType === E2eePayloadType.WireText && authenticated) {
@@ -470,18 +563,7 @@ export function openRelaySocket(
       if (closed || !authenticated || cipher === undefined || !sendRawBinary) {
         throw new Error("Not connected.");
       }
-      const activeCipher = cipher;
-      const activeSend = sendRawBinary;
-      sendQueue = sendQueue
-        .then(async () => {
-          if (closed) return;
-          const sealed = await activeCipher.encrypt(
-            E2eePayloadType.WireText,
-            text,
-          );
-          if (!closed) await activeSend(sealed);
-        })
-        .catch(() => end(RelayCloseCode.PeerGone, "send_failed"));
+      enqueueEncrypted(E2eePayloadType.WireText, text, true);
     },
     close() {
       end(1000, "client_closed");

@@ -1,5 +1,37 @@
 import { expect, test } from "nsh/test";
-import { hostStorageKey } from "../src/services/host-storage-key";
+import {
+  hostDisplayHost,
+  hostDisplayOrigin,
+  hostIdentity,
+  hostStorageKey,
+  sameHostIdentity,
+  shouldPersistHostAddress,
+} from "../src/services/host-storage-key";
+import type { HostAddress } from "../src/services/host";
+import type { RelayHostProfile } from "../src/services/relay-transport";
+
+function makeRelayProfile(
+  relayHostId: string,
+  overrides: Partial<RelayHostProfile> = {},
+): RelayHostProfile {
+  return {
+    url: "wss://relay.example.com",
+    relayHostId,
+    relayEpoch: 1,
+    hostName: "studio",
+    hostX25519PubB64: "x-pub",
+    hostEd25519PubB64: "ed-pub",
+    directOrigins: [],
+    deviceId: "dev-12345678",
+    deviceEd25519PubB64: "dev-pub",
+    deviceEd25519PrivatePkcs8B64: "dev-priv",
+    resumeBundle: {
+      current: { token: "tok-current", expiresAt: 2_000_000_000_000 },
+    },
+    mode: "relay-only",
+    ...overrides,
+  };
+}
 
 test("hostStorageKey scopes by origin and appends a sha256 token fingerprint without exposing the raw token", () => {
   expect(
@@ -24,4 +56,94 @@ test("hostStorageKey scopes by origin and appends a sha256 token fingerprint wit
       token: "other-bearer-token",
     }),
   ).not.toBe(withToken);
+});
+
+test("hostIdentity and hostStorageKey isolate two Relay hosts sharing the same LAN subnet origin and hide .relay.yuki.invalid in display labels", () => {
+  const hostA: HostAddress = {
+    origin: "http://192.168.1.2:8788",
+    relay: makeRelayProfile("host_alpha_1111", { hostName: "office-mac" }),
+  };
+  const hostB: HostAddress = {
+    origin: "http://192.168.1.2:8788",
+    relay: makeRelayProfile("host_bravo_2222", { hostName: "home-linux" }),
+  };
+
+  expect(hostIdentity(hostA)).toBe("relay:host_alpha_1111");
+  expect(hostIdentity(hostB)).toBe("relay:host_bravo_2222");
+  expect(sameHostIdentity(hostA, hostB)).toBe(false);
+  expect(sameHostIdentity(hostA, { ...hostA })).toBe(true);
+  expect(hostStorageKey("yuki.chat-preview.v1", hostA)).not.toBe(
+    hostStorageKey("yuki.chat-preview.v1", hostB),
+  );
+
+  const synthetic: HostAddress = {
+    origin: "https://host_alpha_1111.relay.yuki.invalid",
+    relay: makeRelayProfile("host_alpha_1111", { hostName: "studio-box" }),
+  };
+  expect(hostDisplayOrigin(synthetic)).toBe("studio-box");
+  expect(hostDisplayHost(synthetic)).toBe("studio-box");
+
+  const unnamedSynthetic: HostAddress = {
+    origin: "https://host_alpha_1111.relay.yuki.invalid",
+    relay: makeRelayProfile("host_alpha_1111", {
+      hostName: "  ",
+      url: "wss://relay.example.com:9443",
+    }),
+  };
+  expect(hostDisplayOrigin(unnamedSynthetic)).toBe(
+    "wss://relay.example.com:9443",
+  );
+  expect(hostDisplayHost(unnamedSynthetic)).toBe("relay.example.com:9443");
+});
+
+test("shouldPersistHostAddress persists pending pairing credentials and secure Web Relay profiles while keeping plain HTTP rules", () => {
+  const plainHttp: HostAddress = {
+    origin: "http://127.0.0.1:4317",
+    token: "tok",
+  };
+  expect(
+    shouldPersistHostAddress(plainHttp, { os: "macos", hasConnected: false }),
+  ).toBe(false);
+  expect(
+    shouldPersistHostAddress(plainHttp, { os: "macos", hasConnected: true }),
+  ).toBe(true);
+  expect(
+    shouldPersistHostAddress(plainHttp, {
+      os: "web",
+      hasConnected: true,
+      pageUrl: "https://yuki.example.com/",
+      secureContext: true,
+    }),
+  ).toBe(false);
+
+  const pairingPending: HostAddress = {
+    origin: "https://host_alpha_1111.relay.yuki.invalid",
+    relay: makeRelayProfile("host_alpha_1111", {
+      resumeBundle: {
+        pending: { reqId: "req-1", token: "pending-tok", createdAt: 100 },
+      },
+    }),
+  };
+  expect(
+    shouldPersistHostAddress(pairingPending, {
+      os: "ios",
+      hasConnected: false,
+    }),
+  ).toBe(true);
+  expect(
+    shouldPersistHostAddress(pairingPending, {
+      os: "web",
+      hasConnected: false,
+      pageUrl: "https://app.yuki.example/",
+      secureContext: true,
+    }),
+  ).toBe(true);
+  expect(
+    shouldPersistHostAddress(pairingPending, {
+      os: "web",
+      hasConnected: true,
+      pageUrl: "http://192.168.1.50:8080/",
+      secureContext: true,
+    }),
+  ).toBe(false);
 });

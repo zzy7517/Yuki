@@ -11,6 +11,7 @@ import { space, weight } from "../components/tokens";
 import { uiText, useText } from "../i18n";
 import { taskSessionLabel } from "../pages/chat/task-sessions";
 import { useHost } from "../services/host";
+import { hostIdentity } from "../services/host-storage-key";
 
 /** Load only while this tab is visible. The board publishes archived tasks separately. */
 export function TaskSessionHistory(props: {
@@ -23,12 +24,12 @@ export function TaskSessionHistory(props: {
   const sessions = signal<WorkspaceSessionInfo[] | undefined>(undefined);
   const failure = signal<{ problem: unknown } | undefined>(undefined);
   const query = signal("");
-  const origin = host.address()?.origin;
+  const origin = hostIdentity(host.address());
   let closed = false;
   cleanup(() => {
     closed = true;
   });
-  const current = () => !closed && origin === host.address()?.origin;
+  const current = () => !closed && origin === hostIdentity(host.address());
   async function load() {
     failure.set(undefined);
     try {

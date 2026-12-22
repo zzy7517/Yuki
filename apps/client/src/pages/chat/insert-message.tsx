@@ -18,6 +18,7 @@ import {
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import { problemText } from "../../services/problem-text";
 import { reviewItemsOf } from "./captain-review";
 
@@ -622,7 +623,7 @@ export function InsertMessage(props: {
   const host = useHost();
   const store = openDocDraft(
     `yuki.insert.v1.${JSON.stringify([
-      host.address()?.origin,
+      hostIdentity(host.address()),
       props.message.conversationId,
       props.message.id,
     ])}`,

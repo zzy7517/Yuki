@@ -101,6 +101,7 @@ import { uiText, useText } from "../i18n";
 import { useFeatures } from "../services/features";
 import { machineRefusalText } from "../services/machine-refusal";
 import { problemText } from "../services/problem-text";
+import { hostDisplayOrigin, hostIdentity } from "../services/host-storage-key";
 import { follow, useHost } from "../services/host";
 import { dismissTop, topDismissable } from "../ui/behaviors";
 import { bindEscapeStack, trackPopup } from "../ui/behaviors/dismissable";
@@ -900,7 +901,7 @@ export function Workspace(props: {
      * then on (`handDraft`), whoever made the chat and wherever the person is.
      */
     const pending = projectChat();
-    const from = host.address()?.origin;
+    const from = hostIdentity(host.address());
     if (host.state().targets.projects && host.state().targets.conversations) {
       for (const project of host.projects()) {
         const made = mainChatIdOf(project, all);
@@ -1610,7 +1611,7 @@ export function Workspace(props: {
     <If when={waitingForHost()} else={workspace()}>
       <PhoneHostSetup
         noModel={!models().length}
-        hostName={host.address()?.origin}
+        hostName={hostDisplayOrigin(host.address()) || undefined}
       />
     </If>
   );

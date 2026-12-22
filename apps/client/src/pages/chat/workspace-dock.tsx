@@ -13,6 +13,7 @@ import { space } from "../../components/tokens";
 import { paneWidth } from "../../app/pane-width";
 import { agentAllowedOnMachine } from "../../services/agent-machine";
 import { useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import { uiText } from "../../i18n";
 import { LayoutSelect } from "../../ui";
 import {
@@ -182,7 +183,9 @@ function Projects(props: DockProps) {
                 : { projectId: id()! }),
             },
           ]}
-          key={(target) => JSON.stringify([host.address()?.origin, target])}
+          key={(target) =>
+            JSON.stringify([hostIdentity(host.address()), target])
+          }
         >
           {(target) => (
             <WorkspacePanel
@@ -375,7 +378,7 @@ export function LeaderFiles(props: {
         />
         <Each
           of={target()}
-          key={(one) => JSON.stringify([host.address()?.origin, one])}
+          key={(one) => JSON.stringify([hostIdentity(host.address()), one])}
         >
           {(one) => {
             props.chosen.set(one().directoryId);

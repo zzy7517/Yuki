@@ -32,6 +32,7 @@ import {
   Selectable,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
+import { hostIdentity } from "../../services/host-storage-key";
 import { wheelScroll } from "../../components/scroll-follow";
 import {
   border,
@@ -178,7 +179,7 @@ export function CenterChangesTabView(props: {
   active: () => boolean;
 }) {
   const host = useHost();
-  const address = host.address()?.origin;
+  const address = hostIdentity(host.address());
   const c = colors();
   const status = signal<WorkspaceStatusView | undefined>(undefined);
   const statusFailure = signal<unknown>(undefined);

@@ -17,6 +17,7 @@ import { cleanup, computed, effect, signal, Storage } from "nsh";
 import { showToast } from "../../components/toast";
 import { localizedText, uiText } from "../../i18n";
 import { openChat } from "../../services/chat-opener";
+import { hostIdentity } from "../../services/host-storage-key";
 import { busyTitle, leaderRefusal } from "../../services/leader-refusal";
 import type { WorkspaceDraft } from "./center-tabs-state";
 import { waitsForOf } from "./outbox";
@@ -484,14 +485,14 @@ export async function drainOutbox(
   if (
     !ready() ||
     busy() ||
-    host.address()?.origin !== origin ||
+    hostIdentity(host.address()) !== origin ||
     host.state().status !== "open" ||
     !outgoing().some((item) => !item.failure)
   )
     return;
   async function deliver(message: Outgoing) {
     for (let attempt = 1; ; attempt++) {
-      if (host.address()?.origin !== origin) return;
+      if (hostIdentity(host.address()) !== origin) return;
       try {
         const sent = await host.call<ConversationResults["send"]>(
           "conversations",
@@ -558,7 +559,7 @@ export async function drainOutbox(
   busy.set(true);
   try {
     while (
-      host.address()?.origin === origin &&
+      hostIdentity(host.address()) === origin &&
       host.state().status === "open"
     ) {
       const next = outgoing().find((item) => !item.failure);
@@ -606,7 +607,7 @@ export function discardOutgoing(
   if (!message?.failure) return;
   const remaining = draft.outgoing.filter((item) => item.id !== id);
   store.edit({ outgoing: remaining });
-  const origin = host.address()?.origin;
+  const origin = hostIdentity(host.address());
   const uploads = conversationUploads(host, conversationId);
   for (const file of message.attachments) {
     if (
@@ -644,7 +645,7 @@ export function retryOutgoing(
 // A queued send belongs to its conversation even when another chat is on screen.
 export function resumeComposerOutbox(host: Host) {
   const connected = computed(() =>
-    host.state().status === "open" ? host.address()?.origin : undefined,
+    host.state().status === "open" ? hostIdentity(host.address()) : undefined,
   );
   effect(() => {
     const origin = connected();
@@ -684,7 +685,7 @@ export function resumeComposerOutbox(host: Host) {
             ),
           };
         for (const name of names) {
-          if (host.address()?.origin !== origin) continue;
+          if (hostIdentity(host.address()) !== origin) continue;
           let id: unknown;
           try {
             [, id] = JSON.parse(name);

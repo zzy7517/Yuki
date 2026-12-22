@@ -1,20 +1,40 @@
 import type { WireSocket, WireSocketEvents } from "@yuki/client-contracts/wire";
 import { expect, test } from "nsh/test";
 import {
+  buildDeviceAuthMessage,
   deriveRelayHostId,
   discardRejectedPending,
+  E2EE_VERSION,
+  E2eePayloadType,
+  E2eeSession,
   encodePairingOffer,
   exportKeyPair,
   generateEd25519KeyPair,
   generateX25519KeyPair,
+  importEd25519PublicKey,
   parsePairingOffer,
+  randomTokenB64Url,
+  RELAY_LIMITS,
+  sha256B64Url,
+  signEd25519,
+  verifyEd25519,
+  type E2eeAuth,
+  type E2eeAuthenticated,
+  type E2eeControlPayload,
+  type E2eeReady,
   type PairingOfferV2,
+  type RelayClientAuthFrame,
+  type RelayClientHelloFrame,
 } from "@yuki/relay-contract";
+import { platform } from "nsh";
 import { openAutoRelaySocket, type HostAddress } from "../src/services/host";
+import { diagnose } from "../src/pages/connection/diagnostics";
 import {
   createRelayProfileFromOffer,
+  openRelaySocket,
   readAttachmentOverWire,
   selectDialCredential,
+  type RelayHostProfile,
 } from "../src/services/relay-transport";
 import { createUpgradeWatch } from "../src/services/upgrade-watch";
 import { pairingQrDataUrl } from "../src/pages/settings/remote-access";
@@ -301,6 +321,305 @@ test("createUpgradeWatch restarts probe when relay mode or relay URL changes on 
     });
     await new Promise((r) => setTimeout(r, 20));
     expect(fetchCalls).toBe(1);
+
+    watch.start(null);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("openRelaySocket automatically rotates expiring resume credentials over E2EE and commits current + grace", async () => {
+  const hostX = await generateX25519KeyPair();
+  const hostEd = await generateEd25519KeyPair();
+  const hostXSer = await exportKeyPair(hostX);
+  const hostEdSer = await exportKeyPair(hostEd);
+  const relayHostId = await deriveRelayHostId(hostXSer.publicKeyB64);
+
+  const devPair = await generateEd25519KeyPair();
+  const devSer = await exportKeyPair(devPair);
+  const now = Date.now();
+  const oldCurrentToken = "expiring-resume-token-1234567890";
+  // Less than half of 30d remaining -> needsRotation(resumeBundle, now) is true!
+  const initialProfile: RelayHostProfile = {
+    url: "wss://relay.example.com",
+    relayHostId,
+    relayEpoch: 1,
+    hostName: "studio",
+    hostX25519PubB64: hostXSer.publicKeyB64,
+    hostEd25519PubB64: hostEdSer.publicKeyB64,
+    directOrigins: [],
+    deviceId: "device_rot_1234",
+    deviceEd25519PubB64: devSer.publicKeyB64,
+    deviceEd25519PrivatePkcs8B64: devSer.privateKeyPkcs8B64,
+    resumeBundle: {
+      current: {
+        token: oldCurrentToken,
+        expiresAt: now + 5 * 24 * 60 * 60_000,
+      },
+    },
+    mode: "relay-only",
+  };
+
+  const origOs = platform.os;
+  const globals = globalThis as { WebSocket?: unknown };
+  const origWebSocket = globals.WebSocket;
+  const profileUpdates: RelayHostProfile[] = [];
+  let rotatedTokenHash: string | undefined;
+  const newExpiresAt = now + RELAY_LIMITS.resumeTtlMs;
+
+  class FakeRelayWebSocket {
+    static readonly OPEN = 1;
+    binaryType = "arraybuffer";
+    readyState = FakeRelayWebSocket.OPEN;
+    readonly #listeners = new Map<string, Array<(ev: unknown) => void>>();
+    #hostSession: E2eeSession | undefined;
+
+    constructor(_url: string) {
+      queueMicrotask(() => this.#emit("open", {}));
+    }
+
+    addEventListener(type: string, fn: (ev: unknown) => void) {
+      const list = this.#listeners.get(type) ?? [];
+      list.push(fn);
+      this.#listeners.set(type, list);
+    }
+
+    #emit(type: string, ev: unknown) {
+      for (const fn of this.#listeners.get(type) ?? []) fn(ev);
+    }
+
+    send(data: string | Uint8Array) {
+      void this.#handleClientSend(data);
+    }
+
+    close() {
+      this.readyState = 3;
+      this.#emit("close", { code: 1000 });
+    }
+
+    async #handleClientSend(data: string | Uint8Array) {
+      if (typeof data === "string") {
+        const frame = JSON.parse(data) as RelayClientAuthFrame;
+        expect(frame.credential).toBe(oldCurrentToken);
+        const hostEph = await generateX25519KeyPair();
+        const e2eeReady: E2eeReady = {
+          v: E2EE_VERSION,
+          sessionIdB64: randomTokenB64Url(32),
+          hostEphemeralPubB64: (await exportKeyPair(hostEph)).publicKeyB64,
+          hostNonceB64: randomTokenB64Url(32),
+        };
+        this.#hostSession = await E2eeSession.forHost({
+          relayHostId,
+          hostX25519PubB64: hostXSer.publicKeyB64,
+          hostStaticPrivateKey: hostX.privateKey,
+          hostEphemeralPrivateKey: hostEph.privateKey,
+          hello: frame.e2eeHello,
+          ready: e2eeReady,
+        });
+        const hello: RelayClientHelloFrame = {
+          type: "relay-hello",
+          ok: true,
+          connId: "conn-rot-1",
+          credentialKind: "resume",
+          acceptedAs: "current",
+          resumeExpiresAt: initialProfile.resumeBundle.current!.expiresAt,
+          relayEpoch: 1,
+          e2eeReady,
+        };
+        this.#emit("message", { data: JSON.stringify(hello) });
+        return;
+      }
+
+      const session = this.#hostSession!;
+      const dec = await session.decrypt(data);
+      const text = session.decodeText(dec);
+      if (dec.payloadType === E2eePayloadType.AuthJson) {
+        const msg = JSON.parse(text) as E2eeControlPayload;
+        if (msg.type === "e2ee-auth") {
+          const auth = msg as E2eeAuth;
+          expect(auth.mode).toBe("device");
+          const pub = await importEd25519PublicKey(devSer.publicKeyB64);
+          expect(
+            await verifyEd25519(
+              pub,
+              auth.signatureB64,
+              buildDeviceAuthMessage(
+                session.transcriptHashB64,
+                auth.deviceId,
+                "device",
+              ),
+            ),
+          ).toBe(true);
+          const hostSig = await signEd25519(
+            hostEd.privateKey,
+            `yuki-host-auth-v1\n${session.transcriptHashB64}\n${auth.deviceId}`,
+          );
+          const reply: E2eeAuthenticated = {
+            type: "e2ee-authenticated",
+            v: E2EE_VERSION,
+            transcriptHashB64: session.transcriptHashB64,
+            deviceId: auth.deviceId,
+            hostEd25519PubB64: hostEdSer.publicKeyB64,
+            hostSignatureB64: hostSig,
+          };
+          const sealed = await session.encrypt(
+            E2eePayloadType.AuthJson,
+            JSON.stringify(reply),
+          );
+          this.#emit("message", { data: sealed.buffer });
+          return;
+        }
+        if (msg.type === "e2ee-rotate-credential") {
+          rotatedTokenHash = msg.resumeTokenHash;
+          const sealed = await session.encrypt(
+            E2eePayloadType.AuthJson,
+            JSON.stringify({
+              type: "e2ee-rotate-credential-result",
+              reqId: msg.reqId,
+              ok: true,
+              committed: true,
+              expiresAt: newExpiresAt,
+            } satisfies E2eeControlPayload),
+          );
+          this.#emit("message", { data: sealed.buffer });
+        }
+      }
+    }
+  }
+
+  (platform as { os: string }).os = "web";
+  globals.WebSocket = FakeRelayWebSocket;
+  try {
+    let opened = false;
+    const sock = openRelaySocket(
+      initialProfile,
+      {
+        open: () => {
+          opened = true;
+        },
+        message: () => {},
+        close: () => {},
+      },
+      {
+        onProfileChange: (next) => profileUpdates.push(next),
+      },
+    );
+
+    const deadline = Date.now() + 2_000;
+    while (profileUpdates.length < 2 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    sock.close();
+
+    expect(opened).toBe(true);
+    // Update 1 persists `pending` BEFORE sending rotation RPC; Update 2 commits rotated `current` + `grace`.
+    expect(profileUpdates.length).toBe(2);
+    expect(profileUpdates[0]?.resumeBundle.pending).toBeDefined();
+    const committed = profileUpdates[1]!;
+    expect(committed.resumeBundle.pending).toBeUndefined();
+    expect(committed.resumeBundle.current?.expiresAt).toBe(newExpiresAt);
+    expect(committed.resumeBundle.current?.token).not.toBe(oldCurrentToken);
+    expect(await sha256B64Url(committed.resumeBundle.current!.token)).toBe(
+      rotatedTokenHash,
+    );
+    expect(committed.resumeBundle.grace?.token).toBe(oldCurrentToken);
+  } finally {
+    (platform as { os: string }).os = origOs;
+    globals.WebSocket = origWebSocket;
+  }
+});
+
+test("createUpgradeWatch polls upgrade.status over Wire for relayed hosts and diagnose distinguishes ok/not-yuki/unreachable", async () => {
+  const offer = await makeValidOffer({ mode: "relay-only", directOrigins: [] });
+  const built = await createRelayProfileFromOffer(offer, "Wire Upgrade Test");
+
+  const origFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  let relayUpMode: "ok" | "wrong" | "down" = "ok";
+  globalThis.fetch = (async () => {
+    fetchCalls += 1;
+    if (relayUpMode === "down") throw new Error("network down");
+    if (relayUpMode === "wrong") {
+      return new Response("<html>not yuki</html>", { status: 200 });
+    }
+    return new Response("ok\n", { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    expect(await diagnose(built)).toBe("lost");
+    relayUpMode = "wrong";
+    expect(await diagnose(built)).toBe("not-yuki");
+    relayUpMode = "down";
+    expect(await diagnose(built)).toBe("address");
+
+    const httpCallsBeforeWatch = fetchCalls;
+    let finishedCount = 0;
+    const wireStatuses: Array<
+      | {
+          status: {
+            id: string;
+            state: "running" | "done";
+            phase: "restarting" | "verifying";
+            from: string;
+            to: string;
+            startedAt: number;
+            log: string[];
+          } | null;
+        }
+      | "unavailable"
+    > = [
+      {
+        status: {
+          id: "upg-relay-1",
+          state: "running",
+          phase: "restarting",
+          from: "1111111",
+          to: "2222222",
+          startedAt: 1000,
+          log: ["restarting over relay"],
+        },
+      },
+      "unavailable",
+      {
+        status: {
+          id: "upg-relay-1",
+          state: "done",
+          phase: "verifying",
+          from: "1111111",
+          to: "2222222",
+          startedAt: 1000,
+          log: ["done over relay"],
+        },
+      },
+    ];
+
+    const watch = createUpgradeWatch(
+      () => {
+        finishedCount += 1;
+      },
+      async () => wireStatuses.shift() ?? { status: null },
+    );
+
+    watch.start(built);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchCalls).toBe(httpCallsBeforeWatch);
+    expect(watch.status()?.id).toBe("upg-relay-1");
+    expect(watch.status()?.state).toBe("running");
+    expect(watch.unreachable()).toBe(false);
+
+    // Host goes down mid-restart -> unreachable becomes true while keeping running status.
+    watch.refresh();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(watch.unreachable()).toBe(true);
+    expect(watch.status()?.state).toBe("running");
+
+    // Host reconnects and reports done -> unreachable clears, onFinished fires, outcome is set.
+    watch.refresh();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(watch.unreachable()).toBe(false);
+    expect(watch.status()?.state).toBe("done");
+    expect(watch.outcome()?.id).toBe("upg-relay-1");
+    expect(finishedCount).toBe(1);
 
     watch.start(null);
   } finally {

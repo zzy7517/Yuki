@@ -1,6 +1,7 @@
 import type { WorkspaceSessionInfo } from "@yuki/client-contracts";
 import { uiText } from "../../i18n";
 import type { useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import {
   createCenterTabsController,
   getCenterTabsRecord,
@@ -10,7 +11,7 @@ import {
 type Host = ReturnType<typeof useHost>;
 
 function taskScope(host: Host, taskId: string) {
-  return JSON.stringify([host.address()?.origin, "task", taskId]);
+  return JSON.stringify([hostIdentity(host.address()), "task", taskId]);
 }
 
 /** A global jump focuses the very same tab the task page opens. */

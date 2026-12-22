@@ -17,6 +17,7 @@ import {
 import { control, icon, radius, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import { hint } from "../../ui";
 import { logProblem } from "../../services/problem-text";
 import { taskSessionLabel } from "./task-sessions";
@@ -109,12 +110,12 @@ export function CenterAddMenu(props: {
   async function openNewTempSession() {
     const target = props.target();
     if (!target?.taskId || !canTempSession() || creating()) return;
-    const origin = host.address()?.origin;
+    const origin = hostIdentity(host.address());
     creating.set(true);
     banner.set("");
     try {
       const created = await host.call("taskWorkspace", "sessionCreate", target);
-      if (host.address()?.origin !== origin) return;
+      if (hostIdentity(host.address()) !== origin) return;
       const current = !disposed && props.target();
       if (
         !current ||

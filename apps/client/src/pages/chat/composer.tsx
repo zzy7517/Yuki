@@ -79,6 +79,7 @@ import {
 import { localizedText as t, uiText } from "../../i18n";
 import { useFeatures } from "../../services/features";
 import { followSession, useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import { problemText } from "../../services/problem-text";
 import {
   drainOutbox,
@@ -181,7 +182,7 @@ const quoted = new WeakSet<object>();
 /** The chat's composer: its outbox and queue above, the editor (`chatText.Editor`) and its bar. */
 export function Composer(props: ComposerProps) {
   const host = useHost();
-  const origin = host.address()!.origin;
+  const origin = hostIdentity(host.address()) ?? host.address()!.origin;
   const store = props.draft ?? openComposerDraft(origin, props.id);
   return (
     <If when={store.ready()} else={<ComposerShell phone={props.phone} />}>

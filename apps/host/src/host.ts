@@ -626,6 +626,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
     relay = await RelayBridge.create({
       dataDir,
       hostPort: pipe.port,
+      hostHostname: hostname,
       pipe,
       wire,
       devices: new PairedDevices(store, options.now),

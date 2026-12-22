@@ -19,6 +19,7 @@ import { EmptyState, type EmptyStatus } from "../../components/empty-state";
 import { control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import { Disclosure } from "../../ui";
 
 type Page = ConversationResults["readMemory"];
@@ -72,7 +73,7 @@ export function MemoryPanel(props: {
     host.section<MemorySettings>("conversations", "memory");
   const key = (): string =>
     JSON.stringify([
-      host.address()?.origin,
+      hostIdentity(host.address()),
       props.id,
       props.scope,
       settings()?.provider,

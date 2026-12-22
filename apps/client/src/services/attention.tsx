@@ -8,6 +8,7 @@ import { PRODUCT } from "../product";
 import { uiText } from "../i18n";
 import { playChime } from "./chime";
 import { useHost } from "./host";
+import { hostIdentity } from "./host-storage-key";
 import { rowFocus, inboxOpenUnread, inboxTrail } from "./inbox-trail";
 import { NotificationPreferences } from "./notification-preferences";
 import { chatUnreadTotal, formatUnread } from "./unread";
@@ -131,7 +132,7 @@ export function Attention(props: {
     quietly(() => Notifications.setBadge(badgeOn ? total : 0));
     if (host.state().status !== "open" || !host.state().targets.conversations)
       return;
-    const nextOrigin = host.address()?.origin ?? "";
+    const nextOrigin = hostIdentity(host.address()) ?? "";
     if (nextOrigin !== origin) {
       origin = nextOrigin;
       seen.clear();

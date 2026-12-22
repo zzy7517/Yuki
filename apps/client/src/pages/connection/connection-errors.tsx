@@ -16,6 +16,10 @@ import {
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { PRODUCT } from "../../product";
+import {
+  hostDisplayHost,
+  hostDisplayOrigin,
+} from "../../services/host-storage-key";
 import { cardWidth } from "./visuals";
 
 function Mono(props: { children?: string }) {
@@ -34,7 +38,7 @@ function Mono(props: { children?: string }) {
 }
 
 function lastSeen(address?: HostAddress, lastOnline?: number | null) {
-  const host = address?.origin ? new URL(address.origin).host : "";
+  const host = hostDisplayHost(address);
   return lastOnline
     ? host +
         uiText("lastOnline", {
@@ -93,7 +97,7 @@ export function ConnectionError(
                 props.address
               }
             >
-              <Mono>{props.address?.origin}</Mono>
+              <Mono>{hostDisplayOrigin(props.address)}</Mono>
             </If>
           }
         >

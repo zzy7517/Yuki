@@ -30,6 +30,7 @@ import {
 import { startRelayServer, type RelayServer } from "@yuki/relay/src/server";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { startHost, type Host } from "../src/host";
+import { lanDirectOrigins } from "../src/relay/bridge";
 import { MutationDedup, PairedDevices } from "../src/relay/devices";
 import {
   KEYPAIR_FILENAME,
@@ -322,6 +323,13 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
     const parsedOffer = parsePairingOffer(pairing.uri);
     expect(parsedOffer).toBeDefined();
     expect(parsedOffer?.mode).toBe("relay-only");
+    // Default loopback bind must never leak unreachable LAN/Docker IPs into pairing offers.
+    expect(parsedOffer?.directOrigins).toEqual([]);
+    expect(lanDirectOrigins(8788, "127.0.0.1", true)).toEqual([]);
+    expect(lanDirectOrigins(8788, "0.0.0.0", false)).toEqual([]);
+    expect(lanDirectOrigins(8788, "192.168.1.20", true)).toEqual([
+      "http://192.168.1.20:8788",
+    ]);
 
     // 1. Pair new phone device over E2EE Relay
     const deviceId = randomTokenB64Url(12);

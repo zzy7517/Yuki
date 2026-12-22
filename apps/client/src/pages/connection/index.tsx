@@ -8,6 +8,7 @@ import { control, opacity, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { isFlatpak } from "../../services/flatpak";
 import { addressFrom, useHost } from "../../services/host";
+import { isRelayPlaceholderOrigin } from "../../services/host-storage-key";
 import { problemText } from "../../services/problem-text";
 import { createRelayProfileFromOffer } from "../../services/relay-transport";
 import { ConnectionError, LostPhoneConnection } from "./connection-errors";
@@ -36,10 +37,19 @@ const failureText = {
   lost: ["connectLostTitle", "connectAgentsContinue"],
 } as const;
 
-function shownAddress(origin?: string) {
-  if (!origin) return "";
-  const url = new URL(origin);
-  return url.protocol === "http:" ? url.host : origin;
+function shownAddress(address?: HostAddress | null) {
+  if (!address) return "";
+  if (isRelayPlaceholderOrigin(address.origin)) {
+    return (
+      address.relay?.hostName?.trim() ||
+      address.relay?.url ||
+      address.relay?.relayHostId ||
+      ""
+    );
+  }
+  if (!address.origin) return "";
+  const url = new URL(address.origin);
+  return url.protocol === "http:" ? url.host : address.origin;
 }
 
 export function Connection(props: {
@@ -54,9 +64,12 @@ export function Connection(props: {
   const host = useHost();
   const inFlatpak = props.flatpak ?? isFlatpak;
   const allowLocalHost = canStartHost && !inFlatpak;
-  const draft = signal(shownAddress(props.initial?.origin));
+  const draft = signal(shownAddress(props.initial));
   const token = signal(props.initial?.token ?? "");
   const pendingRelay = signal<HostAddress["relay"]>(props.initial?.relay);
+  const pendingOrigin = signal<string | undefined>(
+    props.initial?.relay ? props.initial.origin : undefined,
+  );
   const remote = signal(Boolean(props.initial?.origin) || !allowLocalHost);
   const scanned = signal(false);
   const scanFailure = signal<"unavailable" | "invalid" | undefined>(undefined);
@@ -98,9 +111,10 @@ export function Connection(props: {
 
   effect(() => {
     if (props.initial) {
-      draft.set(shownAddress(props.initial.origin));
+      draft.set(shownAddress(props.initial));
       token.set(props.initial.token ?? "");
       pendingRelay.set(props.initial.relay);
+      pendingOrigin.set(props.initial.relay ? props.initial.origin : undefined);
       remote.set(true);
     }
   });
@@ -116,8 +130,9 @@ export function Connection(props: {
       )
         return;
       attempt.set(next);
-      problem.set(reason);
-      if (reason === "token") host.start(null);
+      const initialReason = reason === "lost" ? "address" : reason;
+      problem.set(initialReason);
+      if (initialReason === "token") host.start(null);
     });
   });
 
@@ -130,7 +145,10 @@ export function Connection(props: {
       waiting = true;
       void diagnose(address)
         .then((reason) => {
-          if (reason !== "address" && problem() === "lost") begin(address);
+          const ready = address.relay
+            ? reason === "lost"
+            : reason !== "address";
+          if (ready && problem() === "lost") begin(address);
         })
         .finally(() => {
           waiting = false;
@@ -153,14 +171,21 @@ export function Connection(props: {
     const offer = parsePairingOffer(draft());
     if (offer) {
       void createRelayProfileFromOffer(offer)
-        .then((profiled) => begin(profiled))
+        .then((profiled) => {
+          draft.set(shownAddress(profiled));
+          token.set("");
+          pendingRelay.set(profiled.relay);
+          pendingOrigin.set(profiled.origin);
+          begin(profiled);
+        })
         .catch((cause) => error.set(problemText(cause)));
       return;
     }
     try {
       const relay = pendingRelay();
+      const preservedOrigin = relay ? pendingOrigin() : undefined;
       begin({
-        origin: addressFrom(draft()),
+        origin: preservedOrigin ?? addressFrom(draft()),
         token: token().trim() || undefined,
         ...(relay ? { relay } : {}),
       });
@@ -209,9 +234,10 @@ export function Connection(props: {
     }
     void createRelayProfileFromOffer(offer)
       .then((profiled) => {
-        draft.set(offer.relay.url);
+        draft.set(shownAddress(profiled));
         token.set("");
         pendingRelay.set(profiled.relay);
+        pendingOrigin.set(profiled.origin);
         begin(profiled);
       })
       .catch(() => scanFailure.set("invalid"));
@@ -220,6 +246,7 @@ export function Connection(props: {
   function edit(set: (value: string) => void, value: string) {
     set(value);
     pendingRelay.set(undefined);
+    pendingOrigin.set(undefined);
     if (error()) error.set("");
     if (scanFailure()) scanFailure.set(undefined);
     if (problem() === "token") problem.set(undefined);
@@ -239,6 +266,7 @@ export function Connection(props: {
     draft.set("");
     token.set("");
     pendingRelay.set(undefined);
+    pendingOrigin.set(undefined);
   }
 
   const scanLabel = "Scan the code on your computer";

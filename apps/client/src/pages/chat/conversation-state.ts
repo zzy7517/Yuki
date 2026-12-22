@@ -9,6 +9,7 @@ import type {
 import { cleanup, computed, effect, lifecycle, signal, untracked } from "nsh";
 import { logProblem } from "../../services/problem-text";
 import { follow, useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import { hasProjectChats, projectHistory } from "../../services/project-chats";
 import { leaderOf } from "../../services/conversation-kind";
 import { rowFocus } from "../../services/inbox-trail";
@@ -202,7 +203,7 @@ export function createConversationState(props: {
    * the transcript under the id the host will give it, so the host's row takes its place without
    * the list moving; one that will wait is in the queue above the composer.
    */
-  const origin = host.address()!.origin;
+  const origin = hostIdentity(host.address()) ?? host.address()!.origin;
   const outbox = openComposerDraft(origin, props.id, workspace);
   if (workspace && !workspace.accepted) {
     const { taskId, conversationId, directoryId } = workspace.session;
@@ -211,7 +212,7 @@ export function createConversationState(props: {
     const discard = () => {
       if (
         workspace.accepted ||
-        host.address()?.origin !== origin ||
+        hostIdentity(host.address()) !== origin ||
         !host.can("taskWorkspace.sessionDiscard")
       )
         return;
@@ -244,7 +245,7 @@ export function createConversationState(props: {
         restoring ||
         closed ||
         host.state().status !== "open" ||
-        host.address()?.origin !== origin ||
+        hostIdentity(host.address()) !== origin ||
         !host.can("taskWorkspace.sessionDiscard") ||
         !host.can("taskWorkspace.sessionCreate")
       )
@@ -262,7 +263,7 @@ export function createConversationState(props: {
         .then(({ session }) => {
           if (
             session.conversationId !== conversationId ||
-            host.address()?.origin !== origin
+            hostIdentity(host.address()) !== origin
           )
             return;
           if (!session.draft) workspace.accepted = true;
@@ -378,7 +379,14 @@ export function createConversationState(props: {
   });
   const deliveryActions = (id: string) => ({
     onRetry: capabilities().writable
-      ? () => retryOutgoing(outbox, host, host.address()!.origin, props.id, id)
+      ? () =>
+          retryOutgoing(
+            outbox,
+            host,
+            hostIdentity(host.address()) ?? host.address()!.origin,
+            props.id,
+            id,
+          )
       : undefined,
     onEdit: capabilities().writable
       ? () => {

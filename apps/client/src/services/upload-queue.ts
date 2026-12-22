@@ -5,6 +5,7 @@ import type { useHost } from "./host";
 import { ATTACH_CHUNK_BYTES } from "@yuki/client-contracts";
 import { signal } from "nsh";
 import { uiText } from "../i18n";
+import { hostIdentity } from "./host-storage-key";
 import { forgetPicture, rememberPicture } from "./pictures";
 import { problemText } from "./problem-text";
 
@@ -178,7 +179,7 @@ export function createUploadQueue(
   }
   /** Uploads one file in chunks as the attachment `id`, after the uploads before it. */
   function queue(id: string, file: File, host: Host, target: UploadTarget) {
-    const origin = host.address()?.origin;
+    const origin = hostIdentity(host.address());
     count++;
     uploading.set(true);
     progresses.update((all) => ({ ...all, [id]: 0 }));
@@ -190,7 +191,7 @@ export function createUploadQueue(
           uploadId: id,
           file,
           beforeChunk: () => {
-            if (host.address()?.origin !== origin)
+            if (hostIdentity(host.address()) !== origin)
               throw new Error(uiText("connectionLostReconnecting"));
           },
           onProgress: (fraction) => {
@@ -209,7 +210,7 @@ export function createUploadQueue(
           setState(id, { state: "done", attachment });
         }
       } catch (error) {
-        if (host.address()?.origin === origin)
+        if (hostIdentity(host.address()) === origin)
           await target.unattach(id).catch(() => {});
         setState(id, {
           state: "failed",
@@ -277,7 +278,7 @@ export function createUploadQueue(
      * their pictures forgotten, and the queue starts empty.
      */
     clear(host: Host, target: UploadTarget, left: readonly string[]) {
-      const origin = host.address()?.origin;
+      const origin = hostIdentity(host.address());
       for (const id of left) {
         void target.unattach(id).catch(() => {});
         // A picture taken out of the draft goes with it (#735).

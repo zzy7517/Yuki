@@ -34,6 +34,7 @@ import {
 } from "../components/tokens";
 import { uiText, useText } from "../i18n";
 import { useHost } from "../services/host";
+import { hostIdentity } from "../services/host-storage-key";
 import { singleLeader } from "../services/project-chats";
 import { chatUnreadTotal, formatUnread } from "../services/unread";
 import { Empty, hint, Popover, Tabs, UnreadPill } from "../ui";
@@ -420,7 +421,7 @@ export function FreeChatsControl(props: {
     <Compact when={!phone()}>
       {header()}
       <If when={history()} else={freeList()}>
-        <Each of={[host.address()?.origin]}>
+        <Each of={[hostIdentity(host.address())]}>
           {() => (
             <TaskSessionHistory
               maxHeight={phone() ? undefined : popupListMaxHeight}

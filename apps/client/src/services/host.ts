@@ -12,6 +12,7 @@ import type {
   ProjectView,
   SshHostView,
   UpgradeCheckView,
+  UpgradeStatusView,
 } from "@yuki/client-contracts";
 import type {
   WireEvent,
@@ -38,8 +39,10 @@ import {
 } from "nsh";
 import { connect } from "websocket";
 import { reflow } from "../components/motion";
+import { AUTHED_GET_TIMEOUTS } from "./authed-fetch";
 import { createChatCache } from "./chat-cache";
 import { completed } from "./completed";
+import { hostIdentity, sameHostIdentity } from "./host-storage-key";
 import { rowId, rowsMoved } from "./rows-moved";
 import { uiText } from "../i18n";
 import { machineOfAgent } from "./agent-machine";
@@ -332,7 +335,25 @@ export function createHost(options: HostOptions = {}) {
   const failures = signal(0);
   const paused = signal(false);
   const lastOnline = signal<number | null>(null);
-  const upgrades = createUpgradeWatch(recheckUpgrade);
+  const upgrades = createUpgradeWatch(recheckUpgrade, async (abortSignal) => {
+    const current = untracked(state);
+    if (!wire || current.status !== "open") return "unavailable";
+    if (!current.ops.includes("upgrade.status")) return "unknown";
+    if (abortSignal.aborted) return "unavailable";
+    try {
+      const reply = await call<{ status: UpgradeStatusView | null }>(
+        "upgrade",
+        "status",
+        {},
+        { timeoutMs: AUTHED_GET_TIMEOUTS.probe },
+      );
+      if (abortSignal.aborted) return "unavailable";
+      if (!reply || typeof reply !== "object") return "unknown";
+      return { status: reply.status };
+    } catch {
+      return "unavailable";
+    }
+  });
   const taskOutput = createTaskOutput();
   cleanup(taskOutput.dispose);
   const upgradeChecking = signal(false);
@@ -341,7 +362,7 @@ export function createHost(options: HostOptions = {}) {
   const upgradeCheck = signal<UpgradeCheckView>();
   const mac = createMacUpdate(
     {
-      origin: () => untracked(address)?.origin,
+      origin: () => hostIdentity(untracked(address)),
       online: () => untracked(state).status === "open",
       status: () => untracked(upgrades.status),
       check: () =>
@@ -444,11 +465,7 @@ export function createHost(options: HostOptions = {}) {
     cache = undefined;
     if (!options.keepWorkspace) everConnected.set(false);
     const previous = untracked(address);
-    if (
-      !next ||
-      previous?.origin !== next.origin ||
-      previous.token !== next.token
-    ) {
+    if (!next || !sameHostIdentity(previous, next)) {
       recheckPending = false;
       mac.reset();
     }
@@ -514,10 +531,12 @@ export function createHost(options: HostOptions = {}) {
           hasConnected.set(true);
           everConnected.set(true);
           failures.set(0);
-          if (untracked(state).ops.includes("upgrade.check")) {
-            void mac.restore();
+          const ops = untracked(state).ops;
+          if (ops.includes("upgrade.check") || ops.includes("upgrade.status")) {
+            if (ops.includes("upgrade.check")) void mac.restore();
             upgrades.refresh();
-            if (recheckPending) recheckUpgrade();
+            if (recheckPending && ops.includes("upgrade.check"))
+              recheckUpgrade();
           }
         },
         dropped: () => {

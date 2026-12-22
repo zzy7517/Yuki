@@ -73,6 +73,7 @@ import {
 import { conversationProjects, projectsOf } from "../../services/bindings";
 import { hasProjectChats } from "../../services/project-chats";
 import { follow, useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import { useSshHosts } from "../../services/ssh-hosts";
 import { MachineLinkNote, machineLinkOf } from "../../components/machine-link";
 import { isActiveRunStatus } from "@yuki/client-contracts";
@@ -272,7 +273,7 @@ export function Conversation(props: {
   // Ordinary chats with a browsable workspace also get a central tab controller for files & terminals.
   const ownCenter = createCenterTabsController(
     host,
-    JSON.stringify([host.address()?.origin, "chat", props.id]),
+    JSON.stringify([hostIdentity(host.address()), "chat", props.id]),
   );
   const ownCenterEnabled = () =>
     !props.centerTabBar && !props.embedded && canBrowse();

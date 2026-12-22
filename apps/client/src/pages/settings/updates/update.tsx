@@ -18,6 +18,7 @@ import { StatusDot } from "../../../components/status-dot";
 import { control, icon, space } from "../../../components/tokens";
 import { uiText, useText } from "../../../i18n";
 import { useHost } from "../../../services/host";
+import { hostDisplayOrigin } from "../../../services/host-storage-key";
 import { Selectable, SettingCell, SettingGroup, SettingRow } from "../../../ui";
 import { UpdateConfirm } from "./confirm";
 import {
@@ -207,7 +208,10 @@ export function UpdateSettings(props: { layout: Layout }) {
             </If>
           </SettingGroup>
         </If>
-        <SettingGroup title={host.address()?.origin} selectableTitle>
+        <SettingGroup
+          title={hostDisplayOrigin(host.address()) || undefined}
+          selectableTitle
+        >
           <If when={view()}>
             {(current) => (
               <Note

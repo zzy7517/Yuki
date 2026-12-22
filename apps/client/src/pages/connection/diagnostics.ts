@@ -24,7 +24,7 @@ export async function diagnose(
         redirect: "error",
       });
       if (!up.ok || (await up.text()).trim() !== "ok") return "not-yuki";
-      return "address";
+      return "lost";
     } catch {
       return "address";
     }

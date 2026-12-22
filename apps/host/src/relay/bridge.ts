@@ -37,6 +37,7 @@ import type { Connection } from "../pipe/connection";
 import type { PipeServer } from "../pipe/serve";
 import type { Wire } from "../pipe/wire-service";
 import type { Settings } from "../settings";
+import { isLoopback } from "../access";
 import { op, publish, Refusal } from "../wire";
 import {
   loadOrCreateHostRelayIdentity,
@@ -92,16 +93,31 @@ function normalizeRelayWsUrl(raw: string): string {
   return url.origin;
 }
 
-function lanDirectOrigins(port: number): string[] {
-  const urls: string[] = [];
-  for (const entries of Object.values(networkInterfaces())) {
-    for (const entry of entries ?? []) {
-      if (entry.family === "IPv4" && !entry.internal) {
-        urls.push(`http://${entry.address}:${port}`);
+export function lanDirectOrigins(
+  port: number,
+  hostHostname = "127.0.0.1",
+  allowDirectOrigins = false,
+): string[] {
+  const trimmed = hostHostname.trim() || "127.0.0.1";
+  // Loopback binds cannot be reached from another device, and non-loopback binds enable the host's
+  // HTTP bearer token gate (`access.ts`) which v2 zero-trust relay pairing codes do not carry.
+  if (isLoopback(trimmed) || !allowDirectOrigins) {
+    return [];
+  }
+  if (trimmed === "0.0.0.0" || trimmed === "::") {
+    const urls: string[] = [];
+    for (const entries of Object.values(networkInterfaces())) {
+      for (const entry of entries ?? []) {
+        if (entry.family === "IPv4" && !entry.internal) {
+          urls.push(`http://${entry.address}:${port}`);
+        }
       }
     }
+    return urls;
   }
-  return urls;
+  const clean = trimmed.replace(/^\[|\]$/g, "");
+  const formatted = clean.includes(":") ? `[${clean}]` : clean;
+  return [`http://${formatted}:${port}`];
 }
 
 interface PendingPairNonce {
@@ -126,6 +142,8 @@ interface ActiveDataLeg {
 export interface RelayBridgeOptions {
   readonly dataDir: string;
   readonly hostPort: number;
+  readonly hostHostname?: string;
+  readonly allowDirectOrigins?: boolean;
   readonly pipe: PipeServer;
   readonly wire: Wire;
   readonly devices: PairedDevices;
@@ -142,6 +160,8 @@ export class RelayBridge {
   readonly #devices: PairedDevices;
   readonly #settings: Settings;
   readonly #hostPort: number;
+  readonly #hostHostname: string;
+  readonly #allowDirectOrigins: boolean;
   readonly #warn: (message: string) => void;
 
   #config: RelayConfig | null = null;
@@ -176,6 +196,8 @@ export class RelayBridge {
     this.#devices = options.devices;
     this.#settings = options.settings;
     this.#hostPort = options.hostPort;
+    this.#hostHostname = options.hostHostname ?? "127.0.0.1";
+    this.#allowDirectOrigins = options.allowDirectOrigins === true;
     this.#warn = options.warn;
 
     const rawSavedUrl = options.settings.get(SETTING_RELAY_URL);
@@ -345,7 +367,11 @@ export class RelayBridge {
       hostName: osHostname(),
       hostX25519PubB64: this.#identity.hostX25519PubB64,
       hostEd25519PubB64: this.#identity.hostEd25519PubB64,
-      directOrigins: lanDirectOrigins(this.#hostPort),
+      directOrigins: lanDirectOrigins(
+        this.#hostPort,
+        this.#hostHostname,
+        this.#allowDirectOrigins,
+      ),
       pairNonce,
       expiresAt,
       relay: {

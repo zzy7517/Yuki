@@ -29,6 +29,7 @@ import {
 import { showToast } from "../../components/toast";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import {
   annotationSendErrorText,
   compatibleSelectionSides,
@@ -551,7 +552,7 @@ export function createWorkspaceState(
   } = {},
 ) {
   const host = useHost();
-  const address = host.address()?.origin;
+  const address = hostIdentity(host.address());
   /** The checkout a file or a diff is read from. The files tab always uses `defaultTarget`. */
   const openedTarget = signal(defaultTarget);
   const scopeRepos =
