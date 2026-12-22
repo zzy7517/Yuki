@@ -6,6 +6,7 @@
     "dev": "node ../../scripts/nsh.mjs run App.tsx --target web --port 3000",
     "dev:native": "node ../../scripts/nsh.mjs run App.tsx",
     "package:web": "node ../../scripts/nsh.mjs package App.tsx --target web --out dist",
+    "package:android": "node ../../scripts/nsh.mjs package App.tsx --target android --out dist-android",
     "package": "node ../../scripts/nsh.mjs package App.tsx",
     "serve:web": "node ../../scripts/nsh.mjs package App.tsx --target web --out dist --run --port 3000",
     "client:check": "node ../../scripts/nsh.mjs check",
