@@ -346,6 +346,74 @@ it("says in the log why the branches could not be compared", async () => {
   ]);
 });
 
+it("fetches remote refs before reading working status and coalesces concurrent remote refreshes", async () => {
+  const realGit = gitHere("git").ask;
+  let fetches = 0;
+  let mutated = false;
+  const releases: (() => void)[] = [];
+  const fetchStarted = new Promise<void>((resolve) => {
+    const delayed = new TaskWorkspace({
+      settings: new Settings(new Store(db)),
+      tasks: () => [
+        {
+          id: "task",
+          projectId: "portal",
+          workspaceMode: "worktree",
+          workspaces: [{ directoryId: "web", path: work }],
+        },
+      ],
+      projects: () => [
+        {
+          id: "portal",
+          machineId: "local",
+          directories: [{ id: "web", machineId: "local", path: web }],
+        },
+      ],
+      primaryId: "local",
+      warn: () => undefined,
+      machineOf: () =>
+        ({
+          git: async (args, cwd, what) => {
+            if (args.includes("fetch")) {
+              fetches += 1;
+              resolve();
+              await new Promise<void>((done) => {
+                releases.push(done);
+              });
+              if (!mutated) {
+                mutated = true;
+                // Simulate a commit + merge landing while the network fetch is in flight.
+                git(work, "add", "pending.txt");
+                git(work, "commit", "-qm", "land during fetch");
+                git(web, "merge", "-q", "--no-edit", "topic");
+              }
+            }
+            return realGit(args, cwd, what);
+          },
+        }) as Machine,
+    });
+    panel = delayed;
+  });
+
+  writeFileSync(join(work, "pending.txt"), "draft\n");
+  const first = panel.status("task", "web", true);
+  const second = panel.status("task", "web", true);
+  await fetchStarted;
+  await new Promise((done) => setTimeout(done, 50));
+  for (const done of releases) done();
+  const [one, two] = await Promise.all([first, second]);
+
+  expect(fetches).toBe(1);
+  for (const answer of [one, two]) {
+    expect(answer.changes).toEqual([]);
+    expect(answer.comparison).toMatchObject({
+      freshness: "fetched",
+      state: "merged",
+      committed: { changes: [] },
+    });
+  }
+});
+
 it("rejects unsafe branch names before refspec interpolation", () => {
   expect(isValidBranchRef("main")).toBe(true);
   expect(isValidBranchRef("feature/foo-1.2")).toBe(true);

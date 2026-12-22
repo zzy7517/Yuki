@@ -36,7 +36,12 @@ export function WorkspacePanel(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const state = createWorkspaceState(props.target, props.repos ?? []);
+  const state = createWorkspaceState(props.target, props.repos ?? [], {
+    onRemoteRefreshed: (target) =>
+      props.center?.refreshTarget
+        ? props.center.refreshTarget(target)
+        : props.center?.refreshActive(target),
+  });
   effect(() => {
     const resolved = state.status()?.path;
     if (resolved) props.center?.onRootPath?.(props.target, resolved);

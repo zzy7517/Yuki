@@ -344,6 +344,8 @@ function Fixture(props: {
   const choices = new Map<string, string>();
   let saved = "";
   let conflict = false;
+  let compareFetchCount = 0;
+  let releaseCompareFetch: (() => void) | undefined;
   const readCounts = new Map<string, number>();
   const activeTask = signal("t2");
   let releaseImage: (() => void) | undefined;
@@ -493,7 +495,12 @@ function Fixture(props: {
       },
     },
   }));
-  host.call = (async (target: string, action: string, args: unknown) => {
+  host.call = (async (
+    target: string,
+    action: string,
+    args: unknown,
+    callOptions?: { timeoutMs?: number },
+  ) => {
     const call = args as { path?: string; from?: string; message?: string };
     const scope = args as {
       taskId?: string;
@@ -673,6 +680,103 @@ function Fixture(props: {
             : { edit: { version: "small-1", finalNewline: false } }),
         };
       }
+    }
+    if (
+      scenario === "compare-refresh" &&
+      (action === "status" || action === "tree")
+    ) {
+      if (action === "tree") {
+        return {
+          files:
+            compareFetchCount > 0
+              ? ["src/after.ts", "README.md"]
+              : ["src/dirty.ts", "README.md"],
+          truncated: false,
+        };
+      }
+      if (scope.refreshRemote) {
+        if ((callOptions?.timeoutMs ?? 0) < 60_000)
+          throw new Error("Expected fetch timeout >= 60000ms");
+        compareFetchCount += 1;
+        if (compareFetchCount === 1) {
+          await new Promise<void>((done) => {
+            releaseCompareFetch = done;
+          });
+        } else {
+          throw new WireError("timeout", "taskWorkspace.status timed out");
+        }
+      }
+      if (compareFetchCount >= 1) {
+        return {
+          isGit: true,
+          branch: "feature/login",
+          path: "/w/task-2",
+          changes: [
+            {
+              path: "src/after.ts",
+              from: null,
+              change: "added",
+              staged: false,
+              plus: 5,
+              minus: 2,
+            },
+          ],
+          plus: 5,
+          minus: 2,
+          truncated: false,
+          comparison: {
+            target: "origin/main",
+            custom: false,
+            branches: ["origin/main", "origin/release"],
+            state: "merged",
+            targetOid: "9f8e7d6c",
+            freshness: "fetched",
+            committed: {
+              snapshot: "snap-2",
+              changes: [],
+              truncated: false,
+            },
+          },
+        } satisfies WorkspaceStatusView;
+      }
+      return {
+        isGit: true,
+        branch: "feature/login",
+        path: "/w/task-2",
+        changes: [
+          {
+            path: "src/dirty.ts",
+            from: null,
+            change: "modified",
+            staged: false,
+            plus: 1,
+            minus: 0,
+          },
+        ],
+        plus: 1,
+        minus: 0,
+        truncated: false,
+        comparison: {
+          target: "origin/main",
+          custom: false,
+          branches: ["origin/main", "origin/release"],
+          state: "ahead",
+          targetOid: "5b3f1d09",
+          freshness: "cached",
+          committed: {
+            snapshot: "snap-1",
+            changes: [
+              status.changes[1]!,
+              {
+                ...status.changes[3]!,
+                path: "src/auth/session.ts",
+                change: "added" as const,
+              },
+            ],
+            truncated: false,
+          },
+        },
+      } satisfies WorkspaceStatusView;
     }
     if (
       scenario === "compare" &&
@@ -940,6 +1044,15 @@ function Fixture(props: {
             <If when={!props.capture}>
               <View style={{ flexDirection: "row", gap: 8, padding: 4 }}>
                 <Text style={{ flex: 1 }}>{`Sent: ${sent().join(", ")}`}</Text>
+                <If when={scenario === "compare-refresh"}>
+                  <Button
+                    label="Finish fetch"
+                    onPress={() => {
+                      releaseCompareFetch?.();
+                      releaseCompareFetch = undefined;
+                    }}
+                  />
+                </If>
                 <If when={scenario === "pictures"}>
                   <Button
                     label="Switch task"

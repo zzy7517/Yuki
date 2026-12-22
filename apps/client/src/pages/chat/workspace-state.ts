@@ -216,6 +216,8 @@ type PlaceEntry = {
   row: number;
 };
 const READINGS_MAX = 24;
+// Remote comparison refreshes include a network `git fetch` of up to 60 s on the host.
+const FETCH_REMOTE_TIMEOUT_MS = 90_000;
 
 /**
  * Whether an answer is the one already drawn, row for row: the host sends a fresh value each
@@ -394,6 +396,7 @@ export function createWorkspaceState(
     stayInEditorOnSave?: boolean;
     skipInitialRead?: boolean;
     initialRootPath?: string | undefined;
+    onRemoteRefreshed?: (target: WorkspaceTarget) => void;
   } = {},
 ) {
   const host = useHost();
@@ -468,6 +471,11 @@ export function createWorkspaceState(
   const filesFailure = signal<unknown>(undefined);
   const openedFailure = signal<unknown>(undefined);
   const reading = signal(false);
+  const fetchingTarget = signal<WorkspaceTarget | undefined>(undefined);
+  const fetching = (target: WorkspaceTarget) => {
+    const active = fetchingTarget();
+    return active !== undefined && sameTarget(active, target);
+  };
   const files = signal<string[] | undefined>(undefined);
   const partial = signal(false);
   const offsets = { files: 0, changes: 0 };
@@ -635,15 +643,25 @@ export function createWorkspaceState(
       | { target: WorkspaceTarget; branch: string },
   ): Promise<number | undefined> {
     const requestId = ++statusRequestId;
+    const isFetch = Boolean(request && "fetch" in request && request.fetch);
     reading.set(true);
+    if (isFetch && request) fetchingTarget.set(request.target);
     try {
-      const answers = await Promise.all(
-        scopeRepos.map(async (repo, index) => {
+      type CheckoutRow = {
+        repo: WorkspaceRepo;
+        answer: WorkspaceStatusView | undefined;
+        problem: unknown;
+      };
+      type ReadStep =
+        | { skipped: true; fallback: CheckoutRow }
+        | { skipped: false; entry: CheckoutRow };
+      const steps = await Promise.all(
+        scopeRepos.map(async (repo, index): Promise<ReadStep> => {
           // A selection or fetch belongs to one checkout. Preserve the other
           // snapshots, including their individual network failures.
           const previous = checkouts()[index];
           if (request && previous && !sameTarget(request.target, repo.target))
-            return previous;
+            return { skipped: true, fallback: previous };
           try {
             const answer =
               request && "branch" in request
@@ -651,19 +669,57 @@ export function createWorkspaceState(
                     ...repo.target,
                     ...(request.branch ? { branch: request.branch } : {}),
                   })
-                : await host.call("taskWorkspace", "status", {
-                    ...repo.target,
-                    ...(request?.fetch ? { refreshRemote: true } : {}),
-                  });
+                : await host.call(
+                    "taskWorkspace",
+                    "status",
+                    {
+                      ...repo.target,
+                      ...(isFetch ? { refreshRemote: true } : {}),
+                    },
+                    isFetch
+                      ? { timeoutMs: FETCH_REMOTE_TIMEOUT_MS }
+                      : undefined,
+                  );
             if (!Array.isArray(answer?.changes))
               throw new Error(uiText("workspaceFailed"));
-            return { repo, answer, problem: undefined as unknown };
+            return {
+              skipped: false,
+              entry: { repo, answer, problem: undefined as unknown },
+            };
           } catch (problem) {
-            return { repo, answer: undefined, problem };
+            const kept = checkouts()[index] ?? previous;
+            if (isFetch && kept?.answer) {
+              return {
+                skipped: false,
+                entry: {
+                  repo,
+                  answer: {
+                    ...kept.answer,
+                    ...(kept.answer.comparison
+                      ? {
+                          comparison: {
+                            ...kept.answer.comparison,
+                            freshness: "failed" as const,
+                          },
+                        }
+                      : {}),
+                  },
+                  problem: undefined as unknown,
+                },
+              };
+            }
+            return {
+              skipped: false,
+              entry: { repo, answer: undefined, problem },
+            };
           }
         }),
       );
       if (requestId !== statusRequestId) return undefined;
+      const latest = checkouts();
+      const answers = steps.map((step, index) =>
+        step.skipped ? (latest[index] ?? step.fallback) : step.entry,
+      );
       for (const row of answers) {
         if (row.answer)
           setWorkspaceStatusSnapshot(
@@ -712,8 +768,18 @@ export function createWorkspaceState(
       );
       return requestId;
     } finally {
-      if (requestId === statusRequestId) reading.set(false);
+      if (requestId === statusRequestId) {
+        reading.set(false);
+        fetchingTarget.set(undefined);
+      }
     }
+  }
+
+  async function fetchRemote(target: WorkspaceTarget) {
+    const done = await read({ target, fetch: true });
+    if (done === undefined) return;
+    if (filesAsked && sameTarget(target, defaultTarget)) void readFiles();
+    options.onRemoteRefreshed?.(target);
   }
 
   async function readFiles() {
@@ -1489,6 +1555,7 @@ export function createWorkspaceState(
     filesFailure,
     openedFailure,
     reading,
+    fetching,
     files,
     query,
     words,
@@ -1499,6 +1566,7 @@ export function createWorkspaceState(
     shown,
     listShown,
     read,
+    fetchRemote,
     readFiles,
     refresh,
     open,

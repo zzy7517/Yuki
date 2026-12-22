@@ -7,7 +7,9 @@ import { Refusal } from "../wire";
 import { CHANGES_MAX, readDiff, rowsOf, type Checkout } from "./workspace-git";
 
 type Repository = Checkout & { base: string | null };
+type RefreshMode = boolean | "fetched" | "failed";
 const prefix = "refs/remotes/";
+const inFlightFetches = new Map<string, Promise<"fetched" | "failed">>();
 const diffArgs = [
   "diff",
   "--no-ext-diff",
@@ -216,10 +218,42 @@ async function rawEntriesBetween(
   return entries;
 }
 
+/** Fetch remote tracking refs ahead of reading status so working and committed views stay consistent. */
+export async function refreshComparisonRemote(
+  where: Repository,
+  saved: unknown,
+): Promise<"fetched" | "failed"> {
+  const key = JSON.stringify([
+    where.path,
+    where.scope ?? "",
+    typeof saved === "string" ? saved : null,
+  ]);
+  const existing = inFlightFetches.get(key);
+  if (existing !== undefined) return existing;
+  const running = (async (): Promise<"fetched" | "failed"> => {
+    try {
+      const available = await remoteRefs(where);
+      const target =
+        typeof saved === "string" ? saved : automatic(available, where.base);
+      const fetched = await fetchRemote(where, target);
+      return fetched ? "fetched" : "failed";
+    } catch (error) {
+      where.warn(
+        `[taskWorkspace] comparing branches, fetching: ${saidOf(error)}`,
+      );
+      return "failed";
+    }
+  })().finally(() => {
+    if (inFlightFetches.get(key) === running) inFlightFetches.delete(key);
+  });
+  inFlightFetches.set(key, running);
+  return running;
+}
+
 async function resolve(
   where: Repository,
   saved: unknown,
-  refresh: boolean,
+  refresh: RefreshMode,
   view: WorkspaceComparison,
 ) {
   // Fetch remote refs and HEAD commit OID concurrently when no remote fetch is needed.
@@ -234,7 +268,7 @@ async function resolve(
   const target = () =>
     typeof saved === "string" ? saved : automatic(available, where.base);
   view.target = target();
-  if (refresh) {
+  if (refresh === true) {
     try {
       const fetched = await fetchRemote(where, view.target);
       available = await remoteRefs(where);
@@ -246,6 +280,8 @@ async function resolve(
       );
       view.freshness = "failed";
     }
+  } else if (refresh === "fetched" || refresh === "failed") {
+    view.freshness = refresh;
   }
   view.branches = [...available.refs.keys()];
   const oid = view.target && available.refs.get(view.target);
@@ -301,7 +337,7 @@ export async function compareCheckout(
   where: Repository,
   branch: string | null,
   saved: unknown,
-  refresh: boolean,
+  refresh: RefreshMode,
 ) {
   const view = initial(saved);
   try {

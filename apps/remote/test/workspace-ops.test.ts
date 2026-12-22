@@ -367,6 +367,64 @@ describe("workspace-ops aggregated RPC helpers", () => {
       minus: -1,
     });
   });
+
+  it("fetches remote refs before reading working status, coalesces concurrent refreshes, and raises fetch limitMs", async () => {
+    const baseDeps = makeDeps();
+    let fetches = 0;
+    let fetchLimitMs: number | undefined;
+    let mutated = false;
+    const releases: (() => void)[] = [];
+    let notifyFetchStarted: (() => void) | undefined;
+    const fetchStarted = new Promise<void>((resolve) => {
+      notifyFetchStarted = resolve;
+    });
+    const deps: WorkspaceOpsDeps = {
+      async git(args, cwd, what, opts) {
+        if (args.includes("fetch")) {
+          fetches += 1;
+          fetchLimitMs = opts?.limitMs;
+          notifyFetchStarted?.();
+          await new Promise<void>((done) => {
+            releases.push(done);
+          });
+          if (!mutated) {
+            mutated = true;
+            git(work, "add", "pending.txt");
+            git(work, "commit", "-qm", "land during fetch");
+            git(repo, "merge", "-q", "--no-edit", "topic");
+          }
+        }
+        return baseDeps.git(args, cwd, what, opts);
+      },
+    };
+
+    writeFileSync(join(work, "pending.txt"), "draft\n");
+    const first = workspaceStatus(
+      { root: work, scope: "s-fetch", refreshRemote: true },
+      deps,
+    );
+    const second = workspaceStatus(
+      { root: work, scope: "s-fetch", refreshRemote: true },
+      deps,
+    );
+    await fetchStarted;
+    await new Promise((done) => setTimeout(done, 50));
+    for (const done of releases) done();
+    const [one, two] = await Promise.all([first, second]);
+
+    expect(fetches).toBe(1);
+    expect(fetchLimitMs).toBe(60_000);
+    for (const reply of [one, two]) {
+      expect("status" in reply).toBe(true);
+      if (!("status" in reply)) continue;
+      expect(reply.status.changes).toEqual([]);
+      expect(reply.status.comparison).toMatchObject({
+        freshness: "fetched",
+        state: "merged",
+        committed: { changes: [] },
+      });
+    }
+  });
 });
 
 describe("walkProjectFiles optimization", () => {

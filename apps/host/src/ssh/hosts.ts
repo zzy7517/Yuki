@@ -805,8 +805,13 @@ export class SshHosts {
     tooMuch?: boolean;
   }> {
     const program = this.requireProgram(machineId);
+    const isFetch = args.find((arg) => !arg.startsWith("-")) === "fetch";
     try {
-      return await program.request("git.run", { args, cwd });
+      return await program.request(
+        "git.run",
+        { args, cwd, ...(isFetch ? { limitMs: 60_000 } : {}) },
+        isFetch ? 70_000 : undefined,
+      );
     } catch (error) {
       throw this.#unreached(error);
     }
@@ -829,7 +834,11 @@ export class SshHosts {
     if (!program.hello.capabilities.includes("workspace.status"))
       return undefined;
     try {
-      return await program.request("workspace.status", req);
+      return await program.request(
+        "workspace.status",
+        req,
+        req.refreshRemote ? 75_000 : undefined,
+      );
     } catch (error) {
       throw this.#unreached(error);
     }
