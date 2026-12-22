@@ -184,6 +184,19 @@ interface ActivityRow extends Row {
   created_at: number;
 }
 
+interface InboxActivityRow extends ActivityRow {
+  task_role: string | null;
+  progress_for_run_id: string | null;
+  task_report: number | null;
+}
+
+/** A timeline entry plus internal linked-message metadata read by `TaskInbox`. */
+export interface TaskInboxActivity extends TaskActivityView {
+  taskRole: string | null;
+  progressForRunId: string | null;
+  taskReport: boolean;
+}
+
 /**
  * The files a description carries, as the column keeps them. A column that holds what it should
  * not is shown as none of them (nothing else can be drawn), and said so through `unreadable`.
@@ -958,6 +971,36 @@ export class TaskStore {
         taskId,
       )
       .map((row) => activityOf(row, this.#unreadableOf(row.id)));
+  }
+
+  /**
+   * Task timeline entries with internal linked-message classification metadata (`taskRole`,
+   * `progressForRunId`, `taskReport`) for host-side inbox decisions, keeping `activity()` wire
+   * payloads unchanged.
+   */
+  inboxActivities(taskId: string): TaskInboxActivity[] {
+    return this.#store
+      .all<InboxActivityRow>(
+        `SELECT a.id, a.task_id, a.run_id, a.kind, a.actor, a.actor_agent, a.created_at,
+          COALESCE(m.text, a.body) AS body,
+          CASE WHEN json_extract(m.data, '$.taskReport') = 1 THEN '{}'
+               ELSE COALESCE(json_remove(m.data, '$.joined', '$.joinedReplies', '$.blocks', '$.woke', '$.taskRole', '$.progressForRunId', '$.progressForReplyId', '$.sourceTaskNumber'), a.data) END AS data,
+          json_extract(m.data, '$.taskRole') AS task_role,
+          json_extract(m.data, '$.progressForRunId') AS progress_for_run_id,
+          json_extract(m.data, '$.taskReport') AS task_report
+         FROM task_activity a LEFT JOIN message m ON m.id = a.message_id
+         WHERE a.task_id = ? ORDER BY a.rowid`,
+        taskId,
+      )
+      .map((row) => ({
+        ...activityOf(row, this.#unreadableOf(row.id)),
+        taskRole: typeof row.task_role === "string" ? row.task_role : null,
+        progressForRunId:
+          typeof row.progress_for_run_id === "string"
+            ? row.progress_for_run_id
+            : null,
+        taskReport: row.task_report === 1,
+      }));
   }
 
   #log(

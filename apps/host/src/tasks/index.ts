@@ -943,7 +943,7 @@ export class Tasks {
       conversationId: task.conversationId,
       executorAgentId: executorOf(task),
       question: waiting,
-      activities: this.board.activity(taskId).map((entry) => ({
+      activities: this.board.inboxActivities(taskId).map((entry) => ({
         id: entry.id,
         kind: entry.kind,
         runId: entry.runId,
@@ -951,6 +951,9 @@ export class Tasks {
         agentId: entry.actor.agentId,
         body: entry.body,
         data: entry.data,
+        taskRole: entry.taskRole,
+        progressForRunId: entry.progressForRunId,
+        taskReport: entry.taskReport,
         at: entry.createdAt,
       })),
     });

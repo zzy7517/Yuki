@@ -47,7 +47,7 @@ import { branchKnown, nameOf, TaskGraph } from "./graph";
 import type { GraphEdge, GraphTask } from "./graph";
 import { viewOf as runViewOf, type TaskRunStore } from "./runs";
 import { finished, workable } from "./status";
-import type { TaskRecord, TaskStore } from "./store";
+import type { TaskInboxActivity, TaskRecord, TaskStore } from "./store";
 
 /** A dependency as a caller names it: the task (`#N` or id), and whether only done resolves it. */
 export interface DependencyInput {
@@ -416,6 +416,10 @@ export class TaskBoard {
 
   activity(id: string): TaskActivityView[] {
     return this.#deps.tasks.activity(id);
+  }
+
+  inboxActivities(id: string): TaskInboxActivity[] {
+    return this.#deps.tasks.inboxActivities(id);
   }
 
   /** The workspace a task's new subtasks get: its own (`make` with this parent). */

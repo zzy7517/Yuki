@@ -38,6 +38,12 @@ export interface InboxActivity {
   agentId: string | null;
   body: string | null;
   data: Record<string, unknown>;
+  /** Role recorded on the linked chat message (`executor`, `leader`, `worker`, `reviewer`). */
+  taskRole?: string | null | undefined;
+  /** Run id recorded on an executor progress note (`comment_task`), when present. */
+  progressForRunId?: string | null | undefined;
+  /** Whether the linked chat message is a `finish_task` summary report. */
+  taskReport?: boolean | undefined;
   at: number;
 }
 
@@ -80,6 +86,31 @@ type InboxDecision =
 const isExecutorRunStart = (activity: InboxActivity): boolean =>
   activity.actor === "system" &&
   (activity.kind === "run_queued" || activity.kind === "run_started");
+
+/**
+ * Whether an agent comment is routine execution traffic rather than something that needs the
+ * user's attention: an executor's in-run progress note (`comment_task`), a Worker-to-Worker
+ * coordination message (`message_worker`), or a Leader comment delivered to the executor
+ * (`steer`/`queue`/`restart`). Explicit `finish_task` reports, reviewer comments, `record` notes,
+ * and untagged legacy comments still surface in the inbox.
+ */
+function isRoutineAgentComment(activity: InboxActivity): boolean {
+  if (activity.kind !== "comment" || activity.actor !== "agent") return false;
+  if (activity.taskReport === true) return false;
+  if (
+    activity.taskRole === "executor" &&
+    typeof activity.progressForRunId === "string" &&
+    activity.progressForRunId !== ""
+  )
+    return true;
+  if (activity.taskRole === "worker") return true;
+  if (
+    activity.taskRole === "leader" &&
+    commentEntry(activity.data).delivery !== "record"
+  )
+    return true;
+  return false;
+}
 
 const isExecutorRunEnd = (activity: InboxActivity): boolean =>
   activity.actor === "system" &&
@@ -194,7 +225,8 @@ function noteOf(
   if (
     activity.kind === "comment" &&
     activity.actor === "agent" &&
-    !isQuestionComment(activity)
+    !isQuestionComment(activity) &&
+    !isRoutineAgentComment(activity)
   ) {
     return {
       ...base,
@@ -461,7 +493,8 @@ export class TaskInbox {
       row &&
       row.archived === 0 &&
       ((row.kind === "question" && task.question === null) ||
-        row.kind === "created")
+        row.kind === "created" ||
+        row.kind === "comment")
     )
       this.archive([task.id], now);
   }
