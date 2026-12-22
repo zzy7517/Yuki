@@ -154,7 +154,7 @@ describe("what is said of a failure", () => {
     }
     // What is said of each: only Yuki's file, only the user's, or both.
     expect(classify(changed([ours]), ours).next).toBe(
-      "If the host was rebuilt, forget its old key with ssh-keygen -R as the Details of the host say, then connect again.",
+      "If the host was rebuilt, forget its old key with ssh-keygen -R as Settings › Logs says, then connect again.",
     );
     expect(classify(changed(["/home/lab/.ssh/known_hosts"]), ours).next).toBe(
       "If the host was rebuilt, run ssh-keygen -R on the host to forget its old key, then connect again.",
@@ -162,7 +162,7 @@ describe("what is said of a failure", () => {
     expect(
       classify(changed([ours, "/home/lab/.ssh/known_hosts"]), ours).next,
     ).toBe(
-      "If the host was rebuilt, run ssh-keygen -R on the host and forget the key Yuki kept as its Details say, then connect again.",
+      "If the host was rebuilt, run ssh-keygen -R on the host and forget the key Yuki kept as Settings › Logs says, then connect again.",
     );
     // The same file said twice is one.
     expect(classify(changed([ours, ours]), ours)).toEqual(
@@ -650,7 +650,7 @@ describe("keeping the connection", { timeout: 60_000 }, () => {
         failure: { kind: "host-key" },
       });
       expect(failed.failure!.next).toBe(
-        "If the host was rebuilt, run ssh-keygen -R on the host and forget the key Yuki kept as its Details say, then connect again.",
+        "If the host was rebuilt, run ssh-keygen -R on the host and forget the key Yuki kept as Settings › Logs says, then connect again.",
       );
       expect(ssh.masters()).toHaveLength(1);
       // The Details say the commands, one for each file, the host as OpenSSH writes it.

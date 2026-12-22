@@ -13,6 +13,8 @@ export interface Features {
   projects: () => boolean;
   /** SSH management in Settings › Machines requires `sshHosts.add`. */
   sshHosts: () => boolean;
+  /** Host logs in Settings › Logs require `sshHosts.details`. */
+  logs: () => boolean;
   /** Chat-platform accounts whose direct messages land in a group (`channels.add`). */
   channels: () => boolean;
   tasks: () => boolean;
@@ -56,6 +58,7 @@ export function useFeatures(): Features {
       host.can("conversations.testMemory"),
     projects: () => !host.everConnected() || host.can("projects.add"),
     sshHosts: () => host.can("sshHosts.add"),
+    logs: () => host.can("sshHosts.details"),
     channels: () => !host.everConnected() || host.can("channels.add"),
     tasks: served("tasks"),
     workspaces: served("workspaces"),

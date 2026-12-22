@@ -564,6 +564,8 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 17. 决定记录
 
+**2026-12-22 · 主机日志从「机器」页拆分到独立的「设置 → 日志」。** 将原先位于 SSH 主机详情弹窗（`SshDetailsDialog`）底部的日志区块彻底移除，在设置「连接」分组下新增由 `sshHosts.details` 门控的独立「日志」页（[`pages/settings/logs.tsx`](../apps/client/src/pages/settings/logs.tsx)），作为设置侧唯一日志入口。日志页按主机能力列出已配置的 SSH 主机（切换不发起连接），支持刷新、复制、长日志折叠展开以及加载、空状态和失败重试，刷新失败时保留上次读到的日志并内联提示错误；三种布局共用同一结构。主机侧原先指向「主机详情」查看连接/部署日志的错误引导文案同步改指 `Settings › Logs`。
+
 **2026-12-22 · 全量跟进 Tone UI v1.3.0（`95cdb924`）组件、规范与字体栈对齐（#227）。**
 
 - **视觉基础与字体**：默认主题切至 Tone UI v1.3 Pure Architectural Neutral（`#ffffff`/`#fafafa`/`#09090b`，暗色 `#0a0a0b`/`#171719`/`#fafafa`），控件边框 `strong` 满足 WCAG 1.4.11 `>= 3:1`；原暖中性 Tone Sand 保留为内置可选主题 `sand`；圆角升级为 `6/10/16/22/999`；自托管字体栈切至 `Inter Variable` + `Instrument Sans` + `IBM Plex Mono`（400/500/600，约 223 KB，移除 Geist / JetBrains Mono）并在中文栈前置 `MiSans` / `HarmonyOS Sans SC` / `OPPO Sans`。

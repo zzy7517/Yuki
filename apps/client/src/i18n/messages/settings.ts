@@ -7,6 +7,26 @@ export const settingsMessages = {
   settingsConnections: ["Connections", "连接"],
   settingsWork: ["Workspace", "工作区"],
   settingsPreferences: ["Preferences", "偏好设置"],
+  logsHint: [
+    "Connection and remote program logs kept by the host for each SSH host",
+    "主机为每台 SSH 主机保留的连接和远端程序日志",
+  ],
+  logsChooseHost: ["Choose SSH host", "选择 SSH 主机"],
+  logsRefresh: ["Refresh log", "刷新日志"],
+  logsCopy: ["Copy log", "复制日志"],
+  logsLoading: ["Loading log…", "正在读取日志…"],
+  logsDidNotLoad: ["Log didn't load", "日志没加载出来"],
+  logsNoLog: ["Nothing is logged for this host yet", "这台主机还没有日志"],
+  logsEmptyHint: [
+    "Logs appear here once the host connects or tries to reach this machine",
+    "主机尝试连接这台机器后，日志会显示在这里",
+  ],
+  logsNoHostsHint: [
+    "Add an SSH host in Machines to inspect its connection and remote program logs here",
+    "先在「机器」中添加 SSH 主机，连接和远端程序日志会显示在这里",
+  ],
+  logsOpenMachines: ["Open Machines", "打开机器设置"],
+  logsEntryTitle: ["{{name}} log", "{{name}} 日志"],
   privateNetwork: ["Private network", "私有网络"],
   privateNetworkSubtitle: [
     "web_fetch does not reach private networks unless listed here",

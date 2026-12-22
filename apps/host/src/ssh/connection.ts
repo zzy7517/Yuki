@@ -383,7 +383,7 @@ export class Link {
     const failure = deployed.failure ?? {
       kind: "other" as const,
       text: "Yuki's remote program could not be put on that SSH host.",
-      next: "Connect again; the Details of the host say what went wrong.",
+      next: "Connect again; Settings › Logs says what went wrong.",
     };
     return { program: { status: "failed", failure: { ...failure } } };
   }

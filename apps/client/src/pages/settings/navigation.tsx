@@ -28,6 +28,7 @@ const groups = {
   "MCP servers": "settingsExecution",
   Skills: "settingsExecution",
   Machines: "settingsConnections",
+  Logs: "settingsConnections",
   Runtimes: "settingsConnections",
   Messaging: "settingsConnections",
   Chats: "settingsWork",

@@ -25,6 +25,7 @@ export const sections = [
   ["Agents", "robot", "agents"],
   ["Custom agents", "robot", "customAgents"],
   ["Machines", "monitor", "machines"],
+  ["Logs", "scroll", "logs"],
   ["Messaging", "chat", "channels"],
   ["Chats", "chat", "chats"],
   ["Memory", "book", "memoryTitle"],
@@ -51,6 +52,7 @@ export type SettingsSection = (typeof sections)[number][0];
 export const settingSectionsOf = (
   features: Pick<
     Features,
+    | "logs"
     | "memory"
     | "mcp"
     | "skills"
@@ -65,6 +67,8 @@ export const settingSectionsOf = (
     switch (name) {
       case "Custom agents":
         return customAgents;
+      case "Logs":
+        return features.logs();
       case "Memory":
         return features.memory();
       case "MCP servers":
@@ -208,6 +212,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
             }
           : { text: String(skills.length) };
       }
+      case "Logs":
       case "Tasks":
       case "Memory":
       case "Chats":

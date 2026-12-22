@@ -353,7 +353,7 @@ describe("the program on an SSH host, built from this checkout", {
       const text =
         "Yuki's remote program is not built on this computer and could not be built.";
       const next =
-        "Look at what is kept of the attempt in the Details of the host, then connect again.";
+        "Look at what is kept of the attempt in Settings › Logs, then connect again.";
       const log = (await lab.details(host.id)).log;
       // The connection stands without the program, and the page says why and what to do.
       expect(first.program, log).toEqual({

@@ -27,6 +27,7 @@ import { LeaderSettings } from "./leader-settings";
 import { AgentEditor } from "./agents/editor";
 import { Appearance } from "./appearance";
 import { ArchiveSettings } from "./archive";
+import { LogsSettings } from "./logs";
 import { Machines } from "./machines/machines";
 import { MachineLibrary } from "./library/machine-library";
 import { MemoryPage } from "./memory";
@@ -89,6 +90,7 @@ export function Settings(
   /** Panes that draw their own header instead of the section header. */
   const ownHeader = (name: SettingsSection) =>
     name === "Machines" ||
+    name === "Logs" ||
     name === "Messaging" ||
     name === "MCP servers" ||
     name === "Skills";
@@ -229,6 +231,14 @@ export function Settings(
                   layout={props.layout}
                   onTask={props.onTask}
                   onConversation={props.onConversation}
+                  onBack={() => section.set(undefined)}
+                />
+              </If>
+              <If when={current() === "Logs"}>
+                <LogsSettings
+                  layout={props.layout}
+                  preferredMachineId={scope.selected()?.id}
+                  onMachines={() => section.set("Machines")}
                   onBack={() => section.set(undefined)}
                 />
               </If>

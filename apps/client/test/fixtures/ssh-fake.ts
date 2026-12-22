@@ -234,7 +234,7 @@ const box: SshHostView = {
 const changedKey: SshFailure = {
   kind: "host-key",
   text: "The host's key has changed since it was trusted, so the connection was stopped before signing in.",
-  next: "If the host was rebuilt, forget its old key with ssh-keygen -R as the Details of the host say, then connect again.",
+  next: "If the host was rebuilt, forget its old key with ssh-keygen -R as Settings › Logs says, then connect again.",
 };
 const vault: SshHostView = {
   ...base,
@@ -751,6 +751,9 @@ export function sshFakeHost(variant: string): {
     publish();
   }
 
+  /** How many times each host's details/log were requested in this fixture run. */
+  const detailsCount = new Map<string, number>();
+
   host.call = async <T>(target: string, action: string, args?: unknown) => {
     log(target, action, args);
     const input = (args ?? {}) as Record<string, string>;
@@ -869,21 +872,51 @@ export function sshFakeHost(variant: string): {
       publish();
       return {} as T;
     }
-    if (target === "sshHosts" && action === "details")
+    if (target === "sshHosts" && action === "details") {
+      const id = input.hostId!;
+      const times = (detailsCount.get(id) ?? 0) + 1;
+      detailsCount.set(id, times);
+      if (variant.includes("log-slow-first") && id === "s-lab" && times === 1)
+        await new Promise((done) => setTimeout(done, 180));
+      if (variant.includes("log-fail-once") && times === 1)
+        throw new WireError("server", "log_unavailable", {
+          code: "internal",
+          params: {},
+        });
+      if (variant.includes("log-refresh-fail") && times === 2)
+        throw new WireError("server", "refresh_unavailable", {
+          code: "internal",
+          params: {},
+        });
+      const current = hosts.find((one) => one.id === id);
+      const name = current?.name ?? "lab";
+      const lines =
+        id === "s-box" && variant.includes("log-blank-box")
+          ? []
+          : id === "s-vault"
+            ? [
+                "connecting to vault (ssh -N -L …)",
+                "the host's key changed; to forget the old key, run",
+                "  ssh-keygen -R vault.internal -f /home/dev/.yuki/known_hosts",
+              ]
+            : [
+                `connecting to ${name} (ssh -N -L …)`,
+                ...(variant.includes("long-log")
+                  ? Array.from(
+                      { length: 21 },
+                      (_, i) => `uploading program: ${i + 1} MiB`,
+                    )
+                  : []),
+                "probing: linux x64, node v24.11.1",
+                "program 9f2c71e started (pid 4821)",
+              ];
+      if (lines.length > 0 && times > 1)
+        lines.push(`refreshed ${name} log (#${times})`);
       return {
-        host: hosts.find((one) => one.id === input.hostId),
-        log: [
-          "connecting to lab (ssh -N -L …)",
-          ...(variant.includes("long-log")
-            ? Array.from(
-                { length: 21 },
-                (_, i) => `uploading program: ${i + 1} MiB`,
-              )
-            : []),
-          "probing: linux x64, node v24.11.1",
-          "program 9f2c71e started (pid 4821)",
-        ].join("\n"),
+        host: current,
+        log: lines.join("\n"),
       } as T;
+    }
     if (target === "sshHosts" && action === "sessions") {
       // Refused as a place on that computer is: not connected, or not something it can do.
       if (
