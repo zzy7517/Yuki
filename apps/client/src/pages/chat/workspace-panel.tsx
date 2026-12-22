@@ -36,12 +36,7 @@ export function WorkspacePanel(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const state = createWorkspaceState(props.target, props.repos ?? [], {
-    onRemoteRefreshed: (target) =>
-      props.center?.refreshTarget
-        ? props.center.refreshTarget(target)
-        : props.center?.refreshActive(target),
-  });
+  const state = createWorkspaceState(props.target, props.repos ?? []);
   effect(() => {
     const resolved = state.status()?.path;
     if (resolved) props.center?.onRootPath?.(props.target, resolved);
@@ -72,7 +67,7 @@ export function WorkspacePanel(props: {
     untracked(() => state.openReference(match.path, file.line));
   });
 
-  /** Where the workspace is said to be: its branch, and the way to ask again. */
+  /** Where the workspace is said to be: its branch and change summary. */
   function Head() {
     return (
       <View
@@ -115,20 +110,6 @@ export function WorkspacePanel(props: {
               : state.status()?.minus
           }`}</Label>
         </If>
-        <Button
-          label={uiText("workspaceRefresh")}
-          icon="refresh"
-          iconOnly
-          tone="ghost"
-          size={control.md}
-          iconSize={icon.md}
-          iconTestID="workspace-refresh"
-          busy={state.reading()}
-          onPress={() => {
-            void state.refresh();
-            props.center?.refreshActive(props.target);
-          }}
-        />
       </View>
     );
   }

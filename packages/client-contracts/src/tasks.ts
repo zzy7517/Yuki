@@ -365,6 +365,7 @@ interface TaskArtifactRef {
 export type TaskBaseSyncStatus =
   | "fast_forwarded"
   | "up_to_date"
+  | "cached_remote"
   | "local_ahead"
   | "no_upstream"
   | "fixed";

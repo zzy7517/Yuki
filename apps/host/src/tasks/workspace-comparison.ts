@@ -2,11 +2,19 @@ import type {
   WorkspaceChangeView,
   WorkspaceComparison,
 } from "@yuki/client-contracts";
+import {
+  parseAheadBehind,
+  selectAutomaticComparisonTarget,
+} from "@yuki/remote/workspace-ops";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
 import { CHANGES_MAX, readDiff, rowsOf, type Checkout } from "./workspace-git";
 
-type Repository = Checkout & { base: string | null };
+type Repository = Checkout & {
+  base: string | null;
+  defaultBranch?: string | null;
+  explicitBase?: boolean;
+};
 type RefreshMode = boolean | "fetched" | "failed";
 const prefix = "refs/remotes/";
 const inFlightFetches = new Map<string, Promise<"fetched" | "failed">>();
@@ -60,22 +68,14 @@ export async function remoteRefs(where: Checkout) {
 }
 
 function automatic(
-  { refs, defaults }: Awaited<ReturnType<typeof remoteRefs>>,
-  base: string | null,
+  available: Awaited<ReturnType<typeof remoteRefs>>,
+  where: Pick<Repository, "base" | "defaultBranch" | "explicitBase">,
 ) {
-  const hint = base?.replace(/^refs\/(heads|remotes)\//, "");
-  const candidates = [
-    ...(hint ? [hint, "origin/" + hint] : []),
-    defaults.get("origin/HEAD"),
-    ...defaults.values(),
-    "origin/main",
-    "origin/master",
-    ...[...refs.keys()].filter((name) => /^[^/]+\/(main|master)$/.test(name)),
-  ];
-  return (
-    candidates.find((name) => name && refs.has(name)) ??
-    (refs.size === 1 ? [...refs.keys()][0]! : null)
-  );
+  return selectAutomaticComparisonTarget(available, {
+    defaultBranch: where.defaultBranch,
+    base: where.base,
+    explicitBase: where.explicitBase,
+  });
 }
 
 // Network access only on a deliberate refresh. Never honor configured fetch
@@ -234,7 +234,7 @@ export async function refreshComparisonRemote(
     try {
       const available = await remoteRefs(where);
       const target =
-        typeof saved === "string" ? saved : automatic(available, where.base);
+        typeof saved === "string" ? saved : automatic(available, where);
       const fetched = await fetchRemote(where, target);
       return fetched ? "fetched" : "failed";
     } catch (error) {
@@ -266,7 +266,7 @@ async function resolve(
   tipPromise.catch(() => undefined);
   let available = await remoteRefs(where);
   const target = () =>
-    typeof saved === "string" ? saved : automatic(available, where.base);
+    typeof saved === "string" ? saved : automatic(available, where);
   view.target = target();
   if (refresh === true) {
     try {
@@ -350,12 +350,33 @@ export async function compareCheckout(
       branch !== view.target?.slice(view.target.indexOf("/") + 1) &&
       base !== head &&
       base !== oid;
-    const [changes, treesOut] = await Promise.all([
+    const [changes, treesOut, countsOut] = await Promise.all([
       changesBetween(where, base, head),
       mightBeDiverged
         ? git(where, "rev-parse", head + "^{tree}", oid + "^{tree}")
         : Promise.resolve(undefined),
+      oid === head
+        ? Promise.resolve("0\t0")
+        : where.machine
+            .git(
+              [
+                "--no-replace-objects",
+                "rev-list",
+                "--left-right",
+                "--count",
+                `${oid}...${head}`,
+              ],
+              where.path,
+              "counting commits",
+            )
+            .then((reply) => (reply.ok ? reply.stdout : undefined)),
     ]);
+    const counts =
+      countsOut !== undefined ? parseAheadBehind(countsOut) : undefined;
+    if (counts !== undefined) {
+      view.ahead = counts.ahead;
+      view.behind = counts.behind;
+    }
     view.committed = {
       snapshot,
       changes: changes.slice(0, CHANGES_MAX),

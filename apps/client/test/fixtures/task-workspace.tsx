@@ -349,6 +349,18 @@ function Fixture(props: {
   const readCounts = new Map<string, number>();
   const activeTask = signal("t2");
   let releaseImage: (() => void) | undefined;
+  let stepCounter = 0;
+  const syncMode =
+    scenario === "sync-ff"
+      ? "ff"
+      : scenario === "sync-conflict"
+        ? "conflict"
+        : scenario === "sync-dirty"
+          ? "dirty"
+          : scenario === "sync-rebase"
+            ? "rebase"
+            : "";
+  let syncedOnce = false;
   const sent = signal<string[]>([]);
   const messages: MessageView[] = props.reply
     ? [
@@ -387,8 +399,12 @@ function Fixture(props: {
                 : []),
             ]
           : modern && scenario !== "old"
-            ? ["taskWorkspace.save"]
+            ? [
+                "taskWorkspace.save",
+                ...(syncMode ? ["taskWorkspace.syncBranch"] : []),
+              ]
             : []),
+      ...(syncMode ? ["taskWorkspace.syncBranch"] : []),
       // The terminal action is drawn only where the host declared its ops.
       ...(scenario.endsWith("terminal")
         ? [
@@ -680,6 +696,81 @@ function Fixture(props: {
             : { edit: { version: "small-1", finalNewline: false } }),
         };
       }
+    }
+    if (syncMode && (action === "status" || action === "syncBranch")) {
+      const makeStatus = (afterSync: boolean): WorkspaceStatusView => {
+        if (syncMode === "ff") {
+          return {
+            ...status,
+            changes: [],
+            plus: 0,
+            minus: 0,
+            comparison: {
+              target: "origin/main",
+              custom: false,
+              branches: ["origin/main"],
+              state: "merged",
+              ahead: 0,
+              behind: afterSync ? 0 : 2,
+              targetOid: afterSync ? "99887766" : "5b3f1d09",
+              freshness: "fetched",
+              committed: {
+                snapshot: "ff-" + String(afterSync),
+                changes: [],
+                truncated: false,
+              },
+            },
+          };
+        }
+        const dirtyChanges =
+          syncMode === "dirty" ? status.changes.slice(0, 1) : [];
+        return {
+          ...status,
+          changes: dirtyChanges,
+          plus: dirtyChanges.length ? dirtyChanges[0]!.plus : 0,
+          minus: dirtyChanges.length ? dirtyChanges[0]!.minus : 0,
+          comparison: {
+            target: "origin/main",
+            custom: false,
+            branches: ["origin/main"],
+            state: afterSync ? "merged" : "diverged",
+            ahead: afterSync ? 0 : 1,
+            behind: afterSync ? 0 : 3,
+            targetOid: afterSync ? "99887766" : "5b3f1d09",
+            freshness: "fetched",
+            committed: {
+              snapshot: "sync-" + String(afterSync),
+              changes: afterSync ? [] : [status.changes[0]!],
+              truncated: false,
+            },
+          },
+        };
+      };
+      if (action === "syncBranch") {
+        const strategy =
+          (args as { strategy?: "rebase" | "merge" }).strategy ?? "rebase";
+        if (syncMode === "conflict") {
+          return {
+            outcome: "conflict",
+            strategy,
+            target: "origin/main",
+            beforeHead: "11111111",
+            afterHead: "11111111",
+            conflicts: ["src/login.ts"],
+            status: makeStatus(false),
+          };
+        }
+        syncedOnce = true;
+        return {
+          outcome: "synced",
+          strategy: syncMode === "ff" ? "fast_forward" : strategy,
+          target: "origin/main",
+          beforeHead: "11111111",
+          afterHead: "99887766",
+          status: makeStatus(true),
+        };
+      }
+      return makeStatus(syncedOnce);
     }
     if (
       scenario === "compare-refresh" &&
@@ -1044,6 +1135,67 @@ function Fixture(props: {
             <If when={!props.capture}>
               <View style={{ flexDirection: "row", gap: 8, padding: 4 }}>
                 <Text style={{ flex: 1 }}>{`Sent: ${sent().join(", ")}`}</Text>
+                <Button
+                  label="Finish step"
+                  onPress={() => {
+                    stepCounter += 1;
+                    host.state.update((s) => {
+                      const prev = s.targets["conversations.execution"];
+                      const prevTimeline = prev?.sections.timeline as
+                        | {
+                            messages: MessageView[];
+                            hasMore: boolean;
+                            held: unknown[];
+                          }
+                        | undefined;
+                      const list = prevTimeline?.messages ?? [];
+                      const nextMsg: MessageView = {
+                        id: `step-${stepCounter}`,
+                        conversationId: "execution",
+                        seq: list.length + 1,
+                        kind: "message",
+                        author: "agent",
+                        agentId: "ada",
+                        text: `Step ${stepCounter} done`,
+                        thinking: "",
+                        status: "done",
+                        revision: 1,
+                        rootMessageId: null,
+                        replyToId: null,
+                        mentions: [],
+                        createdAt: start + stepCounter,
+                        updatedAt: start + stepCounter,
+                        data: {
+                          activity: [
+                            {
+                              id: `tool-${stepCounter}`,
+                              name: "edit_file",
+                              status: "completed",
+                            },
+                          ],
+                        },
+                      };
+                      return {
+                        ...s,
+                        targets: {
+                          ...s.targets,
+                          "conversations.execution": {
+                            version: (prev?.version ?? 1) + 1,
+                            revisions: prev?.revisions ?? {},
+                            sections: {
+                              ...(prev?.sections ?? {}),
+                              timeline: {
+                                messages: [...list, nextMsg],
+                                hasMore: false,
+                                held: [],
+                              },
+                            },
+                          },
+                        },
+                      };
+                    });
+                  }}
+                />
                 <If when={scenario === "compare-refresh"}>
                   <Button
                     label="Finish fetch"

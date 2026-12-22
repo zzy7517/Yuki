@@ -49,6 +49,63 @@ export const taskWorkspaceMessages = {
   workspaceSelectBranch: ["Choose a remote branch", "选择远端分支"],
   workspaceSearchBranches: ["Search branches", "搜索分支"],
   workspaceFetch: ["Fetch remote", "刷新远端"],
+  workspaceSyncFastForward: ["Fast-forward", "快进同步"],
+  workspaceSyncRebase: ["Rebase", "变基更新"],
+  workspaceSyncMerge: ["Merge", "合并更新"],
+  workspaceSyncDirtyHint: [
+    "Commit or discard uncommitted changes before syncing",
+    "请先提交或清理未提交更改后再同步",
+  ],
+  workspaceSyncCountsBehind: [
+    "Behind target by {{behind}}",
+    "落后目标 {{behind}} 个提交",
+  ],
+  workspaceSyncCountsDiverged: [
+    "Ahead {{ahead}} · behind {{behind}}",
+    "领先 {{ahead}} · 落后 {{behind}}",
+  ],
+  workspaceSyncedFastForward: [
+    "Fast-forwarded to {{target}}",
+    "已快进同步到 {{target}}",
+  ],
+  workspaceSyncedRebase: ["Rebased onto {{target}}", "已变基更新到 {{target}}"],
+  workspaceSyncedMerge: ["Merged {{target}}", "已合并 {{target}}"],
+  workspaceSyncUpToDate: [
+    "Already up to date with {{target}}",
+    "当前分支已是最新，无需同步 {{target}}",
+  ],
+  workspaceSyncConflict: [
+    "{{action}} hit conflicts and was safely aborted. Working tree restored.",
+    "{{action}}遇到冲突，已自动中止并恢复原状。",
+  ],
+  workspaceSyncConflictFiles: [
+    "{{action}} hit conflicts in {{files}} and was safely aborted. Working tree restored.",
+    "{{action}}在 {{files}} 遇到冲突，已自动中止并恢复原状。",
+  ],
+  workspaceSyncDirty: [
+    "Cannot sync while the workspace has uncommitted changes. Commit or discard them first.",
+    "工作区有未提交改动，请先提交或清理后再同步分支。",
+  ],
+  workspaceSyncInProgress: [
+    "Another Git operation is already in progress in this workspace.",
+    "当前工作区有未完成的 Git 操作，请先处理后再同步。",
+  ],
+  workspaceSyncDetached: [
+    "Cannot sync while HEAD is detached.",
+    "当前处于游离 HEAD 状态，无法同步分支。",
+  ],
+  workspaceSyncFetchFailed: [
+    "Could not fetch the remote branch before syncing.",
+    "同步前拉取远端分支失败，请检查网络或权限后重试。",
+  ],
+  workspaceSyncUnrelated: [
+    "Branches do not share a common history.",
+    "当前分支与目标分支没有共同提交历史，无法自动同步。",
+  ],
+  workspaceSyncNoAuthor: [
+    "Git has no author on that machine, so set user.name and user.email there.",
+    "那台机器上的 Git 未配置作者，请先配置 user.name 和 user.email。",
+  ],
   workspaceCached: ["Local snapshot · may be stale", "本地快照 · 可能过期"],
   workspaceFetched: ["Fetched", "已刷新"],
   workspaceFetchFailed: [
@@ -136,7 +193,6 @@ export const taskWorkspaceMessages = {
   workspaceLoading: ["Reading the workspace…", "正在读取工作区…"],
   workspaceFailed: ["The workspace could not be read", "工作区读取失败"],
   workspaceRetry: ["Retry", "重试"],
-  workspaceRefresh: ["Refresh", "刷新"],
   // Where the workspace is a plain folder: said where the branch would be, and in the Changes
   // tab. The files are still there, which is what the hint points to.
   workspaceNotRepository: ["Not a Git repository", "不是 Git 仓库"],

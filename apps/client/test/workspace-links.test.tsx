@@ -92,7 +92,8 @@ test("another link to the open file moves the preview and closing consumes the j
   expect(app.shows("label:File contents")).toBe(false);
   await app.press("label:Close login.ts");
   await app.waitFor("label:src/login.ts");
-  await app.press("id:workspace-refresh");
+  expect(app.shows("id:workspace-refresh")).toBe(false);
+  await app.press("label:Finish step");
   expect(app.shows("id:workspace-file")).toBe(false);
 });
 
@@ -203,20 +204,36 @@ test("invalid references never become a workspace path", () => {
     expect(fileReference(value)).toBe(undefined);
 });
 
-test("refresh keeps a reference in edit mode even before typing", async () => {
+test("auto-refresh keeps a reference in edit mode even before typing", async () => {
   const app = await chat("edit", "[Login](src/login.ts)");
   await app.waitFor("text:Login");
   await app.press("text:Login");
   await app.waitFor("id:workspace-file");
   expect(app.shows("id:center-file-view-src/login.ts")).toBe(true);
   await app.waitFor("label:File contents");
-  await app.press("id:workspace-refresh");
+  expect(app.shows("id:workspace-refresh")).toBe(false);
+  await app.press("label:Finish step");
   await app.waitUntil(
     () =>
       app.texts().join(" ").split("taskWorkspace.file src/login.ts").length >=
       3,
   );
   expect(app.shows("label:File contents")).toBe(true);
+
+  // Switch back to the main tab while an agent step finishes, then return to the file tab:
+  // the stale background file tab must automatically refresh upon reactivation.
+  const readsBefore = app
+    .texts()
+    .join(" ")
+    .split("taskWorkspace.file src/login.ts").length;
+  await app.press("id:center-tab-main");
+  await app.press("label:Finish step");
+  await app.press("role:tab[login.ts]");
+  await app.waitUntil(
+    () =>
+      app.texts().join(" ").split("taskWorkspace.file src/login.ts").length >
+      readsBefore,
+  );
 });
 
 test("a custom header alone keeps the chat workspace", async () => {

@@ -92,6 +92,32 @@ export function commitFailure(problem: unknown): string {
         : problemText(problem);
 }
 
+/** Human-readable reason why a branch sync was refused or failed. */
+export function syncFailure(problem: unknown): string {
+  switch (codeOf(problem)) {
+    case "dirty_workspace":
+      return uiText("workspaceSyncDirty");
+    case "git_in_progress":
+      return uiText("workspaceSyncInProgress");
+    case "detached_head":
+    case "no_head":
+      return uiText("workspaceSyncDetached");
+    case "fetch_failed":
+      return uiText("workspaceSyncFetchFailed");
+    case "unrelated_histories":
+      return uiText("workspaceSyncUnrelated");
+    case "git_identity_missing":
+      return uiText("workspaceSyncNoAuthor");
+    case "not_a_repository":
+      return uiText("workspaceNotRepository");
+    case "no_target":
+    case "missing_target":
+      return uiText("workspaceMissing");
+    default:
+      return problemText(problem);
+  }
+}
+
 /**
  * Why a file that was opened could not be read: that it has no change to show, where it has
  * none; else what went wrong.

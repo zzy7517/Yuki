@@ -5,7 +5,7 @@
  * scroll-place cache, external-modification conflict protection, split/unified diff viewer,
  * and task diff line annotations as the right-side `WorkspacePanel`.
  */
-import { cleanup, effect, untracked, View } from "nsh";
+import { cleanup, effect, lifecycle, untracked, View } from "nsh";
 import { Button, colors, grow, Label, row } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { control, space } from "../../components/tokens";
@@ -20,13 +20,20 @@ import { DiffCounts, WorkspaceDiff } from "./workspace-diff";
 import { WorkspaceEditor } from "./workspace-editor";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { openedFailure, opensOnDiff } from "./workspace-policy";
-import { createWorkspaceState } from "./workspace-state";
+import {
+  createWorkspaceState,
+  workspaceActivitySignature,
+  workspaceMutationSignal,
+  workspaceTargetKey,
+} from "./workspace-state";
+import { useHost } from "../../services/host";
 
 export function CenterFileTabView(props: {
   tab: CenterFileTab;
   controller: CenterTabsController;
   active: () => boolean;
 }) {
+  const host = useHost();
   const c = colors();
   const state = createWorkspaceState(props.tab.target, [], {
     stayInEditorOnSave: true,
@@ -107,6 +114,96 @@ export function CenterFileTabView(props: {
     props.controller.hooks.refreshFile.delete(props.tab.id);
     props.controller.hooks.isFileDirty.delete(props.tab.id);
     props.controller.hooks.discardFileDraft.delete(props.tab.id);
+  });
+
+  // Auto-refresh this file/diff tab on foreground return, reconnect, agent completion, or workspace
+  // mutation (skipped while unsaved local edits exist so drafts are never disturbed; background
+  // updates mark the tab stale and refresh as soon as the user switches back to it).
+  let autoTimer: ReturnType<typeof setTimeout> | undefined;
+  let staleWhileInactive = false;
+  const cancelAuto = () => {
+    if (autoTimer !== undefined) {
+      clearTimeout(autoTimer);
+      autoTimer = undefined;
+    }
+  };
+  cleanup(cancelAuto);
+  const scheduleRefresh = (immediate = false) => {
+    if (
+      !alive ||
+      host.state().status !== "open" ||
+      state.dirty() ||
+      state.saving()
+    )
+      return;
+    staleWhileInactive = false;
+    cancelAuto();
+    const run = () => {
+      autoTimer = undefined;
+      if (
+        !alive ||
+        host.state().status !== "open" ||
+        state.dirty() ||
+        state.saving()
+      )
+        return;
+      void state.refresh();
+    };
+    if (immediate) run();
+    else autoTimer = setTimeout(run, 200);
+  };
+  const markOrRefresh = (immediate = false) => {
+    if (props.active()) scheduleRefresh(immediate);
+    else staleWhileInactive = true;
+  };
+
+  effect(() => {
+    if (props.active() && staleWhileInactive) {
+      untracked(() => scheduleRefresh(true));
+    }
+  });
+
+  let wasActive = untracked(lifecycle) === "active";
+  effect(() => {
+    const now = lifecycle() === "active";
+    if (now && !wasActive) {
+      untracked(() => markOrRefresh());
+    }
+    wasActive = now;
+  });
+
+  let wasOpen = untracked(() => host.state().status === "open");
+  effect(() => {
+    const nowOpen = host.state().status === "open";
+    if (nowOpen && !wasOpen) {
+      untracked(() => markOrRefresh());
+    }
+    wasOpen = nowOpen;
+  });
+
+  const targetKey = workspaceTargetKey(props.tab.target);
+  const mutationSig = workspaceMutationSignal(host);
+  let lastMutationSeq = untracked(mutationSig).seq;
+  effect(() => {
+    const event = mutationSig();
+    if (event.seq === lastMutationSeq) return;
+    lastMutationSeq = event.seq;
+    if (event.source === state.instanceId || event.targetKey !== targetKey)
+      return;
+    if (!state.dirty() && !state.saving())
+      untracked(() => scheduleRefresh(true));
+  });
+
+  let lastActivity: string | undefined;
+  effect(() => {
+    const sig = workspaceActivitySignature(host, props.tab.target);
+    if (lastActivity === undefined) {
+      lastActivity = sig;
+      return;
+    }
+    if (sig === lastActivity) return;
+    lastActivity = sig;
+    untracked(() => markOrRefresh());
   });
 
   const resolvedRoot = () =>

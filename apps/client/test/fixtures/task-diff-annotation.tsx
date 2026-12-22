@@ -170,6 +170,7 @@ function Fixture(props: { scenario: string }) {
   const activeTaskId = signal("t1");
   const diffVersion = signal(1);
   const diffGone = signal(false);
+  let stepCounter = 0;
   let archiveDuringDiff = false;
   let failNextSend = props.scenario === "failOnce";
   const sentCalls = signal<
@@ -484,6 +485,69 @@ function Fixture(props: { scenario: string }) {
               <Button
                 label="Mutate diff"
                 onPress={() => diffVersion.update((v) => v + 1)}
+              />
+              <Button
+                label="Finish step"
+                onPress={() => {
+                  stepCounter += 1;
+                  host.state.update((s) => {
+                    const prev = s.targets["conversations.exec-1"];
+                    const prevTimeline = prev?.sections.timeline as
+                      | {
+                          messages: unknown[];
+                          hasMore: boolean;
+                          held: unknown[];
+                        }
+                      | undefined;
+                    const list = prevTimeline?.messages ?? [];
+                    return {
+                      ...s,
+                      targets: {
+                        ...s.targets,
+                        "conversations.exec-1": {
+                          version: (prev?.version ?? 1) + 1,
+                          revisions: prev?.revisions ?? {},
+                          sections: {
+                            ...(prev?.sections ?? {}),
+                            timeline: {
+                              messages: [
+                                ...list,
+                                {
+                                  id: `step-${stepCounter}`,
+                                  conversationId: "exec-1",
+                                  seq: list.length + 1,
+                                  kind: "message",
+                                  author: "agent",
+                                  agentId: "ada",
+                                  text: `Updated ${stepCounter}`,
+                                  thinking: "",
+                                  status: "done",
+                                  revision: 1,
+                                  rootMessageId: null,
+                                  replyToId: null,
+                                  mentions: [],
+                                  createdAt: createdAt + stepCounter,
+                                  updatedAt: createdAt + stepCounter,
+                                  data: {
+                                    activity: [
+                                      {
+                                        id: `tool-${stepCounter}`,
+                                        name: "edit_file",
+                                        status: "completed",
+                                      },
+                                    ],
+                                  },
+                                },
+                              ],
+                              hasMore: false,
+                              held: [],
+                            },
+                          },
+                        },
+                      },
+                    };
+                  });
+                }}
               />
               <Button
                 label="Archive on next diff"

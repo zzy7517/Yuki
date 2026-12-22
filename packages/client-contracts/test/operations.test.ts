@@ -87,6 +87,7 @@ it("addresses either workspace for saving, keeping project commits task-only", (
   const legacy: Args["status"] = { taskId: "task" };
   expect(OPERATION_ACTIONS.taskWorkspace).toContain("save");
   expect(OPERATION_ACTIONS.taskWorkspace).toContain("setComparison");
+  expect(OPERATION_ACTIONS.taskWorkspace).toContain("syncBranch");
   const choose: Args["setComparison"] = {
     conversationId: "c",
     directoryId: "d",

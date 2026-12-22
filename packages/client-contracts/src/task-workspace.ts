@@ -79,12 +79,37 @@ export interface WorkspaceComparison {
    */
   cause?: "crossed";
   targetOid?: string;
+  /** Commits on HEAD not reachable from target (when common ancestor is unique). */
+  ahead?: number;
+  /** Commits on target not reachable from HEAD (when common ancestor is unique). */
+  behind?: number;
   /** Present only when the committed range was read successfully. */
   committed?: {
     snapshot: string;
     changes: WorkspaceChangeView[];
     truncated: boolean;
   };
+}
+
+/** How to synchronize the current branch with a newer or diverged comparison target. */
+export type WorkspaceSyncStrategy = "rebase" | "merge";
+
+/** Result of `taskWorkspace.syncBranch`. */
+export interface TaskWorkspaceSyncBranchResult {
+  /** Fresh workspace status after the operation (unchanged on clean conflict abort). */
+  status: WorkspaceStatusView;
+  /** Whether HEAD moved, was already up to date, or hit conflicts and rolled back safely. */
+  outcome: "synced" | "up_to_date" | "conflict";
+  /** Strategy applied (`fast_forward` when HEAD was strictly behind target). */
+  strategy: WorkspaceSyncStrategy | "fast_forward";
+  /** Remote-tracking branch synced against (e.g. `origin/main`). */
+  target: string;
+  /** HEAD commit OID before syncing. */
+  beforeHead: string;
+  /** HEAD commit OID after syncing (equals `beforeHead` on conflict or up_to_date). */
+  afterHead: string;
+  /** Conflicted file paths when `outcome === "conflict"` (operation was aborted cleanly). */
+  conflicts?: string[];
 }
 
 /** One line of a diff: a line both sides have, one added, or one taken away. */
@@ -290,6 +315,15 @@ export interface TaskWorkspaceArgs {
   status: WorkspaceTarget & { refreshRemote?: boolean };
   /** Omit branch to reset to the automatic baseline. */
   setComparison: WorkspaceTarget & { branch?: string };
+  /**
+   * Synchronize the current branch onto the comparison target (or `target`) via rebase or merge.
+   * Requires a clean working tree and aborts cleanly on conflicts without discarding user work.
+   */
+  syncBranch: WorkspaceTarget & {
+    strategy: WorkspaceSyncStrategy;
+    target?: string;
+    fetchRemote?: boolean;
+  };
   diff: WorkspaceTarget & { path: string; from?: string; committed?: string };
   diffBatch: WorkspaceTarget & {
     items: TaskWorkspaceDiffBatchItem[];
@@ -350,6 +384,7 @@ export interface TaskWorkspaceArgs {
 export interface TaskWorkspaceResults {
   status: WorkspaceStatusView;
   setComparison: WorkspaceStatusView;
+  syncBranch: TaskWorkspaceSyncBranchResult;
   diff: WorkspaceDiffView;
   diffBatch: TaskWorkspaceDiffBatchResult;
   file: WorkspaceFileView;

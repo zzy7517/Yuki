@@ -28,6 +28,7 @@ import { paths } from "../src/self";
 import {
   countFileLinesLocal,
   diffBatchKey,
+  selectAutomaticComparisonTarget,
   workspaceDiff,
   workspaceDiffBatch,
   workspaceStatus,
@@ -548,5 +549,99 @@ describe("daemon workspace RPC capabilities", () => {
       socket!.destroy();
       await daemonPromise;
     }
+  });
+
+  it("prioritizes default remote branch over stale task-branch base hints and returns ahead/behind counts", async () => {
+    // Create an old remote task branch `origin/yuki/task-245` alongside `origin/main`.
+    git(repo, "branch", "yuki/task-245");
+    git(work, "fetch", "-q", "origin");
+
+    // Advance work by 1 commit and origin/main by 2 commits.
+    writeFileSync(join(work, "a.ts"), "topic-change\n");
+    git(work, "add", "a.ts");
+    git(work, "commit", "-qm", "topic 1");
+    writeFileSync(join(repo, "m1.ts"), "main1\n");
+    git(repo, "add", "m1.ts");
+    git(repo, "commit", "-qm", "main 1");
+    writeFileSync(join(repo, "m2.ts"), "main2\n");
+    git(repo, "add", "m2.ts");
+    git(repo, "commit", "-qm", "main 2");
+    git(work, "fetch", "-q", "origin");
+
+    // Even if recorded `base` was `origin/yuki/task-245`, automatic() stays on `origin/main`.
+    const status = await workspaceStatus(
+      { root: work, scope: "s2", base: "origin/yuki/task-245" },
+      makeDeps(),
+    );
+    expect("status" in status).toBe(true);
+    if (!("status" in status)) return;
+    expect(status.status.comparison).toMatchObject({
+      target: "origin/main",
+      state: "diverged",
+      ahead: 1,
+      behind: 2,
+    });
+
+    // Direct selector rules: configured defaultBranch > origin/HEAD > main/master > non-task hint.
+    const refs = new Map([
+      ["origin/main", "111"],
+      ["origin/develop", "222"],
+      ["origin/release", "333"],
+      ["origin/release/v3", "334"],
+      ["origin/yuki/task-245", "444"],
+    ]);
+    const defaults = new Map([["origin/HEAD", "origin/main"]]);
+    expect(
+      selectAutomaticComparisonTarget(
+        { refs, defaults },
+        { base: "origin/yuki/task-245" },
+      ),
+    ).toBe("origin/main");
+    // Cached task branch in `defaultBranch` is ignored too.
+    expect(
+      selectAutomaticComparisonTarget(
+        { refs, defaults },
+        { defaultBranch: "yuki/task-245" },
+      ),
+    ).toBe("origin/main");
+    expect(
+      selectAutomaticComparisonTarget(
+        { refs, defaults },
+        { defaultBranch: "develop", base: "origin/yuki/task-245" },
+      ),
+    ).toBe("origin/develop");
+    // Slash-containing defaultBranch and explicitBase match `origin/<name>`.
+    expect(
+      selectAutomaticComparisonTarget(
+        { refs, defaults },
+        { defaultBranch: "release/v3" },
+      ),
+    ).toBe("origin/release/v3");
+    expect(
+      selectAutomaticComparisonTarget(
+        { refs, defaults },
+        { defaultBranch: "develop", base: "release/v3", explicitBase: true },
+      ),
+    ).toBe("origin/release/v3");
+    // Explicit task-branch base still falls back to project default remote branch.
+    expect(
+      selectAutomaticComparisonTarget(
+        { refs, defaults },
+        { base: "yuki/task-245", explicitBase: true },
+      ),
+    ).toBe("origin/main");
+    // Never falsely match a nested suffix like `origin/feature/main` for `defaultBranch: "main"`.
+    expect(
+      selectAutomaticComparisonTarget(
+        {
+          refs: new Map([
+            ["origin/feature/main", "555"],
+            ["origin/develop", "666"],
+          ]),
+          defaults: new Map([["origin/HEAD", "origin/develop"]]),
+        },
+        { defaultBranch: "main" },
+      ),
+    ).toBe("origin/develop");
   });
 });
