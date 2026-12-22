@@ -66,6 +66,7 @@ export interface RemoteSchedulesOptions {
   readonly login: LoginShellCapture;
   readonly now?: () => number;
   readonly runTimeoutMs?: number;
+  readonly statCwd?: (path: string) => Promise<{ isDirectory(): boolean }>;
   readonly log: (event: string, data?: Record<string, unknown>) => void;
   readonly onRunUpdated: (run: RemoteScheduleRun) => void;
 }
@@ -163,23 +164,53 @@ function parseSpec(raw: unknown): RemoteScheduleSpec {
   };
 }
 
-async function createWorktreeIfGit(
+function describeExecError(error: unknown): string {
+  if (typeof error === "object" && error !== null) {
+    const stderr =
+      "stderr" in error && typeof error.stderr === "string"
+        ? error.stderr.trim()
+        : "";
+    if (stderr !== "") return stderr;
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isPermanentMissingDirectoryError(error: unknown): boolean {
+  const code =
+    typeof error === "object" && error !== null && "code" in error
+      ? (error as NodeJS.ErrnoException).code
+      : undefined;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+async function createScheduleWorktree(
   cwd: string,
   worktreeRoot: string,
   runId: string,
   env: NodeJS.ProcessEnv,
-): Promise<{ cwd: string; cleanupPath: string | null }> {
+): Promise<{ cwd: string; cleanupPath: string }> {
   const cleanEnv = gitEnv(env);
+  let repoRoot: string;
   try {
     const top = await execFileAsync(
       "git",
       ["-C", cwd, "rev-parse", "--show-toplevel"],
       { env: cleanEnv, timeout: GIT_TIMEOUT_MS },
     );
-    const repoRoot = top.stdout.trim();
-    if (repoRoot === "") return { cwd, cleanupPath: null };
-    await mkdir(worktreeRoot, { recursive: true });
-    const target = join(worktreeRoot, `sched-${runId.slice(0, 12)}`);
+    repoRoot = top.stdout.trim();
+  } catch (error) {
+    throw new Error(
+      `Cannot run worktree-isolated schedule in ${cwd}: ${describeExecError(error)}`,
+    );
+  }
+  if (repoRoot === "") {
+    throw new Error(
+      `Cannot run worktree-isolated schedule in ${cwd}: directory is not inside a Git worktree`,
+    );
+  }
+  await mkdir(worktreeRoot, { recursive: true });
+  const target = join(worktreeRoot, `sched-${runId.slice(0, 12)}`);
+  try {
     await execFileAsync(
       "git",
       ["-C", repoRoot, "worktree", "add", "--detach", target, "HEAD"],
@@ -189,8 +220,11 @@ async function createWorktreeIfGit(
       },
     );
     return { cwd: target, cleanupPath: target };
-  } catch {
-    return { cwd, cleanupPath: null };
+  } catch (error) {
+    await rm(target, { recursive: true, force: true }).catch(() => undefined);
+    throw new Error(
+      `Failed to create isolated Git worktree from ${repoRoot}: ${describeExecError(error)}`,
+    );
   }
 }
 
@@ -220,6 +254,7 @@ export function createRemoteSchedules(
   const stateFile = join(dir, "state.json");
   const worktreeRoot = join(options.root, "schedule-worktrees");
   const now = options.now ?? Date.now;
+  const statCwd = options.statCwd ?? stat;
 
   const schedules = new Map<string, RemoteScheduleSpec>();
   const pendingRuns = new Map<string, RemoteScheduleRun>();
@@ -595,14 +630,100 @@ export function createRemoteSchedules(
 
     let cleanupPath: string | null = null;
     try {
-      let cwdExists = false;
+      const finalizeOutcome = async (outcome: {
+        effectiveCwd: string;
+        output: string | null;
+        error: string | null;
+        nativeSessionId: string | null;
+      }): Promise<RemoteScheduleRun> => {
+        const finishedAt = now();
+        const latest = schedules.get(scheduleId);
+        const nextCount = manual
+          ? (latest?.runCount ?? spec.runCount)
+          : (latest?.runCount ?? spec.runCount) + 1;
+
+        let nextStatus = latest?.status ?? spec.status;
+        let nextRunAt = latest?.nextRunAt ?? null;
+        if (!manual && nextStatus === "active") {
+          if (
+            latest?.maxRuns !== null &&
+            latest &&
+            nextCount >= latest.maxRuns
+          ) {
+            nextStatus = "completed";
+            nextRunAt = null;
+          } else if (latest) {
+            const computed = computeNextCronRunAt(
+              latest.cron,
+              latest.timezone,
+              finishedAt,
+            );
+            if (computed === null) {
+              nextRunAt = null;
+              nextStatus = "completed";
+            } else {
+              const sameCadence =
+                latest.cron === spec.cron && latest.timezone === spec.timezone;
+              const claimFloor = sameCadence
+                ? (latest.nextRunAt ?? nextAfterClaim)
+                : latest.nextRunAt;
+              nextRunAt =
+                claimFloor !== null ? Math.max(claimFloor, computed) : computed;
+            }
+          }
+        }
+        if (latest) {
+          schedules.set(scheduleId, {
+            ...latest,
+            status: nextStatus,
+            nextRunAt,
+            runCount: nextCount,
+            updatedAt: finishedAt,
+          });
+        }
+
+        const finalRun: RemoteScheduleRun = {
+          ...runningRun,
+          finishedAt,
+          status: outcome.error === null ? "succeeded" : "failed",
+          cwd: outcome.effectiveCwd,
+          nativeSessionId: outcome.nativeSessionId,
+          output: outcome.output,
+          error: outcome.error,
+          targetGone: false,
+          nextRunAt,
+          scheduleStatus: nextStatus,
+          runCount: nextCount,
+        };
+        pendingRuns.set(runId, finalRun);
+        await persist();
+        options.onRunUpdated(finalRun);
+        return finalRun;
+      };
+
+      let targetGoneReason: string | null = null;
       try {
-        cwdExists = (await stat(spec.cwd)).isDirectory();
-      } catch {
-        cwdExists = false;
+        const entry = await statCwd(spec.cwd);
+        if (!entry.isDirectory()) {
+          targetGoneReason = `Working directory is not a directory: ${spec.cwd}`;
+        }
+      } catch (error) {
+        if (isPermanentMissingDirectoryError(error)) {
+          targetGoneReason = `Working directory no longer exists: ${spec.cwd}`;
+        } else {
+          // Transient filesystem error (e.g. EIO, ESTALE, EACCES on network/FUSE mount):
+          // fail only this run without permanently retiring the periodic schedule.
+          const detail = error instanceof Error ? error.message : String(error);
+          return await finalizeOutcome({
+            effectiveCwd: spec.cwd,
+            output: null,
+            error: `Working directory could not be accessed (${spec.cwd}): ${detail}`,
+            nativeSessionId: null,
+          });
+        }
       }
 
-      if (!cwdExists) {
+      if (targetGoneReason !== null) {
         const finishedAt = now();
         const latest = schedules.get(scheduleId);
         const nextCount = manual
@@ -621,7 +742,7 @@ export function createRemoteSchedules(
           ...runningRun,
           finishedAt,
           status: "failed",
-          error: `Working directory no longer exists: ${spec.cwd}`,
+          error: targetGoneReason,
           targetGone: true,
           nextRunAt: null,
           scheduleStatus: "completed",
@@ -635,76 +756,33 @@ export function createRemoteSchedules(
 
       let effectiveCwd = spec.cwd;
       if (spec.isolation === "worktree") {
-        const prepared = await createWorktreeIfGit(
-          spec.cwd,
-          worktreeRoot,
-          runId,
-          { ...process.env, ...options.login.overlay },
-        );
-        effectiveCwd = prepared.cwd;
-        cleanupPath = prepared.cleanupPath;
+        try {
+          const prepared = await createScheduleWorktree(
+            spec.cwd,
+            worktreeRoot,
+            runId,
+            { ...process.env, ...options.login.overlay },
+          );
+          effectiveCwd = prepared.cwd;
+          cleanupPath = prepared.cleanupPath;
+        } catch (error) {
+          // Never fall back to modifying the user's main checkout when worktree isolation was requested.
+          return await finalizeOutcome({
+            effectiveCwd: spec.cwd,
+            output: null,
+            error: error instanceof Error ? error.message : String(error),
+            nativeSessionId: null,
+          });
+        }
       }
 
       const result = await runPrompt(spec, effectiveCwd);
-      const finishedAt = now();
-      const latest = schedules.get(scheduleId);
-      const nextCount = manual
-        ? (latest?.runCount ?? spec.runCount)
-        : (latest?.runCount ?? spec.runCount) + 1;
-
-      let nextStatus = latest?.status ?? spec.status;
-      let nextRunAt = latest?.nextRunAt ?? null;
-      if (!manual && nextStatus === "active") {
-        if (latest?.maxRuns !== null && latest && nextCount >= latest.maxRuns) {
-          nextStatus = "completed";
-          nextRunAt = null;
-        } else if (latest) {
-          const computed = computeNextCronRunAt(
-            latest.cron,
-            latest.timezone,
-            finishedAt,
-          );
-          if (computed === null) {
-            nextRunAt = null;
-            nextStatus = "completed";
-          } else {
-            const sameCadence =
-              latest.cron === spec.cron && latest.timezone === spec.timezone;
-            const claimFloor = sameCadence
-              ? (latest.nextRunAt ?? nextAfterClaim)
-              : latest.nextRunAt;
-            nextRunAt =
-              claimFloor !== null ? Math.max(claimFloor, computed) : computed;
-          }
-        }
-      }
-      if (latest) {
-        schedules.set(scheduleId, {
-          ...latest,
-          status: nextStatus,
-          nextRunAt,
-          runCount: nextCount,
-          updatedAt: finishedAt,
-        });
-      }
-
-      const finalRun: RemoteScheduleRun = {
-        ...runningRun,
-        finishedAt,
-        status: result.error === null ? "succeeded" : "failed",
-        cwd: effectiveCwd,
-        nativeSessionId: result.nativeSessionId,
+      return await finalizeOutcome({
+        effectiveCwd,
         output: result.output,
         error: result.error,
-        targetGone: false,
-        nextRunAt,
-        scheduleStatus: nextStatus,
-        runCount: nextCount,
-      };
-      pendingRuns.set(runId, finalRun);
-      await persist();
-      options.onRunUpdated(finalRun);
-      return finalRun;
+        nativeSessionId: result.nativeSessionId,
+      });
     } finally {
       runningIds.delete(scheduleId);
       if (cleanupPath !== null) {

@@ -885,4 +885,274 @@ describe("remote independent schedules", () => {
     );
     expect(postSync?.runCount).toBe(4);
   });
+
+  it("refuses to silently fall back to main checkout when worktree isolation fails on non-git or unborn repositories", async () => {
+    const root = mkdtempSync(join(tmpdir(), "yuki-remote-sched-wt-fail-"));
+    const plainDir = join(root, "plain-dir");
+    const unbornRepo = join(root, "unborn-repo");
+    mkdirSync(plainDir, { recursive: true });
+    mkdirSync(unbornRepo, { recursive: true });
+    dirs.push(root);
+
+    const env = gitEnv(process.env);
+    execFileSync("git", ["init", "-q"], { cwd: unbornRepo, env });
+
+    let sessionCalls = 0;
+    const baseRegistry = makeFakeRegistry("should-never-run");
+    const baseRuntime = baseRegistry.get("claude")!;
+    const spyingRuntime = {
+      ...baseRuntime,
+      session: async (
+        installation: Parameters<Runtime["session"]>[0],
+        options: SessionOptions,
+      ) => {
+        sessionCalls += 1;
+        return baseRuntime.session(installation, options);
+      },
+    } as unknown as Runtime;
+    const registry = {
+      get: (id: string) => (id === "claude" ? spyingRuntime : undefined),
+      list: () => [spyingRuntime],
+    } as unknown as Registry;
+
+    let clock = Date.parse("2026-06-01T09:00:00.000Z");
+    const emitted: RemoteScheduleRun[] = [];
+    const manager = createRemoteSchedules({
+      root,
+      registry,
+      login: emptyLogin,
+      now: () => clock,
+      log: () => undefined,
+      onRunUpdated: (run) => emitted.push(run),
+    });
+    await manager.init();
+
+    // 1. Plain non-git directory with `isolation: "worktree"` fails the run, never calls runtime.session,
+    // and keeps the periodic schedule active for future ticks.
+    await manager.upsert({
+      id: "sched-non-git",
+      name: "Worktree on non-git",
+      prompt: "Modify files",
+      cwd: plainDir,
+      runtimeId: "claude",
+      model: null,
+      thinkingLevel: null,
+      cron: "0 9 * * *",
+      timezone: "UTC",
+      isolation: "worktree",
+      archiveOnFinish: true,
+      maxRuns: null,
+      status: "active",
+      nextRunAt: clock,
+      runCount: 0,
+      updatedAt: clock,
+    });
+    await manager.tick(clock);
+    await manager.stop();
+
+    expect(sessionCalls).toBe(0);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toMatchObject({
+      scheduleId: "sched-non-git",
+      status: "failed",
+      targetGone: false,
+      scheduleStatus: "active",
+      runCount: 1,
+      nextRunAt: Date.parse("2026-06-02T09:00:00.000Z"),
+    });
+    expect(emitted[0]?.error).toContain(
+      "Cannot run worktree-isolated schedule",
+    );
+
+    // 2. Git repository with unborn HEAD (`git worktree add --detach ... HEAD` fails) also fails without running in main checkout.
+    const manager2 = createRemoteSchedules({
+      root: join(root, "unborn-case"),
+      registry,
+      login: emptyLogin,
+      now: () => clock,
+      log: () => undefined,
+      onRunUpdated: () => undefined,
+    });
+    await manager2.init();
+    await manager2.upsert({
+      id: "sched-unborn",
+      name: "Worktree on unborn HEAD",
+      prompt: "Modify files",
+      cwd: unbornRepo,
+      runtimeId: "claude",
+      model: null,
+      thinkingLevel: null,
+      cron: "0 9 * * *",
+      timezone: "UTC",
+      isolation: "worktree",
+      archiveOnFinish: true,
+      maxRuns: null,
+      status: "active",
+      nextRunAt: clock + 60_000,
+      runCount: 0,
+      updatedAt: clock,
+    });
+    const { run } = await manager2.runNow("sched-unborn");
+    await manager2.stop();
+
+    expect(sessionCalls).toBe(0);
+    expect(run.status).toBe("failed");
+    expect(run.targetGone).toBe(false);
+    expect(run.scheduleStatus).toBe("active");
+    expect(run.error).toContain("Failed to create isolated Git worktree");
+  });
+
+  it("distinguishes transient filesystem stat errors (EIO/EACCES) from permanently deleted directories (ENOENT/file)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "yuki-remote-sched-stat-"));
+    const cwd = join(root, "repo");
+    const regularFile = join(root, "not-a-dir.txt");
+    mkdirSync(cwd, { recursive: true });
+    writeFileSync(regularFile, "file\n");
+    dirs.push(root);
+
+    let clock = Date.parse("2026-06-01T09:00:00.000Z");
+    let statMode: "eio" | "eacces" | "ok" | "enoent" = "eio";
+    const emitted: RemoteScheduleRun[] = [];
+    let notifyRun: (() => void) | undefined;
+
+    const manager = createRemoteSchedules({
+      root,
+      registry: makeFakeRegistry("Recovered after transient mount glitch"),
+      login: emptyLogin,
+      now: () => clock,
+      statCwd: async (target) => {
+        if (target === regularFile) {
+          return { isDirectory: () => false };
+        }
+        if (statMode === "eio") {
+          const err = Object.assign(new Error("EIO: i/o error, stat"), {
+            code: "EIO",
+          });
+          throw err;
+        }
+        if (statMode === "eacces") {
+          const err = Object.assign(new Error("EACCES: permission denied"), {
+            code: "EACCES",
+          });
+          throw err;
+        }
+        if (statMode === "enoent") {
+          const err = Object.assign(new Error("ENOENT: no such file"), {
+            code: "ENOENT",
+          });
+          throw err;
+        }
+        return { isDirectory: () => true };
+      },
+      log: () => undefined,
+      onRunUpdated: (run) => {
+        emitted.push(run);
+        notifyRun?.();
+      },
+    });
+    await manager.init();
+
+    await manager.sync([
+      {
+        id: "sched-transient",
+        name: "NFS repo check",
+        prompt: "Check repo",
+        cwd,
+        runtimeId: "claude",
+        model: null,
+        thinkingLevel: null,
+        cron: "0 9 * * *",
+        timezone: "UTC",
+        isolation: "local",
+        archiveOnFinish: true,
+        maxRuns: null,
+        status: "active",
+        nextRunAt: clock,
+        runCount: 0,
+        updatedAt: clock,
+      },
+      {
+        id: "sched-file",
+        name: "Regular file target",
+        prompt: "Check",
+        cwd: regularFile,
+        runtimeId: "claude",
+        model: null,
+        thinkingLevel: null,
+        cron: "0 9 * * *",
+        timezone: "UTC",
+        isolation: "local",
+        archiveOnFinish: true,
+        maxRuns: null,
+        status: "paused",
+        nextRunAt: null,
+        runCount: 0,
+        updatedAt: clock,
+      },
+    ]);
+
+    // 1. Scheduled tick encounters transient EIO: run fails with targetGone=false, schedule stays active.
+    const waitTick = () =>
+      new Promise<void>((resolve) => {
+        notifyRun = () => {
+          setTimeout(resolve, 0);
+        };
+      });
+    let done = waitTick();
+    await manager.tick(clock);
+    await done;
+    expect(emitted[0]).toMatchObject({
+      scheduleId: "sched-transient",
+      status: "failed",
+      targetGone: false,
+      scheduleStatus: "active",
+      runCount: 1,
+      nextRunAt: Date.parse("2026-06-02T09:00:00.000Z"),
+    });
+    expect(emitted[0]?.error).toContain("EIO");
+
+    // 2. Manual run encountering EACCES also marks only the run failed without retiring the schedule.
+    statMode = "eacces";
+    const eaccesRun = await manager.runNow("sched-transient");
+    expect(eaccesRun.run).toMatchObject({
+      status: "failed",
+      targetGone: false,
+      scheduleStatus: "active",
+    });
+
+    // 3. Next day when mount recovers (`statMode = "ok"`), the periodic schedule fires and succeeds!
+    statMode = "ok";
+    clock = Date.parse("2026-06-02T09:00:05.000Z");
+    done = waitTick();
+    await manager.tick(clock);
+    await done;
+    expect(emitted.at(-1)).toMatchObject({
+      scheduleId: "sched-transient",
+      status: "succeeded",
+      output: "Recovered after transient mount glitch",
+      targetGone: false,
+      scheduleStatus: "active",
+      runCount: 2,
+    });
+
+    // 4. Non-directory regular file and permanent ENOENT both retire the schedule with targetGone=true.
+    const fileRun = await manager.runNow("sched-file");
+    expect(fileRun.run).toMatchObject({
+      status: "failed",
+      targetGone: true,
+      scheduleStatus: "completed",
+      nextRunAt: null,
+    });
+
+    statMode = "enoent";
+    const enoentRun = await manager.runNow("sched-transient");
+    expect(enoentRun.run).toMatchObject({
+      status: "failed",
+      targetGone: true,
+      scheduleStatus: "completed",
+      nextRunAt: null,
+    });
+
+    await manager.stop();
+  });
 });
