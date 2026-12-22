@@ -59,12 +59,12 @@ export function Tabs<T extends string>(props: {
             }
           : {
               ...row,
-              alignItems: "stretch",
+              alignItems: "center",
               height: space[40],
               flexShrink: 0,
-              gap: props.stretch ? 0 : space[20],
-              paddingHorizontal: props.stretch ? 0 : space[16],
-              borderBottomWidth: 1,
+              gap: space[4],
+              paddingHorizontal: props.stretch ? space[8] : space[12],
+              borderBottomWidth: border.hair,
               borderColor: c().border,
               ...props.style,
             }
@@ -87,10 +87,12 @@ export function Tabs<T extends string>(props: {
                 if (!option().disabled) props.onChange(option().value);
               }}
               hoverStyle={
-                sidebar() && !option().disabled
+                !option().disabled
                   ? {
                       backgroundColor: active()
-                        ? c().selected
+                        ? sidebar()
+                          ? c().selected
+                          : c().canvas
                         : c().selectedSoft,
                     }
                   : undefined
@@ -110,12 +112,17 @@ export function Tabs<T extends string>(props: {
                     }
                   : {
                       ...row,
+                      height: space[24] + space[4],
+                      paddingHorizontal: space[12],
                       gap: space[4],
                       ...(props.stretch
                         ? { flex: 1, justifyContent: "center" }
                         : {}),
-                      borderBottomWidth: border.thick,
-                      borderColor: active() ? c().ink : "transparent",
+                      borderRadius: radius.pill,
+                      borderWidth: border.hair,
+                      borderColor: active() ? c().border : "transparent",
+                      backgroundColor: active() ? c().canvas : "transparent",
+                      boxShadow: active() ? shadow().control : undefined,
                       cursor: option().disabled ? "default" : "pointer",
                       ...hoverFade(),
                       ...chosenFade(active()),
@@ -129,7 +136,7 @@ export function Tabs<T extends string>(props: {
                 weight={
                   active() && (props.boldActive ?? props.stretch)
                     ? weight.strong
-                    : active() && sidebar()
+                    : active()
                       ? weight.medium
                       : weight.regular
                 }
@@ -157,7 +164,10 @@ export function Tabs<T extends string>(props: {
   );
 }
 
-/** One bordered group of choices, backed by `createRovingFocus`: Board / List / Plan, Overview / Plan. */
+/**
+ * Zero-track airy pill switcher aligned with Tone UI v1.3 Lock 4 (`ToneSegmentedControl`),
+ * backed by `createRovingFocus`: Board / List / Plan, Overview / Plan.
+ */
 export function Segmented<T extends string>(props: {
   options: readonly { value: T; label: string; disabled?: boolean }[];
   value: T;
@@ -168,7 +178,7 @@ export function Segmented<T extends string>(props: {
   boldActive?: boolean;
   paddingHorizontal?: number;
   bordered?: boolean;
-  /** A lighter chosen state: the selected fill instead of the solid button colour. */
+  /** A lighter chosen state: crisp elevated paper capsule instead of solid ink pill. */
   subtle?: boolean;
   /** The darker outline the tablet header draws. */
   strong?: boolean;
@@ -194,13 +204,7 @@ export function Segmented<T extends string>(props: {
         ...row,
         alignItems: "stretch",
         height: props.height ?? space[24],
-        borderWidth: props.bordered === false ? 0 : 1,
-        borderColor: props.strong ? c().strong : c().border,
-        borderRadius: radius.md,
-        overflow: "hidden",
-        backgroundColor: props.bordered === false ? undefined : c().canvas,
-        // A boxed switch is pressed like a button, and stands where one does (DESIGN §8).
-        boxShadow: props.bordered === false ? undefined : shadow().control,
+        gap: space[2],
         flexShrink: 0,
       }}
     >
@@ -223,18 +227,28 @@ export function Segmented<T extends string>(props: {
               hoverStyle={
                 active() || option().disabled
                   ? undefined
-                  : { backgroundColor: c().selected }
+                  : { backgroundColor: c().selectedSoft }
               }
               focusVisibleStyle={focusRing(c(), "inset")}
               style={{
                 ...row,
                 paddingHorizontal: props.paddingHorizontal ?? space[8],
-                // The chosen segment is the palette's ink, not its brand (DESIGN §3).
+                borderRadius: radius.pill,
+                borderWidth: border.hair,
+                borderColor: active()
+                  ? props.subtle
+                    ? props.strong
+                      ? c().strong
+                      : c().border
+                    : c().ink
+                  : "transparent",
+                // The chosen segment is the palette's ink or paper capsule, not its brand (DESIGN §3).
                 backgroundColor: active()
                   ? props.subtle
                     ? c().canvas
                     : c().ink
                   : undefined,
+                boxShadow: active() ? shadow().control : undefined,
                 cursor: option().disabled ? "default" : "pointer",
                 ...hoverFade(),
                 ...chosenFade(active()),

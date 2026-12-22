@@ -64,6 +64,8 @@ export function Button(props: {
   exit?: boolean;
   /** Keyboard focus ring placement; "inset" keeps the ring inside views flush against an edge. */
   focusRingKind?: "ring" | "inset";
+  /** Allow skipping this button in the keyboard Tab order (e.g. inline clear inside SearchField). */
+  focusable?: boolean;
   style?: ViewStyle;
   onPress: () => void;
   onPressDown?: () => void;
@@ -117,6 +119,7 @@ export function Button(props: {
         props.controlRef?.(node);
       }}
       role="button"
+      focusable={props.focusable}
       hitSlop={touchSlop(props.style?.height ?? size())}
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       accessibilityState={press.accessibilityState()}

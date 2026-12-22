@@ -1,0 +1,10 @@
+id: tone-no-pastel-fill
+valid:
+  - "<View style={{ backgroundColor: c().surface, borderColor: c().border }} />"
+  - '<Icon name="warningFill" tone="warningInk" />'
+  - "const tone = { color: c().red };"
+invalid:
+  - "<View style={{ backgroundColor: c().warningFill }} />"
+  - "<View style={{ backgroundColor: c().redFill }} />"
+  - "<View style={{ backgroundColor: c().blueFill }} />"
+  - "<View style={{ backgroundColor: c().greenFill }} />"

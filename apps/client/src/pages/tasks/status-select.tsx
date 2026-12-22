@@ -16,17 +16,13 @@ import { uiText } from "../../i18n";
 import { StatusOptions, TaskMenu } from "./menu";
 import { statusName, TaskGlyph, tones } from "./status";
 
-/** The statuses whose trigger is tinted in their colour: running, waiting for review, done. */
-const statusFill = {
-  in_progress: "blueFill",
-  in_review: "warningFill",
-  done: "greenFill",
-} as const;
+/** The statuses whose trigger carries semantic emphasis: running, waiting for review, done. */
+const statusEmphasis = new Set(["in_progress", "in_review", "done"]);
 
 /**
  * Where a task's status is changed, on its page (the desktop rail, the tablet
- * header) and in the conversation panel: the status as a 28px trigger, tinted
- * in its colour while it runs, waits for review or is done, that opens the
+ * header) and in the conversation panel: the status as a 28px trigger, with a
+ * calm neutral surface and semantic glyph/label, that opens the
  * "Change status" popover, the seven with a hint under each (on a phone the
  * page's "Change status" sheet, the same seven). The keyboard
  * opens it from the focused trigger (Return, Space, Down), moves with the
@@ -54,12 +50,9 @@ export function StatusSelect(props: {
 }) {
   const c = colors();
   const { change, changing, status, statusError } = props.state;
-  const tint = () =>
-    statusFill[props.item.status as keyof typeof statusFill] as
-      | (typeof statusFill)[keyof typeof statusFill]
-      | undefined;
-  const plain = () => !!props.compact && !tint();
-  const ink = () => (tint() ? tones[props.item.status] : "ink");
+  const emphasized = () => statusEmphasis.has(props.item.status);
+  const plain = () => !!props.compact && !emphasized();
+  const ink = () => (emphasized() ? tones[props.item.status] : "ink");
   /** A change on its way: the trigger already shows it (`change`), only a second one waits. */
   const busy = () => changing() !== undefined;
   /** In the conversation panel: a 24px trigger with 12px glyphs. */
@@ -100,8 +93,8 @@ export function StatusSelect(props: {
           borderRadius: props.quiet ? radius.sm : radius.md,
           gap: space[4],
           borderWidth: props.quiet ? 0 : 1,
-          borderColor: tint() ? c()[tones[props.item.status]] : c().strong,
-          backgroundColor: tint() && !props.quiet ? c()[tint()!] : undefined,
+          borderColor: c().border,
+          backgroundColor: props.quiet ? undefined : c().surface,
           cursor: busy() ? "default" : "pointer",
         }}
       >

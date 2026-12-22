@@ -5,23 +5,21 @@ import type {
   ProjectView,
 } from "@yuki/client-contracts";
 import type { Layout } from "../../components";
-import { signal, View, windowSize } from "nsh";
+import { signal, View } from "nsh";
 import {
   Button,
   colors,
   dialogWidth,
-  fill,
   focusRing,
   grow,
   Icon,
   Label,
   Modal,
-  NativeDialog,
   row,
   SmoothScroll,
 } from "../../components";
 import { AgentFace } from "../../components/agent-face";
-import { CheckControl } from "../../components/check-control";
+import { CheckControl } from "../../ui/selection-controls";
 import { EmptyState } from "../../components/empty-state";
 import {
   canHover,
@@ -33,7 +31,7 @@ import {
   touchScreen,
   touchSlop,
 } from "../../components/menu";
-import { CloseButton } from "../../components/navigation-buttons";
+import { CloseButton } from "../../ui/button";
 import { showToast } from "../../components/toast";
 import {
   avatar,
@@ -41,7 +39,6 @@ import {
   icon,
   opacity,
   radius,
-  shadow,
   space,
   weight,
 } from "../../components/tokens";
@@ -442,6 +439,8 @@ export function StewardMenu(props: {
   );
 }
 
+const inviteListMaxHeight = 224;
+
 export function InviteAgents(props: {
   conversationId: string;
   members: MemberView[];
@@ -496,16 +495,6 @@ export function InviteAgents(props: {
     saving.set(false);
     if (result) props.onClose();
   }
-  const placement = () => ({
-    left: Math.max(
-      16,
-      Math.min(windowSize().width / 2 + 16, windowSize().width - 400),
-    ),
-    top: Math.max(
-      16,
-      Math.min(windowSize().height / 2 - 32, windowSize().height - 264),
-    ),
-  });
   const content = () => (
     <>
       <If when={!phone()}>
@@ -539,16 +528,7 @@ export function InviteAgents(props: {
           {uiText("membersCanReadTheGroupChat")}
         </Label>
         <SmoothScroll
-          style={
-            phone()
-              ? grow
-              : {
-                  maxHeight: Math.max(
-                    64,
-                    Math.min(225, windowSize().height - placement().top - 148),
-                  ),
-                }
-          }
+          style={phone() ? grow : { maxHeight: inviteListMaxHeight }}
           scrollbar={false}
         >
           <Each of={candidates()} key={(agent) => agent.id}>
@@ -642,7 +622,7 @@ export function InviteAgents(props: {
           label={uiText("cancel")}
           exit
           size={phone() ? control.sm : control.md}
-          tone={phone() ? "ghost" : "plain"}
+          tone="ghost"
           disabled={saving()}
           onPress={props.onClose}
         />
@@ -658,52 +638,18 @@ export function InviteAgents(props: {
     </>
   );
   return (
-    <If
-      when={props.layout === "tablet"}
-      else={
-        <Modal
-          title={title()}
-          width={dialogWidth.md}
-          height={phone() ? phoneSheetHeight : undefined}
-          phone={phone()}
-          sheet={phone()}
-          hideHeader={!phone()}
-          overPhoneNavigation
-          dismissible={!saving()}
-          onClose={props.onClose}
-        >
-          {content()}
-        </Modal>
-      }
+    <Modal
+      title={title()}
+      width={dialogWidth.md}
+      height={phone() ? phoneSheetHeight : undefined}
+      phone={phone()}
+      sheet={phone()}
+      hideHeader={!phone()}
+      overPhoneNavigation
+      dismissible={!saving()}
+      onClose={props.onClose}
     >
-      <NativeDialog
-        accessibilityLabel={title()}
-        animation="none"
-        style={fill}
-        backdropStyle={{ backgroundColor: c().sheetScrim }}
-        closeOnEscape={!saving()}
-        closeOnBackdropPress={!saving()}
-        onOpenChange={({ open }) => {
-          if (!open && !saving()) props.onClose();
-        }}
-      >
-        <View
-          role="dialog"
-          accessibilityLabel={title()}
-          style={{
-            position: "absolute",
-            ...placement(),
-            width: dialogWidth.md,
-            maxWidth: "100%",
-            borderWidth: 1,
-            borderColor: c().strong,
-            backgroundColor: c().canvas,
-            boxShadow: shadow().popover,
-          }}
-        >
-          {content()}
-        </View>
-      </NativeDialog>
-    </If>
+      {content()}
+    </Modal>
   );
 }

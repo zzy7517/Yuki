@@ -9,19 +9,18 @@ import type { Layout } from "../../components";
 import type { EmptyAction } from "../../components/empty-state";
 import type { LoadState } from "../../services/load-status";
 import { computed, signal, View } from "nsh";
+import { SearchField } from "../../ui";
 import {
   ActionItem,
   ActionMenu,
   Button,
   colors,
-  Field,
   grow,
   Header,
   Icon,
   Label,
   row,
   textFaces,
-  textStyle,
 } from "../../components";
 import { AgentFace } from "../../components/agent-face";
 import { EmptyState } from "../../components/empty-state";
@@ -34,7 +33,7 @@ import { useLoadState } from "../../services/load-status";
 import { taskDropZones } from "./drag";
 import { PhoneTaskList, TabletTaskList } from "./list";
 import { FilterTrigger, TaskMenu, TaskMenuItem, TaskMenuRule } from "./menu";
-import { Segmented } from "./segmented";
+import { Segmented } from "../../ui/tabs";
 import { StatusDot } from "../../components/status-dot";
 import { TaskListSkeleton } from "./skeleton";
 import { TaskGlyph } from "./status";
@@ -363,62 +362,23 @@ export function Tasks(props: {
           </If>
           <If when={!phone()}>
             <If when={!archive()} else={<View style={{ flex: 1 }} />}>
-              <View
+              <SearchField
+                label={uiText("searchTasks")}
+                placeholder={uiText("search")}
+                clearLabel={uiText("clearSearch")}
+                value={query()}
+                compact
+                onChange={query.set}
                 style={
                   tablet()
-                    ? {
-                        ...row,
-                        flex: 1,
-                        minWidth: 0,
-                        gap: space[4],
-                        marginLeft: space[4],
-                      }
+                    ? { flex: 1, minWidth: 0, marginLeft: space[4] }
                     : {
-                        ...row,
                         width: searchWidth,
-                        height: control.sm,
-                        paddingHorizontal: space[8],
-                        gap: space[8],
                         marginRight: space[8],
                         flexShrink: 0,
                       }
                 }
-              >
-                <Icon name="search" size={icon.sm} tone="muted" />
-                <Field
-                  label={uiText("searchTasks")}
-                  placeholder={uiText("search")}
-                  value={query()}
-                  onChange={query.set}
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    height: control.sm,
-                    paddingHorizontal: 0,
-                    paddingVertical: 0,
-                    borderWidth: 0,
-                    backgroundColor: "transparent",
-                    ...textStyle(type("small")),
-                  }}
-                />
-                <If when={query()}>
-                  <View
-                    role="button"
-                    accessibilityLabel={uiText("clearSearch")}
-                    onPress={() => query.set("")}
-                    hoverStyle={{ backgroundColor: c().selected }}
-                    style={{
-                      width: space[20],
-                      height: space[20],
-                      alignItems: "center",
-                      justifyContent: "center",
-                      cursor: "pointer",
-                    }}
-                  >
-                    <Icon name="close" size={icon.sm} />
-                  </View>
-                </If>
-              </View>
+              />
             </If>
             <View style={{ ...row, gap: tablet() ? space[12] : space[8] }}>
               <If when={!archive()}>
@@ -894,35 +854,15 @@ function ArchivedTasks(props: {
           <Label variant="small">{uiText("backToBoard")}</Label>
         </View>
       </View>
-      <View
-        style={{
-          ...row,
-          height: control.lg,
-          paddingHorizontal: space[12],
-          gap: space[8],
-          borderWidth: 1,
-          borderColor: c().border,
-          flexShrink: 0,
-        }}
-      >
-        <Icon name="search" size={icon.sm} tone="muted" />
-        <Field
-          label={uiText("searchTitleOrNumber")}
-          placeholder={uiText("searchTitleOrNumber")}
-          value={props.query}
-          onChange={props.onQuery}
-          style={{
-            flex: 1,
-            minWidth: 0,
-            height: control.md,
-            paddingHorizontal: 0,
-            paddingVertical: 0,
-            borderWidth: 0,
-            backgroundColor: "transparent",
-            ...textStyle(type("small")),
-          }}
-        />
-      </View>
+      <SearchField
+        label={uiText("searchTitleOrNumber")}
+        placeholder={uiText("searchTitleOrNumber")}
+        clearLabel={uiText("clearSearch")}
+        value={props.query}
+        compact
+        onChange={props.onQuery}
+        style={{ flexShrink: 0 }}
+      />
       <View
         style={{
           ...grow,

@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { palette } from "../src/components/theme";
 import {
   buildSequenceVectorSvg,
   hasMermaidFence,
@@ -201,12 +202,12 @@ test("task #196 message renders both diagrams by default, supports source toggle
   await app.waitFor("id:single-pane >> id:mermaid-card");
 
   const darkCardStyle = app.viewStyle("id:single-pane >> id:mermaid-card");
-  expect(darkCardStyle?.backgroundColor).toBe("#080809ff");
+  expect(darkCardStyle?.backgroundColor).toBe(`${palette("dark").canvas}ff`);
 
   // Switching to light theme updates colors cleanly.
   await app.setColorScheme("light");
   const lightCardStyle = app.viewStyle("id:single-pane >> id:mermaid-card");
-  expect(lightCardStyle?.backgroundColor).toBe("#fdfdfcff");
+  expect(lightCardStyle?.backgroundColor).toBe(`${palette("light").canvas}ff`);
 
   // Copy source writes exact original #196 mermaid source to clipboard.
   await app.press("id:single-pane >> label:Copy code");

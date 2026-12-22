@@ -13,11 +13,11 @@ const text = useText();
 test("running text has proportional faces and code keeps its own monospace stack", () => {
   const ui = systemFont.split(", ");
   const mono = monospaceFont.split(", ");
-  expect(ui[0]).toBe("Geist");
-  expect(ui).not.toContain("JetBrains Mono");
+  expect(ui[0]).toBe("Inter Variable");
+  expect(ui).not.toContain("IBM Plex Mono");
   expect(ui.at(-1)).toBe("sans-serif");
-  expect(mono[0]).toBe("JetBrains Mono");
-  expect(mono).not.toContain("Geist");
+  expect(mono[0]).toBe("IBM Plex Mono");
+  expect(mono).not.toContain("Inter Variable");
   expect(mono.at(-1)).toBe("monospace");
 });
 

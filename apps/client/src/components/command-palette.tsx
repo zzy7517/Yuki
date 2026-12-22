@@ -4,7 +4,7 @@ import { computed, effect, keymap, signal, View } from "nsh";
 import { uiText } from "../i18n";
 import { formatUnread } from "../services/unread";
 import { Modal, dialogWidth } from "../ui/dialog";
-import { Field } from "../ui/input";
+import { SearchField } from "../ui/search-field";
 import { createRovingFocus } from "../ui/behaviors/roving-focus";
 import { colors, focusRing, row } from "./theme";
 import { Caption, Icon, Label } from "./text";
@@ -165,11 +165,12 @@ export function CommandPalette(props: {
           testID="command-palette"
           style={{ gap: space[8], padding: space[12] }}
         >
-          <Field
+          <SearchField
             label={uiText("paletteSearch")}
             value={query()}
             placeholder={uiText("palettePlaceholder")}
             autoFocus
+            clearLabel={uiText("clearSearch")}
             accessibilityActiveDescendant={activeRow()}
             onCompositionChange={(event) => composing.set(event.composing)}
             onBlur={() => composing.set(false)}

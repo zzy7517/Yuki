@@ -3,13 +3,11 @@ import type { PaletteId } from "./palettes";
 import { setPalette } from "./palettes";
 import type { DensityName } from "./tokens";
 import { colorScheme, context } from "nsh";
-import geist from "../../assets/Geist-Regular.woff2";
-import "../../assets/Geist-Medium.woff2";
-import "../../assets/Geist-SemiBold.woff2";
-import jetbrains from "../../assets/JetBrainsMono-Regular.woff2";
-// JetBrains Mono's Bold (700) joins its Regular so a `fontWeight` of 600 draws Bold instead of a
-// bold the platform synthesizes.
-import "../../assets/JetBrainsMono-Bold.woff2";
+import inter from "../../assets/Inter-Variable.woff2";
+import instrumentSans from "../../assets/InstrumentSans-Variable.woff2";
+import ibmPlexMono from "../../assets/IBMPlexMono-Regular.woff2";
+import "../../assets/IBMPlexMono-Medium.woff2";
+import "../../assets/IBMPlexMono-SemiBold.woff2";
 import { border, densities, focus } from "./tokens";
 
 /** Media stays on a dark backing even when the surrounding UI is light. */
@@ -24,37 +22,37 @@ export const media = {
   creditShade: "linear-gradient(0deg, #00000099 0%, #00000000 30%)",
 } as const;
 
-/** Default: Tone Sand warm-neutral surfaces and ink (90/9/1); color is reserved for states. */
+/** Default: Tone UI v1.3 Pure Architectural Neutral surfaces and ink (90/9/1) with WCAG 1.4.11 >= 3:1 control borders. */
 export const light = {
-  canvas: "#fdfdfc",
+  canvas: "#ffffff",
   input: "#ffffff",
-  surface: "#f6f5f2",
-  chrome: "#f6f5f2",
-  selected: "#ebe9e3",
-  ink: "#1c1b18",
-  muted: "#605d56",
-  mutedInk: "#3d3b36",
-  faint: "#7a7770",
-  border: "#e6e4dd",
-  strong: "#cfccc3",
-  button: "#1c1b18",
-  buttonInk: "#fdfdfc",
-  brand: "#1c1b18",
-  blue: "#006cb5",
-  blueFill: "#ebf3f9",
-  green: "#0d7441",
-  greenFill: "#ebf4ef",
-  warning: "#8f5900",
-  warningInk: "#804f00",
-  warningFill: "#f5efe2",
-  warningLine: "#8f590066",
-  red: "#b81f2b",
-  redFill: "#f7eaec",
-  ring: "#75726a",
-  selectedSoft: "#ebe9e380",
-  overlay: "#1c1b1808",
-  scrim: "#1c1b181e",
-  sheetScrim: "#1c1b1829",
+  surface: "#fafafa",
+  chrome: "#fafafa",
+  selected: "#f4f4f5",
+  ink: "#09090b",
+  muted: "#505056",
+  mutedInk: "#323236",
+  faint: "#64646b",
+  border: "#e8e8eb",
+  strong: "#8c8c91",
+  button: "#09090b",
+  buttonInk: "#ffffff",
+  brand: "#09090b",
+  blue: "#2563a8",
+  blueFill: "#edf4fb",
+  green: "#1a7e64",
+  greenFill: "#eaf5f2",
+  warning: "#9a6300",
+  warningInk: "#8a5700",
+  warningFill: "#f7f1e3",
+  warningLine: "#9a630066",
+  red: "#ce2d32",
+  redFill: "#fbecef",
+  ring: "#71717a",
+  selectedSoft: "#f4f4f580",
+  overlay: "#09090b08",
+  scrim: "#09090b1e",
+  sheetScrim: "#09090b29",
   highlight: "#f5e6a8",
   // Validated 4-series categorical chart colors (all >= 3:1 vs canvas & surface, CVD Delta E >= 11.5).
   chartInput: "#257de0",
@@ -63,33 +61,33 @@ export const light = {
   chartCacheRead: "#6a4ce2",
 };
 
-/** Obsidian center over translucent smoked-glass chrome, with crisp high-contrast ink. */
+/** Tone UI v1.3 Pure Architectural Neutral dark center over translucent smoked-glass chrome. */
 const dark: typeof light = {
-  canvas: "#080809",
-  input: "#0e0e10",
-  surface: "#161619",
-  chrome: "#131316a8",
-  selected: "#232328",
+  canvas: "#0a0a0b",
+  input: "#121213",
+  surface: "#171719",
+  chrome: "#121213a8",
+  selected: "#222225",
   ink: "#fafafa",
-  muted: "#a0a0aa",
-  mutedInk: "#dadade",
-  faint: "#787882",
-  border: "#ffffff20",
-  strong: "#45454f",
+  muted: "#b4b4ba",
+  mutedInk: "#d4d4d8",
+  faint: "#94949b",
+  border: "#262629",
+  strong: "#6d6d73",
   button: "#fafafa",
-  buttonInk: "#080809",
+  buttonInk: "#0a0a0b",
   brand: "#fafafa",
-  blue: "#68b5f8",
+  blue: "#5aa8f5",
   blueFill: "#112233",
-  green: "#4cc98a",
+  green: "#3cc497",
   greenFill: "#10241a",
-  warning: "#e8b85c",
-  warningInk: "#f0aa38",
+  warning: "#ffc53d",
+  warningInk: "#f5b831",
   warningFill: "#261e10",
-  warningLine: "#f0aa3866",
-  red: "#ff6b78",
+  warningLine: "#ffc53d66",
+  red: "#f26368",
   redFill: "#2d1418",
-  ring: "#9898a2",
+  ring: "#94949b",
   selectedSoft: "#ffffff14",
   overlay: "#ffffff0a",
   scrim: "#00000066",
@@ -102,13 +100,57 @@ const dark: typeof light = {
   chartCacheRead: "#9887ef",
 };
 
+/** Optional built-in warm-neutral Tone Sand preset (retained from Tone UI v1.2). */
+export const sandLight: typeof light = {
+  ...light,
+  canvas: "#fdfdfc",
+  input: "#ffffff",
+  surface: "#f6f5f2",
+  chrome: "#f6f5f2",
+  selected: "#ebe9e3",
+  ink: "#1c1b18",
+  muted: "#605d56",
+  mutedInk: "#3d3b36",
+  faint: "#7a7770",
+  border: "#e6e4dd",
+  strong: "#8c8981",
+  button: "#1c1b18",
+  buttonInk: "#fdfdfc",
+  brand: "#1c1b18",
+  ring: "#75726a",
+  selectedSoft: "#ebe9e380",
+  overlay: "#1c1b1808",
+  scrim: "#1c1b181e",
+  sheetScrim: "#1c1b1829",
+};
+
+export const sandDark: typeof light = {
+  ...dark,
+  canvas: "#141413",
+  input: "#191917",
+  surface: "#1f1e1c",
+  chrome: "#181816a8",
+  selected: "#292825",
+  ink: "#f3f2ee",
+  muted: "#a9a69d",
+  mutedInk: "#d5d2ca",
+  faint: "#8e8b82",
+  border: "#2e2d29",
+  strong: "#716e66",
+  button: "#f3f2ee",
+  buttonInk: "#141413",
+  brand: "#f3f2ee",
+  ring: "#8e8b82",
+};
+
 export const Palette = context<() => typeof light>(() => light);
 
-/** Use the neutral default until the device has loaded an imported theme. */
+/** Use the neutral default until the device has loaded a built-in or imported theme. */
 export function palette(
   mode: "light" | "dark",
   paletteId: PaletteId = "default",
 ): typeof light {
+  if (paletteId === "sand") return mode === "dark" ? sandDark : sandLight;
   const fallback = mode === "dark" ? dark : light;
   return setPalette(paletteId, mode) ?? fallback;
 }
@@ -164,16 +206,19 @@ export const fill: ViewStyle = {
 // Name CJK faces before the final monospace fallback to avoid serif glyphs on Windows
 // in Chinese code. Leave emoji and missing glyphs to the platform.
 const systemCjk =
-  '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC"';
+  '"MiSans", "HarmonyOS Sans SC", "OPPO Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC"';
 const systemSans = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto';
 const systemMono =
   'ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono"';
 
-/** Interface and running text share the three weights used by the type scale. */
-export const systemFont = `${geist}, ${systemSans}, ${systemCjk}, system-ui, sans-serif`;
+/** Display headings (>= 24px) follow Tone UI v1.3 Instrument Sans + Inter + CJK stack. */
+export const displayFont = `${instrumentSans}, ${inter}, ${systemSans}, ${systemCjk}, system-ui, sans-serif`;
 
-/** Keep code, paths and aligned numbers independent of the interface preference. */
-export const monospaceFont = `${jetbrains}, ${systemMono}, ${systemCjk}, monospace`;
+/** Interface and running text follow Tone UI v1.3 Inter v4.1 + CJK stack. */
+export const systemFont = `${inter}, ${systemSans}, ${systemCjk}, system-ui, sans-serif`;
+
+/** Code, paths and aligned numbers follow Tone UI v1.3 IBM Plex Mono + CJK stack. */
+export const monospaceFont = `${ibmPlexMono}, ${systemMono}, ${systemCjk}, monospace`;
 
 export const Fonts = context<() => { interface: string; mono: string }>(() => ({
   interface: "",

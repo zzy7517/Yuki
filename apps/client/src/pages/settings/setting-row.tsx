@@ -39,22 +39,6 @@ export function tokens(count: number) {
     .toLowerCase();
 }
 
-export function SettingRow(props: {
-  icon: IconName;
-  title: string;
-  detail?: string;
-  onPress?: () => void;
-}) {
-  return (
-    <ListRow
-      title={props.title}
-      detail={props.detail}
-      leading={<Icon name={props.icon} />}
-      onPress={props.onPress}
-    />
-  );
-}
-
 /** The model menu's width on an agent's row: as wide as a model's name, and no wider. */
 const rowModelWidth = 160;
 

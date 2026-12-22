@@ -31,8 +31,9 @@ import {
   space,
   weight,
 } from "../../components/tokens";
-import { CheckControl } from "../../components/check-control";
+import { CheckControl } from "../../ui/selection-controls";
 import { showToast } from "../../components/toast";
+import { FloatingBar, SearchField } from "../../ui";
 import { createDataTable, DataTableToolbar } from "../../ui/data-table";
 import { uiText, useText } from "../../i18n";
 import { follow, relativeTime, useHost } from "../../services/host";
@@ -548,8 +549,8 @@ function ProjectList(props: {
             ...(anyFilter()
               ? {
                   borderWidth: 1,
-                  borderColor: c().blue,
-                  backgroundColor: c().blueFill,
+                  borderColor: c().strong,
+                  backgroundColor: c().selected,
                 }
               : {}),
           }}
@@ -601,56 +602,18 @@ function ProjectList(props: {
           />
         </If>
         <If when={!phone()}>
-          <View
+          <SearchField
+            label={uiText("projectsSearch")}
+            placeholder={uiText("projectsSearchPlaceholder")}
+            clearLabel={uiText("projectsClearSearch")}
+            value={query()}
+            onChange={query.set}
+            compact
             style={{
-              ...row,
               width: tablet() ? searchWidth * 0.75 : searchWidth,
-              height: control.lg,
-              paddingHorizontal: space[8],
-              gap: space[8],
               flexShrink: 0,
-              borderWidth: 1,
-              borderColor: c().strong,
-              borderRadius: radius.md,
             }}
-          >
-            <Icon name="search" size={icon.sm} tone="muted" />
-            <Field
-              label={uiText("projectsSearch")}
-              placeholder={uiText("projectsSearchPlaceholder")}
-              value={query()}
-              onChange={query.set}
-              style={{
-                flex: 1,
-                minWidth: 0,
-                height: control.sm,
-                paddingHorizontal: 0,
-                paddingVertical: 0,
-                borderWidth: 0,
-                backgroundColor: "transparent",
-                ...textStyle(type("small")),
-              }}
-            />
-            <If when={query()}>
-              <View
-                role="button"
-                accessibilityLabel={uiText("projectsClearSearch")}
-                onPress={() => query.set("")}
-                hoverStyle={{ backgroundColor: c().selected }}
-                focusVisibleStyle={focusRing(c(), "inset")}
-                style={{
-                  width: space[16],
-                  height: space[16],
-                  alignItems: "center",
-                  justifyContent: "center",
-                  cursor: "pointer",
-                  borderRadius: radius.pill,
-                }}
-              >
-                <Icon name="close" size={icon.sm} tone="muted" />
-              </View>
-            </If>
-          </View>
+          />
         </If>
         <View style={{ flex: 1 }} />
         <ActionMenu
@@ -738,14 +701,16 @@ function ProjectList(props: {
             backgroundColor: c().canvas,
           }}
         >
-          <Field
+          <SearchField
             label={uiText("projectsSearch")}
             placeholder={uiText("projectsSearchPlaceholder")}
+            clearLabel={uiText("projectsClearSearch")}
             value={query()}
             onChange={query.set}
             autoFocus
             compact
-            style={{ width: "100%", backgroundColor: c().canvas }}
+            style={{ width: "100%" }}
+            inputStyle={{ backgroundColor: c().canvas }}
           />
         </View>
       </If>
@@ -1774,63 +1739,22 @@ function BatchBar(props: {
   onClear: () => void;
   onArchive: (archived: boolean) => void;
 }) {
-  const c = colors();
   return (
-    <View
-      style={{
-        position: "absolute",
-        left: 0,
-        right: 0,
-        bottom: space[16],
-        alignItems: "center",
-        pointerEvents: "none",
-      }}
+    <FloatingBar
+      count={props.count}
+      label={uiText("projectsSelected", { count: props.count })}
+      clearLabel={uiText("projectsSelectedClear")}
+      onClear={props.onClear}
     >
-      <View
-        style={{
-          ...row,
-          alignItems: "center",
-          gap: space[8],
-          height: batchBarHeight,
-          paddingLeft: space[12],
-          paddingRight: space[8],
-          borderRadius: radius.lg,
-          borderWidth: 1,
-          borderColor: c().border,
-          backgroundColor: c().canvas,
-          boxShadow: shadow().popover,
-          pointerEvents: "auto",
-        }}
-      >
-        <Label variant="small" weight={weight.strong}>
-          {uiText("projectsSelected", { count: props.count })}
-        </Label>
-        <Button
-          label={uiText("projectsSelectedClear")}
-          icon="close"
-          iconOnly
-          iconSize={icon.md}
-          tone="ghost"
-          size={control.sm}
-          onPress={props.onClear}
-        />
-        <View
-          style={{
-            width: border.hair,
-            height: space[16],
-            backgroundColor: c().border,
-          }}
-        />
-        <Button
-          label={
-            props.archived ? uiText("projectRestore") : uiText("projectRemove")
-          }
-          icon={props.archived ? "refresh" : "archive"}
-          tone="ghost"
-          size={control.sm}
-          onPress={() => props.onArchive(!props.archived)}
-        />
-      </View>
-    </View>
+      <Button
+        label={
+          props.archived ? uiText("projectRestore") : uiText("projectRemove")
+        }
+        icon={props.archived ? "refresh" : "archive"}
+        tone="ghost"
+        size={control.sm}
+        onPress={() => props.onArchive(!props.archived)}
+      />
+    </FloatingBar>
   );
 }

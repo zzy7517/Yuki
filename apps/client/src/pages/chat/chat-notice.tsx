@@ -1,7 +1,5 @@
 import type { JSX } from "nsh";
-import { View } from "nsh";
-import { colors, Icon, row } from "../../components";
-import { border, control, space } from "../../components/tokens";
+import { Banner } from "../../ui/banner";
 
 /**
  * One line of warning above a chat: what stops it or is wrong with it, and the control that
@@ -12,28 +10,9 @@ export function Notice(props: {
   testID: string;
   children?: JSX.Element;
 }) {
-  const c = colors();
   return (
-    <View
-      testID={props.testID}
-      role="alert"
-      style={{
-        ...(props.phone
-          ? { flexDirection: "column", alignItems: "stretch" }
-          : { ...row, alignItems: "center" }),
-        paddingVertical: space[8],
-        paddingHorizontal: space[16],
-        gap: space[8],
-        flexShrink: 0,
-        backgroundColor: c().warningFill,
-        borderBottomWidth: border.hair,
-        borderColor: c().warning,
-      }}
-    >
-      <If when={!props.phone}>
-        <Icon name="warning" tone="warningInk" size={control.sm} />
-      </If>
+    <Banner tone="warning" phone={props.phone} testID={props.testID}>
       {props.children}
-    </View>
+    </Banner>
   );
 }

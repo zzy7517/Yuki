@@ -22,6 +22,7 @@ import {
   textStyle,
 } from "../../../components";
 import { Badge } from "../../../ui/badge";
+import { SearchField } from "../../../ui/search-field";
 import { showToast } from "../../../components/toast";
 import { shownWhile } from "../../../components/pending";
 import {
@@ -335,15 +336,15 @@ export function SshHostForm(props: {
           <Label variant="small" tone="muted">
             {uiText("sshConfigPickerHint")}
           </Label>
-          <Field
+          <SearchField
             label={uiText("sshFilterHosts")}
             placeholder={uiText("sshConfigFilterPlaceholder")}
             value={filter()}
             autoFocus={!phone()}
             onChange={filter.set}
-            style={{
+            inputStyle={{
               ...field,
-              paddingHorizontal: space[12],
+              paddingLeft: space[12],
               backgroundColor: c().canvas,
             }}
           />

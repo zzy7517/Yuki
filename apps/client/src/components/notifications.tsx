@@ -21,7 +21,16 @@ import { screenInsets } from "./safe-area";
 import { Icon, Label } from "./text";
 import { colors, fill, row, Screen } from "./theme";
 import { hasToasts, ToastStack } from "./toast";
-import { border, control, icon, layer, shadow, space, weight } from "./tokens";
+import {
+  border,
+  control,
+  icon,
+  layer,
+  radius,
+  shadow,
+  space,
+  weight,
+} from "./tokens";
 
 const hostErrorMaxWidth = 480;
 const wideNotificationWidth = 1080;
@@ -79,9 +88,8 @@ function HostErrorAlert(props: {
         maxWidth: props.phone() ? "100%" : hostErrorMaxWidth,
         backgroundColor: c().canvas,
         borderWidth: 1,
-        borderLeftWidth: border.thick,
-        borderColor: c().border,
-        borderLeftColor: c().red,
+        borderColor: c().red,
+        borderRadius: radius.lg,
         boxShadow: shadow().float,
         pointerEvents: "auto",
       }}
@@ -103,7 +111,10 @@ function HostErrorAlert(props: {
             flexShrink: 0,
             alignItems: "center",
             justifyContent: "center",
-            backgroundColor: c().redFill,
+            borderRadius: radius.sm,
+            borderWidth: border.hair,
+            borderColor: c().border,
+            backgroundColor: c().surface,
           }}
         >
           <Icon name="warning" size={icon.md} tone="red" />

@@ -21,7 +21,7 @@ import {
   textStyle,
 } from "../../../components";
 import { createFieldValidation, FormField } from "../../../ui/input";
-import { DownloadProgressBar } from "../../../components/download-progress";
+import { DownloadProgressBar } from "../../../ui/progress";
 import { shownWhile } from "../../../components/pending";
 import { control, opacity, space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";

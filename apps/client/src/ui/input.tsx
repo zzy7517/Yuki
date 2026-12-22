@@ -162,6 +162,7 @@ export function Field(
       style={{
         color: color().ink,
         placeholderColor: props.compact ? color().faint : color().muted,
+        // design-value: invalid input wash over motion.error until corrected
         backgroundColor: props.invalid ? color().redFill : color().input,
         fontFamily: fontFamily(fonts().interface),
         fontSmoothing: textSmoothing(),

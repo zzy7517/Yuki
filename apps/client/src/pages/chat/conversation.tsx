@@ -34,6 +34,7 @@ import {
   row,
 } from "../../components";
 import { AgentFace } from "../../components/agent-face";
+import { Banner } from "../../ui/banner";
 import { hint } from "../../ui/button";
 import { canHover } from "../../components/menu";
 import { hoverFade } from "../../components/motion";
@@ -1113,23 +1114,10 @@ export function Conversation(props: {
               </View>
             </If>
             <If when={offline()}>
-              <View
-                role="alert"
-                style={{
-                  ...row,
-                  paddingVertical: space[8],
-                  paddingHorizontal: space[16],
-                  gap: space[8],
-                  backgroundColor: c().warningFill,
-                  borderBottomWidth: 1,
-                  borderColor: c().warning,
-                }}
-              >
-                <Icon name="warning" tone="warningInk" size={icon.md} />
-                <Label variant="small" tone="warningInk" style={{ flex: 1 }}>
-                  {uiText("connectionLostReconnectingWhatYouSee")}
-                </Label>
-              </View>
+              <Banner
+                tone="warning"
+                text={uiText("connectionLostReconnectingWhatYouSee")}
+              />
             </If>
             <If when={link()}>
               {(one) => <MachineLinkNote link={one()} what="talk" />}

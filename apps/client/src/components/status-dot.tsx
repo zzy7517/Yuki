@@ -1,6 +1,5 @@
-import type { ViewStyle } from "nsh";
-import { View } from "nsh";
-import { border, radius, space } from "./tokens";
+import { Image, View } from "nsh";
+import { radius, space } from "./tokens";
 
 export const dotSize = space[8];
 
@@ -14,27 +13,22 @@ export function dotFace(state: {
   return state.running ? "ring" : "disc";
 }
 
-/** A cross of two bars in the dot's room, each a little in from the dot's edge. */
-function Cross(props: { size: number; color: string }) {
-  const inset = Math.max(1, Math.round(props.size / 8));
-  const thick = props.size >= space[16] ? border.thick : border.hair;
-  const top = (props.size - thick) / 2;
-  const bar = (turn: number): ViewStyle => ({
-    position: "absolute",
-    left: inset,
-    right: inset,
-    top,
-    height: thick,
-    borderRadius: radius.pill,
-    backgroundColor: props.color,
-    rotate: turn,
-  });
-  return (
-    <>
-      <View style={bar(45)} />
-      <View style={bar(-45)} />
-    </>
-  );
+/**
+ * Optical 1.5px linear status SVG aligned with Tone UI v1.3 Lock 6 (`TONE-024`):
+ * replaces legacy solid status dots with crisp 1.5px stroke glyphs (cross-circle for failed,
+ * 270° open arc for running, hollow status ring for steady/idle).
+ */
+function linearGlyph(face: "cross" | "ring" | "disc", color: string): string {
+  const stroke = `fill="none" stroke="${color}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"`;
+  const body =
+    face === "cross"
+      ? `<circle cx="8" cy="8" r="6" ${stroke}/><path d="M5.75 5.75L10.25 10.25M10.25 5.75L5.75 10.25" ${stroke}/>`
+      : face === "ring"
+        ? `<path d="M14 8A6 6 0 1 1 8 2" ${stroke}/>`
+        : `<circle cx="8" cy="8" r="5.5" ${stroke}/><circle cx="8" cy="8" r="2" ${stroke}/>`;
+  return `data:image/svg+xml,${encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${body}</svg>`,
+  )}`;
 }
 
 export function StatusDot(props: {
@@ -42,14 +36,15 @@ export function StatusDot(props: {
   size?: number;
   opacity?: number;
   testID?: string;
-  /** The state is under way (running, connecting, starting): an open ring. */
+  /** The state is under way (running, connecting, starting): an open 1.5px arc ring. */
   running?: boolean;
-  /** The state failed or is blocked: a cross in the same colour, so it is not told by colour alone. */
+  /** The state failed or is blocked: a 1.5px linear cross-circle, not colour alone. */
   failed?: boolean;
 }) {
   const size = () => props.size ?? dotSize;
   const face = () =>
     dotFace({ failed: props.failed, running: props.running, size: size() });
+  const tiny = () => size() < dotSize;
   return (
     <View
       testID={props.testID}
@@ -58,15 +53,19 @@ export function StatusDot(props: {
         width: size(),
         height: size(),
         borderRadius: radius.pill,
-        backgroundColor: face() === "disc" ? props.color : undefined,
-        borderWidth: face() === "ring" ? border.hair : 0,
-        borderColor: props.color,
+        backgroundColor: tiny() ? props.color : undefined,
         opacity: props.opacity ?? 1,
         flexShrink: 0,
+        alignItems: "center",
+        justifyContent: "center",
       }}
     >
-      <If when={face() === "cross"}>
-        <Cross size={size()} color={props.color} />
+      <If when={!tiny()}>
+        <Image
+          src={linearGlyph(face(), props.color)}
+          fadeDuration={0}
+          style={{ width: size(), height: size() }}
+        />
       </If>
     </View>
   );

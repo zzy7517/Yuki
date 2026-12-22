@@ -14,6 +14,7 @@ import {
 } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { DisclosureMark } from "../../../ui/disclosure";
+import { ThinkingShimmer } from "../../../ui/thinking-shimmer";
 import { toolDescription } from "./run-timing";
 
 /** Compact rows live inside the reasoning panel. The transcript also shows inputs and images. */
@@ -179,9 +180,18 @@ function ToolTraceStep(props: {
           </>
         }
       >
-        <Label variant="small" lines={1} style={{ flex: 1, minWidth: 0 }}>
-          {label()}
-        </Label>
+        <If
+          when={running()}
+          else={
+            <Label variant="small" lines={1} style={{ flex: 1, minWidth: 0 }}>
+              {label()}
+            </Label>
+          }
+        >
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <ThinkingShimmer text={label()} variant="small" lines={1} />
+          </View>
+        </If>
       </If>
       <View
         testID={

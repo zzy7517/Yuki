@@ -133,7 +133,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 - **按主题支持的模式验收。** 通用界面要在默认主题下检查亮暗两套，单色模式主题只验它提供的那套；「复用了已有的颜色」不等于「两套都验过」。
 - **底色和状态色分开。** 黑白主题的页面、侧栏和边框用中性灰，四种状态色的含义不变。
 
-**主题**（[`components/palettes.ts`](../apps/client/src/components/palettes.ts)）：内置主题只有黑白（`default`），可选跟随系统、浅色或深色。外观页先显示黑白，再显示用户导入的主题。[主题预览](../apps/client/src/pages/settings/theme-preview.tsx)按实际可用的模式绘制标题栏、侧栏、聊天区和输入框。预览窗口保持 16∶10，卡片连同外边距最宽 224，手机每行两张。单模式主题只显示支持的模式，切回双模式时恢复原偏好。换主题只改配色，组件共用同一套布局、内容和交互。聊天列表的分组和顺序见 [chat-list-skins.test.tsx](../apps/client/test/chat-list-skins.test.tsx)。
+**主题**（[`components/palettes.ts`](../apps/client/src/components/palettes.ts)）：内置默认主题为 Tone UI v1.3 纯中性黑白（`default`，Pure Architectural Neutral：`#ffffff`/`#fafafa`/`#09090b`，暗色 `#0a0a0b`/`#171719`/`#fafafa`，控件边框 `strong` 满足 WCAG 1.4.11 `>= 3:1`），同时保留暖中性 **Tone Sand**（`sand`）作为内置可选主题，可选跟随系统、浅色或深色。外观页先显示内置主题，再显示用户导入的主题。[主题预览](../apps/client/src/pages/settings/theme-preview.tsx)按实际可用的模式绘制标题栏、侧栏、聊天区和输入框。预览窗口保持 16∶10，卡片连同外边距最宽 224，手机每行两张。单模式主题只显示支持的模式，切回双模式时恢复原偏好。换主题只改配色，组件共用同一套布局、内容和交互。聊天列表的分组和顺序见 [chat-list-skins.test.tsx](../apps/client/test/chat-list-skins.test.tsx)。
 
 启动时 [`storedPalette`](../apps/client/src/app/appearance-preferences.ts) 保留 `local:` 开头的主题 ID，其余值都按黑白显示。已移除的主题（包括 `win98`、`xp`）也走这条规则。读取时不改写原值，不改变明暗模式、字体或聊天偏好。用户下次选择主题时才保存新 ID。启动和重载用例见 [appearance.test.tsx](../apps/client/test/appearance.test.tsx)。
 
@@ -143,12 +143,12 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 4. 字体和分工
 
-侧栏、标题、消息、输入框共用比例字体 Geist（400、500、600）。行内代码、代码块、分支、路径、diff 行号、工作区编辑器和命令输出使用 JetBrains Mono（400、700）。两族共约 325 KB，均为仓库已有的 OFL 字体，许可见 [README 的「许可与致谢」](../README.md#许可与致谢)。[同一段对话的改前改后截图和选型依据](design/fonts/README.md)。
+侧栏、标题、消息、输入框对齐 Tone UI v1.3 字体栈，使用自托管比例字体 Inter v4.1（Variable）与展示字体 Instrument Sans（Variable）。行内代码、代码块、分支、路径、diff 行号、工作区编辑器和命令输出使用自托管 IBM Plex Mono（400、500、600）。整套字体约 223 KB，均为本地打包的 OFL 字体，不外链上游 CDN。
 
 外观设置分别保存界面和等宽字体。`App.tsx` 通过 `Fonts.Provider` 传递用户偏好，`components/theme.ts` 统一补齐两条字体栈。缺字按字形回退。
 
-- 界面首选用户指定的字体。未指定时，依次尝试 Geist、`-apple-system`、BlinkMacSystemFont、Segoe UI、Roboto、系统中文、`system-ui`、`sans-serif`。
-- 等宽依次尝试用户指定的等宽字体、JetBrains Mono、`ui-monospace`、Cascadia Mono、SF Mono、Menlo、Consolas、Liberation Mono、DejaVu Sans Mono、Noto Sans Mono、系统中文、`monospace`。保留 JetBrains Mono 的代码连字。
+- 界面首选用户指定的字体。未指定时，依次尝试 Inter Variable、`-apple-system`、BlinkMacSystemFont、Segoe UI、Roboto、中文屏显栈（MiSans、HarmonyOS Sans SC、OPPO Sans、系统中文）、`system-ui`、`sans-serif`。
+- 等宽依次尝试用户指定的等宽字体、IBM Plex Mono、`ui-monospace`、Cascadia Mono、SF Mono、Menlo、Consolas、Liberation Mono、DejaVu Sans Mono、Noto Sans Mono、中文屏显栈、`monospace`。
 - 两处的系统中文顺序都是 PingFang SC、Hiragino Sans GB、Microsoft YaHei、Noto Sans CJK SC、Noto Sans SC、Source Han Sans SC。emoji 由平台补字，图标仍用原来的图形资源。嵌入的 widget 只收到字体栈，依赖本机安装的字体。
 
 ## 5. 字阶、行高、字重
@@ -191,7 +191,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 7. 圆角梯子
 
-`tokens.ts` 的 `radius`：`sm` 4、`md` 6、`lg` 8、`xl` 12、`pill` 999。它是这里唯一不在 4 的网格上的尺子，因为角要在这个步长上才读得出是角，再上一档就读成了别的。梯子取自 multica，记在 §17。
+`tokens.ts` 的 `radius` 对齐 Tone UI v1.3 阶梯：`sm` 6、`md` 10、`lg` 16、`xl` 22、`pill` 999。它是这里唯一不在 4 的网格上的尺子，因为角要在这个步长上才读得出是角，再上一档就读成了别的。
 
 | 档     | 给什么                                                                                       |
 | ------ | -------------------------------------------------------------------------------------------- |
@@ -563,6 +563,12 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 - 搜不到东西的空状态只有一个按钮（§13）：项目页同时有搜索词、筛选和范围时，先给「清除搜索」，清了以后才给下一个（筛选、范围的控件一直在工具栏里）。
 
 ## 17. 决定记录
+
+**2026-12-22 · 全量跟进 Tone UI v1.3.0（`95cdb924`）组件、规范与字体栈对齐（#227）。**
+
+- **视觉基础与字体**：默认主题切至 Tone UI v1.3 Pure Architectural Neutral（`#ffffff`/`#fafafa`/`#09090b`，暗色 `#0a0a0b`/`#171719`/`#fafafa`），控件边框 `strong` 满足 WCAG 1.4.11 `>= 3:1`；原暖中性 Tone Sand 保留为内置可选主题 `sand`；圆角升级为 `6/10/16/22/999`；自托管字体栈切至 `Inter Variable` + `Instrument Sans` + `IBM Plex Mono`（400/500/600，约 223 KB，移除 Geist / JetBrains Mono）并在中文栈前置 `MiSans` / `HarmonyOS Sans SC` / `OPPO Sans`。
+- **原语与去糖果盒（`TONE-024`）**：新增 `ui/banner.tsx`、`ui/floating-bar.tsx`、`ui/progress.tsx`、`ui/kbd.tsx`、`ui/thinking-shimmer.tsx`；清零聊天/任务/资源库/通知/编辑器中所有 `*Fill` 糖果色状态盒（仅 Diff 行、瞬间完成/跳转闪烁与无效输入提示保留并受守卫约束），2.5D 蜂巢总览（`workspace-overview.tsx`）本轮不动；`Tabs` 与 `Segmented` 升级为零轨道轻量悬浮胶囊（Lock 4）；`StatusDot` 升级为 `1.5px` 线性语义 SVG 图标（Lock 6）；`KpiCard` 与 `CodeBlock` 补齐方向箭头、行号与语言标签，`ReasoningPanel` 与 `ToolTraceStep` 接入 `ThinkingShimmer`。
+- **旧代码收敛与防回潮守卫**：全仓 13 处裸 `<Field>` 搜索框收口至 `SearchField`，`mcp/server-form.tsx`、`channels.tsx`、`tasks/new-task.tsx` 补齐 `FormField` + `createFieldValidation`；修复 `members.tsx` 平板直角框（切回 `Modal`）、`agent-request.tsx` 折叠箭头（切回 `Disclosure`）、`ConfirmDialog`/`FieldDialog` 取消按钮（统一 `tone="ghost"`）与 `approvals.tsx` 裸按钮；删除 10 个历史转发包装文件（`components/{toggle-switch,check-control,navigation-buttons,model-select,select,modal,header,pane-handle,download-progress}.tsx` 与 `pages/tasks/segmented.tsx`）及 `pages/settings/setting-row.tsx` 重名 `SettingRow`；在 `apps/client/lint/ast-grep/rules/` 新增 `tone-no-legacy-imports` 与 `tone-no-pastel-fill` 静态守卫。
 
 **2026-12-22 · 侧栏 Leader 和默认 Leader 用 Codex 标志代替运行时名称。** 桌面侧栏的全局 Leader 行，以及设置 › Leader › 默认 Leader 的当前按钮，在当前配置是 Codex 运行方式时只画标志，不再写出 `codex` / `Codex`。模型、思考等级、机器名（按钮上原有的）、头像、运行状态和下拉入口保留；具名智能体的名称保留。其他运行方式仍写名称。选择菜单、其他设置按钮和输入框原有的标志规则不改。读屏名称仍包含原来的运行时名称。侧栏窄于默认宽度时，这一段说明仍按原规则收起。
 

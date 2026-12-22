@@ -104,7 +104,7 @@ export function Chip(props: {
             : props.tone === "warning"
               ? c().warning
               : c().strong,
-        backgroundColor: props.tone === "red" ? c().redFill : c().selected,
+        backgroundColor: props.tone === "red" ? c().surface : c().selected,
         opacity: props.dim ? opacity.muted : 1,
       }}
     >
@@ -253,12 +253,12 @@ export function MentionChip(props: {
       style={{
         fontFamily: fontFamily(fonts().interface),
         fontSize: type(props.variant ?? "body").size,
-        color: c().blue,
-        backgroundColor: c().blueFill,
-        paddingHorizontal: space[2],
+        color: c().ink,
+        backgroundColor: c().surface,
+        paddingHorizontal: space[4],
         borderRadius: radius.sm,
         borderWidth: 1,
-        borderColor: props.selected || hovered() ? c().blue : c().blueFill,
+        borderColor: props.selected || hovered() ? c().strong : c().border,
       }}
     >
       {`@${props.label}`}

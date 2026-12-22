@@ -9,10 +9,10 @@ import type {
 import type { IconName } from "../../../components/icons";
 import { keymap } from "nsh";
 import { cleanup, effect, signal, untracked, View } from "nsh";
+import { SearchField } from "../../../ui";
 import {
   Button,
   colors,
-  Field,
   focusRing,
   grow,
   Icon,
@@ -450,49 +450,26 @@ export function FolderBrowser(props: {
             </View>
           </SmoothScroll>
         </View>
-        <View
-          style={{
-            ...row,
-            alignItems: "center",
-            gap: space[8],
-            borderWidth: 1,
-            borderColor: c().strong,
-            backgroundColor: c().canvas,
-            paddingHorizontal: space[12],
+        <SearchField
+          label={uiText("apBrowserTitle")}
+          placeholder={uiText("apBrowserFilter")}
+          clearLabel={uiText("apBrowserClear")}
+          value={query()}
+          autoFocus
+          onChange={typed}
+          onKeyDown={(event) => {
+            // Focused and empty: Backspace goes up, as it does when the box is not being
+            // edited. With text, the field deletes; this does not take the key.
+            const key = event.key.toLowerCase();
+            if (key !== "backspace" || query() !== "") return;
+            up();
           }}
-        >
-          <Icon name="search" size={icon.sm} tone="muted" />
-          <Field
-            label={uiText("apBrowserTitle")}
-            placeholder={uiText("apBrowserFilter")}
-            value={query()}
-            autoFocus
-            onChange={typed}
-            onKeyDown={(event) => {
-              // Focused and empty: Backspace goes up, as it does when the box is not being
-              // edited. With text, the field deletes; this does not take the key.
-              const key = event.key.toLowerCase();
-              if (key !== "backspace" || query() !== "") return;
-              up();
-            }}
-            onSubmit={() => shown() && choose(shown()!)}
-            style={{
-              ...fieldStyle,
-              flex: 1,
-              minWidth: 0,
-              borderWidth: 0,
-              paddingHorizontal: 0,
-            }}
-          />
-          <If when={query() !== ""}>
-            <IconIconButton
-              icon="close"
-              label={uiText("apBrowserClear")}
-              size={touch()}
-              onPress={() => typed("")}
-            />
-          </If>
-        </View>
+          onSubmit={() => shown() && choose(shown()!)}
+          inputStyle={{
+            ...fieldStyle,
+            backgroundColor: c().canvas,
+          }}
+        />
         <If when={failure()}>
           {(why) => (
             <Label variant="small" tone="red">

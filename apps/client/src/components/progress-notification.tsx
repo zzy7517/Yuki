@@ -495,16 +495,13 @@ function ProgressCard(props: {
             flexShrink: 0,
             alignItems: "center",
             justifyContent: "center",
-            borderWidth:
-              props.entry().phase === "done" || props.entry().phase === "error"
-                ? 0
-                : 1,
-            borderColor: c().border,
+            borderWidth: props.entry().phase === "done" ? 0 : 1,
+            borderColor: props.entry().phase === "error" ? c().red : c().border,
             backgroundColor:
               props.entry().phase === "done"
                 ? c().green
                 : props.entry().phase === "error"
-                  ? c().redFill
+                  ? c().surface
                   : c().selected,
           }}
         >

@@ -32,7 +32,7 @@ import { chromeBackdrop, chromeSurface } from "../ui/desktop-frame";
 import { uiText, useText } from "../i18n";
 import { follow, useHost } from "../services/host";
 import { useLoadState } from "../services/load-status";
-import { Disclosure } from "../ui";
+import { Disclosure, SearchField } from "../ui";
 import { codexLeaderCaption } from "../components/runtime-mark";
 import { projectsOf } from "../services/bindings";
 import {
@@ -852,7 +852,7 @@ export function ChatList(
         </If>
         {props.phoneStatus?.()}
         <If when={searching()}>
-          <Field
+          <SearchField
             label={text("searchConversations")}
             value={query()}
             onChange={query.set}

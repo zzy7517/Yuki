@@ -186,7 +186,7 @@ export function BoardCard(props: {
                 ? c().strong
                 : c().border,
             backgroundColor: justCompleted(props.task.id)
-              ? c().greenFill
+              ? c().greenFill // design-value: momentary completion flash before card leaves column
               : props.selected
                 ? c().selectedSoft
                 : c().canvas,
@@ -271,16 +271,12 @@ export function BoardCard(props: {
                     </Label>
                   }
                 >
-                  <Label
-                    variant="small"
-                    tone="warning"
-                    style={{
-                      backgroundColor: c().warningFill,
-                      paddingHorizontal: space[4],
-                    }}
-                  >
-                    {uiText("forYouToCheck")}
-                  </Label>
+                  <View style={{ ...row, gap: space[4] }}>
+                    <Icon name="warning" size={icon.sm} tone="warningInk" />
+                    <Label variant="small" tone="warningInk">
+                      {uiText("forYouToCheck")}
+                    </Label>
+                  </View>
                 </If>
               </If>
               <If when={props.task.status === "in_progress"}>

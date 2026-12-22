@@ -13,7 +13,7 @@ import {
   row,
   SmoothScroll,
 } from "../../components";
-import { useModels } from "../../components/model-select";
+import { useModels } from "../../ui/select";
 import { formatRemaining } from "../../components/progress-notification";
 import { StatusDot } from "../../components/status-dot";
 import {

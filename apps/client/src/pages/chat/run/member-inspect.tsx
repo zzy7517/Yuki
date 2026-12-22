@@ -2,7 +2,7 @@ import type { MessageView } from "@yuki/client-contracts";
 import { signal, View } from "nsh";
 import { colors, grow, Label, row } from "../../../components";
 import { AgentFace } from "../../../components/agent-face";
-import { CloseButton } from "../../../components/navigation-buttons";
+import { CloseButton } from "../../../ui/button";
 import {
   avatar,
   control,
@@ -12,7 +12,7 @@ import {
 } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
-import { Segmented } from "../../tasks/segmented";
+import { Segmented } from "../../../ui/tabs";
 import { MemberContext } from "./member-context";
 import { MemberRun } from "./member-run";
 

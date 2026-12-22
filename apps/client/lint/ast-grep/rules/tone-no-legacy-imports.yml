@@ -1,0 +1,12 @@
+id: tone-no-legacy-imports
+language: tsx
+severity: error
+message: Import Tone-aligned UI primitives from src/ui instead of retired legacy wrapper paths.
+rule:
+  kind: string
+  regex: ^["'](\.\.?/)+(components/(toggle-switch|check-control|navigation-buttons|model-select|select|modal|header|pane-handle|download-progress)|pages/tasks/segmented|tasks/segmented|segmented)["']$
+  inside:
+    any:
+      - kind: import_statement
+      - kind: export_statement
+    field: source
