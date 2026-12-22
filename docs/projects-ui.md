@@ -59,5 +59,5 @@
 ## 可跨机器的 Git 项目界面
 
 - **添加菜单（`pages/projects/add/add-project-menu.tsx`）**：主机声明 `projects.createGit` 时，首项为「新建 Git 项目…」（`git-project-dialog.tsx`，默认只填仓库地址与名称，默认分支与多仓放进折叠区），其余项保留为本地项目路径；浏览本地目录时提供可选勾选「保存 Git 仓库信息，允许在其他机器使用」。
-- **项目详情与机器管理（`pages/projects/git-project-sections.tsx`）**：Git 项目在右栏/手机概述展示「Git 仓库」与「机器与目录」，按机器查看在线状态、绑定路径、默认执行者与 LayerFS / Rust 加速设置；首次在未绑定机器使用时由 `git-checkout-dialog.tsx` 引导一键复用已有同源目录或经确认浅克隆。本地 Git 项目在属性区提供「转为 Git 项目」。
+- **项目详情与机器管理（`pages/projects/git-project-sections.tsx`）**：Git 项目在右栏/手机概述展示「Git 仓库」与「机器与目录」，按机器查看在线状态、绑定路径、默认执行者与 LayerFS / Rust 加速设置；点击仓库菜单的「配置默认分支」打开 `git-branch-dialog.tsx`，主机声明 `projects.listRemoteBranches` 时自动拉取远端分支并支持实时检索、键盘上下选择、刷新重试与失败时手动输入/清空恢复默认；首次在未绑定机器使用时由 `git-checkout-dialog.tsx` 引导一键复用已有同源目录或经确认浅克隆。本地 Git 项目在属性区提供「转为 Git 项目」。
 - **新建任务（`pages/tasks/new-task.tsx`）**：选中 Git 项目时展示「执行机器」与「执行者」联动选择；若所选机器未绑定目录，内联提示并打开目录准备弹窗。

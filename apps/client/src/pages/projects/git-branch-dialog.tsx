@@ -1,0 +1,672 @@
+import type {
+  ProjectRepoView,
+  ProjectResults,
+  ProjectView,
+} from "@yuki/client-contracts";
+import type { ViewRef } from "nsh";
+import {
+  cleanup,
+  computed,
+  effect,
+  keymap,
+  signal,
+  untracked,
+  View,
+} from "nsh";
+import {
+  Button,
+  colors,
+  dialogWidth,
+  Field,
+  focusRing,
+  Icon,
+  Label,
+  Modal,
+  row,
+  SmoothScroll,
+  textFaces,
+  textStyle,
+} from "../../components";
+import { EmptyState } from "../../components/empty-state";
+import { shownWhile } from "../../components/pending";
+import { Spinner } from "../../components/spinner";
+import {
+  border,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../components/tokens";
+import { uiText } from "../../i18n";
+import { useHost } from "../../services/host";
+import { Badge, Callout, FormField } from "../../ui";
+import { createRovingFocus } from "../../ui/behaviors";
+import { useHostChoices } from "../hosts/host-choices";
+import { projectFailure, type ProjectFailure } from "./project-failure";
+
+/** Scrollable remote branch list cap in the default-branch dialog (multiple of 4). */
+const branchListMaxHeight = 224;
+
+function isValidBranchDraft(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed === "") return true;
+  return !trimmed.startsWith("-") && !/[\s\r\n\0]/.test(trimmed);
+}
+
+/** Filter remote branch names with exact > prefix > substring priority, keeping remote default first on ties. */
+export function filterRemoteBranches(
+  branches: readonly string[],
+  query: string,
+  defaultBranch: string | null,
+): string[] {
+  const needle = query.trim().toLowerCase();
+  if (needle === "") return [...branches];
+  const scored: { name: string; rank: number }[] = [];
+  for (const name of branches) {
+    const lower = name.toLowerCase();
+    if (lower === needle) scored.push({ name, rank: 0 });
+    else if (lower.startsWith(needle)) scored.push({ name, rank: 1 });
+    else if (lower.includes(needle)) scored.push({ name, rank: 2 });
+  }
+  scored.sort((a, b) => {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    if (defaultBranch !== null) {
+      if (a.name === defaultBranch && b.name !== defaultBranch) return -1;
+      if (b.name === defaultBranch && a.name !== defaultBranch) return 1;
+    }
+    return a.name.localeCompare(b.name);
+  });
+  return scored.map((one) => one.name);
+}
+
+/**
+ * Configure a Git project repository's default branch with read-only remote branch discovery,
+ * real-time search/filtering, manual branch entry, and clear-to-follow-default fallback.
+ */
+export function GitBranchDialog(props: {
+  project: ProjectView;
+  repo: ProjectRepoView;
+  phone: boolean;
+  onSaved: () => void;
+  onClose: () => void;
+}) {
+  const host = useHost();
+  const c = colors();
+  const type = textFaces();
+  const choices = useHostChoices();
+
+  const initialBranch = props.repo.defaultBranch ?? "";
+  const draft = signal(initialBranch);
+  // Start with the full list visible when opened with an existing branch, and filter as soon as the user edits.
+  const filterActive = signal(false);
+  const composing = signal(false);
+  const highlighted = signal<string | undefined>(undefined);
+
+  const canListRemote = () => host.can("projects.listRemoteBranches");
+  const loading = signal(false);
+  const loaded = signal(false);
+  const branches = signal<string[]>([]);
+  const remoteDefault = signal<string | null>(null);
+  const sourceMachineId = signal<string | undefined>(undefined);
+  const fetchFailure = signal<ProjectFailure | undefined>(undefined);
+  const fetchProblem = signal<unknown>(undefined);
+
+  const saving = signal(false);
+  const saveError = signal<string | undefined>(undefined);
+  const showSpinner = shownWhile(() => loading());
+
+  let alive = true;
+  let requestSeq = 0;
+  let focusTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => {
+    alive = false;
+    clearTimeout(focusTimer);
+  });
+
+  const filterQuery = () => (filterActive() ? draft().trim() : "");
+  const filteredBranches = computed(() =>
+    filterRemoteBranches(branches(), filterQuery(), remoteDefault()),
+  );
+
+  const validationError = () =>
+    isValidBranchDraft(draft()) ? undefined : uiText("gitInvalidBranch");
+  const fieldError = () => validationError() ?? saveError();
+  const valid = () => validationError() === undefined;
+
+  const sourceMachineName = () => {
+    const id = sourceMachineId();
+    if (!id) return undefined;
+    return (
+      choices().find((one) => one.machineId === id)?.name ??
+      host.names.machine?.(id) ??
+      id
+    );
+  };
+
+  const hintText = () => {
+    const def = remoteDefault();
+    return def
+      ? uiText("gitBranchFollowKnownDefaultHint", { branch: def })
+      : uiText("gitBranchFollowDefaultHint");
+  };
+
+  const listHeading = () => {
+    const total = branches().length;
+    const shown = filteredBranches().length;
+    if (!loaded() || total === 0) return uiText("gitRemoteBranchesHeading");
+    if (filterQuery() !== "" && shown !== total) {
+      return uiText("gitRemoteBranchesFilteredCount", { shown, total });
+    }
+    return uiText("gitRemoteBranchesCount", { count: total });
+  };
+
+  async function fetchBranches() {
+    if (!canListRemote()) return;
+    const seq = ++requestSeq;
+    loading.set(true);
+    fetchFailure.set(undefined);
+    fetchProblem.set(undefined);
+    try {
+      const res = await host.call<ProjectResults["listRemoteBranches"]>(
+        "projects",
+        "listRemoteBranches",
+        {
+          projectId: props.project.id,
+          repoId: props.repo.id,
+        },
+      );
+      if (!alive || seq !== requestSeq) return;
+      branches.set(res.branches);
+      remoteDefault.set(res.defaultBranch);
+      sourceMachineId.set(res.machineId);
+      loaded.set(true);
+    } catch (problem) {
+      if (!alive || seq !== requestSeq) return;
+      fetchFailure.set(projectFailure(problem));
+      fetchProblem.set(problem);
+    } finally {
+      if (alive && seq === requestSeq) loading.set(false);
+    }
+  }
+
+  // Trigger read-only remote branch discovery automatically on open when supported by the host.
+  effect(() => {
+    if (!canListRemote()) return;
+    untracked(() => {
+      void fetchBranches();
+    });
+  });
+
+  function pickBranch(name: string) {
+    draft.set(name);
+    filterActive.set(false);
+    highlighted.set(undefined);
+    saveError.set(undefined);
+  }
+
+  function clearBranch() {
+    draft.set("");
+    filterActive.set(false);
+    highlighted.set(undefined);
+    saveError.set(undefined);
+  }
+
+  async function save() {
+    if (saving() || !valid()) return;
+    saving.set(true);
+    saveError.set(undefined);
+    try {
+      await host.call("projects", "updateRepo", {
+        projectId: props.project.id,
+        repoId: props.repo.id,
+        defaultBranch: draft().trim() || null,
+      });
+      if (alive) props.onSaved();
+    } catch (problem) {
+      if (alive) saveError.set(projectFailure(problem).text);
+    } finally {
+      if (alive) saving.set(false);
+    }
+  }
+
+  // Keep keyboard highlight valid when the filtered list changes.
+  effect(() => {
+    const active = highlighted();
+    if (active !== undefined && !filteredBranches().includes(active)) {
+      highlighted.set(undefined);
+    }
+  });
+
+  const rows = new Map<string, ViewRef>();
+  const roving = createRovingFocus({
+    orientation: "vertical",
+    loop: false,
+    moveFocus: false,
+    activeId: () => highlighted(),
+    items: () => filteredBranches().map((name) => ({ id: name })),
+    onFocusChange: (id) => highlighted.set(id),
+  });
+  const attachRow = (name: string, node: ViewRef | null) => {
+    roving.register(name, node);
+    if (node) rows.set(name, node);
+    else rows.delete(name);
+  };
+  const activeRow = () => {
+    const current = highlighted();
+    return current ? (rows.get(current) ?? null) : null;
+  };
+
+  effect(() => {
+    if (composing() || filteredBranches().length === 0) return;
+    const unbind = keymap.bind(
+      {
+        down: () => {
+          if (highlighted() === undefined) roving.focusEdge("first");
+          else roving.move(1);
+        },
+        up: () => {
+          if (highlighted() === undefined) roving.focusEdge("last");
+          else roving.move(-1);
+        },
+        home: () => roving.focusEdge("first"),
+        end: () => roving.focusEdge("last"),
+      },
+      { when: "always" },
+    );
+    return () => unbind();
+  });
+
+  function handleFieldSubmit() {
+    const active = highlighted();
+    if (
+      active !== undefined &&
+      filteredBranches().includes(active) &&
+      draft().trim() !== active
+    ) {
+      pickBranch(active);
+      return;
+    }
+    void save();
+  }
+
+  const branchField = () => (
+    <FormField
+      label={uiText("apGitDefaultBranch")}
+      hint={hintText()}
+      error={fieldError()}
+    >
+      <View style={{ position: "relative", minWidth: 0 }}>
+        <Field
+          label={uiText("apGitDefaultBranch")}
+          placeholder={uiText("gitBranchInputPlaceholder")}
+          value={draft()}
+          invalid={fieldError() !== undefined}
+          accessibilityActiveDescendant={activeRow()}
+          onCompositionChange={(event) => composing.set(event.composing)}
+          onBlur={() => composing.set(false)}
+          onChange={(value) => {
+            draft.set(value);
+            filterActive.set(true);
+            highlighted.set(undefined);
+            saveError.set(undefined);
+          }}
+          onSubmit={handleFieldSubmit}
+          inputRef={(node) => {
+            if (props.phone) return;
+            clearTimeout(focusTimer);
+            focusTimer = setTimeout(() => {
+              if (!alive) return;
+              node.focus();
+              if (initialBranch.length > 0) {
+                node.setSelection(0, initialBranch.length);
+              }
+            }, 50);
+          }}
+          style={{
+            width: "100%",
+            height: props.phone ? control.touch : control.lg,
+            paddingLeft: space[12],
+            paddingRight: draft().length > 0 ? space[32] : space[12],
+            ...textStyle(type("small")),
+            borderColor: fieldError() ? c().red : c().strong,
+          }}
+        />
+        <If when={draft().length > 0}>
+          <View
+            style={{
+              position: "absolute",
+              right: space[4],
+              top: 0,
+              bottom: 0,
+              justifyContent: "center",
+            }}
+          >
+            <Button
+              label={uiText("gitBranchClearToDefault")}
+              tooltip={uiText("gitBranchClearToDefault")}
+              exit
+              icon="close"
+              iconOnly
+              tone="ghost"
+              size={control.sm}
+              iconSize={icon.sm}
+              disabled={saving()}
+              onPress={clearBranch}
+            />
+          </View>
+        </If>
+      </View>
+    </FormField>
+  );
+
+  const remoteSection = () => (
+    <If when={canListRemote()}>
+      <View style={{ gap: space[8] }}>
+        <View style={{ ...row, alignItems: "center", gap: space[8] }}>
+          <Label variant="caption" tone="muted" style={{ flex: 1 }} lines={1}>
+            {listHeading()}
+          </Label>
+          <If when={sourceMachineName()}>
+            {(name) => (
+              <Label variant="caption" tone="faint" lines={1}>
+                {uiText("gitRemoteBranchesSource", { machine: name() })}
+              </Label>
+            )}
+          </If>
+          <Button
+            label={uiText("gitRemoteBranchesRefresh")}
+            tooltip={uiText("gitRemoteBranchesRefresh")}
+            icon="refresh"
+            iconOnly
+            tone="ghost"
+            size={props.phone ? control.touch : control.sm}
+            iconSize={icon.sm}
+            disabled={loading() || saving()}
+            onPress={() => void fetchBranches()}
+          />
+        </View>
+
+        <If when={branches().length > 0 ? fetchFailure() : undefined}>
+          {(failure) => (
+            <Callout
+              tone="warning"
+              title={uiText("gitRemoteBranchesLoadFailed")}
+              description={failure().text}
+              actions={
+                <Button
+                  label={uiText("retry")}
+                  icon="refresh"
+                  tone="ghost"
+                  size={control.sm}
+                  disabled={loading() || saving()}
+                  onPress={() => void fetchBranches()}
+                />
+              }
+            />
+          )}
+        </If>
+
+        <If
+          when={loading() && !loaded()}
+          else={
+            <If
+              when={fetchFailure() !== undefined && branches().length === 0}
+              else={
+                <If
+                  when={loaded() && branches().length === 0}
+                  else={
+                    <If
+                      when={
+                        branches().length > 0 && filteredBranches().length === 0
+                      }
+                      else={
+                        <If when={filteredBranches().length > 0}>
+                          <View
+                            style={{
+                              borderWidth: border.hair,
+                              borderColor: c().border,
+                              borderRadius: radius.lg,
+                              backgroundColor: c().canvas,
+                              overflow: "hidden",
+                            }}
+                          >
+                            <SmoothScroll
+                              style={{ maxHeight: branchListMaxHeight }}
+                            >
+                              <View
+                                testID="git-remote-branches-list"
+                                role="listbox"
+                                accessibilityLabel={uiText(
+                                  "gitRemoteBranchesHeading",
+                                )}
+                                style={{ padding: space[4], gap: space[2] }}
+                              >
+                                <Each
+                                  of={filteredBranches()}
+                                  key={(name) => name}
+                                >
+                                  {(branch) => {
+                                    const selected = () =>
+                                      draft().trim() === branch();
+                                    const active = () =>
+                                      highlighted() === branch();
+                                    return (
+                                      <View
+                                        ref={(node) =>
+                                          attachRow(branch(), node)
+                                        }
+                                        role="option"
+                                        accessibilityLabel={branch()}
+                                        accessibilityState={{
+                                          selected: selected(),
+                                        }}
+                                        onPress={() => pickBranch(branch())}
+                                        hoverStyle={{
+                                          backgroundColor: c().selectedSoft,
+                                        }}
+                                        focusVisibleStyle={focusRing(
+                                          c(),
+                                          "inset",
+                                        )}
+                                        style={{
+                                          ...row,
+                                          alignItems: "center",
+                                          minHeight: props.phone
+                                            ? control.touch
+                                            : control.lg,
+                                          paddingHorizontal: space[8],
+                                          gap: space[8],
+                                          borderRadius: radius.md,
+                                          backgroundColor: active()
+                                            ? c().selected
+                                            : undefined,
+                                          cursor: "pointer",
+                                        }}
+                                      >
+                                        <Icon
+                                          name="gitBranch"
+                                          size={icon.sm}
+                                          tone={selected() ? "ink" : "muted"}
+                                        />
+                                        <Label
+                                          variant="small"
+                                          mono
+                                          weight={
+                                            selected()
+                                              ? weight.medium
+                                              : weight.regular
+                                          }
+                                          lines={1}
+                                          style={{ flex: 1, minWidth: 0 }}
+                                        >
+                                          {branch()}
+                                        </Label>
+                                        <If when={remoteDefault() === branch()}>
+                                          <Badge
+                                            label={uiText(
+                                              "gitRemoteBranchDefaultBadge",
+                                            )}
+                                          />
+                                        </If>
+                                        <If when={selected()}>
+                                          <Icon
+                                            name="check"
+                                            size={icon.sm}
+                                            tone="ink"
+                                          />
+                                        </If>
+                                      </View>
+                                    );
+                                  }}
+                                </Each>
+                              </View>
+                            </SmoothScroll>
+                          </View>
+                        </If>
+                      }
+                    >
+                      <EmptyState
+                        size="card"
+                        status="empty"
+                        announce
+                        loading={null}
+                        error={null}
+                        empty={{
+                          title: uiText("gitRemoteBranchesNoMatchTitle"),
+                          description: uiText(
+                            "gitRemoteBranchesNoMatchDescription",
+                          ),
+                        }}
+                      />
+                    </If>
+                  }
+                >
+                  <EmptyState
+                    size="card"
+                    status="empty"
+                    loading={null}
+                    error={null}
+                    empty={{
+                      title: uiText("gitRemoteBranchesEmptyTitle"),
+                      description: uiText("gitRemoteBranchesEmptyDescription"),
+                    }}
+                  />
+                </If>
+              }
+            >
+              <EmptyState
+                size="card"
+                status="error"
+                loading={null}
+                error={{
+                  title: uiText("gitRemoteBranchesLoadFailed"),
+                  description: fetchFailure()!.text,
+                  retry: () => void fetchBranches(),
+                  retrying: loading(),
+                  problem: fetchProblem(),
+                }}
+                empty={{ title: uiText("gitRemoteBranchesEmptyTitle") }}
+              />
+            </If>
+          }
+        >
+          <View
+            role="progressbar"
+            accessibilityLabel={uiText("gitRemoteBranchesLoading")}
+            style={{
+              ...row,
+              alignItems: "center",
+              gap: space[8],
+              padding: space[12],
+              borderWidth: border.hair,
+              borderColor: c().border,
+              borderRadius: radius.lg,
+              backgroundColor: c().surface,
+            }}
+          >
+            <If when={showSpinner()}>
+              <Spinner size={icon.sm} tone="muted" />
+            </If>
+            <Label variant="small" tone="muted">
+              {uiText("gitRemoteBranchesLoading")}
+            </Label>
+          </View>
+        </If>
+      </View>
+    </If>
+  );
+
+  return (
+    <Modal
+      title={uiText("gitEditBranch")}
+      subtitle={props.repo.canonicalKey}
+      width={dialogWidth.md}
+      phone={props.phone}
+      sheet={props.phone}
+      plainSheetHeader={props.phone}
+      overPhoneNavigation
+      modalFocus
+      dismissible={!saving()}
+      onClose={props.onClose}
+    >
+      <If
+        when={props.phone}
+        else={
+          <View style={{ padding: space[16], gap: space[16] }}>
+            {branchField()}
+            {remoteSection()}
+            <View
+              style={{
+                ...row,
+                justifyContent: "flex-end",
+                gap: space[8],
+                paddingTop: space[4],
+              }}
+            >
+              <Button
+                label={uiText("cancel")}
+                exit
+                tone="ghost"
+                size={control.md}
+                disabled={saving()}
+                onPress={props.onClose}
+              />
+              <Button
+                label={uiText("gitSaveBranch")}
+                tone="primary"
+                size={control.md}
+                disabled={!valid()}
+                busy={saving()}
+                onPress={() => void save()}
+              />
+            </View>
+          </View>
+        }
+      >
+        <View style={{ padding: space[16], gap: space[12] }}>
+          {branchField()}
+          {remoteSection()}
+        </View>
+        <View style={{ padding: space[16], paddingTop: 0, gap: space[8] }}>
+          <Button
+            label={uiText("gitSaveBranch")}
+            tone="primary"
+            size={control.touch}
+            disabled={!valid()}
+            busy={saving()}
+            onPress={() => void save()}
+          />
+          <Button
+            label={uiText("cancel")}
+            exit
+            tone="ghost"
+            size={control.touch}
+            disabled={saving()}
+            onPress={props.onClose}
+          />
+        </View>
+      </If>
+    </Modal>
+  );
+}

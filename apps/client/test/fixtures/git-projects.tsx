@@ -212,6 +212,10 @@ function Fixture() {
   let currentProjects: ProjectView[] = [];
   const openProjectId = signal("");
   const newTaskOpen = signal(false);
+  const branchMockMode = signal<"ok" | "fail-offline" | "fail-once" | "empty">(
+    "ok",
+  );
+  let branchCallCount = 0;
 
   const host = createHost();
   const pushProjects = (entries: ProjectView[]) => {
@@ -237,6 +241,7 @@ function Fixture() {
       "projects.addRepo",
       "projects.updateRepo",
       "projects.removeRepo",
+      "projects.listRemoteBranches",
       "projects.discoverCheckouts",
       "projects.bindCheckout",
       "projects.unbindCheckout",
@@ -315,6 +320,79 @@ function Fixture() {
       };
       pushProjects([...currentProjects, project]);
       return { project } as never;
+    }
+    if (target === "projects" && action === "updateRepo") {
+      const input = args as {
+        projectId: string;
+        repoId: string;
+        defaultBranch?: string | null;
+      };
+      pushProjects(
+        currentProjects.map((p) =>
+          p.id === input.projectId
+            ? {
+                ...p,
+                repos: (p.repos ?? []).map((r) =>
+                  r.id === input.repoId
+                    ? {
+                        ...r,
+                        defaultBranch:
+                          input.defaultBranch === undefined
+                            ? r.defaultBranch
+                            : input.defaultBranch,
+                        updatedAt: Date.now(),
+                      }
+                    : r,
+                ),
+              }
+            : p,
+        ),
+      );
+      const updated = currentProjects.find((p) => p.id === input.projectId)!;
+      const repo = updated.repos!.find((r) => r.id === input.repoId)!;
+      return { project: updated, repo } as never;
+    }
+    if (target === "projects" && action === "listRemoteBranches") {
+      const input = args as { projectId: string; repoId: string };
+      branchCallCount += 1;
+      const mode = branchMockMode();
+      if (mode === "fail-offline") {
+        throw new WireError(
+          "server",
+          "Bound machine (dev) is offline and remote branches could not be fetched.",
+          {
+            code: "remote_branch_bound_offline",
+            params: {
+              machines: "dev",
+              detail: "Permission denied (publickey).",
+            },
+          },
+        );
+      }
+      if (mode === "fail-once" && branchCallCount === 1) {
+        throw new WireError(
+          "server",
+          "Timed out while fetching remote branches.",
+          {
+            code: "remote_branch_timeout",
+            params: { detail: "list remote branches (no answer in 15000 ms)" },
+          },
+        );
+      }
+      if (mode === "empty") {
+        return {
+          repoId: input.repoId,
+          branches: [],
+          defaultBranch: null,
+          machineId: "m-dev",
+        } as never;
+      }
+      return {
+        repoId: input.repoId,
+        branches: ["main", "develop", "feat/branch-picker", "release/2.0"],
+        defaultBranch: "main",
+        machineId: "m-dev",
+      } as never;
     }
     if (target === "projects" && action === "discoverCheckouts") {
       const input = args as { projectId: string; machineId?: string };
@@ -450,6 +528,38 @@ function Fixture() {
                 onClose={() => newTaskOpen.set(false)}
               />
             )}
+          </If>
+          <If when={opened()}>
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              <Button
+                label="Mock branches offline"
+                onPress={() => {
+                  branchCallCount = 0;
+                  branchMockMode.set("fail-offline");
+                }}
+              />
+              <Button
+                label="Mock branches timeout once"
+                onPress={() => {
+                  branchCallCount = 0;
+                  branchMockMode.set("fail-once");
+                }}
+              />
+              <Button
+                label="Mock branches empty"
+                onPress={() => {
+                  branchCallCount = 0;
+                  branchMockMode.set("empty");
+                }}
+              />
+              <Button
+                label="Mock branches ok"
+                onPress={() => {
+                  branchCallCount = 0;
+                  branchMockMode.set("ok");
+                }}
+              />
+            </View>
           </If>
           <Text>{calls().join("\n")}</Text>
           <NotificationHost />

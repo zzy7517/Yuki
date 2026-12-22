@@ -242,6 +242,49 @@ export const projectsMessages = {
   gitRemoveRepo: ["Remove repository", "移除仓库"],
   gitEditBranch: ["Set default branch", "配置默认分支"],
   gitSaveBranch: ["Save branch", "保存分支"],
+  gitBranchInputPlaceholder: [
+    "Search remote branches or enter a branch name",
+    "搜索远端分支或输入分支名",
+  ],
+  gitBranchFollowDefaultHint: [
+    "Leave empty to follow the remote default branch",
+    "留空则跟随远端默认分支",
+  ],
+  gitBranchFollowKnownDefaultHint: [
+    "Leave empty to follow the remote default branch ({{branch}})",
+    "留空则跟随远端默认分支（{{branch}}）",
+  ],
+  gitBranchClearToDefault: ["Clear branch", "清除分支"],
+  gitRemoteBranchesHeading: ["Remote branches", "远端分支"],
+  gitRemoteBranchesCount: [
+    "Remote branches ({{count}})",
+    "远端分支（{{count}}）",
+  ],
+  gitRemoteBranchesFilteredCount: [
+    "Remote branches ({{shown}}/{{total}})",
+    "远端分支（{{shown}}/{{total}}）",
+  ],
+  gitRemoteBranchesSource: ["via {{machine}}", "来自 {{machine}}"],
+  gitRemoteBranchesRefresh: ["Refresh remote branches", "刷新远端分支"],
+  gitRemoteBranchesLoading: ["Fetching remote branches…", "正在拉取远端分支…"],
+  gitRemoteBranchesEmptyTitle: ["No remote branches found", "远端仓库暂无分支"],
+  gitRemoteBranchesEmptyDescription: [
+    "Enter a branch name to save, or leave empty to follow the remote default",
+    "可直接输入分支名保存，或留空跟随远端默认分支",
+  ],
+  gitRemoteBranchesNoMatchTitle: [
+    "No matching remote branches",
+    "没有匹配的远端分支",
+  ],
+  gitRemoteBranchesNoMatchDescription: [
+    "You can still save the branch name you entered",
+    "可直接保存手动输入的分支名",
+  ],
+  gitRemoteBranchesLoadFailed: [
+    "Could not fetch remote branches",
+    "未能拉取远端分支",
+  ],
+  gitRemoteBranchDefaultBadge: ["Remote default", "远端默认"],
   gitMachinesSection: ["Machines and checkouts", "机器与目录"],
   gitMachinesSummary: [
     "{{ready}} ready, {{unbound}} unbound",
@@ -360,5 +403,33 @@ export const projectsMessages = {
   gitInvalidBranch: [
     "Enter a valid Git branch name",
     "请输入有效的 Git 分支名",
+  ],
+  gitRemoteBranchTimeout: [
+    "Timed out while fetching remote branches. Retry or enter a branch name manually",
+    "拉取远端分支超时，可重试或直接手动输入分支名",
+  ],
+  gitRemoteBranchAuth: [
+    "Authentication failed for this repository. Check credentials or enter a branch name manually",
+    "该仓库认证失败或无访问权限，请检查凭据或直接手动输入分支名",
+  ],
+  gitRemoteBranchNotFound: [
+    "Remote repository was not found or access was denied. Check the URL and credentials, or enter a branch name manually",
+    "未找到该远端仓库或没有访问权限，请检查仓库地址和凭据，或直接手动输入分支名",
+  ],
+  gitRemoteBranchUnreachable: [
+    "Could not reach the Git remote. Check network connectivity or enter a branch name manually",
+    "无法连接该 Git 远端仓库，请检查网络后重试，或直接手动输入分支名",
+  ],
+  gitRemoteBranchBoundOffline: [
+    "Bound machine ({{machines}}) is offline and this host could not reach the remote. Connect it and retry, or enter a branch name manually",
+    "已绑定该仓库的机器（{{machines}}）当前离线，且可用机器无法访问远端。请连接后重试，或直接手动输入分支名",
+  ],
+  gitRemoteBranchMachineOffline: [
+    "{{name}} is offline and cannot fetch remote branches",
+    "{{name}} 当前离线，无法拉取远端分支",
+  ],
+  gitRemoteBranchFailed: [
+    "Could not fetch remote branches. Retry or enter a branch name manually",
+    "未能拉取远端分支，可重试或直接手动输入分支名",
   ],
 } as const;

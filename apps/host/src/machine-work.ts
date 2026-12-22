@@ -252,8 +252,8 @@ function there(
   return {
     rules: () => ssh.rules(record),
     place: (op) => deps.places.place(machineId, op),
-    git: async (args, cwd, what) => {
-      const answer = await ssh.git(machineId, args, cwd);
+    git: async (args, cwd, what, limitMs) => {
+      const answer = await ssh.git(machineId, args, cwd, limitMs);
       if (answer.tooMuch)
         return {
           ok: false,

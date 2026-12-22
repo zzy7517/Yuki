@@ -175,6 +175,17 @@ export interface DiscoveredCheckoutView {
   knownDirectoryId: string | null;
 }
 
+/** Remote branch heads returned by a read-only query of a Git project repository. */
+export interface RemoteBranchesResult {
+  repoId: string;
+  /** Remote branch names without `refs/heads/`, with the remote default branch first when known. */
+  branches: string[];
+  /** Remote default branch advertised by `HEAD`, or null when unavailable. */
+  defaultBranch: string | null;
+  /** Machine ID whose environment executed the read-only remote query. */
+  machineId: string;
+}
+
 /**
  * The most a project's description may hold: a host refuses a longer one (`description_too_long`,
  * with `max`), and a field that edits one keeps to it.
@@ -1677,6 +1688,12 @@ export interface ProjectArgs {
     projectId: string;
     repoId: string;
   };
+  /** Read-only query of remote branches for a Git project repository via an available machine. */
+  listRemoteBranches: {
+    projectId: string;
+    repoId: string;
+    machineId?: string;
+  };
   /** Read-only discovery of existing checkouts matching a Git project's repositories on one machine. */
   discoverCheckouts: {
     projectId: string;
@@ -1734,6 +1751,7 @@ export interface ProjectResults {
   addRepo: { project: ProjectView; repo: ProjectRepoView };
   updateRepo: { project: ProjectView; repo: ProjectRepoView };
   removeRepo: { project: ProjectView };
+  listRemoteBranches: RemoteBranchesResult;
   discoverCheckouts: {
     machineId: string;
     candidates: DiscoveredCheckoutView[];

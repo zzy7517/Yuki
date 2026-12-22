@@ -84,6 +84,30 @@ export function projectFailure(problem: unknown): ProjectFailure {
       return { text: uiText("gitCheckoutMissing") };
     case "invalid_branch":
       return { text: uiText("gitInvalidBranch") };
+    case "remote_branch_timeout":
+      return withDetail(uiText("gitRemoteBranchTimeout"));
+    case "remote_branch_auth":
+      return withDetail(uiText("gitRemoteBranchAuth"));
+    case "remote_branch_not_found":
+      return withDetail(uiText("gitRemoteBranchNotFound"));
+    case "remote_branch_unreachable":
+      return withDetail(uiText("gitRemoteBranchUnreachable"));
+    case "remote_branch_bound_offline":
+      return withDetail(
+        uiText("gitRemoteBranchBoundOffline", {
+          machines: typeof params.machines === "string" ? params.machines : "",
+        }),
+      );
+    case "machine_offline":
+      return withDetail(
+        uiText("gitRemoteBranchMachineOffline", {
+          name:
+            name ||
+            (typeof params.machineId === "string" ? params.machineId : ""),
+        }),
+      );
+    case "remote_branch_failed":
+      return withDetail(uiText("gitRemoteBranchFailed"));
     case "no_git":
     case "not_found":
     case "not_directory":
