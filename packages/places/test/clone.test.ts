@@ -180,6 +180,10 @@ describe("what is cloned, and how", () => {
       await expect(
         places.clone({ op: "clone", url, target: "~/x" }),
       ).rejects.toMatchObject({ failure: { code: "invalid" } });
+    for (const branch of ["--upload-pack=evil", "main:evil", "a..b", "bad ref"])
+      await expect(
+        places.clone({ op: "clone", url: "a/b", branch, target: "~/x" }),
+      ).rejects.toMatchObject({ failure: { code: "invalid" } });
     await expect(
       places.clone({ op: "clone", url: "a/b", target: "~/taken" }),
     ).rejects.toMatchObject({ failure: { code: "exists" } });
@@ -300,6 +304,20 @@ describe("a clone that does not finish", () => {
         "ssh: connect to host github.com port 22: Connection timed out\nfatal: Could not read from remote repository.",
         "network",
       ],
+      ["remote: Support for password authentication was removed.", "auth"],
+      ["remote: Invalid username or token.", "auth"],
+      [
+        "remote: The project you were looking for could not be found (project not found).",
+        "repo_not_found",
+      ],
+      [
+        "fatal: unable to access 'https://git.example/a/b.git/': The requested URL returned error: 404",
+        "repo_not_found",
+      ],
+      [
+        "kex_exchange_identification: Connection closed by remote host",
+        "network",
+      ],
       [
         "fatal: destination path 'b' already exists and is not an empty directory.",
         "exists",
@@ -308,6 +326,11 @@ describe("a clone that does not finish", () => {
     ];
     for (const [stderr, code] of cases)
       expect(classifyCloneFailure(stderr).failure.code, stderr).toBe(code);
+    expect(
+      classifyCloneFailure(
+        "fatal: Authentication failed for 'https://alice:secret123@github.com/a/b.git/'",
+      ).failure.detail,
+    ).not.toContain("secret123");
     const at = await home();
     const { binary } = await fakeGit(at);
     process.env.FAKE_GIT_MODE = "auth";

@@ -8,7 +8,14 @@ import {
   sanitizeGitRemote,
   type SanitizedGitRemote,
 } from "@yuki/client-contracts";
-import { taskNumberFromBranch, type GitReply } from "@yuki/reposcan";
+import {
+  classifyRemoteGitFailure,
+  isValidBranchRef,
+  nonInteractiveRemoteGitArgs,
+  sanitizeGitErrorDetail,
+  taskNumberFromBranch,
+  type GitReply,
+} from "@yuki/reposcan";
 import type { AskGit } from "./git";
 import type { Machine } from "./machine-work";
 
@@ -197,31 +204,73 @@ export async function prepareGitRemoteBase(
     wantedBranch?: string | null;
   },
 ): Promise<RemoteBaseResult> {
-  const remote = input.remoteName || "origin";
-  const shallowReply = await askGit(
-    ["rev-parse", "--is-shallow-repository"],
-    input.checkoutPath,
-    "check shallow repository state",
-  );
-  const isShallow = shallowReply.ok && shallowReply.stdout.trim() === "true";
+  const remote = (input.remoteName || "origin").trim();
+  if (!isValidBranchRef(remote)) {
+    throw new Error(`Invalid Git remote name: ${JSON.stringify(remote)}`);
+  }
 
-  const targetBranch =
-    input.wantedBranch?.trim() || input.defaultBranch?.trim() || null;
+  const wantedTrimmed = input.wantedBranch?.trim() ?? "";
+  const defaultTrimmed = input.defaultBranch?.trim() ?? "";
+  if (wantedTrimmed !== "" && !isValidBranchRef(wantedTrimmed)) {
+    throw new Error(
+      `Invalid Git branch reference: ${JSON.stringify(wantedTrimmed)}`,
+    );
+  }
+  if (
+    wantedTrimmed === "" &&
+    defaultTrimmed !== "" &&
+    !isValidBranchRef(defaultTrimmed)
+  ) {
+    throw new Error(
+      `Invalid Git branch reference: ${JSON.stringify(defaultTrimmed)}`,
+    );
+  }
+
+  const targetBranch = wantedTrimmed || defaultTrimmed || null;
+
+  const [shallowReply, sshConfigReply] = await Promise.all([
+    askGit(
+      ["rev-parse", "--is-shallow-repository"],
+      input.checkoutPath,
+      "check shallow repository state",
+    ),
+    askGit(
+      ["config", "--get", "--", "core.sshCommand"],
+      input.checkoutPath,
+      "read git ssh command",
+    ),
+  ]);
+  const isShallow = shallowReply.ok && shallowReply.stdout.trim() === "true";
+  const configuredSsh = sshConfigReply.ok
+    ? sshConfigReply.stdout.trim()
+    : undefined;
+  const sshGitArgs = nonInteractiveRemoteGitArgs(configuredSsh);
 
   const fetchArgs =
-    targetBranch !== null && !targetBranch.startsWith("-")
+    targetBranch !== null
       ? [
+          ...sshGitArgs,
           "fetch",
+          "--quiet",
           "--no-tags",
+          "--no-write-fetch-head",
+          "--no-recurse-submodules",
+          "--refmap=",
           ...(isShallow ? ["--depth=1"] : []),
+          "--",
           remote,
           `+refs/heads/${targetBranch}:refs/remotes/${remote}/${targetBranch}`,
         ]
       : [
+          ...sshGitArgs,
           "fetch",
+          "--quiet",
           "--prune",
           "--no-tags",
+          "--no-write-fetch-head",
+          "--no-recurse-submodules",
           ...(isShallow ? ["--depth=1"] : []),
+          "--",
           remote,
         ];
 
@@ -369,70 +418,50 @@ export function parseLsRemoteHeads(stdout: string): {
   return { branches, defaultBranch };
 }
 
-function sanitizeGitDetail(said: string): string {
-  return said
-    .replace(/(https?:\/\/)([^/\s@]+)@/gi, "$1***@")
-    .trim()
-    .slice(0, 400);
-}
-
 /** Classify a `git ls-remote` failure into a clear user-facing error code and sanitized detail. */
 export function classifyRemoteBranchFailure(
   reply: Extract<GitReply, { ok: false }>,
 ): ClassifiedRemoteBranchFailure {
-  const detail = sanitizeGitDetail(reply.said);
-  if (reply.why === "missing") {
-    return {
-      code: "no_git",
-      message: "Git is not installed on the target machine.",
-      detail,
-    };
+  const detail = sanitizeGitErrorDetail(reply.said, 400);
+  const kind = classifyRemoteGitFailure(reply);
+  switch (kind) {
+    case "no_git":
+      return {
+        code: "no_git",
+        message: "Git is not installed on the target machine.",
+        detail,
+      };
+    case "timeout":
+      return {
+        code: "remote_branch_timeout",
+        message: "Timed out while fetching remote branches.",
+        detail,
+      };
+    case "auth":
+      return {
+        code: "remote_branch_auth",
+        message: "Authentication failed while fetching remote branches.",
+        detail,
+      };
+    case "not_found":
+      return {
+        code: "remote_branch_not_found",
+        message: "Remote repository was not found or access was denied.",
+        detail,
+      };
+    case "network":
+      return {
+        code: "remote_branch_unreachable",
+        message: "Could not reach the Git remote repository.",
+        detail,
+      };
+    case "other":
+      return {
+        code: "remote_branch_failed",
+        message: "Could not fetch remote branches.",
+        detail,
+      };
   }
-  if (reply.why === "timeout") {
-    return {
-      code: "remote_branch_timeout",
-      message: "Timed out while fetching remote branches.",
-      detail,
-    };
-  }
-  if (
-    /(?:permission denied|authentication failed|could not read username|could not read password|host key verification failed|terminal prompts disabled|access denied|publickey|returned error:\s*40[13]\b|invalid username or (?:password|token)|support for password authentication was removed)/i.test(
-      reply.said,
-    )
-  ) {
-    return {
-      code: "remote_branch_auth",
-      message: "Authentication failed while fetching remote branches.",
-      detail,
-    };
-  }
-  if (
-    /(?:repository not found|does not appear to be a git repository|returned error:\s*404\b|project not found)/i.test(
-      reply.said,
-    )
-  ) {
-    return {
-      code: "remote_branch_not_found",
-      message: "Remote repository was not found or access was denied.",
-      detail,
-    };
-  }
-  if (
-    /(?:could not resolve host|connection refused|connection timed out|operation timed out|network is unreachable|no route to host|failed to connect|unable to access|ssl certificate|temporary failure in name resolution|connection reset|kex_exchange_identification|could not read from remote repository)/i.test(
-      reply.said,
-    )
-  ) {
-    return {
-      code: "remote_branch_unreachable",
-      message: "Could not reach the Git remote repository.",
-      detail,
-    };
-  }
-  return {
-    code: "remote_branch_failed",
-    message: "Could not fetch remote branches.",
-    detail,
-  };
 }
 
 function isSafeRemoteTarget(target: string): boolean {
@@ -451,6 +480,7 @@ export async function queryRemoteBranches(
     cwd: string;
     target: string;
     limitMs?: number;
+    nonInteractiveSsh?: boolean | string;
   },
 ): Promise<
   | { ok: true; branches: string[]; defaultBranch: string | null }
@@ -467,10 +497,17 @@ export async function queryRemoteBranches(
       },
     };
   }
+  const gitConfigArgs =
+    input.nonInteractiveSsh !== undefined && input.nonInteractiveSsh !== false
+      ? nonInteractiveRemoteGitArgs(
+          typeof input.nonInteractiveSsh === "string"
+            ? input.nonInteractiveSsh
+            : undefined,
+        )
+      : ["-c", "protocol.ext.allow=never"];
   const reply = await askGit(
     [
-      "-c",
-      "protocol.ext.allow=never",
+      ...gitConfigArgs,
       "ls-remote",
       "--symref",
       "--",
@@ -508,6 +545,7 @@ export function pickPrimaryRemoteBranchFailure(
 /**
  * Query remote branches on one machine: prefers the machine's bound checkout remote when available,
  * then falls back to the repository's sanitized URL and alternate HTTPS/SSH protocol on auth/not-found.
+ * `limitMs` serves as the shared total time budget across all candidate attempts on this machine.
  */
 export async function listMachineRemoteBranches(
   askGit: AskGit,
@@ -520,22 +558,48 @@ export async function listMachineRemoteBranches(
       preferredRemoteUrl?: string | null;
     };
     limitMs?: number;
+    now?: () => number;
   },
 ): Promise<
   | { ok: true; branches: string[]; defaultBranch: string | null }
   | { ok: false; failure: ClassifiedRemoteBranchFailure }
 > {
-  const limitMs = input.limitMs ?? REMOTE_BRANCHES_TIMEOUT_MS;
+  const totalBudgetMs = Math.max(
+    1,
+    Math.floor(input.limitMs ?? REMOTE_BRANCHES_TIMEOUT_MS),
+  );
+  const minAttemptMs = totalBudgetMs >= 500 ? 100 : 1;
+  const clock = input.now ?? (() => performance.now());
+  const deadline = clock() + totalBudgetMs;
+  let attemptsRun = 0;
   let bestFailure: ClassifiedRemoteBranchFailure | undefined;
+
+  const remainingBudget = (): number | null => {
+    const left = Math.floor(deadline - clock());
+    if (attemptsRun === 0) return left > 0 ? left : null;
+    return left >= minAttemptMs ? left : null;
+  };
+
+  const budgetExhaustedFailure = (): ClassifiedRemoteBranchFailure =>
+    pickPrimaryRemoteBranchFailure(bestFailure, {
+      code: "remote_branch_timeout",
+      message: "Timed out while fetching remote branches.",
+      detail: `Exceeded machine branch-discovery budget (${totalBudgetMs} ms).`,
+    });
 
   if (
     input.checkout !== undefined &&
     isSafeRemoteTarget(input.checkout.remoteName)
   ) {
+    const budget = remainingBudget();
+    if (budget === null)
+      return { ok: false, failure: budgetExhaustedFailure() };
+    attemptsRun += 1;
     const attempt = await queryRemoteBranches(askGit, {
       cwd: input.checkout.path,
       target: input.checkout.remoteName,
-      limitMs,
+      limitMs: budget,
+      nonInteractiveSsh: true,
     });
     if (attempt.ok) return attempt;
     const classified = classifyRemoteBranchFailure(attempt.reply);
@@ -567,10 +631,16 @@ export async function listMachineRemoteBranches(
       : null;
 
   for (const url of urls) {
+    const budget = remainingBudget();
+    if (budget === null) {
+      return { ok: false, failure: bestFailure ?? budgetExhaustedFailure() };
+    }
+    attemptsRun += 1;
     const attempt = await queryRemoteBranches(askGit, {
       cwd: input.fallbackCwd,
       target: url,
-      limitMs,
+      limitMs: budget,
+      nonInteractiveSsh: true,
     });
     if (attempt.ok) return attempt;
     const classified = classifyRemoteBranchFailure(attempt.reply);
@@ -589,10 +659,16 @@ export async function listMachineRemoteBranches(
   ) {
     const sanitizedAlt = sanitizeGitRemote(altUrl);
     if (sanitizedAlt.ok) {
+      const budget = remainingBudget();
+      if (budget === null) {
+        return { ok: false, failure: bestFailure };
+      }
+      attemptsRun += 1;
       const attempt = await queryRemoteBranches(askGit, {
         cwd: input.fallbackCwd,
         target: sanitizedAlt.remoteUrl,
-        limitMs,
+        limitMs: budget,
+        nonInteractiveSsh: true,
       });
       if (attempt.ok) return attempt;
       const classified = classifyRemoteBranchFailure(attempt.reply);

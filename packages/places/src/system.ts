@@ -175,11 +175,9 @@ export const nodeRunner: PlaceRunner = async (command, args, options = {}) => {
   };
 };
 
+import { classifyRemoteGitOutput } from "../../reposcan/src/remote-git";
+
 /** Whether a program's complaint is about the network. */
 export function classifyNetwork(stderr: string): "network" | undefined {
-  return /could not resolve host|unable to access|connection (?:timed out|refused|reset)|network is unreachable|failed to connect|could not read from remote repository\.\s*$/im.test(
-    stderr,
-  ) && !/permission denied|authentication|not found/i.test(stderr)
-    ? "network"
-    : undefined;
+  return classifyRemoteGitOutput(stderr) === "network" ? "network" : undefined;
 }

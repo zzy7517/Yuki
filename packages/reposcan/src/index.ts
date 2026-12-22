@@ -26,6 +26,17 @@ export {
 } from "./branches";
 export { gitEnv, NON_INTERACTIVE_GIT_ENV } from "./git";
 export {
+  classifyRemoteGitFailure,
+  classifyRemoteGitOutput,
+  isValidBranchRef,
+  NON_INTERACTIVE_REMOTE_GIT_ARGS,
+  NON_INTERACTIVE_SSH_COMMAND,
+  nonInteractiveRemoteGitArgs,
+  nonInteractiveSshCommandArgs,
+  type RemoteGitFailureKind,
+  sanitizeGitErrorDetail,
+} from "./remote-git";
+export {
   type DepsInput,
   type DepsOutcome,
   DEPS_INSTALL_TIMEOUT_MS,

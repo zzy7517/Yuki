@@ -14,7 +14,13 @@ import process from "node:process";
 import { cloneUrlOf, isCloneable, isGitRemote } from "@yuki/client-contracts";
 import { isGuardedEnvKey } from "@simple-git/argv-parser";
 import { GitPluginError, simpleGit } from "simple-git";
-import { classifyNetwork, PlaceError } from "./system";
+import {
+  classifyRemoteGitOutput,
+  isValidBranchRef,
+  NON_INTERACTIVE_SSH_COMMAND,
+  sanitizeGitErrorDetail,
+} from "../../reposcan/src/remote-git";
+import { PlaceError } from "./system";
 
 /** A clone that writes nothing for this long is stuck, and is stopped like a cancelled one. */
 const STALL_MS = 10 * 60 * 1000;
@@ -26,7 +32,7 @@ const QUIET_ENV = {
   SSH_ASKPASS: "",
   SSH_ASKPASS_REQUIRE: "never",
   GCM_INTERACTIVE: "never",
-  GIT_SSH_COMMAND: "ssh -o BatchMode=yes",
+  GIT_SSH_COMMAND: NON_INTERACTIVE_SSH_COMMAND,
 };
 
 /**
@@ -45,28 +51,16 @@ function cloneEnv(): Record<string, string> {
 /** What git's complaint means. */
 export function classifyCloneFailure(stderr: string): PlaceError {
   const text = stderr.trim();
-  const detail = text
-    .split(/\r?\n/)
-    .filter(Boolean)
-    .slice(-3)
-    .join("\n")
-    .slice(0, 500);
+  const detail = sanitizeGitErrorDetail(
+    text.split(/\r?\n/).filter(Boolean).slice(-3).join("\n"),
+    500,
+  );
   if (/already exists and is not an empty directory/i.test(text))
     return new PlaceError("exists");
-  if (
-    /repository .* not found|not found[^\n]*repository|could not find repository|does not appear to be a git repository|ERROR: Repository not found/i.test(
-      text,
-    )
-  )
-    return new PlaceError("repo_not_found", detail);
-  if (
-    /authentication failed|could not read username|could not read password|permission denied \(publickey|host key verification failed|terminal prompts disabled|invalid username or password|returned error: 40[13]/i.test(
-      text,
-    )
-  )
-    return new PlaceError("auth", detail);
-  if (classifyNetwork(text) !== undefined)
-    return new PlaceError("network", detail);
+  const kind = classifyRemoteGitOutput(text);
+  if (kind === "not_found") return new PlaceError("repo_not_found", detail);
+  if (kind === "auth") return new PlaceError("auth", detail);
+  if (kind === "network") return new PlaceError("network", detail);
   return new PlaceError("other", detail === "" ? "git clone failed" : detail);
 }
 
@@ -90,7 +84,7 @@ export async function clone(input: {
   // Neither a remote git can clone nor `owner/repo` (an option dressed as a URL included).
   if (!isCloneable(typed)) throw new PlaceError("invalid");
   const branch = input.branch?.trim();
-  if (branch !== undefined && branch !== "" && branch.startsWith("-"))
+  if (branch !== undefined && branch !== "" && !isValidBranchRef(branch))
     throw new PlaceError("invalid");
   const shorthand = !isGitRemote(typed);
   const viaGh = shorthand && input.protocol === undefined && input.useGh;

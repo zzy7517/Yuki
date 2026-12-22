@@ -39,6 +39,11 @@ import {
   worktreeDirName,
 } from "./branches";
 import { isWorktreeCheckout } from "./markers";
+import {
+  classifyRemoteGitFailure,
+  isValidBranchRef,
+  nonInteractiveRemoteGitArgs,
+} from "./remote-git";
 
 /** Which program is asking: the two differ by where a page reads git's own words. */
 export type Build = "host" | "remote";
@@ -81,13 +86,8 @@ const TAKEN = /is already used by worktree at/;
 /** What git says of a base that is not in the repository. */
 const NO_BASE =
   /not a valid object name|unknown revision|invalid reference|not a tree|bad revision|unknown commit/;
-/** What git or ssh says when fetching fails for missing or rejected credentials. */
-const AUTH_FAILURE =
-  /authentication failed|could not read username|could not read password|permission denied|publickey|host key verification failed|terminal prompts disabled|invalid username or password|returned error: 40[13]|access denied|authorization failed|not authorized|could not authenticate|bad credentials|passphrase/i;
 /** Control characters that must never appear in a ref or remote argument. */
 const CONTROL = /[\u0000-\u001f\u007f]/;
-/** Whether a configured core.sshCommand invokes ssh directly and accepts -o BatchMode=yes. */
-const IS_SSH_COMMAND = /^(?:\S*\/)?ssh(?:\s|$)/;
 
 /**
  * Why the worktree could not be made or taken away. `message` is a sentence for a task's
@@ -345,14 +345,13 @@ async function configGet(
   throw failed(runner, result);
 }
 
-/** Non-interactive ssh flags for `git fetch`, preserving user GIT_SSH_COMMAND / core.sshCommand. */
-async function sshFetchArgs(runner: GitRunner, cwd: string): Promise<string[]> {
+/** Non-interactive git `-c` flags for `git fetch`, preserving user GIT_SSH_COMMAND / core.sshCommand. */
+async function remoteFetchGitArgs(
+  runner: GitRunner,
+  cwd: string,
+): Promise<string[]> {
   const configured = await configGet(runner, cwd, "core.sshCommand");
-  if (configured === undefined)
-    return ["-c", "core.sshCommand=ssh -o BatchMode=yes"];
-  if (IS_SSH_COMMAND.test(configured) && !/BatchMode\s*=/.test(configured))
-    return ["-c", `core.sshCommand=${configured} -o BatchMode=yes`];
-  return [];
+  return nonInteractiveRemoteGitArgs(configured);
 }
 
 /** Whether `ancestor` is an ancestor of `descendant` (equal commits also count). */
@@ -390,23 +389,19 @@ async function fetchRemoteBranch(
     remote === "" ||
     remote.startsWith("-") ||
     CONTROL.test(remote) ||
-    remoteBranch === "" ||
-    CONTROL.test(remoteBranch) ||
+    !isValidBranchRef(remoteBranch) ||
     !trackingRef.startsWith("refs/remotes/") ||
-    trackingRef.includes("..") ||
-    CONTROL.test(trackingRef)
+    !isValidBranchRef(trackingRef.slice("refs/remotes/".length))
   ) {
     throw new WorktreeFailure(
       `Could not sync ${branchLabel} from ${upstreamLabel} before making the worktree. Check the remote and retry. ${words}`,
       `invalid remote refspec: remote=${remote} branch=${remoteBranch} tracking=${trackingRef}`,
     );
   }
-  const sshArgs = await sshFetchArgs(runner, cwd);
+  const gitConfigArgs = await remoteFetchGitArgs(runner, cwd);
   const answer = await runner.ask(
     [
-      ...sshArgs,
-      "-c",
-      "credential.interactive=never",
+      ...gitConfigArgs,
       "fetch",
       "--quiet",
       "--no-tags",
@@ -422,14 +417,15 @@ async function fetchRemoteBranch(
     `could not sync ${branchLabel} from ${upstreamLabel}`,
   );
   if (answer.ok) return;
-  if (answer.why === "missing") throw failed(runner, answer);
-  if (answer.why === "timeout") {
+  const kind = classifyRemoteGitFailure(answer);
+  if (kind === "no_git") throw failed(runner, answer);
+  if (kind === "timeout") {
     throw new WorktreeFailure(
       `Syncing ${branchLabel} from ${upstreamLabel} did not finish in time. Check remote access and retry. ${words}`,
       answer.said,
     );
   }
-  if (AUTH_FAILURE.test(answer.said)) {
+  if (kind === "auth") {
     throw new WorktreeFailure(
       `Authentication failed while syncing ${branchLabel} from ${upstreamLabel}. Refresh your Git credentials or SSH agent and retry. ${words}`,
       answer.said,
