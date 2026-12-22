@@ -54,23 +54,60 @@ export interface ProjectFilesOp {
   confined?: boolean;
 }
 
+/** One directory entry reported by `readdirEntries`, avoiding extra `lstat`/`stat` syscalls. */
+export interface ProjectFileEntry {
+  readonly name: string;
+  readonly kind: "file" | "directory" | "unknown" | "skip";
+}
+
 /** What a walk needs of a filesystem; what cannot be read is skipped. */
 interface ProjectFilesFs {
   /** The names in a directory. */
   readdir(path: string): Promise<string[]>;
+  /** Optional typed directory read (`withFileTypes: true`) to avoid per-entry stat calls. */
+  readdirEntries?(path: string): Promise<readonly ProjectFileEntry[]>;
   /** Whether a path is a directory (the caller decides how links are treated). */
   isDirectory(path: string): Promise<boolean>;
 }
 
+/** Max directories read concurrently within one BFS level. */
+const LEVEL_CONCURRENCY = 16;
+
 /** The filesystem of the process, as a walk reads it. */
 export const nodeProjectFilesFs: ProjectFilesFs = {
   readdir: (path) => readdir(path),
+  readdirEntries: async (path) => {
+    const entries = await readdir(path, { withFileTypes: true });
+    return entries.map((entry) => ({
+      name: entry.name,
+      kind: entry.isSymbolicLink()
+        ? "unknown"
+        : entry.isDirectory()
+          ? "directory"
+          : entry.isFile()
+            ? "file"
+            : "unknown",
+    }));
+  },
   isDirectory: async (path) => (await stat(path)).isDirectory(),
 };
 
 /** The workspace can open and save files, so its walk must stay under the bound directory. */
 export const workspaceFilesFs: ProjectFilesFs = {
   readdir: nodeProjectFilesFs.readdir,
+  readdirEntries: async (path) => {
+    const entries = await readdir(path, { withFileTypes: true });
+    return entries.map((entry) => ({
+      name: entry.name,
+      kind: entry.isSymbolicLink()
+        ? "skip"
+        : entry.isDirectory()
+          ? "directory"
+          : entry.isFile()
+            ? "file"
+            : "unknown",
+    }));
+  },
   isDirectory: async (path) => {
     const entry = await lstat(path);
     if (!entry.isFile() && !entry.isDirectory())
@@ -96,34 +133,63 @@ export async function walkProjectFiles(
   let looked = 0;
   let truncated = false;
   while (level.length > 0 && !truncated) {
-    const found: string[] = [];
-    for (const directory of level) {
-      let names: string[];
-      try {
-        names = await fs.readdir(join(root, directory));
-      } catch {
-        continue;
-      }
-      for (const name of names) {
-        if (SKIPPED.has(name)) continue;
-        found.push(directory === "" ? name : directory + separator + name);
+    const found: { path: string; kind: ProjectFileEntry["kind"] }[] = [];
+    for (let at = 0; at < level.length; at += LEVEL_CONCURRENCY) {
+      const batch = level.slice(at, at + LEVEL_CONCURRENCY);
+      const lists = await Promise.all(
+        batch.map(async (directory) => {
+          const full = join(root, directory);
+          try {
+            if (fs.readdirEntries) {
+              const entries = await fs.readdirEntries(full);
+              return { directory, entries };
+            }
+            const names = await fs.readdir(full);
+            return {
+              directory,
+              entries: names.map(
+                (name): ProjectFileEntry => ({ name, kind: "unknown" }),
+              ),
+            };
+          } catch {
+            return undefined;
+          }
+        }),
+      );
+      for (const item of lists) {
+        if (item === undefined) continue;
+        for (const entry of item.entries) {
+          if (SKIPPED.has(entry.name)) continue;
+          found.push({
+            path:
+              item.directory === ""
+                ? entry.name
+                : item.directory + separator + entry.name,
+            kind: entry.kind,
+          });
+        }
       }
     }
-    found.sort();
+    found.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
     const deeper: string[] = [];
-    for (const path of found) {
+    for (const entry of found) {
       if (++looked > MAX_LOOKED) {
         truncated = true;
         break;
       }
+      if (entry.kind === "skip") continue;
       let directory: boolean;
-      try {
-        directory = await fs.isDirectory(join(root, path));
-      } catch {
-        continue;
+      if (entry.kind === "directory") directory = true;
+      else if (entry.kind === "file") directory = false;
+      else {
+        try {
+          directory = await fs.isDirectory(join(root, entry.path));
+        } catch {
+          continue;
+        }
       }
-      if (directory) deeper.push(path);
-      else files.push(path);
+      if (directory) deeper.push(entry.path);
+      else files.push(entry.path);
       // One past the cap says there is more without walking the rest.
       if (files.length > max) {
         truncated = true;

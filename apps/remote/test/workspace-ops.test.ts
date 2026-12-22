@@ -1,0 +1,415 @@
+import { execFileSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { runDaemon } from "../src/daemon/daemon";
+import {
+  nodeProjectFilesFs,
+  walkProjectFiles,
+  workspaceFilesFs,
+} from "../src/project-files";
+import {
+  decodeAllFrames,
+  encodeJson,
+  FrameDecoder,
+  FrameType,
+  parseJson,
+} from "../src/protocol";
+import { runProgram } from "../src/run";
+import { paths } from "../src/self";
+import {
+  countFileLinesLocal,
+  diffBatchKey,
+  workspaceDiff,
+  workspaceDiffBatch,
+  workspaceStatus,
+  type WorkspaceOpsDeps,
+} from "../src/workspace-ops";
+
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync(
+    "git",
+    [
+      "-C",
+      cwd,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.org",
+      ...args,
+    ],
+    { encoding: "utf8" },
+  ).trim();
+
+function makeDeps(seen?: string[]): WorkspaceOpsDeps {
+  return {
+    async git(args, cwd, what, opts) {
+      seen?.push(args.join(" "));
+      const run = await runProgram("git", args, {
+        cwd,
+        limitMs: 20_000,
+        maxStdout: opts?.maxStdout ?? 1024 * 1024,
+        maxStderr: 64 * 1024,
+      });
+      if (run.code === 0) return { ok: true, stdout: run.stdout, said: "" };
+      const said = run.stderr.trim();
+      return {
+        ok: false,
+        stdout: "",
+        said: said === "" ? `${what} (exit ${run.code})` : said,
+      };
+    },
+  };
+}
+
+let root: string;
+let repo: string;
+let work: string;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "yuki-remote-wsops-"));
+  repo = join(root, "repo");
+  work = join(root, "work");
+  git(root, "init", "-q", "-b", "main", repo);
+  writeFileSync(join(repo, "a.ts"), "line1\nline2\n");
+  writeFileSync(join(repo, "b.ts"), "old\n");
+  writeFileSync(join(repo, "gone.ts"), "bye\n");
+  git(repo, "add", ".");
+  git(repo, "commit", "-qm", "base");
+  git(repo, "remote", "add", "origin", repo);
+  git(repo, "fetch", "-q", "origin");
+  git(repo, "remote", "set-head", "origin", "main");
+  git(repo, "worktree", "add", "-qb", "topic", work);
+});
+
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe("workspace-ops aggregated RPC helpers", () => {
+  it("computes full status and branch comparison in one call without spawning git grep", async () => {
+    writeFileSync(join(work, "a.ts"), "line1\nchanged\n");
+    git(work, "add", "a.ts");
+    git(work, "commit", "-qm", "commit on topic");
+    writeFileSync(join(repo, "remote.ts"), "ahead on main\n");
+    git(repo, "add", "remote.ts");
+    git(repo, "commit", "-qm", "advance main");
+    git(work, "fetch", "-q", "origin");
+
+    writeFileSync(join(work, "b.ts"), "updated\n");
+    writeFileSync(join(work, "fresh.txt"), "one\ntwo\nthree");
+    writeFileSync(join(work, "bin.dat"), Buffer.from([0, 1, 2, 3]));
+
+    const cmds: string[] = [];
+    const reply = await workspaceStatus(
+      { root: work, scope: "s1" },
+      makeDeps(cmds),
+    );
+    expect("status" in reply).toBe(true);
+    if (!("status" in reply)) return;
+    expect(reply.status.isGit).toBe(true);
+    expect(reply.status.branch).toBe("topic");
+    expect(reply.status.changes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          path: "b.ts",
+          change: "modified",
+          plus: 1,
+          minus: 1,
+        }),
+        expect.objectContaining({
+          path: "fresh.txt",
+          change: "untracked",
+          plus: 3,
+          minus: 0,
+        }),
+        expect.objectContaining({
+          path: "bin.dat",
+          change: "untracked",
+          plus: -1,
+          minus: -1,
+        }),
+      ]),
+    );
+    expect(reply.status.comparison?.state).toBe("diverged");
+    expect(reply.status.comparison?.committed?.changes).toMatchObject([
+      { path: "a.ts", change: "modified", plus: 1, minus: 1 },
+    ]);
+    // Untracked line counting runs via Node fs, never via git grep.
+    expect(cmds.some((cmd) => cmd.includes("grep"))).toBe(false);
+  });
+
+  it("answers working, untracked, and committed diffs in one call and rejects stale snapshots", async () => {
+    writeFileSync(join(work, "a.ts"), "committed\nline2\n");
+    git(work, "mv", "gone.ts", "moved.ts");
+    git(work, "add", ".");
+    git(work, "commit", "-qm", "commit changes");
+
+    const statusReply = await workspaceStatus(
+      { root: work, scope: "s1" },
+      makeDeps(),
+    );
+    expect("status" in statusReply).toBe(true);
+    if (!("status" in statusReply)) return;
+    const snapshot = statusReply.status.comparison!.committed!.snapshot;
+
+    writeFileSync(join(work, "b.ts"), "new b\n");
+    writeFileSync(join(work, "untracked.txt"), "hello\nworld\n");
+
+    const mod = await workspaceDiff(
+      { root: work, scope: "s1", path: "b.ts" },
+      makeDeps(),
+    );
+    expect("diff" in mod && mod.diff.change).toBe("modified");
+    expect("diff" in mod && mod.diff.plus).toBe(1);
+
+    const fresh = await workspaceDiff(
+      { root: work, scope: "s1", path: "untracked.txt" },
+      makeDeps(),
+    );
+    expect("diff" in fresh && fresh.diff.change).toBe("untracked");
+    expect("diff" in fresh && fresh.diff.hunks[0]?.lines).toEqual([
+      { kind: "add", text: "hello" },
+      { kind: "add", text: "world" },
+    ]);
+
+    const committed = await workspaceDiff(
+      { root: work, scope: "s1", path: "moved.ts", committed: snapshot },
+      makeDeps(),
+    );
+    expect("diff" in committed && committed.diff.change).toBe("renamed");
+    expect("diff" in committed && committed.diff.from).toBe("gone.ts");
+
+    const stale = await workspaceDiff(
+      { root: work, scope: "s1", path: "a.ts", committed: "origin/main:bad" },
+      makeDeps(),
+    );
+    expect(stale).toEqual({ error: "stale_comparison" });
+  });
+
+  it("batches multiple uncommitted and committed diffs in a single git invocation", async () => {
+    writeFileSync(join(work, "a.ts"), "committed-a\nline2\n");
+    git(work, "mv", "gone.ts", "renamed.ts");
+    git(work, "add", ".");
+    git(work, "commit", "-qm", "committed batch");
+
+    const statusReply = await workspaceStatus(
+      { root: work, scope: "s1" },
+      makeDeps(),
+    );
+    if (!("status" in statusReply)) throw new Error("expected status");
+    const snapshot = statusReply.status.comparison!.committed!.snapshot;
+
+    writeFileSync(join(work, "a.ts"), "working-a\nline2\n");
+    writeFileSync(join(work, "b.ts"), "working-b\n");
+    writeFileSync(join(work, "new-file.txt"), "alpha\nbeta\n");
+
+    const workingCmds: string[] = [];
+    const workingBatch = await workspaceDiffBatch(
+      {
+        root: work,
+        scope: "s1",
+        items: [{ path: "a.ts" }, { path: "b.ts" }, { path: "new-file.txt" }],
+      },
+      makeDeps(workingCmds),
+    );
+    expect("results" in workingBatch).toBe(true);
+    if (!("results" in workingBatch)) return;
+    expect(workingBatch.results[diffBatchKey("a.ts")]).toMatchObject({
+      ok: true,
+      diff: { path: "a.ts", change: "modified", plus: 1, minus: 1 },
+    });
+    expect(workingBatch.results[diffBatchKey("b.ts")]).toMatchObject({
+      ok: true,
+      diff: { path: "b.ts", change: "modified", plus: 1, minus: 1 },
+    });
+    expect(workingBatch.results[diffBatchKey("new-file.txt")]).toMatchObject({
+      ok: true,
+      diff: { path: "new-file.txt", change: "untracked", plus: 2, minus: 0 },
+    });
+    // One multi-file `git diff` + one batched `git status` for the untracked file.
+    expect(workingCmds.filter((c) => c.includes(" diff "))).toHaveLength(1);
+
+    const committedCmds: string[] = [];
+    const committedBatch = await workspaceDiffBatch(
+      {
+        root: work,
+        scope: "s1",
+        committed: snapshot,
+        items: [{ path: "a.ts" }, { path: "renamed.ts", from: "gone.ts" }],
+      },
+      makeDeps(committedCmds),
+    );
+    expect("results" in committedBatch).toBe(true);
+    if (!("results" in committedBatch)) return;
+    expect(committedBatch.results[diffBatchKey("a.ts")]).toMatchObject({
+      ok: true,
+      diff: { path: "a.ts", change: "modified", plus: 1, minus: 1 },
+    });
+    expect(
+      committedBatch.results[diffBatchKey("renamed.ts", "gone.ts")],
+    ).toMatchObject({
+      ok: true,
+      diff: { path: "renamed.ts", from: "gone.ts", change: "renamed" },
+    });
+    // One `--raw` metadata call + one unified multi-file `git diff` call.
+    expect(committedCmds.filter((c) => c.includes("--unified=3"))).toHaveLength(
+      1,
+    );
+  });
+
+  it("counts empty, non-trailing-newline, and binary files accurately via fs", async () => {
+    writeFileSync(join(work, "empty.txt"), "");
+    writeFileSync(join(work, "no-nl.txt"), "a\nb");
+    writeFileSync(join(work, "with-nl.txt"), "a\nb\n");
+    writeFileSync(join(work, "zero.bin"), Buffer.from([1, 2, 0, 4]));
+    expect(await countFileLinesLocal(work, "empty.txt")).toEqual({
+      plus: 0,
+      minus: 0,
+    });
+    expect(await countFileLinesLocal(work, "no-nl.txt")).toEqual({
+      plus: 2,
+      minus: 0,
+    });
+    expect(await countFileLinesLocal(work, "with-nl.txt")).toEqual({
+      plus: 2,
+      minus: 0,
+    });
+    expect(await countFileLinesLocal(work, "zero.bin")).toEqual({
+      plus: -1,
+      minus: -1,
+    });
+  });
+});
+
+describe("walkProjectFiles optimization", () => {
+  it("walks files in sorted BFS order without calling per-entry lstat when readdirEntries reports file types", async () => {
+    mkdirSync(join(work, "dir-a/nested"), { recursive: true });
+    mkdirSync(join(work, "dir-b"), { recursive: true });
+    writeFileSync(join(work, "dir-a/one.ts"), "1");
+    writeFileSync(join(work, "dir-a/nested/deep.ts"), "2");
+    writeFileSync(join(work, "dir-b/two.ts"), "3");
+    symlinkSync(join(work, "a.ts"), join(work, "alias.ts"));
+
+    let statCalls = 0;
+    const trackedWorkspaceFs = {
+      ...workspaceFilesFs,
+      isDirectory: async (p: string) => {
+        statCalls += 1;
+        return workspaceFilesFs.isDirectory(p);
+      },
+    };
+    const confined = await walkProjectFiles(trackedWorkspaceFs, work, 100);
+    expect(confined.files).toEqual([
+      "a.ts",
+      "b.ts",
+      "gone.ts",
+      "dir-a/one.ts",
+      "dir-b/two.ts",
+      "dir-a/nested/deep.ts",
+    ]);
+    // On filesystems supporting d_type (Linux ext4/tmpfs/overlayfs, macOS APFS), regular files
+    // and symlinks never trigger fallback `lstat`.
+    expect(statCalls).toBe(0);
+
+    // Unconfined walk still follows symlinks while avoiding stat on regular entries.
+    const unconfined = await walkProjectFiles(nodeProjectFilesFs, work, 100);
+    expect(unconfined.files).toContain("alias.ts");
+  });
+});
+
+describe("daemon workspace RPC capabilities", () => {
+  it("advertises workspace.status, workspace.diff, and workspace.diffBatch and serves them over socket", async () => {
+    const home = join(root, "daemon-home");
+    const at = paths(home);
+    const daemonPromise = runDaemon({
+      paths: at,
+      loginShell: false,
+      idleMs: 60_000,
+    });
+
+    // Wait for daemon socket to start listening.
+    let socket: ReturnType<typeof createConnection> | undefined;
+    for (let i = 0; i < 40; i++) {
+      try {
+        socket = await new Promise((resolve, reject) => {
+          const s = createConnection(at.socket);
+          s.once("connect", () => resolve(s));
+          s.once("error", reject);
+        });
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+    expect(socket).toBeDefined();
+    const decoder = new FrameDecoder();
+    const pending = new Map<number, (result: unknown) => void>();
+    socket!.on("data", (chunk: Buffer) => {
+      for (const frame of decodeAllFrames(decoder, chunk)) {
+        if (frame.type !== FrameType.Regular) continue;
+        const msg = parseJson(frame.payload);
+        if (!("method" in msg) && typeof msg.id === "number") {
+          pending.get(msg.id)?.(msg.result);
+          pending.delete(msg.id);
+        }
+      }
+    });
+    let nextId = 1;
+    const call = (method: string, params: Record<string, unknown>) =>
+      new Promise<unknown>((resolve) => {
+        const id = nextId++;
+        pending.set(id, resolve);
+        socket!.write(
+          encodeJson({ jsonrpc: "2.0", id, method, params }, id, 0),
+        );
+      });
+
+    try {
+      const hello = (await call("hello", {})) as { capabilities: string[] };
+      expect(hello.capabilities).toEqual(
+        expect.arrayContaining([
+          "workspace.status",
+          "workspace.diff",
+          "workspace.diffBatch",
+        ]),
+      );
+
+      writeFileSync(join(work, "a.ts"), "edited\nline2\n");
+      const status = (await call("workspace.status", {
+        root: work,
+        scope: "s1",
+      })) as { status: { branch: string; changes: { path: string }[] } };
+      expect(status.status.branch).toBe("topic");
+      expect(status.status.changes[0]?.path).toBe("a.ts");
+
+      const diff = (await call("workspace.diff", {
+        root: work,
+        scope: "s1",
+        path: "a.ts",
+      })) as { diff: { path: string; plus: number } };
+      expect(diff.diff.path).toBe("a.ts");
+      expect(diff.diff.plus).toBe(1);
+
+      const batch = (await call("workspace.diffBatch", {
+        root: work,
+        scope: "s1",
+        items: [{ path: "a.ts" }],
+      })) as { results: Record<string, { ok: boolean }> };
+      expect(batch.results[diffBatchKey("a.ts")]?.ok).toBe(true);
+
+      await call("daemon.stop", { force: true });
+    } finally {
+      socket!.destroy();
+      await daemonPromise;
+    }
+  });
+});

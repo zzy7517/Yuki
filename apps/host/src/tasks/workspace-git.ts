@@ -146,29 +146,45 @@ export async function requireRepository(checkout: Checkout): Promise<void> {
 export async function readCheckoutStatus(
   checkout: Checkout,
 ): Promise<WorkspaceStatusView> {
-  let asked: string;
-  try {
-    asked = await askGit(
-      checkout,
-      [
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--branch",
-        "--untracked-files=all",
-        "--",
-        ".",
-      ],
-      "reading what changed",
-    );
-  } catch (problem) {
+  const statusPromise = checkout.machine.git(
+    [
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "--branch",
+      "--untracked-files=all",
+      "--",
+      ".",
+    ],
+    checkout.path,
+    "reading what changed",
+  );
+  // Only pipeline `diff --numstat` in parallel once the directory is known to be a Git repo so
+  // plain folders never invoke an extra git command.
+  const numstatPromise =
+    checkout.repository === true
+      ? checkout.machine.git(
+          [
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--numstat",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--no-color",
+            "HEAD",
+          ],
+          checkout.path,
+          "counting what changed",
+        )
+      : undefined;
+  numstatPromise?.catch(() => undefined);
+  const statusReply = await statusPromise;
+  if (!statusReply.ok) {
     // Git would not say. That the directory is no repository is one of its answers, and not a
     // failure; anything else is.
-    if (
-      problem instanceof Refusal &&
-      problem.problem.code === "git_failed" &&
-      !(await isRepository(checkout))
-    )
+    if (!(await isRepository(checkout)))
       return {
         isGit: false,
         branch: null,
@@ -178,10 +194,19 @@ export async function readCheckoutStatus(
         minus: 0,
         truncated: false,
       };
-    throw problem;
+    throw new Refusal(
+      "git_failed",
+      `git would not answer: ${statusReply.said}`,
+      {
+        detail: statusReply.said.slice(0, 300),
+      },
+    );
   }
-  const { branch, entries } = readStatus(asked);
-  const counted = await countedChanges(checkout);
+  const { branch, entries } = readStatus(statusReply.stdout);
+  const counted = await countedChanges(
+    checkout,
+    numstatPromise ? await numstatPromise : undefined,
+  );
   // Before the first commit even a staged addition has no HEAD to count against.
   const newFile = (one: StatusEntry) =>
     one.change === "untracked" ||
@@ -252,22 +277,32 @@ export async function knownToGit(
 /** The lines added and taken away of every tracked change, by path; binary files read as -1. */
 async function countedChanges(
   checkout: Checkout,
+  prefetched?: Awaited<ReturnType<Checkout["machine"]["git"]>>,
 ): Promise<Map<string, { plus: number; minus: number }>> {
-  const out = await askedGit(
-    checkout,
-    [
-      "-c",
-      "core.quotePath=false",
-      "diff",
-      "--numstat",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--no-renames",
-      "--no-color",
-      "HEAD",
-    ],
-    "counting what changed",
-  );
+  let out: string | undefined;
+  if (prefetched !== undefined) {
+    if (prefetched.ok) out = prefetched.stdout;
+    else
+      checkout.warn(
+        `[taskWorkspace] counting what changed: ${prefetched.said}`,
+      );
+  } else {
+    out = await askedGit(
+      checkout,
+      [
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--numstat",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--no-color",
+        "HEAD",
+      ],
+      "counting what changed",
+    );
+  }
   const counts = new Map<string, { plus: number; minus: number }>();
   if (out === undefined) {
     // Only a branch with nothing on it yet has no HEAD to count against, and then the files read

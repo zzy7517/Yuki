@@ -815,3 +815,31 @@ test("View all isolates per-file diff failures with retry, separates committed v
   await phone.waitFor("id:center-changes-line-src/login.ts-1");
   expect(phone.shows("id:workspace-panel")).toBe(false);
 });
+
+test("opening a central file tab and View all reuse cached status and use diffBatch without extra status RPCs", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 900,
+    locale: "zh-CN",
+    platform: "web",
+    storage: { scenario: "fastBatch" },
+  });
+  await app.waitFor("id:workspace-panel >> label:src/login.ts");
+  const statusCalls = () => sent(app).split("ws.status").length - 1;
+  expect(statusCalls()).toBe(1);
+
+  // Opening View all reuses the right panel's cached status and fetches both files in 1 diffBatch call.
+  await app.press("id:workspace-panel >> label:查看全部");
+  await app.waitFor("id:center-changes-view");
+  await app.waitFor("text:const user = await check(req.body.user);");
+  await app.waitFor('text:"test": "vitest run"');
+  expect(statusCalls()).toBe(1);
+  expect(sent(app)).toContain("ws.diffBatch:2");
+  expect(sent(app)).not.toContain("ws.diff:");
+
+  // Opening a single file tab also reuses cached status (no second status RTT) and hits the diff cache.
+  await app.press("id:workspace-panel >> label:src/login.ts");
+  await app.waitFor("id:center-file-path");
+  await app.waitFor("text:const user = await check(req.body.user);");
+  expect(statusCalls()).toBe(1);
+});

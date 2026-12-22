@@ -45,6 +45,14 @@ import type {
 } from "@yuki/client-contracts";
 import { PathRules } from "@yuki/places";
 import type { WorkspaceOp, WorkspaceReply } from "@yuki/remote/workspace-file";
+import type {
+  WorkspaceDiffBatchReply,
+  WorkspaceDiffBatchRequest,
+  WorkspaceDiffReply,
+  WorkspaceDiffRequest,
+  WorkspaceStatusReply,
+  WorkspaceStatusRequest,
+} from "@yuki/remote/workspace-ops";
 import type { ProjectFilesOp } from "@yuki/remote/project-files";
 import {
   ErrorCode,
@@ -810,6 +818,51 @@ export class SshHosts {
       this.requireProgram(machineId),
       op,
     )) as WorkspaceReply;
+  }
+
+  /** Aggregated workspace status + branch comparison in 1 RPC when the daemon supports it. */
+  async workspaceStatus(
+    machineId: string,
+    req: WorkspaceStatusRequest,
+  ): Promise<WorkspaceStatusReply | undefined> {
+    const program = this.requireProgram(machineId);
+    if (!program.hello.capabilities.includes("workspace.status"))
+      return undefined;
+    try {
+      return await program.request("workspace.status", req);
+    } catch (error) {
+      throw this.#unreached(error);
+    }
+  }
+
+  /** Aggregated single-file working or committed diff in 1 RPC when the daemon supports it. */
+  async workspaceDiff(
+    machineId: string,
+    req: WorkspaceDiffRequest,
+  ): Promise<WorkspaceDiffReply | undefined> {
+    const program = this.requireProgram(machineId);
+    if (!program.hello.capabilities.includes("workspace.diff"))
+      return undefined;
+    try {
+      return await program.request("workspace.diff", req);
+    } catch (error) {
+      throw this.#unreached(error);
+    }
+  }
+
+  /** Aggregated multi-file batch diff in 1 RPC when the daemon supports it. */
+  async workspaceDiffBatch(
+    machineId: string,
+    req: WorkspaceDiffBatchRequest,
+  ): Promise<WorkspaceDiffBatchReply | undefined> {
+    const program = this.requireProgram(machineId);
+    if (!program.hello.capabilities.includes("workspace.diffBatch"))
+      return undefined;
+    try {
+      return await program.request("workspace.diffBatch", req);
+    } catch (error) {
+      throw this.#unreached(error);
+    }
   }
 
   /** Walk the directory through the same daemon. Editing requires a confined walk. */

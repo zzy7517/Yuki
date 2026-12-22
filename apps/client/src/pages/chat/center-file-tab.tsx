@@ -30,7 +30,13 @@ export function CenterFileTabView(props: {
   const c = colors();
   const state = createWorkspaceState(props.tab.target, [], {
     stayInEditorOnSave: true,
+    skipInitialRead: true,
+    initialRootPath: props.tab.rootPath,
   });
+
+  // If no status snapshot was cached yet (e.g. opened directly from a chat file link),
+  // refresh status in the background without blocking the file/diff request.
+  if (!state.status()) void state.read();
 
   let lastJumpSeq = 0;
 
@@ -62,9 +68,9 @@ export function CenterFileTabView(props: {
   }
 
   // Initial load and subsequent mode switches / line jumps for the same open file tab.
+  // Never block on `taskWorkspace.status`: `initialRootPath` and the shared status cache
+  // already supply the checkout scope so the diff/file request fires immediately.
   effect(() => {
-    // Resolve the checkout before looking up its drafts and scroll positions.
-    if (!state.status() && state.reading()) return;
     const seq = props.tab.jumpSeq;
     if (seq === lastJumpSeq) return;
     lastJumpSeq = seq;

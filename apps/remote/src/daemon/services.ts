@@ -1,4 +1,16 @@
 import { workspaceFile, type WorkspaceOp } from "../workspace-file";
+import {
+  workspaceDiff,
+  workspaceDiffBatch,
+  workspaceStatus,
+  type WorkspaceDiffBatchReply,
+  type WorkspaceDiffBatchRequest,
+  type WorkspaceDiffReply,
+  type WorkspaceDiffRequest,
+  type WorkspaceOpsDeps,
+  type WorkspaceStatusReply,
+  type WorkspaceStatusRequest,
+} from "../workspace-ops";
 /*
  * What the daemon does on its machine besides owning sessions: the places of a machine as
  * `@yuki/places` answers them (list, resolve, make a directory, clone, search), by the same rules
@@ -132,6 +144,11 @@ interface Services {
     path: unknown,
   ): Promise<{ root: string | null; repository: boolean }>;
   git(git: GitRun): Promise<GitAnswer>;
+  workspaceStatus(req: WorkspaceStatusRequest): Promise<WorkspaceStatusReply>;
+  workspaceDiff(req: WorkspaceDiffRequest): Promise<WorkspaceDiffReply>;
+  workspaceDiffBatch(
+    req: WorkspaceDiffBatchRequest,
+  ): Promise<WorkspaceDiffBatchReply>;
   /**
    * A task's worktree on this machine, by the rules of `@yuki/reposcan` as the host applies
    * them on its own: `worktree.create`, `worktree.remove`, `worktree.list`, and what the cleanup
@@ -295,6 +312,41 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     });
   };
 
+  const workspaceOpsDeps: WorkspaceOpsDeps = {
+    async git(args, cwd, what, opts) {
+      const run = await runProgram("git", args, {
+        cwd: directory(cwd, "cwd"),
+        env: gitEnvironment(),
+        limitMs: GIT_MS,
+        maxStdout: opts?.maxStdout ?? GIT_STDOUT,
+        maxStderr: GIT_STDERR,
+      });
+      if (run.tooMuch)
+        return {
+          ok: false,
+          stdout: "",
+          said: `${what}: Git output exceeds the remote limit`,
+        };
+      if (run.missing)
+        return {
+          ok: false,
+          stdout: "",
+          said: `${what}: git is not installed on the host`,
+        };
+      if (run.code === 0) return { ok: true, stdout: run.stdout, said: "" };
+      const said = run.stderr.trim();
+      return {
+        ok: false,
+        stdout: "",
+        said:
+          said === ""
+            ? `${what} (exit ${run.code === null ? "nothing" : run.code})`
+            : said,
+      };
+    },
+    warn,
+  };
+
   return {
     paths,
     registry,
@@ -391,6 +443,9 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
         ms: run.ms,
       };
     },
+    workspaceStatus: (req) => workspaceStatus(req, workspaceOpsDeps),
+    workspaceDiff: (req) => workspaceDiff(req, workspaceOpsDeps),
+    workspaceDiffBatch: (req) => workspaceDiffBatch(req, workspaceOpsDeps),
     async worktree(method, params) {
       const root =
         typeof params.root === "string" && isAbsolute(params.root)

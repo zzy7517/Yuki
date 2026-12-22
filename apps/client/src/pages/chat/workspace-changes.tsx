@@ -5,7 +5,7 @@
 import type { ListedChange } from "./workspace-state";
 import type { WorkspaceComparison } from "@yuki/client-contracts";
 import { LayoutSelect } from "../../ui";
-import { View } from "nsh";
+import { cleanup, View } from "nsh";
 import {
   Button,
   Icon,
@@ -38,15 +38,35 @@ export type ChangesState = Pick<
   | "reading"
   | "sections"
   | "toggle"
->;
+> &
+  Partial<Pick<WorkspaceState, "prefetchDiff">>;
+
+const PREFETCH_HOVER_MS = 60;
 
 /** One changed file: its name, the path behind it, and the lines it gained and lost. */
 function ChangeRow(props: {
   change: ListedChange;
   onOpen: (change: ListedChange) => void;
+  onPrefetch?: ((change: ListedChange) => void) | undefined;
 }) {
   const c = colors();
   const change = props.change;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cancelPrefetch = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+  const schedulePrefetch = () => {
+    if (!props.onPrefetch) return;
+    cancelPrefetch();
+    timer = setTimeout(() => {
+      timer = undefined;
+      props.onPrefetch?.(change);
+    }, PREFETCH_HOVER_MS);
+  };
+  cleanup(cancelPrefetch);
   const counts = countsOf(change);
   const full = changeFullPath(change.path, change.repo);
   const stage = change.committed
@@ -88,7 +108,14 @@ function ChangeRow(props: {
           stage + " · " + (change.from ? change.from + " → " : "") + full,
           c,
         )}
-        onPress={() => props.onOpen(change)}
+        onPress={() => {
+          cancelPrefetch();
+          props.onOpen(change);
+        }}
+        onMouseEnter={schedulePrefetch}
+        onMouseLeave={cancelPrefetch}
+        onFocusIn={schedulePrefetch}
+        onFocusOut={cancelPrefetch}
         hoverStyle={{ backgroundColor: c().selected }}
         focusVisibleStyle={focusRing(c())}
         style={{
@@ -354,6 +381,7 @@ function Group(props: {
             <ChangeRow
               change={change()}
               onOpen={props.onOpenCenter ?? state.openChange}
+              onPrefetch={state.prefetchDiff}
             />
           )}
         </Each>
