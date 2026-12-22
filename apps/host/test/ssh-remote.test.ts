@@ -49,7 +49,13 @@ import { anotherBuild, FENCE, repository, usual, yard } from "./sshyard";
 import { bundleOf, Deployer, type LinkAccess } from "../src/ssh/deploy";
 import { sha256Of } from "../src/ssh/node-runtime";
 import { spawnSshStream } from "../src/ssh/run";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+
+const repoRoot = join(import.meta.dirname, "..", "..", "..");
+beforeAll(async () => {
+  // Ensure `apps/remote/dist` exists even when Vitest sharding runs this file first in a fresh checkout.
+  await bundleOf(repoRoot)();
+}, 120_000);
 
 /** The build the host sends, as its build says of it. */
 function built(): { sha256: string } {
