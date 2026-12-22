@@ -24,7 +24,7 @@ export interface RunResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly timedOut: boolean;
-  /** It said more than it may, and was stopped. */
+  /** Stdout exceeded `maxStdout` and the process was stopped. */
   readonly tooMuch: boolean;
   /** There is no such program. */
   readonly missing: boolean;
@@ -93,11 +93,22 @@ export function runProgram(
       }
     });
     child.stderr?.on("data", (chunk: Buffer) => {
+      // Keep only the trailing `maxStderr` bytes of stderr so verbose progress/ref output
+      // never kills a healthy command while preserving trailing fatal errors and bounding memory.
+      if (maxStderr <= 0) return;
+      err.push(chunk);
       errSize += chunk.length;
-      if (errSize <= maxStderr) err.push(chunk);
-      else if (!tooMuch) {
-        tooMuch = true;
-        stopProcessGroup(child);
+      while (errSize > maxStderr && err.length > 0) {
+        const overflow = errSize - maxStderr;
+        const first = err[0];
+        if (first === undefined) break;
+        if (first.length <= overflow) {
+          err.shift();
+          errSize -= first.length;
+        } else {
+          err[0] = first.subarray(overflow);
+          errSize -= overflow;
+        }
       }
     });
     const timer =

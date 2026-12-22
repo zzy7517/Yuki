@@ -1229,6 +1229,8 @@ describe("the daemon", { timeout: 90_000 }, () => {
     expect(String((refused.data as { said?: string })?.said)).toMatch(
       /invalid reference: no-such-branch/,
     );
+    expect(one.log()).toContain("worktree.create refused");
+    expect(one.log()).toContain("invalid reference: no-such-branch");
     const nowhere = await client.refuse("worktree.create", {
       projectPath: join(one.dir, "nowhere"),
       projectId: "p",

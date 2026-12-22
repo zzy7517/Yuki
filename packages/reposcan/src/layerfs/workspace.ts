@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   lstat,
@@ -15,7 +16,15 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { LayerCli, layerBinary } from "./cli";
 import { serializeLayer } from "./serialize";
-import { depsRoot, prepareDeps } from "../deps";
+import {
+  BUILT_FROM,
+  INSTALLS,
+  depsRoot,
+  listCachedDeps,
+  lockfileKeyFrom,
+  prepareDeps,
+} from "../deps";
+import { gitEnv } from "../git";
 import {
   parseWorktreeDir,
   taskNumberFromBranch,
@@ -42,6 +51,7 @@ interface RecordOfLayer {
   branch: string;
   sha: string;
   ready: boolean;
+  sync?: boolean;
 }
 
 async function read(path: string): Promise<RecordOfLayer | undefined> {
@@ -69,7 +79,8 @@ async function read(path: string): Promise<RecordOfLayer | undefined> {
     "sha" in data &&
     typeof data.sha === "string" &&
     "ready" in data &&
-    typeof data.ready === "boolean"
+    typeof data.ready === "boolean" &&
+    (!("sync" in data) || typeof data.sync === "boolean")
   )
     return {
       id: data.id,
@@ -79,6 +90,9 @@ async function read(path: string): Promise<RecordOfLayer | undefined> {
       branch: data.branch,
       sha: data.sha,
       ready: data.ready,
+      ...("sync" in data && typeof data.sync === "boolean"
+        ? { sync: data.sync }
+        : {}),
     };
   throw new Error("Unreadable workspace record");
 }
@@ -276,6 +290,179 @@ async function originOf(
   return url;
 }
 
+async function defaultRemoteHead(
+  runner: GitRunner,
+  source: string,
+): Promise<string | undefined> {
+  const reply = await runner.ask(
+    ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    source,
+    "reading default remote branch",
+  );
+  if (!reply.ok) return undefined;
+  const target = reply.stdout.trim();
+  return /^refs\/remotes\/origin\/\S+$/.test(target) ? target : undefined;
+}
+
+async function syncDefaultRemoteHead(
+  runner: GitRunner,
+  source: string,
+  target: string,
+): Promise<void> {
+  const defaultRef = await defaultRemoteHead(runner, source);
+  if (defaultRef) {
+    await git(
+      runner,
+      target,
+      "symbolic-ref",
+      "refs/remotes/origin/HEAD",
+      defaultRef,
+    );
+  }
+}
+
+/** Stream one git blob directly into a sha256 hasher without buffering large lockfiles. */
+async function hashGitBlob(
+  source: string,
+  oid: string,
+  expectedSize: number,
+  target: ReturnType<typeof createHash>,
+): Promise<void> {
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    const child = spawn("git", ["-C", source, "cat-file", "blob", oid], {
+      env: gitEnv(process.env),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let bytes = 0;
+    const err: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => {
+      bytes += chunk.length;
+      target.update(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (err.length < 16) err.push(chunk);
+    });
+    child.on("error", rejectPromise);
+    child.on("close", (code) => {
+      if (code !== 0) {
+        rejectPromise(
+          new Error(
+            Buffer.concat(err).toString("utf8").trim() ||
+              `git cat-file blob ${oid} exited ${String(code)}`,
+          ),
+        );
+        return;
+      }
+      if (bytes !== expectedSize) {
+        rejectPromise(
+          new Error(
+            `git cat-file blob ${oid} size mismatch (${bytes} !== ${expectedSize})`,
+          ),
+        );
+        return;
+      }
+      resolvePromise();
+    });
+  });
+}
+
+function repoRelativePath(
+  prefix: string,
+  directory: string,
+  name: string,
+): string {
+  const subdir = directory === "." ? "" : directory.replaceAll("\\", "/");
+  return [prefix, subdir, name].filter((part) => part !== "").join("/");
+}
+
+/**
+ * Fingerprint the dependency lockfile state at `sha` against completed `.deps` cache entries so
+ * LayerFS base snapshots stay reusable across commits and remote branch updates while invalidating
+ * whenever lockfiles change or a new `.deps` cache becomes available.
+ */
+async function depsSignature(
+  runner: GitRunner,
+  source: string,
+  sha: string,
+  prefix: string,
+  cacheRoot: string,
+  projectId: string,
+): Promise<string> {
+  const cached = await listCachedDeps(cacheRoot, projectId);
+  if (cached.length === 0) return "";
+  const cachedByDir = new Map<string, Set<string>>();
+  for (const entry of cached) {
+    const bucket = cachedByDir.get(entry.directory) ?? new Set<string>();
+    bucket.add(`${entry.lockfile}\u0000${entry.key}`);
+    cachedByDir.set(entry.directory, bucket);
+  }
+  const directories = [...cachedByDir.keys()].sort();
+  const paths: string[] = [];
+  for (const directory of directories) {
+    for (const name of BUILT_FROM) {
+      paths.push(repoRelativePath(prefix, directory, name));
+    }
+  }
+  const tree = await git(
+    runner,
+    source,
+    "ls-tree",
+    "--format=%(objecttype)\t%(objectsize)\t%(objectname)\t%(path)",
+    sha,
+    "--",
+    ...paths,
+  );
+  const blobs = new Map<string, { size: number; oid: string }>();
+  for (const line of tree.split("\n")) {
+    if (line === "") continue;
+    const [type, sizeText, oid, filePath] = line.split("\t");
+    if (
+      type !== "blob" ||
+      sizeText === undefined ||
+      oid === undefined ||
+      filePath === undefined
+    )
+      continue;
+    const size = Number(sizeText);
+    if (!Number.isSafeInteger(size) || size < 0) continue;
+    blobs.set(filePath, { size, oid });
+  }
+  const parts: unknown[] = [];
+  for (const directory of directories) {
+    const matched = INSTALLS.find((manager) =>
+      blobs.has(repoRelativePath(prefix, directory, manager.lockfile)),
+    );
+    if (!matched) continue;
+    const oids: string[] = [];
+    for (const name of BUILT_FROM) {
+      const blob = blobs.get(repoRelativePath(prefix, directory, name));
+      oids.push(blob ? `${name}:${blob.oid}` : `${name}:-`);
+    }
+    const bucket = cachedByDir.get(directory);
+    const hasManagerCache =
+      bucket !== undefined &&
+      [...bucket].some((item) => item.startsWith(`${matched.lockfile}\u0000`));
+    let hit = false;
+    if (hasManagerCache) {
+      const key = await lockfileKeyFrom(async (name, target) => {
+        const blob = blobs.get(repoRelativePath(prefix, directory, name));
+        if (!blob) return false;
+        target.update(`${name}\u0000${blob.size}\u0000`);
+        await hashGitBlob(source, blob.oid, blob.size, target);
+        return true;
+      });
+      hit = bucket.has(`${matched.lockfile}\u0000${key}`);
+    }
+    parts.push([
+      directory,
+      matched.lockfile,
+      oids,
+      hit ? "cached" : "uncached",
+    ]);
+  }
+  return parts.length === 0 ? "" : hash(JSON.stringify(parts));
+}
+
 async function seed(
   runner: GitRunner,
   cli: LayerCli,
@@ -292,38 +479,41 @@ async function seed(
     "--end-of-options",
     base + "^{commit}",
   );
-  const origin = await originOf(runner, input.projectPath);
+  // Validate the project origin before initializing LayerFS home or store.
+  await originOf(runner, input.projectPath);
   const prefix = await git(
     runner,
     input.projectPath,
     "rev-parse",
     "--show-prefix",
   );
-  const refs = await git(
-    runner,
-    source,
-    "for-each-ref",
-    "--format=%(refname) %(objectname) %(symref)",
-    "refs/remotes",
-  );
-  const project =
-    "tasks/p" +
-    hash(input.projectId, input.projectPath, sha, origin ?? "", refs);
-  await serializeLayer(cli.root, () =>
-    temporary(cli.root, async (dir) => {
-      await cli.seed(project, async () => {
+  const objectFormat = sha.length === 64 ? "sha256" : "sha1";
+  const sharedBaseline = source === input.projectPath;
+  const depsKey = sharedBaseline
+    ? await depsSignature(
+        runner,
+        source,
+        sha,
+        prefix,
+        depsRoot(input.root),
+        input.projectId,
+      )
+    : "";
+  const project = sharedBaseline
+    ? "tasks/p" +
+      hash("v2", input.projectId, input.projectPath, objectFormat, depsKey)
+    : "tasks/p" +
+      hash("snapshot", input.projectId, input.projectPath, objectFormat, sha);
+  const seeded = await serializeLayer(cli.root, () =>
+    temporary(cli.root, async (dir) =>
+      cli.seed(project, async () => {
         // Import only the selected Git history and tracked files. Never walk the project directory.
-        await git(
-          runner,
-          dir,
-          "init",
-          "-q",
-          "--object-format=" + (sha.length === 64 ? "sha256" : "sha1"),
-        );
+        await git(runner, dir, "init", "-q", "--object-format=" + objectFormat);
         await git(
           runner,
           dir,
           "fetch",
+          "--quiet",
           "--no-tags",
           "--no-write-fetch-head",
           "--no-recurse-submodules",
@@ -332,18 +522,7 @@ async function seed(
           sha,
           "+refs/remotes/*:refs/remotes/*",
         );
-        const defaultRef =
-          /^refs\/remotes\/origin\/HEAD [a-f0-9]+ (refs\/remotes\/origin\/\S+)$/m.exec(
-            refs,
-          )?.[1];
-        if (defaultRef)
-          await git(
-            runner,
-            dir,
-            "symbolic-ref",
-            "refs/remotes/origin/HEAD",
-            defaultRef,
-          );
+        await syncDefaultRemoteHead(runner, source, dir);
         await git(runner, dir, "checkout", "--detach", "-q", sha);
         // A cold install still runs at the final path via the host's normal dependency step.
         await prepareDeps({
@@ -356,8 +535,8 @@ async function seed(
           warn: () => {},
         });
         return dir;
-      });
-    }),
+      }),
+    ),
   );
   return {
     id: "w" + randomUUID().replaceAll("-", ""),
@@ -367,6 +546,7 @@ async function seed(
     source: input.projectPath,
     directory: input.projectId,
     ready: false,
+    ...(sharedBaseline && !seeded ? { sync: true } : {}),
   };
 }
 
@@ -397,10 +577,29 @@ async function openLayer(
       throw new Error("LayerFS mounted an unexpected workspace");
   }
   if (!layer.ready) {
-    if (
-      !(await lstat(join(path, ".git"))).isDirectory() ||
-      (await git(runner, path, "rev-parse", "HEAD")) !== layer.sha
-    )
+    if (!(await lstat(join(path, ".git"))).isDirectory())
+      throw new Error("Workspace base changed during creation");
+    if (layer.sync === true) {
+      await git(
+        runner,
+        path,
+        "fetch",
+        "--quiet",
+        "--prune",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        "--",
+        await git(runner, layer.source, "rev-parse", "--show-toplevel"),
+        layer.sha,
+        "+refs/remotes/*:refs/remotes/*",
+      );
+      await syncDefaultRemoteHead(runner, layer.source, path);
+      if ((await git(runner, path, "rev-parse", "HEAD")) !== layer.sha) {
+        await git(runner, path, "checkout", "--detach", "-q", layer.sha);
+      }
+    }
+    if ((await git(runner, path, "rev-parse", "HEAD")) !== layer.sha)
       throw new Error("Workspace base changed during creation");
     const current = await git(runner, path, "branch", "--show-current");
     if (current === "") await git(runner, path, "switch", "-c", layer.branch);
@@ -435,8 +634,9 @@ async function openLayer(
       );
     await writeFile(marker(path), layer.id);
     await save(cli, path, layer);
+    const { sync: _sync, ...readyLayer } = layer;
     const temp = fileOf(path) + "." + randomUUID();
-    await writeFile(temp, JSON.stringify({ ...layer, ready: true }), {
+    await writeFile(temp, JSON.stringify({ ...readyLayer, ready: true }), {
       flag: "wx",
       mode: 0o600,
     });
