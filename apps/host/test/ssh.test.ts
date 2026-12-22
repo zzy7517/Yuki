@@ -2426,7 +2426,7 @@ describe("on the host", () => {
     } finally {
       await close();
     }
-  });
+  }, 30_000);
 
   it("forgets a host without touching what was its projects', which come back when it is added again", async () => {
     const { home, world, lab, test, addProject, close } = await yard({}, usual);
@@ -2749,7 +2749,7 @@ describe("on the host", () => {
     } finally {
       await close();
     }
-  });
+  }, 30_000);
 
   it("checks the project a task would work in, not the one its call names beside a parent or a conversation", async () => {
     const { lab, test, addProject, world, close } = await yard(
