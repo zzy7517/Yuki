@@ -1446,9 +1446,9 @@ export class SshHosts {
 
   /**
    * The aliases of the config that stand for a host the user has forgotten: it was brought from the
-   * config (or named as one of its aliases), and removed since. The config still names it, but a
-   * sync is not to bring back what was removed on purpose; it comes back only when it is added
-   * again by hand, as any host is.
+   * config (or named as one of its aliases), and removed since. The config still names it, so the
+   * picker still lists it (marked `previouslyRemoved`) for the user to re-fill and add again, while
+   * a sync or bulk import does not bring back what was removed on purpose.
    */
   #forgottenAliases(): Set<string> {
     return new Set(
@@ -1465,9 +1465,10 @@ export class SshHosts {
    * already: an alias is added when a host is its alias, or when a host there is already is its
    * route, as an import would find it (`routeKey`): two names for one way in are one host, and
    * the picker says so rather than offering to import what would come to nothing. A route that
-   * could not be read is compared by alias alone. An alias of a host forgotten is not listed
-   * (`#forgottenAliases`). Nothing is connected to: `ssh -G` only reads the config, and is asked
-   * only while there is a host to compare a route with.
+   * could not be read is compared by alias alone. An alias of a host forgotten since is still
+   * listed with `previouslyRemoved: true` (`#forgottenAliases`) so the user can pick and re-add
+   * it from the form while sync skips it. Nothing is connected to: `ssh -G` only reads the config,
+   * and is asked only while there is a host to compare a route with.
    */
   async configHosts(): Promise<{
     hosts: SshConfigHostView[];
@@ -1479,7 +1480,7 @@ export class SshHosts {
     const entries: SshConfigHost[] = [];
     for (const entry of this.#config()) {
       const key = normalizeSshConfigAlias(entry.host);
-      if (seen.has(key) || forgotten.has(key)) continue;
+      if (seen.has(key)) continue;
       seen.add(key);
       entries.push(entry);
     }
@@ -1499,21 +1500,27 @@ export class SshHosts {
       const key = routes?.wanted[at] ?? "";
       return key !== "" && byRoute.has(key);
     };
-    const hosts = entries.map((entry, at) => ({
-      alias: entry.host,
-      hostname: entry.hostname || entry.host,
-      port: entry.port ?? DEFAULT_PORT,
-      username: entry.user ?? "",
-      ...(entry.identityFile === undefined
-        ? {}
-        : { identityFile: entry.identityFile }),
-      ...(entry.proxyCommand === undefined
-        ? {}
-        : { proxyCommand: entry.proxyCommand }),
-      ...(entry.proxyJump === undefined ? {} : { jumpHost: entry.proxyJump }),
-      alreadyAdded:
-        byAlias.has(normalizeSshConfigAlias(entry.host)) || sameWay(at),
-    }));
+    const hosts = entries.map((entry, at) => {
+      const key = normalizeSshConfigAlias(entry.host);
+      const alreadyAdded = byAlias.has(key) || sameWay(at);
+      return {
+        alias: entry.host,
+        hostname: entry.hostname || entry.host,
+        port: entry.port ?? DEFAULT_PORT,
+        username: entry.user ?? "",
+        ...(entry.identityFile === undefined
+          ? {}
+          : { identityFile: entry.identityFile }),
+        ...(entry.proxyCommand === undefined
+          ? {}
+          : { proxyCommand: entry.proxyCommand }),
+        ...(entry.proxyJump === undefined ? {} : { jumpHost: entry.proxyJump }),
+        alreadyAdded,
+        ...(!alreadyAdded && forgotten.has(key)
+          ? { previouslyRemoved: true }
+          : {}),
+      };
+    });
     return { hosts, configPath: existsSync(path) ? path : null };
   }
 

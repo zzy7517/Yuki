@@ -588,7 +588,7 @@ export function SshHostsSection(props: {
       host.call<SshHostResults["configHosts"]>("sshHosts", "configHosts", {}),
     );
     const aliases = (config?.hosts ?? [])
-      .filter((one) => !one.alreadyAdded)
+      .filter((one) => !one.alreadyAdded && !one.previouslyRemoved)
       .map((one) => one.alias);
     if (config === undefined || aliases.length === 0) {
       syncing.set(false);

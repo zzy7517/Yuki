@@ -1258,6 +1258,8 @@ export interface SshConfigHostView {
   jumpHost?: string;
   /** A host is added for this alias already. */
   alreadyAdded: boolean;
+  /** This alias stood for a host removed by the user: still pickable to re-fill, skipped by sync. */
+  previouslyRemoved?: boolean;
 }
 
 /** An alias as `ssh -G` resolves it: everything effective, Includes and `Match` included. */

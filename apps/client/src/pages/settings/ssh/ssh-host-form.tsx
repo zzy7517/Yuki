@@ -177,10 +177,10 @@ export function SshHostForm(props: {
     }
   }
 
-  /** Every alias not added yet, as the config describes them. */
+  /** Every new alias not added yet (skipping ones previously removed by the user). */
   async function importAll() {
     const aliases = (config() ?? [])
-      .filter((one) => !one.alreadyAdded)
+      .filter((one) => !one.alreadyAdded && !one.previouslyRemoved)
       .map((one) => one.alias);
     if (aliases.length === 0 || busy()) return;
     busy.set(true);
@@ -281,7 +281,9 @@ export function SshHostForm(props: {
   const cell = (share: number): ViewStyle =>
     phone() ? { width: "100%" } : { flex: share, minWidth: 0 };
   const notAdded = () =>
-    (config() ?? []).filter((one) => !one.alreadyAdded).length;
+    (config() ?? []).filter(
+      (one) => !one.alreadyAdded && !one.previouslyRemoved,
+    ).length;
   const aliases = () => {
     const words = filter().trim().toLowerCase();
     const all = config() ?? [];
