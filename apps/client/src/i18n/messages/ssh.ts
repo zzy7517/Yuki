@@ -93,12 +93,6 @@ export const sshMessages = {
   sshDetailsSystem: ["System", "系统"],
   sshDetailsArch: ["Platform", "平台"],
   sshDetailsHome: ["Home", "主目录"],
-  sshDetailsLog: ["Log", "日志"],
-  sshDetailsNoLog: [
-    "Nothing is logged for this host yet",
-    "这台主机还没有日志",
-  ],
-  sshCopyLog: ["Copy log", "复制日志"],
   // The sessions the remote program has on the computer, in Details.
   sshDetailsSessions: ["Sessions on that computer", "那台机器上的会话"],
   sshSessionsNone: ["No session is running there", "那台机器上没有在跑的会话"],

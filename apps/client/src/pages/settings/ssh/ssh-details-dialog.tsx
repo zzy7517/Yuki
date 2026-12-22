@@ -22,7 +22,6 @@ import { problemText } from "../../../services/problem-text";
 import { sshUp } from "../../../services/ssh-hosts";
 import {
   Callout,
-  CodeBlock,
   Descriptions,
   dotSize,
   Selectable,
@@ -31,8 +30,6 @@ import {
 import { LayerPanel } from "../layerfs-panel";
 import { RustAccelerationPanel } from "../rust-acceleration-panel";
 
-/** Recent lines visible before expanding the full log. */
-const logPreviewLines = 8;
 /**
  * The program's build as a fact says it: a digest is named by its first characters, as the
  * host's log names it; anything else (a version) as it is.
@@ -218,8 +215,8 @@ const systemOf = (os: string | null): string | undefined =>
 /**
  * A host's Details (after orca's): what the program on the computer said of itself and of
  * the computer once connected, the sessions it has there (a running one can be ended from
- * here, where the host can end it), and the last of what the host kept of its dealings with
- * the host, to read when bringing it up failed.
+ * here, where the host can end it), and the machine's LayerFS and Rust acceleration panels.
+ * Host logs live in Settings › Logs.
  */
 export function SshDetailsDialog(props: {
   item: SshHostView;
@@ -229,12 +226,11 @@ export function SshDetailsDialog(props: {
 }) {
   const host = useHost();
   const phone = () => props.phone;
-  /** What the host kept: undefined while it is asked for, null when it is not this host's to give. */
-  const kept = signal<SshHostResults["details"] | null | undefined>(undefined);
+  /** The fresh host view returned by `sshHosts.details`, when available. */
+  const kept = signal<SshHostView | undefined>(undefined);
   const remote = () =>
-    kept()?.host.connection?.remote ?? props.item.connection?.remote;
-  const info = () => kept()?.host ?? props.item;
-  const log = () => kept()?.log ?? "";
+    kept()?.connection?.remote ?? props.item.connection?.remote;
+  const info = () => kept() ?? props.item;
   /** The sessions the remote program has on the computer: undefined while asked for (or not this host's to give), null when it could not be asked. */
   const sessions = signal<SshRemoteSession[] | null | undefined>(undefined);
   /** The session being ended, if any; why the last ending failed, if it did. */
@@ -286,7 +282,7 @@ export function SshDetailsDialog(props: {
   });
   effect(() => {
     if (!host.can("sshHosts.details")) {
-      kept.set(null);
+      kept.set(undefined);
       return;
     }
     const id = props.item.id;
@@ -294,14 +290,15 @@ export function SshDetailsDialog(props: {
     cleanup(() => {
       current = false;
     });
+    kept.set(undefined);
     host
       .call<SshHostResults["details"]>("sshHosts", "details", { hostId: id })
       .then(
         (value) => {
-          if (current && alive) kept.set(value);
+          if (current && alive) kept.set(value.host);
         },
         () => {
-          if (current && alive) kept.set(null);
+          if (current && alive) kept.set(undefined);
         },
       );
   });
@@ -499,42 +496,6 @@ export function SshDetailsDialog(props: {
                   description={text()}
                 />
               )}
-            </If>
-          </If>
-          <If when={kept() === undefined}>
-            <ListSkeleton label={uiText("sshDetailsLog")} />
-          </If>
-          <If when={kept() !== undefined}>
-            <If
-              when={log().trim() !== ""}
-              else={
-                <>
-                  <Label variant="small" tone="muted" weight={weight.medium}>
-                    {uiText("sshDetailsLog")}
-                  </Label>
-                  <If
-                    when={kept() === null}
-                    else={
-                      <Label variant="small" tone="muted">
-                        {uiText("sshDetailsNoLog")}
-                      </Label>
-                    }
-                  >
-                    <Callout
-                      tone="neutral"
-                      inline
-                      title={uiText("loadFailedUnsupported")}
-                    />
-                  </If>
-                </>
-              }
-            >
-              <CodeBlock
-                title={uiText("sshDetailsLog")}
-                code={log()}
-                copyLabel={uiText("sshCopyLog")}
-                tailLines={logPreviewLines}
-              />
             </If>
           </If>
         </View>

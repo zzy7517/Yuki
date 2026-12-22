@@ -464,7 +464,7 @@ describe.skipIf(lab === undefined)(
           failure: { kind: "host-key" },
         });
         expect(failed.failure!.next).toBe(
-          "If the host was rebuilt, forget its old key with ssh-keygen -R as the Details of the host say, then connect again.",
+          "If the host was rebuilt, forget its old key with ssh-keygen -R as Settings › Logs says, then connect again.",
         );
         expect(reads(`${failed.failure!.text} ${failed.failure!.next}`)).toBe(
           true,

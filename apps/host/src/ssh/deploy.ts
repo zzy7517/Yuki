@@ -601,7 +601,7 @@ export class Deployer {
       if (running !== null)
         throw new DeployFailure(
           "Another remote program of Yuki is running on the machine but does not answer, so this one was not started beside it.",
-          "Log in to the machine and end the process named in the Details of the host, then connect again.",
+          "Log in to the machine and end the process named in Settings › Logs, then connect again.",
         );
       link.deploying("uploading");
       const relayName = `${bundle.sha256}.relay.cjs`;
@@ -918,7 +918,7 @@ export class Deployer {
       );
       throw new DeployFailure(
         "Yuki's remote program could not be started on the machine.",
-        "Look at what is kept of the attempt in the Details of the host, then connect again.",
+        "Look at what is kept of the attempt in Settings › Logs, then connect again.",
       );
     }
     link.note(
@@ -946,7 +946,7 @@ export class Deployer {
           );
         throw new DeployFailure(
           "Yuki's remote program did not come up on the machine in time.",
-          "Look at what is kept of the attempt in the Details of the host, then connect again.",
+          "Look at what is kept of the attempt in Settings › Logs, then connect again.",
         );
       }
       await new Promise((resolve) =>
@@ -1057,7 +1057,7 @@ export function bundleOf(root: string): () => Promise<RemoteBundle> {
                 : reject(
                     new DeployFailure(
                       "Yuki's remote program is not built on this computer and could not be built.",
-                      "Look at what is kept of the attempt in the Details of the host, then connect again.",
+                      "Look at what is kept of the attempt in Settings › Logs, then connect again.",
                       `the build ended with ${error.message}; its last words: ${stderr.toString().trim().split("\n").at(-1)?.slice(0, 300) ?? "nothing"}`,
                     ),
                   ),
@@ -1067,7 +1067,7 @@ export function bundleOf(root: string): () => Promise<RemoteBundle> {
         if (bundle === null)
           throw new DeployFailure(
             "Yuki's remote program could not be built on this computer.",
-            "Look at what is kept of the attempt in the Details of the host, then connect again.",
+            "Look at what is kept of the attempt in Settings › Logs, then connect again.",
           );
       }
       return bundle;

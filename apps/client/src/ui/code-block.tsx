@@ -8,6 +8,7 @@ import { Selectable } from "./selectable";
 import { Label } from "./text";
 
 const blockHeight = 224;
+const pageBlockHeight = 480;
 const lineNumberWidth = 28;
 
 /** A selectable snippet. Long logs start at the latest lines. Copy always uses the source. */
@@ -18,9 +19,11 @@ export function CodeBlock(props: {
   language?: string;
   showLineNumbers?: boolean;
   tailLines?: number;
+  size?: "compact" | "page";
 }) {
   const c = colors();
   const expanded = signal(false);
+  const page = () => props.size === "page";
   const preview = computed(() => {
     const full = props.code.trimEnd();
     const allLines = full.split("\n");
@@ -69,7 +72,7 @@ export function CodeBlock(props: {
       </View>
       <Scroll
         style={{
-          maxHeight: blockHeight,
+          maxHeight: page() ? pageBlockHeight : blockHeight,
           backgroundColor: c().surface,
           borderWidth: border.hair,
           borderColor: c().border,

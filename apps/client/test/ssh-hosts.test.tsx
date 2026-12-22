@@ -198,11 +198,11 @@ test("a host whose key changed offers its Details, where the way to forget the o
     app.texts().some((text) => text.startsWith("If the host was rebuilt")),
   ).toBe(true);
   await app.press("label:vault: details >> nth=0");
-  await app.waitUntil(() => app.shows("label:Copy log"));
+  await app.waitFor("text:vault: details");
   await app.waitUntil(() => count(app, "sshHosts.details") === 1);
   expect(args(app, "sshHosts.details")).toEqual({ hostId: "s-vault" });
   expect(count(app, "sshHosts.connect")).toBe(0);
-  await app.waitFor("label:Copy log");
+  expect(app.shows("label:Copy log")).toBe(false);
 });
 
 test("a host whose remote program did not start there says so under its status, then why and what to do in the host's words", async () => {
@@ -427,17 +427,16 @@ test("Test connection asks the host to connect once; the row says it, then a toa
   ).toBe(true);
 });
 
-test("Details show what the program on the computer said of itself, and the log the host kept", async () => {
+test("Details show what the program on the computer said of itself, without a duplicate log block", async () => {
   const app = await pane();
   await menu(app, "lab");
   await app.press("label:Details…");
   await app.waitUntil(() => count(app, "sshHosts.details") === 1);
   expect(args(app, "sshHosts.details")).toEqual({ hostId: "s-lab" });
   await app.waitFor("text:lab: details");
-  await settled(app, "label:Copy log");
-  // Without sessions or a long log the dialog stays compact and centred.
+  await settled(app, "text:9f2c71e");
+  // Without sessions the dialog stays compact and centred.
   expect(app.layout("text:lab: details")!.y).toBeGreaterThan(200);
-  expect(app.layout("label:Copy log")?.clipped).toBe(false);
   const shown = app.texts().join("\n");
   for (const text of [
     "Program",
@@ -446,10 +445,11 @@ test("Details show what the program on the computer said of itself, and the log 
     "Linux · x64 · glibc",
     "Linux",
     "/home/lab",
-    "program 9f2c71e started (pid 4821)",
   ])
     expect(shown).toContain(text);
-  expect(app.shows("label:Copy log")).toBe(true);
+  // Host logs moved to Settings › Logs and do not appear in SSH Details.
+  expect(shown).not.toContain("program 9f2c71e started (pid 4821)");
+  expect(app.shows("label:Copy log")).toBe(false);
 });
 
 async function details(
@@ -476,45 +476,32 @@ async function details(
   return app;
 }
 
-test("SSH details scroll past the expanded log and LayerFS checks without moving Machines", async () => {
-  const app = await details("sessions-layer-ready-long-log", "en-US", 938, 859);
+test("SSH details scroll past sessions and LayerFS checks without moving Machines", async () => {
+  const app = await details("sessions-history-layer-ready", "en-US", 938, 600);
   const background = "label:Actions for lab";
-  const ended = "label:Show ended (2)";
+  const ended = "label:Show ended (20)";
   const title = "text:lab: details";
-  const log = "text:/^connecting to lab/";
   const last = "text:Snapshots include ignored files created by the task";
   await app.waitFor(ended);
   await app.waitFor("label:Install and enable");
-  await settled(app, "label:Copy log");
-  await app.press("label:Copy log");
-  expect(app.clipboard()?.split("\n").length).toBe(24);
+  expect(app.shows("label:Copy log")).toBe(false);
   await app.press("label:Details");
-  await app.press("label:Show all 24 lines");
-  await app.waitFor("label:Show latest 8 lines");
+  await app.press(ended);
+  await app.waitFor("label:Hide ended (20)");
   const behind = app.layout(background)!.y;
   const header = app.layout(title)!.y;
-  const start = app.layout(ended)!.y;
-  const firstLine = app.layout(log)!.y;
+  const start = app.layout("label:Hide ended (20)")!.y;
 
-  // The log consumes small deltas until its edge. The next wheel moves the dialog.
-  await app.wheel(log, { x: 0, y: 7.5 });
-  expect(app.layout(log)!.y).toBeLessThan(firstLine);
-  expect(app.layout(ended)?.y).toBe(start);
-  await app.wheel(log, { x: 0, y: 500 });
-  await app.wheel(log, { x: 0, y: 500 });
-  expect(app.layout(ended)!.y).toBeLessThan(start);
+  await app.wheel("label:Hide ended (20)", { x: 0, y: 1200 });
+  expect(app.layout("label:Hide ended (20)")!.y).toBeLessThan(start);
   expect(app.layout(last)?.clipped).toBe(false);
   await app.wheel("label:Hide details", { x: 0, y: 100 });
   expect(app.layout(background)?.y).toBe(behind);
   expect(app.layout(title)?.y).toBe(header);
   await app.press("label:Hide details");
   await app.waitFor("label:Details");
-  await app.wheel("label:Details", { x: 0, y: -500 });
-  expect(app.layout(ended)?.y).toBe(start);
-  await app.wheel(log, { x: 0, y: -500 });
-  expect(app.layout(log)?.y).toBe(firstLine);
-  await app.press("label:Show latest 8 lines");
-  expect(app.shows(log)).toBe(false);
+  await app.wheel("label:Details", { x: 0, y: -1200 });
+  expect(app.layout("label:Hide ended (20)")?.y).toBe(start);
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows(title));
 });
@@ -548,7 +535,7 @@ for (const width of [1280, 390]) {
     await app.press("label:Hide ended (20)");
     await app.waitFor("label:Show ended (20)");
     await app.press(close);
-    await app.waitUntil(() => !app.shows("label:Copy log"));
+    await app.waitUntil(() => !app.shows("text:lab: details"));
   });
 }
 
@@ -711,11 +698,12 @@ test("a session the machine no longer has is said to have ended, and leaves the 
 test("a host that is not connected is not asked for the sessions, and the section is not there", async () => {
   const app = await details();
   await app.keyboard.press("escape");
-  await app.waitUntil(() => !app.shows("label:Copy log"));
+  await app.waitUntil(() => !app.shows("text:lab: details"));
   await menu(app, "vault");
   await app.press("label:Details…");
   await app.waitUntil(() => count(app, "sshHosts.details") === 2);
-  await app.waitFor("label:Copy log");
+  await app.waitFor("text:vault: details");
+  expect(app.shows("label:Copy log")).toBe(false);
   expect(app.shows("text:Sessions on that computer")).toBe(false);
   expect(count(app, "sshHosts.sessions")).toBe(1);
 });
@@ -725,7 +713,8 @@ test("a host without the op shows no sessions at all, however connected", async 
   await menu(app, "lab");
   await app.press("label:Details…");
   await app.waitUntil(() => count(app, "sshHosts.details") === 1);
-  await app.waitFor("label:Copy log");
+  await app.waitFor("text:lab: details");
+  expect(app.shows("label:Copy log")).toBe(false);
   expect(app.shows("text:Sessions on that computer")).toBe(false);
   expect(count(app, "sshHosts.sessions")).toBe(0);
 });

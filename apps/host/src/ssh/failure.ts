@@ -91,8 +91,8 @@ export function changedKeyFailure(
   const next = !ours
     ? "If the host was rebuilt, run ssh-keygen -R on the host to forget its old key, then connect again."
     : files.length === 1
-      ? "If the host was rebuilt, forget its old key with ssh-keygen -R as the Details of the host say, then connect again."
-      : "If the host was rebuilt, run ssh-keygen -R on the host and forget the key Yuki kept as its Details say, then connect again.";
+      ? "If the host was rebuilt, forget its old key with ssh-keygen -R as Settings › Logs says, then connect again."
+      : "If the host was rebuilt, run ssh-keygen -R on the host and forget the key Yuki kept as Settings › Logs says, then connect again.";
   return {
     kind: "host-key",
     text: "The host's key has changed since it was trusted, so the connection was stopped before signing in.",
@@ -139,7 +139,7 @@ export const UNREADABLE: SshFailure = {
 export const INTERNAL: SshFailure = {
   kind: "other",
   text: "Yuki could not make the connection, through a fault of its own.",
-  next: "Look at what is kept of the attempt in the Details of the host, then try again.",
+  next: "Look at what is kept of the attempt in Settings › Logs, then try again.",
 };
 
 /**

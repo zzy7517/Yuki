@@ -18,7 +18,11 @@ import { problemText } from "./problem-text";
  */
 export function useSshHosts(): () => SshHostView[] {
   const host = useHost();
-  follow(() => (host.can("sshHosts.add") ? "sshHosts" : undefined));
+  follow(() =>
+    host.can("sshHosts.add") || host.can("sshHosts.details")
+      ? "sshHosts"
+      : undefined,
+  );
   return () => host.list<SshHostView>("sshHosts");
 }
 
