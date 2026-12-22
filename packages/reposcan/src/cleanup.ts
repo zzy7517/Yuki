@@ -318,6 +318,15 @@ async function landedInBase(
   baseCommit: string,
   headRef: string,
 ): Promise<boolean> {
+  // Shallow clones lack full commit history: stay conservative and preserve the branch
+  // unless direct ancestry already proved 0 unmerged commits.
+  const shallow = await runner.ask(
+    ["rev-parse", "--is-shallow-repository"],
+    cwd,
+    "could not check shallow repository state",
+  );
+  if (!shallow.ok || shallow.stdout.trim() === "true") return false;
+
   // git cherry ignores whitespace even in string literals. Compare actual trees.
   const mb = await runner.ask(
     ["merge-base", baseCommit, headRef],

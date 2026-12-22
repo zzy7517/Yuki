@@ -423,21 +423,36 @@ export class RustAccelerationService {
   async resolveForProject(
     project: Pick<
       ProjectRecord,
-      "id" | "kind" | "machineId" | "rustAcceleration"
+      | "id"
+      | "kind"
+      | "mode"
+      | "machineId"
+      | "rustAcceleration"
+      | "machineConfigs"
     > | null,
+    targetMachineId?: string | null,
   ): Promise<ProjectRustResolution> {
     if (project === null || project.kind !== "project") {
       return { desired: false, signature: "off" };
     }
+    const machineId = targetMachineId ?? project.machineId;
+    if (machineId === null) {
+      return { desired: false, signature: "off" };
+    }
+    const mode =
+      project.mode === "git"
+        ? (project.machineConfigs.find((one) => one.machineId === machineId)
+            ?.rustAcceleration ?? project.rustAcceleration)
+        : project.rustAcceleration;
     const desired =
-      project.rustAcceleration === "enabled"
+      mode === "enabled"
         ? true
-        : project.rustAcceleration === "disabled"
+        : mode === "disabled"
           ? false
-          : this.isEnabled(project.machineId);
+          : this.isEnabled(machineId);
     if (!desired) return { desired: false, signature: "off" };
-    const gen = this.#generations.get(project.machineId) ?? 0;
-    if (project.machineId === this.#primary.id) {
+    const gen = this.#generations.get(machineId) ?? 0;
+    if (machineId === this.#primary.id) {
       const local = await resolveRustSessionEnv({
         ...this.#localOptions,
         toolRoot: this.#localToolRoot,
@@ -451,7 +466,7 @@ export class RustAccelerationService {
       };
     }
     const cachedVersion =
-      this.#cache.get(project.machineId)?.probe?.activeVersion ?? "unknown";
+      this.#cache.get(machineId)?.probe?.activeVersion ?? "unknown";
     return {
       desired: true,
       signature: `remote:${gen}:${cachedVersion}`,

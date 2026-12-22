@@ -251,6 +251,7 @@ describe("the migration that gives a project one Leader and an agent one context
         "0053-relay-devices-and-mutations",
         "0054-schedules",
         "0055-remove-project-default-runtime",
+        "0056-git-projects",
       ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);

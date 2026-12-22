@@ -61,6 +61,29 @@ export function projectFailure(problem: unknown): ProjectFailure {
       return withDetail(uiText("projectTargetUnreadable"));
     case "description_too_long":
       return { text: uiText("projectDescriptionTooLong", { max }) };
+    case "invalid_remote":
+      return { text: uiText("gitInvalidRemote") };
+    case "remote_has_credentials":
+      return { text: uiText("gitRemoteHasCredentials") };
+    case "unsupported_protocol":
+      return { text: uiText("gitUnsupportedProtocol") };
+    case "remote_mismatch":
+      return {
+        text: uiText("gitRemoteMismatch", {
+          actual: typeof params.actual === "string" ? params.actual : "",
+          expected: typeof params.expected === "string" ? params.expected : "",
+        }),
+      };
+    case "no_git_remote":
+      return { text: uiText("gitNoRemote") };
+    case "not_git_repository":
+      return { text: uiText("gitNotRepository") };
+    case "duplicate_repo":
+      return { text: uiText("gitDuplicateRepo") };
+    case "machine_checkout_missing":
+      return { text: uiText("gitCheckoutMissing") };
+    case "invalid_branch":
+      return { text: uiText("gitInvalidBranch") };
     case "no_git":
     case "not_found":
     case "not_directory":

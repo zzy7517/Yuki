@@ -1,4 +1,5 @@
 import { ProjectDirectories } from "./directories";
+import { GitMachinesSection, GitReposSection } from "./git-project-sections";
 import type {
   AgentView,
   BoardTaskStatus,
@@ -143,17 +144,40 @@ export function ProjectDetail(props: {
       })
       .finally(() => sharing.set(false));
   }
+  const isGitProject = () => project().mode === "git";
+  const converting = signal(false);
+  const convertOpen = signal(false);
+  const convertError = signal<string | undefined>(undefined);
+  async function convertToGit() {
+    if (converting()) return;
+    converting.set(true);
+    convertError.set(undefined);
+    try {
+      await host.call("projects", "convertToGit", {
+        projectId: project().id,
+      });
+      convertOpen.set(false);
+      showToast({ title: uiText("gitConverted"), tone: "green" });
+    } catch (problem) {
+      convertError.set(projectFailure(problem).text);
+    } finally {
+      converting.set(false);
+    }
+  }
   /** Optional Rust cross-worktree build acceleration override for this project. */
   const savingRust = signal(false);
   const rustHostLocal = signal<RustHostStatusView | undefined>(undefined);
-  const rustSupported = () => host.can("rustAcceleration.status");
+  const rustSupported = () =>
+    !isGitProject() && host.can("rustAcceleration.status");
   follow(() => (rustSupported() ? "rustAcceleration" : undefined));
   const rustHost = (): RustHostStatusView | undefined => {
+    const machineId = project().machineId;
+    if (!machineId) return undefined;
     const hosts = host.section<Record<string, RustHostStatusView>>(
       "rustAcceleration",
       "hosts",
     );
-    return hosts?.[project().machineId] ?? rustHostLocal();
+    return hosts?.[machineId] ?? rustHostLocal();
   };
   let projectAlive = true;
   cleanup(() => {
@@ -161,7 +185,7 @@ export function ProjectDetail(props: {
   });
   effect(() => {
     const machineId = project().machineId;
-    if (!rustSupported()) return;
+    if (!rustSupported() || !machineId) return;
     let current = true;
     cleanup(() => {
       current = false;
@@ -258,8 +282,14 @@ export function ProjectDetail(props: {
   }
   /** The SSH host the project is on, when it is not on this machine. */
   const sshHosts = useSshHosts();
-  const remote = () => sshHostOf(sshHosts(), props.project.machineId);
-  const link = () => machineLinkOf(sshHosts(), props.project.machineId);
+  const remote = () =>
+    props.project.machineId
+      ? sshHostOf(sshHosts(), props.project.machineId)
+      : undefined;
+  const link = () =>
+    props.project.machineId
+      ? machineLinkOf(sshHosts(), props.project.machineId)
+      : undefined;
   /**
    * A host that keeps connections puts its program on the SSH host: groups and tasks run there
    * too, and what the project's description says is read by the agents that take its tasks.
@@ -268,7 +298,10 @@ export function ProjectDetail(props: {
   /** An SSH host this host cannot run anything on: said as it is, not as if one did. */
   const remoteIdle = () => Boolean(remote()) && !runsThere();
   /** Whether groups can be made at all: the host has the op, and the machine can run them. */
-  const hasDirectory = () => props.project.directories?.length !== 0;
+  const hasDirectory = () =>
+    isGitProject()
+      ? (props.project.checkouts?.length ?? 0) > 0
+      : props.project.directories?.length !== 0;
   const withGroups = () =>
     hasDirectory() && host.can("conversations.create") && runsThere();
   const tab = signal<"overview" | "tasks" | "groups">(
@@ -494,6 +527,22 @@ export function ProjectDetail(props: {
           paddingBottom: space[32],
         }}
       >
+        {/* Cross-machine Git project sections */}
+        <If when={isGitProject()}>
+          <GitReposSection
+            project={project()}
+            phone={phone()}
+            folded={isFolded("repos")}
+            onToggle={() => fold("repos")}
+          />
+          <GitMachinesSection
+            project={project()}
+            phone={phone()}
+            folded={isFolded("machines")}
+            onToggle={() => fold("machines")}
+            onTask={props.taskId ? props.onRelatedTask : props.onOpenTask}
+          />
+        </If>
         <If when={host.can("projects.update")}>
           <RailSection
             label={uiText("projectReportsSection")}
@@ -528,10 +577,12 @@ export function ProjectDetail(props: {
         </If>
         <If
           when={
+            !isGitProject() &&
             host.can("layerfs.status") &&
             project().kind === "project" &&
             !project().archived &&
             hasDirectory() &&
+            !!project().machineId &&
             (project().git === true ||
               project().directories?.some((d) => d.git === true))
           }
@@ -546,7 +597,7 @@ export function ProjectDetail(props: {
               phone={phone()}
               onTask={props.taskId ? props.onRelatedTask : props.onOpenTask}
               onConversation={props.onOpenConversation}
-              machineId={project().machineId}
+              machineId={project().machineId!}
               machineName={remote()?.name ?? uiText("projectThisMachine")}
               online={!link()}
             />
@@ -614,40 +665,42 @@ export function ProjectDetail(props: {
             </View>
           </RailSection>
         </If>
-        <RailSection
-          label={uiText(
-            host.can("projects.addDirectory")
-              ? "workingDirectories"
-              : "projectResources",
-          )}
-          folded={isFolded("resources")}
-          onToggle={() => fold("resources")}
-        >
-          <If
-            when={host.can("projects.addDirectory")}
-            else={
-              <View style={{ paddingVertical: space[8], gap: space[4] }}>
-                <View style={{ ...row, alignItems: "center", gap: space[8] }}>
-                  <Icon
-                    name={project().git === true ? "gitBranch" : "folder"}
-                    size={icon.md}
-                    tone="muted"
-                  />
-                  <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
-                    {project().display}
-                  </Label>
-                </View>
-                <Selectable>
-                  <Label variant="caption" tone="muted" mono lines={1}>
-                    {project().path}
-                  </Label>
-                </Selectable>
-              </View>
-            }
+        <If when={!isGitProject()}>
+          <RailSection
+            label={uiText(
+              host.can("projects.addDirectory")
+                ? "workingDirectories"
+                : "projectResources",
+            )}
+            folded={isFolded("resources")}
+            onToggle={() => fold("resources")}
           >
-            <ProjectDirectories project={project()} phone={phone()} />
-          </If>
-        </RailSection>
+            <If
+              when={host.can("projects.addDirectory")}
+              else={
+                <View style={{ paddingVertical: space[8], gap: space[4] }}>
+                  <View style={{ ...row, alignItems: "center", gap: space[8] }}>
+                    <Icon
+                      name={project().git === true ? "gitBranch" : "folder"}
+                      size={icon.md}
+                      tone="muted"
+                    />
+                    <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
+                      {project().display}
+                    </Label>
+                  </View>
+                  <Selectable>
+                    <Label variant="caption" tone="muted" mono lines={1}>
+                      {project().path}
+                    </Label>
+                  </Selectable>
+                </View>
+              }
+            >
+              <ProjectDirectories project={project()} phone={phone()} />
+            </If>
+          </RailSection>
+        </If>
 
         <If when={host.can("collaboration.list")}>
           <RailSection
@@ -802,29 +855,67 @@ export function ProjectDetail(props: {
           folded={isFolded("properties")}
           onToggle={() => fold("properties")}
         >
-          <If when={hasDirectory()}>
+          <If when={isGitProject() || hasDirectory()}>
             <PropertyRow
               label={uiText(
-                (project().directories?.length ?? 0) > 1
+                !isGitProject() && (project().directories?.length ?? 0) > 1
                   ? "primaryDirectory"
                   : "projectType",
               )}
               value={
-                project().git === true
-                  ? uiText("projectKindGit")
-                  : uiText("projectKindFolder")
+                isGitProject()
+                  ? uiText("projectKindGitProject")
+                  : project().git === true
+                    ? uiText("projectKindGit")
+                    : uiText("projectKindFolder")
               }
             />
           </If>
-          <PropertyRow
-            label={uiText("projectHostFact")}
-            value={remote()?.name ?? uiText("projectThisMachine")}
-          />
+          <If when={!isGitProject()}>
+            <PropertyRow
+              label={uiText("projectHostFact")}
+              value={remote()?.name ?? uiText("projectThisMachine")}
+            />
+          </If>
           <PropertyRow
             label={uiText("projectActivity")}
             value={relativeTime(activityOf(project()))}
           />
+          <If
+            when={
+              !isGitProject() &&
+              !project().archived &&
+              project().git === true &&
+              host.can("projects.convertToGit")
+            }
+          >
+            <View style={{ ...row, paddingTop: space[8] }}>
+              <Button
+                label={uiText("gitConvertToGit")}
+                icon="gitBranch"
+                tone="plain"
+                size={phone() ? control.touch : control.sm}
+                onPress={() => {
+                  convertError.set(undefined);
+                  convertOpen.set(true);
+                }}
+              />
+            </View>
+          </If>
         </RailSection>
+        <If when={convertOpen()}>
+          <ConfirmDialog
+            title={uiText("gitConvertTitle")}
+            description={uiText("gitConvertNote")}
+            confirmLabel={uiText("gitConvertConfirm")}
+            tone="plain"
+            phone={phone()}
+            busy={converting()}
+            error={convertError()}
+            onConfirm={() => void convertToGit()}
+            onClose={() => convertOpen.set(false)}
+          />
+        </If>
       </View>
     </SmoothScroll>
   );

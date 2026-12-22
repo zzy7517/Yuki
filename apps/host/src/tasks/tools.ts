@@ -814,7 +814,10 @@ function runTools(
                   : {
                       sourceProjectId: sourceProject.id,
                       sourceProjectName: sourceProject.name,
-                      sourceMachineId: sourceProject.machineId,
+                      sourceMachineId:
+                        source.machineId ??
+                        sourceProject.machineId ??
+                        undefined,
                     }),
               }),
             },

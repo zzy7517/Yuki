@@ -58,7 +58,7 @@ export function workerRuntime(
   const machineOf = (agent: { machineId: string | null }): string | null =>
     agent.machineId ?? primaryMachineId ?? null;
   return async (input, projectId, proposer, leaderRole) => {
-    const override = ["runtime", "model", "thinkingLevel"].some(
+    const override = ["runtime", "model", "thinkingLevel", "machine"].some(
       (key) => input[key] !== undefined,
     );
     if (typeof input.assignee === "string" && input.assignee.trim()) {
@@ -82,16 +82,43 @@ export function workerRuntime(
       };
     }
     const project = projectId ? projects.get(projectId) : undefined;
-    const base = proposer;
+    const requestedMachine =
+      typeof input.machine === "string" && input.machine.trim() !== ""
+        ? input.machine.trim()
+        : undefined;
+    const targetMachineId =
+      project?.mode === "git"
+        ? (requestedMachine ??
+          project.machineConfigs[0]?.machineId ??
+          project.checkouts[0]?.machineId ??
+          null)
+        : (project?.machineId ?? null);
+    const machineDefaultAgent =
+      project?.mode === "git" && targetMachineId !== null
+        ? (project.machineConfigs.find(
+            (one) => one.machineId === targetMachineId,
+          )?.defaultAgentId ?? null)
+        : null;
+    const base = machineDefaultAgent ?? proposer;
     // Without a runtime override or runtime-binding proposer, a same-machine dispatch uses the
-    // proposing agent directly; cross-machine dispatch requires an explicit runtime or assignee.
+    // proposing agent (or machine default) directly; cross-machine dispatch requires an explicit
+    // runtime or assignee.
     if (!override && !bindings.has(base)) {
       const defaults = agents.get(base);
       const defaultMachine = defaults ? machineOf(defaults) : null;
       if (
         project !== undefined &&
+        targetMachineId === null &&
+        project.mode === "git"
+      )
+        throw new Error(
+          `Project "${project.name}" has no machine checkout bound yet. Bind or clone a directory on a machine in Yuki first.`,
+        );
+      if (
+        project !== undefined &&
         defaultMachine !== null &&
-        defaultMachine !== project.machineId
+        targetMachineId !== null &&
+        defaultMachine !== targetMachineId
       )
         throw new Error(
           "Choose a runtime on the project's machine (call list_host_runtimes) or a named assignee before dispatching.",
@@ -100,11 +127,15 @@ export function workerRuntime(
     }
     if (!project || project.kind !== "project" || project.archived)
       throw new Error("Choose an active project for the Worker.");
+    if (targetMachineId === null)
+      throw new Error(
+        `Project "${project.name}" has no machine checkout bound yet. Bind or clone a directory on a machine in Yuki first.`,
+      );
     const defaults = agents.require(base);
     const defaultMachine = machineOf(defaults);
     if (
       defaultMachine !== null &&
-      defaultMachine !== project.machineId &&
+      defaultMachine !== targetMachineId &&
       input.runtime === undefined
     )
       throw new Error(
@@ -120,7 +151,7 @@ export function workerRuntime(
     const runtime = read("runtime") ?? defaults.runtime;
     if (!isAgentRuntime(runtime)) throw new Error("Unknown runtime");
     const useDefault =
-      runtime === defaults.runtime && defaultMachine === project.machineId;
+      runtime === defaults.runtime && defaultMachine === targetMachineId;
     const raw = read("model");
     const model = raw
       ? raw.includes(":")
@@ -136,7 +167,7 @@ export function workerRuntime(
       throw new Error("Unknown thinking level");
     const agent = await bindings.resolve({
       runtime,
-      machineId: project.machineId,
+      machineId: targetMachineId,
       model,
       thinkingLevel,
     });

@@ -392,7 +392,7 @@ function Fixture(props: {
       primaryDirectoryId: "dir-notes",
       directories: ["notes", "sdk"].map((name, position) => ({
         id: "dir-" + name,
-        machineId: p.machineId,
+        machineId: p.machineId ?? "m-local",
         name,
         path: "/home/dev/" + name,
         display: "~/" + name,

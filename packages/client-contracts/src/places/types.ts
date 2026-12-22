@@ -215,7 +215,14 @@ export type MachinePlaceOp =
   | { op: "mkdir"; parent: string; name: string }
   | { op: "repos"; query: string }
   /** Streams `CloneProgress` events; cancelling the call stops git and removes what it left. */
-  | { op: "clone"; url: string; protocol?: "https" | "ssh"; target: string };
+  | {
+      op: "clone";
+      url: string;
+      protocol?: "https" | "ssh";
+      target: string;
+      branch?: string;
+      shallow?: boolean;
+    };
 
 export interface MachinePlaceResults {
   capabilities: Omit<PlaceCapabilities, "cloneParent">;

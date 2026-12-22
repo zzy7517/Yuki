@@ -83,6 +83,7 @@ export function project(
   };
   return {
     id,
+    mode: "local",
     machineId,
     name: id,
     kind: "project",
@@ -93,6 +94,9 @@ export function project(
     description: "",
     directories: [directory],
     primary: directory,
+    repos: [],
+    checkouts: [],
+    machineConfigs: [],
     createdAt: 0,
     updatedAt: 0,
   };

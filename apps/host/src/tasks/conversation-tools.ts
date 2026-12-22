@@ -411,12 +411,14 @@ export function conversationTools(
     // A general chat lives in its agent's own directory, which is no machine's project: work
     // proposed from it is a code project's, and the board asks of that one.
     const project = boundProject();
-    if (
-      project !== undefined &&
-      project.kind !== "agent_home" &&
-      project.machineId !== machine
-    )
-      return `${deps.machineName(machine)} is where it runs, and this chat works in ${project.name} on ${deps.machineName(project.machineId)}`;
+    if (project !== undefined && project.kind !== "agent_home") {
+      if (project.mode === "git") {
+        if (!project.checkouts.some((c) => c.machineId === machine))
+          return `${deps.machineName(machine)} has no bound checkout for Git project ${project.name}`;
+      } else if (project.machineId !== machine) {
+        return `${deps.machineName(machine)} is where it runs, and this chat works in ${project.name} on ${deps.machineName(project.machineId)}`;
+      }
+    }
     if (!isMachineOnline(machine))
       return `${deps.machineName(machine)} is offline`;
     return undefined;
@@ -948,6 +950,11 @@ export function conversationTools(
           description:
             "The target project, by name, name@host, path, or id, as list_projects names them. Required when this " +
             "chat is not bound to a project; optional in a project chat to dispatch work to another project",
+        },
+        machine: {
+          type: "string",
+          description:
+            "Optional target machine id for a cross-machine Git project when using a runtime configuration without an explicit assignee",
         },
         ...workerProperties,
         assignee: {

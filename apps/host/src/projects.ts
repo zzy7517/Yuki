@@ -25,7 +25,12 @@
 import {
   MAX_PROJECT_DESCRIPTION,
   RUST_ACCELERATION_MODES,
+  sanitizeGitRemote,
+  type ProjectCheckoutView,
   type ProjectDirectoryView,
+  type ProjectMachineConfigView,
+  type ProjectMode,
+  type ProjectRepoView,
   type ProjectView,
   type RustAccelerationMode,
 } from "@yuki/client-contracts";
@@ -51,6 +56,9 @@ export interface DirectoryRecord {
   path: string;
   /** In a git work tree; null until git has been asked (a machine with no git never hears). */
   git: boolean | null;
+  gitRemoteUrl?: string | null;
+  gitCanonicalKey?: string | null;
+  gitDefaultBranch?: string | null;
   /**
    * Its place in the order of the project it was read for (0 is the primary one). A directory two
    * projects share has one per project, so this is the project's, not the directory's; reading one
@@ -61,10 +69,45 @@ export interface DirectoryRecord {
   updatedAt: number;
 }
 
+export interface ProjectRepoRecord {
+  id: string;
+  projectId: string;
+  position: number;
+  name: string;
+  remoteUrl: string;
+  canonicalKey: string;
+  defaultBranch: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ProjectCheckoutRecord {
+  projectId: string;
+  repoId: string;
+  machineId: string;
+  directoryId: string;
+  directory: DirectoryRecord;
+  remoteName: string;
+  preferredRemoteUrl: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ProjectMachineConfigRecord {
+  projectId: string;
+  machineId: string;
+  defaultAgentId: string | null;
+  rustAcceleration: RustAccelerationMode;
+  lastUsedAt: number | null;
+  updatedAt: number;
+}
+
 export interface ProjectRecord {
   id: string;
-  /** The machine it works on: every directory it lists is on this one. */
-  machineId: string;
+  /** `local` (bound to one machine) or `git` (cross-machine Git project). */
+  mode: ProjectMode;
+  /** The machine a local project works on; null for a cross-machine Git project. */
+  machineId: string | null;
   name: string;
   kind: "project" | "agent_home";
   ownerAgentId: string | null;
@@ -79,19 +122,34 @@ export interface ProjectRecord {
   directories: DirectoryRecord[];
   /** The first of `directories`, or null when the project has none. */
   primary: DirectoryRecord | null;
+  /** Git repositories of a Git project, in order. Empty for local projects. */
+  repos: ProjectRepoRecord[];
+  /** Per-machine checkouts bound to this Git project (excluding forgotten SSH hosts). */
+  checkouts: ProjectCheckoutRecord[];
+  /** Per-machine preferences for this Git project. */
+  machineConfigs: ProjectMachineConfigRecord[];
   createdAt: number;
   updatedAt: number;
 }
 
 const COLUMNS =
-  "id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, share_reports, rust_acceleration";
+  "id, project_mode, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, share_reports, rust_acceleration";
 
-const DIRECTORY_COLUMNS = "id, machine_id, path, git, created_at, updated_at";
+const DIRECTORY_COLUMNS =
+  "id, machine_id, path, git, git_remote_url, git_canonical_key, git_default_branch, created_at, updated_at";
+
+const REPO_COLUMNS =
+  "id, project_id, position, name, remote_url, canonical_key, default_branch, created_at, updated_at";
 
 /** A project is listed unless its machine is an SSH host that was forgotten (`ssh_host.removed_at`). */
-const LISTED = `NOT EXISTS (
+const LISTED = `(project.machine_id IS NULL OR NOT EXISTS (
   SELECT 1 FROM machine m LEFT JOIN ssh_host s ON s.machine_id = m.id
   WHERE m.id = project.machine_id AND m.kind = 'ssh' AND (s.id IS NULL OR s.removed_at IS NOT NULL)
+))`;
+
+const CHECKOUT_MACHINE_LISTED = `NOT EXISTS (
+  SELECT 1 FROM machine m LEFT JOIN ssh_host s ON s.machine_id = m.id
+  WHERE m.id = c.machine_id AND m.kind = 'ssh' AND (s.id IS NULL OR s.removed_at IS NOT NULL)
 )`;
 
 /** The most a description may hold: it is told to an agent with every task of the project. */
@@ -104,16 +162,61 @@ function directoryOf(row: Row): DirectoryRecord {
     path: row.path as string,
     git:
       row.git === null || row.git === undefined ? null : Number(row.git) === 1,
+    gitRemoteUrl: (row.git_remote_url as string | null | undefined) ?? null,
+    gitCanonicalKey:
+      (row.git_canonical_key as string | null | undefined) ?? null,
+    gitDefaultBranch:
+      (row.git_default_branch as string | null | undefined) ?? null,
     position: row.position === undefined ? 0 : Number(row.position),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
 }
 
-function recordOf(row: Row, directories: DirectoryRecord[]): ProjectRecord {
+function repoOf(row: Row): ProjectRepoRecord {
   return {
     id: row.id as string,
+    projectId: row.project_id as string,
+    position: Number(row.position),
+    name: row.name as string,
+    remoteUrl: row.remote_url as string,
+    canonicalKey: row.canonical_key as string,
+    defaultBranch: (row.default_branch as string | null | undefined) ?? null,
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+function machineConfigOf(row: Row): ProjectMachineConfigRecord {
+  return {
+    projectId: row.project_id as string,
     machineId: row.machine_id as string,
+    defaultAgentId: (row.default_agent_id as string | null | undefined) ?? null,
+    rustAcceleration:
+      row.rust_acceleration === "enabled" ||
+      row.rust_acceleration === "disabled"
+        ? row.rust_acceleration
+        : "inherit",
+    lastUsedAt:
+      row.last_used_at === null || row.last_used_at === undefined
+        ? null
+        : Number(row.last_used_at),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+function recordOf(
+  row: Row,
+  directories: DirectoryRecord[],
+  repos: ProjectRepoRecord[] = [],
+  checkouts: ProjectCheckoutRecord[] = [],
+  machineConfigs: ProjectMachineConfigRecord[] = [],
+): ProjectRecord {
+  const mode: ProjectMode = row.project_mode === "git" ? "git" : "local";
+  return {
+    id: row.id as string,
+    mode,
+    machineId: (row.machine_id as string | null | undefined) ?? null,
     name: row.name as string,
     kind: row.kind as ProjectRecord["kind"],
     ownerAgentId: (row.owner_agent_id as string | null) ?? null,
@@ -127,6 +230,9 @@ function recordOf(row: Row, directories: DirectoryRecord[]): ProjectRecord {
     description: (row.description as string | null) ?? "",
     directories,
     primary: directories[0] ?? null,
+    repos,
+    checkouts,
+    machineConfigs,
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
@@ -162,12 +268,12 @@ const NO_TASKS: TaskFacts = { total: 0, done: 0, last: null };
  */
 export const agentOtherMachine = (
   agent: { id: string; name: string },
-  machineId: string,
+  machineId: string | null,
 ): Refusal =>
   new Refusal(
     "agent_other_machine",
     `${agent.name} runs on another machine than this project does: whoever is to work in a project is to run on the machine it is on.`,
-    { agentId: agent.id, machineId },
+    { agentId: agent.id, ...(machineId ? { machineId } : {}) },
   );
 
 /**
@@ -178,12 +284,27 @@ export const agentOtherMachine = (
  */
 export const directoryOtherMachine = (
   directory: { id: string; path: string },
-  machineId: string,
+  machineId: string | null,
 ): Refusal =>
   new Refusal(
     "directory_other_machine",
     `${directory.path} is on another machine than this project: a project's directories are all to be on one machine.`,
-    { directoryId: directory.id, machineId },
+    { directoryId: directory.id, ...(machineId ? { machineId } : {}) },
+  );
+
+export const machineCheckoutMissing = (
+  project: { id: string; name: string },
+  machineId: string,
+  missingRepoIds: readonly string[],
+): Refusal =>
+  new Refusal(
+    "machine_checkout_missing",
+    `${project.name} does not have a bound checkout on that machine yet. Bind an existing directory or clone the repository there first.`,
+    {
+      projectId: project.id,
+      machineId,
+      missingRepoIds: missingRepoIds.join(","),
+    },
   );
 
 /**
@@ -251,7 +372,14 @@ export class Projects {
       id,
     );
     if (row === undefined) return undefined;
-    return recordOf(row, this.directoriesOf(id));
+    const isGit = row.project_mode === "git";
+    return recordOf(
+      row,
+      this.directoriesOf(id),
+      isGit ? this.reposOf(id) : [],
+      isGit ? this.checkoutsOf(id) : [],
+      isGit ? this.machineConfigsOf(id) : [],
+    );
   }
 
   /** A project's directory: a refusal names what was asked for. */
@@ -270,11 +398,261 @@ export class Projects {
    */
   list(): ProjectRecord[] {
     const directories = this.#directoriesByProject();
+    const repos = this.#reposByProject();
+    const checkouts = this.#checkoutsByProject();
+    const machineConfigs = this.#machineConfigsByProject();
     return this.#store
       .all<Row>(
         `SELECT ${COLUMNS} FROM project WHERE ${LISTED} ORDER BY created_at`,
       )
-      .map((row) => recordOf(row, directories.get(row.id as string) ?? []));
+      .map((row) => {
+        const id = row.id as string;
+        const isGit = row.project_mode === "git";
+        return recordOf(
+          row,
+          directories.get(id) ?? [],
+          isGit ? (repos.get(id) ?? []) : [],
+          isGit ? (checkouts.get(id) ?? []) : [],
+          isGit ? (machineConfigs.get(id) ?? []) : [],
+        );
+      });
+  }
+
+  reposOf(projectId: string): ProjectRepoRecord[] {
+    return this.#store
+      .all<Row>(
+        `SELECT ${REPO_COLUMNS} FROM project_repo WHERE project_id = ? ORDER BY position`,
+        projectId,
+      )
+      .map(repoOf);
+  }
+
+  checkoutsOf(projectId: string): ProjectCheckoutRecord[] {
+    return this.#store
+      .all<Row>(
+        `SELECT c.project_id AS checkout_project_id, c.repo_id AS checkout_repo_id,
+                c.machine_id AS checkout_machine_id, c.directory_id AS checkout_directory_id,
+                c.remote_name AS checkout_remote_name, c.preferred_remote_url AS checkout_preferred_remote_url,
+                c.created_at AS checkout_created_at, c.updated_at AS checkout_updated_at,
+                r.position AS position,
+                ${DIRECTORY_COLUMNS.split(", ")
+                  .map((one) => `d.${one}`)
+                  .join(", ")}
+           FROM project_repo_checkout c
+           JOIN project_repo r ON r.id = c.repo_id
+           JOIN directory d ON d.id = c.directory_id
+          WHERE c.project_id = ? AND ${CHECKOUT_MACHINE_LISTED}
+          ORDER BY r.position, c.created_at`,
+        projectId,
+      )
+      .map((row) => ({
+        projectId: row.checkout_project_id as string,
+        repoId: row.checkout_repo_id as string,
+        machineId: row.checkout_machine_id as string,
+        directoryId: row.checkout_directory_id as string,
+        directory: directoryOf(row),
+        remoteName: row.checkout_remote_name as string,
+        preferredRemoteUrl:
+          (row.checkout_preferred_remote_url as string | null | undefined) ??
+          null,
+        createdAt: Number(row.checkout_created_at),
+        updatedAt: Number(row.checkout_updated_at),
+      }));
+  }
+
+  machineConfigsOf(projectId: string): ProjectMachineConfigRecord[] {
+    return this.#store
+      .all<Row>(
+        `SELECT project_id, machine_id, default_agent_id, rust_acceleration, last_used_at, updated_at
+           FROM project_machine_config
+          WHERE project_id = ?
+          ORDER BY COALESCE(last_used_at, 0) DESC, updated_at DESC`,
+        projectId,
+      )
+      .map(machineConfigOf);
+  }
+
+  #reposByProject(): Map<string, ProjectRepoRecord[]> {
+    const out = new Map<string, ProjectRepoRecord[]>();
+    for (const row of this.#store.all<Row>(
+      `SELECT ${REPO_COLUMNS} FROM project_repo ORDER BY project_id, position`,
+    )) {
+      const one = repoOf(row);
+      const list = out.get(one.projectId);
+      if (list === undefined) out.set(one.projectId, [one]);
+      else list.push(one);
+    }
+    return out;
+  }
+
+  #checkoutsByProject(): Map<string, ProjectCheckoutRecord[]> {
+    const out = new Map<string, ProjectCheckoutRecord[]>();
+    for (const row of this.#store.all<Row>(
+      `SELECT c.project_id AS checkout_project_id, c.repo_id AS checkout_repo_id,
+              c.machine_id AS checkout_machine_id, c.directory_id AS checkout_directory_id,
+              c.remote_name AS checkout_remote_name, c.preferred_remote_url AS checkout_preferred_remote_url,
+              c.created_at AS checkout_created_at, c.updated_at AS checkout_updated_at,
+              r.position AS position,
+              ${DIRECTORY_COLUMNS.split(", ")
+                .map((one) => `d.${one}`)
+                .join(", ")}
+         FROM project_repo_checkout c
+         JOIN project_repo r ON r.id = c.repo_id
+         JOIN directory d ON d.id = c.directory_id
+        WHERE ${CHECKOUT_MACHINE_LISTED}
+        ORDER BY c.project_id, r.position, c.created_at`,
+    )) {
+      const one: ProjectCheckoutRecord = {
+        projectId: row.checkout_project_id as string,
+        repoId: row.checkout_repo_id as string,
+        machineId: row.checkout_machine_id as string,
+        directoryId: row.checkout_directory_id as string,
+        directory: directoryOf(row),
+        remoteName: row.checkout_remote_name as string,
+        preferredRemoteUrl:
+          (row.checkout_preferred_remote_url as string | null | undefined) ??
+          null,
+        createdAt: Number(row.checkout_created_at),
+        updatedAt: Number(row.checkout_updated_at),
+      };
+      const list = out.get(one.projectId);
+      if (list === undefined) out.set(one.projectId, [one]);
+      else list.push(one);
+    }
+    return out;
+  }
+
+  #machineConfigsByProject(): Map<string, ProjectMachineConfigRecord[]> {
+    const out = new Map<string, ProjectMachineConfigRecord[]>();
+    for (const row of this.#store.all<Row>(
+      `SELECT project_id, machine_id, default_agent_id, rust_acceleration, last_used_at, updated_at
+         FROM project_machine_config
+        ORDER BY project_id, COALESCE(last_used_at, 0) DESC, updated_at DESC`,
+    )) {
+      const one = machineConfigOf(row);
+      const list = out.get(one.projectId);
+      if (list === undefined) out.set(one.projectId, [one]);
+      else list.push(one);
+    }
+    return out;
+  }
+
+  /** Directories a project works in on `machineId`, in repo/project order. */
+  directoriesOnMachine(
+    projectId: string,
+    machineId: string,
+  ): DirectoryRecord[] {
+    const project = this.get(projectId);
+    if (project === undefined) return [];
+    if (project.mode === "local") {
+      return project.machineId === machineId ? project.directories : [];
+    }
+    return project.checkouts
+      .filter((one) => one.machineId === machineId)
+      .map((one) => one.directory);
+  }
+
+  /** Bound checkouts of a Git project on `machineId`, in repo order. */
+  checkoutsOnMachine(
+    projectId: string,
+    machineId: string,
+  ): ProjectCheckoutRecord[] {
+    const project = this.get(projectId);
+    if (project === undefined || project.mode !== "git") return [];
+    return project.checkouts.filter((one) => one.machineId === machineId);
+  }
+
+  /** Find the repo & checkout metadata for a directory bound to a Git project. */
+  checkoutForDirectory(
+    projectId: string,
+    directoryId: string,
+  ): { repo: ProjectRepoRecord; checkout: ProjectCheckoutRecord } | undefined {
+    const project = this.get(projectId);
+    if (project === undefined || project.mode !== "git") return undefined;
+    const checkout = project.checkouts.find(
+      (one) => one.directoryId === directoryId,
+    );
+    if (checkout === undefined) return undefined;
+    const repo = project.repos.find((one) => one.id === checkout.repoId);
+    if (repo === undefined) return undefined;
+    return { repo, checkout };
+  }
+
+  /** Resolve a Git project's repositories on `machineId` to bound directories. */
+  resolveGitWorkspaces(
+    project: ProjectRecord,
+    machineId: string,
+    repoIds?: readonly string[],
+  ): DirectoryRecord[] {
+    if (project.mode !== "git") return this.selection(project.id);
+    if (project.repos.length === 0) {
+      throw new Refusal(
+        "project_has_no_directory",
+        `${project.name} has no Git repository configured.`,
+        { projectId: project.id },
+      );
+    }
+    const wantedIds =
+      repoIds !== undefined && repoIds.length > 0
+        ? [...new Set(repoIds.filter((one) => one !== ""))]
+        : [project.repos[0]!.id];
+    const repoMap = new Map(project.repos.map((one) => [one.id, one]));
+    for (const id of wantedIds) {
+      if (!repoMap.has(id)) {
+        throw new Refusal(
+          "unknown_repo",
+          `${id} is not a repository of ${project.name}.`,
+          { projectId: project.id, repoId: id },
+        );
+      }
+    }
+    const byRepo = new Map(
+      project.checkouts
+        .filter((one) => one.machineId === machineId)
+        .map((one) => [one.repoId, one]),
+    );
+    const missing = wantedIds.filter((id) => !byRepo.has(id));
+    if (missing.length > 0) {
+      throw machineCheckoutMissing(project, machineId, missing);
+    }
+    return wantedIds.map((id) => byRepo.get(id)!.directory);
+  }
+
+  /** Known directories on `machineId` matching `canonicalKey`. */
+  knownDirectoriesByCanonical(
+    machineId: string,
+    canonicalKey: string,
+  ): DirectoryRecord[] {
+    return this.#store
+      .all<Row>(
+        `SELECT ${DIRECTORY_COLUMNS} FROM directory
+          WHERE machine_id = ? AND git_canonical_key = ?
+          ORDER BY updated_at DESC`,
+        machineId,
+        canonicalKey,
+      )
+      .map(directoryOf);
+  }
+
+  /** Update cached sanitized remote metadata on a directory row. */
+  updateDirectoryRemote(
+    directoryId: string,
+    info: {
+      remoteUrl: string | null;
+      canonicalKey: string | null;
+      defaultBranch: string | null;
+    },
+  ): void {
+    this.#store.run(
+      `UPDATE directory
+          SET git = 1, git_remote_url = ?, git_canonical_key = ?, git_default_branch = ?, updated_at = ?
+        WHERE id = ?`,
+      info.remoteUrl,
+      info.canonicalKey,
+      info.defaultBranch,
+      this.#now(),
+      directoryId,
+    );
   }
 
   /** Every project's directories, in their order, from one read. */
@@ -949,6 +1327,614 @@ export class Projects {
     });
   }
 
+  /* ---------------------------------------------------------------- git projects */
+
+  #requireGitProject(id: string): ProjectRecord {
+    const project = this.require(id);
+    this.#checkEditable(project);
+    if (project.mode !== "git") {
+      throw new Refusal(
+        "not_git_project",
+        `${project.name} is a local project, not a Git project.`,
+        { projectId: project.id },
+      );
+    }
+    return project;
+  }
+
+  #validateBranch(branch: string | null | undefined): string | null {
+    if (branch === undefined || branch === null) return null;
+    const trimmed = branch.trim();
+    if (trimmed === "") return null;
+    if (trimmed.startsWith("-") || /[\s\r\n\0]/.test(trimmed)) {
+      throw new Refusal("invalid_branch", "Enter a valid Git branch name.");
+    }
+    return trimmed;
+  }
+
+  createGit(input: {
+    name?: string | undefined;
+    repos: readonly {
+      remoteUrl: string;
+      defaultBranch?: string | null | undefined;
+      name?: string | undefined;
+    }[];
+  }): ProjectRecord {
+    if (input.repos.length === 0) {
+      throw new Refusal(
+        "repo_required",
+        "A Git project needs at least one repository.",
+      );
+    }
+    const parsed = input.repos.map((one) => {
+      const sanitized = sanitizeGitRemote(one.remoteUrl);
+      if (!sanitized.ok) {
+        throw new Refusal(sanitized.code, sanitized.reason);
+      }
+      return {
+        ...sanitized,
+        name: one.name?.trim() || sanitized.repoName,
+        defaultBranch: this.#validateBranch(one.defaultBranch),
+      };
+    });
+    const seen = new Set<string>();
+    for (const repo of parsed) {
+      if (seen.has(repo.canonicalKey)) {
+        throw new Refusal(
+          "duplicate_repo",
+          `Repository ${repo.canonicalKey} is already listed in this project.`,
+          { canonicalKey: repo.canonicalKey },
+        );
+      }
+      seen.add(repo.canonicalKey);
+    }
+    const projectName = input.name?.trim() || parsed[0]!.name;
+    if (projectName === "") {
+      throw new Refusal("name_required", "A project needs a name.");
+    }
+    const now = this.#now();
+    const projectId = newId();
+    this.#store.transaction(() => {
+      this.#store.run(
+        `INSERT INTO project (
+           id, project_mode, machine_id, name, kind, owner_agent_id, archived,
+           description, created_at, updated_at, share_reports, follows_home
+         ) VALUES (?, 'git', NULL, ?, 'project', NULL, 0, '', ?, ?, 0, 0)`,
+        projectId,
+        projectName,
+        now,
+        now,
+      );
+      parsed.forEach((repo, position) => {
+        this.#store.run(
+          `INSERT INTO project_repo (
+             id, project_id, position, name, remote_url, canonical_key, default_branch, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          newId(),
+          projectId,
+          position,
+          repo.name,
+          repo.remoteUrl,
+          repo.canonicalKey,
+          repo.defaultBranch,
+          now,
+          now,
+        );
+      });
+    });
+    return this.require(projectId);
+  }
+
+  addRepo(input: {
+    projectId: string;
+    remoteUrl: string;
+    defaultBranch?: string | null | undefined;
+    name?: string | undefined;
+  }): { record: ProjectRecord; repo: ProjectRepoRecord } {
+    const project = this.#requireGitProject(input.projectId);
+    const sanitized = sanitizeGitRemote(input.remoteUrl);
+    if (!sanitized.ok) throw new Refusal(sanitized.code, sanitized.reason);
+    if (
+      project.repos.some((one) => one.canonicalKey === sanitized.canonicalKey)
+    ) {
+      throw new Refusal(
+        "duplicate_repo",
+        `Repository ${sanitized.canonicalKey} is already in ${project.name}.`,
+        { projectId: project.id, canonicalKey: sanitized.canonicalKey },
+      );
+    }
+    const repoId = newId();
+    const now = this.#now();
+    const position = project.repos.length;
+    const repoName = input.name?.trim() || sanitized.repoName;
+    const defaultBranch = this.#validateBranch(input.defaultBranch);
+    this.#store.transaction(() => {
+      this.#store.run(
+        `INSERT INTO project_repo (
+           id, project_id, position, name, remote_url, canonical_key, default_branch, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        repoId,
+        project.id,
+        position,
+        repoName,
+        sanitized.remoteUrl,
+        sanitized.canonicalKey,
+        defaultBranch,
+        now,
+        now,
+      );
+      this.#store.run(
+        "UPDATE project SET updated_at = ? WHERE id = ?",
+        now,
+        project.id,
+      );
+    });
+    const updated = this.require(project.id);
+    const repo = updated.repos.find((one) => one.id === repoId)!;
+    return { record: updated, repo };
+  }
+
+  updateRepo(input: {
+    projectId: string;
+    repoId: string;
+    name?: string | undefined;
+    remoteUrl?: string | undefined;
+    defaultBranch?: string | null | undefined;
+  }): { record: ProjectRecord; repo: ProjectRepoRecord } {
+    const project = this.#requireGitProject(input.projectId);
+    const current = project.repos.find((one) => one.id === input.repoId);
+    if (current === undefined) {
+      throw new Refusal(
+        "unknown_repo",
+        `Repository ${input.repoId} does not belong to ${project.name}.`,
+        { projectId: project.id, repoId: input.repoId },
+      );
+    }
+    let remoteUrl = current.remoteUrl;
+    let canonicalKey = current.canonicalKey;
+    if (input.remoteUrl !== undefined) {
+      const sanitized = sanitizeGitRemote(input.remoteUrl);
+      if (!sanitized.ok) throw new Refusal(sanitized.code, sanitized.reason);
+      if (
+        sanitized.canonicalKey !== current.canonicalKey &&
+        project.repos.some(
+          (one) =>
+            one.id !== current.id &&
+            one.canonicalKey === sanitized.canonicalKey,
+        )
+      ) {
+        throw new Refusal(
+          "duplicate_repo",
+          `Repository ${sanitized.canonicalKey} is already in ${project.name}.`,
+          { projectId: project.id, canonicalKey: sanitized.canonicalKey },
+        );
+      }
+      remoteUrl = sanitized.remoteUrl;
+      canonicalKey = sanitized.canonicalKey;
+    }
+    const name =
+      input.name !== undefined
+        ? input.name.trim() || current.name
+        : current.name;
+    const defaultBranch =
+      input.defaultBranch !== undefined
+        ? this.#validateBranch(input.defaultBranch)
+        : current.defaultBranch;
+    const now = this.#now();
+    this.#store.transaction(() => {
+      this.#store.run(
+        `UPDATE project_repo
+            SET name = ?, remote_url = ?, canonical_key = ?, default_branch = ?, updated_at = ?
+          WHERE id = ?`,
+        name,
+        remoteUrl,
+        canonicalKey,
+        defaultBranch,
+        now,
+        current.id,
+      );
+      this.#store.run(
+        "UPDATE project SET updated_at = ? WHERE id = ?",
+        now,
+        project.id,
+      );
+    });
+    const updated = this.require(project.id);
+    const repo = updated.repos.find((one) => one.id === current.id)!;
+    return { record: updated, repo };
+  }
+
+  removeRepo(input: { projectId: string; repoId: string }): ProjectRecord {
+    const project = this.#requireGitProject(input.projectId);
+    const current = project.repos.find((one) => one.id === input.repoId);
+    if (current === undefined) {
+      throw new Refusal(
+        "unknown_repo",
+        `Repository ${input.repoId} does not belong to ${project.name}.`,
+        { projectId: project.id, repoId: input.repoId },
+      );
+    }
+    if (project.repos.length <= 1) {
+      throw new Refusal(
+        "last_repo_required",
+        "A Git project must keep at least one repository.",
+        { projectId: project.id, repoId: current.id },
+      );
+    }
+    const bound = project.checkouts.filter((one) => one.repoId === current.id);
+    for (const checkout of bound) {
+      const activeTasks = this.#activeTasksInDirectory(
+        project.id,
+        checkout.directoryId,
+      );
+      if (activeTasks > 0) {
+        throw new Refusal(
+          "directory_in_use",
+          `${current.name} still has ${activeTasks} active task(s) in ${project.name}.`,
+          { projectId: project.id, repoId: current.id, tasks: activeTasks },
+        );
+      }
+    }
+    const now = this.#now();
+    this.#store.transaction(() => {
+      this.#store.run("DELETE FROM project_repo WHERE id = ?", current.id);
+      const left = this.reposOf(project.id);
+      left.forEach((one, position) => {
+        this.#store.run(
+          "UPDATE project_repo SET position = ? WHERE id = ?",
+          position,
+          one.id,
+        );
+      });
+      this.#store.run(
+        "UPDATE project SET updated_at = ? WHERE id = ?",
+        now,
+        project.id,
+      );
+    });
+    return this.require(project.id);
+  }
+
+  async bindCheckout(input: {
+    projectId: string;
+    repoId: string;
+    machineId: string;
+    path: string;
+    remoteName: string;
+    remoteUrl: string;
+    canonicalKey: string;
+    defaultBranch: string | null;
+    preferredRemoteUrl?: string | null | undefined;
+    isRemote: boolean;
+  }): Promise<{ record: ProjectRecord; checkout: ProjectCheckoutRecord }> {
+    const project = this.#requireGitProject(input.projectId);
+    const repo = project.repos.find((one) => one.id === input.repoId);
+    if (repo === undefined) {
+      throw new Refusal(
+        "unknown_repo",
+        `Repository ${input.repoId} does not belong to ${project.name}.`,
+        { projectId: project.id, repoId: input.repoId },
+      );
+    }
+    if (input.canonicalKey !== repo.canonicalKey) {
+      throw new Refusal(
+        "remote_mismatch",
+        `That directory points to ${input.canonicalKey}, which does not match ${repo.canonicalKey}.`,
+        {
+          projectId: project.id,
+          repoId: repo.id,
+          expected: repo.canonicalKey,
+          actual: input.canonicalKey,
+        },
+      );
+    }
+    let preferredRemoteUrl: string | null = null;
+    if (
+      input.preferredRemoteUrl !== undefined &&
+      input.preferredRemoteUrl !== null &&
+      input.preferredRemoteUrl.trim() !== ""
+    ) {
+      const sanitized = sanitizeGitRemote(input.preferredRemoteUrl);
+      if (!sanitized.ok) throw new Refusal(sanitized.code, sanitized.reason);
+      preferredRemoteUrl = sanitized.remoteUrl;
+    }
+
+    const directory = input.isRemote
+      ? this.#remoteDirectoryAt({
+          machineId: input.machineId,
+          path: input.path,
+          repository: true,
+        })
+      : (
+          await this.#directoryAt({
+            machineId: input.machineId,
+            path: input.path,
+          })
+        ).directory;
+    for (const owner of this.projectsOfDirectory(directory.id))
+      this.#checkEditable(owner);
+
+    const now = this.#now();
+    this.#store.transaction(() => {
+      this.updateDirectoryRemote(directory.id, {
+        remoteUrl: input.remoteUrl,
+        canonicalKey: input.canonicalKey,
+        defaultBranch: input.defaultBranch,
+      });
+      this.#store.run(
+        `INSERT INTO project_repo_checkout (
+           project_id, repo_id, machine_id, directory_id, remote_name, preferred_remote_url, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (project_id, repo_id, machine_id) DO UPDATE SET
+           directory_id = excluded.directory_id,
+           remote_name = excluded.remote_name,
+           preferred_remote_url = excluded.preferred_remote_url,
+           updated_at = excluded.updated_at`,
+        project.id,
+        repo.id,
+        input.machineId,
+        directory.id,
+        input.remoteName,
+        preferredRemoteUrl,
+        now,
+        now,
+      );
+      this.#store.run(
+        `INSERT INTO project_machine_config (project_id, machine_id, last_used_at, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (project_id, machine_id) DO UPDATE SET
+           last_used_at = excluded.last_used_at,
+           updated_at = excluded.updated_at`,
+        project.id,
+        input.machineId,
+        now,
+        now,
+      );
+      this.#store.run(
+        "UPDATE project SET updated_at = ? WHERE id = ?",
+        now,
+        project.id,
+      );
+    });
+    const updated = this.require(project.id);
+    const checkout = updated.checkouts.find(
+      (one) => one.repoId === repo.id && one.machineId === input.machineId,
+    )!;
+    return { record: updated, checkout };
+  }
+
+  unbindCheckout(input: {
+    projectId: string;
+    repoId: string;
+    machineId: string;
+  }): ProjectRecord {
+    const project = this.#requireGitProject(input.projectId);
+    const existing = project.checkouts.find(
+      (one) => one.repoId === input.repoId && one.machineId === input.machineId,
+    );
+    if (existing === undefined) return project;
+    const activeTasks = this.#activeTasksInDirectory(
+      project.id,
+      existing.directoryId,
+    );
+    if (activeTasks > 0) {
+      throw new Refusal(
+        "directory_in_use",
+        `${existing.directory.path} still has ${activeTasks} active task(s) on this machine.`,
+        {
+          projectId: project.id,
+          directoryId: existing.directoryId,
+          tasks: activeTasks,
+          conversations: 0,
+        },
+      );
+    }
+    const now = this.#now();
+    this.#store.transaction(() => {
+      this.#store.run(
+        "DELETE FROM project_repo_checkout WHERE project_id = ? AND repo_id = ? AND machine_id = ?",
+        project.id,
+        input.repoId,
+        input.machineId,
+      );
+      this.#store.run(
+        "UPDATE project SET updated_at = ? WHERE id = ?",
+        now,
+        project.id,
+      );
+    });
+    return this.require(project.id);
+  }
+
+  setMachineConfig(input: {
+    projectId: string;
+    machineId: string;
+    defaultAgentId?: string | null | undefined;
+    rustAcceleration?: RustAccelerationMode | undefined;
+    touchLastUsed?: boolean | undefined;
+  }): ProjectRecord {
+    const project = this.#requireGitProject(input.projectId);
+    if (
+      input.rustAcceleration !== undefined &&
+      !isRustAccelerationMode(input.rustAcceleration)
+    ) {
+      throw new Refusal(
+        "invalid_rust_acceleration",
+        `rustAcceleration must be one of ${RUST_ACCELERATION_MODES.join(", ")}`,
+      );
+    }
+    const existing = project.machineConfigs.find(
+      (one) => one.machineId === input.machineId,
+    );
+    const now = this.#now();
+    const defaultAgentId =
+      input.defaultAgentId !== undefined
+        ? input.defaultAgentId
+        : (existing?.defaultAgentId ?? null);
+    const rustAcceleration =
+      input.rustAcceleration ?? existing?.rustAcceleration ?? "inherit";
+    const lastUsedAt =
+      input.touchLastUsed === true ? now : (existing?.lastUsedAt ?? null);
+    this.#store.transaction(() => {
+      this.#store.run(
+        `INSERT INTO project_machine_config (
+           project_id, machine_id, default_agent_id, rust_acceleration, last_used_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (project_id, machine_id) DO UPDATE SET
+           default_agent_id = excluded.default_agent_id,
+           rust_acceleration = excluded.rust_acceleration,
+           last_used_at = excluded.last_used_at,
+           updated_at = excluded.updated_at`,
+        project.id,
+        input.machineId,
+        defaultAgentId,
+        rustAcceleration,
+        lastUsedAt,
+        now,
+      );
+      this.#store.run(
+        "UPDATE project SET updated_at = ? WHERE id = ?",
+        now,
+        project.id,
+      );
+    });
+    return this.require(project.id);
+  }
+
+  touchMachineUsed(projectId: string, machineId: string): void {
+    const project = this.get(projectId);
+    if (project === undefined || project.mode !== "git") return;
+    const now = this.#now();
+    this.#store.run(
+      `INSERT INTO project_machine_config (project_id, machine_id, last_used_at, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT (project_id, machine_id) DO UPDATE SET
+         last_used_at = excluded.last_used_at,
+         updated_at = excluded.updated_at`,
+      projectId,
+      machineId,
+      now,
+      now,
+    );
+  }
+
+  convertToGit(input: {
+    projectId: string;
+    repos: readonly {
+      directoryId: string;
+      name: string;
+      remoteName: string;
+      remoteUrl: string;
+      canonicalKey: string;
+      defaultBranch: string | null;
+    }[];
+  }): ProjectRecord {
+    const project = this.require(input.projectId);
+    this.#checkEditable(project);
+    if (project.mode === "git") return project;
+    const originMachineId = project.machineId;
+    if (originMachineId === null) return project;
+    if (input.repos.length === 0) {
+      throw new Refusal(
+        "repo_required",
+        "Add a Git repository directory with a remote before converting to a Git project.",
+        { projectId: project.id },
+      );
+    }
+    const seen = new Set<string>();
+    for (const repo of input.repos) {
+      if (seen.has(repo.canonicalKey)) {
+        throw new Refusal(
+          "duplicate_repo",
+          `Multiple directories point to the same repository (${repo.canonicalKey}).`,
+          { projectId: project.id, canonicalKey: repo.canonicalKey },
+        );
+      }
+      seen.add(repo.canonicalKey);
+    }
+    const now = this.#now();
+    this.#store.transaction(() => {
+      this.#store.run(
+        `UPDATE project
+            SET project_mode = 'git', machine_id = NULL, updated_at = ?
+          WHERE id = ?`,
+        now,
+        project.id,
+      );
+      input.repos.forEach((repo, position) => {
+        const repoId = newId();
+        this.#store.run(
+          `INSERT INTO project_repo (
+             id, project_id, position, name, remote_url, canonical_key, default_branch, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          repoId,
+          project.id,
+          position,
+          repo.name,
+          repo.remoteUrl,
+          repo.canonicalKey,
+          repo.defaultBranch,
+          now,
+          now,
+        );
+        this.updateDirectoryRemote(repo.directoryId, {
+          remoteUrl: repo.remoteUrl,
+          canonicalKey: repo.canonicalKey,
+          defaultBranch: repo.defaultBranch,
+        });
+        this.#store.run(
+          `INSERT INTO project_repo_checkout (
+             project_id, repo_id, machine_id, directory_id, remote_name, preferred_remote_url, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`,
+          project.id,
+          repoId,
+          originMachineId,
+          repo.directoryId,
+          repo.remoteName,
+          now,
+          now,
+        );
+      });
+      this.#store.run(
+        `INSERT INTO project_machine_config (
+           project_id, machine_id, default_agent_id, rust_acceleration, last_used_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (project_id, machine_id) DO UPDATE SET
+           default_agent_id = excluded.default_agent_id,
+           rust_acceleration = excluded.rust_acceleration,
+           last_used_at = excluded.last_used_at,
+           updated_at = excluded.updated_at`,
+        project.id,
+        originMachineId,
+        null,
+        project.rustAcceleration,
+        now,
+        now,
+      );
+      this.#store.run(
+        "UPDATE task SET machine_id = ? WHERE project_id = ? AND machine_id IS NULL",
+        originMachineId,
+        project.id,
+      );
+    });
+    return this.require(project.id);
+  }
+
+  #activeTasksInDirectory(projectId: string, directoryId: string): number {
+    return Number(
+      this.#store.value<number>(
+        `SELECT COUNT(*) FROM task_workspace w
+           JOIN task t ON t.id = w.task_id
+          WHERE t.project_id = ?
+            AND w.directory_id = ?
+            AND t.archived_at IS NULL
+            AND t.status NOT IN ('done', 'cancelled')`,
+        projectId,
+        directoryId,
+      ) ?? 0,
+    );
+  }
+
   /**
    * Take a directory out of the project: nothing on the disk, the directory itself, another
    * project's list, or any task's worktree changes. A directory this project's conversations or
@@ -1164,6 +2150,7 @@ export class Projects {
     const now = this.#now();
     const record: ProjectRecord = {
       id: newId(),
+      mode: "local",
       machineId: input.machineId,
       name: input.name,
       kind: input.kind,
@@ -1174,6 +2161,9 @@ export class Projects {
       description: input.description,
       directories: [],
       primary: null,
+      repos: [],
+      checkouts: [],
+      machineConfigs: [],
       createdAt: now,
       updatedAt: now,
     };
@@ -1244,11 +2234,18 @@ export class Projects {
 
   #viewOf(record: ProjectRecord, facts: TaskFacts): ProjectView {
     const primary = record.primary;
+    const isGit = record.mode === "git";
+    const primaryRepo = record.repos[0] ?? null;
     return {
+      mode: record.mode,
       id: record.id,
       machineId: record.machineId,
       path: primary?.path ?? "",
-      display: primary === null ? "" : this.#displayOf(primary),
+      display: isGit
+        ? (primaryRepo?.canonicalKey ?? "")
+        : primary === null
+          ? ""
+          : this.#displayOf(primary),
       name: record.name,
       kind: record.kind,
       ownerAgentId: record.ownerAgentId,
@@ -1256,12 +2253,48 @@ export class Projects {
       rustAcceleration: record.rustAcceleration,
       archived: record.archived,
       // Not yet asked reads as no: the answer comes with the next list.
-      git: primary?.git === true,
+      git: isGit ? true : primary?.git === true,
       description: record.description,
       tasks: { total: facts.total, done: facts.done },
       lastActivityAt: Math.max(record.updatedAt, facts.last ?? 0),
       directories: record.directories.map((one) => this.directoryView(one)),
       primaryDirectoryId: primary?.id ?? null,
+      ...(isGit
+        ? {
+            repos: record.repos.map(
+              (one): ProjectRepoView => ({
+                id: one.id,
+                position: one.position,
+                name: one.name,
+                remoteUrl: one.remoteUrl,
+                canonicalKey: one.canonicalKey,
+                defaultBranch: one.defaultBranch,
+                createdAt: one.createdAt,
+                updatedAt: one.updatedAt,
+              }),
+            ),
+            checkouts: record.checkouts.map(
+              (one): ProjectCheckoutView => ({
+                repoId: one.repoId,
+                machineId: one.machineId,
+                directory: this.directoryView(one.directory),
+                remoteName: one.remoteName,
+                preferredRemoteUrl: one.preferredRemoteUrl,
+                createdAt: one.createdAt,
+                updatedAt: one.updatedAt,
+              }),
+            ),
+            machineConfigs: record.machineConfigs.map(
+              (one): ProjectMachineConfigView => ({
+                machineId: one.machineId,
+                defaultAgentId: one.defaultAgentId,
+                rustAcceleration: one.rustAcceleration,
+                lastUsedAt: one.lastUsedAt,
+                updatedAt: one.updatedAt,
+              }),
+            ),
+          }
+        : {}),
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
     };

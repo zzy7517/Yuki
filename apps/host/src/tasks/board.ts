@@ -161,7 +161,12 @@ interface TaskBoardDeps {
   runs: Pick<TaskRunStore, "ofTask" | "openOf" | "get">;
   conversations: Pick<Conversations, "get" | "participants">;
   /** The project a task belongs to, and the directories it may work in. */
-  projects: Pick<Projects, "get" | "directory">;
+  projects: Pick<
+    Projects,
+    "get" | "directory" | "resolveGitWorkspaces" | "touchMachineUsed"
+  >;
+  /** Primary machine id (for resolving agents without explicit machineId). */
+  primaryMachineId?: string | undefined;
   /** Who an assignee is: the caller names it, the task keeps the agent's id. */
   agents: Pick<Agents, "get" | "list">;
   /**
@@ -263,6 +268,7 @@ const viewOf = (task: TaskRecord, graph: TaskGraph): BoardTaskView => ({
   // Said here too (Yuki's own), so a page can pick a project's tasks out of the list without
   // opening each one.
   projectId: task.projectId,
+  ...(task.machineId ? { machineId: task.machineId } : {}),
   // A task belongs to one project, counted once there, however many of its directories the task
   // works in. `directoryIds` is where it works; `projectIds` is kept for a client older than it.
   ...(task.projectId === null ? {} : { projectIds: [task.projectId] }),
@@ -448,11 +454,87 @@ export class TaskBoard {
      * `projectId` is given or there is no parent.
      */
     directoryIds?: readonly string[] | undefined;
-  }): { projectId: string; directoryIds: string[] } {
+    /** Target execution machine for cross-machine Git projects. */
+    machineId?: string | undefined;
+    /** Repositories of a Git project to work in, in order. */
+    repoIds?: readonly string[] | undefined;
+  }): { projectId: string; directoryIds: string[]; machineId?: string } {
     const parent =
       input.parent === undefined || input.parent.trim() === ""
         ? undefined
         : this.#named(input.parent);
+    const resolveForProject = (
+      project: NonNullable<ReturnType<Projects["get"]>>,
+    ): { projectId: string; directoryIds: string[]; machineId?: string } => {
+      if (project.mode === "git") {
+        const machineId =
+          input.machineId ??
+          project.machineConfigs[0]?.machineId ??
+          project.checkouts[0]?.machineId;
+        if (machineId === undefined) {
+          throw new Refusal(
+            "machine_required",
+            `Choose a machine to run tasks in ${project.name}.`,
+            { projectId: project.id },
+          );
+        }
+        const asked = [...new Set(input.directoryIds ?? [])];
+        if (asked.length > 0) {
+          const boundIds = new Set(
+            project.checkouts
+              .filter((one) => one.machineId === machineId)
+              .map((one) => one.directoryId),
+          );
+          for (const id of asked) {
+            if (!boundIds.has(id)) {
+              throw new Refusal(
+                "directory_not_in_project",
+                `${id} is not a bound checkout of ${project.name} on that machine.`,
+                { projectId: project.id, directoryId: id },
+              );
+            }
+          }
+          return { projectId: project.id, directoryIds: asked, machineId };
+        }
+        const dirs = this.#deps.projects.resolveGitWorkspaces(
+          project,
+          machineId,
+          input.repoIds,
+        );
+        return {
+          projectId: project.id,
+          directoryIds: dirs.map((one) => one.id),
+          machineId,
+        };
+      }
+      const asked = [...new Set(input.directoryIds ?? [])];
+      if (asked.length === 0) {
+        const first = project.directories[0];
+        if (first === undefined)
+          throw new Refusal(
+            "project_has_no_directory",
+            `${project.name} works in no directory: add one to the project before working in it.`,
+            { projectId: project.id },
+          );
+        return {
+          projectId: project.id,
+          directoryIds: [first.id],
+          ...(project.machineId ? { machineId: project.machineId } : {}),
+        };
+      }
+      for (const id of asked)
+        if (!project.directories.some((one) => one.id === id))
+          throw new Refusal(
+            "directory_not_in_project",
+            `${id} is not one of ${project.name}'s directories: a task works in the directories of its project.`,
+            { projectId: project.id, directoryId: id },
+          );
+      return {
+        projectId: project.id,
+        directoryIds: asked,
+        ...(project.machineId ? { machineId: project.machineId } : {}),
+      };
+    };
     if (input.projectId !== undefined) {
       const project = this.#deps.projects.get(input.projectId);
       if (project === undefined)
@@ -463,25 +545,7 @@ export class TaskBoard {
             id: input.projectId,
           },
         );
-      const asked = [...new Set(input.directoryIds ?? [])];
-      if (asked.length === 0) {
-        const first = project.directories[0];
-        if (first === undefined)
-          throw new Refusal(
-            "project_has_no_directory",
-            `${project.name} works in no directory: add one to the project before working in it.`,
-            { projectId: project.id },
-          );
-        return { projectId: project.id, directoryIds: [first.id] };
-      }
-      for (const id of asked)
-        if (!project.directories.some((one) => one.id === id))
-          throw new Refusal(
-            "directory_not_in_project",
-            `${id} is not one of ${project.name}'s directories: a task works in the directories of its project.`,
-            { projectId: project.id, directoryId: id },
-          );
-      return { projectId: project.id, directoryIds: asked };
+      return resolveForProject(project);
     }
     if (
       parent !== undefined &&
@@ -491,6 +555,7 @@ export class TaskBoard {
       return {
         projectId: parent.projectId,
         directoryIds: parent.workspaces.map((one) => one.directoryId),
+        ...(parent.machineId ? { machineId: parent.machineId } : {}),
       };
     const conversationId =
       this.#conversation(input.conversationId) ??
@@ -502,10 +567,19 @@ export class TaskBoard {
         ? undefined
         : this.#deps.conversations.get(conversationId);
     if (conversation !== undefined) {
+      const convProject = this.#deps.projects.get(conversation.projectId);
+      if (convProject?.mode === "git") {
+        return resolveForProject(convProject);
+      }
       const bound = conversation.directoryIds;
       const asked = [...new Set(input.directoryIds ?? [])];
+      const machineId = convProject?.machineId ?? undefined;
       if (asked.length === 0)
-        return { projectId: conversation.projectId, directoryIds: [...bound] };
+        return {
+          projectId: conversation.projectId,
+          directoryIds: [...bound],
+          ...(machineId ? { machineId } : {}),
+        };
       for (const id of asked)
         if (!bound.includes(id))
           throw new Refusal(
@@ -513,7 +587,11 @@ export class TaskBoard {
             `this chat does not work in ${id}: a task works in the directories of its chat.`,
             { conversationId: conversation.id, directoryId: id },
           );
-      return { projectId: conversation.projectId, directoryIds: asked };
+      return {
+        projectId: conversation.projectId,
+        directoryIds: asked,
+        ...(machineId ? { machineId } : {}),
+      };
     }
     throw new Error(
       "a task needs a project to work in: give it a parent, or a conversation in a project",
@@ -544,6 +622,10 @@ export class TaskBoard {
       projectId?: string | undefined;
       /** Some of the conversation's (or the project's) directories to work in; absent is all of them. */
       directoryIds?: readonly string[] | undefined;
+      /** Explicit target machine for a Git project. */
+      machineId?: string | undefined;
+      /** Repositories of a Git project to work in. */
+      repoIds?: readonly string[] | undefined;
       /** Start once what they wait for is there, or keep them in the backlog. */
       status?: string | undefined;
       /** Where they work; absent is the parent's, else what `workspaceFor` chose for the conversation or the project. */
@@ -579,11 +661,22 @@ export class TaskBoard {
       parent?.conversationId ??
       parent?.originConversationId ??
       undefined;
-    const { projectId, directoryIds } = this.whereTheyWork({
+    const firstAssigneeId = resolveAssignee(
+      input.tasks[0]?.assignee,
+      this.#deps.agents,
+    );
+    const firstAssigneeMachine =
+      firstAssigneeId === undefined
+        ? undefined
+        : (this.#deps.agents.get(firstAssigneeId)?.machineId ??
+          this.#deps.primaryMachineId);
+    const { projectId, directoryIds, machineId } = this.whereTheyWork({
       parent: input.parent,
       conversationId: input.conversationId,
       projectId: input.projectId,
       directoryIds: input.directoryIds,
+      machineId: input.machineId ?? firstAssigneeMachine,
+      repoIds: input.repoIds,
     });
     const workspace = input.workspace ?? parent?.workspaceMode ?? "local";
     // Everything named is checked before anything is written.
@@ -599,6 +692,17 @@ export class TaskBoard {
       const agent = this.#deps.agents.get(assigneeAgent);
       if (!agent || agent.systemRole)
         throw new Error("Choose an ordinary agent.");
+      if (
+        machineId !== undefined &&
+        (agent.machineId ?? this.#deps.primaryMachineId) !== undefined &&
+        (agent.machineId ?? this.#deps.primaryMachineId) !== machineId
+      ) {
+        throw new Refusal(
+          "agent_other_machine",
+          `${agent.name} runs on another machine than this task targets.`,
+          { agentId: agent.id, machineId },
+        );
+      }
       const modelOverride = scopedModel(agent, entry.modelOverride);
       for (const at of [
         ...(entry.after ?? []),
@@ -649,12 +753,16 @@ export class TaskBoard {
             : { createdByAgent: input.madeBy }),
           conversationId,
           projectId,
+          machineId: machineId ?? null,
           directoryIds,
           layerMachineId: input.layerMachineId,
           workspaceMode: workspace,
           baseBranch: entry.base,
         }),
       );
+      if (machineId !== undefined) {
+        this.#deps.projects.touchMachineUsed(projectId, machineId);
+      }
       planned.forEach((entry, index) => {
         const id = rows[index]!.id;
         const above =

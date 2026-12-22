@@ -309,3 +309,19 @@ const { tasks } = await call("tasks", "create", {
 - 任务执行：worktree 目录名不变——任务第一份工作区是 `<worktrees>/task-N`，后面每一份是 `task-N-<目录 id 前 8 位>`；
   已有任务记住的路径（含迁移前的老路径，如 `<worktrees>/<项目 id>/task-N`）仍然是它的 worktree，不会被搬到新名字下。
 - 侧栏/收件箱/统计：按 `task.project_id` 聚合，一个任务只算一次。
+
+---
+
+## 8. 本地项目与可跨 Host 使用的 Git 项目（`0056-git-projects.sql`）
+
+同一台 Yuki 主机下的本机（`primary`）与多台 SSH 执行机共用数据库，项目现分为两种形态：
+
+- **本地项目（`project_mode = 'local'`）**：原有模型不变，绑定单一 `machine_id` 与该机上的 `project_directory`。
+- **Git 项目（`project_mode = 'git'`）**：`project.machine_id = NULL`，在 `project_repo` 保存脱敏后的远端仓库定义（`remote_url`、`canonical_key`、`default_branch`，由 [`sanitizeGitRemote`](../packages/client-contracts/src/places/github.ts) 拒绝含密码/令牌、`file://` 与外部 helper）；在 `project_repo_checkout` 按 `(project_id, repo_id, machine_id)` 绑定每台机器的本地检出目录（复用 `directory` 表）；在 `project_machine_config` 保存按机默认执行者、Rust 加速和最近使用时间。
+
+主要规则与运行路径：
+
+- **创建与迁移**：`projects.createGit` 可在不绑定任何机器时创建 Git 项目；`projects.add({ asGit: true })` 可从已有带远端的 Git 目录直接创建并绑定；`projects.convertToGit` 支持将既有本地 Git 项目原地转为 Git 项目，保留原项目 ID、任务、聊天与本机目录。迁移 `0056-git-projects.sql` 离线执行，既有项目全部保持 `local`。
+- **发现、校验与浅克隆**：首次在某机器使用时，先经 `projects.discoverCheckouts` 只读检索同源目录（按 `canonical_key` 跨 HTTPS/SSH 匹配），再经 `projects.bindCheckout` 校验 Git 根与远端一致性；需要克隆时经用户确认调用 `places.clone({ branch, shallow: true })`（[`packages/places/src/clone.ts`](../packages/places/src/clone.ts) 传 `--depth 1 --single-branch`），完成后自动绑定。
+- **派工与工作树基线**：`tasks.create` / `board.make` 校验目标机器与执行者同机且已绑定检出（缺失时返回 `machine_checkout_missing`），并将执行机记录在 `task.machine_id`。任务首次创建隔离工作树前，[`prepareGitRemoteBase`](../apps/host/src/git-remotes.ts) 对目标机主检出执行只读 `git fetch`（不碰工作区），默认从 `origin/<默认分支>` 建工作树；跨机依赖分支未推送时明确拒绝而不静默回退；浅克隆仓库在 [`cleanup.ts`](../packages/reposcan/src/cleanup.ts) 的历史合并证明中保守保留分支。
+- **能力门禁与兼容**：新增操作 `projects.createGit`、`addRepo`、`updateRepo`、`removeRepo`、`discoverCheckouts`、`bindCheckout`、`unbindCheckout`、`setMachineConfig`、`convertToGit`；旧主机不声明时客户端保持原有本地项目界面。

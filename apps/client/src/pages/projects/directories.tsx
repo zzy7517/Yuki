@@ -239,7 +239,7 @@ export function ProjectDirectories(props: {
           onClose={close}
         >
           <FolderBrowser
-            machineId={props.project.machineId}
+            machineId={props.project.machineId ?? undefined}
             phone={props.phone}
             confirmLabel={uiText("linkDirectory")}
             chosenNote={() => uiText("linkDirectoryNote")}

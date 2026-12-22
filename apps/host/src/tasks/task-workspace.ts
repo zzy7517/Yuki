@@ -62,10 +62,13 @@ interface TaskWithWorkspaces {
 /** A project as this module reads it: which machine it is on and the directories it works in. */
 interface ProjectOnMachine {
   id: string;
-  machineId: string;
+  machineId: string | null;
   kind?: string;
   ownerAgentId?: string | null;
   directories: readonly { id: string; machineId: string; path: string }[];
+  checkouts?: readonly {
+    directory: { id: string; machineId: string; path: string };
+  }[];
 }
 
 export type BoundCheckout = Checkout & {
@@ -562,9 +565,16 @@ export class TaskWorkspace {
       id === null || id === undefined
         ? undefined
         : projects.find((one) => one.id === id);
+    const dirsOf = (one: ProjectOnMachine | undefined) =>
+      one === undefined
+        ? []
+        : [
+            ...one.directories,
+            ...(one.checkouts?.map((c) => c.directory) ?? []),
+          ];
     const directoryOf = (project: ProjectOnMachine | undefined, id: string) =>
-      project?.directories.find((one) => one.id === id) ??
-      projects.flatMap((one) => one.directories).find((one) => one.id === id);
+      dirsOf(project).find((one) => one.id === id) ??
+      projects.flatMap((one) => dirsOf(one)).find((one) => one.id === id);
     const unavailable = () =>
       new Refusal("no_workspace", "This workspace is unavailable");
     let project: ProjectOnMachine;
@@ -573,7 +583,7 @@ export class TaskWorkspace {
     let agents: string[];
     let base: string | null = null;
     const same = (one: ProjectOnMachine | undefined, id: string) =>
-      one !== undefined && one.directories.some((held) => held.id === id);
+      one !== undefined && dirsOf(one).some((held) => held.id === id);
     if (typeof owner === "string") {
       const task = this.#deps.tasks().find((one) => one.id === owner);
       if (!task) throw new Refusal("no_task", "No such task");
@@ -581,7 +591,7 @@ export class TaskWorkspace {
       const first = task.workspaces[0]?.directoryId;
       // A task with no workspace row (a note with a project, before a run wrote one) works in the
       // first directory its project lists.
-      const id = directoryId ?? first ?? holder?.directories[0]?.id;
+      const id = directoryId ?? first ?? dirsOf(holder)[0]?.id;
       if (id === undefined) throw unavailable();
       const bound = task.workspaces.find((one) => one.directoryId === id);
       const found = directoryOf(holder, id);

@@ -371,7 +371,7 @@ export function Workspace(props: {
             .map((one) => ({ ...one, isDefault: one.id === inherited }))
         : people,
       rememberedId: lastChatAgent(),
-      projectMachineId: project?.machineId,
+      projectMachineId: project?.machineId ?? undefined,
       primaryId: primaryMachineId(),
       agentsKnown: known("agents"),
       machinesKnown,
@@ -1437,7 +1437,7 @@ export function Workspace(props: {
                   <RuntimePicker
                     purpose="chat"
                     phone={phone()}
-                    machineId={project?.machineId}
+                    machineId={project?.machineId ?? undefined}
                     onSelect={(id) => {
                       const pid = projectId();
                       choosingProjectChat.set(undefined);

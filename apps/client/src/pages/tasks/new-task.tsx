@@ -1,6 +1,9 @@
 import { RuntimeButton } from "../settings/agents/runtime";
 import { DirectoryPicker } from "../projects/directories";
 import { createDirectoryChoice } from "../projects/directory-choice";
+import { GitCheckoutDialog } from "../projects/git-checkout-dialog";
+import { useHostChoices } from "../hosts/host-choices";
+import { Callout } from "../../ui";
 import type { TaskResults } from "@yuki/client-contracts";
 import type { JSX } from "nsh";
 import { signal, View } from "nsh";
@@ -56,6 +59,9 @@ export function NewTask(props: {
     props.projectId ? "" : (props.conversation ?? ""),
   );
   const pickedProject = signal(props.projectId ?? "");
+  const pickedMachine = signal("");
+  const preparingCheckout = signal(false);
+  const hostChoices = useHostChoices();
   const parent = signal("");
   const waitsFor = signal<string[]>([]);
   const start = signal<"ready" | "backlog">("ready");
@@ -99,7 +105,7 @@ export function NewTask(props: {
     () => host.projects().find((p) => p.id === shownProjectId()),
     () => (free() ? undefined : effectiveGroup()?.directoryIds),
   );
-  const projectMachineId = () => {
+  const activeProject = () => {
     const projectId =
       selectedParent()?.projectId ??
       (free()
@@ -107,7 +113,58 @@ export function NewTask(props: {
         : (effectiveGroup()?.projectId ?? shownProjectId()));
     if (!projectId) return undefined;
     const found = host.projects().find((entry) => entry.id === projectId);
-    return found && found.kind !== "agent_home" ? found.machineId : undefined;
+    return found && found.kind !== "agent_home" ? found : undefined;
+  };
+  const isGitProject = () => activeProject()?.mode === "git";
+  const boundMachinesOfActive = () =>
+    new Set((activeProject()?.checkouts ?? []).map((one) => one.machineId));
+  const defaultGitMachine = () => {
+    const proj = activeProject();
+    if (!proj || proj.mode !== "git") return undefined;
+    const choices = hostChoices().filter((one) => one.machineId !== undefined);
+    const bound = boundMachinesOfActive();
+    // 1. Most recently used online bound machine
+    const recent = (proj.machineConfigs ?? [])
+      .filter((c) => bound.has(c.machineId))
+      .sort((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0));
+    for (const cfg of recent) {
+      if (choices.some((c) => c.machineId === cfg.machineId && c.up))
+        return cfg.machineId;
+    }
+    // 2. Any online bound machine
+    const onlineBound = choices.find(
+      (c) => c.machineId && bound.has(c.machineId) && c.up,
+    );
+    if (onlineBound?.machineId) return onlineBound.machineId;
+    // 3. Any bound machine, else primary
+    return proj.checkouts?.[0]?.machineId ?? host.primaryId();
+  };
+  const projectMachineId = () => {
+    const proj = activeProject();
+    if (!proj) return undefined;
+    if (proj.mode === "git") {
+      if (selectedParent()?.machineId) return selectedParent()!.machineId!;
+      return pickedMachine() || defaultGitMachine();
+    }
+    return proj.machineId ?? undefined;
+  };
+  const gitMachineBound = () => {
+    const proj = activeProject();
+    const mid = projectMachineId();
+    if (!proj || proj.mode !== "git" || !mid) return true;
+    const primaryRepoId = proj.repos?.[0]?.id;
+    if (!primaryRepoId) return false;
+    return (proj.checkouts ?? []).some(
+      (one) => one.machineId === mid && one.repoId === primaryRepoId,
+    );
+  };
+  const machineLabel = (machineId: string | undefined) => {
+    if (!machineId) return "";
+    return (
+      hostChoices().find((one) => one.machineId === machineId)?.name ??
+      host.names.machine?.(machineId) ??
+      machineId
+    );
   };
   const eligiblePeople = () => {
     const machineId = projectMachineId();
@@ -124,7 +181,18 @@ export function NewTask(props: {
     if (picked && candidates.some((entry) => entry.id === picked))
       return picked;
     if (picked && host.can("agents.resolveRuntime")) return "";
-    if (host.can("agents.resolveRuntime")) return "";
+    if (host.can("agents.resolveRuntime")) {
+      const proj = activeProject();
+      const mid = projectMachineId();
+      const preferred =
+        proj?.mode === "git" && mid
+          ? proj.machineConfigs?.find((c) => c.machineId === mid)
+              ?.defaultAgentId
+          : undefined;
+      return preferred
+        ? (candidates.find((entry) => entry.id === preferred)?.id ?? "")
+        : "";
+    }
     if (free()) {
       const bound = leaderOf(effectiveGroup() ?? { stewardId: null });
       return !picked && bound && candidates.some((one) => one.id === bound)
@@ -159,7 +227,8 @@ export function NewTask(props: {
     minWidth: 0,
   });
   const ready = () =>
-    (!!parent() || directories.valid()) &&
+    (!!parent() ||
+      (isGitProject() ? gitMachineBound() : directories.valid())) &&
     (!free() || !!parent() || !!shownProjectId()) &&
     !!title().trim() &&
     !!executor() &&
@@ -178,6 +247,8 @@ export function NewTask(props: {
   }
   function selectProject(id: string) {
     pickedProject.set(id);
+    pickedMachine.set("");
+    agent.set("");
     const current = chosenConversation();
     if (!current) return;
     const conv = host.conversations().find((entry) => entry.id === current);
@@ -185,6 +256,7 @@ export function NewTask(props: {
   }
   function clearProject() {
     pickedProject.set("");
+    pickedMachine.set("");
     if (!free()) conversation.set("");
   }
   async function save() {
@@ -194,6 +266,7 @@ export function NewTask(props: {
     const pending = description.pendingFiles();
     const convId = chosenConversation();
     const projId = convId && !free() ? "" : shownProjectId();
+    const gitMachine = isGitProject() ? projectMachineId() : undefined;
     const result = await host.action(() =>
       host.call<TaskResults["create"]>("tasks", "create", {
         parent: parent() || undefined,
@@ -207,7 +280,8 @@ export function NewTask(props: {
         ],
         status: start() === "backlog" ? "backlog" : "todo",
         ...(projId ? { projectId: projId } : {}),
-        ...(!parent() ? directories.args() : {}),
+        ...(gitMachine ? { machineId: gitMachine } : {}),
+        ...(!parent() && !isGitProject() ? directories.args() : {}),
         conversationId: convId || undefined,
       }),
     );
@@ -371,10 +445,98 @@ export function NewTask(props: {
               </Each>
             </ActionMenu>
           </NewTaskRow>
-          <If when={!parent() && directories.visible()}>
+          <If when={isGitProject() && !parent()}>
+            <NewTaskRow label={uiText("taskMachine")}>
+              <ActionMenu
+                label={uiText("taskMachine")}
+                value={
+                  machineLabel(projectMachineId()) || uiText("taskMachinePick")
+                }
+                valueTone={projectMachineId() ? undefined : "muted"}
+                truncateValue
+                popupWidth={propertyMenuWidth}
+                triggerStyle={box()}
+              >
+                <Each
+                  of={hostChoices().filter(
+                    (one) => one.machineId !== undefined,
+                  )}
+                  key={(entry) => entry.machineId!}
+                >
+                  {(entry) => {
+                    const bound = () =>
+                      entry().machineId
+                        ? boundMachinesOfActive().has(entry().machineId!)
+                        : false;
+                    return (
+                      <ActionItem
+                        label={entry().name}
+                        detail={
+                          !entry().up
+                            ? uiText("gitMachineOffline")
+                            : bound()
+                              ? ""
+                              : uiText("gitMachineUnbound")
+                        }
+                        checked={projectMachineId() === entry().machineId}
+                        onSelect={() => {
+                          if (!entry().machineId) return;
+                          pickedMachine.set(entry().machineId!);
+                          agent.set("");
+                        }}
+                      />
+                    );
+                  }}
+                </Each>
+              </ActionMenu>
+            </NewTaskRow>
+          </If>
+          <If
+            when={
+              isGitProject() &&
+              !parent() &&
+              !gitMachineBound() &&
+              projectMachineId()
+            }
+          >
+            <Callout
+              tone="warning"
+              title={uiText("taskMachineUnboundNote", {
+                name: machineLabel(projectMachineId()),
+              })}
+              actions={
+                <Button
+                  label={uiText("taskMachineSetupAction", {
+                    name: machineLabel(projectMachineId()),
+                  })}
+                  tone="primary"
+                  size={props.phone ? control.touch : control.sm}
+                  onPress={() => preparingCheckout.set(true)}
+                />
+              }
+            />
+          </If>
+          <If when={!parent() && !isGitProject() && directories.visible()}>
             <NewTaskRow label={uiText("workingDirectories")}>
               <DirectoryPicker choice={directories} phone={props.phone} />
             </NewTaskRow>
+          </If>
+          <If
+            when={
+              preparingCheckout() &&
+              activeProject() &&
+              activeProject()!.repos?.[0] &&
+              projectMachineId()
+            }
+          >
+            <GitCheckoutDialog
+              project={activeProject()!}
+              repo={activeProject()!.repos![0]!}
+              machineId={projectMachineId()!}
+              phone={props.phone}
+              onBound={() => preparingCheckout.set(false)}
+              onClose={() => preparingCheckout.set(false)}
+            />
           </If>
           <NewTaskRow label={uiText("newTaskIn")}>
             <ActionMenu

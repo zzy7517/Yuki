@@ -18,15 +18,18 @@
 import type {
   AgentFields,
   ConversationArgs,
+  DiscoveredCheckoutView,
   GlobalLeaderView,
   LayerGuide,
   LayerAction,
   MachineView,
   MemberView,
+  PlaceCapabilities,
   PlaceListing,
   PlaceRef,
   PlaceResolved,
   ProjectView,
+  RustAccelerationMode,
   ThinkingLevel,
 } from "@yuki/client-contracts";
 import {
@@ -36,6 +39,7 @@ import {
   parseChatAnswer,
 } from "@yuki/client-contracts";
 import { open as openFile } from "node:fs/promises";
+import { inspectCheckout, matchRemote } from "./git-remotes";
 import releasePackages from "./layerfs-packages.json" with { type: "json" };
 import { createLayerInstallChat } from "./layerfs-chat";
 import { HostSchedules } from "./schedules";
@@ -88,6 +92,7 @@ import {
   agentOtherMachine,
   directoryOtherMachine,
   keptOf,
+  machineCheckoutMissing,
   type DirectoryRecord,
   type ProjectRecord,
   type Projects,
@@ -412,14 +417,28 @@ export function registerProduct(deps: ProductDeps): Product {
     if (!agent) throw new Refusal("unknown_agent", "Unknown agent");
     const project = projects.require(projectId);
     const machineId = agent.machineId ?? primary.id;
-    if (project.machineId !== machineId)
-      throw agentOtherMachine(agent, project.machineId);
+    let cwd: string;
+    if (project.mode === "git") {
+      const dirs = projects.directoriesOnMachine(project.id, machineId);
+      if (dirs.length === 0) {
+        throw machineCheckoutMissing(
+          project,
+          machineId,
+          project.repos.map((one) => one.id),
+        );
+      }
+      cwd = dirs[0]!.path;
+    } else {
+      if (project.machineId !== machineId)
+        throw agentOtherMachine(agent, project.machineId);
+      cwd = projects.requirePrimary(project).path;
+    }
     const runtime =
       machineId === primary.id
         ? runtimes.seats.get(agent.runtime)?.runtime
         : ssh.requireRuntimes(machineId).get(agent.runtime);
     if (!runtime) throw new Refusal("unknown_runtime", "Unknown runtime");
-    return { runtime, cwd: projects.requirePrimary(project).path };
+    return { runtime, cwd };
   }
   async function conversationRuntime(
     agentId: string,
@@ -514,11 +533,14 @@ export function registerProduct(deps: ProductDeps): Product {
   const engine: Engine = new EngineClass({
     ...(deps.now === undefined ? {} : { now: deps.now }),
     memoryNote: (chat, agent, message) => memoryNote(chat, agent, message),
-    projectWorkspace: (project) => {
-      const directories = project.directories.map((one) => one.path);
-      return project.machineId === primary.id
+    projectWorkspace: (project, machineId) => {
+      const targetMachine = machineId ?? project.machineId ?? primary.id;
+      const directories = projects
+        .directoriesOnMachine(project.id, targetMachine)
+        .map((one) => one.path);
+      return targetMachine === primary.id
         ? prepareProjectWorkspace(deps.dataDir, project.id, directories)
-        : ssh.requireProgram(project.machineId).request("project.workspace", {
+        : ssh.requireProgram(targetMachine).request("project.workspace", {
             projectId: project.id,
             directories,
           });
@@ -841,11 +863,11 @@ export function registerProduct(deps: ProductDeps): Product {
         runsIn: (agentId, projectId) => {
           const agent = agents.get(agentId);
           const project = projects.get(projectId);
-          return (
-            agent !== undefined &&
-            project !== undefined &&
-            (agent.machineId ?? primary.id) === project.machineId
-          );
+          if (agent === undefined || project === undefined) return false;
+          const machineId = agent.machineId ?? primary.id;
+          return project.mode === "git"
+            ? projects.checkoutsOnMachine(project.id, machineId).length > 0
+            : machineId === project.machineId;
         },
         globalLeader,
       })(who),
@@ -1191,19 +1213,30 @@ export function registerProduct(deps: ProductDeps): Product {
    * (`unknown_agent`) is left to it.
    */
   const membersOn = (
-    projects: readonly ProjectRecord[],
+    projectList: readonly ProjectRecord[],
     agentIds: readonly string[],
   ): void => {
-    // The agents first, whatever stands: then the host it all is on.
-    for (const project of projects)
+    const machines = new Set<string>();
+    for (const project of projectList) {
       for (const agentId of agentIds) {
         const agent = agents.get(agentId);
         if (agent === undefined) continue;
         const machineId = agent.machineId ?? primary.id;
-        if (machineId !== project.machineId)
-          throw agentOtherMachine(agent, machineId);
+        if (project.mode === "local") {
+          if (machineId !== project.machineId)
+            throw agentOtherMachine(agent, machineId);
+        } else {
+          if (projects.checkoutsOnMachine(project.id, machineId).length === 0)
+            throw machineCheckoutMissing(
+              project,
+              machineId,
+              project.repos.map((one) => one.id),
+            );
+        }
+        machines.add(machineId);
       }
-    const machines = new Set(projects.map((project) => project.machineId));
+      if (project.machineId !== null) machines.add(project.machineId);
+    }
     for (const machineId of machines)
       if (machineId !== primary.id) ssh.requireRuntimes(machineId);
   };
@@ -1483,9 +1516,61 @@ export function registerProduct(deps: ProductDeps): Product {
     // host the directory is the host's to ask of (`ssh/hosts.ts`): the same rule, by its word.
     op(wire, "projects", "add", async (args) => {
       const machineId = args.nullableString("machineId") ?? primary.id;
+      const path = args.string("path");
+      const name = args.optionalString("name");
+      const asGit = args.optionalBoolean("asGit") === true;
+      if (asGit) {
+        if (machineId !== primary.id) ssh.requireProgram(machineId);
+        const inspected = await inspectCheckout(machineOf(machineId), path);
+        if (!inspected.repository) {
+          throw new Refusal(
+            "not_git_repository",
+            "This directory is not a Git repository.",
+          );
+        }
+        const remote = inspected.remotes.find((one) => one.sanitized !== null);
+        if (remote === undefined || remote.sanitized === null) {
+          const problem = inspected.remotes.find(
+            (one) => one.problem === "remote_has_credentials",
+          );
+          if (problem !== undefined) {
+            throw new Refusal(
+              "remote_has_credentials",
+              "Remove tokens or passwords from the Git remote URL before creating a Git project.",
+            );
+          }
+          throw new Refusal(
+            "no_git_remote",
+            "This Git repository has no valid remote URL configured.",
+          );
+        }
+        const created = projects.createGit({
+          name: name?.trim() || remote.sanitized.repoName,
+          repos: [
+            {
+              remoteUrl: remote.sanitized.remoteUrl,
+              defaultBranch: inspected.defaultBranch,
+              name: remote.sanitized.repoName,
+            },
+          ],
+        });
+        const bound = await projects.bindCheckout({
+          projectId: created.id,
+          repoId: created.repos[0]!.id,
+          machineId,
+          path: inspected.path,
+          remoteName: remote.name,
+          remoteUrl: remote.sanitized.remoteUrl,
+          canonicalKey: remote.sanitized.canonicalKey,
+          defaultBranch: inspected.defaultBranch,
+          isRemote: machineId !== primary.id,
+        });
+        projectMoved(bound.record.id);
+        return { project: projects.view(bound.record), existed: false };
+      }
       const found = await machineOf(machineId).addProject({
-        path: args.string("path"),
-        name: args.optionalString("name"),
+        path,
+        name,
       });
       // Said after the project is as it will be: one put away comes back first.
       const result = added(found);
@@ -1537,6 +1622,13 @@ export function registerProduct(deps: ProductDeps): Product {
       "addDirectory",
       async (args) => {
         const project = projects.require(args.string("projectId"));
+        if (project.mode === "git" || project.machineId === null) {
+          throw new Refusal(
+            "not_local_project",
+            "Use checkout binding for Git projects.",
+            { projectId: project.id },
+          );
+        }
         const machineId = args.nullableString("machineId") ?? project.machineId;
         if (machineId !== project.machineId)
           throw directoryOtherMachine(
@@ -1607,6 +1699,27 @@ export function registerProduct(deps: ProductDeps): Product {
       async (args) => {
         const record = projects.require(args.string("projectId"));
         const named = args.optionalString("directoryId");
+        if (record.mode === "git") {
+          const checkout =
+            named !== undefined
+              ? record.checkouts.find((one) => one.directoryId === named)
+              : record.checkouts[0];
+          if (checkout === undefined) {
+            throw new Refusal(
+              named !== undefined
+                ? "directory_not_in_project"
+                : "project_has_no_directory",
+              named !== undefined
+                ? `${named} is not one of ${record.name}'s bound directories`
+                : `${record.name} has no bound checkout yet.`,
+              { projectId: record.id },
+            );
+          }
+          return await machineOf(checkout.machineId).files(
+            checkout.directory.path,
+            args.optionalInteger("limit"),
+          );
+        }
         const directory =
           named === undefined
             ? projects.requirePrimary(record)
@@ -1623,10 +1736,366 @@ export function registerProduct(deps: ProductDeps): Product {
             `${directory.path} is not one of ${record.name}'s directories`,
             { projectId: record.id, directoryId: directory.id },
           );
-        return await machineOf(record.machineId).files(
+        return await machineOf(record.machineId!).files(
           directory.path,
           args.optionalInteger("limit"),
         );
+      },
+      { unordered: true },
+    ),
+    op(wire, "projects", "createGit", (args) => {
+      const raw = args.raw("repos");
+      if (!Array.isArray(raw))
+        throw new Refusal(
+          "repo_required",
+          "A Git project needs at least one repository.",
+        );
+      const repos = raw.map((item: unknown) => {
+        if (typeof item !== "object" || item === null)
+          throw new Refusal(
+            "invalid_repo",
+            "Each repository must be an object.",
+          );
+        const obj = item as Record<string, unknown>;
+        const remoteUrl =
+          typeof obj.remoteUrl === "string" ? obj.remoteUrl : "";
+        const defaultBranch =
+          typeof obj.defaultBranch === "string"
+            ? obj.defaultBranch
+            : obj.defaultBranch === null
+              ? null
+              : undefined;
+        const name = typeof obj.name === "string" ? obj.name : undefined;
+        return { remoteUrl, defaultBranch, name };
+      });
+      const project = projects.createGit({
+        name: args.optionalString("name"),
+        repos,
+      });
+      projectMoved(project.id);
+      return { project: projects.view(project) };
+    }),
+    op(wire, "projects", "addRepo", (args) => {
+      const addedRepo = projects.addRepo({
+        projectId: args.string("projectId"),
+        remoteUrl: args.string("remoteUrl"),
+        defaultBranch: args.nullableString("defaultBranch"),
+        name: args.optionalString("name"),
+      });
+      projectMoved(addedRepo.record.id);
+      return {
+        project: projects.view(addedRepo.record),
+        repo: addedRepo.repo,
+      };
+    }),
+    op(wire, "projects", "updateRepo", (args) => {
+      const updatedRepo = projects.updateRepo({
+        projectId: args.string("projectId"),
+        repoId: args.string("repoId"),
+        name: args.optionalString("name"),
+        remoteUrl: args.optionalString("remoteUrl"),
+        defaultBranch: args.nullableString("defaultBranch"),
+      });
+      projectMoved(updatedRepo.record.id);
+      return {
+        project: projects.view(updatedRepo.record),
+        repo: updatedRepo.repo,
+      };
+    }),
+    op(wire, "projects", "removeRepo", (args) => {
+      const project = projects.removeRepo({
+        projectId: args.string("projectId"),
+        repoId: args.string("repoId"),
+      });
+      projectMoved(project.id);
+      return { project: projects.view(project) };
+    }),
+    op(
+      wire,
+      "projects",
+      "discoverCheckouts",
+      async (args) => {
+        const project = projects.require(args.string("projectId"));
+        if (project.mode !== "git") {
+          throw new Refusal(
+            "not_git_project",
+            `${project.name} is not a Git project.`,
+          );
+        }
+        const machineId = args.nullableString("machineId") ?? primary.id;
+        if (machineId !== primary.id) ssh.requireProgram(machineId);
+        const machine = machineOf(machineId);
+        const rules = await machine.rules();
+        const repoByKey = new Map(
+          project.repos.map((one) => [one.canonicalKey, one]),
+        );
+
+        const candidatePaths = new Map<string, string | null>();
+        for (const repo of project.repos) {
+          for (const dir of projects.knownDirectoriesByCanonical(
+            machineId,
+            repo.canonicalKey,
+          )) {
+            candidatePaths.set(dir.path, dir.id);
+          }
+        }
+        for (const other of projects.list()) {
+          if (other.mode === "local" && other.machineId === machineId) {
+            for (const dir of other.directories) {
+              if (dir.git === true && !candidatePaths.has(dir.path)) {
+                candidatePaths.set(dir.path, dir.id);
+              }
+            }
+          }
+        }
+
+        const scanRoots = new Set<string>();
+        const caps = await machine
+          .place<Omit<PlaceCapabilities, "cloneParent">>({ op: "capabilities" })
+          .catch(() => undefined);
+        const home = caps?.home ?? rules.home;
+        if (home) {
+          for (const folder of [
+            "projects",
+            "Developer",
+            "code",
+            "src",
+            "workspace",
+            "repos",
+          ]) {
+            scanRoots.add(rules.join(home, folder));
+          }
+        }
+        if (machineId === primary.id) {
+          for (const recent of places.recent().slice(0, 6)) {
+            if (recent.parent) scanRoots.add(recent.parent.path);
+          }
+        }
+        for (const root of scanRoots) {
+          const found = await machine.scanNested(root).catch(() => undefined);
+          if (found === undefined) continue;
+          if (found.itself && !candidatePaths.has(root)) {
+            candidatePaths.set(root, null);
+          }
+          for (const nested of found.repositories.slice(0, 40)) {
+            if (!candidatePaths.has(nested.path)) {
+              candidatePaths.set(nested.path, null);
+            }
+          }
+        }
+
+        const candidates: DiscoveredCheckoutView[] = [];
+        const seen = new Set<string>();
+        for (const [path, knownDirectoryId] of candidatePaths) {
+          const inspected = await inspectCheckout(machine, path, {
+            checkClean: true,
+          }).catch(() => undefined);
+          if (inspected === undefined || !inspected.repository) continue;
+          for (const remote of inspected.remotes) {
+            if (remote.sanitized === null) continue;
+            const repo = repoByKey.get(remote.sanitized.canonicalKey);
+            if (repo === undefined) continue;
+            const dedup = `${repo.id}\u0000${inspected.path}`;
+            if (seen.has(dedup)) continue;
+            seen.add(dedup);
+            candidates.push({
+              repoId: repo.id,
+              machineId,
+              path: inspected.path,
+              display: rules.display(inspected.path),
+              remoteName: remote.name,
+              remoteUrl: remote.sanitized.remoteUrl,
+              canonicalKey: remote.sanitized.canonicalKey,
+              branch: inspected.branch,
+              clean: inspected.clean,
+              knownDirectoryId,
+            });
+          }
+        }
+        return { machineId, candidates };
+      },
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "projects",
+      "bindCheckout",
+      async (args) => {
+        const project = projects.require(args.string("projectId"));
+        if (project.mode !== "git") {
+          throw new Refusal(
+            "not_git_project",
+            `${project.name} is not a Git project.`,
+          );
+        }
+        const repoId = args.string("repoId");
+        const repo = project.repos.find((one) => one.id === repoId);
+        if (repo === undefined) {
+          throw new Refusal(
+            "unknown_repo",
+            `Repository ${repoId} does not belong to ${project.name}.`,
+            { projectId: project.id, repoId },
+          );
+        }
+        const machineId = args.nullableString("machineId") ?? primary.id;
+        if (machineId !== primary.id) ssh.requireProgram(machineId);
+        const machine = machineOf(machineId);
+        const inspected = await inspectCheckout(machine, args.string("path"));
+        if (!inspected.repository) {
+          throw new Refusal(
+            "not_git_repository",
+            "This folder is not a Git repository.",
+          );
+        }
+        const matched = matchRemote(inspected.remotes, repo.canonicalKey);
+        if (matched === undefined || matched.sanitized === null) {
+          const actual = inspected.remotes.find((one) => one.sanitized !== null)
+            ?.sanitized?.canonicalKey;
+          if (actual !== undefined) {
+            throw new Refusal(
+              "remote_mismatch",
+              `This directory's remote is ${actual}, which does not match ${repo.canonicalKey}.`,
+              { expected: repo.canonicalKey, actual },
+            );
+          }
+          throw new Refusal(
+            "no_git_remote",
+            `This directory has no remote matching ${repo.canonicalKey}.`,
+            { expected: repo.canonicalKey },
+          );
+        }
+        const bound = await projects.bindCheckout({
+          projectId: project.id,
+          repoId: repo.id,
+          machineId,
+          path: inspected.path,
+          remoteName: matched.name,
+          remoteUrl: matched.sanitized.remoteUrl,
+          canonicalKey: matched.sanitized.canonicalKey,
+          defaultBranch: inspected.defaultBranch,
+          preferredRemoteUrl: args.nullableString("preferredRemoteUrl"),
+          isRemote: machineId !== primary.id,
+        });
+        projectMoved(bound.record.id);
+        return {
+          project: projects.view(bound.record),
+          checkout: {
+            repoId: bound.checkout.repoId,
+            machineId: bound.checkout.machineId,
+            directory: projects.directoryView(bound.checkout.directory),
+            remoteName: bound.checkout.remoteName,
+            preferredRemoteUrl: bound.checkout.preferredRemoteUrl,
+            createdAt: bound.checkout.createdAt,
+            updatedAt: bound.checkout.updatedAt,
+          },
+        };
+      },
+      { unordered: true },
+    ),
+    op(wire, "projects", "unbindCheckout", (args) => {
+      const machineId = args.nullableString("machineId") ?? primary.id;
+      const project = projects.unbindCheckout({
+        projectId: args.string("projectId"),
+        repoId: args.string("repoId"),
+        machineId,
+      });
+      projectMoved(project.id);
+      return { project: projects.view(project) };
+    }),
+    op(wire, "projects", "setMachineConfig", (args) => {
+      const projectId = args.string("projectId");
+      const machineId = args.nullableString("machineId") ?? primary.id;
+      machineOf(machineId);
+      const defaultAgentId = args.nullableString("defaultAgentId");
+      if (defaultAgentId !== undefined && defaultAgentId !== null) {
+        const agent = agents.require(defaultAgentId);
+        if (agent.systemRole)
+          throw new Refusal("unknown_agent", "Choose a project agent.");
+        if ((agent.machineId ?? primary.id) !== machineId)
+          throw agentOtherMachine(agent, machineId);
+      }
+      const rustAcceleration = args.optionalString("rustAcceleration") as
+        | RustAccelerationMode
+        | undefined;
+      const project = projects.setMachineConfig({
+        projectId,
+        machineId,
+        ...(defaultAgentId === undefined ? {} : { defaultAgentId }),
+        ...(rustAcceleration === undefined ? {} : { rustAcceleration }),
+      });
+      projectMoved(project.id);
+      return { project: projects.view(project) };
+    }),
+    op(
+      wire,
+      "projects",
+      "convertToGit",
+      async (args) => {
+        const project = projects.require(args.string("projectId"));
+        if (project.mode === "git") return { project: projects.view(project) };
+        if (project.machineId === null || project.directories.length === 0) {
+          throw new Refusal(
+            "project_has_no_directory",
+            `${project.name} has no directory to convert.`,
+            { projectId: project.id },
+          );
+        }
+        if (project.machineId !== primary.id) {
+          ssh.requireProgram(project.machineId);
+        }
+        const machine = machineOf(project.machineId);
+        const repos: {
+          directoryId: string;
+          name: string;
+          remoteName: string;
+          remoteUrl: string;
+          canonicalKey: string;
+          defaultBranch: string | null;
+        }[] = [];
+        for (const dir of project.directories) {
+          const inspected = await inspectCheckout(machine, dir.path);
+          if (!inspected.repository) {
+            throw new Refusal(
+              "not_git_repository",
+              `${dir.path} is not a Git repository, so this project cannot be converted to a Git project.`,
+              { directoryId: dir.id },
+            );
+          }
+          const remote = inspected.remotes.find(
+            (one) => one.sanitized !== null,
+          );
+          if (remote === undefined || remote.sanitized === null) {
+            const cred = inspected.remotes.find(
+              (one) => one.problem === "remote_has_credentials",
+            );
+            if (cred !== undefined) {
+              throw new Refusal(
+                "remote_has_credentials",
+                "Remove tokens or passwords from the Git remote URL before converting to a Git project.",
+                { directoryId: dir.id },
+              );
+            }
+            throw new Refusal(
+              "no_git_remote",
+              `${dir.path} has no valid Git remote URL configured.`,
+              { directoryId: dir.id },
+            );
+          }
+          repos.push({
+            directoryId: dir.id,
+            name: remote.sanitized.repoName,
+            remoteName: remote.name,
+            remoteUrl: remote.sanitized.remoteUrl,
+            canonicalKey: remote.sanitized.canonicalKey,
+            defaultBranch: inspected.defaultBranch,
+          });
+        }
+        const converted = projects.convertToGit({
+          projectId: project.id,
+          repos,
+        });
+        projectMoved(converted.id);
+        return { project: projects.view(converted) };
       },
       { unordered: true },
     ),
@@ -1993,7 +2462,8 @@ export function registerProduct(deps: ProductDeps): Product {
           for (const agentId of [...new Set(joining)]) {
             const agent = agents.require(agentId);
             const project = projects.require(chat.projectId);
-            if ((agent.machineId ?? primary.id) !== project.machineId)
+            const machineId = agent.machineId ?? primary.id;
+            if (project.mode === "local" && machineId !== project.machineId)
               throw agentOtherMachine(agent, project.machineId);
             engine.conversations.touch(id, agentId);
           }
