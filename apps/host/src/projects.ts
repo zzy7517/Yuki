@@ -26,6 +26,7 @@ import {
   MAX_PROJECT_DESCRIPTION,
   RUST_ACCELERATION_MODES,
   sanitizeGitRemote,
+  type DeletedProjectView,
   type ProjectCheckoutView,
   type ProjectDirectoryView,
   type ProjectMachineConfigView,
@@ -141,8 +142,8 @@ const DIRECTORY_COLUMNS =
 const REPO_COLUMNS =
   "id, project_id, position, name, remote_url, canonical_key, default_branch, created_at, updated_at";
 
-/** A project is listed unless its machine is an SSH host that was forgotten (`ssh_host.removed_at`). */
-const LISTED = `(project.machine_id IS NULL OR NOT EXISTS (
+/** A project is listed unless it was soft-deleted or its machine is an SSH host that was forgotten (`ssh_host.removed_at`). */
+const LISTED = `project.deleted_at IS NULL AND (project.machine_id IS NULL OR NOT EXISTS (
   SELECT 1 FROM machine m LEFT JOIN ssh_host s ON s.machine_id = m.id
   WHERE m.id = project.machine_id AND m.kind = 'ssh' AND (s.id IS NULL OR s.removed_at IS NOT NULL)
 ))`;
@@ -368,7 +369,7 @@ export class Projects {
 
   get(id: string): ProjectRecord | undefined {
     const row = this.#store.get<Row>(
-      `SELECT ${COLUMNS} FROM project WHERE id = ?`,
+      `SELECT ${COLUMNS} FROM project WHERE id = ? AND deleted_at IS NULL`,
       id,
     );
     if (row === undefined) return undefined;
@@ -380,6 +381,31 @@ export class Projects {
       isGit ? this.checkoutsOf(id) : [],
       isGit ? this.machineConfigsOf(id) : [],
     );
+  }
+
+  /** A project's name, including one that has been soft-deleted, for historical display. */
+  nameOf(id: string): string | undefined {
+    return this.#store.value<string>(
+      "SELECT name FROM project WHERE id = ?",
+      id,
+    );
+  }
+
+  /** Soft-deleted projects' display metadata, for historical tasks, chats, and messages. */
+  deleted(): DeletedProjectView[] {
+    return this.#store
+      .all<Row>(
+        `SELECT id, name, project_mode, deleted_at
+           FROM project
+          WHERE deleted_at IS NOT NULL
+          ORDER BY deleted_at`,
+      )
+      .map((row) => ({
+        id: row.id as string,
+        name: row.name as string,
+        mode: row.project_mode === "git" ? "git" : "local",
+        deletedAt: Number(row.deleted_at),
+      }));
   }
 
   /** A project's directory: a refusal names what was asked for. */
@@ -878,7 +904,7 @@ export class Projects {
   /** The directory that is an agent's own, and the project it is. */
   homeOf(agentId: string): ProjectRecord | undefined {
     const row = this.#store.get<Row>(
-      `SELECT ${COLUMNS} FROM project WHERE owner_agent_id = ? AND kind = 'agent_home'`,
+      `SELECT ${COLUMNS} FROM project WHERE owner_agent_id = ? AND kind = 'agent_home' AND deleted_at IS NULL`,
       agentId,
     );
     return row === undefined
@@ -1252,6 +1278,98 @@ export class Projects {
       id,
     );
     return this.require(id);
+  }
+
+  /**
+   * Soft-delete one or more archived projects. Refuses active projects, agent home directories,
+   * and projects with work in flight; keeps all historical tasks, conversations, sessions,
+   * directories, and disk files intact.
+   */
+  delete(projectIds: readonly string[]): string[] {
+    const ids = [
+      ...new Set(projectIds.map((id) => id.trim()).filter((id) => id !== "")),
+    ];
+    if (ids.length === 0) {
+      throw new Refusal(
+        "bad_args",
+        "Choose at least one archived project to delete.",
+      );
+    }
+    return this.#store.transaction(() => {
+      const targets: ProjectRecord[] = [];
+      for (const id of ids) {
+        const project = this.require(id);
+        if (project.kind === "agent_home") {
+          throw new Refusal(
+            "not_your_home",
+            "An agent's home directory cannot be deleted.",
+            { projectId: project.id },
+          );
+        }
+        if (!project.archived) {
+          throw new Refusal(
+            "project_not_archived",
+            `${project.name} is not archived. Archive it before deleting.`,
+            { projectId: project.id, name: project.name },
+          );
+        }
+        if (this.#hasWorkInFlight(project.id)) {
+          throw new Refusal(
+            "project_in_use",
+            `${project.name} still has active work in flight. Wait for it to finish or stop it before deleting.`,
+            { projectId: project.id, name: project.name },
+          );
+        }
+        targets.push(project);
+      }
+      const now = this.#now();
+      for (const project of targets) {
+        this.#store.run(
+          "UPDATE project SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+          now,
+          now,
+          project.id,
+        );
+      }
+      return targets.map((one) => one.id);
+    });
+  }
+
+  #hasWorkInFlight(projectId: string): boolean {
+    const busy = this.#store.value<number>(
+      `SELECT 1 FROM (SELECT ? AS target_id) WHERE
+        EXISTS (
+          SELECT 1 FROM message m
+            JOIN conversation c ON c.id = m.conversation_id
+           WHERE c.project_id = target_id
+             AND m.status IN ('queued', 'working', 'waiting_for_input', 'stopping')
+        )
+        OR EXISTS (
+          SELECT 1 FROM task_run r
+            JOIN task t ON t.id = r.task_id
+           WHERE t.project_id = target_id
+             AND r.status IN ('queued', 'starting', 'running')
+        )
+        OR EXISTS (
+          SELECT 1 FROM agent_request
+           WHERE status IN ('queued', 'working')
+             AND (from_project_id = target_id OR to_project_id = target_id)
+        )
+        OR EXISTS (
+          SELECT 1 FROM task_question q
+            JOIN task t ON t.id = q.task_id
+           WHERE t.project_id = target_id
+             AND q.status = 'pending'
+        )
+        OR EXISTS (
+          SELECT 1 FROM schedule_run r
+            JOIN schedule s ON s.id = r.schedule_id
+           WHERE s.project_id = target_id
+             AND r.status = 'running'
+        )`,
+      projectId,
+    );
+    return busy !== undefined;
   }
 
   /* ---------------------------------------------------------------- a project's directories */

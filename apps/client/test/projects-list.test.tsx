@@ -343,3 +343,119 @@ test("the bar of the ticked rows never rests on a row's own press", async () => 
   await app.press("label:Old thing");
   await app.waitFor("text:Properties");
 });
+
+test("archived projects offer soft-delete from the row menu with clear confirmation and refresh", async () => {
+  const app = await desktop();
+  await app.waitFor("text:Old thing");
+
+  // Active project row menu has Remove (archive), not Delete.
+  await app.press("label:Project actions >> nth=0");
+  await app.waitFor("label:Remove project");
+  expect(app.shows("label:Delete project")).toBe(false);
+  await app.keyboard.press("Escape");
+  await app.waitUntil(() => !app.shows("label:Remove project"));
+
+  // Archived project row menu offers Delete project -> ConfirmDialog.
+  await app.press("label:Project actions >> nth=2");
+  await app.waitFor("label:Delete project");
+  await app.press("label:Delete project");
+  await app.waitFor("text:Delete this archived project?");
+  expect(
+    app
+      .texts()
+      .some((text) =>
+        text.includes(
+          "Local folders and Git files are not deleted, and you cannot restore it from the list",
+        ),
+      ),
+  ).toBe(true);
+
+  // Cancel closes without calling projects.delete.
+  await app.press("label:Cancel");
+  await app.waitUntil(() => !app.shows("text:Delete this archived project?"));
+  expect(app.shows("text:Old thing")).toBe(true);
+  expect(app.texts().some((text) => text.includes("projects.delete"))).toBe(
+    false,
+  );
+
+  // Confirming calls projects.delete and removes Old thing from the list.
+  await app.press("label:Project actions >> nth=2");
+  await app.waitFor("label:Delete project");
+  await app.press("label:Delete project");
+  await app.waitFor("text:Delete this archived project?");
+  await app.press("label:Delete project");
+  await app.waitUntil(() => !app.shows("text:Old thing"));
+  expect(
+    app
+      .texts()
+      .some((text) => text.includes('projects.delete {"projectId":"p-old"}')),
+  ).toBe(true);
+});
+
+test("batch selecting archived projects offers Delete projects in the batch bar", async () => {
+  const app = await desktop();
+  await app.waitFor("text:Notes");
+
+  // First archive Site so we have two archived projects to batch delete.
+  await app.press("label:Select Site");
+  await app.waitFor("text:1 selected");
+  expect(app.shows("label:Delete project")).toBe(false);
+  await app.press("label:Remove project");
+  await app.waitUntil(() => !app.shows("text:1 selected"));
+
+  // Select both archived projects (Site + Old thing).
+  await app.press("label:Select Site");
+  await app.press("label:Select Old thing");
+  await app.waitFor("text:2 selected");
+  await app.waitFor("label:Delete projects");
+  await app.press("label:Delete projects");
+  await app.waitFor("text:Delete 2 archived projects?");
+  await app.press("label:Delete projects >> nth=1");
+  await app.waitUntil(
+    () => !app.shows("text:Site") && !app.shows("text:Old thing"),
+  );
+  await app.waitUntil(() => !app.shows("text:2 selected"));
+  expect(
+    app
+      .texts()
+      .some((text) => text.includes('"projectIds":["p-old","p-site"]')),
+  ).toBe(true);
+});
+
+test("delete entry is hidden when the host does not declare projects.delete", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/no-delete",
+  });
+  await app.waitFor("text:Old thing");
+
+  await app.press("label:Project actions >> nth=2");
+  await app.waitFor("label:Restore project");
+  expect(app.shows("label:Delete project")).toBe(false);
+  await app.keyboard.press("Escape");
+
+  await app.press("label:Select Old thing");
+  await app.waitFor("text:1 selected");
+  expect(app.shows("label:Delete project")).toBe(false);
+});
+
+test("delete refusal error stays visible inside the confirmation dialog", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/delete-fails",
+  });
+  await app.waitFor("text:Old thing");
+
+  await app.press("label:Project actions >> nth=2");
+  await app.press("label:Delete project");
+  await app.waitFor("text:Delete this archived project?");
+  await app.press("label:Delete project");
+  await app.waitFor(
+    "text:This project still has active work in flight. Wait for it to finish or stop it first.",
+  );
+  expect(app.shows("text:Delete this archived project?")).toBe(true);
+});

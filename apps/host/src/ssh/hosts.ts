@@ -1367,7 +1367,7 @@ export class SshHosts {
     const record = this.require(id);
     const projects =
       this.#store.value<number>(
-        "SELECT COUNT(*) FROM project WHERE machine_id = ? AND archived = 0",
+        "SELECT COUNT(*) FROM project WHERE machine_id = ? AND archived = 0 AND deleted_at IS NULL",
         record.machineId,
       ) ?? 0;
     const now = this.#now();

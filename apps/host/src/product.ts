@@ -1111,6 +1111,7 @@ export function registerProduct(deps: ProductDeps): Product {
                 ? (engine.conversations.mainOf(view.id)?.id ?? null)
                 : null,
           })),
+        deleted: () => projects.deleted(),
       },
       { eager: true },
     ),
@@ -1639,6 +1640,18 @@ export function registerProduct(deps: ProductDeps): Product {
       memory,
       projectMoved,
       now: deps.now ?? Date.now,
+    }),
+    op(wire, "projects", "delete", (args) => {
+      const one = args.optionalString("projectId");
+      const list = args.strings("projectIds");
+      const ids = [...new Set([...(one === undefined ? [] : [one]), ...list])];
+      const deleted = settings.transaction(() => {
+        const removed = projects.delete(ids);
+        for (const id of removed) memory.discardProject(id);
+        return removed;
+      });
+      projectMoved();
+      return { deleted };
     }),
     /**
      * A directory the project works in: found as `projects.add` finds one (a work tree's root

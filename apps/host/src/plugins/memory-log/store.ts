@@ -966,7 +966,8 @@ export class MemoryLogStore {
           c.created_at,
           c.updated_at,
           p.kind AS project_kind,
-          p.archived AS project_archived
+          p.archived AS project_archived,
+          p.deleted_at AS project_deleted_at
         FROM conversation c
         JOIN project p ON p.id = c.project_id`,
       )
@@ -983,6 +984,7 @@ export class MemoryLogStore {
       updated_at: number;
       project_kind: string;
       project_archived: number;
+      project_deleted_at: number | null;
     }[];
 
     const convScopes = new Map<string, string>();
@@ -1028,7 +1030,10 @@ export class MemoryLogStore {
           projectArchived: c.project_archived,
         });
         const hidden =
-          c.archived === 1 || c.deleted_at !== null || c.project_archived === 1;
+          c.archived === 1 ||
+          c.deleted_at !== null ||
+          c.project_archived === 1 ||
+          c.project_deleted_at !== null;
         if (scope && !hidden) {
           convScopes.set(c.id, scope);
           const prev = localConvs.get(sessionId);
@@ -1060,7 +1065,9 @@ export class MemoryLogStore {
             )
             .run(
               c.archived === 1 || c.project_archived === 1 ? 1 : 0,
-              c.deleted_at !== null || !scope ? 1 : 0,
+              c.deleted_at !== null || c.project_deleted_at !== null || !scope
+                ? 1
+                : 0,
               sessionId,
             );
         }
@@ -1407,7 +1414,8 @@ export class MemoryLogStore {
             t.created_at,
             t.updated_at,
             p.kind AS project_kind,
-            p.archived AS project_archived
+            p.archived AS project_archived,
+            p.deleted_at AS project_deleted_at
           FROM task t
           JOIN project p ON p.id = t.project_id`,
         )
@@ -1421,6 +1429,7 @@ export class MemoryLogStore {
         updated_at: number;
         project_kind: string;
         project_archived: number;
+        project_deleted_at: number | null;
       }[];
 
       const localTasks = new Map<
@@ -1453,7 +1462,9 @@ export class MemoryLogStore {
       );
 
       for (const t of taskRows) {
-        const archived = t.archived_at !== null || t.project_archived === 1;
+        const deleted = t.project_deleted_at !== null;
+        const archived =
+          t.archived_at !== null || t.project_archived === 1 || deleted;
         const scope = resolvers.taskScope({
           taskId: t.id,
           projectId: t.project_id,
@@ -1463,7 +1474,7 @@ export class MemoryLogStore {
         });
         const sessionId = `task:${t.id}`;
         hostTaskSessionIds.add(sessionId);
-        if (scope && !archived) {
+        if (scope && !archived && !deleted) {
           taskScopes.set(t.id, scope);
           const prev = localTasks.get(sessionId);
           if (
@@ -1509,7 +1520,7 @@ export class MemoryLogStore {
             .prepare(
               "UPDATE sessions SET archived = ?, deleted = ? WHERE id = ?",
             )
-            .run(archived ? 1 : 0, !scope ? 1 : 0, sessionId);
+            .run(archived ? 1 : 0, deleted || !scope ? 1 : 0, sessionId);
         }
       }
 

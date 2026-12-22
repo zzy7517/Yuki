@@ -1231,7 +1231,7 @@ export function Message(props: {
   const draftProject = () => {
     const id = item().data.projectId;
     if (typeof id !== "string" || id === "") return "";
-    return host.projects().find((entry) => entry.id === id)?.name ?? id;
+    return host.projectDisplay(id)?.name ?? id;
   };
   const card = () => isTaskCard() || item().kind === "task_draft";
   // A draft and a task card are each one folded line until the reader opens

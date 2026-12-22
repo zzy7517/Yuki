@@ -77,7 +77,7 @@ export function AgentRequestCard(props: {
   const name = (agentId: string) =>
     host.agentDisplay(agentId)?.name ?? uiText("taskDeletedAgent");
   const project = (id: string | null) =>
-    id ? (host.projects().find((one) => one.id === id)?.name ?? "") : "";
+    id ? (host.projectDisplay(id)?.name ?? "") : "";
   /** "Ada asked Bo" (of project api), or the other way round where the names are missing. */
   const line = () => {
     const one = request();

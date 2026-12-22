@@ -378,6 +378,7 @@ function Fixture(props: {
   /** What the host lists now: a change is kept for the next one, as a host would. */
   let current = props.runs === "yes" ? [...projects, labProject] : projects;
   const variant = UrlScheme.url() ?? "";
+  const canDelete = !variant.includes("no-delete");
   const layer = layerMachine(variant);
   const guide =
     variant.includes("layer-guide") || variant.includes("layer-ready");
@@ -418,6 +419,7 @@ function Fixture(props: {
     ops: [
       ...(guide ? layerOps : []),
       ...(directories ? ["projects.addDirectory", "projects.createEmpty"] : []),
+      ...(canDelete ? ["projects.delete"] : []),
       "projects.add",
       "projects.update",
       "tasks.create",
@@ -530,6 +532,15 @@ function Fixture(props: {
         code: "directory_in_use",
         params: { conversations: 2, tasks: 3 },
       });
+    }
+    if (target === "projects" && action === "delete") {
+      const one = typeof input.projectId === "string" ? [input.projectId] : [];
+      const many = Array.isArray(input.projectIds)
+        ? (input.projectIds as string[])
+        : [];
+      const ids = [...new Set([...one, ...many])];
+      list(current.filter((entry) => !ids.includes(entry.id)));
+      return { deleted: ids } as T;
     }
     if (target === "projects" && action === "update") {
       const id = input.projectId as string;

@@ -4,6 +4,7 @@ import type {
   CaptainIdentitySection,
   ConversationSummary,
   DeletedAgentView,
+  DeletedProjectView,
   InteractionView,
   MachineView,
   OperationArgsOf,
@@ -845,6 +846,22 @@ export function createHost(options: HostOptions = {}) {
       return api.agent(id) ?? api.deletedAgent(id);
     },
     projects: () => list<ProjectView>("projects"),
+    deletedProjects: () =>
+      section<DeletedProjectView[]>("projects", "deleted") ?? [],
+    deletedProject: (id: string | null | undefined) =>
+      id
+        ? section<DeletedProjectView[]>("projects", "deleted")?.find(
+            (project) => project.id === id,
+          )
+        : undefined,
+    /** Display info for active or soft-deleted projects, for historical tasks, chats, and messages. */
+    projectDisplay: (id: string | null | undefined) => {
+      if (!id) return undefined;
+      return (
+        api.projects().find((project) => project.id === id) ??
+        api.deletedProject(id)
+      );
+    },
     conversations,
     archiveCounts,
     chatCache: () => cache,

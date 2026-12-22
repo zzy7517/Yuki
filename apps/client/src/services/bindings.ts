@@ -10,6 +10,7 @@ import type {
   BoardTaskDetail,
   BoardTaskView,
   ConversationSummary,
+  DeletedProjectView,
   ProjectView,
   ProjectWorkspace,
   TaskWorkspace,
@@ -54,10 +55,16 @@ export function conversationProjects(
 export function conversationProjectNames(
   conversation: Bindings,
   projects: readonly ProjectView[],
+  deleted: readonly DeletedProjectView[] = [],
 ): string | null {
-  const list = conversationProjects(conversation, projects);
-  if (list.some((one) => one.kind === "agent_home")) return null;
-  return list.map((one) => one.name).join(" · ");
+  const byId = new Map(projects.map((project) => [project.id, project]));
+  const deletedById = new Map(deleted.map((project) => [project.id, project]));
+  const ids = projectsOf(conversation);
+  if (ids.some((id) => byId.get(id)?.kind === "agent_home")) return null;
+  return ids
+    .map((id) => byId.get(id)?.name ?? deletedById.get(id)?.name)
+    .filter((name): name is string => name !== undefined)
+    .join(" · ");
 }
 
 /** Whether a task works in a project, in any position. */

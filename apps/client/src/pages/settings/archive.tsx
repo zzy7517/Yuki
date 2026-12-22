@@ -389,8 +389,11 @@ export function ArchiveSettings(props: { phone?: boolean }) {
                     </Label>
                   ) : (
                     [
-                      conversationProjectNames(item(), host.projects()) ??
-                        uiText("generalChatSubtitle"),
+                      conversationProjectNames(
+                        item(),
+                        host.projects(),
+                        host.deletedProjects(),
+                      ) ?? uiText("generalChatSubtitle"),
                       archivedOn(item()),
                     ]
                       .filter(Boolean)

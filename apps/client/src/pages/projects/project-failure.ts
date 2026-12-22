@@ -61,6 +61,12 @@ export function projectFailure(problem: unknown): ProjectFailure {
       return withDetail(uiText("projectTargetUnreadable"));
     case "description_too_long":
       return { text: uiText("projectDescriptionTooLong", { max }) };
+    case "project_not_archived":
+      return { text: uiText("projectNotArchived") };
+    case "not_your_home":
+      return { text: uiText("projectHomeProtected") };
+    case "project_in_use":
+      return { text: uiText("projectInUse") };
     case "invalid_remote":
       return { text: uiText("gitInvalidRemote") };
     case "remote_has_credentials":
