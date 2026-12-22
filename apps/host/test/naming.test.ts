@@ -305,6 +305,7 @@ describe("a project's chat where two agents are recorded", () => {
       const sent = await one.send({
         conversationId: topic.id,
         text: "Fix the login bug",
+        mentions: [ada.id],
       });
       await one.settled(topic.id, sent.message.id, "done");
       await settle();
