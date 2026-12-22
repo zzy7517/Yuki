@@ -587,6 +587,7 @@ describe("daemon workspace RPC capabilities", () => {
       ["origin/main", "111"],
       ["origin/develop", "222"],
       ["origin/release", "333"],
+      ["origin/release/v3", "334"],
       ["origin/yuki/task-245", "444"],
     ]);
     const defaults = new Map([["origin/HEAD", "origin/main"]]);
@@ -596,18 +597,32 @@ describe("daemon workspace RPC capabilities", () => {
         { base: "origin/yuki/task-245" },
       ),
     ).toBe("origin/main");
+    // Cached task branch in `defaultBranch` is ignored too.
+    expect(
+      selectAutomaticComparisonTarget(
+        { refs, defaults },
+        { defaultBranch: "yuki/task-245" },
+      ),
+    ).toBe("origin/main");
     expect(
       selectAutomaticComparisonTarget(
         { refs, defaults },
         { defaultBranch: "develop", base: "origin/yuki/task-245" },
       ),
     ).toBe("origin/develop");
+    // Slash-containing defaultBranch and explicitBase match `origin/<name>`.
     expect(
       selectAutomaticComparisonTarget(
         { refs, defaults },
-        { defaultBranch: "develop", base: "release", explicitBase: true },
+        { defaultBranch: "release/v3" },
       ),
-    ).toBe("origin/release");
+    ).toBe("origin/release/v3");
+    expect(
+      selectAutomaticComparisonTarget(
+        { refs, defaults },
+        { defaultBranch: "develop", base: "release/v3", explicitBase: true },
+      ),
+    ).toBe("origin/release/v3");
     // Explicit task-branch base still falls back to project default remote branch.
     expect(
       selectAutomaticComparisonTarget(
@@ -615,5 +630,18 @@ describe("daemon workspace RPC capabilities", () => {
         { base: "yuki/task-245", explicitBase: true },
       ),
     ).toBe("origin/main");
+    // Never falsely match a nested suffix like `origin/feature/main` for `defaultBranch: "main"`.
+    expect(
+      selectAutomaticComparisonTarget(
+        {
+          refs: new Map([
+            ["origin/feature/main", "555"],
+            ["origin/develop", "666"],
+          ]),
+          defaults: new Map([["origin/HEAD", "origin/develop"]]),
+        },
+        { defaultBranch: "main" },
+      ),
+    ).toBe("origin/develop");
   });
 });

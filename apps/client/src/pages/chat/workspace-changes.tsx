@@ -263,6 +263,7 @@ function Baseline(props: {
     Boolean(props.state.syncing?.(target(), "rebase"));
   const syncingMerge = () => Boolean(props.state.syncing?.(target(), "merge"));
   const dirty = () => props.section.working.length > 0;
+  const offline = () => host.state().status !== "open";
   const behind = () => info().behind ?? 0;
   const ahead = () => info().ahead ?? 0;
   const canSyncState = () => {
@@ -450,6 +451,7 @@ function Baseline(props: {
                   size={control.sm}
                   busy={syncingRebase()}
                   disabled={
+                    offline() ||
                     dirty() ||
                     props.state.reading() ||
                     busy() ||
@@ -459,7 +461,11 @@ function Baseline(props: {
                     dirty() ? uiText("workspaceSyncDirtyHint") : undefined
                   }
                   onPress={() =>
-                    void props.state.syncBranch?.(target(), "rebase")
+                    void props.state.syncBranch?.(
+                      target(),
+                      "rebase",
+                      info().target ?? undefined,
+                    )
                   }
                 />
                 <Button
@@ -468,6 +474,7 @@ function Baseline(props: {
                   size={control.sm}
                   busy={syncingMerge()}
                   disabled={
+                    offline() ||
                     dirty() ||
                     props.state.reading() ||
                     busy() ||
@@ -477,7 +484,11 @@ function Baseline(props: {
                     dirty() ? uiText("workspaceSyncDirtyHint") : undefined
                   }
                   onPress={() =>
-                    void props.state.syncBranch?.(target(), "merge")
+                    void props.state.syncBranch?.(
+                      target(),
+                      "merge",
+                      info().target ?? undefined,
+                    )
                   }
                 />
               </>
@@ -488,9 +499,15 @@ function Baseline(props: {
               tone="plain"
               size={control.sm}
               busy={syncingRebase()}
-              disabled={dirty() || props.state.reading() || busy()}
+              disabled={offline() || dirty() || props.state.reading() || busy()}
               tooltip={dirty() ? uiText("workspaceSyncDirtyHint") : undefined}
-              onPress={() => void props.state.syncBranch?.(target(), "rebase")}
+              onPress={() =>
+                void props.state.syncBranch?.(
+                  target(),
+                  "rebase",
+                  info().target ?? undefined,
+                )
+              }
             />
           </If>
           <If when={dirty()}>

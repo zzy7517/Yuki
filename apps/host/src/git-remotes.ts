@@ -8,7 +8,7 @@ import {
   sanitizeGitRemote,
   type SanitizedGitRemote,
 } from "@yuki/client-contracts";
-import type { GitReply } from "@yuki/reposcan";
+import { taskNumberFromBranch, type GitReply } from "@yuki/reposcan";
 import type { AskGit } from "./git";
 import type { Machine } from "./machine-work";
 
@@ -141,7 +141,9 @@ export async function inspectCheckout(
   const prefix = `${primaryRemote}/`;
   const defaultBranch = symRaw.startsWith(prefix)
     ? symRaw.slice(prefix.length)
-    : branch;
+    : branch !== null && taskNumberFromBranch(branch) === undefined
+      ? branch
+      : null;
   const clean =
     cleanReply === undefined
       ? null
@@ -241,13 +243,36 @@ export async function prepareGitRemoteBase(
     if (sym.ok && sym.stdout.trim().startsWith(prefix)) {
       branch = sym.stdout.trim().slice(prefix.length);
     } else {
-      const head = await askGit(
-        ["rev-parse", "--abbrev-ref", "HEAD"],
-        input.checkoutPath,
-        "read checkout HEAD branch",
-      );
-      const current = head.ok ? head.stdout.trim() : "";
-      if (current !== "" && current !== "HEAD") branch = current;
+      for (const fallback of ["main", "master"]) {
+        const probe = await askGit(
+          [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            `refs/remotes/${remote}/${fallback}^{commit}`,
+          ],
+          input.checkoutPath,
+          `verify ${remote}/${fallback}`,
+        );
+        if (probe.ok) {
+          branch = fallback;
+          break;
+        }
+      }
+      if (branch === null) {
+        const head = await askGit(
+          ["rev-parse", "--abbrev-ref", "HEAD"],
+          input.checkoutPath,
+          "read checkout HEAD branch",
+        );
+        const current = head.ok ? head.stdout.trim() : "";
+        if (
+          current !== "" &&
+          current !== "HEAD" &&
+          taskNumberFromBranch(current) === undefined
+        )
+          branch = current;
+      }
     }
   }
 

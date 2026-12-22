@@ -591,8 +591,10 @@ export function CenterChangesTabView(props: {
     props.controller.hooks.refreshFile.delete(props.tab.id);
   });
 
-  // Auto-refresh on foreground return, workspace mutation, or agent run/tool completion.
+  // Auto-refresh on foreground return, reconnect, workspace mutation, or agent run/tool completion.
+  // When an update happens while this tab is in the background, mark it stale and reload on focus.
   let autoTimer: ReturnType<typeof setTimeout> | undefined;
+  let staleWhileInactive = false;
   const cancelAuto = () => {
     if (autoTimer !== undefined) {
       clearTimeout(autoTimer);
@@ -602,6 +604,7 @@ export function CenterChangesTabView(props: {
   cleanup(cancelAuto);
   const scheduleReload = (immediate = false) => {
     if (!alive || host.state().status !== "open") return;
+    staleWhileInactive = false;
     cancelAuto();
     const run = () => {
       autoTimer = undefined;
@@ -611,14 +614,33 @@ export function CenterChangesTabView(props: {
     if (immediate) run();
     else autoTimer = setTimeout(run, 200);
   };
+  const markOrReload = (immediate = false) => {
+    if (props.active()) scheduleReload(immediate);
+    else staleWhileInactive = true;
+  };
+
+  effect(() => {
+    if (props.active() && staleWhileInactive) {
+      untracked(() => scheduleReload(true));
+    }
+  });
 
   let wasActive = untracked(lifecycle) === "active";
   effect(() => {
     const now = lifecycle() === "active";
-    if (now && !wasActive && props.active()) {
-      untracked(() => scheduleReload());
+    if (now && !wasActive) {
+      untracked(() => markOrReload());
     }
     wasActive = now;
+  });
+
+  let wasOpen = untracked(() => host.state().status === "open");
+  effect(() => {
+    const nowOpen = host.state().status === "open";
+    if (nowOpen && !wasOpen) {
+      untracked(() => markOrReload());
+    }
+    wasOpen = nowOpen;
   });
 
   const targetKey = workspaceTargetKey(props.tab.target);
@@ -641,7 +663,7 @@ export function CenterChangesTabView(props: {
     }
     if (sig === lastActivity) return;
     lastActivity = sig;
-    if (props.active()) untracked(() => scheduleReload());
+    untracked(() => markOrReload());
   });
 
   const totals = computed(() => {

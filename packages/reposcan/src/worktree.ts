@@ -659,6 +659,7 @@ interface DefaultRemoteCandidate {
   readonly remoteBranch: string;
   readonly trackingRef: string;
   readonly shortName: string;
+  readonly configured?: true;
 }
 
 /** Read configured git remotes and `refs/remotes/*` tracking refs + symbolic HEADs. */
@@ -727,41 +728,57 @@ function splitRemoteShortName(
 }
 
 /**
- * Resolve the project's default remote branch target when `base` is omitted:
- * 1. Project-configured `defaultBranch` (if remotes exist)
+ * Resolve ordered default remote branch candidates when `base` is omitted:
+ * 1. Project-configured `defaultBranch` (ignoring task branches `yuki/task-*`)
  * 2. `origin/HEAD`, then any `<remote>/HEAD` symbolic ref
  * 3. `origin/main`, `origin/master`, then any `<remote>/(main|master)` tracking ref
  */
-function resolveDefaultRemoteCandidate(
+function resolveDefaultRemoteCandidates(
   remotes: readonly string[],
   refs: ReadonlyMap<string, string>,
   defaults: ReadonlyMap<string, string>,
   configuredDefaultBranch?: string | null | undefined,
-): DefaultRemoteCandidate | undefined {
-  if (remotes.length === 0) return undefined;
+): DefaultRemoteCandidate[] {
+  if (remotes.length === 0) return [];
+  const seen = new Set<string>();
+  const list: DefaultRemoteCandidate[] = [];
+  const push = (candidate: DefaultRemoteCandidate | undefined) => {
+    if (candidate === undefined) return;
+    if (taskNumberFromBranch(candidate.remoteBranch) !== undefined) return;
+    if (seen.has(candidate.trackingRef)) return;
+    seen.add(candidate.trackingRef);
+    list.push(candidate);
+  };
   const rawDefault = configuredDefaultBranch?.trim();
   if (rawDefault && rawDefault !== "HEAD") {
     const cleaned = rawDefault.replace(/^refs\/(heads|remotes)\//, "");
     const direct = splitRemoteShortName(remotes, cleaned);
-    if (direct !== undefined) return direct;
-    const preferredRemote = remotes.includes("origin") ? "origin" : remotes[0]!;
-    if (cleaned !== "" && cleaned !== "HEAD" && !cleaned.startsWith("-")) {
-      return {
+    if (direct !== undefined) {
+      push({ ...direct, configured: true });
+    } else if (
+      cleaned !== "" &&
+      cleaned !== "HEAD" &&
+      !cleaned.startsWith("-") &&
+      taskNumberFromBranch(cleaned) === undefined
+    ) {
+      const preferredRemote = remotes.includes("origin")
+        ? "origin"
+        : remotes[0]!;
+      push({
         remote: preferredRemote,
         remoteBranch: cleaned,
         trackingRef: `refs/remotes/${preferredRemote}/${cleaned}`,
         shortName: `${preferredRemote}/${cleaned}`,
-      };
+        configured: true,
+      });
     }
   }
   const originHead = defaults.get("origin/HEAD");
   if (originHead !== undefined) {
-    const parsed = splitRemoteShortName(remotes, originHead);
-    if (parsed !== undefined) return parsed;
+    push(splitRemoteShortName(remotes, originHead));
   }
   for (const target of defaults.values()) {
-    const parsed = splitRemoteShortName(remotes, target);
-    if (parsed !== undefined) return parsed;
+    push(splitRemoteShortName(remotes, target));
   }
   const wellKnown = [
     "origin/main",
@@ -770,16 +787,16 @@ function resolveDefaultRemoteCandidate(
   ];
   for (const name of wellKnown) {
     if (!refs.has(name)) continue;
-    const parsed = splitRemoteShortName(remotes, name);
-    if (parsed !== undefined) return parsed;
+    push(splitRemoteShortName(remotes, name));
   }
-  return undefined;
+  return list;
 }
 
 /**
  * Lightweight single-branch fetch of the default remote baseline without modifying local HEAD,
  * local branches, or the working tree. Falls back safely to the cached local remote-tracking ref
- * when offline or the remote is unreachable.
+ * when offline or the remote is unreachable (but still fails loudly on missing git or explicit
+ * authentication failures).
  */
 async function syncDefaultRemoteTarget(
   runner: GitRunner,
@@ -799,12 +816,13 @@ async function syncDefaultRemoteTarget(
       shortName,
     );
   } catch (error) {
-    // Missing git binary is always fatal. Otherwise, when offline or the remote is unreachable,
-    // safely fall back to the already-cached local remote-tracking ref instead of blocking task creation.
-    if (
-      beforeOid !== undefined &&
-      !(error instanceof WorktreeFailure && error.message === GIT_MISSING)
-    ) {
+    const isMissingGit =
+      error instanceof WorktreeFailure && error.message === GIT_MISSING;
+    const isAuthFailure =
+      error instanceof WorktreeFailure && AUTH_FAILURE.test(error.said);
+    // Missing git or explicit authentication errors must surface rather than silently masking them.
+    // Otherwise (offline/network unreachable/timeout), safely fall back to the cached tracking ref.
+    if (beforeOid !== undefined && !isMissingGit && !isAuthFailure) {
       return {
         start: beforeOid,
         sync: {
@@ -883,14 +901,36 @@ async function resolveBaseSync(
       runner,
       cwd,
     );
-    const defaultCandidate = resolveDefaultRemoteCandidate(
+    const defaultCandidates = resolveDefaultRemoteCandidates(
       remotes,
       refs,
       defaults,
       defaultBranch,
     );
-    if (defaultCandidate !== undefined) {
-      return await syncDefaultRemoteTarget(runner, cwd, defaultCandidate);
+    if (defaultCandidates.length > 0) {
+      const primary = defaultCandidates[0]!;
+      try {
+        return await syncDefaultRemoteTarget(runner, cwd, primary);
+      } catch (error) {
+        // If a cached/stale configured default branch does not exist locally or remotely,
+        // fall through to `origin/HEAD` / `origin/main` / `origin/master` when available.
+        const isFatal =
+          error instanceof WorktreeFailure &&
+          (error.message === GIT_MISSING || AUTH_FAILURE.test(error.said));
+        if (
+          primary.configured === true &&
+          !isFatal &&
+          !refs.has(primary.shortName) &&
+          defaultCandidates.length > 1
+        ) {
+          return await syncDefaultRemoteTarget(
+            runner,
+            cwd,
+            defaultCandidates[1]!,
+          );
+        }
+        throw error;
+      }
     }
     const head = await runner.ask(
       ["symbolic-ref", "--quiet", "HEAD"],

@@ -219,6 +219,21 @@ test("auto-refresh keeps a reference in edit mode even before typing", async () 
       3,
   );
   expect(app.shows("label:File contents")).toBe(true);
+
+  // Switch back to the main tab while an agent step finishes, then return to the file tab:
+  // the stale background file tab must automatically refresh upon reactivation.
+  const readsBefore = app
+    .texts()
+    .join(" ")
+    .split("taskWorkspace.file src/login.ts").length;
+  await app.press("id:center-tab-main");
+  await app.press("label:Finish step");
+  await app.press("role:tab[login.ts]");
+  await app.waitUntil(
+    () =>
+      app.texts().join(" ").split("taskWorkspace.file src/login.ts").length >
+      readsBefore,
+  );
 });
 
 test("a custom header alone keeps the chat workspace", async () => {

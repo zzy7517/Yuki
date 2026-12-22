@@ -1272,18 +1272,29 @@ export class TaskRunner implements TaskRuns {
         const gitRepo = gitCheckout
           ? project.repos.find((item) => item.id === gitCheckout.repoId)
           : undefined;
-        const defaultBranch =
+        const gitRemoteName = gitCheckout?.remoteName || "origin";
+        const rawDefaultBranch =
           gitRepo?.defaultBranch ?? directory.gitDefaultBranch ?? null;
-        // For cross-machine Git projects creating a fresh worktree, run a read-only `git fetch`
-        // (never touching the machine's checkout) and resolve `origin/<defaultBranch>` (or the
-        // remote branch of a cross-machine upstream task, refusing to fall back silently).
+        const defaultBranch =
+          rawDefaultBranch === null
+            ? null
+            : gitCheckout !== undefined &&
+                gitRemoteName !== "origin" &&
+                !rawDefaultBranch.startsWith(`${gitRemoteName}/`)
+              ? `${gitRemoteName}/${rawDefaultBranch}`
+              : rawDefaultBranch;
+        // For cross-machine Git projects creating a fresh worktree:
+        // - Cross-machine upstream task branches and explicit remote-prefixed bases are fetched
+        //   here via `prepareGitRemoteBase` (refusing silent fallback on missing upstream branch).
+        // - Unspecified `base === null` is resolved directly by `prepareWorktree` with a single
+        //   lightweight fetch and safe offline fallback (no double-fetch, no HEAD pollution).
         if (
           project.mode === "git" &&
           (before?.path === null || before?.path === undefined) &&
           (before?.branch === null || before?.branch === undefined)
         ) {
           if (gitCheckout !== undefined && gitRepo !== undefined) {
-            const remoteName = gitCheckout.remoteName || "origin";
+            const remoteName = gitRemoteName;
             const remotePrefix = `${remoteName}/`;
             // Check whether an explicit/derived task branch came from another machine.
             let crossMachineDepBranch: string | null = null;
@@ -1317,34 +1328,7 @@ export class TaskRunner implements TaskRuns {
                   },
                 };
               }
-            } else if (base === null) {
-              try {
-                const resolved = await prepareGitRemoteBase(machine.git, {
-                  checkoutPath: directory.path,
-                  remoteName,
-                  defaultBranch: gitRepo.defaultBranch,
-                });
-                if (resolved.fetchFailed) {
-                  this.#deps.warn(
-                    `[tasks] task #${task.number}: git fetch failed on ${directory.path}, using cached ref ${resolved.baseRef}: ${resolved.fetchError ?? ""}`,
-                  );
-                  // Leave `base` null so `prepareWorktree` uses its offline-safe cached remote fallback.
-                  if (resolved.baseRef === "HEAD") base = null;
-                } else {
-                  base = resolved.baseRef;
-                }
-              } catch (fetchErr) {
-                return {
-                  ended: {
-                    status: "failed",
-                    error:
-                      fetchErr instanceof Error
-                        ? fetchErr.message
-                        : `Could not prepare remote baseline on ${remoteName}.`,
-                  },
-                };
-              }
-            } else if (base.startsWith(remotePrefix)) {
+            } else if (base !== null && base.startsWith(remotePrefix)) {
               try {
                 const resolved = await prepareGitRemoteBase(machine.git, {
                   checkoutPath: directory.path,

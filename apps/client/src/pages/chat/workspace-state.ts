@@ -4,6 +4,7 @@ import type {
   ConversationResults,
   MemberView,
   MessageView,
+  TranscriptSection,
   WorkspaceTarget,
   WorkspaceDiffView,
   WorkspaceChangeView,
@@ -365,9 +366,39 @@ function timelineActivitySignature(
   return `${completedReplies}:${completedTools}:${lastAgent}`;
 }
 
+function liveSessionToolSignature(
+  host: ReturnType<typeof useHost>,
+  conversationId: string | undefined,
+): string {
+  if (!conversationId) return "";
+  const members = host.section<MemberView[]>(
+    `conversations.${conversationId}`,
+    "members",
+  );
+  if (!members || members.length === 0) return "";
+  let toolResults = 0;
+  let lastToolId = "";
+  for (const member of members) {
+    if (!member.sessionId) continue;
+    const rows = host.section<TranscriptSection>(
+      `sessions.${member.sessionId}`,
+      "transcript",
+    )?.messages;
+    if (!rows) continue;
+    for (const row of rows) {
+      if (row.message.role === "toolResult") {
+        toolResults += 1;
+        lastToolId = row.entryId;
+      }
+    }
+  }
+  return `${toolResults}:${lastToolId}`;
+}
+
 /**
- * Reactive signature that changes whenever an agent turn or tool step finishes on the task or
- * conversation owning `target`, so open workspace panels and diff tabs refresh automatically.
+ * Reactive signature that changes whenever an agent turn or tool step (including live mid-run
+ * tool results) finishes on the task or conversation owning `target`, so open workspace panels
+ * and diff tabs refresh automatically.
  */
 export function workspaceActivitySignature(
   host: ReturnType<typeof useHost>,
@@ -389,14 +420,14 @@ export function workspaceActivitySignature(
           "timeline",
         )
       : undefined;
-    return `${runPart}|${timelineActivitySignature(timeline?.messages)}`;
+    return `${runPart}|${timelineActivitySignature(timeline?.messages)}|${liveSessionToolSignature(host, execChatId)}`;
   }
   if (target.conversationId) {
     const timeline = host.section<{ messages?: readonly MessageView[] }>(
       `conversations.${target.conversationId}`,
       "timeline",
     );
-    return timelineActivitySignature(timeline?.messages);
+    return `${timelineActivitySignature(timeline?.messages)}|${liveSessionToolSignature(host, target.conversationId)}`;
   }
   return "";
 }
@@ -517,7 +548,6 @@ export function createWorkspaceState(
     stayInEditorOnSave?: boolean;
     skipInitialRead?: boolean;
     initialRootPath?: string | undefined;
-    onRemoteRefreshed?: (target: WorkspaceTarget) => void;
   } = {},
 ) {
   const host = useHost();
@@ -919,6 +949,10 @@ export function createWorkspaceState(
         answers.some((row) => row.answer) &&
           answers.every((row) => row.answer?.isGit === false),
       );
+      if (request && "branch" in request) {
+        setSyncNotice(request.target, undefined);
+        notifyWorkspaceMutated(host, request.target, instanceId);
+      }
       return requestId;
     } finally {
       if (requestId === statusRequestId) {
@@ -934,12 +968,12 @@ export function createWorkspaceState(
     if (done === undefined) return;
     if (filesAsked && sameTarget(target, defaultTarget)) void readFiles();
     notifyWorkspaceMutated(host, target, instanceId);
-    options.onRemoteRefreshed?.(target);
   }
 
   async function syncBranch(
     target: WorkspaceTarget,
     strategy: WorkspaceSyncStrategy,
+    comparisonTarget?: string,
   ) {
     if (!alive || syncingState() !== undefined) return;
     syncingState.set({ target, strategy });
@@ -951,10 +985,13 @@ export function createWorkspaceState(
         {
           ...target,
           strategy,
+          ...(comparisonTarget ? { target: comparisonTarget } : {}),
         },
         { timeoutMs: FETCH_REMOTE_TIMEOUT_MS },
       );
       if (!alive) return;
+      // Supersede any older in-flight `read()` so pre-sync responses cannot overwrite fresh status.
+      ++statusRequestId;
       const previousPath =
         checkouts().find((one) => sameTarget(one.repo.target, target))?.answer
           ?.path ?? status()?.path;
@@ -978,7 +1015,6 @@ export function createWorkspaceState(
       }
       if (result.outcome === "synced") {
         notifyWorkspaceMutated(host, target, instanceId);
-        options.onRemoteRefreshed?.(target);
         const title =
           result.strategy === "fast_forward"
             ? uiText("workspaceSyncedFastForward", { target: result.target })
@@ -1331,7 +1367,6 @@ export function createWorkspaceState(
       showToast({ title: uiText("workspaceCommitted", { hash: made.commit }) });
       await read();
       notifyWorkspaceMutated(host, defaultTarget, instanceId);
-      options.onRemoteRefreshed?.(defaultTarget);
     } catch (problem) {
       notice.set(commitFailure(problem));
     } finally {
@@ -1783,10 +1818,7 @@ export function createWorkspaceState(
   };
   cleanup(cancelAutoRefresh);
 
-  function scheduleAutoRefresh(autoOptions?: {
-    immediate?: boolean;
-    notifyCenter?: boolean;
-  }) {
+  function scheduleAutoRefresh(autoOptions?: { immediate?: boolean }) {
     if (!alive || host.state().status !== "open") return;
     if (
       fetchingTarget() !== undefined ||
@@ -1806,10 +1838,7 @@ export function createWorkspaceState(
         saving()
       )
         return;
-      void refresh().then(() => {
-        if (alive && autoOptions?.notifyCenter)
-          options.onRemoteRefreshed?.(defaultTarget);
-      });
+      void refresh();
     };
     if (autoOptions?.immediate) run();
     else autoTimer = setTimeout(run, AUTO_REFRESH_DEBOUNCE_MS);
@@ -1826,7 +1855,7 @@ export function createWorkspaceState(
     effect(() => {
       const now = lifecycle() === "active";
       if (now && !wasActive) {
-        untracked(() => scheduleAutoRefresh({ notifyCenter: true }));
+        untracked(() => scheduleAutoRefresh());
       }
       wasActive = now;
     });
@@ -1835,7 +1864,7 @@ export function createWorkspaceState(
     effect(() => {
       const nowOpen = host.state().status === "open";
       if (nowOpen && !wasOpen) {
-        untracked(() => scheduleAutoRefresh({ notifyCenter: true }));
+        untracked(() => scheduleAutoRefresh());
       }
       wasOpen = nowOpen;
     });
@@ -1849,7 +1878,7 @@ export function createWorkspaceState(
       }
       if (sig === lastActivity) return;
       lastActivity = sig;
-      untracked(() => scheduleAutoRefresh({ notifyCenter: true }));
+      untracked(() => scheduleAutoRefresh());
     });
     // Auto-refresh when another workspace view (e.g. central file tab) saves or mutates this repo.
     const mutationSig = workspaceMutationSignal(host);

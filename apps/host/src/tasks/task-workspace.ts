@@ -83,6 +83,7 @@ interface ProjectOnMachine {
   }[];
   checkouts?: readonly {
     repoId?: string;
+    remoteName?: string;
     directory: {
       id: string;
       machineId: string;
@@ -183,6 +184,7 @@ export interface TaskWorkspaceDeps {
 export class TaskWorkspace {
   readonly #deps: TaskWorkspaceDeps;
   readonly #warn: (message: string) => void;
+  readonly #syncingWorkspaces = new Set<string>();
 
   constructor(deps: TaskWorkspaceDeps) {
     this.#deps = deps;
@@ -229,27 +231,48 @@ export class TaskWorkspace {
     const where = await this.#where(owner, options.directoryId);
     if (where.repository === false)
       throw new Refusal("not_a_repository", "No repository here");
-    const saved = this.#deps.settings?.get(where.key);
-    const result = await syncCheckoutBranch(where, {
-      strategy,
-      savedComparison: saved,
-      target: options.target,
-      fetchRemote: options.fetchRemote,
-    });
-    if (
-      result.outcome === "synced" &&
-      typeof owner === "string" &&
-      this.#deps.tasks().find((one) => one.id === owner)?.workspaceMode ===
-        "worktree"
-    ) {
-      await where.machine.checkpoint?.(where.path).catch((error) => {
-        this.#warn(
-          "[tasks] could not checkpoint the synced workspace: " + String(error),
-        );
-      });
+    const lockKey = JSON.stringify([where.machineId, where.path]);
+    if (this.#syncingWorkspaces.has(lockKey)) {
+      throw new Refusal(
+        "git_in_progress",
+        "Another Git sync is already in progress in this workspace",
+      );
     }
-    const status = await this.#statusFast(where, false);
-    return { ...result, status };
+    this.#syncingWorkspaces.add(lockKey);
+    try {
+      const saved = this.#deps.settings?.get(where.key);
+      const result = await syncCheckoutBranch(where, {
+        strategy,
+        savedComparison: saved,
+        target: options.target,
+        fetchRemote: options.fetchRemote,
+      });
+      if (
+        result.outcome === "synced" &&
+        typeof owner === "string" &&
+        this.#deps.tasks().find((one) => one.id === owner)?.workspaceMode ===
+          "worktree"
+      ) {
+        await where.machine.checkpoint?.(where.path).catch((error) => {
+          this.#warn(
+            "[tasks] could not checkpoint the synced workspace: " +
+              String(error),
+          );
+        });
+      }
+      const status = await this.#statusFast(where, false);
+      if (
+        options.fetchRemote !== false &&
+        status.comparison &&
+        status.comparison.target === result.target &&
+        status.comparison.freshness === "cached"
+      ) {
+        status.comparison = { ...status.comparison, freshness: "fetched" };
+      }
+      return { ...result, status };
+    } finally {
+      this.#syncingWorkspaces.delete(lockKey);
+    }
   }
 
   async #statusFast(
@@ -775,8 +798,17 @@ export class TaskWorkspace {
     const matchedRepo = matchedCheckout?.repoId
       ? project.repos?.find((one) => one.id === matchedCheckout.repoId)
       : undefined;
-    const defaultBranch =
+    const rawDefault =
       matchedRepo?.defaultBranch ?? directory.gitDefaultBranch ?? null;
+    const checkoutRemote = matchedCheckout?.remoteName || "origin";
+    const defaultBranch =
+      rawDefault === null
+        ? null
+        : matchedCheckout !== undefined &&
+            checkoutRemote !== "origin" &&
+            !rawDefault.startsWith(`${checkoutRemote}/`)
+          ? `${checkoutRemote}/${rawDefault}`
+          : rawDefault;
     const machine = this.#deps.machineOf(directory.machineId);
     const scope = JSON.stringify([owner, directory.id, directory.machineId]);
     const where: BoundCheckout = {

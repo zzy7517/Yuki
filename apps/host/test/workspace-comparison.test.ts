@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, it, expect } from "vitest";
@@ -486,6 +486,7 @@ it("safely syncs behind, diverged, and squash-merged branches via fast-forward, 
   expect(ffRes.strategy).toBe("fast_forward");
   expect(ffRes.status.comparison).toMatchObject({
     state: "merged",
+    freshness: "fetched",
     ahead: 0,
     behind: 0,
   });
@@ -583,4 +584,134 @@ it("safely syncs behind, diverged, and squash-merged branches via fast-forward, 
   await expect(
     panel.syncBranch("task", "rebase", { directoryId: "web" }),
   ).rejects.toMatchObject({ problem: { code: "detached_head" } });
+});
+
+it("refuses subdirectory sync when dirty files exist outside the subdirectory and fails loudly if rebase --abort fails", async () => {
+  // 1. Subdirectory project with dirty file at repository root must be rejected as dirty_workspace.
+  const sub = join(work, "packages", "app");
+  mkdirSync(sub, { recursive: true });
+  writeFileSync(join(sub, "index.ts"), "export const ok = 1;\n");
+  git(work, "add", ".");
+  git(work, "commit", "-qm", "add sub");
+  commit(web, "remote-only.txt", "ahead");
+  writeFileSync(join(work, "root-dirty.txt"), "outside sub\n");
+  const subPanel = new TaskWorkspace({
+    settings: new Settings(new Store(db)),
+    tasks: () => [
+      {
+        id: "sub-task",
+        projectId: "portal",
+        workspaceMode: "worktree",
+        workspaces: [{ directoryId: "sub", path: sub }],
+      },
+    ],
+    projects: () => [
+      {
+        id: "portal",
+        machineId: "local",
+        directories: [{ id: "sub", machineId: "local", path: sub }],
+      },
+    ],
+    primaryId: "local",
+    warn: () => undefined,
+    machineOf: () => ({ git: gitHere("git").ask }) as Machine,
+  });
+  await expect(
+    subPanel.syncBranch("sub-task", "rebase", { directoryId: "sub" }),
+  ).rejects.toMatchObject({ problem: { code: "dirty_workspace" } });
+  rmSync(join(work, "root-dirty.txt"));
+
+  // 2. If `rebase --abort` fails during conflict recovery, must throw `git_failed` (never claim clean conflict abort).
+  commit(work, "a", "topic conflict for abort failure");
+  commit(web, "a", "main conflict for abort failure");
+  const realGit = gitHere("git").ask;
+  const brokenAbortPanel = new TaskWorkspace({
+    settings: new Settings(new Store(db)),
+    tasks: () => [
+      {
+        id: "task",
+        projectId: "portal",
+        workspaceMode: "worktree",
+        workspaces: [{ directoryId: "web", path: work }],
+      },
+    ],
+    projects: () => [
+      {
+        id: "portal",
+        machineId: "local",
+        directories: [{ id: "web", machineId: "local", path: web }],
+      },
+    ],
+    primaryId: "local",
+    warn: () => undefined,
+    machineOf: () =>
+      ({
+        git: async (args, cwd, what, limitMs) => {
+          if (args[0] === "rebase" && args[1] === "--abort") {
+            return {
+              ok: false,
+              why: "refused",
+              exitCode: 128,
+              said: "fatal: simulated abort failure",
+            };
+          }
+          return realGit(args, cwd, what, limitMs);
+        },
+      }) as Machine,
+  });
+  await expect(
+    brokenAbortPanel.syncBranch("task", "rebase", { directoryId: "web" }),
+  ).rejects.toMatchObject({ problem: { code: "git_failed" } });
+  // Clean up the intentionally aborted-skipped rebase in the temp repo.
+  git(work, "rebase", "--abort");
+
+  // 3. Concurrent syncBranch calls for the same workspace must serialize/refuse the second call with git_in_progress.
+  let releaseFirstFetch!: () => void;
+  const firstFetchBlocked = new Promise<void>((resolve) => {
+    releaseFirstFetch = resolve;
+  });
+  let notifyFetchStarted!: () => void;
+  const fetchStarted = new Promise<void>((resolve) => {
+    notifyFetchStarted = resolve;
+  });
+  const concurrentPanel = new TaskWorkspace({
+    settings: new Settings(new Store(db)),
+    tasks: () => [
+      {
+        id: "task",
+        projectId: "portal",
+        workspaceMode: "worktree",
+        workspaces: [{ directoryId: "web", path: work }],
+      },
+    ],
+    projects: () => [
+      {
+        id: "portal",
+        machineId: "local",
+        directories: [{ id: "web", machineId: "local", path: web }],
+      },
+    ],
+    primaryId: "local",
+    warn: () => undefined,
+    machineOf: () =>
+      ({
+        git: async (args, cwd, what, limitMs) => {
+          if (args.includes("fetch")) {
+            notifyFetchStarted();
+            await firstFetchBlocked;
+          }
+          return realGit(args, cwd, what, limitMs);
+        },
+      }) as Machine,
+  });
+  const firstSync = concurrentPanel.syncBranch("task", "rebase", {
+    directoryId: "web",
+  });
+  await fetchStarted;
+  await expect(
+    concurrentPanel.syncBranch("task", "rebase", { directoryId: "web" }),
+  ).rejects.toMatchObject({ problem: { code: "git_in_progress" } });
+  releaseFirstFetch();
+  const firstRes = await firstSync;
+  expect(firstRes.outcome).toBe("conflict");
 });

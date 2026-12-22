@@ -116,9 +116,11 @@ export function CenterFileTabView(props: {
     props.controller.hooks.discardFileDraft.delete(props.tab.id);
   });
 
-  // Auto-refresh this file/diff tab on foreground return, agent completion, or workspace mutation
-  // (skipped while unsaved local edits exist so drafts are never disturbed).
+  // Auto-refresh this file/diff tab on foreground return, reconnect, agent completion, or workspace
+  // mutation (skipped while unsaved local edits exist so drafts are never disturbed; background
+  // updates mark the tab stale and refresh as soon as the user switches back to it).
   let autoTimer: ReturnType<typeof setTimeout> | undefined;
+  let staleWhileInactive = false;
   const cancelAuto = () => {
     if (autoTimer !== undefined) {
       clearTimeout(autoTimer);
@@ -126,7 +128,7 @@ export function CenterFileTabView(props: {
     }
   };
   cleanup(cancelAuto);
-  const scheduleRefresh = () => {
+  const scheduleRefresh = (immediate = false) => {
     if (
       !alive ||
       host.state().status !== "open" ||
@@ -134,8 +136,9 @@ export function CenterFileTabView(props: {
       state.saving()
     )
       return;
+    staleWhileInactive = false;
     cancelAuto();
-    autoTimer = setTimeout(() => {
+    const run = () => {
       autoTimer = undefined;
       if (
         !alive ||
@@ -145,16 +148,37 @@ export function CenterFileTabView(props: {
       )
         return;
       void state.refresh();
-    }, 200);
+    };
+    if (immediate) run();
+    else autoTimer = setTimeout(run, 200);
   };
+  const markOrRefresh = (immediate = false) => {
+    if (props.active()) scheduleRefresh(immediate);
+    else staleWhileInactive = true;
+  };
+
+  effect(() => {
+    if (props.active() && staleWhileInactive) {
+      untracked(() => scheduleRefresh(true));
+    }
+  });
 
   let wasActive = untracked(lifecycle) === "active";
   effect(() => {
     const now = lifecycle() === "active";
-    if (now && !wasActive && props.active()) {
-      untracked(scheduleRefresh);
+    if (now && !wasActive) {
+      untracked(() => markOrRefresh());
     }
     wasActive = now;
+  });
+
+  let wasOpen = untracked(() => host.state().status === "open");
+  effect(() => {
+    const nowOpen = host.state().status === "open";
+    if (nowOpen && !wasOpen) {
+      untracked(() => markOrRefresh());
+    }
+    wasOpen = nowOpen;
   });
 
   const targetKey = workspaceTargetKey(props.tab.target);
@@ -167,7 +191,7 @@ export function CenterFileTabView(props: {
     if (event.source === state.instanceId || event.targetKey !== targetKey)
       return;
     if (!state.dirty() && !state.saving())
-      untracked(() => void state.refresh());
+      untracked(() => scheduleRefresh(true));
   });
 
   let lastActivity: string | undefined;
@@ -179,7 +203,7 @@ export function CenterFileTabView(props: {
     }
     if (sig === lastActivity) return;
     lastActivity = sig;
-    if (props.active()) untracked(scheduleRefresh);
+    untracked(() => markOrRefresh());
   });
 
   const resolvedRoot = () =>

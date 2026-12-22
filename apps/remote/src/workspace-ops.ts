@@ -519,16 +519,21 @@ export function selectAutomaticComparisonTarget(
   const expand = (name: string | undefined): string[] => {
     if (!name) return [];
     const list = [name];
-    if (!name.includes("/")) {
-      list.push("origin/" + name);
-      for (const ref of refs.keys()) {
-        if (ref.endsWith("/" + name) && ref !== "origin/" + name)
-          list.push(ref);
-      }
+    if (refs.has(name)) return list;
+    const originCandidate = "origin/" + name;
+    list.push(originCandidate);
+    for (const ref of refs.keys()) {
+      if (ref === originCandidate) continue;
+      const slash = ref.indexOf("/");
+      if (slash > 0 && ref.slice(slash + 1) === name) list.push(ref);
     }
     return list;
   };
-  const configured = clean(options?.defaultBranch);
+  const configuredRaw = clean(options?.defaultBranch);
+  const configured =
+    configuredRaw && !isTaskBranchRefName(configuredRaw)
+      ? configuredRaw
+      : undefined;
   const hint = clean(options?.base);
   const safeHint = hint && !isTaskBranchRefName(hint) ? hint : undefined;
   const candidates = [

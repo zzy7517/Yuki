@@ -1061,7 +1061,31 @@ exec "${realGit}" "$@"
     });
     expect(gitOut(fromConfigured.path, "rev-parse", "HEAD")).toBe(releaseTip);
 
-    // 4. Offline / unreachable remote: safely falls back to cached `origin/main` without failing.
+    // 4. Stale cached task branch or deleted defaultBranch falls through safely to origin/main.
+    const ignoreTaskDefault = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 254,
+      root,
+      defaultBranch: "yuki/task-245",
+    });
+    expect(ignoreTaskDefault.baseSync).toMatchObject({
+      baseRef: "origin/main",
+      startCommit: remoteTip,
+    });
+    const ignoreDeletedDefault = await prepareWorktree(runnerOf("host"), {
+      projectPath: project,
+      projectId: "p1",
+      number: 255,
+      root,
+      defaultBranch: "deleted-stale-branch",
+    });
+    expect(ignoreDeletedDefault.baseSync).toMatchObject({
+      baseRef: "origin/main",
+      startCommit: remoteTip,
+    });
+
+    // 5. Offline / unreachable remote: safely falls back to cached `origin/main` without failing.
     gitOut(
       project,
       "remote",

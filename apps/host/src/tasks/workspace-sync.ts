@@ -1,7 +1,7 @@
 /**
  * Safe branch synchronization (`rebase` or `merge`) against a remote comparison target.
  * Runs exclusively via `where.machine.git` so local worktrees, LayerFS mounts, and SSH remote
- * checkouts obey the exact same clean-tree guard and atomic conflict-abort rollback rules.
+ * checkouts obey the exact same clean-tree guard and verified atomic conflict-abort rollback rules.
  */
 import type {
   TaskWorkspaceSyncBranchResult,
@@ -16,6 +16,8 @@ import { requireRepository, rowsOf, type Checkout } from "./workspace-git";
 const SYNC_TIMEOUT_MS = 60_000;
 const REMOTE_PREFIX = "refs/remotes/";
 const CONFLICT_HINT = /CONFLICT|could not apply|Automatic merge failed/i;
+const CONTROL = /[\u0000-\u001f\u007f]/;
+const IS_SSH_COMMAND = /^(?:\S*\/)?ssh(?:\s|$)/;
 const IN_PROGRESS_REFS = [
   "MERGE_HEAD",
   "REBASE_HEAD",
@@ -30,6 +32,15 @@ type SyncCheckout = Checkout & {
   explicitBase?: boolean;
 };
 
+function isExitOne(reply: {
+  ok: false;
+  exitCode?: number;
+  said: string;
+}): boolean {
+  if (reply.exitCode === 1) return true;
+  return reply.said.endsWith("(exit 1)");
+}
+
 async function verifyRef(
   where: Checkout,
   ref: string,
@@ -42,6 +53,17 @@ async function verifyRef(
   if (!reply.ok) return undefined;
   const oid = reply.stdout.trim();
   return oid === "" ? undefined : oid;
+}
+
+async function hasRebaseInProgress(where: Checkout): Promise<boolean> {
+  if ((await verifyRef(where, "REBASE_HEAD")) !== undefined) return true;
+  // Covers both `.git/rebase-merge` and `.git/rebase-apply` (works identically over SSH).
+  const patch = await where.machine.git(
+    ["rebase", "--show-current-patch"],
+    where.path,
+    "checking rebase state",
+  );
+  return patch.ok;
 }
 
 async function isAncestor(
@@ -60,7 +82,33 @@ async function isAncestor(
     where.path,
     "checking branch ancestry",
   );
-  return reply.ok;
+  if (reply.ok) return true;
+  if (isExitOne(reply)) return false;
+  throw new Refusal("git_failed", `git would not answer: ${reply.said}`, {
+    detail: reply.said.slice(0, 300),
+  });
+}
+
+async function ensureCleanWorktree(where: Checkout): Promise<void> {
+  // Check the entire repository worktree (never scoped to `.` for subdirectory projects).
+  const dirtyReply = await where.machine.git(
+    ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    where.path,
+    "checking whether the workspace is clean",
+  );
+  if (!dirtyReply.ok) {
+    throw new Refusal(
+      "git_failed",
+      `git would not answer: ${dirtyReply.said}`,
+      { detail: dirtyReply.said.slice(0, 300) },
+    );
+  }
+  if (dirtyReply.stdout !== "") {
+    throw new Refusal(
+      "dirty_workspace",
+      "Workspace has uncommitted changes. Commit or discard them before syncing the branch",
+    );
+  }
 }
 
 async function listUnmergedPaths(where: Checkout): Promise<string[]> {
@@ -81,6 +129,19 @@ async function listUnmergedPaths(where: Checkout): Promise<string[]> {
   return paths;
 }
 
+async function sshFetchArgs(where: Checkout): Promise<string[]> {
+  const reply = await where.machine.git(
+    ["config", "--get", "--", "core.sshCommand"],
+    where.path,
+    "reading core.sshCommand",
+  );
+  const configured = reply.ok ? reply.stdout.trim() : "";
+  if (configured === "") return ["-c", "core.sshCommand=ssh -o BatchMode=yes"];
+  if (IS_SSH_COMMAND.test(configured) && !/BatchMode\s*=/.test(configured))
+    return ["-c", `core.sshCommand=${configured} -o BatchMode=yes`];
+  return [];
+}
+
 async function fetchSingleRemoteTarget(
   where: Checkout,
   target: string,
@@ -98,7 +159,9 @@ async function fetchSingleRemoteTarget(
     );
   }
   const remotes = rowsOf(remotesReply.stdout)
-    .filter((name) => /^[\w.][\w.-]*$/.test(name))
+    .filter(
+      (name) => name !== "" && !name.startsWith("-") && !CONTROL.test(name),
+    )
     .sort((left, right) => right.length - left.length);
   const remote = remotes.find((name) => target.startsWith(`${name}/`));
   const branch = remote ? target.slice(remote.length + 1) : "";
@@ -106,9 +169,11 @@ async function fetchSingleRemoteTarget(
     throw new Refusal("bad_args", "Invalid remote target branch");
   }
   const refspec = `+refs/heads/${branch}:${REMOTE_PREFIX}${remote}/${branch}`;
+  const sshArgs = await sshFetchArgs(where);
   const fetched = await where.machine.git(
     [
       "--no-replace-objects",
+      ...sshArgs,
       "-c",
       "credential.interactive=never",
       "fetch",
@@ -172,26 +237,15 @@ export async function syncCheckoutBranch(
       );
     }
   }
+  if (await hasRebaseInProgress(where)) {
+    throw new Refusal(
+      "git_in_progress",
+      "Another Git operation is already in progress in this workspace",
+    );
+  }
 
-  // 3. Enforce strictly clean working tree (including staged, unstaged, and untracked files).
-  const dirtyReply = await where.machine.git(
-    ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."],
-    where.path,
-    "checking whether the workspace is clean",
-  );
-  if (!dirtyReply.ok) {
-    throw new Refusal(
-      "git_failed",
-      `git would not answer: ${dirtyReply.said}`,
-      { detail: dirtyReply.said.slice(0, 300) },
-    );
-  }
-  if (dirtyReply.stdout !== "") {
-    throw new Refusal(
-      "dirty_workspace",
-      "Workspace has uncommitted changes. Commit or discard them before syncing the branch",
-    );
-  }
+  // 3. Enforce strictly clean working tree across the whole repository.
+  await ensureCleanWorktree(where);
 
   // 4. Resolve the remote comparison target.
   const available = await remoteRefs(where);
@@ -219,6 +273,8 @@ export async function syncCheckoutBranch(
   // 5. Fetch the single target branch so we sync against the latest remote tip.
   if (options.fetchRemote !== false) {
     await fetchSingleRemoteTarget(where, target);
+    // Re-check cleanliness after the network fetch to close any TOCTOU window.
+    await ensureCleanWorktree(where);
   }
 
   const targetRef = `${REMOTE_PREFIX}${target}`;
@@ -227,13 +283,24 @@ export async function syncCheckoutBranch(
     throw new Refusal("missing_target", "Target remote branch is unavailable");
   }
 
-  // 6. Verify common ancestry.
+  // 6. Verify common ancestry (distinguish exit 1 unrelated histories from real git/SSH failures).
   const baseReply = await where.machine.git(
     ["--no-replace-objects", "merge-base", "--all", targetOid, beforeHead],
     where.path,
     "finding common ancestor",
   );
-  if (!baseReply.ok || rowsOf(baseReply.stdout).length === 0) {
+  if (!baseReply.ok) {
+    if (isExitOne(baseReply)) {
+      throw new Refusal(
+        "unrelated_histories",
+        "Current branch and target branch do not share a common history",
+      );
+    }
+    throw new Refusal("git_failed", `git would not answer: ${baseReply.said}`, {
+      detail: baseReply.said.slice(0, 300),
+    });
+  }
+  if (rowsOf(baseReply.stdout).length === 0) {
     throw new Refusal(
       "unrelated_histories",
       "Current branch and target branch do not share a common history",
@@ -264,7 +331,13 @@ export async function syncCheckoutBranch(
         detail: ff.said.slice(0, 300),
       });
     }
-    const afterHead = (await verifyRef(where, "HEAD^{commit}")) ?? targetOid;
+    const afterHead = await verifyRef(where, "HEAD^{commit}");
+    if (afterHead === undefined) {
+      throw new Refusal(
+        "git_failed",
+        "Could not verify HEAD after fast-forwarding the branch",
+      );
+    }
     return {
       outcome: "synced",
       strategy: "fast_forward",
@@ -274,7 +347,7 @@ export async function syncCheckoutBranch(
     };
   }
 
-  // 9. Diverged -> run rebase or merge with guaranteed atomic abort on any conflict.
+  // 9. Diverged -> run rebase or merge with verified atomic abort on any conflict.
   if (options.strategy === "rebase") {
     const rebased = await where.machine.git(
       ["-c", "rebase.autoStash=false", "rebase", "--", targetOid],
@@ -283,7 +356,13 @@ export async function syncCheckoutBranch(
       SYNC_TIMEOUT_MS,
     );
     if (rebased.ok) {
-      const afterHead = (await verifyRef(where, "HEAD^{commit}")) ?? beforeHead;
+      const afterHead = await verifyRef(where, "HEAD^{commit}");
+      if (afterHead === undefined) {
+        throw new Refusal(
+          "git_failed",
+          "Could not verify HEAD after rebasing the branch",
+        );
+      }
       return {
         outcome: "synced",
         strategy: "rebase",
@@ -293,11 +372,9 @@ export async function syncCheckoutBranch(
       };
     }
     const conflicts = await listUnmergedPaths(where);
-    const rebaseStarted =
-      conflicts.length > 0 ||
-      (await verifyRef(where, "REBASE_HEAD")) !== undefined ||
-      CONFLICT_HINT.test(rebased.said);
-    if (rebaseStarted) {
+    const rebaseInProgress =
+      conflicts.length > 0 || (await hasRebaseInProgress(where));
+    if (rebaseInProgress) {
       const abort = await where.machine.git(
         ["rebase", "--abort"],
         where.path,
@@ -306,10 +383,20 @@ export async function syncCheckoutBranch(
       );
       if (!abort.ok) {
         where.warn(`[taskWorkspace] rebase --abort: ${abort.said}`);
+        throw new Refusal(
+          "git_failed",
+          `Could not abort the conflicted rebase cleanly: ${abort.said}`,
+          { detail: abort.said.slice(0, 300) },
+        );
       }
     }
-    const restoredHead =
-      (await verifyRef(where, "HEAD^{commit}")) ?? beforeHead;
+    const restoredHead = await verifyRef(where, "HEAD^{commit}");
+    if (restoredHead !== beforeHead) {
+      throw new Refusal(
+        "git_failed",
+        "Could not verify that HEAD was restored after rebase failure",
+      );
+    }
     if (NO_AUTHOR.test(rebased.said)) {
       throw new Refusal(
         "git_identity_missing",
@@ -339,7 +426,13 @@ export async function syncCheckoutBranch(
     SYNC_TIMEOUT_MS,
   );
   if (merged.ok) {
-    const afterHead = (await verifyRef(where, "HEAD^{commit}")) ?? beforeHead;
+    const afterHead = await verifyRef(where, "HEAD^{commit}");
+    if (afterHead === undefined) {
+      throw new Refusal(
+        "git_failed",
+        "Could not verify HEAD after merging the branch",
+      );
+    }
     return {
       outcome: "synced",
       strategy: "merge",
@@ -349,10 +442,10 @@ export async function syncCheckoutBranch(
     };
   }
   const conflicts = await listUnmergedPaths(where);
-  if (
+  const mergeInProgress =
     (await verifyRef(where, "MERGE_HEAD")) !== undefined ||
-    conflicts.length > 0
-  ) {
+    conflicts.length > 0;
+  if (mergeInProgress) {
     const abort = await where.machine.git(
       ["merge", "--abort"],
       where.path,
@@ -361,9 +454,20 @@ export async function syncCheckoutBranch(
     );
     if (!abort.ok) {
       where.warn(`[taskWorkspace] merge --abort: ${abort.said}`);
+      throw new Refusal(
+        "git_failed",
+        `Could not abort the conflicted merge cleanly: ${abort.said}`,
+        { detail: abort.said.slice(0, 300) },
+      );
     }
   }
-  const restoredHead = (await verifyRef(where, "HEAD^{commit}")) ?? beforeHead;
+  const restoredHead = await verifyRef(where, "HEAD^{commit}");
+  if (restoredHead !== beforeHead) {
+    throw new Refusal(
+      "git_failed",
+      "Could not verify that HEAD was restored after merge failure",
+    );
+  }
   if (NO_AUTHOR.test(merged.said)) {
     throw new Refusal(
       "git_identity_missing",
