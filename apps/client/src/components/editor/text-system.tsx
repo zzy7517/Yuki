@@ -140,6 +140,19 @@ function styles(
   return look;
 }
 
+/** Reads `text` against the rendered document (`rendered` when plugins transformed it, else
+ * `fallback`), so stripped nodes (such as pictures moved below the text) never leak back in and
+ * unfolded paste blocks match partial selections. */
+export function readSelectionFrom(
+  text: string,
+  direct: boolean,
+  rendered: TextViewDocument | undefined,
+  fallback: () => TextViewDocument,
+): string {
+  const whole = direct ? fallback() : (rendered ?? fallback());
+  return selectedText(text, whole) ?? text;
+}
+
 /**
  * The text system: one set of plugins for writing a text (nsh `RichEditor`) and for showing it
  * (nsh `TextView`), each plugin saying both halves and their look. Markdown is what is kept
@@ -234,13 +247,14 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
       });
       function readSelection(text: string) {
         const { markdown, stands } = source();
-        const whole = direct()
-          ? viewDocument(
-              TextView.parse(markdown, { html: false }, extensions),
-              stands,
-            )
-          : read();
-        return selectedText(text, whole) ?? text;
+        return readSelectionFrom(text, direct(), document(), () =>
+          direct()
+            ? viewDocument(
+                TextView.parse(markdown, { html: false }, extensions),
+                stands,
+              )
+            : read(),
+        );
       }
       // This text's selection, for an editor that keeps the focus meanwhile (./shown-selection).
       const self = {};

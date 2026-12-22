@@ -7,7 +7,14 @@ import type {
   MemorySettings,
 } from "@yuki/client-contracts";
 import { cleanup, type JSX, signal, View } from "nsh";
-import { Button, colors, Field, Label, row } from "../../components";
+import {
+  Button,
+  colors,
+  Field,
+  Label,
+  row,
+  Selectable,
+} from "../../components";
 import { EmptyState, type EmptyStatus } from "../../components/empty-state";
 import { control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
@@ -324,9 +331,9 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
       </If>
       <If when={displayText()}>
         {(text) => (
-          <View selectable>
+          <Selectable>
             <Label variant={props.phone ? "body" : "small"}>{text()}</Label>
-          </View>
+          </Selectable>
         )}
       </If>
       <If when={isSqlite() && cacheEntries().length > 0}>
@@ -390,7 +397,7 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
                 </Label>
               }
             >
-              <View style={{ gap: space[4] }} selectable>
+              <Selectable style={{ gap: space[4] }}>
                 <Each of={hits() ?? []} key={(hit) => String(hit.eventId)}>
                   {(hit) => (
                     <Label variant="small">
@@ -398,7 +405,7 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
                     </Label>
                   )}
                 </Each>
-              </View>
+              </Selectable>
             </If>
           </If>
         </View>

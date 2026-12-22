@@ -79,6 +79,7 @@ function shownPastes(): ShownPart {
             icon="lines"
             kind={uiText("pastedKind")}
             label={uiText("pastedLines", { count: lines })}
+            copyText={text}
             tooltip={<PastePreview text={text} />}
             accessibilityLabel={uiText("unfoldPaste", { count: lines })}
             onPress={() => opened.set(new Set([...opened(), id]))}

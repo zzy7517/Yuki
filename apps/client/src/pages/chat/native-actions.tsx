@@ -7,6 +7,7 @@ import {
   Field,
   Label,
   Modal,
+  Selectable,
   SmoothScroll,
 } from "../../components";
 import { control, icon, space } from "../../components/tokens";
@@ -204,9 +205,9 @@ function SessionDialog(props: {
         <If when={answer()}>
           {(text) => (
             <SmoothScroll style={{ flexShrink: 1 }}>
-              <View selectable>
+              <Selectable>
                 <Label variant="small">{text()}</Label>
-              </View>
+              </Selectable>
             </SmoothScroll>
           )}
         </If>

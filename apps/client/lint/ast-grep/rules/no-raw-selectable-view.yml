@@ -1,0 +1,20 @@
+id: no-raw-selectable-view
+language: tsx
+severity: error
+message: Use <Selectable> from ui/selectable instead of bare <View selectable> so ⌘C works while an editor holds focus.
+files:
+  - src/**/*.tsx
+  - App.tsx
+ignores:
+  - src/ui/selectable.tsx
+rule:
+  kind: jsx_opening_element
+  all:
+    - has:
+        field: name
+        regex: ^View$
+    - has:
+        kind: jsx_attribute
+        has:
+          kind: property_identifier
+          regex: ^selectable$

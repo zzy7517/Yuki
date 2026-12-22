@@ -1,7 +1,15 @@
 import type { AgentRequestView, MessageView } from "@yuki/client-contracts";
 import type { Layout } from "../../components";
 import { signal, View } from "nsh";
-import { Button, colors, focusRing, Icon, Label, row } from "../../components";
+import {
+  Button,
+  colors,
+  focusRing,
+  Icon,
+  Label,
+  row,
+  Selectable,
+} from "../../components";
 import { AgentFace } from "../../components/agent-face";
 import { StatusDot } from "../../components/status-dot";
 import { showToast } from "../../components/toast";
@@ -197,18 +205,18 @@ export function AgentRequestCard(props: {
                 <Label variant="caption" tone="muted">
                   {uiText("collaborationRequest")}
                 </Label>
-                <View selectable>
+                <Selectable>
                   <Label variant="small">{current().text}</Label>
-                </View>
+                </Selectable>
                 <If when={current().result}>
                   {(result) => (
                     <>
                       <Label variant="caption" tone="muted">
                         {uiText("collaborationResult")}
                       </Label>
-                      <View selectable>
+                      <Selectable>
                         <Label variant="small">{result()}</Label>
-                      </View>
+                      </Selectable>
                     </>
                   )}
                 </If>

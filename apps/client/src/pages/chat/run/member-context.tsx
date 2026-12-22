@@ -13,6 +13,7 @@ import {
   Icon,
   Label,
   row,
+  Selectable,
   SmoothScroll,
 } from "../../../components";
 import { useContextUsage } from "../../../components/context-ring";
@@ -240,14 +241,14 @@ export function MemberContext(props: {
                   </Label>
                 </View>
               </View>
-              <View selectable>
+              <Selectable>
                 <ToolOutput
                   text={
                     item().body.replace(/^\s*\n|\s+$/g, "") ||
                     uiText("noRunDetails")
                   }
                 />
-              </View>
+              </Selectable>
             </View>
           </Disclosure.Content>
         </Disclosure.Root>

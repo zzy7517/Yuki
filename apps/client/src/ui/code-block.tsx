@@ -4,6 +4,7 @@ import { control, space, weight } from "../components/tokens";
 import { uiText } from "../i18n";
 import { Button } from "./button";
 import { CopyButton } from "./copy-button";
+import { Selectable } from "./selectable";
 import { Label } from "./text";
 
 const blockHeight = 224;
@@ -52,11 +53,11 @@ export function CodeBlock(props: {
         />
       </View>
       <Scroll style={{ maxHeight: blockHeight, backgroundColor: c().surface }}>
-        <View selectable style={{ padding: space[12] }}>
+        <Selectable style={{ padding: space[12] }}>
           <Label variant="caption" mono>
             {expanded() ? preview().full : preview().text}
           </Label>
-        </View>
+        </Selectable>
       </Scroll>
       <If when={preview().clipped}>
         <Button

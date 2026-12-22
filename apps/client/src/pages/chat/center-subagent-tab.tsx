@@ -32,7 +32,7 @@ import { border, control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { logProblem, problemText } from "../../services/problem-text";
-import { Badge, Callout } from "../../ui";
+import { Badge, Callout, Selectable } from "../../ui";
 import type {
   CenterSubagentTab,
   CenterTabsController,
@@ -461,9 +461,9 @@ export function CenterSubagentTabView(props: {
                     <View style={{ gap: space[8] }}>
                       <If when={child()?.summary}>
                         {(summary) => (
-                          <View selectable>
+                          <Selectable>
                             <Label variant="body">{summary()}</Label>
-                          </View>
+                          </Selectable>
                         )}
                       </If>
                       <If
@@ -472,9 +472,7 @@ export function CenterSubagentTabView(props: {
                           child()?.output !== child()?.summary
                         }
                       >
-                        <View selectable>
-                          <Markdown value={child()?.output ?? ""} />
-                        </View>
+                        <Markdown value={child()?.output ?? ""} />
                       </If>
                       <If when={!child()?.summary && !child()?.output}>
                         <Label variant="small" tone="muted">

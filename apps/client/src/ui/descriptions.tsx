@@ -1,6 +1,7 @@
 import { View } from "nsh";
 import { row, Screen } from "../components/theme";
 import { space } from "../components/tokens";
+import { Selectable } from "./selectable";
 import { Label } from "./text";
 
 export interface DescriptionItem {
@@ -41,12 +42,11 @@ export function Descriptions(props: {
                   {item().label}
                 </Label>
               </If>
-              <View
-                selectable
+              <Selectable
                 style={stacked() ? undefined : { flex: 1, minWidth: 0 }}
               >
                 <Label variant="small">{item().value}</Label>
-              </View>
+              </Selectable>
             </View>
           )}
         </Each>

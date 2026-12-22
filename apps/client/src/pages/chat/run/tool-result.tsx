@@ -8,6 +8,7 @@ import { uiText } from "../../../i18n";
 import { Badge } from "../../../ui/badge";
 import { CopyButton } from "../../../ui/copy-button";
 import { Disclosure } from "../../../ui/disclosure";
+import { Selectable } from "../../../ui/selectable";
 import { toolKind } from "./run-timing";
 import { serialize, ToolInput, ToolOutput } from "./tool-code";
 
@@ -85,7 +86,7 @@ function SqlTable(props: { data: Table }) {
     <View style={{ gap: space[4] }}>
       <Scroll horizontal>
         <Scroll style={{ maxHeight: previewHeight }}>
-          <View selectable>
+          <Selectable>
             <Each of={rows()} key="index">
               {(line, index) => (
                 <View
@@ -115,7 +116,7 @@ function SqlTable(props: { data: Table }) {
                 </View>
               )}
             </Each>
-          </View>
+          </Selectable>
         </Scroll>
       </Scroll>
       <Label variant="caption" tone="muted">
@@ -303,13 +304,13 @@ export function ToolResult(props: {
       <If when={table()}>{(value) => <SqlTable data={value()} />}</If>
       <If when={hits()}>{(value) => <SearchResults hits={value()} />}</If>
       <If when={fullOutputOf(tool()) !== undefined}>
-        <View selectable>
+        <Selectable>
           <Label variant="caption" tone="muted">
             {[uiText("toolTruncated"), fullOutputOf(tool())]
               .filter(Boolean)
               .join(" · ")}
           </Label>
-        </View>
+        </Selectable>
       </If>
       <If when={props.output || exitCode() !== undefined}>
         <View
@@ -345,12 +346,12 @@ export function ToolResult(props: {
         <If when={structured() ? undefined : props.output}>
           {(text) => (
             <Scroll style={{ maxHeight: previewHeight }}>
-              <View selectable>
+              <Selectable>
                 <ToolOutput
                   text={text()}
                   tone={props.compact ? "muted" : "ink"}
                 />
-              </View>
+              </Selectable>
             </Scroll>
           )}
         </If>
@@ -397,9 +398,9 @@ function PayloadBody(props: { tool: ToolBlock; limit: number }) {
         />
       </View>
       <Scroll style={{ maxHeight: previewHeight }}>
-        <View selectable>
+        <Selectable>
           <ToolOutput text={text().slice(0, props.limit)} />
-        </View>
+        </Selectable>
       </Scroll>
     </>
   );

@@ -4,7 +4,7 @@ import type {
   ContextItem,
 } from "@botiverse/oar";
 import { cleanup, computed, type JSX, Scroll, signal, View } from "nsh";
-import { Button, colors, Label, row } from "../../components";
+import { Button, colors, Label, row, Selectable } from "../../components";
 import { touchScreen } from "../../components/menu";
 import { StatusDot } from "../../components/status-dot";
 import { control, radius, space, weight } from "../../components/tokens";
@@ -281,7 +281,7 @@ function SourceList(props: { report: ContextBreakdown }) {
                 >
                   <Each of={item().items ?? []} key="index">
                     {(child) => (
-                      <View selectable style={{ ...row, gap: space[8] }}>
+                      <Selectable style={{ ...row, gap: space[8] }}>
                         <Label
                           variant="caption"
                           tone="muted"
@@ -292,7 +292,7 @@ function SourceList(props: { report: ContextBreakdown }) {
                         <Label variant="caption" mono>
                           {exactTokens(child().tokens, formatLocale())}
                         </Label>
-                      </View>
+                      </Selectable>
                     )}
                   </Each>
                 </Disclosure.Content>

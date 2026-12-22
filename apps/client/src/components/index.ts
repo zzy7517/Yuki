@@ -1,6 +1,7 @@
 export { Button } from "../ui/button";
 export { Field } from "../ui/input";
 export { ActionItem, ActionMenu, ActionSub } from "../ui/menu";
+export { Selectable } from "../ui/selectable";
 export { Compact } from "./density";
 export { Header } from "./header";
 export {

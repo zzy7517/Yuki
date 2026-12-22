@@ -17,6 +17,7 @@ import {
   CodeBlock,
   ConfirmDialog,
   Label,
+  Selectable,
   SettingCell,
   SettingGroup,
   WarningLine,
@@ -546,11 +547,11 @@ export function SkillDetail(props: {
           </Label>
         </If>
         <If when={sourceDetail() !== ""}>
-          <View selectable>
+          <Selectable>
             <Label variant="caption" tone="muted" mono>
               {sourceDetail()}
             </Label>
-          </View>
+          </Selectable>
         </If>
         <If when={skill().source.kind === "git"}>
           <View style={{ ...row, flexWrap: "wrap", gap: space[4] }}>

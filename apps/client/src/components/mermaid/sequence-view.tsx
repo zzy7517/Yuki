@@ -1,7 +1,7 @@
 import type { MermaidRenderer } from "./renderer";
 import type { SequenceLayout } from "./sequence-layout";
 import { Image, View } from "nsh";
-import { Label } from "../../ui";
+import { Label, Selectable } from "../../ui";
 import { colors } from "../theme";
 import { border, radius, space, weight } from "../tokens";
 import {
@@ -233,9 +233,8 @@ function SequenceDiagramStage(props: { layout: SequenceLayout }) {
       <Each of={props.layout.messages} key={(msg) => msg.key}>
         {(msg) => (
           <If when={msg().lines.length > 0 && msg().lines.some(Boolean)}>
-            <View
+            <Selectable
               testID="mermaid-message-label"
-              selectable
               style={{
                 position: "absolute",
                 left: msg().labelX,
@@ -256,7 +255,7 @@ function SequenceDiagramStage(props: { layout: SequenceLayout }) {
               >
                 {msg().lines.join("\n")}
               </Label>
-            </View>
+            </Selectable>
           </If>
         )}
       </Each>
