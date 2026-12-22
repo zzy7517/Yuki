@@ -3,6 +3,7 @@ node_modules/
 .nsh/
 dist/
 /apps/client/dist-macos/
+/apps/client/dist-android/
 out/
 *.tsbuildinfo
 *.log

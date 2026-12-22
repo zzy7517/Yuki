@@ -111,7 +111,8 @@ ssh -N -L 127.0.0.1:8788:127.0.0.1:8788 user@host
 
 - **网页**由主机直接提供，电脑和手机浏览器都可打开。主机按单用户设计。普通聊天和任务可带附件，单条最多 10 个、每个 20 MiB。支持图片的运行方式每轮最多接收前 4 张受支持的图片。SSH 任务会将附件传到远端。
 - **macOS** 有独立[打包、签名和更新流程](docs/mac-updates.md)。若维护者已发布，从指定下载仓库的 Releases 获取 `Yuki-<版本>-universal.zip`。正式包带着 Node 24 和 Yuki 主机，打开应用即可在本机运行。仅更新主机不会替换应用。带更新源的发行版可选「更新应用和主机」，目标提交须与主机上游最新提交或正在运行的提交一致。普通构建默认没有更新源。
-- **其他原生端**共用 [nsh 客户端](apps/client/)。iOS、Android、Windows 和 Linux 有图标等平台配置，本文未验证这些平台的原生打包和安装。手机和平板原生端暂不能保存消息附件。Windows 主机不支持保持 SSH 主连接。运行方式和设置入口以所连主机提供的能力为准。
+- **Android** 由 [Android 发布工作流](.github/workflows/android-release.yml) 与 `scripts/android-release.mjs` 在推送 `vX.Y.Z` 标签时构建自签名 `Yuki-<版本>-android.apk` 并附加到 GitHub Release。Android 包仅包含客户端（不内嵌 Node 和主机），安装后需连接已运行的 Yuki 主机；目前未在真机上做完整安装回归验证，手机和平板原生端暂不能保存消息附件。
+- **其他原生端**共用 [nsh 客户端](apps/client/)。iOS、Windows 和 Linux 有图标等平台配置，本文未验证这些平台的原生打包和安装。Windows 主机不支持保持 SSH 主连接。运行方式和设置入口以所连主机提供的能力为准。
 
 ## 开发与检查
 

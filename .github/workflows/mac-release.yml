@@ -167,7 +167,15 @@ jobs:
           set -euo pipefail
           actual=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
           test "$actual" = "$COMMIT"
-          gh release create "$GITHUB_REF_NAME" "Yuki-$VERSION-universal-adhoc.zip" \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-            --title "Yuki $VERSION (macOS, ad hoc)" \
-            --notes "Apple Silicon 和 Intel 通用包。仅临时签名，未经 Apple 公证，macOS 可能阻止打开。请手动下载后续版本。"
+          asset="Yuki-$VERSION-universal-adhoc.zip"
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$asset" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$asset" \
+              --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+              --title "Yuki $VERSION (macOS, ad hoc)" \
+              --notes "Apple Silicon 和 Intel 通用包。仅临时签名，未经 Apple 公证，macOS 可能阻止打开。请手动下载后续版本。" \
+            || gh release upload "$GITHUB_REF_NAME" "$asset" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          fi
