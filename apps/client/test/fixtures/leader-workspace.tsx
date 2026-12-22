@@ -527,6 +527,17 @@ const pages: Record<string, ConversationSections & Record<string, unknown>> = {
   "topic-site": sections(topicInfo, topicMembers, [
     message("topic-site", 1, "user", null, "What should it cost?"),
     message("topic-site", 2, "agent", "ben", "Working on it."),
+    ...(address.includes("deleted-agent")
+      ? [
+          message(
+            "topic-site",
+            3,
+            "agent",
+            "former",
+            "Archived insight from Former.",
+          ),
+        ]
+      : []),
   ]),
   "main-duo": sections(
     mainDuoInfo,
@@ -981,7 +992,22 @@ function Fixture(props: { skin: PaletteId }) {
       ops,
       targets: {
         ...state.targets,
-        agents: target({ list: agents }),
+        agents: target({
+          list: agents,
+          ...(address.includes("deleted-agent")
+            ? {
+                deleted: [
+                  {
+                    id: "former",
+                    name: "Former",
+                    runtime: "claude",
+                    avatarSeed: null,
+                    deletedAt: now - 5000,
+                  },
+                ],
+              }
+            : {}),
+        }),
         ...(address.includes("new-leader")
           ? {
               "sessions.session-ben": target({

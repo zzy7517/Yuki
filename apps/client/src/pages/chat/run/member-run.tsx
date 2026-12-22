@@ -197,7 +197,7 @@ export function MemberRun(props: {
         : [];
       const baseName =
         insert.author !== "user"
-          ? (host.agent(insert.agentId)?.name ??
+          ? (host.agentDisplay(insert.agentId)?.name ??
             (insert.author === "captain" ? "Captain" : uiText("agent")))
           : undefined;
       const role =
@@ -211,7 +211,7 @@ export function MemberRun(props: {
     return map;
   });
   const headerName = () => {
-    const base = host.agent(props.agentId)?.name ?? uiText("agent");
+    const base = host.agentDisplay(props.agentId)?.name ?? uiText("agent");
     if (!props.reply) return base;
     const role = resolveTaskMessageRole(props.reply, props.taskContext);
     return senderWithRole(base, role);

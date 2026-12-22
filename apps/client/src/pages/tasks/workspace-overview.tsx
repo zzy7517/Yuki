@@ -726,11 +726,11 @@ function IsoWorkstationOverlay(props: {
   const waiting = () => matchesFacet(task(), "waiting");
 
   const runtimeId = () => {
-    const id = taskExecutorRuntime(task(), host.agent);
+    const id = taskExecutorRuntime(task(), host.agentDisplay);
     return id && runtimeHasMark(id) ? id : undefined;
   };
 
-  const executorName = () => executorLabelOf(task(), host.agent);
+  const executorName = () => executorLabelOf(task(), host.agentDisplay);
 
   const nonRunningAction = () => {
     const cur = task();
@@ -1188,11 +1188,11 @@ function DispatchTelemetryPanel(props: {
       const rawId = executorOf(t);
       const key = rawId || "__unassigned__";
       const agent = rawId ? host.agent(rawId) : undefined;
-      const rt = taskExecutorRuntime(t, host.agent);
+      const rt = taskExecutorRuntime(t, host.agentDisplay);
       const cur = map.get(key) ?? {
         id: key,
         filterId: rawId ?? "",
-        name: executorLabelOf(t, host.agent),
+        name: executorLabelOf(t, host.agentDisplay),
         runtime: rt && runtimeHasMark(rt) ? rt : undefined,
         namedAgent: Boolean(agent && !agent.runtimeOnly),
         running: 0,
@@ -1527,7 +1527,7 @@ function DispatchTelemetryPanel(props: {
                       )
                     : undefined;
                 const rt = () => {
-                  const id = taskExecutorRuntime(sel(), host.agent);
+                  const id = taskExecutorRuntime(sel(), host.agentDisplay);
                   return id && runtimeHasMark(id) ? id : undefined;
                 };
                 const projectName = () =>
@@ -1602,7 +1602,7 @@ function DispatchTelemetryPanel(props: {
                         </If>
                         <Selectable>
                           <Label variant="caption" tone="ink">
-                            {executorLabelOf(sel(), host.agent)}
+                            {executorLabelOf(sel(), host.agentDisplay)}
                           </Label>
                         </Selectable>
                       </View>
@@ -2882,7 +2882,7 @@ export function TaskWorkspaceOverview(props: {
                           {`#${ev().number}`}
                         </Label>
                         <Label variant="caption" tone="muted" lines={1}>
-                          {`${executorLabelOf(ev(), host.agent)} · ${displayStateLabel(ev())}`}
+                          {`${executorLabelOf(ev(), host.agentDisplay)} · ${displayStateLabel(ev())}`}
                         </Label>
                       </View>
                     );

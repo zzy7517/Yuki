@@ -531,7 +531,7 @@ export function createAgentForm(props: AgentEditorProps) {
     }
   }
   async function remove() {
-    if (!canDelete() || !props.id || busy()) return;
+    if (!canDelete() || !props.id || busy()) return false;
     busy.set(true);
     const result = await host.action(() =>
       host.call<AgentResults["delete"]>("agents", "delete", {
@@ -539,7 +539,11 @@ export function createAgentForm(props: AgentEditorProps) {
       }),
     );
     busy.set(false);
-    if (result) close();
+    if (result) {
+      close();
+      return true;
+    }
+    return false;
   }
 
   return {

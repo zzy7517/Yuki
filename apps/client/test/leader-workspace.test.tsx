@@ -2012,6 +2012,19 @@ test("deleting a custom agent requires confirmation", async () => {
   );
 });
 
+test("a deleted agent stays readable in historical messages without appearing in custom agents", async () => {
+  const app = await workspace({
+    address: "global-home-bound-runtime-mode-deleted-agent",
+    conversation: "topic-site",
+  });
+  await app.waitFor("text:Archived insight from Former.");
+  expect(app.shows("text:Former")).toBe(true);
+  await app.press(side + "label:Settings");
+  await app.press("label:Custom agents");
+  await app.waitFor("id:settings-page >> text:Ben");
+  expect(app.shows("id:settings-page >> text:Former")).toBe(false);
+});
+
 test("a new agent made in a project's chat picker opens its own chat; the project's runtime is untouched", async () => {
   const app = await workspace({ address: "single-leader-runtime-mode" });
   await app.press(`${side}label:New topic in site`);

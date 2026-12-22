@@ -45,9 +45,9 @@ export function AgentFace(props: {
   const size = () => props.size ?? density().avatar;
   const seed = () => {
     if (props.seed !== undefined && props.seed !== "") return props.seed;
-    return host?.agent(props.id)?.avatarSeed ?? "";
+    return host?.agentDisplay(props.id)?.avatarSeed ?? "";
   };
-  const name = () => host?.agent(props.id)?.name ?? props.id ?? "";
+  const name = () => host?.agentDisplay(props.id)?.name ?? props.id ?? "";
   const avatar = () => avatarOf(seed());
   const box = () => ({
     width: size(),
@@ -73,7 +73,7 @@ export function AgentFace(props: {
   };
   const runtimeSrc = () => {
     if (avatar().kind !== "runtime" && avatar().kind !== "default") return "";
-    const runtime = host?.agent(props.id)?.runtime ?? "";
+    const runtime = host?.agentDisplay(props.id)?.runtime ?? "";
     const mark = runtime === "" ? undefined : runtimeLogo(runtime, runtime);
     if (mark === undefined) return "";
     return logoSource(mark, c().ink);

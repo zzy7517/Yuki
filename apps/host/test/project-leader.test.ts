@@ -777,11 +777,13 @@ describe("a project, its runtime configuration and the global Leader", () => {
       { conversationId: null },
     );
     expect(ended.globalLeader).toBeNull();
-    await refused(
-      world.call("agents", "delete", { agentId: door.agent.id }),
-      "agent_in_use",
+    await world.call("agents", "delete", { agentId: door.agent.id });
+    expect(world.agents().map((agent) => agent.id)).not.toContain(
+      door.agent.id,
     );
-    expect(world.agents().map((agent) => agent.id)).toContain(door.agent.id);
+    expect(
+      world.conversations().some((one) => one.id === door.conversation.id),
+    ).toBe(true);
 
     // Only a live chat can become the global Leader's entry.
     const other = await world.freeChat("Hana");

@@ -424,7 +424,7 @@ export function BoardCard(props: {
               }}
             >
               <Label variant="small" tone="faint" lines={1}>
-                {ownerLine(props.task, host.agent)}
+                {ownerLine(props.task, host.agentDisplay)}
               </Label>
               <Label variant="small" tone="faint" lines={1}>
                 {footer()}

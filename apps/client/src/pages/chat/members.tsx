@@ -192,7 +192,8 @@ export function StewardMenu(props: {
       seen.add(id);
       ids.push(id);
     };
-    for (const member of props.members) add(member.agentId);
+    for (const member of props.members)
+      if (host.deletedAgent(member.agentId) === undefined) add(member.agentId);
     for (const agent of host.people()) {
       // In a general (`agent_home`) chat, switching steward migrates the conversation to the
       // incoming agent's own `agent_home`, so all available agents are eligible.
@@ -237,7 +238,8 @@ export function StewardMenu(props: {
   };
   /** Who answers a chat of one, even before a steward is named: its only member. */
   const answering = () => activeSteward() ?? props.members[0]?.agentId;
-  const answeringName = () => host.agent(answering())?.name ?? uiText("agent");
+  const answeringName = () =>
+    host.agentDisplay(answering())?.name ?? uiText("agent");
 
   return (
     <If
@@ -321,7 +323,8 @@ export function StewardMenu(props: {
                   lines={1}
                   style={{ flexShrink: 1 }}
                 >
-                  {host.agent(activeSteward())?.name ?? uiText("steward2")}
+                  {host.agentDisplay(activeSteward())?.name ??
+                    uiText("steward2")}
                 </Label>
                 <Icon name="down" size={icon.sm} tone={tone()} />
               </View>

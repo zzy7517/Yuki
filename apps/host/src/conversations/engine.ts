@@ -553,8 +553,12 @@ export class Engine {
     const named = [...new Set(mentions ?? [])].filter((id) => id !== "");
     if (conversation.directAgentId !== undefined) {
       const target = directRecipient(conversation);
-      if (!target)
-        throw new Refusal("unknown_agent", "This chat’s agent is gone.");
+      if (!target || this.#agents.get(target) === undefined)
+        throw new Refusal(
+          "unknown_agent",
+          "This chat’s agent is gone.",
+          ...(target ? [{ id: target }] : []),
+        );
       const other = named.find((id) => id !== target);
       if (other)
         throw new Refusal(
@@ -1178,7 +1182,7 @@ export class Engine {
       mentions: scheduler?.mentions(asked) ?? asked,
       steward: conversation.stewardId,
     });
-    if (scheduler === undefined)
+    if (scheduler === undefined) {
       for (const id of asked)
         if (!members.includes(id))
           throw new Refusal(
@@ -1186,6 +1190,12 @@ export class Engine {
             `${id} cannot be written to in this chat`,
             { agentId: id },
           );
+      for (const id of routing.targets)
+        if (this.#agents.get(id) === undefined)
+          throw new Refusal("unknown_agent", "This chat’s agent is gone.", {
+            id,
+          });
+    }
     return routing;
   }
 
@@ -1678,6 +1688,7 @@ export class Engine {
     if (scheduler) scheduler.retry(failed, source);
     else {
       const agentId = failed.agentId;
+      this.#agents.require(agentId);
       // The same claim a message takes, in the step that reserves the reply: the agent is not
       // run again here while it works in another chat of the project.
       const project = this.#projects.get(conversation.projectId);
@@ -1762,6 +1773,7 @@ export class Engine {
           mentions,
           steward: conversation.stewardId,
         });
+    if (!inProject) for (const id of routing.targets) this.#agents.require(id);
     const planned = routing.targets.map((agentId) => ({
       agentId,
       join: undefined,
@@ -2191,7 +2203,7 @@ export class Engine {
         );
       if (
         directRecipient(current) !== previous ||
-        !this.#agents.get(previous) ||
+        !this.#agents.nameOf(previous) ||
         current.lastSeq !== chat.lastSeq ||
         here.updatedAt !== project.updatedAt ||
         this.#agents.require(next).updatedAt !== agent.updatedAt
@@ -2230,7 +2242,7 @@ export class Engine {
               this.#conversations.setSession(id, next, sessionId);
               this.#timeline.system(
                 id,
-                `${this.#agents.require(previous).name} → ${agent.name}`,
+                `${this.#agents.nameOf(previous) ?? previous} → ${agent.name}`,
                 {
                   event: "agent_switched",
                   previousAgentId: previous,

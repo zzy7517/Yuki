@@ -901,7 +901,7 @@ export function ChatGreeting(props: {
   const name = () =>
     props.globalLeader && host.can("agents.resolveRuntime")
       ? uiText("leader")
-      : (host.agent(props.agentId)?.name ?? uiText("agent"));
+      : (host.agentDisplay(props.agentId)?.name ?? uiText("agent"));
   return (
     <View
       style={{

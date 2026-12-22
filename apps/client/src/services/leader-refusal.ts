@@ -15,7 +15,12 @@ export type LeaderRefusal =
   | { code: "leader_busy" | "leader_changed" }
   | { code: "global_leader_chat"; conversationId?: string }
   | { code: "not_a_free_chat"; conversationId?: string }
-  | { code: "agent_in_use" }
+  | {
+      code: "agent_in_use";
+      reason?: "busy" | "settings" | "channel" | "system";
+      channels?: string[];
+      settings?: string[];
+    }
   | { code: "agent_is_leader"; projects: string[] }
   | { code: "shared_context" }
   | { code: "shared_context_confirm"; conversations: string[] }
@@ -81,8 +86,24 @@ export function leaderRefusal(problem: unknown): LeaderRefusal | undefined {
         code: "not_a_free_chat",
         conversationId: named(params, "conversationId"),
       };
-    case "agent_in_use":
-      return { code: "agent_in_use" };
+    case "agent_in_use": {
+      const rawReason = named(params, "reason");
+      const reason =
+        rawReason === "busy" ||
+        rawReason === "settings" ||
+        rawReason === "channel" ||
+        rawReason === "system"
+          ? rawReason
+          : undefined;
+      const channels = joined(params, "channels");
+      const settings = joined(params, "settings");
+      return {
+        code: "agent_in_use",
+        ...(reason ? { reason } : {}),
+        ...(channels.length ? { channels } : {}),
+        ...(settings.length ? { settings } : {}),
+      };
+    }
     case "agent_is_leader":
       return { code: "agent_is_leader", projects: joined(params, "projects") };
     case "shared_context":
@@ -156,11 +177,54 @@ export function leaderRefusalText(
       return uiText("globalLeaderChatRefused");
     case "not_a_free_chat":
       return uiText("notAFreeChat");
-    case "agent_in_use":
+    case "agent_in_use": {
+      if (refused.reason === "busy")
+        return localizedText(
+          "This agent is currently working on a chat or task. Wait for it to finish or stop its work first.",
+          "该智能体正在处理聊天或任务，请等待完成或先停止后再删除。",
+        );
+      if (refused.reason === "settings") {
+        const labels = (refused.settings ?? []).map((one) =>
+          one === "default"
+            ? localizedText("default agent", "默认智能体")
+            : one === "naming"
+              ? localizedText("chat naming", "聊天命名")
+              : one === "memory"
+                ? localizedText("memory", "长期记忆")
+                : one,
+        );
+        if (labels.length > 0)
+          return localizedText(
+            `This agent is still selected in settings (${labels.join(", ")}). Choose another agent there first.`,
+            `该智能体仍在设置中被选用（${labels.join("、")}），请先在设置中更换。`,
+          );
+        return localizedText(
+          "This agent is still selected in settings. Choose another agent there first.",
+          "该智能体仍在设置中被选用，请先在设置中更换。",
+        );
+      }
+      if (refused.reason === "channel") {
+        const channels = refused.channels ?? [];
+        if (channels.length > 0)
+          return localizedText(
+            `This agent is still assigned to ${channels.join(", ")}. Reassign or remove ${channels.length === 1 ? "the channel" : "those channels"} first.`,
+            `该智能体仍绑定到渠道 ${channels.join("、")}，请先更换渠道智能体或移除该渠道。`,
+          );
+        return localizedText(
+          "This agent is still assigned to a chat channel. Reassign or remove the channel first.",
+          "该智能体仍绑定着外部聊天渠道，请先更换渠道智能体或移除该渠道。",
+        );
+      }
+      if (refused.reason === "system")
+        return localizedText(
+          "Built-in system agents cannot be deleted.",
+          "系统内置智能体无法删除。",
+        );
       return localizedText(
         "This agent is still in use. Its settings and history are unchanged.",
         "智能体仍在使用中，设置和历史记录已保留。",
       );
+    }
     case "agent_is_leader": {
       const projects = refused.projects.map((id) => names.project?.(id) ?? id);
       return uiText("agentIsLeader", {

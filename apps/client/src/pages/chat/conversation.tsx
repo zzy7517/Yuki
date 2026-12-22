@@ -133,7 +133,7 @@ function LeaderSeat(props: {
   const hovered = signal(false);
   const name = () =>
     props.id
-      ? (host.agent(props.id)?.name ?? props.id)
+      ? (host.agentDisplay(props.id)?.name ?? uiText("taskDeletedAgent"))
       : uiText("projectAgent");
   return (
     <View

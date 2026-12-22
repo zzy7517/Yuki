@@ -454,7 +454,11 @@ export function AgentEditor(props: AgentEditorProps) {
                 label={localizedText("Delete agent", "删除智能体")}
                 tone="danger"
                 busy={busy()}
-                onPress={() => void remove()}
+                onPress={() => {
+                  void remove().then((ok) => {
+                    if (!ok) deleting.set(false);
+                  });
+                }}
               />
             </View>
           </View>

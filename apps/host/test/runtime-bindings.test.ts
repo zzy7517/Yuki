@@ -104,10 +104,8 @@ it("keeps an earlier participant of the project's chats protected from deletion"
   await world.call("conversations", "setGlobalLeader", {
     conversationId: null,
   });
-  await refused(
-    world.call("agents", "delete", { agentId: a.id }),
-    "agent_in_use",
-  );
+  await world.call("agents", "delete", { agentId: a.id });
+  expect(world.agents().some((agent) => agent.id === a.id)).toBe(false);
   expect(world.timeline(chat.id).some((row) => row.agentId === a.id)).toBe(
     true,
   );

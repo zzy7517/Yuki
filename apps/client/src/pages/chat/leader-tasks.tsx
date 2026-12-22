@@ -255,7 +255,7 @@ export function LeaderTasks(props: {
         {(entry) => {
           const task = () => entry().task;
           const runtime = computed(() => {
-            const id = taskExecutorRuntime(task(), host.agent);
+            const id = taskExecutorRuntime(task(), host.agentDisplay);
             return id && runtimeHasMark(id) ? id : undefined;
           });
           const state = computed(() =>

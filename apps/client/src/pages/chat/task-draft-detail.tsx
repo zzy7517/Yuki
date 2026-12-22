@@ -141,7 +141,9 @@ export function TaskDraftDetail(props: {
   const assigneeName = () => {
     const id = assignee();
     if (id === "") return uiText("unassigned");
-    return host.state().missing.agents ? id : (host.agent(id)?.name ?? id);
+    return host.state().missing.agents
+      ? id
+      : (host.agentDisplay(id)?.name ?? id);
   };
   const busy = signal(false);
   /** Why the last confirmation failed, in the host's words. */
