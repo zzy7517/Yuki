@@ -5,7 +5,7 @@ import type {
 import { cleanup, effect, signal, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
 import { showToast } from "../../components/toast";
-import { ToggleSwitch } from "../../components/toggle-switch";
+import { ToggleSwitch } from "../../ui/selection-controls";
 import { control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";

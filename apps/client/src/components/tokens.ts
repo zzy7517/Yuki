@@ -53,15 +53,11 @@ export const tracked = (step: keyof typeof tracking, size: number) =>
 export const border = { hair: 1, thick: 2 } as const;
 
 /**
- * Corner radii (the design's own ladder, 6/10/12/16 — the one scale here that is not on the 4 grid,
- * because a corner reads as a corner at this step and not at the next one up): for what floats
- * — a card, a board's column and its cards, a menu, a band — and for the box of a control (a
- * button, an input, a select), never for a row or a table's column head, whose corner would say
- * "this sits above the page" when it does not. A step each: `sm` for a tag and a checkbox's
- * square, `md` for a control, `lg` for a card and what floats over the page, `xl` for a dialog.
- * `pill` is half the height of what it wraps: a status badge, a switch, a radio.
+ * Corner radii aligned with Tone UI v1.3 (`6/10/16/22px` + `999` capsule pill):
+ * `sm` for tags/checkboxes, `md` for controls, `lg` for cards/menus/popovers, `xl` for dialogs,
+ * `pill` for horizontal capsules, switches, and badges.
  */
-export const radius = { sm: 6, md: 10, lg: 12, xl: 16, pill: 999 } as const;
+export const radius = { sm: 6, md: 10, lg: 16, xl: 22, pill: 999 } as const;
 
 /** A view drawn faded: `disabled` (what cannot be used now), `muted` (what is there but not the
  * point). */
@@ -99,31 +95,30 @@ type ShadowSet = {
   float: ShadowLayer[];
 };
 
-/** Light warm paper: a hair of warm ink shade, so a lifted card reads softly above warm paper.
- * Each step up is the step below with one more, farther layer: contact, then key, then ambient. */
+/** Pure architectural neutral light shadows: crisp contact + ambient ink shade. */
 const shadowLight: ShadowSet = {
-  control: [{ x: 0, y: 1, blur: 2, color: "#1c1b180d" }],
+  control: [{ x: 0, y: 1, blur: 2, color: "#09090b0d" }],
   primary: [
-    { x: 0, y: 1, blur: 2, color: "#1c1b182e" },
-    { x: 0, y: 2, blur: 6, spread: -1, color: "#1c1b181a" },
+    { x: 0, y: 1, blur: 2, color: "#09090b2e" },
+    { x: 0, y: 2, blur: 6, spread: -1, color: "#09090b1a" },
   ],
   card: [
-    { x: 0, y: 1, blur: 2, color: "#1c1b1808" },
-    { x: 0, y: 2, blur: 8, spread: -2, color: "#1c1b180d" },
+    { x: 0, y: 1, blur: 2, color: "#09090b08" },
+    { x: 0, y: 2, blur: 8, spread: -2, color: "#09090b0d" },
   ],
   popover: [
-    { x: 0, y: 1, blur: 2, color: "#1c1b180d" },
-    { x: 0, y: 4, blur: 12, spread: -2, color: "#1c1b1814" },
-    { x: 0, y: 16, blur: 40, spread: -8, color: "#1c1b1822" },
+    { x: 0, y: 1, blur: 2, color: "#09090b0d" },
+    { x: 0, y: 4, blur: 12, spread: -2, color: "#09090b14" },
+    { x: 0, y: 16, blur: 40, spread: -8, color: "#09090b22" },
   ],
   modal: [
-    { x: 0, y: 2, blur: 4, color: "#1c1b180d" },
-    { x: 0, y: 12, blur: 24, spread: -6, color: "#1c1b181c" },
-    { x: 0, y: 32, blur: 72, spread: -16, color: "#1c1b1833" },
+    { x: 0, y: 2, blur: 4, color: "#09090b0d" },
+    { x: 0, y: 12, blur: 24, spread: -6, color: "#09090b1c" },
+    { x: 0, y: 32, blur: 72, spread: -16, color: "#09090b33" },
   ],
   float: [
-    { x: 0, y: 1, blur: 3, color: "#1c1b181c" },
-    { x: 0, y: 6, blur: 20, spread: -4, color: "#1c1b1822" },
+    { x: 0, y: 1, blur: 3, color: "#09090b1c" },
+    { x: 0, y: 6, blur: 20, spread: -4, color: "#09090b22" },
   ],
 };
 

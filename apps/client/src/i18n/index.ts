@@ -63,6 +63,7 @@ const messages = {
   light: ["Light", "浅色"],
   dark: ["Dark", "深色"],
   paletteMono: ["Mono", "黑白"],
+  paletteSand: ["Tone Sand", "暖沙"],
   theme: ["Theme", "主题"],
   themeImport: ["Import theme", "导入主题"],
   themeExport: ["Export theme", "导出主题"],
@@ -100,13 +101,13 @@ const messages = {
     "A font installed on this computer.",
     "本机已安装的字体。",
   ],
-  shippedFont: ["Geist", "Geist"],
+  shippedFont: ["Inter Variable", "Inter Variable"],
   monoFont: ["Monospace font", "等宽字体"],
   monoFontHint: [
     "For code, paths and branch names.",
     "用于代码、路径和分支名。",
   ],
-  shippedMonoFont: ["JetBrains Mono", "JetBrains Mono"],
+  shippedMonoFont: ["IBM Plex Mono", "IBM Plex Mono"],
   invalidFont: [
     "Enter a single font name with at most 64 characters.",
     "请输入一个字体名称，最多 64 个字符。",

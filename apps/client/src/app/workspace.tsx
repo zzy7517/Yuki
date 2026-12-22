@@ -46,7 +46,7 @@ import { PRODUCT } from "../product";
 import { Island } from "../components/island";
 import { showToast } from "../components/toast";
 import { CommandPalette } from "../components/command-palette";
-import { useModels } from "../components/model-select";
+import { useModels } from "../ui/select";
 import { fade, motion, passing, pushed } from "../components/motion";
 import { projectsOf } from "../services/bindings";
 import { hasProjectChats, singleLeader } from "../services/project-chats";

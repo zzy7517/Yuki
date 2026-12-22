@@ -10,7 +10,7 @@ import { icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { baseName } from "./workspace-tree";
 import { type ListState, WorkspaceList } from "./workspace-list";
-import { Field } from "../../ui";
+import { SearchField } from "../../ui";
 import { failedWords, readingWords } from "./workspace-failure";
 import type { WorkspaceState } from "./workspace-state";
 
@@ -106,7 +106,7 @@ export function FilesPane(props: {
   return (
     <View style={{ ...grow, minHeight: 0 }}>
       <View style={{ padding: space[8], flexShrink: 0 }}>
-        <Field
+        <SearchField
           label={uiText("workspaceFilterFiles")}
           placeholder={uiText("workspaceFilterFiles")}
           compact

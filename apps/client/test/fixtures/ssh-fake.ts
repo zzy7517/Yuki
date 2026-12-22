@@ -500,6 +500,7 @@ export function sshFakeHost(variant: string): {
                 : one,
   );
   let prompt: SshCredentialPrompt | null = null;
+  const removedConfigAliases = new Set<string>();
   const projects: ProjectView[] = [];
   const withSsh = !variant.includes("plain");
   const list = <T>(items: T[]) => ({
@@ -757,25 +758,50 @@ export function sshFakeHost(variant: string): {
       return variant.includes("layer-")
         ? ((await layer(action, String(input.machineId))) as T)
         : ("available" as T);
-    if (target === "sshHosts" && action === "configHosts")
+    if (target === "sshHosts" && action === "configHosts") {
+      const source = variant.includes("in-sync")
+        ? configHosts.map((one) => ({ ...one, alreadyAdded: true }))
+        : variant.includes("one-new")
+          ? configHosts.filter((one) => one.alias !== "edge")
+          : configHosts;
+      const activeAliases = new Set(hosts.map((one) => one.host.toLowerCase()));
       return {
-        hosts: variant.includes("in-sync")
-          ? configHosts.map((one) => ({ ...one, alreadyAdded: true }))
-          : variant.includes("one-new")
-            ? configHosts.filter((one) => one.alias !== "edge")
-            : configHosts,
+        hosts: source.map((one) => {
+          const key = one.alias.toLowerCase();
+          const alreadyAdded = variant.includes("in-sync")
+            ? true
+            : activeAliases.has(key);
+          return {
+            ...one,
+            alreadyAdded,
+            ...(!alreadyAdded && removedConfigAliases.has(key)
+              ? { previouslyRemoved: true }
+              : {}),
+          };
+        }),
         configPath: "/home/dev/.ssh/config",
       } as T;
-    if (target === "sshHosts" && action === "resolveConfigHost")
+    }
+    if (target === "sshHosts" && action === "resolveConfigHost") {
+      const entry =
+        configHosts.find(
+          (one) => one.alias.toLowerCase() === input.alias?.toLowerCase(),
+        ) ?? edgeConfig;
       return {
-        alias: input.alias,
-        hostname: edgeConfig.hostname,
-        port: edgeConfig.port,
-        username: edgeConfig.username,
-        identityFiles: ["/home/dev/.ssh/id_edge", "/home/dev/.ssh/id_old"],
-        proxyCommand: "",
-        jumpHost: "",
+        alias: entry.alias,
+        hostname: entry.hostname,
+        port: entry.port,
+        username: entry.username,
+        identityFiles:
+          entry.alias === "edge"
+            ? ["/home/dev/.ssh/id_edge", "/home/dev/.ssh/id_old"]
+            : entry.identityFile
+              ? [entry.identityFile]
+              : [],
+        proxyCommand: entry.proxyCommand ?? "",
+        jumpHost: entry.jumpHost ?? "",
       } satisfies SshConfigHostResolved as T;
+    }
     if (target === "sshHosts" && action === "connect") {
       // As on the wire, the first connection update follows the selection
       // that triggered it, outside the host picker's press handler.
@@ -929,6 +955,8 @@ export function sshFakeHost(variant: string): {
     }
     if (target === "sshHosts" && action === "remove") {
       const gone = hosts.find((one) => one.id === input.hostId)!;
+      if (gone.configHost)
+        removedConfigAliases.add(gone.configHost.toLowerCase());
       hosts = hosts.filter((one) => one.id !== input.hostId);
       publish();
       return {
@@ -968,7 +996,10 @@ export function sshFakeHost(variant: string): {
       return { host: added, existed: false } as T;
     }
     if (target === "sshHosts" && action === "importConfig") {
-      const added = (input.aliases as unknown as string[]).map((alias, at) => ({
+      const kept = (input.aliases as unknown as string[]).filter(
+        (alias) => !removedConfigAliases.has(alias.toLowerCase()),
+      );
+      const added = kept.map((alias) => ({
         ...base,
         id: `s-${alias}`,
         machineId: `m-${alias}`,

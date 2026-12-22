@@ -7,7 +7,7 @@ import type {
   TaskResults,
   TaskWorkspaceMode,
 } from "@yuki/client-contracts";
-import { Descriptions, FormField } from "../../ui";
+import { Banner, Descriptions, FormField } from "../../ui";
 import { draftStatus } from "@yuki/client-contracts";
 import { cleanup, signal, View, windowSize } from "nsh";
 import {
@@ -28,14 +28,14 @@ import {
 } from "../../components";
 import { sendShortcut } from "../../components/editor";
 import { showToast } from "../../components/toast";
-import { control, space } from "../../components/tokens";
+import { border, control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { agentAllowedOnMachine } from "../../services/agent-machine";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
 import { landTaskFiles } from "../../services/upload-queue";
 import { createDescription, DescriptionBox } from "../tasks/description-box";
-import { Segmented } from "../tasks/segmented";
+import { Segmented } from "../../ui/tabs";
 
 export function draftTitle(message: MessageView) {
   const title = message.data.title;
@@ -275,12 +275,7 @@ export function TaskDraftDetail(props: {
       onClose={props.onClose}
     >
       <If when={host.state().status !== "open"}>
-        <View
-          role="alert"
-          style={{ padding: space[8], backgroundColor: color().warningFill }}
-        >
-          <Label tone="warning">{uiText("connectionLostReconnecting")}</Label>
-        </View>
+        <Banner tone="warning" text={uiText("connectionLostReconnecting")} />
       </If>
       <SmoothScroll
         ref={(node) => queueMicrotask(() => node.focus())}
@@ -444,19 +439,15 @@ export function TaskDraftDetail(props: {
       </SmoothScroll>
       <If when={failure()}>
         {(reason) => (
-          <View
-            role="alert"
+          <Banner
+            tone="danger"
+            text={uiText("draftConfirmFailed", { reason: reason() })}
             style={{
-              paddingVertical: space[8],
               paddingHorizontal: props.phone ? space[16] : space[20],
-              backgroundColor: color().redFill,
-              flexShrink: 0,
+              borderTopWidth: border.hair,
+              borderBottomWidth: 0,
             }}
-          >
-            <Label variant="small" tone="red">
-              {uiText("draftConfirmFailed", { reason: reason() })}
-            </Label>
-          </View>
+          />
         )}
       </If>
       <View
@@ -471,7 +462,12 @@ export function TaskDraftDetail(props: {
           flexShrink: 0,
         }}
       >
-        <Button label={uiText("cancel")} onPress={props.onClose} />
+        <Button
+          label={uiText("cancel")}
+          tone="ghost"
+          exit
+          onPress={props.onClose}
+        />
         <If when={pending()}>
           <Button
             label={

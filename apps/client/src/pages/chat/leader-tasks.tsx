@@ -376,16 +376,6 @@ export function LeaderTasks(props: {
                     testID={`leader-task-status-${task().id}`}
                     style={{ ...row, gap: space[4], flexShrink: 0 }}
                   >
-                    <If when={state().visual === "review_icon"}>
-                      <ReviewEye
-                        testID={`leader-task-state-review-${task().id}`}
-                      />
-                    </If>
-                    <If when={state().visual === "running_icon"}>
-                      <RunningRing
-                        testID={`leader-task-state-running-${task().id}`}
-                      />
-                    </If>
                     <If when={state().inlineLabel}>
                       {(label) => (
                         <>
@@ -411,10 +401,23 @@ export function LeaderTasks(props: {
                       variant="caption"
                       tone="faint"
                       lines={1}
-                      style={{ flexShrink: 0 }}
+                      style={{
+                        flexShrink: 0,
+                        fontVariant: ["tabular-nums"],
+                      }}
                     >
                       {time().label}
                     </Label>
+                    <If when={state().visual === "review_icon"}>
+                      <ReviewEye
+                        testID={`leader-task-state-review-${task().id}`}
+                      />
+                    </If>
+                    <If when={state().visual === "running_icon"}>
+                      <RunningRing
+                        testID={`leader-task-state-running-${task().id}`}
+                      />
+                    </If>
                   </View>
                 </View>
               </View>

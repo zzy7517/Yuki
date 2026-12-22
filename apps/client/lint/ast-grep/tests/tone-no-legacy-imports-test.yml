@@ -1,0 +1,12 @@
+id: tone-no-legacy-imports
+valid:
+  - 'import { ToggleSwitch, CheckControl } from "../../ui/selection-controls";'
+  - 'import { Segmented } from "../../ui/tabs";'
+  - 'import { Progress } from "../../ui/progress";'
+  - 'import { CloseButton } from "../../ui/button";'
+invalid:
+  - 'import { ToggleSwitch } from "../../components/toggle-switch";'
+  - 'import { CheckControl } from "../../components/check-control";'
+  - 'import { CloseButton } from "../../components/navigation-buttons";'
+  - 'import { Segmented } from "../tasks/segmented";'
+  - 'import { DownloadProgressBar } from "../../components/download-progress";'

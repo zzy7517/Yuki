@@ -1,7 +1,7 @@
 import type { Layout } from "../../src/components";
 import { mount, signal, Text, View, windowSize } from "nsh";
 import { ActionItem, ActionMenu, Screen } from "../../src/components";
-import { LayoutSelect } from "../../src/components/select";
+import { LayoutSelect } from "../../src/ui/select";
 import { TaskMenu, TaskMenuItem } from "../../src/pages/tasks/menu";
 
 // The shared action menu (the task panel's "⋯") and the Tasks page's menu (the task page's "⋯"),

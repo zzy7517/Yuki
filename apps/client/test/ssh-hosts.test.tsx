@@ -998,6 +998,105 @@ test("the config's aliases are a page of their own: one fills the form in, or al
   expect(app.texts()).toContain("edge added");
 });
 
+test("leaving the config picker via Escape, Close, backdrop, or Back returns to a usable form without a stale required error", async () => {
+  const app = await pane();
+  const missing = "text:Enter a host or alias.";
+
+  // Escape from the config picker returns to the form, and Escape again closes the modal.
+  await app.press("label:Add host");
+  await app.waitFor("label:Host or alias");
+  await app.press("label:Fill from ~/.ssh/config…");
+  await app.waitFor("text:Choose from ~/.ssh/config");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("text:Choose from ~/.ssh/config"));
+  await app.waitFor("label:Host or alias");
+  expect(app.shows(missing)).toBe(false);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("label:Host or alias"));
+
+  // Close (X) from the config picker returns to the form, which remains interactive and closable.
+  await app.press("label:Add host");
+  await app.waitFor("label:Host or alias");
+  await app.press("label:Fill from ~/.ssh/config…");
+  await app.waitFor("text:Choose from ~/.ssh/config");
+  await app.press("label:Choose from ~/.ssh/config >> label:Close");
+  await app.waitUntil(() => !app.shows("text:Choose from ~/.ssh/config"));
+  await app.waitFor("label:Host or alias");
+  expect(app.shows(missing)).toBe(false);
+  await app.type("label:Host or alias", "demo");
+  expect(app.value("label:Host or alias")).toBe("demo");
+  await app.press(inAdd("Close"));
+  await app.waitUntil(() => !app.shows("label:Host or alias"));
+
+  // Backdrop click from the config picker returns to the form, and another backdrop click closes it.
+  await app.press("label:Add host");
+  await app.waitFor("label:Host or alias");
+  await app.press("label:Fill from ~/.ssh/config…");
+  await app.waitFor("text:Choose from ~/.ssh/config");
+  await app.press("id:modal-backdrop", { position: { x: 10, y: 10 } });
+  await app.waitUntil(() => !app.shows("text:Choose from ~/.ssh/config"));
+  await app.waitFor("label:Host or alias");
+  expect(app.shows(missing)).toBe(false);
+  await app.press("id:modal-backdrop", { position: { x: 10, y: 10 } });
+  await app.waitUntil(() => !app.shows("label:Host or alias"));
+
+  // Back from the config picker returns to the form without a stale required error, and Cancel closes it.
+  await app.press("label:Add host");
+  await app.waitFor("label:Host or alias");
+  await app.press("label:Fill from ~/.ssh/config…");
+  await app.waitFor("text:Choose from ~/.ssh/config");
+  await app.press("label:Choose from ~/.ssh/config >> label:Back");
+  await app.waitUntil(() => !app.shows("text:Choose from ~/.ssh/config"));
+  await app.waitFor("label:Host or alias");
+  expect(app.shows(missing)).toBe(false);
+  await app.press(inAdd("Cancel"));
+  await app.waitUntil(() => !app.shows("label:Host or alias"));
+});
+
+test("a removed config host stays pickable in Fill from ~/.ssh/config… without being re-added by Sync or Add all", async () => {
+  const app = await pane();
+  // Remove `lab` (which came from ~/.ssh/config).
+  await menu(app, "lab");
+  await app.press("label:Remove…");
+  const confirm = "label:Remove this SSH host? >> label:Remove…";
+  await app.waitFor(confirm);
+  await settled(app, confirm);
+  await app.press(confirm);
+  await app.waitUntil(() => !app.shows("label:Actions for lab"));
+
+  // Sync skips the removed host and only imports the new ones.
+  await app.press("label:Sync ~/.ssh/config");
+  await app.waitUntil(() => count(app, "sshHosts.importConfig") === 1);
+  expect(args(app, "sshHosts.importConfig")).toEqual({
+    aliases: ["edge", "pi"],
+  });
+  await app.waitUntil(() => !app.shows("label:Actions for lab"));
+
+  // In Fill from ~/.ssh/config…, `lab` is listed and selectable to re-fill, while Add all counts 0 new hosts.
+  await app.press("label:Add host");
+  await app.waitFor("label:Host or alias");
+  await app.press("label:Fill from ~/.ssh/config…");
+  await app.waitFor("text:Choose from ~/.ssh/config");
+  await app.waitFor("label:Choose from ~/.ssh/config >> label:lab");
+  expect(app.shows("label:No new hosts to add")).toBe(true);
+  expect(app.enabled("label:No new hosts to add")).toBe(false);
+  expect(app.enabled("label:Choose from ~/.ssh/config >> label:lab")).toBe(
+    true,
+  );
+
+  // Picking `lab` fills the form and lets the user re-add it.
+  await app.press("label:Choose from ~/.ssh/config >> label:lab");
+  await app.waitUntil(() => count(app, "sshHosts.resolveConfigHost") === 1);
+  expect(args(app, "sshHosts.resolveConfigHost")).toEqual({ alias: "lab" });
+  await app.waitUntil(() => !app.shows("text:Choose from ~/.ssh/config"));
+  await app.waitUntil(() => app.value("label:Host or alias") === "lab");
+  expect(app.value("label:Username")).toBe("lab");
+  await app.press(inAdd("Add host"));
+  await app.waitUntil(() => count(app, "sshHosts.add") === 1);
+  await app.waitUntil(() => !app.shows("label:Host or alias"));
+  await app.waitFor("label:Actions for lab");
+});
+
 test("Add all brings in every alias not added yet from the page", async () => {
   const app = await pane();
   await app.press("label:Add host");

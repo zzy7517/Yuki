@@ -3,7 +3,7 @@ import type { TaskDetailState } from "./task-detail-state";
 import { TASK_STATUSES } from "@yuki/client-contracts";
 import { View } from "nsh";
 import { Button, colors, Icon, Label, Modal, row } from "../../components";
-import { CloseButton } from "../../components/navigation-buttons";
+import { CloseButton } from "../../ui/button";
 import { showToast } from "../../components/toast";
 import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";

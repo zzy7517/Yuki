@@ -30,7 +30,7 @@ import {
   SmoothScroll,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { ToggleSwitch } from "../../components/toggle-switch";
+import { ToggleSwitch } from "../../ui/selection-controls";
 import { control, space } from "../../components/tokens";
 import { WorkspaceHistory } from "./workspace-history";
 import { WorkspaceRemoveDialog } from "./workspace-remove-dialog";

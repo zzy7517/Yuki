@@ -22,7 +22,6 @@ import {
   Selectable,
   SmoothScroll,
 } from "../../../components";
-import { ToggleSwitch } from "../../../components/toggle-switch";
 import { showToast } from "../../../components/toast";
 import { space, weight } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
@@ -31,13 +30,16 @@ import { follow, useHost } from "../../../services/host";
 import { localizedDateTime } from "../../../services/time-format";
 import {
   ConfirmDialog,
+  createFieldValidation,
   dialogWidth,
   Empty,
+  FormField,
   Modal,
   SettingCell,
   SettingGroup,
   SettingRow,
   settingTriggerStyle,
+  ToggleSwitch,
 } from "../../../ui";
 import { emptyStyle } from "../section";
 
@@ -475,6 +477,18 @@ function ChannelForm(props: {
       platform() === "dingtalk" ? "channelsAppKeyDing" : "channelsAppKeySlack",
     );
   const needsKey = () => platform() === "dingtalk" || platform() === "slack";
+  const tokenField = createFieldValidation(() =>
+    existing || token().trim() ? undefined : uiText("channelsTokenHint"),
+  );
+  const keyField = createFieldValidation(() =>
+    existing || !needsKey() || appKey().trim()
+      ? undefined
+      : uiText(
+          platform() === "dingtalk"
+            ? "channelsAppKeyDing"
+            : "channelsAppKeySlack",
+        ),
+  );
   const formHeight = () =>
     Math.min(dialogWidth.lg, windowSize().height - space[64] * 2);
 
@@ -485,7 +499,9 @@ function ChannelForm(props: {
       .filter((item) => item !== "");
 
   async function save() {
-    if (saving()) return;
+    tokenField.reveal();
+    keyField.reveal();
+    if (saving() || !tokenField.valid() || !keyField.valid()) return;
     saving.set(true);
     try {
       const nextToken = token().trim();
@@ -572,38 +588,45 @@ function ChannelForm(props: {
           <Label variant="small" tone="muted">
             {uiText(platformHelp[platform()])}
           </Label>
-          <Label variant="caption">{uiText("channelsName")}</Label>
-          <Field
-            placeholder={uiText(platformLabel[platform()])}
-            label={uiText("channelsName")}
-            value={name()}
-            onChange={(value) => name.set(value)}
-          />
-          <Label variant="caption">{tokenLabel()}</Label>
-          <Field
-            label={tokenLabel()}
-            value={token()}
-            masked
-            placeholder={uiText(
-              existing ? "channelsTokenKeep" : "channelsTokenHint",
-            )}
-            onChange={(value) => token.set(value)}
-          />
-          <If when={needsKey()}>
-            <Label variant="caption">{keyLabel()}</Label>
+          <FormField label={uiText("channelsName")}>
             <Field
-              label={keyLabel()}
-              value={appKey()}
-              masked
-              placeholder={uiText(
-                existing
-                  ? "channelsTokenKeep"
-                  : platform() === "dingtalk"
-                    ? "channelsAppKeyDing"
-                    : "channelsAppKeySlack",
-              )}
-              onChange={(value) => appKey.set(value)}
+              placeholder={uiText(platformLabel[platform()])}
+              label={uiText("channelsName")}
+              value={name()}
+              onChange={(value) => name.set(value)}
             />
+          </FormField>
+          <FormField label={tokenLabel()} error={tokenField.error()}>
+            <Field
+              label={tokenLabel()}
+              value={token()}
+              masked
+              invalid={Boolean(tokenField.error())}
+              placeholder={uiText(
+                existing ? "channelsTokenKeep" : "channelsTokenHint",
+              )}
+              onBlur={tokenField.reveal}
+              onChange={(value) => token.set(value)}
+            />
+          </FormField>
+          <If when={needsKey()}>
+            <FormField label={keyLabel()} error={keyField.error()}>
+              <Field
+                label={keyLabel()}
+                value={appKey()}
+                masked
+                invalid={Boolean(keyField.error())}
+                placeholder={uiText(
+                  existing
+                    ? "channelsTokenKeep"
+                    : platform() === "dingtalk"
+                      ? "channelsAppKeyDing"
+                      : "channelsAppKeySlack",
+                )}
+                onBlur={keyField.reveal}
+                onChange={(value) => appKey.set(value)}
+              />
+            </FormField>
           </If>
           <If when={legacy}>
             <SettingRow name={uiText("channelsGroup")} wide>

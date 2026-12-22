@@ -4,7 +4,7 @@ import type { Delivery } from "./outbox";
 import { effect, keymap, signal, View } from "nsh";
 import { colors, Label, row } from "../../components";
 import { StatusDot } from "../../components/status-dot";
-import { opacity, space } from "../../components/tokens";
+import { opacity, radius, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
@@ -290,8 +290,9 @@ export function HeldMessages(props: {
                 )}
                 style={{
                   borderWidth: 1,
-                  borderColor: c().border,
-                  backgroundColor: entry().failure ? c().redFill : c().canvas,
+                  borderRadius: radius.md,
+                  borderColor: entry().failure ? c().red : c().border,
+                  backgroundColor: c().surface,
                 }}
               >
                 <View

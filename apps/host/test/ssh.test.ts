@@ -629,7 +629,7 @@ describe("the user's ssh config", () => {
     }
   });
 
-  it("does not offer at a sync an alias of a host brought from the config and forgotten since; added again by hand, it is a host again", async () => {
+  it("keeps a forgotten config alias visible to the picker without re-adding it on sync; re-adding restores it", async () => {
     const { world, add, close } = await yard({ config: CONFIG });
     try {
       const first = await world.call<SshHostResults["importConfig"]>(
@@ -642,8 +642,8 @@ describe("the user's ssh config", () => {
         hostId: first.hosts[0]!.id,
       });
       expect(world.sshHosts()).toEqual([]);
-      // The config still names the alias, and it is not listed as one to add; what else the
-      // config names still is.
+      // The config still names the alias: it remains listed (so the picker can re-fill it),
+      // marked as previously removed so sync does not silently add it back.
       const listed = await world.call<SshHostResults["configHosts"]>(
         "sshHosts",
         "configHosts",
@@ -652,9 +652,18 @@ describe("the user's ssh config", () => {
       expect(listed.hosts.map((one) => one.alias)).toEqual([
         "included",
         "lab",
+        "nas",
         "concrete-b",
         "after-match",
       ]);
+      expect(listed.hosts.find((one) => one.alias === "nas")).toMatchObject({
+        alias: "nas",
+        alreadyAdded: false,
+        previouslyRemoved: true,
+      });
+      expect(
+        listed.hosts.find((one) => one.alias === "lab")?.previouslyRemoved,
+      ).toBeUndefined();
       // Named to an import all the same, it is passed over: nothing is added for it, and the
       // rest of the import is as it would be.
       const again = await world.call<SshHostResults["importConfig"]>(
@@ -665,8 +674,8 @@ describe("the user's ssh config", () => {
       expect(again).toMatchObject({ added: 1, existed: 0 });
       expect(again.hosts.map((one) => one.host)).toEqual(["included"]);
       expect(world.sshHosts()).toHaveLength(1);
-      // Added again by hand, as any host is: the same host, back with it; and the alias is one
-      // added from then on.
+      // Added again (e.g. via Fill from ~/.ssh/config…): the same host comes back, and the alias
+      // is already added with previouslyRemoved cleared.
       const back = await add({ host: "nas", port: 2222, username: "lab" });
       expect(back).toMatchObject({
         existed: false,
@@ -677,9 +686,31 @@ describe("the user's ssh config", () => {
         "configHosts",
         {},
       );
-      expect(last.hosts.find((one) => one.alias === "nas")?.alreadyAdded).toBe(
-        true,
-      );
+      expect(last.hosts.find((one) => one.alias === "nas")).toMatchObject({
+        alreadyAdded: true,
+      });
+      expect(
+        last.hosts.find((one) => one.alias === "nas")?.previouslyRemoved,
+      ).toBeUndefined();
+
+      // Even if re-added on a different port/user (creating a new row while the old row remains
+      // removed_at IS NOT NULL), the alias is reported as alreadyAdded without previouslyRemoved.
+      await world.call("sshHosts", "remove", {
+        hostId: first.hosts[0]!.id,
+      });
+      await add({ host: "nas", port: 2223, username: "lab" });
+      const readdedDifferentPort = await world.call<
+        SshHostResults["configHosts"]
+      >("sshHosts", "configHosts", {});
+      expect(
+        readdedDifferentPort.hosts.find((one) => one.alias === "nas"),
+      ).toMatchObject({
+        alreadyAdded: true,
+      });
+      expect(
+        readdedDifferentPort.hosts.find((one) => one.alias === "nas")
+          ?.previouslyRemoved,
+      ).toBeUndefined();
     } finally {
       await close();
     }

@@ -1,12 +1,12 @@
 import { expect, open, test } from "nsh/test";
-import { avatar } from "../src/components/tokens";
+import { avatar, icon, space } from "../src/components/tokens";
 
 const fixture = "./fixtures/leader-tasks-rail.tsx";
 const rail = "id:leader-tasks >> ";
 
 const openRail = (
   options: {
-    scenario?: "mixed" | "history-only" | "empty";
+    scenario?: "mixed" | "history-only" | "empty" | "alignment";
     controls?: boolean;
     width?: number;
     height?: number;
@@ -303,6 +303,130 @@ for (const width of [390, 310, 280] as const) {
       )!;
       const metaRight = app.layout("id:leader-task-status-t-188")!;
       expect(metaLeft.x + metaLeft.width).toBeLessThanOrEqual(metaRight.x);
+
+      app.dispose();
+    });
+  }
+}
+
+for (const locale of ["zh-CN", "en-US"] as const) {
+  for (const width of [390, 280] as const) {
+    test(`vertically aligns running rings and review eyes across varying time widths (${locale}, ${width}px)`, async () => {
+      const app = await openRail({
+        scenario: "alignment",
+        locale,
+        width,
+        height: 1100,
+      });
+      await app.waitFor("id:leader-task-row-a-inline");
+
+      const expectedTimes =
+        locale === "zh-CN"
+          ? {
+              "a-rev-now": "刚刚",
+              "a-rev-min": "59 分钟前",
+              "a-rev-hr": "2 小时前",
+              "a-rev-day": "10 天前",
+              "a-run-sub": "<1 分钟",
+              "a-run-3m": "3 分钟",
+              "a-run-12m": "12 分钟",
+              "a-run-2h": "2 小时",
+              "a-run-10d": "10 天",
+              "a-run-nomark": "4 分钟",
+              "a-inline": "42 分钟前",
+            }
+          : {
+              "a-rev-now": "Just now",
+              "a-rev-min": "59 min ago",
+              "a-rev-hr": "2 h ago",
+              "a-rev-day": "10d ago",
+              "a-run-sub": "<1 min",
+              "a-run-3m": "3 min",
+              "a-run-12m": "12 min",
+              "a-run-2h": "2 h",
+              "a-run-10d": "10d",
+              "a-run-nomark": "4 min",
+              "a-inline": "42 min ago",
+            };
+
+      const iconSpecs = [
+        { id: "a-rev-now", kind: "review" },
+        { id: "a-rev-min", kind: "review" },
+        { id: "a-rev-hr", kind: "review" },
+        { id: "a-rev-day", kind: "review" },
+        { id: "a-run-sub", kind: "running" },
+        { id: "a-run-3m", kind: "running" },
+        { id: "a-run-12m", kind: "running" },
+        { id: "a-run-2h", kind: "running" },
+        { id: "a-run-10d", kind: "running" },
+        { id: "a-run-nomark", kind: "running" },
+      ] as const;
+
+      const anchor = app.layout("id:leader-task-state-review-a-rev-now")!;
+      expect(anchor.width).toBe(icon.sm);
+      const timeWidths = new Set<number>();
+
+      // Every status icon (ReviewEye and RunningRing) must share the exact same x column.
+      for (const spec of iconSpecs) {
+        const rowBox = app.layout(`id:leader-task-row-${spec.id}`)!;
+        const iconBox = app.layout(
+          `id:leader-task-state-${spec.kind}-${spec.id}`,
+        )!;
+        expect(iconBox.clipped).toBe(false);
+        expect(iconBox.x).toBe(anchor.x);
+        expect(iconBox.x + iconBox.width).toBe(anchor.x + anchor.width);
+        expect(iconBox.x + iconBox.width).toBeLessThanOrEqual(
+          rowBox.x + rowBox.width,
+        );
+      }
+
+      // Time labels stay unclipped, tightly paired to the left of their icon, and span varying widths.
+      for (const spec of iconSpecs) {
+        const iconBox = app.layout(
+          `id:leader-task-state-${spec.kind}-${spec.id}`,
+        )!;
+        const timeText = expectedTimes[spec.id];
+        const timeBox = app.layout(
+          `id:leader-task-status-${spec.id} >> text:${timeText}`,
+        )!;
+        expect(timeBox.clipped).toBe(false);
+        expect(timeBox.x + timeBox.width).toBeLessThanOrEqual(iconBox.x);
+        expect(iconBox.x - (timeBox.x + timeBox.width)).toBeLessThanOrEqual(
+          space[4] + 1,
+        );
+        timeWidths.add(Math.round(timeBox.width));
+      }
+
+      // Sanity check that the fixture actually exercises multiple distinct time label widths.
+      expect(timeWidths.size).toBeGreaterThanOrEqual(3);
+
+      // Inline text status row keeps its [label · time] order, readability, and right-edge alignment.
+      const inlineLabelText = locale === "zh-CN" ? "已停止" : "Stopped";
+      const inlineStatusBox = app.layout("id:leader-task-status-a-inline")!;
+      const inlineLabelBox = app.layout(
+        `id:leader-task-status-a-inline >> text:${inlineLabelText}`,
+      )!;
+      const inlineDotBox = app.layout(
+        "id:leader-task-status-a-inline >> text:·",
+      )!;
+      const inlineTimeBox = app.layout(
+        `id:leader-task-status-a-inline >> text:${expectedTimes["a-inline"]}`,
+      )!;
+
+      expect(inlineStatusBox.clipped).toBe(false);
+      expect(inlineLabelBox.clipped).toBe(false);
+      expect(inlineTimeBox.clipped).toBe(false);
+      expect(inlineLabelBox.x + inlineLabelBox.width).toBeLessThanOrEqual(
+        inlineDotBox.x,
+      );
+      expect(inlineDotBox.x + inlineDotBox.width).toBeLessThanOrEqual(
+        inlineTimeBox.x,
+      );
+      expect(
+        Math.abs(
+          inlineStatusBox.x + inlineStatusBox.width - (anchor.x + anchor.width),
+        ),
+      ).toBeLessThanOrEqual(1);
 
       app.dispose();
     });

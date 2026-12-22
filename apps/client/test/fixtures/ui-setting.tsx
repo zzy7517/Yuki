@@ -1,6 +1,6 @@
 import { mount, signal, Storage, Text, View } from "nsh";
 import { ActionItem, ActionMenu, Field } from "../../src/components";
-import { ToggleSwitch } from "../../src/components/toggle-switch";
+import { ToggleSwitch } from "../../src/ui/selection-controls";
 import { Screen } from "../../src/components/theme";
 import { space } from "../../src/components/tokens";
 import {

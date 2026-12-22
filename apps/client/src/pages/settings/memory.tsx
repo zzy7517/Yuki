@@ -18,7 +18,7 @@ import {
   Label,
   row,
 } from "../../components";
-import { ToggleSwitch } from "../../components/toggle-switch";
+import { ToggleSwitch } from "../../ui/selection-controls";
 import { space } from "../../components/tokens";
 import { uiText, useText } from "../../i18n";
 import { machineOfAgent } from "../../services/agent-machine";

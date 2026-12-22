@@ -99,7 +99,7 @@ export function PictureCards(props: {
                 style={{
                   height: CARD_PICTURE,
                   backgroundColor: picture().failed()
-                    ? c().redFill
+                    ? c().surface
                     : c().selected,
                   overflow: "hidden",
                 }}

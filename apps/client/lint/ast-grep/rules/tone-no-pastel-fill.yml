@@ -1,0 +1,15 @@
+id: tone-no-pastel-fill
+language: tsx
+severity: error
+message: Avoid pastel status boxes (TONE-024); use neutral surface, hairline border, and semantic linear icons.
+ignores:
+  - src/components/theme.ts
+  - src/components/palettes.ts
+  - src/pages/chat/workspace-diff.tsx
+  - src/pages/tasks/workspace-overview.tsx
+rule:
+  kind: property_identifier
+  regex: ^(blueFill|greenFill|warningFill|redFill)$
+  inside:
+    kind: member_expression
+    field: property

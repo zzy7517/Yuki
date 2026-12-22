@@ -2,6 +2,7 @@ import type {
   AgentView,
   BoardTaskView,
   ConversationSummary,
+  InteractionView,
   ProjectView,
   TaskOutputEvent,
 } from "@yuki/client-contracts";
@@ -16,7 +17,8 @@ const now = Date.now();
 const agent = (
   id: string,
   name: string,
-  runtime: AgentView["runtime"] = "codex",
+  runtime: AgentView["runtime"] = "antigravity",
+  machineId: string | null = null,
 ): AgentView => ({
   id,
   name,
@@ -25,7 +27,7 @@ const agent = (
   runtime,
   model: "fake:model",
   thinkingLevel: null,
-  machineId: null,
+  machineId,
   plugins: [],
   skippedPlugins: [],
   systemRole: null,
@@ -40,15 +42,16 @@ const agent = (
 
 const agents: AgentView[] = [
   agent("ada", "Ada", "codex"),
+  agent("neon", "Neon", "antigravity", "ssh-dj"),
   agent("mira", "Mira", "claude"),
   agent("rex", "Rex", "cursor"),
 ];
 
 const yukiProject: ProjectView = {
   id: "yuki",
-  machineId: "primary",
-  path: "/workspace/yuki",
-  display: "~/workspace/yuki",
+  machineId: "ssh-dj",
+  path: "/data/zzy/Yuki",
+  display: "/data/zzy/Yuki",
   name: "Yuki",
   kind: "project",
   ownerAgentId: null,
@@ -61,6 +64,7 @@ const yukiProject: ProjectView = {
 const omiProject: ProjectView = {
   ...yukiProject,
   id: "omi",
+  machineId: "primary",
   path: "/workspace/omi-backend",
   display: "~/workspace/omi-backend",
   name: "omi-backend",
@@ -138,19 +142,36 @@ const task = (
   }) as BoardTaskView;
 
 const initialTasks: BoardTaskView[] = [
-  // Executing task (#219): starts silent/tool-running, then streams on command.
+  // Executing local task (#219): running (thinking/tools/text).
   task("t219", 219, "Streaming task", {
     status: "in_progress",
     runId: "r219-1",
     runStatus: "running",
     assigneeAgentId: "ada",
+    usage: {
+      tokens: null,
+      model: null,
+      models: 0,
+      runs: 1,
+      runsWithoutData: 1,
+      liveSessionId: "sess-219",
+    },
   }),
-  // Executing task (#218): stays running but silent (must keep static hollow ring).
-  task("t218", 218, "Quiet running task", {
+  // Executing remote antigravity task (#228): starting/running on SSH host without text_delta yet.
+  task("t228", 228, "Remote neon task", {
     status: "in_progress",
-    runId: "r218-1",
+    runId: "r228-1",
     runStatus: "running",
-    assigneeAgentId: "mira",
+    assigneeAgentId: "neon",
+    machineId: "ssh-dj",
+  }),
+  // Starting task (#227): preparing worktree / opening remote session.
+  task("t227", 227, "Starting neon task", {
+    status: "in_progress",
+    runId: "r227-1",
+    runStatus: "starting",
+    assigneeAgentId: "neon",
+    machineId: "ssh-dj",
   }),
   // In-progress task whose run has already ended (#188): must show static TaskGlyph.
   task("t188", 188, "Stopped in-progress task", {
@@ -200,6 +221,23 @@ const initialTasks: BoardTaskView[] = [
   }),
 ];
 
+const pendingQuestion219: InteractionView = {
+  id: "ask-219",
+  sessionId: "sess-219",
+  questionId: "q-219",
+  agentId: "ada",
+  conversationId: "main-yuki",
+  replyId: null,
+  prompt: "Confirm target branch?",
+  options: ["main", "develop"],
+  multi: false,
+  status: "pending",
+  answer: null,
+  revision: 1,
+  createdAt: now,
+  updatedAt: now,
+};
+
 function Fixture() {
   const host = createHost();
   const list = <T,>(items: T[]) => ({
@@ -208,6 +246,7 @@ function Fixture() {
     version: 0,
   });
   const work = signal(initialTasks);
+  const inbox = signal<InteractionView[]>([]);
   const status = signal<"open" | "reconnecting">("open");
   const page = signal<Page>("chat");
   const selected = signal("main-yuki");
@@ -235,7 +274,7 @@ function Fixture() {
           version: 0,
         },
         conversations: list(chats),
-        inbox: list([]),
+        inbox: list(inbox()),
         tasks: list(work()),
       },
     }));
@@ -289,6 +328,20 @@ function Fixture() {
               }
             />
             <Button
+              label="219 ask question"
+              onPress={() => {
+                inbox.set([pendingQuestion219]);
+                sync();
+              }}
+            />
+            <Button
+              label="219 answer question"
+              onPress={() => {
+                inbox.set([]);
+                sync();
+              }}
+            />
+            <Button
               label="219 complete run"
               onPress={() => patchTask("t219", { runStatus: "completed" })}
             />
@@ -306,6 +359,12 @@ function Fixture() {
               label="219 active r2"
               onPress={() =>
                 emit({ taskId: "t219", runId: "r219-2", state: "active" })
+              }
+            />
+            <Button
+              label="219 idle r2"
+              onPress={() =>
+                emit({ taskId: "t219", runId: "r219-2", state: "idle" })
               }
             />
             <Button

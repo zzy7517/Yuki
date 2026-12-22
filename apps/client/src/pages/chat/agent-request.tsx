@@ -1,19 +1,12 @@
 import type { AgentRequestView, MessageView } from "@yuki/client-contracts";
 import type { Layout } from "../../components";
 import { signal, View } from "nsh";
-import {
-  Button,
-  colors,
-  focusRing,
-  Icon,
-  Label,
-  row,
-  Selectable,
-} from "../../components";
+import { Button, colors, Icon, Label, row, Selectable } from "../../components";
 import { AgentFace } from "../../components/agent-face";
 import { StatusDot } from "../../components/status-dot";
 import { showToast } from "../../components/toast";
 import { avatar, control, icon, radius, space } from "../../components/tokens";
+import { Disclosure } from "../../ui/disclosure";
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
@@ -138,129 +131,122 @@ export function AgentRequestCard(props: {
         backgroundColor: c().surface,
       }}
     >
-      <View
-        role="button"
-        accessibilityLabel={line()}
-        accessibilityState={{ expanded: open() }}
-        onPress={() => open.set(!open())}
-        hoverStyle={{ backgroundColor: c().selectedSoft }}
-        focusVisibleStyle={focusRing(c(), "inset")}
-        style={{
-          ...row,
-          alignItems: "center",
-          gap: space[8],
-          minHeight: control.touch,
-          paddingHorizontal: space[12],
-          paddingVertical: space[8],
-          cursor: "pointer",
-        }}
-      >
-        <Icon
-          name={one()?.kind === "delegate" ? "gitBranch" : "chat"}
-          size={icon.sm}
-          tone="muted"
-        />
-        <If when={phone() ? undefined : one()}>
-          {(current) => (
-            <>
-              <AgentFace id={current().from.agentId} size={avatar.sm} />
-              <AgentFace id={current().to.agentId} size={avatar.sm} />
-            </>
-          )}
-        </If>
-        <Label
-          variant="small"
-          lines={phone() ? 2 : 1}
-          style={{ flex: 1, minWidth: 0 }}
-        >
-          {line()}
-        </Label>
-        <If when={status()}>
-          {(state) => (
-            <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
-              <StatusDot
-                color={c()[tone()]}
-                running={state() === "working" || state() === "queued"}
-                failed={state() === "failed"}
-              />
-              <Label variant="caption" tone={tone()} lines={1}>
-                {statusLabel(state())}
-              </Label>
-            </View>
-          )}
-        </If>
-        <Icon name={open() ? "down" : "right"} size={icon.sm} tone="muted" />
-      </View>
-      <If when={open()}>
-        <View
+      <Disclosure.Root open={open} onOpenChange={open.set}>
+        <Disclosure.Trigger
+          label={line()}
           style={{
-            gap: space[8],
+            minHeight: control.touch,
             paddingHorizontal: space[12],
-            paddingBottom: space[12],
+            paddingVertical: space[8],
+            gap: space[8],
           }}
         >
-          <If when={one()}>
+          <Icon
+            name={one()?.kind === "delegate" ? "gitBranch" : "chat"}
+            size={icon.sm}
+            tone="muted"
+          />
+          <If when={phone() ? undefined : one()}>
             {(current) => (
               <>
-                <Label variant="caption" tone="muted">
-                  {uiText("collaborationRequest")}
-                </Label>
-                <Selectable>
-                  <Label variant="small">{current().text}</Label>
-                </Selectable>
-                <If when={current().result}>
-                  {(result) => (
-                    <>
-                      <Label variant="caption" tone="muted">
-                        {uiText("collaborationResult")}
-                      </Label>
-                      <Selectable>
-                        <Label variant="small">{result()}</Label>
-                      </Selectable>
-                    </>
-                  )}
-                </If>
-                <If when={current().detail}>
-                  {(detail) => (
-                    <Label variant="small" tone="red">
-                      {detail()}
-                    </Label>
-                  )}
-                </If>
-                <If when={current().task}>
-                  {(task) => (
-                    <Label variant="caption" tone="muted" lines={1}>
-                      {uiText("collaborationTask", {
-                        number: task().number,
-                      })}{" "}
-                      · {task().title}
-                    </Label>
-                  )}
-                </If>
-                {/* Unanswered: a request waits for nobody, so this is mostly a turn under way. */}
-                <If
-                  when={
-                    props.cancellable &&
-                    (current().status === "queued" ||
-                      current().status === "working")
-                  }
-                >
-                  <View>
-                    <Button
-                      label={uiText("collaborationCancel")}
-                      tone="ghost"
-                      labelTone="muted"
-                      size={phone() ? control.touch : control.sm}
-                      busy={busy()}
-                      onPress={cancel}
-                    />
-                  </View>
-                </If>
+                <AgentFace id={current().from.agentId} size={avatar.sm} />
+                <AgentFace id={current().to.agentId} size={avatar.sm} />
               </>
             )}
           </If>
-        </View>
-      </If>
+          <Label
+            variant="small"
+            lines={phone() ? 2 : 1}
+            style={{ flex: 1, minWidth: 0 }}
+          >
+            {line()}
+          </Label>
+          <If when={status()}>
+            {(state) => (
+              <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
+                <StatusDot
+                  color={c()[tone()]}
+                  running={state() === "working" || state() === "queued"}
+                  failed={state() === "failed"}
+                />
+                <Label variant="caption" tone={tone()} lines={1}>
+                  {statusLabel(state())}
+                </Label>
+              </View>
+            )}
+          </If>
+        </Disclosure.Trigger>
+        <Disclosure.Content>
+          <View
+            style={{
+              gap: space[8],
+              paddingHorizontal: space[12],
+              paddingBottom: space[12],
+            }}
+          >
+            <If when={one()}>
+              {(current) => (
+                <>
+                  <Label variant="caption" tone="muted">
+                    {uiText("collaborationRequest")}
+                  </Label>
+                  <Selectable>
+                    <Label variant="small">{current().text}</Label>
+                  </Selectable>
+                  <If when={current().result}>
+                    {(result) => (
+                      <>
+                        <Label variant="caption" tone="muted">
+                          {uiText("collaborationResult")}
+                        </Label>
+                        <Selectable>
+                          <Label variant="small">{result()}</Label>
+                        </Selectable>
+                      </>
+                    )}
+                  </If>
+                  <If when={current().detail}>
+                    {(detail) => (
+                      <Label variant="small" tone="red">
+                        {detail()}
+                      </Label>
+                    )}
+                  </If>
+                  <If when={current().task}>
+                    {(task) => (
+                      <Label variant="caption" tone="muted" lines={1}>
+                        {uiText("collaborationTask", {
+                          number: task().number,
+                        })}{" "}
+                        · {task().title}
+                      </Label>
+                    )}
+                  </If>
+                  {/* Unanswered: a request waits for nobody, so this is mostly a turn under way. */}
+                  <If
+                    when={
+                      props.cancellable &&
+                      (current().status === "queued" ||
+                        current().status === "working")
+                    }
+                  >
+                    <View>
+                      <Button
+                        label={uiText("collaborationCancel")}
+                        tone="ghost"
+                        labelTone="muted"
+                        size={phone() ? control.touch : control.sm}
+                        busy={busy()}
+                        onPress={cancel}
+                      />
+                    </View>
+                  </If>
+                </>
+              )}
+            </If>
+          </View>
+        </Disclosure.Content>
+      </Disclosure.Root>
     </View>
   );
 }

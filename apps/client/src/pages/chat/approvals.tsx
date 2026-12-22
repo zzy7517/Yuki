@@ -189,30 +189,24 @@ function SheetQuestion(props: {
         }}
       >
         <If when={props.sheet}>
-          <View style={{ ...row, flex: 1, gap: space[16] }}>
+          <View style={{ ...row, flex: 1, gap: space[8] }}>
             <If when={props.onConversation}>
-              <View
-                role="button"
-                accessibilityLabel={uiText("openConversation")}
+              <Button
+                label={uiText("openConversation")}
+                tone="ghost"
+                labelTone="muted"
+                size={control.sm}
                 onPress={() => props.onConversation?.()}
-                style={{ cursor: "pointer" }}
-              >
-                <Label variant="small" tone="muted">
-                  {uiText("openConversation")}
-                </Label>
-              </View>
+              />
             </If>
             <If when={props.onSource}>
-              <View
-                role="button"
-                accessibilityLabel={uiText("jumpToSource")}
+              <Button
+                label={uiText("jumpToSource")}
+                tone="ghost"
+                labelTone="muted"
+                size={control.sm}
                 onPress={() => props.onSource?.()}
-                style={{ cursor: "pointer" }}
-              >
-                <Label variant="small" tone="muted">
-                  {uiText("jumpToSource")}
-                </Label>
-              </View>
+              />
             </If>
           </View>
         </If>
@@ -290,15 +284,15 @@ function SheetProposal(props: {
             }
           >
             <If when={props.onConversation}>
-              <View
-                role="button"
-                accessibilityLabel={uiText("openConversation")}
-                onPress={() => props.onConversation?.()}
-                style={{ cursor: "pointer" }}
-              >
-                <Label variant="small" tone="muted">
-                  {uiText("proposalSeeConversation")}
-                </Label>
+              <View style={{ alignSelf: "flex-start" }}>
+                <Button
+                  label={uiText("proposalSeeConversation")}
+                  accessibilityLabel={uiText("openConversation")}
+                  tone="ghost"
+                  labelTone="muted"
+                  size={control.sm}
+                  onPress={() => props.onConversation?.()}
+                />
               </View>
             </If>
           </If>

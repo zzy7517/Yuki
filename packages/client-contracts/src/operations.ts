@@ -187,6 +187,7 @@ export const OPERATION_ACTIONS = {
     "addRepo",
     "updateRepo",
     "removeRepo",
+    "listRemoteBranches",
     "discoverCheckouts",
     "bindCheckout",
     "unbindCheckout",

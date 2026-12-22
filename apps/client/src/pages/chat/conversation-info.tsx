@@ -4,7 +4,7 @@ import { View } from "nsh";
 import { colors, grow, Icon, Label, row, SmoothScroll } from "../../components";
 import { AgentFace } from "../../components/agent-face";
 import { EmptyState } from "../../components/empty-state";
-import { CloseButton } from "../../components/navigation-buttons";
+import { CloseButton } from "../../ui/button";
 import {
   avatar,
   control,

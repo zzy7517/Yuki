@@ -22,6 +22,7 @@ import {
   textStyle,
 } from "../../../components";
 import { Badge } from "../../../ui/badge";
+import { SearchField } from "../../../ui/search-field";
 import { showToast } from "../../../components/toast";
 import { shownWhile } from "../../../components/pending";
 import {
@@ -115,11 +116,14 @@ export function SshHostForm(props: {
     portOk() ? undefined : uiText("sshPortRange"),
   );
   const valid = () => hostField.valid() && portField.valid();
-  /** X, Esc or the backdrop: from the alias picker that is Back, elsewhere it closes. */
+  /** Return from the alias picker to the form, clearing any blur error from leaving the form. */
+  const backToForm = () => {
+    hostField.reset();
+    page.set("form");
+  };
   const close = () => {
     if (busy()) return;
-    if (page() === "config") page.set("form");
-    else props.onClose();
+    props.onClose();
   };
 
   /** The aliases of ~/.ssh/config, read when the picker is opened (never before, as opening the form is no reason to run `ssh -G` over them). */
@@ -160,9 +164,12 @@ export function SshHostForm(props: {
       identityFile.set("");
       configKeys.set(resolved.identityFiles);
       if (name().trim() === "") name.set(resolved.alias);
+      hostField.reset();
+      portField.reset();
       page.set("form");
       showToast({ title: uiText("sshConfigFilled", { alias }) });
     } catch (problem) {
+      hostField.reset();
       page.set("form");
       failure.set(sshFailure(problem));
     } finally {
@@ -170,10 +177,10 @@ export function SshHostForm(props: {
     }
   }
 
-  /** Every alias not added yet, as the config describes them. */
+  /** Every new alias not added yet (skipping ones previously removed by the user). */
   async function importAll() {
     const aliases = (config() ?? [])
-      .filter((one) => !one.alreadyAdded)
+      .filter((one) => !one.alreadyAdded && !one.previouslyRemoved)
       .map((one) => one.alias);
     if (aliases.length === 0 || busy()) return;
     busy.set(true);
@@ -274,7 +281,9 @@ export function SshHostForm(props: {
   const cell = (share: number): ViewStyle =>
     phone() ? { width: "100%" } : { flex: share, minWidth: 0 };
   const notAdded = () =>
-    (config() ?? []).filter((one) => !one.alreadyAdded).length;
+    (config() ?? []).filter(
+      (one) => !one.alreadyAdded && !one.previouslyRemoved,
+    ).length;
   const aliases = () => {
     const words = filter().trim().toLowerCase();
     const all = config() ?? [];
@@ -335,15 +344,15 @@ export function SshHostForm(props: {
           <Label variant="small" tone="muted">
             {uiText("sshConfigPickerHint")}
           </Label>
-          <Field
+          <SearchField
             label={uiText("sshFilterHosts")}
             placeholder={uiText("sshConfigFilterPlaceholder")}
             value={filter()}
             autoFocus={!phone()}
             onChange={filter.set}
-            style={{
+            inputStyle={{
               ...field,
-              paddingHorizontal: space[12],
+              paddingLeft: space[12],
               backgroundColor: c().canvas,
             }}
           />
@@ -481,7 +490,7 @@ export function SshHostForm(props: {
           tone="ghost"
           size={size()}
           disabled={busy()}
-          onPress={() => page.set("form")}
+          onPress={backToForm}
         />
       </View>
     </>
@@ -548,7 +557,9 @@ export function SshHostForm(props: {
                   onChange={target.set}
                   onSubmit={() => void save()}
                   invalid={!!hostField.error()}
-                  onBlur={hostField.reveal}
+                  onBlur={() => {
+                    if (page() === "form") hostField.reveal();
+                  }}
                   style={field}
                 />,
                 hostField.error,
@@ -586,7 +597,9 @@ export function SshHostForm(props: {
                   value={port()}
                   onChange={port.set}
                   invalid={!!portField.error()}
-                  onBlur={portField.reveal}
+                  onBlur={() => {
+                    if (page() === "form") portField.reveal();
+                  }}
                   onSubmit={() => void save()}
                   style={field}
                 />,
@@ -708,8 +721,17 @@ export function SshHostForm(props: {
       phonePage={phone()}
       overPhoneNavigation={phone()}
       modalFocus
+      dismissible={!busy()}
       width={phone() ? undefined : dialogWidth.lg}
       height={phone() ? "100%" : dialogHeight}
+      // X, Esc or the backdrop: from the alias picker that is Back, elsewhere it closes.
+      beforeClose={() => {
+        if (page() === "config") {
+          backToForm();
+          return false;
+        }
+        return true;
+      }}
       onClose={close}
     >
       <If when={page() === "config"} else={form()}>

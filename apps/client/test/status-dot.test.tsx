@@ -10,9 +10,9 @@ test("failure takes priority over running and stays readable at small sizes", ()
   expect(dotFace({ size: dotSize })).toBe("disc");
 });
 
-test("a failure's dot is drawn as a cross, not a filled disc; a small one stays a disc", async () => {
+test("a status mark renders as a 1.5px linear SVG glyph at standard sizes; tiny marks stay filled", async () => {
   const app = await open(fixture, { width: 400, height: 200 });
-  expect(app.viewStyle("id:disc")?.backgroundColor).toBe("#006cb5ff");
+  expect(app.viewStyle("id:disc")?.backgroundColor).toBeUndefined();
   expect(app.viewStyle("id:cross")?.backgroundColor).toBeUndefined();
   expect(app.viewStyle("id:small")?.backgroundColor).toBe("#c61623ff");
 });
@@ -31,7 +31,7 @@ for (const reducedMotion of [false, true]) {
     await app.clock!.runFor(800);
     expect(app.viewStyle(mark)?.opacity ?? 1).toBe(1);
     await app.press("label:Be still");
-    expect(app.viewStyle(mark)?.backgroundColor).toBe("#006cb5ff");
+    expect(app.viewStyle(mark)?.backgroundColor).toBeUndefined();
     expect(app.layout(mark)?.width).toBe(before?.width);
   });
 }

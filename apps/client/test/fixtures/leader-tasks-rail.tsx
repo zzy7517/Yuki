@@ -132,6 +132,93 @@ function otherChatTasks(count: number): BoardTaskView[] {
 
 function initialTasks(): BoardTaskView[] {
   if (scenario === "empty") return otherChatTasks(20);
+  if (scenario === "alignment") {
+    return [
+      makeTask("a-rev-now", 240, "验证待验收刚刚更新时的图标对齐", {
+        status: "in_review",
+        assigneeAgentId: "a-claude",
+        projectId: "p-setsuna",
+        runStatus: "completed",
+        lastActivityAt: now - 20_000,
+      }),
+      makeTask("a-rev-min", 239, "验证待验收双位数分钟前的图标对齐", {
+        status: "in_review",
+        assigneeAgentId: "a-codex",
+        projectId: "p-setsuna",
+        runStatus: "completed",
+        lastActivityAt: now - 59 * minute,
+      }),
+      makeTask("a-rev-hr", 238, "验证待验收小时前的图标对齐", {
+        status: "in_review",
+        assigneeAgentId: "a-cursor",
+        projectId: "p-layerfs",
+        runStatus: "completed",
+        lastActivityAt: now - 2 * hour,
+      }),
+      makeTask("a-rev-day", 237, "验证待验收多天前的图标对齐", {
+        status: "in_review",
+        assigneeAgentId: "a-claude",
+        projectId: "p-orca",
+        runStatus: "completed",
+        lastActivityAt: now - 10 * day,
+      }),
+      makeTask("a-run-sub", 236, "验证运行不足一分钟时的蓝圈对齐", {
+        status: "in_progress",
+        assigneeAgentId: "a-codex",
+        projectId: "p-setsuna",
+        runStatus: "starting",
+        runStartedAt: now - 20_000,
+        lastActivityAt: now - 20_000,
+      }),
+      makeTask("a-run-3m", 235, "验证运行三分钟时的蓝圈对齐", {
+        status: "in_progress",
+        assigneeAgentId: "a-claude",
+        projectId: "p-setsuna",
+        runStatus: "running",
+        runStartedAt: now - 3 * minute,
+        lastActivityAt: now - 1 * minute,
+      }),
+      makeTask("a-run-12m", 234, "验证运行十二分钟时的蓝圈对齐", {
+        status: "in_progress",
+        assigneeAgentId: "a-cursor",
+        projectId: "p-layerfs",
+        runStatus: "running",
+        runStartedAt: now - 12 * minute,
+        lastActivityAt: now - 1 * minute,
+      }),
+      makeTask("a-run-2h", 233, "验证运行两小时时的蓝圈对齐", {
+        status: "in_progress",
+        assigneeAgentId: "a-codex",
+        projectId: "p-orca",
+        runStatus: "running",
+        runStartedAt: now - 2 * hour,
+        lastActivityAt: now - 5 * minute,
+      }),
+      makeTask("a-run-10d", 232, "验证运行十天时的蓝圈对齐", {
+        status: "in_progress",
+        assigneeAgentId: "a-claude",
+        projectId: "p-setsuna",
+        runStatus: "running",
+        runStartedAt: now - 10 * day,
+        lastActivityAt: now - 1 * hour,
+      }),
+      makeTask("a-run-nomark", 231, "验证无运行时标志行与有标志行蓝圈对齐", {
+        status: "in_progress",
+        assigneeAgentId: "deleted-agent",
+        projectId: "p-setsuna",
+        runStatus: "running",
+        runStartedAt: now - 4 * minute,
+        lastActivityAt: now - 1 * minute,
+      }),
+      makeTask("a-inline", 230, "验证文字状态行间距与截断不受图标对齐影响", {
+        status: "in_progress",
+        assigneeAgentId: "a-cursor",
+        projectId: "p-companion",
+        runStatus: "interrupted",
+        lastActivityAt: now - 42 * minute,
+      }),
+    ];
+  }
   if (scenario === "history-only") {
     return [
       makeTask("t-194", 194, "重构任务侧栏执行者标志与改派同步逻辑", {

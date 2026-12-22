@@ -10,8 +10,10 @@ import { problemDetail } from "../../../services/problem-text";
 import { useHost } from "../../../services/host";
 import {
   Button,
+  createFieldValidation,
   dialogWidth,
   Field,
+  FormField,
   Label,
   Modal,
   Segmented,
@@ -265,29 +267,55 @@ export function ServerForm(props: {
     }
   }
 
+  const nameField = createFieldValidation(() => {
+    const trimmed = draft().name.trim();
+    if (!nameOk(trimmed)) return uiText("mcpNameRule");
+    if (taken().includes(trimmed)) return uiText("mcpNameTaken");
+    return undefined;
+  });
+  const urlField = createFieldValidation(() =>
+    draft().transport !== "stdio" && problemOf(draft()) === "url"
+      ? uiText("mcpUrlRule")
+      : undefined,
+  );
+  const commandField = createFieldValidation(() =>
+    draft().transport === "stdio" && problemOf(draft()) === "command"
+      ? uiText("mcpCommandNeeded")
+      : undefined,
+  );
+
   /** The form: what starts the server, the values it needs, who it is given to, and what it is for. */
   const form = (): JSX.Element => (
     <View style={{ gap: space[12] }}>
-      <Named name={uiText("mcpName")}>
+      <FormField
+        label={uiText("mcpName")}
+        error={
+          problem() === "taken"
+            ? uiText("mcpNameTaken")
+            : problem() === "name"
+              ? uiText("mcpNameRule")
+              : nameField.error()
+        }
+      >
         <Field
           label={uiText("mcpName")}
           value={one().name}
           placeholder={uiText("mcpNamePlaceholder")}
-          invalid={problem() === "name" || problem() === "taken"}
+          invalid={
+            problem() === "name" ||
+            problem() === "taken" ||
+            Boolean(nameField.error())
+          }
+          onBlur={nameField.reveal}
           onChange={(value) => {
             named.set(true);
             set({ name: value });
             problem.set(undefined);
           }}
         />
-      </Named>
-      <If when={problem() === "name" || problem() === "taken"}>
-        <Label variant="small" tone="red">
-          {uiText(problem() === "taken" ? "mcpNameTaken" : "mcpNameRule")}
-        </Label>
-      </If>
+      </FormField>
       {/* As wide as its three names, not as the form. */}
-      <Named name={uiText("mcpTransport")}>
+      <FormField label={uiText("mcpTransport")}>
         <View style={{ alignSelf: "flex-start" }}>
           <Segmented
             options={[
@@ -305,29 +333,30 @@ export function ServerForm(props: {
             }
           />
         </View>
-      </Named>
+      </FormField>
       <If
         when={stdio()}
         else={
           <>
-            <Named name={uiText("mcpUrl")}>
+            <FormField
+              label={uiText("mcpUrl")}
+              error={
+                problem() === "url" ? uiText("mcpUrlRule") : urlField.error()
+              }
+            >
               <Field
                 label={uiText("mcpUrl")}
                 value={one().url}
                 placeholder="https://mcp.example.com/mcp"
-                invalid={problem() === "url"}
+                invalid={problem() === "url" || Boolean(urlField.error())}
                 style={mono()}
+                onBlur={urlField.reveal}
                 onChange={(value) => {
                   setLaunch({ url: value });
                   problem.set(undefined);
                 }}
               />
-            </Named>
-            <If when={problem() === "url"}>
-              <Label variant="small" tone="red">
-                {uiText("mcpUrlRule")}
-              </Label>
-            </If>
+            </FormField>
             <KeyValueEditor
               label={uiText("mcpHeaders")}
               rows={one().headers}
@@ -338,25 +367,28 @@ export function ServerForm(props: {
         }
       >
         <>
-          <Named name={uiText("mcpCommand")}>
+          <FormField
+            label={uiText("mcpCommand")}
+            error={
+              problem() === "command"
+                ? uiText("mcpCommandNeeded")
+                : commandField.error()
+            }
+          >
             <Field
               label={uiText("mcpCommand")}
               value={one().command}
               placeholder="npx"
-              invalid={problem() === "command"}
+              invalid={problem() === "command" || Boolean(commandField.error())}
               style={mono()}
+              onBlur={commandField.reveal}
               onChange={(value) => {
                 setLaunch({ command: value });
                 problem.set(undefined);
               }}
             />
-          </Named>
-          <If when={problem() === "command"}>
-            <Label variant="small" tone="red">
-              {uiText("mcpCommandNeeded")}
-            </Label>
-          </If>
-          <Named name={uiText("mcpArgs")}>
+          </FormField>
+          <FormField label={uiText("mcpArgs")}>
             <Field
               label={uiText("mcpArgs")}
               value={one().args}
@@ -364,7 +396,7 @@ export function ServerForm(props: {
               style={mono()}
               onChange={(value) => setLaunch({ args: value })}
             />
-          </Named>
+          </FormField>
           <KeyValueEditor
             label={uiText("mcpEnv")}
             rows={one().env}
@@ -396,20 +428,15 @@ export function ServerForm(props: {
           onChange={(ticked) => set({ agents: ticked })}
         />
       </View>
-      <View style={{ gap: space[4] }}>
-        <Named name={uiText("mcpAbout")}>
-          <Field
-            label={uiText("mcpAbout")}
-            value={one().about}
-            placeholder={uiText("mcpAboutPlaceholder")}
-            maxLength={200}
-            onChange={(value) => set({ about: value })}
-          />
-        </Named>
-        <Label variant="small" tone="muted">
-          {uiText("mcpAboutHint")}
-        </Label>
-      </View>
+      <FormField label={uiText("mcpAbout")} hint={uiText("mcpAboutHint")}>
+        <Field
+          label={uiText("mcpAbout")}
+          value={one().about}
+          placeholder={uiText("mcpAboutPlaceholder")}
+          maxLength={200}
+          onChange={(value) => set({ about: value })}
+        />
+      </FormField>
       <If when={existing !== undefined && existing.transport !== "stdio"}>
         {existing === undefined ? undefined : <SignInBox id={existing.id} />}
       </If>
@@ -507,16 +534,6 @@ export function ServerForm(props: {
         </View>
       </View>
     </Modal>
-  );
-}
-
-/** A field with its name over it: the name stays once the field is filled. */
-function Named(props: { name: string; children: JSX.Element }) {
-  return (
-    <View style={{ gap: space[4] }}>
-      <Label variant="caption">{props.name}</Label>
-      {props.children}
-    </View>
   );
 }
 

@@ -25,6 +25,7 @@ import { StatusDot } from "../../../components/status-dot";
 import { showToast } from "../../../components/toast";
 import { control, icon, space, weight } from "../../../components/tokens";
 import { createDataTable, DataTableToolbar } from "../../../ui/data-table";
+import { SearchField } from "../../../ui/search-field";
 import { uiText, useText } from "../../../i18n";
 import { compareByName } from "../../../services/agent-machine";
 import { useHost } from "../../../services/host";
@@ -587,7 +588,7 @@ export function SshHostsSection(props: {
       host.call<SshHostResults["configHosts"]>("sshHosts", "configHosts", {}),
     );
     const aliases = (config?.hosts ?? [])
-      .filter((one) => !one.alreadyAdded)
+      .filter((one) => !one.alreadyAdded && !one.previouslyRemoved)
       .map((one) => one.alias);
     if (config === undefined || aliases.length === 0) {
       syncing.set(false);
@@ -657,7 +658,7 @@ export function SshHostsSection(props: {
         phone={tall()}
       >
         <If when={hosts().length >= filterFrom || !!filter()}>
-          <Field
+          <SearchField
             label={uiText("sshFilterHosts")}
             placeholder={uiText("sshFilterHosts")}
             value={filter()}
@@ -665,6 +666,8 @@ export function SshHostsSection(props: {
             onChange={filter.set}
             style={{
               width: phone() ? filterWidth.phone : filterWidth.desktop,
+            }}
+            inputStyle={{
               backgroundColor: c().canvas,
             }}
           />

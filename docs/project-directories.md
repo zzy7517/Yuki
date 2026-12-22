@@ -327,7 +327,8 @@ const { tasks } = await call("tasks", "create", {
 - **创建与迁移**：`projects.createGit` 可在不绑定任何机器时创建 Git 项目；`projects.add({ asGit: true })` 可从已有带远端的 Git 目录直接创建并绑定；`projects.convertToGit` 支持将既有本地 Git 项目原地转为 Git 项目，保留原项目 ID、任务、聊天与本机目录。迁移 `0056-git-projects.sql` 离线执行，既有项目全部保持 `local`。
 - **发现、校验与浅克隆**：首次在某机器使用时，先经 `projects.discoverCheckouts` 只读检索同源目录（按 `canonical_key` 跨 HTTPS/SSH 匹配），再经 `projects.bindCheckout` 校验 Git 根与远端一致性；需要克隆时经用户确认调用 `places.clone({ branch, shallow: true })`（[`packages/places/src/clone.ts`](../packages/places/src/clone.ts) 传 `--depth 1 --single-branch`），完成后自动绑定。
 - **派工与工作树基线**：`tasks.create` / `board.make` 校验目标机器与执行者同机且已绑定检出（缺失时返回 `machine_checkout_missing`），并将执行机记录在 `task.machine_id`。任务首次创建隔离工作树前，[`prepareGitRemoteBase`](../apps/host/src/git-remotes.ts) 对目标机主检出执行只读 `git fetch`（不碰工作区），默认从 `origin/<默认分支>` 建工作树；跨机依赖分支未推送时明确拒绝而不静默回退；浅克隆仓库在 [`cleanup.ts`](../packages/reposcan/src/cleanup.ts) 的历史合并证明中保守保留分支。
-- **能力门禁与兼容**：新增操作 `projects.createGit`、`addRepo`、`updateRepo`、`removeRepo`、`discoverCheckouts`、`bindCheckout`、`unbindCheckout`、`setMachineConfig`、`convertToGit`；旧主机不声明时客户端保持原有本地项目界面。
+- **远端分支只读查询**：`projects.listRemoteBranches` 通过 [`listMachineRemoteBranches`](../apps/host/src/git-remotes.ts) 执行带 `-c protocol.ext.allow=never` 与 `--` 分隔的只读 `git ls-remote --symref -- <target> HEAD refs/heads/*`（不改工作区）。默认优先使用已绑定该仓库且在线的机器/目录（按最近使用时间排序，本机与 SSH 远端守护进程均复用 `Machine.git`），失败时按需在同机回退 HTTPS/SSH 协议并尝试项目关联机器、本机及其他在线 SSH 机器；超时、认证失败、仓库未找到、网络不可达或已绑定机器离线均返回分类错误码（`remote_branch_timeout` / `remote_branch_auth` / `remote_branch_not_found` / `remote_branch_unreachable` / `remote_branch_bound_offline` / `machine_offline`）。
+- **能力门禁与兼容**：新增操作 `projects.createGit`、`addRepo`、`updateRepo`、`removeRepo`、`listRemoteBranches`、`discoverCheckouts`、`bindCheckout`、`unbindCheckout`、`setMachineConfig`、`convertToGit`；旧主机不声明时客户端保持原有本地项目界面（不声明 `projects.listRemoteBranches` 时「配置默认分支」回退为纯手动输入）。
 
 ---
 

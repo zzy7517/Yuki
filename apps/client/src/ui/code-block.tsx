@@ -1,6 +1,6 @@
 import { computed, Scroll, signal, View } from "nsh";
 import { colors, row } from "../components/theme";
-import { control, space, weight } from "../components/tokens";
+import { border, control, radius, space, weight } from "../components/tokens";
 import { uiText } from "../i18n";
 import { Button } from "./button";
 import { CopyButton } from "./copy-button";
@@ -8,27 +8,35 @@ import { Selectable } from "./selectable";
 import { Label } from "./text";
 
 const blockHeight = 224;
+const lineNumberWidth = 28;
 
 /** A selectable snippet. Long logs start at the latest lines. Copy always uses the source. */
 export function CodeBlock(props: {
   title: string;
   code: string;
   copyLabel: string;
+  language?: string;
+  showLineNumbers?: boolean;
   tailLines?: number;
 }) {
   const c = colors();
   const expanded = signal(false);
   const preview = computed(() => {
     const full = props.code.trimEnd();
+    const allLines = full.split("\n");
     const limit = Math.floor(props.tailLines ?? 0);
-    const lines = limit > 0 ? full.split("\n") : [];
-    const clipped = lines.length > limit && limit > 0;
+    const clipped = allLines.length > limit && limit > 0;
+    const shownLines =
+      clipped && !expanded() ? allLines.slice(-limit) : allLines;
+    const startLine = clipped && !expanded() ? allLines.length - limit + 1 : 1;
     return {
       full,
       limit,
-      count: lines.length,
+      count: allLines.length,
       clipped,
-      text: clipped ? lines.slice(-limit).join("\n") : full,
+      shownLines,
+      startLine,
+      text: clipped ? allLines.slice(-limit).join("\n") : full,
     };
   });
 
@@ -43,6 +51,13 @@ export function CodeBlock(props: {
         >
           {props.title}
         </Label>
+        <If when={props.language}>
+          {(lang) => (
+            <Label variant="caption" tone="faint" mono>
+              {lang()}
+            </Label>
+          )}
+        </If>
         <CopyButton
           value={() => props.code}
           label={props.copyLabel}
@@ -52,12 +67,53 @@ export function CodeBlock(props: {
           size={control.sm}
         />
       </View>
-      <Scroll style={{ maxHeight: blockHeight, backgroundColor: c().surface }}>
-        <Selectable style={{ padding: space[12] }}>
-          <Label variant="caption" mono>
-            {expanded() ? preview().full : preview().text}
-          </Label>
-        </Selectable>
+      <Scroll
+        style={{
+          maxHeight: blockHeight,
+          backgroundColor: c().surface,
+          borderWidth: border.hair,
+          borderColor: c().border,
+          borderRadius: radius.md,
+        }}
+      >
+        <If
+          when={props.showLineNumbers}
+          else={
+            <Selectable style={{ padding: space[12] }}>
+              <Label variant="caption" mono>
+                {expanded() ? preview().full : preview().text}
+              </Label>
+            </Selectable>
+          }
+        >
+          <View style={{ padding: space[12], gap: space[1] }}>
+            <Each of={preview().shownLines}>
+              {(line, idx) => (
+                <View
+                  style={{ ...row, alignItems: "flex-start", gap: space[8] }}
+                >
+                  <Label
+                    variant="caption"
+                    tone="faint"
+                    mono
+                    style={{
+                      width: lineNumberWidth,
+                      textAlign: "right",
+                      flexShrink: 0,
+                    }}
+                  >
+                    {String(preview().startLine + idx())}
+                  </Label>
+                  <Selectable style={{ flex: 1, minWidth: 0 }}>
+                    <Label variant="caption" mono>
+                      {line() || " "}
+                    </Label>
+                  </Selectable>
+                </View>
+              )}
+            </Each>
+          </View>
+        </If>
       </Scroll>
       <If when={preview().clipped}>
         <Button

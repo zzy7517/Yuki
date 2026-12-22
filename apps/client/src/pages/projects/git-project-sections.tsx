@@ -31,11 +31,12 @@ import {
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { ConfirmDialog, FieldDialog } from "../../ui";
+import { ConfirmDialog } from "../../ui";
 import { useHostChoices } from "../hosts/host-choices";
 import { useHostConnect } from "../hosts/host-list";
 import { RuntimeButton } from "../settings/agents/runtime";
 import { LayerPanel } from "../settings/layerfs-panel";
+import { GitBranchDialog } from "./git-branch-dialog";
 import { GitCheckoutDialog } from "./git-checkout-dialog";
 import { projectFailure } from "./project-failure";
 
@@ -50,7 +51,6 @@ export function GitReposSection(props: {
   const c = colors();
   const type = textFaces();
   const editingBranch = signal<ProjectRepoView | undefined>(undefined);
-  const branchDraft = signal("");
   const addingRepo = signal(false);
   const newUrl = signal("");
   const newBranch = signal("");
@@ -58,25 +58,6 @@ export function GitReposSection(props: {
   const error = signal<string | undefined>(undefined);
 
   const repos = () => props.project.repos ?? [];
-
-  async function saveBranch() {
-    const target = editingBranch();
-    if (!target || busy()) return;
-    busy.set(true);
-    error.set(undefined);
-    try {
-      await host.call("projects", "updateRepo", {
-        projectId: props.project.id,
-        repoId: target.id,
-        defaultBranch: branchDraft().trim() || null,
-      });
-      editingBranch.set(undefined);
-    } catch (problem) {
-      error.set(projectFailure(problem).text);
-    } finally {
-      busy.set(false);
-    }
-  }
 
   async function addRepo() {
     if (!newUrl().trim() || busy()) return;
@@ -158,8 +139,6 @@ export function GitReposSection(props: {
                   <ActionItem
                     label={uiText("gitEditBranch")}
                     onSelect={() => {
-                      branchDraft.set(repo().defaultBranch ?? "");
-                      error.set(undefined);
                       editingBranch.set(repo());
                     }}
                   />
@@ -196,19 +175,15 @@ export function GitReposSection(props: {
       </View>
 
       <If when={editingBranch()}>
-        <FieldDialog
-          title={uiText("gitEditBranch")}
-          label={uiText("apGitDefaultBranch")}
-          saveLabel={uiText("gitSaveBranch")}
-          value={branchDraft()}
-          phone={props.phone}
-          busy={busy()}
-          valid
-          error={error()}
-          onChange={branchDraft.set}
-          onSave={() => void saveBranch()}
-          onClose={() => editingBranch.set(undefined)}
-        />
+        {(target) => (
+          <GitBranchDialog
+            project={props.project}
+            repo={target()}
+            phone={props.phone}
+            onSaved={() => editingBranch.set(undefined)}
+            onClose={() => editingBranch.set(undefined)}
+          />
+        )}
       </If>
 
       <If when={addingRepo()}>

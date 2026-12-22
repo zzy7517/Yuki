@@ -4,9 +4,11 @@
  * or index of a machine's main checkout.
  */
 import {
+  remoteUrlForProtocol,
   sanitizeGitRemote,
   type SanitizedGitRemote,
 } from "@yuki/client-contracts";
+import type { GitReply } from "@yuki/reposcan";
 import type { AskGit } from "./git";
 import type { Machine } from "./machine-work";
 
@@ -287,4 +289,298 @@ export async function prepareGitRemoteBase(
       ? `The branch ${candidateRef} does not exist on remote ${remote}.`
       : `Could not reach remote ${remote} to resolve ${candidateRef}: ${fetched.said}`,
   );
+}
+
+/** Per-attempt timeout for read-only remote branch discovery (`git ls-remote`). */
+export const REMOTE_BRANCHES_TIMEOUT_MS = 15_000;
+
+export type RemoteBranchFailureCode =
+  | "remote_branch_timeout"
+  | "remote_branch_auth"
+  | "remote_branch_not_found"
+  | "remote_branch_unreachable"
+  | "no_git"
+  | "remote_branch_failed";
+
+export interface ClassifiedRemoteBranchFailure {
+  code: RemoteBranchFailureCode;
+  message: string;
+  detail: string;
+}
+
+const SYMREF_HEAD_RE = /^ref:\s+refs\/heads\/(\S+)\s+HEAD$/;
+const REF_HEAD_RE = /^[0-9a-fA-F]{40,64}\s+refs\/heads\/(\S+)$/;
+const UNSAFE_TARGET_RE = /[\s\r\n\0\u0000-\u001f\u007f]/;
+
+/** Parse `git ls-remote --symref -- <target> HEAD refs/heads/*` output into sorted branch names. */
+export function parseLsRemoteHeads(stdout: string): {
+  branches: string[];
+  defaultBranch: string | null;
+} {
+  let defaultBranch: string | null = null;
+  const seen = new Set<string>();
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "") continue;
+    const symref = SYMREF_HEAD_RE.exec(line);
+    if (symref !== null) {
+      const name = symref[1]!;
+      if (name !== "" && !name.endsWith("^{}")) defaultBranch = name;
+      continue;
+    }
+    const ref = REF_HEAD_RE.exec(line);
+    if (ref !== null) {
+      const name = ref[1]!;
+      if (name !== "" && !name.endsWith("^{}")) seen.add(name);
+    }
+  }
+  const rest = [...seen]
+    .filter((name) => name !== defaultBranch)
+    .sort((a, b) => a.localeCompare(b));
+  const branches =
+    defaultBranch !== null && seen.has(defaultBranch)
+      ? [defaultBranch, ...rest]
+      : rest;
+  return { branches, defaultBranch };
+}
+
+function sanitizeGitDetail(said: string): string {
+  return said
+    .replace(/(https?:\/\/)([^/\s@]+)@/gi, "$1***@")
+    .trim()
+    .slice(0, 400);
+}
+
+/** Classify a `git ls-remote` failure into a clear user-facing error code and sanitized detail. */
+export function classifyRemoteBranchFailure(
+  reply: Extract<GitReply, { ok: false }>,
+): ClassifiedRemoteBranchFailure {
+  const detail = sanitizeGitDetail(reply.said);
+  if (reply.why === "missing") {
+    return {
+      code: "no_git",
+      message: "Git is not installed on the target machine.",
+      detail,
+    };
+  }
+  if (reply.why === "timeout") {
+    return {
+      code: "remote_branch_timeout",
+      message: "Timed out while fetching remote branches.",
+      detail,
+    };
+  }
+  if (
+    /(?:permission denied|authentication failed|could not read username|could not read password|host key verification failed|terminal prompts disabled|access denied|publickey|returned error:\s*40[13]\b|invalid username or (?:password|token)|support for password authentication was removed)/i.test(
+      reply.said,
+    )
+  ) {
+    return {
+      code: "remote_branch_auth",
+      message: "Authentication failed while fetching remote branches.",
+      detail,
+    };
+  }
+  if (
+    /(?:repository not found|does not appear to be a git repository|returned error:\s*404\b|project not found)/i.test(
+      reply.said,
+    )
+  ) {
+    return {
+      code: "remote_branch_not_found",
+      message: "Remote repository was not found or access was denied.",
+      detail,
+    };
+  }
+  if (
+    /(?:could not resolve host|connection refused|connection timed out|operation timed out|network is unreachable|no route to host|failed to connect|unable to access|ssl certificate|temporary failure in name resolution|connection reset|kex_exchange_identification|could not read from remote repository)/i.test(
+      reply.said,
+    )
+  ) {
+    return {
+      code: "remote_branch_unreachable",
+      message: "Could not reach the Git remote repository.",
+      detail,
+    };
+  }
+  return {
+    code: "remote_branch_failed",
+    message: "Could not fetch remote branches.",
+    detail,
+  };
+}
+
+function isSafeRemoteTarget(target: string): boolean {
+  return (
+    target !== "" && !target.startsWith("-") && !UNSAFE_TARGET_RE.test(target)
+  );
+}
+
+/**
+ * Run a single read-only `git ls-remote --symref -- <target> HEAD refs/heads/*` via `askGit`.
+ * Enforces `protocol.ext.allow=never` and `--` argument separation with no shell execution.
+ */
+export async function queryRemoteBranches(
+  askGit: AskGit,
+  input: {
+    cwd: string;
+    target: string;
+    limitMs?: number;
+  },
+): Promise<
+  | { ok: true; branches: string[]; defaultBranch: string | null }
+  | { ok: false; reply: Extract<GitReply, { ok: false }> }
+> {
+  const target = input.target.trim();
+  if (!isSafeRemoteTarget(target)) {
+    return {
+      ok: false,
+      reply: {
+        ok: false,
+        why: "refused",
+        said: "Invalid Git remote target.",
+      },
+    };
+  }
+  const reply = await askGit(
+    [
+      "-c",
+      "protocol.ext.allow=never",
+      "ls-remote",
+      "--symref",
+      "--",
+      target,
+      "HEAD",
+      "refs/heads/*",
+    ],
+    input.cwd,
+    "list remote branches",
+    input.limitMs ?? REMOTE_BRANCHES_TIMEOUT_MS,
+  );
+  if (!reply.ok) return { ok: false, reply };
+  return { ok: true, ...parseLsRemoteHeads(reply.stdout) };
+}
+
+const FAILURE_PRIORITY: Readonly<Record<RemoteBranchFailureCode, number>> = {
+  remote_branch_auth: 5,
+  remote_branch_not_found: 4,
+  remote_branch_timeout: 3,
+  remote_branch_unreachable: 2,
+  remote_branch_failed: 1,
+  no_git: 0,
+};
+
+export function pickPrimaryRemoteBranchFailure(
+  current: ClassifiedRemoteBranchFailure | undefined,
+  next: ClassifiedRemoteBranchFailure,
+): ClassifiedRemoteBranchFailure {
+  if (current === undefined) return next;
+  return FAILURE_PRIORITY[next.code] > FAILURE_PRIORITY[current.code]
+    ? next
+    : current;
+}
+
+/**
+ * Query remote branches on one machine: prefers the machine's bound checkout remote when available,
+ * then falls back to the repository's sanitized URL and alternate HTTPS/SSH protocol on auth/not-found.
+ */
+export async function listMachineRemoteBranches(
+  askGit: AskGit,
+  input: {
+    fallbackCwd: string;
+    repoRemoteUrl: string;
+    checkout?: {
+      path: string;
+      remoteName: string;
+      preferredRemoteUrl?: string | null;
+    };
+    limitMs?: number;
+  },
+): Promise<
+  | { ok: true; branches: string[]; defaultBranch: string | null }
+  | { ok: false; failure: ClassifiedRemoteBranchFailure }
+> {
+  const limitMs = input.limitMs ?? REMOTE_BRANCHES_TIMEOUT_MS;
+  let bestFailure: ClassifiedRemoteBranchFailure | undefined;
+
+  if (
+    input.checkout !== undefined &&
+    isSafeRemoteTarget(input.checkout.remoteName)
+  ) {
+    const attempt = await queryRemoteBranches(askGit, {
+      cwd: input.checkout.path,
+      target: input.checkout.remoteName,
+      limitMs,
+    });
+    if (attempt.ok) return attempt;
+    const classified = classifyRemoteBranchFailure(attempt.reply);
+    bestFailure = pickPrimaryRemoteBranchFailure(bestFailure, classified);
+    if (attempt.reply.why === "missing" || attempt.reply.why === "timeout") {
+      return { ok: false, failure: bestFailure };
+    }
+  }
+
+  const urls: string[] = [];
+  const pushUrl = (raw: string | null | undefined): void => {
+    if (raw === undefined || raw === null) return;
+    const sanitized = sanitizeGitRemote(raw);
+    if (!sanitized.ok) return;
+    if (!urls.includes(sanitized.remoteUrl)) urls.push(sanitized.remoteUrl);
+  };
+  pushUrl(input.checkout?.preferredRemoteUrl);
+  pushUrl(input.repoRemoteUrl);
+
+  const primarySanitized = sanitizeGitRemote(input.repoRemoteUrl);
+  const altUrl =
+    primarySanitized.ok &&
+    (primarySanitized.protocol === "https" ||
+      primarySanitized.protocol === "ssh")
+      ? remoteUrlForProtocol(
+          primarySanitized.remoteUrl,
+          primarySanitized.protocol === "ssh" ? "https" : "ssh",
+        )
+      : null;
+
+  for (const url of urls) {
+    const attempt = await queryRemoteBranches(askGit, {
+      cwd: input.fallbackCwd,
+      target: url,
+      limitMs,
+    });
+    if (attempt.ok) return attempt;
+    const classified = classifyRemoteBranchFailure(attempt.reply);
+    bestFailure = pickPrimaryRemoteBranchFailure(bestFailure, classified);
+    if (attempt.reply.why === "missing" || attempt.reply.why === "timeout") {
+      return { ok: false, failure: bestFailure };
+    }
+  }
+
+  if (
+    altUrl !== null &&
+    !urls.includes(altUrl) &&
+    bestFailure !== undefined &&
+    (bestFailure.code === "remote_branch_auth" ||
+      bestFailure.code === "remote_branch_not_found")
+  ) {
+    const sanitizedAlt = sanitizeGitRemote(altUrl);
+    if (sanitizedAlt.ok) {
+      const attempt = await queryRemoteBranches(askGit, {
+        cwd: input.fallbackCwd,
+        target: sanitizedAlt.remoteUrl,
+        limitMs,
+      });
+      if (attempt.ok) return attempt;
+      const classified = classifyRemoteBranchFailure(attempt.reply);
+      bestFailure = pickPrimaryRemoteBranchFailure(bestFailure, classified);
+    }
+  }
+
+  return {
+    ok: false,
+    failure: bestFailure ?? {
+      code: "remote_branch_failed",
+      message: "Could not fetch remote branches.",
+      detail: "",
+    },
+  };
 }

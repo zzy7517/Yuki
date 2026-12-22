@@ -14,7 +14,7 @@ import {
   Selectable,
 } from "../../../components";
 import { showToast } from "../../../components/toast";
-import { ToggleSwitch } from "../../../components/toggle-switch";
+import { ToggleSwitch } from "../../../ui/selection-controls";
 import { control, radius, space, weight } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { follow, useHost } from "../../../services/host";

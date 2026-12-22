@@ -55,7 +55,7 @@ import { TaskWorkspace } from "../tasks/task-workspace";
 import { projectFailure, type ProjectFailure } from "./project-failure";
 import { ProjectSkills } from "./project-skills";
 import { LayerPanel } from "../settings/layerfs-panel";
-import { ToggleSwitch } from "../../components/toggle-switch";
+import { ToggleSwitch } from "../../ui/selection-controls";
 import { CollaborationList } from "../chat/agent-request";
 import {
   hasProjectChats,

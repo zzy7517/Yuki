@@ -1,7 +1,7 @@
 import type { Layout } from "../../components";
 import { View } from "nsh";
 import { colors, Header, Label } from "../../components";
-import { DownloadProgressBar } from "../../components/download-progress";
+import { DownloadProgressBar } from "../../ui/progress";
 import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { localProgress } from "./local-host";

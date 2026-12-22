@@ -433,7 +433,7 @@ export function TabletTaskList(props: {
                 task().id === props.selected
                   ? c().selected
                   : justCompleted(task().id)
-                    ? c().greenFill
+                    ? c().greenFill // design-value: momentary completion flash before row leaves list
                     : undefined,
               cursor: "pointer",
               ...hoverFade(),

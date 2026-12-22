@@ -20,6 +20,7 @@ import {
   textFaces,
   textStyle,
 } from "../../components";
+import { createFieldValidation, FormField } from "../../ui";
 import { sendShortcut } from "../../components/editor";
 import { showToast } from "../../components/toast";
 import { control, space } from "../../components/tokens";
@@ -212,6 +213,9 @@ export function NewTask(props: {
       );
   const titleOf = (id: string) =>
     host.tasks().find((task) => task.id === id)?.title ?? "";
+  const titleField = createFieldValidation(() =>
+    title().trim() ? undefined : uiText("newTaskTitlePlaceholder"),
+  );
   const description = createDescription({
     text: "",
     onSubmit: () => void save(),
@@ -260,6 +264,7 @@ export function NewTask(props: {
     if (!free()) conversation.set("");
   }
   async function save() {
+    titleField.reveal();
     if (!ready()) return;
     busy.set(true);
     const text = description.read();
@@ -326,12 +331,13 @@ export function NewTask(props: {
         }
       >
         <View style={{ gap: space[12] }}>
-          <View style={{ gap: space[4] }}>
-            <Label variant="caption">{uiText("title")}</Label>
+          <FormField label={uiText("title")} error={titleField.error()}>
             <Field
               label={uiText("title")}
               placeholder={uiText("newTaskTitlePlaceholder")}
               value={title()}
+              invalid={Boolean(titleField.error())}
+              onBlur={titleField.reveal}
               onChange={title.set}
               style={{
                 height: control.lg,
@@ -340,16 +346,15 @@ export function NewTask(props: {
                 borderColor: c().strong,
               }}
             />
-          </View>
-          <View style={{ gap: space[4] }}>
-            <Label variant="caption">{uiText("description")}</Label>
+          </FormField>
+          <FormField label={uiText("description")}>
             <DescriptionBox
               description={description}
               label={uiText("description")}
               placeholder={uiText("newTaskDescriptionPlaceholder")}
               phone={props.phone}
             />
-          </View>
+          </FormField>
         </View>
         <View style={{ gap: space[8], flexShrink: 0 }}>
           <NewTaskRow label={uiText("newTaskStart")}>

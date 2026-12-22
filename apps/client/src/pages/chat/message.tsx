@@ -1389,11 +1389,7 @@ export function Message(props: {
               borderColor: props.delivery?.failure ? c().red : c().border,
               borderRadius: radius.xl,
               overflow: "hidden",
-              backgroundColor: props.delivery?.failure
-                ? c().redFill
-                : props.phone
-                  ? c().selected
-                  : c().surface,
+              backgroundColor: props.phone ? c().selected : c().surface,
               opacity:
                 props.delivery && !props.delivery.failure ? opacity.muted : 1,
               paddingVertical: space[8],

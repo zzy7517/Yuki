@@ -22,7 +22,7 @@ import {
   SmoothScroll,
 } from "../../../components";
 import { AgentFace } from "../../../components/agent-face";
-import { CloseButton } from "../../../components/navigation-buttons";
+import { CloseButton } from "../../../ui/button";
 import { StatusDot } from "../../../components/status-dot";
 import {
   avatar,
