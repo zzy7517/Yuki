@@ -66,6 +66,7 @@ import {
   Sessions,
   Unavailable,
   type HeldLanding,
+  type Live,
   type SessionRecord,
 } from "../sessions";
 import { offline } from "../ssh/runtimes";
@@ -413,8 +414,8 @@ export class Engine {
     this.#machines = deps.machines;
     this.#files = new AgentFiles({
       primary: () => deps.machines?.primaryId,
-      takesImages: (runtimeId, machineId) =>
-        deps.sessions.takesImages(runtimeId, machineId),
+      takesImages: (runtimeId, machineId, sessionId) =>
+        deps.sessions.takesImages(runtimeId, machineId, sessionId),
     });
     this.#onReply = deps.onReply;
     this.#onWorking = deps.onWorking;
@@ -1311,7 +1312,9 @@ export class Engine {
     try {
       if (!("conversationId" in input)) return await running.steer(input.text);
       const conversation = this.#conversations.require(input.conversationId);
-      const prepared = await this.messageFor(conversation, agentId, input);
+      const prepared = await this.messageFor(conversation, agentId, input, {
+        sessionId: running.sessionId,
+      });
       if (
         running !== this.#joinable(conversation.id, agentId) ||
         !(await running.steer(prepared.text, prepared.images))
@@ -1367,6 +1370,10 @@ export class Engine {
     conversation: ConversationRecord,
     agentId: string,
     message: MessageRecord,
+    options?: {
+      sessionId?: string | null | undefined;
+      images?: boolean | undefined;
+    },
   ) {
     const agent = this.#agents.require(agentId);
     const participant = this.#conversations.participant(
@@ -1374,7 +1381,14 @@ export class Engine {
       agentId,
     );
     if (!participant) throw new Error("The agent left this conversation.");
-    return this.#briefingFor(conversation, participant, message, agent, true);
+    return this.#briefingFor(
+      conversation,
+      participant,
+      message,
+      agent,
+      true,
+      options,
+    );
   }
 
   /* ---------------------------------------------------------------- stop */
@@ -1884,9 +1898,11 @@ export class Engine {
     // A withdrawal may need to deliver its turn here. Native queueing would
     // let this newer input bypass that turn as soon as the runtime is idle.
     if (this.#recalls.pending(laneKey(conversation.id, agentId))) return;
-    const files = (await this.#filesFor(conversation, [trigger], agent)).get(
-      trigger.id,
-    );
+    const files = (
+      await this.#filesFor(conversation, [trigger], agent, {
+        sessionId: participant.sessionId,
+      })
+    ).get(trigger.id);
     const input = [text, ...(files?.lines ?? [])].join("\n");
     const images = files?.images ?? [];
     if (input.trim() === "" && images.length === 0) return;
@@ -2463,39 +2479,84 @@ export class Engine {
           : undefined;
       // Messages go over on the new session's first turn. A slash command cannot both carry
       // that transcript and be executed, so the messages win until the session holds them.
-      const transferred =
-        direct && fresh
-          ? await this.#transferFor(conversation, trigger, agent)
-          : undefined;
-      const told =
-        transferred ??
-        (command !== undefined
-          ? {
-              text: command,
-              // The command itself was delivered, even when it opened the session.
-              seen: trigger.seq,
-              images: [] as readonly InputImage[],
-            }
-          : await this.#briefingFor(
-              conversation,
-              shown ?? participant,
-              trigger,
-              agent,
+      const compose = async (images: boolean) => {
+        const transferred =
+          direct && fresh
+            ? await this.#transferFor(conversation, trigger, agent, { images })
+            : undefined;
+        const told =
+          transferred ??
+          (command !== undefined
+            ? {
+                text: command,
+                // The command itself was delivered, even when it opened the session.
+                seen: trigger.seq,
+                images: [] as readonly InputImage[],
+              }
+            : await this.#briefingFor(
+                conversation,
+                shown ?? participant,
+                trigger,
+                agent,
+                false,
+                { images },
+              ));
+        const verbatim = transferred === undefined && command !== undefined;
+        const remembered =
+          !verbatim && trigger.author === "user" && !trigger.data.channel
+            ? await this.memoryNote(conversation.id, agent.id, trigger.id)
+            : "";
+        // What the project shares of other agents' task reports, for a turn that is told its words
+        // here: never for a slash command, which reaches the runtime as it was written.
+        const reports =
+          this.#reports === undefined ||
+          verbatim ||
+          workspaceTaskId !== undefined
+            ? undefined
+            : this.#reports.for(project, agent.id, {
+                conversationId: conversation.id,
+                upTo: trigger.seq,
+              });
+        return {
+          prompt: verbatim
+            ? told.text
+            : `${carried ?? ""}${location.note}${this.#leaderNote(agent, conversation.id, project)}${reports?.text ?? ""}${remembered}${told.text}`,
+          images: told.images,
+          verbatim,
+          compact: verbatim && command !== undefined && bareCompact(command),
+          // The runtime took the words: what they told of is not told again.
+          accepted:
+            this.#reports === undefined || reports?.seen === undefined
+              ? undefined
+              : () => this.#reports!.told(project.id, agent.id, reports.seen!),
+          // A chat told in full was told up to the message that woke it; its own reply to that
+          // message is its own too, so the mark stands on that row, as a briefing leaves it.
+          seen:
+            transferred === undefined
+              ? told.seen
+              : Math.max(transferred.seen, reply.seq),
+        };
+      };
+
+      const knownImages = await this.#sessions.imageSupport(
+        agent.runtime,
+        agent.machineId,
+        session.id,
+      );
+      const hasAttachment =
+        filesOfRow(trigger).length > 0 ||
+        (direct &&
+          fresh &&
+          !conversation.ownContext &&
+          this.#timeline
+            .after(conversation.id, 0)
+            .some(
+              (row) => row.seq < trigger.seq && filesOfRow(row).length > 0,
             ));
-      const verbatim = transferred === undefined && command !== undefined;
-      const remembered =
-        !verbatim && trigger.author === "user" && !trigger.data.channel
-          ? await this.memoryNote(conversation.id, agent.id, trigger.id)
-          : "";
-      // What the project shares of other agents' task reports, for a turn that is told its words
-      // here: never for a slash command, which reaches the runtime as it was written.
-      const reports =
-        this.#reports === undefined || verbatim || workspaceTaskId !== undefined
-          ? undefined
-          : this.#reports.for(project, agent.id, {
-              conversationId: conversation.id,
-              upTo: trigger.seq,
-            });
+      const deferFiles = knownImages === undefined && hasAttachment;
+      const eager = deferFiles
+        ? undefined
+        : await compose(knownImages ?? false);
 
       await this.turn(
         {
@@ -2509,20 +2570,17 @@ export class Engine {
           name: `${agent.name} · ${conversation.name}`,
         },
         {
-          prompt: verbatim
-            ? told.text
-            : `${carried ?? ""}${location.note}${this.#leaderNote(agent, conversation.id, project)}${reports?.text ?? ""}${remembered}${told.text}`,
-          images: told.images,
-          // The runtime took the words: what they told of is not told again.
-          accepted:
-            this.#reports === undefined || reports?.seen === undefined
-              ? undefined
-              : () => this.#reports!.told(project.id, agent.id, reports.seen!),
+          prompt: eager?.prompt ?? "",
+          images: eager?.images ?? [],
+          ...(deferFiles
+            ? { prepare: (live) => compose(live.takesImages) }
+            : {}),
+          accepted: eager?.accepted,
           go: () => this.#timeline.get(replyId)?.status === "working",
-          compact: verbatim && command !== undefined && bareCompact(command),
+          compact: eager?.compact === true,
           options: {
             hostQuestions: direct,
-            verbatim,
+            verbatim: eager?.verbatim === true,
             // The turn is this chat's, whatever chat the session was opened for.
             chat: conversation.id,
             // A row of the host's that woke it may carry a request of another agent it is to
@@ -2538,12 +2596,7 @@ export class Engine {
           conversation,
           reply,
           agent,
-          // A chat told in full was told up to the message that woke it; its own reply to that
-          // message is its own too, so the mark stands on that row, as a briefing leaves it.
-          seen:
-            transferred === undefined
-              ? told.seen
-              : Math.max(transferred.seen, reply.seq),
+          seen: eager?.seen,
         },
       );
     } catch (error) {
@@ -2623,6 +2676,13 @@ export class Engine {
     input: {
       prompt: string;
       images: readonly InputImage[];
+      /** Build prompt and images after opening the session when image support is negotiated at open. */
+      prepare?: (live: Live) => Promise<{
+        prompt: string;
+        images: readonly InputImage[];
+        seen?: number | undefined;
+        accepted?: (() => void) | undefined;
+      }>;
       go: () => boolean;
       compact?: boolean;
       finalAnswerPrompt?: (rows: RunOutcome["rows"]) => string | undefined;
@@ -2636,13 +2696,15 @@ export class Engine {
           conversation: ConversationRecord;
           reply: MessageRecord;
           agent: AgentSnapshot;
-          seen: number;
+          seen: number | undefined;
         },
   ): Promise<RunOutcome & { failureText?: string }> {
     const { session, agent, name } = work;
     const target = "reply" in destination ? destination : undefined;
     const replyId =
       "reply" in destination ? destination.reply.id : destination.privateId;
+    let resolvedSeen = target?.seen;
+    let resolvedAccepted = input.accepted;
     if (target) {
       // A stop may arrive while files are loading. A reattached turn is
       // already running and must be drained even if a stop is pending.
@@ -2658,14 +2720,15 @@ export class Engine {
       );
       // An unsuccessful first launch must still hand off history on retry.
       if (
-        !target.conversation.directAgentId ||
-        !target.conversation.ownContext ||
-        work.resumed !== undefined
+        resolvedSeen !== undefined &&
+        (!target.conversation.directAgentId ||
+          !target.conversation.ownContext ||
+          work.resumed !== undefined)
       )
         this.#conversations.setSeen(
           target.conversation.id,
           agent.id,
-          target.seen,
+          resolvedSeen,
         );
     }
     const running = new Running(this.#sessions, replyId, session.id);
@@ -2691,7 +2754,7 @@ export class Engine {
           runFrom: number;
         }) => {
           running.sessionId = sessionId;
-          input.accepted?.();
+          resolvedAccepted?.();
           // A runtime can reopen in a replacement session between turns.
           const opened = this.#sessions.live(sessionId);
           if (opened) {
@@ -2701,13 +2764,14 @@ export class Engine {
           work.onStart?.(work.session);
           if (!target) return;
           if (
+            resolvedSeen !== undefined &&
             target.conversation.directAgentId &&
             target.conversation.ownContext
           )
             this.#conversations.setSeen(
               target.conversation.id,
               agent.id,
-              target.seen,
+              resolvedSeen,
             );
           const row = this.#timeline.get(running.replyId);
           if (!row) return;
@@ -2745,9 +2809,30 @@ export class Engine {
             rows: this.#sessions.turnRows(session.id, from),
           };
       } else {
+        const promptInput = input.prepare
+          ? async (live: Live) => {
+              const built = await input.prepare!(live);
+              if (built.accepted !== undefined)
+                resolvedAccepted = built.accepted;
+              if (built.seen !== undefined) {
+                resolvedSeen = built.seen;
+                if (
+                  target &&
+                  (!target.conversation.directAgentId ||
+                    !target.conversation.ownContext)
+                )
+                  this.#conversations.setSeen(
+                    target.conversation.id,
+                    agent.id,
+                    built.seen,
+                  );
+              }
+              return { prompt: built.prompt, images: built.images };
+            }
+          : input.prompt;
         const result = await (input.compact
           ? this.#sessions.compact(session, agent, input.prompt, name, hooks)
-          : this.#sessions.run(session, agent, input.prompt, name, hooks));
+          : this.#sessions.run(session, agent, promptInput, name, hooks));
         work.session = result.record;
         outcome = result;
       }
@@ -3297,6 +3382,10 @@ export class Engine {
     conversation: ConversationRecord,
     shown: readonly MessageRecord[],
     me: AgentSnapshot,
+    options?: {
+      sessionId?: string | null | undefined;
+      images?: boolean | undefined;
+    },
   ) {
     const handed = new Map<
       string,
@@ -3306,7 +3395,7 @@ export class Engine {
     for (const row of shown) {
       const files = filesOfRow(row);
       if (files.length === 0) continue;
-      handing ??= await this.#files.handedTo(me);
+      handing ??= await this.#files.handedTo(me, options);
       handed.set(
         row.id,
         await this.#attachments.tell(
@@ -3337,13 +3426,17 @@ export class Engine {
     conversation: ConversationRecord,
     trigger: MessageRecord,
     me: AgentSnapshot,
+    options?: {
+      sessionId?: string | null | undefined;
+      images?: boolean | undefined;
+    },
   ): Promise<(Briefing & { images: readonly InputImage[] }) | undefined> {
     if (conversation.directAgentId && conversation.ownContext) {
       const background = this.handoffBefore(conversation.id, trigger.seq);
       if (!background) return undefined;
-      const files = (await this.#filesFor(conversation, [trigger], me)).get(
-        trigger.id,
-      );
+      const files = (
+        await this.#filesFor(conversation, [trigger], me, options)
+      ).get(trigger.id);
       return {
         text: background + [trigger.text, ...(files?.lines ?? [])].join("\n"),
         seen: trigger.seq,
@@ -3356,7 +3449,7 @@ export class Engine {
       .filter((row) => row.seq < trigger.seq);
     if (!history.length) return undefined;
     const shown = [...history, trigger];
-    const handed = await this.#filesFor(conversation, shown, me);
+    const handed = await this.#filesFor(conversation, shown, me, options);
     const transferred = messageHandoff({
       meName: me.name,
       me: me.id,
@@ -3386,6 +3479,10 @@ export class Engine {
     trigger: MessageRecord,
     me: AgentSnapshot,
     joining = false,
+    options?: {
+      sessionId?: string | null | undefined;
+      images?: boolean | undefined;
+    },
   ): Promise<Briefing & { images: readonly InputImage[] }> {
     // The task scheduler delivers each pending message explicitly. Replaying
     // unseen rows here would leak queued messages into an earlier steer.
@@ -3408,7 +3505,10 @@ export class Engine {
     const shown = rows.some((row) => row.id === trigger.id)
       ? rows
       : [...rows, trigger];
-    const handed = await this.#filesFor(conversation, shown, me);
+    const handed = await this.#filesFor(conversation, shown, me, {
+      sessionId: options?.sessionId ?? participant.sessionId,
+      images: options?.images,
+    });
     return {
       ...briefing({
         conversation: conversation.name,

@@ -16,7 +16,7 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@botiverse/oar": "0.155.0",
+    "@botiverse/oar": "0.157.0",
     "@yuki/client-contracts": "*"
   },
   "devDependencies": {

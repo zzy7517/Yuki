@@ -147,6 +147,177 @@ describe("a message with a file", () => {
     }
   });
 
+  it("defers image capability to the opened session handshake when sessionCapabilities omits images", async () => {
+    const told: string[] = [];
+    const seen: number[] = [];
+    const scripted = runtimeOf("antigravity", (turn) => {
+      told.push(turn.input);
+      seen.push(turn.images.length);
+      turn.say("I see the negotiated image.");
+    });
+    // OAR ACP runtimes (e.g. Antigravity) omit `images` before open and report it on
+    // `session.capabilities.images` after `initialize`.
+    const runtime = {
+      ...scripted,
+      sessionCapabilities: () => ({ steer: true }),
+    };
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    try {
+      const agent = await world.agent("Neon", "antigravity");
+      const { project } = await world.project();
+      const conversation = await world.conversation(project.id, [agent.id]);
+      const firstFile = await attach(
+        world,
+        "conversations",
+        conversation.id,
+        "upload-acp-1",
+        PICTURE,
+      );
+      // Cold session: no session is open before sending the first image.
+      const first = await world.send({
+        conversationId: conversation.id,
+        text: "what is this?",
+        mentions: [agent.id],
+        attachments: [firstFile.id],
+      });
+      expect(
+        (await world.settled(conversation.id, first.replies[0]!.id, "done"))
+          .status,
+      ).toBe("done");
+      expect(told[0]).toContain(
+        `- shot.png (image/png, ${PICTURE.byteLength} B): open it at `,
+      );
+      expect(told[0]).not.toContain("this runtime takes no images");
+      expect(seen).toEqual([1]);
+
+      // Warm session: subsequent image also uses the opened session capability.
+      const secondFile = await attach(
+        world,
+        "conversations",
+        conversation.id,
+        "upload-acp-2",
+        PICTURE,
+      );
+      const second = await world.send({
+        conversationId: conversation.id,
+        text: "and this one?",
+        mentions: [agent.id],
+        attachments: [secondFile.id],
+      });
+      expect(
+        (await world.settled(conversation.id, second.replies[0]!.id, "done"))
+          .status,
+      ).toBe("done");
+      expect(told[1]).toContain("open it at");
+      expect(seen).toEqual([1, 1]);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("drops images when sessionCapabilities omits images and the opened session reports images: false", async () => {
+    const told: string[] = [];
+    const seen: number[] = [];
+    const scripted = runtimeOf("antigravity", (turn) => {
+      told.push(turn.input);
+      seen.push(turn.images.length);
+      turn.say("No image capability on this handshake.");
+    });
+    const runtime = {
+      ...scripted,
+      sessionCapabilities: () => ({ steer: true }),
+      session: async (
+        installation: Parameters<typeof scripted.session>[0],
+        options: Parameters<typeof scripted.session>[1],
+      ) => {
+        const opened = await scripted.session(installation, options);
+        return {
+          ...opened,
+          capabilities: { ...opened.capabilities, images: false },
+        };
+      },
+    };
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    try {
+      const agent = await world.agent("Neon", "antigravity");
+      const { project } = await world.project();
+      const conversation = await world.conversation(project.id, [agent.id]);
+      const made = await attach(
+        world,
+        "conversations",
+        conversation.id,
+        "upload-acp-no-img",
+        PICTURE,
+      );
+      const sent = await world.send({
+        conversationId: conversation.id,
+        text: "look",
+        mentions: [agent.id],
+        attachments: [made.id],
+      });
+      expect(
+        (await world.settled(conversation.id, sent.replies[0]!.id, "done"))
+          .status,
+      ).toBe("done");
+      expect(told[0]).toContain(
+        `- shot.png (image/png, ${PICTURE.byteLength} B): this runtime takes no images`,
+      );
+      expect(told[0]).not.toContain("open it at");
+      expect(seen).toEqual([0]);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("passes description and comment images to a task executor whose runtime omits sessionCapabilities.images", async () => {
+    const told: string[] = [];
+    const seen: number[] = [];
+    const scripted = runtimeOf("antigravity", (turn) => {
+      told.push(turn.input);
+      seen.push(turn.images.length);
+      turn.say("Seen on task.");
+    });
+    const runtime = {
+      ...scripted,
+      sessionCapabilities: () => ({ steer: true }),
+    };
+    const world = await World.start({
+      runtimes: registryOf(runtime),
+      isRepository: async () => false,
+    });
+    try {
+      const agent = await world.agent("Neon", "antigravity");
+      const work = join(world.dataDir, "work-acp");
+      mkdirSync(work, { recursive: true });
+      const { project } = await world.project(work);
+      const made = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: project.id,
+          tasks: [{ title: "Inspect screenshot", assignee: agent.id }],
+        })
+      ).tasks[0]!;
+      const file = await attach(
+        world,
+        "tasks",
+        made.id,
+        "upload-task-acp",
+        PICTURE,
+      );
+      await world.sendTask(made.id, {
+        text: "check this image",
+        attachments: [file.id],
+      });
+      await until(
+        () => told.some((one) => one.includes("open it at")),
+        "the task comment's image to reach the antigravity executor",
+      );
+      expect(told.at(-1)).not.toContain("this runtime takes no images");
+      expect(seen.some((count) => count > 0)).toBe(true);
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("serves anything that is not a picture as bytes to save, never as a page", async () => {
     const world = await World.start({
       runtimes: registryOf(runtimeOf("claude", (turn) => turn.say("ok"))),

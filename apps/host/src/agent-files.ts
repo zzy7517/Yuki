@@ -43,10 +43,11 @@ export class AgentFiles {
    * caller has no table of machines, and then no named machine is this one.
    */
   readonly #primary: () => string | undefined;
-  /** Whether a runtime on a machine takes images, as that machine's installation says (`Sessions.takesImages`). */
+  /** Whether a runtime on a machine takes images, as that machine's installation or open session says (`Sessions.takesImages`). */
   readonly #takesImages: (
     runtimeId: string,
     machineId?: string | null,
+    sessionId?: string | null,
   ) => Promise<boolean>;
 
   constructor(deps: {
@@ -54,6 +55,7 @@ export class AgentFiles {
     takesImages: (
       runtimeId: string,
       machineId?: string | null,
+      sessionId?: string | null,
     ) => Promise<boolean>;
   }) {
     this.#primary = deps.primary;
@@ -62,18 +64,29 @@ export class AgentFiles {
 
   /**
    * What one agent's files are told of: whether the bytes are on the machine it works on, and
-   * whether that machine's runtime takes images.
+   * whether that machine's runtime or open session takes images.
    *
    * An agent that is not there reads as this machine's, taking none: its prompt is never given an
    * image no runtime of its would accept, and a file stays named rather than handed over.
    */
   async handedTo(
     agent: Pick<AgentSnapshot, "runtime" | "machineId"> | undefined,
+    options?: {
+      sessionId?: string | null | undefined;
+      images?: boolean | undefined;
+    },
   ): Promise<Handing> {
     if (agent === undefined) return { onThisMachine: true, images: false };
     return {
       onThisMachine: onThisHost(this.#primary(), agent.machineId),
-      images: await this.#takesImages(agent.runtime, agent.machineId),
+      images:
+        options?.images !== undefined
+          ? options.images
+          : await this.#takesImages(
+              agent.runtime,
+              agent.machineId,
+              options?.sessionId,
+            ),
     };
   }
 }

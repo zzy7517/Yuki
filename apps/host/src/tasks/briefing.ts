@@ -109,8 +109,8 @@ export class TaskBriefing {
   constructor(private readonly deps: Sources) {
     this.#files = new AgentFiles({
       primary: () => deps.machine().id,
-      takesImages: (runtimeId, machineId) =>
-        deps.sessions.takesImages(runtimeId, machineId),
+      takesImages: (runtimeId, machineId, sessionId) =>
+        deps.sessions.takesImages(runtimeId, machineId, sessionId),
     });
   }
 
@@ -122,6 +122,10 @@ export class TaskBriefing {
     carriesOn: boolean,
     words: readonly Said[],
     native: boolean,
+    options?: {
+      sessionId?: string | null | undefined;
+      images?: boolean | undefined;
+    },
   ) {
     // A continuing session already has its task and worktree instructions.
     // After a restart the queue can outlive the in-memory message list.
@@ -135,7 +139,7 @@ export class TaskBriefing {
 
     let images: InputImage[] = [];
     if (!carriesOn && task.descriptionAttachments.length > 0) {
-      const files = await this.#descriptionFiles(task, agent);
+      const files = await this.#descriptionFiles(task, agent, options);
       if (files.lines.length > 0)
         prompt = `${prompt}\n\n${files.lines.join("\n")}`;
       images = [...files.images];
@@ -155,10 +159,14 @@ export class TaskBriefing {
   async #descriptionFiles(
     task: Task,
     agent: AgentSnapshot,
+    options?: {
+      sessionId?: string | null | undefined;
+      images?: boolean | undefined;
+    },
   ): Promise<{ lines: string[]; images: readonly InputImage[] }> {
     const files = task.descriptionAttachments;
     if (files.length === 0) return { lines: [], images: [] };
-    const handed = await this.#files.handedTo(agent);
+    const handed = await this.#files.handedTo(agent, options);
     const told = await this.deps.attachments.tell(
       { kind: "task", id: task.id },
       files,

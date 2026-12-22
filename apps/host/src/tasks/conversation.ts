@@ -223,6 +223,10 @@ export class TaskConversation {
                 engine.conversations.require(conversationId),
                 agent.id,
                 message,
+                {
+                  sessionId: execution.session.id,
+                  images: execution.live.takesImages,
+                },
               ),
             );
         } else if (input.note) words.push({ text: input.note });
@@ -235,6 +239,10 @@ export class TaskConversation {
         execution.session.id === previous,
         words,
         execution.live.session.answerQuestion !== undefined,
+        {
+          sessionId: execution.session.id,
+          images: execution.live.takesImages,
+        },
       );
       through = inputs.at(-1)?.seq;
       return await this.#turn(

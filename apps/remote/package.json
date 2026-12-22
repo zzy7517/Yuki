@@ -20,7 +20,7 @@
     "test": "vitest --run"
   },
   "dependencies": {
-    "@botiverse/oar": "0.155.0",
+    "@botiverse/oar": "0.157.0",
     "@yuki/client-contracts": "*",
     "@yuki/places": "*",
     "@yuki/reposcan": "*",

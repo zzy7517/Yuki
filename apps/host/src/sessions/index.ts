@@ -510,23 +510,37 @@ function supportsStdioMcp(
   return transports === undefined || transports.includes("stdio");
 }
 
-/** Whether this runtime takes images with a prompt. False when it says nothing of them, or the
- * declaration cannot be read without an installation in hand: a turn is never failed for an image
- * it would refuse (`capabilities.images` false rejects the prompt).
+/**
+ * Whether this runtime declares image support before opening a session: `true` (supported),
+ * `false` (unsupported), or `undefined` (unknown until the session handshake establishes
+ * `Session.capabilities.images`).
  */
 function declaredImages(
   runtime: Runtime,
   installation?: AvailableInstallation,
-): boolean {
+): boolean | undefined {
   try {
-    return (
-      runtime.sessionCapabilities?.(
-        installation ?? ({} as AvailableInstallation),
-      )?.images === true
-    );
+    return runtime.sessionCapabilities?.(
+      installation ?? ({} as AvailableInstallation),
+    )?.images;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+/**
+ * Whether an opened session accepts image input. A runtime that declares `images: false` stays
+ * false; otherwise the opened session's handshake (`session.capabilities.images`) is
+ * authoritative, falling back to `declared === true` when the session reports no boolean.
+ */
+function sessionImages(
+  session: Session,
+  declared: boolean | undefined,
+): boolean {
+  if (declared === false) return false;
+  if (typeof session.capabilities?.images === "boolean")
+    return session.capabilities.images;
+  return declared === true;
 }
 
 /** Claude's question tool requires an active host answer path. Groups,
@@ -1277,6 +1291,11 @@ export class Live {
   /** The model in effect: what the runtime last said, else what it was asked for. */
   get model(): string | null {
     return this.#model;
+  }
+
+  /** Whether this opened session accepts image input (`Session.capabilities.images`). */
+  get takesImages(): boolean {
+    return this.#images;
   }
 
   /** The assistant message being written, while one is. */
@@ -2209,14 +2228,22 @@ export class Sessions {
   }
 
   /**
-   * Whether a turn on this runtime may carry images. False when it declares none, or when it
-   * cannot be asked: the briefing then names each image with why, and the prompt is not given
-   * one it would refuse.
+   * Whether a turn on this runtime may carry images, before or after opening a session:
+   * - If `sessionId` names a live session, its handshake (`Session.capabilities.images`) is
+   *   authoritative.
+   * - Otherwise reads the runtime's static declaration (`true`, `false`, or `undefined` when
+   *   image support is only known after opening a session).
+   * - Returns `false` when the runtime is missing or cannot be probed.
    */
-  async takesImages(
+  async imageSupport(
     runtimeId: string,
     machineId?: string | null,
-  ): Promise<boolean> {
+    sessionId?: string | null,
+  ): Promise<boolean | undefined> {
+    if (sessionId != null) {
+      const live = this.#live.get(sessionId);
+      if (live !== undefined) return live.takesImages;
+    }
     const machine = this.#machineNamed(machineId);
     const key = `${machine ?? "here"}:${runtimeId}`;
     const cached = this.#imageCap.get(key);
@@ -2230,11 +2257,24 @@ export class Sessions {
         machine,
       );
       const images = declaredImages(runtime, installation);
-      this.#imageCap.set(key, images);
+      if (images !== undefined) this.#imageCap.set(key, images);
       return images;
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Whether a turn on this runtime may carry images. Uses the live session's negotiated
+   * capability when `sessionId` is open, otherwise the runtime's declaration (falling back to
+   * false when unknown before open or unreadable).
+   */
+  async takesImages(
+    runtimeId: string,
+    machineId?: string | null,
+    sessionId?: string | null,
+  ): Promise<boolean> {
+    return (await this.imageSupport(runtimeId, machineId, sessionId)) === true;
   }
 
   /** Fail closed before dispatching a local Worker that must be able to ask questions. */
@@ -2953,7 +2993,12 @@ export class Sessions {
   async run(
     record: SessionRecord,
     agent: AgentSnapshot,
-    text: string,
+    text:
+      | string
+      | ((live: Live) => Promise<{
+          prompt: string;
+          images: readonly InputImage[];
+        }>),
     name: string,
     hooks: TurnOptions &
       Pick<TurnOpen, "onAsk"> & {
@@ -2975,10 +3020,23 @@ export class Sessions {
     let first = await this.open(record, agent, name, hooks);
     first.chat = hooks.chat ?? null;
     first.record.spokeIn = hooks.chat ?? null;
+    let prepared: { prompt: string; images: readonly InputImage[] } | undefined;
     for (let attempt = 0; ; attempt++) {
       if (hooks.go !== undefined && !hooks.go())
         return { end: { status: "aborted" }, rows: [], record: first.record };
       try {
+        if (prepared === undefined) {
+          prepared =
+            typeof text === "function"
+              ? await text(first)
+              : { prompt: text, images: hooks.images ?? [] };
+          if (hooks.go !== undefined && !hooks.go())
+            return {
+              end: { status: "aborted" },
+              rows: [],
+              record: first.record,
+            };
+        }
         // Prompt commands (including Claude /goal and /loop) stay verbatim.
         // Structured goals use the runtime's control channel and an ordinary
         // first prompt, so the initiating turn is tracked like any other.
@@ -2989,9 +3047,9 @@ export class Sessions {
           (first.session.goal ||
             record.runtime === "codex" ||
             record.runtime === "dsh")
-            ? /^\/goal(?:\s+(.+))?$/i.exec(text)
+            ? /^\/goal(?:\s+(.+))?$/i.exec(prepared.prompt)
             : null;
-        let prompt = text;
+        let prompt = prepared.prompt;
         if (goal) {
           const result = await first.goalCommand(goal[1] ?? "");
           if ("controlText" in result)
@@ -3017,7 +3075,7 @@ export class Sessions {
           ...(await first.prompt(
             words,
             hooks.onStart,
-            hooks.images ?? [],
+            prepared.images,
             hooks.origin,
             hooks.taskRunId ?? null,
           )),
@@ -3030,6 +3088,7 @@ export class Sessions {
         first = await this.open(record, agent, name, hooks);
         first.chat = hooks.chat ?? null;
         first.record.spokeIn = hooks.chat ?? null;
+        if (typeof text === "function") prepared = undefined;
       }
     }
   }
@@ -3297,8 +3356,7 @@ export class Sessions {
       underWay: !observing && (taken.underWay || ended),
       taskRunId: taskRunId ?? null,
       tools,
-      // No installation in hand: the machine's runtime answers without reading one.
-      images: declaredImages(runtime),
+      images: sessionImages(taken.session, declaredImages(runtime)),
     });
     this.#registerLive(live);
     if (!taken.dead) void this.#captureNativeFile(live);
@@ -4183,7 +4241,7 @@ export class Sessions {
       leader,
       instructed: started.instructed,
       tools,
-      images: options.images,
+      images: sessionImages(session, options.images),
       directories,
       rustSignature: rust.signature,
       rustActivation: started.rustActivation,
@@ -4249,8 +4307,8 @@ export class Sessions {
   ): {
     build: (kept: Kept) => SessionOptions;
     instructed: boolean;
-    /** Whether a prompt on this runtime may carry images. */
-    images: boolean;
+    /** Whether a prompt on this runtime may carry images, if declared before open. */
+    images: boolean | undefined;
     initialRustActivation: RustSessionActivation;
     /** Whether `env` was added solely for optional Rust acceleration (safe to drop on refusal). */
     canDropRustEnv: boolean;

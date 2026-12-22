@@ -69,6 +69,12 @@ SSH 重连从保留的记录重建待处理输入，任务状态观察也读取�
 
 运行时按累计数上报用量时，[Fold](../../apps/host/src/sessions/fold.ts) 每轮只记差数，「到上一轮为止已计入的数」作为基线存在会话的 `charged_usage` 里。这个基线在、却读不出来时（写入被截断、不是一份基线）当作未知，不当作 0：下一轮每个计数器的第一次上报只用来对齐起点、不计入，主机日志记一行，之后的轮次照常只记差数。见 [fold-usage.test.ts](../../apps/host/test/fold-usage.test.ts)。
 
+## 图片输入能力
+
+遵循 OAR 的会话能力契约，`Runtime.sessionCapabilities(installation)?.images` 为三态：`true` 表示支持，`false` 表示不支持，缺省（`undefined`，例如 Antigravity 等经 ACP `initialize` 协商的运行时）表示打开会话前未知、以打开或重接后会话报告的 `Session.capabilities.images` 为准。
+
+[Sessions.imageSupport](../../apps/host/src/sessions/index.ts) 在目标会话已打开时直接读取该会话的 `Live.takesImages`，否则读取静态声明（且只缓存明确的 `boolean` 值）。冷启动的单聊或群聊轮次携带附件且静态声明缺省时，[Engine](../../apps/host/src/conversations/engine.ts) 在 [Sessions.run](../../apps/host/src/sessions/index.ts) 打开会话后再按权威结果生成文件说明与图片输入；任务执行在 [TaskConversation](../../apps/host/src/tasks/conversation.ts) 打开会话后透传 `live.takesImages`。验证见 [attachment-files.test.ts](../../apps/host/test/attachment-files.test.ts)。
+
 ## 约束
 
 - 给人看的失败原因是一句英文，不含状态码和堆栈。运行时原话留在日志和该行的 `error` 里。
