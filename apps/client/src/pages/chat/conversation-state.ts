@@ -8,6 +8,12 @@ import type {
 } from "@yuki/client-contracts";
 import { cleanup, computed, effect, lifecycle, signal, untracked } from "nsh";
 import { logProblem } from "../../services/problem-text";
+import {
+  forgetConversationDraft,
+  getConversationDraft,
+  markConversationDraftAccepted,
+  registerConversationDraft,
+} from "../../services/conversation-drafts";
 import { follow, useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
 import { hasProjectChats, projectHistory } from "../../services/project-chats";
@@ -75,22 +81,39 @@ export function createConversationState(props: {
     props.access?.kind === "snapshot"
       ? props.access.target
       : `conversations.${props.id}`;
-  const workspace =
+  const origin = hostIdentity(host.address()) ?? host.address()!.origin;
+  const legacyWorkspace =
     props.access?.kind === "temp" ? props.access.draft : undefined;
+  const draftRef =
+    getConversationDraft(origin, props.id) ??
+    (legacyWorkspace && !legacyWorkspace.accepted
+      ? registerConversationDraft(origin, {
+          id: props.id,
+          workspaceTask: {
+            taskId: legacyWorkspace.session.taskId,
+            directoryId: legacyWorkspace.session.directoryId,
+            machineId: legacyWorkspace.session.machineId,
+            agentId: legacyWorkspace.session.agentId ?? undefined,
+          },
+        })
+      : undefined);
   const refresh = follow(target);
   const info = () => host.section<ConversationInfo>(target(), "info");
   const summary = () => host.conversation(props.id);
+  const draftSummary = () => draftRef?.summary;
+  const isDraft = () => Boolean(draftRef && !draftRef.accepted);
   const previewingList = () =>
     !host.state().targets.conversations && Boolean(host.chatCache()?.list());
   const members = () =>
     host.section<MemberView[]>(target(), "members") ??
     summary()?.participants ??
+    draftSummary()?.participants ??
     [];
   const historical = () =>
     !props.access && projectHistory(host, info() ?? summary());
   const leaderId = () => {
     const current = info();
-    const row = summary();
+    const row = summary() ?? draftSummary();
     const chat = current ?? row;
     // Older Leader hosts (before per-agent direct chats) route every project topic
     // through the project's Leader, and `projects.setLeader` updates the project row first.
@@ -203,22 +226,32 @@ export function createConversationState(props: {
    * the transcript under the id the host will give it, so the host's row takes its place without
    * the list moving; one that will wait is in the queue above the composer.
    */
-  const origin = hostIdentity(host.address()) ?? host.address()!.origin;
-  const outbox = openComposerDraft(origin, props.id, workspace);
-  if (workspace && !workspace.accepted) {
-    const { taskId, conversationId, directoryId } = workspace.session;
+  const outbox = openComposerDraft(origin, props.id, draftRef);
+  if (draftRef && !draftRef.accepted) {
     let closed = false;
     let restoring = false;
+    const markAccepted = () => {
+      draftRef.accepted = true;
+      if (legacyWorkspace) legacyWorkspace.accepted = true;
+      markConversationDraftAccepted(origin, props.id);
+    };
     const discard = () => {
-      if (
-        workspace.accepted ||
-        hostIdentity(host.address()) !== origin ||
-        !host.can("taskWorkspace.sessionDiscard")
-      )
+      if (draftRef.accepted || hostIdentity(host.address()) !== origin) return;
+      forgetConversationDraft(origin, props.id);
+      if (host.can("conversations.discardDraft")) {
+        void host
+          .call("conversations", "discardDraft", { conversationId: props.id })
+          .catch(logProblem);
         return;
-      void host
-        .call("taskWorkspace", "sessionDiscard", { taskId, conversationId })
-        .catch(logProblem);
+      }
+      if (draftRef.workspaceTask && host.can("taskWorkspace.sessionDiscard")) {
+        void host
+          .call("taskWorkspace", "sessionDiscard", {
+            taskId: draftRef.workspaceTask.taskId,
+            conversationId: props.id,
+          })
+          .catch(logProblem);
+      }
     };
     cleanup(() => {
       closed = true;
@@ -230,43 +263,84 @@ export function createConversationState(props: {
         discard();
     });
     effect(() => {
-      if (workspace.accepted) return;
+      if (draftRef.accepted) return;
       const current = info();
-      if (current?.stewardId) workspace.session.agentId = current.stewardId;
+      if (current?.stewardId && draftRef.workspaceTask)
+        draftRef.workspaceTask.agentId = current.stewardId;
+      if (current?.stewardId && legacyWorkspace)
+        legacyWorkspace.session.agentId = current.stewardId;
       if (
         current?.lastSeq ||
-        timeline()?.messages.some((row) => row.author === "user")
+        timeline()?.messages.some((row) => row.author === "user") ||
+        host.conversation(props.id)
       ) {
-        workspace.accepted = true;
+        markAccepted();
         return;
       }
+      const wt = draftRef.workspaceTask;
       if (
+        !wt ||
         !host.state().missing[target()] ||
         restoring ||
         closed ||
         host.state().status !== "open" ||
-        hostIdentity(host.address()) !== origin ||
+        hostIdentity(host.address()) !== origin
+      )
+        return;
+      // A restarted host lost the draft target. Revalidate the original task-workspace binding.
+      if (
+        host.can("conversations.discardDraft") &&
+        host.can("conversations.create")
+      ) {
+        restoring = true;
+        const agentId = wt.agentId;
+        void host
+          .call("conversations", "create", {
+            workspaceTask: {
+              taskId: wt.taskId,
+              ...(wt.directoryId ? { directoryId: wt.directoryId } : {}),
+              resumeId: props.id,
+            },
+            ...(agentId ? { agentIds: [agentId], stewardId: agentId } : {}),
+            draft: true,
+          })
+          .then(({ conversation: resumed, draft }) => {
+            if (
+              resumed.id !== props.id ||
+              hostIdentity(host.address()) !== origin
+            )
+              return;
+            if (!draft) markAccepted();
+            if (closed) discard();
+            else refresh();
+          })
+          .catch(logProblem)
+          .finally(() => {
+            restoring = false;
+          });
+        return;
+      }
+      if (
         !host.can("taskWorkspace.sessionDiscard") ||
         !host.can("taskWorkspace.sessionCreate")
       )
         return;
-      // A restarted host lost the draft target. Revalidate the original binding.
       restoring = true;
-      const agentId = workspace.session.agentId;
+      const agentId = wt.agentId;
       void host
         .call("taskWorkspace", "sessionCreate", {
-          taskId,
-          directoryId,
-          resumeId: conversationId,
+          taskId: wt.taskId,
+          directoryId: wt.directoryId,
+          resumeId: props.id,
           ...(agentId ? { agentId } : {}),
         })
         .then(({ session }) => {
           if (
-            session.conversationId !== conversationId ||
+            session.conversationId !== props.id ||
             hostIdentity(host.address()) !== origin
           )
             return;
-          if (!session.draft) workspace.accepted = true;
+          if (!session.draft) markAccepted();
           if (closed) discard();
           else refresh();
         })
@@ -599,7 +673,7 @@ export function createConversationState(props: {
     if (
       !live ||
       props.access?.kind === "snapshot" ||
-      (workspace && !live.messages.length)
+      (draftRef && !live.messages.length)
     )
       return;
     if (props.access?.kind !== "task" || detached() || !older().length)
@@ -647,6 +721,8 @@ export function createConversationState(props: {
     target,
     info,
     summary,
+    draftSummary,
+    isDraft,
     members,
     leaderId,
     historical,

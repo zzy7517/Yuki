@@ -47,6 +47,7 @@ export function CommandPalette(props: {
     id: string;
     name: string;
     projects?: string[];
+    detail?: string | undefined;
     unread?: number;
   }[];
   tasks: () => { id: string; number: number; title: string }[];
@@ -74,13 +75,21 @@ export function CommandPalette(props: {
     if (wanted()) {
       for (const group of props
         .groups()
-        .filter((one) => matches(one.name) || one.projects?.some(matches))
+        .filter(
+          (one) =>
+            matches(one.name) ||
+            one.projects?.some(matches) ||
+            (one.detail ? matches(one.detail) : false),
+        )
         .slice(0, perKind))
         out.push({
           key: `g:${group.id}`,
           kind: "group",
           label: group.name,
-          detail: formatUnread(group.unread ?? 0),
+          detail:
+            [group.detail, formatUnread(group.unread ?? 0)]
+              .filter(Boolean)
+              .join(" · ") || undefined,
           run: () => props.onGroup(group.id),
         });
       for (const task of props

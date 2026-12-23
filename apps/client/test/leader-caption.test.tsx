@@ -119,8 +119,8 @@ test("a named Leader chat still shows the agent name in the composer", async () 
     urlScheme:
       "yuki://fixture/leader-direct-project-switchable-single-leader-global-home-bound-first-picker-runtime-mode/?conversation=main-site",
   });
-  await app.waitFor("id:composer-agent-name >> text:Ada");
-  expect(app.shows("id:runtime-picker")).toBe(false);
+  await app.waitFor("id:runtime-picker >> text:Ada · model · This computer");
+  expect(app.shows("id:composer-agent-name")).toBe(false);
   expect(app.shows("id:global-leader-row")).toBe(true);
   // No Leader caption under the project's name in the sidebar.
   expect(app.shows(side + "label:site >> text:model")).toBe(false);
@@ -141,6 +141,7 @@ test("switching a runtime Leader keeps the draft and updates the composer mark",
   expect(app.shows("id:runtime-picker >> text:Codex")).toBe(false);
   await app.type(input, "Continue the review");
   await app.press("id:runtime-picker");
+  await app.press("label:Choose runtime and model");
   await app.waitFor("text:Runtime configuration");
   expect(app.shows("text:Codex")).toBe(true);
   await app.type("label:Model", "fast");

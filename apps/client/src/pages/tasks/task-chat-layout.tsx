@@ -22,8 +22,11 @@ import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { CenterTabBar } from "../chat/center-tab-bar";
 import { CenterTabBody } from "../chat/center-tab-body";
-import { taskTabs } from "../chat/task-sessions";
-import { MAIN_TAB_ID, type CenterSessionTab } from "../chat/center-tabs-state";
+import {
+  MAIN_TAB_ID,
+  taskTabs,
+  type CenterSessionTab,
+} from "../chat/center-tabs-state";
 import { StewardMenu } from "../chat/members";
 import { WorkspaceDock } from "../chat/workspace-dock";
 import {
@@ -361,6 +364,8 @@ export function TaskChatLayout(props: {
           <CenterTabBody
             controller={centerController}
             renderSession={renderSession}
+            onOpenFile={links.open}
+            onOpenFileInCenter={openFileInCenter}
           />
         ),
         hasTabs: () => centerController.tabs().length > 0,

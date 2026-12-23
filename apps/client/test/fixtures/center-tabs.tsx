@@ -521,10 +521,14 @@ function Fixture(props: {
   const ops = [
     "tasks.update",
     "tasks.archive",
+    "conversations.create",
+    "conversations.discardDraft",
     "conversations.send",
     "conversations.stop",
     "conversations.read",
     "conversations.setSteward",
+    "conversations.update",
+    "conversations.regenerateName",
     "conversations.resetContext",
     "conversations.retry",
     "taskWorkspace.status",
@@ -541,13 +545,15 @@ function Fixture(props: {
     "taskWorkspace.terminalClose",
     "taskWorkspace.sessionCreate",
     "taskWorkspace.sessionDiscard",
-    "taskWorkspace.sessionList",
   ];
 
   if (props.scenario === "sessionOnly" || props.scenario === "none")
     ops.splice(ops.indexOf("taskWorkspace.terminalOpen"), 1);
-  if (props.scenario === "terminalOnly" || props.scenario === "none")
+  if (props.scenario === "terminalOnly" || props.scenario === "none") {
     ops.splice(ops.indexOf("taskWorkspace.sessionCreate"), 1);
+    ops.splice(ops.indexOf("conversations.discardDraft"), 1);
+    ops.splice(ops.indexOf("conversations.create"), 1);
+  }
   const detail = makeTask("t2");
   if (
     props.scenario === "unmade" ||
@@ -624,11 +630,61 @@ function Fixture(props: {
       requests: 1,
     };
   }
+  const buildSessionSummary = (session: WorkspaceSessionInfo) => {
+    const allTasks = [
+      ...((targets.tasks.sections.list as BoardTaskDetail[]) ?? []),
+      ...((targets.tasks.sections.archived as BoardTaskDetail[]) ?? []),
+    ];
+    const owner = allTasks.find((one) => one.id === session.taskId);
+    const info = convInfos.get(session.conversationId);
+    const members = convMembers.get(session.conversationId) ?? [];
+    const timeline = convTimelines.get(session.conversationId) ?? [];
+    const last = timeline.at(-1);
+    return {
+      id: session.conversationId,
+      projectId: session.taskId === "t3" ? "p2" : "p1",
+      projectIds: [session.taskId === "t3" ? "p2" : "p1"],
+      directoryIds: [session.directoryId],
+      kind: "group",
+      name: info?.name ?? session.name,
+      nameSource: info?.nameSource ?? session.nameSource,
+      archived: info?.archived ?? false,
+      type: "free",
+      workspaceTask: {
+        taskId: session.taskId,
+        directoryId: session.directoryId,
+        number: owner?.number ?? (session.taskId === "t3" ? 3 : 175),
+        title:
+          owner?.title ??
+          (session.taskId === "t3" ? "任务 3" : "重新拉取构建。"),
+        archived: owner?.archivedAt != null,
+      },
+      ownContext: true,
+      stewardId: info?.stewardId ?? session.agentId ?? "ada",
+      leaderId: info?.leaderId ?? session.agentId ?? "ada",
+      participants: members,
+      lastSeq: timeline.length,
+      readSeq: timeline.length,
+      unread: 0,
+      preview: last?.text ?? "",
+      lastMessageAt: last?.createdAt ?? null,
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt,
+    };
+  };
+
   let hostStatus: "open" | "reconnecting" = "open";
   const pushState = (status: "open" | "reconnecting" = hostStatus) => {
     hostStatus = status;
     const nextTargets: Record<string, { sections: Record<string, unknown> }> = {
       ...targets,
+      conversations: {
+        sections: {
+          list: [...tempSessions.values()]
+            .filter((one) => !one.draft)
+            .map(buildSessionSummary),
+        },
+      },
     };
     for (const [id, info] of convInfos) {
       const members = convMembers.get(id) ?? [];
@@ -774,6 +830,108 @@ function Fixture(props: {
 
     if (target === "conversations") {
       if (action === "read") return { ok: true };
+      if (action === "create") {
+        const wt = args.workspaceTask as
+          | { taskId?: string; directoryId?: string; resumeId?: string }
+          | undefined;
+        if (broken && wt) {
+          throw new WireError("server", "This workspace is unavailable", {
+            code: "no_workspace",
+          });
+        }
+        const wtTaskId = String(wt?.taskId ?? "t2");
+        sessionSeq += 1;
+        const cid =
+          typeof wt?.resumeId === "string"
+            ? wt.resumeId
+            : `temp-${wtTaskId}-${sessionSeq}`;
+        const agentId =
+          typeof args.stewardId === "string"
+            ? args.stewardId
+            : Array.isArray(args.agentIds) &&
+                typeof args.agentIds[0] === "string"
+              ? args.agentIds[0]
+              : "ada";
+        const directoryId =
+          wt?.directoryId ?? (wtTaskId === "t3" ? "d2" : "d1");
+        const info: WorkspaceSessionInfo = {
+          draft: true,
+          conversationId: cid,
+          taskId: wtTaskId,
+          directoryId,
+          machineId: "m1",
+          agentId,
+          name: `自由聊天 ${sessionSeq}`,
+          nameSource: "agent",
+          createdAt: now + sessionSeq,
+          updatedAt: now + sessionSeq,
+        };
+        tempSessions.set(cid, info);
+        const allTasks = [
+          ...((targets.tasks.sections.list as BoardTaskDetail[]) ?? []),
+          ...((targets.tasks.sections.archived as BoardTaskDetail[]) ?? []),
+        ];
+        const owner = allTasks.find((one) => one.id === wtTaskId);
+        convInfos.set(cid, {
+          id: cid,
+          projectId: wtTaskId === "t3" ? "p2" : "p1",
+          projectIds: [wtTaskId === "t3" ? "p2" : "p1"],
+          directoryIds: [directoryId],
+          kind: "group",
+          name: info.name,
+          nameSource: info.nameSource,
+          archived: false,
+          type: "free",
+          workspaceTask: {
+            taskId: wtTaskId,
+            directoryId,
+            number: owner?.number ?? (wtTaskId === "t3" ? 3 : 175),
+            title:
+              owner?.title ?? (wtTaskId === "t3" ? "任务 3" : "重新拉取构建。"),
+            archived: owner?.archivedAt != null,
+          },
+          ownContext: true,
+          stewardId: agentId,
+          leaderId: agentId,
+          abilities: {
+            edit: true,
+            reset: "chat",
+            retry: true,
+            slash: true,
+            switchAgent: true,
+            address: false,
+          },
+          readSeq: 0,
+          lastSeq: 0,
+          createdAt: info.createdAt,
+          updatedAt: info.updatedAt,
+        } as unknown as ConversationInfo);
+        convMembers.set(cid, [
+          {
+            agentId,
+            sessionId: `s-${cid}`,
+            lastSeq: 0,
+            status: "idle",
+          },
+        ]);
+        convTimelines.set(cid, []);
+        pushState();
+        return {
+          conversation: buildSessionSummary(info),
+          draft: true as const,
+        };
+      }
+      if (action === "discardDraft") {
+        const id = String(args.conversationId);
+        const pending = tempSessions.get(id);
+        if (!pending?.draft) return { discarded: false };
+        tempSessions.delete(id);
+        convInfos.delete(id);
+        convMembers.delete(id);
+        convTimelines.delete(id);
+        pushState();
+        return { discarded: true };
+      }
       if (action === "send") {
         const cid = String(args.conversationId);
         if (broken && tempSessions.has(cid)) {
@@ -838,10 +996,18 @@ function Fixture(props: {
         const session = tempSessions.get(cid);
         if (session) {
           delete session.draft;
-          if (props.scenario === "history" && seq1 === 1) {
-            session.name = String(args.text);
-            const info = convInfos.get(cid);
-            if (info) convInfos.set(cid, { ...info, name: session.name });
+          if (seq1 === 1) {
+            const derived = String(args.text ?? "").trim();
+            if (derived) {
+              session.name = derived;
+              const info = convInfos.get(cid);
+              if (info)
+                convInfos.set(cid, {
+                  ...info,
+                  name: derived,
+                  nameSource: "derived",
+                });
+            }
           }
         }
         pushState();

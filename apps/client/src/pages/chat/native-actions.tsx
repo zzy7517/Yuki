@@ -1,4 +1,7 @@
-import type { MemberView } from "@yuki/client-contracts";
+import type {
+  ConversationWorkspaceTask,
+  MemberView,
+} from "@yuki/client-contracts";
 import { signal, View } from "nsh";
 import {
   ActionItem,
@@ -12,11 +15,21 @@ import {
 } from "../../components";
 import { control, icon, space } from "../../components/tokens";
 import { localizedText as t, uiText } from "../../i18n";
+import { openChat } from "../../services/chat-opener";
+import { registerConversationDraft } from "../../services/conversation-drafts";
 import { useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import { problemText } from "../../services/problem-text";
+import { taskTabs } from "./center-tabs-state";
 
 type Action =
-  | { kind: "fork"; messageId: string; title: string }
+  | {
+      kind: "fork";
+      messageId: string;
+      title: string;
+      workspaceTask?: ConversationWorkspaceTask | undefined;
+      agentId?: string | null | undefined;
+    }
   | { kind: "exportVoyage" };
 
 function title(action: Action["kind"]) {
@@ -85,6 +98,8 @@ export function ForkReply(props: {
   session: string;
   messageId: string;
   title: string;
+  workspaceTask?: ConversationWorkspaceTask | undefined;
+  agentId?: string | null | undefined;
   phone: boolean;
   busy: boolean;
 }) {
@@ -109,6 +124,8 @@ export function ForkReply(props: {
             kind: "fork",
             messageId: props.messageId,
             title: props.title,
+            workspaceTask: props.workspaceTask,
+            agentId: props.agentId,
           }}
           session={props.session}
           phone={props.phone}
@@ -143,12 +160,55 @@ function SessionDialog(props: {
     error.set("");
     try {
       if (action.kind === "fork") {
+        const origin = hostIdentity(host.address());
         const result = await host.call(
           "sessions",
           "fork",
           { session, name: value().trim(), messageId: action.messageId },
           { timeoutMs: 240000 },
         );
+        const wt = action.workspaceTask;
+        if (result.draft && origin) {
+          const task = wt
+            ? host.tasks().find((one) => one.id === wt.taskId)
+            : undefined;
+          const project = task?.projectId
+            ? host.projects().find((one) => one.id === task.projectId)
+            : undefined;
+          registerConversationDraft(origin, {
+            id: result.conversationId,
+            workspaceTask: wt
+              ? {
+                  taskId: wt.taskId,
+                  directoryId: wt.directoryId,
+                  machineId: task?.machineId ?? project?.machineId ?? undefined,
+                  agentId: action.agentId ?? undefined,
+                }
+              : undefined,
+          });
+        }
+        if (wt) {
+          const task = host.tasks().find((one) => one.id === wt.taskId);
+          const project = task?.projectId
+            ? host.projects().find((one) => one.id === task.projectId)
+            : undefined;
+          taskTabs(host, wt.taskId).openSession({
+            conversationId: result.conversationId,
+            taskId: wt.taskId,
+            directoryId: wt.directoryId,
+            machineId: task?.machineId ?? project?.machineId ?? undefined,
+            name: result.name,
+            agentId: action.agentId ?? undefined,
+            draft: result.draft,
+          });
+          props.onClose();
+          return;
+        }
+        if (result.draft) {
+          openChat(result.conversationId);
+          props.onClose();
+          return;
+        }
         answer.set(uiText("branchCreated", { name: result.name }));
       } else {
         const result = await host.call(

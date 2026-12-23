@@ -15,10 +15,13 @@ import type {
   CenterSubagentTab,
   CenterTabsController,
 } from "./center-tabs-state";
+import type { OpenReference } from "./workspace-links";
 
 export function CenterTabBody(props: {
   controller: CenterTabsController;
   renderSession?: (tab: CenterSessionTab, active: () => boolean) => JSX.Element;
+  onOpenFile?: () => OpenReference | undefined;
+  onOpenFileInCenter?: () => OpenReference | undefined;
 }) {
   return (
     <Each of={props.controller.tabs()} key={(tab) => tab.id}>
@@ -81,6 +84,8 @@ export function CenterTabBody(props: {
                   tab={tab() as CenterSubagentTab}
                   controller={props.controller}
                   active={active}
+                  onOpenFile={props.onOpenFile}
+                  onOpenFileInCenter={props.onOpenFileInCenter}
                 />
               )}
             </If>

@@ -1531,7 +1531,7 @@ test("free chat history opens in a top-bar popover, leaves full sidebar room to 
   expect(top(trigger)).toBeLessThan(top(leader));
   expect(top(leader)).toBeLessThan(top(project));
   expect(app.shows(side + "label:Morning ideas")).toBe(false);
-  expect(app.shows("id:free-chats-unread >> text:2")).toBe(true);
+  expect(app.shows("id:free-chats-unread >> text:5")).toBe(true);
   expect(app.layout(project)!.clipped).toBe(false);
 
   const projectStart = top(project);
@@ -1592,9 +1592,9 @@ test("single Leader desktop creates independent free chats from the popover with
   expect(app.count(side + "label:Free chats")).toBe(1);
   expect(app.shows(side + "label:New free chat")).toBe(false);
 
-  // Opening the popover when empty shows the empty state and creates a free chat cleanly.
+  // Opening the popover lists existing unarchived chats and creates a new free chat cleanly.
   await app.press(side + "label:Free chats");
-  await app.waitFor("id:free-chats-empty");
+  await app.waitFor("id:free-chats-popover");
   await app.press("id:free-chats-new");
   await app.waitFor("text:Chat with Ada");
   await app.waitUntil(() => !app.shows("id:free-chats-popover"));
@@ -1790,7 +1790,7 @@ test("phone keeps free chats in the header sheet and still finds them via search
   await app.press("label:Back");
   await app.waitFor("label:Free chats");
   expect(app.shows("label:Morning ideas")).toBe(false);
-  expect(app.shows("id:free-chats-unread >> text:2")).toBe(true);
+  expect(app.shows("id:free-chats-unread >> text:5")).toBe(true);
   await app.press("label:Free chats");
   await app.waitFor("id:free-chats-sheet >> label:Morning ideas");
   await app.keyboard.press("escape");
@@ -1820,11 +1820,11 @@ test("the first Leader needs no custom agents", async () => {
   expect(called(app, "call:agents.create ")).toBe(false);
 });
 
-test("a named Leader is read-only in chat and can be changed in settings", async () => {
+test("a named Leader can switch in chat and in settings", async () => {
   const app = await workspace({ address: "global-home-bound-runtime-mode" });
   await app.waitFor("text:Hi.");
-  await app.waitFor("id:composer-agent-name >> text:Ada");
-  expect(app.shows("id:runtime-picker")).toBe(false);
+  await app.waitFor("id:runtime-picker");
+  expect(app.shows("id:composer-agent-name")).toBe(false);
   await app.press(side + "label:Settings");
   await app.press("id:settings-page >> id:runtime-picker");
   expect(app.shows("label:Model for this chat")).toBe(false);
@@ -1837,14 +1837,15 @@ test("a named Leader is read-only in chat and can be changed in settings", async
   );
 });
 
-test("an ordinary Leader chat opens runtime settings directly and keeps the draft", async () => {
+test("an ordinary Leader chat switches between custom agents and runtimes and keeps the draft", async () => {
   const app = await workspace({
     address: "global-home-bound-runtime-mode-runtime-ada",
   });
   await app.waitFor("text:Hi.");
   await app.type(input, "Carry on");
   await app.press("id:runtime-picker");
-  expect(app.shows("label:Ben")).toBe(false);
+  await app.waitFor("label:Ben");
+  await app.press("label:Choose runtime and model");
   await app.waitFor("text:Runtime configuration");
   expect(app.shows("text:Name")).toBe(false);
   expect(app.shows("text:From a template")).toBe(false);
@@ -1861,7 +1862,7 @@ test("an ordinary Leader chat opens runtime settings directly and keeps the draf
   ).toBe(true);
 });
 
-test("new free chats offer both choices before creation and keep a named agent afterwards", async () => {
+test("new free chats offer both choices before creation and keep switching available afterwards", async () => {
   const app = await workspace({ address: pendingPicker + "-runtime-mode" });
   await app.press(side + "label:Free chats");
   await app.waitFor("id:free-chats-new");
@@ -1877,8 +1878,8 @@ test("new free chats offer both choices before creation and keep a named agent a
   await app.waitFor("label:Choose runtime and model");
   await app.press("label:Ben");
   await app.waitFor("text:Chat with Ben");
-  await app.waitFor("id:composer-agent-name >> text:Ben");
-  expect(app.shows("id:runtime-picker")).toBe(false);
+  await app.waitFor("id:runtime-picker");
+  expect(app.shows("id:composer-agent-name")).toBe(false);
   expect(
     called(
       app,
@@ -1887,7 +1888,7 @@ test("new free chats offer both choices before creation and keep a named agent a
   ).toBe(true);
 });
 
-test("a free chat started without an agent keeps direct runtime selection", async () => {
+test("a free chat started without an agent keeps unified agent and runtime switching", async () => {
   const app = await workspace({ address: pendingPicker + "-runtime-mode" });
   await app.press(side + "label:Free chats");
   await app.waitFor("id:free-chats-new");
@@ -1906,8 +1907,9 @@ test("a free chat started without an agent keeps direct runtime selection", asyn
   await app.waitFor("text:Reply: First draft");
   await app.type(input, "Continue here");
   await app.press("id:runtime-picker");
+  await app.waitFor("label:Ben");
+  await app.press("label:Choose runtime and model");
   await app.waitFor("text:Runtime configuration");
-  expect(app.shows("label:Ben")).toBe(false);
   await app.type("label:Model", "fast");
   await app.press("label:Apply");
   await app.waitUntil(() =>
@@ -1929,8 +1931,9 @@ test("the runtime picker on a historical main chat that can switch changes its a
   await app.waitFor("text:Looking at it now.");
   await app.type(input, "Continue the review");
   await app.press("id:runtime-picker");
+  await app.waitFor("label:Ben");
+  await app.press("label:Choose runtime and model");
   await app.waitFor("text:Runtime configuration");
-  expect(app.shows("label:Ben")).toBe(false);
   await app.type("label:Model", "fast");
   await app.press("label:Apply");
   await app.waitUntil(() =>
@@ -1950,7 +1953,7 @@ test("project settings do not show a project default runtime picker", async () =
     address: pendingPicker + "-runtime-mode",
     conversation: "main-site",
   });
-  await app.waitFor("id:composer-agent-name >> text:Ada");
+  await app.waitFor("id:runtime-picker");
   await app.press(side + "label:Project actions >> nth=0");
   await app.press("label:Project settings…");
   await app.waitFor("id:project-share-reports");
@@ -2093,7 +2096,7 @@ for (const leader of [false, true])
     expect(app.texts()).toContain("x");
   });
 
-test("the global chat button opens an archived task's session after worktree cleanup across layouts", async () => {
+test("the global chat button opens an archived task's free chat after worktree cleanup across layouts", async () => {
   for (const width of [1440, 940, 390]) {
     const app = await open(fixture, {
       platform: "web",
@@ -2103,13 +2106,13 @@ test("the global chat button opens an archived task's session after worktree cle
       urlScheme: "yuki://fixture/leader-panel-task-history/",
     });
     await app.waitFor("id:free-chats-trigger");
-    await app.press("label:Free chats and temporary sessions");
-    await app.press("role:tab[Temporary sessions]");
-    await app.waitFor("id:task-session-saved");
-    expect(app.shows("id:task-session-saved >> text:#411 Past release")).toBe(
+    await app.press("id:free-chats-trigger");
+    await app.waitFor("id:free-chat-saved");
+    expect(app.shows("id:free-chat-saved >> text:#411 Past release")).toBe(
       true,
     );
-    await app.press("id:task-session-saved");
+    expect(app.shows("id:free-chat-saved >> text:Archived")).toBe(true);
+    await app.press("id:free-chat-saved");
     await app.waitFor("text:Keep the original build logs.");
     expect(app.shows("role:tab[Build notes]")).toBe(true);
     expect(app.shows("id:center-tab-add")).toBe(false);

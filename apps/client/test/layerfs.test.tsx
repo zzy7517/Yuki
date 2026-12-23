@@ -309,7 +309,7 @@ test("opens a temporary install chat directly on local, SSH, and needsFuse machi
   await app.waitFor("id:layerfs-dev >> label:让智能体来安装");
   await app.waitFor("id:layerfs-blocked >> label:让智能体来安装");
   await app.waitFor(
-    "text:这台机器还需配置 FUSE 3。可直接打开临时会话让智能体在确认后处理，或手动复制命令",
+    "text:这台机器还需配置 FUSE 3。可直接打开自由聊天让智能体在确认后处理，或手动复制命令",
   );
   await app.press("id:layerfs-local >> label:让智能体来安装");
   await app.waitUntil(() =>

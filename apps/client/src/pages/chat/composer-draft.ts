@@ -19,7 +19,10 @@ import { localizedText, uiText } from "../../i18n";
 import { openChat } from "../../services/chat-opener";
 import { hostIdentity } from "../../services/host-storage-key";
 import { busyTitle, leaderRefusal } from "../../services/leader-refusal";
-import type { WorkspaceDraft } from "./center-tabs-state";
+import {
+  markConversationDraftAccepted,
+  type ConversationDraftRef,
+} from "../../services/conversation-drafts";
 import { waitsForOf } from "./outbox";
 import { forgetPicture } from "../../services/pictures";
 import { problemText } from "../../services/problem-text";
@@ -105,11 +108,16 @@ function cachedDraft(key: string) {
   return index.entries.has(key) ? index.entries.get(key) : empty();
 }
 
+/** Any unsaved in-memory conversation draft: keeps composer text off persistent storage until accepted. */
+export interface EphemeralDraftRef {
+  accepted: boolean;
+}
+
 function createDraft(
   key: string,
   legacyKey: string,
   initial?: Draft,
-  workspace?: WorkspaceDraft,
+  workspace?: EphemeralDraftRef | ConversationDraftRef,
 ) {
   const value = signal<Draft>(empty());
   const ready = signal(false);
@@ -419,7 +427,11 @@ function unplaced(message: Outgoing): Outgoing {
 
 const storagePrefix = "yuki.composer.v2.";
 const legacyPrefix = "yuki.composer.v1.";
-function getDraft(name: string, opening = false, workspace?: WorkspaceDraft) {
+function getDraft(
+  name: string,
+  opening = false,
+  workspace?: EphemeralDraftRef | ConversationDraftRef,
+) {
   const key = storagePrefix + name;
   let draft = opened.get(key);
   if (!draft) {
@@ -442,7 +454,7 @@ function getDraft(name: string, opening = false, workspace?: WorkspaceDraft) {
 export function openComposerDraft(
   origin: string,
   conversationId: string,
-  workspace?: WorkspaceDraft,
+  workspace?: EphemeralDraftRef | ConversationDraftRef,
 ) {
   const draft = getDraft(
     JSON.stringify([origin, conversationId]),
@@ -512,6 +524,7 @@ export async function drainOutbox(
           },
         );
         if (store.workspace) store.workspace.accepted = true;
+        markConversationDraftAccepted(origin, conversationId);
         // Shown where the host put it until its row comes (it may have come already).
         store.landed.update((all) => ({
           ...all,

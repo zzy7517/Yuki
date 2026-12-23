@@ -58,7 +58,7 @@ test("full central tab workflow: main session, file edit, diff, new terminal, + 
   await app.press("id:center-tab-add");
   expect(app.shows("role:menuitem[连接已有终端 1]")).toBe(false);
   await app.waitFor("role:menuitem[终端]");
-  await app.waitFor("role:menuitem[临时会话]");
+  await app.waitFor("role:menuitem[自由聊天]");
   await app.press("role:menuitem[终端]");
   await app.waitFor("id:center-terminal-term-2");
   await app.type("id:center-terminal-term-2", "echo hi\n");
@@ -66,11 +66,11 @@ test("full central tab workflow: main session, file edit, diff, new terminal, + 
     sent(app).includes("taskWorkspace.terminalInput term-2"),
   );
 
-  // 5. Open `+` menu -> create a temporary session and run multi-turn conversation.
+  // 5. Open `+` menu -> create a task free chat and run multi-turn conversation.
   await app.press("id:center-tab-add");
-  await app.waitFor("role:menuitem[临时会话]");
-  await app.press("role:menuitem[临时会话]");
-  await app.waitUntil(() => sent(app).includes("taskWorkspace.sessionCreate"));
+  await app.waitFor("role:menuitem[自由聊天]");
+  await app.press("role:menuitem[自由聊天]");
+  await app.waitUntil(() => sent(app).includes("conversations.create"));
   await app.waitFor("id:temp-session-bar");
   await app.type(composerInput, "第一轮问题");
   await app.keyboard.press("enter");
@@ -82,41 +82,45 @@ test("full central tab workflow: main session, file edit, diff, new terminal, + 
   await app.waitFor(
     "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：第二轮追问",
   );
-  // Leave an unsent draft in temporary session 1 before creating temporary session 2.
+  // Leave an unsent draft in task free chat 1 before creating task free chat 2.
   await app.type(composerInput, "草稿保留");
 
-  // 5b. Create a SECOND independent temporary session and switch its steward agent.
+  // 5b. Create a SECOND independent task free chat and switch its steward agent.
   await app.press("id:center-tab-add");
-  await app.waitFor("role:menuitem[临时会话]");
-  await app.press("role:menuitem[临时会话]");
+  await app.waitFor("role:menuitem[自由聊天]");
+  await app.press("role:menuitem[自由聊天]");
   await app.waitFor("id:center-tab-session:temp-t2-2");
   await app.press("id:conversation-composer >> text:Ada");
   await app.waitFor("role:menuitemradio[Bo]");
   await app.press("role:menuitemradio[Bo]");
   await app.waitUntil(() => sent(app).includes("conversations.setSteward"));
-  await app.type(composerInput, "第二个临时会话的消息");
+  await app.type(composerInput, "第二个自由聊天的消息");
   await app.keyboard.press("enter");
   await app.waitFor(
-    "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：第二个临时会话的消息",
+    "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：第二个自由聊天的消息",
   );
-  expect(app.texts().join(" ")).not.toContain("第一轮问题");
+  expect(app.texts().join(" ")).not.toContain("第二轮追问");
 
-  // 6. Switch back to package.json -> unsaved edit still there; switch back to temp session 1 -> messages & draft intact.
+  // 6. Switch back to package.json -> unsaved edit still there; switch back to free chat 1 -> messages & draft intact.
   await app.press("role:tab[package.json]");
   await app.waitFor("label:文件内容");
   expect(app.value("label:文件内容")).toContain("// edited");
   await app.press("id:center-tab-session:temp-t2-1");
   await app.waitFor("id:temp-session-bar");
   expect(app.texts().join(" ")).toContain("第二轮追问");
-  expect(app.texts().join(" ")).not.toContain("第二个临时会话的消息");
+  expect(
+    app.shows("id:conversation-messages >> text:第二个自由聊天的消息"),
+  ).toBe(false);
 
-  // 7. Return to Main Session tab -> original main chat intact and untouched by temp sessions,
+  // 7. Return to Main Session tab -> original main chat intact and untouched by task free chats,
   // and clicking the chat reply's file link focuses the existing package.json tab.
   const tabCountAll = app.count("id:center-tab-bar >> role:tab");
   await app.press("id:center-tab-main");
   await app.waitFor("text:请查看 package.json 并核对依赖。");
-  expect(app.texts().join(" ")).not.toContain("第一轮问题");
-  expect(app.texts().join(" ")).not.toContain("第二个临时会话的消息");
+  expect(app.shows("id:conversation-messages >> text:第一轮问题")).toBe(false);
+  expect(
+    app.shows("id:conversation-messages >> text:第二个自由聊天的消息"),
+  ).toBe(false);
   await app.press("id:conversation-messages >> text:package.json");
   await app.waitFor("label:文件内容");
   expect(app.value("label:文件内容")).toContain("// edited");
@@ -172,9 +176,9 @@ test("close confirmation semantics: unsaved file, direct terminal close, and non
   expect(sent(app)).not.toContain("taskWorkspace.terminalClose term-1");
   expect(app.shows("id:center-tab-bar")).toBe(false);
 
-  // Create temp session, send a message, close tab -> does NOT stop or delete; reopen from `+` keeps messages.
+  // Create task free chat, send a message, close tab -> does NOT stop or delete; reopen from `+` keeps messages (without sessionList RPC).
   await app.press("id:center-tab-add");
-  await app.press("role:menuitem[临时会话]");
+  await app.press("role:menuitem[自由聊天]");
   await app.waitFor("id:temp-session-bar");
   await app.type(composerInput, "保留消息测试");
   await app.keyboard.press("enter");
@@ -185,8 +189,9 @@ test("close confirmation semantics: unsaved file, direct terminal close, and non
   await app.waitUntil(() => !app.shows("id:center-tab-session:temp-t2-1"));
   expect(sent(app)).not.toContain("conversations.stop");
   await app.press("id:center-tab-add");
-  await app.waitFor("role:menuitem[打开 临时会话 1]");
-  await app.press("role:menuitem[打开 临时会话 1]");
+  expect(sent(app)).not.toContain("taskWorkspace.sessionList");
+  await app.waitFor("role:menuitem[打开 保留消息测试]");
+  await app.press("role:menuitem[打开 保留消息测试]");
   await app.waitFor(
     "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：保留消息测试",
   );
@@ -211,9 +216,9 @@ test("task switching isolates tabs, workspace errors surface clearly, reconnect 
   const tabs = app.count("id:center-tab-bar >> role:tab");
   expect(tabs).toBe(3);
   await app.press("id:center-tab-add");
-  await app.waitFor("role:menuitem[临时会话]");
+  await app.waitFor("role:menuitem[自由聊天]");
   await app.keyboard.press("escape");
-  await app.waitUntil(() => !app.shows("role:menuitem[临时会话]"));
+  await app.waitUntil(() => !app.shows("role:menuitem[自由聊天]"));
 
   // Disconnect & reconnect -> terminal shows offline state then reattaches automatically.
   await app.press("label:Toggle offline");
@@ -238,10 +243,10 @@ test("task switching isolates tabs, workspace errors surface clearly, reconnect 
   expect(app.shows("id:center-tab-terminal:term-2")).toBe(false);
   expect(app.shows("text:login.ts")).toBe(false);
 
-  // Break workspace -> `+` -> Temporary session shows clear error banner without crashing.
+  // Break workspace -> `+` -> Free chat shows clear error banner without crashing.
   await app.press("label:Break workspace");
   await app.press("id:center-tab-add");
-  await app.press("role:menuitem[临时会话]");
+  await app.press("role:menuitem[自由聊天]");
   await app.waitFor("id:center-tab-error");
   expect(app.texts().join(" ")).toContain("工作区不可用");
 
@@ -254,8 +259,8 @@ test("task switching isolates tabs, workspace errors surface clearly, reconnect 
   await phone.waitFor("id:center-tab-add");
   expect(phone.shows("id:center-tab-bar")).toBe(false);
   await phone.press("id:center-tab-add");
-  await phone.waitFor("role:menuitem[临时会话]");
-  await phone.press("role:menuitem[临时会话]");
+  await phone.waitFor("role:menuitem[自由聊天]");
+  await phone.press("role:menuitem[自由聊天]");
   await phone.waitFor("id:temp-session-bar");
 });
 
@@ -362,7 +367,7 @@ test("pressing a session tab gives the keyboard only to its visible composer", a
   const app = await openAt();
   await app.waitFor("id:center-tab-add");
   await app.press("id:center-tab-add");
-  await app.press("role:menuitem[临时会话]");
+  await app.press("role:menuitem[自由聊天]");
   await app.waitFor("id:temp-session-bar");
   await app.keyboard.press("x");
   expect(app.texts()).toContain("x");
@@ -394,7 +399,7 @@ test("a wide saved workspace panel cannot cover the only task add button", async
   expect(button.x + button.width).toBeLessThanOrEqual(panel.x);
   expect(app.shows("id:center-tab-bar")).toBe(false);
   await app.press("id:center-tab-add");
-  await app.press("role:menuitem[临时会话]");
+  await app.press("role:menuitem[自由聊天]");
   await app.waitFor("id:temp-session-bar");
 });
 
@@ -416,12 +421,12 @@ test("task header respects workspace, layout and independent session and termina
       if (scenario === "terminalOnly") {
         expect(app.accessibility("id:center-tab-add")?.label).toBe("新建终端");
         await app.press("id:center-tab-add");
-        expect(app.shows("role:menuitem[临时会话]")).toBe(false);
+        expect(app.shows("role:menuitem[自由聊天]")).toBe(false);
         expect(app.shows("role:menuitem[终端]")).toBe(false);
         await app.waitFor("id:center-terminal-term-2");
       } else {
         await app.press("id:center-tab-add");
-        expect(app.shows("role:menuitem[临时会话]")).toBe(true);
+        expect(app.shows("role:menuitem[自由聊天]")).toBe(true);
         expect(app.shows("role:menuitem[终端]")).toBe(
           scenario !== "sessionOnly",
         );
@@ -433,7 +438,7 @@ test("task header respects workspace, layout and independent session and termina
 
 async function openTemp(app: Awaited<ReturnType<typeof openAt>>) {
   await app.press("id:center-tab-add");
-  await app.press("role:menuitem[临时会话]");
+  await app.press("role:menuitem[自由聊天]");
   await app.waitFor("id:temp-session-bar");
 }
 
@@ -441,7 +446,7 @@ test("empty and typed workspace tabs disappear on close or leaving the task, wit
   const app = await openAt();
   await openTemp(app);
   await app.press("id:center-tab-close-session:temp-t2-1");
-  expect(sent(app)).toContain("taskWorkspace.sessionDiscard");
+  expect(sent(app)).toContain("conversations.discardDraft");
   await openTemp(app);
   await app.type(composerInput, "未发的文字");
   await app.press("id:center-tab-main");
@@ -459,11 +464,11 @@ test("empty and typed workspace tabs disappear on close or leaving the task, wit
   await app.press("label:Switch task");
   expect(app.shows("id:center-tab-bar")).toBe(false);
   await app.press("id:center-tab-add");
-  await app.waitFor("role:menuitem[临时会话]");
+  await app.waitFor("role:menuitem[自由聊天]");
   expect(app.shows("role:menuitem[连接已有终端 1]")).toBe(false);
-  expect(app.texts().join(" ")).not.toContain("打开 临时会话");
+  expect(app.texts().join(" ")).not.toContain("打开 自由聊天");
   expect(sent(app)).not.toContain("conversations.send");
-  expect(sent(app).split("taskWorkspace.sessionDiscard").length).toBe(4);
+  expect(sent(app).split("conversations.discardDraft").length).toBe(4);
   expect(JSON.stringify(app.storage())).not.toContain("temp-t2-");
 });
 
@@ -482,9 +487,9 @@ test("a failed first delivery stays retryable and only the accepted conversation
   );
   await app.press("id:center-tab-close-session:temp-t2-1");
   await app.press("id:center-tab-add");
-  await app.press("role:menuitem[打开 临时会话 1]");
-  expect(app.count("text:试一下")).toBe(1);
-  expect(sent(app)).not.toContain("taskWorkspace.sessionDiscard");
+  await app.press("role:menuitem[打开 试一下]");
+  expect(app.count("id:conversation-messages >> text:试一下")).toBe(1);
+  expect(sent(app)).not.toContain("conversations.discardDraft");
 });
 
 test("closing while the first send is pending never stops or reopens it", async () => {
@@ -497,11 +502,11 @@ test("closing while the first send is pending never stops or reopens it", async 
   await app.press("id:center-tab-close-session:temp-t2-1");
   await app.press("label:Accept send");
   expect(app.shows("id:center-tab-bar")).toBe(false);
-  expect(sent(app)).not.toContain("sessionDiscard");
+  expect(sent(app)).not.toContain("discardDraft");
   expect(sent(app)).not.toContain("conversations.stop");
   expect(sent(app).split("conversations.send").length).toBe(2);
   await app.press("id:center-tab-add");
-  await app.press("role:menuitem[打开 临时会话 1]");
+  await app.press("role:menuitem[打开 在途]");
   await app.waitFor("text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：在途");
 });
 
@@ -511,7 +516,7 @@ test("a restarted host can revalidate an open draft without losing its first inp
   await app.type(composerInput, "重连前");
   await app.press("label:Restart host");
   await app.waitUntil(
-    () => sent(app).split("taskWorkspace.sessionCreate").length === 3,
+    () => sent(app).split("conversations.create").length === 3,
   );
   expect(app.texts()).toContain("重连前");
   await app.press("id:center-tab-session:temp-t2-1");
@@ -522,7 +527,7 @@ test("a restarted host can revalidate an open draft without losing its first inp
   expect(sent(app)).toContain("conversations.send temp-t2-1");
 });
 
-test("task menu and global bubble reopen a named session even after archiving the task", async () => {
+test("task menu and global bubble reopen a named free chat even after archiving the task", async () => {
   const app = await scenarioApp("history");
   await openTemp(app);
   await app.type(composerInput, "检查构建缓存");
@@ -545,42 +550,36 @@ test("task menu and global bubble reopen a named session even after archiving th
   await app.type(composerInput, "还没发");
   await app.press("id:free-chats-trigger");
   expect(sent(app)).not.toContain("sessionHistory");
-  await app.press("role:tab[临时会话]");
-  await app.waitFor("id:task-session-temp-t2-1");
-  expect(app.shows("id:task-session-temp-t3-3")).toBe(false);
-  expect(app.shows("id:task-session-temp-t3-2")).toBe(true);
-  await app.type("label:搜索标题、编号", "175");
-  expect(app.shows("id:task-session-temp-t3-2")).toBe(false);
-  expect(app.shows("id:task-session-temp-t2-1 >> text:检查构建缓存")).toBe(
-    true,
-  );
+  expect(app.shows("id:free-chats-new")).toBe(true);
+  await app.waitFor("id:free-chat-temp-t2-1");
+  expect(app.shows("id:free-chat-temp-t3-3")).toBe(false);
+  expect(app.shows("id:free-chat-temp-t3-2")).toBe(true);
+  await app.type("label:搜索会话名、项目或 #任务", "175");
+  expect(app.shows("id:free-chat-temp-t3-2")).toBe(false);
+  expect(app.shows("id:free-chat-temp-t2-1 >> text:检查构建缓存")).toBe(true);
   expect(app.texts().join(" ")).toContain("#175 重新拉取构建。");
   expect(app.texts().join(" ")).toContain("已归档");
-  await app.press("id:task-session-temp-t2-1");
+  await app.press("id:free-chat-temp-t2-1");
   await app.waitFor(
     "text:已在 /Users/zhongyuanzhang/test/Setsuna 收到：检查构建缓存",
   );
   expect(app.count("id:center-tab-session:temp-t2-1")).toBe(1);
   expect(sent(app)).not.toContain("tasks.unarchive");
-  expect(sent(app).split("taskWorkspace.sessionCreate").length).toBe(4);
+  expect(sent(app).split("conversations.create").length).toBe(4);
   await app.press("id:free-chats-trigger");
-  await app.press("role:tab[临时会话]");
-  await app.type("label:搜索标题、编号", "构建缓存");
-  await app.press("id:task-session-temp-t2-1");
+  await app.type("label:搜索会话名、项目或 #任务", "构建缓存");
+  await app.press("id:free-chat-temp-t2-1");
   expect(app.count("id:center-tab-session:temp-t2-1")).toBe(1);
 });
-test("the temporary session directory retries a failed load and keeps creation in the task", async () => {
+
+test("unified free chats panel keeps single header, permanent + button, and empty state without extra RPCs", async () => {
   const app = await scenarioApp("history");
-  await app.press("label:Break workspace");
   await app.press("id:free-chats-trigger");
-  await app.press("role:tab[临时会话]");
-  await app.waitFor("label:重试");
-  await app.press("label:重试");
-  await app.waitFor("text:还没有临时会话");
-  expect(app.shows("id:free-chats-new")).toBe(false);
-  await app.press("role:tab[自由聊天]");
+  await app.waitFor("id:free-chats-empty");
   expect(app.shows("id:free-chats-new")).toBe(true);
-  expect(sent(app)).not.toContain("sessionCreate");
+  expect(app.shows("role:tab[临时会话]")).toBe(false);
+  expect(sent(app)).not.toContain("sessionHistory");
+  expect(sent(app)).not.toContain("sessionList");
 });
 
 test("Command+W closes the focused terminal without typing into it and returns to the composer", async () => {
@@ -706,9 +705,9 @@ test("a menu, the main conversation and a temporary session keep their keys", as
   expect(app.shows("id:center-tab-terminal:term-2")).toBe(true);
   await app.keyboard.press("escape");
   await app.press("id:center-tab-add");
-  await app.waitFor("role:menuitem[临时会话]");
+  await app.waitFor("role:menuitem[自由聊天]");
   await app.keyboard.press("cmd+w");
-  await app.press("role:menuitem[临时会话]");
+  await app.press("role:menuitem[自由聊天]");
   await app.waitFor("id:temp-session-bar");
   await app.keyboard.press("cmd+w");
   expect(app.shows("id:temp-session-bar")).toBe(true);

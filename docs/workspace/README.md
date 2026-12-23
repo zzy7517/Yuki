@@ -75,7 +75,7 @@
 
 ## 在工作区里开终端
 
-从标题栏新建终端（仅提供终端操作时直接点终端图标，同时提供临时会话时从「＋」菜单中选择）。终端只在中央标签显示。只有[主机声明了终端操作](../../apps/host/src/tasks/index.ts)时才提供终端选项。右栏的页签选择只保存在当前页面内存中，重新打开时从「文件」开始。
+从标题栏新建终端（仅提供终端操作时直接点终端图标，同时提供任务自由聊天时从「＋」菜单中选择）。终端只在中央标签显示。只有[主机声明了终端操作](../../apps/host/src/tasks/index.ts)时才提供终端选项。右栏的页签选择只保存在当前页面内存中，重新打开时从「文件」开始。
 
 - **开什么**。本机绑定的目录里起用户的登录 shell（`$SHELL`、账户登录 shell，取不到退回 zsh/bash/`/bin/sh`）；SSH 主机绑定的目录里起一条交互式 `ssh -tt`，远端命令先 `cd` 到绑定目录（逐字引号，带空格的路径也对）再 exec 那边的登录 shell。SSH 一侧失败就拒绝，**绝不退回本机 shell**。
 - **连线不传路径**。六个操作（`terminalOpen`、`terminalList`、`terminalAttach`、`terminalInput`、`terminalResize`、`terminalClose`）都像面板其他操作一样只带任务或会话与目录 ID，机器和目录由[主机按绑定解析](../../apps/host/src/tasks/task-workspace.ts)；终端归属按绑定的 scope 键隔离，别的任务报同样的 terminalId 也被拒（`no_terminal`）。
@@ -94,39 +94,31 @@ Paseo 的终端（`packages/server/src/terminal/`）走的是另一条路线，�
 - **路线不同，各有原因**：Paseo 的 SSH 终端是 `ssh -W` 字节隧道接到远端**已常驻**的 daemon，由远端持有 PTY；本实现用本机 PTY 跑 `ssh -tt`，不要求远端安装任何东西，复用现有的 SSH 配置与主机密钥校验，代价是不保证断线后常驻（任务明确不强求）。Paseo 直接依赖 `node-pty`；本实现在没有编译器的 Linux 机器上退到 python3 助手，`node-pty` 可加载时优先用它。
 - **暂不采纳，记在此处**：服务端 headless xterm 生成 ANSI 快照回放（本实现用 64K 字符尾部 + `end` 偏移，更轻）；resize 的「当前尺寸所有者」校验（需要把 socket 身份穿过操作层，改动面大）；单观看者积压超限只断该观看者（连线层的背压是全目标既有缺口，不在本次范围）。
 
-## 中央标签栏与任务临时会话
+## 中央标签栏与任务自由聊天
 
-任务默认只显示主对话。标题栏显示编号和标题，点标题可查看执行者、完整分支和任务信息，手机的归档操作也在这里。未读计数打开任务和聊天列表。「＋」留在标题栏。桌面窗口变窄时，工作区右栏让出标题栏操作所需的宽度，保留记住的宽度设置。非停靠的任务页有可用工作区时，[新建菜单](../../apps/client/src/pages/chat/center-add-menu.tsx)按当前选中的绑定和主机声明的操作展示入口：仅支持终端时直接显示单步新建终端按钮，支持临时会话时在「＋」菜单中列出「终端」和「临时会话」。只有任务绑定可以新建临时会话，两项都不可用时隐藏入口。打开其他内容后才显示[中央标签栏](../../apps/client/src/pages/chat/center-tab-bar.tsx)，点最左边的气泡回到任务对话。键盘聚焦标签后可用左右方向键切换，Home 回到第一个标签。关闭最后一个附加标签后收起整行。桌面点击主会话或临时会话标签时，键盘交给当前可写的输入框。有待答问题或待审提案时保留卡片的按键。方向键切换时焦点留在标签栏。
+任务默认只显示主对话。标题栏显示编号和标题，点标题可查看执行者、完整分支和任务信息，手机的归档操作也在这里。未读计数打开任务和聊天列表。「＋」留在标题栏。桌面窗口变窄时，工作区右栏让出标题栏操作所需的宽度，保留记住的宽度设置。非停靠的任务页有可用工作区时，[新建菜单](../../apps/client/src/pages/chat/center-add-menu.tsx)按当前选中的绑定和主机声明的操作展示入口：仅支持终端时直接显示单步新建终端按钮，支持任务自由聊天时在「＋」菜单中列出「终端」和「自由聊天」，并直接从 `host.conversations()` 列出该任务已关闭的自由聊天（不再额外轮询 `sessionList`）。两项都不可用时隐藏入口。打开其他内容后才显示[中央标签栏](../../apps/client/src/pages/chat/center-tab-bar.tsx)，点最左边的气泡回到任务对话。键盘聚焦标签后可用左右方向键切换，Home 回到第一个标签。关闭最后一个附加标签后收起整行。桌面点击主会话或任务自由聊天标签时，键盘交给当前可写的输入框。有待答问题或待审提案时保留卡片的按键。方向键切换时焦点留在标签栏。
 
 - **打开文件与查看全部**。单击「更改」的一行打开单文件差异，点分组上的「查看全部」在[中央变更总览标签](../../apps/client/src/pages/chat/center-changes-tab.tsx)中以瀑布流展示该分组全部文件的差异对比，单击「文件」树中的文件打开正文，键盘聚焦后按 Enter 也可以打开。目录只展开或收起。右栏保留列表。未提供中央标签的布局仍可在面板中查看文件。同一工作区同一路径复用一个文件标签，同一工作区的未提交/已提交分组各自复用一个变更总览标签。标签按主机和任务或聊天分别保存在[中央标签状态](../../apps/client/src/pages/chat/center-tabs-state.ts)中。
 - **文件与文件更改**：[中央文件标签](../../apps/client/src/pages/chat/center-file-tab.tsx)直接复用 `createWorkspaceState`、`WorkspaceDiff` 和 `WorkspaceEditor`，与右栏共享同一份状态快照缓存、内存草稿、差异/文件读取缓存、滚动位置、外部修改冲突比对、行内批注和升级草稿保护，并可在标签内直接切「差异」/「文件」。打开单文件或「查看全部」直接复用已缓存的工作区状态发起读取，不再阻塞等待一轮新的 `taskWorkspace.status`；主机支持 `taskWorkspace.diffBatch` 时「查看全部」按批（每批最多 16 个文件、受帧上限约束）一次性拉取差异，旧主机自动回落到并发单文件 `taskWorkspace.diff`。只读工作区操作（`status`、`diff`、`diffBatch`、`file`、`tree`）均以 `unordered` 注册，避免慢 SSH 读取在单条连接上阻塞其他操作；悬停或聚焦改动/文件行时会按需低并发预热内存缓存。
-- **只读子智能体标签**：主机声明 `sessions.nativeChildDetail` 时，从任务页「子智能体」列表（含任务进入 `done`、`cancelled`、`archived` 只读态后的底部轻量入口 `ReadOnlySubagentsBar`）点击任意原生子智能体，可在中央标签栏按 `(sessionId, childKey)` 去重打开纯只读页签（[CenterSubagentTabView](../../apps/client/src/pages/chat/center-subagent-tab.tsx)）。同名并发项自动附加 `#1`、`#2` 序号消歧；`CenterTabBody` 以 `display: "none"` 保持滚动位置与 `ToolCallCard` 折叠态；页签内无输入框与停止按钮，不调用 `taskWorkspace.sessionCreate`、`conversations.send`、`sessions.stopTask` 或 `conversations.stop`，关闭仅移除视图并退订明细流，不中断后台执行且可随时重开。仅上报摘要或不转发结束事件的运行时（如 Mistral Vibe）以及重连截断/日志缺口均在页签内显式提示。原生子智能体不与看板子任务或临时会话混用。
-- **关闭标签**。点标签上的 × 关闭该项。Mac 上按 ⌘W 关闭当前文件、差异、终端或只读子智能体页签，焦点在编辑器和终端里也生效。主对话和临时会话不使用这个标签快捷键。关闭有未保存修改的文件或差异时，可以取消或放弃修改。最后一个附加标签关闭后回到主对话。浏览器可能会保留 ⌘W 并关闭网页，请用标签上的 ×。
+- **只读子智能体标签**：主机声明 `sessions.nativeChildDetail` 时，从左侧边栏未完成任务的 L2 子智能体项或任务页「子智能体」列表（含任务进入 `done`、`cancelled`、`archived` 只读态后的底部轻量入口 `ReadOnlySubagentsBar`）点击任意原生子智能体，可在中央标签栏按 `(sessionId, childKey)` 去重打开纯只读页签（[CenterSubagentTabView](../../apps/client/src/pages/chat/center-subagent-tab.tsx)）。同名并发项自动附加 `#1`、`#2` 序号消歧；`CenterTabBody` 以 `display: "none"` 保持滚动位置与折叠态；内部将 `NativeChildDetail` 按 `round` 与 `steps` 投影为标准只读 `MessageView[]`（复用 `data.process` / `data.activity` 折叠工具卡片、Markdown、代码复制与工作区文件链接跳转）并接入统一 `ConversationTimeline` + `Message`（`readOnly`、无输入框与停止按钮，顶部保留只读来源/截断提示条），关闭仅移除视图并退订明细流，不中断后台执行且可随时重开。仅上报摘要或不转发结束事件的运行时（如 Mistral Vibe）以及重连截断/日志缺口均在页签内显式提示。
+- **关闭标签**。点标签上的 × 关闭该项。Mac 上按 ⌘W 关闭当前文件、差异、终端或只读子智能体页签，焦点在编辑器和终端里也生效。主对话和任务自由聊天不使用这个标签快捷键。关闭有未保存修改的文件或差异时，可以取消或放弃修改。最后一个附加标签关闭后回到主对话。浏览器可能会保留 ⌘W 并关闭网页，请用标签上的 ×。
 - **结束终端**。关闭[中央终端标签](../../apps/client/src/pages/chat/center-terminal-tab.tsx)会直接结束其中的程序，不再确认。Ctrl+W 仍交给终端。标签栏按该标签的工作区绑定和当前 `terminalId` 调用 [`taskWorkspace.terminalClose`](../../apps/host/src/tasks/terminal.ts)，同一终端关闭期间不重复请求。主机移除该终端后无法再连接，进程退出可能稍晚。已退出的终端可直接移除，重新打开会使用新 ID。结束失败时保留标签并显示提示，可再次点 ×。
 
-### 任务临时会话何时保存
+### 任务自由聊天与首发落库
 
-点标题栏「＋」里的「临时会话」后，[主机](../../apps/host/src/tasks/index.ts)用 `taskWorkspace.sessionCreate` 核对当前任务、目录和机器，返回带 `draft: true` 的内存草稿（[契约](../../packages/client-contracts/src/task-workspace.ts)）。草稿与已保存的临时会话都可在输入框中更换同机可用智能体或运行配置，输入内容只留在[客户端内存](../../apps/client/src/pages/chat/composer-draft.ts)。临时会话不展示上下文占比、上下文来源与清空上下文入口。切换中央标签保留草稿。关闭标签或离开任务页时，客户端用 `sessionDiscard` 释放未发送的草稿。直接退出应用也没有会话记录，主机定期释放超过一天且无人订阅的草稿。
+点任务标题栏「＋」里的「自由聊天」（以及顶栏「＋」、项目行「＋」和自由聊天回复上的分叉入口）后，主机返回带 `draft: true` 的内存草稿（`conversations.create` / `conversations.openProjectChat` / `sessions.fork`）。未发出首条消息前不落库、不进会话列表，输入内容只留在[客户端内存](../../apps/client/src/pages/chat/composer-draft.ts)。草稿与已保存的自由聊天都可在输入框中通过 `<RuntimeButton purpose="switch" />` 双向切换自定义智能体与运行方式。切换中央标签保留草稿；关闭标签或离开对话时，客户端通过 `conversations.discardDraft` 释放未发送草稿。直接退出应用也没有会话记录，主机定期释放超过一天且无人订阅的草稿。
 
-[会话引擎](../../apps/host/src/conversations/engine.ts)在接受首条用户消息的事务里写入会话、成员、附件归属、消息和待回复记录。只有附件也可以发送。拒收时一起回滚，留在标签里可以重试，重试沿用消息 ID。在途关闭不撤销投递，也不因迟到的回执重开标签。主机重启后，仍打开的草稿可按原 ID 和绑定重新校验，未发送的附件可能需要重新添加。
+[会话引擎](../../apps/host/src/conversations/engine.ts)在接受首条用户消息的事务里写入会话、成员、附件归属、消息和待回复记录。只有附件也可以发送。拒收时一起回滚，留在标签里可以重试，重试沿用消息 ID。在途关闭不撤销投递，也不因迟到的回执重开标签。主机重启后，仍打开的任务自由聊天草稿可按原 ID 和绑定重新校验，未发送的附件可能需要重新添加。
 
-保存后的会话带 [`workspace_task_id`](../../apps/host/src/migrations/0048-task-temp-sessions.sql)，不进入侧栏主列表。关闭标签只关闭视图，不删除消息或中断运行。没有返回草稿标记的旧主机仍沿用打开即保存的行为。
+保存后的任务自由聊天带 `workspaceTask` 元数据并进入统一 `conversations.list`：未完成任务卡片在左侧边栏 L2 展示该任务的自由聊天与 Subagent（任务完成/取消/归档后随任务退出左侧栏），所有未归档自由聊天均可在顶栏双气泡「自由聊天」面板与命令面板（`Cmd+K`）按会话名、项目名、`#N` 或任务标题检索并一键回到原任务对应标签；已归档自由聊天统一归入「设置 → 已归档」。关闭标签只关闭视图，不删除消息或中断运行。
 
-### 找回任务临时会话
-
-- 在原任务标题栏点「＋」，从 `sessionList` 中选择已关闭的会话。菜单、标签和全局列表[共用会话名称](../../apps/client/src/pages/chat/task-sessions.ts)，只有未命名的会话才显示「临时会话 1」等编号。主机给出 `nameSource` 时，和项目同名的正式标题也照常显示。
-- 也可以点[顶栏双气泡](../../apps/client/src/navigation/free-chats.tsx) →「临时会话」。切到该页时才调用 `taskWorkspace.sessionHistory`，按最近更新排序，只列出已有用户消息的会话。[列表](../../apps/client/src/navigation/task-session-history.tsx)按任务 ID 从在办和已归档两份列表读取任务名、编号和归档状态。搜索会话名、任务名或编号均在客户端完成。加载失败可重试。未提供此操作的主机仍可使用原任务入口。
-- 选择一项会打开原任务并定位到同一个会话标签。打开历史不会恢复已归档的任务，也不会重建工作树。工作树清理后仍可读历史，继续发送仍要通过原有目录和机器校验。删除任务时原有的级联删除规则不变。
-
-![双气泡中的临时会话列表，示例为已归档任务的模拟数据](task-session-history.png)
-
-每轮回复的工作目录由主机按任务绑定解析，支持真实 worktree、本机目录与 SSH。目录被清理、无权限或机器离线时拒绝，不接受客户端指定路径，也不回落到项目根目录或其他机器。临时会话独立运行，不挂载任务或 Leader MCP 工具，不读取或整理长期记忆，不接收项目共享汇报，不向主任务插话或改变其状态。
+每轮回复的工作目录由主机按任务绑定解析，支持真实 worktree、本机目录与 SSH。目录被清理、无权限或机器离线时拒绝，不接受客户端指定路径，也不回落到项目根目录或其他机器。任务自由聊天独立运行，不挂载任务或 Leader MCP 工具，不读取或整理长期记忆，不接收项目共享汇报，不向主任务插话或改变其状态。
 
 验证：
 
-- 主机端到端与 SSH/权限/隔离：`pnpm exec vitest run apps/host/test/task-temp-sessions.test.ts apps/host/test/leader-memory.test.ts apps/host/test/shared-reports.test.ts`
+- 主机端到端与 SSH/权限/隔离：`pnpm exec vitest run apps/host/test/unified-free-chats.test.ts apps/host/test/task-temp-sessions.test.ts apps/host/test/leader-memory.test.ts apps/host/test/shared-reports.test.ts`
 - 契约检查：`pnpm exec vitest run packages/client-contracts/test/operations.test.ts`
-- 客户端状态与交互：`pnpm --filter @yuki/client test test/center-tabs-state.test.ts`、`pnpm --filter @yuki/client test test/center-tabs.test.tsx`、`pnpm --filter @yuki/client test test/center-subagent-tabs.test.tsx`、`pnpm --filter @yuki/client test test/leader-workspace.test.tsx`
+- 客户端状态与交互：`pnpm --filter @yuki/client test test/center-tabs-state.test.ts`、`pnpm --filter @yuki/client test test/center-tabs.test.tsx`、`pnpm --filter @yuki/client test test/center-subagent-tabs.test.tsx`、`pnpm --filter @yuki/client test test/leader-workspace.test.tsx`、`pnpm --filter @yuki/client test test/unified-free-chats-client.test.tsx`
 - 在 Mac 上用隔离的 AppKit 测试实例验证快捷键，窗口保持隐藏，主机使用测试数据。运行 `pnpm --filter @yuki/client test test/center-tabs.test.tsx --filter Command --target macos --headless --release`。将目标改为 `web` 可用无头 Chromium 检查网页收到按键后的行为。
 
 ## 界面示例

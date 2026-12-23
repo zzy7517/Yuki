@@ -1,5 +1,6 @@
 import type {
-  WorkspaceSessionInfo,
+  ConversationResults,
+  ConversationSummary,
   WorkspaceTarget,
 } from "@yuki/client-contracts";
 import { cleanup, signal, View } from "nsh";
@@ -16,13 +17,17 @@ import {
 } from "../../components/menu";
 import { control, icon, radius, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { registerConversationDraft } from "../../services/conversation-drafts";
 import { useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
-import { hint } from "../../ui";
 import { logProblem } from "../../services/problem-text";
-import { taskSessionLabel } from "./task-sessions";
+import { hint } from "../../ui";
+import {
+  sessionInputFromConversation,
+  targetKey,
+  type CenterTabsController,
+} from "./center-tabs-state";
 import { workspaceProblem } from "./workspace-policy";
-import { targetKey, type CenterTabsController } from "./center-tabs-state";
 
 /** Anchored popup widths for the `+` menu (compact for primary actions, wider with session names). */
 const addMenuWidth = 184;
@@ -43,48 +48,18 @@ export function CenterAddMenu(props: {
   const addOpen = signal(false);
   const creating = signal(false);
   const banner = props.controller.banner;
-  const backgroundSessions = signal<WorkspaceSessionInfo[]>([]);
 
   const canTerminal = () =>
     Boolean(props.target()) && host.can("taskWorkspace.terminalOpen");
-  const canTempSession = () =>
-    Boolean(props.target()?.taskId) && host.can("taskWorkspace.sessionCreate");
-  const showAddMenu = () => canTerminal() || canTempSession();
+  const usesUnifiedCreate = () =>
+    host.can("conversations.discardDraft") && host.can("conversations.create");
+  const canFreeChat = () =>
+    Boolean(props.target()?.taskId) &&
+    (usesUnifiedCreate() || host.can("taskWorkspace.sessionCreate"));
+  const showAddMenu = () => canTerminal() || canFreeChat();
   // When opening a terminal is the only possible action, click directly instead of showing a
   // single-item popup menu.
-  const directTerminal = () => canTerminal() && !canTempSession();
-
-  const listedScope = signal("");
-  const sameScope = () => {
-    const current = props.target();
-    return current && targetKey(current) === listedScope();
-  };
-  let generation = 0;
-  async function refreshAddMenu() {
-    const request = ++generation;
-    const target = props.target();
-    const nextScope = target ? targetKey(target) : "";
-    if (nextScope !== listedScope()) {
-      backgroundSessions.set([]);
-      listedScope.set(nextScope);
-    }
-    if (
-      target?.taskId &&
-      canTempSession() &&
-      host.can("taskWorkspace.sessionList")
-    ) {
-      try {
-        const listed = await host.call("taskWorkspace", "sessionList", target);
-        if (request !== generation) return;
-        backgroundSessions.set(listed.sessions);
-      } catch (error) {
-        if (request !== generation) return;
-        // Read failure is unknown, never "empty": keep the previous list and surface the error.
-        logProblem(error);
-        banner.set(workspaceProblem(error));
-      }
-    }
-  }
+  const directTerminal = () => canTerminal() && !canFreeChat();
 
   async function openNewTerminal() {
     const target = props.target();
@@ -107,20 +82,90 @@ export function CenterAddMenu(props: {
     }
   }
 
-  async function openNewTempSession() {
+  function taskMachineId(taskId: string): string | undefined {
+    const task = host.tasks().find((one) => one.id === taskId);
+    if (task?.machineId) return task.machineId;
+    const project = task?.projectId
+      ? host.projects().find((one) => one.id === task.projectId)
+      : undefined;
+    return project?.machineId ?? undefined;
+  }
+
+  async function openNewFreeChat() {
     const target = props.target();
-    if (!target?.taskId || !canTempSession() || creating()) return;
+    if (!target?.taskId || !canFreeChat() || creating()) return;
     const origin = hostIdentity(host.address());
     creating.set(true);
     banner.set("");
     try {
+      if (usesUnifiedCreate()) {
+        const created = await host.call<ConversationResults["create"]>(
+          "conversations",
+          "create",
+          {
+            workspaceTask: {
+              taskId: target.taskId,
+              ...(target.directoryId
+                ? { directoryId: target.directoryId }
+                : {}),
+            },
+            draft: true,
+          },
+        );
+        if (hostIdentity(host.address()) !== origin) return;
+        const current = !disposed && props.target();
+        if (
+          !current ||
+          targetKey(target) !== targetKey(current) ||
+          !canFreeChat()
+        ) {
+          if (created.draft && host.can("conversations.discardDraft"))
+            await host.call("conversations", "discardDraft", {
+              conversationId: created.conversation.id,
+            });
+          return;
+        }
+        const directoryId =
+          created.conversation.workspaceTask?.directoryId ??
+          target.directoryId ??
+          created.conversation.directoryIds?.[0] ??
+          "";
+        const machineId = taskMachineId(target.taskId);
+        const agentId =
+          created.conversation.stewardId ??
+          created.conversation.leaderId ??
+          undefined;
+        if (created.draft && origin) {
+          registerConversationDraft(origin, {
+            id: created.conversation.id,
+            summary: created.conversation,
+            workspaceTask: {
+              taskId: target.taskId,
+              directoryId,
+              machineId,
+              agentId,
+            },
+          });
+        }
+        props.controller.openSession({
+          conversationId: created.conversation.id,
+          taskId: target.taskId,
+          directoryId,
+          machineId,
+          name: created.conversation.name,
+          nameSource: created.conversation.nameSource,
+          agentId,
+          draft: created.draft,
+        });
+        return;
+      }
       const created = await host.call("taskWorkspace", "sessionCreate", target);
       if (hostIdentity(host.address()) !== origin) return;
       const current = !disposed && props.target();
       if (
         !current ||
         targetKey(target) !== targetKey(current) ||
-        !canTempSession()
+        !canFreeChat()
       ) {
         if (created.session.draft && host.can("taskWorkspace.sessionDiscard"))
           await host.call("taskWorkspace", "sessionDiscard", {
@@ -138,17 +183,25 @@ export function CenterAddMenu(props: {
     }
   }
 
-  const detachedSessions = () => {
-    if (!sameScope() || !canTempSession()) return [];
+  /** Closed task-workspace free chats read directly from `host.conversations()` (no extra RPC). */
+  const detachedChats = (): ConversationSummary[] => {
+    const taskId = props.target()?.taskId;
+    if (!taskId || !canFreeChat()) return [];
     const openIds = new Set(
       props.controller
         .tabs()
         .filter((one) => one.kind === "session")
         .map((one) => one.conversationId),
     );
-    return backgroundSessions().filter(
-      (one) => !openIds.has(one.conversationId),
-    );
+    return host
+      .conversations()
+      .filter(
+        (chat) =>
+          !chat.archived &&
+          chat.kind === "group" &&
+          chat.workspaceTask?.taskId === taskId &&
+          !openIds.has(chat.id),
+      );
   };
 
   const menuRowStyle = () => ({
@@ -201,13 +254,9 @@ export function CenterAddMenu(props: {
           offset={space[4]}
           margin={space[8]}
           disabled={creating()}
-          onOpenChange={(open) => {
-            addOpen.set(open);
-            if (open) void refreshAddMenu();
-          }}
+          onOpenChange={addOpen.set}
           popupStyle={{
-            width:
-              detachedSessions().length > 0 ? addMenuWideWidth : addMenuWidth,
+            width: detachedChats().length > 0 ? addMenuWideWidth : addMenuWidth,
             paddingVertical: space[4],
           }}
           trigger={
@@ -243,19 +292,19 @@ export function CenterAddMenu(props: {
               </Label>
             </MenuRow>
           </If>
-          <If when={canTempSession()}>
+          <If when={canFreeChat()}>
             <MenuRow
-              label={uiText("centerAddTempSession")}
+              label={uiText("centerAddFreeChat")}
               style={menuRowStyle()}
-              onSelect={() => void openNewTempSession()}
+              onSelect={() => void openNewFreeChat()}
             >
               <Icon name="chat" size={icon.sm} tone="muted" />
               <Label variant="small" style={{ flex: 1 }}>
-                {uiText("centerAddTempSession")}
+                {uiText("centerAddFreeChat")}
               </Label>
             </MenuRow>
           </If>
-          <If when={detachedSessions().length > 0}>
+          <If when={detachedChats().length > 0}>
             <MenuRule
               style={{
                 height: 1,
@@ -263,17 +312,22 @@ export function CenterAddMenu(props: {
                 backgroundColor: c().border,
               }}
             />
-            <Each of={detachedSessions()} key={(item) => item.conversationId}>
+            <Each of={detachedChats()} key={(item) => item.id}>
               {(item) => {
                 const text = () =>
-                  uiText("centerReopenTempSession", {
-                    name: taskSessionLabel(host, item()),
-                  });
+                  uiText("centerReopenFreeChat", { name: item().name });
                 return (
                   <MenuRow
                     label={text()}
                     style={menuRowStyle()}
-                    onSelect={() => props.controller.openSession(item())}
+                    onSelect={() => {
+                      const taskId = props.target()?.taskId;
+                      const input = sessionInputFromConversation(
+                        item(),
+                        taskId ? taskMachineId(taskId) : undefined,
+                      );
+                      if (input) props.controller.openSession(input);
+                    }}
                   >
                     <Icon name="chat" size={icon.sm} tone="muted" />
                     <Label variant="small" lines={1} style={{ flex: 1 }}>

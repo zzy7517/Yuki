@@ -1,10 +1,13 @@
 import type {
+  BoardTaskDetail,
   BoardTaskView,
   ConversationSummary,
+  MemberView,
+  NativeChildView,
   ProjectView,
 } from "@yuki/client-contracts";
 import { executorOf, isExecutingRunStatus } from "@yuki/client-contracts";
-import type { MotionSpec } from "nsh";
+import type { MotionSpec, Point } from "nsh";
 import {
   cleanup,
   computed,
@@ -18,22 +21,41 @@ import {
   ActionItem,
   colors,
   focusRing,
+  Icon,
   Label,
   row,
   sizes,
 } from "../components";
-import { MenuFrame } from "../components/menu";
+import { AgentFace } from "../components/agent-face";
+import { MenuFrame, touchScreen } from "../components/menu";
 import { hoverFade, motion } from "../components/motion";
 import { runtimeHasMark, RuntimeMark } from "../components/runtime-mark";
 import { StatusDot } from "../components/status-dot";
-import { avatar, icon, radius, space, weight } from "../components/tokens";
+import {
+  avatar,
+  border,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../components/tokens";
 import { uiText } from "../i18n";
+import {
+  MAIN_TAB_ID,
+  sessionInputFromConversation,
+  sessionTabId,
+  subagentTabId,
+  taskTabs,
+} from "../pages/chat/center-tabs-state";
 import { taskExecutorRuntime } from "../pages/tasks/facts";
 import { runStateText } from "../pages/tasks/run-state";
 import { statusName, TaskGlyph } from "../pages/tasks/status";
-import { useHost } from "../services/host";
+import { followSession, useHost } from "../services/host";
 import { projectsOf } from "../services/bindings";
-import { hint } from "../ui";
+import { hint, UnreadPill } from "../ui";
+import { memberWorking } from "./group-sections";
+import { activityOf } from "./group-sort";
 import { RailEntry } from "./rail-controls";
 
 /** An in-progress task may have stopped, failed or still be queued. */
@@ -172,13 +194,283 @@ function TaskStreamingRing(props: {
   );
 }
 
-function ProjectTask(props: {
+/**
+ * L2 child items nested under an active task row in the left sidebar:
+ * 1) Task-workspace free chats (agent/runtime icon + chat name + running/unread)
+ * 2) Task native subagents (gitBranch icon + status dot + name + muted "Subagent" tag)
+ *
+ * Clicking any L2 row jumps straight to the task and focuses its corresponding center tab.
+ */
+export function TaskL2Children(props: {
   task: BoardTaskView;
-  selected: boolean;
-  onPress: () => void;
+  selectedTask?: string;
+  phone?: boolean;
+  indent?: number;
+  onOpenTask: (id: string) => void;
+  onChatMenu?: ((chatId: string, at: Point) => void) | undefined;
 }) {
   const c = colors();
   const host = useHost();
+  const tabs = () => taskTabs(host, props.task.id);
+  const taskSessionId = () => {
+    const live = props.task.usage?.liveSessionId;
+    if (live) return live;
+    const detail = host.section<BoardTaskDetail>(
+      `tasks.${props.task.id}`,
+      "task",
+    );
+    const fromRuns = detail?.runs.findLast((run) => run.sessionId)?.sessionId;
+    if (fromRuns) return fromRuns;
+    const execId = detail?.executionConversationId;
+    if (execId) {
+      const members = host.section<MemberView[]>(
+        `conversations.${execId}`,
+        "members",
+      );
+      const fromMember = members?.find((member) => member.sessionId)?.sessionId;
+      if (fromMember) return fromMember;
+    }
+    return undefined;
+  };
+  followSession(() =>
+    host.can("sessions.nativeChildDetail") ? taskSessionId() : undefined,
+  );
+  const freeChats = computed(() =>
+    host
+      .conversations()
+      .filter(
+        (chat) =>
+          !chat.archived &&
+          chat.kind === "group" &&
+          chat.workspaceTask?.taskId === props.task.id,
+      )
+      .sort((a, b) => activityOf(b) - activityOf(a)),
+  );
+  const subagents = computed<NativeChildView[]>(() => {
+    const id = taskSessionId();
+    if (!id) return [];
+    return (
+      host.section<NativeChildView[]>(`sessions.${id}`, "nativeChildren") ?? []
+    );
+  });
+  const hasAny = () => freeChats().length > 0 || subagents().length > 0;
+  const leftMargin = () => props.indent ?? space[48] + space[4];
+  const rowHeight = () => (props.phone ? control.touch : control.md);
+  const subagentColor = (status: NativeChildView["status"]) => {
+    if (status === "failed") return c().red;
+    if (status === "running") return c().blue;
+    if (status === "completed") return c().green;
+    return c().muted;
+  };
+  function openTaskChat(chat: ConversationSummary) {
+    const project = props.task.projectId
+      ? host.projects().find((one) => one.id === props.task.projectId)
+      : undefined;
+    const input = sessionInputFromConversation(
+      chat,
+      props.task.machineId ?? project?.machineId ?? undefined,
+    );
+    if (input) tabs().openSession(input);
+    props.onOpenTask(props.task.id);
+  }
+  function openTaskSubagent(child: NativeChildView) {
+    const sessionId = taskSessionId();
+    if (!sessionId) return;
+    const detail = host.section<BoardTaskDetail>(
+      `tasks.${props.task.id}`,
+      "task",
+    );
+    tabs().openSubagent({
+      sessionId,
+      childKey: child.id,
+      name: child.name,
+      taskId: props.task.id,
+      conversationId: detail?.executionConversationId ?? undefined,
+    });
+    props.onOpenTask(props.task.id);
+  }
+  return (
+    <If when={hasAny()}>
+      <View
+        testID={`project-task-l2-${props.task.id}`}
+        style={{
+          marginLeft: leftMargin(),
+          marginRight: space[8],
+          paddingLeft: space[8],
+          borderLeftWidth: border.hair,
+          borderColor: c().border,
+          gap: space[1],
+          flexShrink: 0,
+        }}
+      >
+        <Each of={freeChats()} key={(chat) => chat.id}>
+          {(chat) => {
+            const agentId = () =>
+              chat().stewardId ??
+              chat().leaderId ??
+              chat().participants[0]?.agentId;
+            const busy = () =>
+              chat().participants.some((person) =>
+                memberWorking(person.status),
+              );
+            const selected = () =>
+              props.selectedTask === props.task.id &&
+              tabs().activeId() === sessionTabId(chat().id);
+            return (
+              <View
+                testID={`project-task-chat-${chat().id}`}
+                role="button"
+                accessibilityLabel={chat().name}
+                accessibilityState={{ selected: selected() }}
+                tooltip={props.phone ? undefined : hint(chat().name, c)}
+                onPress={() => openTaskChat(chat())}
+                onContextMenu={(event: { position: Point }) =>
+                  props.onChatMenu?.(chat().id, event.position)
+                }
+                onLongPress={
+                  touchScreen
+                    ? (event: { position: Point }) =>
+                        props.onChatMenu?.(chat().id, event.position)
+                    : undefined
+                }
+                focusVisibleStyle={focusRing(c(), "inset")}
+                hoverStyle={{
+                  backgroundColor: selected() ? c().selected : c().selectedSoft,
+                }}
+                style={{
+                  ...row,
+                  ...hoverFade(),
+                  paddingHorizontal: space[8],
+                  gap: space[8],
+                  height: rowHeight(),
+                  flexShrink: 0,
+                  cursor: "pointer",
+                  borderRadius: radius.md,
+                  backgroundColor: selected() ? c().selected : "transparent",
+                }}
+              >
+                <If
+                  when={agentId()}
+                  else={<Icon name="chat" size={icon.sm} tone="muted" />}
+                >
+                  {(id) => <AgentFace id={id()} size={avatar.sm} />}
+                </If>
+                <Label
+                  variant="caption"
+                  tone={selected() || chat().unread > 0 ? "ink" : "mutedInk"}
+                  weight={
+                    chat().unread > 0
+                      ? weight.strong
+                      : selected()
+                        ? weight.medium
+                        : weight.regular
+                  }
+                  lines={1}
+                  style={{ flex: 1, minWidth: 0 }}
+                >
+                  {chat().name}
+                </Label>
+                <If when={busy()}>
+                  <StatusDot color={c().blue} running />
+                </If>
+                <If when={chat().unread > 0}>
+                  <UnreadPill
+                    testID={`unread-${chat().id}`}
+                    count={chat().unread}
+                    roll
+                  />
+                </If>
+              </View>
+            );
+          }}
+        </Each>
+        <Each of={subagents()} key={(child) => child.id}>
+          {(child) => {
+            const selected = () => {
+              const id = taskSessionId();
+              return (
+                Boolean(id) &&
+                props.selectedTask === props.task.id &&
+                tabs().activeId() === subagentTabId(id!, child().id)
+              );
+            };
+            const tag = () => uiText("subagentTag");
+            return (
+              <View
+                testID={`project-task-subagent-${props.task.id}-${child().id}`}
+                role="button"
+                accessibilityLabel={`${child().name} · ${tag()}`}
+                accessibilityState={{ selected: selected() }}
+                tooltip={
+                  props.phone
+                    ? undefined
+                    : hint(`${child().name} · ${tag()}`, c)
+                }
+                onPress={() => openTaskSubagent(child())}
+                focusVisibleStyle={focusRing(c(), "inset")}
+                hoverStyle={{
+                  backgroundColor: selected() ? c().selected : c().selectedSoft,
+                }}
+                style={{
+                  ...row,
+                  ...hoverFade(),
+                  paddingHorizontal: space[8],
+                  gap: space[4],
+                  height: rowHeight(),
+                  flexShrink: 0,
+                  cursor: "pointer",
+                  borderRadius: radius.md,
+                  backgroundColor: selected() ? c().selected : "transparent",
+                }}
+              >
+                <Icon
+                  name="gitBranch"
+                  size={icon.sm}
+                  tone={selected() ? "ink" : "muted"}
+                />
+                <StatusDot
+                  running={child().status === "running"}
+                  failed={child().status === "failed"}
+                  color={subagentColor(child().status)}
+                />
+                <Label
+                  variant="caption"
+                  tone={selected() ? "ink" : "mutedInk"}
+                  weight={selected() ? weight.medium : weight.regular}
+                  lines={1}
+                  style={{ flex: 1, minWidth: 0 }}
+                >
+                  {child().name}
+                </Label>
+                <Label
+                  variant="caption"
+                  tone="faint"
+                  lines={1}
+                  style={{ flexShrink: 0 }}
+                >
+                  {tag()}
+                </Label>
+              </View>
+            );
+          }}
+        </Each>
+      </View>
+    </If>
+  );
+}
+
+function ProjectTask(props: {
+  task: BoardTaskView;
+  selectedTask?: string;
+  onPress: () => void;
+  onOpenTask: (id: string) => void;
+  onChatMenu?: ((chatId: string, at: Point) => void) | undefined;
+}) {
+  const c = colors();
+  const host = useHost();
+  const tabs = () => taskTabs(host, props.task.id);
+  const selected = () =>
+    props.selectedTask === props.task.id && tabs().activeId() === MAIN_TAB_ID;
   const title = () => `#${props.task.number} ${props.task.title}`;
   const runtime = () => taskExecutorRuntime(props.task, host.agentDisplay);
   const streaming = () => running(props.task) && host.taskStreaming(props.task);
@@ -189,100 +481,111 @@ function ProjectTask(props: {
       : statusName(status);
   };
   return (
-    <View
-      testID={`project-task-${props.task.id}`}
-      role="button"
-      accessibilityLabel={title()}
-      accessibilityHint={state()}
-      accessibilityState={{ selected: props.selected }}
-      tooltip={hint(`${title()} · ${state()}`, c)}
-      onPress={props.onPress}
-      focusVisibleStyle={focusRing(c(), "inset")}
-      hoverStyle={{
-        backgroundColor: props.selected ? c().selected : c().selectedSoft,
-      }}
-      style={{
-        ...row,
-        ...hoverFade(),
-        marginLeft: space[40],
-        marginRight: space[8],
-        paddingHorizontal: space[8],
-        gap: space[8],
-        height: space[32],
-        flexShrink: 0,
-        cursor: "pointer",
-        borderRadius: radius.md,
-        backgroundColor: props.selected ? c().selected : "transparent",
-      }}
-    >
-      <View style={{ width: icon.sm, alignItems: "center", flexShrink: 0 }}>
-        <If
-          when={streaming()}
-          else={
-            <If
-              when={
-                running(props.task) ||
-                (props.task.status === "in_progress" && problem(props.task))
-              }
-              else={
-                <TaskGlyph
-                  status={props.task.status}
+    <>
+      <View
+        testID={`project-task-${props.task.id}`}
+        role="button"
+        accessibilityLabel={title()}
+        accessibilityHint={state()}
+        accessibilityState={{ selected: selected() }}
+        tooltip={hint(`${title()} · ${state()}`, c)}
+        onPress={() => {
+          tabs().select(MAIN_TAB_ID);
+          props.onPress();
+        }}
+        focusVisibleStyle={focusRing(c(), "inset")}
+        hoverStyle={{
+          backgroundColor: selected() ? c().selected : c().selectedSoft,
+        }}
+        style={{
+          ...row,
+          ...hoverFade(),
+          marginLeft: space[40],
+          marginRight: space[8],
+          paddingHorizontal: space[8],
+          gap: space[8],
+          height: space[32],
+          flexShrink: 0,
+          cursor: "pointer",
+          borderRadius: radius.md,
+          backgroundColor: selected() ? c().selected : "transparent",
+        }}
+      >
+        <View style={{ width: icon.sm, alignItems: "center", flexShrink: 0 }}>
+          <If
+            when={streaming()}
+            else={
+              <If
+                when={
+                  running(props.task) ||
+                  (props.task.status === "in_progress" && problem(props.task))
+                }
+                else={
+                  <TaskGlyph
+                    status={props.task.status}
+                    size={icon.sm}
+                    testID={`task-status-glyph-${props.task.id}`}
+                  />
+                }
+              >
+                <StatusDot
                   size={icon.sm}
-                  testID={`task-status-glyph-${props.task.id}`}
+                  color={problem(props.task) ? c().red : c().blue}
+                  running={running(props.task)}
+                  failed={problem(props.task)}
+                  testID={`task-status-dot-${props.task.id}`}
                 />
-              }
-            >
-              <StatusDot
-                size={icon.sm}
-                color={problem(props.task) ? c().red : c().blue}
-                running={running(props.task)}
-                failed={problem(props.task)}
-                testID={`task-status-dot-${props.task.id}`}
-              />
-            </If>
-          }
+              </If>
+            }
+          >
+            <TaskStreamingRing
+              size={icon.sm}
+              color={c().blue}
+              testID={`task-streaming-${props.task.id}`}
+            />
+          </If>
+        </View>
+        <If when={runtime()}>
+          {(id) => (
+            <RuntimeMark
+              runtime={id()}
+              size={avatar.sm}
+              testID={`task-runtime-${props.task.id}-${id()}`}
+            />
+          )}
+        </If>
+        <Label
+          variant="small"
+          tone={selected() ? "ink" : "mutedInk"}
+          weight={selected() ? weight.medium : weight.regular}
+          lines={1}
+          style={{ flex: 1, minWidth: 0 }}
         >
-          <TaskStreamingRing
-            size={icon.sm}
-            color={c().blue}
-            testID={`task-streaming-${props.task.id}`}
-          />
+          {props.task.title}
+        </Label>
+        <If when={problem(props.task) || props.task.status === "in_review"}>
+          <View
+            testID={
+              problem(props.task) ? `task-alert-${props.task.id}` : undefined
+            }
+            style={{ flexShrink: 0 }}
+          >
+            <Label
+              variant="caption"
+              tone={problem(props.task) ? "red" : "warning"}
+            >
+              {state()}
+            </Label>
+          </View>
         </If>
       </View>
-      <If when={runtime()}>
-        {(id) => (
-          <RuntimeMark
-            runtime={id()}
-            size={avatar.sm}
-            testID={`task-runtime-${props.task.id}-${id()}`}
-          />
-        )}
-      </If>
-      <Label
-        variant="small"
-        tone={props.selected ? "ink" : "mutedInk"}
-        weight={props.selected ? weight.medium : weight.regular}
-        lines={1}
-        style={{ flex: 1, minWidth: 0 }}
-      >
-        {props.task.title}
-      </Label>
-      <If when={problem(props.task) || props.task.status === "in_review"}>
-        <View
-          testID={
-            problem(props.task) ? `task-alert-${props.task.id}` : undefined
-          }
-          style={{ flexShrink: 0 }}
-        >
-          <Label
-            variant="caption"
-            tone={problem(props.task) ? "red" : "warning"}
-          >
-            {state()}
-          </Label>
-        </View>
-      </If>
-    </View>
+      <TaskL2Children
+        task={props.task}
+        selectedTask={props.selectedTask}
+        onOpenTask={props.onOpenTask}
+        onChatMenu={props.onChatMenu}
+      />
+    </>
   );
 }
 
@@ -290,14 +593,17 @@ export function ProjectWork(props: {
   tasks: BoardTaskView[];
   selectedTask?: string;
   onOpenTask: (id: string) => void;
+  onChatMenu?: ((chatId: string, at: Point) => void) | undefined;
 }) {
   return (
     <Each of={props.tasks} key={(item) => item.id}>
       {(task) => (
         <ProjectTask
           task={task()}
-          selected={props.selectedTask === task().id}
+          selectedTask={props.selectedTask}
           onPress={() => props.onOpenTask(task().id)}
+          onOpenTask={props.onOpenTask}
+          onChatMenu={props.onChatMenu}
         />
       )}
     </Each>

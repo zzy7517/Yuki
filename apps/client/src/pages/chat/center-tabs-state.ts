@@ -4,12 +4,14 @@
  * leaks open tabs across scopes.
  */
 import type {
+  ConversationSummary,
   WorkspaceSessionInfo,
   WorkspaceTarget,
 } from "@yuki/client-contracts";
 import { signal, type Signal } from "nsh";
 import { uiText } from "../../i18n";
 import type { useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import { logProblem } from "../../services/problem-text";
 import { baseName } from "./workspace-tree";
 
@@ -362,24 +364,52 @@ export function upsertTerminalTab(
   return { tabs: [...tabs, next], activeId: id, existed: false };
 }
 
-/** Pure upsert for opening or focusing a temporary session tab by `conversationId`. */
+export interface CenterSessionInput {
+  conversationId: string;
+  taskId: string;
+  directoryId: string;
+  machineId?: string | undefined;
+  name: string;
+  nameSource?: WorkspaceSessionInfo["nameSource"];
+  draft?: boolean | undefined;
+  agentId?: string | null | undefined;
+  createdAt?: number | undefined;
+  updatedAt?: number | undefined;
+}
+
+/** Pure upsert for opening or focusing a task free-chat tab by `conversationId`. */
 export function upsertSessionTab(
   tabs: readonly CenterTab[],
-  input: WorkspaceSessionInfo & { number: number },
+  input: CenterSessionInput & { number: number },
 ): { tabs: CenterTab[]; activeId: string; existed: boolean } {
   const id = sessionTabId(input.conversationId);
   const existing = tabs.find((one) => one.id === id);
   if (existing && existing.kind === "session") {
     return { tabs: [...tabs], activeId: id, existed: true };
   }
+  const machineId = input.machineId ?? "";
+  const sessionInfo: WorkspaceSessionInfo = {
+    conversationId: input.conversationId,
+    taskId: input.taskId,
+    directoryId: input.directoryId,
+    machineId,
+    name: input.name,
+    agentId: input.agentId ?? null,
+    createdAt: input.createdAt ?? 0,
+    updatedAt: input.updatedAt ?? 0,
+    ...(input.nameSource === undefined ? {} : { nameSource: input.nameSource }),
+    ...(input.draft ? { draft: true as const } : {}),
+  };
   const next: CenterSessionTab = {
     kind: "session",
-    ...(input.draft ? { draft: { session: input, accepted: false } } : {}),
+    ...(input.draft
+      ? { draft: { session: sessionInfo, accepted: false } }
+      : {}),
     id,
     conversationId: input.conversationId,
     taskId: input.taskId,
     directoryId: input.directoryId,
-    machineId: input.machineId,
+    machineId,
     name: input.name,
     nameSource: input.nameSource,
     number: input.number,
@@ -641,7 +671,7 @@ export function createCenterTabsController(
     }
   }
 
-  function openSession(info: WorkspaceSessionInfo) {
+  function openSession(info: CenterSessionInput) {
     const number = numberForSession(record, info.conversationId);
     const next = upsertSessionTab(record.tabs(), { ...info, number });
     // An in-memory editor mounts synchronously and reads its initial focus once.
@@ -721,3 +751,32 @@ export function createCenterTabsController(
 export type CenterTabsController = ReturnType<
   typeof createCenterTabsController
 >;
+
+type TabHost = Pick<ReturnType<typeof useHost>, "call" | "address">;
+
+function taskScope(host: TabHost, taskId: string): string {
+  return JSON.stringify([hostIdentity(host.address()), "task", taskId]);
+}
+
+/** Shared central-tab controller for a task so jumps from any surface focus the same tab. */
+export function taskTabs(host: TabHost, taskId: string): CenterTabsController {
+  return createCenterTabsController(host, taskScope(host, taskId));
+}
+
+/** Build a `CenterSessionInput` directly from a `ConversationSummary` bound to a task workspace. */
+export function sessionInputFromConversation(
+  chat: ConversationSummary,
+  machineId?: string | undefined,
+): CenterSessionInput | undefined {
+  const wt = chat.workspaceTask;
+  if (!wt) return undefined;
+  return {
+    conversationId: chat.id,
+    taskId: wt.taskId,
+    directoryId: wt.directoryId,
+    machineId,
+    name: chat.name,
+    nameSource: chat.nameSource,
+    agentId: chat.stewardId ?? chat.leaderId ?? undefined,
+  };
+}

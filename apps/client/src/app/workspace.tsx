@@ -53,6 +53,16 @@ import { hasProjectChats, singleLeader } from "../services/project-chats";
 import { ChatList } from "../navigation/chat-list";
 import { setChatOpener } from "../services/chat-opener";
 import {
+  clearAcceptedConversationDraft,
+  isKnownConversationDraft,
+  isUnsavedConversationDraft,
+  registerConversationDraft,
+} from "../services/conversation-drafts";
+import {
+  sessionInputFromConversation,
+  taskTabs,
+} from "../pages/chat/center-tabs-state";
+import {
   isPendingMainChat,
   mainChatIdOf,
   pendingMainChat,
@@ -389,11 +399,22 @@ export function Workspace(props: {
   }
   async function finishDirect(agentId: string, projectId?: string) {
     try {
+      const origin = hostIdentity(host.address());
+      const draft = host.can("conversations.discardDraft") ? true : undefined;
       const created = await host.call<ConversationResults["create"]>(
         "conversations",
         "create",
-        directChatArgs(agentId, projectId),
+        {
+          ...directChatArgs(agentId, projectId),
+          ...(draft ? { draft: true } : {}),
+        },
       );
+      if (created.draft && origin) {
+        registerConversationDraft(origin, {
+          id: created.conversation.id,
+          summary: created.conversation,
+        });
+      }
       rememberChatAgent(agentId);
       open(created.conversation.id);
     } catch (problem) {
@@ -476,15 +497,33 @@ export function Workspace(props: {
   async function openContact(projectId: string, agentId: string) {
     const request = ++openingContact;
     const from = currentLocation();
+    const origin = hostIdentity(host.address());
     const stillHere = () =>
       request === openingContact &&
       currentLocation().every((part, index) => part === from[index]);
     try {
+      const draft = host.can("conversations.discardDraft") ? true : undefined;
       const result = await host.call("conversations", "openProjectChat", {
         projectId,
         agentId,
+        ...(draft ? { draft: true } : {}),
       });
-      if (!stillHere()) return;
+      if (!stillHere()) {
+        if (result.draft && host.can("conversations.discardDraft")) {
+          void host
+            .call("conversations", "discardDraft", {
+              conversationId: result.conversation.id,
+            })
+            .catch(() => {});
+        }
+        return;
+      }
+      if (result.draft && origin) {
+        registerConversationDraft(origin, {
+          id: result.conversation.id,
+          summary: result.conversation,
+        });
+      }
       open(result.conversation.id);
     } catch (problem) {
       if (stillHere())
@@ -762,7 +801,10 @@ export function Workspace(props: {
     if (write && reselect && props.layout === "desktop") areas.focusComposer();
   }
   function back() {
+    const origin = hostIdentity(host.address());
+    const abandoningDraft = isUnsavedConversationDraft(origin, conversation());
     showConversation(false);
+    if (abandoningDraft) conversation.set("");
     link("chat");
   }
   /** The section Settings goes back off the page under it with. */
@@ -902,6 +944,9 @@ export function Workspace(props: {
      */
     const pending = projectChat();
     const from = hostIdentity(host.address());
+    if (from && host.state().targets.conversations) {
+      for (const item of all) clearAcceptedConversationDraft(from, item.id);
+    }
     if (host.state().targets.projects && host.state().targets.conversations) {
       for (const project of host.projects()) {
         const made = mainChatIdOf(project, all);
@@ -929,6 +974,7 @@ export function Workspace(props: {
       conversation() &&
       host.state().targets.conversations &&
       !all.some((item) => item.id === conversation()) &&
+      !isKnownConversationDraft(from, conversation()) &&
       // Archived summaries are only subscribed while the archive is expanded.
       !host
         .projects()
@@ -1587,16 +1633,41 @@ export function Workspace(props: {
                       !hasGlobalHome() ||
                       one.id !== globalLeader()?.conversationId,
                   )
-                  .map((one) => ({
-                    id: one.id,
-                    name: one.name,
-                    projects: projectsOf(one).map((id) => names.get(id) ?? ""),
-                    unread: one.archived ? 0 : one.unread,
-                  }));
+                  .map((one) => {
+                    const wt = one.workspaceTask;
+                    return {
+                      id: one.id,
+                      name: one.name,
+                      projects: wt
+                        ? [`#${wt.number}`, wt.title]
+                        : projectsOf(one).map((id) => names.get(id) ?? ""),
+                      detail: wt
+                        ? `#${wt.number} ${wt.title}`.trim()
+                        : undefined,
+                      unread: one.archived ? 0 : one.unread,
+                    };
+                  });
               }}
               tasks={() => host.tasks()}
               commands={paletteCommands}
-              onGroup={open}
+              onGroup={(id) => {
+                const target = host.conversation(id);
+                if (target?.workspaceTask) {
+                  const wt = target.workspaceTask;
+                  const t = host.tasks().find((item) => item.id === wt.taskId);
+                  const p = t?.projectId
+                    ? host.projects().find((item) => item.id === t.projectId)
+                    : undefined;
+                  const input = sessionInputFromConversation(
+                    target,
+                    t?.machineId ?? p?.machineId ?? undefined,
+                  );
+                  if (input) taskTabs(host, wt.taskId).openSession(input);
+                  openChatTask(wt.taskId);
+                  return;
+                }
+                open(id);
+              }}
               onTask={openTask}
             />
           </View>

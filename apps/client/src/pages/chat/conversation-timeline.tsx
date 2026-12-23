@@ -112,6 +112,10 @@ export function ConversationTimeline(props: {
   compact?: boolean;
   /** Captain's own conversation: its replies need no name row. */
   captain?: boolean;
+  /** Pure read-only snapshot (e.g. native subagent timeline). */
+  readOnly?: boolean;
+  /** Custom empty-state title for read-only snapshot timelines. */
+  emptyTitle?: string;
   rail?: boolean;
   onPageOlder: () => void | Promise<void>;
   live?: boolean;
@@ -224,6 +228,7 @@ export function ConversationTimeline(props: {
   );
   const sameFailures = computed(() => sameFailureAsNext(rows()));
   const taskContext = computed((): TaskRoleContext | undefined => {
+    if (props.readOnly) return undefined;
     if (props.taskContext !== undefined) return props.taskContext;
     const taskReply = rows().find((message) => {
       const meta = taskMessageMeta(message.data);
@@ -444,6 +449,7 @@ export function ConversationTimeline(props: {
   });
 
   function rememberPosition(atEnd: boolean) {
+    if (props.readOnly) return;
     const id = chatId();
     const cache = host.chatCache();
     if (!cache || !id || !props.live || locating || props.restore) return;
@@ -719,7 +725,17 @@ export function ConversationTimeline(props: {
             </>
           )}
           empty={() =>
-            !props.captain && greetingOf() ? (
+            props.readOnly ? (
+              <EmptyState
+                size="page"
+                status="empty"
+                loading={null}
+                error={null}
+                empty={{
+                  title: props.emptyTitle ?? uiText("noMessagesYet"),
+                }}
+              />
+            ) : !props.captain && greetingOf() ? (
               <ChatGreeting
                 agentId={greetingOf()!}
                 globalLeader={props.globalLeader}
@@ -777,6 +793,7 @@ export function ConversationTimeline(props: {
                   phone={phone()}
                   compact={props.compact}
                   captain={props.captain}
+                  readOnly={props.readOnly}
                   members={props.members}
                   onTask={props.onTask}
                   onPending={props.onPending}
@@ -784,11 +801,15 @@ export function ConversationTimeline(props: {
                     props.onWidgetDraft(message().conversationId, text)
                   }
                   onSelectionChange={(event, reply) =>
+                    !props.readOnly &&
                     props.writable !== false &&
                     quoteSelection.select(message(), event, reply)
                   }
-                  onRetry={props.retryFor?.(message())}
+                  onRetry={
+                    props.readOnly ? undefined : props.retryFor?.(message())
+                  }
                   onEdit={
+                    !props.readOnly &&
                     props.onEditMessage &&
                     message().author === "user" &&
                     message().kind === "message"
