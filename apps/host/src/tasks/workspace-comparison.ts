@@ -1,6 +1,7 @@
-import type {
-  WorkspaceChangeView,
-  WorkspaceComparison,
+import {
+  formatComparisonSnapshot,
+  type WorkspaceChangeView,
+  type WorkspaceComparison,
 } from "@yuki/client-contracts";
 import {
   isValidBranchRef,
@@ -275,8 +276,9 @@ async function resolve(
     view.freshness = refresh;
   }
   view.branches = [...available.refs.keys()];
-  const oid = view.target && available.refs.get(view.target);
-  if (!oid) {
+  const targetName = view.target;
+  const oid = targetName ? available.refs.get(targetName) : undefined;
+  if (!targetName || !oid) {
     view.state = "missing";
     return;
   }
@@ -310,7 +312,7 @@ async function resolve(
     head,
     base,
     oid,
-    snapshot: [view.target, oid, base, head].join(":"),
+    snapshot: formatComparisonSnapshot({ target: targetName, oid, base, head }),
   };
 }
 
