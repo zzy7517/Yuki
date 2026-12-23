@@ -94,7 +94,7 @@ export function CenterAddMenu(props: {
     const key = targetKey(target);
     if (canBrowserNodes()) {
       void host
-        .call("taskWorkspace", "browserNodes", target)
+        .call("taskWorkspace", "browserNodes", { ...target, refresh: true })
         .then((reply) => {
           const current = !disposed && props.target();
           if (

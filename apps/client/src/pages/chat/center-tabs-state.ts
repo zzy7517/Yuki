@@ -403,42 +403,7 @@ export function upsertTerminalTab(
 }
 
 function browserStateOf(info: WorkspaceBrowserInfo): BrowserTabState {
-  if (info.control === "secretTaint") {
-    return {
-      browserId: info.browserId,
-      url: info.url,
-      title: info.title,
-      loading: info.loading,
-      canGoBack: info.canGoBack,
-      canGoForward: info.canGoForward,
-      consoleErrorCount: info.consoleErrorCount,
-      viewport: info.viewport,
-      viewerCount: info.viewerCount,
-      updatedAt: info.updatedAt,
-      control: "secretTaint",
-      secretTaint: true,
-    };
-  }
-  if (info.control === "agent") {
-    return {
-      browserId: info.browserId,
-      url: info.url,
-      title: info.title,
-      loading: info.loading,
-      canGoBack: info.canGoBack,
-      canGoForward: info.canGoForward,
-      consoleErrorCount: info.consoleErrorCount,
-      viewport: info.viewport,
-      viewerCount: info.viewerCount,
-      updatedAt: info.updatedAt,
-      control: "agent",
-      secretTaint: false,
-      ...(info.activeAgentLabel !== undefined
-        ? { activeAgentLabel: info.activeAgentLabel }
-        : {}),
-    };
-  }
-  return {
+  const base = {
     browserId: info.browserId,
     url: info.url,
     title: info.title,
@@ -449,9 +414,21 @@ function browserStateOf(info: WorkspaceBrowserInfo): BrowserTabState {
     viewport: info.viewport,
     viewerCount: info.viewerCount,
     updatedAt: info.updatedAt,
-    control: info.control,
-    secretTaint: false,
   };
+  if (info.control === "secretTaint") {
+    return { ...base, control: "secretTaint", secretTaint: true };
+  }
+  if (info.control === "agent") {
+    return {
+      ...base,
+      control: "agent",
+      secretTaint: false,
+      ...(info.activeAgentLabel !== undefined
+        ? { activeAgentLabel: info.activeAgentLabel }
+        : {}),
+    };
+  }
+  return { ...base, control: info.control, secretTaint: false };
 }
 
 /** Pure upsert for opening or focusing an embedded browser tab by `browserId`. */
@@ -808,26 +785,22 @@ export function createCenterTabsController(
     }
   }
 
-  function browserStateSignal(
-    tabId: string,
-    initial?: BrowserTabState,
-  ): Signal<BrowserTabState | undefined> {
-    let entry = record.browserStates.get(tabId);
-    if (!entry) {
-      entry = signal<BrowserTabState | undefined>(initial);
-      record.browserStates.set(tabId, entry);
-    } else if (initial !== undefined) {
-      entry.set(initial);
-    }
-    return entry;
-  }
-
   function browserState(tabId: string): BrowserTabState | undefined {
-    return browserStateSignal(tabId)();
+    return record.browserStates.get(tabId)?.();
   }
 
   function setBrowserState(tabId: string, state: BrowserTabState) {
-    browserStateSignal(tabId).set(state);
+    const existing = record.browserStates.get(tabId);
+    if (existing) {
+      existing.set(state);
+      return;
+    }
+    if (record.tabs().some((one) => one.id === tabId)) {
+      record.browserStates.set(
+        tabId,
+        signal<BrowserTabState | undefined>(state),
+      );
+    }
   }
 
   function openBrowser(
@@ -843,7 +816,14 @@ export function createCenterTabsController(
       browser: input.browser,
       number,
     });
-    browserStateSignal(next.activeId, browserStateOf(input.browser));
+    const initial = browserStateOf(input.browser);
+    const existingState = record.browserStates.get(next.activeId);
+    if (existingState) existingState.set(initial);
+    else
+      record.browserStates.set(
+        next.activeId,
+        signal<BrowserTabState | undefined>(initial),
+      );
     if (replacing && replacing !== next.activeId) {
       record.browserStates.delete(replacing);
     }

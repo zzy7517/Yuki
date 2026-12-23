@@ -1,14 +1,10 @@
 /**
  * Local sandboxed HTML document for rendering remote browser screencast frames inside nsh `<WebView>`.
  *
- * Security invariants:
- * - Strict CSP (`default-src 'none'`, `connect-src 'none'`, `frame-src 'none'`, `object-src 'none'`,
- *   no external scripts or fonts).
- * - Authenticated bidirectional bridge via per-instance 16-byte hex token over `window.nsh.postMessage`
- *   and `window.addEventListener("message", ...)`, matching `widgets/widget-document.ts`.
- * - Zero remote DOM/script execution: only decodes JPEG frames to `<canvas>` via `createImageBitmap`,
- *   immediately acknowledges each rendered frame (`ack`) for backpressure, coalesces pointer/wheel
- *   events at 16ms, captures CJK IME via a hidden `<textarea>`, and debounces `ResizeObserver` at 150ms.
+ * Strict CSP (`default-src 'none'`), token-authenticated `window.nsh.postMessage` bridge,
+ * `createImageBitmap` JPEG decode + immediate `ack`, 16ms coalesced pointer/wheel with drag button
+ * preservation, blur/cancel/capture-loss key & pointer release, click-anchored CJK IME, DPR watcher,
+ * and native WebView `Cmd/Ctrl+V` clipboard fallback.
  */
 
 const PLAYER_CSP = [
@@ -39,130 +35,86 @@ export function browserPlayerDocument(token: string): string {
   const canvas = document.getElementById("canvas");
   const ime = document.getElementById("ime");
   const ctx = canvas.getContext("2d", { alpha: false });
-
   const CURSORS = new Set([
     "default","pointer","text","crosshair","move","not-allowed","wait","progress",
     "grab","grabbing","ew-resize","ns-resize","nesw-resize","nwse-resize","zoom-in","zoom-out"
   ]);
   const BUTTON_MAP = ["left", "middle", "right", "back", "forward"];
+  const heldKeys = new Map();
 
-  let remoteWidth = 1280;
-  let remoteHeight = 800;
-  let drawing = false;
-  let queuedFrame = null;
-  let composing = false;
-  let lastDownAt = 0;
-  let lastDownX = 0;
-  let lastDownY = 0;
-  let lastDownButton = -1;
-  let clickCount = 1;
+  let remoteWidth = 1280, remoteHeight = 800;
+  let drawing = false, queuedFrame = null, composing = false, pressedPointer = null;
+  let lastDownAt = 0, lastDownX = 0, lastDownY = 0, lastDownButton = -1, clickCount = 1;
+  let pendingMove = null, moveTimer = null, pendingWheel = null, wheelTimer = null;
+  let resizeTimer = null, pasteFallbackTimer = null, dprMedia = null;
+  let lastSentWidth = 0, lastSentHeight = 0, lastSentDpr = 0;
 
-  // 16ms coalescing buffers for high-frequency pointermove and wheel events.
-  let pendingMove = null;
-  let moveTimer = null;
-  let pendingWheel = null;
-  let wheelTimer = null;
-  let resizeTimer = null;
-  let pasteFallbackTimer = null;
-  let lastSentWidth = 0;
-  let lastSentHeight = 0;
-  let lastSentDpr = 0;
-
-  function send(payload) {
-    if (!window.nsh || typeof window.nsh.postMessage !== "function") return;
-    window.nsh.postMessage(JSON.stringify({ ...payload, token }));
-  }
-
-  function sendInput(event) {
-    send({ kind: "input", event });
-  }
+  const send = (p) => window.nsh?.postMessage?.(JSON.stringify({ ...p, token }));
+  const sendInput = (event) => send({ kind: "input", event });
 
   function readModifiers(e) {
-    const mods = {};
-    if (e.altKey) mods.alt = true;
-    if (e.ctrlKey) mods.ctrl = true;
-    if (e.metaKey) mods.meta = true;
-    if (e.shiftKey) mods.shift = true;
-    return Object.keys(mods).length ? mods : undefined;
+    const m = {};
+    if (e.altKey) m.alt = true;
+    if (e.ctrlKey) m.ctrl = true;
+    if (e.metaKey) m.meta = true;
+    if (e.shiftKey) m.shift = true;
+    return Object.keys(m).length ? m : undefined;
+  }
+
+  function activeMoveButton(e) {
+    if (e.buttons & 1) return "left";
+    if (e.buttons & 2) return "right";
+    if (e.buttons & 4) return "middle";
+    if (e.buttons & 8) return "back";
+    if (e.buttons & 16) return "forward";
+    return pressedPointer ? pressedPointer.button : "none";
   }
 
   function layoutCanvas() {
     const sw = Math.max(1, stage.clientWidth || window.innerWidth || 1);
     const sh = Math.max(1, stage.clientHeight || window.innerHeight || 1);
     const aspect = remoteWidth > 0 && remoteHeight > 0 ? remoteWidth / remoteHeight : sw / sh;
-    let dw = sw;
-    let dh = Math.round(dw / aspect);
-    if (dh > sh) {
-      dh = sh;
-      dw = Math.round(dh * aspect);
-    }
+    let dw = sw, dh = Math.round(dw / aspect);
+    if (dh > sh) { dh = sh; dw = Math.round(dh * aspect); }
     canvas.style.width = Math.max(1, dw) + "px";
     canvas.style.height = Math.max(1, dh) + "px";
   }
 
   function mapCoords(clientX, clientY) {
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    const rx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const ry = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    const r = canvas.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
     return {
-      x: Math.round(rx * remoteWidth),
-      y: Math.round(ry * remoteHeight),
+      x: Math.round(Math.max(0, Math.min(1, (clientX - r.left) / r.width)) * remoteWidth),
+      y: Math.round(Math.max(0, Math.min(1, (clientY - r.top) / r.height)) * remoteHeight),
     };
   }
 
   function decodeBase64ToBlob(base64) {
-    const binary = atob(base64);
-    const len = binary.length;
-    const bytes = new Uint8Array(len);
-    for (let i = 0; i < len; i += 1) bytes[i] = binary.charCodeAt(i);
+    const bin = atob(base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
     return new Blob([bytes], { type: "image/jpeg" });
   }
 
   async function drawFrame(frame) {
     const seq = frame.seq;
     try {
-      if (typeof frame.cursor === "string" && CURSORS.has(frame.cursor)) {
-        canvas.style.cursor = frame.cursor;
-      }
+      if (typeof frame.cursor === "string" && CURSORS.has(frame.cursor)) canvas.style.cursor = frame.cursor;
       if (typeof frame.width === "number" && frame.width > 0) remoteWidth = frame.width;
       if (typeof frame.height === "number" && frame.height > 0) remoteHeight = frame.height;
-      const blob = decodeBase64ToBlob(frame.jpegBase64);
-      if (typeof createImageBitmap === "function") {
-        const bitmap = await createImageBitmap(blob);
-        try {
-          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
-          }
-          ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-          layoutCanvas();
-        } finally {
-          if (typeof bitmap.close === "function") bitmap.close();
+      const bitmap = await createImageBitmap(decodeBase64ToBlob(frame.jpegBase64));
+      try {
+        if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+          canvas.width = bitmap.width;
+          canvas.height = bitmap.height;
         }
-      } else {
-        const url = URL.createObjectURL(blob);
-        try {
-          await new Promise((resolve, reject) => {
-            const img = new Image();
-            img.onload = () => {
-              if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
-                canvas.width = img.naturalWidth;
-                canvas.height = img.naturalHeight;
-              }
-              ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-              layoutCanvas();
-              resolve();
-            };
-            img.onerror = reject;
-            img.src = url;
-          });
-        } finally {
-          URL.revokeObjectURL(url);
-        }
+        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        layoutCanvas();
+      } finally {
+        bitmap.close?.();
       }
     } catch {
-      // Always ack even if a frame fails to decode so backpressure never deadlocks.
+      // Always ack so decode failure never deadlocks backpressure.
     } finally {
       send({ kind: "ack", seq });
     }
@@ -183,205 +135,157 @@ export function browserPlayerDocument(token: string): string {
   }
 
   function flushMove() {
-    if (moveTimer !== null) {
-      clearTimeout(moveTimer);
-      moveTimer = null;
-    }
+    if (moveTimer !== null) { clearTimeout(moveTimer); moveTimer = null; }
     if (!pendingMove) return;
-    const ev = pendingMove;
-    pendingMove = null;
-    sendInput(ev);
+    const ev = pendingMove; pendingMove = null; sendInput(ev);
   }
 
   function flushWheel() {
-    if (wheelTimer !== null) {
-      clearTimeout(wheelTimer);
-      wheelTimer = null;
-    }
+    if (wheelTimer !== null) { clearTimeout(wheelTimer); wheelTimer = null; }
     if (!pendingWheel) return;
-    const ev = pendingWheel;
-    pendingWheel = null;
-    sendInput(ev);
+    const ev = pendingWheel; pendingWheel = null;
+    sendInput({ ...ev, deltaX: Math.round(ev.deltaX), deltaY: Math.round(ev.deltaY) });
   }
 
-  function focusIme() {
-    try {
-      ime.focus({ preventScroll: true });
-    } catch {
-      ime.focus();
+  function resetIme() { composing = false; ime.value = ""; }
+
+  function releaseHeldKeys() {
+    for (const item of heldKeys.values()) {
+      sendInput({ kind: "key", action: "up", key: item.key, ...(item.code ? { code: item.code } : {}) });
     }
+    heldKeys.clear();
   }
 
-  canvas.addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-  });
+  function releasePressedPointer(pos, modifiers) {
+    if (!pressedPointer) return;
+    const active = pressedPointer;
+    pressedPointer = null;
+    flushMove();
+    sendInput({
+      kind: "mouse", action: "up",
+      x: pos ? pos.x : active.x, y: pos ? pos.y : active.y,
+      button: active.button, clickCount,
+      ...(modifiers ? { modifiers } : {}),
+    });
+  }
+
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
   canvas.addEventListener("pointerdown", (e) => {
     e.preventDefault();
-    focusIme();
+    ime.style.left = Math.max(0, Math.min((window.innerWidth || 1) - 2, Math.round(e.clientX))) + "px";
+    ime.style.top = Math.max(0, Math.min((window.innerHeight || 1) - 2, Math.round(e.clientY))) + "px";
+    try { ime.focus({ preventScroll: true }); } catch { ime.focus(); }
     const pos = mapCoords(e.clientX, e.clientY);
     if (!pos) return;
     flushMove();
     const now = Date.now();
-    const sameSpot =
-      Math.abs(pos.x - lastDownX) <= 6 &&
-      Math.abs(pos.y - lastDownY) <= 6 &&
-      e.button === lastDownButton;
+    const sameSpot = Math.abs(pos.x - lastDownX) <= 6 && Math.abs(pos.y - lastDownY) <= 6 && e.button === lastDownButton;
     clickCount = sameSpot && now - lastDownAt <= 400 ? Math.min(3, clickCount + 1) : 1;
-    lastDownAt = now;
-    lastDownX = pos.x;
-    lastDownY = pos.y;
-    lastDownButton = e.button;
-    try {
-      canvas.setPointerCapture(e.pointerId);
-    } catch {}
-    sendInput({
-      kind: "mouse",
-      action: "down",
-      x: pos.x,
-      y: pos.y,
-      button: BUTTON_MAP[e.button] || "left",
-      clickCount,
-      modifiers: readModifiers(e),
-    });
+    lastDownAt = now; lastDownX = pos.x; lastDownY = pos.y; lastDownButton = e.button;
+    const button = BUTTON_MAP[e.button] || "left";
+    pressedPointer = { pointerId: e.pointerId, button, x: pos.x, y: pos.y };
+    try { canvas.setPointerCapture(e.pointerId); } catch {}
+    sendInput({ kind: "mouse", action: "down", x: pos.x, y: pos.y, button, clickCount, modifiers: readModifiers(e) });
   });
 
   canvas.addEventListener("pointerup", (e) => {
     const pos = mapCoords(e.clientX, e.clientY);
-    if (!pos) return;
+    const matched = pressedPointer && pressedPointer.pointerId === e.pointerId ? pressedPointer : null;
+    if (matched) pressedPointer = null;
     flushMove();
-    try {
-      if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
-    } catch {}
+    try { if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId); } catch {}
+    const out = pos || (matched ? { x: matched.x, y: matched.y } : null);
+    if (!out) return;
     sendInput({
-      kind: "mouse",
-      action: "up",
-      x: pos.x,
-      y: pos.y,
-      button: BUTTON_MAP[e.button] || "left",
-      clickCount,
-      modifiers: readModifiers(e),
+      kind: "mouse", action: "up", x: out.x, y: out.y,
+      button: matched?.button || BUTTON_MAP[e.button] || "left",
+      clickCount, modifiers: readModifiers(e),
     });
   });
+
+  function onPointerInterrupted(e) {
+    if (pressedPointer && pressedPointer.pointerId === e.pointerId) {
+      releasePressedPointer(mapCoords(e.clientX, e.clientY), readModifiers(e));
+    }
+  }
+  canvas.addEventListener("pointercancel", onPointerInterrupted);
+  canvas.addEventListener("lostpointercapture", onPointerInterrupted);
 
   canvas.addEventListener("pointermove", (e) => {
     const pos = mapCoords(e.clientX, e.clientY);
     if (!pos) return;
-    pendingMove = {
-      kind: "mouse",
-      action: "move",
-      x: pos.x,
-      y: pos.y,
-      button: "none",
-      modifiers: readModifiers(e),
-    };
-    if (moveTimer === null) {
-      moveTimer = setTimeout(flushMove, 16);
+    if (pressedPointer && pressedPointer.pointerId === e.pointerId) {
+      pressedPointer.x = pos.x; pressedPointer.y = pos.y;
     }
+    pendingMove = { kind: "mouse", action: "move", x: pos.x, y: pos.y, button: activeMoveButton(e), modifiers: readModifiers(e) };
+    if (moveTimer === null) moveTimer = setTimeout(flushMove, 16);
   });
 
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
     const pos = mapCoords(e.clientX, e.clientY);
     if (!pos) return;
-    let dx = e.deltaX;
-    let dy = e.deltaY;
-    if (e.deltaMode === 1) {
-      dx *= 16;
-      dy *= 16;
-    } else if (e.deltaMode === 2) {
-      dx *= remoteWidth || 800;
-      dy *= remoteHeight || 600;
-    }
+    let dx = e.deltaX, dy = e.deltaY;
+    if (e.deltaMode === 1) { dx *= 16; dy *= 16; }
+    else if (e.deltaMode === 2) { dx *= remoteWidth || 800; dy *= remoteHeight || 600; }
     if (pendingWheel) {
-      pendingWheel.x = pos.x;
-      pendingWheel.y = pos.y;
-      pendingWheel.deltaX += dx;
-      pendingWheel.deltaY += dy;
+      pendingWheel.x = pos.x; pendingWheel.y = pos.y;
+      pendingWheel.deltaX += dx; pendingWheel.deltaY += dy;
       pendingWheel.modifiers = readModifiers(e);
     } else {
-      pendingWheel = {
-        kind: "wheel",
-        x: pos.x,
-        y: pos.y,
-        deltaX: dx,
-        deltaY: dy,
-        modifiers: readModifiers(e),
-      };
+      pendingWheel = { kind: "wheel", x: pos.x, y: pos.y, deltaX: dx, deltaY: dy, modifiers: readModifiers(e) };
     }
-    if (wheelTimer === null) {
-      wheelTimer = setTimeout(flushWheel, 16);
-    }
+    if (wheelTimer === null) wheelTimer = setTimeout(flushWheel, 16);
   }, { passive: false });
 
-  // Hidden textarea handles keyboard events and full CJK IME composition cleanly.
-  ime.addEventListener("compositionstart", () => {
-    composing = true;
-  });
-
-  ime.addEventListener("compositionupdate", () => {
-    composing = true;
-  });
-
+  ime.addEventListener("compositionstart", () => { composing = true; });
+  ime.addEventListener("compositionupdate", () => { composing = true; });
   ime.addEventListener("compositionend", (e) => {
     composing = false;
     const text = (typeof e.data === "string" && e.data) || ime.value || "";
     ime.value = "";
     if (text) sendInput({ kind: "insertText", text });
   });
-
   ime.addEventListener("input", (e) => {
     if (composing || e.isComposing) return;
     const text = ime.value;
     ime.value = "";
+    if (pasteFallbackTimer !== null) {
+      clearTimeout(pasteFallbackTimer); pasteFallbackTimer = null;
+      sendInput({ kind: "clipboard", action: "paste", ...(text ? { text } : {}) });
+      return;
+    }
     if (text) sendInput({ kind: "insertText", text });
   });
+  ime.addEventListener("blur", () => { resetIme(); releaseHeldKeys(); });
 
-  ime.addEventListener("paste", (e) => {
-    if (pasteFallbackTimer !== null) {
-      clearTimeout(pasteFallbackTimer);
-      pasteFallbackTimer = null;
-    }
+  document.addEventListener("paste", (e) => {
+    if (pasteFallbackTimer !== null) { clearTimeout(pasteFallbackTimer); pasteFallbackTimer = null; }
     e.preventDefault();
     const text = e.clipboardData ? e.clipboardData.getData("text/plain") : "";
     ime.value = "";
     sendInput({ kind: "clipboard", action: "paste", ...(text ? { text } : {}) });
   });
 
-  function isImeKey(e) {
-    return (
-      composing ||
-      e.isComposing ||
-      e.key === "Process" ||
-      e.key === "Dead" ||
-      e.key === "Unidentified" ||
-      e.keyCode === 229
-    );
+  const isImeKey = (e) =>
+    composing || e.isComposing || e.key === "Process" || e.key === "Dead" || e.key === "Unidentified" || e.keyCode === 229;
+
+  function clipboardShortcut(e) {
+    if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return null;
+    const lower = e.key.toLowerCase();
+    if (lower === "c" || e.code === "KeyC") return "copy";
+    if (lower === "x" || e.code === "KeyX") return "cut";
+    if (lower === "a" || e.code === "KeyA") return "selectAll";
+    if (lower === "v" || e.code === "KeyV") return "paste";
+    return null;
   }
 
   ime.addEventListener("keydown", (e) => {
     if (isImeKey(e)) return;
-    const primary = (e.metaKey || e.ctrlKey) && !e.altKey;
-    const lower = e.key.toLowerCase();
-    if (primary && !e.shiftKey) {
-      if (lower === "c") {
-        e.preventDefault();
-        sendInput({ kind: "clipboard", action: "copy" });
-        return;
-      }
-      if (lower === "x") {
-        e.preventDefault();
-        sendInput({ kind: "clipboard", action: "cut" });
-        return;
-      }
-      if (lower === "a") {
-        e.preventDefault();
-        sendInput({ kind: "clipboard", action: "selectAll" });
-        return;
-      }
-      if (lower === "v") {
-        // Let native paste fire when supported; fall back to host/client clipboard sync when
-        // native WebView sandboxes swallow the DOM paste event.
+    const shortcut = clipboardShortcut(e);
+    if (shortcut) {
+      if (shortcut === "paste") {
         if (pasteFallbackTimer !== null) clearTimeout(pasteFallbackTimer);
         pasteFallbackTimer = setTimeout(() => {
           pasteFallbackTimer = null;
@@ -389,21 +293,17 @@ export function browserPlayerDocument(token: string): string {
         }, 30);
         return;
       }
+      e.preventDefault();
+      sendInput({ kind: "clipboard", action: shortcut });
+      return;
     }
     e.preventDefault();
-    const text =
-      !e.ctrlKey && !e.metaKey && !e.altKey
-        ? e.key === "Enter"
-          ? "\\r"
-          : e.key.length === 1
-            ? e.key
-            : undefined
-        : undefined;
+    heldKeys.set(e.code || e.key, { key: e.key, code: e.code || undefined });
+    const text = !e.ctrlKey && !e.metaKey && !e.altKey
+      ? (e.key === "Enter" ? "\\r" : e.key.length === 1 ? e.key : undefined)
+      : undefined;
     sendInput({
-      kind: "key",
-      action: "down",
-      key: e.key,
-      code: e.code || undefined,
+      kind: "key", action: "down", key: e.key, code: e.code || undefined,
       ...(text !== undefined ? { text } : {}),
       ...(e.repeat ? { repeat: true } : {}),
       modifiers: readModifiers(e),
@@ -411,116 +311,83 @@ export function browserPlayerDocument(token: string): string {
   });
 
   ime.addEventListener("keyup", (e) => {
-    if (isImeKey(e)) return;
-    const primary = (e.metaKey || e.ctrlKey) && !e.altKey;
-    const lower = e.key.toLowerCase();
-    if (primary && !e.shiftKey && (lower === "c" || lower === "x" || lower === "v" || lower === "a")) {
-      return;
-    }
-    sendInput({
-      kind: "key",
-      action: "up",
-      key: e.key,
-      code: e.code || undefined,
-      modifiers: readModifiers(e),
-    });
+    if (isImeKey(e) || clipboardShortcut(e)) return;
+    heldKeys.delete(e.code || e.key);
+    sendInput({ kind: "key", action: "up", key: e.key, code: e.code || undefined, modifiers: readModifiers(e) });
   });
 
   window.addEventListener("blur", () => {
-    flushMove();
-    flushWheel();
-    if (pasteFallbackTimer !== null) {
-      clearTimeout(pasteFallbackTimer);
-      pasteFallbackTimer = null;
-    }
+    flushMove(); flushWheel(); resetIme(); releaseHeldKeys(); releasePressedPointer(null, undefined);
   });
 
   function measureViewport() {
-    const rect = stage.getBoundingClientRect();
-    const width = Math.max(64, Math.round(rect.width || window.innerWidth || 1280));
-    const height = Math.max(64, Math.round(rect.height || window.innerHeight || 800));
-    const dpr = Math.max(0.25, Math.min(4, Math.round((window.devicePixelRatio || 1) * 100) / 100));
-    return { width, height, dpr };
+    const r = stage.getBoundingClientRect();
+    return {
+      width: Math.max(64, Math.round(r.width || window.innerWidth || 1280)),
+      height: Math.max(64, Math.round(r.height || window.innerHeight || 800)),
+      dpr: Math.max(0.25, Math.min(4, Math.round((window.devicePixelRatio || 1) * 100) / 100)),
+    };
   }
 
   function emitResize() {
     resizeTimer = null;
-    const rect = stage.getBoundingClientRect();
-    if (rect.width < 1 || rect.height < 1) return;
+    const r = stage.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return;
     const next = measureViewport();
     layoutCanvas();
-    if (
-      next.width === lastSentWidth &&
-      next.height === lastSentHeight &&
-      next.dpr === lastSentDpr
-    ) {
-      return;
-    }
-    lastSentWidth = next.width;
-    lastSentHeight = next.height;
-    lastSentDpr = next.dpr;
+    if (next.width === lastSentWidth && next.height === lastSentHeight && next.dpr === lastSentDpr) return;
+    lastSentWidth = next.width; lastSentHeight = next.height; lastSentDpr = next.dpr;
     send({ kind: "resize", width: next.width, height: next.height, dpr: next.dpr });
   }
 
-  if (typeof ResizeObserver === "function") {
-    new ResizeObserver(() => {
-      layoutCanvas();
-      if (resizeTimer !== null) clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(emitResize, 150);
-    }).observe(stage);
+  function scheduleResize() {
+    layoutCanvas();
+    if (resizeTimer !== null) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(emitResize, 150);
   }
+
+  if (typeof ResizeObserver === "function") new ResizeObserver(scheduleResize).observe(stage);
+
+  function watchDpr() {
+    if (dprMedia) { dprMedia.removeEventListener("change", onDprChange); dprMedia = null; }
+    if (typeof window.matchMedia !== "function") return;
+    dprMedia = window.matchMedia("(resolution: " + (window.devicePixelRatio || 1) + "dppx)");
+    dprMedia.addEventListener("change", onDprChange, { once: true });
+  }
+  function onDprChange() { watchDpr(); scheduleResize(); }
+  watchDpr();
 
   window.addEventListener("message", (event) => {
     if (typeof event.data !== "string") return;
-    let envelope;
-    try {
-      envelope = JSON.parse(event.data);
-    } catch {
-      return;
-    }
-    if (!envelope || envelope.token !== token || !envelope.message) return;
-    const msg = envelope.message;
+    let env;
+    try { env = JSON.parse(event.data); } catch { return; }
+    if (!env || env.token !== token || !env.message) return;
+    const msg = env.message;
     if (msg.kind === "theme") {
-      if (typeof msg.background === "string") {
-        document.documentElement.style.setProperty("--bg", msg.background);
-      }
-      if (msg.mode === "dark" || msg.mode === "light") {
-        document.documentElement.style.colorScheme = msg.mode;
-      }
+      if (typeof msg.background === "string") document.documentElement.style.setProperty("--bg", msg.background);
+      if (msg.mode === "dark" || msg.mode === "light") document.documentElement.style.colorScheme = msg.mode;
     } else if (msg.kind === "frame" && typeof msg.jpegBase64 === "string" && typeof msg.seq === "number") {
-      if (queuedFrame && typeof queuedFrame.seq === "number") {
-        send({ kind: "ack", seq: queuedFrame.seq });
-      }
+      if (queuedFrame && typeof queuedFrame.seq === "number") send({ kind: "ack", seq: queuedFrame.seq });
       queuedFrame = msg;
       void pumpFrames();
-    } else if (msg.kind === "clear") {
-      queuedFrame = null;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-    } else if (msg.kind === "focus") {
-      focusIme();
     }
   });
 
   let readySent = false;
   function announceReady() {
-    if (readySent) return;
-    if (!window.nsh || typeof window.nsh.postMessage !== "function") return;
+    if (readySent || !window.nsh?.postMessage) return;
     readySent = true;
     const initial = measureViewport();
-    lastSentWidth = initial.width;
-    lastSentHeight = initial.height;
-    lastSentDpr = initial.dpr;
+    lastSentWidth = initial.width; lastSentHeight = initial.height; lastSentDpr = initial.dpr;
     layoutCanvas();
     send({ kind: "ready", width: initial.width, height: initial.height, dpr: initial.dpr });
   }
-
   announceReady();
   if (!readySent) {
     window.addEventListener("load", announceReady, { once: true });
     let attempts = 0;
     const poll = setInterval(() => {
-      attempts += 1;
-      announceReady();
+      attempts += 1; announceReady();
       if (readySent || attempts >= 40) clearInterval(poll);
     }, 50);
   }

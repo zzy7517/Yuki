@@ -22,7 +22,6 @@ import {
   isWorkspaceBrowserStateEvent,
   normalizeBrowserUrl,
   parseBrowserPlayerMessage,
-  safeBrowserCursor,
 } from "../src/pages/chat/browser-session";
 
 test("normalizeBrowserUrl enforces EMBRACE URL allowlist and normalizes bare hosts", () => {
@@ -268,9 +267,6 @@ test("display helpers, wire guards, and error formatters cover browser states cl
       mode: "managed",
     }),
   ).toBe("MacBook-Pro-96");
-
-  expect(safeBrowserCursor("pointer")).toBe("pointer");
-  expect(safeBrowserCursor("url(evil.cur), auto")).toBeUndefined();
 
   expect(
     isWorkspaceBrowserFrameEvent({

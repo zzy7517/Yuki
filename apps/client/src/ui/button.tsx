@@ -24,6 +24,7 @@ import { hint } from "./tooltip";
 export { hint } from "./tooltip";
 
 export function Button(props: {
+  testID?: string;
   label: string;
   /** What a screen reader says when the label alone is ambiguous; `label` by default. */
   accessibilityLabel?: string;
@@ -114,6 +115,7 @@ export function Button(props: {
   return (
     <View
       {...picker}
+      testID={props.testID}
       ref={(node) => {
         picker.ref(node);
         props.controlRef?.(node);
