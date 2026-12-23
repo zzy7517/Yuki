@@ -9,6 +9,7 @@ export const usageMessages = {
   subResets: ["Resets", "重置时间"],
   subExpired: ["Expired", "已过期"],
   subPeak: ["Most used", "最高已用"],
+  subQuota: ["Quota", "额度"],
   subOverviewTitle: ["All hosts subscription usage", "全部主机订阅额度"],
   subOverviewTrigger: [
     "View all hosts subscription usage",

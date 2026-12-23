@@ -218,37 +218,42 @@ test("Git projects, tasks, local projects, free chats, and Global Leader all sho
   });
   // Cross-machine Git project (`machineId: null`): never disappears, aligns to most-recently-used online checkout (GpuNode).
   await app.waitFor("id:subscription-bar");
-  expect(app.texts()).toContain("GpuNode");
+  expect(app.texts()).toContain("Quota");
+  expect(app.texts()).not.toContain("Most used");
+  expect(app.texts()).not.toContain("GpuNode");
+  expect(app.texts()).not.toContain("1/3");
   expect(app.texts()).toContain("73%");
 
   // Task inside Git project with explicit execution machine (`dev`) aligns to DevBox.
   await app.press("label:Git task");
-  await app.waitFor("text:DevBox");
+  await app.waitFor("text:88%");
+  expect(app.texts()).not.toContain("DevBox");
   expect(app.texts()).toContain("88%");
 
   // Git project whose only checkout is offline still keeps the bar visible using an eligible host.
   await app.press("label:Git offline checkout");
-  await app.waitFor("text:Home");
+  await app.waitFor("text:42%");
   expect(app.shows("id:subscription-bar")).toBe(true);
+  expect(app.texts()).not.toContain("Home");
   expect(app.texts()).toContain("42%");
 
   // Free chat with an agent pinned to GpuNode aligns to GpuNode.
   await app.press("label:Free chat");
-  await app.waitFor("text:GpuNode");
+  await app.waitFor("text:73%");
   expect(app.texts()).toContain("73%");
 
   // Local project pinned to DevBox aligns to DevBox.
   await app.press("label:Local project");
-  await app.waitFor("text:DevBox");
+  await app.waitFor("text:88%");
   expect(app.texts()).toContain("88%");
 
   // Global Leader aligns to primary host (Home).
   await app.press("label:Global leader");
-  await app.waitFor("text:Home");
+  await app.waitFor("text:42%");
   expect(app.texts()).toContain("42%");
 });
 
-test("multi-host carousel rotates every 9s and pauses on hover, open overview, or open detail modal", async () => {
+test("multi-host carousel rotates every 30s and pauses on hover, open overview, or open detail modal", async () => {
   const app = await open("./fixtures/subscription-multi-host.tsx", {
     platform: "web",
     locale: "en-US",
@@ -260,51 +265,55 @@ test("multi-host carousel rotates every 9s and pauses on hover, open overview, o
   const clock = app.clock;
   if (!clock) throw new Error("Expected a manual clock");
   await app.waitFor("id:subscription-bar");
-  expect(app.texts()).toContain("Home");
+  expect(app.texts()).toContain("Quota");
+  expect(app.texts()).not.toContain("Home");
+  expect(app.texts()).not.toContain("1/3");
   expect(app.texts()).toContain("42%");
 
-  // Does not rotate before 9s, rotates smoothly after 9s.
-  await clock.fastForward(8_000);
-  expect(app.texts()).toContain("Home");
+  // Does not rotate at the old 9s mark or before 30s; rotates smoothly after 30s.
+  await clock.fastForward(10_000);
+  expect(app.texts()).toContain("42%");
+  expect(app.texts()).not.toContain("88%");
+  await clock.fastForward(19_000);
+  expect(app.texts()).toContain("42%");
+  expect(app.texts()).not.toContain("88%");
   await clock.fastForward(1_500);
-  expect(app.texts()).toContain("DevBox");
   expect(app.texts()).toContain("88%");
 
-  // Continues rotating through all eligible hosts and wraps around.
-  await clock.fastForward(9_000);
-  expect(app.texts()).toContain("GpuNode");
+  // Continues rotating through all eligible hosts every 30s and wraps around.
+  await clock.fastForward(30_000);
   expect(app.texts()).toContain("73%");
-  await clock.fastForward(9_000);
-  expect(app.texts()).toContain("Home");
+  await clock.fastForward(30_000);
   expect(app.texts()).toContain("42%");
 
   // Hovering the bottom bar immediately pauses rotation.
   await app.hover("id:subscription-bar");
-  await clock.fastForward(20_000);
-  expect(app.texts()).toContain("Home");
+  await clock.fastForward(40_000);
+  expect(app.texts()).toContain("42%");
+  expect(app.texts()).not.toContain("88%");
   await app.hover("label:Elsewhere");
-  await clock.fastForward(9_500);
-  expect(app.texts()).toContain("DevBox");
+  await clock.fastForward(30_500);
+  expect(app.texts()).toContain("88%");
 
   // Opening the single-source detail modal immediately pauses rotation.
   await app.press("text:88%");
   await app.waitFor("text:Subscription usage");
-  await clock.fastForward(20_000);
-  expect(app.texts()).toContain("DevBox");
+  await clock.fastForward(40_000);
+  expect(app.texts()).toContain("88%");
   await app.press("label:Close");
   await app.waitUntil(() => !app.shows("text:Subscription usage"));
-  await clock.fastForward(9_500);
-  expect(app.texts()).toContain("GpuNode");
+  await clock.fastForward(30_500);
+  expect(app.texts()).toContain("73%");
 
   // Opening the all-hosts overview popover pauses rotation until closed.
   await app.press("id:subscription-host-trigger");
   await app.waitFor("id:subscription-overview");
-  await clock.fastForward(20_000);
+  await clock.fastForward(40_000);
   expect(app.texts()).toContain("73%");
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("id:subscription-overview"));
-  await clock.fastForward(9_500);
-  expect(app.texts()).toContain("Home");
+  await clock.fastForward(30_500);
+  expect(app.texts()).toContain("42%");
 });
 
 test("single eligible host stays stationary and never rotates", async () => {
@@ -319,14 +328,14 @@ test("single eligible host stays stationary and never rotates", async () => {
   const clock = app.clock;
   if (!clock) throw new Error("Expected a manual clock");
   await app.waitFor("id:subscription-bar");
-  expect(app.texts()).toContain("Home");
+  expect(app.texts()).toContain("Quota");
+  expect(app.texts()).not.toContain("Home");
   expect(app.texts()).toContain("42%");
-  await clock.fastForward(30_000);
-  expect(app.texts()).toContain("Home");
+  await clock.fastForward(65_000);
   expect(app.texts()).toContain("42%");
 });
 
-test("hovering left trigger shows all-hosts overview, stays open on hover, switches host on click, and preserves source detail refresh", async () => {
+test("left Quota trigger supports desktop hover and click toggle for all-hosts overview, host switch, and source detail refresh", async () => {
   const app = await open("./fixtures/subscription-multi-host.tsx", {
     platform: "macos",
     locale: "en-US",
@@ -335,7 +344,17 @@ test("hovering left trigger shows all-hosts overview, stays open on hover, switc
     urlScheme: "yuki://fixture/global-leader",
   });
   await app.waitFor("id:subscription-bar");
-  expect(app.texts()).toContain("Home");
+  expect(app.texts()).toContain("Quota");
+  expect(app.texts()).not.toContain("Most used");
+  expect(app.texts()).not.toContain("Home");
+  expect(app.texts()).not.toContain("1/3");
+
+  // Clicking the Quota trigger on desktop opens the overview; clicking again closes it.
+  await app.press("id:subscription-host-trigger");
+  await app.waitFor("id:subscription-overview");
+  await app.press("id:subscription-host-trigger");
+  await app.waitUntil(() => !app.shows("id:subscription-overview"));
+  await app.hover("label:Elsewhere");
 
   // Hover left trigger -> opens all-hosts overview showing online & offline hosts.
   await app.hover("id:subscription-host-trigger");
@@ -364,8 +383,10 @@ test("hovering left trigger shows all-hosts overview, stays open on hover, switc
   await app.waitFor("id:subscription-overview");
   await app.press("id:subscription-overview-host-gpu");
   await app.waitUntil(() => !app.shows("id:subscription-overview"));
-  expect(app.texts()).toContain("GpuNode");
   expect(app.texts()).toContain("73%");
+  expect(app.texts()).not.toContain("GpuNode");
+  // Outgoing host segments finish their vertical cross-transition and unmount cleanly.
+  await app.waitUntil(() => !app.texts().includes("42%"));
 
   // Clicking a right-side source segment still opens single-source details and refreshes it.
   await app.press("text:73%");
@@ -377,6 +398,30 @@ test("hovering left trigger shows all-hosts overview, stays open on hover, switc
   expect(app.texts()).toContain("79%");
 });
 
+test("Chinese locale shows the concise Quota button and reducedMotion swaps immediately on 30s tick", async () => {
+  const app = await open("./fixtures/subscription-multi-host.tsx", {
+    platform: "web",
+    locale: "zh-CN",
+    width: 1200,
+    height: 820,
+    urlScheme: "yuki://fixture/global-leader",
+    reducedMotion: true,
+    clock: {},
+  });
+  const clock = app.clock;
+  if (!clock) throw new Error("Expected a manual clock");
+  await app.waitFor("id:subscription-bar");
+  expect(app.texts()).toContain("额度");
+  expect(app.texts()).not.toContain("最高已用");
+  expect(app.texts()).not.toContain("Home");
+  expect(app.texts()).not.toContain("1/3");
+  expect(app.texts()).toContain("42%");
+
+  await clock.fastForward(30_500);
+  expect(app.texts()).toContain("88%");
+  expect(app.texts()).not.toContain("42%");
+});
+
 test("non-hover touch layout toggles all-hosts overview on press and switches host", async () => {
   const app = await open("./fixtures/subscription-multi-host.tsx", {
     platform: "ios",
@@ -386,11 +431,17 @@ test("non-hover touch layout toggles all-hosts overview on press and switches ho
     urlScheme: "yuki://fixture/global-leader/phone",
   });
   await app.waitFor("id:subscription-host-trigger");
+  expect(app.texts()).toContain("Quota");
+  expect(app.texts()).not.toContain("Home");
+  await app.press("id:subscription-host-trigger");
+  await app.waitFor("id:subscription-overview");
+  await app.press("id:subscription-host-trigger");
+  await app.waitUntil(() => !app.shows("id:subscription-overview"));
   await app.press("id:subscription-host-trigger");
   await app.waitFor("id:subscription-overview");
   expect(app.texts()).toContain("DevBox");
   await app.press("id:subscription-overview-host-dev");
   await app.waitUntil(() => !app.shows("id:subscription-overview"));
-  expect(app.texts()).toContain("DevBox");
+  expect(app.texts()).not.toContain("DevBox");
   expect(app.texts()).toContain("88%");
 });

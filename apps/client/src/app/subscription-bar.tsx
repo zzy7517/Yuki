@@ -79,11 +79,10 @@ import {
 } from "./subscription-machines";
 
 const timeoutMs = 40_000;
-const carouselIntervalMs = 9_000;
+const carouselIntervalMs = 30_000;
 const fullWidth = 880;
 const valueWidth = 56;
 const resetWidth = 104;
-const hostNameWidth = 96;
 const overviewWidth = 360;
 const overviewMaxHeight = 360;
 const unknown = "--";
@@ -139,6 +138,74 @@ function Mark(props: { source: SubscriptionSource }) {
   );
 }
 
+function SegmentBody(props: {
+  data: SubscriptionSummary;
+  compact: boolean;
+  phone: boolean;
+}) {
+  const data = (): SubscriptionSummary => props.data;
+  return (
+    <>
+      <Mark source={data().reading.source} />
+      <View
+        style={{
+          flexDirection: props.phone ? "column" : "row",
+          alignItems: "center",
+          gap: props.phone ? 0 : space[8],
+        }}
+      >
+        <If when={data().label}>
+          <Label
+            variant="caption"
+            lines={1}
+            tone="mutedInk"
+            style={{ maxWidth: props.phone ? resetWidth : resetWidth * 2 }}
+          >
+            {data().label}
+          </Label>
+        </If>
+        <If when={!props.compact}>
+          <View style={{ width: space[40] }}>
+            <Meter
+              linear
+              value={data().peak}
+              max={1}
+              tone={data().peak === 1 ? "warningInk" : "mutedInk"}
+            />
+          </View>
+        </If>
+        <Label variant="small" weight={weight.medium} tone="ink">
+          {percentage(data().peak)}
+        </Label>
+      </View>
+    </>
+  );
+}
+
+function SegmentGhost(props: {
+  data: SubscriptionSummary;
+  compact: boolean;
+  phone: boolean;
+}) {
+  return (
+    <View
+      style={{
+        ...row,
+        flexShrink: 0,
+        height: props.phone ? control.touch : control.md,
+        gap: space[4],
+        paddingHorizontal: props.compact ? space[4] : space[12],
+      }}
+    >
+      <SegmentBody
+        data={props.data}
+        compact={props.compact}
+        phone={props.phone}
+      />
+    </View>
+  );
+}
+
 function Segment(props: {
   data: SubscriptionSummary;
   now: number;
@@ -184,38 +251,7 @@ function Segment(props: {
         cursor: "pointer",
       }}
     >
-      <Mark source={data().reading.source} />
-      <View
-        style={{
-          flexDirection: props.phone ? "column" : "row",
-          alignItems: "center",
-          gap: props.phone ? 0 : space[8],
-        }}
-      >
-        <If when={data().label}>
-          <Label
-            variant="caption"
-            lines={1}
-            tone="mutedInk"
-            style={{ maxWidth: props.phone ? resetWidth : resetWidth * 2 }}
-          >
-            {data().label}
-          </Label>
-        </If>
-        <If when={!props.compact}>
-          <View style={{ width: space[40] }}>
-            <Meter
-              linear
-              value={data().peak}
-              max={1}
-              tone={data().peak === 1 ? "warningInk" : "mutedInk"}
-            />
-          </View>
-        </If>
-        <Label variant="small" weight={weight.medium} tone="ink">
-          {percentage(data().peak)}
-        </Label>
-      </View>
+      <SegmentBody data={data()} compact={props.compact} phone={props.phone} />
     </View>
   );
 }
@@ -616,6 +652,8 @@ export function SubscriptionBar(props: {
   const busy = signal<SubscriptionSource[]>([]);
   const failed = signal<SubscriptionSource | null>(null);
   const stripMotion = passing();
+  const leavingMotion = passing();
+  const leaving = signal<SubscriptionSummary[] | null>(null);
 
   const hostOpen = () => host.state().status === "open";
   const allHosts = computed(() =>
@@ -629,6 +667,7 @@ export function SubscriptionBar(props: {
   const carouselHosts = computed(() =>
     allHosts().filter((entry) => entry.summaries.length > 0),
   );
+  const hasMultipleCarouselHosts = computed(() => carouselHosts().length >= 2);
   const eligibleIds = computed(
     () => new Set(carouselHosts().map((entry) => entry.machine.id)),
   );
@@ -660,11 +699,6 @@ export function SubscriptionBar(props: {
   const detail = computed(
     () => visible().find((item) => item.reading.source === selected())?.reading,
   );
-  const carouselIndex = computed(() => {
-    const id = displayedMachineId();
-    if (!id) return -1;
-    return carouselHosts().findIndex((entry) => entry.machine.id === id);
-  });
 
   // Track per-machine generation counters so late forced-refresh errors never bleed across
   // host switches or post-login invalidations.
@@ -678,6 +712,7 @@ export function SubscriptionBar(props: {
   let alignedPreferred = false;
   let manualChoice = false;
   let previousDisplayedId: string | undefined;
+  let transitionRun = 0;
 
   function switchDisplayed(
     nextId: string | undefined,
@@ -686,16 +721,44 @@ export function SubscriptionBar(props: {
   ) {
     const prevId = untracked(displayedMachineId);
     if (nextId === prevId) return;
+    const shouldAnimate = animate && !!nextId && !!prevId && !reduceMotion();
+    const prevSummaries = shouldAnimate ? untracked(visible) : [];
+    const run = ++transitionRun;
     displayedMachineId.set(nextId);
-    if (animate && nextId && prevId && !reduceMotion()) {
-      void stripMotion.play({
-        keyframes: {
-          opacity: [0, 1],
-          translateY: [direction * space[12], 0],
+    if (shouldAnimate) {
+      if (prevSummaries.length > 0) {
+        leaving.set(prevSummaries);
+        void leavingMotion
+          .play(
+            {
+              keyframes: {
+                opacity: [1, 0],
+                translateY: [0, -direction * motion.carousel.shift],
+              },
+              duration: motion.carousel.exit,
+              easing: motion.close,
+            },
+            true,
+          )
+          .then(() => {
+            if (run === transitionRun) leaving.set(null);
+          });
+      } else {
+        leaving.set(null);
+      }
+      void stripMotion.play(
+        {
+          keyframes: {
+            opacity: [0, 1],
+            translateY: [direction * motion.carousel.shift, 0],
+          },
+          duration: motion.carousel.enter,
+          easing: motion.open,
         },
-        duration: motion.pageSwap,
-        easing: motion.open,
-      });
+        true,
+      );
+    } else {
+      leaving.set(null);
     }
   }
 
@@ -755,6 +818,12 @@ export function SubscriptionBar(props: {
   effect(() => {
     if (props.hidden || carouselHosts().length === 0) {
       overviewOpen.set(false);
+    }
+    if (props.hidden || carouselHosts().length === 0 || reduceMotion()) {
+      if (untracked(leaving) !== null) {
+        ++transitionRun;
+        leaving.set(null);
+      }
     }
   });
 
@@ -908,12 +977,12 @@ export function SubscriptionBar(props: {
     }
   });
 
-  // Rotate across eligible machines every 9s; pause immediately on hover, open overview,
+  // Rotate across eligible machines every 30s; pause immediately on hover, open overview,
   // open single-source modal, hidden bar, or when fewer than 2 hosts have valid readings.
   effect(() => {
     if (
       props.hidden ||
-      carouselHosts().length < 2 ||
+      !hasMultipleCarouselHosts() ||
       barHovered() ||
       overviewOpen() ||
       selected() !== null
@@ -940,20 +1009,21 @@ export function SubscriptionBar(props: {
     overviewOpen.set(false);
   }
 
-  const status = (source?: SubscriptionSource): string => {
+  const status = (source: SubscriptionSource): string => {
     if (!online()) {
       return uiText("subOffline");
     }
-    if (source && failed() === source) {
+    if (failed() === source) {
       return uiText("subFailed");
     }
-    return uiText(source || compact() ? "subUsed" : "subPeak");
+    return uiText("subUsed");
   };
 
+  const triggerText = () =>
+    online() ? uiText("subQuota") : uiText("subOffline");
+
   const triggerLabel = () =>
-    [status(), machine()?.name, uiText("subOverviewTrigger")]
-      .filter(Boolean)
-      .join(" · ");
+    [triggerText(), uiText("subOverviewTrigger")].filter(Boolean).join(" · ");
 
   const rise = () => overviewMotion(reduceMotion());
 
@@ -1006,56 +1076,46 @@ export function SubscriptionBar(props: {
                 role="button"
                 accessibilityLabel={triggerLabel()}
                 accessibilityState={{ expanded: overviewOpen() }}
-                hitSlop={touchSlop(control.md)}
-                onPress={(event) => {
-                  if (!canHover || event.clickCount === 0) {
-                    overviewOpen.set(!overviewOpen());
-                  } else if (!overviewOpen()) {
-                    overviewOpen.set(true);
-                  }
+                hitSlop={touchSlop(props.phone ? control.md : control.sm)}
+                onPress={() => {
+                  overviewOpen.set(!overviewOpen());
                 }}
                 hoverStyle={
-                  canHover ? { backgroundColor: c().selected } : undefined
+                  canHover
+                    ? {
+                        backgroundColor: c().selected,
+                        borderColor: c().strong,
+                      }
+                    : undefined
                 }
-                activeStyle={pressFade({ backgroundColor: c().selected })}
+                activeStyle={pressFade({
+                  backgroundColor: c().selected,
+                  borderColor: c().ink,
+                })}
                 focusVisibleStyle={focusRing(c(), "inset")}
                 style={{
                   ...row,
+                  justifyContent: "center",
                   flexShrink: 0,
-                  height: props.phone ? control.touch : control.md,
+                  height: props.phone ? control.md : control.sm,
                   paddingHorizontal: space[8],
-                  gap: space[4],
-                  borderRadius: radius.sm,
-                  backgroundColor: overviewOpen() ? c().selected : undefined,
+                  borderWidth: border.hair,
+                  borderColor: overviewOpen() ? c().ink : c().border,
+                  borderRadius: radius.md,
+                  backgroundColor: overviewOpen() ? c().selected : c().canvas,
+                  boxShadow: overviewOpen() ? undefined : shadow().control,
                   cursor: "pointer",
                   ...hoverFade(),
                 }}
               >
-                <Label variant="small" tone="muted" lines={1}>
-                  {status()}
+                <Label
+                  variant="small"
+                  weight={overviewOpen() ? weight.strong : weight.medium}
+                  tone={overviewOpen() ? "ink" : "mutedInk"}
+                  lines={1}
+                >
+                  {triggerText()}
                 </Label>
-                <If when={machine()?.name}>
-                  <View style={{ overflow: "hidden", flexShrink: 1 }}>
-                    <View style={stripMotion.style()}>
-                      <Label
-                        variant="caption"
-                        weight={weight.medium}
-                        tone="mutedInk"
-                        lines={1}
-                        style={{
-                          maxWidth: compact() ? space[64] : hostNameWidth,
-                        }}
-                      >
-                        {machine()?.name}
-                      </Label>
-                    </View>
-                  </View>
-                </If>
-                <If when={carouselHosts().length > 1 && !props.phone}>
-                  <Label variant="caption" tone="faint" mono>
-                    {`${carouselIndex() + 1}/${carouselHosts().length}`}
-                  </Label>
-                </If>
               </View>
             }
           >
@@ -1076,21 +1136,47 @@ export function SubscriptionBar(props: {
               overflow: "hidden",
             }}
           >
-            <View style={{ ...row, ...stripMotion.style() }}>
-              <Each of={visible()} key={(item) => item.reading.source}>
-                {(r) => (
-                  <Segment
-                    data={r()}
-                    compact={compact()}
-                    phone={props.phone}
-                    now={now()}
-                    open={() => {
-                      overviewOpen.set(false);
-                      selected.set(r().reading.source);
+            <View style={{ position: "relative" }}>
+              <View style={{ ...row, ...stripMotion.style() }}>
+                <Each of={visible()} key={(item) => item.reading.source}>
+                  {(r) => (
+                    <Segment
+                      data={r()}
+                      compact={compact()}
+                      phone={props.phone}
+                      now={now()}
+                      open={() => {
+                        overviewOpen.set(false);
+                        selected.set(r().reading.source);
+                      }}
+                    />
+                  )}
+                </Each>
+              </View>
+              <If when={leaving()}>
+                {(items) => (
+                  <View
+                    style={{
+                      ...row,
+                      position: "absolute",
+                      left: 0,
+                      top: 0,
+                      pointerEvents: "none",
+                      ...leavingMotion.style(),
                     }}
-                  />
+                  >
+                    <Each of={items()} key={(item) => item.reading.source}>
+                      {(r) => (
+                        <SegmentGhost
+                          data={r()}
+                          compact={compact()}
+                          phone={props.phone}
+                        />
+                      )}
+                    </Each>
+                  </View>
                 )}
-              </Each>
+              </If>
             </View>
           </Scroll>
         </View>
