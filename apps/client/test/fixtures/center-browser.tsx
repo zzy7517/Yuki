@@ -35,6 +35,10 @@ import {
   type Layout,
 } from "../../src/components";
 import { CenterAddMenu } from "../../src/pages/chat/center-add-menu";
+import {
+  BrowserPlayerDriverContext,
+  type BrowserPlayerDriver,
+} from "../../src/pages/chat/center-browser-tab";
 import { CenterTabBar } from "../../src/pages/chat/center-tab-bar";
 import { CenterTabBody } from "../../src/pages/chat/center-tab-body";
 import {
@@ -49,12 +53,12 @@ import { Button } from "../../src/ui";
 export const SAMPLE_JPEG_BASE64 =
   "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=";
 
-type BrowserScenario = "legacy" | "singleNode" | "multiNode";
+type BrowserScenario = "legacy" | "singleNode" | "multiNode" | "startupTimeout";
 
 const target: WorkspaceTarget = { taskId: "t2", directoryId: "d1" };
 
 function nodesFor(scenario: BrowserScenario): readonly BrowserNodeView[] {
-  return scenario === "singleNode"
+  return scenario === "singleNode" || scenario === "startupTimeout"
     ? [
         {
           nodeId: "host:dev",
@@ -486,29 +490,82 @@ function Fixture(props: { scenario: BrowserScenario }) {
     writer: () => null,
   };
 
+  const playerDriver: BrowserPlayerDriver = {
+    mount({ token, onMessage }) {
+      let alive = true;
+      const readyTimer =
+        scenario === "startupTimeout"
+          ? undefined
+          : setTimeout(() => {
+              if (!alive) return;
+              onMessage(
+                JSON.stringify({
+                  token,
+                  kind: "ready",
+                  width: 1280,
+                  height: 800,
+                  dpr: 1,
+                }),
+              );
+            }, 0);
+      return {
+        postMessage(raw) {
+          if (!alive) return;
+          try {
+            const parsed = JSON.parse(raw) as {
+              message?: { kind?: string; seq?: number };
+            };
+            if (
+              parsed.message?.kind === "frame" &&
+              typeof parsed.message.seq === "number"
+            ) {
+              const seq = parsed.message.seq;
+              queueMicrotask(() => {
+                if (!alive) return;
+                onMessage(
+                  JSON.stringify({
+                    token,
+                    kind: "ack",
+                    seq,
+                  }),
+                );
+              });
+            }
+          } catch {}
+        },
+        dispose() {
+          alive = false;
+          if (readyTimer !== undefined) clearTimeout(readyTimer);
+        },
+      };
+    },
+  };
+
   return (
     <Host.Provider value={host}>
       <AttachmentFiles.Provider value={mockAttachments}>
-        <Palette.Provider
-          value={() =>
-            palette(colorScheme() === "dark" ? "dark" : "light", "default")
-          }
-        >
-          <Screen.Provider value={layout}>
-            <FixtureShell
-              controller={controller}
-              sent={sent}
-              pushFrame={pushFrame}
-              pushAgentState={pushAgentState}
-              pushDialog={pushDialog}
-              pushSelectPopup={pushSelectPopup}
-              pushDownload={pushDownload}
-              pushClosed={pushClosed}
-              disconnect={() => pushHostState("reconnecting")}
-              reconnect={() => pushHostState("open")}
-            />
-          </Screen.Provider>
-        </Palette.Provider>
+        <BrowserPlayerDriverContext.Provider value={playerDriver}>
+          <Palette.Provider
+            value={() =>
+              palette(colorScheme() === "dark" ? "dark" : "light", "default")
+            }
+          >
+            <Screen.Provider value={layout}>
+              <FixtureShell
+                controller={controller}
+                sent={sent}
+                pushFrame={pushFrame}
+                pushAgentState={pushAgentState}
+                pushDialog={pushDialog}
+                pushSelectPopup={pushSelectPopup}
+                pushDownload={pushDownload}
+                pushClosed={pushClosed}
+                disconnect={() => pushHostState("reconnecting")}
+                reconnect={() => pushHostState("open")}
+              />
+            </Screen.Provider>
+          </Palette.Provider>
+        </BrowserPlayerDriverContext.Provider>
       </AttachmentFiles.Provider>
     </Host.Provider>
   );
@@ -579,7 +636,9 @@ function FixtureShell(props: {
 async function startFixture() {
   const raw = (await Storage.getItem("scenario")) ?? "multiNode";
   const scenario: BrowserScenario =
-    raw === "legacy" || raw === "singleNode" ? raw : "multiNode";
+    raw === "legacy" || raw === "singleNode" || raw === "startupTimeout"
+      ? raw
+      : "multiNode";
   mount(() => <Fixture scenario={scenario} />);
 }
 void startFixture();

@@ -199,6 +199,8 @@ export function createWire(options: WireOptions = {}): Wire {
         off();
         // Taken away while someone was watching: they are told, not left with the last state.
         if (registry.hasState(target)) return;
+        rings.delete(target);
+        lastAt.delete(target);
         for (const watcher of state.watchersOf(target))
           missing(watcher.socketId, target);
       };

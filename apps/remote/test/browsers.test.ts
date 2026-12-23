@@ -1125,4 +1125,137 @@ describe("bundled yuki-remote.cjs browser integration", () => {
     await one.stop("SIGTERM");
     expect(fakeAttach.server.listening).toBe(true);
   }, 30_000);
+
+  it("refuses daemon.stop({ ifIdle: true }) while live browser tabs exist and succeeds once closed (P0-3)", async () => {
+    const fixtureDir = mkdtempSync(join(tmpdir(), "yuki-remote-ifidle-"));
+    dirs.push(fixtureDir);
+    const pidFile = join(fixtureDir, "chrome.pid");
+    const fakeChrome = createFakeChromiumScript(fixtureDir, pidFile);
+
+    const one = await startDaemon({
+      env: { YUKI_CHROME_PATH: fakeChrome },
+    });
+    daemons.push(one);
+    const client = await Client.open(one.paths.socket);
+    cleanupFns.push(async () => client.end());
+
+    const opened = await client.ask<{ browserId: string }>("browser.open", {
+      scope: "ws-ifidle",
+      url: "http://127.0.0.1:4173/live",
+    });
+
+    // Live browser tab MUST block idle stop (`daemon.stop({ ifIdle: true })`).
+    await expect(
+      client.ask("daemon.stop", { ifIdle: true }),
+    ).rejects.toMatchObject({
+      code: ErrorCode.busy,
+    });
+
+    await client.ask("browser.close", { browserId: opened.browserId });
+    const stopped = await client.ask<{ stopping: true }>("daemon.stop", {
+      ifIdle: true,
+    });
+    expect(stopped.stopping).toBe(true);
+    const exit = await one.exited;
+    expect(exit.code).toBe(0);
+  }, 30_000);
+
+  it("never evicts a cold-starting engine during 1s tick() and closes idle attach CDP sockets on timeout (P0-3)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "yuki-remote-coldstart-"));
+    dirs.push(dir);
+    const cdp = new FakeCdpServer();
+    wireStandardFakeCdp(cdp);
+    let managedClosed = 0;
+    const launchGate: { release: (() => void) | null } = { release: null };
+
+    const manager = createRemoteBrowsers({
+      root: dir,
+      env: {},
+      platform: "linux",
+      browserIdleTimeoutMs: 5000,
+      log: () => undefined,
+      isClientWritable: () => true,
+      onFrame: () => undefined,
+      onState: () => undefined,
+      onClosed: () => undefined,
+      createEngine: (engineOptions) =>
+        new BrowserEngine({
+          ...engineOptions,
+          socketFactory: async () => cdp.createSocket(),
+          launchManaged: async () => {
+            await new Promise<void>((resolve) => {
+              launchGate.release = resolve;
+            });
+            return {
+              wsUrl: "ws://127.0.0.1:9999/devtools/browser/slow-coldstart",
+              pid: 45_000,
+              executablePath: "/usr/bin/chromium",
+              userDataDir: join(dir, "profile"),
+              onExit: () => () => undefined,
+              close: async () => {
+                managedClosed += 1;
+              },
+            };
+          },
+        }),
+    });
+    cleanupFns.push(async () => manager.closeAll());
+
+    // Start cold open() (Chromium hasn't finished launching yet -> engine.isRunning() === false).
+    const openPromise = manager.open({
+      scope: "ws-slow",
+      url: "https://example.com/cold",
+    });
+    await until(() => launchGate.release !== null, "launchManaged started");
+
+    // 1s daemon tick() fires mid-cold-start -> MUST NOT delete the launching engine!
+    await manager.tick(1000, true);
+    expect(manager.status().engines).toBe(1);
+
+    launchGate.release?.();
+    const opened = await openPromise;
+    expect(manager.hasLiveTabs()).toBe(true);
+    await manager.closeAll("user_closed");
+    expect(managedClosed).toBe(1);
+    expect(opened.browserId.length).toBeGreaterThan(0);
+
+    // Attach mode idle timeout closes CDP WebSocket cleanly when no tabs remain.
+    const attachCdp = new FakeCdpServer();
+    wireStandardFakeCdp(attachCdp);
+    let nowMs = 10_000;
+    const attachManager = createRemoteBrowsers({
+      root: dir,
+      env: {},
+      platform: "darwin",
+      browserIdleTimeoutMs: 5000,
+      now: () => nowMs,
+      log: () => undefined,
+      isClientWritable: () => true,
+      onFrame: () => undefined,
+      onState: () => undefined,
+      onClosed: () => undefined,
+      createEngine: (engineOptions) =>
+        new BrowserEngine({
+          ...engineOptions,
+          attach: {
+            target: "ws://127.0.0.1:9222/devtools/browser/attach-idle",
+          },
+          socketFactory: async () => attachCdp.createSocket(),
+        }),
+    });
+    cleanupFns.push(async () => attachManager.closeAll());
+
+    const attached = await attachManager.open({
+      scope: "ws-attach-idle",
+      mode: "attach",
+      attachPort: 9222,
+      url: "https://example.com/attach",
+    });
+    await attachManager.close({ browserId: attached.browserId });
+    expect(attachManager.status().engines).toBe(1);
+
+    nowMs += 6000;
+    await attachManager.tick(nowMs, true);
+    expect(attachManager.status().engines).toBe(0);
+  });
 });

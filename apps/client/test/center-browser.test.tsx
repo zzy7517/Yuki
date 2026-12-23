@@ -119,7 +119,7 @@ test("player startup timeout shows error state and allows retry", async () => {
     height: 840,
     locale: "zh-CN",
     platform: "web",
-    storage: { scenario: "singleNode" },
+    storage: { scenario: "startupTimeout" },
     clock: {},
   });
   await app.waitFor("id:center-tab-add");
@@ -159,7 +159,7 @@ test("native control bar supports URL allowlist validation, navigation, HITL con
   );
 
   // Back button becomes enabled and sends back navigation.
-  await app.press("id:browser-back >> role:button");
+  await app.press("id:browser-back");
   await app.waitUntil(() =>
     sent(app).includes("taskWorkspace.browserNavigate:back"),
   );
@@ -173,7 +173,7 @@ test("native control bar supports URL allowlist validation, navigation, HITL con
   expect(app.texts().join(" ")).toContain("Yuki Repo");
 
   // Takeover -> Human control; toggle secretTaint -> Private input active; Release -> back to idle.
-  await app.press("id:browser-control-toggle >> role:button");
+  await app.press("id:browser-control-toggle");
   await app.waitUntil(() =>
     sent(app).includes("taskWorkspace.browserControl:takeover"),
   );
@@ -186,7 +186,7 @@ test("native control bar supports URL allowlist validation, navigation, HITL con
   await app.waitFor("id:browser-secret-status");
   expect(app.texts().join(" ")).toContain("登录隐私保护中");
 
-  await app.press("id:browser-control-toggle >> role:button");
+  await app.press("id:browser-control-toggle");
   await app.waitUntil(() =>
     sent(app).includes("taskWorkspace.browserControl:release"),
   );

@@ -22,6 +22,8 @@ import {
   type ArrayStateSectionNameOf,
   type BoardTaskDetail,
   type BoardTaskView,
+  type BrowserHostCommandStatusView,
+  type BrowserTabState,
   type ConversationInfo,
   type DefaultListStateTarget,
   type DynamicStateSectionPayloads,
@@ -38,6 +40,7 @@ import {
   type StateSectionPayloadOf,
   type StaticStateSectionPayloads,
   type StaticStateTarget,
+  type WorkspaceBrowserStatusView,
   type WorkspaceCleanupSettings,
   type WorkspaceTerminalStatusView,
 } from "../src/index";
@@ -315,6 +318,12 @@ describe("the wire state push catalog (STATE_TARGET_SECTIONS)", () => {
     expect(
       sectionsOfStateTarget(stateTargets.workspaceTerminal("term_1")),
     ).toEqual(["status"]);
+    expect(
+      sectionsOfStateTarget(stateTargets.workspaceBrowser("tab_1")),
+    ).toEqual(["state", "status"]);
+    expect(
+      sectionsOfStateTarget(stateTargets.browserHostCommands("client_1")),
+    ).toEqual(["status"]);
     expect(isKnownStateTarget("nonexistentTarget")).toBe(false);
   });
 
@@ -382,6 +391,24 @@ describe("the wire state push catalog (STATE_TARGET_SECTIONS)", () => {
         WorkspaceTerminalStatusView
       >
     > = true;
+    const _browserState: Assert<
+      IsExact<
+        StateSectionPayloadOf<`taskWorkspace.browsers.${string}`, "state">,
+        BrowserTabState
+      >
+    > = true;
+    const _browserStatus: Assert<
+      IsExact<
+        StateSectionPayloadOf<`taskWorkspace.browsers.${string}`, "status">,
+        WorkspaceBrowserStatusView
+      >
+    > = true;
+    const _browserHostStatus: Assert<
+      IsExact<
+        StateSectionPayloadOf<`browserHost.commands.${string}`, "status">,
+        BrowserHostCommandStatusView
+      >
+    > = true;
     const _tasksArrays: Assert<
       IsExact<ArrayStateSectionNameOf<"tasks">, "list" | "archived">
     > = true;
@@ -423,6 +450,9 @@ describe("the wire state push catalog (STATE_TARGET_SECTIONS)", () => {
       _nativeChildMeta,
       _nativeChildTail,
       _terminalStatus,
+      _browserState,
+      _browserStatus,
+      _browserHostStatus,
       _tasksArrays,
       _archivedTaskItem,
       _inboxItem,

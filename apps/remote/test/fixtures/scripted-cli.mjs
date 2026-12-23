@@ -102,6 +102,7 @@ log(
 );
 
 const servers = [];
+const pendingMcpConnects = [];
 let turn = null;
 let aborted = false;
 const steers = [];
@@ -162,47 +163,57 @@ async function runTurn(input, inputId) {
     !aborted &&
     turn === mine &&
     (toolMode === "call" || finish) &&
-    servers.length > 0
+    (servers.length > 0 || pendingMcpConnects.length > 0)
   ) {
-    const server = servers[0];
-    const callId = `call-${Date.now()}`;
-    try {
-      const listed = await server.request("tools/list", {});
-      const tools = listed.result?.tools ?? [];
-      const tool = finish
-        ? (tools.find((one) => one.name === "finish_task") ?? tools[0])
-        : tools[0];
-      say({
-        n: "tool",
-        phase: "started",
-        callId,
-        tool: `mcp__${server.name}__${tool?.name ?? "unknown"}`,
-        input: JSON.stringify({ summary: input }),
-      });
-      const called = await server.request("tools/call", {
-        name: tool?.name ?? "finish_task",
-        arguments: finish
-          ? { summary: `Done, from the scripted CLI: ${input.slice(0, 60)}` }
-          : { summary: input, from: `pid ${process.pid}` },
-      });
-      const text = (called.result?.content ?? [])
-        .map((part) => part.text ?? "")
-        .join("");
-      say({
-        n: "tool",
-        phase: "ended",
-        callId,
-        text: text || JSON.stringify(called.error ?? called.result),
-        ok: called.error === undefined && called.result?.isError !== true,
-      });
-    } catch (error) {
-      say({
-        n: "tool",
-        phase: "ended",
-        callId,
-        text: `the tool call failed: ${error.message}`,
-        ok: false,
-      });
+    if (pendingMcpConnects.length > 0) {
+      await Promise.allSettled([...pendingMcpConnects]);
+    }
+    const readyServers = servers.filter((entry) => entry !== undefined);
+    const server =
+      (finish
+        ? (readyServers.find((entry) => entry.name === "yuki") ??
+          readyServers[0])
+        : readyServers[0]) ?? null;
+    if (server !== null) {
+      const callId = `call-${Date.now()}`;
+      try {
+        const listed = await server.request("tools/list", {});
+        const tools = listed.result?.tools ?? [];
+        const tool = finish
+          ? (tools.find((one) => one.name === "finish_task") ?? tools[0])
+          : tools[0];
+        say({
+          n: "tool",
+          phase: "started",
+          callId,
+          tool: `mcp__${server.name}__${tool?.name ?? "unknown"}`,
+          input: JSON.stringify({ summary: input }),
+        });
+        const called = await server.request("tools/call", {
+          name: tool?.name ?? "finish_task",
+          arguments: finish
+            ? { summary: `Done, from the scripted CLI: ${input.slice(0, 60)}` }
+            : { summary: input, from: `pid ${process.pid}` },
+        });
+        const text = (called.result?.content ?? [])
+          .map((part) => part.text ?? "")
+          .join("");
+        say({
+          n: "tool",
+          phase: "ended",
+          callId,
+          text: text || JSON.stringify(called.error ?? called.result),
+          ok: called.error === undefined && called.result?.isError !== true,
+        });
+      } catch (error) {
+        say({
+          n: "tool",
+          phase: "ended",
+          callId,
+          text: `the tool call failed: ${error.message}`,
+          ok: false,
+        });
+      }
     }
   }
   if (turn !== mine) return;
@@ -241,10 +252,12 @@ process.stdin.on("data", (chunk) => {
     switch (message.type) {
       case "mcp":
         for (const server of message.servers ?? []) {
-          connectMcp(server, (entry) => log(entry)).then(
+          const slot = servers.length;
+          servers.push(undefined);
+          const connecting = connectMcp(server, (entry) => log(entry)).then(
             (client) => {
               client.name = server.name;
-              servers.push(client);
+              servers[slot] = client;
               log(
                 `mcp server ${server.name} ready (pid ${client.pid}); initialize answered ${JSON.stringify(client.init.result?.serverInfo)}`,
               );
@@ -252,6 +265,7 @@ process.stdin.on("data", (chunk) => {
             (error) =>
               log(`mcp server ${server.name} failed: ${error.message}`),
           );
+          pendingMcpConnects.push(connecting);
         }
         break;
       case "prompt":

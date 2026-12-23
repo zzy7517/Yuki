@@ -7,8 +7,8 @@
  * - Every call resolves the session's bound workspace `Owner` (`taskId` or `{ conversationId }`)
  *   through `TaskBrowsers` -> `TaskWorkspace.where(...)`; no client/model-supplied workspace
  *   paths or cross-workspace `browserId`s are ever trusted.
- * - `browser_upload` passes the host-resolved workspace binding root into `@yuki/browser-engine`
- *   for fail-closed `realpath` containment.
+ * - All command arguments are validated once via `@yuki/client-contracts`'s shared `browser-parse.ts`.
+ * - `browser_close` passes `actor: "agent"` so `human` takeover and `secretTaint` block closing.
  */
 import {
   serveMcpTools,
@@ -17,19 +17,15 @@ import {
   type ServedMcpTools,
 } from "@botiverse/oar/mcp";
 import {
-  BROWSER_DEFAULT_PROFILE,
   BROWSER_MAX_EVALUATE_CHARS,
   BROWSER_MAX_WAIT_TIMEOUT_MS,
-  fitsBrowserViewport,
-  isValidBrowserProfileName,
   isValidLoopbackPort,
-  type BrowserBackendMode,
+  parseBrowserBackendMode,
+  parseBrowserCommand,
+  parseBrowserProfileSpec,
+  parseBrowserViewport,
   type BrowserCommand,
-  type BrowserConsoleLevel,
-  type BrowserInputModifiers,
-  type BrowserMouseButton,
-  type BrowserProfileSpec,
-  type BrowserViewport,
+  type BrowserParseResult,
 } from "@yuki/client-contracts";
 import { YUKI_BROWSER_MCP_NAME } from "@yuki/runtimes";
 import { toBrowserRefusal, type TaskBrowsers } from "../tasks/browser";
@@ -82,8 +78,253 @@ export interface BrowserMcpToolDeps {
   readonly isLeader: () => boolean;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+interface CommandToolSpec {
+  readonly name: (typeof BROWSER_MCP_TOOL_NAMES)[number];
+  readonly kind: BrowserCommand["kind"];
+  readonly description: string;
+  readonly properties: Readonly<Record<string, unknown>>;
+  readonly required?: readonly string[];
+  readonly readOnly?: boolean;
+}
+
+const BROWSER_ID_PROP = { browserId: { type: "string" } } as const;
+
+const COMMAND_TOOL_SPECS: readonly CommandToolSpec[] = [
+  {
+    name: "browser_navigate",
+    kind: "navigate",
+    description:
+      "Navigate a tab to an http(s) or about:blank URL and return updated state and result.effects.",
+    properties: {
+      ...BROWSER_ID_PROP,
+      url: { type: "string" },
+      timeoutMs: { type: "integer" },
+    },
+    required: ["browserId", "url"],
+  },
+  {
+    name: "browser_back",
+    kind: "back",
+    description:
+      "Navigate one step back in tab history and return state and result.effects.",
+    properties: BROWSER_ID_PROP,
+    required: ["browserId"],
+  },
+  {
+    name: "browser_forward",
+    kind: "forward",
+    description:
+      "Navigate one step forward in tab history and return state and result.effects.",
+    properties: BROWSER_ID_PROP,
+    required: ["browserId"],
+  },
+  {
+    name: "browser_reload",
+    kind: "reload",
+    description: "Reload the current page and return state and result.effects.",
+    properties: {
+      ...BROWSER_ID_PROP,
+      ignoreCache: { type: "boolean" },
+    },
+    required: ["browserId"],
+  },
+  {
+    name: "browser_snapshot",
+    kind: "snapshot",
+    description:
+      "Capture a compact YAML ARIA accessibility tree annotated with short `@eN` refs for subsequent interactions.",
+    properties: {
+      ...BROWSER_ID_PROP,
+      interactive: {
+        type: "boolean",
+        description:
+          "Only include interactive elements (buttons, links, inputs, etc.).",
+      },
+      delta: {
+        type: "boolean",
+        description: "Return only changes relative to the previous snapshot.",
+      },
+      selector: {
+        type: "string",
+        description: "Optional CSS selector scoping the snapshot subtree.",
+      },
+      maxChars: { type: "integer" },
+      maxRefs: { type: "integer" },
+    },
+    required: ["browserId"],
+    readOnly: true,
+  },
+  {
+    name: "browser_screenshot",
+    kind: "screenshot",
+    description:
+      "Capture a PNG or JPEG screenshot of the viewport or full page.",
+    properties: {
+      ...BROWSER_ID_PROP,
+      fullPage: { type: "boolean" },
+      format: { type: "string", enum: ["png", "jpeg"] },
+      quality: { type: "integer" },
+    },
+    required: ["browserId"],
+    readOnly: true,
+  },
+  {
+    name: "browser_console",
+    kind: "console",
+    description:
+      "Read recent console log/error entries from the tab's ring buffer (blocked during secretTaint).",
+    properties: {
+      ...BROWSER_ID_PROP,
+      limit: { type: "integer" },
+      level: {
+        type: "string",
+        enum: ["log", "info", "warn", "error", "debug"],
+      },
+    },
+    required: ["browserId"],
+    readOnly: true,
+  },
+  {
+    name: "browser_network",
+    kind: "network",
+    description:
+      "Read recent network requests from the tab's ring buffer with sensitive headers stripped (blocked during secretTaint).",
+    properties: {
+      ...BROWSER_ID_PROP,
+      limit: { type: "integer" },
+      includeBody: { type: "boolean" },
+    },
+    required: ["browserId"],
+    readOnly: true,
+  },
+  {
+    name: "browser_click",
+    kind: "click",
+    description:
+      "Click an element by `@eN` ref (or CSS coordinates x, y) and return state and result.effects.",
+    properties: {
+      ...BROWSER_ID_PROP,
+      ref: { type: "string" },
+      x: { type: "number" },
+      y: { type: "number" },
+      button: { type: "string", enum: ["left", "middle", "right"] },
+      clickCount: { type: "integer" },
+    },
+    required: ["browserId"],
+  },
+  {
+    name: "browser_fill",
+    kind: "fill",
+    description:
+      "Set the value of an input/textarea/contentEditable referenced by `@eN` and dispatch input/change events, returning result.effects.",
+    properties: {
+      ...BROWSER_ID_PROP,
+      ref: { type: "string" },
+      value: { type: "string" },
+    },
+    required: ["browserId", "ref", "value"],
+  },
+  {
+    name: "browser_type",
+    kind: "type",
+    description:
+      "Type literal text into an optional `@eN` target (or currently focused element) with optional Enter submit, returning result.effects.",
+    properties: {
+      ...BROWSER_ID_PROP,
+      ref: { type: "string" },
+      text: { type: "string" },
+      submit: { type: "boolean" },
+    },
+    required: ["browserId", "text"],
+  },
+  {
+    name: "browser_press",
+    kind: "press",
+    description:
+      "Press a keyboard key or chord (e.g. Enter, Escape, Control+A) and return result.effects.",
+    properties: {
+      ...BROWSER_ID_PROP,
+      key: { type: "string" },
+      modifiers: {
+        type: "object",
+        properties: {
+          alt: { type: "boolean" },
+          ctrl: { type: "boolean" },
+          meta: { type: "boolean" },
+          shift: { type: "boolean" },
+        },
+      },
+    },
+    required: ["browserId", "key"],
+  },
+  {
+    name: "browser_select",
+    kind: "select",
+    description:
+      "Select one or more option values/labels on a `<select>` element referenced by `@eN`, returning result.effects.",
+    properties: {
+      ...BROWSER_ID_PROP,
+      ref: { type: "string" },
+      values: { type: "array", items: { type: "string" } },
+    },
+    required: ["browserId", "ref", "values"],
+  },
+  {
+    name: "browser_scroll",
+    kind: "scroll",
+    description:
+      "Scroll an element referenced by `@eN` into view and/or scroll the viewport by `(deltaX, deltaY)`, returning result.effects.",
+    properties: {
+      ...BROWSER_ID_PROP,
+      ref: { type: "string" },
+      deltaX: { type: "number" },
+      deltaY: { type: "number" },
+    },
+    required: ["browserId"],
+  },
+  {
+    name: "browser_upload",
+    kind: "upload",
+    description:
+      "Attach workspace files to a file `<input>` referenced by `@eN`. Paths are strictly checked via realpath containment against the workspace root.",
+    properties: {
+      ...BROWSER_ID_PROP,
+      ref: { type: "string" },
+      paths: { type: "array", items: { type: "string" } },
+    },
+    required: ["browserId", "ref", "paths"],
+  },
+  {
+    name: "browser_wait",
+    kind: "wait",
+    description: `Wait for page text, URL substring, CSS selector, or network idle (timeout capped at ${String(BROWSER_MAX_WAIT_TIMEOUT_MS)}ms).`,
+    properties: {
+      ...BROWSER_ID_PROP,
+      text: { type: "string" },
+      url: { type: "string" },
+      selector: { type: "string" },
+      networkIdle: { type: "boolean" },
+      timeoutMs: { type: "integer" },
+    },
+    required: ["browserId"],
+  },
+  {
+    name: "browser_evaluate",
+    kind: "evaluate",
+    description: `Evaluate a JavaScript expression (<= ${String(BROWSER_MAX_EVALUATE_CHARS)} chars) in the page context. Hard-rejected during secretTaint.`,
+    properties: {
+      ...BROWSER_ID_PROP,
+      expression: { type: "string" },
+    },
+    required: ["browserId", "expression"],
+  },
+];
+
+function unwrap<T>(parsed: BrowserParseResult<T>): T {
+  if (!parsed.ok) {
+    throw new Refusal("bad_request", parsed.error);
+  }
+  return parsed.value;
 }
 
 function jsonText(payload: unknown): HostToolResult {
@@ -109,7 +350,7 @@ function errorResult(error: unknown): HostToolResult {
 }
 
 function schema(
-  properties: Record<string, unknown>,
+  properties: Readonly<Record<string, unknown>>,
   required: readonly string[] = [],
 ): Readonly<Record<string, unknown>> {
   return {
@@ -159,182 +400,6 @@ function optionalBoolean(
   return value;
 }
 
-function optionalNumber(
-  input: Readonly<Record<string, unknown>>,
-  key: string,
-): number | undefined {
-  const value = input[key];
-  if (value === undefined) {
-    return undefined;
-  }
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    throw new Refusal("bad_request", `${key} must be a finite number`);
-  }
-  return value;
-}
-
-function requireStringArray(
-  input: Readonly<Record<string, unknown>>,
-  key: string,
-): readonly string[] {
-  const value = input[key];
-  if (!Array.isArray(value) || value.length === 0) {
-    throw new Refusal(
-      "bad_request",
-      `${key} must be a non-empty array of strings`,
-    );
-  }
-  const out: string[] = [];
-  for (const item of value) {
-    if (typeof item !== "string" || item.length === 0) {
-      throw new Refusal(
-        "bad_request",
-        `${key} must be a non-empty array of strings`,
-      );
-    }
-    out.push(item);
-  }
-  return out;
-}
-
-function parseProfileArg(raw: unknown): BrowserProfileSpec | undefined {
-  if (raw === undefined) {
-    return undefined;
-  }
-  if (typeof raw === "string") {
-    if (raw === "incognito") {
-      return { kind: "incognito" };
-    }
-    if (raw === "" || raw === BROWSER_DEFAULT_PROFILE) {
-      return { kind: "named", name: BROWSER_DEFAULT_PROFILE };
-    }
-    if (!isValidBrowserProfileName(raw)) {
-      throw new Refusal(
-        "bad_request",
-        `Invalid browser profile name "${raw}" (must be 1-64 ASCII alphanumeric/dash/underscore chars)`,
-      );
-    }
-    return { kind: "named", name: raw };
-  }
-  if (isRecord(raw)) {
-    if (raw.kind === "incognito") {
-      return { kind: "incognito" };
-    }
-    if (raw.kind === "named") {
-      if (raw.name === undefined) {
-        return { kind: "named", name: BROWSER_DEFAULT_PROFILE };
-      }
-      if (
-        typeof raw.name !== "string" ||
-        !isValidBrowserProfileName(raw.name)
-      ) {
-        throw new Refusal("bad_request", "Invalid browser profile name");
-      }
-      return { kind: "named", name: raw.name };
-    }
-  }
-  throw new Refusal(
-    "bad_request",
-    'profile must be "default", "incognito", a profile token, or { kind, name? }',
-  );
-}
-
-function parseViewportArg(raw: unknown): BrowserViewport | undefined {
-  if (raw === undefined) {
-    return undefined;
-  }
-  if (
-    !isRecord(raw) ||
-    typeof raw.width !== "number" ||
-    typeof raw.height !== "number" ||
-    typeof raw.dpr !== "number"
-  ) {
-    throw new Refusal("bad_request", "viewport must be { width, height, dpr }");
-  }
-  const viewport: BrowserViewport = {
-    width: raw.width,
-    height: raw.height,
-    dpr: raw.dpr,
-  };
-  if (!fitsBrowserViewport(viewport)) {
-    throw new Refusal("bad_request", "viewport is outside allowed bounds");
-  }
-  return viewport;
-}
-
-function parseModeArg(raw: unknown): BrowserBackendMode | undefined {
-  if (raw === undefined) {
-    return undefined;
-  }
-  if (raw === "managed" || raw === "attach") {
-    return raw;
-  }
-  throw new Refusal("bad_request", 'mode must be "managed" or "attach"');
-}
-
-function parseModifiersArg(raw: unknown): BrowserInputModifiers | undefined {
-  if (raw === undefined) {
-    return undefined;
-  }
-  if (!isRecord(raw)) {
-    throw new Refusal("bad_request", "modifiers must be an object");
-  }
-  return {
-    ...(typeof raw.alt === "boolean" ? { alt: raw.alt } : {}),
-    ...(typeof raw.ctrl === "boolean" ? { ctrl: raw.ctrl } : {}),
-    ...(typeof raw.meta === "boolean" ? { meta: raw.meta } : {}),
-    ...(typeof raw.shift === "boolean" ? { shift: raw.shift } : {}),
-  };
-}
-
-function parseConsoleLevelArg(raw: unknown): BrowserConsoleLevel | undefined {
-  if (raw === undefined) {
-    return undefined;
-  }
-  if (typeof raw !== "string") {
-    throw new Refusal(
-      "bad_request",
-      'level must be "log", "info", "warn", "error", or "debug"',
-    );
-  }
-  switch (raw) {
-    case "log":
-    case "info":
-    case "warn":
-    case "error":
-    case "debug":
-      return raw;
-    default:
-      throw new Refusal(
-        "bad_request",
-        'level must be "log", "info", "warn", "error", or "debug"',
-      );
-  }
-}
-
-function parseMouseButtonArg(raw: unknown): BrowserMouseButton | undefined {
-  if (raw === undefined) {
-    return undefined;
-  }
-  if (typeof raw !== "string") {
-    throw new Refusal(
-      "bad_request",
-      'button must be "left", "middle", or "right"',
-    );
-  }
-  switch (raw) {
-    case "left":
-    case "middle":
-    case "right":
-      return raw;
-    default:
-      throw new Refusal(
-        "bad_request",
-        'button must be "left", "middle", or "right"',
-      );
-  }
-}
-
 /** Build the `yuki-browser` HostTool definitions bound to one non-Leader session. */
 export function browserMcpTools(deps: BrowserMcpToolDeps): HostTool[] {
   const assertPermitted = (): void => {
@@ -354,7 +419,7 @@ export function browserMcpTools(deps: BrowserMcpToolDeps): HostTool[] {
       try {
         assertPermitted();
         return await fn(input);
-      } catch (error) {
+      } catch (error: unknown) {
         return errorResult(error);
       }
     };
@@ -396,7 +461,7 @@ export function browserMcpTools(deps: BrowserMcpToolDeps): HostTool[] {
     return jsonText(res);
   };
 
-  return [
+  const lifecycleTools: HostTool[] = [
     {
       name: "browser_nodes",
       description:
@@ -411,12 +476,13 @@ export function browserMcpTools(deps: BrowserMcpToolDeps): HostTool[] {
       annotations: { readOnlyHint: true },
       handler: wrap(async (input) => {
         const refresh = optionalBoolean(input, "refresh") === true;
-        const res = await deps.browsers.nodes(
-          deps.owner(),
-          deps.directoryId?.(),
-          refresh,
+        return jsonText(
+          await deps.browsers.nodes(
+            deps.owner(),
+            deps.directoryId?.(),
+            refresh,
+          ),
         );
-        return jsonText(res);
       }),
     },
     {
@@ -460,29 +526,46 @@ export function browserMcpTools(deps: BrowserMcpToolDeps): HostTool[] {
       handler: wrap(async (input) => {
         const url = optionalString(input, "url");
         const node = optionalString(input, "node");
-        const mode = parseModeArg(input.mode);
-        const attachPort = optionalNumber(input, "attachPort");
-        if (attachPort !== undefined && !isValidLoopbackPort(attachPort)) {
-          throw new Refusal(
-            "bad_request",
-            `Invalid loopback attach port: ${String(attachPort)}`,
-          );
+        const mode =
+          input.mode === undefined
+            ? undefined
+            : unwrap(parseBrowserBackendMode(input.mode));
+        const rawAttachPort = input.attachPort;
+        let attachPort: number | null = null;
+        if (rawAttachPort !== undefined) {
+          if (
+            typeof rawAttachPort !== "number" ||
+            !isValidLoopbackPort(rawAttachPort)
+          ) {
+            throw new Refusal(
+              "bad_request",
+              "Invalid loopback attach port (must be an integer 1-65535)",
+            );
+          }
+          attachPort = rawAttachPort;
         }
-        const profile = parseProfileArg(input.profile);
-        const viewport = parseViewportArg(input.viewport);
-        const res = await deps.browsers.open(
-          deps.owner(),
-          deps.directoryId?.(),
-          {
+        const profile =
+          input.profile === undefined
+            ? undefined
+            : unwrap(
+                parseBrowserProfileSpec(input.profile, {
+                  allowStringShorthand: true,
+                }),
+              );
+        const viewport =
+          input.viewport === undefined
+            ? undefined
+            : unwrap(parseBrowserViewport(input.viewport));
+        return jsonText(
+          await deps.browsers.open(deps.owner(), deps.directoryId?.(), {
             ...(url !== undefined ? { url } : {}),
             ...(node !== undefined ? { node } : {}),
             ...(mode !== undefined ? { mode } : {}),
-            ...(attachPort !== undefined ? { attachPort } : {}),
+            ...(attachPort !== null ? { attachPort } : {}),
             ...(profile !== undefined ? { profile } : {}),
             ...(viewport !== undefined ? { viewport } : {}),
-          },
+          }),
         );
-        return jsonText(res);
       }),
     },
     {
@@ -490,13 +573,9 @@ export function browserMcpTools(deps: BrowserMcpToolDeps): HostTool[] {
       description: "List live browser tabs belonging to this workspace.",
       inputSchema: schema({}),
       annotations: { readOnlyHint: true },
-      handler: wrap(async () => {
-        const res = await deps.browsers.list(
-          deps.owner(),
-          deps.directoryId?.(),
-        );
-        return jsonText(res);
-      }),
+      handler: wrap(async () =>
+        jsonText(await deps.browsers.list(deps.owner(), deps.directoryId?.())),
+      ),
     },
     {
       name: "browser_close",
@@ -509,461 +588,42 @@ export function browserMcpTools(deps: BrowserMcpToolDeps): HostTool[] {
       ),
       handler: wrap(async (input) => {
         const browserId = requireString(input, "browserId");
-        const res = await deps.browsers.close(
-          deps.owner(),
-          deps.directoryId?.(),
-          browserId,
-          "agent_closed",
+        return jsonText(
+          await deps.browsers.close(
+            deps.owner(),
+            deps.directoryId?.(),
+            browserId,
+            "agent_closed",
+            "agent",
+          ),
         );
-        return jsonText(res);
-      }),
-    },
-    {
-      name: "browser_navigate",
-      description:
-        "Navigate a tab to an http(s) or about:blank URL and return updated state and result.effects.",
-      inputSchema: schema(
-        {
-          browserId: { type: "string" },
-          url: { type: "string" },
-          timeoutMs: { type: "integer" },
-        },
-        ["browserId", "url"],
-      ),
-      handler: wrap(async (input) => {
-        const browserId = requireString(input, "browserId");
-        const url = requireString(input, "url");
-        const timeoutMs = optionalNumber(input, "timeoutMs");
-        const res = await runCommand(browserId, {
-          kind: "navigate",
-          url,
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        });
-        return res;
-      }),
-    },
-    {
-      name: "browser_back",
-      description:
-        "Navigate one step back in tab history and return state and result.effects.",
-      inputSchema: schema({ browserId: { type: "string" } }, ["browserId"]),
-      handler: wrap(async (input) => {
-        const res = await runCommand(requireString(input, "browserId"), {
-          kind: "back",
-        });
-        return res;
-      }),
-    },
-    {
-      name: "browser_forward",
-      description:
-        "Navigate one step forward in tab history and return state and result.effects.",
-      inputSchema: schema({ browserId: { type: "string" } }, ["browserId"]),
-      handler: wrap(async (input) => {
-        const res = await runCommand(requireString(input, "browserId"), {
-          kind: "forward",
-        });
-        return res;
-      }),
-    },
-    {
-      name: "browser_reload",
-      description:
-        "Reload the current page and return state and result.effects.",
-      inputSchema: schema(
-        {
-          browserId: { type: "string" },
-          ignoreCache: { type: "boolean" },
-        },
-        ["browserId"],
-      ),
-      handler: wrap(async (input) => {
-        const browserId = requireString(input, "browserId");
-        const ignoreCache = optionalBoolean(input, "ignoreCache");
-        const res = await runCommand(browserId, {
-          kind: "reload",
-          ...(ignoreCache !== undefined ? { ignoreCache } : {}),
-        });
-        return res;
-      }),
-    },
-    {
-      name: "browser_snapshot",
-      description:
-        "Capture a compact YAML ARIA accessibility tree annotated with short `@eN` refs for subsequent interactions.",
-      inputSchema: schema(
-        {
-          browserId: { type: "string" },
-          interactive: {
-            type: "boolean",
-            description:
-              "Only include interactive elements (buttons, links, inputs, etc.).",
-          },
-          delta: {
-            type: "boolean",
-            description:
-              "Return only changes relative to the previous snapshot.",
-          },
-          selector: {
-            type: "string",
-            description: "Optional CSS selector scoping the snapshot subtree.",
-          },
-          maxChars: { type: "integer" },
-          maxRefs: { type: "integer" },
-        },
-        ["browserId"],
-      ),
-      annotations: { readOnlyHint: true },
-      handler: wrap(async (input) => {
-        const browserId = requireString(input, "browserId");
-        const interactive = optionalBoolean(input, "interactive");
-        const delta = optionalBoolean(input, "delta");
-        const selector = optionalString(input, "selector");
-        const maxChars = optionalNumber(input, "maxChars");
-        const maxRefs = optionalNumber(input, "maxRefs");
-        const res = await runCommand(browserId, {
-          kind: "snapshot",
-          ...(interactive !== undefined ? { interactive } : {}),
-          ...(delta !== undefined ? { delta } : {}),
-          ...(selector !== undefined ? { selector } : {}),
-          ...(maxChars !== undefined ? { maxChars } : {}),
-          ...(maxRefs !== undefined ? { maxRefs } : {}),
-        });
-        return res;
-      }),
-    },
-    {
-      name: "browser_screenshot",
-      description:
-        "Capture a PNG or JPEG screenshot of the viewport or full page.",
-      inputSchema: schema(
-        {
-          browserId: { type: "string" },
-          fullPage: { type: "boolean" },
-          format: { type: "string", enum: ["png", "jpeg"] },
-          quality: { type: "integer" },
-        },
-        ["browserId"],
-      ),
-      annotations: { readOnlyHint: true },
-      handler: wrap(async (input) => {
-        const browserId = requireString(input, "browserId");
-        const fullPage = optionalBoolean(input, "fullPage");
-        const rawFormat = optionalString(input, "format");
-        const format =
-          rawFormat === "png" || rawFormat === "jpeg" ? rawFormat : undefined;
-        if (rawFormat !== undefined && format === undefined) {
-          throw new Refusal("bad_request", 'format must be "png" or "jpeg"');
-        }
-        const quality = optionalNumber(input, "quality");
-        const res = await runCommand(browserId, {
-          kind: "screenshot",
-          ...(fullPage !== undefined ? { fullPage } : {}),
-          ...(format !== undefined ? { format } : {}),
-          ...(quality !== undefined ? { quality } : {}),
-        });
-        return res;
-      }),
-    },
-    {
-      name: "browser_console",
-      description:
-        "Read recent console log/error entries from the tab's ring buffer (blocked during secretTaint).",
-      inputSchema: schema(
-        {
-          browserId: { type: "string" },
-          limit: { type: "integer" },
-          level: {
-            type: "string",
-            enum: ["log", "info", "warn", "error", "debug"],
-          },
-        },
-        ["browserId"],
-      ),
-      annotations: { readOnlyHint: true },
-      handler: wrap(async (input) => {
-        const browserId = requireString(input, "browserId");
-        const limit = optionalNumber(input, "limit");
-        const level = parseConsoleLevelArg(input.level);
-        const res = await runCommand(browserId, {
-          kind: "console",
-          ...(limit !== undefined ? { limit } : {}),
-          ...(level !== undefined ? { level } : {}),
-        });
-        return res;
-      }),
-    },
-    {
-      name: "browser_network",
-      description:
-        "Read recent network requests from the tab's ring buffer with sensitive headers stripped (includeBody blocked during secretTaint).",
-      inputSchema: schema(
-        {
-          browserId: { type: "string" },
-          limit: { type: "integer" },
-          includeBody: { type: "boolean" },
-        },
-        ["browserId"],
-      ),
-      annotations: { readOnlyHint: true },
-      handler: wrap(async (input) => {
-        const browserId = requireString(input, "browserId");
-        const limit = optionalNumber(input, "limit");
-        const includeBody = optionalBoolean(input, "includeBody");
-        const res = await runCommand(browserId, {
-          kind: "network",
-          ...(limit !== undefined ? { limit } : {}),
-          ...(includeBody !== undefined ? { includeBody } : {}),
-        });
-        return res;
-      }),
-    },
-    {
-      name: "browser_click",
-      description:
-        "Click an element by `@eN` ref (or CSS coordinates x, y) and return state and result.effects.",
-      inputSchema: schema(
-        {
-          browserId: { type: "string" },
-          ref: { type: "string" },
-          x: { type: "number" },
-          y: { type: "number" },
-          button: { type: "string", enum: ["left", "middle", "right"] },
-          clickCount: { type: "integer" },
-        },
-        ["browserId"],
-      ),
-      handler: wrap(async (input) => {
-        const browserId = requireString(input, "browserId");
-        const ref = optionalString(input, "ref");
-        const x = optionalNumber(input, "x");
-        const y = optionalNumber(input, "y");
-        const button = parseMouseButtonArg(input.button);
-        const clickCount = optionalNumber(input, "clickCount");
-        const res = await runCommand(browserId, {
-          kind: "click",
-          ...(ref !== undefined ? { ref } : {}),
-          ...(x !== undefined ? { x } : {}),
-          ...(y !== undefined ? { y } : {}),
-          ...(button !== undefined ? { button } : {}),
-          ...(clickCount !== undefined ? { clickCount } : {}),
-        });
-        return res;
-      }),
-    },
-    {
-      name: "browser_fill",
-      description:
-        "Set the value of an input/textarea/contentEditable referenced by `@eN` and dispatch input/change events, returning result.effects.",
-      inputSchema: schema(
-        {
-          browserId: { type: "string" },
-          ref: { type: "string" },
-          value: { type: "string" },
-        },
-        ["browserId", "ref", "value"],
-      ),
-      handler: wrap(async (input) => {
-        const browserId = requireString(input, "browserId");
-        const ref = requireString(input, "ref");
-        const value = input.value;
-        if (typeof value !== "string") {
-          throw new Refusal("bad_request", "value must be a string");
-        }
-        const res = await runCommand(browserId, { kind: "fill", ref, value });
-        return res;
-      }),
-    },
-    {
-      name: "browser_type",
-      description:
-        "Type literal text into an optional `@eN` target (or currently focused element) with optional Enter submit, returning result.effects.",
-      inputSchema: schema(
-        {
-          browserId: { type: "string" },
-          ref: { type: "string" },
-          text: { type: "string" },
-          submit: { type: "boolean" },
-        },
-        ["browserId", "text"],
-      ),
-      handler: wrap(async (input) => {
-        const browserId = requireString(input, "browserId");
-        const ref = optionalString(input, "ref");
-        const text = input.text;
-        if (typeof text !== "string") {
-          throw new Refusal("bad_request", "text must be a string");
-        }
-        const submit = optionalBoolean(input, "submit");
-        const res = await runCommand(browserId, {
-          kind: "type",
-          ...(ref !== undefined ? { ref } : {}),
-          text,
-          ...(submit !== undefined ? { submit } : {}),
-        });
-        return res;
-      }),
-    },
-    {
-      name: "browser_press",
-      description:
-        "Press a keyboard key or chord (e.g. Enter, Escape, Control+A) and return result.effects.",
-      inputSchema: schema(
-        {
-          browserId: { type: "string" },
-          key: { type: "string" },
-          modifiers: {
-            type: "object",
-            properties: {
-              alt: { type: "boolean" },
-              ctrl: { type: "boolean" },
-              meta: { type: "boolean" },
-              shift: { type: "boolean" },
-            },
-          },
-        },
-        ["browserId", "key"],
-      ),
-      handler: wrap(async (input) => {
-        const browserId = requireString(input, "browserId");
-        const key = requireString(input, "key");
-        const modifiers = parseModifiersArg(input.modifiers);
-        const res = await runCommand(browserId, {
-          kind: "press",
-          key,
-          ...(modifiers !== undefined ? { modifiers } : {}),
-        });
-        return res;
-      }),
-    },
-    {
-      name: "browser_select",
-      description:
-        "Select one or more option values/labels on a `<select>` element referenced by `@eN`, returning result.effects.",
-      inputSchema: schema(
-        {
-          browserId: { type: "string" },
-          ref: { type: "string" },
-          values: { type: "array", items: { type: "string" } },
-        },
-        ["browserId", "ref", "values"],
-      ),
-      handler: wrap(async (input) => {
-        const browserId = requireString(input, "browserId");
-        const ref = requireString(input, "ref");
-        const values = requireStringArray(input, "values");
-        const res = await runCommand(browserId, {
-          kind: "select",
-          ref,
-          values,
-        });
-        return res;
-      }),
-    },
-    {
-      name: "browser_scroll",
-      description:
-        "Scroll an element referenced by `@eN` into view and/or scroll the viewport by `(deltaX, deltaY)`, returning result.effects.",
-      inputSchema: schema(
-        {
-          browserId: { type: "string" },
-          ref: { type: "string" },
-          deltaX: { type: "number" },
-          deltaY: { type: "number" },
-        },
-        ["browserId"],
-      ),
-      handler: wrap(async (input) => {
-        const browserId = requireString(input, "browserId");
-        const ref = optionalString(input, "ref");
-        const deltaX = optionalNumber(input, "deltaX");
-        const deltaY = optionalNumber(input, "deltaY");
-        const res = await runCommand(browserId, {
-          kind: "scroll",
-          ...(ref !== undefined ? { ref } : {}),
-          ...(deltaX !== undefined ? { deltaX } : {}),
-          ...(deltaY !== undefined ? { deltaY } : {}),
-        });
-        return res;
-      }),
-    },
-    {
-      name: "browser_upload",
-      description:
-        "Attach workspace files to a file `<input>` referenced by `@eN`. Paths are strictly checked via realpath containment against the workspace root.",
-      inputSchema: schema(
-        {
-          browserId: { type: "string" },
-          ref: { type: "string" },
-          paths: { type: "array", items: { type: "string" } },
-        },
-        ["browserId", "ref", "paths"],
-      ),
-      handler: wrap(async (input) => {
-        const browserId = requireString(input, "browserId");
-        const ref = requireString(input, "ref");
-        const paths = requireStringArray(input, "paths");
-        const res = await runCommand(browserId, {
-          kind: "upload",
-          ref,
-          paths,
-        });
-        return res;
-      }),
-    },
-    {
-      name: "browser_wait",
-      description: `Wait for page text, URL substring, CSS selector, or network idle (timeout capped at ${String(BROWSER_MAX_WAIT_TIMEOUT_MS)}ms).`,
-      inputSchema: schema(
-        {
-          browserId: { type: "string" },
-          text: { type: "string" },
-          url: { type: "string" },
-          selector: { type: "string" },
-          networkIdle: { type: "boolean" },
-          timeoutMs: { type: "integer" },
-        },
-        ["browserId"],
-      ),
-      handler: wrap(async (input) => {
-        const browserId = requireString(input, "browserId");
-        const text = optionalString(input, "text");
-        const url = optionalString(input, "url");
-        const selector = optionalString(input, "selector");
-        const networkIdle = optionalBoolean(input, "networkIdle");
-        const timeoutMs = optionalNumber(input, "timeoutMs");
-        const res = await runCommand(browserId, {
-          kind: "wait",
-          ...(text !== undefined ? { text } : {}),
-          ...(url !== undefined ? { url } : {}),
-          ...(selector !== undefined ? { selector } : {}),
-          ...(networkIdle !== undefined ? { networkIdle } : {}),
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        });
-        return res;
-      }),
-    },
-    {
-      name: "browser_evaluate",
-      description: `Evaluate a JavaScript expression (<= ${String(BROWSER_MAX_EVALUATE_CHARS)} chars) in the page context. Hard-rejected during secretTaint.`,
-      inputSchema: schema(
-        {
-          browserId: { type: "string" },
-          expression: { type: "string" },
-        },
-        ["browserId", "expression"],
-      ),
-      handler: wrap(async (input) => {
-        const browserId = requireString(input, "browserId");
-        const expression = requireString(input, "expression");
-        const res = await runCommand(browserId, {
-          kind: "evaluate",
-          expression,
-        });
-        return res;
       }),
     },
   ];
+
+  const commandTools: HostTool[] = [];
+  for (const spec of COMMAND_TOOL_SPECS) {
+    const tool: HostTool = {
+      name: spec.name,
+      description: spec.description,
+      inputSchema: schema(spec.properties, spec.required),
+      ...(spec.readOnly === true
+        ? { annotations: { readOnlyHint: true } }
+        : {}),
+      handler: wrap(async (input) => {
+        const browserId = requireString(input, "browserId");
+        const { browserId: _ignored, ...rest } = input;
+        const command = unwrap(
+          parseBrowserCommand({ ...rest, kind: spec.kind }),
+        );
+        const res = await runCommand(browserId, command);
+        return res;
+      }),
+    };
+    commandTools.push(tool);
+  }
+
+  return [...lifecycleTools, ...commandTools];
 }
 
 /**

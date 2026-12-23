@@ -6,6 +6,7 @@
  * the protocol so renaming a target, section, or payload shape fails at compile time on both host
  * and client and in contract parity tests rather than silently yielding `undefined` or bad casts.
  */
+import type { BrowserTabState } from "./browser";
 import type { ChannelView } from "./channels";
 import type { AgentRequestView } from "./collaboration";
 import type {
@@ -133,6 +134,8 @@ export const DYNAMIC_STATE_TARGET_SECTIONS = {
   ],
   "sessions.*.nativeChild.*": ["meta", "committed", "tail"],
   "taskWorkspace.terminals.*": ["status"],
+  "taskWorkspace.browsers.*": ["state", "status"],
+  "browserHost.commands.*": ["status"],
 } as const satisfies Record<string, readonly string[]>;
 
 /** Runtime-reported native goal published on `sessions.<id>.nativeGoal`. */
@@ -189,6 +192,18 @@ export interface SessionLiveFactsView {
 export interface WorkspaceTerminalStatusView {
   open: boolean;
   code: number | null;
+}
+
+/** Tab lifecycle status published on `taskWorkspace.browsers.<browserId>.status`. */
+export interface WorkspaceBrowserStatusView {
+  open: boolean;
+  viewerCount: number;
+}
+
+/** Reverse browser host node status published on `browserHost.commands.<nodeId>.status`. */
+export interface BrowserHostCommandStatusView {
+  nodeId: string;
+  active: boolean;
 }
 
 /** Authoritative `(target, section) -> payload` map for every static state target. */
@@ -307,6 +322,13 @@ export interface DynamicStateSectionPayloads {
   "taskWorkspace.terminals.*": {
     status: WorkspaceTerminalStatusView;
   };
+  "taskWorkspace.browsers.*": {
+    state: BrowserTabState;
+    status: WorkspaceBrowserStatusView;
+  };
+  "browserHost.commands.*": {
+    status: BrowserHostCommandStatusView;
+  };
 }
 
 export type StaticStateTarget = keyof typeof STATE_TARGET_SECTIONS;
@@ -344,7 +366,9 @@ export type DynamicStateTarget =
   | `tasks.${string}`
   | `sessions.${string}.nativeChild.${string}`
   | `sessions.${string}`
-  | `taskWorkspace.terminals.${string}`;
+  | `taskWorkspace.terminals.${string}`
+  | `taskWorkspace.browsers.${string}`
+  | `browserHost.commands.${string}`;
 
 export type KnownStateTarget = StaticStateTarget | DynamicStateTarget;
 
@@ -361,7 +385,11 @@ export type StateSectionPayloadMapOf<T extends KnownStateTarget> =
             ? DynamicStateSectionPayloads["tasks.*"]
             : T extends `taskWorkspace.terminals.${string}`
               ? DynamicStateSectionPayloads["taskWorkspace.terminals.*"]
-              : never;
+              : T extends `taskWorkspace.browsers.${string}`
+                ? DynamicStateSectionPayloads["taskWorkspace.browsers.*"]
+                : T extends `browserHost.commands.${string}`
+                  ? DynamicStateSectionPayloads["browserHost.commands.*"]
+                  : never;
 
 export type StateSectionNameOf<T extends KnownStateTarget> =
   T extends KnownStateTarget
@@ -440,6 +468,10 @@ export const stateTargets = {
     terminalId: string,
   ): `taskWorkspace.terminals.${string}` =>
     `taskWorkspace.terminals.${terminalId}`,
+  workspaceBrowser: (browserId: string): `taskWorkspace.browsers.${string}` =>
+    `taskWorkspace.browsers.${browserId}`,
+  browserHostCommands: (nodeId: string): `browserHost.commands.${string}` =>
+    `browserHost.commands.${nodeId}`,
 } as const;
 
 /** Resolve the catalogued section list for a concrete runtime target string, if declared. */
@@ -463,6 +495,12 @@ export function sectionsOfStateTarget(
   }
   if (/^taskWorkspace\.terminals\.[^.]+$/u.test(target)) {
     return DYNAMIC_STATE_TARGET_SECTIONS["taskWorkspace.terminals.*"];
+  }
+  if (/^taskWorkspace\.browsers\.[^.]+$/u.test(target)) {
+    return DYNAMIC_STATE_TARGET_SECTIONS["taskWorkspace.browsers.*"];
+  }
+  if (/^browserHost\.commands\.[^.]+$/u.test(target)) {
+    return DYNAMIC_STATE_TARGET_SECTIONS["browserHost.commands.*"];
   }
   return undefined;
 }

@@ -34,6 +34,7 @@ import {
   cleanup,
   Clipboard,
   colorScheme,
+  context,
   effect,
   signal,
   untracked,
@@ -77,6 +78,22 @@ import type {
   CenterTabsController,
 } from "./center-tabs-state";
 
+export interface BrowserPlayerDriver {
+  mount(options: {
+    browserId: string;
+    token: string;
+    onMessage: (raw: string) => void;
+  }): {
+    postMessage: (raw: string) => void;
+    dispose: () => void;
+  };
+}
+
+/** Optional test-only driver for headless `nsh test` where `<WebView>` HTML does not execute JS. */
+export const BrowserPlayerDriverContext = context<
+  BrowserPlayerDriver | undefined
+>(undefined);
+
 function randomHexToken(bytes = 16): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (byte) =>
     byte.toString(16).padStart(2, "0"),
@@ -90,6 +107,7 @@ export function CenterBrowserTabView(props: {
 }) {
   const host = useHost();
   const attachmentFiles = AttachmentFiles();
+  const playerDriver = BrowserPlayerDriverContext();
   const c = colors();
   const { browserId } = props.tab;
   const targetName = browserEventTarget(browserId);
@@ -130,6 +148,9 @@ export function CenterBrowserTabView(props: {
   }
 
   let webView: WebViewRef | undefined;
+  let playerHandle:
+    | { postMessage: (raw: string) => void; dispose: () => void }
+    | undefined;
   let disposed = false;
   let currentViewerId: string | undefined;
   let lastFrameViewerId: string | undefined;
@@ -206,8 +227,14 @@ export function CenterBrowserTabView(props: {
     return undefined;
   };
 
-  const postToPlayer = (message: object) =>
-    webView?.postMessage(JSON.stringify({ token: bridgeToken, message }));
+  const postToPlayer = (message: object) => {
+    const raw = JSON.stringify({ token: bridgeToken, message });
+    if (playerHandle) {
+      playerHandle.postMessage(raw);
+      return;
+    }
+    webView?.postMessage(raw);
+  };
 
   function syncPlayerTheme() {
     if (!untracked(playerReady)) return;
@@ -454,22 +481,38 @@ export function CenterBrowserTabView(props: {
 
   // Track WebView mount lifecycle so startup timeouts run only while a canvas exists.
   let wasPlayerMounted = false;
+  let mountedAttempt = -1;
   effect(() => {
+    const attempt = playerAttempt();
     const mounted =
       blockingState() === undefined && !playerFailed() && ended() === undefined;
     if (!mounted && wasPlayerMounted) {
       clearTimeout(startupTimer);
       startupTimer = undefined;
+      playerHandle?.dispose();
+      playerHandle = undefined;
       webView = undefined;
       themeSent = "";
       playerReady.set(false);
       hasFrame.set(false);
-    } else if (mounted && !untracked(playerReady)) {
-      clearTimeout(startupTimer);
-      startupTimer = setTimeout(() => {
-        startupTimer = undefined;
-        if (!disposed && !untracked(playerReady)) playerFailed.set(true);
-      }, 10_000);
+      mountedAttempt = -1;
+    } else if (mounted) {
+      if (playerDriver && (!wasPlayerMounted || mountedAttempt !== attempt)) {
+        playerHandle?.dispose();
+        playerHandle = playerDriver.mount({
+          browserId,
+          token: bridgeToken,
+          onMessage: (data) => handlePlayerMessage({ data }),
+        });
+      }
+      mountedAttempt = attempt;
+      if (!untracked(playerReady)) {
+        clearTimeout(startupTimer);
+        startupTimer = setTimeout(() => {
+          startupTimer = undefined;
+          if (!disposed && !untracked(playerReady)) playerFailed.set(true);
+        }, 10_000);
+      }
     }
     wasPlayerMounted = mounted;
   });
@@ -705,6 +748,8 @@ export function CenterBrowserTabView(props: {
     detach(true);
     disposed = true;
     clearTimeout(startupTimer);
+    playerHandle?.dispose();
+    playerHandle = undefined;
     props.controller.hooks.browserClosed.delete(props.tab.id);
   });
 

@@ -130,8 +130,8 @@ describe("BrowserEngine lifecycle, contexts, limits, and idle reaping", () => {
     ).toBe(true);
 
     // Attach viewers to both remaining tabs: next openTab must fail with TAB_LIMIT_EXCEEDED
-    await engine.attachScreencast(t2.tabId, "v1", { onFrame: () => {} });
-    await engine.attachScreencast(t3.tabId, "v2", { onFrame: () => {} });
+    await engine.getTab(t2.tabId).attachScreencast("v1", { onFrame: () => {} });
+    await engine.getTab(t3.tabId).attachScreencast("v2", { onFrame: () => {} });
     await expect(engine.openTab({ scope: "proj-1" })).rejects.toSatisfy(
       (error: unknown) => isBrowserEngineError(error, "TAB_LIMIT_EXCEEDED"),
     );
@@ -162,7 +162,7 @@ describe("BrowserEngine lifecycle, contexts, limits, and idle reaping", () => {
 
     const idleTab = await engine.openTab();
     const viewedTab = await engine.openTab();
-    await engine.attachScreencast(viewedTab.tabId, "viewer-1", {
+    await engine.getTab(viewedTab.tabId).attachScreencast("viewer-1", {
       onFrame: () => {},
     });
 

@@ -2724,16 +2724,16 @@ export class BrowserTab {
     if (actor !== "agent") {
       return;
     }
-    if (this.#controller === "human") {
-      throw new BrowserEngineError(
-        "HUMAN_IN_CONTROL",
-        `Tab "${this.tabId}" is currently under human takeover control.`,
-      );
-    }
     if (this.#secretTaint) {
       throw new BrowserEngineError(
         "SECRET_TAINT_BLOCKED",
         `Tab "${this.tabId}" is under secretTaint privacy protection; agent actions are blocked.`,
+      );
+    }
+    if (this.#controller === "human") {
+      throw new BrowserEngineError(
+        "HUMAN_IN_CONTROL",
+        `Tab "${this.tabId}" is currently under human takeover control.`,
       );
     }
   }
