@@ -123,6 +123,7 @@ import { TaskBrowsers, type TaskBrowsersDeps } from "./browser";
 import { TaskTerminals } from "./terminal";
 import { registerBrowserOps } from "../pipe/browser-ops";
 import { serveBrowserMcpTools } from "../mcp/browser";
+import { attachSshBrowserNodes } from "../ssh/browsers";
 import { ptyBackend } from "../terminal/pty";
 import { TaskInbox } from "./inbox";
 import { TaskQuestions } from "./questions";
@@ -506,7 +507,8 @@ interface TasksDeps {
         | "probe"
         | "list"
         | "terminal"
-        | "browsers"
+        | "program"
+        | "watch"
       >
     | undefined;
   /** The host's data directory. */
@@ -710,9 +712,10 @@ export class Tasks {
         ? {}
         : { createLocalEngine: deps.browsers.createLocalEngine }),
     });
-    this.#offSshBrowsers = deps.ssh
-      ?.browsers()
-      .attachToRegistry(this.#browsers);
+    this.#offSshBrowsers =
+      deps.ssh === undefined
+        ? undefined
+        : attachSshBrowserNodes(deps.ssh, this.#browsers);
     this.#runner = new TaskRunner({
       store: deps.store,
       dataDir: deps.dataDir,
@@ -1413,7 +1416,11 @@ export class Tasks {
             this.#deps.projects.get(conversation.projectId),
           );
     if (policy?.mcpTools === "none") return Promise.resolve(undefined);
-    if (conversation === undefined) return Promise.resolve(undefined);
+    if (
+      conversation === undefined &&
+      (scope?.projectId === undefined || currentId !== null)
+    )
+      return Promise.resolve(undefined);
 
     const resolveOwner = (): Owner => {
       const cid = conversationIdOf();
@@ -1426,6 +1433,16 @@ export class Tasks {
       const chat = this.#deps.conversations.get(cid);
       if (chat === undefined) {
         throw new Refusal("no_workspace", "The conversation is gone");
+      }
+      const chatPolicy = describeConversation(
+        chat,
+        this.#deps.projects.get(chat.projectId),
+      );
+      if (chatPolicy.mcpTools === "none") {
+        throw new Refusal(
+          "browser_policy_denied",
+          "Browser tools are disabled for this isolated conversation",
+        );
       }
       if (chat.taskId !== undefined) return chat.taskId;
       return { conversationId: cid };

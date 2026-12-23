@@ -302,7 +302,9 @@ async function runTurn(text) {
   }
   // A task's brief names finish_task: an executor calls it by name, with a summary of its own.
   const finish = /call finish_task/.test(text);
-  const server = servers[0];
+  const server = finish
+    ? (servers.find((entry) => entry.name === "yuki") ?? servers[0])
+    : servers[0];
   if (
     !mine.interrupted &&
     turn === mine &&
@@ -564,27 +566,36 @@ process.stdin.on("end", () => {
 process.stdout.on("error", () => process.exit(1));
 
 // Start the MCP servers the config names, as Claude Code does before it says it is initialized.
-for (const [name, server] of mcpServers) {
-  try {
-    const client = await connectMcp(
-      { command: server.command, args: server.args ?? [], env: server.env },
-      (entry) => log(entry),
-    );
-    client.name = name;
-    servers.push(client);
-    log(
-      `mcp server ${name} ready (pid ${String(client.pid)}); initialize answered ${JSON.stringify(client.init.result?.serverInfo)}`,
-    );
-  } catch (error) {
-    log(`mcp server ${name} failed: ${error.message}`);
-  }
+// Connect them in parallel while preserving config declaration order so multiple host bridges
+// (`yuki` + `yuki-browser`) do not compound startup delay.
+const connectedServers = await Promise.all(
+  mcpServers.map(async ([name, server]) => {
+    try {
+      const client = await connectMcp(
+        { command: server.command, args: server.args ?? [], env: server.env },
+        (entry) => log(entry),
+      );
+      client.name = name;
+      log(
+        `mcp server ${name} ready (pid ${String(client.pid)}); initialize answered ${JSON.stringify(client.init.result?.serverInfo)}`,
+      );
+      return client;
+    } catch (error) {
+      log(`mcp server ${name} failed: ${error.message}`);
+      return null;
+    }
+  }),
+);
+for (const client of connectedServers) {
+  if (client !== null) servers.push(client);
 }
 ready = true;
 for (const line of early) onLine(line);
 early.length = 0;
-// It says it is initialized `INIT_MS` after it began, as the real one does after its own start:
-// the readbacks of an open were answered by then, and the host's prompt is what the init is taken for.
-setTimeout(initialize, Math.max(0, initMs - (Date.now() - began)));
+// Say it is initialized `INIT_MS` after control requests start being answered: when MCP bridges
+// took longer than `INIT_MS`, measuring from process start would clamp the delay to 0 and emit
+// `system/init` before oar finished its open readbacks and sent the prompt.
+setTimeout(initialize, Math.max(0, initMs));
 
 function initialize() {
   if (initialized) return;

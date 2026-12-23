@@ -7,9 +7,9 @@
  * - Browser tabs belong to their workspace binding, not to any client socket: disconnecting a
  *   viewer stops its screencast stream (`viewerCount` drops) while keeping the tab alive for
  *   reconnection and re-attachment.
- * - Enforces default resource guardrails (5 tabs/workspace, 16 tabs/machine, 45m idle tab reap,
- *   10m 0-tab Chromium exit) and the 4-state HITL control machine (`idle` / `agent` / `human` /
- *   `secretTaint`).
+ * - Enforces workspace/node tab caps, HITL control with refcounted `activeAgentOps` and
+ *   rollback on failure, fail-closed `secretTaint` and `browser_close` guards, first-frame
+ *   attach ordering with dropped-frame auto-ack, and zero global frame broadcast fallback.
  */
 import type {
   BrowserEngine,
@@ -76,8 +76,11 @@ import {
   type LocalHostEngineFactoryInput,
   type SshBrowserRpcClient,
 } from "./browser-nodes";
-import { BrowserNodeRegistry } from "./browser-registry";
-import type { BoundCheckout, Owner, TaskWorkspace } from "./task-workspace";
+import {
+  BrowserNodeRegistry,
+  type BrowserWorkspaceBinding,
+} from "./browser-registry";
+import type { Owner } from "./task-workspace";
 
 export {
   DEFAULT_ATTACH_PORT,
@@ -94,7 +97,10 @@ export {
   type LocalHostEngineFactoryInput,
   type SshBrowserRpcClient,
 } from "./browser-nodes";
-export { BrowserNodeRegistry } from "./browser-registry";
+export {
+  BrowserNodeRegistry,
+  type BrowserWorkspaceBinding,
+} from "./browser-registry";
 
 const noopDisposer = (): void => {
   // Replaced immediately with wire.stateOf disposer.
@@ -102,7 +108,9 @@ const noopDisposer = (): void => {
 
 export interface TaskBrowsersDeps {
   wire: Wire;
-  workspace: Pick<TaskWorkspace, "where">;
+  workspace: {
+    where(owner: Owner, directoryId?: string): Promise<BrowserWorkspaceBinding>;
+  };
   /** Optional host attachment store used to relay isolated browser downloads for safe client saving. */
   attachments?: Pick<Attachments, "save"> | undefined;
   /** This host's primary machine id and display label. */
@@ -168,23 +176,13 @@ function isMutatingCommand(command: BrowserCommand): boolean {
   }
 }
 
-function isSecretTaintSensitiveRead(command: BrowserCommand): boolean {
+function isSecretTaintBlockedForAgent(command: BrowserCommand): boolean {
   switch (command.kind) {
-    case "evaluate":
-    case "console":
-    case "readDownload":
-      return true;
-    case "network":
-      return command.includeBody === true;
-    case "wait":
-      return command.text !== undefined;
     case "navigate":
     case "back":
     case "forward":
     case "reload":
     case "stop":
-    case "snapshot":
-    case "screenshot":
     case "click":
     case "fill":
     case "type":
@@ -192,7 +190,15 @@ function isSecretTaintSensitiveRead(command: BrowserCommand): boolean {
     case "select":
     case "scroll":
     case "upload":
+    case "wait":
+    case "evaluate":
     case "input":
+    case "snapshot":
+    case "screenshot":
+    case "console":
+    case "network":
+    case "readDownload":
+      return true;
     case "control":
     case "setViewport":
     case "discardDownload":
@@ -260,6 +266,10 @@ interface ViewerRecord {
   lastSeq: number;
 }
 
+interface InFlightAttachToken {
+  dropped: boolean;
+}
+
 interface ManagedTab {
   readonly browserId: string;
   readonly scope: string;
@@ -276,9 +286,11 @@ interface ManagedTab {
   readonly offTarget: () => void;
   open: boolean;
   control: BrowserControlState;
+  activeAgentOps: number;
   activeAgentLabel: string | undefined;
   state: BrowserTabState;
   lastActivityAt: number;
+  inputTail: Promise<void>;
 }
 
 interface ScopeMeta {
@@ -308,8 +320,11 @@ export class TaskBrowsers {
   readonly #localNode: BrowserNodeAdapter;
   readonly #tabs = new Map<string, ManagedTab>();
   readonly #scopeMeta = new Map<string, ScopeMeta>();
+  readonly #inFlightAttachBySocket = new Map<
+    number,
+    Set<InFlightAttachToken>
+  >();
   readonly #unsubSocketDrop: () => void;
-  #sweepTimer: ReturnType<typeof setInterval> | null = null;
   #disposed = false;
 
   public constructor(deps: TaskBrowsersDeps) {
@@ -328,7 +343,9 @@ export class TaskBrowsers {
     this.#browserIdleTimeoutMs =
       deps.limits?.browserIdleTimeoutMs ?? DEFAULT_BROWSER_IDLE_TIMEOUT_MS;
     this.#tabSweepIntervalMs =
-      deps.limits?.tabSweepIntervalMs ?? DEFAULT_TAB_SWEEP_INTERVAL_MS;
+      deps.timer === false
+        ? 0
+        : (deps.limits?.tabSweepIntervalMs ?? DEFAULT_TAB_SWEEP_INTERVAL_MS);
     this.#clientCommandTimeoutMs =
       deps.limits?.clientCommandTimeoutMs ?? DEFAULT_CLIENT_COMMAND_TIMEOUT_MS;
 
@@ -359,16 +376,9 @@ export class TaskBrowsers {
     this.#unsubSocketDrop = deps.wire.onSocketDrop((socketId) => {
       this.#handleSocketDrop(socketId);
     });
-
-    if (deps.timer !== false && this.#tabIdleTimeoutMs > 0) {
-      this.#sweepTimer = setInterval(() => {
-        void this.#runScheduledSweep();
-      }, this.#tabSweepIntervalMs);
-      this.#sweepTimer.unref();
-    }
   }
 
-  /** Register an online SSH machine's browser RPC client into the node registry (W2-3 hook). */
+  /** Register an online SSH machine's browser RPC client into the node registry. */
   public registerSshNode(client: SshBrowserRpcClient): () => void {
     return this.registry.registerSshNode(client, this.#eventSink());
   }
@@ -497,6 +507,22 @@ export class TaskBrowsers {
       viewport,
     });
 
+    // Re-check lifecycle after async node.open() to prevent orphaned tabs on disposal/disconnect.
+    if (this.#disposed || this.registry.get(node.nodeId) !== node) {
+      try {
+        await node.close({
+          browserId: opened.browserId,
+          reason: "workspace_closed",
+        });
+      } catch {
+        // Ignore cleanup failure when node already went away.
+      }
+      throw new Refusal(
+        "browser_unavailable",
+        "Browser node or host was closed while opening tab",
+      );
+    }
+
     const tab = this.#registerTab({
       browserId: opened.browserId,
       scope: where.scope,
@@ -512,16 +538,20 @@ export class TaskBrowsers {
     return { browser: this.#viewOf(tab) };
   }
 
-  /** Close a tab belonging to this workspace binding. */
+  /** Close a tab belonging to this workspace binding (agents are blocked during human/secretTaint). */
   public async close(
     owner: Owner,
     directoryId: string | undefined,
     browserId: string,
     reason: BrowserCloseReason = "user_closed",
+    actor: "human" | "agent" = "human",
   ): Promise<{ closed: boolean }> {
     this.#assertNotDisposed();
     const where = await this.#deps.workspace.where(owner, directoryId);
     const tab = this.#own(where, browserId);
+    if (actor === "agent") {
+      this.#assertAgentCloseAllowed(tab);
+    }
     const closed = await this.#closeTab(tab, reason);
     return { closed };
   }
@@ -539,41 +569,98 @@ export class TaskBrowsers {
     },
   ): Promise<TaskWorkspaceBrowserAttachResult> {
     this.#assertNotDisposed();
-    const where = await this.#deps.workspace.where(owner, directoryId);
-    const tab = this.#own(where, input.browserId);
-    if (!fitsBrowserViewport(input.viewport)) {
-      throw new Refusal("bad_request", "Invalid browser viewport");
+    const dropToken = this.#trackInFlightAttach(input.socketId);
+    try {
+      const where = await this.#deps.workspace.where(owner, directoryId);
+      if (this.#disposed || this.#isAttachDropped(dropToken)) {
+        throw new Refusal(
+          "browser_unavailable",
+          "Viewer connection closed before stream attachment started",
+        );
+      }
+      const tab = this.#own(where, input.browserId);
+      if (!fitsBrowserViewport(input.viewport)) {
+        throw new Refusal("bad_request", "Invalid browser viewport");
+      }
+      const node = this.#requireNode(tab);
+      const maxFrameBytes = Math.min(
+        node.capabilities().maxFrameBytes,
+        BROWSER_MAX_FRAME_BYTES,
+      );
+
+      // Register viewer BEFORE awaiting `node.streamAttach(...)` so a synchronous seq=1
+      // frame emitted during `streamAttach` immediately finds its viewer and socketId.
+      const prevViewer = tab.viewers.get(input.viewerId);
+      const viewer: ViewerRecord = {
+        viewerId: input.viewerId,
+        socketId: input.socketId,
+        viewport: input.viewport,
+        lastSeq: 0,
+      };
+      tab.viewers.set(input.viewerId, viewer);
+
+      let reply: Awaited<
+        ReturnType<BrowserNodeAdapter["streamAttach"]>
+      > | null = null;
+      try {
+        reply = await node.streamAttach({
+          browserId: tab.browserId,
+          viewerId: input.viewerId,
+          viewport: input.viewport,
+          ...(input.quality !== undefined ? { quality: input.quality } : {}),
+          maxFrameBytes,
+        });
+      } catch (error: unknown) {
+        if (tab.viewers.get(input.viewerId) === viewer) {
+          if (prevViewer !== undefined) {
+            tab.viewers.set(input.viewerId, prevViewer);
+          } else {
+            tab.viewers.delete(input.viewerId);
+          }
+        }
+        throw error;
+      }
+
+      // If the socket dropped, tab closed, or host disposed while streamAttach was in flight,
+      // detach immediately so no background screencast encoder or viewer slot leaks.
+      if (
+        !this.#isTabLive(tab.browserId) ||
+        this.#isAttachDropped(dropToken) ||
+        tab.viewers.get(input.viewerId) !== viewer
+      ) {
+        if (tab.viewers.get(input.viewerId) === viewer) {
+          tab.viewers.delete(input.viewerId);
+        }
+        try {
+          await node.streamDetach({
+            browserId: tab.browserId,
+            viewerId: input.viewerId,
+          });
+        } catch {
+          // Ignore detach failure during disconnect/shutdown race.
+        }
+        throw new Refusal(
+          "browser_unavailable",
+          "Viewer disconnected while attaching browser stream",
+        );
+      }
+
+      if (reply.lastSeq > viewer.lastSeq) {
+        viewer.lastSeq = reply.lastSeq;
+      }
+      tab.lastActivityAt = this.#now();
+      this.#mergeNodeState(tab, reply.state);
+      this.#emitState(tab);
+
+      return {
+        browser: this.#viewOf(tab),
+        lastSeq: reply.lastSeq,
+        maxFrameBytes: reply.maxFrameBytes,
+        ackWindow: reply.ackWindow,
+      };
+    } finally {
+      this.#untrackInFlightAttach(input.socketId, dropToken);
     }
-    const node = this.#requireNode(tab);
-    const maxFrameBytes = Math.min(
-      node.capabilities().maxFrameBytes,
-      BROWSER_MAX_FRAME_BYTES,
-    );
-
-    const reply = await node.streamAttach({
-      browserId: tab.browserId,
-      viewerId: input.viewerId,
-      viewport: input.viewport,
-      ...(input.quality !== undefined ? { quality: input.quality } : {}),
-      maxFrameBytes,
-    });
-
-    tab.viewers.set(input.viewerId, {
-      viewerId: input.viewerId,
-      socketId: input.socketId,
-      viewport: input.viewport,
-      lastSeq: reply.lastSeq,
-    });
-    tab.lastActivityAt = this.#now();
-    this.#mergeNodeState(tab, reply.state);
-    this.#emitState(tab);
-
-    return {
-      browser: this.#viewOf(tab),
-      lastSeq: reply.lastSeq,
-      maxFrameBytes: reply.maxFrameBytes,
-      ackWindow: reply.ackWindow,
-    };
   }
 
   /** Detach a viewer from a tab's screencast stream without closing the tab. */
@@ -641,7 +728,7 @@ export class TaskBrowsers {
     return { state: result.state };
   }
 
-  /** Human-initiated pointer, keyboard, IME, clipboard, or popup input event. */
+  /** Human-initiated pointer, keyboard, IME, clipboard, or popup input event (serialized per tab). */
   public async input(
     owner: Owner,
     directoryId: string | undefined,
@@ -651,25 +738,41 @@ export class TaskBrowsers {
     this.#assertNotDisposed();
     const where = await this.#deps.workspace.where(owner, directoryId);
     const tab = this.#own(where, browserId);
-    if (tab.control === "agent" && isActiveHumanTakeoverInput(event)) {
-      await this.#applyControl(tab, { kind: "takeover" });
+
+    const prev = tab.inputTail;
+    const { promise: next, resolve: release } = Promise.withResolvers<void>();
+    tab.inputTail = next;
+
+    try {
+      await prev;
+      if (this.#disposed || !tab.open) {
+        throw new Refusal(
+          "unknown_browser",
+          "That browser tab is no longer open",
+        );
+      }
+      if (tab.control === "agent" && isActiveHumanTakeoverInput(event)) {
+        await this.#applyControl(tab, { kind: "takeover" });
+      }
+      const result = await this.executeCommand(
+        owner,
+        directoryId,
+        browserId,
+        { kind: "input", event },
+        { actor: "human" },
+      );
+      if (result.kind !== "action") {
+        return { ok: true };
+      }
+      return {
+        ok: true,
+        ...(result.clipboardText !== undefined
+          ? { clipboardText: result.clipboardText }
+          : {}),
+      };
+    } finally {
+      release();
     }
-    const result = await this.executeCommand(
-      owner,
-      directoryId,
-      browserId,
-      { kind: "input", event },
-      { actor: "human" },
-    );
-    if (result.kind !== "action") {
-      return { ok: true };
-    }
-    return {
-      ok: true,
-      ...(result.clipboardText !== undefined
-        ? { clipboardText: result.clipboardText }
-        : {}),
-    };
   }
 
   /** Human-in-the-loop control transition (`takeover` / `release` / `secretTaint`). */
@@ -688,7 +791,7 @@ export class TaskBrowsers {
 
   /**
    * Execute any unified `BrowserCommand` (used by both Wire human ops and built-in `yuki-browser`
-   * MCP tools), enforcing workspace isolation, HITL arbitration, and upload root containment.
+   * MCP tools), enforcing workspace isolation, refcounted HITL arbitration, and upload containment.
    */
   public async executeCommand(
     owner: Owner,
@@ -722,7 +825,9 @@ export class TaskBrowsers {
         `Evaluate expression exceeds maximum size (${String(BROWSER_MAX_EVALUATE_CHARS)} chars)`,
       );
     }
-    if (command.kind === "upload" && tab.machineId !== where.machineId) {
+    const sameMachineWorkspace =
+      tab.machineId !== undefined && tab.machineId === where.machineId;
+    if (command.kind === "upload" && !sameMachineWorkspace) {
       throw new Refusal(
         "browser_policy_denied",
         "Workspace file uploads require the browser to run on the same machine as the workspace",
@@ -730,16 +835,19 @@ export class TaskBrowsers {
     }
 
     const node = this.#requireNode(tab);
-    const entersAgentDrive =
-      options.actor === "agent" &&
-      isMutatingCommand(command) &&
-      tab.control === "idle";
+    const countsAsAgentDrive =
+      options.actor === "agent" && isMutatingCommand(command);
 
-    if (entersAgentDrive) {
-      tab.control = "agent";
-      tab.activeAgentLabel = options.agentLabel;
-      tab.state = this.#composeState(tab, tab.state);
-      this.#emitState(tab);
+    if (countsAsAgentDrive) {
+      tab.activeAgentOps += 1;
+      if (tab.control === "idle") {
+        tab.control = "agent";
+        tab.activeAgentLabel = options.agentLabel;
+        tab.state = this.#composeState(tab, tab.state);
+        this.#emitState(tab);
+      } else if (tab.control === "agent" && options.agentLabel !== undefined) {
+        tab.activeAgentLabel = options.agentLabel;
+      }
     }
 
     try {
@@ -748,12 +856,16 @@ export class TaskBrowsers {
         browserId: tab.browserId,
         command,
         actor: options.actor,
-        workspaceRoot: where.path,
+        ...(sameMachineWorkspace ? { workspaceRoot: where.path } : {}),
       });
       tab.lastActivityAt = this.#now();
       if (result.kind === "action" || result.kind === "wait") {
         this.#mergeNodeState(tab, result.state);
-        if (entersAgentDrive && tab.control === "agent") {
+        if (
+          countsAsAgentDrive &&
+          tab.activeAgentOps === 1 &&
+          tab.control === "agent"
+        ) {
           tab.control = "idle";
           tab.activeAgentLabel = undefined;
           tab.state = this.#composeState(tab, tab.state);
@@ -766,11 +878,14 @@ export class TaskBrowsers {
       }
       return result;
     } finally {
-      if (entersAgentDrive && tab.control === "agent") {
-        tab.control = "idle";
-        tab.activeAgentLabel = undefined;
-        tab.state = this.#composeState(tab, tab.state);
-        this.#emitState(tab);
+      if (countsAsAgentDrive) {
+        tab.activeAgentOps = Math.max(0, tab.activeAgentOps - 1);
+        if (tab.activeAgentOps === 0 && tab.control === "agent") {
+          tab.control = "idle";
+          tab.activeAgentLabel = undefined;
+          tab.state = this.#composeState(tab, tab.state);
+          this.#emitState(tab);
+        }
       }
     }
   }
@@ -858,6 +973,10 @@ export class TaskBrowsers {
           node.capabilities().maxFrameBytes,
         )
       ) {
+        const tab = this.#tabs.get(event.browserId);
+        if (tab !== undefined && tab.open && tab.nodeId === node.nodeId) {
+          this.#ackDroppedFrame(tab, event.viewerId, event.seq);
+        }
         throw new Refusal(
           "bad_request",
           "Screencast frame exceeds budget or is invalid JPEG",
@@ -887,16 +1006,17 @@ export class TaskBrowsers {
     return { accepted: true };
   }
 
-  /** Manually trigger one idle-tab sweep pass (reaps unviewed idle tabs >= 45m). */
+  /** Trigger one idle-tab sweep pass (delegated to the local `BrowserNodeRunner` engine). */
   public async sweepIdleTabs(): Promise<readonly string[]> {
     if (this.#disposed || this.#tabIdleTimeoutMs <= 0) {
       return [];
     }
+    const reaped = [...(await (this.#localNode.sweepIdleTabs?.() ?? []))];
     const nowMs = this.#now();
-    const reaped: string[] = [];
     for (const tab of this.#tabs.values()) {
       if (
         tab.open &&
+        tab.nodeKind !== "host" &&
         tab.viewers.size === 0 &&
         tab.control === "idle" &&
         nowMs - tab.lastActivityAt >= this.#tabIdleTimeoutMs
@@ -907,21 +1027,22 @@ export class TaskBrowsers {
         }
       }
     }
-    await this.#localNode.sweepIdleTabs?.();
     return reaped;
   }
 
-  /** Shut down all managed browser nodes, tabs, timers, and wire targets. */
+  /** Shut down all managed browser nodes, tabs, and wire targets. */
   public async dispose(): Promise<void> {
     if (this.#disposed) {
       return;
     }
     this.#disposed = true;
-    if (this.#sweepTimer !== null) {
-      clearInterval(this.#sweepTimer);
-      this.#sweepTimer = null;
-    }
     this.#unsubSocketDrop();
+    for (const tokens of this.#inFlightAttachBySocket.values()) {
+      for (const token of tokens) {
+        token.dropped = true;
+      }
+    }
+    this.#inFlightAttachBySocket.clear();
     for (const tab of this.#tabs.values()) {
       tab.open = false;
       tab.offTarget();
@@ -958,13 +1079,37 @@ export class TaskBrowsers {
     };
   }
 
-  async #runScheduledSweep(): Promise<void> {
-    try {
-      await this.sweepIdleTabs();
-    } catch (error) {
-      this.#deps.warn(
-        `[browser] idle tab sweep failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
+  #trackInFlightAttach(socketId: number | undefined): InFlightAttachToken {
+    const token: InFlightAttachToken = { dropped: false };
+    if (socketId !== undefined) {
+      let set = this.#inFlightAttachBySocket.get(socketId);
+      if (set === undefined) {
+        set = new Set();
+        this.#inFlightAttachBySocket.set(socketId, set);
+      }
+      set.add(token);
+    }
+    return token;
+  }
+
+  #isAttachDropped(token: InFlightAttachToken): boolean {
+    return token.dropped;
+  }
+
+  #untrackInFlightAttach(
+    socketId: number | undefined,
+    token: InFlightAttachToken,
+  ): void {
+    if (socketId === undefined) {
+      return;
+    }
+    const set = this.#inFlightAttachBySocket.get(socketId);
+    if (set === undefined) {
+      return;
+    }
+    set.delete(token);
+    if (set.size === 0) {
+      this.#inFlightAttachBySocket.delete(socketId);
     }
   }
 
@@ -974,7 +1119,7 @@ export class TaskBrowsers {
     }
   }
 
-  #own(where: BoundCheckout, browserId: string): ManagedTab {
+  #own(where: BrowserWorkspaceBinding, browserId: string): ManagedTab {
     const tab = this.#tabs.get(browserId);
     if (tab === undefined || !tab.open || tab.scope !== where.scope) {
       throw new Refusal(
@@ -998,7 +1143,7 @@ export class TaskBrowsers {
 
   #assertAgentAllowed(tab: ManagedTab, command: BrowserCommand): void {
     if (tab.control === "secretTaint") {
-      if (isMutatingCommand(command) || isSecretTaintSensitiveRead(command)) {
+      if (isSecretTaintBlockedForAgent(command)) {
         throw new Refusal(
           "browser_policy_denied",
           `Tab "${tab.browserId}" is under secretTaint privacy protection; agent "${command.kind}" is blocked`,
@@ -1014,10 +1159,29 @@ export class TaskBrowsers {
     }
   }
 
+  #assertAgentCloseAllowed(tab: ManagedTab): void {
+    if (tab.control === "secretTaint") {
+      throw new Refusal(
+        "browser_policy_denied",
+        `Tab "${tab.browserId}" is under secretTaint privacy protection; agent close is blocked`,
+      );
+    }
+    if (tab.control === "human") {
+      throw new Refusal(
+        "browser_control_conflict",
+        `Tab "${tab.browserId}" is currently under human takeover control`,
+      );
+    }
+  }
+
   async #applyControl(
     tab: ManagedTab,
     action: BrowserControlAction,
   ): Promise<BrowserTabState> {
+    const prevControl = tab.control;
+    const prevAgentLabel = tab.activeAgentLabel;
+    const prevState = tab.state;
+
     switch (action.kind) {
       case "takeover":
         if (tab.control !== "secretTaint") {
@@ -1043,18 +1207,27 @@ export class TaskBrowsers {
         return unreachable;
       }
     }
-    tab.lastActivityAt = this.#now();
+
     const node = this.registry.get(tab.nodeId);
     if (node !== undefined && node.status() !== "offline") {
-      const res = await node.command({
-        browserId: tab.browserId,
-        command: { kind: "control", action },
-        actor: "human",
-      });
-      if (res.kind === "action") {
-        this.#mergeNodeState(tab, res.state);
+      try {
+        const res = await node.command({
+          browserId: tab.browserId,
+          command: { kind: "control", action },
+          actor: "human",
+        });
+        if (res.kind === "action") {
+          this.#mergeNodeState(tab, res.state);
+        }
+      } catch (error: unknown) {
+        // Roll back local control state when the execution node rejects the transition.
+        tab.control = prevControl;
+        tab.activeAgentLabel = prevAgentLabel;
+        tab.state = prevState;
+        throw error;
       }
     }
+    tab.lastActivityAt = this.#now();
     tab.state = this.#composeState(tab, tab.state);
     this.#emitState(tab);
     return tab.state;
@@ -1120,12 +1293,14 @@ export class TaskBrowsers {
     readonly startedAt: number;
     readonly state: BrowserTabState;
   }): ManagedTab {
-    const existing = this.#tabs.get(input.browserId);
-    if (existing !== undefined) {
-      this.#mergeNodeState(existing, input.state);
-      return existing;
+    // Hard-refuse duplicate browserIds so a compromised/buggy remote or reverse client node
+    // can never hijack or overwrite an existing tab in another workspace.
+    if (this.#tabs.has(input.browserId)) {
+      throw new Refusal(
+        "browser_policy_denied",
+        `Browser tab id "${input.browserId}" is already registered`,
+      );
     }
-    const target = browserEventTarget(input.browserId);
     const tab: ManagedTab = {
       browserId: input.browserId,
       scope: input.scope,
@@ -1142,25 +1317,30 @@ export class TaskBrowsers {
       offTarget: noopDisposer,
       open: true,
       control: input.state.control,
+      activeAgentOps: 0,
       activeAgentLabel:
         input.state.control === "agent"
           ? input.state.activeAgentLabel
           : undefined,
       state: input.state,
       lastActivityAt: this.#now(),
+      inputTail: Promise.resolve(),
     };
-    const offTarget = this.#deps.wire.stateOf(target, {
-      project: () => ({
-        sections: {
-          state: tab.state,
-          status: { open: tab.open, viewerCount: tab.viewers.size },
-        },
-        revisions: {
-          state: `${String(tab.state.updatedAt)}:${tab.state.url}:${tab.state.control}:${String(tab.viewers.size)}`,
-          status: `${tab.open ? "open" : "closed"}:${String(tab.viewers.size)}`,
-        },
-      }),
-    });
+    const offTarget = this.#deps.wire.stateOf(
+      `taskWorkspace.browsers.${input.browserId}`,
+      {
+        project: () => ({
+          sections: {
+            state: tab.state,
+            status: { open: tab.open, viewerCount: tab.viewers.size },
+          },
+          revisions: {
+            state: `${String(tab.state.updatedAt)}:${tab.state.url}:${tab.state.control}:${String(tab.viewers.size)}`,
+            status: `${tab.open ? "open" : "closed"}:${String(tab.viewers.size)}`,
+          },
+        }),
+      },
+    );
     const registered: ManagedTab = { ...tab, offTarget };
     this.#tabs.set(registered.browserId, registered);
     return registered;
@@ -1191,7 +1371,7 @@ export class TaskBrowsers {
       reason,
       ...(message !== undefined ? { message } : {}),
     };
-    this.#deps.wire.event(target, "closed", closedEvent);
+    this.#deps.wire.event(target, "closed", closedEvent, false);
     this.#deps.wire.pushNow(target);
     this.#tabs.delete(tab.browserId);
     tab.offTarget();
@@ -1217,6 +1397,25 @@ export class TaskBrowsers {
   }
 
   #mergeNodeState(tab: ManagedTab, incoming: BrowserTabState): void {
+    // Respect authoritative node-reported control/secretTaint transitions rather than
+    // blindly clobbering them with stale host state.
+    if (incoming.secretTaint) {
+      tab.control = "secretTaint";
+      tab.activeAgentLabel = undefined;
+    } else if (incoming.control === "human") {
+      tab.control = "human";
+      tab.activeAgentLabel = undefined;
+    } else if (incoming.control === "agent") {
+      tab.control = "agent";
+      if (incoming.activeAgentLabel !== undefined) {
+        tab.activeAgentLabel = incoming.activeAgentLabel;
+      }
+    } else if (tab.activeAgentOps > 0) {
+      tab.control = "agent";
+    } else {
+      tab.control = "idle";
+      tab.activeAgentLabel = undefined;
+    }
     tab.state = this.#composeState(tab, incoming);
   }
 
@@ -1263,6 +1462,27 @@ export class TaskBrowsers {
     };
   }
 
+  #ackDroppedFrame(tab: ManagedTab, viewerId: string, seq: number): void {
+    const node = this.registry.get(tab.nodeId);
+    if (node === undefined || node.status() === "offline") {
+      return;
+    }
+    void this.#ackDroppedFrameSafe(node, tab.browserId, viewerId, seq);
+  }
+
+  async #ackDroppedFrameSafe(
+    node: BrowserNodeAdapter,
+    browserId: string,
+    viewerId: string,
+    seq: number,
+  ): Promise<void> {
+    try {
+      await node.streamAck({ browserId, viewerId, seq });
+    } catch {
+      // Ignore ack failure when backend or tab already closed.
+    }
+  }
+
   #onNodeFrame(nodeId: string, event: WorkspaceBrowserFrameEvent): void {
     if (this.#disposed) {
       return;
@@ -1272,20 +1492,31 @@ export class TaskBrowsers {
       return;
     }
     if (!fitsBrowserFrameData(event.jpegBase64, BROWSER_MAX_FRAME_BYTES)) {
+      this.#ackDroppedFrame(tab, event.viewerId, event.seq);
       return;
     }
     const target = browserEventTarget(tab.browserId);
     const viewer = tab.viewers.get(event.viewerId);
-    if (viewer !== undefined) {
-      if (event.seq > viewer.lastSeq) {
-        viewer.lastSeq = event.seq;
+    if (viewer === undefined) {
+      this.#ackDroppedFrame(tab, event.viewerId, event.seq);
+      return;
+    }
+    if (event.seq > viewer.lastSeq) {
+      viewer.lastSeq = event.seq;
+    }
+    if (viewer.socketId !== undefined) {
+      // Never fall back to global `wire.event` broadcast when targeted delivery misses;
+      // drop and immediately ack so the stream never deadlocks or leaks across sockets.
+      const sent = this.#deps.wire.eventTo(
+        viewer.socketId,
+        target,
+        "frame",
+        event,
+      );
+      if (!sent) {
+        this.#ackDroppedFrame(tab, event.viewerId, event.seq);
       }
-      if (
-        viewer.socketId !== undefined &&
-        this.#deps.wire.eventTo(viewer.socketId, target, "frame", event)
-      ) {
-        return;
-      }
+      return;
     }
     this.#deps.wire.event(target, "frame", event, false);
   }
@@ -1451,7 +1682,7 @@ export class TaskBrowsers {
         attachment,
       };
       this.#deps.wire.event(target, "download", relayed, false);
-    } catch (error) {
+    } catch (error: unknown) {
       if (!this.#isTabLive(tab.browserId)) {
         return;
       }
@@ -1492,7 +1723,7 @@ export class TaskBrowsers {
     tab.open = false;
     tab.viewers.clear();
     const target = browserEventTarget(tab.browserId);
-    this.#deps.wire.event(target, "closed", event);
+    this.#deps.wire.event(target, "closed", event, false);
     this.#deps.wire.pushNow(target);
     this.#tabs.delete(tab.browserId);
     tab.offTarget();
@@ -1540,7 +1771,7 @@ export class TaskBrowsers {
         reason: "node_disconnected",
         message: `Browser node "${tab.nodeLabel}" disconnected`,
       };
-      this.#deps.wire.event(target, "closed", closedEvent);
+      this.#deps.wire.event(target, "closed", closedEvent, false);
       this.#deps.wire.pushNow(target);
       this.#tabs.delete(tab.browserId);
       tab.offTarget();
@@ -1550,6 +1781,12 @@ export class TaskBrowsers {
   #handleSocketDrop(socketId: number): void {
     if (this.#disposed) {
       return;
+    }
+    const pendingTokens = this.#inFlightAttachBySocket.get(socketId);
+    if (pendingTokens !== undefined) {
+      for (const token of pendingTokens) {
+        token.dropped = true;
+      }
     }
     this.registry.dropSocket(socketId);
     for (const tab of this.#tabs.values()) {

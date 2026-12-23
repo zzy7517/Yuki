@@ -79,6 +79,7 @@ import {
   rustAccelerationPromptNote,
 } from "../rust-acceleration";
 import {
+  BROWSER_OPENED_NOTIFICATION,
   DAEMON_IDLE_MS,
   DEFAULT_JOURNAL_BYTES,
   DEFAULT_MCP_HOLD_MS,
@@ -521,7 +522,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   let nextClientId = 1;
   const clientById = (clientId: number): Client | undefined => {
     for (const client of clients) {
-      if (client.id === clientId && !client.closed) return client;
+      if (client.id === clientId && !client.closed) {
+        return client;
+      }
     }
     return undefined;
   };
@@ -541,7 +544,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     },
     onFrame: (clientId, frame) => {
       const client = clientById(clientId);
-      if (client === undefined) return;
+      if (client === undefined) {
+        return;
+      }
       notify(client, "browser.frame", frame);
     },
     onState: (state) => {
@@ -562,6 +567,11 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     onClosed: (closed) => {
       for (const client of hostClients()) {
         notify(client, "browser.closed", closed);
+      }
+    },
+    onOpened: (opened) => {
+      for (const client of hostClients()) {
+        notify(client, BROWSER_OPENED_NOTIFICATION, opened);
       }
     },
   });
@@ -1986,6 +1996,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         (startingOrControlling ||
           live.some(underWay) ||
           remoteSchedules.hasInFlightRuns() ||
+          remoteBrowsers.hasLiveTabs() ||
           remoteBrowsers.hasInFlightCommands() ||
           [...entries.values()].some((entry) => entry.dead && unread(entry)))
       )
@@ -2512,20 +2523,27 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             : undefined,
         ),
       ),
-    "browser.probe": async (client, id, params) =>
-      respond(client, id, await remoteBrowsers.probe(params)),
-    "browser.open": async (client, id, params) =>
-      respond(client, id, await remoteBrowsers.open(params)),
-    "browser.close": async (client, id, params) =>
-      respond(client, id, await remoteBrowsers.close(params)),
-    "browser.command": async (client, id, params) =>
-      respond(client, id, await remoteBrowsers.command(params)),
-    "browser.streamAttach": async (client, id, params) =>
-      respond(client, id, await remoteBrowsers.streamAttach(client.id, params)),
-    "browser.streamDetach": async (client, id, params) =>
-      respond(client, id, await remoteBrowsers.streamDetach(client.id, params)),
-    "browser.streamAck": (client, id, params) =>
-      respond(client, id, remoteBrowsers.streamAck(client.id, params)),
+    "browser.probe": async (client, id, params) => {
+      respond(client, id, await remoteBrowsers.probe(params));
+    },
+    "browser.open": async (client, id, params) => {
+      respond(client, id, await remoteBrowsers.open(params));
+    },
+    "browser.close": async (client, id, params) => {
+      respond(client, id, await remoteBrowsers.close(params));
+    },
+    "browser.command": async (client, id, params) => {
+      respond(client, id, await remoteBrowsers.command(params));
+    },
+    "browser.streamAttach": async (client, id, params) => {
+      respond(client, id, await remoteBrowsers.streamAttach(client.id, params));
+    },
+    "browser.streamDetach": async (client, id, params) => {
+      respond(client, id, await remoteBrowsers.streamDetach(client.id, params));
+    },
+    "browser.streamAck": (client, id, params) => {
+      respond(client, id, remoteBrowsers.streamAck(client.id, params));
+    },
   };
 
   const onRequest = async (
@@ -2883,6 +2901,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       liveSessions().length > 0 ||
       hostClients().length > 0 ||
       remoteSchedules.hasActiveWork() ||
+      remoteBrowsers.hasLiveTabs() ||
+      remoteBrowsers.hasInFlightCommands() ||
       [...entries.values()].some(unread);
     if (busy) idleSince = null;
     else if (idleSince === null) idleSince = now;

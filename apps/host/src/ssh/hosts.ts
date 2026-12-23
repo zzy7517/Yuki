@@ -83,7 +83,6 @@ import { SqliteMcpIdempotency } from "../mcp/idempotency";
 import type { Row, Store } from "../store";
 import { newId } from "../store";
 import { op, publish, Refusal } from "../wire";
-import { SshBrowsers } from "./browsers";
 import { Askpass, type Channel, type Word } from "./askpass";
 import { type SshConfigHost } from "./config";
 import {
@@ -251,8 +250,6 @@ export class SshHosts {
   readonly #kept = new Map<string, string[]>();
   /** Each machine's runtimes as thin clients of its remote program (`ssh/runtimes.ts`), by machine. */
   readonly #runtimes = new Map<string, RemoteRuntimes>();
-  /** Lazy SSH remote browser proxy adapter (`ssh/browsers.ts`) shared across all SSH machines. */
-  #browsers: SshBrowsers | null = null;
   /** Told whenever how a host stands moved: a run that waited for a machine looks again. */
   readonly #moved = new Set<(machineId: string) => void>();
   /** Told before a session is ended from the page (`stopSession`), by the machine's id of it: the run that works in it is stopped as the user stopped it. */
@@ -335,7 +332,10 @@ export class SshHosts {
           "schedules.runUpdated",
           "browser.frame",
           "browser.state",
+          "browser.selectPopup",
+          "browser.download",
           "browser.closed",
+          "browser.opened",
         ])
           program.on(method, (params) => {
             for (const watcher of this.#watchers.get(hostId) ?? [])
@@ -503,17 +503,6 @@ export class SshHosts {
     const runtimes = this.runtimes(machineId);
     runtimes.require();
     return runtimes;
-  }
-
-  /** Proxy adapter exposing online SSH machines as embedded browser execution nodes (`ssh/browsers.ts`). */
-  browsers(): SshBrowsers {
-    if (this.#browsers === null) {
-      this.#browsers = new SshBrowsers(this, {
-        now: this.#now,
-        warn: this.#warn,
-      });
-    }
-    return this.#browsers;
   }
 
   /** Whether a machine is linked right now: connected, with the remote program running on it. */
@@ -1932,8 +1921,6 @@ export class SshHosts {
 
   /** Every connection is taken down, and what was asked of the user is ended: the host is stopping. */
   dispose(): void {
-    this.#browsers?.dispose();
-    this.#browsers = null;
     this.#links.dispose();
     this.#endAsked();
     LIVING.delete(this);

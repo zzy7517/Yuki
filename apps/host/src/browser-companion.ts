@@ -1,20 +1,25 @@
 /**
  * Local Node 24 companion process for desktop Scenario B reverse registration (`client` BrowserNode).
  *
- * Runs `@yuki/browser-engine` locally on the user's desktop (supporting managed Chromium and
- * loopback `--remote-debugging-port` Chrome attach; never Aside), enforces every EMBRACE security
- * guardrail (URL allowlist, loopback-only attach, upload fail-closed, `secretTaint` hard blocks,
- * sensitive header stripping, ack-gated `<= 256 KiB` Screencast frames), and speaks line-delimited
- * JSON over stdio so the desktop client can tunnel it over `/ws` or E2EE `apps/relay` without
- * exposing tokens or opening local ports.
+ * Wraps the shared `@yuki/browser-engine` `BrowserNodeRunner` (`allowUpload: false`) and
+ * `@yuki/client-contracts` `parseBrowserHostCommand`, speaking line-delimited JSON over stdio so
+ * the desktop client can tunnel it over `/ws` or E2EE `apps/relay` without exposing tokens or
+ * opening local ports.
  */
-import type { BrowserEngine, ManagedLaunchOptions } from "@yuki/browser-engine";
+import {
+  createBrowserNodeRunner,
+  toBrowserProtocolError,
+  type BrowserEngine,
+  type BrowserEngineOptions,
+  type EngineEvent,
+  type ManagedLaunchOptions,
+} from "@yuki/browser-engine";
 import {
   BROWSER_MAX_FRAME_BYTES,
   isValidLoopbackPort,
+  parseBrowserHostCommand,
   type BrowserBackendMode,
   type BrowserDiagnostic,
-  type BrowserErrorCode,
   type BrowserHostArgs,
   type BrowserHostCommand,
   type BrowserHostCommandResult,
@@ -26,18 +31,14 @@ import { join } from "node:path";
 import process from "node:process";
 import { createInterface } from "node:readline";
 import {
-  createLocalBrowserNode,
   DEFAULT_ATTACH_PORT,
   DEFAULT_BROWSER_IDLE_TIMEOUT_MS,
   DEFAULT_MAX_TABS_PER_SCOPE,
   DEFAULT_MAX_TOTAL_TABS,
   DEFAULT_TAB_IDLE_TIMEOUT_MS,
   DEFAULT_TAB_SWEEP_INTERVAL_MS,
-  toBrowserRefusal,
-  type BrowserNodeEventSink,
   type LocalHostEngineFactoryInput,
 } from "./tasks/browser-nodes";
-import { Refusal } from "./wire";
 
 export interface BrowserHostCompanionOptions {
   /** Base data directory for managed Chromium profiles and isolated downloads. */
@@ -131,32 +132,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function toBrowserErrorCode(code: string): BrowserErrorCode {
-  switch (code) {
-    case "unknown_browser":
-    case "browser_unavailable":
-    case "browser_policy_denied":
-    case "browser_control_conflict":
-    case "browser_limit_reached":
-    case "browser_timeout":
-    case "bad_request":
-    case "runtime_error":
-      return code;
-    default:
-      return "runtime_error";
-  }
-}
-
 export function errorToProtocolError(error: unknown): BrowserProtocolError {
-  const refusal = toBrowserRefusal(error);
-  return {
-    code: toBrowserErrorCode(refusal.problem.code),
-    message: refusal.message,
-  };
+  return toBrowserProtocolError(error);
 }
 
 /**
- * Create a programmatic Scenario B desktop companion instance wrapping `@yuki/browser-engine`.
+ * Create a programmatic Scenario B desktop companion instance wrapping `BrowserNodeRunner`.
  * Safe to embed directly in tests or drive over stdio via `runBrowserCompanionStdio`.
  */
 export function createBrowserHostCompanion(
@@ -184,36 +165,12 @@ export function createBrowserHostCompanion(
     options.onEvent?.(event);
   };
 
-  const sink: BrowserNodeEventSink = {
-    onFrame: (_nodeId, event): void => {
-      emitEvent(event);
-    },
-    onState: (_nodeId, event): void => {
-      emitEvent(event);
-    },
-    onDialog: (_nodeId, event): void => {
-      emitEvent(event);
-    },
-    onSelectPopup: (_nodeId, event): void => {
-      emitEvent(event);
-    },
-    onDownload: (_nodeId, event): void => {
-      emitEvent(event);
-    },
-    onClosed: (_nodeId, event): void => {
-      emitEvent(event);
-    },
-    onPopupOpened: (_nodeId, opened): void => {
-      emitEvent({ kind: "state", state: opened.state });
-    },
-  };
-
-  const node = createLocalBrowserNode({
-    machineId: "client-local",
-    label,
+  const createLocalEngine = options.createLocalEngine;
+  const runner = createBrowserNodeRunner({
     dataDir,
-    now: options.now ?? Date.now,
-    sink,
+    platform,
+    allowUpload: false,
+    defaultAttachPort: defaultAttachPort ?? DEFAULT_ATTACH_PORT,
     maxTabsPerScope: options.maxTabsPerScope ?? DEFAULT_MAX_TABS_PER_SCOPE,
     maxTotalTabs: options.maxTotalTabs ?? DEFAULT_MAX_TOTAL_TABS,
     tabIdleTimeoutMs: options.tabIdleTimeoutMs ?? DEFAULT_TAB_IDLE_TIMEOUT_MS,
@@ -221,10 +178,74 @@ export function createBrowserHostCompanion(
       options.browserIdleTimeoutMs ?? DEFAULT_BROWSER_IDLE_TIMEOUT_MS,
     tabSweepIntervalMs:
       options.tabSweepIntervalMs ?? DEFAULT_TAB_SWEEP_INTERVAL_MS,
-    managedLaunch: options.managedLaunch,
-    platform,
-    arch,
-    createLocalEngine: options.createLocalEngine,
+    ...(options.managedLaunch !== undefined
+      ? { managedLaunch: options.managedLaunch }
+      : {}),
+    ...(options.now !== undefined ? { now: options.now } : {}),
+    onFrame: (frame): void => {
+      emitEvent({
+        kind: "frame",
+        browserId: frame.browserId,
+        viewerId: frame.viewerId,
+        seq: frame.seq,
+        jpegBase64: frame.jpegBase64,
+        width: frame.width,
+        height: frame.height,
+        ...(frame.cursor !== undefined ? { cursor: frame.cursor } : {}),
+        timestamp: frame.timestamp,
+      });
+    },
+    onState: (event): void => {
+      emitEvent({ kind: "state", state: event.state });
+    },
+    onSelectPopup: (event): void => {
+      emitEvent({
+        kind: "selectPopup",
+        browserId: event.browserId,
+        popupId: event.popupId,
+        bounds: event.bounds,
+        multiple: event.multiple,
+        options: event.options,
+      });
+    },
+    onDownload: (event): void => {
+      emitEvent({
+        kind: "download",
+        browserId: event.browserId,
+        downloadId: event.downloadId,
+        filename: event.filename,
+        ...(event.url !== undefined ? { url: event.url } : {}),
+        state: event.state,
+        receivedBytes: event.receivedBytes,
+        totalBytes: event.totalBytes,
+      });
+    },
+    onClosed: (event): void => {
+      emitEvent({
+        kind: "closed",
+        browserId: event.browserId,
+        reason: event.reason,
+        ...(event.message !== undefined ? { message: event.message } : {}),
+      });
+    },
+    onPopupOpened: (opened): void => {
+      emitEvent({ kind: "state", state: opened.state });
+    },
+    ...(createLocalEngine !== undefined
+      ? {
+          createEngine: (engineOptions: BrowserEngineOptions): BrowserEngine =>
+            createLocalEngine({
+              mode: engineOptions.mode ?? "managed",
+              ...(engineOptions.mode === "attach" &&
+              typeof engineOptions.attach?.target === "number"
+                ? { attachPort: engineOptions.attach.target }
+                : {}),
+              onEvent: (event: EngineEvent): void => {
+                engineOptions.onEvent?.(event);
+              },
+            }),
+        }
+      : {}),
   });
 
   return {
@@ -232,7 +253,7 @@ export function createBrowserHostCompanion(
       const checkPort =
         defaultAttachPort ??
         (preferredMode === "attach" ? DEFAULT_ATTACH_PORT : undefined);
-      const probed = await node.probe(
+      const probed = await runner.probe(
         checkPort !== undefined ? { checkAttachPort: checkPort } : undefined,
       );
       const supportedModes: BrowserBackendMode[] = [...probed.supportedModes];
@@ -271,7 +292,7 @@ export function createBrowserHostCompanion(
       switch (command.kind) {
         case "probe": {
           const checkAttachPort = command.checkAttachPort ?? defaultAttachPort;
-          const reply = await node.probe(
+          const reply = await runner.probe(
             checkAttachPort !== undefined ? { checkAttachPort } : undefined,
           );
           return { kind: "probe", ...reply };
@@ -282,7 +303,7 @@ export function createBrowserHostCompanion(
             mode === "attach"
               ? (command.attachPort ?? defaultAttachPort ?? DEFAULT_ATTACH_PORT)
               : undefined;
-          const reply = await node.open({
+          const reply = await runner.open({
             scope: command.scope,
             ...(command.url !== undefined ? { url: command.url } : {}),
             mode,
@@ -297,21 +318,14 @@ export function createBrowserHostCompanion(
           return { kind: "open", ...reply };
         }
         case "close": {
-          const reply = await node.close({
+          const reply = await runner.close({
             browserId: command.browserId,
             ...(command.reason !== undefined ? { reason: command.reason } : {}),
           });
           return { kind: "close", ...reply };
         }
         case "command": {
-          // Reverse client nodes never accept host workspace paths for file upload.
-          if (command.command.kind === "upload") {
-            throw new Refusal(
-              "browser_policy_denied",
-              "Host workspace file uploads are not supported on reverse desktop client nodes",
-            );
-          }
-          const reply = await node.command({
+          const reply = await runner.command({
             browserId: command.browserId,
             command: command.command,
             actor: command.actor,
@@ -319,7 +333,7 @@ export function createBrowserHostCompanion(
           return reply;
         }
         case "streamAttach": {
-          const reply = await node.streamAttach({
+          const reply = await runner.streamAttach({
             browserId: command.browserId,
             viewerId: command.viewerId,
             viewport: command.viewport,
@@ -333,14 +347,14 @@ export function createBrowserHostCompanion(
           return { kind: "streamAttach", ...reply };
         }
         case "streamDetach": {
-          const reply = await node.streamDetach({
+          const reply = await runner.streamDetach({
             browserId: command.browserId,
             viewerId: command.viewerId,
           });
           return { kind: "streamDetach", ...reply };
         }
         case "streamAck": {
-          const reply = await node.streamAck({
+          const reply = runner.streamAck({
             browserId: command.browserId,
             viewerId: command.viewerId,
             seq: command.seq,
@@ -355,30 +369,19 @@ export function createBrowserHostCompanion(
     },
 
     async dispose(): Promise<void> {
-      await node.dispose?.();
+      await runner.dispose();
     },
   };
 }
 
-function isBrowserHostCommand(value: unknown): value is BrowserHostCommand {
-  if (!isRecord(value) || typeof value.kind !== "string") {
-    return false;
-  }
-  switch (value.kind) {
-    case "probe":
-    case "open":
-    case "close":
-    case "command":
-    case "streamAttach":
-    case "streamDetach":
-    case "streamAck":
-      return true;
-    default:
-      return false;
-  }
-}
-
-function parseInboundFrame(line: string): CompanionInboundFrame | null {
+function parseInboundFrame(line: string):
+  | CompanionInboundFrame
+  | {
+      readonly type: "invalidCommand";
+      readonly commandId: string;
+      readonly error: string;
+    }
+  | null {
   const trimmed = line.trim();
   if (trimmed.length === 0) {
     return null;
@@ -398,13 +401,20 @@ function parseInboundFrame(line: string): CompanionInboundFrame | null {
   if (
     parsed.type === "command" &&
     typeof parsed.commandId === "string" &&
-    parsed.commandId.length > 0 &&
-    isBrowserHostCommand(parsed.command)
+    parsed.commandId.length > 0
   ) {
+    const command = parseBrowserHostCommand(parsed.command);
+    if (!command.ok) {
+      return {
+        type: "invalidCommand",
+        commandId: parsed.commandId,
+        error: command.error,
+      };
+    }
     return {
       type: "command",
       commandId: parsed.commandId,
-      command: parsed.command,
+      command: command.value,
     };
   }
   return null;
@@ -447,7 +457,7 @@ export async function runBrowserCompanionStdio(
   try {
     const registration = await companion.probeRegistration();
     writeFrame({ type: "ready", registration });
-  } catch (error) {
+  } catch (error: unknown) {
     writeFrame({
       type: "fatal",
       message: error instanceof Error ? error.message : String(error),
@@ -478,6 +488,15 @@ export async function runBrowserCompanionStdio(
         finish();
         return;
       }
+      if (frame.type === "invalidCommand") {
+        writeFrame({
+          type: "result",
+          commandId: frame.commandId,
+          ok: false,
+          error: { code: "bad_request", message: frame.error },
+        });
+        return;
+      }
       const task = (async (): Promise<void> => {
         try {
           const result = await companion.handleCommand(frame.command);
@@ -487,21 +506,12 @@ export async function runBrowserCompanionStdio(
             ok: true,
             result,
           });
-        } catch (error) {
-          const protocolError =
-            isRecord(error) &&
-            typeof error.code === "string" &&
-            typeof error.message === "string"
-              ? {
-                  code: toBrowserErrorCode(error.code),
-                  message: error.message,
-                }
-              : errorToProtocolError(error);
+        } catch (error: unknown) {
           writeFrame({
             type: "result",
             commandId: frame.commandId,
             ok: false,
-            error: protocolError,
+            error: errorToProtocolError(error),
           });
         }
       })().finally(() => {

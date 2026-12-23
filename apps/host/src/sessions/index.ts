@@ -3492,11 +3492,11 @@ export class Sessions {
     try {
       tools = await this.#toolsFor(record);
       browserTools = await this.#browserToolsFor(record, this.isLeader(record));
-      const combinedTools: TaskToolServer | undefined =
+      const combinedTools: SessionTools | undefined =
         tools === undefined && browserTools === undefined
           ? undefined
           : {
-              server: (tools ?? browserTools)!.server,
+              ...(tools === undefined ? {} : { server: tools.server }),
               async close() {
                 await Promise.allSettled([
                   ...(tools === undefined ? [] : [tools.close()]),
@@ -3529,7 +3529,7 @@ export class Sessions {
   async #rejoin(
     record: SessionRecord,
     agent: AgentSnapshot,
-    tools?: TaskToolServer | undefined,
+    tools?: SessionTools | undefined,
     taskRunId?: string | null | undefined,
     observing = false,
     yukiServer?: McpServer | undefined,

@@ -17,6 +17,11 @@ import {
 } from "./browser-nodes";
 import type { BoundCheckout } from "./task-workspace";
 
+export type BrowserWorkspaceBinding = Pick<
+  BoundCheckout,
+  "scope" | "path" | "machineId" | "local"
+>;
+
 const CLIENT_NODE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 
 export class BrowserNodeRegistry {
@@ -144,7 +149,9 @@ export class BrowserNodeRegistry {
     return [...this.#nodes.values()];
   }
 
-  public defaultNodeFor(where: BoundCheckout): BrowserNodeAdapter | undefined {
+  public defaultNodeFor(
+    where: BrowserWorkspaceBinding,
+  ): BrowserNodeAdapter | undefined {
     const id = this.#byMachine.get(where.machineId);
     if (id === undefined) {
       return undefined;
@@ -157,7 +164,7 @@ export class BrowserNodeRegistry {
   }
 
   public resolveFor(
-    where: BoundCheckout,
+    where: BrowserWorkspaceBinding,
     selector: string | undefined,
   ): BrowserNodeAdapter {
     if (selector === undefined || selector === "" || selector === "workspace") {

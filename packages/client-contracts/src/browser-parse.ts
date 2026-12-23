@@ -44,6 +44,7 @@ import {
   type BrowserNodeCloseParams,
   type BrowserNodeCommandParams,
   type BrowserNodeOpenParams,
+  type BrowserNodeOpenReply,
   type BrowserNodeProbeParams,
   type BrowserNodeStreamAckParams,
   type BrowserNodeStreamAttachParams,
@@ -2559,4 +2560,43 @@ export function parseDaemonBrowserNotification(
     return fail("browser.state browserId does not match state.browserId");
   }
   return parsed;
+}
+
+export function parseDaemonBrowserOpenedNotification(
+  params: Readonly<Record<string, unknown>>,
+): BrowserParseResult<BrowserNodeOpenReply & { readonly scope: string }> {
+  const browserId = readNonEmptyString(params, "browserId");
+  if (!browserId.ok) {
+    return browserId;
+  }
+  const scope = readNonEmptyString(params, "scope");
+  if (!scope.ok) {
+    return scope;
+  }
+  const mode = parseBrowserBackendMode(params.mode);
+  if (!mode.ok) {
+    return mode;
+  }
+  const profile = parseBrowserProfileView(params.profile);
+  if (!profile.ok) {
+    return profile;
+  }
+  const state = parseBrowserTabState(params.state);
+  if (!state.ok) {
+    return state;
+  }
+  if (state.value.browserId !== browserId.value) {
+    return fail("browser.opened browserId does not match state.browserId");
+  }
+  if (!isFiniteNumber(params.startedAt)) {
+    return fail("browser.opened startedAt must be a finite number");
+  }
+  return ok({
+    browserId: browserId.value,
+    scope: scope.value,
+    mode: mode.value,
+    profile: profile.value,
+    state: state.value,
+    startedAt: params.startedAt,
+  });
 }

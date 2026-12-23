@@ -263,6 +263,41 @@ describe("yuki-browser MCP permission boundaries and Wire capability advertiseme
     );
     expect(typeof deniedRes === "object" && deniedRes.isError).toBe(true);
     expect(JSON.stringify(deniedRes)).toContain("browser_policy_denied");
+
+    // 7. Project-shared sessions with no initial chat (`conversationId = null`) still receive
+    //    `yuki-browser` and resolve the active turn's conversation dynamically.
+    let activeTurnChat: string | null = null;
+    const sharedBrowserServer =
+      await world.host.product.tasks.serveBrowserTools(claudeAgent.id, null, {
+        projectId: project.id,
+        chat: () => activeTurnChat,
+        isLeader: () => false,
+      });
+    expect(sharedBrowserServer).toBeDefined();
+    try {
+      const httpServer = sharedBrowserServer!.server;
+      if (!("type" in httpServer) || httpServer.type !== "http") {
+        throw new Error("Expected HTTP MCP server");
+      }
+      // With no active turn chat, tool fails cleanly with no_workspace.
+      const noChatReply = await callHttpMcp<McpCallResult>(
+        httpServer,
+        "tools/call",
+        { name: "browser_nodes", arguments: {} },
+      );
+      expect(noChatReply.isError).toBe(true);
+
+      // Once a turn binds to projectChat, browser_nodes succeeds dynamically!
+      activeTurnChat = projectChat.id;
+      const nodesReply = await callHttpMcp<McpCallResult>(
+        httpServer,
+        "tools/call",
+        { name: "browser_nodes", arguments: {} },
+      );
+      expect(nodesReply.isError).not.toBe(true);
+    } finally {
+      await sharedBrowserServer?.close();
+    }
   }, 60_000);
 
   it("bridges yuki-browser over credential-free stdio on Antigravity ordinary chats while keeping Antigravity Leaders browser-free", async () => {
