@@ -847,7 +847,7 @@ export function createHost(options: HostOptions = {}) {
     list,
     call,
     onEvent: (target: string, listener: (event: WireEvent) => void) =>
-      wire?.onEvent(target, listener) ?? (() => {}),
+      subscriptionWire()?.onEvent(target, listener) ?? (() => {}),
     taskStreaming: (
       task: Pick<
         BoardTaskView,

@@ -1,7 +1,6 @@
 /**
- * Pure protocol helpers for `CenterBrowserTabView`: URL normalization against the EMBRACE
- * allowlist, viewport clamping, runtime wire-event guards, WebView bridge message validation,
- * and human-readable browser error/close formatting.
+ * Pure protocol helpers for `CenterBrowserTabView`: EMBRACE URL normalization, viewport clamping,
+ * wire-event guards, token-authenticated WebView bridge decoding, and localized error/close copy.
  */
 import {
   BROWSER_MAX_DPR,
@@ -13,14 +12,8 @@ import {
   isAllowedBrowserUrl,
   type BrowserBackendMode,
   type BrowserCloseReason,
-  type BrowserControlState,
-  type BrowserCursorKind,
-  type BrowserDownloadState,
   type BrowserInputEvent,
-  type BrowserInputModifiers,
-  type BrowserMouseButton,
   type BrowserNodeKind,
-  type BrowserSelectOption,
   type BrowserTabState,
   type BrowserViewport,
   type WorkspaceBrowserClosedEvent,
@@ -43,41 +36,37 @@ export type BrowserPlayerOutbound =
   | { kind: "resize"; viewport: BrowserViewport }
   | { kind: "input"; event: BrowserInputEvent };
 
+const EXPLICIT_HTTP_RE = /^https?:\/\//i;
 const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
-const LOOPBACK_HOST_RE =
-  /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:[/?#].*)?$/i;
+const SINGLE_HOST_PORT_RE =
+  /^([a-zA-Z0-9][a-zA-Z0-9-]*):(\d{1,5})(?:[/?#].*)?$/;
 const DOTTED_HOST_PORT_RE =
-  /^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+:\d+(?:[/?#].*)?$/;
+  /^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+:\d{1,5}(?:[/?#].*)?$/;
+const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
-const VALID_BUTTONS = new Set<BrowserMouseButton>([
-  "none",
-  "left",
-  "middle",
-  "right",
-  "back",
-  "forward",
+const NON_HOST_SCHEMES = new Set([
+  "about",
+  "blob",
+  "chrome",
+  "chrome-extension",
+  "data",
+  "edge",
+  "file",
+  "filesystem",
+  "ftp",
+  "ftps",
+  "http",
+  "https",
+  "javascript",
+  "mailto",
+  "tel",
+  "vbscript",
+  "view-source",
+  "ws",
+  "wss",
 ]);
 
-const VALID_CURSORS = new Set<BrowserCursorKind>([
-  "default",
-  "pointer",
-  "text",
-  "crosshair",
-  "move",
-  "not-allowed",
-  "wait",
-  "progress",
-  "grab",
-  "grabbing",
-  "ew-resize",
-  "ns-resize",
-  "nesw-resize",
-  "nwse-resize",
-  "zoom-in",
-  "zoom-out",
-]);
-
-const VALID_CLOSE_REASONS = new Set<BrowserCloseReason>([
+const VALID_CLOSE_REASONS = new Set<string>([
   "user_closed",
   "agent_closed",
   "idle_timeout",
@@ -87,15 +76,13 @@ const VALID_CLOSE_REASONS = new Set<BrowserCloseReason>([
   "workspace_closed",
   "error",
 ]);
-
 const VALID_DIALOG_TYPES = new Set([
   "alert",
   "confirm",
   "prompt",
   "beforeunload",
 ]);
-
-const VALID_DOWNLOAD_STATES = new Set<BrowserDownloadState>([
+const VALID_DOWNLOAD_STATES = new Set([
   "started",
   "completed",
   "canceled",
@@ -109,16 +96,68 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+function isLocalOrPrivateHost(raw: string): boolean {
+  const authority = raw.split(/[/?#]/, 1)[0] ?? "";
+  let host = "";
+  if (authority.startsWith("[")) {
+    const close = authority.indexOf("]");
+    host = close > 0 ? authority.slice(0, close + 1).toLowerCase() : "";
+  } else {
+    const colon = authority.indexOf(":");
+    host = (colon >= 0 ? authority.slice(0, colon) : authority).toLowerCase();
+  }
+  if (!host) return false;
+  if (
+    host === "localhost" ||
+    host.endsWith(".local") ||
+    host === "[::1]" ||
+    host.startsWith("[fe80:") ||
+    host.startsWith("[fc") ||
+    host.startsWith("[fd")
+  ) {
+    return true;
+  }
+  const m = IPV4_RE.exec(host);
+  if (!m) return false;
+  const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+  return (
+    a === 127 ||
+    a === 10 ||
+    (a === 192 && b === 168) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 169 && b === 254) ||
+    (a === 100 && b >= 64 && b <= 127)
+  );
+}
+
 /**
- * Normalize a user-entered address bar string and enforce `isAllowedBrowserUrl`.
- * Rejects disallowed schemes (`file://`, `chrome://`, `javascript:`, `data:`) without
- * rewriting them. Prepends `http://` for loopback hosts and `https://` for bare hostnames.
+ * Normalize an address bar string against `isAllowedBrowserUrl`.
+ * Rejects disallowed schemes (`file://`, `chrome://`, `javascript:`, `data:`) outright;
+ * defaults loopback, private/LAN IPs, `.local`, and single-label `host:port` (e.g. `devbox:3000`)
+ * to `http://`, and public bare hosts to `https://`.
  */
 export function normalizeBrowserUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   if (trimmed === "about:blank") return trimmed;
-  if (LOOPBACK_HOST_RE.test(trimmed)) {
+  if (EXPLICIT_HTTP_RE.test(trimmed)) {
+    return isAllowedBrowserUrl(trimmed) ? trimmed : null;
+  }
+  if (isLocalOrPrivateHost(trimmed)) {
+    const candidate = `http://${trimmed}`;
+    return isAllowedBrowserUrl(candidate) ? candidate : null;
+  }
+  const single = SINGLE_HOST_PORT_RE.exec(trimmed);
+  if (single) {
+    const port = Number(single[2]);
+    if (
+      NON_HOST_SCHEMES.has(single[1]!.toLowerCase()) ||
+      port < 1 ||
+      port > 65535
+    ) {
+      return null;
+    }
     const candidate = `http://${trimmed}`;
     return isAllowedBrowserUrl(candidate) ? candidate : null;
   }
@@ -138,10 +177,7 @@ export function isExternalOpenableUrl(url: string): boolean {
   return url !== "about:blank" && isAllowedBrowserUrl(url);
 }
 
-/**
- * Clamp raw viewport dimensions from the WebView player into valid wire bounds so
- * `fitsBrowserViewport` always holds.
- */
+/** Clamp raw WebView viewport dimensions into valid wire bounds. */
 export function clampBrowserViewport(raw: {
   width?: unknown;
   height?: unknown;
@@ -165,14 +201,15 @@ export function clampBrowserViewport(raw: {
   );
   const rawDpr =
     typeof raw.dpr === "number" && Number.isFinite(raw.dpr) ? raw.dpr : 1;
-  let dpr = Math.min(BROWSER_MAX_DPR, Math.max(BROWSER_MIN_DPR, rawDpr));
-  // Round DPR to 2 decimals for stable comparisons and avoid exceeding physical pixel cap.
-  dpr = Math.round(dpr * 100) / 100;
-  const maxDprForPixels = Math.sqrt(
+  let dpr =
+    Math.round(
+      Math.min(BROWSER_MAX_DPR, Math.max(BROWSER_MIN_DPR, rawDpr)) * 100,
+    ) / 100;
+  const maxDpr = Math.sqrt(
     BROWSER_MAX_VIEWPORT_PHYSICAL_PIXELS / (width * height),
   );
-  if (dpr > maxDprForPixels) {
-    dpr = Math.max(BROWSER_MIN_DPR, Math.floor(maxDprForPixels * 100) / 100);
+  if (dpr > maxDpr) {
+    dpr = Math.max(BROWSER_MIN_DPR, Math.floor(maxDpr * 100) / 100);
   }
   const viewport: BrowserViewport = { width, height, dpr };
   return fitsBrowserViewport(viewport) ? viewport : null;
@@ -185,16 +222,6 @@ export function sameBrowserViewport(
   return a.width === b.width && a.height === b.height && a.dpr === b.dpr;
 }
 
-/** Validate a cursor hint before forwarding into CSS. */
-export function safeBrowserCursor(
-  cursor: unknown,
-): BrowserCursorKind | undefined {
-  return typeof cursor === "string" &&
-    VALID_CURSORS.has(cursor as BrowserCursorKind)
-    ? (cursor as BrowserCursorKind)
-    : undefined;
-}
-
 /** Display title for a browser tab pill: page title, else hostname, else numbered fallback. */
 export function browserTabDisplayTitle(
   state: Pick<BrowserTabState, "title" | "url"> | undefined,
@@ -205,16 +232,14 @@ export function browserTabDisplayTitle(
   const url = state?.url?.trim();
   if (url && url !== "about:blank" && isAllowedBrowserUrl(url)) {
     try {
-      const parsed = new URL(url);
-      if (parsed.host) return parsed.host;
-    } catch {
-      // Fall through to numbered label.
-    }
+      const host = new URL(url).host;
+      if (host) return host;
+    } catch {}
   }
   return uiText("centerBrowserName", { index: fallbackNumber });
 }
 
-/** Concise badge text describing where a browser tab executes (e.g. `dev · 无头` / `MacBook-Pro-96`). */
+/** Concise badge text describing where a browser tab executes. */
 export function browserNodeBadgeText(input: {
   nodeKind: BrowserNodeKind;
   nodeLabel: string;
@@ -222,179 +247,55 @@ export function browserNodeBadgeText(input: {
 }): string {
   const label = input.nodeLabel.trim();
   if (input.mode === "attach") {
-    return label
-      ? `${label} · ${uiText("browserNodeAttach")}`
-      : uiText("browserNodeAttach");
+    const suffix = uiText("browserNodeAttach");
+    return label ? `${label} · ${suffix}` : suffix;
   }
-  if (input.nodeKind === "client") {
-    return label || uiText("browserNodeClient");
-  }
-  return label
-    ? `${label} · ${uiText("browserNodeHeadless")}`
-    : uiText("browserNodeHeadless");
+  if (input.nodeKind === "client") return label || uiText("browserNodeClient");
+  const suffix = uiText("browserNodeHeadless");
+  return label ? `${label} · ${suffix}` : suffix;
 }
 
-/** Map wire error codes from `taskWorkspace.browser*` calls to user-facing copy. */
+const PROBLEM_KEY = {
+  unknown_browser: "browserClosedGone",
+  browser_unavailable: "browserErrorUnavailable",
+  browser_policy_denied: "browserErrorPolicyDenied",
+  browser_control_conflict: "browserErrorControlConflict",
+  browser_limit_reached: "browserErrorLimitReached",
+  browser_timeout: "browserErrorTimeout",
+} as const;
+
 export function browserProblem(error: unknown): string {
-  switch (codeOf(error)) {
-    case "unknown_browser":
-      return uiText("browserClosedGone");
-    case "browser_unavailable":
-      return uiText("browserErrorUnavailable");
-    case "browser_policy_denied":
-      return uiText("browserErrorPolicyDenied");
-    case "browser_control_conflict":
-      return uiText("browserErrorControlConflict");
-    case "browser_limit_reached":
-      return uiText("browserErrorLimitReached");
-    case "browser_timeout":
-      return uiText("browserErrorTimeout");
-    default:
-      return workspaceProblem(error);
-  }
+  const code = codeOf(error);
+  const key =
+    code && code in PROBLEM_KEY
+      ? PROBLEM_KEY[code as keyof typeof PROBLEM_KEY]
+      : undefined;
+  return key ? uiText(key) : workspaceProblem(error);
 }
 
-/** Localized explanation when a browser tab ends or disappears. */
+const ENDED_KEY = {
+  gone: "browserClosedGone",
+  idle_timeout: "browserClosedIdle",
+  evicted_lru: "browserClosedEvicted",
+  node_disconnected: "browserClosedNodeDisconnected",
+  process_exited: "browserClosedProcessExited",
+  agent_closed: "browserClosedAgent",
+} as const;
+
 export function browserEndedText(ended: BrowserEnded): string {
-  switch (ended.reason) {
-    case "gone":
-      return uiText("browserClosedGone");
-    case "idle_timeout":
-      return uiText("browserClosedIdle");
-    case "evicted_lru":
-      return uiText("browserClosedEvicted");
-    case "node_disconnected":
-      return uiText("browserClosedNodeDisconnected");
-    case "process_exited":
-      return uiText("browserClosedProcessExited");
-    case "agent_closed":
-      return uiText("browserClosedAgent");
-    case "error":
-      return ended.message?.trim() || uiText("browserClosedGeneric");
-    default:
-      return uiText("browserClosedGeneric");
+  if (ended.reason === "error") {
+    return ended.message?.trim() || uiText("browserClosedGeneric");
   }
-}
-
-/* --------------------------------------------------- wire event type guards */
-
-function isControlState(value: unknown): value is BrowserControlState {
-  return (
-    value === "idle" ||
-    value === "agent" ||
-    value === "human" ||
-    value === "secretTaint"
-  );
-}
-
-export function isBrowserTabState(value: unknown): value is BrowserTabState {
-  if (!isRecord(value)) return false;
-  if (
-    typeof value.browserId !== "string" ||
-    typeof value.url !== "string" ||
-    typeof value.title !== "string" ||
-    typeof value.loading !== "boolean" ||
-    typeof value.canGoBack !== "boolean" ||
-    typeof value.canGoForward !== "boolean" ||
-    typeof value.consoleErrorCount !== "number" ||
-    typeof value.viewerCount !== "number" ||
-    typeof value.updatedAt !== "number" ||
-    !isControlState(value.control) ||
-    typeof value.secretTaint !== "boolean" ||
-    !isRecord(value.viewport) ||
-    typeof value.viewport.width !== "number" ||
-    typeof value.viewport.height !== "number" ||
-    typeof value.viewport.dpr !== "number"
-  ) {
-    return false;
-  }
-  return true;
-}
-
-export function isWorkspaceBrowserFrameEvent(
-  data: unknown,
-): data is WorkspaceBrowserFrameEvent {
-  if (!isRecord(data)) return false;
-  return (
-    data.kind === "frame" &&
-    typeof data.browserId === "string" &&
-    typeof data.viewerId === "string" &&
-    typeof data.seq === "number" &&
-    Number.isInteger(data.seq) &&
-    data.seq >= 0 &&
-    typeof data.jpegBase64 === "string" &&
-    typeof data.width === "number" &&
-    typeof data.height === "number" &&
-    typeof data.timestamp === "number"
-  );
-}
-
-export function isWorkspaceBrowserStateEvent(
-  data: unknown,
-): data is WorkspaceBrowserStateEvent {
-  if (!isRecord(data)) return false;
-  return data.kind === "state" && isBrowserTabState(data.state);
-}
-
-export function isWorkspaceBrowserDialogEvent(
-  data: unknown,
-): data is WorkspaceBrowserDialogEvent {
-  if (!isRecord(data)) return false;
-  return (
-    data.kind === "dialog" &&
-    typeof data.browserId === "string" &&
-    typeof data.dialogId === "string" &&
-    typeof data.dialogType === "string" &&
-    VALID_DIALOG_TYPES.has(data.dialogType) &&
-    typeof data.message === "string"
-  );
-}
-
-export function isWorkspaceBrowserSelectPopupEvent(
-  data: unknown,
-): data is WorkspaceBrowserSelectPopupEvent {
-  if (!isRecord(data)) return false;
-  if (
-    data.kind !== "selectPopup" ||
-    typeof data.browserId !== "string" ||
-    typeof data.popupId !== "string" ||
-    typeof data.multiple !== "boolean" ||
-    !isRecord(data.bounds) ||
-    typeof data.bounds.x !== "number" ||
-    typeof data.bounds.y !== "number" ||
-    typeof data.bounds.width !== "number" ||
-    typeof data.bounds.height !== "number" ||
-    !Array.isArray(data.options)
-  ) {
-    return false;
-  }
-  return data.options.every(
-    (item): item is BrowserSelectOption =>
-      isRecord(item) &&
-      typeof item.index === "number" &&
-      Number.isInteger(item.index) &&
-      typeof item.label === "string",
-  );
-}
-
-export function isWorkspaceBrowserDownloadEvent(
-  data: unknown,
-): data is WorkspaceBrowserDownloadEvent {
-  if (!isRecord(data)) return false;
-  return (
-    data.kind === "download" &&
-    typeof data.browserId === "string" &&
-    typeof data.downloadId === "string" &&
-    typeof data.filename === "string" &&
-    typeof data.state === "string" &&
-    VALID_DOWNLOAD_STATES.has(data.state as BrowserDownloadState)
-  );
+  const key =
+    ended.reason in ENDED_KEY
+      ? ENDED_KEY[ended.reason as keyof typeof ENDED_KEY]
+      : undefined;
+  return uiText(key ?? "browserClosedGeneric");
 }
 
 export function formatBrowserDownloadSize(bytes: number | undefined): string {
-  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0)
     return "";
-  }
   if (bytes < 1024) return `${Math.round(bytes)} B`;
   const units = ["KB", "MB", "GB"];
   let value = bytes / 1024;
@@ -406,166 +307,148 @@ export function formatBrowserDownloadSize(bytes: number | undefined): string {
   return `${value < 10 ? value.toFixed(1).replace(/\.0$/, "") : Math.round(value)} ${units[unit]}`;
 }
 
-export function isWorkspaceBrowserClosedEvent(
-  data: unknown,
-): data is WorkspaceBrowserClosedEvent {
-  if (!isRecord(data)) return false;
+/* --------------------------------------------------- wire event type guards */
+
+export function isBrowserTabState(v: unknown): v is BrowserTabState {
   return (
-    data.kind === "closed" &&
-    typeof data.browserId === "string" &&
-    typeof data.reason === "string" &&
-    VALID_CLOSE_REASONS.has(data.reason as BrowserCloseReason)
+    isRecord(v) &&
+    typeof v.browserId === "string" &&
+    typeof v.url === "string" &&
+    typeof v.title === "string" &&
+    typeof v.loading === "boolean" &&
+    isRecord(v.viewport)
+  );
+}
+
+export function isWorkspaceBrowserFrameEvent(
+  d: unknown,
+): d is WorkspaceBrowserFrameEvent {
+  return (
+    isRecord(d) &&
+    d.kind === "frame" &&
+    typeof d.browserId === "string" &&
+    typeof d.viewerId === "string" &&
+    typeof d.seq === "number" &&
+    Number.isInteger(d.seq) &&
+    d.seq >= 0 &&
+    typeof d.jpegBase64 === "string"
+  );
+}
+
+export function isWorkspaceBrowserStateEvent(
+  d: unknown,
+): d is WorkspaceBrowserStateEvent {
+  return isRecord(d) && d.kind === "state" && isBrowserTabState(d.state);
+}
+
+export function isWorkspaceBrowserDialogEvent(
+  d: unknown,
+): d is WorkspaceBrowserDialogEvent {
+  return (
+    isRecord(d) &&
+    d.kind === "dialog" &&
+    typeof d.browserId === "string" &&
+    typeof d.dialogId === "string" &&
+    typeof d.dialogType === "string" &&
+    VALID_DIALOG_TYPES.has(d.dialogType) &&
+    typeof d.message === "string"
+  );
+}
+
+export function isWorkspaceBrowserSelectPopupEvent(
+  d: unknown,
+): d is WorkspaceBrowserSelectPopupEvent {
+  return (
+    isRecord(d) &&
+    d.kind === "selectPopup" &&
+    typeof d.browserId === "string" &&
+    typeof d.popupId === "string" &&
+    isRecord(d.bounds) &&
+    Array.isArray(d.options)
+  );
+}
+
+export function isWorkspaceBrowserDownloadEvent(
+  d: unknown,
+): d is WorkspaceBrowserDownloadEvent {
+  return (
+    isRecord(d) &&
+    d.kind === "download" &&
+    typeof d.browserId === "string" &&
+    typeof d.downloadId === "string" &&
+    typeof d.filename === "string" &&
+    typeof d.state === "string" &&
+    VALID_DOWNLOAD_STATES.has(d.state)
+  );
+}
+
+export function isWorkspaceBrowserClosedEvent(
+  d: unknown,
+): d is WorkspaceBrowserClosedEvent {
+  return (
+    isRecord(d) &&
+    d.kind === "closed" &&
+    typeof d.browserId === "string" &&
+    typeof d.reason === "string" &&
+    VALID_CLOSE_REASONS.has(d.reason)
   );
 }
 
 /* ------------------------------------------- WebView player bridge decoder */
 
-function parseModifiers(raw: unknown): BrowserInputModifiers | undefined {
-  if (!isRecord(raw)) return undefined;
-  const mods: {
-    alt?: boolean;
-    ctrl?: boolean;
-    meta?: boolean;
-    shift?: boolean;
-  } = {};
-  if (raw.alt === true) mods.alt = true;
-  if (raw.ctrl === true) mods.ctrl = true;
-  if (raw.meta === true) mods.meta = true;
-  if (raw.shift === true) mods.shift = true;
-  return Object.keys(mods).length > 0 ? mods : undefined;
-}
-
-function parseInputEvent(raw: unknown): BrowserInputEvent | null {
+function normalizePlayerInput(raw: unknown): BrowserInputEvent | null {
   if (!isRecord(raw) || typeof raw.kind !== "string") return null;
-  switch (raw.kind) {
-    case "mouse": {
-      if (
-        (raw.action !== "move" &&
-          raw.action !== "down" &&
-          raw.action !== "up") ||
-        typeof raw.x !== "number" ||
-        typeof raw.y !== "number" ||
-        !Number.isFinite(raw.x) ||
-        !Number.isFinite(raw.y)
-      ) {
-        return null;
-      }
-      const button =
-        typeof raw.button === "string" &&
-        VALID_BUTTONS.has(raw.button as BrowserMouseButton)
-          ? (raw.button as BrowserMouseButton)
-          : undefined;
-      const clickCount =
-        typeof raw.clickCount === "number" &&
-        Number.isInteger(raw.clickCount) &&
-        raw.clickCount >= 0 &&
-        raw.clickCount <= 10
-          ? raw.clickCount
-          : undefined;
-      const modifiers = parseModifiers(raw.modifiers);
-      return {
-        kind: "mouse",
-        action: raw.action,
-        x: Math.round(raw.x),
-        y: Math.round(raw.y),
-        ...(button !== undefined ? { button } : {}),
-        ...(clickCount !== undefined ? { clickCount } : {}),
-        ...(modifiers !== undefined ? { modifiers } : {}),
-      };
-    }
-    case "wheel": {
-      if (
-        typeof raw.x !== "number" ||
-        typeof raw.y !== "number" ||
-        typeof raw.deltaX !== "number" ||
-        typeof raw.deltaY !== "number" ||
-        !Number.isFinite(raw.x) ||
-        !Number.isFinite(raw.y) ||
-        !Number.isFinite(raw.deltaX) ||
-        !Number.isFinite(raw.deltaY)
-      ) {
-        return null;
-      }
-      const modifiers = parseModifiers(raw.modifiers);
-      return {
-        kind: "wheel",
-        x: Math.round(raw.x),
-        y: Math.round(raw.y),
-        deltaX: Math.round(raw.deltaX),
-        deltaY: Math.round(raw.deltaY),
-        ...(modifiers !== undefined ? { modifiers } : {}),
-      };
-    }
-    case "key": {
-      if (
-        (raw.action !== "down" && raw.action !== "up") ||
-        typeof raw.key !== "string" ||
-        raw.key.length === 0 ||
-        raw.key.length > 64
-      ) {
-        return null;
-      }
-      const code =
-        typeof raw.code === "string" && raw.code.length <= 64
-          ? raw.code
-          : undefined;
-      const text =
-        typeof raw.text === "string" && raw.text.length <= 64
-          ? raw.text
-          : undefined;
-      const repeat = raw.repeat === true ? true : undefined;
-      const modifiers = parseModifiers(raw.modifiers);
-      return {
-        kind: "key",
-        action: raw.action,
-        key: raw.key,
-        ...(code !== undefined ? { code } : {}),
-        ...(text !== undefined ? { text } : {}),
-        ...(repeat !== undefined ? { repeat } : {}),
-        ...(modifiers !== undefined ? { modifiers } : {}),
-      };
-    }
-    case "insertText": {
-      if (
-        typeof raw.text !== "string" ||
-        raw.text.length === 0 ||
-        raw.text.length > MAX_INPUT_TEXT_CHARS
-      ) {
-        return null;
-      }
-      return { kind: "insertText", text: raw.text };
-    }
-    case "clipboard": {
-      if (
-        raw.action !== "copy" &&
-        raw.action !== "cut" &&
-        raw.action !== "paste" &&
-        raw.action !== "selectAll"
-      ) {
-        return null;
-      }
-      if (raw.action === "paste") {
-        const text =
-          typeof raw.text === "string" &&
-          raw.text.length <= MAX_INPUT_TEXT_CHARS
-            ? raw.text
-            : undefined;
-        return {
-          kind: "clipboard",
-          action: "paste",
-          ...(text !== undefined ? { text } : {}),
-        };
-      }
-      return { kind: "clipboard", action: raw.action };
-    }
-    default:
-      return null;
+  if (raw.kind === "mouse") {
+    if (typeof raw.x !== "number" || typeof raw.y !== "number") return null;
+    return {
+      ...(raw as Extract<BrowserInputEvent, { kind: "mouse" }>),
+      x: Math.round(raw.x),
+      y: Math.round(raw.y),
+    };
   }
+  if (raw.kind === "wheel") {
+    if (
+      typeof raw.x !== "number" ||
+      typeof raw.y !== "number" ||
+      typeof raw.deltaX !== "number" ||
+      typeof raw.deltaY !== "number"
+    ) {
+      return null;
+    }
+    return {
+      ...(raw as Extract<BrowserInputEvent, { kind: "wheel" }>),
+      x: Math.round(raw.x),
+      y: Math.round(raw.y),
+      deltaX: Math.round(raw.deltaX),
+      deltaY: Math.round(raw.deltaY),
+    };
+  }
+  if (raw.kind === "key") {
+    return typeof raw.key === "string" && raw.key.length > 0
+      ? (raw as Extract<BrowserInputEvent, { kind: "key" }>)
+      : null;
+  }
+  if (raw.kind === "insertText") {
+    return typeof raw.text === "string" &&
+      raw.text.length > 0 &&
+      raw.text.length <= MAX_INPUT_TEXT_CHARS
+      ? { kind: "insertText", text: raw.text }
+      : null;
+  }
+  if (raw.kind === "clipboard") {
+    return raw.action === "copy" ||
+      raw.action === "cut" ||
+      raw.action === "paste" ||
+      raw.action === "selectAll"
+      ? (raw as Extract<BrowserInputEvent, { kind: "clipboard" }>)
+      : null;
+  }
+  return null;
 }
 
 /**
- * Parse and authenticate one JSON message arriving from the sandboxed `<WebView>` canvas player.
- * Rejects oversized payloads, mismatched tokens, or malformed events.
+ * Parse and authenticate one JSON message from our CSP-locked `browserPlayerDocument` `<WebView>`.
+ * Token auth blocks untrusted origins; full schema validation runs at the Host wire boundary.
  */
 export function parseBrowserPlayerMessage(
   raw: string,
@@ -579,38 +462,24 @@ export function parseBrowserPlayerMessage(
     return null;
   }
   if (!isRecord(parsed) || parsed.token !== expectedToken) return null;
-  switch (parsed.kind) {
-    case "ready": {
-      const viewport = clampBrowserViewport({
-        width: parsed.width,
-        height: parsed.height,
-        dpr: parsed.dpr,
-      });
-      return viewport ? { kind: "ready", viewport } : null;
-    }
-    case "ack": {
-      if (
-        typeof parsed.seq !== "number" ||
-        !Number.isInteger(parsed.seq) ||
-        parsed.seq < 0
-      ) {
-        return null;
-      }
-      return { kind: "ack", seq: parsed.seq };
-    }
-    case "resize": {
-      const viewport = clampBrowserViewport({
-        width: parsed.width,
-        height: parsed.height,
-        dpr: parsed.dpr,
-      });
-      return viewport ? { kind: "resize", viewport } : null;
-    }
-    case "input": {
-      const event = parseInputEvent(parsed.event);
-      return event ? { kind: "input", event } : null;
-    }
-    default:
-      return null;
+  if (parsed.kind === "ready" || parsed.kind === "resize") {
+    const viewport = clampBrowserViewport({
+      width: parsed.width,
+      height: parsed.height,
+      dpr: parsed.dpr,
+    });
+    return viewport ? { kind: parsed.kind, viewport } : null;
   }
+  if (parsed.kind === "ack") {
+    return typeof parsed.seq === "number" &&
+      Number.isInteger(parsed.seq) &&
+      parsed.seq >= 0
+      ? { kind: "ack", seq: parsed.seq }
+      : null;
+  }
+  if (parsed.kind === "input") {
+    const event = normalizePlayerInput(parsed.event);
+    return event ? { kind: "input", event } : null;
+  }
+  return null;
 }

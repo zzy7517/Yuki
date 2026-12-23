@@ -1,0 +1,462 @@
+/**
+ * Unified top toolbar for `CenterBrowserTabView`: navigation, address bar, node/profile pills,
+ * live status badges, HITL control switch, `secretTaint` toggle, and inline address error.
+ */
+import {
+  BROWSER_DEFAULT_PROFILE,
+  type BrowserBackendMode,
+  type BrowserControlAction,
+  type BrowserNavigateAction,
+  type BrowserNodeKind,
+  type BrowserProfileSpec,
+  type BrowserProfileView,
+  type BrowserTabState,
+} from "@yuki/client-contracts";
+import { openUrl, View } from "nsh";
+import {
+  Button,
+  colors,
+  Field,
+  focusRing,
+  Icon,
+  Label,
+  row,
+} from "../../components";
+import { canHover, MenuFrame, MenuRow, MenuRule } from "../../components/menu";
+import { StatusDot } from "../../components/status-dot";
+import { control, icon, opacity, radius, space } from "../../components/tokens";
+import { uiText } from "../../i18n";
+import { Badge, hint, ToggleSwitch } from "../../ui";
+import { browserProfileLabel, browserSavedProfiles } from "./browser-profiles";
+import { browserNodeBadgeText, isExternalOpenableUrl } from "./browser-session";
+
+const addressMinWidth = 120;
+const profileMenuWidth = 200;
+
+function ProfileOptionRow(props: {
+  label: string;
+  checked: boolean;
+  iconName?: "lock" | "plus";
+  onSelect: () => void;
+}) {
+  return (
+    <MenuRow
+      label={props.label}
+      style={{
+        ...row,
+        gap: space[8],
+        paddingHorizontal: space[12],
+        minHeight: control.lg,
+      }}
+      onSelect={props.onSelect}
+    >
+      <If when={props.iconName}>
+        {(name) => <Icon name={name()} size={icon.sm} tone="muted" />}
+      </If>
+      <Label variant="small" style={{ flex: 1 }} lines={1}>
+        {props.label}
+      </Label>
+      <If when={props.checked}>
+        <Icon name="check" size={icon.sm} tone="ink" />
+      </If>
+    </MenuRow>
+  );
+}
+
+export function BrowserToolbar(props: {
+  tabState: () => BrowserTabState;
+  nodeKind: BrowserNodeKind;
+  nodeLabel: string;
+  mode: BrowserBackendMode;
+  profile: BrowserProfileView;
+  addressDraft: () => string;
+  addressError: () => string;
+  canNavigate: () => boolean;
+  canControl: () => boolean;
+  canSwitchProfile: () => boolean;
+  navigating: () => boolean;
+  controlling: () => boolean;
+  ended: () => boolean;
+  onAddressChange: (value: string) => void;
+  onAddressFocus: () => void;
+  onAddressBlur: () => void;
+  onAddressSubmit: () => void;
+  onDismissAddressError: () => void;
+  onNavigate: (action: BrowserNavigateAction) => void;
+  onControl: (action: BrowserControlAction) => void;
+  onSelectProfile: (profile: BrowserProfileSpec) => void;
+  onNewProfile: () => void;
+}) {
+  const c = colors();
+  const isHumanControlled = () => {
+    const ctrl = props.tabState().control;
+    return ctrl === "human" || ctrl === "secretTaint";
+  };
+  const pillStyle = () => ({
+    ...row,
+    alignItems: "center" as const,
+    gap: space[4],
+    height: control.sm,
+    paddingHorizontal: space[8],
+    borderWidth: 1,
+    borderColor: c().border,
+    borderRadius: radius.pill,
+    backgroundColor: c().canvas,
+  });
+
+  return (
+    <View
+      style={{
+        borderBottomWidth: 1,
+        borderColor: c().border,
+        backgroundColor: c().surface,
+        flexShrink: 0,
+      }}
+    >
+      <View
+        testID="browser-nav-bar"
+        style={{
+          ...row,
+          alignItems: "center",
+          gap: space[4],
+          paddingHorizontal: space[8],
+          paddingTop: space[4],
+          paddingBottom: space[2],
+        }}
+      >
+        <Button
+          testID="browser-back"
+          label={uiText("browserBack")}
+          tooltip={uiText("browserBack")}
+          icon="arrowLeft"
+          iconOnly
+          tone="ghost"
+          size={control.md}
+          disabled={!props.canNavigate() || !props.tabState().canGoBack}
+          onPress={() => props.onNavigate({ kind: "back" })}
+        />
+        <Button
+          testID="browser-forward"
+          label={uiText("browserForward")}
+          tooltip={uiText("browserForward")}
+          icon="arrowRight"
+          iconOnly
+          tone="ghost"
+          size={control.md}
+          disabled={!props.canNavigate() || !props.tabState().canGoForward}
+          onPress={() => props.onNavigate({ kind: "forward" })}
+        />
+        <Button
+          testID="browser-reload"
+          label={uiText(
+            props.tabState().loading ? "browserStop" : "browserReload",
+          )}
+          tooltip={uiText(
+            props.tabState().loading ? "browserStop" : "browserReload",
+          )}
+          icon={props.tabState().loading ? "close" : "refresh"}
+          iconOnly
+          tone="ghost"
+          size={control.md}
+          disabled={!props.canNavigate()}
+          busy={props.navigating() && !props.tabState().loading}
+          spinIcon={!props.tabState().loading}
+          onPress={() =>
+            props.onNavigate(
+              props.tabState().loading ? { kind: "stop" } : { kind: "reload" },
+            )
+          }
+        />
+        <View
+          testID="browser-address-wrap"
+          style={{ flex: 1, minWidth: addressMinWidth }}
+        >
+          <Field
+            compact
+            label={uiText("browserAddressLabel")}
+            placeholder={uiText("browserAddressPlaceholder")}
+            value={props.addressDraft()}
+            readonly={!props.canNavigate()}
+            accessibilityState={{ disabled: !props.canNavigate() }}
+            invalid={props.addressError() !== ""}
+            style={props.ended() ? { opacity: opacity.disabled } : undefined}
+            onChange={props.onAddressChange}
+            onFocus={props.onAddressFocus}
+            onBlur={props.onAddressBlur}
+            onSubmit={props.onAddressSubmit}
+          />
+        </View>
+        <Button
+          testID="browser-open-external"
+          label={uiText("browserOpenExternal")}
+          tooltip={uiText("browserOpenExternal")}
+          icon="external"
+          iconOnly
+          tone="ghost"
+          size={control.md}
+          disabled={!isExternalOpenableUrl(props.tabState().url)}
+          onPress={() => {
+            const url = props.tabState().url;
+            if (isExternalOpenableUrl(url)) void openUrl(url);
+          }}
+        />
+      </View>
+
+      <View
+        testID="browser-status-bar"
+        style={{
+          ...row,
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: space[8],
+          paddingHorizontal: space[8],
+          paddingTop: space[2],
+          paddingBottom: space[4],
+        }}
+      >
+        <View
+          style={{
+            ...row,
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: space[8],
+            minWidth: 0,
+          }}
+        >
+          <View testID="browser-node-badge" style={pillStyle()}>
+            <Icon
+              name={
+                props.nodeKind === "client"
+                  ? "monitor"
+                  : props.nodeKind === "ssh"
+                    ? "hardDrives"
+                    : "globe"
+              }
+              size={icon.sm}
+              tone="muted"
+            />
+            <Label variant="caption" tone="mutedInk" lines={1}>
+              {browserNodeBadgeText({
+                nodeKind: props.nodeKind,
+                nodeLabel: props.nodeLabel,
+                mode: props.mode,
+              })}
+            </Label>
+          </View>
+
+          <MenuFrame
+            align="start"
+            offset={space[4]}
+            margin={space[8]}
+            disabled={!props.canSwitchProfile()}
+            popupStyle={{ width: profileMenuWidth, paddingVertical: space[4] }}
+            trigger={
+              <View
+                testID="browser-profile-badge"
+                role="button"
+                accessibilityLabel={uiText("browserProfileSwitch")}
+                tooltip={hint(uiText("browserProfileSwitch"), c)}
+                focusVisibleStyle={focusRing(c())}
+                hoverStyle={
+                  canHover ? { backgroundColor: c().selectedSoft } : undefined
+                }
+                style={{ ...pillStyle(), cursor: "pointer" }}
+              >
+                <Icon
+                  name={props.profile.kind === "incognito" ? "lock" : "sliders"}
+                  size={icon.sm}
+                  tone="muted"
+                />
+                <Label variant="caption" tone="mutedInk" lines={1}>
+                  {browserProfileLabel(props.profile)}
+                </Label>
+                <Icon name="down" size={icon.sm} tone="muted" />
+              </View>
+            }
+          >
+            <ProfileOptionRow
+              label={uiText("browserProfileDefault")}
+              checked={
+                props.profile.kind === "named" &&
+                props.profile.name === BROWSER_DEFAULT_PROFILE
+              }
+              onSelect={() =>
+                props.onSelectProfile({
+                  kind: "named",
+                  name: BROWSER_DEFAULT_PROFILE,
+                })
+              }
+            />
+            <Each of={browserSavedProfiles()} key={(name) => name}>
+              {(name) => (
+                <ProfileOptionRow
+                  label={name()}
+                  checked={
+                    props.profile.kind === "named" &&
+                    props.profile.name === name()
+                  }
+                  onSelect={() =>
+                    props.onSelectProfile({ kind: "named", name: name() })
+                  }
+                />
+              )}
+            </Each>
+            <ProfileOptionRow
+              label={uiText("browserProfileIncognito")}
+              iconName="lock"
+              checked={props.profile.kind === "incognito"}
+              onSelect={() => props.onSelectProfile({ kind: "incognito" })}
+            />
+            <MenuRule
+              style={{
+                height: 1,
+                marginVertical: space[4],
+                backgroundColor: c().border,
+              }}
+            />
+            <ProfileOptionRow
+              label={uiText("browserProfileNew")}
+              iconName="plus"
+              checked={false}
+              onSelect={props.onNewProfile}
+            />
+          </MenuFrame>
+
+          <If when={props.tabState().control === "agent"}>
+            <Badge
+              testID="browser-agent-status"
+              tone="blue"
+              size="caption"
+              leading={<StatusDot running color={c().blue} />}
+              label={
+                props.tabState().activeAgentLabel
+                  ? uiText("browserControlAgentNamed", {
+                      name: props.tabState().activeAgentLabel ?? "",
+                    })
+                  : uiText("browserControlAgent")
+              }
+            />
+          </If>
+          <If when={props.tabState().secretTaint}>
+            <Badge
+              testID="browser-secret-status"
+              tone="warning"
+              icon="lock"
+              size="caption"
+              label={uiText("browserSecretTaintActive")}
+            />
+          </If>
+          <If when={props.tabState().control === "human"}>
+            <Badge
+              testID="browser-human-status"
+              tone="neutral"
+              size="caption"
+              label={uiText("browserControlHuman")}
+            />
+          </If>
+          <If when={props.tabState().consoleErrorCount > 0}>
+            <Badge
+              testID="browser-console-errors"
+              tone="red"
+              icon="warning"
+              size="caption"
+              label={
+                props.tabState().consoleErrorCount === 1
+                  ? uiText("browserConsoleErrorSingle")
+                  : uiText("browserConsoleErrors", {
+                      count: props.tabState().consoleErrorCount,
+                    })
+              }
+            />
+          </If>
+        </View>
+
+        <View
+          style={{ ...row, alignItems: "center", gap: space[8], flexShrink: 0 }}
+        >
+          <Button
+            testID="browser-control-toggle"
+            label={uiText(
+              isHumanControlled()
+                ? "browserControlRelease"
+                : "browserControlTakeover",
+            )}
+            tone="plain"
+            selected={isHumanControlled()}
+            size={control.sm}
+            disabled={!props.canControl()}
+            busy={props.controlling()}
+            onPress={() =>
+              props.onControl(
+                isHumanControlled()
+                  ? { kind: "release" }
+                  : { kind: "takeover" },
+              )
+            }
+          />
+          <View
+            tooltip={hint(uiText("browserSecretTaintTooltip"), c)}
+            style={{
+              ...row,
+              alignItems: "center",
+              gap: space[4],
+              flexShrink: 0,
+            }}
+          >
+            <Icon
+              name="lock"
+              size={icon.sm}
+              tone={props.tabState().secretTaint ? "warningInk" : "muted"}
+            />
+            <Label
+              variant="caption"
+              tone={props.tabState().secretTaint ? "warningInk" : "mutedInk"}
+            >
+              {uiText("browserSecretTaint")}
+            </Label>
+            <ToggleSwitch
+              compact
+              testID="browser-secret-toggle"
+              label={uiText("browserSecretTaint")}
+              checked={props.tabState().secretTaint}
+              disabled={!props.canControl()}
+              onChange={(enabled) =>
+                props.onControl({ kind: "secretTaint", enabled })
+              }
+            />
+          </View>
+        </View>
+      </View>
+
+      <If when={props.addressError() !== ""}>
+        <View
+          role="alert"
+          testID="browser-address-error"
+          style={{
+            ...row,
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: space[8],
+            paddingHorizontal: space[12],
+            paddingVertical: space[4],
+            borderTopWidth: 1,
+            borderColor: c().border,
+          }}
+        >
+          <Label variant="caption" tone="red" style={{ flex: 1 }}>
+            {props.addressError()}
+          </Label>
+          <Button
+            label={uiText("dismiss")}
+            icon="close"
+            iconOnly
+            tone="ghost"
+            size={control.sm}
+            onPress={props.onDismissAddressError}
+          />
+        </View>
+      </If>
+    </View>
+  );
+}
