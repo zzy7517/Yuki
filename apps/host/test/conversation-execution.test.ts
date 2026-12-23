@@ -51,4 +51,53 @@ describe("controls for one conversation turn", () => {
     running.stop();
     expect(sessions.stop).not.toHaveBeenCalled();
   });
+
+  it("holds steers until markStarted updates the live session id", async () => {
+    const sessions = {
+      steer: vi.fn(async () => true),
+      stop: vi.fn(async () => {}),
+    };
+    const running = new Running(sessions, "reply", "initial", {
+      started: false,
+    });
+    const waiting = running.waitStarted();
+    const early = running.steer("early");
+    await Promise.resolve();
+    expect(sessions.steer).not.toHaveBeenCalled();
+
+    running.markStarted("replacement");
+    expect(await waiting).toBe(true);
+    expect(await early).toBe(true);
+    expect(sessions.steer).toHaveBeenCalledExactlyOnceWith(
+      "replacement",
+      "early",
+      undefined,
+    );
+  });
+
+  it("unblocks waiting steers as false without deadlocking when stopped or finished before start", async () => {
+    const sessions = {
+      steer: vi.fn(async () => true),
+      stop: vi.fn(async () => {}),
+    };
+    const stopped = new Running(sessions, "reply-1", "session-1", {
+      started: false,
+    });
+    const stoppedWait = stopped.waitStarted();
+    const stoppedSteer = stopped.steer("before-stop");
+    stopped.stop();
+    expect(await stoppedWait).toBe(false);
+    expect(await stoppedSteer).toBe(false);
+    await stopped.finish();
+
+    const failed = new Running(sessions, "reply-2", "session-2", {
+      started: false,
+    });
+    const failedWait = failed.waitStarted();
+    const failedSteer = failed.steer("before-fail");
+    await failed.finish();
+    expect(await failedWait).toBe(false);
+    expect(await failedSteer).toBe(false);
+    expect(sessions.steer).not.toHaveBeenCalled();
+  });
 });

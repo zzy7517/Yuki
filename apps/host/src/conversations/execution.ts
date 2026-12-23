@@ -27,21 +27,47 @@ export interface ConversationSchedule {
  * that happens to reuse the same session. */
 export class Running {
   #accepting = true;
+  #started: PromiseWithResolvers<boolean> | undefined;
   #steering = Promise.resolve();
 
   constructor(
     private readonly sessions: Pick<Sessions, "steer" | "stop">,
     readonly replyId: string,
     public sessionId: string,
-  ) {}
+    options?: { readonly started?: boolean | undefined },
+  ) {
+    if (options?.started === false) {
+      this.#started = Promise.withResolvers<boolean>();
+    }
+  }
+
+  /** Signal that the runtime has accepted this turn's prompt and steers may be delivered. */
+  markStarted(sessionId?: string): void {
+    if (sessionId !== undefined) this.sessionId = sessionId;
+    const gate = this.#started;
+    if (gate === undefined) return;
+    this.#started = undefined;
+    gate.resolve(this.#accepting);
+  }
+
+  /** Wait until this turn is live on the runtime, or return false if it closed before starting. */
+  waitStarted(): Promise<boolean> {
+    if (!this.#accepting) return Promise.resolve(false);
+    if (this.#started === undefined) return Promise.resolve(true);
+    return this.#started.promise.then((ok) => ok && this.#accepting);
+  }
 
   steer(text: string, images?: readonly InputImage[]): Promise<boolean> {
     if (!this.#accepting) return Promise.resolve(false);
-    const sent = this.#steering.then(() =>
+    const send = (): Promise<boolean> | boolean =>
       this.#accepting
         ? this.sessions.steer(this.sessionId, text, images)
-        : false,
-    );
+        : false;
+    const sent = this.#steering.then(() => {
+      if (!this.#accepting) return false;
+      if (this.#started === undefined) return send();
+      return this.waitStarted().then((ok) => (ok ? send() : false));
+    });
     this.#steering = sent.then(
       () => {},
       () => {},
@@ -51,14 +77,22 @@ export class Running {
 
   stop(): void {
     if (!this.#accepting) return;
-    this.#accepting = false;
+    this.#close();
     void this.sessions.stop(this.sessionId);
   }
 
   /** Drain pending steers before the scheduler collects anything that did not land. */
   finish(): Promise<void> {
-    this.#accepting = false;
+    this.#close();
     return this.#steering;
+  }
+
+  #close(): void {
+    this.#accepting = false;
+    const gate = this.#started;
+    if (gate === undefined) return;
+    this.#started = undefined;
+    gate.resolve(false);
   }
 }
 

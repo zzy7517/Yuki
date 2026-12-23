@@ -702,4 +702,255 @@ describe("conversation engine concurrency invariants", () => {
       await world.stop();
     }
   });
+
+  // Cold-start / opening-window steer regression: a steer sent while Turn 1 is still opening
+  // the runtime session (and preparing deferred attachments) must wait for Turn 1 to start and
+  // join as a true mid-turn steer instead of returning false and degrading into a queued turn.
+  it("steers into a cold-opening turn with deferred attachments instead of degrading to a queued turn", async () => {
+    const openStarted = Promise.withResolvers<void>();
+    const openRelease = Promise.withResolvers<void>();
+    const turnGate = Promise.withResolvers<void>();
+    const prompts: string[] = [];
+    const steered: string[][] = [];
+    let openCalls = 0;
+
+    const inner = runtimeOf("antigravity", async (turn) => {
+      prompts.push(turn.input);
+      turn.say("working");
+      await turnGate.promise;
+      steered.push([...turn.steered]);
+      turn.say("done");
+    });
+    const runtime: Runtime = {
+      ...inner,
+      // ACP runtimes (like Antigravity) omit `images` before open, exercising the post-open
+      // prepare path while the session is opening.
+      sessionCapabilities: () => ({ steer: true }),
+      session: async (installation, options, context) => {
+        openCalls += 1;
+        if (openCalls === 1) {
+          openStarted.resolve();
+          await openRelease.promise;
+        }
+        return await inner.session(installation, options, context);
+      },
+    };
+
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    try {
+      const agent = await world.agent("Graviton", "antigravity");
+      const { project } = await world.project();
+      const conversation = await world.conversation(project.id, [agent.id]);
+      const picture = await world.host.product.attachments.put(
+        { kind: "conversation", id: conversation.id },
+        {
+          uploadId: "cold-steer-img",
+          index: 0,
+          last: true,
+          name: "screenshot.png",
+          contentType: "image/png",
+          data: Buffer.from("png-bytes").toString("base64"),
+        },
+      );
+      assert.isNotNull(picture);
+
+      const first = await world.send({
+        conversationId: conversation.id,
+        text: "first issue with screenshot",
+        mentions: [agent.id],
+        attachments: [picture.id],
+      });
+      const r1Id = firstReply(first);
+      await openStarted.promise;
+      expect(world.row(conversation.id, r1Id)?.status).toBe("working");
+
+      // Send two consecutive steers while Turn 1's session is still opening (not yet live or prompted).
+      const steerSend1 = world.host.product.engine.send({
+        conversationId: conversation.id,
+        text: "first-steer-alpha",
+        mentions: [agent.id],
+        mode: "steer",
+      });
+      const steerSend2 = world.host.product.engine.send({
+        conversationId: conversation.id,
+        text: "second-steer-beta",
+        mentions: [agent.id],
+        mode: "steer",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      // Now finish opening Turn 1; both waiting steers must land in Turn 1 in order after prompt starts.
+      openRelease.resolve();
+      const [steerResult1, steerResult2] = await Promise.all([
+        steerSend1,
+        steerSend2,
+      ]);
+      expect(steerResult1.joined).toEqual([agent.id]);
+      expect(steerResult1.replies).toEqual([]);
+      expect(steerResult2.joined).toEqual([agent.id]);
+      expect(steerResult2.replies).toEqual([]);
+
+      await until(
+        () => prompts.length === 1,
+        "Turn 1 started with initial prompt",
+      );
+      turnGate.resolve();
+      await world.settled(conversation.id, r1Id, "done");
+
+      expect(prompts).toHaveLength(1);
+      // Turn 1's initial prompt must NOT swallow either waiting steer into background.
+      expect(prompts[0]).toContain("first issue with screenshot");
+      expect(prompts[0]).not.toContain("first-steer-alpha");
+      expect(prompts[0]).not.toContain("second-steer-beta");
+      // Both steers must land mid-turn cleanly in order without replaying Turn 1 or each other as background.
+      expect(steered).toHaveLength(1);
+      expect(steered[0]).toHaveLength(2);
+      expect(steered[0]![0]).toContain("first-steer-alpha");
+      expect(steered[0]![0]).not.toContain("Since you last looked:");
+      expect(steered[0]![0]).not.toContain("The conversation so far:");
+      expect(steered[0]![0]).not.toContain("screenshot.png");
+      expect(steered[0]![1]).toContain("second-steer-beta");
+      expect(steered[0]![1]).not.toContain("Since you last looked:");
+      expect(steered[0]![1]).not.toContain("first-steer-alpha");
+    } finally {
+      openRelease.resolve();
+      turnGate.resolve();
+      await world.stop();
+    }
+  });
+
+  // A steer waiting on a cold-opening turn must unblock cleanly and fall back to its own turn
+  // when Turn 1 fails to open (no deadlock, no lost user message).
+  it("falls back to queueing a waiting steer without deadlocking when Turn 1 fails to open", async () => {
+    const openStarted = Promise.withResolvers<void>();
+    const openRelease = Promise.withResolvers<void>();
+    const prompts: string[] = [];
+    let openCalls = 0;
+
+    const inner = runtimeOf("antigravity", async (turn) => {
+      prompts.push(turn.input);
+      turn.say(`echo:${turn.input}`);
+    });
+    const runtime: Runtime = {
+      ...inner,
+      sessionCapabilities: () => ({ steer: true }),
+      session: async (installation, options, context) => {
+        openCalls += 1;
+        if (openCalls === 1) {
+          openStarted.resolve();
+          await openRelease.promise;
+          throw new Error("transient open failure");
+        }
+        return await inner.session(installation, options, context);
+      },
+    };
+
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    try {
+      const agent = await world.agent("Graviton", "antigravity");
+      const { project } = await world.project();
+      const conversation = await world.conversation(project.id, [agent.id]);
+
+      const first = await world.send({
+        conversationId: conversation.id,
+        text: "first attempt",
+        mentions: [agent.id],
+      });
+      const r1Id = firstReply(first);
+      await openStarted.promise;
+
+      const steerSend = world.host.product.engine.send({
+        conversationId: conversation.id,
+        text: "second message must survive",
+        mentions: [agent.id],
+        mode: "steer",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      openRelease.resolve();
+      const steerResult = await steerSend;
+      expect(steerResult.joined).toEqual([]);
+      expect(steerResult.replies).toHaveLength(1);
+
+      const r2Id = firstReply(steerResult);
+      await world.settled(conversation.id, r1Id, "failed");
+      await world.settled(conversation.id, r2Id, "done");
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toContain("second message must survive");
+    } finally {
+      openRelease.resolve();
+      await world.stop();
+    }
+  });
+
+  // Text-only turn whose memory retrieval is slow: a steer arriving during `memoryNote()` must
+  // still join Turn 1 rather than missing `#running` and queueing behind the entire turn.
+  it("steers into a text-only turn while memoryNote is still preparing", async () => {
+    const memoryStarted = Promise.withResolvers<void>();
+    const memoryRelease = Promise.withResolvers<void>();
+    const turnGate = Promise.withResolvers<void>();
+    const prompts: string[] = [];
+    const steered: string[][] = [];
+
+    const runtime = runtimeOf("claude", async (turn) => {
+      prompts.push(turn.input);
+      turn.say("working");
+      await turnGate.promise;
+      steered.push([...turn.steered]);
+      turn.say("done");
+    });
+
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    try {
+      const {
+        conversation: { id: conversationId },
+        agent,
+      } = await world.chat();
+      const spy = vi
+        .spyOn(world.host.product.engine, "memoryNote")
+        .mockImplementationOnce(async () => {
+          memoryStarted.resolve();
+          await memoryRelease.promise;
+          return "Past preferences:\n- respond in Chinese\n\n";
+        });
+      try {
+        const first = await world.send({
+          conversationId,
+          text: "first text-only message",
+        });
+        const r1Id = firstReply(first);
+        await memoryStarted.promise;
+
+        const steerSend = world.host.product.engine.send({
+          conversationId,
+          text: "steer during slow memoryNote",
+          mode: "steer",
+        });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+
+        memoryRelease.resolve();
+        const steerResult = await steerSend;
+        expect(steerResult.joined).toEqual([agent.id]);
+        expect(steerResult.replies).toEqual([]);
+
+        await until(() => prompts.length === 1, "Turn 1 prompted");
+        turnGate.resolve();
+        await world.settled(conversationId, r1Id, "done");
+
+        expect(prompts).toHaveLength(1);
+        expect(prompts[0]).toContain("Past preferences:");
+        expect(prompts[0]).not.toContain("steer during slow memoryNote");
+        expect(steered).toHaveLength(1);
+        expect(steered[0]).toHaveLength(1);
+        expect(steered[0]![0]).toContain("steer during slow memoryNote");
+        expect(steered[0]![0]).not.toContain("Past preferences:");
+      } finally {
+        spy.mockRestore();
+      }
+    } finally {
+      memoryRelease.resolve();
+      turnGate.resolve();
+      await world.stop();
+    }
+  });
 });
