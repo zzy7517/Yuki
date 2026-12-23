@@ -58,6 +58,14 @@ import type { SessionMcp } from "./session";
 
 export type { SessionMcp } from "./session";
 export { mergeMcpServers } from "./session";
+export {
+  BROWSER_MCP_INSTRUCTIONS,
+  BROWSER_MCP_SERVER,
+  BROWSER_MCP_TOOL_NAMES,
+  browserMcpTools,
+  serveBrowserMcpTools,
+  type BrowserMcpToolDeps,
+} from "./browser";
 export { HUB_NAME } from "./hub";
 export { IDLE_MS } from "./backend";
 

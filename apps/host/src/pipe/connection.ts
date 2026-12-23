@@ -130,6 +130,7 @@ export function createConnection(
     try {
       const outcome = await deps.wire.dispatch(frame, {
         reply: (frame) => send(frame),
+        socketId: socket.id,
       });
       if (outcome.broadcast !== undefined) send(outcome.broadcast);
       if (!outcome.silent && requestId !== undefined) {

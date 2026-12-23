@@ -4,6 +4,8 @@
  */
 import type { CallFrame } from "@yuki/client-wire-proto";
 import type {
+  BrowserOperationActions,
+  BrowserOperationTarget,
   KnownStateTarget,
   OperationActions,
   OperationArgsOf,
@@ -11,7 +13,7 @@ import type {
   OperationTarget,
   StateSectionReaders,
 } from "@yuki/client-contracts";
-import type { OpMeta } from "./pipe/types";
+import type { OpContext, OpMeta } from "./pipe/types";
 import type { Wire } from "./pipe/wire-service";
 import { createHash } from "node:crypto";
 
@@ -232,6 +234,34 @@ export function op<
     action,
     async (call) => ({
       result: await run(new Args<OperationArgsOf<T, A>>(call)),
+    }),
+    meta,
+  );
+}
+
+/**
+ * Register an embedded-browser action (`taskWorkspace.browser*` or `browserHost.*`), typed
+ * directly against `@yuki/client-contracts`'s Wave 1 browser operation catalog and receiving
+ * `OpContext` (including `socketId` for reverse node ownership and disconnect cleanup).
+ */
+export function browserOp<
+  T extends BrowserOperationTarget,
+  A extends BrowserOperationActions[T][number],
+>(
+  wire: Wire,
+  target: T,
+  action: A,
+  run: (
+    args: Args<OperationArgsOf<T, A>>,
+    context: OpContext,
+  ) => OperationResultOf<T, A> | Promise<OperationResultOf<T, A>>,
+  meta: OpMeta = {},
+): () => void {
+  return wire.handle(
+    target,
+    action,
+    async (call, context) => ({
+      result: await run(new Args<OperationArgsOf<T, A>>(call), context),
     }),
     meta,
   );

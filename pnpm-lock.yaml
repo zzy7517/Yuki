@@ -280,6 +280,9 @@ importers:
       '@mastra/memory':
         specifier: 1.45.0
         version: 1.45.0(@mastra/core@1.91.0(express@5.3.0)(zod@4.6.7))
+      '@yuki/browser-engine':
+        specifier: '*'
+        version: link:../../packages/browser-engine
       '@yuki/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts

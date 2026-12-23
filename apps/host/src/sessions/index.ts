@@ -2204,6 +2204,17 @@ export class Sessions {
         },
       ) => Promise<TaskToolServer | undefined>)
     | undefined;
+  readonly #browserTools:
+    | ((
+        agentId: string,
+        conversationId: string | null,
+        scope?: {
+          projectId?: string;
+          chat: () => string | null;
+          isLeader: () => boolean;
+        },
+      ) => Promise<TaskToolServer | undefined>)
+    | undefined;
   readonly #rustAcceleration:
     | ((record: SessionRecord) => Promise<ProjectRustResolution>)
     | undefined;
@@ -2237,6 +2248,18 @@ export class Sessions {
             },
           ) => Promise<TaskToolServer | undefined>)
         | undefined;
+      /** Built-in `yuki-browser` MCP tools for non-Leader Worker and ordinary chat sessions. */
+      browserTools?:
+        | ((
+            agentId: string,
+            conversationId: string | null,
+            scope?: {
+              projectId?: string;
+              chat: () => string | null;
+              isLeader: () => boolean;
+            },
+          ) => Promise<TaskToolServer | undefined>)
+        | undefined;
       /** Resolve optional per-session Rust build acceleration (huacnlee/cargo) for `record`. */
       rustAcceleration?:
         | ((record: SessionRecord) => Promise<ProjectRustResolution>)
@@ -2255,6 +2278,7 @@ export class Sessions {
     this.#pricing = options.pricing ?? new PriceCatalog();
     this.#onUsage = options.onUsage;
     this.#conversationTools = options.conversationTools;
+    this.#browserTools = options.browserTools;
     this.#rustAcceleration = options.rustAcceleration;
   }
 
@@ -3269,6 +3293,30 @@ export class Sessions {
     return await ask.call(live.session, requestId, answer);
   }
 
+  #browserToolsFor(
+    record: SessionRecord,
+    leader: boolean,
+  ): Promise<TaskToolServer | undefined> | undefined {
+    // Leader sessions and naming turns are strictly barred from `yuki-browser`.
+    if (leader || record.purpose !== "chat") return undefined;
+    const isLeader = (): boolean => this.isLeader(record);
+    if (record.conversationId) {
+      const own = record.conversationId;
+      return this.#browserTools?.(record.agentId, own, {
+        chat: () => this.chatOf(record) ?? own,
+        isLeader,
+      });
+    }
+    if (record.projectId) {
+      return this.#browserTools?.(record.agentId, null, {
+        projectId: record.projectId,
+        chat: () => this.chatOf(record),
+        isLeader,
+      });
+    }
+    return undefined;
+  }
+
   #toolsFor(record: SessionRecord) {
     if (record.purpose !== "chat") return;
     // What a turn of this session is about is read each time a tool asks, never taken from when
@@ -3439,21 +3487,42 @@ export class Sessions {
   ) {
     this.#attaching.add(record.id);
     let tools: TaskToolServer | undefined;
+    let browserTools: TaskToolServer | undefined;
     let attached = false;
     try {
       tools = await this.#toolsFor(record);
+      browserTools = await this.#browserToolsFor(record, this.isLeader(record));
+      const combinedTools: TaskToolServer | undefined =
+        tools === undefined && browserTools === undefined
+          ? undefined
+          : {
+              server: (tools ?? browserTools)!.server,
+              async close() {
+                await Promise.allSettled([
+                  ...(tools === undefined ? [] : [tools.close()]),
+                  ...(browserTools === undefined ? [] : [browserTools.close()]),
+                ]);
+              },
+            };
       const taken = await this.#rejoin(
         record,
         agent,
-        tools,
+        combinedTools,
         options?.taskRunId,
         options?.observe === true,
+        tools?.server,
+        browserTools?.server,
       );
       attached = !("gone" in taken);
       return taken;
     } finally {
       this.#attaching.delete(record.id);
-      if (!attached) await tools?.close().catch(() => undefined);
+      if (!attached) {
+        await Promise.allSettled([
+          ...(tools === undefined ? [] : [tools.close()]),
+          ...(browserTools === undefined ? [] : [browserTools.close()]),
+        ]);
+      }
     }
   }
 
@@ -3463,6 +3532,8 @@ export class Sessions {
     tools?: TaskToolServer | undefined,
     taskRunId?: string | null | undefined,
     observing = false,
+    yukiServer?: McpServer | undefined,
+    browserServer?: McpServer | undefined,
   ): Promise<
     | { live: Live; outcome: Promise<RunOutcome> | null }
     | { gone: true; why: string }
@@ -3493,14 +3564,18 @@ export class Sessions {
       string,
       { url: string; headers: Readonly<Record<string, string>> }
     >();
+    const primaryServer = yukiServer ?? tools?.server;
     const yukiServed =
-      tools === undefined ? undefined : remote.servedOf(tools.server);
-    if (tools !== undefined && yukiServed !== undefined)
-      named.set(tools.server.name, yukiServed);
-    for (const server of this.#mcp?.serversFor(
-      record.agentId,
-      record.runtime,
-    ) ?? []) {
+      primaryServer === undefined ? undefined : remote.servedOf(primaryServer);
+    if (primaryServer !== undefined && yukiServed !== undefined)
+      named.set(primaryServer.name, yukiServed);
+    if (!this.isLeader(record) && browserServer !== undefined) {
+      const served = remote.servedOf(browserServer);
+      if (served !== undefined) named.set(browserServer.name, served);
+    }
+    for (const server of this.isLeader(record)
+      ? []
+      : (this.#mcp?.serversFor(record.agentId, record.runtime) ?? [])) {
       if (!("type" in server) || server.type !== "http") continue;
       const served = remote.servedOf(server);
       if (served !== undefined) named.set(server.name, served);
@@ -4366,10 +4441,35 @@ export class Sessions {
     const rawTools = await this.#toolsFor(first);
     if (leader && first.purpose === "chat" && !rawTools)
       throw new Unavailable("Leader sessions require the host tools.");
-    let tools: SessionTools | undefined = rawTools;
+    let rawBrowserTools: TaskToolServer | undefined;
+    if (!leader) {
+      try {
+        rawBrowserTools = await this.#browserToolsFor(first, leader);
+      } catch (error) {
+        await rawTools?.close().catch(() => undefined);
+        throw unavailable(first, error);
+      }
+    }
+    let tools: SessionTools | undefined =
+      rawTools === undefined && rawBrowserTools === undefined
+        ? undefined
+        : {
+            ...(rawTools === undefined ? {} : { server: rawTools.server }),
+            async close() {
+              await Promise.allSettled([
+                ...(rawTools === undefined ? [] : [rawTools.close()]),
+                ...(rawBrowserTools === undefined
+                  ? []
+                  : [rawBrowserTools.close()]),
+              ]);
+            },
+          };
     let catalogServers: readonly McpServer[] = leader
       ? []
-      : (this.#mcp?.serversFor(agent.id, first.runtime) ?? []);
+      : [
+          ...(rawBrowserTools === undefined ? [] : [rawBrowserTools.server]),
+          ...(this.#mcp?.serversFor(agent.id, first.runtime) ?? []),
+        ];
     if (
       machineId === null &&
       refused.mcpServers === undefined &&
@@ -4378,9 +4478,21 @@ export class Sessions {
     ) {
       if (remote === null && rawTools !== undefined) {
         try {
-          tools = await bridgeLocalTools(rawTools, this.#warn);
+          const bridgedYuki = await bridgeLocalTools(rawTools, this.#warn);
+          const prevBrowserTools = rawBrowserTools;
+          tools = {
+            server: bridgedYuki.server,
+            async close() {
+              await Promise.allSettled([
+                bridgedYuki.close(),
+                ...(prevBrowserTools === undefined
+                  ? []
+                  : [prevBrowserTools.close()]),
+              ]);
+            },
+          };
         } catch (error) {
-          await rawTools.close().catch(() => undefined);
+          await tools?.close().catch(() => undefined);
           throw unavailable(first, error);
         }
       }
@@ -4670,7 +4782,9 @@ export class Sessions {
           kept.userQuestions &&
           refused.userQuestions === undefined;
         const disallowed = disallowedToolsFor(record.runtime, refused, asks);
-        const mcpServers = mergeMcpServers(tools?.server, catalogServers);
+        const mcpServers = mergeMcpServers(tools?.server, catalogServers, {
+          leader,
+        });
         const leaderExtra = leader
           ? leaderOptions(record.runtime, refused, asks)
           : undefined;

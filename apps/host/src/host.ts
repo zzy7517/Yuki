@@ -42,9 +42,11 @@ import {
   type AgentPlacementsHook,
   type ConversationToolsHook,
   type Product,
+  type BrowserToolsHook,
   type UsageHook,
   registerProduct,
 } from "./product";
+import type { TaskBrowsersDeps } from "./tasks/browser";
 import { startMcp, type McpService } from "./mcp";
 import { Sessions } from "./sessions";
 import { type SkillsService, startSkills } from "./skills";
@@ -160,6 +162,13 @@ export interface HostOptions {
   localDaemon?: boolean | LocalDaemonOptions | undefined;
   /** Optional local Rust acceleration overrides (e.g. custom downloader/env in tests). */
   rustAcceleration?: LocalRustOptions | undefined;
+  /** Optional embedded browser overrides (limits, launch options, or test engine factory). */
+  browsers?:
+    | Pick<
+        TaskBrowsersDeps,
+        "limits" | "managedLaunch" | "platform" | "arch" | "createLocalEngine"
+      >
+    | undefined;
   /** Optional Yuki Relay endpoint (same-Wi-Fi LAN or public VPS) to connect outbound to. */
   relay?:
     | {
@@ -356,6 +365,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
   const conversationTools: ConversationToolsHook = {
     serve: async () => undefined,
   };
+  const browserTools: BrowserToolsHook = {
+    serve: async () => undefined,
+  };
   const usageHook: UsageHook = {
     onUsage: () => {},
   };
@@ -410,6 +422,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
     onUsage: (record) => usageHook.onUsage(record),
     conversationTools: (agentId, conversationId, scope) =>
       conversationTools.serve(agentId, conversationId, scope),
+    browserTools: (agentId, conversationId, scope) =>
+      browserTools.serve(agentId, conversationId, scope),
     rustAcceleration: async (record) => {
       const pid = projectIdForSession(record);
       const project = pid === null ? null : (projects.get(pid) ?? null);
@@ -465,6 +479,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
       ? {}
       : { namingTimeoutMs: options.namingTimeoutMs }),
     conversationTools,
+    browserTools,
+    ...(options.browsers === undefined ? {} : { browsers: options.browsers }),
     placements,
     usageHook,
     pricing,
@@ -713,6 +729,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
       // Its calls and its target go before the wire does; a look at the library that is under
       // way is not waited for, as it only writes what the library wants on the disk.
       skills?.stop();
+      await product.tasks.browsers
+        .dispose()
+        .catch((error: unknown) => warn(`[browser] ${String(error)}`));
       await pipe.stop();
       product.dispose();
       wire.dispose();

@@ -131,6 +131,7 @@ import type { SshHosts } from "./ssh/hosts";
 import { shellQuote } from "./ssh/run";
 import { messageOf, newId, type Store } from "./store";
 import { Tasks } from "./tasks";
+import type { TaskBrowsersDeps } from "./tasks/browser";
 import { TaskDrafts } from "./tasks/drafts";
 import { leaderRole, projectsLedBy } from "./tasks/standing";
 import { SharedReports } from "./tasks/shared-reports";
@@ -156,6 +157,21 @@ export interface ConversationToolsHook {
       chat: () => string | null;
       /** The request of another agent the turn under way answers, when it answers one. */
       request: () => string | null;
+    },
+  ): Promise<TaskToolServer | undefined>;
+}
+
+/**
+ * Built-in `yuki-browser` MCP server provider for non-Leader Worker and ordinary chat sessions.
+ */
+export interface BrowserToolsHook {
+  serve(
+    agentId: string,
+    conversationId: string | null,
+    scope?: {
+      projectId?: string;
+      chat: () => string | null;
+      isLeader: () => boolean;
     },
   ): Promise<TaskToolServer | undefined>;
 }
@@ -203,6 +219,14 @@ interface ProductDeps {
   /** How long an agent may take to tidy a chat's title; a test hands in a short one. */
   namingTimeoutMs?: number | undefined;
   conversationTools: ConversationToolsHook;
+  browserTools?: BrowserToolsHook | undefined;
+  /** Optional embedded browser overrides (for tests and custom launches). */
+  browsers?:
+    | Pick<
+        TaskBrowsersDeps,
+        "limits" | "managedLaunch" | "platform" | "arch" | "createLocalEngine"
+      >
+    | undefined;
   /** Where a skill is placed for an agent is looked at again when what it follows changes. */
   placements: AgentPlacementsHook;
   /** Optional hook called by `Sessions` whenever a usage row is recorded. */
@@ -890,6 +914,7 @@ export function registerProduct(deps: ProductDeps): Product {
     ...(deps.timer === undefined ? {} : { timer: deps.timer }),
     ...(deps.now === undefined ? {} : { now: deps.now }),
     ...(deps.taskRuns === undefined ? {} : { runs: deps.taskRuns }),
+    ...(deps.browsers === undefined ? {} : { browsers: deps.browsers }),
     pricing,
     dataDir: deps.dataDir,
     worktreesDir: deps.worktreesDir,
@@ -1018,6 +1043,10 @@ export function registerProduct(deps: ProductDeps): Product {
   };
   deps.conversationTools.serve = (agentId, conversationId, scope) =>
     tasks.serveConversationTools(agentId, conversationId, scope);
+  if (deps.browserTools !== undefined) {
+    deps.browserTools.serve = (agentId, conversationId, scope) =>
+      tasks.serveBrowserTools(agentId, conversationId, scope);
+  }
 
   const usage = new UsageLedger(store, {
     pricing,

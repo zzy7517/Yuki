@@ -183,6 +183,8 @@ export interface WorldOptions {
   ssh?: HostOptions["ssh"];
   /** Optional Rust acceleration test overrides forwarded to `startHost`. */
   rustAcceleration?: HostOptions["rustAcceleration"];
+  /** Optional embedded browser test overrides forwarded to `startHost`. */
+  browsers?: HostOptions["browsers"];
 }
 
 /** A host on a scratch directory, with one client on it, and what the host said to its log. */
@@ -227,6 +229,7 @@ export class World {
       ...(options.rustAcceleration === undefined
         ? {}
         : { rustAcceleration: options.rustAcceleration }),
+      ...(options.browsers === undefined ? {} : { browsers: options.browsers }),
     });
     const client = connect(`${host.url.replace("http://", "ws://")}/ws`);
     await client.greeted;
