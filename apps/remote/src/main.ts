@@ -119,6 +119,19 @@ async function environment(): Promise<void> {
 }
 
 async function daemon(): Promise<void> {
+  const loginShell = !has("--no-login-shell");
+  const loginTimeoutMs = number("--login-timeout-ms", 5_000);
+  let login: import("./login-env").LoginShellCapture | undefined;
+  if (loginShell) {
+    const { loginShellEnvironment } = await import("./login-env");
+    login = await loginShellEnvironment({ timeoutMs: loginTimeoutMs });
+    // Standalone daemon CLI initializes process.env once at the entrypoint so in-process OAR
+    // runtime adapters observe the user's login PATH and auth variables without makeServices
+    // side-effecting callers in-process.
+    for (const [name, value] of Object.entries(login.overlay)) {
+      process.env[name] = value;
+    }
+  }
   const { runDaemon } = await import("./daemon/daemon");
   const at = paths(option("--root"));
   const end = await runDaemon({
@@ -133,8 +146,9 @@ async function daemon(): Promise<void> {
       : {}),
     ...(has("--mcp-hold-ms") ? { mcpHoldMs: number("--mcp-hold-ms", 0) } : {}),
     ...(has("--ack-window") ? { ackWindow: number("--ack-window", 0) } : {}),
-    loginShell: !has("--no-login-shell"),
-    loginTimeoutMs: number("--login-timeout-ms", 5_000),
+    loginShell,
+    loginTimeoutMs,
+    ...(login === undefined ? {} : { login }),
     ...(option("--log-file") === undefined
       ? {}
       : { logFile: option("--log-file") ?? "" }),

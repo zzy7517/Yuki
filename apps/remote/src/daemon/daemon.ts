@@ -150,6 +150,8 @@ export interface DaemonOptions {
   /** Capture the login shell's environment for the CLIs (default on). */
   readonly loginShell?: boolean;
   readonly loginTimeoutMs?: number;
+  /** Pre-captured login-shell environment supplied by the CLI entrypoint (`main.ts`). */
+  readonly login?: LoginShellCapture;
   /** Where the log goes (default `<root>/logs/daemon.log`). */
   readonly logFile?: string;
   /** A module of runtimes to add to oar's own (a test's scripted CLI). */
@@ -437,7 +439,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
 
   // The login shell's environment, once, for everything the daemon starts.
   const login: LoginShellCapture =
-    options.loginShell === false
+    options.login ??
+    (options.loginShell === false
       ? {
           status: "fallback",
           shell: "",
@@ -451,7 +454,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         }
       : await loginShellEnvironment({
           timeoutMs: options.loginTimeoutMs ?? 5_000,
-        });
+        }));
   log(
     "login-shell",
     login.status === "captured" ? "captured" : "fallback",
@@ -484,9 +487,14 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     kernel,
   });
 
-  const library = machineLibrary(at.root, (message) => {
-    void log("library", message);
-  });
+  const library = machineLibrary(
+    at.root,
+    (message) => {
+      void log("library", message);
+    },
+    services.env.HOME || undefined,
+    services.env,
+  );
   const remoteSchedules = createRemoteSchedules({
     root: at.root,
     registry: services.registry,
@@ -958,6 +966,13 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         runtime.sessionCapabilities?.(installation)?.mcpTransports;
       const supportsStdio =
         mcpTransports === undefined || mcpTransports.includes("stdio");
+      const hasLoginOverlay = Object.keys(login.overlay).length > 0;
+      const shimMaxLineBytes = login.overlay.YUKI_MCP_SHIM_MAX_LINE_BYTES;
+      const shimEnv =
+        shimMaxLineBytes !== undefined &&
+        refused.mcpServerCredentials === undefined
+          ? { YUKI_MCP_SHIM_MAX_LINE_BYTES: shimMaxLineBytes }
+          : undefined;
       const given = (params.options ?? {}) as SessionOptions;
       const mcp = (params.mcp ?? []) as { name: string; bridgeId: string }[];
       // The host's tools come back over the bridge: a stdio MCP server the CLI starts.
@@ -977,13 +992,24 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
                   "--root",
                   at.root,
                 ],
+          ...(shimEnv === undefined ? {} : { env: shimEnv }),
         }),
       );
       let closeLocalMcp: (() => Promise<void>) | undefined;
       let handedOffLocalMcp = false;
       try {
         if (params.runtimeLibrary === true && !isLeaderLaunch(given)) {
-          const catalog = await library.servers(runtimeId);
+          const rawCatalog = await library.servers(runtimeId);
+          const catalog = hasLoginOverlay
+            ? rawCatalog.map((server) =>
+                "command" in server
+                  ? {
+                      ...server,
+                      env: { ...login.overlay, ...(server.env ?? {}) },
+                    }
+                  : server,
+              )
+            : rawCatalog;
           if (
             catalog.length > 0 &&
             refused.mcpServers === undefined &&
@@ -1012,7 +1038,24 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             bridged.push(...catalog);
           }
         }
-        const baseOptions: SessionOptions = machineOptions(given, bridged);
+        const uninjectedOptions: SessionOptions = machineOptions(
+          given,
+          bridged,
+        );
+        const overlayEnvInjected =
+          hasLoginOverlay &&
+          refused.env === undefined &&
+          uninjectedOptions.env === undefined;
+        const baseOptions: SessionOptions =
+          hasLoginOverlay && refused.env === undefined
+            ? {
+                ...uninjectedOptions,
+                env: {
+                  ...login.overlay,
+                  ...(uninjectedOptions.env ?? {}),
+                },
+              }
+            : uninjectedOptions;
         const rustReq = rustAccelerationOf(params.rustAcceleration);
         let rustActivation: RustSessionActivation = { status: "off" };
         let options: SessionOptions = baseOptions;
@@ -1026,7 +1069,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           } else {
             const resolved = await resolveRustSessionEnv({
               toolRoot: at.rustCargoFork,
-              env: process.env,
+              env: services.env,
             });
             if (!resolved.ok) {
               rustActivation = {
@@ -1054,8 +1097,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
               options = {
                 ...baseOptions,
                 env: {
+                  ...(hasLoginOverlay ? login.overlay : {}),
                   ...resolved.env,
-                  ...(baseOptions.env ?? {}),
+                  ...(uninjectedOptions.env ?? {}),
                 },
                 ...(note === undefined
                   ? {}
@@ -1096,23 +1140,25 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             );
           } catch (error) {
             if (
-              rustEnvInjected &&
-              baseOptions.env === undefined &&
+              (rustEnvInjected || overlayEnvInjected) &&
+              uninjectedOptions.env === undefined &&
               error instanceof oar.UnsupportedOptionError &&
               error.option === "env"
             ) {
               log(
                 "session",
-                "runtime refused env for Rust acceleration; retrying without it",
+                "runtime refused env overlay; retrying without injected env",
                 { hostId, runtimeId, message: error.message },
               );
-              rustActivation = {
-                status: "runtime_unsupported",
-                reason: error.message,
-              };
+              if (rustEnvInjected) {
+                rustActivation = {
+                  status: "runtime_unsupported",
+                  reason: error.message,
+                };
+              }
               session = await runtime.session(
                 params.installation as never,
-                baseOptions,
+                uninjectedOptions,
               );
             } else {
               throw error;
@@ -1858,7 +1904,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         idleMs,
         unattendedMs,
         retainBytes,
-        home: process.env.HOME ?? "",
+        home: services.env.HOME ?? process.env.HOME ?? "",
       }),
     ping: (client, id) =>
       respond(client, id, {
@@ -2112,7 +2158,12 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       respond(
         client,
         id,
-        await nativeUsage(entry?.runtimeId ?? "codex", root, entry?.session),
+        await nativeUsage(
+          entry?.runtimeId ?? "codex",
+          root,
+          entry?.session,
+          services.env.CODEX_HOME || undefined,
+        ),
       );
     },
     "session.members": async (client, id, params) =>
