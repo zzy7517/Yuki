@@ -19,6 +19,27 @@ import {
   sectionsOfStateTarget,
   STATE_TARGET_SECTIONS,
   stateTargets,
+  type ArrayStateSectionNameOf,
+  type BoardTaskDetail,
+  type BoardTaskView,
+  type ConversationInfo,
+  type DefaultListStateTarget,
+  type DynamicStateSectionPayloads,
+  type DynamicStateTargetPattern,
+  type InboxItemView,
+  type NativeChildDetailMeta,
+  type NativeChildStep,
+  type RecentPlace,
+  type RelayStatusView,
+  type ScheduleView,
+  type SessionLiveFactsView,
+  type StateListItemOf,
+  type StateSectionNameOf,
+  type StateSectionPayloadOf,
+  type StaticStateSectionPayloads,
+  type StaticStateTarget,
+  type WorkspaceCleanupSettings,
+  type WorkspaceTerminalStatusView,
 } from "../src/index";
 
 const hostSources = fileURLToPath(
@@ -295,5 +316,119 @@ describe("the wire state push catalog (STATE_TARGET_SECTIONS)", () => {
       sectionsOfStateTarget(stateTargets.workspaceTerminal("term_1")),
     ).toEqual(["status"]);
     expect(isKnownStateTarget("nonexistentTarget")).toBe(false);
+  });
+
+  it("maps every static and dynamic (target, section) pair to exact payload types (缝隙15)", () => {
+    type IsExact<A, B> =
+      (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
+        ? true
+        : false;
+    type Assert<T extends true> = T;
+
+    const _staticKeysCoverAll: Assert<
+      IsExact<keyof StaticStateSectionPayloads, StaticStateTarget>
+    > = true;
+    const _dynamicKeysCoverAll: Assert<
+      IsExact<keyof DynamicStateSectionPayloads, DynamicStateTargetPattern>
+    > = true;
+    const _schedulesList: Assert<
+      IsExact<StateSectionPayloadOf<"schedules", "list">, ScheduleView[]>
+    > = true;
+    const _relayStatus: Assert<
+      IsExact<StateSectionPayloadOf<"relay", "status">, RelayStatusView>
+    > = true;
+    const _workspacesSettings: Assert<
+      IsExact<
+        StateSectionPayloadOf<"workspaces", "settings">,
+        WorkspaceCleanupSettings
+      >
+    > = true;
+    const _convInfo: Assert<
+      IsExact<
+        StateSectionPayloadOf<`conversations.${string}`, "info">,
+        ConversationInfo | null
+      >
+    > = true;
+    const _taskDetail: Assert<
+      IsExact<StateSectionPayloadOf<`tasks.${string}`, "task">, BoardTaskDetail>
+    > = true;
+    const _sessionFacts: Assert<
+      IsExact<
+        StateSectionPayloadOf<`sessions.${string}`, "liveFacts">,
+        SessionLiveFactsView | null
+      >
+    > = true;
+    const _nativeChildMeta: Assert<
+      IsExact<
+        StateSectionPayloadOf<
+          `sessions.${string}.nativeChild.${string}`,
+          "meta"
+        >,
+        NativeChildDetailMeta
+      >
+    > = true;
+    const _nativeChildTail: Assert<
+      IsExact<
+        StateSectionPayloadOf<
+          `sessions.${string}.nativeChild.${string}`,
+          "tail"
+        >,
+        NativeChildStep[]
+      >
+    > = true;
+    const _terminalStatus: Assert<
+      IsExact<
+        StateSectionPayloadOf<`taskWorkspace.terminals.${string}`, "status">,
+        WorkspaceTerminalStatusView
+      >
+    > = true;
+    const _tasksArrays: Assert<
+      IsExact<ArrayStateSectionNameOf<"tasks">, "list" | "archived">
+    > = true;
+    const _archivedTaskItem: Assert<
+      IsExact<StateListItemOf<"tasks", "archived">, BoardTaskView>
+    > = true;
+    const _inboxItem: Assert<
+      IsExact<StateListItemOf<"inbox", "items">, InboxItemView>
+    > = true;
+    const _recentPlaceItem: Assert<
+      IsExact<StateListItemOf<"places", "recent">, RecentPlace>
+    > = true;
+    const _placesNotDefaultList: Assert<
+      "places" extends DefaultListStateTarget ? false : true
+    > = true;
+    const _schedulesIsDefaultList: Assert<
+      "schedules" extends DefaultListStateTarget ? true : false
+    > = true;
+
+    // Every section declared in STATE_TARGET_SECTIONS is a valid StateSectionNameOf<T>.
+    const totalSections = (
+      Object.keys(STATE_TARGET_SECTIONS) as StaticStateTarget[]
+    ).reduce((sum, key) => {
+      const names: readonly StateSectionNameOf<typeof key>[] =
+        STATE_TARGET_SECTIONS[key];
+      return sum + names.length;
+    }, 0);
+
+    expect(totalSections).toBeGreaterThan(35);
+    expect([
+      _staticKeysCoverAll,
+      _dynamicKeysCoverAll,
+      _schedulesList,
+      _relayStatus,
+      _workspacesSettings,
+      _convInfo,
+      _taskDetail,
+      _sessionFacts,
+      _nativeChildMeta,
+      _nativeChildTail,
+      _terminalStatus,
+      _tasksArrays,
+      _archivedTaskItem,
+      _inboxItem,
+      _recentPlaceItem,
+      _placesNotDefaultList,
+      _schedulesIsDefaultList,
+    ]).not.toContain(false);
   });
 });

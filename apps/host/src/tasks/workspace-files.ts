@@ -23,6 +23,7 @@ import { join } from "node:path";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
 import {
+  gitFailed,
   isRepository,
   knownToGit,
   LINE_CHARS_MAX,
@@ -97,10 +98,12 @@ export async function readWorkspaceFile(
   );
   if (!reply.ok) {
     if (reply.said !== `${what} (exit 1)`) {
-      checkout.warn(`[taskWorkspace] ${what}: ${reply.said}`);
-      throw new Refusal("git_failed", `git would not answer: ${reply.said}`, {
-        detail: reply.said.slice(0, 300),
-      });
+      throw gitFailed(
+        checkout,
+        what,
+        reply.said,
+        "Could not read workspace file.",
+      );
     }
     // Grep matched nothing: an empty file, or none at the path.
     const empty: ReadFile = { kind: "text", lines: [], truncated: false };

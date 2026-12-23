@@ -1,15 +1,23 @@
-import type {
-  WorkspaceChangeView,
-  WorkspaceComparison,
+import {
+  formatComparisonSnapshot,
+  type WorkspaceChangeView,
+  type WorkspaceComparison,
 } from "@yuki/client-contracts";
 import {
   isValidBranchRef,
   parseAheadBehind,
   selectAutomaticComparisonTarget,
 } from "@yuki/reposcan/workspace-ops";
+import { sanitizeSecretText } from "../redact";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
-import { CHANGES_MAX, readDiff, rowsOf, type Checkout } from "./workspace-git";
+import {
+  CHANGES_MAX,
+  gitFailed,
+  readDiff,
+  rowsOf,
+  type Checkout,
+} from "./workspace-git";
 
 export { isValidBranchRef };
 
@@ -29,27 +37,27 @@ const diffArgs = [
   "--find-renames",
 ];
 
+class ComparisonGitFailure extends Error {
+  constructor(readonly detail: string) {
+    super("Could not compare branches");
+  }
+}
+
 async function git(where: Checkout, ...args: string[]) {
   const reply = await where.machine.git(
     ["--no-replace-objects", ...args],
     where.path,
     "comparing branches",
   );
-  // Git's own words, and which question it did not answer, go with the refusal: the page is told
-  // no more than that the branches could not be compared, and whoever catches it says them
-  // (`saidOf`).
-  if (!reply.ok)
-    throw new Refusal("git_failed", "Could not compare branches", {
-      detail: `${args[0]}: ${reply.said}`.slice(0, 300),
-    });
+  if (!reply.ok) throw new ComparisonGitFailure(`${args[0]}: ${reply.said}`);
   return reply.stdout;
 }
 
 /** What a comparison that failed said: git's own words when it answered, the error's otherwise. */
 function saidOf(error: unknown): string {
-  return error instanceof Refusal
-    ? String(error.problem.params?.detail ?? error.message)
-    : messageOf(error);
+  return sanitizeSecretText(
+    error instanceof ComparisonGitFailure ? error.detail : messageOf(error),
+  );
 }
 
 export async function remoteRefs(where: Checkout) {
@@ -268,8 +276,9 @@ async function resolve(
     view.freshness = refresh;
   }
   view.branches = [...available.refs.keys()];
-  const oid = view.target && available.refs.get(view.target);
-  if (!oid) {
+  const targetName = view.target;
+  const oid = targetName ? available.refs.get(targetName) : undefined;
+  if (!targetName || !oid) {
     view.state = "missing";
     return;
   }
@@ -303,7 +312,7 @@ async function resolve(
     head,
     base,
     oid,
-    snapshot: [view.target, oid, base, head].join(":"),
+    snapshot: formatComparisonSnapshot({ target: targetName, oid, base, head }),
   };
 }
 
@@ -398,33 +407,45 @@ export async function committedDiff(
   path: string,
   from?: string,
 ) {
-  // The client token only detects stale rows. Never pass it to Git as a revision.
-  const range = await resolve(where, saved, false, initial(saved));
-  const gone = () =>
-    new Refusal("no_such_change", "No committed change for this path");
-  if (!range || range.snapshot !== snapshot)
-    throw new Refusal("stale_comparison", "Refresh the comparison");
-  const { base, head } = range;
-  const entries = await rawEntriesBetween(
-    where,
-    base,
-    head,
-    from ? [from, path] : undefined,
-  );
-  const entry = entries.find((one) => one.path === path);
-  if (!entry) throw gone();
-  const out = await git(
-    where,
-    "--literal-pathspecs",
-    ...diffArgs,
-    "--unified=3",
-    base,
-    head,
-    "--",
-    ...(entry.from ? [entry.from] : []),
-    path,
-  );
-  const diff = readDiff(path, out);
-  if (!diff) throw gone();
-  return { ...diff, change: entry.change, from: entry.from };
+  try {
+    // The client token only detects stale rows. Never pass it to Git as a revision.
+    const range = await resolve(where, saved, false, initial(saved));
+    const gone = () =>
+      new Refusal("no_such_change", "No committed change for this path");
+    if (!range || range.snapshot !== snapshot)
+      throw new Refusal("stale_comparison", "Refresh the comparison");
+    const { base, head } = range;
+    const entries = await rawEntriesBetween(
+      where,
+      base,
+      head,
+      from ? [from, path] : undefined,
+    );
+    const entry = entries.find((one) => one.path === path);
+    if (!entry) throw gone();
+    const out = await git(
+      where,
+      "--literal-pathspecs",
+      ...diffArgs,
+      "--unified=3",
+      base,
+      head,
+      "--",
+      ...(entry.from ? [entry.from] : []),
+      path,
+    );
+    const diff = readDiff(path, out);
+    if (!diff) throw gone();
+    return { ...diff, change: entry.change, from: entry.from };
+  } catch (error) {
+    if (error instanceof ComparisonGitFailure) {
+      throw gitFailed(
+        where,
+        "comparing committed diff",
+        error.detail,
+        "Could not compare branches.",
+      );
+    }
+    throw error;
+  }
 }

@@ -420,6 +420,20 @@ interface TasksDeps {
     projectId?: string;
     taskId?: string;
   }) => { tools: readonly HostTool[]; instructions?: string };
+  /** Resolve an authorized memory-log session pointer for a task's execution conversation without coupling `Tasks` to plugin key conventions. */
+  executionMemorySession?: (
+    context: {
+      agentId: string;
+      conversationId: string | null | (() => string | null);
+      projectId?: string;
+      taskId?: string;
+    },
+    detail: {
+      projectId?: string | null | undefined;
+      archivedAt?: number | null | undefined;
+      executionConversationId?: string | undefined;
+    },
+  ) => string | undefined;
   /** The free chat that is the global Leader's door, and the agent it is with; none was chosen. */
   globalLeader?:
     | (() => { conversationId: string; agentId: string } | null)
@@ -1365,41 +1379,8 @@ export class Tasks {
       archivedAt?: number | null | undefined;
       executionConversationId?: string | undefined;
     }): string | undefined => {
-      if (
-        detail.archivedAt != null ||
-        !detail.executionConversationId ||
-        !hasMemoryReadNow()
-      )
-        return undefined;
-      const execChat = this.#deps.conversations.get(
-        detail.executionConversationId,
-      );
-      if (!execChat || execChat.archived) return undefined;
-      const targetProject = detail.projectId
-        ? this.#deps.projects.get(detail.projectId)
-        : undefined;
-      if (
-        !targetProject ||
-        targetProject.kind !== "project" ||
-        targetProject.archived
-      )
-        return undefined;
-      const currentChatId = conversationIdOf();
-      const door = this.#deps.globalLeader?.();
-      if (
-        currentChatId !== null &&
-        door?.conversationId === currentChatId &&
-        door.agentId === agentId
-      )
-        return `conv:${detail.executionConversationId}`;
-      const currentChat =
-        currentChatId === null
-          ? undefined
-          : this.#deps.conversations.get(currentChatId);
-      const callerProjectId = currentChat?.projectId ?? scope?.projectId;
-      return callerProjectId === targetProject.id
-        ? `conv:${detail.executionConversationId}`
-        : undefined;
+      if (!hasMemoryReadNow()) return undefined;
+      return this.#deps.executionMemorySession?.(toolContext, detail);
     };
     const shared = {
       workerRuntime: workerRuntime(

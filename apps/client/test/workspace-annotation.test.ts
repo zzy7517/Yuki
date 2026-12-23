@@ -1,6 +1,7 @@
-import type {
-  WorkspaceDiffView,
-  WorkspaceStatusView,
+import {
+  formatComparisonSnapshot,
+  type WorkspaceDiffView,
+  type WorkspaceStatusView,
 } from "@yuki/client-contracts";
 import { WireError } from "@yuki/client-contracts/wire";
 import { expect, test } from "nsh/test";
@@ -222,6 +223,33 @@ test("baseline description distinguishes uncommitted branches, detached HEAD, an
   expect(describeDiffBaseline(withComparison, committedSnapshot)).toBe(
     "Committed (base origin/main 1234abcd → yuki/task-140 9f8e7d6c)",
   );
+
+  // Shared contract codec handles 64-char SHA-256 OIDs and rejects extra colons cleanly.
+  const sha256Snapshot = formatComparisonSnapshot({
+    target: "origin/main",
+    oid: "a".repeat(64),
+    base: "1234abcd" + "b".repeat(56),
+    head: "9f8e7d6c" + "c".repeat(56),
+  });
+  expect(
+    describeDiffBaseline(
+      {
+        ...workingStatus,
+        comparison: {
+          ...withComparison.comparison!,
+          committed: {
+            snapshot: sha256Snapshot,
+            changes: [],
+            truncated: false,
+          },
+        },
+      },
+      sha256Snapshot,
+    ),
+  ).toBe("Committed (base origin/main 1234abcd → yuki/task-140 9f8e7d6c)");
+  expect(
+    describeDiffBaseline(withComparison, "bad:colon:1234567:89abcde:fedcba9"),
+  ).toBe("Committed (base origin/main 5b3f1d09 → yuki/task-140)");
 });
 
 test("staleness check detects line edits, shifted line numbers, baseline changes, and diff load failures", () => {

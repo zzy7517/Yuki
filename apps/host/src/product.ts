@@ -673,6 +673,7 @@ export function registerProduct(deps: ProductDeps): Product {
     memoryLog,
     memoryNote,
     sessionMemoryTools,
+    executionMemorySession,
     registerMemory,
     disposeMemory,
   } = productMemory({
@@ -900,6 +901,7 @@ export function registerProduct(deps: ProductDeps): Product {
     globalLeader,
     occupied: () => engine.occupancies(),
     sessionTools: sessionMemoryTools,
+    executionMemorySession,
     // Agents asking other agents (`collab/`): made after the board, since its tools read it.
     collaboration: (who) =>
       collaboration.tools({

@@ -126,10 +126,11 @@ interface GitAnswer {
   readonly ms: number;
 }
 
-interface Services {
+export interface Services {
   readonly paths: Paths;
   readonly registry: Registry;
   readonly login: LoginShellCapture;
+  readonly env: Readonly<NodeJS.ProcessEnv>;
   places(
     callId: string,
     op: MachinePlaceOp | ProjectFilesOp | WorkspaceOp,
@@ -197,9 +198,11 @@ interface Services {
   rustUninstall(removeCache?: boolean): Promise<RustHostProbe>;
 }
 
-interface ServiceOptions {
+export interface ServiceOptions {
   readonly paths: Paths;
   readonly login: LoginShellCapture;
+  /** Base environment combined with `login.overlay` without mutating `process.env`. Defaults to `process.env`. */
+  readonly env?: Readonly<NodeJS.ProcessEnv> | undefined;
   /** A module of runtimes to add to oar's own (a test's scripted CLI); given the oar namespace, returning runtimes. */
   readonly withRuntimes?: string | undefined;
   /** Runtime offering build flavor: `"remote"` omits Pi SDK; `"host"` includes all local runtimes. */
@@ -233,10 +236,11 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
   const layerGuard = createLayerGuard();
   const warn =
     options.warn ?? ((message: string) => console.warn(`[remote] ${message}`));
-  // The daemon's environment is what it starts everything with: the login shell's PATH and
-  // variables are applied to it once, here.
-  for (const [name, value] of Object.entries(login.overlay))
-    process.env[name] = value;
+  // Combine base environment and login-shell overlay into an explicit snapshot without mutating process.env.
+  const daemonEnv: NodeJS.ProcessEnv = {
+    ...(options.env ?? process.env),
+    ...login.overlay,
+  };
 
   let extra: Runtime[] = [];
   if (options.withRuntimes !== undefined && options.withRuntimes !== "") {
@@ -261,11 +265,14 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
   const registry = offer.registry;
   const admin = new RuntimeAdmin();
   const depsTidy = new DepsTidy({ root: depsRoot(paths.worktrees), warn });
-  const machine = new Places({ home: homedir(), os: process.platform });
+  const machine = new Places({
+    home: daemonEnv.HOME ?? homedir(),
+    os: process.platform,
+  });
   const running = new Map<string, AbortController>();
 
-  /** Git's environment: `@yuki/reposcan`'s `gitEnv` of the daemon's, as the host's git is given of its own. */
-  const gitEnvironment = (): NodeJS.ProcessEnv => gitEnv(process.env);
+  /** Git's environment: `@yuki/reposcan`'s `gitEnv` over `daemonEnv` (`baseEnv + login.overlay`). */
+  const gitEnvironment = (): NodeJS.ProcessEnv => gitEnv(daemonEnv);
   /** Git asked for a task's worktree, the rules of `@yuki/reposcan` reading its answers (`worktree.ts` there). */
   const worktrees: GitRunner = {
     build: "remote",
@@ -372,6 +379,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     paths,
     registry,
     login,
+    env: daemonEnv,
     async places(callId, op, hooks) {
       const controller = new AbortController();
       running.set(callId, controller);
@@ -697,6 +705,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
       try {
         return await detectRustAcceleration({
           toolRoot: paths.rustCargoFork,
+          env: daemonEnv,
           checkLatest,
         });
       } catch (error) {
@@ -711,6 +720,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
       try {
         return await installRustAcceleration({
           toolRoot: paths.rustCargoFork,
+          env: daemonEnv,
           version,
         });
       } catch (error) {
@@ -725,6 +735,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
       try {
         return await updateRustAcceleration({
           toolRoot: paths.rustCargoFork,
+          env: daemonEnv,
           version,
         });
       } catch (error) {
@@ -739,6 +750,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
       try {
         return await rollbackRustAcceleration({
           toolRoot: paths.rustCargoFork,
+          env: daemonEnv,
           version,
         });
       } catch (error) {
@@ -753,6 +765,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
       try {
         return await uninstallRustAcceleration({
           toolRoot: paths.rustCargoFork,
+          env: daemonEnv,
           removeCache,
         });
       } catch (error) {

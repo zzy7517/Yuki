@@ -32,6 +32,7 @@ import {
 } from "./workspace-comparison";
 import { syncCheckoutBranch } from "./workspace-sync";
 import type { MachineOf } from "../machine-work";
+import { sanitizeSecretText } from "../redact";
 import { Refusal } from "../wire";
 import { layerTaskDirectory } from "./layerfs";
 import { listFiles, readWorkspaceFile } from "./workspace-files";
@@ -137,6 +138,7 @@ function opRefusal(
   code: WorkspaceOpError,
   detail?: string,
   path?: string,
+  warn?: (message: string) => void,
 ): Refusal {
   if (code === "no_workspace")
     return new Refusal("no_workspace", "This workspace is unavailable");
@@ -152,12 +154,12 @@ function opRefusal(
       "that file has no change to read in the task's workspace",
       path ? { path } : undefined,
     );
-  if (code === "git_failed")
-    return new Refusal(
-      "git_failed",
-      detail ? `git would not answer: ${detail}` : "Could not read git status",
-      detail ? { detail: detail.slice(0, 300) } : undefined,
-    );
+  if (code === "git_failed") {
+    if (detail) {
+      warn?.(`[taskWorkspace] git_failed: ${sanitizeSecretText(detail)}`);
+    }
+    return new Refusal("git_failed", "Could not read git status.");
+  }
   return new Refusal(code, "Workspace operation failed: " + code);
 }
 
@@ -291,7 +293,8 @@ export class TaskWorkspace {
         ...(refreshRemote ? { refreshRemote: true } : {}),
       });
       if (reply !== undefined) {
-        if ("error" in reply) throw opRefusal(reply.error, reply.detail);
+        if ("error" in reply)
+          throw opRefusal(reply.error, reply.detail, undefined, this.#warn);
         return reply.status;
       }
     }
@@ -361,7 +364,8 @@ export class TaskWorkspace {
         ...(committed !== undefined ? { committed } : {}),
       });
       if (reply !== undefined) {
-        if ("error" in reply) throw opRefusal(reply.error, reply.detail, path);
+        if ("error" in reply)
+          throw opRefusal(reply.error, reply.detail, path, this.#warn);
         return reply.diff;
       }
     }
@@ -391,13 +395,19 @@ export class TaskWorkspace {
         ...(committed !== undefined ? { committed } : {}),
       });
       if (reply !== undefined) {
-        if ("error" in reply) throw opRefusal(reply.error, reply.detail);
+        if ("error" in reply)
+          throw opRefusal(reply.error, reply.detail, undefined, this.#warn);
         const mapped: Record<string, TaskWorkspaceDiffBatchEntry> = {};
         for (const [key, entry] of Object.entries(reply.results)) {
           if (entry.ok) {
             mapped[key] = { ok: true, diff: entry.diff };
           } else {
-            const refusal = opRefusal(entry.error, entry.detail);
+            const refusal = opRefusal(
+              entry.error,
+              entry.detail,
+              undefined,
+              this.#warn,
+            );
             mapped[key] = {
               ok: false,
               code: refusal.problem.code,

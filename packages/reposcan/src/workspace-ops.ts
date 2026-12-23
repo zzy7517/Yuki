@@ -3,14 +3,15 @@
  * checkout so both local host checkouts and SSH remote daemons answer status, single-file diff,
  * branch comparison, and multi-file batch diff from one implementation.
  */
-import type {
-  WorkspaceChangeKind,
-  WorkspaceChangeView,
-  WorkspaceComparison,
-  WorkspaceDiffHunk,
-  WorkspaceDiffLine,
-  WorkspaceDiffView,
-  WorkspaceStatusView,
+import {
+  formatComparisonSnapshot,
+  type WorkspaceChangeKind,
+  type WorkspaceChangeView,
+  type WorkspaceComparison,
+  type WorkspaceDiffHunk,
+  type WorkspaceDiffLine,
+  type WorkspaceDiffView,
+  type WorkspaceStatusView,
 } from "@yuki/client-contracts";
 import { constants } from "node:fs";
 import { access, lstat, open } from "node:fs/promises";
@@ -947,7 +948,12 @@ export async function workspaceStatus(
         return view;
       }
       const base = bases[0]!;
-      const snapshot = [view.target, oid, base, head].join(":");
+      const snapshot = formatComparisonSnapshot({
+        target: view.target!,
+        oid,
+        base,
+        head,
+      });
 
       const mightBeDiverged =
         view.freshness !== "failed" &&
@@ -1148,7 +1154,11 @@ async function resolveComparisonRange(
   const bases = rowsOf(fork.stdout);
   if (bases.length !== 1) return undefined;
   const base = bases[0]!;
-  return { head, base, snapshot: [target, oid, base, head].join(":") };
+  return {
+    head,
+    base,
+    snapshot: formatComparisonSnapshot({ target, oid, base, head }),
+  };
 }
 
 async function untrackedFileAsDiff(

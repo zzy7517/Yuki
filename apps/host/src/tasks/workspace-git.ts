@@ -28,6 +28,7 @@ import type {
 } from "@yuki/client-contracts";
 import { NO_AUTHOR } from "../git";
 import type { Machine } from "../machine-work";
+import { sanitizeSecretText } from "../redact";
 import { Refusal } from "../wire";
 
 /**
@@ -78,7 +79,20 @@ const DIFF_LINES_MAX = 2500;
 
 /* ---------------------------------------------------------------- asking git */
 
-/** Git's stdout, or a `git_failed` refusal with its own words. */
+/** Log scrubbed raw git output to the host log and return a wire-safe `git_failed` refusal without leaking raw upstream stderr. */
+export function gitFailed(
+  checkout: Pick<Checkout, "warn">,
+  what: string,
+  rawSaid: string,
+  sentence = "Git could not complete the workspace operation.",
+): Refusal {
+  if (rawSaid !== "") {
+    checkout.warn(`[taskWorkspace] ${what}: ${sanitizeSecretText(rawSaid)}`);
+  }
+  return new Refusal("git_failed", sentence);
+}
+
+/** Git's stdout, or a wire-safe `git_failed` refusal with raw words logged only on the host. */
 async function askGit(
   checkout: Checkout,
   args: readonly string[],
@@ -86,9 +100,7 @@ async function askGit(
 ): Promise<string> {
   const reply = await checkout.machine.git(args, checkout.path, what);
   if (reply.ok) return reply.stdout;
-  throw new Refusal("git_failed", `git would not answer: ${reply.said}`, {
-    detail: reply.said.slice(0, 300),
-  });
+  throw gitFailed(checkout, what, reply.said);
 }
 
 /**
@@ -194,12 +206,11 @@ export async function readCheckoutStatus(
         minus: 0,
         truncated: false,
       };
-    throw new Refusal(
-      "git_failed",
-      `git would not answer: ${statusReply.said}`,
-      {
-        detail: statusReply.said.slice(0, 300),
-      },
+    throw gitFailed(
+      checkout,
+      "reading workspace status",
+      statusReply.said,
+      "Could not read git status.",
     );
   }
   const { branch, entries } = readStatus(statusReply.stdout);
@@ -316,9 +327,12 @@ async function countedChanges(
       what,
     );
     if (head.ok || head.said !== `${what} (exit 1)`)
-      throw new Refusal("git_failed", "Could not count what changed", {
-        ...(head.ok ? {} : { detail: head.said.slice(0, 300) }),
-      });
+      throw gitFailed(
+        checkout,
+        what,
+        head.ok ? "" : head.said,
+        "Could not count what changed.",
+      );
     return counts;
   }
   for (const line of out.split("\n")) {
@@ -506,10 +520,11 @@ export async function commitAll(
         "git_identity_missing",
         'Git has no author configured on that machine. Run `git config --global user.name "Your Name"` and `git config --global user.email "you@example.com"` there, then try again.',
       );
-    throw new Refusal(
-      "git_failed",
-      `the commit could not be made: ${made.said}`,
-      { detail: made.said.slice(0, 300) },
+    throw gitFailed(
+      checkout,
+      "making the commit",
+      made.said,
+      "The commit could not be made.",
     );
   }
   const named = await askedGit(

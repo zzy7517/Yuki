@@ -29,8 +29,7 @@
  *   differently, the probe's own markers except: they are the user's own on this machine, and
  *   no list of names would know which of them a CLI is configured by.
  */
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { runBoundedProcess, stopProcessSession } from "@yuki/runtimes/process";
 
 const START = "__YUKI_LOGIN_SHELL_ENV_START__";
 export const END = "__YUKI_LOGIN_SHELL_ENV_END__";
@@ -173,89 +172,36 @@ interface ProbeRun {
   readonly ms: number;
 }
 
-/** Every process of a session, by `/proc`: the probe's own, since `detached` made it a session leader. */
-function sessionMembers(sid: number): number[] {
-  if (!existsSync("/proc/self/stat")) return [];
-  const pids: number[] = [];
-  for (const entry of readdirSync("/proc")) {
-    const pid = Number(entry);
-    if (!Number.isInteger(pid)) continue;
-    // pid, state, ppid, pgrp, session: a parenthesis inside the comm would misalign this, as it would ps.
-    const match = /^(\d+) \(.+\) \S (\d+) (\d+) (\d+)/.exec(
-      readFileSync(`/proc/${entry}/stat`, "utf8"),
-    );
-    if (match !== null && (Number(match[4]) === sid || pid === sid))
-      pids.push(pid);
-  }
-  return pids;
-}
+/** Maximum login-shell environment output captured (4 MiB). */
+const MAX_PROBE_STDOUT = 4 * 1024 * 1024;
 
 /**
- * Run one probe to its end, or kill it at `timeoutMs`: answered at the deadline, with nothing
- * left of the session. An interactive shell gives each job a process group of its own, and a
- * grandchild holding the pipes would keep `close` from coming until it ended by itself.
+ * Run one probe to its end, or kill its entire detached session at `timeoutMs`: answered at the
+ * deadline (`settleOnTimeout: true`), with nothing left of the session (`stopProcessSession`).
+ * An interactive shell gives each job a process group of its own, and a grandchild holding the
+ * pipes would keep `close` from coming until it ended by itself.
  */
-function runProbe(
+async function runProbe(
   shell: string,
   args: string[],
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
 ): Promise<ProbeRun> {
-  return new Promise((resolve) => {
-    const startedAt = Date.now();
-    const out: Buffer[] = [];
-    const err: Buffer[] = [];
-    let settled = false;
-    let child: ChildProcess;
-    const finish = (
-      exitCode: number | null,
-      signal: NodeJS.Signals | null,
-      timedOut = false,
-    ): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        stdout: Buffer.concat(out),
-        stderr: Buffer.concat(err),
-        exitCode,
-        signal,
-        timedOut,
-        ms: Date.now() - startedAt,
-      });
-    };
-    const timer = setTimeout(() => {
-      // The whole session, not the group.
-      if (child.pid !== undefined)
-        for (const pid of sessionMembers(child.pid)) {
-          try {
-            process.kill(pid, "SIGKILL");
-          } catch {
-            // Already gone.
-          }
-        }
-      // Answered now: what is left of the session is killed, and not waited for.
-      finish(null, "SIGKILL", true);
-    }, timeoutMs);
-    try {
-      child = spawn(shell, args, {
-        env,
-        // On POSIX a session of its own: an interactive shell cannot take the foreground.
-        detached: process.platform !== "win32",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    } catch (error) {
-      finish(null, null);
-      void error;
-      return;
-    }
-    child.stdout?.on("data", (chunk: Buffer) => out.push(chunk));
-    child.stderr?.on("data", (chunk: Buffer) => err.push(chunk));
-    child.stdout?.on("error", () => undefined);
-    child.stderr?.on("error", () => undefined);
-    child.on("error", () => finish(null, null));
-    child.on("close", (code, signal) => finish(code, signal));
+  const result = await runBoundedProcess(shell, args, {
+    env,
+    limitMs: timeoutMs,
+    maxStdout: MAX_PROBE_STDOUT,
+    stop: (child) => stopProcessSession(child),
+    settleOnTimeout: true,
   });
+  return {
+    stdout: result.stdoutBytes,
+    stderr: result.stderrBytes,
+    exitCode: result.code,
+    signal: result.signal,
+    timedOut: result.timedOut,
+    ms: result.ms,
+  };
 }
 
 export interface LoginShellCapture {

@@ -14,7 +14,6 @@
     "./composer-paste": "./src/composer-paste.ts",
     "./composer-target": "./src/composer-target.ts",
     "./host-launcher": "./src/host-launcher.ts",
-    "./plugin-fields": "./src/plugin-fields.ts",
     "./routing": "./src/routing.ts",
     "./themes": "./src/themes.ts",
     "./tool-shape": "./src/tool-shape.ts",

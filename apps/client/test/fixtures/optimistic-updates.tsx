@@ -1,8 +1,5 @@
 import type {
   BoardTaskDetail,
-  ComposioPluginView,
-  LlmAccounts,
-  PluginView,
   RoutineInfo,
   RoutineSummary,
 } from "@yuki/client-contracts";
@@ -15,26 +12,6 @@ import { createHost, Host } from "../../src/services/host";
 
 const now = Date.UTC(2026, 10, 24, 12, 0);
 
-function makePlugin(name: string): PluginView {
-  return {
-    name,
-    version: "1.0.0",
-    description: `${name} tools`,
-    source: { kind: "local", path: `/tmp/${name}` },
-    enabled: true,
-    state: "ready",
-    skills: [],
-    servers: [],
-    fields: [],
-    reports: [],
-    requires: [],
-    machines: [],
-    headers: [],
-    agents: [],
-    problem: null,
-  };
-}
-
 function Fixture(props: { mode: string }) {
   const c = colors();
   const host = createHost();
@@ -44,14 +21,6 @@ function Fixture(props: { mode: string }) {
   const resolvers: (() => void)[] = [];
   const rejectors: ((err: Error) => void)[] = [];
 
-  const compactPlugin = signal<PluginView>(makePlugin("compact-plugin"));
-  const fullPlugin = signal<PluginView>(makePlugin("github"));
-  const composioPlugin = signal<ComposioPluginView>({
-    name: "@composio/gmail",
-    slug: "gmail",
-    state: "ready",
-    enabled: true,
-  });
   const steward = signal<string | null>("ada");
 
   const routine: RoutineInfo = {
@@ -89,20 +58,6 @@ function Fixture(props: { mode: string }) {
     artifacts: [],
     originConversationId: null,
     comments: 0,
-  };
-
-  const accounts: LlmAccounts = {
-    ready: true,
-    connectors: [{ id: "codex", name: "Codex", flow: "oauth_device" }],
-    connections: [
-      {
-        id: "acc1",
-        connector: "codex",
-        label: "Work",
-        state: "active",
-        createdAt: "2026-01-01",
-      },
-    ],
   };
 
   host.state.update((state) => ({
@@ -195,14 +150,6 @@ function Fixture(props: { mode: string }) {
           activity: [],
         },
       },
-      llm: {
-        version: 1,
-        revisions: {},
-        sections: {
-          accounts,
-          models: [],
-        },
-      },
       providers: {
         version: 1,
         revisions: {},
@@ -224,25 +171,7 @@ function Fixture(props: { mode: string }) {
         rejectors.push(reject);
       } else {
         resolvers.push(() => {
-          if (target === "plugins" && action === "setEnabled") {
-            const payload = args as { name: string; enabled: boolean };
-            if (payload.name === "compact-plugin") {
-              compactPlugin.update((item) => ({
-                ...item,
-                enabled: payload.enabled,
-              }));
-            } else if (payload.name === "github") {
-              fullPlugin.update((item) => ({
-                ...item,
-                enabled: payload.enabled,
-              }));
-            } else if (payload.name === "@composio/gmail") {
-              composioPlugin.update((item) => ({
-                ...item,
-                enabled: payload.enabled,
-              }));
-            }
-          } else if (target === "conversations" && action === "setSteward") {
+          if (target === "conversations" && action === "setSteward") {
             const payload = args as { agentId: string | null };
             steward.set(payload.agentId);
           } else if (target === "routines" && action === "update") {
@@ -298,35 +227,6 @@ function Fixture(props: { mode: string }) {
                 },
               };
             });
-          } else if (target === "llm" && action === "setEnabled") {
-            const payload = args as { id: string; enabled: boolean };
-            host.state.update((state) => {
-              const current = state.targets.llm?.sections
-                .accounts as LlmAccounts;
-              return {
-                ...state,
-                targets: {
-                  ...state.targets,
-                  llm: {
-                    ...state.targets.llm!,
-                    sections: {
-                      ...state.targets.llm!.sections,
-                      accounts: {
-                        ...current,
-                        connections: current.connections.map((item) =>
-                          item.id === payload.id
-                            ? {
-                                ...item,
-                                state: payload.enabled ? "active" : "disabled",
-                              }
-                            : item,
-                        ),
-                      },
-                    },
-                  },
-                },
-              };
-            });
           }
           resolve({} as never);
         });
@@ -374,5 +274,5 @@ function Fixture(props: { mode: string }) {
 }
 
 void Storage.getItem("mode").then((mode) =>
-  mount(() => <Fixture mode={mode ?? "plugin"} />),
+  mount(() => <Fixture mode={mode ?? "archive"} />),
 );

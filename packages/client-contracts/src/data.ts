@@ -1,4 +1,6 @@
 /** Serialized message and session data; additions are versioned here, not inherited from runtime classes. */
+import type { TokenBreakdown, TokenBreakdownWithRetention } from "./usage";
+
 export interface TextContent {
   type: "text";
   text: string;
@@ -32,13 +34,13 @@ export interface ToolCall {
   /** OpenAI Responses namespace for calls to dynamically loaded or namespaced tools. */
   namespace?: string;
 }
-export interface Usage {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  /** Subset of `cacheWrite` written with 1h retention. Only Anthropic reports this split. */
-  cacheWrite1h?: number;
+/**
+ * Single-turn or session message usage reading.
+ *
+ * Uses `totalTokens` (matching the OAR/pi-ai message schema rather than host aggregate `total`),
+ * omits `reasoning` when a provider gives no split, and breaks `cost` down by token component.
+ */
+export interface Usage extends TokenBreakdownWithRetention {
   /**
    * Reasoning/thinking tokens, when the provider reports them. This is a subset of
    * `output`: `output` already includes these tokens. Set to a number (possibly 0) by
@@ -46,11 +48,7 @@ export interface Usage {
    */
   reasoning?: number;
   totalTokens: number;
-  cost: {
-    input: number;
-    output: number;
-    cacheRead: number;
-    cacheWrite: number;
+  cost: TokenBreakdown & {
     total: number;
   };
 }

@@ -252,11 +252,19 @@ it("calls Cloud v2 with explicit scopes, flushes after synchronous writes, and o
   };
   const signal = new AbortController().signal;
   const cloud = cloudMemory("secret", "user", signal, request);
-  const receipt = await cloud.write("project-a", [
-    { id: "msg", at: 1234, text: "test" },
-  ]);
-  expect(receipt).toBe("yuki-msg");
-  await cloud.flush?.("project-a", String(receipt));
+  const receipt = await cloud.write(
+    "project-a",
+    [{ id: "msg", at: 1234, text: "test" }],
+    signal,
+  );
+  expect(receipt).toEqual({
+    kind: "pending_extraction",
+    extractionId: "yuki-msg",
+  });
+  if (receipt.kind !== "pending_extraction") {
+    throw new Error("Expected pending_extraction receipt");
+  }
+  await cloud.extract("project-a", receipt.extractionId, signal);
   expect(await cloud.read("project-a", "q", signal)).toBe("local preference");
   expect(requests.map((r) => r.url)).toEqual(
     ["add", "flush", "search"].map(

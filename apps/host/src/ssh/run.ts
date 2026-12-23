@@ -26,8 +26,8 @@
  * When nothing is told, ssh is in batch mode (`BatchMode=yes`), as it was when nothing could be
  * asked.
  */
-import { stopProcessGroup } from "@yuki/runtimes/process";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawnBoundedProcess } from "@yuki/runtimes/process";
+import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { SshFailure } from "@yuki/client-contracts";
 import type { Channel } from "./askpass";
@@ -424,57 +424,27 @@ function start(
   stdio: "ignore" | "pipe",
 ): {
   child: ChildProcess;
-  out: () => SshRun;
   tooMuch: () => boolean;
 } & Watched {
-  const child = spawn(program, [...args], {
+  const bounded = spawnBoundedProcess(program, args, {
     env: sshEnvironment(channel?.env),
-    stdio: [stdio, "pipe", "pipe"],
-    // On POSIX a session of its own: no terminal to read a word from, and a process group that
-    // a stop takes whole, what it started too.
-    detached: process.platform !== "win32",
+    stdin: stdio,
+    maxStdout: MAX_STDOUT,
+    maxStderr: MAX_STDERR,
+    killOnMaxStdout: false,
   });
-  const out: Buffer[] = [];
-  const err: Buffer[] = [];
-  let outSize = 0;
-  let errSize = 0;
-  let notThere = false;
-  let code: number | undefined;
-  let over: ((run: SshRun) => void) | undefined;
-  const done = new Promise<SshRun>((resolve) => (over = resolve));
-  child.stdout?.on("data", (chunk: Buffer) => {
-    outSize += chunk.length;
-    if (outSize <= MAX_STDOUT) out.push(chunk);
-  });
-  child.stderr?.on("data", (chunk: Buffer) => {
-    errSize += chunk.length;
-    if (errSize <= MAX_STDERR) err.push(chunk);
-  });
-  // A program that is not there is said by an error and no code; the run ends as it is.
-  child.on("error", () => {
-    if (code !== undefined) return;
-    notThere = true;
-    code = -1;
-    over?.(run());
-  });
-  child.on("close", (status) => {
-    if (code !== undefined) return;
-    code = status ?? -1;
-    over?.(run());
-  });
-  const run = (): SshRun => ({
-    code: code ?? -1,
-    stdout: Buffer.concat(out).toString("utf8"),
-    stderr: Buffer.concat(err).toString("utf8"),
-  });
+  const done: Promise<SshRun> = bounded.done.then((result) => ({
+    code: result.missing ? -1 : (result.code ?? -1),
+    stdout: result.stdout,
+    stderr: result.stderr,
+  }));
   return {
-    child,
-    out: run,
-    tooMuch: () => outSize > MAX_STDOUT,
+    child: bounded.child,
+    tooMuch: bounded.tooMuch,
     done,
-    ended: () => code !== undefined,
-    missing: () => notThere,
-    kill: () => stopProcessGroup(child),
+    ended: bounded.ended,
+    missing: bounded.missing,
+    kill: bounded.kill,
   };
 }
 

@@ -65,6 +65,11 @@ export class MemoryLogPlugin implements HostPlugin {
     return this.#active;
   }
 
+  /** Format the canonical memory-log session identifier for a host conversation without leaking key conventions. */
+  conversationSessionId(conversationId: string): string {
+    return `conv:${conversationId}`;
+  }
+
   activate(ctx: HostPluginContext): void {
     this.#controller = new AbortController();
     this.#active = true;
