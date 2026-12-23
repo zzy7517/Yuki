@@ -9,8 +9,9 @@ test("a status group of the task list folds from its head", async () => {
     height: 900,
     locale: "en-US",
   });
-  await app.waitFor("text:Write the notes");
+  await app.waitFor("label:List");
   await app.press("label:List");
+  await app.waitFor("text:Write the notes");
   await app.press("label:Group tasks by");
   await app.press("label:Status");
   await app.waitFor("label:Completed 1");

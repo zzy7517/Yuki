@@ -8,6 +8,8 @@ test("the Project filter keeps one project's tasks; the search and the archive's
     height: 800,
     locale: "en-US",
   });
+  await app.waitFor("label:Board");
+  await app.press("label:Board");
   await app.waitFor("text:Write the notes");
   expect(app.shows("text:Ship the site")).toBe(true);
   expect(app.shows("text:Orphan")).toBe(true);
@@ -19,15 +21,17 @@ test("the Project filter keeps one project's tasks; the search and the archive's
   await app.press("label:Notes");
   await app.waitFor("label:Project: Notes");
   expect(app.shows("text:Write the notes")).toBe(true);
-  // Overview excludes completed (`done`) tasks by default; Board still shows them under Notes.
-  expect(app.shows("text:Tidy the notes")).toBe(false);
+  expect(app.shows("text:Tidy the notes")).toBe(true);
   expect(app.shows("text:Ship the site")).toBe(false);
   expect(app.shows("text:Orphan")).toBe(false);
-  await app.press("label:Board");
-  await app.waitFor("text:Tidy the notes");
-  expect(app.shows("text:Ship the site")).toBe(false);
-  expect(app.shows("text:Orphan")).toBe(false);
+  // Overview also respects the Project filter without cluttering the dome with permanent labels.
   await app.press("label:Overview");
+  await app.waitFor("id:task-astrolabe-view");
+  expect(app.accessibility("id:astrolabe-star-uma-merak")?.label).toContain(
+    "Write the notes",
+  );
+  expect(app.shows("text:Ship the site")).toBe(false);
+  await app.press("label:Board");
   await app.waitFor("text:Write the notes");
 
   // The search is within the project; together they can hide every task. The empty state has one
@@ -71,6 +75,8 @@ test("the filter keeps saying which project is chosen when its last task leaves 
     height: 800,
     locale: "en-US",
   });
+  await app.waitFor("label:Board");
+  await app.press("label:Board");
   await app.waitFor("text:Write the notes");
   await app.press("label:Project: All projects");
   await app.waitFor("label:Site");
@@ -94,6 +100,8 @@ test("a task of several projects is under each of them", async () => {
     height: 800,
     locale: "en-US",
   });
+  await app.waitFor("label:Board");
+  await app.press("label:Board");
   await app.waitFor("text:Write the notes");
   await app.press("label:Project: All projects");
   await app.waitFor("label:Notes");
@@ -113,6 +121,8 @@ test("the filter says it in Chinese", async () => {
     height: 800,
     locale: "zh-CN",
   });
+  await app.waitFor("label:看板");
+  await app.press("label:看板");
   await app.waitFor("text:Write the notes");
   await app.press("label:项目：全部项目");
   await app.waitFor("text:项目");
@@ -140,8 +150,9 @@ test("a board column folds independently and the project chip removes only that 
     height: 800,
     locale: "en-US",
   });
-  await app.waitFor("text:Write the notes");
+  await app.waitFor("label:Board");
   await app.press("label:Board");
+  await app.waitFor("text:Write the notes");
   const column = "label:To do · 4";
   await app.press(column);
   expect(app.shows("text:Write the notes")).toBe(false);

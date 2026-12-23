@@ -12,7 +12,7 @@ test("a cancelled subtask stays under its parent in the grouped list, at any dep
     height: 900,
     locale: "en-US",
   });
-  await app.waitFor("text:Parent with a live child");
+  await app.waitFor("label:List");
   await app.press("label:List");
   // The grouped list's own heading; the Board view has none.
   await app.waitFor("text:Not part of anything");
