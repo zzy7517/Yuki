@@ -269,7 +269,7 @@ export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
         const ready = await readKeptMarker(entry, point);
         if (
           ready !== null &&
-          ready.workspaceDirs.length > 0 &&
+          hasMissingWorkspaceDirs(ready.workspaceDirs, at) &&
           (await compatibleWorkspaceRoot(entry, at))
         ) {
           await release(entry);
@@ -842,6 +842,22 @@ async function discardSeeded(trees: readonly SeededTree[]): Promise<void> {
       await discardCopy(item.path).catch(() => {});
     }
   }
+}
+
+/** Cheap check whether any recorded workspace sub-package directory exists without `node_modules`. */
+function hasMissingWorkspaceDirs(
+  workspaceDirs: readonly string[],
+  installRoot: string,
+): boolean {
+  for (const subDir of workspaceDirs) {
+    const subRel = join(...subDir.split("/"));
+    if (!insideWorktree(installRoot, subRel)) continue;
+    const pkgDir = join(installRoot, subRel);
+    const pkgInfo = lstatSync(pkgDir, { throwIfNoEntry: false });
+    if (pkgInfo?.isDirectory() !== true) continue;
+    if (!occupied(join(pkgDir, DEPENDENCIES))) return true;
+  }
+  return false;
 }
 
 /**
