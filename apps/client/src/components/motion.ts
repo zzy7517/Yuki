@@ -15,8 +15,6 @@ export const motion = {
   minShown: 500,
   /** One turn of a continuous indeterminate spinner. */
   spin: 800,
-  workLight: 1280,
-  dispatchSignal: 480,
   /** Action-icon spin (SpinningIcon): accelerates over the first 18%, sustains at ~600°/s,
    * decelerates over the last 18%, minimum 640 ms for one full turn, landing on a whole turn. */
   spinAction: {

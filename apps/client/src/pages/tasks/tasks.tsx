@@ -41,7 +41,10 @@ import { ViewMenu } from "./view-menu";
 import { type ActiveFilter, FilterBar } from "../../ui/filter-bar";
 import { TaskWorkspaceBoard } from "./workspace-board";
 import { TaskWorkspaceList } from "./workspace-list";
-import { PhoneSectorStrip, TaskWorkspaceOverview } from "./workspace-overview";
+import {
+  PhoneSectorStrip,
+  TaskWorkspaceAstrolabe,
+} from "./workspace-astrolabe";
 
 const taskViews = {
   Overview: "overviewView",
@@ -670,16 +673,14 @@ export function Tasks(props: {
                     </If>
                   }
                 >
-                  <TaskWorkspaceOverview
+                  <TaskWorkspaceAstrolabe
                     hidden={props.hidden}
                     layout={props.layout}
                     items={filtered()}
                     selected={props.selected}
-                    activeExecutor={executor()}
-                    onToggleExecutor={(agentId) =>
-                      executor.set(executor() === agentId ? "" : agentId)
-                    }
+                    canCreate={canCreate()}
                     onOpen={props.onOpen}
+                    onCreate={props.onCreate}
                   />
                 </If>
               </If>

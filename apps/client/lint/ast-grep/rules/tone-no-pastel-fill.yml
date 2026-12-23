@@ -6,8 +6,6 @@ ignores:
   - src/components/theme.ts
   - src/components/palettes.ts
   - src/pages/chat/workspace-diff.tsx
-  - src/pages/tasks/workspace-overview.tsx
-  - src/pages/tasks/workspace-telemetry-panel.tsx
 rule:
   kind: property_identifier
   regex: ^(blueFill|greenFill|warningFill|redFill)$
