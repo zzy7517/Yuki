@@ -8,6 +8,8 @@ test("a task in progress says its run is running only while it is; once stopped,
     height: 900,
     locale: "en-US",
   });
+  await app.waitFor("label:Board");
+  await app.press("label:Board");
   await app.waitFor("text:Stopped mid-way");
   await app.waitFor("text:Failed outright");
   const texts = app.texts();
@@ -42,6 +44,8 @@ test("in Chinese", async () => {
     height: 900,
     locale: "zh-CN",
   });
+  await app.waitFor("label:看板");
+  await app.press("label:看板");
   await app.waitFor("text:Stopped mid-way");
   const texts = app.texts();
   expect(texts.filter((text) => text === "运行中 1 分钟").length).toBe(2);
@@ -60,7 +64,7 @@ test("switching to List preserves the run result and the queue reason on each ta
     height: 900,
     locale: "en-US",
   });
-  await app.waitFor("text:Failed outright");
+  await app.waitFor("label:List");
   await app.press("label:List");
   await app.waitFor("text:Not part of anything");
   for (const [title, result] of [

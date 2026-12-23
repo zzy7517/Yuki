@@ -42,9 +42,13 @@ import { projectsOf } from "../../services/bindings";
 import { useHost } from "../../services/host";
 import { runtimeName } from "../../services/machine-refusal";
 import {
-  buildAstrolabeSvg,
+  type AstrolabeLabelInput,
+  buildAstrolabeInnerRingSvg,
+  buildAstrolabeMaterSvg,
+  buildAstrolabeWheelSvg,
   type ConstellationId,
   formatSiderealReadout,
+  layoutAstrolabeLabels,
   projectAstrolabe,
   type ProjectedStar,
   rotateSkyPoint,
@@ -53,24 +57,27 @@ import {
   starToneColor,
 } from "./astrolabe-sky";
 import { taskExecutorRuntime } from "./facts";
-import { statusName, TaskRunLine } from "./status";
+import { statusName } from "./status";
 
 /** Named layout constants on the 4px design grid (`design-grid`). */
 const coreSize = 84;
 const coreInnerSize = 76;
 const coreImageSize = 96;
+const coreKeepoutRadius = 56;
 const starHitSize = 36;
-const starLabelWidth = 132;
-const constellationLabelWidth = 148;
+const hoverPillWidth = 232;
+const hoverPillHeight = 28;
+const constellationLabelWidth = 128;
+const constellationLabelHeight = 24;
 const focusBarMaxWidth = 864;
 const focusTitleMaxWidth = 340;
 const phoneDomeHeight = 360;
 const tabletDomeHeight = 520;
 const dragThreshold = 4;
 const stepAngleRad = (18 * Math.PI) / 180;
-const driftStepRad = 0.0045;
+const driftStepRad = 0.0032;
 const inertiaFriction = 0.9;
-const tickMs = 32;
+const tickMs = 40;
 
 function executorLabel(
   task: BoardTaskView,
@@ -111,6 +118,7 @@ export function TaskWorkspaceAstrolabe(props: {
 
   const filter = signal<ConstellationId | "all">("all");
   const selectedId = signal("");
+  const hoveredId = signal("");
   const viewport = signal({ width: 0, height: 0 });
   const angleRad = signal(0);
   const autoDrift = signal(!reduceMotion());
@@ -142,6 +150,11 @@ export function TaskWorkspaceAstrolabe(props: {
       : undefined,
   );
 
+  const hoveredStar = computed(() => {
+    const cur = hoveredId();
+    return cur ? projection().starById.get(cur) : undefined;
+  });
+
   const domeSize = computed(() => {
     const vp = viewport();
     const width = vp.width > 0 ? vp.width : phone() ? 360 : 960;
@@ -155,25 +168,126 @@ export function TaskWorkspaceAstrolabe(props: {
             : 640;
     const radius = Math.max(
       108,
-      Math.min(width * (phone() ? 0.34 : 0.32), height * 0.41, 340),
+      Math.min(width * (phone() ? 0.32 : 0.31), height * 0.34, 300),
     );
-    return { width, height, cx: width / 2, cy: height / 2, radius };
+    const rawWheel = Math.ceil(
+      Math.max(radius * 3.1, Math.hypot(width, height)),
+    );
+    const wheelSize = rawWheel % 2 === 0 ? rawWheel : rawWheel + 1;
+    const rawInner = Math.ceil(radius * 0.68);
+    const innerRingSize = rawInner % 2 === 0 ? rawInner : rawInner + 1;
+    return {
+      width,
+      height,
+      cx: width / 2,
+      cy: height / 2,
+      radius,
+      wheelSize,
+      innerRingSize,
+    };
   });
 
-  const svgSrc = computed(() => {
+  // Static SVG layers: NEVER read `angleRad()`, so rotation/drift/drag never triggers
+  // SVG string reconstruction or async image re-decoding.
+  const materSvgSrc = computed(() => {
     const { width, height, radius } = domeSize();
     return `data:image/svg+xml,${encodeURIComponent(
-      buildAstrolabeSvg({
+      buildAstrolabeMaterSvg({
         width,
         height,
         radius,
-        angleRad: angleRad(),
+        colors: c(),
+      }),
+    )}`;
+  });
+
+  const wheelSvgSrc = computed(() => {
+    const { wheelSize, radius } = domeSize();
+    return `data:image/svg+xml,${encodeURIComponent(
+      buildAstrolabeWheelSvg({
+        size: wheelSize,
+        radius,
         projection: projection(),
         filter: filter(),
         selectedId: effectiveSelectedId(),
         colors: c(),
       }),
     )}`;
+  });
+
+  const innerRingSvgSrc = computed(() => {
+    const { innerRingSize, radius } = domeSize();
+    return `data:image/svg+xml,${encodeURIComponent(
+      buildAstrolabeInnerRingSvg({
+        size: innerRingSize,
+        radius,
+        colors: c(),
+      }),
+    )}`;
+  });
+
+  const wheelAngleDeg = computed(() => (angleRad() * 180) / Math.PI);
+
+  const labelLayout = computed(() => {
+    if (phone()) return new Map();
+    const { width, height, cx, cy, radius } = domeSize();
+    const angle = angleRad();
+    const proj = projection();
+    const selId = effectiveSelectedId();
+    const hov = hoveredStar();
+    const activeFilter = filter();
+    const inputs: AstrolabeLabelInput[] = [];
+
+    // Progressive disclosure: only the single hovered star gets a lightweight floating pill on the
+    // sky dome; clicked/selected stars show full details in the bottom focus bar.
+    if (hov) {
+      const pos = rotateSkyPoint(hov.nx, hov.ny, angle, cx, cy, radius);
+      inputs.push({
+        id: `hover:${hov.id}`,
+        anchorX: pos.x,
+        anchorY: pos.y,
+        width: hoverPillWidth,
+        height: hoverPillHeight,
+        priority: 0,
+      });
+    }
+
+    for (const item of proj.constellations) {
+      const pos = rotateSkyPoint(
+        item.spec.labelPos[0],
+        item.spec.labelPos[1],
+        angle,
+        cx,
+        cy,
+        radius,
+      );
+      inputs.push({
+        id: `const:${item.spec.id}`,
+        anchorX: pos.x,
+        anchorY: pos.y,
+        width: constellationLabelWidth,
+        height: constellationLabelHeight,
+        priority: activeFilter === item.spec.id ? 5 : 20,
+        preferCentered: true,
+      });
+    }
+
+    const avoidPoints = proj.stars
+      .filter((s) => s.overflow)
+      .map((s) => {
+        const pos = rotateSkyPoint(s.nx, s.ny, angle, cx, cy, radius);
+        return { x: pos.x, y: pos.y, radius: space[16] };
+      });
+
+    return layoutAstrolabeLabels(inputs, {
+      width,
+      height,
+      cx,
+      cy,
+      coreRadius: coreKeepoutRadius,
+      avoidPoints,
+      padBottom: selId ? 72 : 36,
+    });
   });
 
   const readout = computed(() => formatSiderealReadout(angleRad()));
@@ -391,10 +505,11 @@ export function TaskWorkspaceAstrolabe(props: {
             }
       }
     >
-      {/* Theme-aware Celestial Astrolabe SVG */}
+      {/* Layer 1: Static Non-Rotating Mater SVG (wash, horizon axes, cardinal pointers) */}
       <Image
+        testID="astrolabe-mater-svg"
         accessibilityElementsHidden
-        src={svgSrc()}
+        src={materSvgSrc()}
         fadeDuration={0}
         style={{
           position: "absolute",
@@ -406,51 +521,105 @@ export function TaskWorkspaceAstrolabe(props: {
         }}
       />
 
-      {/* Upright Constellation Names (rotate in position, stay horizontal!) */}
+      {/* Layer 2: Static Celestial Wheel SVG rotated via view transform (zero per-frame SVG rebuild) */}
+      <View
+        testID="astrolabe-wheel-layer"
+        accessibilityElementsHidden
+        style={{
+          position: "absolute",
+          left: domeSize().cx - domeSize().wheelSize / 2,
+          top: domeSize().cy - domeSize().wheelSize / 2,
+          width: domeSize().wheelSize,
+          height: domeSize().wheelSize,
+          transformOrigin: "50% 50%",
+          transform: [{ rotate: `${wheelAngleDeg().toFixed(2)}deg` }],
+          pointerEvents: "none",
+        }}
+      >
+        <Image
+          testID="astrolabe-wheel-svg"
+          accessibilityElementsHidden
+          src={wheelSvgSrc()}
+          fadeDuration={0}
+          style={{
+            width: domeSize().wheelSize,
+            height: domeSize().wheelSize,
+            pointerEvents: "none",
+          }}
+        />
+      </View>
+
+      {/* Layer 3: Compact Counter-Rotating Inner Reticle Ring */}
+      <View
+        testID="astrolabe-inner-ring-layer"
+        accessibilityElementsHidden
+        style={{
+          position: "absolute",
+          left: domeSize().cx - domeSize().innerRingSize / 2,
+          top: domeSize().cy - domeSize().innerRingSize / 2,
+          width: domeSize().innerRingSize,
+          height: domeSize().innerRingSize,
+          transformOrigin: "50% 50%",
+          transform: [{ rotate: `${(-wheelAngleDeg() * 0.45).toFixed(2)}deg` }],
+          pointerEvents: "none",
+        }}
+      >
+        <Image
+          testID="astrolabe-inner-ring-svg"
+          accessibilityElementsHidden
+          src={innerRingSvgSrc()}
+          fadeDuration={0}
+          style={{
+            width: domeSize().innerRingSize,
+            height: domeSize().innerRingSize,
+            pointerEvents: "none",
+          }}
+        />
+      </View>
+
+      {/* Upright Constellation Names (collision-resolved, stay horizontal!) */}
       <Each
         of={projection().constellations}
         key={(item) => `cname-${item.spec.id}`}
       >
         {(item) => {
-          const pos = () => {
-            const { cx, cy, radius } = domeSize();
-            return rotateSkyPoint(
-              item().spec.labelPos[0],
-              item().spec.labelPos[1],
-              angleRad(),
-              cx,
-              cy,
-              radius,
-            );
-          };
+          const placed = () => labelLayout().get(`const:${item().spec.id}`);
           const inFilter = () =>
             filter() === "all" || filter() === item().spec.id;
           return (
-            <View
-              style={{
-                position: "absolute",
-                left: pos().x - constellationLabelWidth / 2,
-                top: pos().y - space[8],
-                width: constellationLabelWidth,
-                alignItems: "center",
-                opacity: inFilter() ? 1 : opacity.disabled,
-                pointerEvents: "none",
-              }}
-            >
-              <Label
-                variant="caption"
-                weight={item().complete ? weight.strong : weight.medium}
-                tone={item().complete ? "warning" : "muted"}
-                lines={1}
-              >
-                {`${localizedText(item().spec.en, item().spec.zh)} · ${item().lit}/${item().total}`}
-              </Label>
-            </View>
+            <If when={!phone() && placed()?.visible ? placed() : undefined}>
+              {(box) => (
+                <View
+                  testID={`astrolabe-constellation-label-${item().spec.id}`}
+                  style={{
+                    position: "absolute",
+                    left: box().x,
+                    top: box().y,
+                    width: box().width,
+                    height: box().height,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    paddingHorizontal: space[4],
+                    opacity: inFilter() ? 1 : opacity.disabled,
+                    pointerEvents: "none",
+                  }}
+                >
+                  <Label
+                    variant="caption"
+                    weight={item().complete ? weight.strong : weight.medium}
+                    tone={item().complete ? "warning" : "muted"}
+                    lines={1}
+                  >
+                    {`${localizedText(item().spec.en, item().spec.zh)} · ${item().lit}/${item().total}`}
+                  </Label>
+                </View>
+              )}
+            </If>
           );
         }}
       </Each>
 
-      {/* Interactive Rotated Star Hit-Targets & Upright Star Names */}
+      {/* Interactive Rotated Star Hit-Targets (serene sky by default; details disclosed on hover/click) */}
       <Each of={projection().stars} key={(star) => star.id}>
         {(star) => {
           const pos = () => {
@@ -465,116 +634,142 @@ export function TaskWorkspaceAstrolabe(props: {
             );
           };
           const isSel = () => effectiveSelectedId() === star().id;
+          const isHovered = () => hoveredId() === star().id;
           const inFilter = () =>
             filter() === "all" ||
             star().constId === filter() ||
             star().constId === "outer-ring";
-          const openTask = () =>
-            star().task && star().state !== "lit" ? star().task : undefined;
-          const showStarNameOnly = () =>
-            !phone() && !openTask() && (isSel() || filter() === star().constId);
           const detailText = () =>
             star().task
-              ? `#${star().task!.number} ${star().task!.title}`
+              ? star().overflow
+                ? star().task!.title
+                : `#${star().task!.number} ${star().task!.title}`
               : uiText("astrolabeUnlitTitle");
           return (
-            <>
-              <View
-                testID={`astrolabe-star-${star().id}`}
-                role="button"
-                accessibilityLabel={uiText("astrolabeStarLabel", {
-                  constellation: constellationNameOf(star()),
-                  star: starDisplayName(star()),
-                  detail: detailText(),
-                })}
-                accessibilityState={{ selected: isSel() }}
-                onPress={() => selectedId.set(isSel() ? "" : star().id)}
-                focusVisibleStyle={focusRing(c(), "inset")}
-                style={{
-                  position: "absolute",
-                  left: pos().x - starHitSize / 2,
-                  top: pos().y - starHitSize / 2,
-                  width: starHitSize,
-                  height: starHitSize,
-                  borderRadius: radius.pill,
-                  cursor: "pointer",
-                  opacity: inFilter() ? 1 : opacity.disabled,
-                }}
-              />
-              <If when={!phone() ? openTask() : undefined}>
-                {(task) => (
-                  <View
-                    style={{
-                      position: "absolute",
-                      left: pos().x - starLabelWidth / 2,
-                      top: pos().y + space[16],
-                      width: starLabelWidth,
-                      alignItems: "center",
-                      gap: space[1],
-                      opacity: inFilter() ? 1 : opacity.disabled,
-                      pointerEvents: "none",
-                    }}
-                  >
-                    <If
-                      when={task().status === "in_progress"}
-                      else={
-                        <Label
-                          variant="caption"
-                          weight={weight.medium}
-                          tone={
-                            star().state === "review"
-                              ? "warning"
-                              : star().state === "failed"
-                                ? "red"
-                                : "muted"
-                          }
-                          mono
-                          lines={1}
-                        >
-                          {`${starDisplayName(star())} #${task().number}`}
-                        </Label>
-                      }
-                    >
-                      <TaskRunLine task={task()} variant="caption" />
-                    </If>
-                    <Label
-                      variant="caption"
-                      weight={isSel() ? weight.strong : weight.medium}
-                      tone="ink"
-                      lines={1}
-                    >
-                      {task().title}
-                    </Label>
-                  </View>
-                )}
-              </If>
-              <If when={showStarNameOnly()}>
-                <View
-                  style={{
-                    position: "absolute",
-                    left: pos().x - starLabelWidth / 2,
-                    top: pos().y - space[24],
-                    width: starLabelWidth,
-                    alignItems: "center",
-                    opacity: inFilter() ? 1 : opacity.disabled,
-                    pointerEvents: "none",
-                  }}
-                >
-                  <Label
-                    variant="caption"
-                    weight={weight.medium}
-                    tone="mutedInk"
-                    mono
-                    lines={1}
-                  >
-                    {starDisplayName(star())}
-                  </Label>
-                </View>
-              </If>
-            </>
+            <View
+              testID={`astrolabe-star-${star().id}`}
+              role="button"
+              accessibilityLabel={uiText("astrolabeStarLabel", {
+                constellation: constellationNameOf(star()),
+                star: starDisplayName(star()),
+                detail: detailText(),
+              })}
+              accessibilityState={{ selected: isSel() }}
+              onPress={() => selectedId.set(isSel() ? "" : star().id)}
+              onMouseEnter={() => hoveredId.set(star().id)}
+              onMouseLeave={() => {
+                if (hoveredId() === star().id) hoveredId.set("");
+              }}
+              onFocus={() => hoveredId.set(star().id)}
+              onBlur={() => {
+                if (hoveredId() === star().id) hoveredId.set("");
+              }}
+              focusVisibleStyle={focusRing(c(), "inset")}
+              style={{
+                position: "absolute",
+                left: pos().x - starHitSize / 2,
+                top: pos().y - starHitSize / 2,
+                width: starHitSize,
+                height: starHitSize,
+                borderRadius: radius.pill,
+                borderWidth: isHovered() && !isSel() ? border.hair : 0,
+                borderColor: starToneColor(star().state, c()),
+                cursor: "pointer",
+                opacity: inFilter() ? 1 : opacity.disabled,
+              }}
+            />
           );
         }}
       </Each>
+
+      {/* Progressive-Disclosure Hover Pill (shown only for the single hovered/focused star) */}
+      <If
+        when={
+          !phone() && hoveredStar()
+            ? (() => {
+                const star = hoveredStar()!;
+                const box = labelLayout().get(`hover:${star.id}`);
+                return box?.visible ? { star, box } : undefined;
+              })()
+            : undefined
+        }
+      >
+        {(entry) => {
+          const star = () => entry().star;
+          const task = () => star().task;
+          return (
+            <View
+              testID="astrolabe-hover-pill"
+              style={{
+                position: "absolute",
+                left: entry().box.x,
+                top: entry().box.y,
+                width: entry().box.width,
+                height: entry().box.height,
+                ...row,
+                paddingHorizontal: space[8],
+                gap: space[4],
+                borderRadius: radius.md,
+                borderWidth: border.hair,
+                borderColor: c().strong,
+                backgroundColor: c().surface,
+                boxShadow: shadow().popover,
+                pointerEvents: "none",
+              }}
+            >
+              <StatusDot
+                color={starToneColor(star().state, c())}
+                running={star().state === "running"}
+                failed={star().state === "failed"}
+              />
+              <If
+                when={task()}
+                else={
+                  <Label
+                    variant="caption"
+                    tone="mutedInk"
+                    lines={1}
+                    style={{ flex: 1, minWidth: 0 }}
+                  >
+                    {`${starDisplayName(star())} · ${uiText("astrolabeUnlitTitle")}`}
+                  </Label>
+                }
+              >
+                {(t) => (
+                  <>
+                    <Label
+                      variant="caption"
+                      weight={weight.medium}
+                      tone={
+                        star().state === "review"
+                          ? "warningInk"
+                          : star().state === "failed"
+                            ? "red"
+                            : star().state === "running"
+                              ? "blue"
+                              : "muted"
+                      }
+                      mono
+                      style={{ flexShrink: 0 }}
+                    >
+                      {`#${t().number}`}
+                    </Label>
+                    <Label
+                      variant="caption"
+                      weight={weight.medium}
+                      tone="ink"
+                      lines={1}
+                      style={{ flex: 1, minWidth: 0 }}
+                    >
+                      {t().title}
+                    </Label>
+                  </>
+                )}
+              </If>
+            </View>
+          );
+        }}
+      </If>
 
       {/* Centered Circular Yuki Core (Polaris anchor — always upright!) */}
       <View
@@ -732,7 +927,9 @@ export function TaskWorkspaceAstrolabe(props: {
                               number: t().number,
                               title: t().title,
                             })
-                          : `#${t().number} ${t().title}`}
+                          : star().overflow
+                            ? t().title
+                            : `#${t().number} ${t().title}`}
                       </Label>
                       <View style={{ ...row, gap: space[4] }}>
                         <If when={rt()}>
