@@ -222,7 +222,8 @@ test("Git projects, tasks, local projects, free chats, and Global Leader all sho
   });
   // Cross-machine Git project (`machineId: null`): never disappears, aligns to most-recently-used online checkout (GpuNode).
   await app.waitFor("id:subscription-bar");
-  expect(app.texts()).toContain("Quota");
+  expect(app.shows("id:subscription-host-trigger")).toBe(false);
+  expect(app.texts()).not.toContain("Quota");
   expect(app.texts()).not.toContain("Most used");
   expect(app.texts()).not.toContain("GpuNode");
   expect(app.texts()).not.toContain("1/3");
@@ -269,7 +270,8 @@ test("multi-host carousel rotates every 30s and pauses on hover, open overview, 
   const clock = app.clock;
   if (!clock) throw new Error("Expected a manual clock");
   await app.waitFor("id:subscription-bar");
-  expect(app.texts()).toContain("Quota");
+  expect(app.shows("id:subscription-host-trigger")).toBe(false);
+  expect(app.texts()).not.toContain("Quota");
   expect(app.texts()).not.toContain("Home");
   expect(app.texts()).not.toContain("1/3");
   expect(app.texts()).toContain("42%");
@@ -309,13 +311,15 @@ test("multi-host carousel rotates every 30s and pauses on hover, open overview, 
   await clock.fastForward(30_500);
   expect(app.texts()).toContain("73%");
 
-  // Opening the all-hosts overview popover pauses rotation until closed.
-  await app.press("id:subscription-host-trigger");
+  // Opening the all-hosts overview popover by hovering a segment pauses rotation even after leaving the bar into the card.
+  await app.hover("text:73%");
   await app.waitFor("id:subscription-overview");
+  await app.hover("id:subscription-overview-host-gpu");
   await clock.fastForward(40_000);
   expect(app.texts()).toContain("73%");
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("id:subscription-overview"));
+  await app.hover("label:Elsewhere");
   await clock.fastForward(30_500);
   expect(app.texts()).toContain("42%");
 });
@@ -332,14 +336,15 @@ test("single eligible host stays stationary and never rotates", async () => {
   const clock = app.clock;
   if (!clock) throw new Error("Expected a manual clock");
   await app.waitFor("id:subscription-bar");
-  expect(app.texts()).toContain("Quota");
+  expect(app.shows("id:subscription-host-trigger")).toBe(false);
+  expect(app.texts()).not.toContain("Quota");
   expect(app.texts()).not.toContain("Home");
   expect(app.texts()).toContain("42%");
   await clock.fastForward(65_000);
   expect(app.texts()).toContain("42%");
 });
 
-test("left Quota trigger supports desktop hover and click toggle for all-hosts overview, host switch, and source detail refresh", async () => {
+test("hovering any CLI segment opens all-hosts overview without flickering across segments or triggering on empty bar space, and clicking opens source details", async () => {
   const app = await open("./fixtures/subscription-multi-host.tsx", {
     platform: "macos",
     locale: "en-US",
@@ -348,20 +353,26 @@ test("left Quota trigger supports desktop hover and click toggle for all-hosts o
     urlScheme: "yuki://fixture/global-leader",
   });
   await app.waitFor("id:subscription-bar");
-  expect(app.texts()).toContain("Quota");
+  expect(app.shows("id:subscription-host-trigger")).toBe(false);
+  expect(app.texts()).not.toContain("Quota");
   expect(app.texts()).not.toContain("Most used");
   expect(app.texts()).not.toContain("Home");
   expect(app.texts()).not.toContain("1/3");
 
-  // Clicking the Quota trigger on desktop opens the overview; clicking again closes it.
-  await app.press("id:subscription-host-trigger");
-  await app.waitFor("id:subscription-overview");
-  await app.press("id:subscription-host-trigger");
-  await app.waitUntil(() => !app.shows("id:subscription-overview"));
-  await app.hover("label:Elsewhere");
+  // HoverCard trigger wraps only the natural width of the CLI segments, leaving trailing empty space outside.
+  const bar = app.layout("id:subscription-bar")!;
+  const segments = app.layout("id:subscription-bar-segments")!;
+  expect(bar.x + bar.width - (segments.x + segments.width)).toBeGreaterThan(
+    400,
+  );
 
-  // Hover left trigger -> opens all-hosts overview showing online & offline hosts.
-  await app.hover("id:subscription-host-trigger");
+  // Hovering the empty right-hand space of the bar (center of the 1200px bar) does not open the overview.
+  await app.hover("id:subscription-bar");
+  await app.wait(350);
+  expect(app.shows("id:subscription-overview")).toBe(false);
+
+  // Hovering the first CLI segment opens the all-hosts overview showing online & offline hosts.
+  await app.hover("text:42%");
   await app.waitFor("id:subscription-overview");
   const overviewTexts = app.texts();
   expect(overviewTexts).toContain("All hosts subscription usage");
@@ -373,18 +384,24 @@ test("left Quota trigger supports desktop hover and click toggle for all-hosts o
   expect(overviewTexts).toContain("88%");
   expect(overviewTexts).toContain("73%");
 
-  // Moving pointer into the overview card keeps it open.
+  // Moving directly to an adjacent CLI segment keeps the overview open without closing or flickering.
+  await app.hover("id:subscription-bar-segments >> text:17%");
+  await app.wait(350);
+  expect(app.shows("id:subscription-overview")).toBe(true);
+
+  // Moving pointer smoothly into the overview card keeps it open.
   await app.hover("id:subscription-overview-host-gpu");
   await app.wait(300);
   expect(app.shows("id:subscription-overview")).toBe(true);
 
-  // Moving pointer away from both trigger and overview closes it.
+  // Moving pointer away from both segments and overview closes it.
   await app.hover("label:Elsewhere");
   await app.waitUntil(() => !app.shows("id:subscription-overview"));
 
-  // Re-hover trigger and click GpuNode to switch the bottom bar immediately and close the overview.
-  await app.hover("id:subscription-host-trigger");
+  // Hovering the second segment also opens the overview, and clicking GpuNode switches host and closes overview.
+  await app.hover("id:subscription-bar-segments >> text:17%");
   await app.waitFor("id:subscription-overview");
+  await app.hover("id:subscription-overview-host-gpu");
   await app.press("id:subscription-overview-host-gpu");
   await app.waitUntil(() => !app.shows("id:subscription-overview"));
   expect(app.texts()).toContain("73%");
@@ -392,17 +409,21 @@ test("left Quota trigger supports desktop hover and click toggle for all-hosts o
   // Outgoing host segments finish their vertical cross-transition and unmount cleanly.
   await app.waitUntil(() => !app.texts().includes("42%"));
 
-  // Clicking a right-side source segment still opens single-source details and refreshes it.
-  await app.press("text:73%");
+  // Hovering a segment then clicking it automatically dismisses the overview and opens the single-source detail modal.
+  await app.hover("id:subscription-bar-segments >> text:73%");
+  await app.waitFor("id:subscription-overview");
+  await app.press("id:subscription-bar-segments >> text:73%");
   await app.waitFor("text:Subscription usage");
+  expect(app.shows("id:subscription-overview")).toBe(false);
   await app.press("label:Refresh subscription usage");
   await app.waitFor("text:79%");
   await app.press("label:Close");
   await app.waitUntil(() => !app.shows("text:Subscription usage"));
+  expect(app.shows("id:subscription-overview")).toBe(false);
   expect(app.texts()).toContain("79%");
 });
 
-test("Chinese locale shows the concise Quota button and reducedMotion swaps immediately on 30s tick", async () => {
+test("Chinese locale omits the Quota button and reducedMotion swaps immediately on 30s tick", async () => {
   const app = await open("./fixtures/subscription-multi-host.tsx", {
     platform: "web",
     locale: "zh-CN",
@@ -415,7 +436,8 @@ test("Chinese locale shows the concise Quota button and reducedMotion swaps imme
   const clock = app.clock;
   if (!clock) throw new Error("Expected a manual clock");
   await app.waitFor("id:subscription-bar");
-  expect(app.texts()).toContain("额度");
+  expect(app.shows("id:subscription-host-trigger")).toBe(false);
+  expect(app.texts()).not.toContain("额度");
   expect(app.texts()).not.toContain("最高已用");
   expect(app.texts()).not.toContain("Home");
   expect(app.texts()).not.toContain("1/3");
@@ -426,7 +448,7 @@ test("Chinese locale shows the concise Quota button and reducedMotion swaps imme
   expect(app.texts()).not.toContain("42%");
 });
 
-test("non-hover touch layout toggles all-hosts overview on press and switches host", async () => {
+test("non-hover touch layout omits the Quota trigger and opens single-source details on segment press", async () => {
   const app = await open("./fixtures/subscription-multi-host.tsx", {
     platform: "ios",
     locale: "en-US",
@@ -434,71 +456,18 @@ test("non-hover touch layout toggles all-hosts overview on press and switches ho
     height: 844,
     urlScheme: "yuki://fixture/global-leader/phone",
   });
-  await app.waitFor("id:subscription-host-trigger");
-  expect(app.texts()).toContain("Quota");
+  await app.waitFor("id:subscription-bar");
+  expect(app.shows("id:subscription-host-trigger")).toBe(false);
+  expect(app.texts()).not.toContain("Quota");
   expect(app.texts()).not.toContain("Home");
-  await app.press("id:subscription-host-trigger");
-  await app.waitFor("id:subscription-overview");
-  await app.press("id:subscription-host-trigger");
-  await app.waitUntil(() => !app.shows("id:subscription-overview"));
-  await app.press("id:subscription-host-trigger");
-  await app.waitFor("id:subscription-overview");
-  expect(app.texts()).toContain("DevBox");
-  await app.press("id:subscription-overview-host-dev");
-  await app.waitUntil(() => !app.shows("id:subscription-overview"));
-  expect(app.texts()).not.toContain("DevBox");
-  expect(app.texts()).toContain("88%");
+  await app.press("text:42%");
+  await app.waitFor("text:Subscription usage");
+  expect(app.shows("id:subscription-overview")).toBe(false);
+  await app.press("label:Close");
+  await app.waitUntil(() => !app.shows("text:Subscription usage"));
 });
 
-test("left Quota trigger keeps text visible without a resting frame or shadow and reveals its frame on hover or open overview", async () => {
-  const app = await open("./fixtures/subscription-multi-host.tsx", {
-    platform: "macos",
-    locale: "en-US",
-    width: 1200,
-    height: 820,
-    urlScheme: "yuki://fixture/global-leader",
-  });
-  const theme = palette("light");
-  const allSides = (color: string) => [color, color, color, color];
-  await app.waitFor("id:subscription-host-trigger");
-  expect(app.texts()).toContain("Quota");
-
-  const restBox = app.layout("id:subscription-host-trigger");
-  const restStyle = app.viewStyle("id:subscription-host-trigger");
-  expect(restStyle?.backgroundColor ?? null).toBeNull();
-  expect(restStyle?.boxShadow ?? null).toBeNull();
-  expect(restStyle?.borderWidths).toEqual([1, 1, 1, 1]);
-  expect(restStyle?.borderColors).toEqual(allSides("#00000000"));
-
-  // Hover reveals the neutral frame and highlight without shifting layout.
-  await app.hover("id:subscription-host-trigger");
-  const hoverBox = app.layout("id:subscription-host-trigger");
-  const hoverStyle = app.viewStyle("id:subscription-host-trigger");
-  expect(hoverBox?.width).toBe(restBox?.width);
-  expect(hoverBox?.height).toBe(restBox?.height);
-  expect(hoverStyle?.backgroundColor).toBe(rgba(theme.selected));
-  expect(hoverStyle?.borderColors).toEqual(allSides(rgba(theme.strong)));
-  expect(hoverStyle?.boxShadow ?? null).toBeNull();
-
-  // While the overview popover is open and pointer moves into it, the trigger keeps its active frame.
-  await app.waitFor("id:subscription-overview");
-  await app.hover("id:subscription-overview-host-gpu");
-  const openStyle = app.viewStyle("id:subscription-host-trigger");
-  expect(openStyle?.backgroundColor).toBe(rgba(theme.selected));
-  expect(openStyle?.borderColors).toEqual(allSides(rgba(theme.ink)));
-  expect(openStyle?.boxShadow ?? null).toBeNull();
-
-  // Leaving both trigger and popover closes it and restores the borderless resting style.
-  await app.hover("label:Elsewhere");
-  await app.waitUntil(() => !app.shows("id:subscription-overview"));
-  const afterStyle = app.viewStyle("id:subscription-host-trigger");
-  expect(afterStyle?.backgroundColor ?? null).toBeNull();
-  expect(afterStyle?.boxShadow ?? null).toBeNull();
-  expect(afterStyle?.borderWidths).toEqual([1, 1, 1, 1]);
-  expect(afterStyle?.borderColors).toEqual(allSides("#00000000"));
-});
-
-test("desktop removes the sidebar Settings footer and places an icon-only Settings button at the trailing edge of SubscriptionBar", async () => {
+test("desktop removes the sidebar Settings footer and places an icon-only Settings button at the leading edge of SubscriptionBar", async () => {
   const app = await workspace(1440);
   await app.waitFor("id:subscription-bar");
 
@@ -511,26 +480,33 @@ test("desktop removes the sidebar Settings footer and places an icon-only Settin
   await app.press("label:Expand sidebar");
   await app.waitFor("label:Collapse sidebar");
 
-  // The bottom bar shows Quota on the left and a single icon-only Settings button on the far right.
+  // The bottom bar places a single icon-only Settings button on the far left, followed by CLI segments (and no Quota button).
   const bar = app.layout("id:subscription-bar")!;
-  const quota = app.layout("id:subscription-host-trigger")!;
   const settingsWrap = app.layout("id:subscription-bar-settings")!;
   const settingsBtn = app.layout("id:subscription-bar >> label:Settings")!;
+  const segments = app.layout("id:subscription-bar-segments")!;
+  expect(app.shows("id:subscription-host-trigger")).toBe(false);
   expect(app.shows("id:subscription-bar-settings-icon")).toBe(true);
   expect(app.shows("id:subscription-bar >> text:Settings")).toBe(false);
   expect(app.shows("id:subscription-bar-settings-dot")).toBe(false);
   expect(settingsBtn.clipped).toBe(false);
   expect(settingsBtn.width).toBe(control.sm);
   expect(settingsBtn.height).toBe(control.sm);
-  expect(
-    Math.abs(
-      bar.x + bar.width - space[8] - (settingsWrap.x + settingsWrap.width),
-    ),
-  ).toBeLessThanOrEqual(1);
-  expect(settingsWrap.x - (quota.x + quota.width)).toBeGreaterThan(400);
+  expect(Math.abs(settingsWrap.x - (bar.x + space[8]))).toBeLessThanOrEqual(1);
+  expect(segments.x).toBeGreaterThanOrEqual(
+    settingsWrap.x + settingsWrap.width,
+  );
+  expect(bar.x + bar.width - (segments.x + segments.width)).toBeGreaterThan(
+    400,
+  );
   expect(
     app.accessibility("id:subscription-bar >> label:Settings")?.selected,
   ).toBe(false);
+
+  // Hovering the leading Settings button does not trigger the subscription overview HoverCard.
+  await app.hover("id:subscription-bar-settings");
+  await app.wait(350);
+  expect(app.shows("id:subscription-overview")).toBe(false);
 
   // Clicking opens Settings while keeping SubscriptionBar fixed in place and highlighting the button.
   await app.press("id:subscription-bar >> label:Settings");
@@ -555,7 +531,7 @@ test("desktop removes the sidebar Settings footer and places an icon-only Settin
   app.dispose();
 });
 
-test("desktop and tablet keep the trailing Settings icon button visible even when no host has subscription readings", async () => {
+test("desktop and tablet keep the leading Settings icon button visible even when no host has subscription readings", async () => {
   for (const [width, scheme] of [
     [1440, "yuki://fixture/leader/quota-empty/?conversation=main-site"],
     [1440, "yuki://fixture/leader/?conversation=main-site"],
@@ -570,17 +546,14 @@ test("desktop and tablet keep the trailing Settings icon button visible even whe
     });
     await app.waitFor("id:subscription-bar");
     expect(app.shows("id:subscription-host-trigger")).toBe(false);
+    expect(app.shows("id:subscription-bar-segments")).toBe(false);
     expect(app.shows("id:subscription-bar >> text:设置")).toBe(false);
     expect(app.shows("id:subscription-bar >> label:设置")).toBe(true);
     expect(app.count("label:设置")).toBe(1);
     const bar = app.layout("id:subscription-bar")!;
     const settingsBtn = app.layout("id:subscription-bar >> label:设置")!;
     expect(settingsBtn.clipped).toBe(false);
-    expect(
-      Math.abs(
-        bar.x + bar.width - space[8] - (settingsBtn.x + settingsBtn.width),
-      ),
-    ).toBeLessThanOrEqual(1);
+    expect(Math.abs(settingsBtn.x - (bar.x + space[8]))).toBeLessThanOrEqual(1);
     await app.press("id:subscription-bar >> label:设置");
     await app.waitFor("id:settings-page");
     expect(
@@ -610,7 +583,7 @@ test("SubscriptionBar settings icon shows the update corner mark and accessible 
   app.dispose();
 });
 
-test("phone keeps Settings in More tab and omits the trailing Settings icon from SubscriptionBar", async () => {
+test("phone keeps Settings in More tab and omits the leading Settings icon from SubscriptionBar", async () => {
   const withReadings = await workspace(390);
   await withReadings.waitFor("id:subscription-bar");
   expect(withReadings.shows("id:subscription-bar-settings")).toBe(false);
