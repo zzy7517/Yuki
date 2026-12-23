@@ -28,6 +28,7 @@ import {
 } from "nsh";
 import { showToast } from "../../components/toast";
 import { uiText } from "../../i18n";
+import { getLru, mapOf, setLru } from "../../services/bounded-lru";
 import { useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
 import {
@@ -43,6 +44,7 @@ import {
   type TaskAnnotationAccess,
 } from "./workspace-annotation";
 import {
+  codeOf,
   commitFailure,
   notGit,
   opensOnDiff,
@@ -185,7 +187,8 @@ export function getWorkspaceFilePlace(
   host: object,
   key: string,
 ): number | undefined {
-  return places.get(host)?.get(key)?.row;
+  const map = places.get(host);
+  return map ? getLru(map, key)?.row : undefined;
 }
 
 export function setWorkspaceFilePlace(
@@ -195,19 +198,9 @@ export function setWorkspaceFilePlace(
   path: string,
   row: number,
 ): void {
-  let map = places.get(host);
-  if (!map) {
-    map = new Map();
-    places.set(host, map);
-  }
+  const map = mapOf(places, host);
   if (map.get(key)?.row === row) return;
-  map.delete(key);
-  map.set(key, { checkout, path, row });
-  while (map.size > READINGS_MAX) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
-  }
+  setLru(map, key, { checkout, path, row }, READINGS_MAX);
 }
 
 export type WorkspacePlaceKind = "diff" | "diff-split" | "file";
@@ -289,12 +282,30 @@ function sameFile(a: WorkspaceFileView | undefined, b: WorkspaceFileView) {
     if (a.lines[i] !== b.lines[i]) return false;
   return true;
 }
+
+function sameStringList(
+  a: readonly string[] | undefined,
+  b: readonly string[],
+): boolean {
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+export interface WorkspaceTreeSnapshot {
+  files: string[];
+  truncated: boolean;
+  /** Resolved checkout root path when read, to discard stale snapshots if a binding moves. */
+  path?: string | undefined;
+}
+
 const readings = new WeakMap<object, Map<string, Reading>>();
 /** Where the reader's eyes were in each view: the row at the top of its list. */
 const places = new WeakMap<object, Map<string, PlaceEntry>>();
-/** Last status snapshot per (host, origin, target) so center tabs open without waiting for another status RTT. */
+/** Last status and tree snapshots per (host, origin, target) so switching tasks paints immediately. */
 const statusCache = new WeakMap<object, Map<string, WorkspaceStatusView>>();
-const STATUS_CACHE_MAX = 32;
+const treeCache = new WeakMap<object, Map<string, WorkspaceTreeSnapshot>>();
+const SNAPSHOT_CACHE_MAX = 32;
 const PREFETCH_CONCURRENCY = 2;
 const AUTO_REFRESH_DEBOUNCE_MS = 200;
 
@@ -433,7 +444,7 @@ export function workspaceActivitySignature(
   return "";
 }
 
-function statusCacheKey(
+function workspaceSnapshotKey(
   address: string | undefined,
   target: WorkspaceTarget,
 ): string {
@@ -451,7 +462,8 @@ export function getWorkspaceStatusSnapshot(
   address: string | undefined,
   target: WorkspaceTarget,
 ): WorkspaceStatusView | undefined {
-  return statusCache.get(host)?.get(statusCacheKey(address, target));
+  const map = statusCache.get(host);
+  return map ? getLru(map, workspaceSnapshotKey(address, target)) : undefined;
 }
 
 export function setWorkspaceStatusSnapshot(
@@ -460,19 +472,12 @@ export function setWorkspaceStatusSnapshot(
   target: WorkspaceTarget,
   view: WorkspaceStatusView,
 ): void {
-  let map = statusCache.get(host);
-  if (!map) {
-    map = new Map();
-    statusCache.set(host, map);
-  }
-  const key = statusCacheKey(address, target);
-  map.delete(key);
-  map.set(key, view);
-  while (map.size > STATUS_CACHE_MAX) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
-  }
+  setLru(
+    mapOf(statusCache, host),
+    workspaceSnapshotKey(address, target),
+    view,
+    SNAPSHOT_CACHE_MAX,
+  );
 }
 
 export function clearWorkspaceStatusSnapshot(
@@ -480,7 +485,38 @@ export function clearWorkspaceStatusSnapshot(
   address: string | undefined,
   target: WorkspaceTarget,
 ): void {
-  statusCache.get(host)?.delete(statusCacheKey(address, target));
+  statusCache.get(host)?.delete(workspaceSnapshotKey(address, target));
+}
+
+export function getWorkspaceTreeSnapshot(
+  host: object,
+  address: string | undefined,
+  target: WorkspaceTarget,
+): WorkspaceTreeSnapshot | undefined {
+  const map = treeCache.get(host);
+  return map ? getLru(map, workspaceSnapshotKey(address, target)) : undefined;
+}
+
+export function setWorkspaceTreeSnapshot(
+  host: object,
+  address: string | undefined,
+  target: WorkspaceTarget,
+  snapshot: WorkspaceTreeSnapshot,
+): void {
+  setLru(
+    mapOf(treeCache, host),
+    workspaceSnapshotKey(address, target),
+    snapshot,
+    SNAPSHOT_CACHE_MAX,
+  );
+}
+
+export function clearWorkspaceTreeSnapshot(
+  host: object,
+  address: string | undefined,
+  target: WorkspaceTarget,
+): void {
+  treeCache.get(host)?.delete(workspaceSnapshotKey(address, target));
 }
 
 function readingCheckoutKey(
@@ -509,10 +545,10 @@ export function getCachedWorkspaceDiff(
   committed: string | null,
   from: string | null,
 ): WorkspaceDiffView | undefined {
+  const map = readings.get(host);
+  if (!map) return undefined;
   const checkout = readingCheckoutKey(address, target, rootPath ?? "");
-  return readings
-    .get(host)
-    ?.get(readingEntryKey(checkout, path, committed, from))?.diff;
+  return getLru(map, readingEntryKey(checkout, path, committed, from))?.diff;
 }
 
 export function rememberWorkspaceDiff(
@@ -525,21 +561,16 @@ export function rememberWorkspaceDiff(
   from: string | null,
   view: WorkspaceDiffView,
 ): void {
-  let readCache = readings.get(host);
-  if (!readCache) {
-    readCache = new Map();
-    readings.set(host, readCache);
-  }
+  const readCache = mapOf(readings, host);
   const checkout = readingCheckoutKey(address, target, rootPath ?? "");
   const key = readingEntryKey(checkout, path, committed, from);
   const existing = readCache.get(key);
-  readCache.delete(key);
-  readCache.set(key, { ...existing, checkout, path, diff: view });
-  while (readCache.size > READINGS_MAX) {
-    const oldest = readCache.keys().next().value;
-    if (oldest === undefined) break;
-    readCache.delete(oldest);
-  }
+  setLru(
+    readCache,
+    key,
+    { ...existing, checkout, path, diff: view },
+    READINGS_MAX,
+  );
 }
 
 export function createWorkspaceState(
@@ -660,8 +691,17 @@ export function createWorkspaceState(
     });
   }
   const instanceId = Symbol("workspace-state");
-  const files = signal<string[] | undefined>(undefined);
-  const partial = signal(false);
+  const expectedTreePath = seededDefault?.path ?? options.initialRootPath;
+  const rawSeededTree = getWorkspaceTreeSnapshot(host, address, defaultTarget);
+  const seededTree =
+    rawSeededTree &&
+    (!expectedTreePath ||
+      !rawSeededTree.path ||
+      rawSeededTree.path === expectedTreePath)
+      ? rawSeededTree
+      : undefined;
+  const files = signal<string[] | undefined>(seededTree?.files);
+  const partial = signal(seededTree?.truncated ?? false);
   const offsets = { files: 0, changes: 0 };
   const offset = (kind: WorkspaceTab): number => offsets[kind];
   const setOffset = (kind: WorkspaceTab, y: number): void => {
@@ -729,10 +769,8 @@ export function createWorkspaceState(
     draftVersion();
     return [...(cache()?.keys() ?? [])];
   });
-  const readCache = readings.get(host) ?? new Map<string, Reading>();
-  readings.set(host, readCache);
-  const readPlaces = places.get(host) ?? new Map<string, PlaceEntry>();
-  places.set(host, readPlaces);
+  const readCache = mapOf(readings, host);
+  const readPlaces = mapOf(places, host);
   /** The checkout on disk: host, requested target, and resolved checkout path. */
   const checkoutOf = (checkout: WorkspaceTarget, dir: string) =>
     readingCheckoutKey(address, checkout, dir);
@@ -750,13 +788,7 @@ export function createWorkspaceState(
   };
   /** The file an answer was read for: what the panel draws before it asks again. */
   function remember(key: string, reading: Reading) {
-    readCache.delete(key);
-    readCache.set(key, reading);
-    while (readCache.size > READINGS_MAX) {
-      const oldest = readCache.keys().next().value;
-      if (oldest === undefined) break;
-      readCache.delete(oldest);
-    }
+    setLru(readCache, key, reading, READINGS_MAX);
   }
   /** A file whose bytes changed under its reading: only entries in this checkout are dropped. */
   function forget(path: string, checkout = checkoutKey()) {
@@ -795,18 +827,17 @@ export function createWorkspaceState(
   }
   /** The row at the top of the file or diff that is open: where its reader's eyes are. */
   const place = (kind: WorkspacePlaceKind = "file") =>
-    readPlaces.get(openedKey(kind))?.row;
+    getLru(readPlaces, openedKey(kind))?.row;
   function rememberPlace(row: number, kind: WorkspacePlaceKind = "file") {
     const at = opened();
     const key = openedKey(kind);
     if (!at || !key || readPlaces.get(key)?.row === row) return;
-    readPlaces.delete(key);
-    readPlaces.set(key, { checkout: checkoutKey(), path: at.path, row });
-    while (readPlaces.size > READINGS_MAX) {
-      const oldest = readPlaces.keys().next().value;
-      if (oldest === undefined) break;
-      readPlaces.delete(oldest);
-    }
+    setLru(
+      readPlaces,
+      key,
+      { checkout: checkoutKey(), path: at.path, row },
+      READINGS_MAX,
+    );
   }
   function update(value: string) {
     text.set(value);
@@ -905,13 +936,17 @@ export function createWorkspaceState(
         step.skipped ? (latest[index] ?? step.fallback) : step.entry,
       );
       for (const row of answers) {
-        if (row.answer)
+        if (row.answer) {
           setWorkspaceStatusSnapshot(
             host,
             address,
             row.repo.target,
             row.answer,
           );
+        } else if (codeOf(row.problem) === "no_workspace") {
+          clearWorkspaceStatusSnapshot(host, address, row.repo.target);
+          clearWorkspaceTreeSnapshot(host, address, row.repo.target);
+        }
       }
       checkouts.set(answers);
       const selected =
@@ -919,6 +954,11 @@ export function createWorkspaceState(
         answers[0];
       if (!selected?.answer) {
         if (selected?.problem) failure.set(selected.problem);
+        if (codeOf(selected?.problem) === "no_workspace") {
+          files.set(undefined);
+          partial.set(false);
+          ++treeRequestId;
+        }
         if (!answers.some((row) => row.answer)) {
           status.set(undefined);
           return requestId;
@@ -937,12 +977,25 @@ export function createWorkspaceState(
         gitless.set(false);
         return requestId;
       }
-      if (status() && status()?.path !== selected.answer.path) {
-        forgetCheckout(checkoutOf(defaultTarget, status()?.path ?? ""));
+      const previousPath = status()?.path;
+      const pathChanged =
+        previousPath !== undefined && previousPath !== selected.answer.path;
+      const cachedTree = treeCache
+        .get(host)
+        ?.get(workspaceSnapshotKey(address, defaultTarget));
+      const staleCachedTreePath =
+        cachedTree?.path !== undefined &&
+        cachedTree.path !== "" &&
+        cachedTree.path !== selected.answer.path;
+      if (pathChanged) {
+        forgetCheckout(checkoutOf(defaultTarget, previousPath));
         back();
+      }
+      if (pathChanged || staleCachedTreePath) {
+        clearWorkspaceTreeSnapshot(host, address, defaultTarget);
         files.set(undefined);
+        partial.set(false);
         ++treeRequestId;
-        if (filesAsked) void readFiles();
       }
       status.set(selected.answer);
       failure.set(undefined);
@@ -950,6 +1003,7 @@ export function createWorkspaceState(
         answers.some((row) => row.answer) &&
           answers.every((row) => row.answer?.isGit === false),
       );
+      if ((pathChanged || staleCachedTreePath) && filesAsked) void readFiles();
       if (request && "branch" in request) {
         setSyncNotice(request.target, undefined);
         notifyWorkspaceMutated(host, request.target, instanceId);
@@ -998,6 +1052,7 @@ export function createWorkspaceState(
           ?.path ?? status()?.path;
       if (result.outcome === "synced") {
         clearWorkspaceStatusSnapshot(host, address, target);
+        clearWorkspaceTreeSnapshot(host, address, target);
         forgetCheckout(checkoutOf(target, previousPath ?? ""));
         forgetCheckout(checkoutOf(target, ""));
       }
@@ -1012,7 +1067,13 @@ export function createWorkspaceState(
       if (sameTarget(target, defaultTarget)) {
         status.set(result.status);
         failure.set(undefined);
-        if (filesAsked && result.outcome === "synced") void readFiles();
+        if (result.outcome === "synced") {
+          if (filesAsked) void readFiles();
+          else {
+            files.set(undefined);
+            partial.set(false);
+          }
+        }
       }
       if (result.outcome === "synced") {
         notifyWorkspaceMutated(host, target, instanceId);
@@ -1060,11 +1121,25 @@ export function createWorkspaceState(
     try {
       const answer = await host.call("taskWorkspace", "tree", defaultTarget);
       if (requestId !== treeRequestId) return;
-      files.set(answer.files);
-      partial.set(answer.truncated);
+      const path = status()?.path ?? options.initialRootPath;
+      setWorkspaceTreeSnapshot(host, address, defaultTarget, {
+        files: answer.files,
+        truncated: answer.truncated,
+        ...(path ? { path } : {}),
+      });
+      if (!sameStringList(untracked(files), answer.files))
+        files.set(answer.files);
+      if (untracked(partial) !== answer.truncated)
+        partial.set(answer.truncated);
       filesFailure.set(undefined);
     } catch (problem) {
-      if (requestId === treeRequestId) filesFailure.set(problem);
+      if (requestId !== treeRequestId) return;
+      if (codeOf(problem) === "no_workspace") {
+        clearWorkspaceTreeSnapshot(host, address, defaultTarget);
+        files.set(undefined);
+        partial.set(false);
+      }
+      filesFailure.set(problem);
     }
   }
 
@@ -1104,7 +1179,7 @@ export function createWorkspaceState(
     const key = keyOf(checkout, path, committed ?? null, from);
     // What this file's diff was when it was last read is on screen in this frame; the answer
     // still comes, and replaces it if the file changed under it.
-    const known = readCache.get(key)?.diff;
+    const known = getLru(readCache, key)?.diff;
     if (known) diff.set(known);
     try {
       const answer = await host.call("taskWorkspace", "diff", {
@@ -1164,7 +1239,7 @@ export function createWorkspaceState(
     });
     const checkout = checkoutKey();
     const key = keyOf(checkout, path, null, null);
-    const known = readCache.get(key)?.file;
+    const known = getLru(readCache, key)?.file;
     const initialText = initialDraft
       ? initialDraft.text
       : known
@@ -1294,6 +1369,7 @@ export function createWorkspaceState(
       }
       await read();
       if (filesAsked) void readFiles();
+      else clearWorkspaceTreeSnapshot(host, address, openedTarget());
       notifyWorkspaceMutated(host, openedTarget(), instanceId);
       if (
         !options.stayInEditorOnSave &&
@@ -1322,7 +1398,14 @@ export function createWorkspaceState(
   async function refresh(refreshOptions?: { includeFiles?: boolean }) {
     const requestId = openedRequestId;
     const readingStatus = read();
-    if (refreshOptions?.includeFiles !== false && filesAsked) void readFiles();
+    if (refreshOptions?.includeFiles !== false) {
+      if (filesAsked) void readFiles();
+      else {
+        clearWorkspaceTreeSnapshot(host, address, defaultTarget);
+        files.set(undefined);
+        partial.set(false);
+      }
+    }
     await readingStatus;
     const at = opened();
     if (
@@ -1361,8 +1444,9 @@ export function createWorkspaceState(
       });
       if (!alive) return;
       words.set("");
-      // HEAD moved: drop cached diffs and places for this checkout only.
+      // HEAD moved: drop cached diffs, tree snapshot and places for this checkout only.
       clearWorkspaceStatusSnapshot(host, address, defaultTarget);
+      clearWorkspaceTreeSnapshot(host, address, defaultTarget);
       forgetCheckout(checkoutOf(defaultTarget, status()?.path ?? ""));
       forgetCheckout(checkoutOf(defaultTarget, ""));
       showToast({ title: uiText("workspaceCommitted", { hash: made.commit }) });

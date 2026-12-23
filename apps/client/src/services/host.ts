@@ -41,6 +41,7 @@ import {
 import { connect } from "websocket";
 import { reflow } from "../components/motion";
 import { AUTHED_GET_TIMEOUTS } from "./authed-fetch";
+import { setLru } from "./bounded-lru";
 import { createChatCache } from "./chat-cache";
 import { completed } from "./completed";
 import { hostIdentity, sameHostIdentity } from "./host-storage-key";
@@ -457,8 +458,10 @@ export function createHost(options: HostOptions = {}) {
     next: HostAddress | null,
     options: { keepWorkspace?: boolean } = {},
   ) {
-    wire?.close();
+    const previousWire = wire;
     wire = undefined;
+    previousWire?.close();
+    if (previousWire) dropKept(previousWire);
     clearAhead();
     stubOpenedSessions.delete(api);
     taskOutput.reset();
@@ -501,6 +504,7 @@ export function createHost(options: HostOptions = {}) {
       store: {
         getState: () => untracked(state),
         setState: (update) => {
+          if (wire !== connection) return;
           const previous = untracked(state);
           const next = {
             ...previous,
@@ -941,11 +945,49 @@ export function useHost() {
   return host;
 }
 
-/** How many conversations read lately stay followed after their page leaves them (#380). */
-const keptConversations = 4;
-/** Per connection, the conversations left lately: the release of each, oldest first. */
-const keptReleases = new WeakMap<Wire, Map<string, () => void>>();
+/**
+ * How many recently left dynamic targets stay followed per connection so switching back between
+ * tasks and conversations renders immediately without another subscribe RTT.
+ */
+const keptLimits = {
+  conversations: 12,
+  tasks: 12,
+} as const;
+type KeptKind = keyof typeof keptLimits;
+type KeptPools = Record<KeptKind, Map<string, () => void>>;
+/** Per connection, the dynamic targets left lately: the release of each, oldest first per kind. */
+const keptReleases = new WeakMap<Wire, KeptPools>();
 const conversationTarget = /^conversations\.[^.]+$/;
+const taskTarget = /^tasks\.[^.]+$/;
+
+function keptKindOf(name: string | undefined): KeptKind | undefined {
+  if (!name) return undefined;
+  if (conversationTarget.test(name)) return "conversations";
+  if (taskTarget.test(name)) return "tasks";
+  return undefined;
+}
+
+function keptPoolOf(wire: Wire, kind: KeptKind): Map<string, () => void> {
+  let pools = keptReleases.get(wire);
+  if (!pools) {
+    pools = {
+      conversations: new Map(),
+      tasks: new Map(),
+    };
+    keptReleases.set(wire, pools);
+  }
+  return pools[kind];
+}
+
+function dropKept(wire: Wire): void {
+  const pools = keptReleases.get(wire);
+  if (!pools) return;
+  keptReleases.delete(wire);
+  for (const pool of Object.values(pools)) {
+    for (const drop of pool.values()) drop();
+    pool.clear();
+  }
+}
 
 /** The tasks that came to be done in `next`: their rows light once (`services/completed`). */
 function noteDone(previous: WireState, next: WireState) {
@@ -967,38 +1009,34 @@ function noteDone(previous: WireState, next: WireState) {
 }
 
 /**
- * Lets go of a target. A conversation's messages are kept a while instead (still followed, so
- * still current): going back to one shows them at once rather than its skeleton, and only the
- * `keptConversations` left last are kept.
+ * Lets go of a target. Recently visited conversations (`conversations.<id>`) and task details
+ * (`tasks.<id>`) stay followed in per-kind bounded LRU pools so returning to them renders
+ * immediately without another subscribe RTT, and older entries unsubscribe cleanly once over limit.
  */
 function release(
   wire: Wire | undefined,
   name: string | undefined,
   unsubscribe: () => void,
 ) {
-  if (!wire || !name || !conversationTarget.test(name)) {
+  const kind = keptKindOf(name);
+  if (!wire || !name || !kind) {
     unsubscribe();
     return;
   }
-  let kept = keptReleases.get(wire);
-  if (!kept) keptReleases.set(wire, (kept = new Map()));
-  kept.get(name)?.();
-  kept.delete(name);
-  kept.set(name, unsubscribe);
-  for (const [oldest, drop] of kept) {
-    if (kept.size <= keptConversations) break;
-    kept.delete(oldest);
-    drop();
-  }
+  setLru(keptPoolOf(wire, kind), name, unsubscribe, keptLimits[kind], (drop) =>
+    drop(),
+  );
 }
 
 /** Follows `name` again, taking back a kept hold on it (`release`) once the new one is in place. */
 function resubscribe(wire: Wire, name: string) {
   const unsubscribe = wire.subscribe(name);
-  const kept = keptReleases.get(wire);
-  const held = kept?.get(name);
-  if (held) {
-    kept!.delete(name);
+  const kind = keptKindOf(name);
+  if (!kind) return unsubscribe;
+  const pool = keptReleases.get(wire)?.[kind];
+  const held = pool?.get(name);
+  if (held && pool) {
+    pool.delete(name);
     held();
   }
   return unsubscribe;
@@ -1010,7 +1048,10 @@ export function follow(target: () => string | undefined) {
   let currentWire: Wire | undefined;
   let unsubscribe: (() => void) | undefined;
   cleanup(() => {
-    if (unsubscribe) release(currentWire, currentName, unsubscribe);
+    if (!unsubscribe) return;
+    if (currentWire && currentWire === untracked(host.subscriptionWire))
+      release(currentWire, currentName, unsubscribe);
+    else unsubscribe();
   });
   effect(() => {
     const name = target();
@@ -1018,7 +1059,10 @@ export function follow(target: () => string | undefined) {
     // A selector can read the whole host snapshot. Patches for the same target
     // must keep its subscription and its in-flight data intact.
     if (name === currentName && wire === currentWire) return;
-    if (unsubscribe) release(currentWire, currentName, unsubscribe);
+    if (unsubscribe) {
+      if (currentWire === wire) release(currentWire, currentName, unsubscribe);
+      else unsubscribe();
+    }
     currentName = name;
     currentWire = wire;
     unsubscribe = name && wire ? resubscribe(wire, name) : undefined;
