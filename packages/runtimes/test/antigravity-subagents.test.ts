@@ -110,7 +110,7 @@ describe("Antigravity subagent task mapping", () => {
     ).toEqual([
       {
         kind: "task_started",
-        taskId: "call-with-content",
+        taskId: "e84b9d8f-30a5-4d18-b441-00c4c1808f91",
         taskType: "agent",
         toolCallId: "call-with-content",
         background: true,
@@ -136,7 +136,7 @@ describe("Antigravity subagent task mapping", () => {
     ).toEqual([
       {
         kind: "task_started",
-        taskId: "call-with-model",
+        taskId: "ff31e3cc-ff8f-4288-9cd1-201c56b48281",
         taskType: "agent",
         toolCallId: "call-with-model",
         background: true,
@@ -148,46 +148,26 @@ describe("Antigravity subagent task mapping", () => {
     ]);
   });
 
-  it("maps failed, cancelled, and isError invoke_subagent updates to task_ended without starting ghosts", () => {
+  it("returns no events for failed, cancelled, or isError invoke_subagent updates (zero orphan rows)", () => {
     expect(
       antigravityTaskViews({
         ...invokeReady,
         status: "failed",
         rawOutput: { error: "Unknown subagent type" },
       }),
-    ).toEqual([
-      {
-        kind: "task_ended",
-        taskId: "call_13428793775734185927",
-        status: "failed",
-        summary: "Unknown subagent type",
-      },
-    ]);
+    ).toEqual([]);
     expect(
       antigravityTaskViews({
         ...invokeReady,
         status: "cancelled",
       }),
-    ).toEqual([
-      {
-        kind: "task_ended",
-        taskId: "call_13428793775734185927",
-        status: "stopped",
-      },
-    ]);
+    ).toEqual([]);
     expect(
       antigravityTaskViews({
         ...invokeReady,
         rawOutput: { isError: true, message: "Permission denied" },
       }),
-    ).toEqual([
-      {
-        kind: "task_ended",
-        taskId: "call_13428793775734185927",
-        status: "failed",
-        summary: "Permission denied",
-      },
-    ]);
+    ).toEqual([]);
   });
 
   it("ends targeted subagents on completed manage_subagents kill and ignores in_progress/failed kills", () => {

@@ -251,10 +251,10 @@ index 0000000000000000000000000000000000000000..5c1458b0622cf78861d1e2f27a333515
 +export declare function antigravityTaskViews(update: JsonRecord): TaskEventBody[];
 diff --git a/dist/runtimes/antigravity/tasks.js b/dist/runtimes/antigravity/tasks.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..a40451b5fdb2dadf20a89384ab9051506cd02f5b
+index 0000000000000000000000000000000000000000..562fa78ec43cebbf2ee9095425fee2cf341d84c9
 --- /dev/null
 +++ b/dist/runtimes/antigravity/tasks.js
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,194 @@
 +import { asRecord } from "../../shared/json.js";
 +function text(value) {
 +    return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
@@ -286,12 +286,6 @@ index 0000000000000000000000000000000000000000..a40451b5fdb2dadf20a89384ab905150
 +        }
 +        if (record.type === "content" && record.content !== undefined) {
 +            return extractTextParts(record.content);
-+        }
-+        if (typeof record.message === "string" && record.message.trim() !== "") {
-+            return [record.message.trim()];
-+        }
-+        if (typeof record.error === "string" && record.error.trim() !== "") {
-+            return [record.error.trim()];
 +        }
 +        if (typeof record.output === "string" && record.output.trim() !== "") {
 +            return [record.output.trim()];
@@ -370,13 +364,6 @@ index 0000000000000000000000000000000000000000..a40451b5fdb2dadf20a89384ab905150
 +    }
 +    return undefined;
 +}
-+function extractFailureSummary(update) {
-+    const parts = [
-+        ...extractTextParts(update.rawOutput),
-+        ...extractTextParts(update.content),
-+    ];
-+    return parts.length > 0 ? firstLine(parts[0], 240) : undefined;
-+}
 +function explicitModel(input) {
 +    const raw = text(input?.Model) ?? text(input?.model);
 +    if (raw === undefined || raw.toLowerCase() === "inherit") {
@@ -387,7 +374,13 @@ index 0000000000000000000000000000000000000000..a40451b5fdb2dadf20a89384ab905150
 +/**
 + * Antigravity (`agy acp`) launches background subagents via `invoke_subagent`
 + * and manages them via `manage_subagents`, without native ACP task lifecycle
-+ * notifications. Launch completion means the child was started, not finished.
++ * notifications.
++ * - Only a confirmed launch (`status: "completed"` and not `isError`) emits
++ *   `task_started`; `in_progress`, `failed`, and `cancelled` return `[]` so no
++ *   orphan `task_ended` or ghost row is ever created.
++ * - Launch completion means the child was started, never finished.
++ * - When `childSessionId` is available it is used as `taskId` so subsequent
++ *   `manage_subagents kill` `task_ended` events match directly by `taskId`.
 + */
 +export function antigravityTaskViews(update) {
 +    if (update === null || typeof update !== "object") {
@@ -396,14 +389,14 @@ index 0000000000000000000000000000000000000000..a40451b5fdb2dadf20a89384ab905150
 +    if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") {
 +        return [];
 +    }
++    if (update.status !== "completed") {
++        return [];
++    }
 +    const tool = toolNameOf(update);
 +    if (tool === undefined) {
 +        return [];
 +    }
 +    if (tool === "manage_subagents") {
-+        if (update.status !== "completed") {
-+            return [];
-+        }
 +        const input = inputRecordOf(update);
 +        const action = (text(input?.Action) ?? text(input?.action))?.toLowerCase();
 +        if (action !== "kill") {
@@ -428,24 +421,13 @@ index 0000000000000000000000000000000000000000..a40451b5fdb2dadf20a89384ab905150
 +    if (tool !== "invoke_subagent") {
 +        return [];
 +    }
-+    const taskId = text(update.toolCallId);
-+    if (taskId === undefined) {
-+        return [];
-+    }
-+    if (update.status === "failed") {
-+        const summary = extractFailureSummary(update);
-+        return [{ kind: "task_ended", taskId, status: "failed", ...(summary === undefined ? {} : { summary }) }];
-+    }
-+    if (update.status === "cancelled") {
-+        return [{ kind: "task_ended", taskId, status: "stopped" }];
-+    }
-+    if (update.status !== "completed") {
++    const toolCallId = text(update.toolCallId);
++    if (toolCallId === undefined) {
 +        return [];
 +    }
 +    const rawOutput = asRecord(update.rawOutput);
 +    if (rawOutput?.isError === true) {
-+        const summary = extractFailureSummary(update);
-+        return [{ kind: "task_ended", taskId, status: "failed", ...(summary === undefined ? {} : { summary }) }];
++        return [];
 +    }
 +    const input = inputRecordOf(update);
 +    const role = text(input?.Role) ?? text(input?.role);
@@ -454,11 +436,12 @@ index 0000000000000000000000000000000000000000..a40451b5fdb2dadf20a89384ab905150
 +    const description = role ?? promptLine ?? nativeType;
 +    const model = explicitModel(input);
 +    const childSessionId = extractChildSessionId(update);
++    const taskId = childSessionId ?? toolCallId;
 +    return [{
 +            kind: "task_started",
 +            taskId,
 +            taskType: "agent",
-+            toolCallId: taskId,
++            toolCallId,
 +            background: true,
 +            ...(nativeType === undefined ? {} : { nativeType }),
 +            ...(description === undefined ? {} : { description }),

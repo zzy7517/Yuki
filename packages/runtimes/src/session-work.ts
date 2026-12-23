@@ -1,26 +1,5 @@
 import type { Event, RawEvent, Session } from "@botiverse/oar";
 
-const MAX_TRACKED_MANAGE_CALLS = 64;
-
-function manageSubagentsAction(input: string | undefined): string | undefined {
-  if (input === undefined || input.trim() === "") return undefined;
-  try {
-    const parsed: unknown = JSON.parse(input);
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))
-      return undefined;
-    const record = parsed as Record<string, unknown>;
-    const raw =
-      typeof record.Action === "string"
-        ? record.Action
-        : typeof record.action === "string"
-          ? record.action
-          : undefined;
-    return raw?.trim().toLowerCase() || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /** A parent turn ending does not end the runtime's own tasks. Keep
  * task metadata, independent of the transcript window or UI preview cap. */
 export class SessionWork {
@@ -35,7 +14,6 @@ export class SessionWork {
     Extract<Event, { kind: "task_started" }>
   >();
   readonly #ambient = new Set<string>();
-  readonly #manageCalls = new Map<string, string>();
 
   constructor(private readonly runtime: string) {}
 
@@ -46,11 +24,7 @@ export class SessionWork {
       if (
         event.kind === "task_started" ||
         event.kind === "task_updated" ||
-        event.kind === "task_ended" ||
-        (this.runtime === "antigravity" &&
-          (event.kind === "tool_call_started" ||
-            event.kind === "tool_call_input" ||
-            event.kind === "tool_call_ended"))
+        event.kind === "task_ended"
       )
         this.see({ ...event, sessionId, agentPath, seq, receivedAt });
     }
@@ -62,42 +36,10 @@ export class SessionWork {
   }
 
   see(event: Event): Event {
-    if (this.runtime === "antigravity" && !event.agentPath.length) {
-      if (
-        event.kind === "tool_call_started" &&
-        event.tool === "manage_subagents"
-      ) {
-        this.#manageCalls.delete(event.callId);
-        this.#manageCalls.set(
-          event.callId,
-          manageSubagentsAction(event.input) ?? "",
-        );
-        while (this.#manageCalls.size > MAX_TRACKED_MANAGE_CALLS) {
-          this.#manageCalls.delete(this.#manageCalls.keys().next().value!);
-        }
-        return event;
-      }
-      if (
-        event.kind === "tool_call_input" &&
-        this.#manageCalls.has(event.callId)
-      ) {
-        const action = manageSubagentsAction(event.input);
-        if (action !== undefined) this.#manageCalls.set(event.callId, action);
-        return event;
-      }
-      if (
-        event.kind === "tool_call_ended" &&
-        this.#manageCalls.has(event.callId)
-      ) {
-        const action = this.#manageCalls.get(event.callId);
-        this.#manageCalls.delete(event.callId);
-        if (action === "kill_all" && event.result !== "failed") {
-          this.#active.clear();
-          this.#threads.clear();
-        }
-        return event;
-      }
-    }
+    // Antigravity ACP never forwards child completion events (`noTerminalEvent`).
+    // Holding its spawns in `#active` would pin `hasTasks` / `busy()` forever,
+    // leaking idle CLI processes and blocking draining SessionBroker generations.
+    if (this.runtime === "antigravity") return event;
     if (
       event.kind !== "task_started" &&
       event.kind !== "task_updated" &&
@@ -141,20 +83,6 @@ export class SessionWork {
     ) {
       this.#active.delete(key);
       this.#ambient.delete(key);
-      const linked = this.#threads.get(event.taskId);
-      if (linked !== undefined) {
-        const linkedKey =
-          this.runtime === "codex"
-            ? linked.taskId
-            : JSON.stringify([
-                linked.sessionId,
-                ...linked.agentPath,
-                linked.taskId,
-              ]);
-        this.#active.delete(linkedKey);
-        this.#ambient.delete(linkedKey);
-        if (this.runtime !== "codex") this.#threads.delete(event.taskId);
-      }
     } else if (
       !this.#ambient.has(key) &&
       (event.status !== undefined || event.background === true)

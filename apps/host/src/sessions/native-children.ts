@@ -1191,11 +1191,6 @@ export class NativeChildren {
         if (entry.address === address(event.taskId, [])) return entry;
       }
     }
-    if (this.#runtime === "antigravity") {
-      for (const entry of this.#entries.values()) {
-        if (entry.address === address(event.taskId, [])) return entry;
-      }
-    }
     return undefined;
   }
 

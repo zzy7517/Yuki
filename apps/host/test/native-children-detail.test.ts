@@ -646,9 +646,7 @@ describe("native subagent routing across runtimes", () => {
     });
     expect(listEvents).toEqual([]);
     expect(inProgressEvents).toEqual([]);
-    expect(failedEvents).toEqual([
-      { kind: "task_ended", taskId: "agy-denied", status: "failed" },
-    ]);
+    expect(failedEvents).toEqual([]);
     expect(ok1).toHaveLength(1);
     expect(ok2).toHaveLength(1);
 
@@ -691,7 +689,9 @@ describe("native subagent routing across runtimes", () => {
     try {
       await live.prompt("launch parallel antigravity subagents");
       expect(live.running).toBe(false);
-      expect(live.hasWork).toBe(true);
+      // Without native terminal events, SessionWork must not pin hasWork forever
+      // and leak idle processes or block draining SessionBroker generations.
+      expect(live.hasWork).toBe(false);
       const views = live.nativeChildren.view();
       expect(views).toHaveLength(2);
       expect(views[0]).toMatchObject({
@@ -760,7 +760,7 @@ describe("native subagent routing across runtimes", () => {
           ["Fixer B2 Memory Runtimes", "stopped"],
         ],
       );
-      expect(live.hasWork).toBe(true);
+      expect(live.hasWork).toBe(false);
 
       say({
         kind: "tool_call_started",
