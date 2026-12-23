@@ -55,6 +55,7 @@ function Fixture(props: { mode: string }) {
           : mode === "sqlite"
             ? [
                 "conversations.readMemory",
+                "conversations.readMemoryEvent",
                 "conversations.searchMemory",
                 "conversations.listMemoryCache",
                 "conversations.invalidateMemoryCache",
@@ -101,6 +102,33 @@ function Fixture(props: { mode: string }) {
       args: Record<string, unknown>,
     ): Promise<unknown> {
       if (target !== "conversations") throw new Error("Unexpected target");
+      if (action === "readMemoryEvent") {
+        const eventId = Number(args.eventId ?? 0);
+        return {
+          event:
+            eventId === 1
+              ? {
+                  eventId: 1,
+                  sessionId: "conv:alpha",
+                  scope: "project-alpha",
+                  seq: 1,
+                  ts: 1,
+                  role: "user",
+                  kind: "user_msg",
+                  toolName: null,
+                  filePath: null,
+                  isError: false,
+                  redacted: false,
+                  hasFullText: false,
+                  text: "Always use squash merge on main.",
+                  totalLength: 32,
+                  offset: 0,
+                  limit: 1200,
+                  hasMore: false,
+                }
+              : null,
+        } satisfies ConversationResults["readMemoryEvent"];
+      }
       if (action === "listMemoryCache") {
         return {
           entries: [...cache],

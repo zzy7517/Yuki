@@ -3,6 +3,7 @@ import type {
   ConversationResults,
   GlobalLeaderView,
   MemoryCacheEntry,
+  MemoryEventEvidence,
   MemorySearchHit,
   MemorySettings,
 } from "@yuki/client-contracts";
@@ -137,6 +138,10 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
   const hits = signal<MemorySearchHit[] | undefined>();
   const cacheEntries = signal<MemoryCacheEntry[]>([]);
   const cacheLoaded = signal(false);
+  const expandedEvidence = signal<Record<string, boolean>>({});
+  const evidenceItems = signal<Record<string, MemoryEventEvidence[]>>({});
+  const evidenceBusy = signal<Record<string, boolean>>({});
+  const evidenceFailed = signal<Record<string, boolean>>({});
   let closed = false;
   const isClosed = (): boolean => closed;
   cleanup(() => {
@@ -214,9 +219,60 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
       });
       if (!isClosed()) {
         cacheEntries.set(cacheEntries().filter((entry) => entry.id !== id));
+        const nextExpanded = { ...expandedEvidence() };
+        delete nextExpanded[id];
+        expandedEvidence.set(nextExpanded);
       }
     } catch {
       // Keep existing list on transient error.
+    }
+  }
+
+  async function toggleEvidence(entry: MemoryCacheEntry): Promise<void> {
+    if (
+      isClosed() ||
+      !host.can("conversations.readMemoryEvent") ||
+      entry.sourceEventIds.length === 0
+    ) {
+      return;
+    }
+    const id = entry.id;
+    if (expandedEvidence()[id]) {
+      expandedEvidence.set({ ...expandedEvidence(), [id]: false });
+      return;
+    }
+    expandedEvidence.set({ ...expandedEvidence(), [id]: true });
+    if (evidenceBusy()[id] || (evidenceItems()[id] && !evidenceFailed()[id])) {
+      return;
+    }
+    evidenceBusy.set({ ...evidenceBusy(), [id]: true });
+    evidenceFailed.set({ ...evidenceFailed(), [id]: false });
+    try {
+      const ids = entry.sourceEventIds.slice(0, 5);
+      const responses = await Promise.all(
+        ids.map((eventId) =>
+          host.call("conversations", "readMemoryEvent", {
+            conversationId: props.id,
+            eventId,
+            offset: 0,
+            limit: 1200,
+          }),
+        ),
+      );
+      if (isClosed()) return;
+      const loaded = responses
+        .map((res) => res.event)
+        .filter((ev): ev is MemoryEventEvidence => ev !== null);
+      evidenceItems.set({ ...evidenceItems(), [id]: loaded });
+      evidenceFailed.set({ ...evidenceFailed(), [id]: false });
+    } catch {
+      if (!isClosed()) {
+        evidenceFailed.set({ ...evidenceFailed(), [id]: true });
+      }
+    } finally {
+      if (!isClosed()) {
+        evidenceBusy.set({ ...evidenceBusy(), [id]: false });
+      }
     }
   }
 
@@ -344,19 +400,76 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
           </Label>
           <Each of={cacheEntries()} key={(entry) => entry.id}>
             {(entry) => (
-              <View style={{ ...row, gap: space[8] }}>
-                <Selectable style={{ flex: 1, minWidth: 0 }}>
-                  <Label variant={props.phone ? "body" : "small"}>
-                    {`${entry().key}: ${entry().value}`}
-                  </Label>
-                </Selectable>
-                <If when={host.can("conversations.invalidateMemoryCache")}>
-                  <Button
-                    tone="ghost"
-                    size={size()}
-                    label={uiText("memoryCacheInvalidate")}
-                    onPress={() => void invalidateCache(entry().id)}
-                  />
+              <View style={{ gap: space[4] }}>
+                <View style={{ ...row, gap: space[8] }}>
+                  <Selectable style={{ flex: 1, minWidth: 0 }}>
+                    <Label variant={props.phone ? "body" : "small"}>
+                      {`${entry().key}: ${entry().value}`}
+                    </Label>
+                  </Selectable>
+                  <If
+                    when={
+                      host.can("conversations.readMemoryEvent") &&
+                      entry().sourceEventIds.length > 0
+                    }
+                  >
+                    <Button
+                      tone="ghost"
+                      size={size()}
+                      busy={evidenceBusy()[entry().id] === true}
+                      label={uiText(
+                        expandedEvidence()[entry().id] === true
+                          ? "memoryCacheHideEvidence"
+                          : "memoryCacheEvidence",
+                      )}
+                      onPress={() => void toggleEvidence(entry())}
+                    />
+                  </If>
+                  <If when={host.can("conversations.invalidateMemoryCache")}>
+                    <Button
+                      tone="ghost"
+                      size={size()}
+                      label={uiText("memoryCacheInvalidate")}
+                      onPress={() => void invalidateCache(entry().id)}
+                    />
+                  </If>
+                </View>
+                <If when={expandedEvidence()[entry().id] === true}>
+                  <View style={{ paddingLeft: space[12], gap: space[4] }}>
+                    <If when={evidenceFailed()[entry().id] === true}>
+                      <Label variant="small" tone="red">
+                        {uiText("memoryReadFailed")}
+                      </Label>
+                    </If>
+                    <If
+                      when={
+                        evidenceFailed()[entry().id] !== true &&
+                        evidenceBusy()[entry().id] !== true
+                      }
+                    >
+                      <If
+                        when={(evidenceItems()[entry().id]?.length ?? 0) > 0}
+                        else={
+                          <Label variant="small" tone="muted">
+                            {uiText("memoryCacheEvidenceEmpty")}
+                          </Label>
+                        }
+                      >
+                        <Selectable style={{ gap: space[4] }}>
+                          <Each
+                            of={evidenceItems()[entry().id] ?? []}
+                            key={(ev) => String(ev.eventId)}
+                          >
+                            {(ev) => (
+                              <Label variant="small" tone="muted">
+                                {`[${ev().sessionId}#${ev().seq}] ${ev().text}${ev().hasMore ? "…" : ""}`}
+                              </Label>
+                            )}
+                          </Each>
+                        </Selectable>
+                      </If>
+                    </If>
+                  </View>
                 </If>
               </View>
             )}

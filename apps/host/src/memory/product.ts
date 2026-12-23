@@ -495,6 +495,31 @@ export function productMemory({
     op(
       wire,
       "conversations",
+      "readMemoryEvent",
+      (args) => {
+        const id = args.string("conversationId");
+        const eventId = args.integer("eventId");
+        const offset = args.optionalInteger("offset");
+        const limit = args.optionalInteger("limit");
+        if (eventId < 1 || !Number.isSafeInteger(eventId)) {
+          throw new Refusal("invalid_event", "Choose a valid memory event.");
+        }
+        const scopes = searchScopesFor(id);
+        if (scopes === undefined) {
+          throw new Refusal("memory_scope", "Open a Leader or project chat.");
+        }
+        return {
+          event: memoryLog.readEventFull(scopes, eventId, {
+            ...(offset === undefined ? {} : { offset }),
+            ...(limit === undefined ? {} : { limit }),
+          }),
+        };
+      },
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "conversations",
       "searchMemory",
       (args) => {
         const id = args.string("conversationId");

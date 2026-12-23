@@ -1519,6 +1519,7 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
       });
 
       expect(world.ops()).toContain("conversations.searchMemory");
+      expect(world.ops()).toContain("conversations.readMemoryEvent");
       expect(world.ops()).toContain("conversations.listMemoryCache");
       expect(world.ops()).toContain("conversations.setMemoryCache");
       expect(world.ops()).toContain("conversations.invalidateMemoryCache");
@@ -1618,6 +1619,34 @@ describe("Yuki Host SQLite Memory Log Plugin integration", () => {
           { conversationId: chatA },
         );
         expect(cached.entries.some((e) => e.id === entry.id)).toBe(true);
+
+        // Read L0 source evidence via conversations.readMemoryEvent within authorized scope only
+        const sourceId = searchA.hits[0]?.eventId ?? 1;
+        const ownEvidence = await world.call<
+          ConversationResults["readMemoryEvent"]
+        >("conversations", "readMemoryEvent", {
+          conversationId: chatA,
+          eventId: sourceId,
+          offset: 0,
+          limit: 500,
+        });
+        expect(ownEvidence.event?.eventId).toBe(sourceId);
+        expect(ownEvidence.event?.text).toContain("复现内存泄漏");
+
+        const crossEvidence = await world.call<
+          ConversationResults["readMemoryEvent"]
+        >("conversations", "readMemoryEvent", {
+          conversationId: chatB,
+          eventId: sourceId,
+        });
+        expect(crossEvidence.event).toBeNull();
+
+        await expect(
+          world.call("conversations", "readMemoryEvent", {
+            conversationId: chatA,
+            eventId: 0,
+          }),
+        ).rejects.toThrow(/valid memory event/iu);
 
         // Starting a fresh turn on a new session in Project A injects L0 hot cache zero-hop
         await world.call("conversations", "resetContext", {

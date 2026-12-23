@@ -104,6 +104,9 @@ CREATE TABLE IF NOT EXISTS event_blobs (
 4. **工具提示词（`MEMORY_LOG_TOOL_INSTRUCTIONS`）更新**：
    - 告知模型优先区分 `isCurrentSession: true`（当前对话而非独立历史证据）；
    - 说明 `memory_read(around_seq=...)`、`memory_read(event_id=..., offset=...)`、`memory_file_history` 与 `memory_failures` 的用途。
+5. **客户端 L0 证据溯源查看（`conversations.readMemoryEvent`）**：
+   - 主机注册只读 Wire 操作 `conversations.readMemoryEvent`（`unordered: true`），入参 `{ conversationId, eventId, offset?, limit? }`，严格复用 `searchScopesFor(conversationId)` 鉴权并调用 `memoryLog.readEventFull(...)`；
+   - 客户端 `MemoryPanel` 在主机声明 `conversations.readMemoryEvent` 且 L0 缓存条目携带 `sourceEventIds` 时展示「依据 / Evidence」按钮，按需拉取并展开最多前 5 条关联 L2 原文依据（来源会话归档或缺失时显式提示「来源日志不可用」），旧主机自动隐藏该入口。
 
 ## 6. 验证计划
 

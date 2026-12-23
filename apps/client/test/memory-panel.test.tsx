@@ -185,6 +185,13 @@ test("SQLite raw log plugin shows project memory on direct chats, lists L0 cache
   expect(
     app.shows("text:L0 Hot Cache\n• merge_policy: Use squash merge [events 1]"),
   ).toBe(false);
+  // Inspect L0 source evidence on demand and collapse it back cleanly
+  await app.press("label:Evidence");
+  await app.waitFor("text:[conv:alpha#1] Always use squash merge on main.");
+  await app.press("label:Hide evidence");
+  expect(
+    app.shows("text:[conv:alpha#1] Always use squash merge on main."),
+  ).toBe(false);
   await app.press("label:Invalidate");
   expect(app.shows("text:merge_policy: Use squash merge")).toBe(false);
   // Failed search must display an error state rather than pretending there were no matches

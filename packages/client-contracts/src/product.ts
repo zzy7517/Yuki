@@ -717,6 +717,25 @@ export interface MemorySearchHit {
   sessionTitle: string;
   snippet: string;
 }
+export interface MemoryEventEvidence {
+  eventId: number;
+  sessionId: string;
+  scope: string;
+  seq: number;
+  ts: number;
+  role: string;
+  kind: string;
+  toolName: string | null;
+  filePath: string | null;
+  isError: boolean;
+  redacted: boolean;
+  hasFullText: boolean;
+  text: string;
+  totalLength: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+}
 export interface MemoryCacheEntry {
   id: string;
   scope: string;
@@ -2040,6 +2059,13 @@ export interface ConversationArgs {
   regenerateName: { conversationId: string };
   /** Inspect the saved observations for the current Leader chat, one page at a time. */
   readMemory: { conversationId: string; page?: number };
+  /** Read a single scoped L2 memory event slice (including archived compressed full text). */
+  readMemoryEvent: {
+    conversationId: string;
+    eventId: number;
+    offset?: number;
+    limit?: number;
+  };
   /** Search L2 raw memory logs scoped to the given conversation. */
   searchMemory: { conversationId: string; query: string; limit?: number };
   /** List L0 hot cache entries scoped to the given conversation. */
@@ -2161,6 +2187,9 @@ export interface ConversationResults {
     enabled: boolean;
     text: string;
     hasMore: boolean;
+  };
+  readMemoryEvent: {
+    event: MemoryEventEvidence | null;
   };
   searchMemory: {
     hits: MemorySearchHit[];
