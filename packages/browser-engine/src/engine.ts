@@ -12,14 +12,18 @@ import { randomUUID } from "node:crypto";
 import { CdpConnection } from "./cdp";
 import { CdpSession } from "./cdp-session";
 import { BrowserEngineError } from "./errors";
-import { readRecord, readString } from "./json-guards";
+import { readNumber, readRecord, readString } from "./json-guards";
 import {
   ensureIsolatedDownloadDirectory,
   launchManagedChromium,
   type ManagedBrowserProcess,
   probeBrowserEnvironment,
   type ProbeEnvironmentOptions,
+  readStagedDownloadChunk,
+  removeStagedDownloadFile,
   resolveAttachEndpoint,
+  stagedDownloadFilePath,
+  statStagedDownloadSize,
 } from "./runtime";
 import { validateNavigationUrl } from "./security";
 import { BrowserTab } from "./tab";
@@ -29,9 +33,12 @@ import type {
   BrowserDoctorReport,
   BrowserEngineOptions,
   ClickOptions,
+  ClipboardActionKind,
   ConsoleEntry,
   ConsoleOptions,
   ControllerMode,
+  DownloadChunk,
+  DownloadEventState,
   ElementTarget,
   EngineEvent,
   EvaluateOptions,
@@ -67,12 +74,24 @@ const DEFAULT_BROWSER_IDLE_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_TAB_IDLE_TIMEOUT_MS = 45 * 60_000;
 const DEFAULT_TAB_SWEEP_INTERVAL_MS = 60_000;
 const DEFAULT_VIEWPORT: Viewport = { width: 1280, height: 800, dpr: 1 };
+const MAX_DOWNLOAD_CHUNK_BYTES = 256 * 1024;
 
 interface IsolatedContextRecord {
   readonly contextKey: string;
   readonly browserContextId: string;
   readonly disposable: boolean;
   refCount: number;
+}
+
+interface TrackedDownloadRecord {
+  readonly downloadId: string;
+  readonly tabId: string;
+  readonly filename: string;
+  readonly url: string;
+  readonly filePath: string | null;
+  state: DownloadEventState;
+  receivedBytes: number;
+  totalBytes: number;
 }
 
 export class BrowserEngine {
@@ -93,7 +112,9 @@ export class BrowserEngine {
   readonly #contextKeyByTabId = new Map<string, string>();
   readonly #initializingTabIds = new Set<string>();
   readonly #pendingAdoptions = new Set<Promise<void>>();
+  readonly #downloads = new Map<string, TrackedDownloadRecord>();
 
+  #downloadPath: string | null = null;
   #managedProcess: ManagedBrowserProcess | null = null;
   #connection: CdpConnection | null = null;
   #startPromise: Promise<CdpConnection> | null = null;
@@ -102,6 +123,8 @@ export class BrowserEngine {
   #pendingOpens = 0;
   #unsubTargetCreated: (() => void) | null = null;
   #unsubTargetDestroyed: (() => void) | null = null;
+  #unsubDownloadBegin: (() => void) | null = null;
+  #unsubDownloadProgress: (() => void) | null = null;
   #unsubConnClose: (() => void) | null = null;
   #unsubProcExit: (() => void) | null = null;
   #browserIdleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -280,9 +303,15 @@ export class BrowserEngine {
         ...(this.#options.dialogPolicy !== undefined
           ? { dialogPolicy: this.#options.dialogPolicy }
           : {}),
+        ...(this.#options.platform !== undefined
+          ? { platform: this.#options.platform }
+          : {}),
         now: this.#now,
         onStateChange: (info): void => {
           this.#emit({ type: "tabStateChanged", tab: info });
+        },
+        onSelectPopup: (popup): void => {
+          this.#emit({ type: "selectPopup", tabId, popup });
         },
         flushPendingAdoptions: async (): Promise<void> => {
           await this.#flushPendingAdoptions();
@@ -555,6 +584,91 @@ export class BrowserEngine {
     await this.getTab(tabId).dispatchHumanInput(event);
   }
 
+  public async respondToSelectPopup(
+    tabId: string,
+    popupId: string,
+    selectedIndices: readonly number[] | null,
+  ): Promise<boolean> {
+    const ok = await this.getTab(tabId).respondToSelectPopup(
+      popupId,
+      selectedIndices,
+    );
+    return ok;
+  }
+
+  public async clipboardAction(
+    tabId: string,
+    action: ClipboardActionKind,
+    text?: string,
+  ): Promise<string | undefined> {
+    const copied = await this.getTab(tabId).clipboardAction(action, text);
+    return copied;
+  }
+
+  /**
+   * Read one chunk of a completed isolated download, enforcing strict `realpath` containment
+   * inside the engine's staging directory. Never accepts arbitrary paths.
+   */
+  public async readDownloadChunk(
+    downloadId: string,
+    offset: number,
+    maxBytes: number,
+    discardOnEof = false,
+  ): Promise<DownloadChunk> {
+    this.#assertNotClosed();
+    const record = this.#downloads.get(downloadId);
+    if (
+      record === undefined ||
+      record.state !== "completed" ||
+      record.filePath === null ||
+      this.#downloadPath === null
+    ) {
+      throw new BrowserEngineError(
+        "ACTION_FAILED",
+        `Download "${downloadId}" is not available to read.`,
+        { details: { downloadId } },
+      );
+    }
+    if (!Number.isInteger(offset) || offset < 0) {
+      throw new BrowserEngineError(
+        "ACTION_FAILED",
+        "Download read offset must be a non-negative integer.",
+      );
+    }
+    const clampedMax = Math.max(
+      1,
+      Math.min(MAX_DOWNLOAD_CHUNK_BYTES, Math.floor(maxBytes)),
+    );
+    const chunk = await readStagedDownloadChunk({
+      downloadRoot: this.#downloadPath,
+      filePath: record.filePath,
+      offset,
+      maxBytes: clampedMax,
+    });
+    if (chunk.eof && discardOnEof) {
+      await this.discardDownload(downloadId);
+    }
+    return {
+      downloadId,
+      dataBase64: chunk.dataBase64,
+      totalBytes: chunk.totalBytes,
+      eof: chunk.eof,
+    };
+  }
+
+  /** Delete one staged download file and forget its metadata. */
+  public async discardDownload(downloadId: string): Promise<boolean> {
+    const record = this.#downloads.get(downloadId);
+    if (record === undefined) {
+      return false;
+    }
+    this.#downloads.delete(downloadId);
+    if (record.filePath !== null) {
+      await removeStagedDownloadFile(record.filePath);
+    }
+    return true;
+  }
+
   public async attachScreencast(
     tabId: string,
     viewerId: string,
@@ -771,10 +885,11 @@ export class BrowserEngine {
       const downloadPath = ensureIsolatedDownloadDirectory(
         this.#options.managed,
       );
+      this.#downloadPath = downloadPath;
       await connection.send("Browser.setDownloadBehavior", {
         behavior: "allowAndName",
         downloadPath,
-        eventsEnabled: false,
+        eventsEnabled: true,
       });
     } catch {
       // Optional on mock CDP servers or Chromium builds without Browser.setDownloadBehavior
@@ -854,6 +969,154 @@ export class BrowserEngine {
         void this.#handleUnexpectedRuntimeExit();
       }
     });
+
+    this.#unsubDownloadBegin = connection.onEvent(
+      "Browser.downloadWillBegin",
+      (params) => {
+        if (this.#closed) {
+          return;
+        }
+        const guid = readString(params, "guid");
+        if (guid === undefined || guid.length === 0) {
+          return;
+        }
+        const frameId = readString(params, "frameId");
+        const tabId = this.#resolveDownloadTabId(frameId);
+        if (tabId === undefined) {
+          return;
+        }
+        const rawFilename = readString(params, "suggestedFilename")?.trim();
+        const filename =
+          rawFilename !== undefined && rawFilename.length > 0
+            ? rawFilename
+            : "download";
+        const url = readString(params, "url") ?? "";
+        const filePath =
+          this.#downloadPath !== null
+            ? stagedDownloadFilePath(this.#downloadPath, guid)
+            : null;
+        const record: TrackedDownloadRecord = {
+          downloadId: guid,
+          tabId,
+          filename,
+          url,
+          filePath,
+          state: "started",
+          receivedBytes: 0,
+          totalBytes: 0,
+        };
+        this.#downloads.set(guid, record);
+        this.#emit({
+          type: "download",
+          tabId,
+          download: {
+            downloadId: guid,
+            filename,
+            url,
+            state: "started",
+            receivedBytes: 0,
+            totalBytes: 0,
+          },
+        });
+      },
+    );
+
+    this.#unsubDownloadProgress = connection.onEvent(
+      "Browser.downloadProgress",
+      (params) => {
+        if (this.#closed) {
+          return;
+        }
+        const guid = readString(params, "guid");
+        if (guid === undefined) {
+          return;
+        }
+        const record = this.#downloads.get(guid);
+        if (record === undefined) {
+          return;
+        }
+        const receivedBytes = readNumber(params, "receivedBytes");
+        const totalBytes = readNumber(params, "totalBytes");
+        if (receivedBytes !== undefined) {
+          record.receivedBytes = Math.max(0, Math.floor(receivedBytes));
+        }
+        if (totalBytes !== undefined) {
+          record.totalBytes = Math.max(0, Math.floor(totalBytes));
+        }
+        const rawState = readString(params, "state");
+        if (rawState === "completed") {
+          record.state = "completed";
+          void this.#finalizeCompletedDownload(record);
+        } else if (rawState === "canceled") {
+          record.state = "canceled";
+          this.#downloads.delete(guid);
+          if (record.filePath !== null) {
+            void removeStagedDownloadFile(record.filePath);
+          }
+          this.#emit({
+            type: "download",
+            tabId: record.tabId,
+            download: {
+              downloadId: record.downloadId,
+              filename: record.filename,
+              url: record.url,
+              state: "canceled",
+              receivedBytes: record.receivedBytes,
+              totalBytes: record.totalBytes,
+            },
+          });
+        }
+      },
+    );
+  }
+
+  #resolveDownloadTabId(frameId: string | undefined): string | undefined {
+    if (frameId !== undefined) {
+      for (const tab of this.#tabs.values()) {
+        if (tab.mainFrameId() === frameId) {
+          return tab.tabId;
+        }
+      }
+    }
+    let latest: BrowserTab | undefined = undefined;
+    for (const tab of this.#tabs.values()) {
+      if (
+        latest === undefined ||
+        tab.lastActivityAt() > latest.lastActivityAt()
+      ) {
+        latest = tab;
+      }
+    }
+    return latest?.tabId;
+  }
+
+  async #finalizeCompletedDownload(
+    record: TrackedDownloadRecord,
+  ): Promise<void> {
+    if (record.filePath !== null) {
+      const size = await statStagedDownloadSize(record.filePath);
+      if (size !== null) {
+        record.receivedBytes = size;
+        if (record.totalBytes <= 0) {
+          record.totalBytes = size;
+        }
+      }
+    }
+    if (this.#closed) {
+      return;
+    }
+    this.#emit({
+      type: "download",
+      tabId: record.tabId,
+      download: {
+        downloadId: record.downloadId,
+        filename: record.filename,
+        url: record.url,
+        state: "completed",
+        receivedBytes: record.receivedBytes,
+        totalBytes: record.totalBytes,
+      },
+    });
   }
 
   async #trackPopupAdoption(
@@ -908,9 +1171,15 @@ export class BrowserEngine {
         ...(this.#options.dialogPolicy !== undefined
           ? { dialogPolicy: this.#options.dialogPolicy }
           : {}),
+        ...(this.#options.platform !== undefined
+          ? { platform: this.#options.platform }
+          : {}),
         now: this.#now,
         onStateChange: (info): void => {
           this.#emit({ type: "tabStateChanged", tab: info });
+        },
+        onSelectPopup: (popup): void => {
+          this.#emit({ type: "selectPopup", tabId: childTabId, popup });
         },
         flushPendingAdoptions: async (): Promise<void> => {
           await this.#flushPendingAdoptions();
@@ -984,9 +1253,24 @@ export class BrowserEngine {
       this.#unsubTargetDestroyed();
       this.#unsubTargetDestroyed = null;
     }
+    if (this.#unsubDownloadBegin !== null) {
+      this.#unsubDownloadBegin();
+      this.#unsubDownloadBegin = null;
+    }
+    if (this.#unsubDownloadProgress !== null) {
+      this.#unsubDownloadProgress();
+      this.#unsubDownloadProgress = null;
+    }
     if (this.#unsubConnClose !== null) {
       this.#unsubConnClose();
       this.#unsubConnClose = null;
+    }
+    const stagedDownloads = [...this.#downloads.values()];
+    this.#downloads.clear();
+    for (const item of stagedDownloads) {
+      if (item.filePath !== null) {
+        await removeStagedDownloadFile(item.filePath);
+      }
     }
     if (this.#unsubProcExit !== null) {
       this.#unsubProcExit();

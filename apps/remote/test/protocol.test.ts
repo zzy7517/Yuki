@@ -271,6 +271,8 @@ describe("embedded browser remote protocol", () => {
     const daemonNotifications: Record<DaemonNotificationName, true> = {
       "browser.frame": true,
       "browser.state": true,
+      "browser.selectPopup": true,
+      "browser.download": true,
       "browser.closed": true,
     };
     expect(Object.keys(browserMethods).toSorted()).toEqual([
@@ -284,7 +286,9 @@ describe("embedded browser remote protocol", () => {
     ]);
     expect(Object.keys(daemonNotifications).toSorted()).toEqual([
       "browser.closed",
+      "browser.download",
       "browser.frame",
+      "browser.selectPopup",
       "browser.state",
     ]);
 

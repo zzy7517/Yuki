@@ -549,6 +549,16 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         notify(client, "browser.state", state);
       }
     },
+    onSelectPopup: (popup) => {
+      for (const client of hostClients()) {
+        notify(client, "browser.selectPopup", popup);
+      }
+    },
+    onDownload: (download) => {
+      for (const client of hostClients()) {
+        notify(client, "browser.download", download);
+      }
+    },
     onClosed: (closed) => {
       for (const client of hostClients()) {
         notify(client, "browser.closed", closed);

@@ -13,8 +13,9 @@ import {
   readFileSync,
   statSync,
 } from "node:fs";
+import { open as openFile, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, posix, resolve as resolvePath, win32 } from "node:path";
+import { join, posix, resolve as resolvePath, sep, win32 } from "node:path";
 import process from "node:process";
 import { BrowserEngineError } from "./errors";
 import { isRecord, readString } from "./json-guards";
@@ -927,4 +928,76 @@ export async function resolveAttachEndpoint(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export function stagedDownloadFilePath(
+  downloadDir: string,
+  downloadId: string,
+): string {
+  return join(downloadDir, downloadId);
+}
+
+export async function statStagedDownloadSize(
+  filePath: string,
+): Promise<number | null> {
+  try {
+    const info = await stat(filePath);
+    return info.size;
+  } catch {
+    return null;
+  }
+}
+
+export async function removeStagedDownloadFile(
+  filePath: string,
+): Promise<void> {
+  try {
+    await rm(filePath, { force: true });
+  } catch {
+    // Ignore already-deleted staged download files.
+  }
+}
+
+export async function readStagedDownloadChunk(options: {
+  readonly downloadRoot: string;
+  readonly filePath: string;
+  readonly offset: number;
+  readonly maxBytes: number;
+}): Promise<{
+  readonly dataBase64: string;
+  readonly totalBytes: number;
+  readonly eof: boolean;
+}> {
+  const rootReal = await realpath(options.downloadRoot);
+  const fileReal = await realpath(options.filePath);
+  if (fileReal !== rootReal && !fileReal.startsWith(`${rootReal}${sep}`)) {
+    throw new BrowserEngineError(
+      "UPLOAD_PATH_BLOCKED",
+      "Download staging file escaped isolated download directory.",
+    );
+  }
+  const info = await stat(fileReal);
+  const totalBytes = info.size;
+  if (options.offset >= totalBytes) {
+    return {
+      dataBase64: "",
+      totalBytes,
+      eof: true,
+    };
+  }
+  const toRead = Math.min(options.maxBytes, totalBytes - options.offset);
+  const buffer = Buffer.alloc(toRead);
+  const handle = await openFile(fileReal, "r");
+  let bytesRead = 0;
+  try {
+    const readRes = await handle.read(buffer, 0, toRead, options.offset);
+    bytesRead = readRes.bytesRead;
+  } finally {
+    await handle.close();
+  }
+  return {
+    dataBase64: buffer.subarray(0, bytesRead).toString("base64"),
+    totalBytes,
+    eof: options.offset + bytesRead >= totalBytes,
+  };
 }

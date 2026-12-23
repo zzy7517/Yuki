@@ -69,6 +69,7 @@ describe("embedded browser wire contracts", () => {
       "state",
       "dialog",
       "selectPopup",
+      "download",
       "closed",
     ]);
     expect(BROWSER_HOST_COMMAND_EVENT_NAME).toBe("command");

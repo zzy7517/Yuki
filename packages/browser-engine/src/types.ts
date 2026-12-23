@@ -455,6 +455,46 @@ export type HumanInputEvent =
       readonly text: string;
     };
 
+export type ClipboardActionKind = "copy" | "cut" | "paste" | "selectAll";
+
+export interface SelectPopupOption {
+  readonly index: number;
+  readonly label: string;
+  readonly disabled?: boolean;
+  readonly selected?: boolean;
+  readonly groupLabel?: string;
+}
+
+export interface SelectPopupInfo {
+  readonly popupId: string;
+  readonly bounds: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  };
+  readonly multiple: boolean;
+  readonly options: readonly SelectPopupOption[];
+}
+
+export type DownloadEventState = "started" | "completed" | "canceled";
+
+export interface DownloadEventInfo {
+  readonly downloadId: string;
+  readonly filename: string;
+  readonly url: string;
+  readonly state: DownloadEventState;
+  readonly receivedBytes: number;
+  readonly totalBytes: number;
+}
+
+export interface DownloadChunk {
+  readonly downloadId: string;
+  readonly dataBase64: string;
+  readonly totalBytes: number;
+  readonly eof: boolean;
+}
+
 export type EngineEvent =
   | { readonly type: "tabOpened"; readonly tab: TabInfo }
   | {
@@ -469,6 +509,16 @@ export type EngineEvent =
       readonly lastUrl: string;
     }
   | { readonly type: "tabStateChanged"; readonly tab: TabInfo }
+  | {
+      readonly type: "selectPopup";
+      readonly tabId: string;
+      readonly popup: SelectPopupInfo;
+    }
+  | {
+      readonly type: "download";
+      readonly tabId: string;
+      readonly download: DownloadEventInfo;
+    }
   | {
       readonly type: "browserStarted";
       readonly mode: RuntimeMode;

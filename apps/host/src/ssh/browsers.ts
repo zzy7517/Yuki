@@ -23,6 +23,7 @@ import {
   type BrowserCommandResult,
   type BrowserCursorKind,
   type BrowserDiagnostic,
+  type BrowserDownloadState,
   type BrowserNodeCapabilities,
   type BrowserNodeOpenParams,
   type BrowserNodeProbeParams,
@@ -33,21 +34,29 @@ import {
   type BrowserNodeStreamDetachReply,
   type BrowserNodeView,
   type BrowserProfileView,
+  type BrowserSelectOption,
   type BrowserTabState,
   type BrowserViewport,
   type MachineView,
   type WorkspaceBrowserClosedEvent,
+  type WorkspaceBrowserDownloadEvent,
   type WorkspaceBrowserEvent,
   type WorkspaceBrowserFrameEvent,
   type WorkspaceBrowserInfo,
+  type WorkspaceBrowserSelectPopupEvent,
   type WorkspaceBrowserStateEvent,
 } from "@yuki/client-contracts";
 import {
   ErrorCode,
+  type BrowserMethodName,
+  type DaemonNotificationName,
   type Hello,
+  type ParamsOf,
   type RemoteBrowserCloseReply,
   type RemoteBrowserOpenParams,
+  type ReplyOf,
 } from "@yuki/remote/protocol";
+import type { SshBrowserRpcClient } from "../tasks/browser-nodes";
 import { Refusal } from "../wire";
 import type { SshHostRecord } from "./hosts";
 import { RemoteRefusal, type RemoteProgram } from "./remote";
@@ -385,6 +394,157 @@ function parseClosedNotification(
   };
 }
 
+function parseDownloadState(raw: unknown): BrowserDownloadState | null {
+  switch (raw) {
+    case "started":
+    case "completed":
+    case "canceled":
+    case "failed":
+      return raw;
+    default:
+      return null;
+  }
+}
+
+function parseSelectPopupNotification(
+  raw: Record<string, unknown>,
+): WorkspaceBrowserSelectPopupEvent | null {
+  const browserId = raw.browserId;
+  const popupId = raw.popupId;
+  if (
+    typeof browserId !== "string" ||
+    browserId.length === 0 ||
+    typeof popupId !== "string" ||
+    popupId.length === 0 ||
+    !isRecord(raw.bounds) ||
+    !Array.isArray(raw.options)
+  ) {
+    return null;
+  }
+  const { x, y, width, height } = raw.bounds;
+  if (
+    typeof x !== "number" ||
+    typeof y !== "number" ||
+    typeof width !== "number" ||
+    typeof height !== "number"
+  ) {
+    return null;
+  }
+  const options: BrowserSelectOption[] = [];
+  for (const item of raw.options) {
+    if (
+      !isRecord(item) ||
+      typeof item.index !== "number" ||
+      typeof item.label !== "string"
+    ) {
+      continue;
+    }
+    options.push({
+      index: item.index,
+      label: item.label,
+      ...(item.disabled === true ? { disabled: true } : {}),
+      ...(item.selected === true ? { selected: true } : {}),
+      ...(typeof item.groupLabel === "string" && item.groupLabel.length > 0
+        ? { groupLabel: item.groupLabel }
+        : {}),
+    });
+  }
+  return {
+    kind: "selectPopup",
+    browserId,
+    popupId,
+    bounds: { x, y, width, height },
+    multiple: raw.multiple === true,
+    options,
+  };
+}
+
+function parseDownloadNotification(
+  raw: Record<string, unknown>,
+): WorkspaceBrowserDownloadEvent | null {
+  const browserId = raw.browserId;
+  const downloadId = raw.downloadId;
+  const filename = raw.filename;
+  const state = parseDownloadState(raw.state);
+  if (
+    typeof browserId !== "string" ||
+    browserId.length === 0 ||
+    typeof downloadId !== "string" ||
+    downloadId.length === 0 ||
+    typeof filename !== "string" ||
+    filename.length === 0 ||
+    state === null
+  ) {
+    return null;
+  }
+  return {
+    kind: "download",
+    browserId,
+    downloadId,
+    filename,
+    ...(typeof raw.url === "string" ? { url: raw.url } : {}),
+    state,
+    ...(typeof raw.receivedBytes === "number"
+      ? { receivedBytes: raw.receivedBytes }
+      : {}),
+    ...(typeof raw.totalBytes === "number"
+      ? { totalBytes: raw.totalBytes }
+      : {}),
+    ...(typeof raw.message === "string" ? { message: raw.message } : {}),
+  };
+}
+
+function isDaemonBrowserNotification(
+  method: string,
+): method is DaemonNotificationName {
+  return (
+    method === "browser.frame" ||
+    method === "browser.state" ||
+    method === "browser.selectPopup" ||
+    method === "browser.download" ||
+    method === "browser.closed"
+  );
+}
+
+function isCommandParam(
+  value: unknown,
+): value is { readonly command: BrowserCommand } {
+  return (
+    isRecord(value) &&
+    isRecord(value.command) &&
+    typeof value.command.kind === "string"
+  );
+}
+
+function timeoutForBrowserMethod<M extends BrowserMethodName>(
+  method: M,
+  params: ParamsOf<M>,
+  explicitTimeoutMs?: number,
+): number {
+  if (explicitTimeoutMs !== undefined) {
+    return explicitTimeoutMs;
+  }
+  switch (method) {
+    case "browser.probe":
+      return PROBE_RPC_TIMEOUT_MS;
+    case "browser.open":
+      return OPEN_RPC_TIMEOUT_MS;
+    case "browser.command": {
+      if (isCommandParam(params)) {
+        return timeoutForCommand(params.command);
+      }
+      return DEFAULT_COMMAND_TIMEOUT_MS;
+    }
+    case "browser.close":
+    case "browser.streamAttach":
+    case "browser.streamDetach":
+    case "browser.streamAck":
+      return STREAM_RPC_TIMEOUT_MS;
+    default:
+      return DEFAULT_COMMAND_TIMEOUT_MS;
+  }
+}
+
 function timeoutForCommand(command: BrowserCommand): number {
   switch (command.kind) {
     case "wait": {
@@ -416,6 +576,8 @@ function timeoutForCommand(command: BrowserCommand): number {
     case "input":
     case "control":
     case "setViewport":
+    case "readDownload":
+    case "discardDownload":
       return DEFAULT_COMMAND_TIMEOUT_MS;
     default:
       return DEFAULT_COMMAND_TIMEOUT_MS;
@@ -960,6 +1122,19 @@ export class SshBrowsers {
     return this.#tabs.get(browserId)?.machineId;
   }
 
+  /**
+   * Wire all online browser-capable SSH machines into `TaskBrowsers`'s `BrowserNodeRegistry`:
+   * - Automatically registers every connected SSH machine whose remote daemon advertises
+   *   `REQUIRED_REMOTE_BROWSER_CAPABILITIES` as `ssh:<machineId>`.
+   * - Automatically evicts the node (closing orphaned tabs with `node_disconnected`) when the
+   *   SSH connection drops, upgrades, or is removed.
+   */
+  public attachToRegistry(target: {
+    registerSshNode(client: SshBrowserRpcClient): () => void;
+  }): () => void {
+    return attachSshBrowserNodes(this.#hosts, target);
+  }
+
   /** Release all watchers and cached state. Does not close remote browser tabs on the SSH machines. */
   public dispose(): void {
     if (this.#disposed) {
@@ -1225,6 +1400,22 @@ export class SshBrowsers {
       this.#emit(event, machineId, nodeId);
       return;
     }
+    if (method === "browser.selectPopup") {
+      const event = parseSelectPopupNotification(params);
+      if (event === null) {
+        return;
+      }
+      this.#emit(event, machineId, nodeId);
+      return;
+    }
+    if (method === "browser.download") {
+      const event = parseDownloadNotification(params);
+      if (event === null) {
+        return;
+      }
+      this.#emit(event, machineId, nodeId);
+      return;
+    }
     if (method === "browser.closed") {
       const event = parseClosedNotification(params);
       if (event === null) {
@@ -1274,4 +1465,153 @@ export class SshBrowsers {
       }
     }
   }
+}
+
+interface AttachedSshNodeEntry {
+  readonly program: RemoteProgram;
+  readonly label: string;
+  readonly aliasSignature: string;
+  readonly unregister: () => void;
+}
+
+function sshHostAliasesOf(record: SshHostRecord, viewName: string): string[] {
+  const out: string[] = [];
+  for (const candidate of [
+    viewName,
+    record.label,
+    record.configHost ?? "",
+    record.host,
+  ]) {
+    const trimmed = candidate.trim();
+    if (trimmed.length > 0 && !out.includes(trimmed)) {
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+/**
+ * Bridge `SshHosts` connectivity lifecycle into `TaskBrowsers` (`BrowserNodeRegistry`).
+ * Reconciles every existing SSH host immediately and keeps registrations synchronized on
+ * connect, reconnect/upgrade, rename, and disconnect.
+ */
+export function attachSshBrowserNodes(
+  hosts: SshBrowserHostsPort,
+  target: {
+    registerSshNode(client: SshBrowserRpcClient): () => void;
+  },
+): () => void {
+  const attached = new Map<string, AttachedSshNodeEntry>();
+  let disposed = false;
+
+  const detachMachine = (machineId: string): void => {
+    const existing = attached.get(machineId);
+    if (existing === undefined) {
+      return;
+    }
+    attached.delete(machineId);
+    existing.unregister();
+  };
+
+  const reconcile = (machineId: string): void => {
+    if (disposed) {
+      return;
+    }
+    const record = hosts.byMachine(machineId);
+    const program = hosts.program(machineId);
+    if (
+      record === undefined ||
+      program === null ||
+      !daemonSupportsBrowser(program.hello)
+    ) {
+      detachMachine(machineId);
+      return;
+    }
+
+    const view = hosts.machineView(record);
+    const label = view.name;
+    const aliases = sshHostAliasesOf(record, label);
+    const aliasSignature = aliases.join("\u0000");
+    const existing = attached.get(machineId);
+    if (
+      existing !== undefined &&
+      existing.program === program &&
+      existing.label === label &&
+      existing.aliasSignature === aliasSignature
+    ) {
+      return;
+    }
+    if (existing !== undefined) {
+      detachMachine(machineId);
+    }
+
+    const rpcClient: SshBrowserRpcClient = {
+      machineId,
+      label,
+      aliases,
+      platform: program.hello.platform,
+      arch: program.hello.arch,
+      isOnline: (): boolean =>
+        !disposed && hosts.program(machineId) === program,
+      async request<M extends BrowserMethodName>(
+        method: M,
+        params: ParamsOf<M>,
+        timeoutMs?: number,
+      ): Promise<ReplyOf<M>> {
+        if (disposed || hosts.program(machineId) !== program) {
+          throw new Refusal(
+            "browser_unavailable",
+            `SSH browser node "${label}" is offline`,
+            { machineId },
+          );
+        }
+        try {
+          const reply = await program.request(
+            method,
+            params,
+            timeoutForBrowserMethod(method, params, timeoutMs),
+          );
+          return reply;
+        } catch (error: unknown) {
+          throw translateRemoteError(error, machineId);
+        }
+      },
+      onNotification(handler): () => void {
+        return hosts.watch(machineId, (method, params) => {
+          if (disposed || hosts.program(machineId) !== program) {
+            return;
+          }
+          if (isDaemonBrowserNotification(method)) {
+            handler(method, params);
+          }
+        });
+      },
+    };
+
+    const unregister = target.registerSshNode(rpcClient);
+    attached.set(machineId, {
+      program,
+      label,
+      aliasSignature,
+      unregister,
+    });
+  };
+
+  for (const record of hosts.list()) {
+    reconcile(record.machineId);
+  }
+  const offChange = hosts.onChange((machineId) => {
+    reconcile(machineId);
+  });
+
+  return (): void => {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+    offChange();
+    for (const machineId of attached.keys()) {
+      detachMachine(machineId);
+    }
+  };
 }

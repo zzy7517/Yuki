@@ -18,9 +18,11 @@ import type {
 } from "@yuki/browser-engine";
 import {
   BROWSER_DEFAULT_VIEWPORT,
+  BROWSER_DOWNLOAD_CHUNK_BYTES,
   BROWSER_MAX_EVALUATE_CHARS,
   BROWSER_MAX_FRAME_BYTES,
   BROWSER_STREAM_ACK_WINDOW,
+  MAX_ATTACHMENT_BYTES,
   browserEventTarget,
   browserHostCommandTarget,
   fitsBrowserFrameData,
@@ -51,11 +53,13 @@ import {
   type TaskWorkspaceBrowserOpenResult,
   type WorkspaceBrowserClosedEvent,
   type WorkspaceBrowserDialogEvent,
+  type WorkspaceBrowserDownloadEvent,
   type WorkspaceBrowserFrameEvent,
   type WorkspaceBrowserInfo,
   type WorkspaceBrowserSelectPopupEvent,
   type WorkspaceBrowserStateEvent,
 } from "@yuki/client-contracts";
+import type { AttachmentOwner, Attachments } from "../attachments";
 import type { Wire } from "../pipe/wire-service";
 import { Refusal } from "../wire";
 import {
@@ -99,6 +103,8 @@ const noopDisposer = (): void => {
 export interface TaskBrowsersDeps {
   wire: Wire;
   workspace: Pick<TaskWorkspace, "where">;
+  /** Optional host attachment store used to relay isolated browser downloads for safe client saving. */
+  attachments?: Pick<Attachments, "save"> | undefined;
   /** This host's primary machine id and display label. */
   primary: { readonly id: string; readonly name: string };
   /** Host data directory for managed Chromium profiles (`<dataDir>/browser-profiles/<name>`). */
@@ -152,6 +158,8 @@ function isMutatingCommand(command: BrowserCommand): boolean {
     case "network":
     case "control":
     case "setViewport":
+    case "readDownload":
+    case "discardDownload":
       return false;
     default: {
       const unreachable: never = command;
@@ -164,6 +172,7 @@ function isSecretTaintSensitiveRead(command: BrowserCommand): boolean {
   switch (command.kind) {
     case "evaluate":
     case "console":
+    case "readDownload":
       return true;
     case "network":
       return command.includeBody === true;
@@ -186,6 +195,7 @@ function isSecretTaintSensitiveRead(command: BrowserCommand): boolean {
     case "input":
     case "control":
     case "setViewport":
+    case "discardDownload":
       return false;
     default: {
       const unreachable: never = command;
@@ -253,6 +263,7 @@ interface ViewerRecord {
 interface ManagedTab {
   readonly browserId: string;
   readonly scope: string;
+  readonly owner: Owner;
   readonly workspaceRoot: string;
   readonly nodeId: string;
   readonly nodeKind: BrowserNodeKind;
@@ -271,8 +282,16 @@ interface ManagedTab {
 }
 
 interface ScopeMeta {
+  readonly owner: Owner;
   readonly workspaceRoot: string;
   readonly machineId: string;
+}
+
+function ownerToAttachmentOwner(owner: Owner): AttachmentOwner {
+  if (typeof owner === "string") {
+    return { kind: "task", id: owner };
+  }
+  return { kind: "conversation", id: owner.conversationId };
 }
 
 export class TaskBrowsers {
@@ -453,15 +472,22 @@ export class TaskBrowsers {
     }
 
     this.#scopeMeta.set(where.scope, {
+      owner,
       workspaceRoot: where.path,
       machineId: where.machineId,
     });
 
     await this.#enforceTabLimits(where.scope, node);
 
+    // Only forward `workspaceRoot` when the execution node runs on the SAME machine as the
+    // workspace (Scenario A). Cross-machine routing (e.g. Linux dev -> Mac SSH/client) keeps
+    // upload containment strictly fail-closed on the remote node.
+    const sameMachineWorkspace =
+      node.machineId !== undefined && node.machineId === where.machineId;
+
     const opened = await node.open({
       scope: where.scope,
-      workspaceRoot: where.path,
+      ...(sameMachineWorkspace ? { workspaceRoot: where.path } : {}),
       ...(options.url !== undefined ? { url: options.url } : {}),
       mode,
       ...(options.attachPort !== undefined
@@ -474,6 +500,7 @@ export class TaskBrowsers {
     const tab = this.#registerTab({
       browserId: opened.browserId,
       scope: where.scope,
+      owner,
       workspaceRoot: where.path,
       node,
       mode: opened.mode,
@@ -695,6 +722,12 @@ export class TaskBrowsers {
         `Evaluate expression exceeds maximum size (${String(BROWSER_MAX_EVALUATE_CHARS)} chars)`,
       );
     }
+    if (command.kind === "upload" && tab.machineId !== where.machineId) {
+      throw new Refusal(
+        "browser_policy_denied",
+        "Workspace file uploads require the browser to run on the same machine as the workspace",
+      );
+    }
 
     const node = this.#requireNode(tab);
     const entersAgentDrive =
@@ -845,6 +878,10 @@ export class TaskBrowsers {
       this.#onNodeSelectPopup(node.nodeId, event);
       return { accepted: true };
     }
+    if (event.kind === "download") {
+      this.#onNodeDownload(node.nodeId, event);
+      return { accepted: true };
+    }
     node.noteTabClosed(event.browserId);
     this.#onNodeClosed(node.nodeId, event);
     return { accepted: true };
@@ -908,6 +945,9 @@ export class TaskBrowsers {
       },
       onSelectPopup: (nodeId, event): void => {
         this.#onNodeSelectPopup(nodeId, event);
+      },
+      onDownload: (nodeId, event): void => {
+        this.#onNodeDownload(nodeId, event);
       },
       onClosed: (nodeId, event): void => {
         this.#onNodeClosed(nodeId, event);
@@ -1072,6 +1112,7 @@ export class TaskBrowsers {
   #registerTab(input: {
     readonly browserId: string;
     readonly scope: string;
+    readonly owner: Owner;
     readonly workspaceRoot: string;
     readonly node: BrowserNodeAdapter;
     readonly mode: BrowserBackendMode;
@@ -1088,6 +1129,7 @@ export class TaskBrowsers {
     const tab: ManagedTab = {
       browserId: input.browserId,
       scope: input.scope,
+      owner: input.owner,
       workspaceRoot: input.workspaceRoot,
       nodeId: input.node.nodeId,
       nodeKind: input.node.kind,
@@ -1295,6 +1337,150 @@ export class TaskBrowsers {
     );
   }
 
+  #onNodeDownload(nodeId: string, event: WorkspaceBrowserDownloadEvent): void {
+    if (this.#disposed) {
+      return;
+    }
+    const tab = this.#tabs.get(event.browserId);
+    if (tab === undefined || !tab.open || tab.nodeId !== nodeId) {
+      return;
+    }
+    const target = browserEventTarget(tab.browserId);
+    if (event.state !== "completed" || this.#deps.attachments === undefined) {
+      this.#deps.wire.event(target, "download", event, false);
+      return;
+    }
+    void this.#relayCompletedDownload(tab, event);
+  }
+
+  async #relayCompletedDownload(
+    tab: ManagedTab,
+    event: WorkspaceBrowserDownloadEvent,
+  ): Promise<void> {
+    const attachments = this.#deps.attachments;
+    const target = browserEventTarget(tab.browserId);
+    if (attachments === undefined || this.#disposed || !tab.open) {
+      return;
+    }
+    const node = this.registry.get(tab.nodeId);
+    if (node === undefined || node.status() === "offline") {
+      this.#deps.wire.event(
+        target,
+        "download",
+        {
+          ...event,
+          state: "failed",
+          message:
+            "Browser node went offline before download transfer completed",
+        },
+        false,
+      );
+      return;
+    }
+    try {
+      const chunks: Buffer[] = [];
+      let offset = 0;
+      let totalReceived = 0;
+      let eof = false;
+      while (!eof) {
+        const res = await node.command({
+          browserId: tab.browserId,
+          actor: "human",
+          command: {
+            kind: "readDownload",
+            downloadId: event.downloadId,
+            offset,
+            maxBytes: BROWSER_DOWNLOAD_CHUNK_BYTES,
+            discardOnEof: true,
+          },
+        });
+        if (res.kind !== "downloadChunk") {
+          throw new Error("Unexpected response while reading browser download");
+        }
+        if (res.totalBytes > MAX_ATTACHMENT_BYTES) {
+          try {
+            await node.command({
+              browserId: tab.browserId,
+              actor: "human",
+              command: {
+                kind: "discardDownload",
+                downloadId: event.downloadId,
+              },
+            });
+          } catch {
+            // Ignore cleanup failure for oversized remote downloads.
+          }
+          throw new Error(
+            `Download exceeds maximum relay size (${String(MAX_ATTACHMENT_BYTES)} bytes)`,
+          );
+        }
+        const part = Buffer.from(res.dataBase64, "base64");
+        totalReceived += part.byteLength;
+        if (totalReceived > MAX_ATTACHMENT_BYTES) {
+          throw new Error(
+            `Download exceeds maximum relay size (${String(MAX_ATTACHMENT_BYTES)} bytes)`,
+          );
+        }
+        if (part.byteLength > 0) {
+          chunks.push(part);
+          offset += part.byteLength;
+        }
+        eof = res.eof || part.byteLength === 0;
+      }
+      if (!this.#isTabLive(tab.browserId)) {
+        return;
+      }
+      const bytes = Buffer.concat(chunks, totalReceived);
+      const attachment = await attachments.save(
+        ownerToAttachmentOwner(tab.owner),
+        {
+          name: event.filename,
+          contentType: "application/octet-stream",
+          bytes,
+        },
+      );
+      const relayed: WorkspaceBrowserDownloadEvent = {
+        kind: "download",
+        browserId: tab.browserId,
+        downloadId: event.downloadId,
+        filename: attachment.name,
+        ...(event.url !== undefined ? { url: event.url } : {}),
+        state: "completed",
+        receivedBytes: attachment.size,
+        totalBytes: attachment.size,
+        attachment,
+      };
+      this.#deps.wire.event(target, "download", relayed, false);
+    } catch (error) {
+      if (!this.#isTabLive(tab.browserId)) {
+        return;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      this.#deps.wire.event(
+        target,
+        "download",
+        {
+          kind: "download",
+          browserId: tab.browserId,
+          downloadId: event.downloadId,
+          filename: event.filename,
+          ...(event.url !== undefined ? { url: event.url } : {}),
+          state: "failed",
+          message,
+        },
+        false,
+      );
+    }
+  }
+
+  #isTabLive(browserId: string): boolean {
+    if (this.#disposed) {
+      return false;
+    }
+    const current = this.#tabs.get(browserId);
+    return current !== undefined && current.open;
+  }
+
   #onNodeClosed(nodeId: string, event: WorkspaceBrowserClosedEvent): void {
     if (this.#disposed) {
       return;
@@ -1327,6 +1513,7 @@ export class TaskBrowsers {
     this.#registerTab({
       browserId: opened.browserId,
       scope: opened.scope,
+      owner: meta.owner,
       workspaceRoot: meta.workspaceRoot,
       node,
       mode: opened.mode,

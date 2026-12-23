@@ -24,6 +24,7 @@ import {
 import {
   BROWSER_DEFAULT_PROFILE,
   BROWSER_DEFAULT_VIEWPORT,
+  BROWSER_DOWNLOAD_CHUNK_BYTES,
   BROWSER_HOST_COMMAND_EVENT_NAME,
   BROWSER_MAX_EVALUATE_CHARS,
   BROWSER_MAX_FRAME_BYTES,
@@ -46,6 +47,7 @@ import {
   type BrowserControlState,
   type BrowserDiagnostic,
   type BrowserDiagnosticCode,
+  type BrowserDownloadState,
   type BrowserErrorCode,
   type BrowserHostArgs,
   type BrowserHostCommand,
@@ -73,10 +75,12 @@ import {
   type BrowserNodeView,
   type BrowserProfileView,
   type BrowserProtocolError,
+  type BrowserSelectOption,
   type BrowserTabState,
   type BrowserViewport,
   type WorkspaceBrowserClosedEvent,
   type WorkspaceBrowserDialogEvent,
+  type WorkspaceBrowserDownloadEvent,
   type WorkspaceBrowserFrameEvent,
   type WorkspaceBrowserSelectPopupEvent,
   type WorkspaceBrowserStateEvent,
@@ -106,6 +110,7 @@ export interface BrowserNodeEventSink {
   onState(nodeId: string, event: WorkspaceBrowserStateEvent): void;
   onDialog(nodeId: string, event: WorkspaceBrowserDialogEvent): void;
   onSelectPopup(nodeId: string, event: WorkspaceBrowserSelectPopupEvent): void;
+  onDownload(nodeId: string, event: WorkspaceBrowserDownloadEvent): void;
   onClosed(nodeId: string, event: WorkspaceBrowserClosedEvent): void;
   onPopupOpened(
     nodeId: string,
@@ -122,6 +127,8 @@ export interface BrowserNodeAdapter {
   readonly nodeId: string;
   readonly kind: BrowserNodeKind;
   readonly label: string;
+  /** Optional host/SSH aliases (e.g. `MacBook-Pro-96`) accepted by explicit node selectors. */
+  readonly aliases?: readonly string[];
   readonly machineId?: string;
   readonly platform: string;
   readonly arch: string;
@@ -166,6 +173,7 @@ export interface ClientBrowserNodeHandle extends BrowserNodeAdapter {
 export interface SshBrowserRpcClient {
   readonly machineId: string;
   readonly label: string;
+  readonly aliases?: readonly string[];
   readonly platform: string;
   readonly arch: string;
   isOnline(): boolean;
@@ -525,6 +533,107 @@ function parseCloseReason(value: unknown): BrowserCloseReason | null {
   }
 }
 
+function parseDownloadState(value: unknown): BrowserDownloadState | null {
+  switch (value) {
+    case "started":
+    case "completed":
+    case "canceled":
+    case "failed":
+      return value;
+    default:
+      return null;
+  }
+}
+
+function parseSelectPopupNotification(
+  params: Record<string, unknown>,
+): WorkspaceBrowserSelectPopupEvent | null {
+  const browserId =
+    typeof params.browserId === "string" ? params.browserId : "";
+  const popupId = typeof params.popupId === "string" ? params.popupId : "";
+  if (
+    browserId === "" ||
+    popupId === "" ||
+    !isRecord(params.bounds) ||
+    !Array.isArray(params.options)
+  ) {
+    return null;
+  }
+  const bx = params.bounds.x;
+  const by = params.bounds.y;
+  const bw = params.bounds.width;
+  const bh = params.bounds.height;
+  if (
+    typeof bx !== "number" ||
+    typeof by !== "number" ||
+    typeof bw !== "number" ||
+    typeof bh !== "number"
+  ) {
+    return null;
+  }
+  const options: BrowserSelectOption[] = [];
+  for (const item of params.options) {
+    if (
+      !isRecord(item) ||
+      typeof item.index !== "number" ||
+      typeof item.label !== "string"
+    ) {
+      continue;
+    }
+    options.push({
+      index: item.index,
+      label: item.label,
+      ...(item.disabled === true ? { disabled: true } : {}),
+      ...(item.selected === true ? { selected: true } : {}),
+      ...(typeof item.groupLabel === "string" && item.groupLabel.length > 0
+        ? { groupLabel: item.groupLabel }
+        : {}),
+    });
+  }
+  return {
+    kind: "selectPopup",
+    browserId,
+    popupId,
+    bounds: { x: bx, y: by, width: bw, height: bh },
+    multiple: params.multiple === true,
+    options,
+  };
+}
+
+function parseDownloadNotification(
+  params: Record<string, unknown>,
+): WorkspaceBrowserDownloadEvent | null {
+  const browserId =
+    typeof params.browserId === "string" ? params.browserId : "";
+  const downloadId =
+    typeof params.downloadId === "string" ? params.downloadId : "";
+  const filename = typeof params.filename === "string" ? params.filename : "";
+  const state = parseDownloadState(params.state);
+  if (
+    browserId === "" ||
+    downloadId === "" ||
+    filename === "" ||
+    state === null
+  ) {
+    return null;
+  }
+  return {
+    kind: "download",
+    browserId,
+    downloadId,
+    filename,
+    ...(typeof params.url === "string" ? { url: params.url } : {}),
+    state,
+    ...(typeof params.receivedBytes === "number"
+      ? { receivedBytes: params.receivedBytes }
+      : {}),
+    ...(typeof params.totalBytes === "number"
+      ? { totalBytes: params.totalBytes }
+      : {}),
+    ...(typeof params.message === "string" ? { message: params.message } : {}),
+  };
+}
+
 /* ----------------------------------------------------- Local host node */
 
 interface LocalTabBinding {
@@ -667,6 +776,36 @@ export function createLocalBrowserNode(options: {
         options.sink.onState(nodeId, {
           kind: "state",
           state: toTabState(event.tab, binding.viewport),
+        });
+        return;
+      }
+      case "selectPopup": {
+        if (!tabs.has(event.tabId)) {
+          return;
+        }
+        options.sink.onSelectPopup(nodeId, {
+          kind: "selectPopup",
+          browserId: event.tabId,
+          popupId: event.popup.popupId,
+          bounds: event.popup.bounds,
+          multiple: event.popup.multiple,
+          options: event.popup.options,
+        });
+        return;
+      }
+      case "download": {
+        if (!tabs.has(event.tabId)) {
+          return;
+        }
+        options.sink.onDownload(nodeId, {
+          kind: "download",
+          browserId: event.tabId,
+          downloadId: event.download.downloadId,
+          filename: event.download.filename,
+          ...(event.download.url.length > 0 ? { url: event.download.url } : {}),
+          state: event.download.state,
+          receivedBytes: event.download.receivedBytes,
+          totalBytes: event.download.totalBytes,
         });
         return;
       }
@@ -822,59 +961,23 @@ export function createLocalBrowserNode(options: {
         return undefined;
       }
       case "clipboard": {
-        const clipAction = event.action;
-        switch (clipAction) {
-          case "paste": {
-            if (event.text !== undefined && event.text.length > 0) {
-              await engine.dispatchHumanInput(tabId, {
-                kind: "insertText",
-                text: event.text,
-              });
-            }
-            return undefined;
-          }
-          case "selectAll": {
-            const mod = process.platform === "darwin" ? 4 : 2;
-            await engine.dispatchHumanInput(tabId, {
-              kind: "key",
-              action: "down",
-              key: "a",
-              code: "KeyA",
-              modifiers: mod,
-            });
-            await engine.dispatchHumanInput(tabId, {
-              kind: "key",
-              action: "up",
-              key: "a",
-              code: "KeyA",
-              modifiers: mod,
-            });
-            return undefined;
-          }
-          case "copy":
-          case "cut": {
-            const tab = engine.getTab(tabId);
-            if (tab.secretTaint()) {
-              return undefined;
-            }
-            const res = await engine.evaluate(
-              tabId,
-              clipAction === "cut"
-                ? "(() => { const s = String(window.getSelection?.() ?? ''); document.execCommand?.('cut'); return s; })()"
-                : "String(window.getSelection?.() ?? '')",
-              { actor: "human" },
-            );
-            return typeof res.value === "string" ? res.value : "";
-          }
-          default: {
-            const unreachable: never = clipAction;
-            return unreachable;
-          }
-        }
+        const copied = await engine.clipboardAction(
+          tabId,
+          event.action,
+          event.text,
+        );
+        return copied;
       }
       case "dialogResponse":
-      case "selectPopupResponse":
         return undefined;
+      case "selectPopupResponse": {
+        await engine.respondToSelectPopup(
+          tabId,
+          event.popupId,
+          event.selectedIndices,
+        );
+        return undefined;
+      }
       default: {
         const unreachable: never = event;
         return unreachable;
@@ -1418,6 +1521,40 @@ export function createLocalBrowserNode(options: {
               },
             };
           }
+          case "readDownload": {
+            const chunk = await engine.readDownloadChunk(
+              command.downloadId,
+              command.offset,
+              Math.min(command.maxBytes, BROWSER_DOWNLOAD_CHUNK_BYTES),
+              command.discardOnEof === true,
+            );
+            return {
+              kind: "downloadChunk",
+              downloadId: chunk.downloadId,
+              dataBase64: chunk.dataBase64,
+              totalBytes: chunk.totalBytes,
+              eof: chunk.eof,
+            };
+          }
+          case "discardDownload": {
+            await engine.discardDownload(command.downloadId);
+            const state = toTabState(
+              engine.getTab(tabId).info(),
+              binding.viewport,
+            );
+            return {
+              kind: "action",
+              state,
+              effects: {
+                urlChanged: false,
+                url: state.url,
+                title: state.title,
+                newConsoleErrors: [],
+                dialogsHandled: [],
+                openedTabIds: [],
+              },
+            };
+          }
           default: {
             const unreachable: never = command;
             return unreachable;
@@ -1635,6 +1772,22 @@ export function createSshBrowserNode(
         sink.onState(nodeId, { kind: "state", state: parsedState });
         return;
       }
+      case "browser.selectPopup": {
+        const parsedPopup = parseSelectPopupNotification(params);
+        if (parsedPopup === null) {
+          return;
+        }
+        sink.onSelectPopup(nodeId, parsedPopup);
+        return;
+      }
+      case "browser.download": {
+        const parsedDownload = parseDownloadNotification(params);
+        if (parsedDownload === null) {
+          return;
+        }
+        sink.onDownload(nodeId, parsedDownload);
+        return;
+      }
       case "browser.closed": {
         const browserId =
           typeof params.browserId === "string" ? params.browserId : "";
@@ -1664,6 +1817,7 @@ export function createSshBrowserNode(
     nodeId,
     kind: "ssh",
     label: client.label,
+    ...(client.aliases !== undefined ? { aliases: client.aliases } : {}),
     machineId: client.machineId,
     platform: client.platform,
     arch: client.arch,

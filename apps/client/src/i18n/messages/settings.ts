@@ -635,4 +635,59 @@ export const settingsMessages = {
     "该设备会立即断开连接，之后需要重新扫描配对二维码才能再次接入",
   ],
   relayRevokeConfirmAction: ["Revoke device", "撤销设备"],
+  desktopBrowserGroup: ["Local browser node", "本机浏览器节点"],
+  desktopBrowserToggleLabel: [
+    "Register local browser to remote host",
+    "将本机浏览器注册给远端 Host",
+  ],
+  desktopBrowserToggleHint: [
+    "Off by default. Lets remote host agents and other clients use this computer's browser over the active connection without sshd",
+    "默认关闭。开启后，远端 Host 的 Agent 与其他客户端可通过当前连接复用本机浏览器，无需开启 sshd",
+  ],
+  desktopBrowserEnabledHint: [
+    "Connected to remote host as a desktop browser node",
+    "已作为桌面浏览器节点注册到远端 Host",
+  ],
+  desktopBrowserStatusOff: ["Off", "未启用"],
+  desktopBrowserStatusStarting: ["Starting…", "正在启动…"],
+  desktopBrowserStatusRegistered: ["Registered", "已注册"],
+  desktopBrowserStatusError: ["Error", "异常"],
+  desktopBrowserModeLabel: ["Browser mode", "浏览器模式"],
+  desktopBrowserModeHint: [
+    "Launch managed Chromium or attach to a local Chrome debug port",
+    "启动受管 Chromium，或连接本机开启调试端口的 Chrome",
+  ],
+  desktopBrowserModeManaged: ["Managed Chromium", "受管 Chromium"],
+  desktopBrowserModeAttach: ["Attach local Chrome", "连接本机 Chrome"],
+  desktopBrowserAttachPortLabel: ["Chrome debug port", "Chrome 调试端口"],
+  desktopBrowserAttachPortHint: [
+    "Loopback only (127.0.0.1), e.g. Chrome started with --remote-debugging-port=9222",
+    "仅限本机回环（127.0.0.1），如启动 Chrome 时附带 --remote-debugging-port=9222",
+  ],
+  desktopBrowserPortInvalid: [
+    "Enter a port number between 1 and 65535",
+    "请输入 1 到 65535 之间的端口号",
+  ],
+  desktopBrowserNameLabel: ["Node label", "节点显示名称"],
+  desktopBrowserNameHint: [
+    "Shown to agents and other clients in the browser node list",
+    "在浏览器节点列表中展示给 Agent 与其他客户端",
+  ],
+  desktopBrowserNamePlaceholder: ["This computer", "这台电脑"],
+  desktopBrowserAgentMissing: [
+    "Local browser companion is not bundled in this build.",
+    "当前桌面包未内置本机浏览器伴生进程。",
+  ],
+  desktopBrowserFailed: [
+    "Could not start the local browser companion.",
+    "无法启动本机浏览器伴生进程。",
+  ],
+  desktopBrowserStartTimeout: [
+    "Local browser companion timed out before becoming ready.",
+    "本机浏览器伴生进程启动超时。",
+  ],
+  desktopBrowserCompanionExited: [
+    "Local browser companion exited ({{code}}).",
+    "本机浏览器伴生进程已退出（{{code}}）。",
+  ],
 } as const;

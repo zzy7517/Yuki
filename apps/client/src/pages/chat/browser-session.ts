@@ -15,15 +15,19 @@ import {
   type BrowserCloseReason,
   type BrowserControlState,
   type BrowserCursorKind,
+  type BrowserDownloadState,
   type BrowserInputEvent,
   type BrowserInputModifiers,
   type BrowserMouseButton,
   type BrowserNodeKind,
+  type BrowserSelectOption,
   type BrowserTabState,
   type BrowserViewport,
   type WorkspaceBrowserClosedEvent,
   type WorkspaceBrowserDialogEvent,
+  type WorkspaceBrowserDownloadEvent,
   type WorkspaceBrowserFrameEvent,
+  type WorkspaceBrowserSelectPopupEvent,
   type WorkspaceBrowserStateEvent,
 } from "@yuki/client-contracts";
 import { uiText } from "../../i18n";
@@ -89,6 +93,13 @@ const VALID_DIALOG_TYPES = new Set([
   "confirm",
   "prompt",
   "beforeunload",
+]);
+
+const VALID_DOWNLOAD_STATES = new Set<BrowserDownloadState>([
+  "started",
+  "completed",
+  "canceled",
+  "failed",
 ]);
 
 const MAX_PLAYER_MESSAGE_BYTES = 64 * 1024;
@@ -337,6 +348,62 @@ export function isWorkspaceBrowserDialogEvent(
     VALID_DIALOG_TYPES.has(data.dialogType) &&
     typeof data.message === "string"
   );
+}
+
+export function isWorkspaceBrowserSelectPopupEvent(
+  data: unknown,
+): data is WorkspaceBrowserSelectPopupEvent {
+  if (!isRecord(data)) return false;
+  if (
+    data.kind !== "selectPopup" ||
+    typeof data.browserId !== "string" ||
+    typeof data.popupId !== "string" ||
+    typeof data.multiple !== "boolean" ||
+    !isRecord(data.bounds) ||
+    typeof data.bounds.x !== "number" ||
+    typeof data.bounds.y !== "number" ||
+    typeof data.bounds.width !== "number" ||
+    typeof data.bounds.height !== "number" ||
+    !Array.isArray(data.options)
+  ) {
+    return false;
+  }
+  return data.options.every(
+    (item): item is BrowserSelectOption =>
+      isRecord(item) &&
+      typeof item.index === "number" &&
+      Number.isInteger(item.index) &&
+      typeof item.label === "string",
+  );
+}
+
+export function isWorkspaceBrowserDownloadEvent(
+  data: unknown,
+): data is WorkspaceBrowserDownloadEvent {
+  if (!isRecord(data)) return false;
+  return (
+    data.kind === "download" &&
+    typeof data.browserId === "string" &&
+    typeof data.downloadId === "string" &&
+    typeof data.filename === "string" &&
+    typeof data.state === "string" &&
+    VALID_DOWNLOAD_STATES.has(data.state as BrowserDownloadState)
+  );
+}
+
+export function formatBrowserDownloadSize(bytes: number | undefined): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) {
+    return "";
+  }
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const units = ["KB", "MB", "GB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value < 10 ? value.toFixed(1).replace(/\.0$/, "") : Math.round(value)} ${units[unit]}`;
 }
 
 export function isWorkspaceBrowserClosedEvent(

@@ -32,6 +32,8 @@
 
 [设置 → 手机远程连接](../../apps/client/src/pages/settings/remote-access.tsx)归属「连接」分组，由 `features.relay`（主机声明 `relay.createPairingCode` 或 `relay.configure`）门控；主机未声明时隐藏导航项，直接进入该页时显示不可用空状态。页内中转配置、生成配对二维码与撤销设备分别按 `relay.configure`、`relay.createPairingCode`、`relay.revokeDevice` 门控。[本机详情弹窗](../../apps/client/src/pages/settings/machines/machine-detail.tsx)不再内嵌中转面板。验证见[手机远程连接设置测试](../../apps/client/test/remote-access-settings.test.tsx)。
 
+桌面客户端在非 Flatpak 桌面环境且主机声明 `browserHost.register` 时，在[设置 → 机器](../../apps/client/src/pages/settings/machines/machines.tsx)显示[本机浏览器节点卡片](../../apps/client/src/pages/settings/machines/desktop-browser-node.tsx)（默认关闭）。用户显式开启后，[BrowserHostBridge](../../apps/client/src/services/browser-host-bridge.ts)拉起本地伴生进程（[browser-agent.mjs](../../apps/host/browser-agent.mjs) / [browser-companion.ts](../../apps/host/src/browser-companion.ts)），通过现有 `/ws` 或 `apps/relay` 隧道调用 `browserHost.register` 注册为 `client` 类型 `BrowserNode`（支持托管 Chromium 与回环端口 Attach Chrome，绝不接入 Aside、拒绝远端上传并沿用全部 EMBRACE 护栏）；关闭开关或连接断开时自动调用 `browserHost.unregister` 摘除节点并回收本机托管进程。验证见[桌面浏览器节点测试](../../apps/client/test/desktop-browser-node.test.tsx)与[主机 W3 端到端测试](../../apps/host/test/browser-w3-e2e.test.ts)。
+
 ## 主要运行路径
 
 1. 套接字连上，第一帧是 hello。`Wire.hello` 记下 `ops` 和当时的 state。

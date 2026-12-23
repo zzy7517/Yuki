@@ -11,17 +11,22 @@
  * - Every rendered frame immediately acknowledges its `seq` via `taskWorkspace.browserFrameAck`.
  */
 import {
+  BROWSER_DEFAULT_PROFILE,
   BROWSER_DEFAULT_VIEWPORT,
   BROWSER_MAX_FRAME_BYTES,
   browserEventTarget,
   fitsBrowserFrameData,
+  isValidBrowserProfileName,
   type BrowserControlAction,
   type BrowserInputEvent,
   type BrowserNavigateAction,
+  type BrowserProfileSpec,
   type BrowserTabState,
   type BrowserViewport,
   type WorkspaceBrowserDialogEvent,
+  type WorkspaceBrowserDownloadEvent,
   type WorkspaceBrowserFrameEvent,
+  type WorkspaceBrowserSelectPopupEvent,
 } from "@yuki/client-contracts";
 import { WireError } from "@yuki/client-contracts/wire";
 import {
@@ -40,27 +45,47 @@ import {
   Button,
   colors,
   Field,
+  focusRing,
   grow,
   Icon,
   Label,
   row,
+  SmoothScroll,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
+import { canHover, MenuFrame, MenuRow, MenuRule } from "../../components/menu";
 import { StatusDot } from "../../components/status-dot";
-import { control, icon, radius, space } from "../../components/tokens";
+import {
+  control,
+  icon,
+  opacity,
+  radius,
+  shadow,
+  space,
+  weight,
+} from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { AttachmentFiles } from "../../services/attachment-files";
 import { follow, useHost } from "../../services/host";
 import { logProblem } from "../../services/problem-text";
-import { Badge, hint, ToggleSwitch } from "../../ui";
+import { Badge, FieldDialog, hint, ToggleSwitch } from "../../ui";
 import { browserPlayerDocument } from "./browser-player-document";
+import {
+  browserProfileLabel,
+  browserSavedProfiles,
+  rememberBrowserProfile,
+} from "./browser-profiles";
 import {
   browserEndedText,
   browserNodeBadgeText,
   browserProblem,
+  formatBrowserDownloadSize,
   isExternalOpenableUrl,
   isWorkspaceBrowserClosedEvent,
   isWorkspaceBrowserDialogEvent,
+  isWorkspaceBrowserDownloadEvent,
   isWorkspaceBrowserFrameEvent,
+  isWorkspaceBrowserSelectPopupEvent,
   isWorkspaceBrowserStateEvent,
   normalizeBrowserUrl,
   parseBrowserPlayerMessage,
@@ -81,6 +106,10 @@ function randomHexToken(bytes = 16): string {
 
 /** Minimum horizontal space kept for the address bar before toolbar items wrap. */
 const addressMinWidth = 120;
+const selectPopupMinWidth = 180;
+const selectPopupMaxWidth = 320;
+const selectPopupMaxHeight = 240;
+const profileMenuWidth = 200;
 
 export function CenterBrowserTabView(props: {
   tab: CenterBrowserTab;
@@ -88,6 +117,7 @@ export function CenterBrowserTabView(props: {
   active: () => boolean;
 }) {
   const host = useHost();
+  const attachmentFiles = AttachmentFiles();
   const c = colors();
   const browserId = props.tab.browserId;
   const viewerId = `viewer-${randomHexToken(8)}`;
@@ -111,6 +141,22 @@ export function CenterBrowserTabView(props: {
     undefined,
   );
   const dialogPrompt = signal("");
+  const pendingSelectPopup = signal<
+    WorkspaceBrowserSelectPopupEvent | undefined
+  >(undefined);
+  const multiSelectIndices = signal<readonly number[]>([]);
+  const downloads = signal<readonly WorkspaceBrowserDownloadEvent[]>([]);
+  const newProfileOpen = signal(false);
+  const newProfileDraft = signal("");
+  const newProfileError = signal("");
+  const switchingProfile = signal(false);
+
+  if (
+    props.tab.profile.kind === "named" &&
+    props.tab.profile.name !== BROWSER_DEFAULT_PROFILE
+  ) {
+    rememberBrowserProfile(props.tab.profile.name);
+  }
 
   let webView: WebViewRef | undefined;
   let disposed = false;
@@ -215,6 +261,7 @@ export function CenterBrowserTabView(props: {
     attachSeq += 1;
     queuedInitialFrame = undefined;
     attachedViewport = undefined;
+    pendingSelectPopup.set(undefined);
     if (
       notifyHost &&
       untracked(online) &&
@@ -305,6 +352,28 @@ export function CenterBrowserTabView(props: {
           return;
         dialogPrompt.set(event.data.defaultPrompt ?? "");
         pendingDialog.set(event.data);
+      } else if (event.name === "selectPopup") {
+        if (!isWorkspaceBrowserSelectPopupEvent(event.data)) return;
+        if (event.data.browserId !== browserId) return;
+        pendingSelectPopup.set(event.data);
+        multiSelectIndices.set(
+          event.data.options
+            .filter((opt) => opt.selected === true)
+            .map((opt) => opt.index),
+        );
+      } else if (event.name === "download") {
+        if (!isWorkspaceBrowserDownloadEvent(event.data)) return;
+        if (event.data.browserId !== browserId) return;
+        const incoming = event.data;
+        downloads.update((list) => {
+          const idx = list.findIndex(
+            (item) => item.downloadId === incoming.downloadId,
+          );
+          if (idx >= 0) {
+            return list.map((item, i) => (i === idx ? incoming : item));
+          }
+          return [incoming, ...list].slice(0, 6);
+        });
       } else if (event.name === "closed") {
         if (!isWorkspaceBrowserClosedEvent(event.data)) return;
         if (event.data.browserId !== browserId) return;
@@ -312,6 +381,7 @@ export function CenterBrowserTabView(props: {
         attachSeq += 1;
         queuedInitialFrame = undefined;
         pendingDialog.set(undefined);
+        pendingSelectPopup.set(undefined);
         ended.set({
           reason: event.data.reason,
           ...(event.data.message !== undefined
@@ -478,6 +548,91 @@ export function CenterBrowserTabView(props: {
       accept,
       ...(promptText !== undefined ? { promptText } : {}),
     });
+  }
+
+  function respondToSelectPopup(selectedIndices: readonly number[] | null) {
+    const activePopup = pendingSelectPopup();
+    if (!activePopup) return;
+    pendingSelectPopup.set(undefined);
+    void sendInput({
+      kind: "selectPopupResponse",
+      popupId: activePopup.popupId,
+      selectedIndices,
+    });
+  }
+
+  function toggleMultiSelectOption(index: number) {
+    multiSelectIndices.update((current) =>
+      current.includes(index)
+        ? current.filter((item) => item !== index)
+        : [...current, index],
+    );
+  }
+
+  function dismissDownload(downloadId: string) {
+    downloads.update((list) =>
+      list.filter((item) => item.downloadId !== downloadId),
+    );
+  }
+
+  function downloadStatusLabel(item: WorkspaceBrowserDownloadEvent): string {
+    const size = formatBrowserDownloadSize(
+      item.attachment?.size ?? item.totalBytes ?? item.receivedBytes,
+    );
+    const base =
+      item.state === "started"
+        ? uiText("browserDownloadStarted", { name: item.filename })
+        : item.state === "completed"
+          ? uiText("browserDownloadCompleted", { name: item.filename })
+          : item.state === "canceled"
+            ? uiText("browserDownloadCanceled", { name: item.filename })
+            : item.message ||
+              uiText("browserDownloadFailed", { name: item.filename });
+    return size ? `${base} (${size})` : base;
+  }
+
+  async function openWithProfile(profile: BrowserProfileSpec) {
+    if (switchingProfile() || !host.can("taskWorkspace.browserOpen")) return;
+    switchingProfile.set(true);
+    const currentUrl = tabState().url;
+    try {
+      const opened = await host.call("taskWorkspace", "browserOpen", {
+        ...props.tab.target,
+        node: props.tab.nodeId,
+        mode: props.tab.mode,
+        profile,
+        viewport,
+        ...(isExternalOpenableUrl(currentUrl) ? { url: currentUrl } : {}),
+      });
+      if (
+        opened.browser.profile.kind === "named" &&
+        opened.browser.profile.name !== BROWSER_DEFAULT_PROFILE
+      ) {
+        rememberBrowserProfile(opened.browser.profile.name);
+      }
+      props.controller.openBrowser({
+        target: props.tab.target,
+        browser: opened.browser,
+      });
+    } catch (error) {
+      logProblem(error);
+      props.controller.banner.set(browserProblem(error));
+    } finally {
+      if (!disposed) switchingProfile.set(false);
+    }
+  }
+
+  function submitNewProfile() {
+    const trimmed = newProfileDraft().trim();
+    if (!isValidBrowserProfileName(trimmed)) {
+      newProfileError.set(uiText("browserProfileNameInvalid"));
+      return;
+    }
+    rememberBrowserProfile(trimmed);
+    newProfileOpen.set(false);
+    newProfileDraft.set("");
+    newProfileError.set("");
+    void openWithProfile({ kind: "named", name: trimmed });
   }
 
   function handlePlayerMessage({ data }: { data: string }) {
@@ -826,6 +981,169 @@ export function CenterBrowserTabView(props: {
                       </Label>
                     </View>
 
+                    <MenuFrame
+                      align="start"
+                      offset={space[4]}
+                      margin={space[8]}
+                      disabled={
+                        switchingProfile() ||
+                        !host.can("taskWorkspace.browserOpen")
+                      }
+                      popupStyle={{
+                        width: profileMenuWidth,
+                        paddingVertical: space[4],
+                      }}
+                      trigger={
+                        <View
+                          testID="browser-profile-badge"
+                          role="button"
+                          accessibilityLabel={uiText("browserProfileSwitch")}
+                          tooltip={hint(uiText("browserProfileSwitch"), c)}
+                          focusVisibleStyle={focusRing(c())}
+                          hoverStyle={
+                            canHover
+                              ? { backgroundColor: c().selectedSoft }
+                              : undefined
+                          }
+                          style={{
+                            ...row,
+                            alignItems: "center",
+                            gap: space[4],
+                            height: control.sm,
+                            paddingHorizontal: space[8],
+                            borderWidth: 1,
+                            borderColor: c().border,
+                            borderRadius: radius.pill,
+                            backgroundColor: c().canvas,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <Icon
+                            name={
+                              props.tab.profile.kind === "incognito"
+                                ? "lock"
+                                : "sliders"
+                            }
+                            size={icon.sm}
+                            tone="muted"
+                          />
+                          <Label variant="caption" tone="mutedInk" lines={1}>
+                            {browserProfileLabel(props.tab.profile)}
+                          </Label>
+                          <Icon name="down" size={icon.sm} tone="muted" />
+                        </View>
+                      }
+                    >
+                      <MenuRow
+                        label={uiText("browserProfileDefault")}
+                        style={{
+                          ...row,
+                          gap: space[8],
+                          paddingHorizontal: space[12],
+                          minHeight: control.lg,
+                        }}
+                        onSelect={() =>
+                          void openWithProfile({
+                            kind: "named",
+                            name: BROWSER_DEFAULT_PROFILE,
+                          })
+                        }
+                      >
+                        <Label variant="small" style={{ flex: 1 }} lines={1}>
+                          {uiText("browserProfileDefault")}
+                        </Label>
+                        <If
+                          when={
+                            props.tab.profile.kind === "named" &&
+                            props.tab.profile.name === BROWSER_DEFAULT_PROFILE
+                          }
+                        >
+                          <Icon name="check" size={icon.sm} tone="ink" />
+                        </If>
+                      </MenuRow>
+                      <Each of={browserSavedProfiles()} key={(name) => name}>
+                        {(name) => (
+                          <MenuRow
+                            label={name()}
+                            style={{
+                              ...row,
+                              gap: space[8],
+                              paddingHorizontal: space[12],
+                              minHeight: control.lg,
+                            }}
+                            onSelect={() =>
+                              void openWithProfile({
+                                kind: "named",
+                                name: name(),
+                              })
+                            }
+                          >
+                            <Label
+                              variant="small"
+                              style={{ flex: 1 }}
+                              lines={1}
+                            >
+                              {name()}
+                            </Label>
+                            <If
+                              when={
+                                props.tab.profile.kind === "named" &&
+                                props.tab.profile.name === name()
+                              }
+                            >
+                              <Icon name="check" size={icon.sm} tone="ink" />
+                            </If>
+                          </MenuRow>
+                        )}
+                      </Each>
+                      <MenuRow
+                        label={uiText("browserProfileIncognito")}
+                        style={{
+                          ...row,
+                          gap: space[8],
+                          paddingHorizontal: space[12],
+                          minHeight: control.lg,
+                        }}
+                        onSelect={() =>
+                          void openWithProfile({ kind: "incognito" })
+                        }
+                      >
+                        <Icon name="lock" size={icon.sm} tone="muted" />
+                        <Label variant="small" style={{ flex: 1 }} lines={1}>
+                          {uiText("browserProfileIncognito")}
+                        </Label>
+                        <If when={props.tab.profile.kind === "incognito"}>
+                          <Icon name="check" size={icon.sm} tone="ink" />
+                        </If>
+                      </MenuRow>
+                      <MenuRule
+                        style={{
+                          height: 1,
+                          marginVertical: space[4],
+                          backgroundColor: c().border,
+                        }}
+                      />
+                      <MenuRow
+                        label={uiText("browserProfileNew")}
+                        style={{
+                          ...row,
+                          gap: space[8],
+                          paddingHorizontal: space[12],
+                          minHeight: control.lg,
+                        }}
+                        onSelect={() => {
+                          newProfileDraft.set("");
+                          newProfileError.set("");
+                          newProfileOpen.set(true);
+                        }}
+                      >
+                        <Icon name="plus" size={icon.sm} tone="muted" />
+                        <Label variant="small" style={{ flex: 1 }} lines={1}>
+                          {uiText("browserProfileNew")}
+                        </Label>
+                      </MenuRow>
+                    </MenuFrame>
+
                     <If when={tabState().control === "agent"}>
                       <View testID="browser-agent-status">
                         <Badge
@@ -1023,6 +1341,84 @@ export function CenterBrowserTabView(props: {
                   )}
                 </If>
 
+                <If when={downloads().length > 0}>
+                  <View
+                    testID="browser-download-bar"
+                    style={{
+                      borderBottomWidth: 1,
+                      borderColor: c().border,
+                      backgroundColor: c().surface,
+                    }}
+                  >
+                    <Each of={downloads()} key={(item) => item.downloadId}>
+                      {(item) => (
+                        <View
+                          testID={`browser-download-${item().downloadId}`}
+                          style={{
+                            ...row,
+                            alignItems: "center",
+                            gap: space[8],
+                            paddingHorizontal: space[12],
+                            paddingVertical: space[4],
+                          }}
+                        >
+                          <Icon
+                            name="download"
+                            size={icon.sm}
+                            tone={
+                              item().state === "failed"
+                                ? "red"
+                                : item().state === "completed"
+                                  ? "green"
+                                  : "muted"
+                            }
+                          />
+                          <Label
+                            variant="small"
+                            tone={item().state === "failed" ? "red" : "ink"}
+                            lines={1}
+                            style={{ flex: 1, minWidth: addressMinWidth }}
+                          >
+                            {downloadStatusLabel(item())}
+                          </Label>
+                          <If
+                            when={
+                              item().state === "completed" &&
+                              Boolean(item().attachment) &&
+                              Boolean(attachmentFiles)
+                            }
+                          >
+                            <Button
+                              label={uiText("browserDownloadSave")}
+                              icon="download"
+                              tone="plain"
+                              size={control.sm}
+                              busy={
+                                attachmentFiles?.busy() ===
+                                item().attachment?.id
+                              }
+                              onPress={() => {
+                                const file = item().attachment;
+                                if (file && attachmentFiles) {
+                                  void attachmentFiles.save(file);
+                                }
+                              }}
+                            />
+                          </If>
+                          <Button
+                            label={uiText("dismiss")}
+                            icon="close"
+                            iconOnly
+                            tone="ghost"
+                            size={control.sm}
+                            onPress={() => dismissDownload(item().downloadId)}
+                          />
+                        </View>
+                      )}
+                    </Each>
+                  </View>
+                </If>
+
                 {/* Sandboxed canvas screencast player */}
                 <View
                   testID={`center-browser-stage-${props.tab.browserId}`}
@@ -1087,6 +1483,238 @@ export function CenterBrowserTabView(props: {
                         </Label>
                       </View>
                     </If>
+                    <If when={pendingSelectPopup()}>
+                      {(popup) => {
+                        const anchorLeft = () =>
+                          Math.max(
+                            space[8],
+                            Math.min(
+                              Math.round(popup().bounds.x),
+                              Math.max(
+                                space[8],
+                                viewport.width - selectPopupMaxWidth - space[8],
+                              ),
+                            ),
+                          );
+                        const anchorTop = () =>
+                          Math.max(
+                            space[8],
+                            Math.min(
+                              Math.round(
+                                popup().bounds.y +
+                                  popup().bounds.height +
+                                  space[4],
+                              ),
+                              Math.max(
+                                space[8],
+                                viewport.height -
+                                  selectPopupMaxHeight -
+                                  space[8],
+                              ),
+                            ),
+                          );
+                        const isSelected = (index: number) =>
+                          popup().multiple
+                            ? multiSelectIndices().includes(index)
+                            : Boolean(
+                                popup().options.find(
+                                  (opt) => opt.index === index,
+                                )?.selected,
+                              );
+                        return (
+                          <View
+                            testID="browser-select-popup-backdrop"
+                            style={{
+                              position: "absolute",
+                              top: 0,
+                              left: 0,
+                              right: 0,
+                              bottom: 0,
+                            }}
+                          >
+                            <View
+                              role="button"
+                              accessibilityLabel={uiText(
+                                "browserSelectDismiss",
+                              )}
+                              onPress={() => respondToSelectPopup(null)}
+                              style={{
+                                position: "absolute",
+                                top: 0,
+                                left: 0,
+                                right: 0,
+                                bottom: 0,
+                              }}
+                            />
+                            <View
+                              role="listbox"
+                              testID="browser-select-popup"
+                              style={{
+                                position: "absolute",
+                                top: anchorTop(),
+                                left: anchorLeft(),
+                                minWidth: selectPopupMinWidth,
+                                maxWidth: selectPopupMaxWidth,
+                                maxHeight: selectPopupMaxHeight,
+                                borderWidth: 1,
+                                borderColor: c().border,
+                                borderRadius: radius.md,
+                                backgroundColor: c().surface,
+                                boxShadow: shadow().popover,
+                                overflow: "hidden",
+                              }}
+                            >
+                              <SmoothScroll
+                                style={{ maxHeight: selectPopupMaxHeight }}
+                                scrollbar={false}
+                              >
+                                <View style={{ paddingVertical: space[4] }}>
+                                  <Each
+                                    of={popup().options}
+                                    key={(opt) => String(opt.index)}
+                                  >
+                                    {(opt) => {
+                                      const showGroup = () => {
+                                        const group = opt().groupLabel;
+                                        if (!group) return false;
+                                        const opts = popup().options;
+                                        const pos = opts.findIndex(
+                                          (item) => item.index === opt().index,
+                                        );
+                                        return (
+                                          pos === 0 ||
+                                          opts[pos - 1]?.groupLabel !== group
+                                        );
+                                      };
+                                      const selected = () =>
+                                        isSelected(opt().index);
+                                      return (
+                                        <>
+                                          <If when={showGroup()}>
+                                            <View
+                                              style={{
+                                                paddingHorizontal: space[12],
+                                                paddingTop: space[8],
+                                                paddingBottom: space[2],
+                                              }}
+                                            >
+                                              <Label
+                                                variant="caption"
+                                                tone="muted"
+                                                weight={weight.medium}
+                                                lines={1}
+                                              >
+                                                {opt().groupLabel ?? ""}
+                                              </Label>
+                                            </View>
+                                          </If>
+                                          <View
+                                            testID={`browser-select-option-${opt().index}`}
+                                            role="option"
+                                            accessibilityLabel={opt().label}
+                                            accessibilityState={{
+                                              selected: selected(),
+                                              disabled: Boolean(opt().disabled),
+                                            }}
+                                            focusVisibleStyle={focusRing(
+                                              c(),
+                                              "inset",
+                                            )}
+                                            hoverStyle={
+                                              canHover && !opt().disabled
+                                                ? {
+                                                    backgroundColor:
+                                                      c().selectedSoft,
+                                                  }
+                                                : undefined
+                                            }
+                                            onPress={() => {
+                                              if (opt().disabled) return;
+                                              if (popup().multiple) {
+                                                toggleMultiSelectOption(
+                                                  opt().index,
+                                                );
+                                              } else {
+                                                respondToSelectPopup([
+                                                  opt().index,
+                                                ]);
+                                              }
+                                            }}
+                                            style={{
+                                              ...row,
+                                              alignItems: "center",
+                                              gap: space[8],
+                                              minHeight: control.md,
+                                              paddingHorizontal: space[12],
+                                              paddingVertical: space[4],
+                                              backgroundColor: selected()
+                                                ? c().selected
+                                                : undefined,
+                                              opacity: opt().disabled
+                                                ? opacity.disabled
+                                                : 1,
+                                              cursor: opt().disabled
+                                                ? "default"
+                                                : "pointer",
+                                            }}
+                                          >
+                                            <Label
+                                              variant="small"
+                                              tone={
+                                                opt().disabled ? "muted" : "ink"
+                                              }
+                                              lines={1}
+                                              style={{ flex: 1 }}
+                                            >
+                                              {opt().label}
+                                            </Label>
+                                            <If when={selected()}>
+                                              <Icon
+                                                name="check"
+                                                size={icon.sm}
+                                                tone="ink"
+                                              />
+                                            </If>
+                                          </View>
+                                        </>
+                                      );
+                                    }}
+                                  </Each>
+                                </View>
+                              </SmoothScroll>
+                              <If when={popup().multiple}>
+                                <View
+                                  style={{
+                                    ...row,
+                                    justifyContent: "flex-end",
+                                    gap: space[4],
+                                    paddingHorizontal: space[8],
+                                    paddingVertical: space[4],
+                                    borderTopWidth: 1,
+                                    borderColor: c().border,
+                                  }}
+                                >
+                                  <Button
+                                    label={uiText("browserDialogDismiss")}
+                                    tone="ghost"
+                                    size={control.sm}
+                                    onPress={() => respondToSelectPopup(null)}
+                                  />
+                                  <Button
+                                    label={uiText("browserSelectApply")}
+                                    tone="plain"
+                                    size={control.sm}
+                                    onPress={() =>
+                                      respondToSelectPopup(multiSelectIndices())
+                                    }
+                                  />
+                                </View>
+                              </If>
+                            </View>
+                          </View>
+                        );
+                      }}
+                    </If>
                   </If>
                 </View>
 
@@ -1145,6 +1773,29 @@ export function CenterBrowserTabView(props: {
             />
           </If>
         </If>
+      </If>
+      <If when={newProfileOpen()}>
+        <FieldDialog
+          title={uiText("browserProfileNewTitle")}
+          label={uiText("browserProfileNameLabel")}
+          value={newProfileDraft()}
+          phone={false}
+          busy={switchingProfile()}
+          valid={isValidBrowserProfileName(newProfileDraft().trim())}
+          saveLabel={uiText("browserProfileOpenAction")}
+          description={
+            <Label variant="small" tone="muted">
+              {uiText("browserProfileNameHint")}
+            </Label>
+          }
+          error={newProfileError() || undefined}
+          onChange={(value) => {
+            newProfileDraft.set(value);
+            if (newProfileError()) newProfileError.set("");
+          }}
+          onSave={submitNewProfile}
+          onClose={() => newProfileOpen.set(false)}
+        />
       </If>
     </View>
   );

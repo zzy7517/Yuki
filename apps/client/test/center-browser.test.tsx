@@ -212,3 +212,54 @@ test("native control bar supports URL allowlist validation, navigation, HITL con
   );
   expect(app.shows("id:center-tab-bar")).toBe(false);
 });
+
+test("native <select> overlay, download relay bar (save without auto-exec), and Profile switching/creation work end-to-end", async () => {
+  const app = await openAt("singleNode", "zh-CN");
+  await app.waitFor("id:center-tab-add");
+  await app.press("id:center-tab-add");
+  await app.waitFor("role:menuitem[浏览器]");
+  await app.press("role:menuitem[浏览器]");
+  await app.waitFor("id:center-browser-view-br-1");
+  expect(sent(app)).toContain(
+    "taskWorkspace.browserOpen:host:dev:named:default",
+  );
+
+  // 1) Native <select> popup renders options, ignores disabled item, and sends selectedIndices on click.
+  await app.press("label:Push select");
+  await app.waitFor("id:browser-select-popup");
+  await app.press("id:browser-select-option-1");
+  await app.waitUntil(() =>
+    sent(app).includes("taskWorkspace.browserInput:br-1:selectPopupResponse:1"),
+  );
+  expect(app.shows("id:browser-select-popup")).toBe(false);
+
+  // 2) Download relay bar shows completed file and invokes AttachmentFiles.save on explicit user click.
+  await app.press("label:Push download");
+  await app.waitFor("id:browser-download-bar");
+  expect(app.texts().join(" ")).toContain("report.csv");
+  expect(sent(app)).not.toContain("attachmentFiles.save");
+  await app.press("id:browser-download-bar >> label:保存");
+  await app.waitUntil(() =>
+    sent(app).includes("attachmentFiles.save:att-dl-1:report.csv"),
+  );
+
+  // 3) Profile switcher opens Incognito tab and creates a new named profile tab.
+  await app.press("id:browser-profile-badge");
+  await app.waitFor("role:menuitem[无痕模式]");
+  await app.press("role:menuitem[无痕模式]");
+  await app.waitFor("id:center-browser-view-br-2");
+  expect(sent(app)).toContain("taskWorkspace.browserOpen:host:dev:incognito");
+
+  await app.press("id:center-tab-add");
+  await app.waitFor("role:menuitem[选择 Profile 打开浏览器]");
+  await app.press("role:menuitem[选择 Profile 打开浏览器]");
+  await app.waitFor("role:menuitem[新建命名 Profile…]");
+  await app.press("role:menuitem[新建命名 Profile…]");
+  await app.waitFor("label:Profile 名称");
+  await app.type("label:Profile 名称", "work-qa");
+  await app.press("label:打开");
+  await app.waitFor("id:center-browser-view-br-3");
+  expect(sent(app)).toContain(
+    "taskWorkspace.browserOpen:host:dev:named:work-qa",
+  );
+});

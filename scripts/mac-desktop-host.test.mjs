@@ -69,6 +69,8 @@ test("places the launcher beside the nsh bundle and Node beside the host", () =>
 test("the launcher starts the packaged host with the matching Node", () => {
   const script = launcherScript();
   assert.match(script, /yuki-bootstrap|desktop-launch\.mjs/);
+  assert.match(script, /--browser-agent/);
+  assert.match(script, /browser-agent\.mjs/);
   assert.match(script, /node\/arm64\/bin\/node/);
   assert.match(script, /node\/x64\/bin\/node/);
   const launch = readFileSync(

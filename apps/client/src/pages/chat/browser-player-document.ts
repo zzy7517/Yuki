@@ -63,6 +63,7 @@ export function browserPlayerDocument(token: string): string {
   let pendingWheel = null;
   let wheelTimer = null;
   let resizeTimer = null;
+  let pasteFallbackTimer = null;
   let lastSentWidth = 0;
   let lastSentHeight = 0;
   let lastSentDpr = 0;
@@ -337,6 +338,10 @@ export function browserPlayerDocument(token: string): string {
   });
 
   ime.addEventListener("paste", (e) => {
+    if (pasteFallbackTimer !== null) {
+      clearTimeout(pasteFallbackTimer);
+      pasteFallbackTimer = null;
+    }
     e.preventDefault();
     const text = e.clipboardData ? e.clipboardData.getData("text/plain") : "";
     ime.value = "";
@@ -375,7 +380,13 @@ export function browserPlayerDocument(token: string): string {
         return;
       }
       if (lower === "v") {
-        // Let the native paste event fire so clipboardData is delivered without prompt.
+        // Let native paste fire when supported; fall back to host/client clipboard sync when
+        // native WebView sandboxes swallow the DOM paste event.
+        if (pasteFallbackTimer !== null) clearTimeout(pasteFallbackTimer);
+        pasteFallbackTimer = setTimeout(() => {
+          pasteFallbackTimer = null;
+          sendInput({ kind: "clipboard", action: "paste" });
+        }, 30);
         return;
       }
     }
@@ -418,6 +429,10 @@ export function browserPlayerDocument(token: string): string {
   window.addEventListener("blur", () => {
     flushMove();
     flushWheel();
+    if (pasteFallbackTimer !== null) {
+      clearTimeout(pasteFallbackTimer);
+      pasteFallbackTimer = null;
+    }
   });
 
   function measureViewport() {
