@@ -3,13 +3,15 @@ import {
   colors,
   Compact,
   dialogWidth,
+  Icon,
   Label,
   type Layout,
   Modal,
   PaneHandle,
   row,
 } from "../../components";
-import { space } from "../../components/tokens";
+import { canHover } from "../../components/menu";
+import { control, icon, radius, space, weight } from "../../components/tokens";
 import { paneWidth } from "../../app/pane-width";
 import { agentAllowedOnMachine } from "../../services/agent-machine";
 import { useHost } from "../../services/host";
@@ -25,6 +27,22 @@ import {
 import type { CenterOpenActions } from "./center-tabs-state";
 import { WorkspacePanel } from "./workspace-panel";
 import { inWorkspace, type FileReference } from "./workspace-links";
+import { baseName } from "./workspace-tree";
+
+/** Turn an absolute filesystem path into a concise repository basename while keeping human titles intact. */
+function shortRepoName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("~/") ||
+    /^[A-Za-z]:[/\\]/.test(trimmed)
+  ) {
+    const normalized = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
+    return baseName(normalized) || trimmed;
+  }
+  return trimmed;
+}
 
 type DockProps = {
   owner: { taskId: string } | { conversationId: string };
@@ -164,16 +182,6 @@ function Projects(props: DockProps) {
         <Label style={{ padding: space[12] }}>{uiText("workspaceBind")}</Label>
       </If>
       <If when={id()}>
-        <WorkspacePicker
-          ids={props.ids}
-          name={name}
-          id={id()}
-          byDirectory={props.byDirectory}
-          onSelect={(value) => {
-            props.pending.set(undefined);
-            chosen.set(value);
-          }}
-        />
         <Each
           of={[
             {
@@ -194,8 +202,23 @@ function Projects(props: DockProps) {
               select={chosen.set}
               transparent={props.layout === "desktop"}
               center={props.center}
+              repoTitle={shortRepoName(name(id() ?? ""))}
+              repoPicker={
+                props.ids.length > 1 ? (
+                  <WorkspacePicker
+                    ids={props.ids}
+                    name={name}
+                    id={id()}
+                    byDirectory={props.byDirectory}
+                    onSelect={(value) => {
+                      props.pending.set(undefined);
+                      chosen.set(value);
+                    }}
+                  />
+                ) : undefined
+              }
               repos={props.ids.map((key) => ({
-                label: name(key),
+                label: shortRepoName(name(key)),
                 target: {
                   ...props.owner,
                   ...(props.byDirectory
@@ -218,34 +241,43 @@ function WorkspacePicker(props: {
   byDirectory?: boolean;
   onSelect: (key: string) => void;
 }) {
+  const c = colors();
   const label = () => (
     <View
+      hoverStyle={canHover ? { backgroundColor: c().selectedSoft } : undefined}
       style={{
         ...row,
-        paddingHorizontal: space[12],
-        paddingVertical: space[8],
+        alignItems: "center",
+        gap: space[4],
+        height: control.sm,
+        paddingHorizontal: space[8],
+        borderRadius: radius.md,
+        cursor: "pointer",
+        minWidth: 0,
       }}
     >
-      <Label variant="small" lines={1} style={{ flex: 1 }}>
-        {props.name(props.id ?? "")}
+      <Label
+        variant="caption"
+        weight={weight.medium}
+        tone="mutedInk"
+        lines={1}
+        style={{ flexShrink: 1, minWidth: 0 }}
+      >
+        {shortRepoName(props.name(props.id ?? ""))}
       </Label>
-      <If when={props.ids.length > 1}>
-        <Label tone="muted">▾</Label>
-      </If>
+      <Icon name="down" size={icon.sm} tone="muted" />
     </View>
   );
   return (
-    <If when={props.ids.length > 1} else={label()}>
-      <LayoutSelect
-        accessibilityLabel={uiText(
-          props.byDirectory ? "workingDirectories" : "workspaceProject",
-        )}
-        items={props.ids.map((key) => ({ value: key, title: props.name(key) }))}
-        value={props.id}
-        trigger={label()}
-        onChange={({ value }) => props.onSelect(value ?? "")}
-      />
-    </If>
+    <LayoutSelect
+      accessibilityLabel={uiText(
+        props.byDirectory ? "workingDirectories" : "workspaceProject",
+      )}
+      items={props.ids.map((key) => ({ value: key, title: props.name(key) }))}
+      value={props.id}
+      trigger={label()}
+      onChange={({ value }) => props.onSelect(value ?? "")}
+    />
   );
 }
 
@@ -366,16 +398,6 @@ export function LeaderFiles(props: {
         </Label>
       </If>
       <If when={current()}>
-        <WorkspacePicker
-          byDirectory
-          ids={ids()}
-          id={current()}
-          name={(key) => choices().get(key)?.label ?? key}
-          onSelect={(key) => {
-            props.pending.set(undefined);
-            props.chosen.set(key);
-          }}
-        />
         <Each
           of={target()}
           key={(one) => JSON.stringify([hostIdentity(host.address()), one])}
@@ -389,6 +411,23 @@ export function LeaderFiles(props: {
                 transparent={props.layout === "desktop"}
                 select={props.chosen.set}
                 center={props.center}
+                repoTitle={shortRepoName(
+                  choices().get(one().directoryId)?.label ?? one().directoryId,
+                )}
+                repoPicker={
+                  ids().length > 1 ? (
+                    <WorkspacePicker
+                      byDirectory
+                      ids={ids()}
+                      id={current()}
+                      name={(key) => choices().get(key)?.label ?? key}
+                      onSelect={(key) => {
+                        props.pending.set(undefined);
+                        props.chosen.set(key);
+                      }}
+                    />
+                  ) : undefined
+                }
               />
             );
           }}

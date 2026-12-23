@@ -54,6 +54,7 @@ function colors(
     blueFill: fill(f.blue),
     green: f.green,
     greenFill: fill(f.green),
+    purple: f.lavender,
     // What was amber: the warning that reads (a status, a line of text) is yellow; its ink and the
     // warning bar's line stay peach.
     warning: f.yellow,

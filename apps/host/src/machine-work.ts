@@ -19,12 +19,15 @@ import {
 import {
   workspaceDiff,
   workspaceDiffBatch,
+  workspacePullRequest,
   workspaceStatus,
   type WorkspaceDiffBatchReply,
   type WorkspaceDiffBatchRequest,
   type WorkspaceDiffReply,
   type WorkspaceDiffRequest,
   type WorkspaceOpsDeps,
+  type WorkspacePullRequestReply,
+  type WorkspacePullRequestRequest,
   type WorkspaceStatusReply,
   type WorkspaceStatusRequest,
 } from "@yuki/reposcan/workspace-ops";
@@ -91,6 +94,9 @@ export interface Machine {
   workspaceDiffBatch?(
     req: WorkspaceDiffBatchRequest,
   ): Promise<WorkspaceDiffBatchReply | undefined>;
+  workspacePullRequest?(
+    req: WorkspacePullRequestRequest,
+  ): Promise<WorkspacePullRequestReply | undefined>;
   /** Its rules for its paths and its folders' names (`~`, a drive). */
   rules(): Promise<PathRules>;
   /**
@@ -213,6 +219,7 @@ function here(deps: MachineDeps): Machine {
     workspaceStatus: (req) => workspaceStatus(req, localWorkspaceOps),
     workspaceDiff: (req) => workspaceDiff(req, localWorkspaceOps),
     workspaceDiffBatch: (req) => workspaceDiffBatch(req, localWorkspaceOps),
+    workspacePullRequest: (req) => workspacePullRequest(req, localWorkspaceOps),
     files: (path, limit, confined) =>
       walkProjectFiles(
         confined ? workspaceFilesFs : nodeProjectFilesFs,
@@ -306,6 +313,7 @@ function there(
     workspaceStatus: (req) => ssh.workspaceStatus(machineId, req),
     workspaceDiff: (req) => ssh.workspaceDiff(machineId, req),
     workspaceDiffBatch: (req) => ssh.workspaceDiffBatch(machineId, req),
+    workspacePullRequest: (req) => ssh.workspacePullRequest(machineId, req),
     files: (path, limit, confined) =>
       ssh.files(machineId, path, limit, confined),
     // Asked of the machine's program, which asks nothing of ssh when none is joined, and refuses

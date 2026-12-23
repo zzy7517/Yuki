@@ -346,6 +346,8 @@ function Fixture(props: {
   let conflict = false;
   let compareFetchCount = 0;
   let releaseCompareFetch: (() => void) | undefined;
+  let releasePrLookup: (() => void) | undefined;
+  const prScenario = scenario.startsWith("pr-");
   const readCounts = new Map<string, number>();
   const activeTask = signal("t2");
   let releaseImage: (() => void) | undefined;
@@ -405,6 +407,7 @@ function Fixture(props: {
               ]
             : []),
       ...(syncMode ? ["taskWorkspace.syncBranch"] : []),
+      ...(prScenario ? ["taskWorkspace.pullRequest"] : []),
       // The terminal action is drawn only where the host declared its ops.
       ...(scenario.endsWith("terminal")
         ? [
@@ -426,9 +429,15 @@ function Fixture(props: {
           list: [
             {
               id: "p1",
-              name: "Portal",
+              name:
+                scenario === "long-path"
+                  ? "/data/zzy/hahaha/Setsuna"
+                  : "Portal",
               machineId: "dev",
-              path: "/project",
+              path:
+                scenario === "long-path"
+                  ? "/data/zzy/hahaha/Setsuna"
+                  : "/project",
               kind: scenario === "home" ? "agent_home" : "project",
             },
             { id: "p2", name: "Server", path: "/server", kind: "project" },
@@ -917,6 +926,53 @@ function Fixture(props: {
         },
       } satisfies WorkspaceStatusView;
     }
+    if (action === "pullRequest") {
+      if (scenario === "pr-slow") {
+        await new Promise<void>((done) => {
+          releasePrLookup = done;
+        });
+        return {
+          pullRequest: {
+            number: 2593,
+            url: "https://github.com/acme/portal/pull/2593",
+            state: "open" as const,
+            title: "Delayed PR",
+          },
+        };
+      }
+      if (scenario === "pr-error") throw new Error("gh unavailable");
+      if (scenario === "pr-open") {
+        return {
+          pullRequest: {
+            number: 2591,
+            url: "https://github.com/acme/portal/pull/2591",
+            state: "open" as const,
+            title: "Restyle workspace sidebar",
+          },
+        };
+      }
+      if (scenario === "pr-draft") {
+        return {
+          pullRequest: {
+            number: 2592,
+            url: "https://github.com/acme/portal/pull/2592",
+            state: "draft" as const,
+            title: "Draft sidebar tweaks",
+          },
+        };
+      }
+      if (scenario === "pr-merged") {
+        return {
+          pullRequest: {
+            number: 2590,
+            url: "https://github.com/acme/portal/pull/2590",
+            state: "merged" as const,
+            title: "Merged sidebar redesign",
+          },
+        };
+      }
+      return { pullRequest: null };
+    }
     if (action === "status") {
       // Branches that merged each other's older tips: more than one common ancestor, so nothing
       // is compared. The second is a state a newer host knows and this client does not.
@@ -997,6 +1053,12 @@ function Fixture(props: {
         return { ...status, path: "/server", branch: "server" };
       if (scenario === "failed") throw new Error("the host is busy");
       if (scenario === "plain") return plainStatus;
+      if (scenario === "long-path") {
+        return {
+          ...status,
+          path: "/home/zhangzhongyuan/.yuki-remote/worktrees/task-274",
+        };
+      }
       return scenario === "clean"
         ? { ...status, changes: [], plus: 0, minus: 0 }
         : status;
@@ -1202,6 +1264,15 @@ function Fixture(props: {
                     onPress={() => {
                       releaseCompareFetch?.();
                       releaseCompareFetch = undefined;
+                    }}
+                  />
+                </If>
+                <If when={scenario === "pr-slow"}>
+                  <Button
+                    label="Finish PR"
+                    onPress={() => {
+                      releasePrLookup?.();
+                      releasePrLookup = undefined;
                     }}
                   />
                 </If>

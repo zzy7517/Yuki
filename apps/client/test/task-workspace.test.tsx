@@ -65,11 +65,13 @@ function transcriptHasRoom(app: Awaited<ReturnType<typeof openAt>>) {
   expect(transcript!.height).toBeGreaterThan(100);
 }
 
-test("on a desktop the workspace is beside the chat: defaults to project Files without scope subtitle, and Changes lists each changed file on one row", async () => {
+test("on a desktop the workspace is beside the chat: defaults to project Files with collapsible search and icon tabs, and Changes lists each changed file on one row", async () => {
   const app = await openAt("changes");
   await app.waitFor("label:src/util.ts");
-  // Defaults to project files tree and omits the old "Uncommitted · HEAD to disk..." subtitle.
-  expect(app.shows("label:Filter files")).toBe(true);
+  // Defaults to project files tree with search collapsed behind the search icon.
+  expect(app.shows("label:Filter files")).toBe(false);
+  expect(app.shows("label:Search files")).toBe(true);
+  expect(app.shows("id:workspace-refresh")).toBe(true);
   expect(app.texts()).not.toContain(
     "Uncommitted · HEAD to disk, including new files",
   );
@@ -79,6 +81,8 @@ test("on a desktop the workspace is beside the chat: defaults to project Files w
   await app.waitFor("label:src/login.ts");
   // The branch, and every changed file by its path.
   expect(app.texts()).toContain("yuki/task-2");
+  expect(app.shows("label:Filter changes")).toBe(false);
+  expect(app.shows("label:Search changes")).toBe(true);
   for (const path of [
     "README.md",
     "src/login.ts",
@@ -161,12 +165,16 @@ test("a long line stays on one line, as wide as its words", async () => {
   );
 });
 
-test("the Files tab lists every file, and narrows them by what is typed", async () => {
+test("the Files tab lists every file, expands search on demand, filters, and collapses on Escape", async () => {
   const app = await openAt("changes");
   await app.waitFor("label:Files");
   await app.press("label:Files");
   await app.waitFor("label:src/util.ts");
   expect(sent(app)).toBe("Sent: taskWorkspace.status, taskWorkspace.tree");
+  // Search input is hidden until requested via the header search icon.
+  expect(app.shows("label:Filter files")).toBe(false);
+  await app.press("label:Search files");
+  await app.waitFor("label:Filter files");
   // The changed files are gone from the list until the words are.
   await app.type("label:Filter files", "readme");
   await app.waitUntil(() => !app.shows("label:src/util.ts"));
@@ -175,6 +183,10 @@ test("the Files tab lists every file, and narrows them by what is typed", async 
   // What is typed without regard to case narrows them too.
   await app.type("label:Filter files", "zzz");
   await app.waitFor("text:No files match");
+  // Pressing Escape clears the filter and collapses the search input.
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("label:Filter files"));
+  await app.waitFor("label:src/util.ts");
 });
 
 test("from the Files tab a changed file opens on its diff, and any other on its words", async () => {
@@ -217,15 +229,21 @@ test("a commit sends its message, then reads the workspace again", async () => {
   await app.waitUntil(() => !app.shows("id:workspace-commit"));
 });
 
-test("the panel omits the redundant manual refresh button and auto-refreshes when an agent step finishes", async () => {
+test("the Files header provides a compact refresh button and auto-refreshes when an agent step finishes", async () => {
   const app = await openAt("changes");
   await app.waitFor("label:src/login.ts");
-  expect(app.shows("id:workspace-refresh")).toBe(false);
+  expect(app.shows("id:workspace-refresh")).toBe(true);
+  await app.press("label:Refresh workspace");
+  await app.waitUntil(
+    () =>
+      sent(app) ===
+      "Sent: taskWorkspace.status, taskWorkspace.tree, taskWorkspace.status, taskWorkspace.tree",
+  );
   await app.press("label:Finish step");
   await app.waitUntil(
     () =>
       sent(app).replace("conversations.read, ", "") ===
-      "Sent: taskWorkspace.status, taskWorkspace.tree, taskWorkspace.status, taskWorkspace.tree",
+      "Sent: taskWorkspace.status, taskWorkspace.tree, taskWorkspace.status, taskWorkspace.tree, taskWorkspace.status, taskWorkspace.tree",
   );
 });
 
@@ -288,7 +306,7 @@ test("auto-refresh reads the files again too, once they were asked for", async (
   await app.waitFor("label:Files");
   await app.press("label:Files");
   await app.waitFor("label:src/util.ts");
-  expect(app.shows("id:workspace-refresh")).toBe(false);
+  expect(app.shows("id:workspace-refresh")).toBe(true);
   await app.press("label:Finish step");
   await app.waitUntil(
     () =>
@@ -414,6 +432,8 @@ test("folder expansion survives filtering, with matching subfolders revealed", a
   await app.waitFor("label:src/lib/nested.ts");
   await app.press("label:src/");
   await app.waitUntil(() => !app.shows("label:src/lib/nested.ts"));
+  await app.press("label:Search files");
+  await app.waitFor("label:Filter files");
   await app.type("label:Filter files", "lib/nest");
   await app.waitFor("label:src/lib/nested.ts");
   expect(app.shows("label:src/util.ts")).toBe(false);
@@ -507,7 +527,7 @@ test("switching projects keeps unsaved copies of identical paths separate", asyn
   await app.press("text:Portal");
   await app.waitFor("text:Server");
   await app.press("text:Server");
-  await app.waitFor("text:server");
+  await app.waitFor("label:src/login.ts");
   expect(app.shows("label:Unsaved · src/login.ts")).toBe(false);
   await app.press("label:src/login.ts");
   await app.waitFor("id:workspace-edit");
@@ -947,4 +967,153 @@ test("branch sync offers fast-forward, rebase/merge, dirty guard, and safe confl
     "text:Commit or discard uncommitted changes before syncing",
   );
   await expect(dirty.press("label:Rebase")).rejects.toThrow("is disabled");
+});
+
+test("hides redundant absolute paths in favor of the concise repository name and supports collapsible search in Changes", async () => {
+  const app = await openAt("long-path");
+  await app.waitFor("label:src/util.ts");
+  expect(app.texts()).toContain("Setsuna");
+  expect(app.texts()).not.toContain("/data/zzy/hahaha/Setsuna");
+  expect(app.texts()).not.toContain(
+    "/home/zhangzhongyuan/.yuki-remote/worktrees/task-274",
+  );
+
+  await app.press("label:Changes");
+  await app.waitFor("label:src/login.ts");
+  expect(app.shows("label:Filter changes")).toBe(false);
+  await app.press("label:Search changes");
+  await app.waitFor("label:Filter changes");
+  await app.type("label:Filter changes", "policy");
+  await app.waitUntil(() => !app.shows("label:src/login.ts"));
+  expect(app.shows("label:src/policy.ts")).toBe(true);
+  await app.type("label:Filter changes", "zzz");
+  await app.waitFor("text:No changes match");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("label:Filter changes"));
+  await app.waitFor("label:src/login.ts");
+});
+
+test("distinguishes Open, Draft, and Merged PR badges with distinct icons and opens external URLs", async () => {
+  // Open PR
+  const openPr = await openAt("pr-open");
+  await openPr.waitFor("label:src/util.ts");
+  // Lazy: PR lookup does not fire on the Files tab.
+  expect(sent(openPr)).not.toContain("taskWorkspace.pullRequest");
+  await openPr.press("label:Changes");
+  await openPr.waitFor("id:workspace-pr-open");
+  expect(openPr.shows("id:workspace-pr-merged")).toBe(false);
+  expect(openPr.texts()).toContain("PR #2591");
+  await openPr.press("text:PR #2591");
+  expect(openPr.openedUrls()).toEqual([
+    "https://github.com/acme/portal/pull/2591",
+  ]);
+  await openPr.dispose();
+
+  // Draft PR
+  const draftPr = await openAt("pr-draft");
+  await draftPr.waitFor("label:Changes");
+  await draftPr.press("label:Changes");
+  await draftPr.waitFor("id:workspace-pr-draft");
+  expect(draftPr.shows("id:workspace-pr-open")).toBe(false);
+  expect(draftPr.shows("id:workspace-pr-merged")).toBe(false);
+  expect(draftPr.texts()).toContain("PR #2592 · Draft");
+  await draftPr.dispose();
+
+  // Merged PR
+  const mergedPr = await openAt("pr-merged");
+  await mergedPr.waitFor("label:Changes");
+  await mergedPr.press("label:Changes");
+  await mergedPr.waitFor("id:workspace-pr-merged");
+  expect(mergedPr.shows("id:workspace-pr-open")).toBe(false);
+  expect(mergedPr.texts()).toContain("PR #2590 · Merged");
+  await mergedPr.press("text:PR #2590 · Merged");
+  expect(mergedPr.openedUrls()).toEqual([
+    "https://github.com/acme/portal/pull/2590",
+  ]);
+  await mergedPr.dispose();
+});
+
+test("PR status loads asynchronously without blocking Changes and degrades silently on failure", async () => {
+  const slow = await openAt("pr-slow");
+  await slow.waitFor("label:Changes");
+  await slow.press("label:Changes");
+  // Changes list paints immediately while PR lookup is still pending.
+  await slow.waitFor("label:src/login.ts");
+  expect(slow.shows("id:workspace-pr-link")).toBe(false);
+  await slow.press("label:Finish PR");
+  await slow.waitFor("id:workspace-pr-open");
+  expect(slow.texts()).toContain("PR #2593");
+  await slow.dispose();
+
+  const failed = await openAt("pr-error");
+  await failed.waitFor("label:Changes");
+  await failed.press("label:Changes");
+  await failed.waitFor("label:src/login.ts");
+  await failed.wait(50);
+  expect(failed.shows("id:workspace-pr-link")).toBe(false);
+  expect(failed.texts().join(" ")).not.toContain("gh unavailable");
+  await failed.dispose();
+});
+
+test("sidebar layout stays aligned and unclipped across light and dark modes with distinct PR colors", async () => {
+  for (const scheme of ["light", "dark"] as const) {
+    const app = await open(fixture, {
+      width: 1440,
+      height: 900,
+      locale: "en-US",
+      colorScheme: scheme,
+      platform: "web",
+      storage: { scenario: "pr-open" },
+    });
+    await app.waitFor("label:src/util.ts");
+    const panelBox = app.layout(panel)!;
+    const filesTab = app.layout("id:workspace-panel >> label:Files")!;
+    const changesTab = app.layout("id:workspace-panel >> label:Changes")!;
+    // Icon tabs sit side by side without overlap inside the panel top bar.
+    expect(filesTab.y).toBe(changesTab.y);
+    expect(filesTab.x + filesTab.width).toBeLessThanOrEqual(changesTab.x);
+    expect(filesTab.clipped).toBe(false);
+    expect(changesTab.clipped).toBe(false);
+    // Files header search and refresh buttons sit on the same row within panel bounds.
+    const searchBtn = app.layout("label:Search files")!;
+    const refreshBtn = app.layout("label:Refresh workspace")!;
+    expect(searchBtn.y).toBe(refreshBtn.y);
+    expect(searchBtn.x + searchBtn.width).toBeLessThanOrEqual(refreshBtn.x);
+    expect(refreshBtn.x + refreshBtn.width).toBeLessThanOrEqual(
+      panelBox.x + panelBox.width,
+    );
+
+    await app.press("label:Changes");
+    await app.waitFor("id:workspace-pr-open");
+    const branchBox = app.layout("text:yuki/task-2")!;
+    const openPrBox = app.layout("id:workspace-pr-link")!;
+    // Branch name and PR badge stay on the same row without overlapping or clipping.
+    expect(branchBox.x + branchBox.width).toBeLessThanOrEqual(openPrBox.x);
+    expect(openPrBox.x + openPrBox.width).toBeLessThanOrEqual(
+      panelBox.x + panelBox.width,
+    );
+    expect(openPrBox.clipped).toBe(false);
+    const openColor = app.spanStyle("text:PR #2591").color;
+    await app.dispose();
+
+    const merged = await open(fixture, {
+      width: 1440,
+      height: 900,
+      locale: "en-US",
+      colorScheme: scheme,
+      platform: "web",
+      storage: { scenario: "pr-merged" },
+    });
+    await merged.waitFor("label:Changes");
+    await merged.press("label:Changes");
+    await merged.waitFor("id:workspace-pr-merged");
+    const mergedPrBox = merged.layout("id:workspace-pr-link")!;
+    expect(mergedPrBox.clipped).toBe(false);
+    const mergedColor = merged.spanStyle("text:PR #2590 · Merged").color;
+    // Open (green) and Merged (purple) render with distinct theme colors in both light and dark modes.
+    expect(openColor).toBeTruthy();
+    expect(mergedColor).toBeTruthy();
+    expect(mergedColor).not.toBe(openColor);
+    await merged.dispose();
+  }
 });

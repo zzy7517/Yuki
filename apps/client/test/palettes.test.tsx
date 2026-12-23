@@ -140,6 +140,7 @@ test("every palette reads, in both modes: its text, its four states and its bran
       for (const [state, colour] of [
         ["blue", c.blue],
         ["green", c.green],
+        ["purple", c.purple],
         ["warning", c.warning],
         ["warning text", c.warningInk],
         ["red", c.red],

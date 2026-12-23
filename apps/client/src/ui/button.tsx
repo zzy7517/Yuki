@@ -196,6 +196,7 @@ export function Button(props: {
             running={!!props.busy}
             tone={textTone()}
             size={iconSize()}
+            testID={props.iconTestID}
           />
         </If>
       </If>

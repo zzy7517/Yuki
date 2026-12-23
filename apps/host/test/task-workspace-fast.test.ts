@@ -252,4 +252,190 @@ describe("wire unordered concurrency for read-only taskWorkspace ops", () => {
       replies.some((f) => f.type === "reply" && f.requestId === "r-status"),
     ).toBe(true);
   });
+
+  it("caches pullRequest per checkout+branch, coalesces in-flight calls, and degrades silently on legacy or failing daemons", async () => {
+    let calls = 0;
+    const gate = Promise.withResolvers<void>();
+    const machine = {
+      workspacePullRequest: async () => {
+        calls += 1;
+        await gate.promise;
+        return {
+          pullRequest: {
+            number: 2591,
+            url: "https://github.com/org/repo/pull/2591",
+            state: "open" as const,
+            title: "Sidebar UI",
+          },
+        };
+      },
+    } as unknown as Machine;
+
+    const panel = new TaskWorkspace({
+      primaryId: "local",
+      machineOf: () => machine,
+      warn: () => undefined,
+      projects: () => [
+        {
+          id: "p1",
+          machineId: "ssh-1",
+          directories: [{ id: "d1", machineId: "ssh-1", path: work }],
+        },
+      ],
+      tasks: () => [
+        {
+          id: "t1",
+          projectId: "p1",
+          workspaceMode: "worktree",
+          workspaces: [{ directoryId: "d1", path: work }],
+        },
+      ],
+    });
+
+    // Two concurrent calls coalesce into one backend lookup.
+    const first = panel.pullRequest("t1", "d1", { branch: "yuki/task-274" });
+    const second = panel.pullRequest("t1", "d1", { branch: "yuki/task-274" });
+    gate.resolve();
+    const [r1, r2] = await Promise.all([first, second]);
+    expect(calls).toBe(1);
+    expect(r1.pullRequest?.number).toBe(2591);
+    expect(r2).toEqual(r1);
+
+    // Subsequent call within TTL hits cache.
+    const r3 = await panel.pullRequest("t1", "d1", { branch: "yuki/task-274" });
+    expect(calls).toBe(1);
+    expect(r3).toEqual(r1);
+
+    // `refresh: true` bypasses cache.
+    await panel.pullRequest("t1", "d1", {
+      branch: "yuki/task-274",
+      refresh: true,
+    });
+    expect(calls).toBe(2);
+
+    // Legacy daemon returning undefined or rejecting degrades silently to null.
+    const legacyPanel = new TaskWorkspace({
+      primaryId: "local",
+      machineOf: () =>
+        ({
+          workspacePullRequest: async () => undefined,
+        }) as unknown as Machine,
+      warn: () => undefined,
+      projects: () => [
+        {
+          id: "p1",
+          machineId: "ssh-1",
+          directories: [{ id: "d1", machineId: "ssh-1", path: work }],
+        },
+      ],
+      tasks: () => [
+        {
+          id: "t1",
+          projectId: "p1",
+          workspaceMode: "worktree",
+          workspaces: [{ directoryId: "d1", path: work }],
+        },
+      ],
+    });
+    expect(await legacyPanel.pullRequest("t1", "d1")).toEqual({
+      pullRequest: null,
+    });
+
+    const failingPanel = new TaskWorkspace({
+      primaryId: "local",
+      machineOf: () =>
+        ({
+          workspacePullRequest: async () => {
+            throw new Error("ssh timeout");
+          },
+        }) as unknown as Machine,
+      warn: () => undefined,
+      projects: () => [
+        {
+          id: "p1",
+          machineId: "ssh-1",
+          directories: [{ id: "d1", machineId: "ssh-1", path: work }],
+        },
+      ],
+      tasks: () => [
+        {
+          id: "t1",
+          projectId: "p1",
+          workspaceMode: "worktree",
+          workspaces: [{ directoryId: "d1", path: work }],
+        },
+      ],
+    });
+    expect(await failingPanel.pullRequest("t1", "d1")).toEqual({
+      pullRequest: null,
+    });
+  });
+
+  it("never blocks taskWorkspace.status behind a slow taskWorkspace.pullRequest call", async () => {
+    const wire = createWire();
+    const releasePr = Promise.withResolvers<void>();
+    op(
+      wire,
+      "taskWorkspace",
+      "pullRequest",
+      async () => {
+        await releasePr.promise;
+        return { pullRequest: null };
+      },
+      { unordered: true },
+    );
+    op(
+      wire,
+      "taskWorkspace",
+      "status",
+      async () => ({
+        path: work,
+        isGit: true,
+        branch: "yuki/task-274",
+        changes: [],
+        plus: 0,
+        minus: 0,
+        truncated: false,
+      }),
+      { unordered: true },
+    );
+
+    const replies: ServerFrame[] = [];
+    const conn = createConnection(
+      { id: 1, send: (frame) => replies.push(frame) },
+      { wire, mounted: () => [] },
+    );
+
+    const slowPr = conn.handle(
+      JSON.stringify({
+        op: "call",
+        requestId: "r-pr",
+        target: "taskWorkspace",
+        action: "pullRequest",
+        args: { taskId: "t1" },
+      }),
+    );
+    await conn.handle(
+      JSON.stringify({
+        op: "call",
+        requestId: "r-status",
+        target: "taskWorkspace",
+        action: "status",
+        args: { taskId: "t1" },
+      }),
+    );
+
+    expect(
+      replies.some((f) => f.type === "reply" && f.requestId === "r-status"),
+    ).toBe(true);
+    expect(
+      replies.some((f) => f.type === "reply" && f.requestId === "r-pr"),
+    ).toBe(false);
+
+    releasePr.resolve();
+    await slowPr;
+    expect(
+      replies.some((f) => f.type === "reply" && f.requestId === "r-pr"),
+    ).toBe(true);
+  });
 });

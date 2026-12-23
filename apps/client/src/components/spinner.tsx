@@ -94,6 +94,7 @@ export function SpinningIcon(props: {
   running: boolean;
   size?: number;
   tone?: keyof typeof light;
+  testID?: string;
 }) {
   const spin = createMotion();
   let turning = false;
@@ -135,7 +136,12 @@ export function SpinningIcon(props: {
   });
   return (
     <View style={spin.style}>
-      <Icon name={props.name} size={props.size} tone={props.tone} />
+      <Icon
+        name={props.name}
+        size={props.size}
+        tone={props.tone}
+        testID={props.testID}
+      />
     </View>
   );
 }

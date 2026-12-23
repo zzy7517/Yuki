@@ -21,10 +21,14 @@ import { validWorkspacePath, workspaceFile } from "../src/workspace-file";
 import { workspaceImage } from "../src/workspace-image";
 import {
   countFileLinesLocal,
+  detectPullRequestProvider,
   diffBatchKey,
   isValidBranchRef,
+  parseGhPullRequests,
+  parseGlabMergeRequests,
   workspaceDiff,
   workspaceDiffBatch,
+  workspacePullRequest,
   workspaceStatus,
   type WorkspaceOpsDeps,
 } from "../src/workspace-ops";
@@ -215,5 +219,174 @@ describe("shared @yuki/reposcan workspace subpath modules", () => {
       plus: 2,
       minus: 0,
     });
+  });
+
+  it("resolves GitHub/GitLab PR status, prioritizes open over merged, skips local-only repos, and degrades silently on failure", async () => {
+    expect(detectPullRequestProvider("git@github.com:org/repo.git")).toBe(
+      "github",
+    );
+    expect(detectPullRequestProvider("https://gitlab.example.com/a/b")).toBe(
+      "gitlab",
+    );
+
+    // Prioritizes latest open/draft over older merged, ignores closed and non-http(s) URLs.
+    expect(
+      parseGhPullRequests(
+        JSON.stringify([
+          {
+            number: 10,
+            url: "https://github.com/org/repo/pull/10",
+            state: "MERGED",
+            title: "Old merged",
+          },
+          {
+            number: 12,
+            url: "https://github.com/org/repo/pull/12",
+            state: "OPEN",
+            isDraft: false,
+            title: "Active PR",
+          },
+          {
+            number: 99,
+            url: "javascript:alert(1)",
+            state: "OPEN",
+          },
+        ]),
+      ),
+    ).toEqual({
+      number: 12,
+      url: "https://github.com/org/repo/pull/12",
+      state: "open",
+      title: "Active PR",
+    });
+
+    expect(
+      parseGhPullRequests(
+        JSON.stringify([
+          {
+            number: 15,
+            url: "https://github.com/org/repo/pull/15",
+            state: "CLOSED",
+          },
+          {
+            number: 14,
+            url: "https://github.com/org/repo/pull/14",
+            state: "MERGED",
+            title: "Merged PR",
+          },
+        ]),
+      ),
+    ).toEqual({
+      number: 14,
+      url: "https://github.com/org/repo/pull/14",
+      state: "merged",
+      title: "Merged PR",
+    });
+
+    expect(
+      parseGlabMergeRequests(
+        JSON.stringify([
+          {
+            iid: 2591,
+            web_url: "https://gitlab.internal/team/app/-/merge_requests/2591",
+            state: "opened",
+            draft: true,
+            title: "Draft MR",
+          },
+        ]),
+      ),
+    ).toEqual({
+      number: 2591,
+      url: "https://gitlab.internal/team/app/-/merge_requests/2591",
+      state: "draft",
+      title: "Draft MR",
+    });
+
+    const root = tempDir("yuki-reposcan-pr-");
+    git(root, "init", "-q", "-b", "yuki/task-47");
+    writeFileSync(join(root, "a.ts"), "export const x = 1;\n");
+    git(root, "add", ".");
+    git(root, "commit", "-qm", "init");
+
+    const calls: string[] = [];
+    const makeDeps = (
+      execImpl: NonNullable<WorkspaceOpsDeps["exec"]>,
+    ): WorkspaceOpsDeps => ({
+      async git(args, cwd, what) {
+        try {
+          const out = execFileSync("git", [...args], {
+            cwd,
+            encoding: "utf8",
+            env: gitEnv(process.env),
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          return { ok: true, stdout: out, said: "" };
+        } catch {
+          return { ok: false, stdout: "", said: what };
+        }
+      },
+      exec: execImpl,
+    });
+
+    // Without a git remote, never spawns gh/glab.
+    const noRemote = await workspacePullRequest(
+      { root, scope: "test" },
+      makeDeps(async (cmd) => {
+        calls.push(cmd);
+        return { ok: true, stdout: "[]" };
+      }),
+    );
+    expect(noRemote).toEqual({ pullRequest: null });
+    expect(calls).toEqual([]);
+
+    // With a GitHub remote, queries `gh` and parses Open PR.
+    git(root, "remote", "add", "origin", "https://github.com/org/app.git");
+    const openPr = await workspacePullRequest(
+      { root, scope: "test" },
+      makeDeps(async (cmd, args) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        return {
+          ok: true,
+          stdout: JSON.stringify([
+            {
+              number: 2591,
+              url: "https://github.com/org/app/pull/2591",
+              state: "OPEN",
+              isDraft: false,
+              title: "Fix sidebar",
+            },
+          ]),
+        };
+      }),
+    );
+    expect(openPr).toEqual({
+      pullRequest: {
+        number: 2591,
+        url: "https://github.com/org/app/pull/2591",
+        state: "open",
+        title: "Fix sidebar",
+      },
+    });
+    expect(calls[0]).toContain("gh pr list --head=yuki/task-47");
+
+    // Default branches (main/master) never query gh/glab to avoid spurious fork PR matches.
+    calls.length = 0;
+    expect(
+      await workspacePullRequest(
+        { root, scope: "test", branch: "main" },
+        makeDeps(async (cmd) => {
+          calls.push(cmd);
+          return { ok: true, stdout: "[]" };
+        }),
+      ),
+    ).toEqual({ pullRequest: null });
+    expect(calls).toEqual([]);
+
+    // CLI error degrades silently to null.
+    const failed = await workspacePullRequest(
+      { root, scope: "test" },
+      makeDeps(async () => ({ ok: false, stdout: "" })),
+    );
+    expect(failed).toEqual({ pullRequest: null });
   });
 });

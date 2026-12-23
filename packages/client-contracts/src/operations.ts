@@ -302,6 +302,7 @@ export const OPERATION_ACTIONS = {
   ],
   taskWorkspace: [
     "status",
+    "pullRequest",
     "setComparison",
     "syncBranch",
     "diff",

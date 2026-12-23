@@ -2354,6 +2354,23 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         }),
       );
     },
+    "workspace.pullRequest": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.workspacePullRequest({
+          root: text(params, "root"),
+          scope: text(params, "scope"),
+          ...(params.branch === undefined
+            ? {}
+            : {
+                branch:
+                  typeof params.branch === "string" || params.branch === null
+                    ? params.branch
+                    : null,
+              }),
+        }),
+      ),
     "worktree.create": worktrees("worktree.create"),
     "worktree.remove": worktrees("worktree.remove"),
     "worktree.layerGuide": worktrees("worktree.layerGuide"),

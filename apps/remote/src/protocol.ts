@@ -4,6 +4,8 @@ import type {
   WorkspaceDiffBatchRequest,
   WorkspaceDiffReply,
   WorkspaceDiffRequest,
+  WorkspacePullRequestReply,
+  WorkspacePullRequestRequest,
   WorkspaceStatusReply,
   WorkspaceStatusRequest,
 } from "@yuki/reposcan/workspace-ops";
@@ -364,6 +366,11 @@ export interface Methods {
   readonly "workspace.diffBatch": Method<
     WorkspaceDiffBatchRequest,
     WorkspaceDiffBatchReply
+  >;
+  /** Non-blocking lookup of the PR/MR associated with the checkout's current branch. */
+  readonly "workspace.pullRequest": Method<
+    WorkspacePullRequestRequest,
+    WorkspacePullRequestReply
   >;
   /** A task's worktree on the machine, made by the rules the host applies here (`@yuki/reposcan`). */
   readonly "worktree.create": Method<

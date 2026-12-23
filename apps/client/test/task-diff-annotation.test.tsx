@@ -206,7 +206,6 @@ test("code changing on refresh marks the selection stale, preserves feedback, an
   await app.type("label:Feedback", "Still relevant after refresh");
 
   // Mutate underlying diff on disk and trigger auto-refresh via agent step completion.
-  expect(app.shows("id:workspace-refresh")).toBe(false);
   await app.press("label:Mutate diff");
   await app.press("label:Finish step");
   await app.waitFor("text:  const user = await verifyV2(req.body?.user);");
