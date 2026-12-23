@@ -1,0 +1,175 @@
+/**
+ * Key descriptor and modifier-chord parser for CDP `Input.dispatchKeyEvent`.
+ */
+
+export interface KeyDefinition {
+  readonly key: string;
+  readonly code: string;
+  readonly windowsVirtualKeyCode: number;
+  readonly text?: string;
+}
+
+const NAMED_KEYS: Readonly<Record<string, KeyDefinition>> = {
+  Enter: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" },
+  Tab: { key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 },
+  Escape: { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 },
+  Backspace: { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 },
+  Delete: { key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 },
+  Space: { key: " ", code: "Space", windowsVirtualKeyCode: 32, text: " " },
+  " ": { key: " ", code: "Space", windowsVirtualKeyCode: 32, text: " " },
+  ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", windowsVirtualKeyCode: 37 },
+  ArrowUp: { key: "ArrowUp", code: "ArrowUp", windowsVirtualKeyCode: 38 },
+  ArrowRight: {
+    key: "ArrowRight",
+    code: "ArrowRight",
+    windowsVirtualKeyCode: 39,
+  },
+  ArrowDown: { key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 },
+  Home: { key: "Home", code: "Home", windowsVirtualKeyCode: 36 },
+  End: { key: "End", code: "End", windowsVirtualKeyCode: 35 },
+  PageUp: { key: "PageUp", code: "PageUp", windowsVirtualKeyCode: 33 },
+  PageDown: { key: "PageDown", code: "PageDown", windowsVirtualKeyCode: 34 },
+  Insert: { key: "Insert", code: "Insert", windowsVirtualKeyCode: 45 },
+};
+
+const PUNCTUATION_KEYS: Readonly<Record<string, KeyDefinition>> = {
+  "-": { key: "-", code: "Minus", windowsVirtualKeyCode: 189, text: "-" },
+  _: { key: "_", code: "Minus", windowsVirtualKeyCode: 189, text: "_" },
+  "=": { key: "=", code: "Equal", windowsVirtualKeyCode: 187, text: "=" },
+  "+": { key: "+", code: "Equal", windowsVirtualKeyCode: 187, text: "+" },
+  "[": { key: "[", code: "BracketLeft", windowsVirtualKeyCode: 219, text: "[" },
+  "]": {
+    key: "]",
+    code: "BracketRight",
+    windowsVirtualKeyCode: 221,
+    text: "]",
+  },
+  ";": { key: ";", code: "Semicolon", windowsVirtualKeyCode: 186, text: ";" },
+  "'": { key: "'", code: "Quote", windowsVirtualKeyCode: 222, text: "'" },
+  ",": { key: ",", code: "Comma", windowsVirtualKeyCode: 188, text: "," },
+  ".": { key: ".", code: "Period", windowsVirtualKeyCode: 190, text: "." },
+  "/": { key: "/", code: "Slash", windowsVirtualKeyCode: 191, text: "/" },
+  "\\": {
+    key: "\\",
+    code: "Backslash",
+    windowsVirtualKeyCode: 220,
+    text: "\\",
+  },
+  "`": { key: "`", code: "Backquote", windowsVirtualKeyCode: 192, text: "`" },
+};
+
+const MODIFIER_BITS: Readonly<Record<string, number>> = {
+  alt: 1,
+  control: 2,
+  ctrl: 2,
+  meta: 4,
+  cmd: 4,
+  command: 4,
+  shift: 8,
+};
+
+/** Bitmask for Alt (1) | Control (2) | Meta (4) — excludes Shift (8). */
+const NON_SHIFT_MODIFIER_MASK = 1 | 2 | 4;
+
+export function hasNonShiftModifier(modifiers: number): boolean {
+  return (modifiers & NON_SHIFT_MODIFIER_MASK) !== 0;
+}
+
+export interface ParsedKeyChord {
+  readonly definition: KeyDefinition;
+  readonly modifiers: number;
+}
+
+export function resolveKeyDefinition(rawKey: string): KeyDefinition {
+  const named = NAMED_KEYS[rawKey];
+  if (named !== undefined) {
+    return named;
+  }
+  const punctuation = PUNCTUATION_KEYS[rawKey];
+  if (punctuation !== undefined) {
+    return punctuation;
+  }
+  if (/^F([1-9]|1[0-2])$/u.test(rawKey)) {
+    const num = Number(rawKey.slice(1));
+    return {
+      key: rawKey,
+      code: rawKey,
+      windowsVirtualKeyCode: 111 + num,
+    };
+  }
+  if (rawKey.length === 1) {
+    const upper = rawKey.toUpperCase();
+    const charCode = upper.codePointAt(0) ?? 0;
+    const isLetter = charCode >= 65 && charCode <= 90;
+    const isDigit = charCode >= 48 && charCode <= 57;
+    if (isLetter) {
+      return {
+        key: rawKey,
+        code: `Key${upper}`,
+        windowsVirtualKeyCode: charCode,
+        text: rawKey,
+      };
+    }
+    if (isDigit) {
+      return {
+        key: rawKey,
+        code: `Digit${upper}`,
+        windowsVirtualKeyCode: charCode,
+        text: rawKey,
+      };
+    }
+    return {
+      key: rawKey,
+      code: rawKey,
+      windowsVirtualKeyCode: 0,
+      text: rawKey,
+    };
+  }
+  return {
+    key: rawKey,
+    code: rawKey,
+    windowsVirtualKeyCode: 0,
+  };
+}
+
+export function parseKeyChord(
+  keyInput: string,
+  explicitModifiers = 0,
+): ParsedKeyChord {
+  if (keyInput === "+" || !keyInput.includes("+")) {
+    return {
+      definition: resolveKeyDefinition(keyInput),
+      modifiers: explicitModifiers,
+    };
+  }
+
+  // Handle trailing "+" as the literal Plus key (e.g. "Control++", "Meta+Shift++").
+  let remaining = keyInput;
+  let keyPart = "";
+  if (remaining.endsWith("++")) {
+    keyPart = "+";
+    remaining = remaining.slice(0, -2);
+  } else {
+    const lastPlus = remaining.lastIndexOf("+");
+    keyPart = remaining.slice(lastPlus + 1).trim();
+    remaining = remaining.slice(0, lastPlus);
+  }
+
+  const modTokens = remaining
+    .split("+")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+
+  let modifiers = explicitModifiers;
+  for (const token of modTokens) {
+    const bit = MODIFIER_BITS[token.toLowerCase()];
+    if (bit !== undefined) {
+      modifiers |= bit;
+    }
+  }
+
+  return {
+    definition: resolveKeyDefinition(keyPart.length > 0 ? keyPart : keyInput),
+    modifiers,
+  };
+}
