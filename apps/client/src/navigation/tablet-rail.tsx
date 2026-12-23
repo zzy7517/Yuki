@@ -75,22 +75,6 @@ export function TabletRail(props: Navigation) {
           />
         )}
       </Each>
-      <View style={{ flex: 1 }} />
-      <View
-        style={{
-          borderTopWidth: 1,
-          borderColor: c().border,
-          paddingBottom: space[8],
-          paddingTop: space[4],
-        }}
-      >
-        <NavItem
-          item={["settings", "settings", "settings"]}
-          layout="tablet"
-          selected={props.page === "settings"}
-          onPress={() => props.onNavigate("settings")}
-        />
-      </View>
       <If when={inboxMenu()}>
         {(at) => (
           <InboxReadMenu

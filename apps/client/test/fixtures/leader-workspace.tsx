@@ -1007,10 +1007,35 @@ function Fixture(props: { skin: PaletteId }) {
           : tasks,
   );
   let quota = withUsage ? allowances(primary, false, false) : undefined;
+  // `quota-empty`: the host exposes subscription refresh, but every machine has no readings yet.
+  if (quota && address.includes("quota-empty"))
+    quota = { ...quota, readings: [] };
   // `quota-unread`: Magpie's saved cards are there on the machine and could not be read, and
   // whether Magpie is there was never found out.
   if (quota && address.includes("quota-unread"))
     quota = { ...quota, magpieDetected: false, magpieUnread: true };
+  if (address.includes("update-available")) {
+    host.upgradeCheck.set({
+      commit: "a1b2c3d",
+      branch: "main",
+      commitAt: "2026-12-17T14:02:00+08:00",
+      target: "b2c3d4e",
+      targetAt: "2026-12-18T09:30:00+08:00",
+      behind: 1,
+      ahead: 0,
+      commits: [],
+      available: true,
+      blocked: null,
+      reason: null,
+      dirty: [],
+      busy: [],
+      remotes: [],
+      supervised: true,
+      webDir: null,
+      checkedAt: now,
+      error: null,
+    });
+  }
   const sync = () =>
     host.state.update((state) => ({
       ...state,

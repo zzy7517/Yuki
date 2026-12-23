@@ -183,7 +183,7 @@ test("CommandPalette jumps to task free chats by #N and Settings Archive display
   expect(app.shows("role:tab[排查日志]")).toBe(true);
 
   // Settings -> Archived shows archived task-workspace free chat with #102 旧任务 context.
-  await app.press("id:desktop-sidebar >> label:设置");
+  await app.press("id:subscription-bar >> label:设置");
   await app.waitFor("id:settings-page");
   await app.press("id:settings-page >> label:已归档");
   await app.waitFor("text:已归档的排查会话");

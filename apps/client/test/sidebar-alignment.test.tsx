@@ -74,32 +74,33 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   expect(innerRight - rightEdge(collapseButton)).toBeGreaterThanOrEqual(8);
   expect(innerRight - rightEdge(newTopicButton)).toBeGreaterThanOrEqual(8);
 
-  // The name, compact navigation icons and Settings start on the same guide.
+  // The name and compact navigation icons start on the same guide; Settings lives in the window bottom bar.
   expect(app.shows("id:sidebar-nav-icon-chat")).toBe(false);
   const inboxIcon = app.layout("id:sidebar-nav-icon-pending")!;
   expect(app.shows("id:sidebar-nav-icon-tasks")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-pr")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-routines")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-plugins")).toBe(false);
+  expect(app.shows("id:sidebar-nav-icon-settings")).toBe(false);
+  expect(app.shows("id:desktop-sidebar >> label:Settings")).toBe(false);
   expect(app.shows("text:All")).toBe(false);
   expect(app.shows("label:Chats")).toBe(false);
   expect(app.shows("label:Groups")).toBe(false);
-  const settingsIcon = app.layout("id:sidebar-nav-icon-settings")!;
 
   for (const box of [
     name,
     app.layout("id:sidebar-nav-icon-projects")!,
     inboxIcon,
-    settingsIcon,
   ]) {
     expect(box).not.toBeNull();
     expect(Math.abs(box.x - leftGuide)).toBeLessThanOrEqual(1);
   }
   expect(app.count("text:eta")).toBe(1);
 
-  // Collapsed mode keeps the expand button centered inside the 64px rail.
+  // Collapsed mode keeps the expand button centered inside the 64px rail and renders no footer Settings button.
   await app.press("label:Collapse sidebar");
   await app.waitFor("label:Expand sidebar");
+  expect(app.shows("id:desktop-sidebar >> label:Settings")).toBe(false);
   const collapsedSidebar = app.layout("id:desktop-sidebar")!;
   const expandButton = app.layout("label:Expand sidebar")!;
   expect(collapsedSidebar.width).toBe(sizes.rail);
@@ -144,11 +145,12 @@ test("desktop sidebar keeps trailing controls aligned in zh-CN locale", async ()
 
   expect(app.shows("id:sidebar-nav-icon-chat")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-tasks")).toBe(false);
+  expect(app.shows("id:sidebar-nav-icon-settings")).toBe(false);
+  expect(app.shows("id:desktop-sidebar >> label:设置")).toBe(false);
   for (const box of [
     app.layout(`text:${WORDMARK}`)!,
     app.layout("id:sidebar-nav-icon-projects")!,
     app.layout("id:sidebar-nav-icon-pending")!,
-    app.layout("id:sidebar-nav-icon-settings")!,
   ]) {
     expect(box).not.toBeNull();
     expect(Math.abs(box.x - leftGuide)).toBeLessThanOrEqual(1);

@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { control } from "../src/components/tokens";
 
 const fixture = "./fixtures/chat-card-widths.tsx";
 const page = "id:settings-page";
@@ -16,8 +17,15 @@ test("desktop settings fill the window and keep the section on resize", async ()
   await app.waitFor(back);
   function checkPage(width: number, height: number) {
     const settings = app.layout(page)!;
+    const bar = app.layout("id:subscription-bar")!;
     expect(settings.width).toBe(width);
-    expect(settings.height).toBe(height);
+    expect(settings.height).toBe(height - control.lg);
+    expect(bar.y).toBe(height - control.lg);
+    expect(bar.height).toBe(control.lg);
+    expect(bar.clipped).toBe(false);
+    expect(
+      app.accessibility("id:subscription-bar >> label:Settings")?.selected,
+    ).toBe(true);
     const button = app.layout(back)!;
     expect(button.x).toBeLessThan(32);
     expect(button.y).toBeLessThan(32);

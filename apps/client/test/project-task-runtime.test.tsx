@@ -132,14 +132,14 @@ test("the folded rail tracks execution, reassignment and an empty list without p
   expect(app.shows("id:opened-task >> text:task-codex")).toBe(true);
   await app.press("label:Stop work");
   await app.waitUntil(() => !app.shows(worker("mira")));
-  // Expand, projects, inbox, free chats, Leader and settings are the only buttons.
-  expect(app.count(side + "role:button")).toBe(6);
+  // Expand, projects, inbox, free chats and Leader are the only buttons (Settings moved to SubscriptionBar).
+  expect(app.count(side + "role:button")).toBe(5);
   await app.press("label:Start work");
   await app.waitFor(logo("rex", "cursor"));
   await app.press(worker("rex"));
   expect(app.shows("id:opened-task >> text:chat-mirror")).toBe(true);
   await app.press("label:Stop work");
-  expect(app.count(side + "role:button")).toBe(6);
+  expect(app.count(side + "role:button")).toBe(5);
 });
 
 test("same-name projects share one chooser per agent and distinct agents keep identical marks", async () => {

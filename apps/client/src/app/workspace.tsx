@@ -1150,88 +1150,29 @@ export function Workspace(props: {
             >
               <ReconnectingBanner phone={phone()} onConnect={props.onConnect} />
             </If>
-            {/* Keep the current page and its draft mounted for Back. */}
-            <View
-              accessibilityElementsHidden={desktopSettings()}
-              style={{
-                ...row,
-                ...grow,
-                alignItems: "stretch",
-                display: desktopSettings() ? "none" : "flex",
-              }}
-            >
-              <If when={sidebar()}>
-                <DesktopSidebar
-                  page={desktopRail() && settings() ? "settings" : page()}
-                  onNavigate={navigate}
-                  // A group reads as current only while its conversation is open.
-                  selected={
-                    page() === "chat" && !settings() ? conversation() : ""
-                  }
-                  onConversation={(id) =>
-                    open(id, host.conversation(id)?.type === "free")
-                  }
-                  onOpenContact={openContact}
-                  onGlobalLeader={openGlobalLeader}
-                  onOpenTask={openChatTask}
-                  onCreate={createChat}
-                  onArchived={leaveArchived}
-                  onPalette={() => palette.set(true)}
-                  onManageProject={(id) => manage({ id, n: Date.now() })}
-                  onTopicDirectories={(id) => topicFolders.set({ topic: id })}
-                  collapsed={desktopRail()}
-                  onToggle={toggleSidebar}
-                  taskId={task()}
-                  onOpenInboxTask={openOnTaskPage}
-                />
-              </If>
-              <If when={props.layout === "tablet" && !sidebar()}>
-                <TabletRail
-                  page={settings() ? "settings" : page()}
-                  onNavigate={navigate}
-                />
-              </If>
+            {/* Keep the current page and its draft mounted for Back. The outer flex wrapper holds
+              the vertical space while desktop Settings is open so the bottom bar never jumps. */}
+            <View style={{ ...grow, minHeight: 0 }}>
               <View
-                accessibilityElementsHidden={
-                  props.layout === "tablet" && !!settings()
-                }
-                importantForAccessibility={
-                  props.layout === "tablet" && settings()
-                    ? "no-hide-descendants"
-                    : "auto"
-                }
+                accessibilityElementsHidden={desktopSettings()}
                 style={{
                   ...row,
                   ...grow,
                   alignItems: "stretch",
-                  ...pane.style(),
-                  display:
-                    props.layout === "tablet" && settings() ? "none" : "flex",
-                  visibility:
-                    props.layout === "tablet" && settings()
-                      ? "hidden"
-                      : "visible",
+                  display: desktopSettings() ? "none" : "flex",
                 }}
               >
-                <If
-                  when={
-                    page() === "chat" &&
-                    (props.layout === "tablet" ||
-                      (phone() && (!mobileOpen() || chatPush.under()))) &&
-                    !sidebar() &&
-                    !listHidden()
-                  }
-                >
-                  <ChatList
-                    phoneStatus={listStatus() ? status : undefined}
-                    width={
-                      windowSize().width < sizes.wideListAt
-                        ? narrowListWidth
-                        : sizes.tabletList
+                <If when={sidebar()}>
+                  <DesktopSidebar
+                    page={page()}
+                    onNavigate={navigate}
+                    // A group reads as current only while its conversation is open.
+                    selected={
+                      page() === "chat" && !settings() ? conversation() : ""
                     }
-                    layout={props.layout}
-                    selected={conversation()}
-                    onConversation={open}
+                    onConversation={(id) =>
+                      open(id, host.conversation(id)?.type === "free")
+                    }
                     onOpenContact={openContact}
                     onGlobalLeader={openGlobalLeader}
                     onOpenTask={openChatTask}
@@ -1240,137 +1181,216 @@ export function Workspace(props: {
                     onPalette={() => palette.set(true)}
                     onManageProject={(id) => manage({ id, n: Date.now() })}
                     onTopicDirectories={(id) => topicFolders.set({ topic: id })}
-                    onFold={props.layout === "tablet" ? toggleList : undefined}
-                    attachFold={attachListToggle}
+                    collapsed={desktopRail()}
+                    onToggle={toggleSidebar}
+                    taskId={task()}
+                    onOpenInboxTask={openOnTaskPage}
                   />
                 </If>
-                <If
-                  when={
-                    page() === "chat" &&
-                    (!phone() || mobileOpen() || chatPush.leaving())
+                <If when={props.layout === "tablet" && !sidebar()}>
+                  <TabletRail
+                    page={settings() ? "settings" : page()}
+                    onNavigate={navigate}
+                  />
+                </If>
+                <View
+                  accessibilityElementsHidden={
+                    props.layout === "tablet" && !!settings()
                   }
+                  importantForAccessibility={
+                    props.layout === "tablet" && settings()
+                      ? "no-hide-descendants"
+                      : "auto"
+                  }
+                  style={{
+                    ...row,
+                    ...grow,
+                    alignItems: "stretch",
+                    ...pane.style(),
+                    display:
+                      props.layout === "tablet" && settings() ? "none" : "flex",
+                    visibility:
+                      props.layout === "tablet" && settings()
+                        ? "hidden"
+                        : "visible",
+                  }}
                 >
-                  <WindowChrome.Provider
-                    value={() =>
-                      props.layout === "tablet" && !sidebar() && !listHidden()
-                        ? paneChrome()
-                        : chrome()
+                  <If
+                    when={
+                      page() === "chat" &&
+                      (props.layout === "tablet" ||
+                        (phone() && (!mobileOpen() || chatPush.under()))) &&
+                      !sidebar() &&
+                      !listHidden()
                     }
                   >
-                    <If when={phone() && page() === "chat"} else={chat()}>
-                      <View
-                        style={{
-                          ...fill,
-                          backgroundColor: c().canvas,
-                          ...chatPush.style(),
-                          pointerEvents: chatPush.leaving() ? "none" : "auto",
-                        }}
-                      >
-                        {chat()}
-                      </View>
-                    </If>
-                  </WindowChrome.Provider>
-                </If>
-                <If when={page() === "tasks"}>
-                  <TaskWorkspace
-                    hidden={!!settings()}
-                    unread={() => <If when={taskStatus()}>{status()}</If>}
-                    layout={props.layout}
-                    taskId={task()}
-                    onOpen={openTask}
-                    onRelatedTask={openRelatedTask}
-                    onClose={closeTask}
-                    onCreate={() => newTask.set(true)}
-                  />
-                </If>
-                <If when={page() === "projects"}>
-                  <Projects
-                    layout={props.layout}
-                    taskId={task()}
-                    onDetailChange={(visible) => {
-                      projectDetailOpen = visible;
-                    }}
-                    openProject={managed()}
-                    onOpenConversation={open}
-                    onOpenContact={openContact}
-                    onNewTopic={newTopic}
-                    onOpenTask={(id) => {
-                      if (!settings()) openTask(id);
-                    }}
-                    onRelatedTask={openRelatedTask}
-                    onCloseTask={closeTask}
-                    onLeaveTasks={leaveTasks}
-                    onCreateTask={(projectId) => {
-                      newTaskProject.set(projectId);
-                      newTask.set(true);
-                    }}
-                  />
-                </If>
-                <If when={page() === "schedules" && features.schedules()}>
-                  <Schedules layout={props.layout} onOpenConversation={open} />
-                </If>
-                <If when={page() === "pending"}>
-                  <View
-                    style={{
-                      ...row,
-                      ...grow,
-                      alignItems: "stretch",
-                      backgroundColor: c().canvas,
-                    }}
+                    <ChatList
+                      phoneStatus={listStatus() ? status : undefined}
+                      width={
+                        windowSize().width < sizes.wideListAt
+                          ? narrowListWidth
+                          : sizes.tabletList
+                      }
+                      layout={props.layout}
+                      selected={conversation()}
+                      onConversation={open}
+                      onOpenContact={openContact}
+                      onGlobalLeader={openGlobalLeader}
+                      onOpenTask={openChatTask}
+                      onCreate={createChat}
+                      onArchived={leaveArchived}
+                      onPalette={() => palette.set(true)}
+                      onManageProject={(id) => manage({ id, n: Date.now() })}
+                      onTopicDirectories={(id) =>
+                        topicFolders.set({ topic: id })
+                      }
+                      onFold={
+                        props.layout === "tablet" ? toggleList : undefined
+                      }
+                      attachFold={attachListToggle}
+                    />
+                  </If>
+                  <If
+                    when={
+                      page() === "chat" &&
+                      (!phone() || mobileOpen() || chatPush.leaving())
+                    }
                   >
+                    <WindowChrome.Provider
+                      value={() =>
+                        props.layout === "tablet" && !sidebar() && !listHidden()
+                          ? paneChrome()
+                          : chrome()
+                      }
+                    >
+                      <If when={phone() && page() === "chat"} else={chat()}>
+                        <View
+                          style={{
+                            ...fill,
+                            backgroundColor: c().canvas,
+                            ...chatPush.style(),
+                            pointerEvents: chatPush.leaving() ? "none" : "auto",
+                          }}
+                        >
+                          {chat()}
+                        </View>
+                      </If>
+                    </WindowChrome.Provider>
+                  </If>
+                  <If when={page() === "tasks"}>
+                    <TaskWorkspace
+                      hidden={!!settings()}
+                      unread={() => <If when={taskStatus()}>{status()}</If>}
+                      layout={props.layout}
+                      taskId={task()}
+                      onOpen={openTask}
+                      onRelatedTask={openRelatedTask}
+                      onClose={closeTask}
+                      onCreate={() => newTask.set(true)}
+                    />
+                  </If>
+                  <If when={page() === "projects"}>
+                    <Projects
+                      layout={props.layout}
+                      taskId={task()}
+                      onDetailChange={(visible) => {
+                        projectDetailOpen = visible;
+                      }}
+                      openProject={managed()}
+                      onOpenConversation={open}
+                      onOpenContact={openContact}
+                      onNewTopic={newTopic}
+                      onOpenTask={(id) => {
+                        if (!settings()) openTask(id);
+                      }}
+                      onRelatedTask={openRelatedTask}
+                      onCloseTask={closeTask}
+                      onLeaveTasks={leaveTasks}
+                      onCreateTask={(projectId) => {
+                        newTaskProject.set(projectId);
+                        newTask.set(true);
+                      }}
+                    />
+                  </If>
+                  <If when={page() === "schedules" && features.schedules()}>
+                    <Schedules
+                      layout={props.layout}
+                      onOpenConversation={open}
+                    />
+                  </If>
+                  <If when={page() === "pending"}>
                     <View
-                      style={
-                        props.layout === "tablet" && task() && features.tasks()
-                          ? {
-                              width: taskPaneListWidth,
-                              flexShrink: 0,
-                              borderRightWidth: 1,
-                              borderColor: c().border,
-                            }
-                          : grow
-                      }
+                      style={{
+                        ...row,
+                        ...grow,
+                        alignItems: "stretch",
+                        backgroundColor: c().canvas,
+                      }}
                     >
-                      <Pending
-                        layout={props.layout}
-                        taskId={task()}
-                        listInSidebar={
-                          props.layout === "desktop" && !collapsed()
+                      <View
+                        style={
+                          props.layout === "tablet" &&
+                          task() &&
+                          features.tasks()
+                            ? {
+                                width: taskPaneListWidth,
+                                flexShrink: 0,
+                                borderRightWidth: 1,
+                                borderColor: c().border,
+                              }
+                            : grow
                         }
-                        onTask={openOnTaskPage}
-                        onConversation={open}
-                      />
-                    </View>
-                    <If
-                      when={
-                        props.layout === "tablet" &&
-                        !!task() &&
-                        features.tasks()
-                      }
-                    >
-                      <WindowChrome.Provider value={paneChrome}>
-                        <TaskDetail
-                          id={task()}
-                          layout="tablet"
-                          onClose={closeTask}
-                          onTask={openRelatedTask}
+                      >
+                        <Pending
+                          layout={props.layout}
+                          taskId={task()}
+                          listInSidebar={
+                            props.layout === "desktop" && !collapsed()
+                          }
+                          onTask={openOnTaskPage}
+                          onConversation={open}
                         />
-                      </WindowChrome.Provider>
-                    </If>
-                  </View>
-                </If>
-                <If when={page() === "more"}>
-                  <More
-                    layout={props.layout}
-                    onSettings={() => showSettings()}
-                    onSchedules={() => navigate("schedules")}
-                  />
-                </If>
+                      </View>
+                      <If
+                        when={
+                          props.layout === "tablet" &&
+                          !!task() &&
+                          features.tasks()
+                        }
+                      >
+                        <WindowChrome.Provider value={paneChrome}>
+                          <TaskDetail
+                            id={task()}
+                            layout="tablet"
+                            onClose={closeTask}
+                            onTask={openRelatedTask}
+                          />
+                        </WindowChrome.Provider>
+                      </If>
+                    </View>
+                  </If>
+                  <If when={page() === "more"}>
+                    <More
+                      layout={props.layout}
+                      onSettings={() => showSettings()}
+                      onSchedules={() => navigate("schedules")}
+                    />
+                  </If>
+                </View>
               </View>
             </View>
-            <If when={host.can("subscription.refresh") && !setup()}>
+            <If
+              when={!setup() && (!phone() || host.can("subscription.refresh"))}
+            >
               <SubscriptionBar
                 phone={phone()}
                 hidden={phone() && keyboardShown()}
+                subscriptionEnabled={host.can("subscription.refresh")}
+                onSettings={!phone() ? () => navigate("settings") : undefined}
+                settingsSelected={!phone() && Boolean(settings())}
+                settingsUpdateAvailable={
+                  !phone() && host.upgradeCheck()?.available === true
+                }
                 taskId={task() || undefined}
                 conversationId={
                   !task() && page() === "chat" && (!phone() || mobileOpen())
@@ -1420,7 +1440,11 @@ export function Workspace(props: {
                       zIndex: paneOrder.settings,
                       left: props.layout === "tablet" ? sizes.rail : 0,
                       top: framed() ? control.lg : 0,
-                      bottom: phoneTabs() ? sizes.phoneNav : 0,
+                      bottom: phoneTabs()
+                        ? sizes.phoneNav
+                        : !phone() && !setup()
+                          ? control.lg
+                          : 0,
                     }}
                   >
                     <Settings
