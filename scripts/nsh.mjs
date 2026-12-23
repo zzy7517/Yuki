@@ -16,18 +16,25 @@
  * (`./client-assets.mjs`). A dev server's port is published on the host's loopback only.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   accessSync,
+  closeSync,
   constants,
   existsSync,
+  ftruncateSync,
+  linkSync,
   mkdirSync,
+  openSync,
   readFileSync,
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
+  writeFileSync,
+  writeSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { availableParallelism, homedir, totalmem } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
@@ -55,6 +62,16 @@ export const RELEASES = {
     sha256: "2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6",
   },
 };
+/**
+ * Heavy nsh commands that must run serially across worktrees on the same host
+ * to avoid exhausting RAM/Swap when multiple worktrees build or test at once.
+ */
+export const HEAVY_COMMANDS = new Set(["test", "check", "package", "build"]);
+
+const GLOBAL_FLAGS = new Set(["-v", "--verbose"]);
+const GIB = 1024 ** 3;
+const DEFAULT_LOCK_POLL_MS = 150;
+const DEFAULT_CORRUPT_GRACE_MS = 5000;
 /** A base image whose glibc loads that binary; nothing else of it is used. */
 const IMAGE = process.env.YUKI_NSH_IMAGE ?? "debian:trixie-slim";
 /**
@@ -250,8 +267,9 @@ function onPath(name) {
 }
 
 /**
- * Options of `nsh test` that consume a separate following value when not written `--flag=value`.
- * Taken from `nsh test --help` in nsh 0.10.1 (`--attach` uses `require_equals = true`).
+ * Options of `nsh` heavy commands that consume a separate following value when not written
+ * `--flag=value`. Taken from `nsh <cmd> --help` in nsh 0.10.1 (`--attach` uses
+ * `require_equals = true`).
  */
 const TEST_VALUE_FLAGS = new Set([
   "--filter",
@@ -267,56 +285,685 @@ const TEST_VALUE_FLAGS = new Set([
   "--display",
 ]);
 
+const VALUE_FLAGS_BY_COMMAND = new Map([
+  ["test", TEST_VALUE_FLAGS],
+  ["check", new Set(["--tsc", "--format"])],
+  ["build", new Set(["-o", "--out"])],
+  [
+    "package",
+    new Set([
+      "--target",
+      "-o",
+      "--out",
+      "--name",
+      "--id",
+      "--app-version",
+      "--build",
+      "--icon",
+      "--sign",
+      "--profile",
+      "--installer-sign",
+      "--keystore",
+      "--key-alias",
+      "--keystore-password",
+      "--abi",
+      "--format",
+      "--arch",
+      "--device",
+      "--asset-url",
+    ]),
+  ],
+]);
+
+function findSubcommandIndex(argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === undefined || arg === "--") return -1;
+    if (GLOBAL_FLAGS.has(arg)) continue;
+    if (arg.startsWith("-")) return -1;
+    return i;
+  }
+  return -1;
+}
+
+function isHelpFlag(arg) {
+  return arg === "-h" || arg === "--help" || /^-[v]+h$/.test(arg);
+}
+
+function isHelpInvocation(argv, subIdx) {
+  const valueFlags = VALUE_FLAGS_BY_COMMAND.get(argv[subIdx] ?? "");
+  for (let i = subIdx + 1; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === undefined) continue;
+    if (arg === "--") break;
+    if (isHelpFlag(arg)) return true;
+    if (valueFlags?.has(arg)) i += 1;
+  }
+  return false;
+}
+
 /**
- * Keep `nsh test --target macos|windows|gpui` off the user's desktop by default (`--headless`),
- * unless the caller already asked for a visible window (`--foreground`, `--display`, `--attach`)
- * or `--help`. Linux `--headless` spawns `Xvfb`, so Linux stays untouched unless requested.
+ * Derive a conservative default `-j` / `--jobs` concurrency cap for headless `nsh test` runs from
+ * host memory and CPU count, unless overridden with a positive integer in `YUKI_NSH_TEST_JOBS`.
  */
-export function nshArgsFor(argv, platform = process.platform) {
-  if (argv[0] !== "test") {
+export function defaultTestJobs({
+  totalMemBytes = totalmem(),
+  cpuCount = availableParallelism(),
+  env = process.env,
+} = {}) {
+  const override = env.YUKI_NSH_TEST_JOBS?.trim();
+  if (override !== undefined && /^[1-9]\d*$/.test(override)) {
+    const parsed = Number.parseInt(override, 10);
+    if (Number.isSafeInteger(parsed) && parsed >= 1) return parsed;
+  }
+  let memCap;
+  if (!Number.isFinite(totalMemBytes) || totalMemBytes <= 8 * GIB) {
+    memCap = 1;
+  } else if (totalMemBytes <= 16 * GIB) {
+    memCap = 2;
+  } else if (totalMemBytes <= 32 * GIB) {
+    memCap = 4;
+  } else {
+    memCap = 8;
+  }
+  const safeCpus =
+    Number.isFinite(cpuCount) && cpuCount >= 1 ? Math.floor(cpuCount) : 1;
+  return Math.max(1, Math.min(memCap, safeCpus));
+}
+
+/**
+ * Rewrite `nsh test` arguments:
+ * 1. Keep `--target macos|windows|gpui` off the user's desktop by default (`--headless`), unless
+ *    the caller asked for a visible window (`--foreground`, `--display`, `--attach`) or `--help`.
+ *    Linux `--headless` spawns `Xvfb`, so Linux stays untouched unless requested.
+ * 2. Inject a conservative `-j <N>` for headless runs (without `--target`, `--trace`, `--attach`,
+ *    an explicit `-j`/`--jobs`, or `--help`) so `nsh test` does not spawn one engine per core and
+ *    exhaust RAM/Swap on 16 GiB multi-core machines.
+ */
+export function nshArgsFor(argv, platformOrOptions = process.platform) {
+  const opts =
+    typeof platformOrOptions === "string"
+      ? { platform: platformOrOptions }
+      : (platformOrOptions ?? {});
+  const platform = opts.platform ?? process.platform;
+  const subIdx = findSubcommandIndex(argv);
+  if (subIdx === -1 || argv[subIdx] !== "test") {
     return [...argv];
   }
   let end = argv.length;
   let target = "";
-  for (let i = 1; i < argv.length; i += 1) {
+  let skipHeadless = false;
+  let hasJobs = false;
+  let hasTrace = false;
+  let hasAttach = false;
+  for (let i = subIdx + 1; i < argv.length; i += 1) {
     const arg = argv[i];
+    if (arg === undefined) continue;
     if (arg === "--") {
       end = i;
       break;
     }
-    if (
-      arg === "-h" ||
-      arg === "--help" ||
-      arg === "--headless" ||
-      arg === "--foreground" ||
-      arg === "--attach" ||
-      arg?.startsWith("--attach=") ||
-      arg === "--display" ||
-      arg?.startsWith("--display=")
-    ) {
+    if (isHelpFlag(arg)) {
       return [...argv];
+    }
+    if (arg === "--headless" || arg === "--foreground") {
+      skipHeadless = true;
+      continue;
+    }
+    if (arg === "--attach" || arg.startsWith("--attach=")) {
+      skipHeadless = true;
+      hasAttach = true;
+      continue;
+    }
+    if (arg === "--display" || arg.startsWith("--display=")) {
+      skipHeadless = true;
+      if (arg === "--display") i += 1;
+      continue;
+    }
+    if (arg === "--trace") {
+      hasTrace = true;
+      continue;
+    }
+    if (arg === "-j" || arg === "--jobs" || /^-[v]+j$/.test(arg)) {
+      hasJobs = true;
+      i += 1;
+      continue;
+    }
+    if (
+      arg.startsWith("--jobs=") ||
+      (arg.startsWith("-j") && arg.length > 2) ||
+      /^-[v]+j.+$/.test(arg)
+    ) {
+      hasJobs = true;
+      continue;
     }
     if (arg === "--target") {
       target = argv[i + 1] ?? "";
       i += 1;
       continue;
     }
-    if (arg?.startsWith("--target=")) {
+    if (arg.startsWith("--target=")) {
       target = arg.slice("--target=".length);
       continue;
     }
-    if (arg !== undefined && TEST_VALUE_FLAGS.has(arg)) {
+    if (TEST_VALUE_FLAGS.has(arg)) {
       i += 1;
     }
   }
+  const injected = [];
   const hostHeadless =
-    target === "macos" ||
-    target === "windows" ||
-    (target === "gpui" && platform !== "linux");
-  if (!hostHeadless) {
+    !skipHeadless &&
+    (target === "macos" ||
+      target === "windows" ||
+      (target === "gpui" && platform !== "linux"));
+  if (hostHeadless) {
+    injected.push("--headless");
+  }
+  if (!hasJobs && target === "" && !hasTrace && !hasAttach) {
+    const jobs = defaultTestJobs({
+      totalMemBytes: opts.totalMemBytes,
+      cpuCount: opts.cpuCount,
+      env: opts.env,
+    });
+    injected.push("-j", String(jobs));
+  }
+  if (injected.length === 0) {
     return [...argv];
   }
-  return [...argv.slice(0, end), "--headless", ...argv.slice(end)];
+  return [...argv.slice(0, end), ...injected, ...argv.slice(end)];
+}
+
+/** Path to the host-wide lock file inside the shared `toolsDir`. */
+export function nshLockPath(toolsDir) {
+  return join(toolsDir, "nsh.lock");
+}
+
+/**
+ * Whether `argv` invokes a heavy command (`test`, `check`, `package`, `build`) that should
+ * serialize across worktrees on the same host. Respects `YUKI_NSH_NO_LOCK=1` and skips `--help`.
+ */
+export function needsNshLock(argv, env = process.env) {
+  if (env.YUKI_NSH_NO_LOCK?.trim() === "1") return false;
+  const subIdx = findSubcommandIndex(argv);
+  if (subIdx === -1) return false;
+  const command = argv[subIdx];
+  if (command === undefined || !HEAVY_COMMANDS.has(command)) return false;
+  if (isHelpInvocation(argv, subIdx)) return false;
+  return true;
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+function parseLockHolder(raw) {
+  try {
+    const parsed = JSON.parse(raw);
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      typeof parsed.pid === "number" &&
+      Number.isInteger(parsed.pid) &&
+      parsed.pid > 0
+    ) {
+      return {
+        pid: parsed.pid,
+        command: typeof parsed.command === "string" ? parsed.command : "nsh",
+        cwd: typeof parsed.cwd === "string" ? parsed.cwd : "",
+        startedAt: typeof parsed.startedAt === "string" ? parsed.startedAt : "",
+        token: typeof parsed.token === "string" ? parsed.token : "",
+      };
+    }
+  } catch {
+    // Unparseable or empty lock content is treated as unknown.
+  }
+  return undefined;
+}
+
+function inspectLockFile(lockPath) {
+  let raw;
+  try {
+    raw = readFileSync(lockPath, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return { status: "missing" };
+    return { status: "unreadable", mtimeMs: Date.now() };
+  }
+  let mtimeMs = Date.now();
+  try {
+    mtimeMs = statSync(lockPath).mtimeMs;
+  } catch (error) {
+    if (error?.code === "ENOENT") return { status: "missing" };
+  }
+  const holder = parseLockHolder(raw);
+  if (holder !== undefined) {
+    return { status: "valid", holder, mtimeMs };
+  }
+  return { status: "unreadable", mtimeMs };
+}
+
+function formatWaitMessage(lockPath, holder) {
+  if (holder !== undefined) {
+    const where = holder.cwd ? `, ${holder.cwd}` : "";
+    return `nsh: waiting for another nsh ${holder.command} (pid ${holder.pid}${where}) to finish…`;
+  }
+  return `nsh: waiting for another nsh command to finish (${lockPath})…`;
+}
+
+function createAbortError() {
+  const error = new Error("Aborted while waiting for nsh lock.");
+  error.name = "AbortError";
+  return error;
+}
+
+function sleepAbortable(ms, signal) {
+  if (signal?.aborted) return Promise.reject(createAbortError());
+  return new Promise((resolvePromise, rejectPromise) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      rejectPromise(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolvePromise();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function resolveFlockBinary(platform = process.platform, override) {
+  if (override !== undefined) return override;
+  if (platform !== "linux") return undefined;
+  for (const candidate of ["/usr/bin/flock", "/bin/flock", onPath("flock")]) {
+    if (!candidate) continue;
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return undefined;
+}
+
+function writeMetadataToFd(fd, metadata) {
+  const payload = `${JSON.stringify(metadata)}\n`;
+  ftruncateSync(fd, 0);
+  writeSync(fd, payload, 0, "utf8");
+}
+
+function createFlockHandle(lockPath, fd, waited) {
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    process.off("exit", release);
+    try {
+      ftruncateSync(fd, 0);
+    } catch {
+      // Best-effort cleanup before closing.
+    }
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore already-closed descriptor.
+    }
+  };
+  process.on("exit", release);
+  return { lockPath, backend: "flock", waited, release };
+}
+
+async function tryAcquireFlock({
+  lockPath,
+  flockPath,
+  command,
+  cwd,
+  signal,
+  log,
+}) {
+  if (signal?.aborted) throw createAbortError();
+  const fd = openSync(lockPath, constants.O_CREAT | constants.O_RDWR, 0o666);
+  const metadata = {
+    pid: process.pid,
+    command,
+    cwd,
+    startedAt: new Date().toISOString(),
+  };
+  const closeQuietly = () => {
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore close failure.
+    }
+  };
+  const probe = spawnSync(flockPath, ["-n", "3"], {
+    stdio: ["ignore", "ignore", "pipe", fd],
+    encoding: "utf8",
+  });
+  if (probe.error === undefined && probe.status === 0) {
+    writeMetadataToFd(fd, metadata);
+    return {
+      status: "acquired",
+      handle: createFlockHandle(lockPath, fd, false),
+    };
+  }
+  const isConflict =
+    probe.error === undefined &&
+    probe.status === 1 &&
+    (probe.stderr ?? "").trim() === "";
+  if (!isConflict) {
+    closeQuietly();
+    const detail =
+      probe.error?.message ??
+      ((probe.stderr ?? "").trim() || `exit status ${probe.status}`);
+    return { status: "unavailable", detail };
+  }
+
+  const existing = inspectLockFile(lockPath);
+  log(
+    formatWaitMessage(
+      lockPath,
+      existing.status === "valid" ? existing.holder : undefined,
+    ),
+  );
+  if (signal?.aborted) {
+    closeQuietly();
+    throw createAbortError();
+  }
+
+  let acquired = false;
+  try {
+    await new Promise((resolvePromise, rejectPromise) => {
+      let settled = false;
+      const waiter = spawn(flockPath, ["3"], {
+        stdio: ["ignore", "ignore", "pipe", fd],
+      });
+      let stderr = "";
+      waiter.stderr?.on("data", (chunk) => {
+        stderr += String(chunk);
+      });
+      const finish = (err) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        if (err) rejectPromise(err);
+        else resolvePromise();
+      };
+      const onAbort = () => {
+        waiter.kill("SIGTERM");
+        const killTimer = setTimeout(() => {
+          waiter.kill("SIGKILL");
+        }, 200);
+        killTimer.unref();
+        waiter.once("exit", () => {
+          clearTimeout(killTimer);
+          finish(createAbortError());
+        });
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      waiter.once("error", (error) => finish(error));
+      waiter.once("exit", (code, exitSignal) => {
+        if (signal?.aborted) {
+          finish(createAbortError());
+          return;
+        }
+        if (code === 0) {
+          finish(undefined);
+        } else {
+          const detail =
+            stderr.trim() ||
+            (exitSignal ? `signal ${exitSignal}` : `exit status ${code}`);
+          finish(new Error(`flock failed on ${lockPath}: ${detail}`));
+        }
+      });
+    });
+    if (signal?.aborted) throw createAbortError();
+    writeMetadataToFd(fd, metadata);
+    log(`nsh: lock acquired, running ${command}…`);
+    acquired = true;
+    return {
+      status: "acquired",
+      handle: createFlockHandle(lockPath, fd, true),
+    };
+  } finally {
+    if (!acquired) closeQuietly();
+  }
+}
+
+function tryCreateLockFile(lockPath, payload) {
+  const tmpPath = `${lockPath}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+  try {
+    writeFileSync(tmpPath, payload, { mode: 0o666 });
+    try {
+      linkSync(tmpPath, lockPath);
+      return true;
+    } catch (error) {
+      if (error?.code === "EEXIST") return false;
+      if (
+        error?.code !== "EPERM" &&
+        error?.code !== "ENOTSUP" &&
+        error?.code !== "EXDEV" &&
+        error?.code !== "ENOSYS"
+      ) {
+        throw error;
+      }
+    }
+  } finally {
+    rmSync(tmpPath, { force: true });
+  }
+
+  try {
+    const fd = openSync(
+      lockPath,
+      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY,
+      0o666,
+    );
+    try {
+      writeSync(fd, payload, 0, "utf8");
+    } finally {
+      closeSync(fd);
+    }
+    return true;
+  } catch (error) {
+    if (error?.code === "EEXIST") return false;
+    throw error;
+  }
+}
+
+function tryRemoveStaleLock(
+  lockPath,
+  cleanupPath,
+  expectedToken,
+  corruptGraceMs,
+) {
+  const cleanupPayload = `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() })}\n`;
+  let cleanupFd;
+  try {
+    cleanupFd = openSync(
+      cleanupPath,
+      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY,
+      0o666,
+    );
+  } catch (error) {
+    if (error?.code !== "EEXIST") return false;
+    const cleanupInfo = inspectLockFile(cleanupPath);
+    if (
+      (cleanupInfo.status === "valid" &&
+        !isProcessAlive(cleanupInfo.holder.pid)) ||
+      (cleanupInfo.status === "unreadable" &&
+        Date.now() - cleanupInfo.mtimeMs >= corruptGraceMs)
+    ) {
+      rmSync(cleanupPath, { force: true });
+      return true;
+    }
+    return false;
+  }
+  try {
+    writeSync(cleanupFd, cleanupPayload, 0, "utf8");
+    closeSync(cleanupFd);
+    cleanupFd = undefined;
+    const current = inspectLockFile(lockPath);
+    if (current.status === "missing") return true;
+    if (current.status === "valid") {
+      const sameOwner =
+        expectedToken === undefined || current.holder.token === expectedToken;
+      if (sameOwner && !isProcessAlive(current.holder.pid)) {
+        rmSync(lockPath, { force: true });
+        return true;
+      }
+      return false;
+    }
+    if (Date.now() - current.mtimeMs >= corruptGraceMs) {
+      rmSync(lockPath, { force: true });
+      return true;
+    }
+    return false;
+  } finally {
+    if (cleanupFd !== undefined) {
+      try {
+        closeSync(cleanupFd);
+      } catch {
+        // Ignore close failure.
+      }
+    }
+    rmSync(cleanupPath, { force: true });
+  }
+}
+
+async function acquireLockfile({
+  lockPath,
+  command,
+  cwd,
+  pollIntervalMs,
+  corruptGraceMs,
+  signal,
+  log,
+}) {
+  const cleanupPath = `${lockPath}.cleanup`;
+  const token = `${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`;
+  const payload = `${JSON.stringify({
+    pid: process.pid,
+    command,
+    cwd,
+    startedAt: new Date().toISOString(),
+    token,
+  })}\n`;
+
+  let waited = false;
+  let loggedWait = false;
+  for (;;) {
+    if (signal?.aborted) throw createAbortError();
+    if (tryCreateLockFile(lockPath, payload)) {
+      if (loggedWait) log(`nsh: lock acquired, running ${command}…`);
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        process.off("exit", release);
+        const current = inspectLockFile(lockPath);
+        if (current.status === "valid" && current.holder.token === token) {
+          rmSync(lockPath, { force: true });
+        }
+      };
+      process.on("exit", release);
+      return { lockPath, backend: "lockfile", waited, release };
+    }
+
+    const existing = inspectLockFile(lockPath);
+    if (existing.status === "missing") continue;
+
+    if (existing.status === "valid" && !isProcessAlive(existing.holder.pid)) {
+      const cleared = tryRemoveStaleLock(
+        lockPath,
+        cleanupPath,
+        existing.holder.token,
+        corruptGraceMs,
+      );
+      if (!cleared) await sleepAbortable(Math.min(pollIntervalMs, 25), signal);
+      continue;
+    }
+
+    if (
+      existing.status === "unreadable" &&
+      Date.now() - existing.mtimeMs >= corruptGraceMs
+    ) {
+      const cleared = tryRemoveStaleLock(
+        lockPath,
+        cleanupPath,
+        undefined,
+        corruptGraceMs,
+      );
+      if (!cleared) await sleepAbortable(Math.min(pollIntervalMs, 25), signal);
+      continue;
+    }
+
+    if (!loggedWait) {
+      log(
+        formatWaitMessage(
+          lockPath,
+          existing.status === "valid" ? existing.holder : undefined,
+        ),
+      );
+      loggedWait = true;
+      waited = true;
+    }
+    await sleepAbortable(pollIntervalMs, signal);
+  }
+}
+
+/**
+ * Acquire an exclusive host-wide mutex under `toolsDir` so heavy nsh commands across worktrees run
+ * serially. Uses Linux kernel `flock(1)` on an open file descriptor when available (released
+ * immediately by the kernel even on SIGKILL), and falls back to an atomic lockfile with PID
+ * liveness checks on macOS, Windows, or systems without `flock`.
+ */
+export async function acquireNshLock({
+  toolsDir,
+  command = "nsh",
+  cwd = root,
+  platform = process.platform,
+  backend = "auto",
+  flockBin,
+  pollIntervalMs = DEFAULT_LOCK_POLL_MS,
+  corruptGraceMs = DEFAULT_CORRUPT_GRACE_MS,
+  signal,
+  log = (message) => console.error(message),
+}) {
+  mkdirSync(toolsDir, { recursive: true });
+  const lockPath = nshLockPath(toolsDir);
+  if (backend !== "lockfile") {
+    const flockPath = resolveFlockBinary(platform, flockBin);
+    if (flockPath !== undefined) {
+      const attempt = await tryAcquireFlock({
+        lockPath,
+        flockPath,
+        command,
+        cwd,
+        signal,
+        log,
+      });
+      if (attempt.status === "acquired") return attempt.handle;
+      if (backend === "flock") {
+        throw new Error(`flock unavailable on ${lockPath}: ${attempt.detail}`);
+      }
+    } else if (backend === "flock") {
+      throw new Error("flock binary not found.");
+    }
+  }
+  return acquireLockfile({
+    lockPath,
+    command,
+    cwd,
+    pollIntervalMs,
+    corruptGraceMs,
+    signal,
+    log,
+  });
 }
 
 /** `--port N` or `--port=N` among the arguments. */
@@ -423,16 +1070,24 @@ export function findUserOnlyFuseMount(mountinfo, targetPath) {
   return { mountPoint: best.mountPoint, fsType: best.fsType };
 }
 
-function run(command, argv, onNonZeroExit) {
-  const child = spawn(command, argv, { cwd: app, stdio: "inherit" });
+function run(command, argv, { lock, onNonZeroExit } = {}) {
+  let child;
+  try {
+    child = spawn(command, argv, { cwd: app, stdio: "inherit" });
+  } catch (error) {
+    lock?.release();
+    throw error;
+  }
   forwardSignals(child);
   child.once("error", (error) => {
+    lock?.release();
     // Named for what was missing: the program, or the directory it was to run in.
     const missing = existsSync(app) ? command : app;
     console.error(`nsh: ${missing} was not found (${error.message})`);
     process.exit(1);
   });
   child.once("exit", (code, signal) => {
+    lock?.release();
     if (signal) process.kill(process.pid, signal);
     else {
       if ((code ?? 1) !== 0 && onNonZeroExit) onNonZeroExit();
@@ -441,9 +1096,45 @@ function run(command, argv, onNonZeroExit) {
   });
 }
 
+async function acquireLockForRun(rawArgs, subcommand) {
+  if (!needsNshLock(rawArgs)) return undefined;
+  let pendingSignal;
+  const controller = new AbortController();
+  const onWaitSignal = (sig) => {
+    pendingSignal = sig;
+    controller.abort();
+  };
+  process.once("SIGINT", onWaitSignal);
+  process.once("SIGTERM", onWaitSignal);
+  try {
+    return await acquireNshLock({
+      toolsDir: sharedTools,
+      command: subcommand ?? "nsh",
+      cwd: root,
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (pendingSignal !== undefined) {
+      process.kill(process.pid, pendingSignal);
+      return "aborted";
+    }
+    throw error;
+  } finally {
+    process.off("SIGINT", onWaitSignal);
+    process.off("SIGTERM", onWaitSignal);
+  }
+}
+
 async function main() {
-  const argv = nshArgsFor(args.length > 0 ? args : ["--help"]);
-  if (APP_COMMANDS.has(args[0])) {
+  const rawArgs = args.length > 0 ? args : ["--help"];
+  const subIdx = findSubcommandIndex(rawArgs);
+  const subcommand = subIdx === -1 ? undefined : rawArgs[subIdx];
+  const argv = nshArgsFor(rawArgs);
+  if (
+    subcommand !== undefined &&
+    APP_COMMANDS.has(subcommand) &&
+    !isHelpInvocation(rawArgs, subIdx)
+  ) {
     if (!existsSync(join(app, "node_modules")))
       throw new Error(
         "apps/client has no node_modules: run `pnpm install` first.",
@@ -464,7 +1155,9 @@ async function main() {
     onPath("nsh"),
   ].find(runs);
   if (native) {
-    run(native, argv);
+    const lock = await acquireLockForRun(rawArgs, subcommand);
+    if (lock === "aborted") return;
+    run(native, argv, { lock });
     return;
   }
 
@@ -486,23 +1179,28 @@ async function main() {
     pinnedPath: activePinned,
     argv,
   });
-  run("docker", docker, () => {
-    if (process.platform !== "linux") return;
-    try {
-      const target = realpathSync(root);
-      const fuse = findUserOnlyFuseMount(
-        readFileSync("/proc/self/mountinfo", "utf8"),
-        target,
-      );
-      if (fuse) {
-        console.error(
-          `nsh: docker cannot bind-mount user-only FUSE workspace ${fuse.mountPoint} (${fuse.fsType}, missing allow_other). ` +
-            "Provide a glibc-compatible native nsh via NSH=<path>, use rootless Docker, or mount with allow_other.",
+  const lock = await acquireLockForRun(rawArgs, subcommand);
+  if (lock === "aborted") return;
+  run("docker", docker, {
+    lock,
+    onNonZeroExit: () => {
+      if (process.platform !== "linux") return;
+      try {
+        const target = realpathSync(root);
+        const fuse = findUserOnlyFuseMount(
+          readFileSync("/proc/self/mountinfo", "utf8"),
+          target,
         );
+        if (fuse) {
+          console.error(
+            `nsh: docker cannot bind-mount user-only FUSE workspace ${fuse.mountPoint} (${fuse.fsType}, missing allow_other). ` +
+              "Provide a glibc-compatible native nsh via NSH=<path>, use rootless Docker, or mount with allow_other.",
+          );
+        }
+      } catch {
+        // Best-effort diagnostic only.
       }
-    } catch {
-      // Best-effort diagnostic only.
-    }
+    },
   });
 }
 
