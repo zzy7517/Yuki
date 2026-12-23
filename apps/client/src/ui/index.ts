@@ -16,7 +16,7 @@ export { TimelineItem } from "./timeline";
 export { MasterDetailNav } from "./master-detail";
 export { dialogWidth, Modal, NativeDialog } from "./dialog";
 export { ConfirmDialog, FieldDialog } from "./dialogs";
-export { Disclosure } from "./disclosure";
+export { Disclosure, DisclosureMark } from "./disclosure";
 export { Empty, emptyWidth } from "./empty";
 export { Header } from "./header";
 export { createFieldValidation, Field, FormField } from "./input";

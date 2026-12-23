@@ -1,8 +1,15 @@
-import { cleanup, type JSX } from "nsh";
-import { grow, Icon, Label, SmoothScroll } from "../../components";
+import { cleanup, computed, type JSX, List, type ListRef, View } from "nsh";
+import { onWindows } from "../../app/platform";
+import { grow, Icon, Label, row } from "../../components";
+import { wheelScroll } from "../../components/scroll-follow";
 import { icon, space } from "../../components/tokens";
-import { Disclosure } from "../../ui";
-import { isFolder, treeOf, type TreeNode } from "./workspace-tree";
+import { DisclosureMark } from "../../ui";
+import { createPressable } from "../../ui/behaviors";
+import {
+  flattenVisibleTree,
+  type TreeNode,
+  type VisibleTreeRow,
+} from "./workspace-tree";
 import type { WorkspaceState, WorkspaceTab } from "./workspace-state";
 
 export type ListState = Pick<
@@ -10,90 +17,122 @@ export type ListState = Pick<
   "expanded" | "offset" | "setOffset" | "toggle"
 >;
 
-export function WorkspaceList<T extends { path: string }>(props: {
-  state: ListState;
-  tab: WorkspaceTab;
-  items: T[];
-  render: (node: T, depth: number) => JSX.Element;
-  children?: JSX.Element;
+type FolderRowData<T extends { path: string }> = Extract<
+  VisibleTreeRow<T>,
+  { kind: "folder" }
+>;
+type FileRowData<T extends { path: string }> = Extract<
+  VisibleTreeRow<T>,
+  { kind: "file" }
+>;
+
+function folderOf<T extends { path: string }>(
+  entry: VisibleTreeRow<T>,
+): FolderRowData<T> | undefined {
+  return entry.kind === "folder" ? entry : undefined;
+}
+
+function fileOf<T extends { path: string }>(
+  entry: VisibleTreeRow<T>,
+): FileRowData<T> | undefined {
+  return entry.kind === "file" ? entry : undefined;
+}
+
+function FolderRow<T extends { path: string }>(props: {
+  row: FolderRowData<T>;
+  onToggle: (path: string, open: boolean) => void;
 }) {
-  const { state, tab } = props;
-  const y = state.offset(tab);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  cleanup(() => clearTimeout(timer));
+  const press = createPressable({
+    label: () => props.row.path + "/",
+    expanded: () => props.row.open,
+    focusRingKind: "inset",
+    onPress: () => props.onToggle(props.row.path, !props.row.open),
+  });
   return (
-    <SmoothScroll
-      style={{ ...grow, minHeight: 0 }}
-      scrollbar={false}
-      ref={(node) => {
-        if (y > 0)
-          timer = setTimeout(() => node.scrollTo({ y, animated: false }), 0);
-      }}
-      onScroll={({ offset }) => {
-        state.setOffset(tab, offset.y);
+    <View
+      role="button"
+      accessibilityLabel={props.row.path + "/"}
+      accessibilityState={press.accessibilityState()}
+      onMouseEnter={press.onMouseEnter}
+      onMouseLeave={press.onMouseLeave}
+      onPress={press.press}
+      hoverStyle={press.hoverStyle()}
+      focusVisibleStyle={press.focusVisibleStyle()}
+      style={{
+        ...row,
+        alignItems: "center",
+        gap: space[4],
+        cursor: "pointer",
+        paddingLeft: space[8] + Math.min(props.row.depth, 8) * space[16],
+        paddingRight: space[12],
+        minHeight: space[32],
+        ...press.fade(),
       }}
     >
-      <Branch
-        state={state}
-        nodes={treeOf(props.items)}
-        depth={0}
-        render={props.render}
-      />
-      {props.children}
-    </SmoothScroll>
+      <DisclosureMark open={props.row.open} />
+      <Icon name="folder" size={icon.md} tone="muted" />
+      <Label variant="small" mono lines={1} style={{ flex: 1, minWidth: 0 }}>
+        {props.row.name}
+      </Label>
+      <Label variant="caption" tone="muted">
+        {props.row.count}
+      </Label>
+    </View>
   );
 }
 
-function Branch<T extends { path: string }>(props: {
+/** Virtualized tree list: only visible rows of expanded folders are mounted in the viewport. */
+export function WorkspaceList<T extends { path: string }>(props: {
   state: ListState;
-  nodes: TreeNode<T>[];
-  render: (node: T, depth: number) => JSX.Element;
-  depth: number;
+  tab: WorkspaceTab;
+  nodes: readonly TreeNode<T>[];
+  render: (node: () => T, depth: () => number) => JSX.Element;
 }) {
-  const { state } = props;
+  const { state, tab } = props;
+  const rows = computed(() =>
+    flattenVisibleTree(props.nodes, (path) => state.expanded(path)),
+  );
+  const startIndex = Math.max(0, state.offset(tab));
+  let listNode: ListRef | undefined;
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+  const glide = wheelScroll(() => listNode);
   return (
-    <Each of={props.nodes}>
-      {(entry) => {
-        const node = entry();
-        if (!isFolder(node)) return props.render(node, props.depth);
-        return (
-          <Disclosure.Root
-            open={() => state.expanded(node.path)}
-            onOpenChange={(open) => state.toggle(node.path, open)}
-          >
-            <Disclosure.Trigger
-              label={node.name}
-              accessibilityLabel={node.path + "/"}
-              style={{
-                paddingLeft: space[8] + Math.min(props.depth, 8) * space[16],
-                paddingRight: space[12],
-                minHeight: space[32],
-              }}
-            >
-              <Icon name="folder" size={icon.md} tone="muted" />
-              <Label
-                variant="small"
-                mono
-                lines={1}
-                style={{ flex: 1, minWidth: 0 }}
-              >
-                {node.name}
-              </Label>
-              <Label variant="caption" tone="muted">
-                {node.count}
-              </Label>
-            </Disclosure.Trigger>
-            <Disclosure.Content>
-              <Branch
-                state={state}
-                nodes={node.children}
-                render={props.render}
-                depth={props.depth + 1}
-              />
-            </Disclosure.Content>
-          </Disclosure.Root>
-        );
+    <List
+      each={rows()}
+      keyExtractor={(entry) => entry.key}
+      initialScrollIndex={startIndex}
+      estimatedItemSize={space[32]}
+      testID="workspace-files-list"
+      ref={(node) => {
+        listNode = node;
       }}
-    </Each>
+      scrollEventThrottle={onWindows ? 16 : undefined}
+      onScroll={onWindows ? glide.onScroll : undefined}
+      onScrollEnd={() => {
+        void listNode?.measureScrollPosition().then((at) => {
+          if (alive && at) state.setOffset(tab, at.index);
+        });
+      }}
+      style={{ ...grow, minHeight: 0 }}
+    >
+      {(entry) => (
+        <>
+          <If when={folderOf(entry())}>
+            {(folder) => <FolderRow row={folder()} onToggle={state.toggle} />}
+          </If>
+          <If when={fileOf(entry())}>
+            {(file) =>
+              props.render(
+                () => file().node,
+                () => file().depth,
+              )
+            }
+          </If>
+        </>
+      )}
+    </List>
   );
 }

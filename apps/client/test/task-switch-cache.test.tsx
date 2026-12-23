@@ -198,6 +198,36 @@ test("workspace Files tab uses bounded SWR tree cache without loading flicker or
   await app.waitFor("label:src/gamma.ts");
   await app.press("label:Toggle hold tree");
 
+  // Rapid switch A -> B -> A while t1's tree RPC is still in flight coalesces into a single RPC.
+  await app.press("label:Task t2");
+  await app.waitFor("label:src/beta.ts");
+  await app.press("label:Toggle hold tree");
+  await app.press("label:Clear calls");
+  await app.press("label:Task t1");
+  await app.waitFor("label:src/gamma.ts");
+  await app.press("label:Task t2");
+  await app.waitFor("label:src/beta.ts");
+  await app.press("label:Task t1");
+  await app.waitFor("label:src/gamma.ts");
+  await app.wait(40);
+  expect(
+    logItems(app, "CALLS").filter((c) => c === "http://host-a.invalid:tree:t1")
+      .length,
+  ).toBe(1);
+  await app.press("label:Resolve tree");
+  await app.press("label:Toggle hold tree");
+
+  // Folder collapse state in Files tab is preserved across task switches.
+  await app.press("label:src/");
+  await app.waitUntil(() => !app.shows("label:src/gamma.ts"));
+  await app.press("label:Task t2");
+  await app.waitFor("label:src/beta.ts");
+  await app.press("label:Task t1");
+  await app.waitFor("label:README.md");
+  expect(app.shows("label:src/gamma.ts")).toBe(false);
+  await app.press("label:src/");
+  await app.waitFor("label:src/gamma.ts");
+
   // Sibling skipInitialRead workspace state (e.g. CenterFileTabView) refreshing must NOT wipe treeCache.
   await app.press("label:Center refresh");
   await app.press("label:Task t2");
@@ -345,4 +375,28 @@ test("workspace tree cache enforces 32-entry LRU bound", async () => {
   expect(app.shows("label:src/lru-1.ts")).toBe(false);
   await app.press("label:Resolve tree");
   await app.waitFor("label:src/lru-1.ts");
+});
+
+test("workspace Files tree virtualizes 1500 expanded files instead of mounting every row", async () => {
+  const app = await open(fixture, {
+    width: 1200,
+    height: 800,
+    locale: "en-US",
+    storage: { scenario: "workspace-tree" },
+  });
+  await app.waitFor("label:src/alpha.ts");
+
+  const before = app.workCounts();
+  await app.press("label:Load 1500 files");
+  await app.waitFor("label:packages/");
+  // Filtering matches all 1500 files and auto-expands every folder in the visible projection.
+  await app.type("label:Filter files", "file-");
+  await app.waitFor("label:packages/mod-00/file-00.ts");
+
+  // Top rows are visible while far-off-screen rows remain unmounted by the virtualized List.
+  expect(app.shows("label:packages/mod-00/file-00.ts")).toBe(true);
+  expect(app.shows("label:packages/mod-01/file-00.ts")).toBe(false);
+  expect(app.shows("label:packages/mod-29/file-49.ts")).toBe(false);
+  const mounted = app.workCounts().mountItems - before.mountItems;
+  expect(mounted).toBeLessThan(2500);
 });

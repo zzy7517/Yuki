@@ -668,6 +668,21 @@ function WorkspaceTreeFixture() {
                   greet();
                 }}
               />
+              <Button
+                label="Load 1500 files"
+                onPress={() => {
+                  const big: string[] = [];
+                  for (let m = 0; m < 30; m++) {
+                    const mod = String(m).padStart(2, "0");
+                    for (let f = 0; f < 50; f++) {
+                      const file = String(f).padStart(2, "0");
+                      big.push(`packages/mod-${mod}/file-${file}.ts`);
+                    }
+                  }
+                  treeByTask.set("big", { files: big, truncated: false });
+                  activeTask.set("big");
+                }}
+              />
               <Button label="Clear calls" onPress={() => calls.set([])} />
             </View>
             <Text testID="calls-log">{`CALLS|${calls().join("|")}`}</Text>

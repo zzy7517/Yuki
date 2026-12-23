@@ -554,8 +554,13 @@ test("returning from a file keeps the directory and the list position", async ()
   await app.waitFor("id:workspace-file");
   await app.press("id:workspace-back");
   await app.waitFor("label:src/file-79");
-  await app.waitUntil(() => app.layout("label:src/file-79")!.y < 900);
-  expect(app.layout("label:src/file-0")!.y).toBeLessThan(0);
+  await app.waitUntil(() => {
+    const row = app.layout("label:src/file-79");
+    return row !== null && row.y < 900;
+  });
+  // Virtualized `<List>` unmounts off-screen rows above the viewport (or keeps overscan above y=0).
+  const first = app.layout("label:src/file-0");
+  expect(first === null || first.y < 0).toBe(true);
 });
 
 test("a failed write and offline reread keep the draft when opening another file", async () => {

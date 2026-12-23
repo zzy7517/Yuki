@@ -73,6 +73,9 @@ export function isFolder<T extends { path: string }>(
   return "children" in node;
 }
 
+/** Shared case-insensitive collator so `treeOf` avoids allocating one per comparison. */
+const pathCollator = new Intl.Collator(undefined, { sensitivity: "base" });
+
 /** A path's parts as the tree names them; an empty part is none. */
 const partsOf = (path: string): string[] =>
   path.split("/").filter((one) => one !== "");
@@ -120,7 +123,7 @@ export function treeOf<T extends { path: string }>(
       (a, b) =>
         // A folder before a file (so a folder, which `isFolder` says yes to, sorts lower).
         Number(isFolder(b)) - Number(isFolder(a)) ||
-        a.path.localeCompare(b.path, undefined, { sensitivity: "base" }),
+        pathCollator.compare(a.path, b.path),
     );
     let count = 0;
     for (const child of node.children)
@@ -130,6 +133,61 @@ export function treeOf<T extends { path: string }>(
   };
   finish(root);
   return root.children;
+}
+
+/** One flattened row of a visible file tree, ready for virtualized `<List>` rendering. */
+export type VisibleTreeRow<T extends { path: string }> =
+  | {
+      kind: "folder";
+      key: string;
+      name: string;
+      path: string;
+      count: number;
+      depth: number;
+      open: boolean;
+    }
+  | {
+      kind: "file";
+      key: string;
+      node: T;
+      depth: number;
+    };
+
+/**
+ * Flatten only expanded branches of `nodes` in display order. Collapsed folders are skipped in
+ * O(1), keeping large repository trees fast to project and virtualize.
+ */
+export function flattenVisibleTree<T extends { path: string }>(
+  nodes: readonly TreeNode<T>[],
+  isExpanded: (path: string) => boolean,
+): VisibleTreeRow<T>[] {
+  const rows: VisibleTreeRow<T>[] = [];
+  const walk = (branch: readonly TreeNode<T>[], depth: number) => {
+    for (const node of branch) {
+      if (isFolder(node)) {
+        const open = isExpanded(node.path);
+        rows.push({
+          kind: "folder",
+          key: `d:${node.path}`,
+          name: node.name,
+          path: node.path,
+          count: node.count,
+          depth,
+          open,
+        });
+        if (open) walk(node.children, depth + 1);
+      } else {
+        rows.push({
+          kind: "file",
+          key: `f:${node.path}`,
+          node,
+          depth,
+        });
+      }
+    }
+  };
+  walk(nodes, 0);
+  return rows;
 }
 
 /** A path's last part: `login.ts` of `src/auth/login.ts`. */
