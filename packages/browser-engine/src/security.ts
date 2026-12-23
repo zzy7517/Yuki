@@ -8,7 +8,7 @@
  */
 
 import { realpath, stat } from "node:fs/promises";
-import { isAbsolute, relative, sep } from "node:path";
+import { isAbsolute, relative, resolve as resolvePath, sep } from "node:path";
 import { BrowserEngineError } from "./errors";
 
 export const MAX_EVALUATE_BYTES = 64 * 1024;
@@ -109,8 +109,27 @@ export function parseLoopbackAttachTarget(
     );
   }
   const protocol = parsed.protocol.toLowerCase();
+  if (parsed.port.length > 0) {
+    const portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65_535) {
+      throw new BrowserEngineError(
+        "ATTACH_INVALID_TARGET",
+        `Invalid loopback debugging port: ${parsed.port}`,
+      );
+    }
+  }
   if (protocol === "http:") {
-    return { kind: "http", url: parsed.href.replace(/\/+$/u, "") };
+    if (
+      (parsed.pathname.length > 0 && parsed.pathname !== "/") ||
+      parsed.search.length > 0 ||
+      parsed.hash.length > 0
+    ) {
+      throw new BrowserEngineError(
+        "ATTACH_INVALID_TARGET",
+        `HTTP attach endpoint must not include path, query, or hash: "${trimmed}".`,
+      );
+    }
+    return { kind: "http", url: parsed.origin };
   }
   if (protocol === "ws:") {
     return { kind: "ws", url: parsed.href };
@@ -145,6 +164,42 @@ function isPathWithinRoot(
     return false;
   }
   return rel !== ".." && !rel.startsWith(`..${sep}`);
+}
+
+async function resolveCandidateUploadFile(
+  candidate: string,
+  canonicalRoots: readonly string[],
+): Promise<string> {
+  if (isAbsolute(candidate)) {
+    try {
+      const resolved = await realpath(candidate);
+      return resolved;
+    } catch (error: unknown) {
+      throw new BrowserEngineError(
+        "UPLOAD_PATH_BLOCKED",
+        `Upload rejected: file cannot be resolved (${candidate}).`,
+        { cause: error },
+      );
+    }
+  }
+
+  let lastError: unknown = null;
+  for (const canonicalRoot of canonicalRoots) {
+    const joined = resolvePath(canonicalRoot, candidate);
+    try {
+      const resolved = await realpath(joined);
+      if (isPathWithinRoot(resolved, canonicalRoot)) {
+        return resolved;
+      }
+    } catch (error: unknown) {
+      lastError = error;
+    }
+  }
+  throw new BrowserEngineError(
+    "UPLOAD_PATH_BLOCKED",
+    `Upload rejected: relative path cannot be resolved inside allowed workspace roots (${candidate}).`,
+    ...(lastError !== null ? [{ cause: lastError }] : []),
+  );
 }
 
 export async function validateUploadPaths(
@@ -186,16 +241,10 @@ export async function validateUploadPaths(
         "Upload rejected: empty file path.",
       );
     }
-    let resolvedFile = "";
-    try {
-      resolvedFile = await realpath(candidate);
-    } catch (error: unknown) {
-      throw new BrowserEngineError(
-        "UPLOAD_PATH_BLOCKED",
-        `Upload rejected: file cannot be resolved (${candidate}).`,
-        { cause: error },
-      );
-    }
+    const resolvedFile = await resolveCandidateUploadFile(
+      candidate,
+      canonicalRoots,
+    );
 
     let fileInfo: Awaited<ReturnType<typeof stat>> | null = null;
     try {
@@ -279,7 +328,7 @@ export function clampWaitTimeoutMs(timeoutMs?: number): number {
 
 export function assertNotSecretTainted(
   secretTaint: boolean,
-  operation: "evaluate" | "console" | "networkBody",
+  operation: "evaluate" | "console" | "networkBody" | "waitText" | "write",
 ): void {
   if (secretTaint) {
     throw new BrowserEngineError(

@@ -1,7 +1,7 @@
 /**
  * Token-efficient ARIA YAML snapshot builder with short `@eN` references,
- * interactive-only filtering, strict node/character budgets, and incremental
- * delta computation against the previous snapshot.
+ * interactive-only filtering, password-value redaction, strict node/character
+ * budgets, and ordered LCS incremental delta computation.
  */
 
 import {
@@ -64,6 +64,7 @@ const IMPORTANT_PROPERTIES: ReadonlySet<string> = new Set([
   "multiselectable",
   "modal",
   "haspopup",
+  "protected",
 ]);
 
 export interface RawAxNode {
@@ -183,6 +184,7 @@ function formatAttributes(node: RawAxNode, ref: string | undefined): string {
   if (ref !== undefined) {
     attrs.push(`ref=${ref}`);
   }
+  const isProtected = node.properties.protected === true;
   for (const [key, val] of Object.entries(node.properties)) {
     if (val === false || val === "false" || val === "none") {
       continue;
@@ -193,7 +195,7 @@ function formatAttributes(node: RawAxNode, ref: string | undefined): string {
       attrs.push(`${key}=${String(val)}`);
     }
   }
-  if (node.value !== undefined && node.value.length > 0) {
+  if (!isProtected && node.value !== undefined && node.value.length > 0) {
     attrs.push(`value=${escapeQuoted(node.value)}`);
   }
   return attrs.length > 0 ? ` [${attrs.join(" ")}]` : "";
@@ -222,6 +224,10 @@ function shouldEmitNode(node: RawAxNode, interactiveOnly: boolean): boolean {
   return true;
 }
 
+/**
+ * Computes an ordered line diff using trimmed-prefix/suffix LCS so both
+ * insertions/deletions AND reorders are accurately represented.
+ */
 function computeLineDelta(
   previousLines: readonly string[],
   currentLines: readonly string[],
@@ -233,46 +239,92 @@ function computeLineDelta(
     return { lines: ["(no changes)"], changed: false };
   }
 
-  // Build frequency maps / LCS-like ordered diff over normalized lines.
-  const prevCounts = new Map<string, number>();
-  for (const line of previousLines) {
-    prevCounts.set(line, (prevCounts.get(line) ?? 0) + 1);
+  // Trim identical prefix & suffix for fast O(diff^2) LCS.
+  let prefix = 0;
+  const minLen = Math.min(previousLines.length, currentLines.length);
+  while (prefix < minLen && previousLines[prefix] === currentLines[prefix]) {
+    prefix += 1;
   }
-  const currCounts = new Map<string, number>();
-  for (const line of currentLines) {
-    currCounts.set(line, (currCounts.get(line) ?? 0) + 1);
+  let prevEnd = previousLines.length;
+  let currEnd = currentLines.length;
+  while (
+    prevEnd > prefix &&
+    currEnd > prefix &&
+    previousLines[prevEnd - 1] === currentLines[currEnd - 1]
+  ) {
+    prevEnd -= 1;
+    currEnd -= 1;
+  }
+
+  const prevSlice = previousLines.slice(prefix, prevEnd);
+  const currSlice = currentLines.slice(prefix, currEnd);
+  const m = prevSlice.length;
+  const n = currSlice.length;
+
+  // For very large changed regions, fall back to direct -/+ emission to bound memory.
+  if (m * n > 250_000) {
+    const out: string[] = [];
+    for (const line of prevSlice) {
+      out.push(`- ${line}`);
+    }
+    for (const line of currSlice) {
+      out.push(`+ ${line}`);
+    }
+    return { lines: out, changed: true };
+  }
+
+  const stride = n + 1;
+  const dp = new Uint32Array((m + 1) * stride);
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (prevSlice[i] === currSlice[j]) {
+        dp[i * stride + j] = (dp[(i + 1) * stride + (j + 1)] ?? 0) + 1;
+      } else {
+        const down = dp[(i + 1) * stride + j] ?? 0;
+        const right = dp[i * stride + (j + 1)] ?? 0;
+        dp[i * stride + j] = down >= right ? down : right;
+      }
+    }
   }
 
   const diffLines: string[] = [];
-  const consumedPrev = new Map<string, number>();
-  for (const line of previousLines) {
-    const remaining = currCounts.get(line) ?? 0;
-    const seen = consumedPrev.get(line) ?? 0;
-    if (seen < remaining) {
-      consumedPrev.set(line, seen + 1);
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (prevSlice[i] === currSlice[j]) {
+      i += 1;
+      j += 1;
+    } else if (
+      (dp[(i + 1) * stride + j] ?? 0) >= (dp[i * stride + (j + 1)] ?? 0)
+    ) {
+      const removed = prevSlice[i];
+      if (removed !== undefined) {
+        diffLines.push(`- ${removed}`);
+      }
+      i += 1;
     } else {
-      diffLines.push(`- ${line}`);
+      const added = currSlice[j];
+      if (added !== undefined) {
+        diffLines.push(`+ ${added}`);
+      }
+      j += 1;
     }
   }
-
-  const consumedCurr = new Map<string, number>();
-  for (const line of currentLines) {
-    const remaining = prevCounts.get(line) ?? 0;
-    const seen = consumedCurr.get(line) ?? 0;
-    if (seen < remaining) {
-      consumedCurr.set(line, seen + 1);
-    } else {
-      diffLines.push(`+ ${line}`);
+  while (i < m) {
+    const removed = prevSlice[i];
+    if (removed !== undefined) {
+      diffLines.push(`- ${removed}`);
     }
+    i += 1;
+  }
+  while (j < n) {
+    const added = currSlice[j];
+    if (added !== undefined) {
+      diffLines.push(`+ ${added}`);
+    }
+    j += 1;
   }
 
-  if (diffLines.length === 0) {
-    // Same multiset of lines, order changed: emit ordered snapshot diff marker.
-    return {
-      lines: currentLines.map((line) => `~ ${line}`),
-      changed: true,
-    };
-  }
   return { lines: diffLines, changed: true };
 }
 
@@ -339,7 +391,7 @@ export function buildAriaSnapshot(
   const isTruncated = (): boolean => truncated;
 
   const visit = (node: RawAxNode, depth: number): void => {
-    if (isTruncated() || visited.has(node.nodeId)) {
+    if (visited.has(node.nodeId)) {
       return;
     }
     visited.add(node.nodeId);
@@ -349,40 +401,40 @@ export function buildAriaSnapshot(
 
     if (emit) {
       const interactive = isInteractiveRole(node.role);
+      const isProtected = node.properties.protected === true;
       let ref: string | undefined = undefined;
       if (interactive && node.backendDOMNodeId !== undefined) {
         totalRefs += 1;
-        if (refs.length < maxRefs) {
+        if (!isTruncated() && refs.length < maxRefs) {
           ref = `@e${String(refs.length + 1)}`;
           refs.push({
             ref,
             backendDOMNodeId: node.backendDOMNodeId,
             role: node.role,
             name: node.name,
-            ...(node.value !== undefined ? { value: node.value } : {}),
+            ...(!isProtected && node.value !== undefined
+              ? { value: node.value }
+              : {}),
           });
         } else {
           truncated = true;
-          return;
         }
       }
 
-      const indent = "  ".repeat(interactiveOnly ? 0 : depth);
-      const roleLabel = node.role === "StaticText" ? "text" : node.role;
-      const namePart =
-        node.name.trim().length > 0 ? ` ${escapeQuoted(node.name)}` : "";
-      const attrPart = formatAttributes(node, ref);
-      const line = `${indent}- ${roleLabel}${namePart}${attrPart}`;
-      if (!appendLine(line)) {
-        return;
+      if (!isTruncated()) {
+        const indent = "  ".repeat(interactiveOnly ? 0 : depth);
+        const roleLabel = node.role === "StaticText" ? "text" : node.role;
+        const namePart =
+          node.name.trim().length > 0 ? ` ${escapeQuoted(node.name)}` : "";
+        const attrPart = formatAttributes(node, ref);
+        const line = `${indent}- ${roleLabel}${namePart}${attrPart}`;
+        if (appendLine(line)) {
+          nextDepth = depth + 1;
+        }
       }
-      nextDepth = depth + 1;
     }
 
     for (const childId of node.childIds) {
-      if (isTruncated()) {
-        break;
-      }
       const child = byId.get(childId);
       if (child !== undefined) {
         visit(child, nextDepth);
@@ -391,9 +443,6 @@ export function buildAriaSnapshot(
   };
 
   for (const root of roots) {
-    if (isTruncated()) {
-      break;
-    }
     visit(root, 0);
   }
 

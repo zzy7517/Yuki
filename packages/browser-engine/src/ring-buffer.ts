@@ -1,24 +1,27 @@
 /**
  * Bounded ring buffer supporting both item-count and approximate byte-size caps,
- * with monotonic sequence numbers so action effect recorders can read deltas cleanly.
+ * eviction callbacks (for keeping auxiliary lookup maps leak-free), byte
+ * recomputation for mutable entries, and monotonic sequence cursors.
  */
 
 export interface SequencedEntry<T> {
   readonly seq: number;
   readonly value: T;
-  readonly bytes: number;
+  bytes: number;
 }
 
 export interface RingBufferOptions<T> {
   readonly maxItems: number;
   readonly maxBytes?: number;
   readonly measureBytes?: (item: T) => number;
+  readonly onEvict?: (item: T) => void;
 }
 
 export class RingBuffer<T> {
   readonly #maxItems: number;
   readonly #maxBytes: number | undefined;
   readonly #measureBytes: ((item: T) => number) | undefined;
+  readonly #onEvict: ((item: T) => void) | undefined;
   readonly #items: SequencedEntry<T>[] = [];
   #totalBytes = 0;
   #nextSeq = 1;
@@ -30,6 +33,7 @@ export class RingBuffer<T> {
         ? Math.max(1, Math.floor(options.maxBytes))
         : undefined;
     this.#measureBytes = options.measureBytes;
+    this.#onEvict = options.onEvict;
   }
 
   public push(value: T): number {
@@ -43,6 +47,25 @@ export class RingBuffer<T> {
     this.#totalBytes += bytes;
     this.#evict();
     return seq;
+  }
+
+  /**
+   * Re-measures a mutated entry already stored in the buffer and enforces byte caps.
+   */
+  public updateBytes(value: T): void {
+    if (this.#measureBytes === undefined) {
+      return;
+    }
+    for (let index = this.#items.length - 1; index >= 0; index -= 1) {
+      const entry = this.#items[index];
+      if (entry !== undefined && entry.value === value) {
+        const nextBytes = Math.max(0, this.#measureBytes(value));
+        this.#totalBytes += nextBytes - entry.bytes;
+        entry.bytes = nextBytes;
+        this.#evict();
+        return;
+      }
+    }
   }
 
   public currentSeq(): number {
@@ -96,17 +119,21 @@ export class RingBuffer<T> {
 
   #evict(): void {
     while (this.#items.length > this.#maxItems) {
-      const removed = this.#items.shift();
-      if (removed !== undefined) {
-        this.#totalBytes -= removed.bytes;
-      }
+      this.#shiftOne();
     }
     if (this.#maxBytes !== undefined) {
       while (this.#items.length > 1 && this.#totalBytes > this.#maxBytes) {
-        const removed = this.#items.shift();
-        if (removed !== undefined) {
-          this.#totalBytes -= removed.bytes;
-        }
+        this.#shiftOne();
+      }
+    }
+  }
+
+  #shiftOne(): void {
+    const removed = this.#items.shift();
+    if (removed !== undefined) {
+      this.#totalBytes -= removed.bytes;
+      if (this.#onEvict !== undefined) {
+        this.#onEvict(removed.value);
       }
     }
   }

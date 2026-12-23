@@ -13,25 +13,61 @@ export type CdpEventHandler = (params: Record<string, unknown>) => void;
 
 interface PendingCommand {
   readonly method: string;
+  readonly sessionId: string | undefined;
   readonly resolve: (result: CdpResult) => void;
   readonly reject: (error: Error) => void;
   readonly timer: ReturnType<typeof setTimeout>;
 }
 
+const DEFAULT_WS_CONNECT_TIMEOUT_MS = 10_000;
+
 /**
- * Default Node 24 native `WebSocket` adapter.
+ * Default Node 24 native `WebSocket` adapter with bounded connect timeout.
  */
-export async function createNativeWebSocket(wsUrl: string): Promise<CdpSocket> {
+export async function createNativeWebSocket(
+  wsUrl: string,
+  connectTimeoutMs = DEFAULT_WS_CONNECT_TIMEOUT_MS,
+): Promise<CdpSocket> {
   const socket = await new Promise<CdpSocket>((resolve, reject) => {
     const ws = new WebSocket(wsUrl);
     let opened = false;
+    let settled = false;
 
     const messageListeners = new Set<(data: string) => void>();
     const closeListeners = new Set<(code: number, reason: string) => void>();
     const errorListeners = new Set<(error: Error) => void>();
 
+    const connectTimer = setTimeout(() => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      try {
+        ws.close();
+      } catch {
+        // Ignore close race
+      }
+      reject(
+        new BrowserEngineError(
+          "CDP_TIMEOUT",
+          `Timed out after ${String(connectTimeoutMs)}ms connecting to CDP WebSocket ${wsUrl}.`,
+        ),
+      );
+    }, connectTimeoutMs);
+    connectTimer.unref();
+
     const onOpen = (): void => {
+      if (settled) {
+        try {
+          ws.close();
+        } catch {
+          // Ignore close race
+        }
+        return;
+      }
+      clearTimeout(connectTimer);
       opened = true;
+      settled = true;
       resolve({
         send(data: string): void {
           ws.send(data);
@@ -81,37 +117,57 @@ export async function createNativeWebSocket(wsUrl: string): Promise<CdpSocket> {
       }
       if (text !== null) {
         for (const listener of messageListeners) {
-          listener(text);
+          try {
+            listener(text);
+          } catch {
+            // Isolate faulty listener from sibling listeners
+          }
         }
       }
     };
 
     const onCloseEvent = (event: CloseEvent): void => {
+      clearTimeout(connectTimer);
       if (!opened) {
-        reject(
-          new BrowserEngineError(
-            "CDP_DISCONNECTED",
-            `CDP WebSocket closed before opening (code=${String(event.code)}).`,
-          ),
-        );
+        if (!settled) {
+          settled = true;
+          reject(
+            new BrowserEngineError(
+              "CDP_DISCONNECTED",
+              `CDP WebSocket closed before opening (code=${String(event.code)}).`,
+            ),
+          );
+        }
         return;
       }
       for (const listener of closeListeners) {
-        listener(event.code, event.reason);
+        try {
+          listener(event.code, event.reason);
+        } catch {
+          // Isolate faulty listener
+        }
       }
     };
 
     const onErrorEvent = (): void => {
+      clearTimeout(connectTimer);
       const err = new BrowserEngineError(
         "CDP_DISCONNECTED",
         `CDP WebSocket error on ${wsUrl}.`,
       );
       if (!opened) {
-        reject(err);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
         return;
       }
       for (const listener of errorListeners) {
-        listener(err);
+        try {
+          listener(err);
+        } catch {
+          // Isolate faulty listener
+        }
       }
     };
 
@@ -156,10 +212,13 @@ export class CdpConnection {
     options?: {
       readonly socketFactory?: CdpSocketFactory;
       readonly defaultTimeoutMs?: number;
+      readonly connectTimeoutMs?: number;
     },
   ): Promise<CdpConnection> {
-    const factory = options?.socketFactory ?? createNativeWebSocket;
-    const socket = await factory(wsUrl);
+    const socket =
+      options?.socketFactory !== undefined
+        ? await options.socketFactory(wsUrl)
+        : await createNativeWebSocket(wsUrl, options?.connectTimeoutMs);
     return new CdpConnection(socket, options?.defaultTimeoutMs);
   }
 
@@ -192,6 +251,21 @@ export class CdpConnection {
         this.#eventListeners.delete(key);
       }
     };
+  }
+
+  /**
+   * Immediately rejects all pending CDP commands belonging to a disposed tab
+   * session so callers never hang until `CDP_TIMEOUT` when a tab closes.
+   */
+  public rejectPendingForSession(sessionId: string, reason: string): void {
+    const error = new BrowserEngineError("CDP_DISCONNECTED", reason);
+    for (const [id, entry] of this.#pending) {
+      if (entry.sessionId === sessionId) {
+        clearTimeout(entry.timer);
+        this.#pending.delete(id);
+        entry.reject(error);
+      }
+    }
   }
 
   public async send(
@@ -232,6 +306,7 @@ export class CdpConnection {
 
       this.#pending.set(id, {
         method,
+        sessionId: options?.sessionId,
         resolve,
         reject,
         timer,
@@ -322,7 +397,11 @@ export class CdpConnection {
         snapshot.push(listener);
       }
       for (const listener of snapshot) {
-        listener(params);
+        try {
+          listener(params);
+        } catch {
+          // Isolate faulty event listener so sibling listeners still fire
+        }
       }
     }
   }
@@ -350,7 +429,11 @@ export class CdpConnection {
     }
     this.#closeListeners.clear();
     for (const listener of closeSnapshot) {
-      listener();
+      try {
+        listener();
+      } catch {
+        // Isolate faulty close listener
+      }
     }
   }
 }

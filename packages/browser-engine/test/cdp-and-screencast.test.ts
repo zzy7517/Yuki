@@ -83,6 +83,70 @@ describe("CdpConnection and Single-Owner CdpSession queue", () => {
     );
   });
 
+  it("immediately rejects in-flight session commands on CdpSession.dispose() without hanging", async () => {
+    const server = new FakeCdpServer();
+    server.onCommand("Slow.cmd", async () => {
+      await new Promise<void>(() => {
+        // Never resolves
+      });
+      return {};
+    });
+
+    const conn = new CdpConnection(server.createSocket());
+    const session = new CdpSession(conn, "sess-abort");
+    const pending = session.send("Slow.cmd");
+    await Promise.resolve();
+
+    session.dispose();
+    await expect(pending).rejects.toSatisfy((error: unknown) =>
+      isBrowserEngineError(error, "CDP_DISCONNECTED"),
+    );
+    conn.close();
+  });
+
+  it("fails safe (dismisses dialog) when dialogPolicy.onDialog throws instead of deadlocking", async () => {
+    const server = new FakeCdpServer();
+    const handled: Record<string, unknown>[] = [];
+    server.onCommand("Page.getNavigationHistory", () => ({
+      currentIndex: 0,
+      entries: [{ id: 1, url: "https://app.test/", title: "App" }],
+    }));
+    server.onCommand("Page.handleJavaScriptDialog", (call) => {
+      handled.push(call.params ?? {});
+      return {};
+    });
+
+    const conn = new CdpConnection(server.createSocket());
+    const session = new CdpSession(conn, "sess-throw");
+    const tab = new BrowserTab({
+      tabId: "tab_throw",
+      targetId: "tgt_throw",
+      scope: "default",
+      contextKey: "default",
+      session,
+      defaultViewport: { width: 1280, height: 800, dpr: 1 },
+      allowedUploadRoots: [],
+      dialogPolicy: {
+        onDialog: () => {
+          throw new Error("callback bug");
+        },
+      },
+    });
+    await tab.initialize();
+
+    server.emitEvent(
+      "Page.javascriptDialogOpening",
+      { type: "alert", message: "boom", url: "https://app.test/" },
+      "sess-throw",
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(handled).toEqual([{ accept: false }]);
+
+    tab.dispose();
+    conn.close();
+  });
+
   it("handles Page.javascriptDialogOpening out-of-band without deadlocking evaluate()", async () => {
     const server = new FakeCdpServer();
     const evalGate = Promise.withResolvers<void>();
@@ -241,9 +305,17 @@ describe("Ack-gated ScreencastController", () => {
       "FRAME_2",
       "FRAME_3",
     ]);
-    expect(sc.stats().droppedFrames).toBeGreaterThanOrEqual(2);
+    // Only FRAME_2 was overwritten/dropped (FRAME_3 is queued and delivered on ack)
+    expect(sc.stats().droppedFrames).toBe(1);
     // Burst dropped quality to 55
     expect(sc.stats().currentQuality).toBe(55);
+
+    // Physical pixel dimensions (width * dpr) passed to Page.startScreencast
+    const firstStart = server.calls.find(
+      (c) => c.method === "Page.startScreencast",
+    );
+    expect(firstStart?.params?.maxWidth).toBe(2048);
+    expect(firstStart?.params?.maxHeight).toBe(1536);
 
     // Once Viewer A acks FRAME_1, it skips stale FRAME_2 and gets latest FRAME_3!
     const firstSeq = viewerAFrames[0]?.seq ?? 0;
@@ -270,6 +342,63 @@ describe("Ack-gated ScreencastController", () => {
     expect(server.calls.some((c) => c.method === "Page.stopScreencast")).toBe(
       true,
     );
+
+    sc.dispose();
+    session.dispose();
+    conn.close();
+  });
+
+  it("cancels stale #onSettled screenshot when motion resumes mid-flight and isolates throwing viewers", async () => {
+    vi.useFakeTimers();
+    const screenshotGate = Promise.withResolvers<void>();
+    const server = new FakeCdpServer();
+    server.onCommand("Page.captureScreenshot", async () => {
+      await screenshotGate.promise;
+      return { data: "STALE_SETTLE" };
+    });
+
+    const conn = new CdpConnection(server.createSocket());
+    const session = new CdpSession(conn, "sess-race");
+    const sc = new ScreencastController(session, {
+      highQuality: 85,
+      lowQuality: 55,
+      settleMs: 200,
+    });
+
+    const healthyFrames: ScreencastFrame[] = [];
+    await sc.attachViewer("bad-viewer", {
+      onFrame: () => {
+        throw new Error("viewer crash");
+      },
+    });
+    await sc.attachViewer("good-viewer", {
+      onFrame: (frame) => {
+        healthyFrames.push(frame);
+        sc.ackFrame("good-viewer", frame.seq);
+      },
+    });
+
+    // Trigger motion -> drop quality -> let settle timer fire and pause inside captureScreenshot
+    sc.notifyMotionActivity();
+    await vi.advanceTimersByTimeAsync(200);
+    // New motion arrives BEFORE captureScreenshot resolves
+    sc.notifyMotionActivity();
+    screenshotGate.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Stale settle frame must NOT be delivered
+    expect(healthyFrames.map((f) => f.dataBase64)).not.toContain(
+      "STALE_SETTLE",
+    );
+
+    // Throwing bad-viewer must not prevent good-viewer from receiving frames
+    server.emitEvent(
+      "Page.screencastFrame",
+      { data: "FRESH_FRAME", sessionId: 9 },
+      "sess-race",
+    );
+    expect(healthyFrames.map((f) => f.dataBase64)).toContain("FRESH_FRAME");
 
     sc.dispose();
     session.dispose();

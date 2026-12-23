@@ -16,7 +16,11 @@ export { BrowserEngine } from "./engine";
 export { BrowserEngineError, isBrowserEngineError } from "./errors";
 export type { BrowserEngineErrorCode } from "./errors";
 
-export { parseKeyChord, resolveKeyDefinition } from "./key-map";
+export {
+  hasNonShiftModifier,
+  parseKeyChord,
+  resolveKeyDefinition,
+} from "./key-map";
 export type { KeyDefinition, ParsedKeyChord } from "./key-map";
 
 export { RingBuffer } from "./ring-buffer";
@@ -42,7 +46,10 @@ export type {
   ResolvedAttachEndpoint,
 } from "./runtime";
 
-export { ScreencastController } from "./screencast";
+export {
+  DEFAULT_MAX_FRAME_BYTES,
+  ScreencastController,
+} from "./screencast";
 export type { ScreencastControllerOptions } from "./screencast";
 
 export {

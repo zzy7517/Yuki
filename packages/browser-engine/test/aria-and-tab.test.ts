@@ -262,8 +262,25 @@ describe("BrowserTab security, ring buffers, effects, and input", () => {
       "Content-Type": "application/json",
     });
 
-    // Enable secretTaint: evaluate, console, network(includeBody), and networkBody are hard-blocked!
+    // Enable secretTaint: evaluate, console, network(includeBody), networkBody, wait({ text }), and agent writes are hard-blocked!
     tab.setSecretTaint(true);
+    // Emit a tainted console error and network request while secretTaint is active
+    server.emitEvent(
+      "Runtime.consoleAPICalled",
+      {
+        type: "error",
+        args: [{ type: "string", value: "tainted-otp-999999" }],
+      },
+      "sess-tab",
+    );
+    server.emitEvent(
+      "Network.requestWillBeSent",
+      {
+        requestId: "req-tainted",
+        request: { url: "https://api.test/login", method: "POST", headers: {} },
+      },
+      "sess-tab",
+    );
     await expect(tab.evaluate("1 + 1")).rejects.toSatisfy((error: unknown) =>
       isBrowserEngineError(error, "SECRET_TAINT_BLOCKED"),
     );
@@ -274,17 +291,38 @@ describe("BrowserTab security, ring buffers, effects, and input", () => {
     await expect(tab.networkBody("req-519")).rejects.toSatisfy(
       (error: unknown) => isBrowserEngineError(error, "SECRET_TAINT_BLOCKED"),
     );
+    await expect(tab.wait({ text: "secret" })).rejects.toSatisfy(
+      (error: unknown) => isBrowserEngineError(error, "SECRET_TAINT_BLOCKED"),
+    );
+    await expect(tab.click({ x: 5, y: 5 })).rejects.toSatisfy(
+      (error: unknown) => isBrowserEngineError(error, "SECRET_TAINT_BLOCKED"),
+    );
 
-    // Disabling secretTaint restores access
+    // Human navigation during secretTaint suppresses tainted console errors in result.effects
+    const humanNav = await tab.navigate("https://next.test/after-login", {
+      actor: "human",
+    });
+    expect(humanNav.effects.newConsoleErrors).toEqual([]);
+
+    // Disabling secretTaint restores access to non-tainted data, while keeping tainted console/body sealed!
     tab.setSecretTaint(false);
+    expect(
+      tab.console().some((entry) => entry.text.includes("tainted-otp-999999")),
+    ).toBe(false);
+    await expect(tab.networkBody("req-tainted")).rejects.toSatisfy(
+      (error: unknown) => isBrowserEngineError(error, "SECRET_TAINT_BLOCKED"),
+    );
     const evalAfter = await tab.evaluate("1 + 1");
     expect(evalAfter.value).toBe(42);
     const bodyAfter = await tab.networkBody("req-519");
     expect(bodyAfter.body).toBe('{"secret":"token"}');
 
-    // Human takeover blocks agent write actions while allowing human input
+    // Human takeover blocks agent write AND evaluate() while allowing human input
     tab.setController("human");
     await expect(tab.click({ x: 10, y: 10 })).rejects.toSatisfy(
+      (error: unknown) => isBrowserEngineError(error, "HUMAN_IN_CONTROL"),
+    );
+    await expect(tab.evaluate("document.title")).rejects.toSatisfy(
       (error: unknown) => isBrowserEngineError(error, "HUMAN_IN_CONTROL"),
     );
     await tab.dispatchHumanInput({ kind: "insertText", text: "你好" });
@@ -293,6 +331,120 @@ describe("BrowserTab security, ring buffers, effects, and input", () => {
         (c) => c.method === "Input.insertText" && c.params?.text === "你好",
       ),
     ).toBe(true);
+
+    tab.dispose();
+    conn.close();
+  });
+
+  it("handles same-document #hash navigation immediately, merges extraInfo response headers, and surfaces fill() script exceptions", async () => {
+    const server = new FakeCdpServer();
+    let currentUrl = "https://spa.test/app";
+
+    server.onCommand("Page.getFrameTree", () => ({
+      frameTree: { frame: { id: "main-frame" } },
+    }));
+    server.onCommand("Page.getNavigationHistory", () => ({
+      currentIndex: 0,
+      entries: [{ id: 1, url: currentUrl, title: "SPA" }],
+    }));
+    server.onCommand("Page.navigate", (call) => {
+      const targetUrl =
+        typeof call.params?.url === "string" ? call.params.url : currentUrl;
+      currentUrl = targetUrl;
+      // Same-document hash navigation omits loaderId and does NOT fire loadEventFired
+      return { frameId: "main-frame" };
+    });
+    server.onCommand("DOM.getDocument", () => ({ root: { nodeId: 1 } }));
+    server.onCommand("DOM.querySelector", () => ({ nodeId: 2 }));
+    server.onCommand("DOM.describeNode", () => ({
+      node: { backendNodeId: 77 },
+    }));
+    server.onCommand("DOM.resolveNode", () => ({
+      object: { objectId: "obj-1" },
+    }));
+    server.onCommand("Runtime.callFunctionOn", () => ({
+      exceptionDetails: {
+        text: "Uncaught TypeError",
+        exception: { description: "TypeError: Illegal invocation" },
+      },
+    }));
+
+    const conn = new CdpConnection(server.createSocket());
+    const session = new CdpSession(conn, "sess-spa");
+    const tab = new BrowserTab({
+      tabId: "tab_spa",
+      targetId: "tgt_spa",
+      scope: "default",
+      contextKey: "default",
+      session,
+      defaultViewport: { width: 1280, height: 800, dpr: 1 },
+      allowedUploadRoots: [],
+    });
+    await tab.initialize();
+
+    // Same-document #hash navigation resolves immediately without waiting for timeout
+    const navHash = await tab.navigate("https://spa.test/app#section-2", {
+      timeoutMs: 5000,
+    });
+    expect(navHash.url).toBe("https://spa.test/app#section-2");
+    expect(navHash.effects.loadError).toBeNull();
+
+    // responseReceived arriving AFTER responseReceivedExtraInfo preserves extraInfo headers
+    server.emitEvent(
+      "Network.requestWillBeSent",
+      {
+        requestId: "r-merge",
+        request: { url: "https://spa.test/api", method: "GET", headers: {} },
+      },
+      "sess-spa",
+    );
+    server.emitEvent(
+      "Network.responseReceivedExtraInfo",
+      {
+        requestId: "r-merge",
+        headers: { "X-Extra": "kept", "Set-Cookie": "secret=1" },
+      },
+      "sess-spa",
+    );
+    server.emitEvent(
+      "Network.responseReceived",
+      {
+        requestId: "r-merge",
+        response: {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        },
+      },
+      "sess-spa",
+    );
+    const mergedNet = await tab.network({ urlContains: "/api" });
+    expect(mergedNet[0]?.responseHeaders).toEqual({
+      "X-Extra": "kept",
+      "Content-Type": "application/json",
+    });
+
+    // fill() surfaces Runtime.callFunctionOn exceptionDetails as ACTION_FAILED and releases objectId
+    await expect(tab.fill("#not-an-input", "abc")).rejects.toSatisfy(
+      (error: unknown) => isBrowserEngineError(error, "ACTION_FAILED"),
+    );
+    expect(
+      server.calls.some(
+        (c) =>
+          c.method === "Runtime.releaseObject" &&
+          c.params?.objectId === "obj-1",
+      ),
+    ).toBe(true);
+
+    // snapshot delta resets cleanly when switching interactive mode
+    server.onCommand("Accessibility.getFullAXTree", () => ({
+      nodes: SAMPLE_AX_TREE,
+    }));
+    await tab.snapshot({ interactive: false });
+    const modeSwitchSnap = await tab.snapshot({
+      interactive: true,
+      delta: true,
+    });
+    expect(modeSwitchSnap.isDelta).toBe(false);
 
     tab.dispose();
     conn.close();

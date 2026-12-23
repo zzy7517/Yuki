@@ -33,7 +33,10 @@ export type CdpSocketFactory = (wsUrl: string) => Promise<CdpSocket>;
 
 export type FetchLike = (
   input: string,
-  init?: { readonly signal?: AbortSignal },
+  init?: {
+    readonly signal?: AbortSignal;
+    readonly redirect?: "error" | "follow" | "manual";
+  },
 ) => Promise<{
   readonly ok: boolean;
   readonly status: number;
@@ -389,6 +392,7 @@ export interface WaitOptions {
 
 export interface EvaluateOptions {
   readonly awaitPromise?: boolean;
+  readonly actor?: ActionActor;
 }
 
 export interface EvaluateResult {

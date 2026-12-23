@@ -32,6 +32,32 @@ const NAMED_KEYS: Readonly<Record<string, KeyDefinition>> = {
   Insert: { key: "Insert", code: "Insert", windowsVirtualKeyCode: 45 },
 };
 
+const PUNCTUATION_KEYS: Readonly<Record<string, KeyDefinition>> = {
+  "-": { key: "-", code: "Minus", windowsVirtualKeyCode: 189, text: "-" },
+  _: { key: "_", code: "Minus", windowsVirtualKeyCode: 189, text: "_" },
+  "=": { key: "=", code: "Equal", windowsVirtualKeyCode: 187, text: "=" },
+  "+": { key: "+", code: "Equal", windowsVirtualKeyCode: 187, text: "+" },
+  "[": { key: "[", code: "BracketLeft", windowsVirtualKeyCode: 219, text: "[" },
+  "]": {
+    key: "]",
+    code: "BracketRight",
+    windowsVirtualKeyCode: 221,
+    text: "]",
+  },
+  ";": { key: ";", code: "Semicolon", windowsVirtualKeyCode: 186, text: ";" },
+  "'": { key: "'", code: "Quote", windowsVirtualKeyCode: 222, text: "'" },
+  ",": { key: ",", code: "Comma", windowsVirtualKeyCode: 188, text: "," },
+  ".": { key: ".", code: "Period", windowsVirtualKeyCode: 190, text: "." },
+  "/": { key: "/", code: "Slash", windowsVirtualKeyCode: 191, text: "/" },
+  "\\": {
+    key: "\\",
+    code: "Backslash",
+    windowsVirtualKeyCode: 220,
+    text: "\\",
+  },
+  "`": { key: "`", code: "Backquote", windowsVirtualKeyCode: 192, text: "`" },
+};
+
 const MODIFIER_BITS: Readonly<Record<string, number>> = {
   alt: 1,
   control: 2,
@@ -42,6 +68,13 @@ const MODIFIER_BITS: Readonly<Record<string, number>> = {
   shift: 8,
 };
 
+/** Bitmask for Alt (1) | Control (2) | Meta (4) — excludes Shift (8). */
+const NON_SHIFT_MODIFIER_MASK = 1 | 2 | 4;
+
+export function hasNonShiftModifier(modifiers: number): boolean {
+  return (modifiers & NON_SHIFT_MODIFIER_MASK) !== 0;
+}
+
 export interface ParsedKeyChord {
   readonly definition: KeyDefinition;
   readonly modifiers: number;
@@ -51,6 +84,10 @@ export function resolveKeyDefinition(rawKey: string): KeyDefinition {
   const named = NAMED_KEYS[rawKey];
   if (named !== undefined) {
     return named;
+  }
+  const punctuation = PUNCTUATION_KEYS[rawKey];
+  if (punctuation !== undefined) {
+    return punctuation;
   }
   if (/^F([1-9]|1[0-2])$/u.test(rawKey)) {
     const num = Number(rawKey.slice(1));
@@ -65,16 +102,26 @@ export function resolveKeyDefinition(rawKey: string): KeyDefinition {
     const charCode = upper.codePointAt(0) ?? 0;
     const isLetter = charCode >= 65 && charCode <= 90;
     const isDigit = charCode >= 48 && charCode <= 57;
-    let code = rawKey;
     if (isLetter) {
-      code = `Key${upper}`;
-    } else if (isDigit) {
-      code = `Digit${upper}`;
+      return {
+        key: rawKey,
+        code: `Key${upper}`,
+        windowsVirtualKeyCode: charCode,
+        text: rawKey,
+      };
+    }
+    if (isDigit) {
+      return {
+        key: rawKey,
+        code: `Digit${upper}`,
+        windowsVirtualKeyCode: charCode,
+        text: rawKey,
+      };
     }
     return {
       key: rawKey,
-      code,
-      windowsVirtualKeyCode: charCode,
+      code: rawKey,
+      windowsVirtualKeyCode: 0,
       text: rawKey,
     };
   }
@@ -89,26 +136,40 @@ export function parseKeyChord(
   keyInput: string,
   explicitModifiers = 0,
 ): ParsedKeyChord {
-  const parts = keyInput
-    .split("+")
-    .map((part) => part.trim())
-    .filter((p) => p.length > 0);
-  if (parts.length <= 1) {
+  if (keyInput === "+" || !keyInput.includes("+")) {
     return {
       definition: resolveKeyDefinition(keyInput),
       modifiers: explicitModifiers,
     };
   }
+
+  // Handle trailing "+" as the literal Plus key (e.g. "Control++", "Meta+Shift++").
+  let remaining = keyInput;
+  let keyPart = "";
+  if (remaining.endsWith("++")) {
+    keyPart = "+";
+    remaining = remaining.slice(0, -2);
+  } else {
+    const lastPlus = remaining.lastIndexOf("+");
+    keyPart = remaining.slice(lastPlus + 1).trim();
+    remaining = remaining.slice(0, lastPlus);
+  }
+
+  const modTokens = remaining
+    .split("+")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+
   let modifiers = explicitModifiers;
-  const keyPart = parts.pop() ?? keyInput;
-  for (const mod of parts) {
-    const bit = MODIFIER_BITS[mod.toLowerCase()];
+  for (const token of modTokens) {
+    const bit = MODIFIER_BITS[token.toLowerCase()];
     if (bit !== undefined) {
       modifiers |= bit;
     }
   }
+
   return {
-    definition: resolveKeyDefinition(keyPart),
+    definition: resolveKeyDefinition(keyPart.length > 0 ? keyPart : keyInput),
     modifiers,
   };
 }

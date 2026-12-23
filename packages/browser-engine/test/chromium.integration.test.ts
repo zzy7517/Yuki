@@ -16,7 +16,10 @@ import {
   type ScreencastFrame,
 } from "../src/index";
 
-const discoveredChrome = discoverChromeExecutable();
+// Never inspect live `~/.yuki` in tests; probe only env/system Chromium here.
+const discoveredChrome = discoverChromeExecutable({
+  dataDir: join(tmpdir(), "yuki-nonexistent-probe-dir"),
+});
 const describeWithChrome =
   discoveredChrome.executablePath !== null ? describe : describe.skip;
 
@@ -54,6 +57,7 @@ const HTML_PAGE_ONE = `<!doctype html>
     <button id="alert-btn" type="button">Trigger Alert</button>
     <button id="error-btn" type="button">Log Error</button>
     <a id="next-link" href="/page2">Go Page 2</a>
+    <a id="popup-link" href="/page2" target="_blank" rel="opener">Open Popup</a>
     <div id="status">idle</div>
     <div id="upload-name">none</div>
     <script>
@@ -280,6 +284,24 @@ describeWithChrome(
           ),
         ).toBe(true);
 
+        // Same-document #hash navigation resolves cleanly without hanging
+        const hashNav = await engine.navigate(tab.tabId, `${baseUrl}/#sec-1`);
+        expect(hashNav.url).toBe(`${baseUrl}/#sec-1`);
+        expect(hashNav.effects.loadError).toBeNull();
+
+        // Popup link adoption: effects.openedTabIds returns a real, usable tabId
+        const popupClick = await engine.click(tab.tabId, "#popup-link");
+        expect(popupClick.effects.openedTabIds.length).toBeGreaterThanOrEqual(
+          1,
+        );
+        const popupTabId = popupClick.effects.openedTabIds[0];
+        expect(popupTabId).toBeDefined();
+        if (popupTabId !== undefined) {
+          const popupTabInfo = engine.getTab(popupTabId).info();
+          expect(popupTabInfo.tabId).toBe(popupTabId);
+          await engine.closeTab(popupTabId);
+        }
+
         // Navigate to Page 2, fetch API with sensitive headers, verify redaction + back/reload
         const nav2 = await engine.navigate(tab.tabId, `${baseUrl}/page2`);
         expect(nav2.effects.urlChanged).toBe(true);
@@ -316,9 +338,9 @@ describeWithChrome(
 
         // Back & reload
         const backRes = await engine.back(tab.tabId);
-        expect(backRes.url).toBe(`${baseUrl}/`);
+        expect(backRes.url).toBe(`${baseUrl}/#sec-1`);
         const reloadRes = await engine.reload(tab.tabId);
-        expect(reloadRes.url).toBe(`${baseUrl}/`);
+        expect(reloadRes.url).toBe(`${baseUrl}/#sec-1`);
 
         // PNG screenshot returns valid PNG magic header
         const shot = await engine.screenshot(tab.tabId);
@@ -338,13 +360,19 @@ describeWithChrome(
         });
         // Trigger a paint so headless Chromium produces a screencast frame
         await engine.scroll(tab.tabId, { deltaY: 120 });
-        await Promise.race([
-          firstFrameReceived.promise,
-          new Promise<void>((resolve) => {
-            const t = setTimeout(resolve, 3000);
-            t.unref();
-          }),
-        ]);
+        const frameTimeoutPromise = Promise.withResolvers<void>();
+        const frameTimeout = setTimeout(() => {
+          frameTimeoutPromise.resolve();
+        }, 3000);
+        frameTimeout.unref();
+        try {
+          await Promise.race([
+            firstFrameReceived.promise,
+            frameTimeoutPromise.promise,
+          ]);
+        } finally {
+          clearTimeout(frameTimeout);
+        }
         expect(frames.length).toBeGreaterThanOrEqual(1);
         const jpegBytes = Buffer.from(frames[0]?.dataBase64 ?? "", "base64");
         expect(jpegBytes.subarray(0, 2).toString("hex")).toBe("ffd8");

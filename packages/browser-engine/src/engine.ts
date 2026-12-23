@@ -2,7 +2,9 @@
  * Top-level `BrowserEngine` orchestrator:
  * - Supports both `managed` (lazy single-process Chromium) and `attach` (loopback Chrome) modes
  * - Multi-context isolation: persistent `"default"` profile + on-demand `"incognito"` and named `{ isolated }` CDP browser contexts
- * - Per-scope & total tab limits with LRU idle eviction
+ * - Per-scope & total tab limits with serialized `openTab` and LRU idle eviction
+ * - Real adoption of popup tabs (`window.open` / `<a target="_blank">`) so `openedTabIds` always holds usable `tabId`s
+ * - Isolated download staging directory via `Browser.setDownloadBehavior`
  * - Idle auto-exit for managed Chromium (0 live tabs) and idle tab reaping
  */
 
@@ -12,11 +14,12 @@ import { CdpSession } from "./cdp-session";
 import { BrowserEngineError } from "./errors";
 import { readRecord, readString } from "./json-guards";
 import {
+  ensureIsolatedDownloadDirectory,
   launchManagedChromium,
-  probeBrowserEnvironment,
-  resolveAttachEndpoint,
   type ManagedBrowserProcess,
+  probeBrowserEnvironment,
   type ProbeEnvironmentOptions,
+  resolveAttachEndpoint,
 } from "./runtime";
 import { validateNavigationUrl } from "./security";
 import { BrowserTab } from "./tab";
@@ -88,10 +91,15 @@ export class BrowserEngine {
   readonly #tabIdByTargetId = new Map<string, string>();
   readonly #isolatedContexts = new Map<string, IsolatedContextRecord>();
   readonly #contextKeyByTabId = new Map<string, string>();
+  readonly #initializingTabIds = new Set<string>();
+  readonly #pendingAdoptions = new Set<Promise<void>>();
 
   #managedProcess: ManagedBrowserProcess | null = null;
   #connection: CdpConnection | null = null;
   #startPromise: Promise<CdpConnection> | null = null;
+  #stopPromise: Promise<void> | null = null;
+  #openTail: Promise<void> = Promise.resolve();
+  #pendingOpens = 0;
   #unsubTargetCreated: (() => void) | null = null;
   #unsubTargetDestroyed: (() => void) | null = null;
   #unsubConnClose: (() => void) | null = null;
@@ -159,6 +167,9 @@ export class BrowserEngine {
   public async start(): Promise<void> {
     this.#assertNotClosed();
     await this.#ensureConnection();
+    if (this.#tabs.size === 0 && this.#pendingOpens === 0) {
+      this.#armBrowserIdleTimer();
+    }
   }
 
   public async openTab(options: OpenTabOptions = {}): Promise<TabInfo> {
@@ -171,92 +182,164 @@ export class BrowserEngine {
     const scope = options.scope ?? "default";
     const contextSpec: BrowserContextSpec = options.context ?? "default";
 
+    this.#pendingOpens += 1;
     this.#clearBrowserIdleTimer();
-    const connection = await this.#ensureConnection();
-    await this.#enforceTabLimits(scope);
 
-    const { contextKey, browserContextId } = await this.#acquireContext(
-      connection,
-      contextSpec,
-    );
+    // Serialize tab creation so concurrent openTab() calls never bypass tab
+    // limits or duplicate named isolated CDP browser contexts.
+    const prevOpen = this.#openTail;
+    const { promise: nextOpen, resolve: releaseOpen } =
+      Promise.withResolvers<void>();
+    this.#openTail = nextOpen;
 
-    let targetId = "";
+    let tab: BrowserTab | null = null;
     try {
-      const createParams: Record<string, unknown> = { url: "about:blank" };
-      if (browserContextId !== undefined) {
-        createParams.browserContextId = browserContextId;
-      }
-      const created = await connection.send(
-        "Target.createTarget",
-        createParams,
+      await prevOpen;
+      this.#assertNotClosed();
+      const connection = await this.#ensureConnection();
+      this.#assertNotClosed();
+      await this.#enforceTabLimits(scope);
+      this.#assertNotClosed();
+
+      const { contextKey, browserContextId } = await this.#acquireContext(
+        connection,
+        contextSpec,
       );
-      const createdId = readString(created, "targetId");
-      if (createdId === undefined) {
+
+      if (this.isClosed()) {
+        await this.#releaseContext(contextKey);
         throw new BrowserEngineError(
-          "CDP_PROTOCOL_ERROR",
-          "Target.createTarget did not return a targetId.",
+          "ENGINE_CLOSED",
+          "BrowserEngine was closed while opening a tab.",
         );
       }
-      targetId = createdId;
-    } catch (error: unknown) {
-      await this.#releaseContext(contextKey);
-      throw error;
-    }
 
-    let sessionId = "";
-    try {
-      const attached = await connection.send("Target.attachToTarget", {
+      let targetId = "";
+      try {
+        const createParams: Record<string, unknown> = { url: "about:blank" };
+        if (browserContextId !== undefined) {
+          createParams.browserContextId = browserContextId;
+        }
+        const created = await connection.send(
+          "Target.createTarget",
+          createParams,
+        );
+        const createdId = readString(created, "targetId");
+        if (createdId === undefined) {
+          throw new BrowserEngineError(
+            "CDP_PROTOCOL_ERROR",
+            "Target.createTarget did not return a targetId.",
+          );
+        }
+        targetId = createdId;
+      } catch (error: unknown) {
+        await this.#releaseContext(contextKey);
+        throw error;
+      }
+
+      if (this.isClosed()) {
+        await this.#safeCloseTarget(connection, targetId);
+        await this.#releaseContext(contextKey);
+        throw new BrowserEngineError(
+          "ENGINE_CLOSED",
+          "BrowserEngine was closed while creating a tab target.",
+        );
+      }
+
+      let sessionId = "";
+      try {
+        const attached = await connection.send("Target.attachToTarget", {
+          targetId,
+          flatten: true,
+        });
+        const attachedSessionId = readString(attached, "sessionId");
+        if (attachedSessionId === undefined) {
+          throw new BrowserEngineError(
+            "CDP_PROTOCOL_ERROR",
+            "Target.attachToTarget did not return a sessionId.",
+          );
+        }
+        sessionId = attachedSessionId;
+      } catch (error: unknown) {
+        await this.#safeCloseTarget(connection, targetId);
+        await this.#releaseContext(contextKey);
+        throw error;
+      }
+
+      const tabId = `tab_${randomUUID().slice(0, 12)}`;
+      const session = new CdpSession(connection, sessionId);
+      tab = new BrowserTab({
+        tabId,
         targetId,
-        flatten: true,
+        scope,
+        contextKey,
+        session,
+        defaultViewport: options.viewport ?? this.#defaultViewport,
+        allowedUploadRoots:
+          options.allowedUploadRoots ?? this.#defaultAllowedUploadRoots,
+        ...(this.#options.dialogPolicy !== undefined
+          ? { dialogPolicy: this.#options.dialogPolicy }
+          : {}),
+        now: this.#now,
+        onStateChange: (info): void => {
+          this.#emit({ type: "tabStateChanged", tab: info });
+        },
+        flushPendingAdoptions: async (): Promise<void> => {
+          await this.#flushPendingAdoptions();
+        },
       });
-      const attachedSessionId = readString(attached, "sessionId");
-      if (attachedSessionId === undefined) {
+
+      this.#tabs.set(tabId, tab);
+      this.#tabIdByTargetId.set(targetId, tabId);
+      this.#contextKeyByTabId.set(tabId, contextKey);
+      this.#initializingTabIds.add(tabId);
+      await tab.initialize();
+      if (this.isClosed()) {
         throw new BrowserEngineError(
-          "CDP_PROTOCOL_ERROR",
-          "Target.attachToTarget did not return a sessionId.",
+          "ENGINE_CLOSED",
+          "BrowserEngine was closed while initializing a tab.",
         );
       }
-      sessionId = attachedSessionId;
     } catch (error: unknown) {
-      await this.#safeCloseTarget(connection, targetId);
-      await this.#releaseContext(contextKey);
+      if (tab !== null) {
+        this.#initializingTabIds.delete(tab.tabId);
+        await this.#closeTabInternal(tab.tabId, "explicit", {
+          closeCdpTarget: true,
+          emitClosedEvent: false,
+        });
+      }
+      this.#pendingOpens = Math.max(0, this.#pendingOpens - 1);
+      releaseOpen();
+      if (this.#tabs.size === 0 && this.#pendingOpens === 0) {
+        this.#armBrowserIdleTimer();
+      }
       throw error;
     }
 
-    const tabId = `tab_${randomUUID().slice(0, 12)}`;
-    const session = new CdpSession(connection, sessionId);
-    const tab = new BrowserTab({
-      tabId,
-      targetId,
-      scope,
-      contextKey,
-      session,
-      defaultViewport: options.viewport ?? this.#defaultViewport,
-      allowedUploadRoots:
-        options.allowedUploadRoots ?? this.#defaultAllowedUploadRoots,
-      ...(this.#options.dialogPolicy !== undefined
-        ? { dialogPolicy: this.#options.dialogPolicy }
-        : {}),
-      now: this.#now,
-      onStateChange: (info): void => {
-        this.#emit({ type: "tabStateChanged", tab: info });
-      },
-    });
-
-    this.#tabs.set(tabId, tab);
-    this.#tabIdByTargetId.set(targetId, tabId);
-    this.#contextKeyByTabId.set(tabId, contextKey);
+    // Release open lock after initialize() so subsequent opens cannot evict an uninitialized tab,
+    // while keeping this tab protected from eviction until initialUrl finishes loading.
+    releaseOpen();
 
     try {
-      await tab.initialize();
       if (initialUrl !== "about:blank") {
         await tab.navigate(initialUrl);
       }
     } catch (error: unknown) {
-      await this.#closeTabInternal(tabId, "explicit", true);
+      this.#initializingTabIds.delete(tab.tabId);
+      // Do not emit tabClosed because tabOpened was never emitted.
+      await this.#closeTabInternal(tab.tabId, "explicit", {
+        closeCdpTarget: true,
+        emitClosedEvent: false,
+      });
+      this.#pendingOpens = Math.max(0, this.#pendingOpens - 1);
+      if (this.#tabs.size === 0 && this.#pendingOpens === 0) {
+        this.#armBrowserIdleTimer();
+      }
       throw error;
     }
 
+    this.#initializingTabIds.delete(tab.tabId);
+    this.#pendingOpens = Math.max(0, this.#pendingOpens - 1);
     this.#ensureTabSweepTimer();
     const info = tab.info();
     this.#emit({ type: "tabOpened", tab: info });
@@ -293,7 +376,10 @@ export class BrowserEngine {
         { details: { tabId } },
       );
     }
-    await this.#closeTabInternal(tabId, "explicit", true);
+    await this.#closeTabInternal(tabId, "explicit", {
+      closeCdpTarget: true,
+      emitClosedEvent: true,
+    });
   }
 
   // Facade methods delegating to `BrowserTab` by `tabId`
@@ -327,6 +413,14 @@ export class BrowserEngine {
     options?: ReloadOptions,
   ): Promise<NavigateResult> {
     const res = await this.getTab(tabId).reload(options);
+    return res;
+  }
+
+  public async stop(
+    tabId: string,
+    options?: { readonly actor?: "agent" | "human" },
+  ): Promise<ActionResult> {
+    const res = await this.getTab(tabId).stop(options);
     return res;
   }
 
@@ -523,22 +617,43 @@ export class BrowserEngine {
       }
     }
     for (const tabId of toReap) {
-      await this.#closeTabInternal(tabId, "idle_reaped", true);
+      await this.#closeTabInternal(tabId, "idle_reaped", {
+        closeCdpTarget: true,
+        emitClosedEvent: true,
+      });
     }
     return toReap;
   }
 
   public async close(): Promise<void> {
     if (this.#closed) {
+      if (this.#stopPromise !== null) {
+        await this.#stopPromise;
+      }
       return;
     }
     this.#closed = true;
     this.#clearBrowserIdleTimer();
     this.#clearTabSweepTimer();
 
+    // Wait for any in-flight browser startup / openTab critical section / popup adoption
+    // so launched processes or targets are never leaked after close().
+    if (this.#startPromise !== null) {
+      try {
+        await this.#startPromise;
+      } catch {
+        // Ignore startup errors during shutdown
+      }
+    }
+    await this.#openTail;
+    await this.#flushPendingAdoptions();
+
     const tabIds = [...this.#tabs.keys()];
     for (const tabId of tabIds) {
-      await this.#closeTabInternal(tabId, "engine_closed", true);
+      await this.#closeTabInternal(tabId, "engine_closed", {
+        closeCdpTarget: true,
+        emitClosedEvent: true,
+      });
     }
 
     await this.#stopRuntime("explicit");
@@ -580,11 +695,15 @@ export class BrowserEngine {
     } else {
       const launcher = this.#options.launchManaged ?? launchManagedChromium;
       const proc = await launcher(this.#options.managed);
+      if (this.#closed) {
+        await proc.close();
+        throw new BrowserEngineError(
+          "ENGINE_CLOSED",
+          "BrowserEngine was closed while launching Chromium.",
+        );
+      }
       this.#managedProcess = proc;
       wsUrl = proc.wsUrl;
-      this.#unsubProcExit = proc.onExit(() => {
-        void this.#handleUnexpectedRuntimeExit();
-      });
     }
 
     let connection: CdpConnection | null = null;
@@ -596,17 +715,45 @@ export class BrowserEngine {
         ...(this.#options.cdpCommandTimeoutMs !== undefined
           ? { defaultTimeoutMs: this.#options.cdpCommandTimeoutMs }
           : {}),
+        ...(this.#options.attach?.connectTimeoutMs !== undefined
+          ? { connectTimeoutMs: this.#options.attach.connectTimeoutMs }
+          : {}),
       });
     } catch (error: unknown) {
       if (this.#managedProcess !== null) {
-        await this.#managedProcess.close();
+        const proc = this.#managedProcess;
         this.#managedProcess = null;
+        await proc.close();
       }
       throw error;
     }
 
+    if (this.#closed) {
+      connection.close();
+      if (this.#managedProcess !== null) {
+        const proc = this.#managedProcess;
+        this.#managedProcess = null;
+        await proc.close();
+      }
+      throw new BrowserEngineError(
+        "ENGINE_CLOSED",
+        "BrowserEngine was closed while connecting to CDP.",
+      );
+    }
+
     this.#connection = connection;
+    if (this.#managedProcess !== null) {
+      this.#unsubProcExit = this.#managedProcess.onExit(() => {
+        void this.#handleUnexpectedRuntimeExit();
+      });
+    }
     this.#bindBrowserEvents(connection);
+
+    // Isolate downloads into a dedicated staging directory in managed mode (EMBRACE).
+    if (this.#mode === "managed") {
+      await this.#configureIsolatedDownloadDirectory(connection);
+    }
+
     try {
       await connection.send("Target.setDiscoverTargets", { discover: true });
     } catch {
@@ -615,6 +762,23 @@ export class BrowserEngine {
 
     this.#emit({ type: "browserStarted", mode: this.#mode, wsUrl });
     return connection;
+  }
+
+  async #configureIsolatedDownloadDirectory(
+    connection: CdpConnection,
+  ): Promise<void> {
+    try {
+      const downloadPath = ensureIsolatedDownloadDirectory(
+        this.#options.managed,
+      );
+      await connection.send("Browser.setDownloadBehavior", {
+        behavior: "allowAndName",
+        downloadPath,
+        eventsEnabled: false,
+      });
+    } catch {
+      // Optional on mock CDP servers or Chromium builds without Browser.setDownloadBehavior
+    }
   }
 
   async #safeCloseTarget(
@@ -632,6 +796,9 @@ export class BrowserEngine {
     this.#unsubTargetCreated = connection.onEvent(
       "Target.targetCreated",
       (params) => {
+        if (this.#closed) {
+          return;
+        }
         const info = readRecord(params, "targetInfo");
         if (info === undefined) {
           return;
@@ -642,12 +809,24 @@ export class BrowserEngine {
         if (
           targetType === "page" &&
           openerId !== undefined &&
-          newTargetId !== undefined
+          newTargetId !== undefined &&
+          !this.#tabIdByTargetId.has(newTargetId)
         ) {
           const parentTabId = this.#tabIdByTargetId.get(openerId);
           if (parentTabId !== undefined) {
             const parentTab = this.#tabs.get(parentTabId);
-            parentTab?.recordOpenedChildTab(newTargetId);
+            if (parentTab !== undefined) {
+              const childTabId = `tab_${randomUUID().slice(0, 12)}`;
+              this.#tabIdByTargetId.set(newTargetId, childTabId);
+              parentTab.recordOpenedChildTab(childTabId);
+              const adoption = this.#trackPopupAdoption(
+                connection,
+                childTabId,
+                newTargetId,
+                parentTab,
+              );
+              void adoption;
+            }
           }
         }
       },
@@ -662,7 +841,10 @@ export class BrowserEngine {
         }
         const tabId = this.#tabIdByTargetId.get(targetId);
         if (tabId !== undefined) {
-          void this.#closeTabInternal(tabId, "target_destroyed", false);
+          void this.#closeTabInternal(tabId, "target_destroyed", {
+            closeCdpTarget: false,
+            emitClosedEvent: true,
+          });
         }
       },
     );
@@ -674,15 +856,121 @@ export class BrowserEngine {
     });
   }
 
+  async #trackPopupAdoption(
+    connection: CdpConnection,
+    childTabId: string,
+    targetId: string,
+    parentTab: BrowserTab,
+  ): Promise<void> {
+    const task = this.#adoptPopupTarget(
+      connection,
+      childTabId,
+      targetId,
+      parentTab,
+    );
+    this.#pendingAdoptions.add(task);
+    try {
+      await task;
+    } finally {
+      this.#pendingAdoptions.delete(task);
+    }
+  }
+
+  async #adoptPopupTarget(
+    connection: CdpConnection,
+    childTabId: string,
+    targetId: string,
+    parentTab: BrowserTab,
+  ): Promise<void> {
+    if (this.isClosed() || connection.isClosed()) {
+      this.#tabIdByTargetId.delete(targetId);
+      return;
+    }
+    try {
+      const attached = await connection.send("Target.attachToTarget", {
+        targetId,
+        flatten: true,
+      });
+      const sessionId = readString(attached, "sessionId");
+      if (sessionId === undefined || this.isClosed()) {
+        this.#tabIdByTargetId.delete(targetId);
+        return;
+      }
+      const session = new CdpSession(connection, sessionId);
+      const childTab = new BrowserTab({
+        tabId: childTabId,
+        targetId,
+        scope: parentTab.scope,
+        contextKey: parentTab.contextKey,
+        session,
+        defaultViewport: this.#defaultViewport,
+        allowedUploadRoots: this.#defaultAllowedUploadRoots,
+        ...(this.#options.dialogPolicy !== undefined
+          ? { dialogPolicy: this.#options.dialogPolicy }
+          : {}),
+        now: this.#now,
+        onStateChange: (info): void => {
+          this.#emit({ type: "tabStateChanged", tab: info });
+        },
+        flushPendingAdoptions: async (): Promise<void> => {
+          await this.#flushPendingAdoptions();
+        },
+      });
+      this.#tabs.set(childTabId, childTab);
+      const parentCtx = this.#isolatedContexts.get(parentTab.contextKey);
+      if (parentCtx !== undefined) {
+        parentCtx.refCount += 1;
+      }
+      this.#contextKeyByTabId.set(childTabId, parentTab.contextKey);
+      await childTab.initialize();
+      if (this.isClosed()) {
+        await this.#closeTabInternal(childTabId, "engine_closed", {
+          closeCdpTarget: true,
+          emitClosedEvent: false,
+        });
+        return;
+      }
+      this.#ensureTabSweepTimer();
+      this.#emit({ type: "tabOpened", tab: childTab.info() });
+    } catch {
+      this.#tabIdByTargetId.delete(targetId);
+      this.#tabs.delete(childTabId);
+    }
+  }
+
+  async #flushPendingAdoptions(): Promise<void> {
+    while (this.#pendingAdoptions.size > 0) {
+      await Promise.allSettled(this.#pendingAdoptions);
+    }
+  }
+
   async #handleUnexpectedRuntimeExit(): Promise<void> {
     const tabIds = [...this.#tabs.keys()];
     for (const tabId of tabIds) {
-      await this.#closeTabInternal(tabId, "target_destroyed", false);
+      await this.#closeTabInternal(tabId, "target_destroyed", {
+        closeCdpTarget: false,
+        emitClosedEvent: true,
+      });
     }
     await this.#stopRuntime("exited");
   }
 
   async #stopRuntime(
+    reason: "explicit" | "idle_timeout" | "exited",
+  ): Promise<void> {
+    if (this.#stopPromise !== null) {
+      await this.#stopPromise;
+      return;
+    }
+    this.#stopPromise = this.#doStopRuntime(reason);
+    try {
+      await this.#stopPromise;
+    } finally {
+      this.#stopPromise = null;
+    }
+  }
+
+  async #doStopRuntime(
     reason: "explicit" | "idle_timeout" | "exited",
   ): Promise<void> {
     this.#clearBrowserIdleTimer();
@@ -709,7 +997,6 @@ export class BrowserEngine {
       this.#connection !== null || this.#managedProcess !== null;
 
     if (this.#connection !== null) {
-      // Dispose any remaining isolated contexts cleanly before closing socket.
       if (!this.#connection.isClosed()) {
         for (const record of this.#isolatedContexts.values()) {
           try {
@@ -718,6 +1005,17 @@ export class BrowserEngine {
             });
           } catch {
             // Ignore shutdown races
+          }
+        }
+        // Gracefully close managed Chromium via CDP Browser.close before OS termination
+        // so Windows & Linux flush profile DBs cleanly without corrupting SQLite files.
+        if (this.#mode === "managed" && reason !== "exited") {
+          try {
+            await this.#connection.send("Browser.close", undefined, {
+              timeoutMs: 1500,
+            });
+          } catch {
+            // Fallback to process termination below
           }
         }
       }
@@ -738,6 +1036,20 @@ export class BrowserEngine {
     }
   }
 
+  async #createCdpBrowserContext(connection: CdpConnection): Promise<string> {
+    const created = await connection.send("Target.createBrowserContext", {
+      disposeOnDetach: true,
+    });
+    const browserContextId = readString(created, "browserContextId");
+    if (browserContextId === undefined) {
+      throw new BrowserEngineError(
+        "CDP_PROTOCOL_ERROR",
+        "Target.createBrowserContext did not return browserContextId.",
+      );
+    }
+    return browserContextId;
+  }
+
   async #acquireContext(
     connection: CdpConnection,
     spec: BrowserContextSpec,
@@ -749,16 +1061,7 @@ export class BrowserEngine {
       return { contextKey: "default", browserContextId: undefined };
     }
     if (spec === "incognito") {
-      const created = await connection.send("Target.createBrowserContext", {
-        disposeOnDetach: true,
-      });
-      const browserContextId = readString(created, "browserContextId");
-      if (browserContextId === undefined) {
-        throw new BrowserEngineError(
-          "CDP_PROTOCOL_ERROR",
-          "Target.createBrowserContext did not return browserContextId.",
-        );
-      }
+      const browserContextId = await this.#createCdpBrowserContext(connection);
       const contextKey = `incognito:${browserContextId}`;
       this.#isolatedContexts.set(contextKey, {
         contextKey,
@@ -786,16 +1089,7 @@ export class BrowserEngine {
       };
     }
 
-    const created = await connection.send("Target.createBrowserContext", {
-      disposeOnDetach: true,
-    });
-    const browserContextId = readString(created, "browserContextId");
-    if (browserContextId === undefined) {
-      throw new BrowserEngineError(
-        "CDP_PROTOCOL_ERROR",
-        "Target.createBrowserContext did not return browserContextId.",
-      );
-    }
+    const browserContextId = await this.#createCdpBrowserContext(connection);
     this.#isolatedContexts.set(contextKey, {
       contextKey,
       browserContextId,
@@ -839,7 +1133,10 @@ export class BrowserEngine {
           { details: { scope, maxPerScope: this.#maxPerScope } },
         );
       }
-      await this.#closeTabInternal(victim.tabId, "lru_evicted", true);
+      await this.#closeTabInternal(victim.tabId, "lru_evicted", {
+        closeCdpTarget: true,
+        emitClosedEvent: true,
+      });
     }
 
     if (this.#tabs.size >= this.#maxTotal) {
@@ -851,14 +1148,21 @@ export class BrowserEngine {
           { details: { maxTotal: this.#maxTotal } },
         );
       }
-      await this.#closeTabInternal(victim.tabId, "lru_evicted", true);
+      await this.#closeTabInternal(victim.tabId, "lru_evicted", {
+        closeCdpTarget: true,
+        emitClosedEvent: true,
+      });
     }
   }
 
   #pickEvictionCandidate(candidates: readonly BrowserTab[]): BrowserTab | null {
     let oldest: BrowserTab | null = null;
     for (const tab of candidates) {
-      if (tab.viewerCount() > 0 || tab.controller() !== "idle") {
+      if (
+        this.#initializingTabIds.has(tab.tabId) ||
+        tab.viewerCount() > 0 ||
+        tab.controller() !== "idle"
+      ) {
         continue;
       }
       if (oldest === null || tab.lastActivityAt() < oldest.lastActivityAt()) {
@@ -876,7 +1180,10 @@ export class BrowserEngine {
       | "lru_evicted"
       | "target_destroyed"
       | "engine_closed",
-    closeCdpTarget: boolean,
+    options: {
+      readonly closeCdpTarget: boolean;
+      readonly emitClosedEvent: boolean;
+    },
   ): Promise<void> {
     const tab = this.#tabs.get(tabId);
     if (tab === undefined) {
@@ -892,7 +1199,7 @@ export class BrowserEngine {
     tab.dispose();
 
     if (
-      closeCdpTarget &&
+      options.closeCdpTarget &&
       this.#connection !== null &&
       !this.#connection.isClosed()
     ) {
@@ -907,9 +1214,11 @@ export class BrowserEngine {
       await this.#releaseContext(contextKey);
     }
 
-    this.#emit({ type: "tabClosed", tabId, reason, lastUrl });
+    if (options.emitClosedEvent) {
+      this.#emit({ type: "tabClosed", tabId, reason, lastUrl });
+    }
 
-    if (this.#tabs.size === 0) {
+    if (this.#tabs.size === 0 && this.#pendingOpens === 0) {
       this.#clearTabSweepTimer();
       this.#armBrowserIdleTimer();
     }
@@ -922,13 +1231,14 @@ export class BrowserEngine {
       this.#mode !== "managed" ||
       this.#browserIdleTimeoutMs <= 0 ||
       this.#tabs.size > 0 ||
+      this.#pendingOpens > 0 ||
       !this.isRunning()
     ) {
       return;
     }
     this.#browserIdleTimer = setTimeout(() => {
       this.#browserIdleTimer = null;
-      if (!this.#closed && this.#tabs.size === 0) {
+      if (!this.#closed && this.#tabs.size === 0 && this.#pendingOpens === 0) {
         void this.#stopRuntime("idle_timeout");
       }
     }, this.#browserIdleTimeoutMs);
@@ -971,7 +1281,11 @@ export class BrowserEngine {
 
   #emit(event: EngineEvent): void {
     if (this.#options.onEvent !== undefined) {
-      this.#options.onEvent(event);
+      try {
+        this.#options.onEvent(event);
+      } catch {
+        // Isolate caller event listener errors from engine state machine
+      }
     }
   }
 }

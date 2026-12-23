@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { resolve as resolvePath } from "node:path";
+import process from "node:process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BrowserEngine,
@@ -239,6 +240,80 @@ describe("BrowserEngine lifecycle, contexts, limits, and idle reaping", () => {
     expect(processClosedCount).toBe(2);
   });
 
+  it("serializes concurrent openTab() calls so isolated contexts are shared and tab limits are never exceeded", async () => {
+    const server = createMockCdpServer();
+    const engine = new BrowserEngine({
+      mode: "attach",
+      attach: { target: "ws://127.0.0.1:9222/devtools/browser/mock" },
+      socketFactory: async () => server.createSocket(),
+      limits: { maxPerScope: 2, maxTotal: 2 },
+    });
+
+    const [t1, t2] = await Promise.all([
+      engine.openTab({ scope: "s1", context: { isolated: "shared-ws" } }),
+      engine.openTab({ scope: "s1", context: { isolated: "shared-ws" } }),
+    ]);
+
+    expect(t1.contextKey).toBe("isolated:shared-ws");
+    expect(t2.contextKey).toBe("isolated:shared-ws");
+    // Only ONE browserContext created for the concurrent isolated openTab calls!
+    expect(
+      server.calls.filter((c) => c.method === "Target.createBrowserContext"),
+    ).toHaveLength(1);
+
+    // Closing t1 must NOT dispose the shared context while t2 is still alive
+    await engine.closeTab(t1.tabId);
+    expect(
+      server.calls.filter((c) => c.method === "Target.disposeBrowserContext"),
+    ).toHaveLength(0);
+
+    // Concurrent openTab beyond maxPerScope=2 enforces limit strictly
+    await Promise.all([
+      engine.openTab({ scope: "s1" }),
+      engine.openTab({ scope: "s1" }),
+      engine.openTab({ scope: "s1" }),
+    ]);
+    expect(engine.listTabs("s1")).toHaveLength(2);
+
+    await engine.close();
+  });
+
+  it("cleans up launched Chromium process cleanly when close() races with launchManaged()", async () => {
+    const launchStarted = Promise.withResolvers<void>();
+    const launchGate = Promise.withResolvers<void>();
+    let closedProcess = false;
+    const engine = new BrowserEngine({
+      mode: "managed",
+      launchManaged: async () => {
+        launchStarted.resolve();
+        await launchGate.promise;
+        return {
+          wsUrl: "ws://127.0.0.1:9222/devtools/browser/race",
+          pid: 12_345,
+          executablePath: "/mock/chromium",
+          userDataDir: "/tmp/mock-race",
+          onExit: () => () => {},
+          close: async () => {
+            closedProcess = true;
+          },
+        };
+      },
+      socketFactory: async () => createMockCdpServer().createSocket(),
+    });
+
+    const openTask = engine.openTab();
+    await launchStarted.promise;
+    const closeTask = engine.close();
+    launchGate.resolve();
+
+    await expect(openTask).rejects.toSatisfy((error: unknown) =>
+      isBrowserEngineError(error, "ENGINE_CLOSED"),
+    );
+    await closeTask;
+    expect(closedProcess).toBe(true);
+    expect(engine.isRunning()).toBe(false);
+  });
+
   it("bundles cleanly into a single CommonJS file with esbuild and zero Electron references", async () => {
     const repoRoot = resolvePath(import.meta.dirname, "..", "..", "..");
     const esbuildBin = resolvePath(
@@ -247,7 +322,7 @@ describe("BrowserEngine lifecycle, contexts, limits, and idle reaping", () => {
       "remote",
       "node_modules",
       ".bin",
-      "esbuild",
+      process.platform === "win32" ? "esbuild.cmd" : "esbuild",
     );
     const entry = resolvePath(import.meta.dirname, "..", "src", "index.ts");
     const bundled = await new Promise<string>((resolve, reject) => {

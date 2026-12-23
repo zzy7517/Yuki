@@ -112,5 +112,9 @@ export class CdpSession {
       unsub();
     }
     this.#unsubscribers.length = 0;
+    this.#connection.rejectPendingForSession(
+      this.sessionId,
+      `CDP session ${this.sessionId} was disposed.`,
+    );
   }
 }

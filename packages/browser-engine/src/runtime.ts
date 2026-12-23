@@ -14,7 +14,7 @@ import {
   statSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, join, resolve as resolvePath } from "node:path";
+import { join, posix, resolve as resolvePath, win32 } from "node:path";
 import process from "node:process";
 import { BrowserEngineError } from "./errors";
 import { isRecord, readString } from "./json-guards";
@@ -38,6 +38,9 @@ export const MANDATORY_PROXY_BYPASS_LIST =
   "<-loopback>;localhost;127.0.0.1;[::1]";
 
 const DEVTOOLS_WS_REGEX = /DevTools listening on (ws:\/\/[^\s]+)/u;
+const PROFILE_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u;
+const WINDOWS_RESERVED_NAME_REGEX =
+  /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/iu;
 
 export interface DiscoveryResult {
   readonly executablePath: string | null;
@@ -88,11 +91,46 @@ export function detectPlatform(): PlatformKind {
   return "linux";
 }
 
+function readEnvValue(
+  env: Readonly<Record<string, string | undefined>>,
+  ...names: readonly string[]
+): string {
+  for (const name of names) {
+    const direct = env[name];
+    if (direct !== undefined && direct.trim().length > 0) {
+      return direct.trim();
+    }
+  }
+  const lowerWanted = new Set(names.map((name) => name.toLowerCase()));
+  for (const [key, value] of Object.entries(env)) {
+    if (
+      lowerWanted.has(key.toLowerCase()) &&
+      value !== undefined &&
+      value.trim().length > 0
+    ) {
+      return value.trim();
+    }
+  }
+  return "";
+}
+
+function joinPlatformPath(
+  platform: PlatformKind,
+  ...segments: readonly string[]
+): string {
+  return platform === "win32"
+    ? win32.join(...segments)
+    : posix.join(...segments);
+}
+
 function defaultIsExecutable(
   filePath: string,
   platform: PlatformKind,
 ): boolean {
   try {
+    if (!statSync(filePath).isFile()) {
+      return false;
+    }
     accessSync(
       filePath,
       platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK,
@@ -157,9 +195,9 @@ function systemCandidates(
   env: Readonly<Record<string, string | undefined>>,
 ): string[] {
   const candidates: string[] = [];
-  const pathEnv = env.PATH ?? env.Path ?? "";
+  const pathEnv = readEnvValue(env, "PATH", "Path");
   const pathDirs = pathEnv
-    .split(platform === "win32" ? ";" : delimiter)
+    .split(platform === "win32" ? ";" : ":")
     .filter((entry) => entry.length > 0);
 
   if (platform === "linux") {
@@ -173,7 +211,7 @@ function systemCandidates(
     ];
     for (const dir of pathDirs) {
       for (const name of names) {
-        candidates.push(join(dir, name));
+        candidates.push(joinPlatformPath(platform, dir, name));
       }
     }
     candidates.push(
@@ -183,8 +221,8 @@ function systemCandidates(
       "/usr/bin/chromium-browser",
       "/snap/bin/chromium",
       "/usr/bin/microsoft-edge",
-      join(homeDir, "bin", "chromium"),
-      join(homeDir, ".local", "bin", "chromium"),
+      joinPlatformPath(platform, homeDir, "bin", "chromium"),
+      joinPlatformPath(platform, homeDir, ".local", "bin", "chromium"),
     );
     return candidates;
   }
@@ -194,7 +232,8 @@ function systemCandidates(
       "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
       "/Applications/Chromium.app/Contents/MacOS/Chromium",
       "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-      join(
+      joinPlatformPath(
+        platform,
         homeDir,
         "Applications",
         "Google Chrome.app",
@@ -202,7 +241,8 @@ function systemCandidates(
         "MacOS",
         "Google Chrome",
       ),
-      join(
+      joinPlatformPath(
+        platform,
         homeDir,
         "Applications",
         "Chromium.app",
@@ -212,26 +252,46 @@ function systemCandidates(
       ),
     );
     for (const dir of pathDirs) {
-      candidates.push(join(dir, "google-chrome"), join(dir, "chromium"));
+      candidates.push(
+        joinPlatformPath(platform, dir, "google-chrome"),
+        joinPlatformPath(platform, dir, "chromium"),
+      );
     }
     return candidates;
   }
 
   // Windows
   const roots = [
-    env.PROGRAMFILES,
-    env["PROGRAMFILES(X86)"],
-    env.LOCALAPPDATA,
-  ].filter((value): value is string => value !== undefined && value.length > 0);
+    readEnvValue(env, "PROGRAMFILES", "ProgramFiles"),
+    readEnvValue(env, "PROGRAMFILES(X86)", "ProgramFiles(x86)"),
+    readEnvValue(env, "LOCALAPPDATA", "LocalAppData"),
+  ].filter((value) => value.length > 0);
   for (const root of roots) {
     candidates.push(
-      join(root, "Google", "Chrome", "Application", "chrome.exe"),
-      join(root, "Chromium", "Application", "chrome.exe"),
-      join(root, "Microsoft", "Edge", "Application", "msedge.exe"),
+      joinPlatformPath(
+        platform,
+        root,
+        "Google",
+        "Chrome",
+        "Application",
+        "chrome.exe",
+      ),
+      joinPlatformPath(platform, root, "Chromium", "Application", "chrome.exe"),
+      joinPlatformPath(
+        platform,
+        root,
+        "Microsoft",
+        "Edge",
+        "Application",
+        "msedge.exe",
+      ),
     );
   }
   for (const dir of pathDirs) {
-    candidates.push(join(dir, "chrome.exe"), join(dir, "msedge.exe"));
+    candidates.push(
+      joinPlatformPath(platform, dir, "chrome.exe"),
+      joinPlatformPath(platform, dir, "msedge.exe"),
+    );
   }
   return candidates;
 }
@@ -250,7 +310,7 @@ function findManagedBrowserBinary(
     binaryNames = ["Google Chrome for Testing", "Chromium", "chrome"];
   }
 
-  // Breadth-first bounded search (max depth 5) inside `<dataDir>/browsers/`.
+  // Breadth-first bounded search (max depth 8 covers macOS `.app/Contents/MacOS/...`).
   const queue: { readonly dir: string; readonly depth: number }[] = [
     { dir: browsersDir, depth: 0 },
   ];
@@ -262,12 +322,15 @@ function findManagedBrowserBinary(
     }
     const entries = listDirectory(current.dir).toSorted().toReversed();
     for (const entry of entries) {
-      const fullPath = join(current.dir, entry);
+      const fullPath = joinPlatformPath(platform, current.dir, entry);
+      if (isDirectory(fullPath)) {
+        if (current.depth < 8) {
+          queue.push({ dir: fullPath, depth: current.depth + 1 });
+        }
+        continue;
+      }
       if (binaryNames.includes(entry) && isExecutable(fullPath)) {
         return fullPath;
-      }
-      if (current.depth < 5 && isDirectory(fullPath)) {
-        queue.push({ dir: fullPath, depth: current.depth + 1 });
       }
     }
   }
@@ -279,7 +342,9 @@ export function discoverChromeExecutable(
 ): DiscoveryResult {
   const platform = options.platform ?? detectPlatform();
   const env = options.env ?? process.env;
-  const homeDir = options.homeDir ?? env.HOME ?? env.USERPROFILE ?? homedir();
+  const homeDir =
+    options.homeDir ??
+    (readEnvValue(env, "HOME", "USERPROFILE", "UserProfile") || homedir());
   const isExecutable =
     options.isExecutable ??
     ((filePath: string): boolean => defaultIsExecutable(filePath, platform));
@@ -292,15 +357,15 @@ export function discoverChromeExecutable(
     options.executablePath.trim().length > 0
   ) {
     const explicit = options.executablePath.trim();
-    if (isExecutable(explicit)) {
+    if (!isDirectory(explicit) && isExecutable(explicit)) {
       return { executablePath: explicit, source: "explicit" };
     }
     return { executablePath: null, source: "none" };
   }
 
   // 2. YUKI_CHROME_PATH environment variable
-  const envPath = env.YUKI_CHROME_PATH?.trim();
-  if (envPath !== undefined && envPath.length > 0 && isExecutable(envPath)) {
+  const envPath = readEnvValue(env, "YUKI_CHROME_PATH");
+  if (envPath.length > 0 && !isDirectory(envPath) && isExecutable(envPath)) {
     return { executablePath: envPath, source: "env" };
   }
 
@@ -311,14 +376,15 @@ export function discoverChromeExecutable(
       continue;
     }
     seen.add(candidate);
-    if (isExecutable(candidate)) {
+    if (!isDirectory(candidate) && isExecutable(candidate)) {
       return { executablePath: candidate, source: "system" };
     }
   }
 
   // 4. Managed browsers directory (`<dataDir>/browsers/`, defaulting to `~/.yuki/browsers/`)
-  const dataDir = options.dataDir ?? join(homeDir, ".yuki");
-  const browsersDir = join(dataDir, "browsers");
+  const dataDir =
+    options.dataDir ?? joinPlatformPath(platform, homeDir, ".yuki");
+  const browsersDir = joinPlatformPath(platform, dataDir, "browsers");
   const managedBinary = findManagedBrowserBinary(
     browsersDir,
     platform,
@@ -387,22 +453,25 @@ export async function probeBrowserEnvironment(
 
     const inContainer =
       fileExists("/.dockerenv") || fileExists("/run/.containerenv");
-    const usernsContent = readTextFile(
-      "/proc/sys/kernel/unprivileged_userns_clone",
-    );
-    const usernsDisabled = usernsContent?.trim() === "0";
+    const usernsDisabled =
+      readTextFile("/proc/sys/kernel/unprivileged_userns_clone")?.trim() ===
+      "0";
+    const apparmorRestricted =
+      readTextFile(
+        "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+      )?.trim() === "1";
     let uid: number | null = null;
     if (options.uid !== undefined) {
       uid = options.uid;
     } else if (typeof process.getuid === "function") {
       uid = process.getuid();
     }
-    if (inContainer || usernsDisabled || uid === 0) {
+    if (inContainer || usernsDisabled || apparmorRestricted || uid === 0) {
       issues.push({
         severity: "warning",
         code: "SANDBOX_HINT",
         message:
-          "Detected container, root user, or disabled unprivileged user namespaces; Chromium sandbox startup may fail.",
+          "Detected container, root user, or restricted unprivileged user namespaces; Chromium sandbox startup may fail.",
         hint: "Enable user namespaces or pass `noSandbox: true` (or set `YUKI_CHROME_NO_SANDBOX=1`).",
       });
     }
@@ -422,9 +491,9 @@ export async function probeBrowserEnvironment(
 export function buildProxyArgs(
   env: Readonly<Record<string, string | undefined>>,
 ): string[] {
-  const httpProxy = (env.http_proxy ?? env.HTTP_PROXY ?? "").trim();
-  const httpsProxy = (env.https_proxy ?? env.HTTPS_PROXY ?? "").trim();
-  const allProxy = (env.all_proxy ?? env.ALL_PROXY ?? "").trim();
+  const httpProxy = readEnvValue(env, "http_proxy", "HTTP_PROXY");
+  const httpsProxy = readEnvValue(env, "https_proxy", "HTTPS_PROXY");
+  const allProxy = readEnvValue(env, "all_proxy", "ALL_PROXY");
 
   let proxyServer = "";
   if (httpProxy.length > 0 && httpsProxy.length > 0) {
@@ -444,18 +513,19 @@ export function buildProxyArgs(
     return [];
   }
 
-  const rawNoProxy = (env.no_proxy ?? env.NO_PROXY ?? "").trim();
+  const rawNoProxy = readEnvValue(env, "no_proxy", "NO_PROXY");
+  const reservedLower = new Set([
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "[::1]",
+    "<-loopback>",
+  ]);
   const extraBypass = rawNoProxy
     .split(/[;,]/u)
     .map((item) => item.trim())
     .filter(
-      (item) =>
-        item.length > 0 &&
-        item !== "localhost" &&
-        item !== "127.0.0.1" &&
-        item !== "::1" &&
-        item !== "[::1]" &&
-        item !== "<-loopback>",
+      (item) => item.length > 0 && !reservedLower.has(item.toLowerCase()),
     );
 
   const bypassList =
@@ -482,7 +552,8 @@ export function buildManagedLaunchArgs(
   const env = input.env ?? process.env;
   const headless = input.headless ?? true;
   const noSandbox =
-    input.noSandbox === true || env.YUKI_CHROME_NO_SANDBOX === "1";
+    input.noSandbox === true ||
+    readEnvValue(env, "YUKI_CHROME_NO_SANDBOX") === "1";
 
   const args: string[] = [];
 
@@ -533,10 +604,9 @@ export function resolveProfileDirectory(
 ): string {
   const safeName = profileName.trim();
   if (
-    safeName.length === 0 ||
-    safeName.includes("/") ||
-    safeName.includes("\\") ||
-    safeName.includes("..")
+    !PROFILE_NAME_REGEX.test(safeName) ||
+    safeName.includes("..") ||
+    WINDOWS_RESERVED_NAME_REGEX.test(safeName)
   ) {
     throw new BrowserEngineError(
       "BROWSER_LAUNCH_FAILED",
@@ -546,18 +616,34 @@ export function resolveProfileDirectory(
   return resolvePath(dataDir, "browser-profiles", safeName);
 }
 
+export function ensureIsolatedDownloadDirectory(
+  options?: ManagedLaunchOptions,
+): string {
+  const env = options?.env ?? process.env;
+  const homeDir =
+    readEnvValue(env, "HOME", "USERPROFILE", "UserProfile") || homedir();
+  const dataDir = options?.dataDir ?? join(homeDir, ".yuki");
+  const downloadPath = join(dataDir, "browser-downloads");
+  mkdirSync(downloadPath, { recursive: true });
+  return downloadPath;
+}
+
 async function terminateChildProcess(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) {
     return;
   }
   await new Promise<void>((resolve) => {
     let settled = false;
+    let hardTimer: ReturnType<typeof setTimeout> | null = null;
     const finish = (): void => {
       if (settled) {
         return;
       }
       settled = true;
       clearTimeout(killTimer);
+      if (hardTimer !== null) {
+        clearTimeout(hardTimer);
+      }
       child.off("exit", finish);
       child.off("close", finish);
       resolve();
@@ -566,9 +652,12 @@ async function terminateChildProcess(child: ChildProcess): Promise<void> {
       try {
         child.kill("SIGKILL");
       } catch {
-        // Ignore already-exited race
+        finish();
+        return;
       }
-      finish();
+      // Wait briefly for OS exit reaping after SIGKILL before resolving.
+      hardTimer = setTimeout(finish, 1000);
+      hardTimer.unref();
     }, 3000);
     killTimer.unref();
 
@@ -587,7 +676,8 @@ export async function launchManagedChromium(
 ): Promise<ManagedBrowserProcess> {
   const platform = detectPlatform();
   const env = options.env ?? process.env;
-  const homeDir = env.HOME ?? env.USERPROFILE ?? homedir();
+  const homeDir =
+    readEnvValue(env, "HOME", "USERPROFILE", "UserProfile") || homedir();
   const dataDir = options.dataDir ?? join(homeDir, ".yuki");
   const profileName = options.profileName ?? "default";
   const userDataDir = resolveProfileDirectory(dataDir, profileName);
@@ -625,8 +715,9 @@ export async function launchManagedChromium(
     env,
   });
 
+  // Ignore stdout to prevent pipe-buffer deadlocks during startup.
   const child = spawn(discovery.executablePath, args, {
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["ignore", "ignore", "pipe"],
     env: { ...env },
   });
 
@@ -652,6 +743,31 @@ export async function launchManagedChromium(
       reject(error);
     };
 
+    const inspectLine = (line: string): boolean => {
+      const match = DEVTOOLS_WS_REGEX.exec(line);
+      const matchedUrl = match?.[1];
+      if (matchedUrl === undefined) {
+        return false;
+      }
+      try {
+        const safeWs = assertLoopbackWebSocketUrl(matchedUrl);
+        if (!settled) {
+          settled = true;
+          cleanup();
+          resolve(safeWs);
+        }
+      } catch (error: unknown) {
+        fail(
+          new BrowserEngineError(
+            "BROWSER_LAUNCH_FAILED",
+            `Chromium emitted a non-loopback DevTools endpoint: ${matchedUrl}`,
+            { cause: error },
+          ),
+        );
+      }
+      return true;
+    };
+
     const onStderr = (chunk: Buffer | string): void => {
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
       stderrBuffer += text;
@@ -661,26 +777,13 @@ export async function launchManagedChromium(
         if (stderrLines.length < 40) {
           stderrLines.push(line);
         }
-        const match = DEVTOOLS_WS_REGEX.exec(line);
-        const matchedUrl = match?.[1];
-        if (matchedUrl !== undefined) {
-          try {
-            const safeWs = assertLoopbackWebSocketUrl(matchedUrl);
-            if (!settled) {
-              settled = true;
-              cleanup();
-              resolve(safeWs);
-            }
-          } catch (error: unknown) {
-            fail(
-              new BrowserEngineError(
-                "BROWSER_LAUNCH_FAILED",
-                `Chromium emitted a non-loopback DevTools endpoint: ${matchedUrl}`,
-                { cause: error },
-              ),
-            );
-          }
+        if (inspectLine(line)) {
+          return;
         }
+      }
+      // Also inspect unterminated buffer in case DevTools URL arrives without trailing newline.
+      if (stderrBuffer.length > 0) {
+        inspectLine(stderrBuffer);
       }
     };
 
@@ -698,6 +801,9 @@ export async function launchManagedChromium(
       code: number | null,
       signal: NodeJS.Signals | null,
     ): void => {
+      if (stderrBuffer.trim().length > 0 && stderrLines.length < 40) {
+        stderrLines.push(stderrBuffer.trim());
+      }
       const detail = stderrLines.slice(-10).join("\n");
       fail(
         new BrowserEngineError(
@@ -722,8 +828,7 @@ export async function launchManagedChromium(
     child.once("exit", onExit);
   });
 
-  // Drain stdout/stderr after startup so pipes never block Chromium.
-  child.stdout.resume();
+  // Drain stderr after startup so the pipe never blocks Chromium.
   child.stderr.resume();
 
   const exitListeners = new Set<
@@ -770,7 +875,11 @@ export async function resolveAttachEndpoint(
 
   try {
     const versionUrl = `${parsed.url}/json/version`;
-    const response = await fetchImpl(versionUrl, { signal: controller.signal });
+    // Disallow HTTP redirects so loopback probes can never SSRF off-loopback.
+    const response = await fetchImpl(versionUrl, {
+      signal: controller.signal,
+      redirect: "error",
+    });
     if (!response.ok) {
       throw new BrowserEngineError(
         "ATTACH_FAILED",

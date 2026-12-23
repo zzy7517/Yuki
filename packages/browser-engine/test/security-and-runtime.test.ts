@@ -13,9 +13,12 @@ import {
   MANDATORY_PROXY_BYPASS_LIST,
   MAX_EVALUATE_BYTES,
   MAX_WAIT_TIMEOUT_MS,
+  parseKeyChord,
   parseLoopbackAttachTarget,
   probeBrowserEnvironment,
   resolveAttachEndpoint,
+  resolveKeyDefinition,
+  resolveProfileDirectory,
   stripSensitiveHeaders,
   validateNavigationUrl,
   validateUploadPaths,
@@ -95,6 +98,8 @@ describe("EMBRACE security guardrails", () => {
     for (const bad of [
       0,
       70_000,
+      "http://127.0.0.1:0",
+      "http://127.0.0.1:9222/foo?a=1",
       "http://192.168.1.10:9222",
       "http://0.0.0.0:9222",
       "ws://evil.example.com:9222/devtools/browser/x",
@@ -110,19 +115,24 @@ describe("EMBRACE security guardrails", () => {
     }
   });
 
-  it("rejects /json/version responses pointing to non-loopback WebSocket URLs", async () => {
+  it("enforces redirect: 'error' and rejects non-loopback WebSocket URLs from /json/version", async () => {
+    let observedRedirect: string | undefined = undefined;
     const okEndpoint = await resolveAttachEndpoint(
       { target: 9222 },
-      async () => ({
-        ok: true,
-        status: 200,
-        text: async () =>
-          JSON.stringify({
-            Browser: "Chrome/134.0",
-            webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/browser/id1",
-          }),
-      }),
+      async (_url, init) => {
+        observedRedirect = init?.redirect;
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              Browser: "Chrome/134.0",
+              webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/browser/id1",
+            }),
+        };
+      },
     );
+    expect(observedRedirect).toBe("error");
     expect(okEndpoint).toEqual({
       wsUrl: "ws://127.0.0.1:9222/devtools/browser/id1",
       browserVersion: "Chrome/134.0",
@@ -160,6 +170,20 @@ describe("EMBRACE security guardrails", () => {
     const valid = await validateUploadPaths([insideFile], [workspace]);
     expect(valid).toHaveLength(1);
     expect(valid[0]).toContain("report.txt");
+
+    // Workspace-relative paths resolve against allowedRoots (never process.cwd())
+    const validRel = await validateUploadPaths(
+      ["nested/report.txt"],
+      [workspace],
+    );
+    expect(validRel).toEqual(valid);
+
+    // Rejects relative traversal escaping workspace root
+    await expect(
+      validateUploadPaths(["../outside/secret.txt"], [workspace]),
+    ).rejects.toSatisfy((error: unknown) =>
+      isBrowserEngineError(error, "UPLOAD_PATH_BLOCKED"),
+    );
 
     // Rejects symlink escaping workspace root
     await expect(
@@ -239,7 +263,7 @@ describe("EMBRACE security guardrails", () => {
 });
 
 describe("Chromium discovery, launch args, and doctor diagnostics", () => {
-  it("discovers Chromium in priority order across Linux, macOS, and Windows", () => {
+  it("discovers Chromium in priority order across Linux, macOS, and Windows", async () => {
     // 1. YUKI_CHROME_PATH beats system and managed
     const envHit = discoverChromeExecutable({
       platform: "linux",
@@ -264,42 +288,78 @@ describe("Chromium discovery, launch args, and doctor diagnostics", () => {
       source: "system",
     });
 
-    // 3. System Edge on Windows
+    // 3. System Edge on Windows (mixed-case ProgramFiles + backslash separator)
+    const expectedEdgePath = String.raw`C:\Program Files\Microsoft\Edge\Application\msedge.exe`;
     const winHit = discoverChromeExecutable({
       platform: "win32",
-      env: { PROGRAMFILES: "C:\\Program Files" },
-      homeDir: "C:\\Users\\tester",
-      isExecutable: (p) => p.endsWith("msedge.exe"),
+      env: { ProgramFiles: String.raw`C:\Program Files` },
+      homeDir: String.raw`C:\Users\tester`,
+      isExecutable: (p) => p === expectedEdgePath,
+      isDirectory: () => false,
     });
-    expect(winHit.source).toBe("system");
-    expect(winHit.executablePath).toContain("msedge.exe");
+    expect(winHit).toEqual({
+      executablePath: expectedEdgePath,
+      source: "system",
+    });
 
-    // 4. Managed fallback under <dataDir>/browsers/
-    const managedHit = discoverChromeExecutable({
-      platform: "linux",
+    // 4. Managed fallback under <dataDir>/browsers/, skipping "chrome" directory and reaching macOS depth 6
+    const managedMacHit = discoverChromeExecutable({
+      platform: "darwin",
       env: {},
-      homeDir: "/home/tester",
+      homeDir: "/Users/tester",
       dataDir: "/tmp/yuki-data",
-      isExecutable: (p) =>
-        p === "/tmp/yuki-data/browsers/linux-134/chrome-linux64/chrome",
+      isExecutable: (p) => p.endsWith("/Google Chrome for Testing"),
       listDirectory: (dir) => {
-        if (dir === "/tmp/yuki-data/browsers") {
-          return ["linux-134"];
-        }
-        if (dir === "/tmp/yuki-data/browsers/linux-134") {
-          return ["chrome-linux64"];
-        }
-        if (dir === "/tmp/yuki-data/browsers/linux-134/chrome-linux64") {
-          return ["chrome"];
-        }
-        return [];
+        const tree: Readonly<Record<string, readonly string[]>> = {
+          "/tmp/yuki-data/browsers": ["chrome"],
+          "/tmp/yuki-data/browsers/chrome": ["mac_arm-134"],
+          "/tmp/yuki-data/browsers/chrome/mac_arm-134": ["chrome-mac-arm64"],
+          "/tmp/yuki-data/browsers/chrome/mac_arm-134/chrome-mac-arm64": [
+            "Google Chrome for Testing.app",
+          ],
+          "/tmp/yuki-data/browsers/chrome/mac_arm-134/chrome-mac-arm64/Google Chrome for Testing.app":
+            ["Contents"],
+          "/tmp/yuki-data/browsers/chrome/mac_arm-134/chrome-mac-arm64/Google Chrome for Testing.app/Contents":
+            ["MacOS"],
+          "/tmp/yuki-data/browsers/chrome/mac_arm-134/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS":
+            ["Google Chrome for Testing"],
+        };
+        return tree[dir] ?? [];
       },
-      isDirectory: (dir) => !dir.endsWith("/chrome"),
+      isDirectory: (dir) => !dir.endsWith("/Google Chrome for Testing"),
     });
-    expect(managedHit).toEqual({
-      executablePath: "/tmp/yuki-data/browsers/linux-134/chrome-linux64/chrome",
+    expect(managedMacHit).toEqual({
+      executablePath:
+        "/tmp/yuki-data/browsers/chrome/mac_arm-134/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
       source: "managed",
     });
+
+    // 5. Real filesystem check: directory named "chromium" is never treated as executable
+    const realBase = await makeTempDir();
+    const fakeBinDir = join(realBase, "bin");
+    await mkdir(join(fakeBinDir, "chromium"), { recursive: true });
+    const dirIgnored = discoverChromeExecutable({
+      platform: "linux",
+      env: { YUKI_CHROME_PATH: join(fakeBinDir, "chromium"), PATH: fakeBinDir },
+      homeDir: realBase,
+      dataDir: join(realBase, "data"),
+    });
+    expect(dirIgnored.executablePath).not.toBe(join(fakeBinDir, "chromium"));
+
+    // 6. Strict profile name validation & key chord punctuation handling
+    expect(() => resolveProfileDirectory("/tmp/d", ".")).toThrow();
+    expect(() => resolveProfileDirectory("/tmp/d", "CON")).toThrow();
+    expect(parseKeyChord("Control++")).toEqual({
+      definition: {
+        key: "+",
+        code: "Equal",
+        windowsVirtualKeyCode: 187,
+        text: "+",
+      },
+      modifiers: 2,
+    });
+    expect(resolveKeyDefinition(".").windowsVirtualKeyCode).toBe(190);
+    expect(resolveKeyDefinition("-").windowsVirtualKeyCode).toBe(189);
   });
 
   it("builds managed launch args with --headless=new, anti-throttling, and forced loopback proxy bypass", () => {

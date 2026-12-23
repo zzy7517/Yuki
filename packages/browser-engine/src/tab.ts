@@ -17,7 +17,7 @@ import {
   readRecord,
   readString,
 } from "./json-guards";
-import { parseKeyChord } from "./key-map";
+import { hasNonShiftModifier, parseKeyChord } from "./key-map";
 import { RingBuffer } from "./ring-buffer";
 import { ScreencastController } from "./screencast";
 import {
@@ -70,9 +70,18 @@ import type {
 const MAX_CONSOLE_ENTRIES = 200;
 const MAX_NETWORK_ENTRIES = 500;
 const MAX_NETWORK_BYTES = 16 * 1024 * 1024;
+const MAX_NETWORK_RESOURCE_BYTES = 4 * 1024 * 1024;
 const MAX_EFFECT_CONSOLE_ERRORS = 5;
 const MAX_DIALOG_HISTORY = 100;
 const MAX_OPENED_TAB_HISTORY = 100;
+
+interface StoredConsoleEntry extends ConsoleEntry {
+  readonly tainted: boolean;
+}
+
+interface StoredDialogRecord extends DialogHandledRecord {
+  readonly tainted: boolean;
+}
 
 interface MutableNetworkRecord {
   readonly requestId: string;
@@ -89,6 +98,7 @@ interface MutableNetworkRecord {
   startedAt: number;
   finishedAt?: number;
   encodedDataLength?: number;
+  tainted: boolean;
 }
 
 export interface BrowserTabInit {
@@ -102,6 +112,7 @@ export interface BrowserTabInit {
   readonly dialogPolicy?: DialogHandlingPolicy;
   readonly now?: () => number;
   readonly onStateChange?: (info: TabInfo) => void;
+  readonly flushPendingAdoptions?: () => Promise<void>;
 }
 
 function estimateNetworkEntryBytes(entry: MutableNetworkRecord): number {
@@ -186,6 +197,37 @@ function isRefString(text: string): boolean {
   return /^@e\d+$/u.test(text.trim());
 }
 
+function isSameDocumentUrl(a: string, b: string): boolean {
+  try {
+    const u1 = new URL(a);
+    const u2 = new URL(b);
+    return (
+      u1.origin === u2.origin &&
+      u1.pathname === u2.pathname &&
+      u1.search === u2.search
+    );
+  } catch {
+    return false;
+  }
+}
+
+function extractExceptionMessage(
+  res: Readonly<Record<string, unknown>>,
+): string | null {
+  const details = readRecord(res, "exceptionDetails");
+  if (details === undefined) {
+    return null;
+  }
+  const exceptionObj = readRecord(details, "exception");
+  return (
+    (exceptionObj !== undefined
+      ? readString(exceptionObj, "description")
+      : undefined) ??
+    readString(details, "text") ??
+    "Script threw an exception"
+  );
+}
+
 export class BrowserTab {
   public readonly tabId: string;
   public readonly targetId: string;
@@ -197,18 +239,15 @@ export class BrowserTab {
   readonly #dialogPolicy: DialogHandlingPolicy | undefined;
   readonly #now: () => number;
   readonly #onStateChange: ((info: TabInfo) => void) | undefined;
+  readonly #flushPendingAdoptions: (() => Promise<void>) | undefined;
   readonly #screencast: ScreencastController;
-  readonly #consoleBuffer = new RingBuffer<ConsoleEntry>({
+  readonly #consoleBuffer = new RingBuffer<StoredConsoleEntry>({
     maxItems: MAX_CONSOLE_ENTRIES,
-  });
-  readonly #networkBuffer = new RingBuffer<MutableNetworkRecord>({
-    maxItems: MAX_NETWORK_ENTRIES,
-    maxBytes: MAX_NETWORK_BYTES,
-    measureBytes: estimateNetworkEntryBytes,
   });
   readonly #networkById = new Map<string, MutableNetworkRecord>();
   readonly #inFlightRequests = new Set<string>();
-  readonly #dialogHistory = new RingBuffer<DialogHandledRecord>({
+  readonly #networkBuffer: RingBuffer<MutableNetworkRecord>;
+  readonly #dialogHistory = new RingBuffer<StoredDialogRecord>({
     maxItems: MAX_DIALOG_HISTORY,
   });
   readonly #openedTabHistory = new RingBuffer<string>({
@@ -216,7 +255,13 @@ export class BrowserTab {
   });
   readonly #refMap = new Map<string, SnapshotRefEntry>();
   readonly #unsubscribers: (() => void)[] = [];
+  readonly #activeWaitCancels = new Set<() => void>();
+  readonly #createdAt: number;
 
+  #actionTail: Promise<void> = Promise.resolve();
+  #activeAgentActions = 0;
+  #currentActionLoadError: string | null = null;
+  #mainFrameId: string | undefined = undefined;
   #url = "about:blank";
   #title = "";
   #loading = false;
@@ -225,9 +270,8 @@ export class BrowserTab {
   #controller: ControllerMode = "idle";
   #secretTaint = false;
   #consoleErrorCount = 0;
-  #lastLoadError: string | null = null;
+  #lastSnapshotKey: string | null = null;
   #lastSnapshotLines: readonly string[] | null = null;
-  readonly #createdAt: number;
   #lastActivityAt: number;
   #disposed = false;
 
@@ -241,11 +285,23 @@ export class BrowserTab {
     this.#dialogPolicy = init.dialogPolicy;
     this.#now = init.now ?? ((): number => Date.now());
     this.#onStateChange = init.onStateChange;
+    this.#flushPendingAdoptions = init.flushPendingAdoptions;
     this.#createdAt = this.#now();
     this.#lastActivityAt = this.#createdAt;
     this.#screencast = new ScreencastController(this.#session, {
       initialViewport: init.defaultViewport,
       now: this.#now,
+    });
+    this.#networkBuffer = new RingBuffer<MutableNetworkRecord>({
+      maxItems: MAX_NETWORK_ENTRIES,
+      maxBytes: MAX_NETWORK_BYTES,
+      measureBytes: estimateNetworkEntryBytes,
+      onEvict: (evicted): void => {
+        if (this.#networkById.get(evicted.requestId) === evicted) {
+          this.#networkById.delete(evicted.requestId);
+        }
+        this.#inFlightRequests.delete(evicted.requestId);
+      },
     });
   }
 
@@ -256,10 +312,26 @@ export class BrowserTab {
     // to avoid exposing CDP fingerprints to anti-bot widgets.
     await this.#session.send("Page.enable");
     await this.#session.send("DOM.enable");
-    await this.#session.send("Network.enable");
+    await this.#session.send("Network.enable", {
+      maxTotalBufferSize: MAX_NETWORK_BYTES,
+      maxResourceBufferSize: MAX_NETWORK_RESOURCE_BYTES,
+    });
     await this.#session.send("Log.enable");
     await this.#session.send("Accessibility.enable");
     await this.#session.send("Runtime.enable");
+
+    try {
+      const frameTree = await this.#session.send("Page.getFrameTree");
+      const rootTree = readRecord(frameTree, "frameTree");
+      const frame =
+        rootTree !== undefined ? readRecord(rootTree, "frame") : undefined;
+      const frameId = frame !== undefined ? readString(frame, "id") : undefined;
+      if (frameId !== undefined) {
+        this.#mainFrameId = frameId;
+      }
+    } catch {
+      // Optional on minimal mock CDP servers
+    }
 
     const viewport = this.#screencast.currentViewport();
     await this.#session.send("Emulation.setDeviceMetricsOverride", {
@@ -423,81 +495,71 @@ export class BrowserTab {
     options: NavigateOptions = {},
   ): Promise<NavigateResult> {
     this.#assertOpen();
-    this.#assertActorAllowed(options.actor ?? "agent");
+    const actor = options.actor ?? "agent";
+    this.#assertActorAllowed(actor);
     const safeUrl = validateNavigationUrl(rawUrl);
 
-    const result = await this.#runWithEffects(
-      options.actor ?? "agent",
-      async () => {
-        const timeoutMs = clampWaitTimeoutMs(options.timeoutMs ?? 20_000);
-        this.#lastLoadError = null;
-        this.#loading = true;
-        this.#emitState();
+    const result = await this.#runWithEffects(actor, async () => {
+      const timeoutMs = clampWaitTimeoutMs(options.timeoutMs ?? 20_000);
+      this.#loading = true;
+      this.#emitState();
 
-        const loadWaiter = this.#waitForLoadEvent(timeoutMs);
-        try {
-          const navResult = await this.#session.send("Page.navigate", {
-            url: safeUrl,
-          });
-          const errorText = readString(navResult, "errorText");
-          if (errorText !== undefined && errorText.length > 0) {
-            this.#lastLoadError = errorText;
-            loadWaiter.cancel();
-          } else {
-            await loadWaiter.promise;
-          }
-        } catch (error: unknown) {
+      const loadWaiter = this.#waitForLoadEvent(timeoutMs, this.#mainFrameId);
+      try {
+        const navResult = await this.#session.send("Page.navigate", {
+          url: safeUrl,
+        });
+        const navFrameId = readString(navResult, "frameId");
+        if (navFrameId !== undefined) {
+          this.#mainFrameId = navFrameId;
+          loadWaiter.setExpectedFrameId(navFrameId);
+        }
+        const errorText = readString(navResult, "errorText");
+        const loaderId = readString(navResult, "loaderId");
+        const isSameDoc =
+          loaderId === undefined &&
+          safeUrl !== "about:blank" &&
+          isSameDocumentUrl(this.#url, safeUrl);
+
+        if (errorText !== undefined && errorText.length > 0) {
+          this.#currentActionLoadError = errorText;
           loadWaiter.cancel();
-          throw error;
-        } finally {
-          this.#loading = false;
+        } else if (isSameDoc) {
+          // Same-document #hash navigations do not fire loadEventFired.
+          loadWaiter.cancel();
+        } else {
+          const outcome = await loadWaiter.promise;
+          if (outcome.timedOut && this.#currentActionLoadError === null) {
+            this.#currentActionLoadError = `Navigation timed out after ${String(timeoutMs)}ms`;
+          }
         }
+      } catch (error: unknown) {
+        loadWaiter.cancel();
+        throw error;
+      } finally {
+        this.#loading = false;
+      }
 
-        await this.#refreshPageMeta();
-        if (this.#url === "about:blank" && safeUrl !== "about:blank") {
-          this.#url = safeUrl;
-        }
-        this.#lastSnapshotLines = null;
-        return { url: this.#url, title: this.#title };
-      },
-    );
+      await this.#refreshPageMeta();
+      if (
+        this.#currentActionLoadError === null &&
+        this.#url === "about:blank" &&
+        safeUrl !== "about:blank"
+      ) {
+        this.#url = safeUrl;
+      }
+      this.#resetSnapshotAndRefs();
+      return { url: this.#url, title: this.#title };
+    });
     return result;
   }
 
   public async back(
     options: { readonly actor?: ActionActor } = {},
   ): Promise<NavigateResult> {
-    this.#assertOpen();
-    this.#assertActorAllowed(options.actor ?? "agent");
-    const result = await this.#runWithEffects(
+    const result = await this.#navigateHistoryDelta(
+      -1,
       options.actor ?? "agent",
-      async () => {
-        const history = await this.#session.send("Page.getNavigationHistory");
-        const currentIndex = readNumber(history, "currentIndex") ?? 0;
-        const entries = readArray(history, "entries") ?? [];
-        if (currentIndex <= 0) {
-          await this.#refreshPageMeta();
-          return { url: this.#url, title: this.#title };
-        }
-        const prevEntry = entries[currentIndex - 1];
-        const entryId = isRecord(prevEntry)
-          ? readNumber(prevEntry, "id")
-          : undefined;
-        if (entryId !== undefined) {
-          const waiter = this.#waitForLoadEvent(10_000);
-          try {
-            await this.#session.send("Page.navigateToHistoryEntry", {
-              entryId,
-            });
-            await waiter.promise;
-          } catch {
-            waiter.cancel();
-          }
-        }
-        await this.#refreshPageMeta();
-        this.#lastSnapshotLines = null;
-        return { url: this.#url, title: this.#title };
-      },
     );
     return result;
   }
@@ -505,69 +567,56 @@ export class BrowserTab {
   public async forward(
     options: { readonly actor?: ActionActor } = {},
   ): Promise<NavigateResult> {
-    this.#assertOpen();
-    this.#assertActorAllowed(options.actor ?? "agent");
-    const result = await this.#runWithEffects(
+    const result = await this.#navigateHistoryDelta(
+      1,
       options.actor ?? "agent",
-      async () => {
-        const history = await this.#session.send("Page.getNavigationHistory");
-        const currentIndex = readNumber(history, "currentIndex") ?? 0;
-        const entries = readArray(history, "entries") ?? [];
-        if (currentIndex + 1 >= entries.length) {
-          await this.#refreshPageMeta();
-          return { url: this.#url, title: this.#title };
-        }
-        const nextEntry = entries[currentIndex + 1];
-        const entryId = isRecord(nextEntry)
-          ? readNumber(nextEntry, "id")
-          : undefined;
-        if (entryId !== undefined) {
-          const waiter = this.#waitForLoadEvent(10_000);
-          try {
-            await this.#session.send("Page.navigateToHistoryEntry", {
-              entryId,
-            });
-            await waiter.promise;
-          } catch {
-            waiter.cancel();
-          }
-        }
-        await this.#refreshPageMeta();
-        this.#lastSnapshotLines = null;
-        return { url: this.#url, title: this.#title };
-      },
     );
     return result;
   }
 
   public async reload(options: ReloadOptions = {}): Promise<NavigateResult> {
     this.#assertOpen();
-    this.#assertActorAllowed(options.actor ?? "agent");
-    const result = await this.#runWithEffects(
-      options.actor ?? "agent",
-      async () => {
-        const timeoutMs = clampWaitTimeoutMs(options.timeoutMs ?? 20_000);
-        this.#lastLoadError = null;
-        this.#loading = true;
-        this.#emitState();
+    const actor = options.actor ?? "agent";
+    this.#assertActorAllowed(actor);
+    const result = await this.#runWithEffects(actor, async () => {
+      const timeoutMs = clampWaitTimeoutMs(options.timeoutMs ?? 20_000);
+      this.#loading = true;
+      this.#emitState();
 
-        const waiter = this.#waitForLoadEvent(timeoutMs);
-        try {
-          await this.#session.send("Page.reload", {
-            ignoreCache: options.ignoreCache === true,
-          });
-          await waiter.promise;
-        } catch (error: unknown) {
-          waiter.cancel();
-          throw error;
-        } finally {
-          this.#loading = false;
+      const waiter = this.#waitForLoadEvent(timeoutMs, this.#mainFrameId);
+      try {
+        await this.#session.send("Page.reload", {
+          ignoreCache: options.ignoreCache === true,
+        });
+        const outcome = await waiter.promise;
+        if (outcome.timedOut && this.#currentActionLoadError === null) {
+          this.#currentActionLoadError = `Reload timed out after ${String(timeoutMs)}ms`;
         }
-        await this.#refreshPageMeta();
-        this.#lastSnapshotLines = null;
-        return { url: this.#url, title: this.#title };
-      },
-    );
+      } catch (error: unknown) {
+        waiter.cancel();
+        throw error;
+      } finally {
+        this.#loading = false;
+      }
+      await this.#refreshPageMeta();
+      this.#resetSnapshotAndRefs();
+      return { url: this.#url, title: this.#title };
+    });
+    return result;
+  }
+
+  public async stop(
+    options: { readonly actor?: ActionActor } = {},
+  ): Promise<ActionResult> {
+    this.#assertOpen();
+    const actor = options.actor ?? "agent";
+    this.#assertActorAllowed(actor);
+    const result = await this.#runWithEffects(actor, async () => {
+      await this.#session.sendBypass("Page.stopLoading");
+      this.#loading = false;
+      await this.#refreshPageMeta();
+      return { ok: true as const };
+    });
     return result;
   }
 
@@ -578,24 +627,34 @@ export class BrowserTab {
     this.#touch();
     await this.#refreshPageMeta();
 
+    const selector =
+      options.selector !== undefined && options.selector.trim().length > 0
+        ? options.selector.trim()
+        : undefined;
     let rootBackendNodeId: number | undefined = undefined;
-    if (options.selector !== undefined && options.selector.trim().length > 0) {
-      rootBackendNodeId = await this.#resolveSelectorBackendNodeId(
-        options.selector,
-      );
+    if (selector !== undefined) {
+      rootBackendNodeId = await this.#resolveSelectorBackendNodeId(selector);
     }
+
+    const snapshotKey = JSON.stringify({
+      interactive: options.interactive === true,
+      selector: selector ?? null,
+    });
+    const compatiblePrevious =
+      this.#lastSnapshotKey === snapshotKey ? this.#lastSnapshotLines : null;
 
     const axResult = await this.#session.send("Accessibility.getFullAXTree");
     const rawNodes = parseRawAxNodes(readArray(axResult, "nodes") ?? []);
     const built = buildAriaSnapshot(rawNodes, options, {
       ...(rootBackendNodeId !== undefined ? { rootBackendNodeId } : {}),
-      previousLines: this.#lastSnapshotLines,
+      previousLines: compatiblePrevious,
     });
 
     this.#refMap.clear();
     for (const refEntry of built.refs) {
       this.#refMap.set(refEntry.ref, refEntry);
     }
+    this.#lastSnapshotKey = snapshotKey;
     this.#lastSnapshotLines = built.lines;
 
     return {
@@ -617,21 +676,50 @@ export class BrowserTab {
     this.#assertOpen();
     this.#touch();
     const format = options.format ?? "png";
+    const fullPage = options.fullPage === true;
     const params: Record<string, unknown> = {
       format,
-      captureBeyondViewport: options.fullPage === true,
+      captureBeyondViewport: fullPage,
     };
     if (format === "jpeg" && options.quality !== undefined) {
       params.quality = options.quality;
     }
+
+    const viewport = this.#screencast.currentViewport();
+    let width = viewport.width;
+    let height = viewport.height;
+    if (fullPage) {
+      try {
+        const metrics = await this.#session.send("Page.getLayoutMetrics");
+        const contentSize =
+          readRecord(metrics, "cssContentSize") ??
+          readRecord(metrics, "contentSize");
+        const contentWidth =
+          contentSize !== undefined
+            ? readNumber(contentSize, "width")
+            : undefined;
+        const contentHeight =
+          contentSize !== undefined
+            ? readNumber(contentSize, "height")
+            : undefined;
+        if (contentWidth !== undefined && contentWidth > 0) {
+          width = Math.round(contentWidth);
+        }
+        if (contentHeight !== undefined && contentHeight > 0) {
+          height = Math.round(contentHeight);
+        }
+      } catch {
+        // Keep viewport dimensions if getLayoutMetrics is unavailable
+      }
+    }
+
     const result = await this.#session.send("Page.captureScreenshot", params);
     const dataBase64 = readString(result, "data") ?? "";
-    const viewport = this.#screencast.currentViewport();
     return {
       format,
       dataBase64,
-      width: viewport.width,
-      height: viewport.height,
+      width,
+      height,
     };
   }
 
@@ -639,7 +727,13 @@ export class BrowserTab {
     this.#assertOpen();
     assertNotSecretTainted(this.#secretTaint, "console");
     this.#touch();
-    const entries = this.#consoleBuffer.list();
+    // Never expose entries captured while secretTaint was active.
+    const entries = this.#consoleBuffer
+      .list()
+      .filter((entry) => !entry.tainted)
+      .map(
+        ({ tainted: _tainted, ...publicEntry }): ConsoleEntry => publicEntry,
+      );
     const filtered =
       options.level !== undefined
         ? entries.filter((entry) => entry.level === options.level)
@@ -673,7 +767,8 @@ export class BrowserTab {
     for (const item of entries) {
       let responseBody: string | undefined = undefined;
       let responseBodyBase64Encoded: boolean | undefined = undefined;
-      if (options.includeBody === true && !this.#secretTaint) {
+      // Never read response bodies for requests captured during secretTaint.
+      if (options.includeBody === true && !this.#secretTaint && !item.tainted) {
         try {
           const bodyRes = await this.#session.send("Network.getResponseBody", {
             requestId: item.requestId,
@@ -721,6 +816,13 @@ export class BrowserTab {
   ): Promise<{ readonly body: string; readonly base64Encoded: boolean }> {
     this.#assertOpen();
     assertNotSecretTainted(this.#secretTaint, "networkBody");
+    const recorded = this.#networkById.get(requestId);
+    if (recorded?.tainted === true) {
+      throw new BrowserEngineError(
+        "SECRET_TAINT_BLOCKED",
+        `Response body for request "${requestId}" was captured while secretTaint was active and cannot be read.`,
+      );
+    }
     this.#touch();
     const res = await this.#session.send("Network.getResponseBody", {
       requestId,
@@ -736,28 +838,28 @@ export class BrowserTab {
     options: ClickOptions = {},
   ): Promise<ActionResult> {
     this.#assertOpen();
-    this.#assertActorAllowed(options.actor ?? "agent");
-    const result = await this.#runWithEffects(
-      options.actor ?? "agent",
-      async () => {
-        const point = await this.#resolveClickPoint(target);
-        const button = options.button ?? "left";
-        const clickCount = options.clickCount ?? 1;
-        const modifiers = options.modifiers ?? 0;
+    const actor = options.actor ?? "agent";
+    this.#assertActorAllowed(actor);
+    const result = await this.#runWithEffects(actor, async () => {
+      const point = await this.#resolveClickPoint(target);
+      const button = options.button ?? "left";
+      const clickCount = Math.max(1, Math.floor(options.clickCount ?? 1));
+      const modifiers = options.modifiers ?? 0;
 
-        await this.#session.send("Input.dispatchMouseEvent", {
-          type: "mouseMoved",
-          x: point.x,
-          y: point.y,
-          button: "none",
-          modifiers,
-        });
+      await this.#session.send("Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x: point.x,
+        y: point.y,
+        button: "none",
+        modifiers,
+      });
+      for (let count = 1; count <= clickCount; count += 1) {
         await this.#session.send("Input.dispatchMouseEvent", {
           type: "mousePressed",
           x: point.x,
           y: point.y,
           button,
-          clickCount,
+          clickCount: count,
           modifiers,
         });
         await this.#session.send("Input.dispatchMouseEvent", {
@@ -765,13 +867,13 @@ export class BrowserTab {
           x: point.x,
           y: point.y,
           button,
-          clickCount,
+          clickCount: count,
           modifiers,
         });
-        await this.#refreshPageMeta();
-        return { ok: true as const };
-      },
-    );
+      }
+      await this.#refreshPageMeta();
+      return { ok: true as const };
+    });
     return result;
   }
 
@@ -781,18 +883,15 @@ export class BrowserTab {
     options: FillOptions = {},
   ): Promise<ActionResult> {
     this.#assertOpen();
-    this.#assertActorAllowed(options.actor ?? "agent");
-    const result = await this.#runWithEffects(
-      options.actor ?? "agent",
-      async () => {
-        const backendNodeId = await this.#resolveTargetBackendNodeId(target);
-        const objectId = await this.#resolveNodeObjectId(backendNodeId);
-        const res = await this.#session.send("Runtime.callFunctionOn", {
-          objectId,
-          arguments: [{ value }],
-          returnByValue: true,
-          functionDeclaration: `function(val) {
-          if (this.disabled) {
+    const actor = options.actor ?? "agent";
+    this.#assertActorAllowed(actor);
+    const result = await this.#runWithEffects(actor, async () => {
+      const backendNodeId = await this.#resolveTargetBackendNodeId(target);
+      await this.#callElementFunction(
+        backendNodeId,
+        [{ value }],
+        `function(val) {
+          if (this.disabled || this.getAttribute?.("aria-disabled") === "true") {
             return { ok: false, reason: "element is disabled" };
           }
           if (typeof this.focus === "function") {
@@ -804,9 +903,13 @@ export class BrowserTab {
             this.dispatchEvent(new Event("change", { bubbles: true }));
             return { ok: true };
           }
+          if (this.tagName !== "INPUT" && this.tagName !== "TEXTAREA") {
+            return { ok: false, reason: "target is not an input, textarea, or contentEditable element" };
+          }
+          const view = this.ownerDocument?.defaultView ?? window;
           const proto = this.tagName === "TEXTAREA"
-            ? window.HTMLTextAreaElement.prototype
-            : window.HTMLInputElement.prototype;
+            ? view.HTMLTextAreaElement.prototype
+            : view.HTMLInputElement.prototype;
           const desc = Object.getOwnPropertyDescriptor(proto, "value");
           if (desc && typeof desc.set === "function") {
             desc.set.call(this, val);
@@ -817,21 +920,11 @@ export class BrowserTab {
           this.dispatchEvent(new Event("change", { bubbles: true }));
           return { ok: true };
         }`,
-        });
-        const resultObj = readRecord(res, "result");
-        const valObj =
-          resultObj !== undefined ? readRecord(resultObj, "value") : undefined;
-        if (valObj !== undefined && readBoolean(valObj, "ok") === false) {
-          const reason = readString(valObj, "reason") ?? "fill failed";
-          throw new BrowserEngineError(
-            "ACTION_FAILED",
-            `Fill failed: ${reason}`,
-          );
-        }
-        await this.#refreshPageMeta();
-        return { ok: true as const };
-      },
-    );
+        "Fill",
+      );
+      await this.#refreshPageMeta();
+      return { ok: true as const };
+    });
     return result;
   }
 
@@ -843,30 +936,25 @@ export class BrowserTab {
     options: TypeOptions = {},
   ): Promise<ActionResult> {
     this.#assertOpen();
-    this.#assertActorAllowed(options.actor ?? "agent");
-    const result = await this.#runWithEffects(
-      options.actor ?? "agent",
-      async () => {
-        if (target !== undefined) {
-          const backendNodeId = await this.#resolveTargetBackendNodeId(target);
-          await this.#session.send("DOM.focus", { backendNodeId });
+    const actor = options.actor ?? "agent";
+    this.#assertActorAllowed(actor);
+    const result = await this.#runWithEffects(actor, async () => {
+      if (target !== undefined) {
+        const backendNodeId = await this.#resolveTargetBackendNodeId(target);
+        await this.#session.send("DOM.focus", { backendNodeId });
+      }
+      const delayMs = options.delayMs ?? 0;
+      if (delayMs <= 0) {
+        await this.#session.send("Input.insertText", { text });
+      } else {
+        for (const char of text) {
+          await this.#session.send("Input.insertText", { text: char });
+          await this.#cancellableSleep(delayMs);
         }
-        const delayMs = options.delayMs ?? 0;
-        if (delayMs <= 0) {
-          await this.#session.send("Input.insertText", { text });
-        } else {
-          for (const char of text) {
-            await this.#session.send("Input.insertText", { text: char });
-            await new Promise<void>((resolve) => {
-              const timer = setTimeout(resolve, delayMs);
-              timer.unref();
-            });
-          }
-        }
-        await this.#refreshPageMeta();
-        return { ok: true as const };
-      },
-    );
+      }
+      await this.#refreshPageMeta();
+      return { ok: true as const };
+    });
     return result;
   }
 
@@ -875,31 +963,31 @@ export class BrowserTab {
     options: PressOptions = {},
   ): Promise<ActionResult> {
     this.#assertOpen();
-    this.#assertActorAllowed(options.actor ?? "agent");
-    const result = await this.#runWithEffects(
-      options.actor ?? "agent",
-      async () => {
-        const parsed = parseKeyChord(key, options.modifiers ?? 0);
-        const { definition, modifiers } = parsed;
-        await this.#session.send("Input.dispatchKeyEvent", {
-          type: definition.text !== undefined ? "keyDown" : "rawKeyDown",
-          key: definition.key,
-          code: definition.code,
-          windowsVirtualKeyCode: definition.windowsVirtualKeyCode,
-          ...(definition.text !== undefined ? { text: definition.text } : {}),
-          modifiers,
-        });
-        await this.#session.send("Input.dispatchKeyEvent", {
-          type: "keyUp",
-          key: definition.key,
-          code: definition.code,
-          windowsVirtualKeyCode: definition.windowsVirtualKeyCode,
-          modifiers,
-        });
-        await this.#refreshPageMeta();
-        return { ok: true as const };
-      },
-    );
+    const actor = options.actor ?? "agent";
+    this.#assertActorAllowed(actor);
+    const result = await this.#runWithEffects(actor, async () => {
+      const parsed = parseKeyChord(key, options.modifiers ?? 0);
+      const { definition, modifiers } = parsed;
+      const suppressText = hasNonShiftModifier(modifiers);
+      const textToEmit = suppressText ? undefined : definition.text;
+      await this.#session.send("Input.dispatchKeyEvent", {
+        type: textToEmit !== undefined ? "keyDown" : "rawKeyDown",
+        key: definition.key,
+        code: definition.code,
+        windowsVirtualKeyCode: definition.windowsVirtualKeyCode,
+        ...(textToEmit !== undefined ? { text: textToEmit } : {}),
+        modifiers,
+      });
+      await this.#session.send("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key: definition.key,
+        code: definition.code,
+        windowsVirtualKeyCode: definition.windowsVirtualKeyCode,
+        modifiers,
+      });
+      await this.#refreshPageMeta();
+      return { ok: true as const };
+    });
     return result;
   }
 
@@ -909,22 +997,19 @@ export class BrowserTab {
     options: SelectOptions = {},
   ): Promise<ActionResult> {
     this.#assertOpen();
-    this.#assertActorAllowed(options.actor ?? "agent");
-    const result = await this.#runWithEffects(
-      options.actor ?? "agent",
-      async () => {
-        const wanted = typeof values === "string" ? [values] : [...values];
-        const backendNodeId = await this.#resolveTargetBackendNodeId(target);
-        const objectId = await this.#resolveNodeObjectId(backendNodeId);
-        const res = await this.#session.send("Runtime.callFunctionOn", {
-          objectId,
-          arguments: [{ value: wanted }],
-          returnByValue: true,
-          functionDeclaration: `function(wantedValues) {
+    const actor = options.actor ?? "agent";
+    this.#assertActorAllowed(actor);
+    const result = await this.#runWithEffects(actor, async () => {
+      const wanted = typeof values === "string" ? [values] : [...values];
+      const backendNodeId = await this.#resolveTargetBackendNodeId(target);
+      await this.#callElementFunction(
+        backendNodeId,
+        [{ value: wanted }],
+        `function(wantedValues) {
           if (this.tagName !== "SELECT") {
             return { ok: false, reason: "target is not a <select> element" };
           }
-          if (this.disabled) {
+          if (this.disabled || this.getAttribute?.("aria-disabled") === "true") {
             return { ok: false, reason: "select element is disabled" };
           }
           let matched = 0;
@@ -940,70 +1025,57 @@ export class BrowserTab {
           this.dispatchEvent(new Event("change", { bubbles: true }));
           return { ok: true, matched };
         }`,
-        });
-        const resultObj = readRecord(res, "result");
-        const valObj =
-          resultObj !== undefined ? readRecord(resultObj, "value") : undefined;
-        if (valObj !== undefined && readBoolean(valObj, "ok") === false) {
-          const reason = readString(valObj, "reason") ?? "select failed";
-          throw new BrowserEngineError(
-            "ACTION_FAILED",
-            `Select failed: ${reason}`,
-          );
-        }
-        await this.#refreshPageMeta();
-        return { ok: true as const };
-      },
-    );
+        "Select",
+      );
+      await this.#refreshPageMeta();
+      return { ok: true as const };
+    });
     return result;
   }
 
   public async scroll(options: ScrollOptions = {}): Promise<ActionResult> {
     this.#assertOpen();
-    this.#assertActorAllowed(options.actor ?? "agent");
-    const result = await this.#runWithEffects(
-      options.actor ?? "agent",
-      async () => {
-        if (options.target !== undefined) {
-          const backendNodeId = await this.#resolveTargetBackendNodeId(
-            options.target,
-          );
-          await this.#session.send("DOM.scrollIntoViewIfNeeded", {
-            backendNodeId,
-          });
-        }
-        const deltaX = options.deltaX ?? 0;
-        const deltaY =
-          options.deltaY ?? (options.target === undefined ? 400 : 0);
-        if (deltaX !== 0 || deltaY !== 0) {
-          const viewport = this.#screencast.currentViewport();
-          this.#screencast.notifyMotionActivity();
-          await this.#session.send("Input.dispatchMouseEvent", {
-            type: "mouseWheel",
-            x: options.x ?? Math.round(viewport.width / 2),
-            y: options.y ?? Math.round(viewport.height / 2),
-            deltaX,
-            deltaY,
-          });
-          if (!this.#secretTaint) {
-            // Wait for Chromium's compositor to commit the wheel delta before returning
-            // so subsequent click/snapshot calls read post-scroll viewport coordinates.
-            try {
-              await this.#session.send("Runtime.evaluate", {
-                expression:
-                  "new Promise(r => { const t = setTimeout(r, 80); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); r(); })); })",
-                awaitPromise: true,
-                returnByValue: true,
-              });
-            } catch {
-              // Ignore when page context is navigating or mocked
-            }
+    const actor = options.actor ?? "agent";
+    this.#assertActorAllowed(actor);
+    const result = await this.#runWithEffects(actor, async () => {
+      if (options.target !== undefined) {
+        const backendNodeId = await this.#resolveTargetBackendNodeId(
+          options.target,
+        );
+        await this.#session.send("DOM.scrollIntoViewIfNeeded", {
+          backendNodeId,
+        });
+      }
+      const deltaX = options.deltaX ?? 0;
+      const deltaY = options.deltaY ?? (options.target === undefined ? 400 : 0);
+      if (deltaX !== 0 || deltaY !== 0) {
+        const viewport = this.#screencast.currentViewport();
+        this.#screencast.notifyMotionActivity();
+        await this.#session.send("Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: options.x ?? Math.round(viewport.width / 2),
+          y: options.y ?? Math.round(viewport.height / 2),
+          deltaX,
+          deltaY,
+        });
+        if (!this.#secretTaint) {
+          // Wait for Chromium's compositor to commit the wheel delta before returning
+          // so subsequent click/snapshot calls read post-scroll viewport coordinates.
+          try {
+            await this.#session.send("Runtime.evaluate", {
+              expression:
+                "new Promise(r => { const t = setTimeout(r, 80); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); r(); })); })",
+              awaitPromise: true,
+              returnByValue: true,
+            });
+          } catch {
+            // Ignore when page context is navigating or mocked
           }
         }
-        await this.#refreshPageMeta();
-        return { ok: true as const };
-      },
-    );
+      }
+      await this.#refreshPageMeta();
+      return { ok: true as const };
+    });
     return result;
   }
 
@@ -1013,49 +1085,63 @@ export class BrowserTab {
     options: UploadOptions = {},
   ): Promise<ActionResult> {
     this.#assertOpen();
-    this.#assertActorAllowed(options.actor ?? "agent");
+    const actor = options.actor ?? "agent";
+    this.#assertActorAllowed(actor);
     const roots = options.allowedRoots ?? this.#allowedUploadRoots;
     // Fail-closed realpath validation BEFORE issuing any CDP command.
     const verifiedPaths = await validateUploadPaths(paths, roots);
 
-    const result = await this.#runWithEffects(
-      options.actor ?? "agent",
-      async () => {
-        const backendNodeId = await this.#resolveTargetBackendNodeId(target);
-        await this.#session.send("DOM.setFileInputFiles", {
-          backendNodeId,
-          files: [...verifiedPaths],
-        });
-        await this.#refreshPageMeta();
-        return { ok: true as const };
-      },
-    );
+    const result = await this.#runWithEffects(actor, async () => {
+      const backendNodeId = await this.#resolveTargetBackendNodeId(target);
+      await this.#session.send("DOM.setFileInputFiles", {
+        backendNodeId,
+        files: [...verifiedPaths],
+      });
+      await this.#refreshPageMeta();
+      return { ok: true as const };
+    });
     return result;
   }
 
   public async wait(options: WaitOptions): Promise<ActionResult> {
     this.#assertOpen();
+    if (options.text !== undefined) {
+      assertNotSecretTainted(this.#secretTaint, "waitText");
+    }
+    const hasCondition =
+      options.text !== undefined ||
+      options.url !== undefined ||
+      options.selector !== undefined ||
+      options.networkIdle === true ||
+      options.delayMs !== undefined;
+    if (!hasCondition) {
+      throw new BrowserEngineError(
+        "ACTION_FAILED",
+        "wait() requires at least one condition (text, url, selector, networkIdle, or delayMs).",
+      );
+    }
+
     this.#touch();
     const timeoutMs = clampWaitTimeoutMs(options.timeoutMs);
 
     const result = await this.#runWithEffects("agent", async () => {
-      if (
-        options.delayMs !== undefined &&
-        options.text === undefined &&
-        options.url === undefined &&
-        options.selector === undefined &&
-        options.networkIdle !== true
-      ) {
-        const sleepMs = Math.min(Math.max(0, options.delayMs), timeoutMs);
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, sleepMs);
-          timer.unref();
-        });
+      const deadline = this.#now() + timeoutMs;
+
+      if (options.delayMs !== undefined && options.delayMs > 0) {
+        const sleepMs = Math.min(options.delayMs, timeoutMs);
+        await this.#cancellableSleep(sleepMs);
+      }
+
+      const hasPollCondition =
+        options.text !== undefined ||
+        options.url !== undefined ||
+        options.selector !== undefined ||
+        options.networkIdle === true;
+      if (!hasPollCondition) {
         await this.#refreshPageMeta();
         return { ok: true as const };
       }
 
-      const deadline = this.#now() + timeoutMs;
       let idleSince: number | null = null;
       const pollIntervalMs = 100;
 
@@ -1065,6 +1151,9 @@ export class BrowserTab {
             "CDP_DISCONNECTED",
             "Tab closed while waiting.",
           );
+        }
+        if (options.text !== undefined) {
+          assertNotSecretTainted(this.#secretTaint, "waitText");
         }
 
         const matched = await this.#checkWaitCondition(options, idleSince);
@@ -1083,13 +1172,7 @@ export class BrowserTab {
           );
         }
 
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(
-            resolve,
-            Math.min(pollIntervalMs, remaining),
-          );
-          timer.unref();
-        });
+        await this.#cancellableSleep(Math.min(pollIntervalMs, remaining));
       }
     });
     return result;
@@ -1100,29 +1183,23 @@ export class BrowserTab {
     options: EvaluateOptions = {},
   ): Promise<EvaluateResult> {
     this.#assertOpen();
+    const actor = options.actor ?? "agent";
+    this.#assertActorAllowed(actor);
     assertNotSecretTainted(this.#secretTaint, "evaluate");
     assertEvaluateSize(expression);
 
-    const result = await this.#runWithEffects("agent", async () => {
+    const result = await this.#runWithEffects(actor, async () => {
       const res = await this.#session.send("Runtime.evaluate", {
         expression,
         returnByValue: true,
         awaitPromise: options.awaitPromise ?? true,
       });
-      const exceptionDetails = readRecord(res, "exceptionDetails");
-      const resultObj = readRecord(res, "result");
-      const value = resultObj !== undefined ? resultObj.value : undefined;
-
-      if (exceptionDetails !== undefined) {
-        const exceptionObj = readRecord(exceptionDetails, "exception");
-        const exceptionText =
-          (exceptionObj !== undefined
-            ? readString(exceptionObj, "description")
-            : undefined) ??
-          readString(exceptionDetails, "text") ??
-          "Evaluation threw an exception";
+      const exceptionText = extractExceptionMessage(res);
+      if (exceptionText !== null) {
         return { value: undefined, exception: exceptionText };
       }
+      const resultObj = readRecord(res, "result");
+      const value = resultObj !== undefined ? resultObj.value : undefined;
       return { value };
     });
     return result;
@@ -1133,12 +1210,80 @@ export class BrowserTab {
       return;
     }
     this.#disposed = true;
+    const cancels = [...this.#activeWaitCancels];
+    this.#activeWaitCancels.clear();
+    for (const cancel of cancels) {
+      cancel();
+    }
     this.#screencast.dispose();
     for (const unsub of this.#unsubscribers) {
       unsub();
     }
     this.#unsubscribers.length = 0;
+    this.#networkById.clear();
+    this.#inFlightRequests.clear();
+    this.#networkBuffer.clear();
+    this.#consoleBuffer.clear();
+    this.#refMap.clear();
     this.#session.dispose();
+  }
+
+  async #navigateHistoryDelta(
+    delta: -1 | 1,
+    actor: ActionActor,
+  ): Promise<NavigateResult> {
+    this.#assertOpen();
+    this.#assertActorAllowed(actor);
+    const result = await this.#runWithEffects(actor, async () => {
+      const history = await this.#session.send("Page.getNavigationHistory");
+      const currentIndex = readNumber(history, "currentIndex") ?? 0;
+      const entries = readArray(history, "entries") ?? [];
+      const targetIndex = currentIndex + delta;
+      if (targetIndex < 0 || targetIndex >= entries.length) {
+        await this.#refreshPageMeta();
+        return { url: this.#url, title: this.#title };
+      }
+      const targetEntry = entries[targetIndex];
+      if (!isRecord(targetEntry)) {
+        await this.#refreshPageMeta();
+        return { url: this.#url, title: this.#title };
+      }
+      const targetUrl = readString(targetEntry, "url");
+      if (targetUrl !== undefined) {
+        validateNavigationUrl(targetUrl);
+      }
+      const entryId = readNumber(targetEntry, "id");
+      if (entryId !== undefined) {
+        const isSameDoc =
+          targetUrl !== undefined && isSameDocumentUrl(this.#url, targetUrl);
+        const timeoutMs = isSameDoc ? 1500 : 10_000;
+        const waiter = this.#waitForLoadEvent(timeoutMs, this.#mainFrameId);
+        try {
+          await this.#session.send("Page.navigateToHistoryEntry", { entryId });
+          const outcome = await waiter.promise;
+          if (
+            outcome.timedOut &&
+            !isSameDoc &&
+            this.#currentActionLoadError === null
+          ) {
+            this.#currentActionLoadError = `History navigation timed out after ${String(timeoutMs)}ms`;
+          }
+        } catch (error: unknown) {
+          waiter.cancel();
+          throw error;
+        }
+      }
+      await this.#refreshPageMeta();
+      this.#resetSnapshotAndRefs();
+      return { url: this.#url, title: this.#title };
+    });
+    return result;
+  }
+
+  #resetSnapshotAndRefs(): void {
+    this.#refMap.clear();
+    this.#lastSnapshotKey = null;
+    this.#lastSnapshotLines = null;
   }
 
   #bindCdpEvents(): void {
@@ -1158,15 +1303,26 @@ export class BrowserTab {
           ...(defaultPrompt !== undefined ? { defaultPrompt } : {}),
         };
 
-        const decision =
-          this.#dialogPolicy?.onDialog !== undefined
-            ? this.#dialogPolicy.onDialog(info)
-            : { accept: type === "alert" };
+        let decision: {
+          readonly accept: boolean;
+          readonly promptText?: string;
+        } = {
+          accept: type === "alert",
+        };
+        if (this.#dialogPolicy?.onDialog !== undefined) {
+          try {
+            decision = this.#dialogPolicy.onDialog(info);
+          } catch {
+            // Fail safe: dismiss dialog rather than permanently deadlocking the tab.
+            decision = { accept: false };
+          }
+        }
 
         this.#dialogHistory.push({
           type,
           message,
           accepted: decision.accept,
+          tainted: this.#secretTaint,
         });
 
         const handleParams: Record<string, unknown> = {
@@ -1189,7 +1345,31 @@ export class BrowserTab {
         if (readString(frame, "parentId") !== undefined) {
           return;
         }
+        const frameId = readString(frame, "id");
+        if (frameId !== undefined) {
+          this.#mainFrameId = frameId;
+        }
         const url = readString(frame, "url");
+        if (url !== undefined) {
+          this.#url = url;
+          this.#inFlightRequests.clear();
+          this.#resetSnapshotAndRefs();
+          this.#emitState();
+        }
+      }),
+    );
+
+    this.#unsubscribers.push(
+      this.#session.onEvent("Page.navigatedWithinDocument", (params) => {
+        const frameId = readString(params, "frameId");
+        if (
+          this.#mainFrameId !== undefined &&
+          frameId !== undefined &&
+          frameId !== this.#mainFrameId
+        ) {
+          return;
+        }
+        const url = readString(params, "url");
         if (url !== undefined) {
           this.#url = url;
           this.#emitState();
@@ -1283,6 +1463,28 @@ export class BrowserTab {
         const requestHeaders = stripSensitiveHeaders(
           readRecord(request, "headers"),
         );
+
+        const existing = this.#networkById.get(requestId);
+        if (existing !== undefined) {
+          // HTTP redirect reuses requestId: update in place instead of duplicating.
+          existing.url = url;
+          existing.method = method;
+          if (resourceType !== undefined) {
+            existing.resourceType = resourceType;
+          }
+          existing.requestHeaders = {
+            ...existing.requestHeaders,
+            ...requestHeaders,
+          };
+          existing.startedAt = this.#now();
+          if (this.#secretTaint) {
+            existing.tainted = true;
+          }
+          this.#inFlightRequests.add(requestId);
+          this.#networkBuffer.updateBytes(existing);
+          return;
+        }
+
         const record: MutableNetworkRecord = {
           requestId,
           url,
@@ -1291,6 +1493,7 @@ export class BrowserTab {
           requestHeaders,
           responseHeaders: {},
           startedAt: this.#now(),
+          tainted: this.#secretTaint,
         };
         this.#inFlightRequests.add(requestId);
         this.#networkById.set(requestId, record);
@@ -1312,6 +1515,10 @@ export class BrowserTab {
           ...existing.requestHeaders,
           ...stripSensitiveHeaders(readRecord(params, "headers")),
         };
+        if (this.#secretTaint) {
+          existing.tainted = true;
+        }
+        this.#networkBuffer.updateBytes(existing);
       }),
     );
 
@@ -1338,9 +1545,15 @@ export class BrowserTab {
         if (mimeType !== undefined) {
           existing.mimeType = mimeType;
         }
-        existing.responseHeaders = stripSensitiveHeaders(
-          readRecord(response, "headers"),
-        );
+        // Merge headers so earlier responseReceivedExtraInfo headers are preserved.
+        existing.responseHeaders = {
+          ...existing.responseHeaders,
+          ...stripSensitiveHeaders(readRecord(response, "headers")),
+        };
+        if (this.#secretTaint) {
+          existing.tainted = true;
+        }
+        this.#networkBuffer.updateBytes(existing);
       }),
     );
 
@@ -1358,6 +1571,10 @@ export class BrowserTab {
           ...existing.responseHeaders,
           ...stripSensitiveHeaders(readRecord(params, "headers")),
         };
+        if (this.#secretTaint) {
+          existing.tainted = true;
+        }
+        this.#networkBuffer.updateBytes(existing);
       }),
     );
 
@@ -1388,10 +1605,19 @@ export class BrowserTab {
         this.#inFlightRequests.delete(requestId);
         const existing = this.#networkById.get(requestId);
         const errorText = readString(params, "errorText") ?? "Network error";
+        const resourceType =
+          readString(params, "type") ?? existing?.resourceType;
         if (existing !== undefined) {
           existing.failed = true;
           existing.errorText = errorText;
           existing.finishedAt = this.#now();
+          this.#networkBuffer.updateBytes(existing);
+        }
+        if (
+          resourceType === "Document" &&
+          this.#currentActionLoadError === null
+        ) {
+          this.#currentActionLoadError = errorText;
         }
       }),
     );
@@ -1399,7 +1625,11 @@ export class BrowserTab {
 
   #pushConsoleEntry(entry: Omit<ConsoleEntry, "seq">): void {
     const seq = this.#consoleBuffer.currentSeq() + 1;
-    this.#consoleBuffer.push({ ...entry, seq });
+    this.#consoleBuffer.push({
+      ...entry,
+      seq,
+      tainted: this.#secretTaint,
+    });
     if (entry.level === "error") {
       this.#consoleErrorCount += 1;
     }
@@ -1409,47 +1639,80 @@ export class BrowserTab {
     actor: ActionActor,
     fn: () => Promise<T>,
   ): Promise<T & { readonly effects: ActionEffects }> {
-    this.#touch();
-    const prevController = this.#controller;
-    if (actor === "agent" && prevController === "idle") {
-      this.#controller = "agent";
-      this.#emitState();
-    }
+    const prev = this.#actionTail;
+    const { promise: nextTail, resolve: release } =
+      Promise.withResolvers<void>();
+    this.#actionTail = nextTail;
 
-    const urlBefore = this.#url;
-    const consoleSeqBefore = this.#consoleBuffer.currentSeq();
-    const dialogSeqBefore = this.#dialogHistory.currentSeq();
-    const openedSeqBefore = this.#openedTabHistory.currentSeq();
-    this.#lastLoadError = null;
-
+    await prev;
     try {
-      const payload = await fn();
-      const newConsoleErrors = this.#consoleBuffer
-        .since(consoleSeqBefore)
-        .filter((entry) => entry.level === "error")
-        .slice(0, MAX_EFFECT_CONSOLE_ERRORS)
-        .map((entry) => entry.text);
-      const dialogsHandled = this.#dialogHistory.since(dialogSeqBefore);
-      const openedTabIds = this.#openedTabHistory.since(openedSeqBefore);
-
-      const effects: ActionEffects = {
-        urlChanged: this.#url !== urlBefore,
-        url: this.#url,
-        title: this.#title,
-        newConsoleErrors,
-        loadError: this.#lastLoadError,
-        dialogsHandled,
-        openedTabIds,
-      };
-      return { ...payload, effects };
-    } finally {
-      if (actor === "agent" && this.#controller === "agent") {
-        this.#controller = "idle";
-      }
+      this.#assertOpen();
       this.#touch();
-      if (!this.#disposed) {
-        this.#emitState();
+      if (actor === "agent") {
+        this.#activeAgentActions += 1;
+        if (this.#controller === "idle") {
+          this.#controller = "agent";
+          this.#emitState();
+        }
       }
+
+      const urlBefore = this.#url;
+      const consoleSeqBefore = this.#consoleBuffer.currentSeq();
+      const dialogSeqBefore = this.#dialogHistory.currentSeq();
+      const openedSeqBefore = this.#openedTabHistory.currentSeq();
+      this.#currentActionLoadError = null;
+
+      try {
+        const payload = await fn();
+        if (this.#flushPendingAdoptions !== undefined) {
+          await this.#flushPendingAdoptions();
+        }
+
+        const newConsoleErrors = this.#secretTaint
+          ? []
+          : this.#consoleBuffer
+              .since(consoleSeqBefore)
+              .filter((entry) => !entry.tainted && entry.level === "error")
+              .slice(0, MAX_EFFECT_CONSOLE_ERRORS)
+              .map((entry) => entry.text);
+
+        const dialogsHandled: DialogHandledRecord[] = this.#dialogHistory
+          .since(dialogSeqBefore)
+          .map((record) => ({
+            type: record.type,
+            message:
+              record.tainted || this.#secretTaint
+                ? "[redacted]"
+                : record.message,
+            accepted: record.accepted,
+          }));
+
+        const openedTabIds = this.#openedTabHistory.since(openedSeqBefore);
+
+        const effects: ActionEffects = {
+          urlChanged: this.#url !== urlBefore,
+          url: this.#url,
+          title: this.#title,
+          newConsoleErrors,
+          loadError: this.#currentActionLoadError,
+          dialogsHandled,
+          openedTabIds,
+        };
+        return { ...payload, effects };
+      } finally {
+        if (actor === "agent") {
+          this.#activeAgentActions = Math.max(0, this.#activeAgentActions - 1);
+          if (this.#activeAgentActions === 0 && this.#controller === "agent") {
+            this.#controller = "idle";
+          }
+        }
+        this.#touch();
+        if (!this.#disposed) {
+          this.#emitState();
+        }
+      }
+    } finally {
+      release();
     }
   }
 
@@ -1479,13 +1742,22 @@ export class BrowserTab {
     }
   }
 
-  #waitForLoadEvent(timeoutMs: number): {
-    readonly promise: Promise<void>;
+  #waitForLoadEvent(
+    timeoutMs: number,
+    initialExpectedFrameId: string | undefined,
+  ): {
+    readonly promise: Promise<{
+      readonly timedOut: boolean;
+      readonly cancelled: boolean;
+    }>;
+    readonly setExpectedFrameId: (frameId: string) => void;
     readonly cancel: () => void;
   } {
     let settled = false;
+    let expectedFrameId = initialExpectedFrameId;
     let unsubLoad: (() => void) | null = null;
-    let unsubDom: (() => void) | null = null;
+    let unsubStop: (() => void) | null = null;
+    let unsubSameDoc: (() => void) | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
     const cleanup = (): void => {
@@ -1497,39 +1769,108 @@ export class BrowserTab {
         unsubLoad();
         unsubLoad = null;
       }
-      if (unsubDom !== null) {
-        unsubDom();
-        unsubDom = null;
+      if (unsubStop !== null) {
+        unsubStop();
+        unsubStop = null;
       }
+      if (unsubSameDoc !== null) {
+        unsubSameDoc();
+        unsubSameDoc = null;
+      }
+      this.#activeWaitCancels.delete(cancelFn);
     };
 
-    let resolveOuter: (() => void) | null = null;
-    const promise = new Promise<void>((resolve) => {
-      resolveOuter = resolve;
-      const finish = (): void => {
-        if (settled) {
+    const { promise, resolve } = Promise.withResolvers<{
+      readonly timedOut: boolean;
+      readonly cancelled: boolean;
+    }>();
+
+    const finish = (timedOut: boolean, cancelled: boolean): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve({ timedOut, cancelled });
+    };
+
+    const cancelFn = (): void => {
+      finish(false, true);
+    };
+    this.#activeWaitCancels.add(cancelFn);
+
+    unsubLoad = this.#session.onEvent("Page.loadEventFired", () => {
+      finish(false, false);
+    });
+    unsubStop = this.#session.onEvent("Page.frameStoppedLoading", (params) => {
+      const frameId = readString(params, "frameId");
+      if (
+        expectedFrameId !== undefined &&
+        frameId !== undefined &&
+        frameId !== expectedFrameId
+      ) {
+        return;
+      }
+      finish(false, false);
+    });
+    unsubSameDoc = this.#session.onEvent(
+      "Page.navigatedWithinDocument",
+      (params) => {
+        const frameId = readString(params, "frameId");
+        if (
+          expectedFrameId !== undefined &&
+          frameId !== undefined &&
+          frameId !== expectedFrameId
+        ) {
           return;
         }
-        settled = true;
-        cleanup();
-        resolve();
-      };
-      unsubLoad = this.#session.onEvent("Page.loadEventFired", finish);
-      unsubDom = this.#session.onEvent("Page.frameStoppedLoading", finish);
-      timer = setTimeout(finish, timeoutMs);
-      timer.unref();
-    });
+        finish(false, false);
+      },
+    );
+    timer = setTimeout(() => {
+      finish(true, false);
+    }, timeoutMs);
+    timer.unref();
 
     return {
       promise,
-      cancel(): void {
-        if (!settled) {
-          settled = true;
-          cleanup();
-          resolveOuter?.();
-        }
+      setExpectedFrameId(frameId: string): void {
+        expectedFrameId = frameId;
       },
+      cancel: cancelFn,
     };
+  }
+
+  async #cancellableSleep(ms: number): Promise<void> {
+    if (this.#disposed || this.#session.isClosed()) {
+      throw new BrowserEngineError(
+        "CDP_DISCONNECTED",
+        `Tab "${this.tabId}" closed while sleeping.`,
+      );
+    }
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const cancel = (): void => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      this.#activeWaitCancels.delete(cancel);
+      reject(
+        new BrowserEngineError(
+          "CDP_DISCONNECTED",
+          `Tab "${this.tabId}" closed while waiting.`,
+        ),
+      );
+    };
+    this.#activeWaitCancels.add(cancel);
+    timer = setTimeout(() => {
+      timer = null;
+      this.#activeWaitCancels.delete(cancel);
+      resolve();
+    }, ms);
+    timer.unref();
+    await promise;
   }
 
   async #safeHandleDialog(
@@ -1542,6 +1883,54 @@ export class BrowserTab {
       );
     } catch {
       // Ignore dialog-already-closed or disconnect race
+    }
+  }
+
+  async #releaseRemoteObject(objectId: string): Promise<void> {
+    if (this.#disposed || this.#session.isClosed()) {
+      return;
+    }
+    try {
+      await this.#session.sendBypass("Runtime.releaseObject", { objectId });
+    } catch {
+      // Ignore release failures on navigation/disconnect
+    }
+  }
+
+  async #callElementFunction(
+    backendNodeId: number,
+    args: readonly Readonly<Record<string, unknown>>[],
+    functionDeclaration: string,
+    actionLabel: string,
+  ): Promise<void> {
+    const objectId = await this.#resolveNodeObjectId(backendNodeId);
+    try {
+      const res = await this.#session.send("Runtime.callFunctionOn", {
+        objectId,
+        arguments: args,
+        returnByValue: true,
+        functionDeclaration,
+      });
+      const exceptionText = extractExceptionMessage(res);
+      if (exceptionText !== null) {
+        throw new BrowserEngineError(
+          "ACTION_FAILED",
+          `${actionLabel} failed: ${exceptionText}`,
+        );
+      }
+      const resultObj = readRecord(res, "result");
+      const valObj =
+        resultObj !== undefined ? readRecord(resultObj, "value") : undefined;
+      if (valObj !== undefined && readBoolean(valObj, "ok") === false) {
+        const reason =
+          readString(valObj, "reason") ?? `${actionLabel.toLowerCase()} failed`;
+        throw new BrowserEngineError(
+          "ACTION_FAILED",
+          `${actionLabel} failed: ${reason}`,
+        );
+      }
+    } finally {
+      await this.#releaseRemoteObject(objectId);
     }
   }
 
@@ -1558,42 +1947,56 @@ export class BrowserTab {
     // actionability (visible + not disabled) is always verified.
     try {
       const objectId = await this.#resolveNodeObjectId(backendNodeId);
-      const rectRes = await this.#session.send("Runtime.callFunctionOn", {
-        objectId,
-        returnByValue: true,
-        functionDeclaration: `function() {
-          if (this.disabled) {
-            return { x: 0, y: 0, width: 0, height: 0, disabled: true };
+      try {
+        const rectRes = await this.#session.send("Runtime.callFunctionOn", {
+          objectId,
+          returnByValue: true,
+          functionDeclaration: `function() {
+            if (this.disabled || this.getAttribute?.("aria-disabled") === "true") {
+              return { x: 0, y: 0, width: 0, height: 0, disabled: true, hidden: false };
+            }
+            const style = window.getComputedStyle(this);
+            if (style && (style.visibility === "hidden" || style.display === "none")) {
+              return { x: 0, y: 0, width: 0, height: 0, disabled: false, hidden: true };
+            }
+            if (typeof this.scrollIntoView === "function") {
+              this.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+            }
+            const r = this.getBoundingClientRect();
+            return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height, disabled: false, hidden: false };
+          }`,
+        });
+        const resultObj = readRecord(rectRes, "result");
+        const rect =
+          resultObj !== undefined ? readRecord(resultObj, "value") : undefined;
+        if (rect !== undefined) {
+          if (readBoolean(rect, "disabled") === true) {
+            throw new BrowserEngineError(
+              "ACTION_FAILED",
+              "Target element is disabled and cannot be clicked.",
+            );
           }
-          if (typeof this.scrollIntoView === "function") {
-            this.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+          if (readBoolean(rect, "hidden") === true) {
+            throw new BrowserEngineError(
+              "ACTION_FAILED",
+              "Target element is hidden and cannot be clicked.",
+            );
           }
-          const r = this.getBoundingClientRect();
-          return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height, disabled: false };
-        }`,
-      });
-      const resultObj = readRecord(rectRes, "result");
-      const rect =
-        resultObj !== undefined ? readRecord(resultObj, "value") : undefined;
-      if (rect !== undefined) {
-        if (readBoolean(rect, "disabled") === true) {
-          throw new BrowserEngineError(
-            "ACTION_FAILED",
-            "Target element is disabled and cannot be clicked.",
-          );
+          const width = readNumber(rect, "width") ?? 0;
+          const height = readNumber(rect, "height") ?? 0;
+          if (width <= 0 || height <= 0) {
+            throw new BrowserEngineError(
+              "ACTION_FAILED",
+              "Target element is not visible (zero bounding box).",
+            );
+          }
+          return {
+            x: readNumber(rect, "x") ?? 0,
+            y: readNumber(rect, "y") ?? 0,
+          };
         }
-        const width = readNumber(rect, "width") ?? 0;
-        const height = readNumber(rect, "height") ?? 0;
-        if (width <= 0 || height <= 0) {
-          throw new BrowserEngineError(
-            "ACTION_FAILED",
-            "Target element is not visible (zero bounding box).",
-          );
-        }
-        return {
-          x: readNumber(rect, "x") ?? 0,
-          y: readNumber(rect, "y") ?? 0,
-        };
+      } finally {
+        await this.#releaseRemoteObject(objectId);
       }
     } catch (error: unknown) {
       if (
@@ -1734,21 +2137,39 @@ export class BrowserTab {
     if (options.selector !== undefined) {
       try {
         await this.#resolveSelectorBackendNodeId(options.selector);
-      } catch {
-        return { satisfied: false, idleSince: null };
+      } catch (error: unknown) {
+        // Only retry missing elements; propagate syntax / protocol / disconnect errors immediately.
+        if (
+          error instanceof BrowserEngineError &&
+          error.code === "ACTION_FAILED"
+        ) {
+          return { satisfied: false, idleSince: null };
+        }
+        throw error;
       }
     }
 
     if (options.text !== undefined) {
-      const evalRes = await this.#session.send("Runtime.evaluate", {
-        expression: `Boolean(document.body && document.body.innerText && document.body.innerText.includes(${JSON.stringify(options.text)}))`,
-        returnByValue: true,
-      });
-      const resultObj = readRecord(evalRes, "result");
-      const found =
-        resultObj !== undefined ? readBoolean(resultObj, "value") : false;
-      if (found !== true) {
-        return { satisfied: false, idleSince: null };
+      try {
+        const evalRes = await this.#session.send("Runtime.evaluate", {
+          expression: `Boolean(document.body && document.body.innerText && document.body.innerText.includes(${JSON.stringify(options.text)}))`,
+          returnByValue: true,
+        });
+        const resultObj = readRecord(evalRes, "result");
+        const found =
+          resultObj !== undefined ? readBoolean(resultObj, "value") : false;
+        if (found !== true) {
+          return { satisfied: false, idleSince: null };
+        }
+      } catch (error: unknown) {
+        // Retry transient execution-context errors mid-navigation.
+        if (
+          error instanceof BrowserEngineError &&
+          error.code === "CDP_PROTOCOL_ERROR"
+        ) {
+          return { satisfied: false, idleSince: null };
+        }
+        throw error;
       }
     }
 
@@ -1777,10 +2198,19 @@ export class BrowserTab {
   }
 
   #assertActorAllowed(actor: ActionActor): void {
-    if (actor === "agent" && this.#controller === "human") {
+    if (actor !== "agent") {
+      return;
+    }
+    if (this.#controller === "human") {
       throw new BrowserEngineError(
         "HUMAN_IN_CONTROL",
         `Tab "${this.tabId}" is currently under human takeover control.`,
+      );
+    }
+    if (this.#secretTaint) {
+      throw new BrowserEngineError(
+        "SECRET_TAINT_BLOCKED",
+        `Tab "${this.tabId}" is under secretTaint privacy protection; agent actions are blocked.`,
       );
     }
   }
