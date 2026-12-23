@@ -6,7 +6,7 @@
 
 ## 代码规范
 
-写和审都对照[代码规范](docs/code-standards.md)。
+写和审都对照[代码规范](docs/code-standards.md)。已在 GitHub Actions `Commit gate`（`.github/workflows/check.yml`）覆盖的测试（全量 `pnpm test`、`pnpm test:client` 等）不需要在本机重复跑，以 PR 上的 CI `Commit gate` 为准；本机只需跑开发定位所需的定向测试以及不在 `Commit gate` 里的检查（如 macOS/Windows 专有路径、真实环境/实验 sshd 或原生 LayerFS 验证）。
 
 ## 用户可见的文案
 

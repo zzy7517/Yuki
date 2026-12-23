@@ -185,6 +185,22 @@ test("SQLite raw log plugin shows project memory on direct chats, lists L0 cache
   expect(
     app.shows("text:L0 Hot Cache\n• merge_policy: Use squash merge [events 1]"),
   ).toBe(false);
+  // Inspect L0 source evidence via a single capped batch (max 5 IDs), handle failure/retry, and clear stale cache on refresh
+  await app.press("label:Fail next evidence");
+  await app.press("label:Evidence");
+  await app.waitFor("text:Could not load memory");
+  await app.press("label:Hide evidence");
+  await app.press("label:Evidence");
+  await app.waitFor(
+    "text:[conv:alpha#1] Always use squash merge on main. (batch=5, calls=2)",
+  );
+  await app.press("label:Archive evidence");
+  await app.press("label:Refresh memory");
+  // Refresh clears cached evidence; expanding again re-fetches and reflects archived source log
+  await app.press("label:Evidence");
+  await app.waitFor("text:Source log unavailable");
+  await app.press("label:Hide evidence");
+  expect(app.shows("text:Source log unavailable")).toBe(false);
   await app.press("label:Invalidate");
   expect(app.shows("text:merge_policy: Use squash merge")).toBe(false);
   // Failed search must display an error state rather than pretending there were no matches
@@ -199,4 +215,12 @@ test("SQLite raw log plugin shows project memory on direct chats, lists L0 cache
     "text:[conv:alpha#7] cargo test --release --test leak_repro",
   );
   expect(app.shows("text:Could not load memory")).toBe(false);
+});
+
+test("SQLite panel hides L0 evidence button on older hosts without conversations.readMemoryEvents", async () => {
+  const app = await show("sqliteLegacy");
+  await app.waitFor("label:Project memory");
+  await app.press("label:Project memory");
+  await app.waitFor("text:merge_policy: Use squash merge");
+  expect(app.shows("label:Evidence")).toBe(false);
 });

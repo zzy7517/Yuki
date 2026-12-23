@@ -495,6 +495,68 @@ export function productMemory({
     op(
       wire,
       "conversations",
+      "readMemoryEvents",
+      (args) => {
+        const id = args.string("conversationId");
+        const rawIds = args.raw("eventIds");
+        if (
+          !Array.isArray(rawIds) ||
+          rawIds.length === 0 ||
+          rawIds.length > 5
+        ) {
+          throw new Refusal(
+            "invalid_event",
+            "Choose between 1 and 5 valid memory events.",
+          );
+        }
+        const eventIds: number[] = [];
+        for (const item of rawIds) {
+          if (
+            typeof item !== "number" ||
+            !Number.isSafeInteger(item) ||
+            item < 1
+          ) {
+            throw new Refusal("invalid_event", "Choose valid memory events.");
+          }
+          eventIds.push(item);
+        }
+        const offset = args.optionalInteger("offset");
+        const limit = args.optionalInteger("limit");
+        if (
+          offset !== undefined &&
+          (!Number.isSafeInteger(offset) || offset < 0)
+        ) {
+          throw new Refusal("invalid_range", "Choose a valid memory offset.");
+        }
+        if (
+          limit !== undefined &&
+          (!Number.isSafeInteger(limit) || limit < 1 || limit > 48_000)
+        ) {
+          throw new Refusal("invalid_range", "Choose a valid memory limit.");
+        }
+        const scopes = searchScopesFor(id);
+        if (scopes === undefined) {
+          throw new Refusal("memory_scope", "Open a Leader or project chat.");
+        }
+        try {
+          return {
+            events: memoryLog.readEventsFull(scopes, eventIds, {
+              ...(offset === undefined ? {} : { offset }),
+              ...(limit === undefined ? {} : { limit }),
+            }),
+          };
+        } catch {
+          throw new Refusal(
+            "memory_unavailable",
+            "Could not read saved memories.",
+          );
+        }
+      },
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "conversations",
       "searchMemory",
       (args) => {
         const id = args.string("conversationId");

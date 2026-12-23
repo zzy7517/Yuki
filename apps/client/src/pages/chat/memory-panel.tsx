@@ -3,6 +3,7 @@ import type {
   ConversationResults,
   GlobalLeaderView,
   MemoryCacheEntry,
+  MemoryEventEvidence,
   MemorySearchHit,
   MemorySettings,
 } from "@yuki/client-contracts";
@@ -23,6 +24,14 @@ import { hostIdentity } from "../../services/host-storage-key";
 import { Disclosure } from "../../ui";
 
 type Page = ConversationResults["readMemory"];
+
+interface EvidenceState {
+  open: boolean;
+  busy: boolean;
+  failed: boolean;
+  loaded: boolean;
+  items: MemoryEventEvidence[];
+}
 
 function stripInlineHotCache(text: string): string {
   if (!text.startsWith("L0 Hot Cache\n")) {
@@ -137,6 +146,8 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
   const hits = signal<MemorySearchHit[] | undefined>();
   const cacheEntries = signal<MemoryCacheEntry[]>([]);
   const cacheLoaded = signal(false);
+  const evidence = signal<Record<string, EvidenceState>>({});
+  let evidenceEpoch = 0;
   let closed = false;
   const isClosed = (): boolean => closed;
   cleanup(() => {
@@ -213,10 +224,91 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
         id,
       });
       if (!isClosed()) {
+        evidenceEpoch += 1;
         cacheEntries.set(cacheEntries().filter((entry) => entry.id !== id));
+        const nextEvidence = { ...evidence() };
+        delete nextEvidence[id];
+        evidence.set(nextEvidence);
       }
     } catch {
       // Keep existing list on transient error.
+    }
+  }
+
+  async function toggleEvidence(entry: MemoryCacheEntry): Promise<void> {
+    if (
+      isClosed() ||
+      !host.can("conversations.readMemoryEvents") ||
+      entry.sourceEventIds.length === 0
+    ) {
+      return;
+    }
+    const id = entry.id;
+    const prev = evidence()[id];
+    if (prev?.open) {
+      evidence.set({
+        ...evidence(),
+        [id]: { ...prev, open: false },
+      });
+      return;
+    }
+    if (prev?.busy) {
+      evidence.set({
+        ...evidence(),
+        [id]: { ...prev, open: true },
+      });
+      return;
+    }
+    if (prev?.loaded && !prev.failed) {
+      evidence.set({
+        ...evidence(),
+        [id]: { ...prev, open: true },
+      });
+      return;
+    }
+    const requestEpoch = evidenceEpoch;
+    evidence.set({
+      ...evidence(),
+      [id]: {
+        open: true,
+        busy: true,
+        failed: false,
+        loaded: false,
+        items: prev?.items ?? [],
+      },
+    });
+    try {
+      const answer = await host.call("conversations", "readMemoryEvents", {
+        conversationId: props.id,
+        eventIds: entry.sourceEventIds.slice(0, 5),
+        offset: 0,
+        limit: 1200,
+      });
+      if (isClosed() || requestEpoch !== evidenceEpoch) return;
+      const current = evidence()[id];
+      evidence.set({
+        ...evidence(),
+        [id]: {
+          open: current?.open ?? true,
+          busy: false,
+          failed: false,
+          loaded: true,
+          items: answer.events,
+        },
+      });
+    } catch {
+      if (isClosed() || requestEpoch !== evidenceEpoch) return;
+      const current = evidence()[id];
+      evidence.set({
+        ...evidence(),
+        [id]: {
+          open: current?.open ?? true,
+          busy: false,
+          failed: true,
+          loaded: false,
+          items: [],
+        },
+      });
     }
   }
 
@@ -237,6 +329,8 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
       result.set(answer);
       page.set(number);
       if (answer.provider === "sqlite") {
+        evidenceEpoch += 1;
+        evidence.set({});
         await loadCache();
       }
     } catch {
@@ -344,19 +438,76 @@ function MemoryReader(props: { id: string; phone: boolean }): JSX.Element {
           </Label>
           <Each of={cacheEntries()} key={(entry) => entry.id}>
             {(entry) => (
-              <View style={{ ...row, gap: space[8] }}>
-                <Selectable style={{ flex: 1, minWidth: 0 }}>
-                  <Label variant={props.phone ? "body" : "small"}>
-                    {`${entry().key}: ${entry().value}`}
-                  </Label>
-                </Selectable>
-                <If when={host.can("conversations.invalidateMemoryCache")}>
-                  <Button
-                    tone="ghost"
-                    size={size()}
-                    label={uiText("memoryCacheInvalidate")}
-                    onPress={() => void invalidateCache(entry().id)}
-                  />
+              <View style={{ gap: space[4] }}>
+                <View style={{ ...row, gap: space[8] }}>
+                  <Selectable style={{ flex: 1, minWidth: 0 }}>
+                    <Label variant={props.phone ? "body" : "small"}>
+                      {`${entry().key}: ${entry().value}`}
+                    </Label>
+                  </Selectable>
+                  <If
+                    when={
+                      host.can("conversations.readMemoryEvents") &&
+                      entry().sourceEventIds.length > 0
+                    }
+                  >
+                    <Button
+                      tone="ghost"
+                      size={size()}
+                      busy={evidence()[entry().id]?.busy === true}
+                      label={uiText(
+                        evidence()[entry().id]?.open === true
+                          ? "memoryCacheHideEvidence"
+                          : "memoryCacheEvidence",
+                      )}
+                      onPress={() => void toggleEvidence(entry())}
+                    />
+                  </If>
+                  <If when={host.can("conversations.invalidateMemoryCache")}>
+                    <Button
+                      tone="ghost"
+                      size={size()}
+                      label={uiText("memoryCacheInvalidate")}
+                      onPress={() => void invalidateCache(entry().id)}
+                    />
+                  </If>
+                </View>
+                <If when={evidence()[entry().id]?.open === true}>
+                  <View style={{ paddingLeft: space[12], gap: space[4] }}>
+                    <If when={evidence()[entry().id]?.failed === true}>
+                      <Label variant="small" tone="red">
+                        {uiText("memoryReadFailed")}
+                      </Label>
+                    </If>
+                    <If
+                      when={
+                        evidence()[entry().id]?.failed !== true &&
+                        evidence()[entry().id]?.busy !== true
+                      }
+                    >
+                      <If
+                        when={(evidence()[entry().id]?.items.length ?? 0) > 0}
+                        else={
+                          <Label variant="small" tone="muted">
+                            {uiText("memoryCacheEvidenceEmpty")}
+                          </Label>
+                        }
+                      >
+                        <Selectable style={{ gap: space[4] }}>
+                          <Each
+                            of={evidence()[entry().id]?.items ?? []}
+                            key={(ev) => String(ev.eventId)}
+                          >
+                            {(ev) => (
+                              <Label variant="small" tone="muted">
+                                {`[${ev().sessionId}#${ev().seq}] ${ev().text}${ev().hasMore ? "…" : ""}`}
+                              </Label>
+                            )}
+                          </Each>
+                        </Selectable>
+                      </If>
+                    </If>
+                  </View>
                 </If>
               </View>
             )}

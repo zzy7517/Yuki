@@ -9,6 +9,9 @@ import type {
 import { MEMORY_LOG_MANIFEST, MEMORY_LOG_PLUGIN_ID } from "./manifest";
 import {
   MemoryLogStore,
+  type EventFullSliceResult,
+  type FailureHit,
+  type FileHistoryHit,
   type HostSyncResolvers,
   type ReadOnlyQueryResult,
   type ReadWindowResult,
@@ -20,6 +23,9 @@ export { MEMORY_LOG_MANIFEST, MEMORY_LOG_PLUGIN_ID } from "./manifest";
 export { MEMORY_LOG_TOOL_INSTRUCTIONS } from "./tools";
 export { MemoryLogStore } from "./store";
 export type {
+  EventFullSliceResult,
+  FailureHit,
+  FileHistoryHit,
   HostSyncResolvers,
   ReadOnlyQueryResult,
   ReadWindowResult,
@@ -103,6 +109,13 @@ export class MemoryLogPlugin implements HostPlugin {
           this.sync();
         },
         scope: resolveScope,
+        currentSessionId: () => {
+          const convId =
+            typeof sessionCtx.conversationId === "function"
+              ? sessionCtx.conversationId()
+              : sessionCtx.conversationId;
+          return convId ? this.conversationSessionId(convId) : null;
+        },
       });
     });
 
@@ -252,6 +265,71 @@ export class MemoryLogPlugin implements HostPlugin {
     }
     return this.#withReadableStore((store) =>
       store.readWindow(scopes, sessionId, fromSeq, toSeq),
+    );
+  }
+
+  readAround(
+    scopes: readonly string[],
+    sessionId: string,
+    aroundSeq: number,
+    options?: { before?: number; after?: number; maxChars?: number },
+  ): ReadWindowResult | null {
+    if (this.#active) {
+      this.sync();
+    }
+    return this.#withReadableStore((store) =>
+      store.readAround(scopes, sessionId, aroundSeq, options),
+    );
+  }
+
+  readEventsFull(
+    scopes: readonly string[],
+    eventIds: readonly number[],
+    options?: { offset?: number; limit?: number },
+  ): EventFullSliceResult[] {
+    if (this.#active) {
+      this.sync();
+    }
+    return this.#withReadableStore((store) =>
+      store.readEventsFull(scopes, eventIds, options),
+    );
+  }
+
+  readEventFull(
+    scopes: readonly string[],
+    eventId: number,
+    options?: { offset?: number; limit?: number },
+  ): EventFullSliceResult | null {
+    if (this.#active) {
+      this.sync();
+    }
+    return this.#withReadableStore((store) =>
+      store.readEventFull(scopes, eventId, options),
+    );
+  }
+
+  fileHistory(
+    scopes: readonly string[],
+    filePath: string,
+    options?: { limit?: number; sessionId?: string },
+  ): FileHistoryHit[] {
+    if (this.#active) {
+      this.sync();
+    }
+    return this.#withReadableStore((store) =>
+      store.fileHistory(scopes, filePath, options),
+    );
+  }
+
+  listFailures(
+    scopes: readonly string[],
+    options?: { limit?: number; sessionId?: string; toolName?: string },
+  ): FailureHit[] {
+    if (this.#active) {
+      this.sync();
+    }
+    return this.#withReadableStore((store) =>
+      store.listFailures(scopes, options),
     );
   }
 
