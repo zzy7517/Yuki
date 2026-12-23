@@ -1,5 +1,6 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { promisify } from "node:util";
 import {
   lstat,
   mkdir,
@@ -41,6 +42,8 @@ export const GIT_BLOB_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_BASELINES_PER_PROJECT = 1;
 const DEFAULT_MAX_UNREFERENCED_PROJECTS = 8;
 
+const run = promisify(execFile);
+
 const hash = (...parts: string[]): string =>
   createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32);
 const rootOf = (path: string): string =>
@@ -52,6 +55,85 @@ const projectsFileOf = (layerRoot: string): string =>
 const marker = (path: string): string => join(path, ".git", "yuki-layerfs");
 const missing = (error: unknown): boolean =>
   error instanceof Error && "code" in error && error.code === "ENOENT";
+
+/** True when a filesystem error indicates a poisoned or disconnected FUSE mountpoint. */
+export function isBrokenMountError(error: unknown): boolean {
+  if (!(error instanceof Error) || !("code" in error)) return false;
+  return error.code === "EIO" || error.code === "ENOTCONN";
+}
+
+type MountState = "mounted" | "unmounted" | "broken";
+
+/** Probe whether a mount directory is live, absent/empty, or stuck in FUSE I/O failure. */
+async function probeMount(path: string): Promise<MountState> {
+  const entry = await lstat(path).catch((error: unknown) => {
+    if (missing(error)) return undefined;
+    if (isBrokenMountError(error)) return "broken" as const;
+    throw error;
+  });
+  if (entry === "broken") return "broken";
+  if (entry === undefined) return "unmounted";
+  if (!entry.isDirectory()) throw new Error("Unexpected mount point");
+  const entries = await readdir(path).catch((error: unknown) => {
+    if (isBrokenMountError(error)) return "broken" as const;
+    throw error;
+  });
+  if (entries === "broken") return "broken";
+  return entries.length > 0 ? "mounted" : "unmounted";
+}
+
+/** True when `path` is currently a poisoned or disconnected FUSE mountpoint (`EIO` / `ENOTCONN`). */
+export async function isBrokenMount(path: string): Promise<boolean> {
+  try {
+    return (await probeMount(path)) === "broken";
+  } catch {
+    return false;
+  }
+}
+
+async function lazyUnmount(path: string): Promise<void> {
+  if (process.platform === "darwin") {
+    await run("umount", ["-f", path], { timeout: 15_000 });
+    return;
+  }
+  if (process.platform === "linux") {
+    try {
+      await run("fusermount3", ["-uz", path], { timeout: 15_000 });
+    } catch (error) {
+      if (missing(error)) {
+        await run("fusermount", ["-uz", path], { timeout: 15_000 });
+        return;
+      }
+      throw error;
+    }
+  }
+}
+
+/**
+ * Detach a poisoned LayerFS FUSE mount (`EIO` / `ENOTCONN`) so the workspace can be remounted
+ * from its last committed snapshot or safely retired. Falls back to kernel lazy unmount when
+ * the LayerFS CLI cannot detach an unresponsive mount on the first attempt.
+ */
+async function detachBrokenMount(
+  cli: LayerCli,
+  path: string,
+  layer: RecordOfLayer,
+): Promise<void> {
+  await cli
+    .call("workspace", "unmount", "host:" + layer.id, "--discard", "--force")
+    .catch(() => undefined);
+  if ((await probeMount(path)) === "broken") {
+    await lazyUnmount(path).catch(() => undefined);
+    await cli
+      .call("workspace", "unmount", "host:" + layer.id, "--discard", "--force")
+      .catch(() => undefined);
+  }
+  if ((await probeMount(path)) === "broken") {
+    throw new Error(
+      "The LayerFS workspace mount is unresponsive (I/O error) and could not be detached",
+    );
+  }
+}
 
 /** True only when `lstat` proves the path is absent or not a directory (never on EIO/EACCES). */
 async function directoryDefinitelyGone(path: string): Promise<boolean> {
@@ -231,12 +313,21 @@ async function cliFor(path: string): Promise<LayerCli> {
 }
 
 async function owned(path: string, layer: RecordOfLayer): Promise<void> {
-  if (
-    !(await lstat(path)).isDirectory() ||
-    !(await lstat(join(path, ".git"))).isDirectory() ||
-    (await readFile(marker(path), "utf8")) !== layer.id
-  )
-    throw new Error("The workspace does not match its mount record");
+  try {
+    if (
+      !(await lstat(path)).isDirectory() ||
+      !(await lstat(join(path, ".git"))).isDirectory() ||
+      (await readFile(marker(path), "utf8")) !== layer.id
+    )
+      throw new Error("The workspace does not match its mount record");
+  } catch (error) {
+    if (isBrokenMountError(error)) {
+      throw new Error(
+        "The LayerFS workspace mount is unresponsive (I/O error)",
+      );
+    }
+    throw error;
+  }
 }
 
 async function save(
@@ -312,9 +403,22 @@ export async function layerPaths(
     if (parseWorktreeDir(dirName) === undefined) continue;
     const path = join(root, dirName);
     const layer = await read(path);
-    if (layer?.ready && layer.source === source && (await mounted(path))) {
-      await owned(path, layer);
-      paths.push(path);
+    if (
+      layer?.ready &&
+      layer.source === source &&
+      (await probeMount(path)) === "mounted"
+    ) {
+      try {
+        await owned(path, layer);
+        paths.push(path);
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          error.message.includes("unresponsive (I/O error)")
+        )
+          continue;
+        throw error;
+      }
     }
   }
   return paths;
@@ -342,7 +446,7 @@ async function fromTask<T>(
     )
       continue;
     if (!record.ready) throw new Error("The dependency is not ready");
-    if (await mounted(path)) {
+    if ((await probeMount(path)) === "mounted") {
       await owned(path, record);
       return use(path);
     }
@@ -360,16 +464,6 @@ async function fromTask<T>(
     });
   }
   return undefined;
-}
-
-async function mounted(path: string): Promise<boolean> {
-  const entry = await lstat(path).catch((error: unknown) => {
-    if (missing(error)) return undefined;
-    throw error;
-  });
-  if (!entry) return false;
-  if (!entry.isDirectory()) throw new Error("Unexpected mount point");
-  return (await readdir(path)).length > 0;
 }
 
 function assertCredentialFreeRemoteUrl(url: string): void {
@@ -801,10 +895,14 @@ async function openLayer(
   path: string,
   layer: RecordOfLayer,
 ): Promise<void> {
-  if (await mounted(path)) {
+  const mountState = await probeMount(path);
+  if (mountState === "mounted") {
     // A directory left by a failed mount must not be mistaken for a live workspace.
     await cli.call("workspace", "status", "host:" + layer.id);
   } else {
+    if (mountState === "broken") {
+      await detachBrokenMount(cli, path, layer);
+    }
     await mkdir(path, { recursive: true, mode: 0o700 });
     const actual = await realpath(path);
     const mountedAt = await cli.call(
@@ -910,7 +1008,8 @@ export async function prepareLayer(
 ): Promise<Worktree | undefined> {
   return serializeLayer(fileOf(path), async () => {
     let layer = await read(path);
-    const created = !layer || !layer.ready || !(await mounted(path));
+    const created =
+      !layer || !layer.ready || (await probeMount(path)) !== "mounted";
     if (!layer) {
       if (!branch) {
         await checkOrphan(path);
@@ -1231,8 +1330,8 @@ export async function removeDeadLayer(path: string): Promise<boolean> {
     const worktreesRoot = dirname(within);
     const bin = await layerBinary(worktreesRoot, true);
     const cli = bin ? new LayerCli(bin, rootOf(within)) : undefined;
-    const isMounted = await mounted(within);
-    if (isMounted) {
+    const mountState = await probeMount(within);
+    if (mountState === "mounted") {
       if (!cli) {
         throw new Error("The saved workspace needs LayerFS on this machine");
       }
@@ -1241,6 +1340,14 @@ export async function removeDeadLayer(path: string): Promise<boolean> {
         throw new Error("LayerFS did not confirm the unmount");
       }
       await rmdir(within);
+    } else if (mountState === "broken") {
+      if (!cli) {
+        throw new Error("The saved workspace needs LayerFS on this machine");
+      }
+      await detachBrokenMount(cli, within, layer);
+      await rmdir(within).catch((error: unknown) => {
+        if (!missing(error)) throw error;
+      });
     } else {
       await rm(within, { recursive: true, force: true });
     }
@@ -1279,6 +1386,15 @@ export async function takeLayer(
     )
       throw new Error("Cannot verify the task workspace");
     const cli = await cliFor(path);
+    if ((await probeMount(path)) === "broken") {
+      if (!input.discardChanges) {
+        throw new Error(
+          "The LayerFS workspace mount is unresponsive (I/O error); reopen or discard to recover from the last saved checkpoint",
+        );
+      }
+      await detachBrokenMount(cli, path, layer);
+      await openLayer(runner, cli, path, layer);
+    }
     await owned(path, layer);
     const status = await git(runner, path, "status", "--porcelain");
     if (status !== "" && !input.discardChanges)

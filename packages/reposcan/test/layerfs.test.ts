@@ -240,6 +240,61 @@ it.skipIf(process.platform === "win32")(
 );
 
 it.skipIf(process.platform === "win32")(
+  "seeds workspace sub-package node_modules into the LayerFS baseline snapshot",
+  async () => {
+    writeFileSync(join(project(), "package.json"), '{"name":"mono"}');
+    writeFileSync(
+      join(project(), "pnpm-workspace.yaml"),
+      "packages:\n  - apps/*\n",
+    );
+    writeFileSync(join(project(), "pnpm-lock.yaml"), "lockfileVersion: '9.0'");
+    mkdirSync(join(project(), "apps", "client"), { recursive: true });
+    writeFileSync(
+      join(project(), "apps", "client", "package.json"),
+      '{"name":"@mono/client"}',
+    );
+    git(
+      project(),
+      "add",
+      "package.json",
+      "pnpm-workspace.yaml",
+      "pnpm-lock.yaml",
+      "apps/client/package.json",
+    );
+    git(project(), "commit", "-qm", "workspace-deps");
+    git(project(), "push", "-q", "origin", "main");
+    mkdirSync(join(project(), "node_modules"), { recursive: true });
+    writeFileSync(join(project(), "node_modules", "library"), "root-v1");
+    mkdirSync(join(project(), "apps", "client", "node_modules"), {
+      recursive: true,
+    });
+    writeFileSync(
+      join(project(), "apps", "client", "node_modules", "jsqr"),
+      "client-v1",
+    );
+    await prepareDeps({
+      projectPath: project(),
+      worktreePath: project(),
+      cacheRoot: depsRoot(root()),
+      projectId: "alpha",
+      warn: () => {},
+    });
+
+    const first = await make(1);
+    expect(
+      readFileSync(join(first.path, "node_modules", "library"), "utf8"),
+    ).toBe("root-v1");
+    expect(
+      readFileSync(
+        join(first.path, "apps", "client", "node_modules", "jsqr"),
+        "utf8",
+      ),
+    ).toBe("client-v1");
+  },
+  20000,
+);
+
+it.skipIf(process.platform === "win32")(
   "uses quiet git fetch when seeding and syncing so many remote refs emit no ref noise",
   async () => {
     const fetchCalls: string[][] = [];

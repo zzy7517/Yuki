@@ -47,3 +47,8 @@ export function dockerArgsFor(options: {
   uid?: number;
   gid?: number;
 }): string[];
+
+export function findUserOnlyFuseMount(
+  mountinfo: string,
+  targetPath: string,
+): { readonly mountPoint: string; readonly fsType: string } | undefined;

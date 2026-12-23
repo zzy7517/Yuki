@@ -14,6 +14,7 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   dockerArgsFor,
+  findUserOnlyFuseMount,
   installArchiveToCache,
   pinnedBinaryPath,
   resolveToolsDir,
@@ -320,5 +321,36 @@ describe("scripts/nsh.mjs shared cache", () => {
     expect(
       "test:ime:macos" in scripts ? scripts["test:ime:macos"] : undefined,
     ).toContain("--headless");
+  });
+
+  it("detects user-only FUSE mounts in Linux mountinfo and ignores allow_other or non-FUSE mounts", () => {
+    const mountinfo = [
+      "101 72 252:16 / /data rw,relatime shared:54 - xfs /dev/vdb rw,attr2,inode64",
+      "572 101 0:52 / /data/yuki-remote/worktrees/task-263 rw,nosuid,nodev,noatime shared:249 - fuse layerfs rw,user_id=11001,group_id=11001,default_permissions",
+      "573 101 0:53 / /data/yuki-remote/worktrees/task-264 rw,nosuid,nodev shared:250 - fuse.layerfs layerfs rw,user_id=11001,allow_other",
+      "574 101 0:54 / /data/with\\040space/task-1 rw,nosuid,nodev shared:251 - fuse layerfs rw,user_id=11001",
+    ].join("\n");
+
+    expect(
+      findUserOnlyFuseMount(
+        mountinfo,
+        "/data/yuki-remote/worktrees/task-263/apps/client",
+      ),
+    ).toEqual({
+      mountPoint: "/data/yuki-remote/worktrees/task-263",
+      fsType: "fuse",
+    });
+    expect(
+      findUserOnlyFuseMount(mountinfo, "/data/yuki-remote/worktrees/task-264"),
+    ).toBeUndefined();
+    expect(
+      findUserOnlyFuseMount(mountinfo, "/data/zzy/hahaha/Setsuna"),
+    ).toBeUndefined();
+    expect(
+      findUserOnlyFuseMount(mountinfo, "/data/with space/task-1/sub"),
+    ).toEqual({
+      mountPoint: "/data/with space/task-1",
+      fsType: "fuse",
+    });
   });
 });

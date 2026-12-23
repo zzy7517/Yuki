@@ -23,6 +23,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
 } from "node:fs";
@@ -376,7 +377,53 @@ function forwardSignals(child) {
   });
 }
 
-function run(command, argv) {
+function unescapeMountInfoPath(raw) {
+  return raw.replace(/\\([0-7]{3})/g, (_, octal) =>
+    String.fromCharCode(Number.parseInt(octal, 8)),
+  );
+}
+
+/**
+ * Inspect Linux `/proc/self/mountinfo` text to see whether `targetPath` lies on a
+ * user-only FUSE mount (lacking `allow_other` / `allow_root`), which root `dockerd`
+ * cannot stat or bind-mount (`EACCES`, surfaced by Docker as `mkdir ...: file exists`).
+ */
+export function findUserOnlyFuseMount(mountinfo, targetPath) {
+  const target = resolve(targetPath);
+  let best;
+  for (const line of mountinfo.split(/\r?\n/)) {
+    if (line === "") continue;
+    const sep = line.indexOf(" - ");
+    if (sep < 0) continue;
+    const left = line.slice(0, sep).split(" ");
+    const right = line.slice(sep + 3).split(" ");
+    const rawMountPoint = left[4];
+    const mountOptions = left[5] ?? "";
+    const fsType = right[0] ?? "";
+    const superOptions = right[2] ?? "";
+    if (!rawMountPoint || !fsType) continue;
+    const mountPoint = unescapeMountInfoPath(rawMountPoint);
+    const matches =
+      mountPoint === "/"
+        ? target.startsWith("/")
+        : target === mountPoint || target.startsWith(`${mountPoint}/`);
+    if (!matches) continue;
+    if (!best || mountPoint.length > best.mountPoint.length) {
+      best = { mountPoint, fsType, mountOptions, superOptions };
+    }
+  }
+  if (!best) return undefined;
+  if (best.fsType !== "fuse" && !best.fsType.startsWith("fuse."))
+    return undefined;
+  const options = new Set([
+    ...best.mountOptions.split(","),
+    ...best.superOptions.split(","),
+  ]);
+  if (options.has("allow_other") || options.has("allow_root")) return undefined;
+  return { mountPoint: best.mountPoint, fsType: best.fsType };
+}
+
+function run(command, argv, onNonZeroExit) {
   const child = spawn(command, argv, { cwd: app, stdio: "inherit" });
   forwardSignals(child);
   child.once("error", (error) => {
@@ -387,7 +434,10 @@ function run(command, argv) {
   });
   child.once("exit", (code, signal) => {
     if (signal) process.kill(process.pid, signal);
-    else process.exit(code ?? 1);
+    else {
+      if ((code ?? 1) !== 0 && onNonZeroExit) onNonZeroExit();
+      process.exit(code ?? 1);
+    }
   });
 }
 
@@ -436,7 +486,24 @@ async function main() {
     pinnedPath: activePinned,
     argv,
   });
-  run("docker", docker);
+  run("docker", docker, () => {
+    if (process.platform !== "linux") return;
+    try {
+      const target = realpathSync(root);
+      const fuse = findUserOnlyFuseMount(
+        readFileSync("/proc/self/mountinfo", "utf8"),
+        target,
+      );
+      if (fuse) {
+        console.error(
+          `nsh: docker cannot bind-mount user-only FUSE workspace ${fuse.mountPoint} (${fuse.fsType}, missing allow_other). ` +
+            "Provide a glibc-compatible native nsh via NSH=<path>, use rootless Docker, or mount with allow_other.",
+        );
+      }
+    } catch {
+      // Best-effort diagnostic only.
+    }
+  });
 }
 
 const isEntrypoint =

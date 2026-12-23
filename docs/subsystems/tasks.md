@@ -74,6 +74,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 - 从基础快照 fork 并挂载后创建独立 Git 分支。每个目录有自己的 HEAD、index、refs 和对象库。面板在该目录执行 Git。依赖任务可从同目录上游任务已提交的本地分支开始，已卸载时从快照导出读取。项目仓库不会自动收到 Worker 的提交，向远端交付仍需获授权的 push 和 PR。首次新建任务时与普通 Git worktree 共用基准分支上游快进解析（仍不修改项目本地 HEAD）。
 - 运行中每分钟、结束时、面板提交后和正常卸载前尝试保存文件系统快照。**保存范围含任务中新写入的忽略文件**，勿把凭据写入任务目录。工作区保存和 Git 提交彼此独立。守护进程崩溃时只能恢复最近成功保存的内容。主机离线期间不会调度远端定时保存。
 - [清理](../../packages/reposcan/src/cleanup.ts)先按原规则检查。保存失败或挂载忙时停止，不强制卸载。正常清理卸载目录，保留快照供重开。请求删除分支时还需确认项目仓库已包含该提交且任务没有其他本地分支、标签或 stash。无法证明合入就保留。卸载目录不代表 Store 物理空间已释放，不应手动递归删除挂载目录。
+- 当 LayerFS FUSE 挂载点因守护进程内部错误进入无响应状态（`EIO` / `ENOTCONN`）时：`inspectWorktree` 报告 `unreadable` 而非 `missing`；`checkpointWorkspace` 返回明确 I/O 失败错误；`layerPaths` 跳过受损挂载而不波及同项目其他任务，下游依赖改为直接从 Store 导出已提交分支；重开任务（`prepareLayer`）自动通过 `workspace unmount --discard --force`（必要时回退 `fusermount3 -uz` / `umount -f`）解除僵死挂载并按最近已提交快照重挂；`takeAwayWorktree` 在未指定 `discardChanges` 时拒绝静默跳过，指定 `discardChanges` 后先解除并重挂最近快照再核对合入状态与回收分支；`removeDeadLayer` 对源仓库已永久消失或 `ready: false` 的僵死挂载同样先解除再清理记录。
 
 ## 约束
 
@@ -82,7 +83,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 - 失败和中断不改任务状态。没有汇报、没有等待答复、也没有最终正文时，这次运行算失败。
 - 存下来的清单读不回来时（任务描述带的文件、动态记录带的数据不是写进去时的样子）按空的显示，主机日志记一行，一条坏记录不挡住整个看板（[store.ts](../../apps/host/src/tasks/store.ts)）。附件在盘上却读不出来时原因写「读不出来」，只有路径上确实没有东西才说「不存在」（[attachments.ts](../../apps/host/src/attachments.ts)）。
 - 新检出不带项目目录里的未跟踪文件。[prepareDeps](../../packages/reposcan/src/deps.ts) 在目标旁的独占临时目录复制依赖，复制完成后才改名。发现目标已经存在（包括悬空链接）时保留原路径。复制失败时只清理本次临时目录。
-- 依赖缓存的完成标记采用版本 2。旧版复制可能留下空文件，因此普通复用、增量安装和 LayerFS 预填都跳过旧标记。升级后，同一份锁文件首次在空工作树中安装时会重建缓存，已有工作树的依赖保留原样。
+- 依赖缓存的完成标记采用版本 3。版本 2 及更早的缓存可能留下空文件或缺少 monorepo workspace 子包的 `node_modules`，因此普通复用、增量安装和 LayerFS 预填都会跳过旧标记；版本 3 同时缓存根 `node_modules` 与同一安装点下的 workspace 子包 `node_modules`（缓存内自动剔除跨设备回退生成的 `.pnpm-store`），克隆或复用已有工作树时将 `node_modules/.pnpm-workspace-state-v1.json` 中的绝对路径重定位到当前工作树，且增量兄弟预填仅在同一文件系统设备内执行（避免跨 FUSE 设备整目录拷贝并触发包管理器换 store 清空 `.pnpm`）。升级后，同一份锁文件首次在空工作树中安装时会重建缓存，已有工作树的依赖保留原样。
 
 ## 现有验证命令
 

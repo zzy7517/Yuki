@@ -15,6 +15,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -31,6 +32,7 @@ import {
   evictStale,
   findInstallPoints,
   insideWorktree,
+  listCachedDeps,
   lockfileKey,
   MAX_KEPT_PER_DIRECTORY,
   prepareDeps,
@@ -1118,5 +1120,272 @@ describe("where a worktree's dependencies may go", () => {
     expect(insideWorktree("/worktree", "..")).toBe(false);
     expect(insideWorktree("/worktree", "../elsewhere")).toBe(false);
     expect(insideWorktree("/worktree", "")).toBe(false);
+  });
+});
+
+describe("workspace sub-package dependencies", () => {
+  function workspaceProject(name: string): string {
+    const at = project(name);
+    writeFileSync(
+      join(at, "pnpm-workspace.yaml"),
+      "packages:\n  - apps/*\n  - packages/*\n",
+    );
+    mkdirSync(join(at, "apps", "client"), { recursive: true });
+    writeFileSync(
+      join(at, "apps", "client", "package.json"),
+      '{ "name": "@app/client" }\n',
+    );
+    mkdirSync(join(at, "packages", "shared"), { recursive: true });
+    writeFileSync(
+      join(at, "packages", "shared", "package.json"),
+      '{ "name": "@app/shared" }\n',
+    );
+    mkdirSync(join(at, "tools", "standalone"), { recursive: true });
+    writeFileSync(
+      join(at, "tools", "standalone", "package.json"),
+      '{ "name": "standalone" }\n',
+    );
+    writeFileSync(
+      join(at, "tools", "standalone", "yarn.lock"),
+      "# separate lockfile\n",
+    );
+    return at;
+  }
+
+  it("keeps and clones workspace sub-package node_modules, strips in-tree .pnpm-store from cache, and skips v2 markers", async () => {
+    scriptPnpm(`
+mkdir -p node_modules/.pnpm/jsqr@1.4.0/node_modules/jsqr
+printf 'export default 1;\n' > node_modules/.pnpm/jsqr@1.4.0/node_modules/jsqr/index.js
+mkdir -p node_modules/.pnpm-store/v11
+printf 'blob' > node_modules/.pnpm-store/v11/blob
+mkdir -p apps/client/node_modules
+ln -s ../../../node_modules/.pnpm/jsqr@1.4.0/node_modules/jsqr apps/client/node_modules/jsqr
+mkdir -p packages/shared/node_modules
+printf 'shared-dep' > packages/shared/node_modules/helper.txt
+mkdir -p tools/standalone/node_modules
+printf 'separate' > tools/standalone/node_modules/only-here.txt
+`);
+    const first = workspaceProject("ws-first");
+    const second = workspaceProject("ws-second");
+    const cache = somewhere("ws-cache");
+
+    expect(
+      await prepareDeps({
+        projectPath: first,
+        worktreePath: first,
+        cacheRoot: cache,
+        projectId: "project",
+        warn,
+      }),
+    ).toEqual({ kind: "installed", directories: 1 });
+
+    // Original worktree keeps whatever the installer placed, while cache omits in-tree .pnpm-store
+    // and excludes independent nested lockfile projects.
+    expect(
+      existsSync(join(first, "node_modules", ".pnpm-store", "v11", "blob")),
+    ).toBe(true);
+    const entry = await keptTree(cache, first);
+    expect(existsSync(join(entry, "node_modules", ".pnpm-store"))).toBe(false);
+    expect(existsSync(join(entry, "workspaces", "tools", "standalone"))).toBe(
+      false,
+    );
+
+    expect(
+      await prepareDeps({
+        projectPath: second,
+        worktreePath: second,
+        cacheRoot: cache,
+        projectId: "project",
+        warn,
+      }),
+    ).toEqual({ kind: "cloned", directories: 1 });
+
+    expect(
+      readlinkSync(join(second, "apps", "client", "node_modules", "jsqr")),
+    ).toBe("../../../node_modules/.pnpm/jsqr@1.4.0/node_modules/jsqr");
+    expect(
+      readFileSync(
+        join(second, "apps", "client", "node_modules", "jsqr", "index.js"),
+        "utf8",
+      ),
+    ).toBe("export default 1;\n");
+    expect(
+      readFileSync(
+        join(second, "packages", "shared", "node_modules", "helper.txt"),
+        "utf8",
+      ),
+    ).toBe("shared-dep");
+    expect(existsSync(join(second, "node_modules", ".pnpm-store"))).toBe(false);
+    expect(
+      existsSync(join(second, "tools", "standalone", "node_modules")),
+    ).toBe(false);
+
+    // Pre-upgrade v2 markers only cached root node_modules and must be ignored.
+    const markerPath = join(entry, ".yuki-deps.json");
+    const parsed: unknown = JSON.parse(readFileSync(markerPath, "utf8"));
+    expect.assert(typeof parsed === "object" && parsed !== null);
+    writeFileSync(markerPath, JSON.stringify({ ...parsed, version: 2 }));
+    expect(await listCachedDeps(cache, "project")).toEqual([]);
+    const third = workspaceProject("ws-third");
+    expect(
+      await prepareDeps({
+        projectPath: third,
+        worktreePath: third,
+        cacheRoot: cache,
+        projectId: "project",
+        cachedOnly: true,
+        warn,
+      }),
+    ).toEqual({ kind: "none" });
+    expect(existsSync(join(third, "node_modules"))).toBe(false);
+    expect(existsSync(join(third, "apps", "client", "node_modules"))).toBe(
+      false,
+    );
+  });
+
+  it("seeds and rolls back workspace sub-package node_modules when a sibling-seeded install fails", async () => {
+    scriptPnpm(`
+mkdir -p node_modules apps/client/node_modules
+printf 'root-v1' > node_modules/root.txt
+printf 'client-v1' > apps/client/node_modules/client.txt
+`);
+    const first = workspaceProject("ws-seed-first");
+    const second = workspaceProject("ws-seed-second");
+    const cache = somewhere("ws-seed-cache");
+
+    expect(
+      await prepareDeps({
+        projectPath: first,
+        worktreePath: first,
+        cacheRoot: cache,
+        projectId: "project",
+        warn,
+      }),
+    ).toEqual({ kind: "installed", directories: 1 });
+
+    writeFileSync(
+      join(second, "pnpm-lock.yaml"),
+      "lockfileVersion: '9.0'\n# bump\n",
+    );
+    scriptPnpm(
+      `test -f apps/client/node_modules/client.txt && touch saw-client-seed\nexit 1`,
+    );
+    expect(
+      await prepareDeps({
+        projectPath: second,
+        worktreePath: second,
+        cacheRoot: cache,
+        projectId: "project",
+        warn,
+      }),
+    ).toEqual({ kind: "none" });
+    expect(existsSync(join(second, "saw-client-seed"))).toBe(true);
+    expect(existsSync(join(second, "node_modules"))).toBe(false);
+    expect(existsSync(join(second, "apps", "client", "node_modules"))).toBe(
+      false,
+    );
+  });
+
+  it("relocates pnpm workspace state paths when cloning and when reusing pre-seeded worktrees", async () => {
+    const first = workspaceProject("ws-state-first");
+    const second = workspaceProject("ws-state-second");
+    const third = workspaceProject("ws-state-third");
+    const cache = somewhere("ws-state-cache");
+    scriptPnpm(`
+mkdir -p node_modules apps/client/node_modules
+cat > node_modules/.pnpm-workspace-state-v1.json <<EOF
+{
+  "projects": {
+    "$PWD": { "name": "root" },
+    "$PWD/apps/client": { "name": "@app/client" }
+  },
+  "validation": {
+    "files": {
+      "$PWD/pnpm-lock.yaml": { "size": 10, "digest": "abc" }
+    }
+  }
+}
+EOF
+`);
+
+    expect(
+      await prepareDeps({
+        projectPath: first,
+        worktreePath: first,
+        cacheRoot: cache,
+        projectId: "project",
+        warn,
+      }),
+    ).toEqual({ kind: "installed", directories: 1 });
+
+    // Cloned worktree gets its own relocated paths in .pnpm-workspace-state-v1.json.
+    expect(
+      await prepareDeps({
+        projectPath: second,
+        worktreePath: second,
+        cacheRoot: cache,
+        projectId: "project",
+        warn,
+      }),
+    ).toEqual({ kind: "cloned", directories: 1 });
+    const secondState = JSON.parse(
+      readFileSync(
+        join(second, "node_modules", ".pnpm-workspace-state-v1.json"),
+        "utf8",
+      ),
+    ) as {
+      projects: Record<string, unknown>;
+      validation: { files: Record<string, unknown> };
+    };
+    const secondReal = realpathSync(second);
+    expect(Object.keys(secondState.projects).sort()).toEqual([
+      secondReal,
+      join(secondReal, "apps", "client"),
+    ]);
+    expect(Object.keys(secondState.validation.files)).toEqual([
+      join(secondReal, "pnpm-lock.yaml"),
+    ]);
+
+    // Pre-seeded worktree (like a LayerFS fork mounted at a different path from its seed dir)
+    // also gets its workspace state paths relocated on prepareDeps.
+    mkdirSync(join(third, "node_modules"), { recursive: true });
+    writeFileSync(
+      join(third, "node_modules", ".pnpm-workspace-state-v1.json"),
+      JSON.stringify({
+        projects: {
+          "/seed/tmp-dir": { name: "root" },
+          "/seed/tmp-dir/apps/client": { name: "@app/client" },
+        },
+        validation: {
+          files: {
+            "/seed/tmp-dir/pnpm-lock.yaml": { size: 10, digest: "abc" },
+          },
+        },
+      }),
+    );
+    await prepareDeps({
+      projectPath: third,
+      worktreePath: third,
+      cacheRoot: cache,
+      projectId: "project",
+      warn,
+    });
+    const thirdState = JSON.parse(
+      readFileSync(
+        join(third, "node_modules", ".pnpm-workspace-state-v1.json"),
+        "utf8",
+      ),
+    ) as {
+      projects: Record<string, unknown>;
+      validation: { files: Record<string, unknown> };
+    };
+    const thirdReal = realpathSync(third);
+    expect(Object.keys(thirdState.projects).sort()).toEqual([
+      thirdReal,
+      join(thirdReal, "apps", "client"),
+    ]);
+    expect(Object.keys(thirdState.validation.files)).toEqual([
+      join(thirdReal, "pnpm-lock.yaml"),
+    ]);
   });
 });

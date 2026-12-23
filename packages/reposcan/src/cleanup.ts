@@ -41,7 +41,7 @@
  * repository is gone git cannot speak of at all: it is plain files under Yuki's own root, and
  * goes as those when the user insists (`removeDeadWorktree`), by the name of its directory alone.
  */
-import { hasLayer, removeDeadLayer, takeLayer } from "./layerfs";
+import { hasLayer, isBrokenMount, removeDeadLayer, takeLayer } from "./layerfs";
 import { execFile } from "node:child_process";
 import {
   lstat,
@@ -145,6 +145,12 @@ export async function inspectWorktree(
     atRisk: null,
     sizeBytes: null,
   } as const;
+  if (await isBrokenMount(input.path))
+    return {
+      state: "unreadable",
+      ...nothing,
+      said: "The workspace mount is unresponsive (I/O error)",
+    };
   if (!(await isDirectory(input.path)))
     return { state: "missing", ...nothing, said: null };
   /** The last thing git said where it did not answer as asked. */
@@ -767,6 +773,11 @@ export async function takeAwayWorktree(
   runner: GitRunner,
   input: TakingInput,
 ): Promise<WorktreeTaking> {
+  if (await isBrokenMount(input.path)) {
+    const layer = await takeLayer(runner, input);
+    if (layer) return layer;
+    throw new Error("The workspace mount is unresponsive (I/O error)");
+  }
   if (!(await isDirectory(input.path))) return { result: "absent" };
   const ask = async (
     args: readonly string[],
