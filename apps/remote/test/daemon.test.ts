@@ -2850,4 +2850,183 @@ describe("the daemon", { timeout: 90_000 }, () => {
     expect(readyIn(client, plain.sessionId)?.pnpmVerifyDeps).toBeNull();
     client.end();
   });
+
+  it("transfers MCP bridge ownership cleanly on host mcp.write so closing the previous host never clobbers the new owner (V-48)", async () => {
+    const one = await daemon();
+    const host1 = await Client.open(one.paths.socket);
+    const host2 = await Client.open(one.paths.socket);
+    const shim = await Client.open(one.paths.socket);
+    try {
+      const started = await host1.ask<{ sessionId: string }>("session.start", {
+        ...sessionStart(one, "task-bridge-handoff"),
+        mcp: [{ name: "yuki", bridgeId: "bridge-handoff" }],
+      });
+      expect(started.sessionId).toBeTruthy();
+
+      shim.socket.write(
+        encodeJson(
+          {
+            jsonrpc: "2.0",
+            method: "mcp.open",
+            params: { bridgeId: "bridge-handoff" },
+          },
+          1,
+          0,
+        ),
+      );
+      const req1 = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+      });
+      shim.socket.write(
+        encodeJson(
+          {
+            jsonrpc: "2.0",
+            method: "mcp.write",
+            params: { bridgeId: "bridge-handoff", data: req1 },
+          },
+          2,
+          0,
+        ),
+      );
+      await until(
+        () =>
+          host1.notes.some(
+            (n) =>
+              n.method === "mcp.write" &&
+              n.params.bridgeId === "bridge-handoff",
+          ),
+        "host1 receives first shim request",
+        10_000,
+      );
+
+      // host2 takes over by writing an MCP reply directly via mcp.write.
+      const reply1 = JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} });
+      host2.socket.write(
+        encodeJson(
+          {
+            jsonrpc: "2.0",
+            method: "mcp.write",
+            params: { bridgeId: "bridge-handoff", data: reply1 },
+          },
+          1,
+          0,
+        ),
+      );
+      await until(
+        () =>
+          shim.notes.some(
+            (n) =>
+              n.method === "mcp.write" &&
+              n.params.bridgeId === "bridge-handoff" &&
+              n.params.data === reply1,
+          ),
+        "shim receives host2 reply",
+        10_000,
+      );
+
+      // Closing the previous host (host1) must NOT clear host2's ownership or emit mcp.hostLost.
+      host1.end();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      const req2 = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/list",
+      });
+      shim.socket.write(
+        encodeJson(
+          {
+            jsonrpc: "2.0",
+            method: "mcp.write",
+            params: { bridgeId: "bridge-handoff", data: req2 },
+          },
+          3,
+          0,
+        ),
+      );
+      await until(
+        () =>
+          host2.notes.some(
+            (n) =>
+              n.method === "mcp.write" &&
+              n.params.bridgeId === "bridge-handoff" &&
+              n.params.data === req2,
+          ),
+        "host2 receives second shim request after host1 closed",
+        10_000,
+      );
+      expect(shim.notes.some((n) => n.method === "mcp.hostLost")).toBe(false);
+    } finally {
+      shim.end();
+      host1.end();
+      host2.end();
+    }
+  }, 30_000);
+
+  it("drains ready deferred RPC replies in pump() even when ackWindow is full across multiple attached sessions (V-49)", async () => {
+    const one = await daemon({ ackWindow: 1 });
+    const owner = await Client.open(one.paths.socket);
+    const reader = await Client.open(one.paths.socket);
+    const ackOwner = () =>
+      owner.socket.write(
+        encodeFrame(FrameType.KeepAlive, 1, owner.records.length, ""),
+      );
+    owner.socket.on("data", ackOwner);
+    try {
+      const first = await owner.ask<{ sessionId: string }>(
+        "session.start",
+        sessionStart(one, "pump-deferred-a"),
+      );
+      const second = await owner.ask<{ sessionId: string }>(
+        "session.start",
+        sessionStart(one, "pump-deferred-b"),
+      );
+      await until(
+        () =>
+          owner.lastSeq(first.sessionId) >= 1 &&
+          owner.lastSeq(second.sessionId) >= 1,
+        "records on both sessions",
+      );
+
+      // Attach session B first at its tip (0 records replayed) so reader.attached has 2 entries.
+      const lastSeqB = owner.lastSeq(second.sessionId);
+      await reader.ask("session.attach", {
+        sessionId: second.sessionId,
+        afterSeq: lastSeqB,
+      });
+
+      // Now attach session A needing 1 record (filling ackWindow=1). When pump() iterates
+      // [sessionB, sessionA] or [sessionA, sessionB], hitting ackWindow full on the other session
+      // must break (not return) so session A's ready deferred attach reply still drains.
+      const lastSeqA = owner.lastSeq(first.sessionId);
+      // Put sessionA before sessionB in attached by detaching/re-ordering via a fresh reader2
+      // that attaches A at tip, B at tip, then re-attaches A from lastSeqA - 1.
+      const reader2 = await Client.open(one.paths.socket);
+      try {
+        await reader2.ask("session.attach", {
+          sessionId: first.sessionId,
+          afterSeq: lastSeqA,
+        });
+        await reader2.ask("session.attach", {
+          sessionId: second.sessionId,
+          afterSeq: lastSeqB,
+        });
+        // Re-attaching session A (first entry in reader2.attached) sends 1 record (filling ackWindow=1);
+        // the loop then visits session B (second entry), sees ackWindow full, and must break to drain A's reply!
+        const reply = await reader2.ask<{ replayed: number; toSeq: number }>(
+          "session.attach",
+          { sessionId: first.sessionId, afterSeq: lastSeqA - 1 },
+          3_000,
+        );
+        expect(reply).toMatchObject({ replayed: 1, toSeq: lastSeqA });
+      } finally {
+        reader2.end();
+      }
+    } finally {
+      reader.end();
+      owner.end();
+    }
+  }, 30_000);
 });

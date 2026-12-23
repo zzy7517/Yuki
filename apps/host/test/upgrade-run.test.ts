@@ -8,7 +8,7 @@
  * The checkout is a directory of the test's (`upgrade-lab.ts`), which the host is told to keep
  * its eye on; pnpm is the stand-in there, first on the PATH and named to the host.
  */
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { connect, until } from "./client";
 import { kindsOf, lab, type Lab } from "./upgrade-lab";
 import { startHost, type Host } from "../src/host";
+import { command } from "../src/upgrade/run";
 import { readStoredUpgradeStatus } from "../src/upgrade/status";
 
 /** The supervisor as the test stands in for it: pinged, told the host is ready, asked to restart. */
@@ -28,6 +29,9 @@ interface Supervisor {
   asked(): Record<string, unknown> | undefined;
   /** Whether to refuse the restart asked for. */
   refuse: boolean;
+  /** Optional gate that holds the `/restart` response until resolved. */
+  holdRestart?: Promise<void> | undefined;
+  onRestartAsked?: (() => void) | undefined;
   close(): void;
 }
 
@@ -55,7 +59,15 @@ async function standIn(): Promise<Supervisor> {
       request.on("data", (part) => (body += part));
       request.on("end", () => {
         asked = JSON.parse(body) as Record<string, unknown>;
-        response.writeHead(boss.refuse ? 500 : 200).end();
+        boss.onRestartAsked?.();
+        const finish = (): void => {
+          response.writeHead(boss.refuse ? 500 : 200).end();
+        };
+        if (boss.holdRestart !== undefined) {
+          void boss.holdRestart.then(finish);
+        } else {
+          finish();
+        }
       });
       return;
     }
@@ -528,5 +540,61 @@ describe("an update, as the host does it", () => {
     });
     expect(one.calls()).toEqual([]);
     expect(statusOf(dev)).toBeUndefined();
+  }, 60_000);
+
+  it("command() does not spawn a child when given an already-aborted AbortSignal (V-06)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "yuki-cmd-abort-"));
+    const marker = join(dir, "ran.txt");
+    try {
+      const controller = new AbortController();
+      controller.abort();
+      const end = await command(
+        process.execPath,
+        [
+          "-e",
+          `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran")`,
+        ],
+        { cwd: dir, ms: 5_000, signal: controller.signal },
+      );
+      expect(end).toEqual({ code: 1, ended: "stopped" });
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("halt() waits for an in-flight /restart ask to settle and completes rollback before returning when refused (V-07)", async () => {
+    const { one, first } = behind();
+    const supervisor = await boss();
+    supervisor.refuse = true;
+    let releaseRestart!: () => void;
+    supervisor.holdRestart = new Promise<void>((resolve) => {
+      releaseRestart = resolve;
+    });
+    let restartArrived!: () => void;
+    const restartAsked = new Promise<void>((resolve) => {
+      restartArrived = resolve;
+    });
+    supervisor.onRestartAsked = () => restartArrived();
+
+    const started = await start(one, supervisor);
+    await started.host.upgrade.start(false);
+    await restartAsked;
+
+    let haltSettled = false;
+    const halting = started.host.upgrade.halt().then(() => {
+      haltSettled = true;
+    });
+    // While /restart is still in flight, halt() must NOT return prematurely.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(haltSettled).toBe(false);
+
+    releaseRestart();
+    await halting;
+
+    // By the time halt() resolves, rollback to `first` must already be finished.
+    expect(one.head()).toBe(first);
+    expect(started.exited()).toBe(false);
+    expect(["failed", "cancelled"]).toContain(statusOf(started)?.state);
   }, 60_000);
 });

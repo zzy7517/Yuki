@@ -1,10 +1,12 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   isUpgradeOwnedBy,
+  readStatusFile,
   readStoredUpgradeStatus,
+  upgradeStatusPath,
   UpgradeStatusWriter,
   writeUpgradeStatus,
 } from "../src/upgrade/status";
@@ -85,5 +87,22 @@ describe("UpgradeStatusWriter cross-process ownership hand-off", () => {
       phase: "fetching",
       state: "running",
     });
+  });
+
+  it("fails closed and does not overwrite upgrade-status.json when the file on disk is unreadable or unparseable (V-43)", () => {
+    const dir = tempDir();
+    const writer = new UpgradeStatusWriter(
+      dir,
+      { id: "upg-unknown", from: "1111111", owner: "host", pid: 1001 },
+      { flushMs: 0, now: () => 1000 },
+    );
+    const path = upgradeStatusPath(dir);
+    writeFileSync(path, "{unparseable-partial-status", "utf8");
+    expect(readStatusFile(dir)).toBe("unknown");
+
+    writer.phase("building");
+    writer.finish("failed", "should not clobber unknown status file");
+
+    expect(readFileSync(path, "utf8")).toBe("{unparseable-partial-status");
   });
 });

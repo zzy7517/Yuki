@@ -625,6 +625,372 @@ describe("a server on the old SSE transport", () => {
   });
 });
 
+describe("OAuth concurrency and lifecycle safety", () => {
+  function oauthMetadataFetch(handlers: {
+    token?: (body: URLSearchParams) => Promise<Response> | Response;
+    register?: (body: Record<string, unknown>) => Promise<Response> | Response;
+    registrationEndpoint?: string;
+  }): typeof fetch {
+    return async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/upstream")) {
+        return new Response(null, {
+          status: 401,
+          headers: {
+            "www-authenticate":
+              'Bearer resource_metadata="http://127.0.0.1/meta"',
+          },
+        });
+      }
+      if (url.endsWith("/meta")) {
+        return Response.json({
+          authorization_servers: ["http://127.0.0.1/as"],
+        });
+      }
+      if (url.includes("oauth-authorization-server")) {
+        return Response.json({
+          authorization_endpoint: "http://127.0.0.1/authorize",
+          token_endpoint: "http://127.0.0.1/token",
+          ...(handlers.registrationEndpoint === undefined
+            ? {}
+            : { registration_endpoint: handlers.registrationEndpoint }),
+        });
+      }
+      if (url.endsWith("/register") && handlers.register !== undefined) {
+        return await handlers.register(
+          JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+        );
+      }
+      if (url.endsWith("/token") && handlers.token !== undefined) {
+        return await handlers.token(new URLSearchParams(String(init?.body)));
+      }
+      return new Response("missing", { status: 404 });
+    };
+  }
+
+  it("single-flights concurrent token refreshes so rotating refresh tokens are never wiped, and guards against logout during refresh (V-08)", async () => {
+    const catalog = new Catalog(database());
+    const added = catalog.add({
+      name: "rotator",
+      transport: "http",
+      url: "http://127.0.0.1/upstream",
+      agents: ["alpha"],
+    });
+    const nowMs = 1_000_000;
+    catalog.setAuth(
+      added.id,
+      {
+        accessToken: "access-1",
+        refreshToken: "R1",
+        expiresAt: nowMs + 1_000,
+        tokenEndpoint: "http://127.0.0.1/token",
+        clientId: "yuki",
+        resource: "http://127.0.0.1/upstream",
+      },
+      false,
+    );
+
+    let expectedRefresh = "R1";
+    let tokenCalls = 0;
+    let releaseRefresh!: () => void;
+    let refreshGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+
+    const oauth = new OAuth(
+      oauthMetadataFetch({
+        token: async (body) => {
+          tokenCalls += 1;
+          await refreshGate;
+          if (body.get("refresh_token") !== expectedRefresh) {
+            return Response.json({ error: "invalid_grant" }, { status: 400 });
+          }
+          expectedRefresh = "R2";
+          return Response.json({
+            access_token: "access-2",
+            refresh_token: "R2",
+            expires_in: 3600,
+          });
+        },
+      }),
+      () => nowMs,
+    );
+
+    const row = catalog.require(added.id);
+    const p1 = oauth.token(catalog, row);
+    const p2 = oauth.token(catalog, row);
+    releaseRefresh();
+    const [t1, t2] = await Promise.all([p1, p2]);
+    expect(tokenCalls).toBe(1);
+    expect(t1).toBe("access-2");
+    expect(t2).toBe("access-2");
+    expect(catalog.require(added.id).auth).toMatchObject({
+      accessToken: "access-2",
+      refreshToken: "R2",
+    });
+    expect(catalog.require(added.id).authRequired).toBe(false);
+
+    // Logout while a refresh is in flight must never resurrect credentials.
+    catalog.setAuth(
+      added.id,
+      {
+        accessToken: "access-2",
+        refreshToken: "R2",
+        expiresAt: nowMs + 1_000,
+        tokenEndpoint: "http://127.0.0.1/token",
+        clientId: "yuki",
+        resource: "http://127.0.0.1/upstream",
+      },
+      false,
+    );
+    let releaseSecond!: () => void;
+    refreshGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    const inflight = oauth.token(catalog, catalog.require(added.id));
+    oauth.logout(catalog, added.id);
+    releaseSecond();
+    expect(await inflight).toBeNull();
+    expect(catalog.require(added.id).auth).toBeNull();
+    oauth.close();
+  });
+
+  it("does not resurrect credentials when logout races with an in-flight #complete token exchange (V-09)", async () => {
+    const catalog = new Catalog(database());
+    const added = catalog.add({
+      name: "logout-race",
+      transport: "http",
+      url: "http://127.0.0.1/upstream",
+      agents: ["alpha"],
+    });
+    let releaseExchange!: () => void;
+    const exchangeGate = new Promise<void>((resolve) => {
+      releaseExchange = resolve;
+    });
+    const oauth = new OAuth(
+      oauthMetadataFetch({
+        token: async () => {
+          await exchangeGate;
+          return Response.json({
+            access_token: "resurrected-token",
+            token_type: "Bearer",
+          });
+        },
+      }),
+    );
+    try {
+      const started = await oauth.begin(catalog, added.id);
+      const state = new URL(started.authorizationUrl).searchParams.get("state");
+      const finishing = oauth.finish(
+        catalog,
+        added.id,
+        `http://127.0.0.1/callback?code=abc&state=${state}`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      oauth.logout(catalog, added.id);
+      releaseExchange();
+      await expect(finishing).rejects.toThrow(/did not complete/);
+      expect(catalog.require(added.id).auth).toBeNull();
+      expect(oauth.signInOf(added.id)).toBeNull();
+    } finally {
+      oauth.close();
+    }
+  });
+
+  it("deduplicates concurrent callbacks so a duplicate single-use auth code cannot clobber sign-in success (V-10)", async () => {
+    const catalog = new Catalog(database());
+    const added = catalog.add({
+      name: "dup-callback",
+      transport: "http",
+      url: "http://127.0.0.1/upstream",
+      agents: ["alpha"],
+    });
+    let tokenCalls = 0;
+    let releaseExchange!: () => void;
+    const exchangeGate = new Promise<void>((resolve) => {
+      releaseExchange = resolve;
+    });
+    const oauth = new OAuth(
+      oauthMetadataFetch({
+        token: async () => {
+          tokenCalls += 1;
+          await exchangeGate;
+          if (tokenCalls > 1) {
+            return Response.json({ error: "invalid_grant" }, { status: 400 });
+          }
+          return Response.json({
+            access_token: "good-token",
+            token_type: "Bearer",
+          });
+        },
+      }),
+    );
+    try {
+      const started = await oauth.begin(catalog, added.id);
+      const authorize = new URL(started.authorizationUrl);
+      const state = authorize.searchParams.get("state");
+      const callbackUrl = `http://127.0.0.1/callback?code=once&state=${state}`;
+      const first = oauth.finish(catalog, added.id, callbackUrl);
+      const second = oauth.finish(catalog, added.id, callbackUrl);
+      releaseExchange();
+      const results = await Promise.allSettled([first, second]);
+      expect(results[0]?.status).toBe("fulfilled");
+      expect(tokenCalls).toBe(1);
+      expect(catalog.require(added.id).auth?.accessToken).toBe("good-token");
+      expect(catalog.require(added.id).authRequired).toBe(false);
+      expect(oauth.signInOf(added.id)).toBeNull();
+    } finally {
+      oauth.close();
+    }
+  });
+
+  it("settles pending state and leaves waiting status when the loopback listener times out (V-41)", async () => {
+    const catalog = new Catalog(database());
+    const added = catalog.add({
+      name: "timeout-login",
+      transport: "http",
+      url: "http://127.0.0.1/upstream",
+      agents: ["alpha"],
+    });
+    const oauth = new OAuth(oauthMetadataFetch({}), Date.now, 40);
+    try {
+      const started = await oauth.begin(catalog, added.id);
+      expect(oauth.signInOf(added.id)).toEqual({ state: "waiting" });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(oauth.signInOf(added.id)).toMatchObject({
+        state: "failed",
+        detail: expect.stringContaining("timed out"),
+      });
+      const state = new URL(started.authorizationUrl).searchParams.get("state");
+      await expect(
+        oauth.finish(
+          catalog,
+          added.id,
+          `http://127.0.0.1/callback?code=late&state=${state}`,
+        ),
+      ).rejects.toThrow(/start the sign-in again/);
+    } finally {
+      oauth.close();
+    }
+  });
+
+  it("preserves the live prior listener when a second begin() fails dynamic registration (V-42)", async () => {
+    const catalog = new Catalog(database());
+    const added = catalog.add({
+      name: "rebegin-fail",
+      transport: "http",
+      url: "http://127.0.0.1/upstream",
+      agents: ["alpha"],
+    });
+    let registerCalls = 0;
+    const oauth = new OAuth(
+      oauthMetadataFetch({
+        registrationEndpoint: "http://127.0.0.1/register",
+        register: () => {
+          registerCalls += 1;
+          if (registerCalls === 1) {
+            return Response.json({ client_id: "registered-1" });
+          }
+          return new Response("failed", { status: 500 });
+        },
+        token: () =>
+          Response.json({
+            access_token: "prior-still-works",
+            token_type: "Bearer",
+          }),
+      }),
+    );
+    try {
+      const first = await oauth.begin(catalog, added.id);
+      const firstAuth = new URL(first.authorizationUrl);
+      const redirect = firstAuth.searchParams.get("redirect_uri") ?? "";
+      const state = firstAuth.searchParams.get("state") ?? "";
+
+      await expect(oauth.begin(catalog, added.id)).rejects.toThrow(
+        /refused to register/,
+      );
+      expect(oauth.signInOf(added.id)).toEqual({ state: "waiting" });
+
+      // The first loopback listener must still be open and able to complete sign-in.
+      const res = await fetch(`${redirect}?code=ok&state=${state}`);
+      expect(res.status).toBe(200);
+      expect(catalog.require(added.id).auth?.accessToken).toBe(
+        "prior-still-works",
+      );
+      expect(oauth.signInOf(added.id)).toBeNull();
+    } finally {
+      oauth.close();
+    }
+  });
+
+  it("keeps rotating refresh tokens intact during a concurrent begin() and lets the login finish afterward", async () => {
+    const catalog = new Catalog(database());
+    const added = catalog.add({
+      name: "refresh-during-begin",
+      transport: "http",
+      url: "http://127.0.0.1/upstream",
+      agents: ["alpha"],
+    });
+    const nowMs = 1_000_000;
+    catalog.setAuth(
+      added.id,
+      {
+        accessToken: "expired-access",
+        refreshToken: "R1",
+        expiresAt: nowMs + 5_000,
+        tokenEndpoint: "http://127.0.0.1/token",
+        clientId: "yuki",
+        resource: "http://127.0.0.1/upstream",
+      },
+      false,
+    );
+    const refreshGate = Promise.withResolvers<void>();
+    const oauth = new OAuth(
+      oauthMetadataFetch({
+        token: async (body) => {
+          if (body.get("grant_type") === "refresh_token") {
+            await refreshGate.promise;
+            return Response.json({
+              access_token: "refreshed-access",
+              refresh_token: "R2",
+              expires_in: 3600,
+            });
+          }
+          return Response.json({
+            access_token: "fresh-login-access",
+            refresh_token: "R3",
+            expires_in: 3600,
+          });
+        },
+      }),
+      () => nowMs,
+    );
+    try {
+      const refreshing = oauth.token(catalog, catalog.require(added.id));
+      const started = await oauth.begin(catalog, added.id);
+      refreshGate.resolve();
+      expect(await refreshing).toBe("refreshed-access");
+      expect(catalog.require(added.id).auth).toMatchObject({
+        accessToken: "refreshed-access",
+        refreshToken: "R2",
+      });
+
+      const state = new URL(started.authorizationUrl).searchParams.get("state");
+      await oauth.finish(
+        catalog,
+        added.id,
+        `http://127.0.0.1/callback?code=ok&state=${state}`,
+      );
+      expect(catalog.require(added.id).auth).toMatchObject({
+        accessToken: "fresh-login-access",
+        refreshToken: "R3",
+      });
+    } finally {
+      oauth.close();
+    }
+  });
+});
+
 function httpOf(
   servers: readonly McpServer[],
 ): Extract<McpServer, { type: "http" }> {

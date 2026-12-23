@@ -1155,4 +1155,246 @@ describe("remote independent schedules", () => {
 
     await manager.stop();
   });
+
+  it("preserves remote runCount and completed state on stale upsert() so maxRuns is never exceeded (V-15)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "yuki-remote-sched-upsert-"));
+    const cwd = join(root, "repo");
+    mkdirSync(cwd, { recursive: true });
+    dirs.push(root);
+
+    let sessionCalls = 0;
+    const baseRegistry = makeFakeRegistry("ok");
+    const baseRuntime = baseRegistry.get("claude")!;
+    const spyingRuntime = {
+      ...baseRuntime,
+      session: async (
+        installation: Parameters<Runtime["session"]>[0],
+        options: SessionOptions,
+      ) => {
+        sessionCalls += 1;
+        return baseRuntime.session(installation, options);
+      },
+    } as unknown as Runtime;
+    const registry = {
+      get: (id: string) => (id === "claude" ? spyingRuntime : undefined),
+      list: () => [spyingRuntime],
+    } as unknown as Registry;
+
+    let clock = Date.parse("2026-06-01T09:00:00.000Z");
+    let firstDone!: () => void;
+    const firstRunPromise = new Promise<void>((resolve) => {
+      firstDone = resolve;
+    });
+    const manager = createRemoteSchedules({
+      root,
+      registry,
+      login: emptyLogin,
+      now: () => clock,
+      log: () => undefined,
+      onRunUpdated: () => firstDone(),
+    });
+    await manager.init();
+
+    const spec: RemoteScheduleSpec = {
+      id: "sched-once",
+      name: "Run once",
+      prompt: "Check once",
+      cwd,
+      runtimeId: "claude",
+      model: null,
+      thinkingLevel: null,
+      cron: "* * * * *",
+      timezone: "UTC",
+      isolation: "local",
+      archiveOnFinish: true,
+      maxRuns: 1,
+      status: "active",
+      nextRunAt: clock,
+      runCount: 0,
+      updatedAt: clock,
+    };
+    await manager.upsert(spec);
+    await manager.tick(clock);
+    await firstRunPromise;
+    expect(sessionCalls).toBe(1);
+
+    // Host sends a stale upsert() with runCount: 0 and status: "active" before ingesting the remote run.
+    clock = Date.parse("2026-06-01T09:02:00.000Z");
+    await manager.upsert({
+      ...spec,
+      status: "active",
+      nextRunAt: clock,
+      runCount: 0,
+      updatedAt: clock,
+    });
+    await manager.tick(clock);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(sessionCalls).toBe(1);
+    const pulled = await manager.pullRuns();
+    expect(pulled.schedules[0]).toMatchObject({
+      id: "sched-once",
+      status: "completed",
+      runCount: 1,
+      nextRunAt: null,
+    });
+
+    // Explicitly raising maxRuns reopens the schedule while preserving runCount = 1.
+    await manager.upsert({
+      ...spec,
+      maxRuns: 2,
+      status: "active",
+      nextRunAt: clock + 60_000,
+      runCount: 0,
+      updatedAt: clock + 1,
+    });
+    const reopened = (await manager.pullRuns()).schedules[0];
+    expect(reopened).toMatchObject({
+      status: "active",
+      runCount: 1,
+      maxRuns: 2,
+    });
+    await manager.stop();
+  });
+
+  it("releases runningIds when the initial persist() in executeRun() fails (V-44)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "yuki-remote-sched-persist-"));
+    const cwd = join(root, "repo");
+    mkdirSync(cwd, { recursive: true });
+    dirs.push(root);
+
+    const clock = Date.parse("2026-06-01T09:00:00.000Z");
+    const manager = createRemoteSchedules({
+      root,
+      registry: makeFakeRegistry("ok"),
+      login: emptyLogin,
+      now: () => clock,
+      log: () => undefined,
+      onRunUpdated: () => undefined,
+    });
+    await manager.init();
+    await manager.upsert({
+      id: "sched-persist-fail",
+      name: "Persist failure recovery",
+      prompt: "Check",
+      cwd,
+      runtimeId: "claude",
+      model: null,
+      thinkingLevel: null,
+      cron: "0 9 * * *",
+      timezone: "UTC",
+      isolation: "local",
+      archiveOnFinish: true,
+      maxRuns: null,
+      status: "active",
+      nextRunAt: clock + 60_000,
+      runCount: 0,
+      updatedAt: clock,
+    });
+
+    // Replace state.json with a non-empty directory so rename() fails deterministically.
+    const statePath = join(root, "schedules", "state.json");
+    rmSync(statePath, { force: true });
+    mkdirSync(statePath, { recursive: true });
+    writeFileSync(join(statePath, "blocker"), "x");
+
+    await expect(manager.runNow("sched-persist-fail")).rejects.toThrow();
+    expect(manager.hasInFlightRuns()).toBe(false);
+
+    // Restore normal filesystem state: subsequent runNow must succeed instead of staying wedged as busy.
+    rmSync(statePath, { recursive: true, force: true });
+    const { run } = await manager.runNow("sched-persist-fail");
+    expect(run.status).toBe("succeeded");
+    await manager.stop();
+  });
+
+  it("re-reads schedule status in tick() after awaiting persist() and never runs a paused schedule (V-45)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "yuki-remote-sched-pause-race-"));
+    const cwd = join(root, "repo");
+    mkdirSync(cwd, { recursive: true });
+    dirs.push(root);
+
+    let sessionCalls = 0;
+    const baseRegistry = makeFakeRegistry("should-not-run");
+    const baseRuntime = baseRegistry.get("claude")!;
+    const spyingRuntime = {
+      ...baseRuntime,
+      session: async (
+        installation: Parameters<Runtime["session"]>[0],
+        options: SessionOptions,
+      ) => {
+        sessionCalls += 1;
+        return baseRuntime.session(installation, options);
+      },
+    } as unknown as Runtime;
+    const registry = {
+      get: (id: string) => (id === "claude" ? spyingRuntime : undefined),
+      list: () => [spyingRuntime],
+    } as unknown as Registry;
+
+    const clock = Date.parse("2026-06-01T09:00:00.000Z");
+    const manager = createRemoteSchedules({
+      root,
+      registry,
+      login: emptyLogin,
+      now: () => clock,
+      log: () => undefined,
+      onRunUpdated: () => undefined,
+    });
+    await manager.init();
+
+    const specA: RemoteScheduleSpec = {
+      id: "sched-a",
+      name: "Completing A",
+      prompt: "A",
+      cwd,
+      runtimeId: "claude",
+      model: null,
+      thinkingLevel: null,
+      cron: "0 9 * * *",
+      timezone: "UTC",
+      isolation: "local",
+      archiveOnFinish: true,
+      maxRuns: 1,
+      status: "active",
+      nextRunAt: clock,
+      runCount: 1,
+      updatedAt: clock,
+    };
+    const specB: RemoteScheduleSpec = {
+      id: "sched-b",
+      name: "Paused concurrently B",
+      prompt: "B",
+      cwd,
+      runtimeId: "claude",
+      model: null,
+      thinkingLevel: null,
+      cron: "0 9 * * *",
+      timezone: "UTC",
+      isolation: "local",
+      archiveOnFinish: true,
+      maxRuns: null,
+      status: "active",
+      nextRunAt: clock,
+      runCount: 0,
+      updatedAt: clock,
+    };
+    await manager.sync([specA, specB]);
+
+    // Start tick(): it marks A completed and awaits persist(). Concurrently pause B before B is checked.
+    const ticking = manager.tick(clock);
+    const pausing = manager.upsert({
+      ...specB,
+      status: "paused",
+      nextRunAt: null,
+      updatedAt: clock + 1,
+    });
+    await Promise.all([ticking, pausing]);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    expect(sessionCalls).toBe(0);
+    const pulled = await manager.pullRuns();
+    const afterB = pulled.schedules.find((s) => s.id === "sched-b");
+    expect(afterB).toMatchObject({ status: "paused", nextRunAt: null });
+    await manager.stop();
+  });
 });

@@ -207,7 +207,8 @@ export class UpgradeStatusWriter {
   #canWrite(): boolean {
     if (this.#yielded) return false;
     const onDisk = readStatusFile(this.#dataDir);
-    if (typeof onDisk === "string") return true;
+    if (onDisk === "absent") return true;
+    if (onDisk === "unknown") return false;
     if (
       onDisk.id !== this.#status.id ||
       onDisk.owner !== this.#status.owner ||
