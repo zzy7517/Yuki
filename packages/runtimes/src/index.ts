@@ -55,7 +55,18 @@ export {
   type TimedCacheOptions,
 } from "./timed-cache";
 export {
+  DEFAULT_MAX_STDERR,
+  DEFAULT_MAX_STDOUT,
   guardProcessGroup,
+  posixSessionMembers,
+  runBoundedProcess,
+  spawnBoundedProcess,
   stopProcessGroup,
+  stopProcessSession,
+  type BoundedProcessHandle,
+  type BoundedProcessOutcome,
+  type BoundedProcessResult,
   type ProcessGuard,
+  type RunBoundedOptions,
+  type SpawnBoundedOptions,
 } from "./process";

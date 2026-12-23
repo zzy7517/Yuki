@@ -20,8 +20,8 @@ import type {
   RustInstalledVersion,
   RustToolchainInfo,
 } from "@yuki/client-contracts";
+import { runBoundedProcess } from "@yuki/runtimes/process";
 import { createHash, randomBytes } from "node:crypto";
-import { execFile } from "node:child_process";
 import {
   access,
   chmod,
@@ -240,7 +240,7 @@ export function rustAccelerationPromptNote(
     : `Rust build acceleration (huacnlee/cargo) is enabled for this project at ${binaryPath} ($CARGO, auto-update and nightly Cranelift disabled). If a subshell reorders PATH so \`command -v cargo\` differs from \`$CARGO\`, invoke \`"$CARGO"\` directly.`;
 }
 
-function runCommand(
+async function runCommand(
   file: string,
   args: readonly string[],
   options: {
@@ -254,47 +254,30 @@ function runCommand(
   stderr: string;
   missing: boolean;
 }> {
-  return new Promise((resolveRun) => {
-    execFile(
-      file,
-      [...args],
-      {
-        cwd: options.cwd,
-        env: options.env,
-        timeout: options.timeoutMs ?? PROBE_TIMEOUT_MS,
-        maxBuffer: 2 * 1024 * 1024,
-      },
-      (error, stdout, stderr) => {
-        if (error !== null) {
-          const err = error as NodeJS.ErrnoException & {
-            code?: number | string;
-          };
-          if (err.code === "ENOENT") {
-            resolveRun({
-              code: null,
-              stdout: String(stdout ?? ""),
-              stderr: String(stderr ?? ""),
-              missing: true,
-            });
-            return;
-          }
-          resolveRun({
-            code: typeof err.code === "number" ? err.code : 1,
-            stdout: String(stdout ?? ""),
-            stderr: String(stderr ?? ""),
-            missing: false,
-          });
-          return;
-        }
-        resolveRun({
-          code: 0,
-          stdout: String(stdout ?? ""),
-          stderr: String(stderr ?? ""),
-          missing: false,
-        });
-      },
-    );
+  const result = await runBoundedProcess(file, args, {
+    cwd: options.cwd,
+    env: options.env,
+    limitMs: options.timeoutMs ?? PROBE_TIMEOUT_MS,
+    maxStdout: 2 * 1024 * 1024,
+    maxStderr: 256 * 1024,
   });
+  const missing =
+    result.errorCode === "ENOENT" ||
+    (result.missing && result.errorCode === undefined);
+  if (missing) {
+    return {
+      code: null,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      missing: true,
+    };
+  }
+  return {
+    code: result.timedOut || result.tooMuch ? 1 : (result.code ?? 1),
+    stdout: result.stdout,
+    stderr: result.stderr,
+    missing: false,
+  };
 }
 
 async function isExecutableFile(

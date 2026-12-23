@@ -37,8 +37,7 @@
  * (`markerRoot`, `markedRepository`), for a walk that asks of many directories whether each is a
  * repository and would have a git process for each (`@yuki/reposcan`'s `scanNested`).
  */
-import { stopProcessGroup } from "@yuki/runtimes/process";
-import { spawn } from "node:child_process";
+import { runBoundedProcess } from "@yuki/runtimes/process";
 import { stat } from "node:fs/promises";
 import {
   compareKey,
@@ -66,61 +65,67 @@ interface GitError extends Error {
   stderr: string;
 }
 
+/** Maximum stdout captured for one `runGit` invocation (16 MiB). */
+const MAX_GIT_STDOUT = 16 * 1024 * 1024;
+
 /**
  * Run git in `cwd`; its stdout when it answers 0, else a `GitError` with what it said. It has
  * `limit` milliseconds: what a question gets, unless a test gives less. It runs in the host's
  * own git environment, unless the caller brings one: a fetch of an address a user typed brings
  * one that cannot ask a person (`skills/git-source.ts`).
  */
-export function runGit(
+export async function runGit(
   git: string,
   args: string[],
   cwd: string,
   limit = ASK_MS,
   env: NodeJS.ProcessEnv = gitEnvironment(),
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(git, args, {
-      cwd,
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-      // On POSIX its own process group, so that a stop takes what it started too.
-      detached: process.platform !== "win32",
-    });
-    const out: Buffer[] = [];
-    const err: Buffer[] = [];
-    child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
-    child.stderr.on("data", (chunk: Buffer) => err.push(chunk));
-    let ended = false;
-    const fail = (code: number | string, message: string): void => {
-      if (ended) return;
-      ended = true;
-      clearTimeout(timer);
-      const error = new Error(message) as GitError;
-      error.code = code;
-      error.stderr = Buffer.concat(err).toString("utf8");
-      reject(error);
-    };
-    const timer = setTimeout(() => {
-      stopProcessGroup(child);
-      fail("ETIMEDOUT", `git ${args[0] ?? ""} did not answer in ${limit} ms`);
-    }, limit);
-    child.on("error", (error: NodeJS.ErrnoException) =>
-      fail(error.code ?? "ENOENT", error.message),
-    );
-    child.on("close", (code) => {
-      if (ended) return;
-      if (code === 0) {
-        ended = true;
-        clearTimeout(timer);
-        resolve(Buffer.concat(out).toString("utf8"));
-      } else
-        fail(
-          code ?? -1,
-          `git ${args.join(" ")} in ${cwd} answered ${code ?? "nothing"}`,
-        );
-    });
+  const fail = (
+    code: number | string,
+    message: string,
+    stderr: string,
+  ): never => {
+    const error = new Error(message) as GitError;
+    error.code = code;
+    error.stderr = stderr;
+    throw error;
+  };
+  const result = await runBoundedProcess(git, args, {
+    cwd,
+    env,
+    limitMs: limit,
+    maxStdout: MAX_GIT_STDOUT,
   });
+  if (result.timedOut) {
+    fail(
+      "ETIMEDOUT",
+      `git ${args[0] ?? ""} did not answer in ${limit} ms`,
+      result.stderr,
+    );
+  }
+  if (result.missing) {
+    fail(
+      result.errorCode ?? "ENOENT",
+      result.errorMessage ?? `there is no ${git} to run`,
+      result.stderr,
+    );
+  }
+  if (result.tooMuch) {
+    fail(
+      "EMSGSIZE",
+      `git ${args[0] ?? ""} exceeded output limit`,
+      result.stderr,
+    );
+  }
+  if (result.code !== 0) {
+    fail(
+      result.code ?? -1,
+      `git ${args.join(" ")} in ${cwd} answered ${result.code ?? "nothing"}`,
+      result.stderr,
+    );
+  }
+  return result.stdout;
 }
 
 /** What git says of a directory. */
