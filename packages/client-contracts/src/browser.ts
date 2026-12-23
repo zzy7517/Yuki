@@ -8,9 +8,9 @@
  * Security invariants:
  * - Workspace browser operations always bind to `WorkspaceTarget` and never accept client paths.
  * - Default profile is the shared global named profile `"default"`, with explicit named profiles
- *   or ephemeral `"incognito"` contexts available on demand (never a raw `userDataDir` path).
+ *   (validated non-path tokens) or ephemeral `"incognito"` contexts available on demand.
  * - Screencast frames stay far below `REMOTE_MAX_FRAME_BYTES` (4 MiB) and use a strict single-frame
- *   ack window so browser frames never stall `session.record` or terminal output.
+ *   ack window (`BROWSER_STREAM_ACK_WINDOW = 1`) so browser frames never stall `session.record`.
  */
 import { base64EncodedLength } from "./runtime-inventory";
 
@@ -21,12 +21,18 @@ export const BROWSER_DEFAULT_PROFILE = "default";
 export const BROWSER_MAX_FRAME_BYTES = 256 * 1024;
 
 /** Maximum unacknowledged screencast frames allowed in flight per `(browserId, viewerId)` stream. */
-export const BROWSER_MAX_IN_FLIGHT_FRAMES = 1;
+export const BROWSER_STREAM_ACK_WINDOW = 1;
 
-/** Minimum and maximum CSS viewport dimensions accepted over the wire. */
+/** Minimum raw byte length for a valid JPEG frame (rejects truncated 3-byte magic-only payloads). */
+const BROWSER_MIN_JPEG_BYTES = 16;
+
+/** Viewport geometry bounds enforced over the wire to prevent oversized framebuffers. */
 export const BROWSER_MIN_VIEWPORT_DIMENSION = 64;
 export const BROWSER_MAX_VIEWPORT_DIMENSION = 4096;
+export const BROWSER_MIN_DPR = 0.25;
 export const BROWSER_MAX_DPR = 4;
+/** Maximum physical pixel count (`width * dpr * height * dpr`), matching workspace image cap. */
+export const BROWSER_MAX_VIEWPORT_PHYSICAL_PIXELS = 16 * 1024 * 1024;
 
 /** Default initial viewport when a caller omits `viewport` on `browserOpen`. */
 export const BROWSER_DEFAULT_VIEWPORT = {
@@ -35,18 +41,26 @@ export const BROWSER_DEFAULT_VIEWPORT = {
   dpr: 1,
 } as const satisfies BrowserViewport;
 
+/** Maximum navigation URL length accepted over the wire. */
+export const BROWSER_MAX_URL_LENGTH = 8192;
+
 /** Maximum script length accepted by `evaluate` (64 KiB). */
 export const BROWSER_MAX_EVALUATE_CHARS = 64 * 1024;
 
 /** Maximum wait duration accepted by `wait` (30 seconds). */
 export const BROWSER_MAX_WAIT_TIMEOUT_MS = 30_000;
 
-/** Allowed URL schemes for browser navigation (`about:` is restricted to `about:blank`). */
-export const BROWSER_ALLOWED_URL_SCHEMES = [
-  "http:",
-  "https:",
-  "about:",
+/** Canonical `WireEvent.name` values emitted on `taskWorkspace.browsers.<browserId>`. */
+export const WORKSPACE_BROWSER_EVENT_NAMES = [
+  "frame",
+  "state",
+  "dialog",
+  "selectPopup",
+  "closed",
 ] as const;
+
+/** Canonical `WireEvent.name` emitted on `browserHost.commands.<nodeId>`. */
+export const BROWSER_HOST_COMMAND_EVENT_NAME = "command" as const;
 
 /** Execution carrier of a browser node across host, SSH remote daemon, and desktop client. */
 export type BrowserNodeKind = "host" | "ssh" | "client";
@@ -68,72 +82,73 @@ export type BrowserDiagnosticCode =
   | "unsupported_platform";
 
 export interface BrowserDiagnostic {
-  code: BrowserDiagnosticCode;
-  severity: "warning" | "error";
-  message: string;
+  readonly code: BrowserDiagnosticCode;
+  readonly severity: "warning" | "error";
+  readonly message: string;
 }
 
 /** Capabilities advertised by one browser execution node. */
 export interface BrowserNodeCapabilities {
-  managed: boolean;
-  attach: boolean;
-  headless: boolean;
+  readonly managed: boolean;
+  readonly attach: boolean;
+  readonly headless: boolean;
   /** Whether the node persists named profiles across restarts (default `"default"`). */
-  persistentProfiles: boolean;
+  readonly persistentProfiles: boolean;
   /** Maximum concurrent tabs this node accepts before refusing or evicting. */
-  maxTabs: number;
+  readonly maxTabs: number;
   /** Maximum raw JPEG bytes per screencast frame (`<= BROWSER_MAX_FRAME_BYTES`). */
-  maxFrameBytes: number;
+  readonly maxFrameBytes: number;
 }
 
 /** Public view of one browser execution node returned by `taskWorkspace.browserNodes`. */
 export interface BrowserNodeView {
-  nodeId: string;
-  kind: BrowserNodeKind;
+  readonly nodeId: string;
+  readonly kind: BrowserNodeKind;
   /** Human-readable node label (machine name or desktop client label). */
-  label: string;
+  readonly label: string;
   /** Associated Yuki machine id for `"host"` and `"ssh"` nodes; omitted for `"client"` nodes. */
-  machineId?: string;
-  platform: string;
-  arch: string;
-  status: BrowserNodeStatus;
+  readonly machineId?: string;
+  readonly platform: string;
+  readonly arch: string;
+  readonly status: BrowserNodeStatus;
   /** True when this node is the default execution node for the requested workspace binding. */
-  isWorkspaceDefault: boolean;
+  readonly isWorkspaceDefault: boolean;
   /** Default backend mode used when `browserOpen` omits `mode`. */
-  defaultMode: BrowserBackendMode;
-  supportedModes: BrowserBackendMode[];
+  readonly defaultMode: BrowserBackendMode;
+  readonly supportedModes: readonly BrowserBackendMode[];
   /** Detected browser display/version string; never carries raw host filesystem paths. */
-  browserVersion?: string;
-  activeTabs: number;
-  capabilities: BrowserNodeCapabilities;
-  diagnostics?: BrowserDiagnostic[];
+  readonly browserVersion?: string;
+  readonly activeTabs: number;
+  readonly capabilities: BrowserNodeCapabilities;
+  readonly diagnostics?: readonly BrowserDiagnostic[];
 }
 
 /**
  * Browser storage/login-state isolation mode requested on `browserOpen`:
- * - `"named"`: persistent named profile (omitting `name` selects `"default"`).
+ * - `"named"`: persistent named profile (omitting `name` selects `"default"`; explicit names
+ *   must satisfy `isValidBrowserProfileName` and are never filesystem paths).
  * - `"incognito"`: ephemeral isolated browser context discarded when the tab closes.
  */
 export type BrowserProfileSpec =
   | {
-      kind: "named";
-      /** Profile identifier (never a filesystem path); omitted defaults to `"default"`. */
-      name?: string;
+      readonly kind: "named";
+      /** Profile token (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`); omitted defaults to `"default"`. */
+      readonly name?: string;
     }
   | {
-      kind: "incognito";
+      readonly kind: "incognito";
     };
 
 /** Resolved profile descriptor reported on open tabs and state updates. */
 export type BrowserProfileView =
-  | { kind: "named"; name: string }
-  | { kind: "incognito" };
+  | { readonly kind: "named"; readonly name: string }
+  | { readonly kind: "incognito" };
 
 /** Viewport dimensions in CSS pixels plus device pixel ratio. */
 export interface BrowserViewport {
-  width: number;
-  height: number;
-  dpr: number;
+  readonly width: number;
+  readonly height: number;
+  readonly dpr: number;
 }
 
 /**
@@ -145,71 +160,77 @@ export interface BrowserViewport {
  */
 export type BrowserControlState = "idle" | "agent" | "human" | "secretTaint";
 
+/**
+ * Coupled control/secretTaint snapshot making illegal combinations (such as
+ * `{ control: "idle", secretTaint: true }` or `{ control: "secretTaint", secretTaint: false }`)
+ * unrepresentable at compile time.
+ */
+export type BrowserControlSnapshot =
+  | {
+      readonly control: "idle" | "human";
+      readonly secretTaint: false;
+      readonly activeAgentLabel?: never;
+    }
+  | {
+      readonly control: "agent";
+      readonly secretTaint: false;
+      /** Optional active agent display label while `control === "agent"`. */
+      readonly activeAgentLabel?: string;
+    }
+  | {
+      readonly control: "secretTaint";
+      readonly secretTaint: true;
+      readonly activeAgentLabel?: never;
+    };
+
 /** Actions accepted by `taskWorkspace.browserControl`. */
 export type BrowserControlAction =
-  | { kind: "takeover" }
-  | { kind: "release" }
-  | { kind: "secretTaint"; enabled: boolean };
+  | { readonly kind: "takeover" }
+  | { readonly kind: "release" }
+  | { readonly kind: "secretTaint"; readonly enabled: boolean };
 
 /** Live state snapshot of one browser tab. */
-export interface BrowserTabState {
-  browserId: string;
-  url: string;
-  title: string;
-  loading: boolean;
-  canGoBack: boolean;
-  canGoForward: boolean;
-  control: BrowserControlState;
-  /** True whenever `control === "secretTaint"`; kept explicit for direct UI and guard checks. */
-  secretTaint: boolean;
-  consoleErrorCount: number;
-  viewport: BrowserViewport;
+export type BrowserTabState = BrowserControlSnapshot & {
+  readonly browserId: string;
+  readonly url: string;
+  readonly title: string;
+  readonly loading: boolean;
+  readonly canGoBack: boolean;
+  readonly canGoForward: boolean;
+  readonly consoleErrorCount: number;
+  readonly viewport: BrowserViewport;
   /** Number of clients currently attached to this tab's screencast stream. */
-  viewerCount: number;
-  /** Optional active agent display label when `control === "agent"`. */
-  activeAgentLabel?: string;
-  updatedAt: number;
-}
+  readonly viewerCount: number;
+  readonly updatedAt: number;
+};
 
 /** One browser tab bound to a workspace scope, as `taskWorkspace.browserList` returns it. */
-export interface WorkspaceBrowserInfo {
-  browserId: string;
-  nodeId: string;
-  nodeKind: BrowserNodeKind;
-  nodeLabel: string;
+export type WorkspaceBrowserInfo = BrowserTabState & {
+  readonly nodeId: string;
+  readonly nodeKind: BrowserNodeKind;
+  readonly nodeLabel: string;
   /** Associated Yuki machine id for `"host"` and `"ssh"` nodes; omitted for `"client"` nodes. */
-  machineId?: string;
-  mode: BrowserBackendMode;
-  profile: BrowserProfileView;
-  open: boolean;
-  url: string;
-  title: string;
-  loading: boolean;
-  canGoBack: boolean;
-  canGoForward: boolean;
-  control: BrowserControlState;
-  secretTaint: boolean;
-  consoleErrorCount: number;
-  viewport: BrowserViewport;
-  viewerCount: number;
-  startedAt: number;
-  updatedAt: number;
-}
+  readonly machineId?: string;
+  readonly mode: BrowserBackendMode;
+  readonly profile: BrowserProfileView;
+  readonly open: boolean;
+  readonly startedAt: number;
+};
 
 /** Navigation actions accepted by `taskWorkspace.browserNavigate`. */
 export type BrowserNavigateAction =
-  | { kind: "url"; url: string }
-  | { kind: "back" }
-  | { kind: "forward" }
-  | { kind: "reload"; ignoreCache?: boolean }
-  | { kind: "stop" };
+  | { readonly kind: "url"; readonly url: string }
+  | { readonly kind: "back" }
+  | { readonly kind: "forward" }
+  | { readonly kind: "reload"; readonly ignoreCache?: boolean }
+  | { readonly kind: "stop" };
 
 /** Keyboard modifier flags carried on pointer and key inputs. */
 export interface BrowserInputModifiers {
-  alt?: boolean;
-  ctrl?: boolean;
-  meta?: boolean;
-  shift?: boolean;
+  readonly alt?: boolean;
+  readonly ctrl?: boolean;
+  readonly meta?: boolean;
+  readonly shift?: boolean;
 }
 
 export type BrowserMouseButton =
@@ -225,54 +246,54 @@ export type BrowserClipboardAction = "copy" | "cut" | "paste" | "selectAll";
 /** Human input events accepted by `taskWorkspace.browserInput`. */
 export type BrowserInputEvent =
   | {
-      kind: "mouse";
-      action: "move" | "down" | "up";
+      readonly kind: "mouse";
+      readonly action: "move" | "down" | "up";
       /** CSS pixel coordinates inside the current viewport. */
-      x: number;
-      y: number;
-      button?: BrowserMouseButton;
-      clickCount?: number;
-      modifiers?: BrowserInputModifiers;
+      readonly x: number;
+      readonly y: number;
+      readonly button?: BrowserMouseButton;
+      readonly clickCount?: number;
+      readonly modifiers?: BrowserInputModifiers;
     }
   | {
-      kind: "wheel";
-      x: number;
-      y: number;
-      deltaX: number;
-      deltaY: number;
-      modifiers?: BrowserInputModifiers;
+      readonly kind: "wheel";
+      readonly x: number;
+      readonly y: number;
+      readonly deltaX: number;
+      readonly deltaY: number;
+      readonly modifiers?: BrowserInputModifiers;
     }
   | {
-      kind: "key";
-      action: "down" | "up";
-      key: string;
-      code?: string;
-      text?: string;
-      repeat?: boolean;
-      modifiers?: BrowserInputModifiers;
+      readonly kind: "key";
+      readonly action: "down" | "up";
+      readonly key: string;
+      readonly code?: string;
+      readonly text?: string;
+      readonly repeat?: boolean;
+      readonly modifiers?: BrowserInputModifiers;
     }
   | {
-      kind: "insertText";
+      readonly kind: "insertText";
       /** Committed IME text or literal UTF-8 text to insert at the focused element. */
-      text: string;
+      readonly text: string;
     }
   | {
-      kind: "clipboard";
-      action: BrowserClipboardAction;
+      readonly kind: "clipboard";
+      readonly action: BrowserClipboardAction;
       /** Clipboard text supplied by the client when `action === "paste"`. */
-      text?: string;
+      readonly text?: string;
     }
   | {
-      kind: "dialogResponse";
-      dialogId: string;
-      accept: boolean;
-      promptText?: string;
+      readonly kind: "dialogResponse";
+      readonly dialogId: string;
+      readonly accept: boolean;
+      readonly promptText?: string;
     }
   | {
-      kind: "selectPopupResponse";
-      popupId: string;
+      readonly kind: "selectPopupResponse";
+      readonly popupId: string;
       /** Selected option indices, or `null` to dismiss without changing selection. */
-      selectedIndices: number[] | null;
+      readonly selectedIndices: readonly number[] | null;
     };
 
 /** CSS cursor hint attached to screencast frames. */
@@ -297,11 +318,11 @@ export type BrowserCursorKind =
 export type BrowserDialogType = "alert" | "confirm" | "prompt" | "beforeunload";
 
 export interface BrowserSelectOption {
-  index: number;
-  label: string;
-  disabled?: boolean;
-  selected?: boolean;
-  groupLabel?: string;
+  readonly index: number;
+  readonly label: string;
+  readonly disabled?: boolean;
+  readonly selected?: boolean;
+  readonly groupLabel?: string;
 }
 
 export type BrowserCloseReason =
@@ -316,53 +337,60 @@ export type BrowserCloseReason =
 
 /** A `frame` event of `taskWorkspace.browsers.<browserId>`. */
 export interface WorkspaceBrowserFrameEvent {
-  kind: "frame";
-  browserId: string;
+  readonly kind: "frame";
+  readonly browserId: string;
+  /** Target viewer id so multiple clients watching one tab isolate viewports and ack sequences. */
+  readonly viewerId: string;
   /** Monotonic sequence number acknowledged via `taskWorkspace.browserFrameAck`. */
-  seq: number;
+  readonly seq: number;
   /** Base64-encoded JPEG bytes; decoded size MUST NOT exceed `BROWSER_MAX_FRAME_BYTES`. */
-  jpegBase64: string;
-  width: number;
-  height: number;
-  cursor?: BrowserCursorKind;
-  timestamp: number;
+  readonly jpegBase64: string;
+  readonly width: number;
+  readonly height: number;
+  readonly cursor?: BrowserCursorKind;
+  readonly timestamp: number;
 }
 
 /** A `state` event of `taskWorkspace.browsers.<browserId>`. */
 export interface WorkspaceBrowserStateEvent {
-  kind: "state";
-  state: BrowserTabState;
+  readonly kind: "state";
+  readonly state: BrowserTabState;
 }
 
 /** A `dialog` event of `taskWorkspace.browsers.<browserId>`. */
 export interface WorkspaceBrowserDialogEvent {
-  kind: "dialog";
-  browserId: string;
-  dialogId: string;
-  dialogType: BrowserDialogType;
-  message: string;
-  defaultPrompt?: string;
-  url?: string;
+  readonly kind: "dialog";
+  readonly browserId: string;
+  readonly dialogId: string;
+  readonly dialogType: BrowserDialogType;
+  readonly message: string;
+  readonly defaultPrompt?: string;
+  readonly url?: string;
   /** True when the engine already auto-handled the dialog to avoid blocking an agent turn. */
-  autoHandled?: boolean;
+  readonly autoHandled?: boolean;
 }
 
 /** A `selectPopup` event of `taskWorkspace.browsers.<browserId>` for custom `<select>` overlays. */
 export interface WorkspaceBrowserSelectPopupEvent {
-  kind: "selectPopup";
-  browserId: string;
-  popupId: string;
-  bounds: { x: number; y: number; width: number; height: number };
-  multiple: boolean;
-  options: BrowserSelectOption[];
+  readonly kind: "selectPopup";
+  readonly browserId: string;
+  readonly popupId: string;
+  readonly bounds: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  };
+  readonly multiple: boolean;
+  readonly options: readonly BrowserSelectOption[];
 }
 
 /** A `closed` event of `taskWorkspace.browsers.<browserId>`. */
 export interface WorkspaceBrowserClosedEvent {
-  kind: "closed";
-  browserId: string;
-  reason: BrowserCloseReason;
-  message?: string;
+  readonly kind: "closed";
+  readonly browserId: string;
+  readonly reason: BrowserCloseReason;
+  readonly message?: string;
 }
 
 /** Discriminated union of every event pushed on `taskWorkspace.browsers.<browserId>`. */
@@ -375,243 +403,245 @@ export type WorkspaceBrowserEvent =
 
 export type WorkspaceBrowserEventKind = WorkspaceBrowserEvent["kind"];
 
-/** Mapping from event name to payload on `taskWorkspace.browsers.<browserId>`. */
+/** Mapping from `WireEvent.name` to `WireEvent.data` on `taskWorkspace.browsers.<browserId>`. */
 export interface WorkspaceBrowserEventPayloads {
-  frame: WorkspaceBrowserFrameEvent;
-  state: WorkspaceBrowserStateEvent;
-  dialog: WorkspaceBrowserDialogEvent;
-  selectPopup: WorkspaceBrowserSelectPopupEvent;
-  closed: WorkspaceBrowserClosedEvent;
+  readonly frame: WorkspaceBrowserFrameEvent;
+  readonly state: WorkspaceBrowserStateEvent;
+  readonly dialog: WorkspaceBrowserDialogEvent;
+  readonly selectPopup: WorkspaceBrowserSelectPopupEvent;
+  readonly closed: WorkspaceBrowserClosedEvent;
 }
 
 /** Result of `taskWorkspace.browserNodes`. */
 export interface TaskWorkspaceBrowserNodesResult {
-  nodes: BrowserNodeView[];
-  defaultNodeId: string | null;
+  readonly nodes: readonly BrowserNodeView[];
+  readonly defaultNodeId: string | null;
 }
 
 /** Result of `taskWorkspace.browserList`. */
 export interface TaskWorkspaceBrowserListResult {
-  browsers: WorkspaceBrowserInfo[];
+  readonly browsers: readonly WorkspaceBrowserInfo[];
 }
 
 /** Result of `taskWorkspace.browserOpen`. */
 export interface TaskWorkspaceBrowserOpenResult {
-  browser: WorkspaceBrowserInfo;
+  readonly browser: WorkspaceBrowserInfo;
 }
 
 /** Result of `taskWorkspace.browserAttach`. */
 export interface TaskWorkspaceBrowserAttachResult {
-  browser: WorkspaceBrowserInfo;
+  readonly browser: WorkspaceBrowserInfo;
   /** Highest frame sequence already emitted before attach; client acks frames `> lastSeq`. */
-  lastSeq: number;
-  maxFrameBytes: number;
-  maxInFlight: number;
+  readonly lastSeq: number;
+  readonly maxFrameBytes: number;
+  readonly ackWindow: number;
 }
 
 /** Result of `taskWorkspace.browserInput`. */
 export interface TaskWorkspaceBrowserInputResult {
-  ok: boolean;
+  readonly ok: boolean;
   /** Copied text returned when `event.kind === "clipboard"` and `action` is `"copy"` or `"cut"`. */
-  clipboardText?: string;
+  readonly clipboardText?: string;
 }
+
+/* ------------------------------------------- shared node execution protocol */
 
 /** Structured side-effect summary piggybacked on mutating/navigating browser commands. */
 export interface BrowserActionEffects {
-  urlChanged: boolean;
-  url: string;
-  title: string;
+  readonly urlChanged: boolean;
+  readonly url: string;
+  readonly title: string;
   /** Up to 5 newly observed console errors produced during this action. */
-  newConsoleErrors: string[];
-  loadError?: string;
-  dialogsHandled: {
-    dialogType: BrowserDialogType;
-    message: string;
-    accepted: boolean;
+  readonly newConsoleErrors: readonly string[];
+  readonly loadError?: string;
+  readonly dialogsHandled: readonly {
+    readonly dialogType: BrowserDialogType;
+    readonly message: string;
+    readonly accepted: boolean;
   }[];
-  openedTabIds: string[];
+  readonly openedTabIds: readonly string[];
 }
 
 export type BrowserConsoleLevel = "log" | "info" | "warn" | "error" | "debug";
 
 export interface BrowserConsoleEntry {
-  level: BrowserConsoleLevel;
-  text: string;
-  timestamp: number;
-  url?: string;
-  lineNumber?: number;
+  readonly level: BrowserConsoleLevel;
+  readonly text: string;
+  readonly timestamp: number;
+  readonly url?: string;
+  readonly lineNumber?: number;
 }
 
 export interface BrowserNetworkEntry {
-  requestId: string;
-  url: string;
-  method: string;
-  resourceType?: string;
-  status?: number;
-  statusText?: string;
-  mimeType?: string;
+  readonly requestId: string;
+  readonly url: string;
+  readonly method: string;
+  readonly resourceType?: string;
+  readonly status?: number;
+  readonly statusText?: string;
+  readonly mimeType?: string;
   /** Sensitive headers (`authorization`, `cookie`, `set-cookie`, `proxy-authorization`) are stripped. */
-  requestHeaders?: Record<string, string>;
-  responseHeaders?: Record<string, string>;
-  failed?: boolean;
-  errorText?: string;
-  timestamp: number;
-  durationMs?: number;
-  responseBody?: string;
-  responseBodyTruncated?: boolean;
+  readonly requestHeaders?: Readonly<Record<string, string>>;
+  readonly responseHeaders?: Readonly<Record<string, string>>;
+  readonly failed?: boolean;
+  readonly errorText?: string;
+  readonly timestamp: number;
+  readonly durationMs?: number;
+  readonly responseBody?: string;
+  readonly responseBodyTruncated?: boolean;
 }
 
 /** Unified command union sent by host to execution nodes (SSH remote daemon or reverse client node). */
 export type BrowserCommand =
   | {
-      kind: "navigate";
-      url: string;
-      timeoutMs?: number;
+      readonly kind: "navigate";
+      readonly url: string;
+      readonly timeoutMs?: number;
     }
-  | { kind: "back" }
-  | { kind: "forward" }
-  | { kind: "reload"; ignoreCache?: boolean }
-  | { kind: "stop" }
+  | { readonly kind: "back" }
+  | { readonly kind: "forward" }
+  | { readonly kind: "reload"; readonly ignoreCache?: boolean }
+  | { readonly kind: "stop" }
   | {
-      kind: "snapshot";
-      interactive?: boolean;
-      delta?: boolean;
-      selector?: string;
-      maxChars?: number;
-      maxRefs?: number;
-    }
-  | {
-      kind: "screenshot";
-      fullPage?: boolean;
-      format?: "png" | "jpeg";
-      quality?: number;
+      readonly kind: "snapshot";
+      readonly interactive?: boolean;
+      readonly delta?: boolean;
+      readonly selector?: string;
+      readonly maxChars?: number;
+      readonly maxRefs?: number;
     }
   | {
-      kind: "console";
-      limit?: number;
-      level?: BrowserConsoleLevel;
+      readonly kind: "screenshot";
+      readonly fullPage?: boolean;
+      readonly format?: "png" | "jpeg";
+      readonly quality?: number;
     }
   | {
-      kind: "network";
-      limit?: number;
-      includeBody?: boolean;
+      readonly kind: "console";
+      readonly limit?: number;
+      readonly level?: BrowserConsoleLevel;
     }
   | {
-      kind: "click";
-      ref?: string;
-      x?: number;
-      y?: number;
-      button?: BrowserMouseButton;
-      clickCount?: number;
+      readonly kind: "network";
+      readonly limit?: number;
+      readonly includeBody?: boolean;
     }
   | {
-      kind: "fill";
-      ref: string;
-      value: string;
+      readonly kind: "click";
+      readonly ref?: string;
+      readonly x?: number;
+      readonly y?: number;
+      readonly button?: BrowserMouseButton;
+      readonly clickCount?: number;
     }
   | {
-      kind: "type";
-      ref?: string;
-      text: string;
-      submit?: boolean;
+      readonly kind: "fill";
+      readonly ref: string;
+      readonly value: string;
     }
   | {
-      kind: "press";
-      key: string;
-      modifiers?: BrowserInputModifiers;
+      readonly kind: "type";
+      readonly ref?: string;
+      readonly text: string;
+      readonly submit?: boolean;
     }
   | {
-      kind: "select";
-      ref: string;
-      values: string[];
+      readonly kind: "press";
+      readonly key: string;
+      readonly modifiers?: BrowserInputModifiers;
     }
   | {
-      kind: "scroll";
-      deltaX?: number;
-      deltaY?: number;
-      ref?: string;
+      readonly kind: "select";
+      readonly ref: string;
+      readonly values: readonly string[];
     }
   | {
-      kind: "upload";
-      ref: string;
+      readonly kind: "scroll";
+      readonly deltaX?: number;
+      readonly deltaY?: number;
+      readonly ref?: string;
+    }
+  | {
+      readonly kind: "upload";
+      readonly ref: string;
       /** Paths validated by host/engine against the workspace root (`realpath` containment). */
-      paths: string[];
+      readonly paths: readonly string[];
     }
   | {
-      kind: "wait";
-      text?: string;
-      url?: string;
-      networkIdle?: boolean;
-      selector?: string;
+      readonly kind: "wait";
+      readonly text?: string;
+      readonly url?: string;
+      readonly networkIdle?: boolean;
+      readonly selector?: string;
       /** Clamped to `<= BROWSER_MAX_WAIT_TIMEOUT_MS` (30s). */
-      timeoutMs?: number;
+      readonly timeoutMs?: number;
     }
   | {
-      kind: "evaluate";
+      readonly kind: "evaluate";
       /** Script expression (`<= BROWSER_MAX_EVALUATE_CHARS`); hard-rejected during `secretTaint`. */
-      expression: string;
+      readonly expression: string;
     }
   | {
-      kind: "input";
-      event: BrowserInputEvent;
+      readonly kind: "input";
+      readonly event: BrowserInputEvent;
     }
   | {
-      kind: "control";
-      action: BrowserControlAction;
+      readonly kind: "control";
+      readonly action: BrowserControlAction;
     }
   | {
-      kind: "setViewport";
-      viewport: BrowserViewport;
+      readonly kind: "setViewport";
+      readonly viewport: BrowserViewport;
     };
 
 export interface BrowserActionCommandResult {
-  kind: "action";
-  state: BrowserTabState;
-  effects: BrowserActionEffects;
-  clipboardText?: string;
+  readonly kind: "action";
+  readonly state: BrowserTabState;
+  readonly effects: BrowserActionEffects;
+  readonly clipboardText?: string;
 }
 
 export interface BrowserSnapshotResult {
-  kind: "snapshot";
+  readonly kind: "snapshot";
   /** Compact YAML ARIA tree annotated with `@eN` refs. */
-  tree: string;
-  refCount: number;
-  truncated: boolean;
-  delta: boolean;
-  url: string;
-  title: string;
+  readonly tree: string;
+  readonly refCount: number;
+  readonly truncated: boolean;
+  readonly delta: boolean;
+  readonly url: string;
+  readonly title: string;
 }
 
 export interface BrowserScreenshotResult {
-  kind: "screenshot";
-  mime: "image/png" | "image/jpeg";
-  width: number;
-  height: number;
-  dataBase64: string;
+  readonly kind: "screenshot";
+  readonly mime: "image/png" | "image/jpeg";
+  readonly width: number;
+  readonly height: number;
+  readonly dataBase64: string;
 }
 
 export interface BrowserConsoleResult {
-  kind: "console";
-  entries: BrowserConsoleEntry[];
-  droppedCount: number;
+  readonly kind: "console";
+  readonly entries: readonly BrowserConsoleEntry[];
+  readonly droppedCount: number;
 }
 
 export interface BrowserNetworkResult {
-  kind: "network";
-  entries: BrowserNetworkEntry[];
-  droppedCount: number;
+  readonly kind: "network";
+  readonly entries: readonly BrowserNetworkEntry[];
+  readonly droppedCount: number;
 }
 
 export interface BrowserEvaluateResult {
-  kind: "evaluate";
-  value: unknown;
+  readonly kind: "evaluate";
+  readonly value: unknown;
 }
 
 export interface BrowserWaitResult {
-  kind: "wait";
-  matched: boolean;
-  state: BrowserTabState;
-  effects: BrowserActionEffects;
+  readonly kind: "wait";
+  readonly matched: boolean;
+  readonly state: BrowserTabState;
+  readonly effects: BrowserActionEffects;
 }
 
 export type BrowserCommandResult =
@@ -623,135 +653,155 @@ export type BrowserCommandResult =
   | BrowserEvaluateResult
   | BrowserWaitResult;
 
-/** Stable machine-readable error codes shared across host, remote daemon, and client browser nodes. */
-export type BrowserErrorCode =
-  | "unknown_browser"
-  | "browser_unavailable"
-  | "browser_policy_denied"
-  | "browser_control_conflict"
-  | "browser_limit_reached"
-  | "browser_timeout"
-  | "bad_request"
-  | "runtime_error";
+/**
+ * Authoritative list of browser protocol error codes shared across `@yuki/client-contracts` and
+ * `@yuki/remote/protocol` (`protocol.test.ts` asserts exact parity with `ErrorCode`).
+ */
+export const BROWSER_ERROR_CODES = [
+  "unknown_browser",
+  "browser_unavailable",
+  "browser_policy_denied",
+  "browser_control_conflict",
+  "browser_limit_reached",
+  "browser_timeout",
+  "bad_request",
+  "runtime_error",
+] as const;
+
+export type BrowserErrorCode = (typeof BROWSER_ERROR_CODES)[number];
 
 export interface BrowserProtocolError {
-  code: BrowserErrorCode;
-  message: string;
-  details?: Record<string, unknown>;
+  readonly code: BrowserErrorCode;
+  readonly message: string;
+  readonly details?: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Shared RPC parameter and reply shapes used by both SSH remote daemon (`apps/remote/src/protocol.ts`)
+ * and reverse-registered desktop client nodes (`browserHost`), avoiding dual vocabulary drift.
+ */
+export interface BrowserNodeProbeParams {
+  /** Optional loopback (`127.0.0.1`) port to probe for `--remote-debugging-port` attach mode. */
+  readonly checkAttachPort?: number;
+}
+
+export interface BrowserNodeProbeReply {
+  readonly available: boolean;
+  readonly defaultMode: BrowserBackendMode;
+  readonly supportedModes: readonly BrowserBackendMode[];
+  readonly browserVersion?: string;
+  readonly capabilities: BrowserNodeCapabilities;
+  readonly activeTabs: number;
+  readonly diagnostics: readonly BrowserDiagnostic[];
+}
+
+export interface BrowserNodeOpenParams {
+  /** Host-issued opaque workspace scope key (never a client-supplied raw path). */
+  readonly scope: string;
+  readonly url?: string;
+  readonly mode?: BrowserBackendMode;
+  /** Loopback (`127.0.0.1`) port used when `mode === "attach"`. */
+  readonly attachPort?: number;
+  readonly profile?: BrowserProfileSpec;
+  readonly viewport?: BrowserViewport;
+}
+
+export interface BrowserNodeOpenReply {
+  readonly browserId: string;
+  readonly mode: BrowserBackendMode;
+  readonly profile: BrowserProfileView;
+  readonly state: BrowserTabState;
+  readonly startedAt: number;
+}
+
+export interface BrowserNodeCloseParams {
+  readonly browserId: string;
+  readonly reason?: BrowserCloseReason;
+}
+
+export interface BrowserNodeCloseReply {
+  readonly closed: boolean;
+}
+
+export interface BrowserNodeCommandParams {
+  readonly browserId: string;
+  readonly command: BrowserCommand;
+  /** Originator of the command so human-takeover and `secretTaint` guards apply to agents. */
+  readonly actor: "human" | "agent";
+}
+
+export interface BrowserNodeStreamAttachParams {
+  readonly browserId: string;
+  readonly viewerId: string;
+  readonly viewport: BrowserViewport;
+  readonly quality?: number;
+  /** Requested raw JPEG budget in bytes; node clamps to `<= BROWSER_MAX_FRAME_BYTES`. */
+  readonly maxFrameBytes?: number;
+}
+
+export interface BrowserNodeStreamAttachReply {
+  readonly state: BrowserTabState;
+  readonly lastSeq: number;
+  /** Effective raw JPEG ceiling enforced by the node (`<= BROWSER_MAX_FRAME_BYTES`). */
+  readonly maxFrameBytes: number;
+  /** Effective in-flight ack window enforced by the node (`BROWSER_STREAM_ACK_WINDOW`). */
+  readonly ackWindow: number;
+}
+
+export interface BrowserNodeStreamDetachParams {
+  readonly browserId: string;
+  readonly viewerId: string;
+}
+
+export interface BrowserNodeStreamDetachReply {
+  readonly detached: boolean;
+}
+
+export interface BrowserNodeStreamAckParams {
+  readonly browserId: string;
+  readonly viewerId: string;
+  readonly seq: number;
+}
+
+export interface BrowserNodeStreamAckReply {
+  readonly ok: boolean;
 }
 
 /* ------------------------------------------------ browserHost (Scenario B reverse registration) */
 
-/** Probe reply returned by a reverse-registered desktop client node (`browserHost`). */
-export interface BrowserHostProbeResult {
-  kind: "probe";
-  available: boolean;
-  defaultMode: BrowserBackendMode;
-  supportedModes: BrowserBackendMode[];
-  browserVersion?: string;
-  capabilities: BrowserNodeCapabilities;
-  activeTabs: number;
-  diagnostics: BrowserDiagnostic[];
-}
-
-export interface BrowserHostOpenResult {
-  kind: "open";
-  browserId: string;
-  mode: BrowserBackendMode;
-  profile: BrowserProfileView;
-  state: BrowserTabState;
-  startedAt: number;
-}
-
-export interface BrowserHostCloseResult {
-  kind: "close";
-  closed: boolean;
-}
-
-export interface BrowserHostStreamAttachResult {
-  kind: "streamAttach";
-  state: BrowserTabState;
-  lastSeq: number;
-  maxFrameBytes: number;
-  ackWindow: number;
-}
-
-export interface BrowserHostStreamDetachResult {
-  kind: "streamDetach";
-  detached: boolean;
-}
-
-export interface BrowserHostStreamAckResult {
-  kind: "streamAck";
-  ok: boolean;
-}
-
 export type BrowserHostCommandResult =
-  | BrowserHostProbeResult
-  | BrowserHostOpenResult
-  | BrowserHostCloseResult
+  | ({ readonly kind: "probe" } & BrowserNodeProbeReply)
+  | ({ readonly kind: "open" } & BrowserNodeOpenReply)
+  | ({ readonly kind: "close" } & BrowserNodeCloseReply)
   | BrowserCommandResult
-  | BrowserHostStreamAttachResult
-  | BrowserHostStreamDetachResult
-  | BrowserHostStreamAckResult;
+  | ({ readonly kind: "streamAttach" } & BrowserNodeStreamAttachReply)
+  | ({ readonly kind: "streamDetach" } & BrowserNodeStreamDetachReply)
+  | ({ readonly kind: "streamAck" } & BrowserNodeStreamAckReply);
 
 /** Reverse command payload pushed from host to client on `browserHost.commands.<nodeId>`. */
 export type BrowserHostCommand =
-  | {
-      kind: "probe";
-      /** Optional loopback port to probe for `--remote-debugging-port` Chrome attach. */
-      checkAttachPort?: number;
-    }
-  | {
-      kind: "open";
-      scope: string;
-      url?: string;
-      mode?: BrowserBackendMode;
-      /** Loopback port (`127.0.0.1` only) when `mode === "attach"`. */
-      attachPort?: number;
-      profile?: BrowserProfileSpec;
-      viewport?: BrowserViewport;
-    }
-  | {
-      kind: "close";
-      browserId: string;
-      reason?: BrowserCloseReason;
-    }
-  | {
-      kind: "command";
-      browserId: string;
-      actor: "human" | "agent";
-      command: BrowserCommand;
-    }
-  | {
-      kind: "streamAttach";
-      browserId: string;
-      viewerId: string;
-      viewport: BrowserViewport;
-      quality?: number;
-      maxFrameBytes?: number;
-    }
-  | {
-      kind: "streamDetach";
-      browserId: string;
-      viewerId: string;
-    }
-  | {
-      kind: "streamAck";
-      browserId: string;
-      viewerId: string;
-      seq: number;
-    };
+  | ({ readonly kind: "probe" } & BrowserNodeProbeParams)
+  | ({ readonly kind: "open" } & BrowserNodeOpenParams)
+  | ({ readonly kind: "close" } & BrowserNodeCloseParams)
+  | ({ readonly kind: "command" } & BrowserNodeCommandParams)
+  | ({ readonly kind: "streamAttach" } & BrowserNodeStreamAttachParams)
+  | ({ readonly kind: "streamDetach" } & BrowserNodeStreamDetachParams)
+  | ({ readonly kind: "streamAck" } & BrowserNodeStreamAckParams);
 
-/** Event emitted by host on `browserHost.commands.<nodeId>` for a reverse-registered client node. */
+/** Event payload emitted by host on `browserHost.commands.<nodeId>` under `WireEvent.name === "command"`. */
 export interface BrowserHostCommandEvent {
-  nodeId: string;
-  commandId: string;
-  command: BrowserHostCommand;
-  issuedAt: number;
+  readonly nodeId: string;
+  readonly commandId: string;
+  readonly command: BrowserHostCommand;
+  readonly issuedAt: number;
 }
 
-/** Arguments for the `browserHost` wire target (desktop client Scenario B reverse node). */
+/**
+ * Arguments for the `browserHost` wire target (desktop client Scenario B reverse node).
+ *
+ * Every variant of `reply` declares `?: never` for mutually exclusive keys so `keyof` keeps
+ * all fields accessible to `apps/host/src/wire.ts`'s `Args<A>` reader at compile time.
+ */
 export interface BrowserHostArgs {
   register: {
     /** Optional client-chosen stable node id; omitted lets the host issue one. */
@@ -771,7 +821,8 @@ export interface BrowserHostArgs {
   };
   /**
    * Client -> host reply to a reverse command (`kind: "result"`) or asynchronous tab push
-   * (`kind: "event"`, carrying ack-gated frames, state updates, dialogs, select popups, or close).
+   * (`kind: "event"`, carrying ack-gated frames with `event.viewerId`, state, dialog, selectPopup,
+   * or close).
    */
   reply:
     | {
@@ -780,6 +831,8 @@ export interface BrowserHostArgs {
         commandId: string;
         ok: true;
         result: BrowserHostCommandResult;
+        error?: never;
+        event?: never;
       }
     | {
         kind: "result";
@@ -787,13 +840,17 @@ export interface BrowserHostArgs {
         commandId: string;
         ok: false;
         error: BrowserProtocolError;
+        result?: never;
+        event?: never;
       }
     | {
         kind: "event";
         nodeId: string;
-        /** Viewer id when `event.kind === "frame"` so host routes per-viewer ack flow control. */
-        viewerId?: string;
         event: WorkspaceBrowserEvent;
+        commandId?: never;
+        ok?: never;
+        result?: never;
+        error?: never;
       };
 }
 
@@ -803,7 +860,7 @@ export interface BrowserHostResults {
     nodeId: string;
     commandTarget: `browserHost.commands.${string}`;
     maxFrameBytes: number;
-    maxInFlight: number;
+    ackWindow: number;
   };
   unregister: {
     unregistered: boolean;
@@ -829,24 +886,42 @@ export function browserHostCommandTarget(
   return `browserHost.commands.${nodeId}`;
 }
 
-/** Resolve an optional profile spec to its canonical profile view (`"default"` when omitted). */
+const PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
+
+/** Check whether a profile identifier is a safe non-path token (1–64 ASCII alnum/dash/underscore). */
+export function isValidBrowserProfileName(name: string): boolean {
+  return PROFILE_NAME_RE.test(name);
+}
+
+/**
+ * Resolve an optional profile spec to its canonical profile view (`"default"` when omitted).
+ * Returns `null` when an explicit named profile fails `isValidBrowserProfileName` (e.g. path
+ * traversal, slashes, whitespace, empty string, or oversized token) so callers reject it cleanly.
+ */
 export function resolveBrowserProfile(
   spec: BrowserProfileSpec | undefined,
-): BrowserProfileView {
+): BrowserProfileView | null {
   if (spec === undefined) {
     return { kind: "named", name: BROWSER_DEFAULT_PROFILE };
   }
   if (spec.kind === "incognito") {
     return { kind: "incognito" };
   }
-  const trimmed = spec.name?.trim() ?? "";
-  return {
-    kind: "named",
-    name: trimmed.length > 0 ? trimmed : BROWSER_DEFAULT_PROFILE,
-  };
+  if (spec.name === undefined) {
+    return { kind: "named", name: BROWSER_DEFAULT_PROFILE };
+  }
+  if (!isValidBrowserProfileName(spec.name)) {
+    return null;
+  }
+  return { kind: "named", name: spec.name };
 }
 
-/** Validate viewport geometry before applying device metrics or opening a screencast stream. */
+/** Validate a loopback TCP port number for Chrome `--remote-debugging-port` attach mode. */
+export function isValidLoopbackPort(port: number): boolean {
+  return Number.isInteger(port) && port >= 1 && port <= 65_535;
+}
+
+/** Validate viewport geometry and physical pixel budget before opening or resizing a stream. */
 export function fitsBrowserViewport(viewport: BrowserViewport): boolean {
   const { width, height, dpr } = viewport;
   return (
@@ -857,8 +932,9 @@ export function fitsBrowserViewport(viewport: BrowserViewport): boolean {
     height >= BROWSER_MIN_VIEWPORT_DIMENSION &&
     height <= BROWSER_MAX_VIEWPORT_DIMENSION &&
     Number.isFinite(dpr) &&
-    dpr > 0 &&
-    dpr <= BROWSER_MAX_DPR
+    dpr >= BROWSER_MIN_DPR &&
+    dpr <= BROWSER_MAX_DPR &&
+    width * dpr * height * dpr <= BROWSER_MAX_VIEWPORT_PHYSICAL_PIXELS
   );
 }
 
@@ -866,12 +942,13 @@ const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/u;
 
 /** Verify a base64-encoded JPEG screencast frame fits within the configured raw byte budget. */
 export function fitsBrowserFrameData(
-  jpegBase64: string,
+  jpegBase64: unknown,
   maxBytes: number = BROWSER_MAX_FRAME_BYTES,
 ): boolean {
   if (
+    typeof jpegBase64 !== "string" ||
     !Number.isInteger(maxBytes) ||
-    maxBytes <= 0 ||
+    maxBytes < BROWSER_MIN_JPEG_BYTES ||
     jpegBase64.length === 0 ||
     jpegBase64.length % 4 !== 0 ||
     jpegBase64.length > base64EncodedLength(maxBytes) ||
@@ -887,7 +964,7 @@ export function fitsBrowserFrameData(
     padding = 1;
   }
   const decodedBytes = (jpegBase64.length / 4) * 3 - padding;
-  return decodedBytes > 0 && decodedBytes <= maxBytes;
+  return decodedBytes >= BROWSER_MIN_JPEG_BYTES && decodedBytes <= maxBytes;
 }
 
 function hasControlChar(value: string): boolean {
@@ -900,17 +977,39 @@ function hasControlChar(value: string): boolean {
   return false;
 }
 
-/** Enforce the EMBRACE navigation URL allowlist (`http://`, `https://`, or exact `about:blank`). */
+const HTTP_SCHEME_PREFIX_RE = /^https?:\/\//iu;
+
+/**
+ * Enforce the EMBRACE navigation URL allowlist:
+ * - Allows exact `"about:blank"` or `http://` / `https://` URLs without leading/trailing spaces,
+ *   control characters, or embedded userinfo credentials (`user:pass@host`).
+ * - Rejects `file://`, `chrome://`, `chrome-extension://`, `javascript:`, `data:`, `about:srcdoc`,
+ *   schemeless/single-slash forms (`http:example.com`), and oversized URLs.
+ */
 export function isAllowedBrowserUrl(rawUrl: string): boolean {
-  if (rawUrl.length === 0 || hasControlChar(rawUrl)) {
+  if (
+    rawUrl.length === 0 ||
+    rawUrl.length > BROWSER_MAX_URL_LENGTH ||
+    rawUrl !== rawUrl.trim() ||
+    hasControlChar(rawUrl)
+  ) {
     return false;
   }
   if (rawUrl === "about:blank") {
     return true;
   }
+  if (!HTTP_SCHEME_PREFIX_RE.test(rawUrl)) {
+    return false;
+  }
   try {
     const parsed = new URL(rawUrl);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    if (parsed.username.length > 0 || parsed.password.length > 0) {
+      return false;
+    }
+    return parsed.hostname.length > 0;
   } catch {
     return false;
   }

@@ -4,8 +4,9 @@
  */
 import {
   base64EncodedLength,
+  BROWSER_ERROR_CODES,
   BROWSER_MAX_FRAME_BYTES,
-  BROWSER_MAX_IN_FLIGHT_FRAMES,
+  BROWSER_STREAM_ACK_WINDOW as CONTRACT_BROWSER_STREAM_ACK_WINDOW,
   REMOTE_MAX_FRAME_BYTES,
 } from "@yuki/client-contracts";
 import { describe, expect, it } from "vitest";
@@ -192,10 +193,13 @@ describe("the sentinel", () => {
 });
 
 describe("embedded browser remote protocol", () => {
-  it("keeps PROTOCOL at 1 and adds distinct backward-compatible browser error codes", () => {
+  it("keeps PROTOCOL at 1 and aligns every browser ErrorCode with client-contracts", () => {
     expect(PROTOCOL).toBe(1);
     const codes = Object.values(ErrorCode);
     expect(new Set(codes).size).toBe(codes.length);
+    for (const name of BROWSER_ERROR_CODES) {
+      expect(Object.hasOwn(ErrorCode, name)).toBe(true);
+    }
     for (const code of [
       ErrorCode.unknown_browser,
       ErrorCode.browser_unavailable,
@@ -214,7 +218,7 @@ describe("embedded browser remote protocol", () => {
 
   it("matches client-contracts browser frame budget and keeps max frames far below MAX_FRAME", () => {
     expect(BROWSER_FRAME_MAX_BYTES).toBe(BROWSER_MAX_FRAME_BYTES);
-    expect(BROWSER_STREAM_ACK_WINDOW).toBe(BROWSER_MAX_IN_FLIGHT_FRAMES);
+    expect(BROWSER_STREAM_ACK_WINDOW).toBe(CONTRACT_BROWSER_STREAM_ACK_WINDOW);
     expect(BROWSER_STREAM_ACK_WINDOW).toBe(1);
 
     // Even a maximum-sized JPEG frame plus JSON-RPC notification envelope stays far below 4 MiB.
@@ -235,7 +239,8 @@ describe("embedded browser remote protocol", () => {
       {
         jsonrpc: "2.0",
         method: "browser.frame",
-        params: { ...frameNotification },
+        // Directly assignable to Record<string, unknown> without object spread.
+        params: frameNotification,
       },
       11,
       3,
@@ -253,7 +258,7 @@ describe("embedded browser remote protocol", () => {
     });
   });
 
-  it("declares all 7 browser RPC methods and 3 daemon push notifications with exact types", () => {
+  it("declares all 7 browser RPC methods and 3 daemon push notifications assignable to Record<string, unknown>", () => {
     const browserMethods: Record<BrowserMethodName, true> = {
       "browser.probe": true,
       "browser.open": true,
@@ -286,15 +291,34 @@ describe("embedded browser remote protocol", () => {
     const probeParams: ParamsOf<"browser.probe"> = { checkAttachPort: 9222 };
     const openParams: ParamsOf<"browser.open"> = {
       scope: "scope-1",
+      workspaceRoot: "/workspace/project",
       url: "https://example.com",
       mode: "managed",
       profile: { kind: "named", name: "default" },
       viewport: { width: 1280, height: 800, dpr: 1 },
     };
+    const closeParams: ParamsOf<"browser.close"> = {
+      browserId: "br-1",
+      reason: "user_closed",
+    };
     const cmdParams: ParamsOf<"browser.command"> = {
       browserId: "br-1",
       actor: "agent",
       command: { kind: "snapshot", interactive: true, delta: true },
+    };
+    const attachParams: ParamsOf<"browser.streamAttach"> = {
+      browserId: "br-1",
+      viewerId: "v-1",
+      viewport: { width: 1280, height: 800, dpr: 1 },
+    };
+    const detachParams: ParamsOf<"browser.streamDetach"> = {
+      browserId: "br-1",
+      viewerId: "v-1",
+    };
+    const ackParams: ParamsOf<"browser.streamAck"> = {
+      browserId: "br-1",
+      viewerId: "v-1",
+      seq: 1,
     };
     const attachReply: ReplyOf<"browser.streamAttach"> = {
       state: {
@@ -315,11 +339,6 @@ describe("embedded browser remote protocol", () => {
       maxFrameBytes: BROWSER_FRAME_MAX_BYTES,
       ackWindow: BROWSER_STREAM_ACK_WINDOW,
     };
-    const ackParams: ParamsOf<"browser.streamAck"> = {
-      browserId: "br-1",
-      viewerId: "v-1",
-      seq: 1,
-    };
     const stateNotif: DaemonNotificationParamsOf<"browser.state"> = {
       browserId: "br-1",
       state: attachReply.state,
@@ -329,11 +348,21 @@ describe("embedded browser remote protocol", () => {
       reason: "idle_timeout",
     };
 
-    expect(probeParams.checkAttachPort).toBe(9222);
-    expect(openParams.scope).toBe("scope-1");
-    expect(cmdParams.command.kind).toBe("snapshot");
+    // Every param and notification payload must be directly assignable to Record<string, unknown>
+    // so `RemoteProgram.request` -> `#ask` compiles once Wave 2 extends `Methods`.
+    const wirePayloads: readonly Record<string, unknown>[] = [
+      probeParams,
+      openParams,
+      closeParams,
+      cmdParams,
+      attachParams,
+      detachParams,
+      ackParams,
+      stateNotif,
+      closedNotif,
+    ];
+    expect(wirePayloads).toHaveLength(9);
     expect(attachReply.ackWindow).toBe(1);
-    expect(ackParams.seq).toBe(1);
     expect(stateNotif.state.control).toBe("agent");
     expect(closedNotif.reason).toBe("idle_timeout");
   });

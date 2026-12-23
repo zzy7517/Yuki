@@ -458,6 +458,8 @@ export interface TaskWorkspaceArgs {
     node?: string;
     /** Backend mode (`"managed"` or `"attach"`); omitted uses the selected node's default. */
     mode?: BrowserBackendMode;
+    /** Optional loopback (`127.0.0.1`) port when `mode === "attach"` (`isValidLoopbackPort`). */
+    attachPort?: number;
     /** Profile selection; omitted uses the global named profile `"default"`. */
     profile?: BrowserProfileSpec;
     /** Initial viewport geometry; omitted uses `BROWSER_DEFAULT_VIEWPORT`. */

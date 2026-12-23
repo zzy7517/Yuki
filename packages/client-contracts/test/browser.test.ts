@@ -6,29 +6,44 @@ import {
 import {
   BROWSER_DEFAULT_PROFILE,
   BROWSER_DEFAULT_VIEWPORT,
+  BROWSER_ERROR_CODES,
   BROWSER_HOST_ACTIONS,
+  BROWSER_HOST_COMMAND_EVENT_NAME,
   BROWSER_MAX_FRAME_BYTES,
-  BROWSER_MAX_IN_FLIGHT_FRAMES,
+  BROWSER_MAX_URL_LENGTH,
   BROWSER_OPERATION_ACTIONS,
+  BROWSER_STREAM_ACK_WINDOW,
   BROWSER_WORKSPACE_ACTIONS,
   browserEventTarget,
   browserHostCommandTarget,
   fitsBrowserFrameData,
   fitsBrowserViewport,
   isAllowedBrowserUrl,
+  isValidBrowserProfileName,
+  isValidLoopbackPort,
   resolveBrowserProfile,
+  WORKSPACE_BROWSER_EVENT_NAMES,
   type BrowserBackendMode,
   type BrowserControlAction,
   type BrowserControlState,
+  type BrowserHostArgs,
   type BrowserHostCommandEvent,
   type BrowserNodeKind,
   type BrowserNodeView,
   type BrowserOperationCall,
+  type BrowserTabState,
   type OperationArgsOf,
   type OperationResultOf,
   type WorkspaceBrowserEvent,
   type WorkspaceBrowserEventKind,
 } from "../src/index";
+
+function makeJpegBase64(totalBytes: number): string {
+  return Buffer.concat([
+    Buffer.from([255, 216, 255]),
+    Buffer.alloc(totalBytes - 3, 65),
+  ]).toString("base64");
+}
 
 describe("embedded browser wire contracts", () => {
   it("declares all taskWorkspace browser and browserHost actions with exact arg/result contracts", () => {
@@ -49,6 +64,15 @@ describe("embedded browser wire contracts", () => {
       BROWSER_WORKSPACE_ACTIONS,
     );
     expect(BROWSER_OPERATION_ACTIONS.browserHost).toBe(BROWSER_HOST_ACTIONS);
+    expect(WORKSPACE_BROWSER_EVENT_NAMES).toEqual([
+      "frame",
+      "state",
+      "dialog",
+      "selectPopup",
+      "closed",
+    ]);
+    expect(BROWSER_HOST_COMMAND_EVENT_NAME).toBe("command");
+    expect(BROWSER_ERROR_CODES.length).toBeGreaterThanOrEqual(8);
 
     const openCall: BrowserOperationCall<"taskWorkspace"> = {
       op: "call",
@@ -60,7 +84,8 @@ describe("embedded browser wire contracts", () => {
         directoryId: "d-1",
         url: "https://example.com",
         node: "workspace",
-        mode: "managed",
+        mode: "attach",
+        attachPort: 9222,
         profile: { kind: "named", name: "default" },
         viewport: BROWSER_DEFAULT_VIEWPORT,
       },
@@ -80,8 +105,9 @@ describe("embedded browser wire contracts", () => {
         loading: false,
         canGoBack: false,
         canGoForward: false,
-        control: "idle",
+        control: "agent",
         secretTaint: false,
+        activeAgentLabel: "worker-1",
         consoleErrorCount: 0,
         viewport: BROWSER_DEFAULT_VIEWPORT,
         viewerCount: 0,
@@ -95,6 +121,12 @@ describe("embedded browser wire contracts", () => {
       viewerId: "v-1",
       viewport: { width: 1440, height: 900, dpr: 2 },
       quality: 75,
+    };
+    const attachResult: OperationResultOf<"taskWorkspace", "browserAttach"> = {
+      browser: openResult.browser,
+      lastSeq: 0,
+      maxFrameBytes: BROWSER_MAX_FRAME_BYTES,
+      ackWindow: BROWSER_STREAM_ACK_WINDOW,
     };
     const ackArgs: OperationArgsOf<"taskWorkspace", "browserFrameAck"> = {
       conversationId: "c-1",
@@ -126,21 +158,19 @@ describe("embedded browser wire contracts", () => {
       browserId: "br-1",
       action: taintAction,
     };
-    expect(controls).toHaveLength(3);
 
+    expect(controls).toHaveLength(3);
     expect(openCall.args.taskId).toBe("t-1");
-    expect(openResult.browser.profile).toEqual({
-      kind: "named",
-      name: "default",
-    });
+    expect(openResult.browser.activeAgentLabel).toBe("worker-1");
     expect(attachArgs.viewport.dpr).toBe(2);
+    expect(attachResult.ackWindow).toBe(1);
     expect(ackArgs.seq).toBe(12);
     expect(navArgs.action.kind).toBe("reload");
     expect(inputArgs.event.kind).toBe("insertText");
     expect(controlArgs.action.kind).toBe("secretTaint");
   });
 
-  it("enforces WorkspaceTarget binding and rejects client paths or dual owners at compile time", () => {
+  it("enforces WorkspaceTarget binding, coupled control/secretTaint states, and Args<A> key parity", () => {
     const validByTask: OperationArgsOf<"taskWorkspace", "browserList"> = {
       taskId: "t-1",
       directoryId: "d-1",
@@ -168,11 +198,62 @@ describe("embedded browser wire contracts", () => {
       },
     };
 
+    // Illegal control/secretTaint combinations are rejected at compile time.
+    const baseState = {
+      browserId: "br-1",
+      url: "https://example.com",
+      title: "Example",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+      consoleErrorCount: 0,
+      viewport: BROWSER_DEFAULT_VIEWPORT,
+      viewerCount: 0,
+      updatedAt: 1,
+    };
+    // @ts-expect-error Idle tabs cannot have secretTaint: true.
+    const badTaintOnIdle: BrowserTabState = {
+      ...baseState,
+      control: "idle",
+      secretTaint: true,
+    };
+    // @ts-expect-error secretTaint control state requires secretTaint: true.
+    const badUntaintedSecret: BrowserTabState = {
+      ...baseState,
+      control: "secretTaint",
+      secretTaint: false,
+    };
+
+    // Every branch of BrowserHostArgs["reply"] preserves keys for `apps/host/src/wire.ts` `Args<A>`.
+    type ReplyKey = keyof BrowserHostArgs["reply"];
+    const replyKeys: Record<ReplyKey, true> = {
+      kind: true,
+      nodeId: true,
+      commandId: true,
+      ok: true,
+      result: true,
+      error: true,
+      event: true,
+    };
+
     expect(validByTask.taskId).toBe("t-1");
     expect(validByConv.conversationId).toBe("c-1");
     expect(bothOwners).toHaveProperty("conversationId");
     expect(badPath).toHaveProperty("cwd");
     expect(badProfile).toHaveProperty("profile");
+    expect(badTaintOnIdle.control).toBe("idle");
+    expect(badUntaintedSecret.control).toBe("secretTaint");
+    expect(new Set(Object.keys(replyKeys))).toEqual(
+      new Set([
+        "kind",
+        "nodeId",
+        "commandId",
+        "ok",
+        "result",
+        "error",
+        "event",
+      ]),
+    );
   });
 
   it("covers browserHost Scenario B reverse registration, command events, and replies", () => {
@@ -202,7 +283,7 @@ describe("embedded browser wire contracts", () => {
       nodeId: "client-mac-1",
       commandTarget: browserHostCommandTarget("client-mac-1"),
       maxFrameBytes: BROWSER_MAX_FRAME_BYTES,
-      maxInFlight: BROWSER_MAX_IN_FLIGHT_FRAMES,
+      ackWindow: BROWSER_STREAM_ACK_WINDOW,
     };
     const reverseCmd: BrowserHostCommandEvent = {
       nodeId: "client-mac-1",
@@ -244,14 +325,21 @@ describe("embedded browser wire contracts", () => {
         },
       },
     };
-    const eventReply: OperationArgsOf<"browserHost", "reply"> = {
+    const frameReply: OperationArgsOf<"browserHost", "reply"> = {
       kind: "event",
       nodeId: "client-mac-1",
-      viewerId: "v-1",
       event: {
-        kind: "closed",
+        kind: "frame",
         browserId: "br-mac-1",
-        reason: "node_disconnected",
+        viewerId: "viewer-1",
+        seq: 1,
+        jpegBase64: Buffer.concat([
+          Buffer.from([255, 216, 255]),
+          Buffer.alloc(29, 65),
+        ]).toString("base64"),
+        width: 1280,
+        height: 800,
+        timestamp: 2002,
       },
     };
     const unregisterArgs: OperationArgsOf<"browserHost", "unregister"> = {
@@ -263,9 +351,10 @@ describe("embedded browser wire contracts", () => {
     expect(registerResult.commandTarget).toBe(
       "browserHost.commands.client-mac-1",
     );
+    expect(registerResult.ackWindow).toBe(1);
     expect(reverseCmd.command.kind).toBe("open");
     expect(resultReply.kind).toBe("result");
-    expect(eventReply.kind).toBe("event");
+    expect(frameReply.kind).toBe("event");
     expect(unregisterArgs.nodeId).toBe("client-mac-1");
   });
 
@@ -324,8 +413,12 @@ describe("embedded browser wire contracts", () => {
       {
         kind: "frame",
         browserId: "br-99",
+        viewerId: "viewer-a",
         seq: 1,
-        jpegBase64: "/9j/AA==",
+        jpegBase64: Buffer.concat([
+          Buffer.from([255, 216, 255]),
+          Buffer.alloc(29, 65),
+        ]).toString("base64"),
         width: 1280,
         height: 800,
         cursor: "pointer",
@@ -382,7 +475,7 @@ describe("embedded browser wire contracts", () => {
     ]);
   });
 
-  it("resolves default global named profile and explicit named/incognito profiles", () => {
+  it("resolves default/named/incognito profiles and rejects path-traversal or malformed profile names", () => {
     expect(BROWSER_DEFAULT_PROFILE).toBe("default");
     expect(resolveBrowserProfile(undefined)).toEqual({
       kind: "named",
@@ -392,59 +485,113 @@ describe("embedded browser wire contracts", () => {
       kind: "named",
       name: "default",
     });
-    expect(resolveBrowserProfile({ kind: "named", name: "   " })).toEqual({
+    expect(resolveBrowserProfile({ kind: "named", name: "work-1_a" })).toEqual({
       kind: "named",
-      name: "default",
+      name: "work-1_a",
     });
-    expect(resolveBrowserProfile({ kind: "named", name: " work " })).toEqual({
+    expect(
+      resolveBrowserProfile({ kind: "named", name: "a".repeat(64) }),
+    ).toEqual({
       kind: "named",
-      name: "work",
+      name: "a".repeat(64),
     });
     expect(resolveBrowserProfile({ kind: "incognito" })).toEqual({
       kind: "incognito",
     });
+
+    for (const malicious of [
+      "",
+      "   ",
+      " work ",
+      "../.ssh",
+      "../../etc/passwd",
+      "/etc/passwd",
+      "a/b",
+      String.raw`a\b`,
+      ".hidden",
+      "-leading-dash",
+      "name\0null",
+      "a".repeat(65),
+    ]) {
+      expect(isValidBrowserProfileName(malicious)).toBe(false);
+      expect(resolveBrowserProfile({ kind: "named", name: malicious })).toBe(
+        null,
+      );
+    }
+
+    // Loopback attach port validation.
+    for (const okPort of [1, 9222, 65_535]) {
+      expect(isValidLoopbackPort(okPort)).toBe(true);
+    }
+    for (const badPort of [
+      0,
+      -1,
+      65_536,
+      9222.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+    ]) {
+      expect(isValidLoopbackPort(badPort)).toBe(false);
+    }
   });
 
-  it("bounds screencast frames well below REMOTE_MAX_FRAME_BYTES and validates viewports/URLs", () => {
-    expect(BROWSER_MAX_IN_FLIGHT_FRAMES).toBe(1);
+  it("enforces exact frame budget, viewport physical pixel ceiling, and strict EMBRACE URL allowlist", () => {
+    expect(BROWSER_STREAM_ACK_WINDOW).toBe(1);
     const envelopeAllowance = 64 * 1024;
     expect(
       base64EncodedLength(BROWSER_MAX_FRAME_BYTES) + envelopeAllowance,
     ).toBeLessThan(REMOTE_MAX_FRAME_BYTES / 8);
 
-    // Valid JPEG frame fits; non-JPEG, empty, malformed, and oversized payloads are rejected.
-    const validJpeg = Buffer.concat([
-      Buffer.from([255, 216, 255]),
-      Buffer.alloc(61, 65),
-    ]).toString("base64");
-    expect(fitsBrowserFrameData(validJpeg)).toBe(true);
-    expect(fitsBrowserFrameData("")).toBe(false);
-    expect(fitsBrowserFrameData("iVBORw0KGgo=")).toBe(false); // PNG magic, not JPEG
-    expect(fitsBrowserFrameData("/9j/not-base64!")).toBe(false);
-    const oversizedJpeg = Buffer.concat([
-      Buffer.from([255, 216, 255]),
-      Buffer.alloc(BROWSER_MAX_FRAME_BYTES - 2, 65),
-    ]).toString("base64");
-    expect(fitsBrowserFrameData(oversizedJpeg)).toBe(false);
-    expect(fitsBrowserFrameData(validJpeg, 0)).toBe(false);
-
-    // Viewport bounds.
-    expect(fitsBrowserViewport({ width: 1280, height: 800, dpr: 2 })).toBe(
+    // Exact inclusive bounds: 16 bytes (min) and BROWSER_MAX_FRAME_BYTES (exact max).
+    expect(fitsBrowserFrameData(makeJpegBase64(16))).toBe(true);
+    expect(fitsBrowserFrameData(makeJpegBase64(BROWSER_MAX_FRAME_BYTES))).toBe(
       true,
     );
-    for (const bad of [
+    // Out-of-bounds, truncated, malformed, non-JPEG, and non-string runtime payloads are rejected.
+    expect(fitsBrowserFrameData(makeJpegBase64(15))).toBe(false);
+    expect(fitsBrowserFrameData("/9j/")).toBe(false);
+    expect(
+      fitsBrowserFrameData(makeJpegBase64(BROWSER_MAX_FRAME_BYTES + 1)),
+    ).toBe(false);
+    expect(fitsBrowserFrameData("")).toBe(false);
+    expect(fitsBrowserFrameData("/9j/AAAAA")).toBe(false);
+    expect(fitsBrowserFrameData("iVBORw0KGgoAAAAAAAAAAAAAAAAAAAAA")).toBe(
+      false,
+    );
+    expect(fitsBrowserFrameData("/9j/not-base64!!!!")).toBe(false);
+    expect(fitsBrowserFrameData(makeJpegBase64(32), 0)).toBe(false);
+    for (const nonString of [null, undefined, 123, { data: "/9j/" }, []]) {
+      expect(fitsBrowserFrameData(nonString)).toBe(false);
+    }
+
+    // Viewport inclusive boundaries and physical pixel cap (16MP).
+    for (const okViewport of [
+      { width: 64, height: 64, dpr: 0.25 },
+      { width: 1280, height: 800, dpr: 2 },
+      { width: 4096, height: 4096, dpr: 1 },
+      { width: 1024, height: 1024, dpr: 4 },
+    ]) {
+      expect(fitsBrowserViewport(okViewport)).toBe(true);
+    }
+    for (const badViewport of [
       { width: 63, height: 800, dpr: 1 },
       { width: 4097, height: 800, dpr: 1 },
       { width: 800, height: 63, dpr: 1 },
+      { width: 800, height: 4097, dpr: 1 },
       { width: 800.5, height: 600, dpr: 1 },
+      { width: 800, height: 600.5, dpr: 1 },
       { width: 800, height: 600, dpr: 0 },
-      { width: 800, height: 600, dpr: 5 },
+      { width: 800, height: 600, dpr: 0.24 },
+      { width: 800, height: 600, dpr: 1e-9 },
+      { width: 800, height: 600, dpr: 4.1 },
       { width: 800, height: 600, dpr: Number.NaN },
+      { width: 800, height: 600, dpr: Number.POSITIVE_INFINITY },
+      { width: 4096, height: 4096, dpr: 2 },
     ]) {
-      expect(fitsBrowserViewport(bad)).toBe(false);
+      expect(fitsBrowserViewport(badViewport)).toBe(false);
     }
 
-    // EMBRACE URL allowlist.
+    // Strict EMBRACE URL allowlist.
     for (const ok of [
       "http://127.0.0.1:3000/dashboard",
       "https://github.com/org/repo?tab=1",
@@ -454,6 +601,13 @@ describe("embedded browser wire contracts", () => {
     }
     for (const denied of [
       "",
+      " https://example.com",
+      "https://example.com ",
+      " about:blank ",
+      "http://user:pass@example.com/path",
+      "https://token@example.com/path",
+      "http:example.com",
+      "https:example.com",
       "file:///etc/passwd",
       "chrome://settings",
       "chrome-extension://abcdef/index.html",
@@ -461,6 +615,8 @@ describe("embedded browser wire contracts", () => {
       "data:text/html,<script>alert(1)</script>",
       "about:srcdoc",
       "https://example.com/\nheader",
+      "https://example.com/\0null",
+      `https://example.com/${"a".repeat(BROWSER_MAX_URL_LENGTH)}`,
       "not a url",
     ]) {
       expect(isAllowedBrowserUrl(denied)).toBe(false);

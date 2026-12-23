@@ -57,17 +57,23 @@ import type {
   McpServerEntry,
 } from "@botiverse/oar";
 import type {
-  BrowserBackendMode,
   BrowserCloseReason,
-  BrowserCommand,
   BrowserCommandResult,
   BrowserCursorKind,
-  BrowserDiagnostic,
-  BrowserNodeCapabilities,
-  BrowserProfileSpec,
-  BrowserProfileView,
+  BrowserNodeCloseParams,
+  BrowserNodeCloseReply,
+  BrowserNodeCommandParams,
+  BrowserNodeOpenParams,
+  BrowserNodeOpenReply,
+  BrowserNodeProbeParams,
+  BrowserNodeProbeReply,
+  BrowserNodeStreamAckParams,
+  BrowserNodeStreamAckReply,
+  BrowserNodeStreamAttachParams,
+  BrowserNodeStreamAttachReply,
+  BrowserNodeStreamDetachParams,
+  BrowserNodeStreamDetachReply,
   BrowserTabState,
-  BrowserViewport,
   LayerAction,
   LayerGuide,
   LayerStatus,
@@ -78,8 +84,6 @@ import type {
   RemoteScheduleSpec,
   RustHostProbe,
   RustSessionActivation,
-  WorkspaceBrowserDialogEvent,
-  WorkspaceBrowserSelectPopupEvent,
 } from "@yuki/client-contracts";
 import type {
   Leftover,
@@ -142,7 +146,7 @@ export const BROWSER_FRAME_MAX_BYTES = 256 * 1024;
  * Maximum unacknowledged `browser.frame` notifications in flight per `(browserId, viewerId)`
  * stream (`inFlight = 0 | 1`). Intermediate frames are dropped until the host sends
  * `browser.streamAck` for the previous sequence number. `protocol.test.ts` checks parity with
- * `BROWSER_MAX_IN_FLIGHT_FRAMES`.
+ * `@yuki/client-contracts`'s `BROWSER_STREAM_ACK_WINDOW`.
  */
 export const BROWSER_STREAM_ACK_WINDOW = 1;
 /** The most an incompletely read frame may leave in the decoder before the connection is bad. */
@@ -552,8 +556,8 @@ export interface BrowserMethods {
   >;
   /** Close one open browser tab on this SSH machine. */
   readonly "browser.close": Method<
-    { readonly browserId: string; readonly reason?: BrowserCloseReason },
-    { readonly closed: boolean },
+    RemoteBrowserCloseParams,
+    RemoteBrowserCloseReply,
     typeof ErrorCode.unknown_browser | typeof ErrorCode.runtime_error
   >;
   /** Execute one serialized CDP/input/navigation/control command on an open browser tab. */
@@ -577,18 +581,14 @@ export interface BrowserMethods {
   >;
   /** Detach a viewer stream; when no viewers remain, screencast stops immediately (zero encoding cost). */
   readonly "browser.streamDetach": Method<
-    { readonly browserId: string; readonly viewerId: string },
-    { readonly detached: boolean },
+    RemoteBrowserStreamDetachParams,
+    RemoteBrowserStreamDetachReply,
     typeof ErrorCode.unknown_browser
   >;
   /** Acknowledge delivery/rendering of `seq` for `(browserId, viewerId)` so the next frame may be sent. */
   readonly "browser.streamAck": Method<
-    {
-      readonly browserId: string;
-      readonly viewerId: string;
-      readonly seq: number;
-    },
-    { readonly ok: boolean },
+    RemoteBrowserStreamAckParams,
+    RemoteBrowserStreamAckReply,
     typeof ErrorCode.unknown_browser | typeof ErrorCode.bad_request
   >;
 }
@@ -652,76 +652,50 @@ export type DaemonNotificationName = keyof DaemonNotifications;
 export type DaemonNotificationParamsOf<N extends DaemonNotificationName> =
   DaemonNotifications[N];
 
+/** Maps an interface into a plain readonly object type assignable to `Record<string, unknown>` for JSON-RPC framing. */
+type WirePayload<T> = { readonly [K in keyof T]: T[K] };
+
 /** Parameters for `browser.probe`. */
-export interface RemoteBrowserProbeParams {
-  /** Optional loopback (`127.0.0.1`) port to probe for `--remote-debugging-port` attach mode. */
-  readonly checkAttachPort?: number;
-}
+export type RemoteBrowserProbeParams = WirePayload<BrowserNodeProbeParams>;
 
 /** Reply for `browser.probe`. */
-export interface RemoteBrowserProbeReply {
-  readonly available: boolean;
-  readonly defaultMode: BrowserBackendMode;
-  readonly supportedModes: readonly BrowserBackendMode[];
-  readonly browserVersion?: string;
-  readonly capabilities: BrowserNodeCapabilities;
-  readonly activeTabs: number;
-  readonly diagnostics: readonly BrowserDiagnostic[];
-}
+export type RemoteBrowserProbeReply = BrowserNodeProbeReply;
 
-/** Parameters for `browser.open`. */
-export interface RemoteBrowserOpenParams {
-  /** Host-issued opaque workspace scope key (never a client-supplied raw path). */
-  readonly scope: string;
-  /** Host-resolved workspace root on this machine used for `upload` `realpath` containment. */
-  readonly workspaceRoot?: string;
-  readonly url?: string;
-  readonly mode?: BrowserBackendMode;
-  /** Loopback (`127.0.0.1`) port used when `mode === "attach"`. */
-  readonly attachPort?: number;
-  readonly profile?: BrowserProfileSpec;
-  readonly viewport?: BrowserViewport;
-}
+/** Parameters for `browser.open` (adds host-resolved `workspaceRoot` for remote upload containment). */
+export type RemoteBrowserOpenParams = WirePayload<
+  BrowserNodeOpenParams & {
+    /** Host-resolved workspace root on this machine used for `upload` `realpath` containment. */
+    readonly workspaceRoot?: string;
+  }
+>;
 
 /** Reply for `browser.open`. */
-export interface RemoteBrowserOpenReply {
-  readonly browserId: string;
-  readonly mode: BrowserBackendMode;
-  readonly profile: BrowserProfileView;
-  readonly state: BrowserTabState;
-  readonly startedAt: number;
-}
+export type RemoteBrowserOpenReply = BrowserNodeOpenReply;
+
+/** Parameters and reply for `browser.close`. */
+export type RemoteBrowserCloseParams = WirePayload<BrowserNodeCloseParams>;
+export type RemoteBrowserCloseReply = BrowserNodeCloseReply;
 
 /** Parameters for `browser.command`. */
-export interface RemoteBrowserCommandParams {
-  readonly browserId: string;
-  readonly command: BrowserCommand;
-  /** Originator of the command so human-takeover and `secretTaint` guards apply to agents. */
-  readonly actor: "human" | "agent";
-}
+export type RemoteBrowserCommandParams = WirePayload<BrowserNodeCommandParams>;
 
-/** Parameters for `browser.streamAttach`. */
-export interface RemoteBrowserStreamAttachParams {
-  readonly browserId: string;
-  readonly viewerId: string;
-  readonly viewport: BrowserViewport;
-  readonly quality?: number;
-  /** Requested raw JPEG budget in bytes; daemon clamps to `<= BROWSER_FRAME_MAX_BYTES`. */
-  readonly maxFrameBytes?: number;
-}
+/** Parameters and reply for `browser.streamAttach`. */
+export type RemoteBrowserStreamAttachParams =
+  WirePayload<BrowserNodeStreamAttachParams>;
+export type RemoteBrowserStreamAttachReply = BrowserNodeStreamAttachReply;
 
-/** Reply for `browser.streamAttach`. */
-export interface RemoteBrowserStreamAttachReply {
-  readonly state: BrowserTabState;
-  readonly lastSeq: number;
-  /** Effective raw JPEG ceiling enforced by the daemon (`<= BROWSER_FRAME_MAX_BYTES`). */
-  readonly maxFrameBytes: number;
-  /** Effective in-flight ack window enforced by the daemon (`BROWSER_STREAM_ACK_WINDOW`). */
-  readonly ackWindow: number;
-}
+/** Parameters and reply for `browser.streamDetach`. */
+export type RemoteBrowserStreamDetachParams =
+  WirePayload<BrowserNodeStreamDetachParams>;
+export type RemoteBrowserStreamDetachReply = BrowserNodeStreamDetachReply;
+
+/** Parameters and reply for `browser.streamAck`. */
+export type RemoteBrowserStreamAckParams =
+  WirePayload<BrowserNodeStreamAckParams>;
+export type RemoteBrowserStreamAckReply = BrowserNodeStreamAckReply;
 
 /** Daemon -> host notification carrying one ack-gated JPEG screencast frame. */
-export interface RemoteBrowserFrameNotification {
+export type RemoteBrowserFrameNotification = WirePayload<{
   readonly browserId: string;
   readonly viewerId: string;
   readonly seq: number;
@@ -731,22 +705,20 @@ export interface RemoteBrowserFrameNotification {
   readonly height: number;
   readonly cursor?: BrowserCursorKind;
   readonly timestamp: number;
-}
+}>;
 
-/** Daemon -> host notification carrying updated tab state and optional interactive overlays. */
-export interface RemoteBrowserStateNotification {
+/** Daemon -> host notification carrying updated tab state. */
+export type RemoteBrowserStateNotification = WirePayload<{
   readonly browserId: string;
   readonly state: BrowserTabState;
-  readonly dialog?: WorkspaceBrowserDialogEvent;
-  readonly selectPopup?: WorkspaceBrowserSelectPopupEvent;
-}
+}>;
 
 /** Daemon -> host notification emitted when a remote browser tab terminates. */
-export interface RemoteBrowserClosedNotification {
+export type RemoteBrowserClosedNotification = WirePayload<{
   readonly browserId: string;
   readonly reason: BrowserCloseReason;
   readonly message?: string;
-}
+}>;
 
 /** What the daemon says of itself, and what the host keeps of it (`RemoteProgram.hello`). */
 export interface Hello {
