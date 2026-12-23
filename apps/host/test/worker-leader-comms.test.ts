@@ -233,6 +233,8 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
         "get_task",
         "list_artifacts",
         "read_artifact",
+        "read_widget_guide",
+        "show_widget",
         "write_artifact",
       ]);
       expect(toolSnapshots.reviewer).not.toContain("report_to_leader");
