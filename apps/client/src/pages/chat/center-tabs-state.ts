@@ -5,16 +5,23 @@
  */
 import type {
   ArtifactKind,
+  BrowserBackendMode,
+  BrowserNodeKind,
+  BrowserProfileView,
+  BrowserTabState,
   ConversationSummary,
+  WorkspaceBrowserInfo,
   WorkspaceSessionInfo,
   WorkspaceTarget,
 } from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
 import { signal, type Signal } from "nsh";
 import { uiText } from "../../i18n";
 import type { OpenArtifactInput } from "../../services/artifacts";
 import type { useHost } from "../../services/host";
 import { hostIdentity } from "../../services/host-storage-key";
 import { logProblem } from "../../services/problem-text";
+import { browserTabDisplayTitle } from "./browser-session";
 import { baseName } from "./workspace-tree";
 
 export const MAIN_TAB_ID = "main";
@@ -53,6 +60,20 @@ export interface CenterTerminalTab {
   target: WorkspaceTarget;
   terminalId: string;
   rootPath?: string | undefined;
+  number: number;
+}
+
+export interface CenterBrowserTab {
+  kind: "browser";
+  id: string;
+  target: WorkspaceTarget;
+  browserId: string;
+  nodeId: string;
+  nodeKind: BrowserNodeKind;
+  nodeLabel: string;
+  mode: BrowserBackendMode;
+  profile: BrowserProfileView;
+  initialState: BrowserTabState;
   number: number;
 }
 
@@ -102,6 +123,7 @@ export type CenterTab =
   | CenterFileTab
   | CenterChangesTab
   | CenterTerminalTab
+  | CenterBrowserTab
   | CenterSessionTab
   | CenterSubagentTab
   | CenterArtifactTab;
@@ -136,6 +158,10 @@ export interface CenterTabsStoreRecord {
   terminalActions: Map<string, "closing" | "reopening" | "closeAfterReopen">;
   terminalNumbers: Map<string, number>;
   everTerminals: number;
+  browserActions: Map<string, "closing" | "reopening" | "closeAfterReopen">;
+  browserNumbers: Map<string, number>;
+  everBrowsers: number;
+  browserStates: Map<string, Signal<BrowserTabState | undefined>>;
   sessionNumbers: Map<string, number>;
   everSessions: number;
   subagentNumbers: Map<string, number>;
@@ -168,6 +194,10 @@ export function changesTabId(
 
 export function terminalTabId(terminalId: string): string {
   return `terminal:${terminalId}`;
+}
+
+export function browserTabId(browserId: string): string {
+  return `browser:${browserId}`;
 }
 
 export function sessionTabId(conversationId: string): string {
@@ -233,6 +263,14 @@ export function changesTabLabel(
       Boolean(other.committed) === Boolean(tab.committed),
   );
   return duplicate && tab.repoLabel ? `${tab.repoLabel} · ${base}` : base;
+}
+
+/** Label for a browser tab pill using its latest live state when available. */
+export function browserTabLabel(
+  tab: CenterBrowserTab,
+  liveState?: BrowserTabState,
+): string {
+  return browserTabDisplayTitle(liveState ?? tab.initialState, tab.number);
 }
 
 /** Label for a read-only subagent tab, appending an ordinal suffix when names collide. */
@@ -389,6 +427,65 @@ export function upsertTerminalTab(
     target: input.target,
     terminalId: input.terminalId,
     ...(input.rootPath ? { rootPath: input.rootPath } : {}),
+    number: input.number,
+  };
+  return { tabs: [...tabs, next], activeId: id, existed: false };
+}
+
+function browserStateOf(info: WorkspaceBrowserInfo): BrowserTabState {
+  const base = {
+    browserId: info.browserId,
+    url: info.url,
+    title: info.title,
+    loading: info.loading,
+    canGoBack: info.canGoBack,
+    canGoForward: info.canGoForward,
+    consoleErrorCount: info.consoleErrorCount,
+    viewport: info.viewport,
+    viewerCount: info.viewerCount,
+    updatedAt: info.updatedAt,
+  };
+  if (info.control === "secretTaint") {
+    return { ...base, control: "secretTaint", secretTaint: true };
+  }
+  if (info.control === "agent") {
+    return {
+      ...base,
+      control: "agent",
+      secretTaint: false,
+      ...(info.activeAgentLabel !== undefined
+        ? { activeAgentLabel: info.activeAgentLabel }
+        : {}),
+    };
+  }
+  return { ...base, control: info.control, secretTaint: false };
+}
+
+/** Pure upsert for opening or focusing an embedded browser tab by `browserId`. */
+export function upsertBrowserTab(
+  tabs: readonly CenterTab[],
+  input: {
+    target: WorkspaceTarget;
+    browser: WorkspaceBrowserInfo;
+    number: number;
+  },
+): { tabs: CenterTab[]; activeId: string; existed: boolean } {
+  const id = browserTabId(input.browser.browserId);
+  const existing = tabs.find((one) => one.id === id);
+  if (existing && existing.kind === "browser") {
+    return { tabs: [...tabs], activeId: id, existed: true };
+  }
+  const next: CenterBrowserTab = {
+    kind: "browser",
+    id,
+    target: input.target,
+    browserId: input.browser.browserId,
+    nodeId: input.browser.nodeId,
+    nodeKind: input.browser.nodeKind,
+    nodeLabel: input.browser.nodeLabel,
+    mode: input.browser.mode,
+    profile: input.browser.profile,
+    initialState: browserStateOf(input.browser),
     number: input.number,
   };
   return { tabs: [...tabs, next], activeId: id, existed: false };
@@ -563,6 +660,10 @@ export function getCenterTabsRecord(
       terminalActions: new Map(),
       terminalNumbers: new Map(),
       everTerminals: 0,
+      browserActions: new Map(),
+      browserNumbers: new Map(),
+      everBrowsers: 0,
+      browserStates: new Map(),
       sessionNumbers: new Map(),
       everSessions: 0,
       subagentNumbers: new Map(),
@@ -583,6 +684,17 @@ export function numberForTerminal(
   record.everTerminals += 1;
   record.terminalNumbers.set(terminalId, record.everTerminals);
   return record.everTerminals;
+}
+
+export function numberForBrowser(
+  record: CenterTabsStoreRecord,
+  browserId: string,
+): number {
+  const existing = record.browserNumbers.get(browserId);
+  if (existing !== undefined) return existing;
+  record.everBrowsers += 1;
+  record.browserNumbers.set(browserId, record.everBrowsers);
+  return record.everBrowsers;
 }
 
 export function numberForSession(
@@ -616,6 +728,7 @@ export interface CenterTabRuntimeHooks {
   hasArtifactDraft: Map<string, () => boolean>;
   discardArtifactDraft: Map<string, () => void>;
   terminalEnded: Map<string, () => boolean>;
+  browserClosed: Map<string, () => boolean>;
 }
 
 export function createCenterTabsController(
@@ -630,6 +743,7 @@ export function createCenterTabsController(
     hasArtifactDraft: new Map(),
     discardArtifactDraft: new Map(),
     terminalEnded: new Map(),
+    browserClosed: new Map(),
   };
 
   function rememberRootPath(target: WorkspaceTarget, path: string | undefined) {
@@ -746,6 +860,90 @@ export function createCenterTabsController(
     }
   }
 
+  function browserState(tabId: string): BrowserTabState | undefined {
+    return record.browserStates.get(tabId)?.();
+  }
+
+  function setBrowserState(tabId: string, state: BrowserTabState) {
+    const existing = record.browserStates.get(tabId);
+    if (existing) {
+      existing.set(state);
+      return;
+    }
+    if (record.tabs().some((one) => one.id === tabId)) {
+      record.browserStates.set(
+        tabId,
+        signal<BrowserTabState | undefined>(state),
+      );
+    }
+  }
+
+  function openBrowser(
+    input: {
+      target: WorkspaceTarget;
+      browser: WorkspaceBrowserInfo;
+    },
+    replacing?: string,
+  ) {
+    const number = numberForBrowser(record, input.browser.browserId);
+    const next = upsertBrowserTab(record.tabs(), {
+      target: input.target,
+      browser: input.browser,
+      number,
+    });
+    const initial = browserStateOf(input.browser);
+    const existingState = record.browserStates.get(next.activeId);
+    if (existingState) existingState.set(initial);
+    else
+      record.browserStates.set(
+        next.activeId,
+        signal<BrowserTabState | undefined>(initial),
+      );
+    if (replacing && replacing !== next.activeId) {
+      record.browserStates.delete(replacing);
+    }
+    record.tabs.set(
+      replacing ? next.tabs.filter((one) => one.id !== replacing) : next.tabs,
+    );
+    if (!replacing || record.activeId() === replacing)
+      record.activeId.set(next.activeId);
+    return next.activeId;
+  }
+
+  async function closeBrowser(tab: CenterBrowserTab): Promise<void> {
+    const pending = record.browserActions.get(tab.id);
+    if (pending === "reopening") {
+      record.browserActions.set(tab.id, "closeAfterReopen");
+      return;
+    }
+    if (pending) return;
+    record.banner.set("");
+    if (hooks.browserClosed.get(tab.id)?.()) {
+      remove(tab.id);
+      return;
+    }
+    record.browserActions.set(tab.id, "closing");
+    try {
+      await host.call("taskWorkspace", "browserClose", {
+        ...tab.target,
+        browserId: tab.browserId,
+      });
+      remove(tab.id);
+    } catch (error) {
+      const code = error instanceof WireError ? error.problem?.code : undefined;
+      if (code === "unknown_browser") {
+        remove(tab.id);
+        return;
+      }
+      logProblem(error);
+      record.banner.set(
+        uiText("centerBrowserCloseFailed", { index: tab.number }),
+      );
+    } finally {
+      record.browserActions.delete(tab.id);
+    }
+  }
+
   function openSession(info: CenterSessionInput) {
     const number = numberForSession(record, info.conversationId);
     const next = upsertSessionTab(record.tabs(), { ...info, number });
@@ -783,6 +981,7 @@ export function createCenterTabsController(
   }
 
   function remove(id: string) {
+    record.browserStates.delete(id);
     const next = closeCenterTab(record.tabs(), record.activeId(), id);
     record.tabs.set(next.tabs);
     record.activeId.set(next.activeId);
@@ -800,6 +999,10 @@ export function createCenterTabsController(
     openChanges,
     openTerminal,
     closeTerminal,
+    openBrowser,
+    closeBrowser,
+    browserState,
+    setBrowserState,
     openSession,
     openSubagent,
     openArtifact,

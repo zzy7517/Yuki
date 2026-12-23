@@ -1,0 +1,25 @@
+{
+  "name": "@yuki/browser-engine",
+  "type": "module",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-Electron Node 24 Chromium CDP browser engine with managed/attach modes, ARIA snapshots, EMBRACE security guardrails, and ack-gated screencast.",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "test": "vitest --run --passWithNoTests",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@yuki/client-contracts": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "typescript": "5.9.3",
+    "vitest": "4.1.9"
+  }
+}

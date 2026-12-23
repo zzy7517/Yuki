@@ -21,6 +21,7 @@ const badgeTones = {
 type BadgeTone = keyof typeof badgeTones;
 
 export function Badge(props: {
+  testID?: string;
   /** What it says: a word, or a count as it is written (`99+`). Assistive technologies hear this
    * where `count` is given, whose digits are drawn and hidden from them. */
   label: string;
@@ -60,6 +61,7 @@ export function Badge(props: {
   });
   return (
     <View
+      testID={props.testID}
       accessibilityLabel={props.count !== undefined ? props.label : undefined}
       style={{
         ...row,

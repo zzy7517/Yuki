@@ -40,6 +40,21 @@ function leaderRuntimeOf(runtime: string): LeaderRuntime | undefined {
 /** Canonical MCP bridge server name shared by host tools, Leader allowlist, and remote daemon. */
 export const YUKI_MCP_BRIDGE_NAME = "yuki";
 
+/** Built-in embedded browser MCP server name (allowed for Workers and ordinary chats, forbidden for Leaders). */
+export const YUKI_BROWSER_MCP_NAME = "yuki-browser";
+
+/** Whether an MCP server name is permitted on a Leader session (strictly `yuki` alone). */
+export function isLeaderAllowedMcpServer(name: string): boolean {
+  return name === YUKI_MCP_BRIDGE_NAME;
+}
+
+/** Strip every MCP server forbidden on Leader sessions (including `yuki-browser` and catalog servers). */
+export function filterLeaderMcpServers<T extends { readonly name: string }>(
+  servers: readonly T[],
+): T[] {
+  return servers.filter((server) => isLeaderAllowedMcpServer(server.name));
+}
+
 // Deliberately invalid in stock OAR. An older SSH adapter must reject this
 // instead of opening a thread that inherited the user's MCP servers.
 const leaderDeny = "yuki:leader";
@@ -148,6 +163,7 @@ export function leaderOptions(
           "Agent",
           "Task",
           "Skill",
+          `mcp__${YUKI_BROWSER_MCP_NAME}`,
           ...(asks ? [] : ["AskUserQuestion"]),
         ],
       };

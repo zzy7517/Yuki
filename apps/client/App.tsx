@@ -74,6 +74,10 @@ import {
   AttachmentFiles,
   createAttachmentFiles,
 } from "./src/services/attachment-files";
+import {
+  BrowserHostBridge,
+  createBrowserHostBridge,
+} from "./src/services/browser-host-bridge";
 import { createHost, defaultAddress, Host } from "./src/services/host";
 import { shouldPersistHostAddress } from "./src/services/host-storage-key";
 import { createRelayProfileFromOffer } from "./src/services/relay-transport";
@@ -103,6 +107,7 @@ function App() {
   const pictureMode = createPictureMode();
   const notifications = createNotificationPreferences();
   const attachmentFiles = createAttachmentFiles(host);
+  const browserHostBridge = createBrowserHostBridge(host);
   const language = createLanguagePreference();
   const elementPicker = createElementPicker();
   const initial = defaultAddress();
@@ -284,124 +289,129 @@ function App() {
         <Host.Provider value={host}>
           <PictureModes.Provider value={pictureMode}>
             <NotificationPreferences.Provider value={notifications}>
-              <AttachmentFiles.Provider value={attachmentFiles}>
-                <Palette.Provider value={c}>
-                  <Fonts.Provider value={fonts}>
-                    <Screen.Provider value={layout}>
-                      <SafeArea
-                        testID="app-safe-area"
-                        style={{
-                          backgroundColor: translucent()
-                            ? "transparent"
-                            : c().canvas,
-                        }}
-                      >
-                        {/* A narrow desktop window can use the phone layout,
+              <BrowserHostBridge.Provider value={browserHostBridge}>
+                <AttachmentFiles.Provider value={attachmentFiles}>
+                  <Palette.Provider value={c}>
+                    <Fonts.Provider value={fonts}>
+                      <Screen.Provider value={layout}>
+                        <SafeArea
+                          testID="app-safe-area"
+                          style={{
+                            backgroundColor: translucent()
+                              ? "transparent"
+                              : c().canvas,
+                          }}
+                        >
+                          {/* A narrow desktop window can use the phone layout,
                             which has no caption to clear the traffic lights. */}
-                        <If
-                          when={
-                            layout() === "phone" && trafficLightHeight(win) > 0
-                          }
-                        >
-                          <View
-                            desktop={{ windowDrag: true }}
-                            style={{
-                              height: trafficLightHeight(win),
-                              flexShrink: 0,
-                            }}
-                          />
-                        </If>
-                        <If
-                          when={showsWorkspace({
-                            connected: host.hasConnected(),
-                            everConnected: host.everConnected(),
-                            changingHost: forcedConnect(),
-                            settled: workspaceSettled(),
-                          })}
-                          else={
+                          <If
+                            when={
+                              layout() === "phone" &&
+                              trafficLightHeight(win) > 0
+                            }
+                          >
                             <View
-                              style={{ ...grow, backgroundColor: c().canvas }}
-                            >
-                              <If
-                                when={
-                                  layout() !== "phone"
-                                    ? windowCaption(win)
-                                    : undefined
-                                }
+                              desktop={{ windowDrag: true }}
+                              style={{
+                                height: trafficLightHeight(win),
+                                flexShrink: 0,
+                              }}
+                            />
+                          </If>
+                          <If
+                            when={showsWorkspace({
+                              connected: host.hasConnected(),
+                              everConnected: host.everConnected(),
+                              changingHost: forcedConnect(),
+                              settled: workspaceSettled(),
+                            })}
+                            else={
+                              <View
+                                style={{ ...grow, backgroundColor: c().canvas }}
                               >
-                                {(native) => (
-                                  <WindowCaption
-                                    win={native()}
-                                    title={PRODUCT}
+                                <If
+                                  when={
+                                    layout() !== "phone"
+                                      ? windowCaption(win)
+                                      : undefined
+                                  }
+                                >
+                                  {(native) => (
+                                    <WindowCaption
+                                      win={native()}
+                                      title={PRODUCT}
+                                    />
+                                  )}
+                                </If>
+                                <If
+                                  when={
+                                    layout() !== "phone" &&
+                                    !windowCaption(win) &&
+                                    trafficLightHeight(win) > 0
+                                  }
+                                >
+                                  <View
+                                    desktop={{ windowDrag: true }}
+                                    style={{
+                                      height: trafficLightHeight(win),
+                                      flexShrink: 0,
+                                    }}
                                   />
-                                )}
-                              </If>
-                              <If
-                                when={
-                                  layout() !== "phone" &&
-                                  !windowCaption(win) &&
-                                  trafficLightHeight(win) > 0
-                                }
-                              >
-                                <View
-                                  desktop={{ windowDrag: true }}
-                                  style={{
-                                    height: trafficLightHeight(win),
-                                    flexShrink: 0,
-                                  }}
-                                />
-                              </If>
-                              <If
-                                when={
-                                  loadingWebWorkspace() || !workspaceSettled()
-                                }
-                                else={
-                                  <Connection
-                                    initial={offeredAddress() ?? host.address()}
-                                    layout={layout()}
-                                    resuming={startingLocal()}
-                                    openingWeb={openingWeb()}
-                                    onConnect={connect}
-                                  />
-                                }
-                              >
-                                <Revealed>
-                                  <WorkspaceSkeleton layout={layout()} />
-                                </Revealed>
-                              </If>
-                            </View>
-                          }
-                        >
-                          <Workspace
-                            layout={layout()}
-                            theme={theme()}
-                            onTheme={changeTheme}
-                            paletteId={paletteId()}
-                            onPalette={changePalette}
-                            chatWidth={chatWidth()}
-                            onChatWidth={changeChatWidth}
-                            chatRail={chatRail()}
-                            onChatRail={changeChatRail}
-                            onFonts={changeFonts}
-                            onConnect={() => {
-                              forcedConnect.set(true);
-                              host.start(null);
-                            }}
-                          />
-                        </If>
-                        {/* Over whatever is open: the word ssh is waiting for, while an SSH
+                                </If>
+                                <If
+                                  when={
+                                    loadingWebWorkspace() || !workspaceSettled()
+                                  }
+                                  else={
+                                    <Connection
+                                      initial={
+                                        offeredAddress() ?? host.address()
+                                      }
+                                      layout={layout()}
+                                      resuming={startingLocal()}
+                                      openingWeb={openingWeb()}
+                                      onConnect={connect}
+                                    />
+                                  }
+                                >
+                                  <Revealed>
+                                    <WorkspaceSkeleton layout={layout()} />
+                                  </Revealed>
+                                </If>
+                              </View>
+                            }
+                          >
+                            <Workspace
+                              layout={layout()}
+                              theme={theme()}
+                              onTheme={changeTheme}
+                              paletteId={paletteId()}
+                              onPalette={changePalette}
+                              chatWidth={chatWidth()}
+                              onChatWidth={changeChatWidth}
+                              chatRail={chatRail()}
+                              onChatRail={changeChatRail}
+                              onFonts={changeFonts}
+                              onConnect={() => {
+                                forcedConnect.set(true);
+                                host.start(null);
+                              }}
+                            />
+                          </If>
+                          {/* Over whatever is open: the word ssh is waiting for, while an SSH
                           host is being connected from any page. */}
-                        <SshPromptDialog phone={layout() === "phone"} />
-                      </SafeArea>
-                      {/* The update under way, over everything: the host is away for part of it. */}
-                      <UpgradeOverlay layout={layout()} />
-                      <NotificationHost />
-                      <ElementPickerOverlay />
-                      {attachmentFiles.writer()}
-                    </Screen.Provider>
-                  </Fonts.Provider>
-                </Palette.Provider>
-              </AttachmentFiles.Provider>
+                          <SshPromptDialog phone={layout() === "phone"} />
+                        </SafeArea>
+                        {/* The update under way, over everything: the host is away for part of it. */}
+                        <UpgradeOverlay layout={layout()} />
+                        <NotificationHost />
+                        <ElementPickerOverlay />
+                        {attachmentFiles.writer()}
+                      </Screen.Provider>
+                    </Fonts.Provider>
+                  </Palette.Provider>
+                </AttachmentFiles.Provider>
+              </BrowserHostBridge.Provider>
             </NotificationPreferences.Provider>
           </PictureModes.Provider>
         </Host.Provider>

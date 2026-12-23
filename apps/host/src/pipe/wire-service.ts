@@ -82,6 +82,15 @@ export interface Wire {
     data: unknown,
     retain?: boolean,
   ) => void;
+  /** Deliver a non-retained event directly to one subscribed socket (returns true if sent). */
+  eventTo: (
+    socketId: number,
+    target: string,
+    name: string,
+    data: unknown,
+  ) => boolean;
+  /** Subscribe to socket disconnect notifications (e.g. cleanup of reverse nodes / viewers). */
+  onSocketDrop: (handler: (socketId: number) => void) => () => void;
   descriptors: () => OpDescriptor[];
   snapshot: (target: string) => StateSnapshot | undefined;
   subscribe: (socketId: number, target: string, filter?: string) => void;
@@ -178,6 +187,8 @@ export function createWire(options: WireOptions = {}): Wire {
 
   /** Strictly increasing per target: the time, or one past the last when two come in a millisecond. */
   const lastAt = new Map<string, number>();
+  /** Registered disconnect observers fired whenever `dropSocket` cleans up a client socket. */
+  const dropListeners = new Set<(socketId: number) => void>();
   const wire: Wire = {
     registry,
     state,
@@ -192,6 +203,8 @@ export function createWire(options: WireOptions = {}): Wire {
         off();
         // Taken away while someone was watching: they are told, not left with the last state.
         if (registry.hasState(target)) return;
+        rings.delete(target);
+        lastAt.delete(target);
         state.resetTarget(target);
         for (const watcher of state.watchersOf(target))
           missing(watcher.socketId, target);
@@ -222,6 +235,21 @@ export function createWire(options: WireOptions = {}): Wire {
         if (!matchesFilter(name, watcher.filter)) continue;
         sink?.({ frame, target, socketId: watcher.socketId });
       }
+    },
+    eventTo: (socketId, target, name, data) => {
+      if (!state.watches(socketId, target)) return false;
+      if (!matchesFilter(name, state.filterOf(socketId, target))) return false;
+      const at = Math.max(Date.now(), (lastAt.get(target) ?? 0) + 1);
+      lastAt.set(target, at);
+      const frame: EventFrame = { type: "event", target, name, data, at };
+      sink?.({ frame, target, socketId });
+      return true;
+    },
+    onSocketDrop: (handler) => {
+      dropListeners.add(handler);
+      return () => {
+        dropListeners.delete(handler);
+      };
     },
     ringOf: (target, filter) => ringFor(target).tail(filter),
     descriptors: () => registry.descriptors(),
@@ -265,10 +293,20 @@ export function createWire(options: WireOptions = {}): Wire {
     dropSocket: (socketId) => {
       state.drop(socketId);
       forgetPacers(socketId);
+      for (const listener of [...dropListeners]) {
+        try {
+          listener(socketId);
+        } catch (error) {
+          warn(
+            `[pipe] socket drop listener failed for ${String(socketId)}: ${String(error)}`,
+          );
+        }
+      }
     },
     dispose: () => {
       for (const pacer of pacers.values()) pacer.dispose();
       pacers.clear();
+      dropListeners.clear();
     },
   };
   return wire;

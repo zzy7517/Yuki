@@ -2,9 +2,17 @@
  * The framing of the host's connection to the remote program: a 13-byte header and a payload,
  * read as it comes, and the sentinel the relay prints first.
  */
-import { REMOTE_MAX_FRAME_BYTES } from "@yuki/client-contracts";
+import {
+  base64EncodedLength,
+  BROWSER_ERROR_CODES,
+  BROWSER_MAX_FRAME_BYTES,
+  BROWSER_STREAM_ACK_WINDOW as CONTRACT_BROWSER_STREAM_ACK_WINDOW,
+  REMOTE_MAX_FRAME_BYTES,
+} from "@yuki/client-contracts";
 import { describe, expect, it } from "vitest";
 import {
+  BROWSER_FRAME_MAX_BYTES,
+  BROWSER_STREAM_ACK_WINDOW,
   encodeFrame,
   encodeJson,
   ErrorCode,
@@ -15,9 +23,17 @@ import {
   MAX_PREAMBLE,
   MAX_RETAINED,
   parseJson,
+  PROTOCOL,
   SENTINEL,
   SentinelReader,
+  type BrowserMethodName,
+  type DaemonNotificationName,
+  type DaemonNotificationParamsOf,
+  type ExtendedDaemonNotificationName,
+  type ExtendedDaemonNotificationParamsOf,
   type JsonRpcMessage,
+  type ParamsOf,
+  type ReplyOf,
 } from "../src/protocol";
 
 const frame = (type: number, id: number, ack: number, text: string): Buffer =>
@@ -175,5 +191,221 @@ describe("the sentinel", () => {
 
   it("matches the client-contracts remote frame byte ceiling", () => {
     expect(MAX_FRAME).toBe(REMOTE_MAX_FRAME_BYTES);
+  });
+});
+
+describe("embedded browser remote protocol", () => {
+  it("keeps PROTOCOL at 1 and aligns every browser ErrorCode with client-contracts", () => {
+    expect(PROTOCOL).toBe(1);
+    const codes = Object.values(ErrorCode);
+    expect(new Set(codes).size).toBe(codes.length);
+    for (const name of BROWSER_ERROR_CODES) {
+      expect(Object.hasOwn(ErrorCode, name)).toBe(true);
+    }
+    for (const code of [
+      ErrorCode.unknown_browser,
+      ErrorCode.browser_unavailable,
+      ErrorCode.browser_policy_denied,
+      ErrorCode.browser_control_conflict,
+      ErrorCode.browser_limit_reached,
+      ErrorCode.browser_timeout,
+    ]) {
+      expect(code).toBeLessThan(-32_009);
+    }
+    // Existing protocol codes stay intact.
+    expect(ErrorCode.gap).toBe(-32_001);
+    expect(ErrorCode.unknown_session).toBe(-32_002);
+    expect(ErrorCode.bridge_disconnected).toBe(-32_009);
+  });
+
+  it("matches client-contracts browser frame budget and keeps max frames far below MAX_FRAME", () => {
+    expect(BROWSER_FRAME_MAX_BYTES).toBe(BROWSER_MAX_FRAME_BYTES);
+    expect(BROWSER_STREAM_ACK_WINDOW).toBe(CONTRACT_BROWSER_STREAM_ACK_WINDOW);
+    expect(BROWSER_STREAM_ACK_WINDOW).toBe(1);
+
+    // Even a maximum-sized JPEG frame plus JSON-RPC notification envelope stays far below 4 MiB.
+    const maxJpegBase64 = "A".repeat(
+      base64EncodedLength(BROWSER_FRAME_MAX_BYTES),
+    );
+    const frameNotification: DaemonNotificationParamsOf<"browser.frame"> = {
+      browserId: "br-remote-1",
+      viewerId: "viewer-1",
+      seq: 7,
+      jpegBase64: maxJpegBase64,
+      width: 1280,
+      height: 800,
+      cursor: "default",
+      timestamp: 1_700_000_000_000,
+    };
+    const encoded = encodeJson(
+      {
+        jsonrpc: "2.0",
+        method: "browser.frame",
+        // Directly assignable to Record<string, unknown> without object spread.
+        params: frameNotification,
+      },
+      11,
+      3,
+    );
+    expect(encoded.length).toBeLessThan(MAX_FRAME / 8);
+    const [decoded] = new FrameDecoder().feed(encoded);
+    expect(decoded).toBeDefined();
+    if (decoded === undefined) {
+      return;
+    }
+    expect(parseJson(decoded.payload)).toMatchObject({
+      jsonrpc: "2.0",
+      method: "browser.frame",
+      params: { browserId: "br-remote-1", viewerId: "viewer-1", seq: 7 },
+    });
+  });
+
+  it("declares all 7 browser RPC methods and 3 daemon push notifications assignable to Record<string, unknown>", () => {
+    const browserMethods: Record<BrowserMethodName, true> = {
+      "browser.probe": true,
+      "browser.open": true,
+      "browser.close": true,
+      "browser.command": true,
+      "browser.streamAttach": true,
+      "browser.streamDetach": true,
+      "browser.streamAck": true,
+    };
+    const daemonNotifications: Record<DaemonNotificationName, true> = {
+      "browser.frame": true,
+      "browser.state": true,
+      "browser.selectPopup": true,
+      "browser.download": true,
+      "browser.closed": true,
+    };
+    const extendedNotifications: Record<ExtendedDaemonNotificationName, true> =
+      {
+        "browser.opened": true,
+        ...daemonNotifications,
+      };
+    expect(Object.keys(browserMethods).toSorted()).toEqual([
+      "browser.close",
+      "browser.command",
+      "browser.open",
+      "browser.probe",
+      "browser.streamAck",
+      "browser.streamAttach",
+      "browser.streamDetach",
+    ]);
+    expect(Object.keys(daemonNotifications).toSorted()).toEqual([
+      "browser.closed",
+      "browser.download",
+      "browser.frame",
+      "browser.selectPopup",
+      "browser.state",
+    ]);
+    expect(Object.keys(extendedNotifications).toSorted()).toEqual([
+      "browser.closed",
+      "browser.download",
+      "browser.frame",
+      "browser.opened",
+      "browser.selectPopup",
+      "browser.state",
+    ]);
+    const openedNotif: ExtendedDaemonNotificationParamsOf<"browser.opened"> = {
+      browserId: "br-popup-1",
+      scope: "scope-1",
+      mode: "managed",
+      profile: { kind: "named", name: "default" },
+      startedAt: 100,
+      state: {
+        browserId: "br-popup-1",
+        url: "https://example.com/popup",
+        title: "Popup",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+        control: "idle",
+        secretTaint: false,
+        consoleErrorCount: 0,
+        viewport: { width: 1280, height: 800, dpr: 1 },
+        viewerCount: 0,
+        updatedAt: 100,
+      },
+    };
+    const openedRecord: Record<string, unknown> = openedNotif;
+    expect(openedRecord.browserId).toBe("br-popup-1");
+
+    const probeParams: ParamsOf<"browser.probe"> = { checkAttachPort: 9222 };
+    const openParams: ParamsOf<"browser.open"> = {
+      scope: "scope-1",
+      workspaceRoot: "/workspace/project",
+      url: "https://example.com",
+      mode: "managed",
+      profile: { kind: "named", name: "default" },
+      viewport: { width: 1280, height: 800, dpr: 1 },
+    };
+    const closeParams: ParamsOf<"browser.close"> = {
+      browserId: "br-1",
+      reason: "user_closed",
+    };
+    const cmdParams: ParamsOf<"browser.command"> = {
+      browserId: "br-1",
+      actor: "agent",
+      command: { kind: "snapshot", interactive: true, delta: true },
+    };
+    const attachParams: ParamsOf<"browser.streamAttach"> = {
+      browserId: "br-1",
+      viewerId: "v-1",
+      viewport: { width: 1280, height: 800, dpr: 1 },
+    };
+    const detachParams: ParamsOf<"browser.streamDetach"> = {
+      browserId: "br-1",
+      viewerId: "v-1",
+    };
+    const ackParams: ParamsOf<"browser.streamAck"> = {
+      browserId: "br-1",
+      viewerId: "v-1",
+      seq: 1,
+    };
+    const attachReply: ReplyOf<"browser.streamAttach"> = {
+      state: {
+        browserId: "br-1",
+        url: "https://example.com",
+        title: "Example",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+        control: "agent",
+        secretTaint: false,
+        consoleErrorCount: 0,
+        viewport: { width: 1280, height: 800, dpr: 1 },
+        viewerCount: 1,
+        updatedAt: 100,
+      },
+      lastSeq: 0,
+      maxFrameBytes: BROWSER_FRAME_MAX_BYTES,
+      ackWindow: BROWSER_STREAM_ACK_WINDOW,
+    };
+    const stateNotif: DaemonNotificationParamsOf<"browser.state"> = {
+      browserId: "br-1",
+      state: attachReply.state,
+    };
+    const closedNotif: DaemonNotificationParamsOf<"browser.closed"> = {
+      browserId: "br-1",
+      reason: "idle_timeout",
+    };
+
+    // Every param and notification payload must be directly assignable to Record<string, unknown>
+    // so `RemoteProgram.request` -> `#ask` compiles once Wave 2 extends `Methods`.
+    const wirePayloads: readonly Record<string, unknown>[] = [
+      probeParams,
+      openParams,
+      closeParams,
+      cmdParams,
+      attachParams,
+      detachParams,
+      ackParams,
+      stateNotif,
+      closedNotif,
+    ];
+    expect(wirePayloads).toHaveLength(9);
+    expect(attachReply.ackWindow).toBe(1);
+    expect(stateNotif.state.control).toBe("agent");
+    expect(closedNotif.reason).toBe("idle_timeout");
   });
 });

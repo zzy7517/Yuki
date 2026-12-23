@@ -37,7 +37,9 @@ export function desktopHostLauncherPath(
   platform: string,
   bundleURL: string | URL,
 ): string | undefined {
-  if (!isDesktopHostPlatform(platform)) return undefined;
+  if (!isDesktopHostPlatform(platform)) {
+    return undefined;
+  }
   return fileURLToPath(desktopHostLauncherURL(platform, bundleURL), platform);
 }
 
@@ -53,13 +55,56 @@ export function desktopHostLauncherCommand(
   launcher: string,
   version: string,
 ): DesktopHostCommand | undefined {
-  if (platform === "windows")
+  if (platform === "windows") {
     return {
       command: "cmd.exe",
       args: ["/d", "/c", "call", launcher, version],
     };
-  if (platform === "linux" || platform === "macos")
+  }
+  if (platform === "linux" || platform === "macos") {
     return { command: "env", args: [launcher, version] };
+  }
+  return undefined;
+}
+
+/**
+ * Launch the packaged companion browser-host agent via the same NSH-granted trampoline
+ * (`env` / `cmd.exe`) with `--browser-agent`, reusing the bundled Node 24 runtime and
+ * `@yuki/browser-engine`.
+ */
+export function desktopBrowserAgentCommand(
+  platform: string,
+  launcher: string,
+): DesktopHostCommand | undefined {
+  if (platform === "windows") {
+    return {
+      command: "cmd.exe",
+      args: ["/d", "/c", "call", launcher, "--browser-agent"],
+    };
+  }
+  if (platform === "linux" || platform === "macos") {
+    return { command: "env", args: [launcher, "--browser-agent"] };
+  }
+  return undefined;
+}
+
+/**
+ * Development fallback command to spawn the local browser-host companion script via system
+ * `node` through the platform trampoline.
+ */
+export function devBrowserAgentCommand(
+  platform: string,
+  scriptPath: string,
+): DesktopHostCommand | undefined {
+  if (platform === "windows") {
+    return {
+      command: "cmd.exe",
+      args: ["/d", "/c", "node", scriptPath],
+    };
+  }
+  if (platform === "linux" || platform === "macos") {
+    return { command: "env", args: ["node", scriptPath] };
+  }
   return undefined;
 }
 
@@ -73,7 +118,9 @@ export function bootstrapExitKind(
   platform: string,
   code: number | null | undefined,
 ): "missing" | "start" {
-  if (code === 127 || (platform === "windows" && code === 1)) return "missing";
+  if (code === 127 || (platform === "windows" && code === 1)) {
+    return "missing";
+  }
   return "start";
 }
 
@@ -81,11 +128,13 @@ export function fileURLToPath(
   url: URL,
   platform: DesktopHostPlatform,
 ): string | undefined {
-  if (url.protocol !== "file:") return undefined;
+  if (url.protocol !== "file:") {
+    return undefined;
+  }
   const path = decodeURIComponent(url.pathname);
   if (platform === "windows") {
     const share = url.hostname ? `\\\\${url.hostname}` : "";
-    return `${share}${path.replace(/^\/([a-z]:)/i, "$1").replaceAll("/", "\\")}`;
+    return `${share}${path.replace(/^\/([a-z]:)/iu, "$1").replaceAll("/", "\\")}`;
   }
   return url.hostname ? `//${url.hostname}${path}` : path;
 }

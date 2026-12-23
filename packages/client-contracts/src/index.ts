@@ -7,6 +7,8 @@ import type { MountedPlugin, ViewDiagnostics } from "./types";
 
 export * from "./artifacts";
 export * from "./ask";
+export * from "./browser";
+export * from "./browser-parse";
 export * from "./captain";
 export * from "./channels";
 export * from "./collaboration";

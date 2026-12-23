@@ -120,12 +120,16 @@ import {
 } from "./conversation-tools";
 import { TaskProposals } from "./proposals";
 import { anyRuleOn, WorkspaceCleanup, type WorkspaceMachine } from "./cleanup";
+import { TaskBrowsers, type TaskBrowsersDeps } from "./browser";
 import {
   TaskWorkspace,
   type BoundCheckout,
   type Owner,
 } from "./task-workspace";
 import { TaskTerminals } from "./terminal";
+import { registerBrowserOps } from "../pipe/browser-ops";
+import { serveBrowserMcpTools } from "../mcp/browser";
+import { attachSshBrowserNodes } from "../ssh/browsers";
 import { ptyBackend } from "../terminal/pty";
 import { TaskInbox } from "./inbox";
 import { TaskQuestions } from "./questions";
@@ -521,6 +525,8 @@ interface TasksDeps {
         | "probe"
         | "list"
         | "terminal"
+        | "program"
+        | "watch"
       >
     | undefined;
   /** The host's data directory. */
@@ -542,6 +548,13 @@ interface TasksDeps {
   pricing?: PriceCatalog | undefined;
   /** Unified in-memory conversation drafts store (shared with `product.ts`). */
   conversationDrafts: ConversationDrafts;
+  /** Optional embedded browser engine/guardrail overrides (for tests and custom launches). */
+  browsers?:
+    | Pick<
+        TaskBrowsersDeps,
+        "limits" | "managedLaunch" | "platform" | "arch" | "createLocalEngine"
+      >
+    | undefined;
 }
 
 export class Tasks {
@@ -563,6 +576,12 @@ export class Tasks {
   readonly #workspacePanel: TaskWorkspace;
   /** The interactive terminals of the workspaces, when this machine can open a PTY. */
   readonly #terminals: TaskTerminals;
+  /** Embedded browser orchestration & multi-node routing (`browser.ts`). */
+  readonly #browsers: TaskBrowsers;
+  readonly #offSshBrowsers: (() => void) | undefined;
+  get browsers(): TaskBrowsers {
+    return this.#browsers;
+  }
   /** The files a comment carries, as the board and the runner see them. */
   readonly #attachments: Attachments;
   /** Idempotent deduplication for mutating task RPCs (`clientMutationId`). */
@@ -687,6 +706,35 @@ export class Tasks {
       warn: deps.warn,
       ...(deps.now === undefined ? {} : { now: deps.now }),
     });
+    this.#browsers = new TaskBrowsers({
+      wire: deps.wire,
+      workspace: this.#workspacePanel,
+      attachments: deps.attachments,
+      primary: { id: deps.primary.id, name: deps.primary.name },
+      dataDir: deps.dataDir,
+      warn: deps.warn,
+      ...(deps.now === undefined ? {} : { now: deps.now }),
+      ...(deps.timer === undefined ? {} : { timer: deps.timer }),
+      ...(deps.browsers?.limits === undefined
+        ? {}
+        : { limits: deps.browsers.limits }),
+      ...(deps.browsers?.managedLaunch === undefined
+        ? {}
+        : { managedLaunch: deps.browsers.managedLaunch }),
+      ...(deps.browsers?.platform === undefined
+        ? {}
+        : { platform: deps.browsers.platform }),
+      ...(deps.browsers?.arch === undefined
+        ? {}
+        : { arch: deps.browsers.arch }),
+      ...(deps.browsers?.createLocalEngine === undefined
+        ? {}
+        : { createLocalEngine: deps.browsers.createLocalEngine }),
+    });
+    this.#offSshBrowsers =
+      deps.ssh === undefined
+        ? undefined
+        : attachSshBrowserNodes(deps.ssh, this.#browsers);
     this.#runner = new TaskRunner({
       store: deps.store,
       dataDir: deps.dataDir,
@@ -1352,6 +1400,85 @@ export class Tasks {
         )}${lines.length > shown.length ? ` | and ${lines.length - shown.length} more projects with open tasks` : ""}${loose > 0 ? ` | ${loose} open with no project` : ""}${lines.length === 0 && loose === 0 ? "nothing is open anywhere" : `. In all: ${totals} open, ${running} running; the person's inbox holds ${inboxTotal} row${inboxTotal === 1 ? "" : "s"} that wait${inboxTotal === 1 ? "s" : ""} on them`}]`,
       'These are summary counts only; task lists, run histories, timelines, and native agent session locations are not loaded here. Drill down only as needed: call list_tasks with view "open" and scope "leading" (every project, grouped; it pages: pass the cursor it ends with), get_task for one task (detail "summary" for compact run index), and locate_task_session for a specific task/run\'s native session location (metadata only, no transcript). Never treat unloaded data as non-existent; distinguish unloaded, not_found, forbidden, and unavailable.',
     ].join("\n");
+  }
+
+  /**
+   * Built-in `yuki-browser` MCP server for a non-Leader Worker or ordinary conversation session.
+   * Refuses Leader sessions (`scope?.isLeader()` or global Leader door check) and task-workspace
+   * isolated free chats (`policy.mcpTools === "none"`).
+   */
+  serveBrowserTools(
+    agentId: string,
+    conversationId: string | null,
+    scope?: {
+      projectId?: string;
+      chat: () => string | null;
+      isLeader: () => boolean;
+    },
+  ): Promise<TaskToolServer | undefined> {
+    const conversationIdOf = (): string | null =>
+      scope === undefined ? conversationId : scope.chat();
+    const isLeader = (): boolean => {
+      if (scope?.isLeader() === true) return true;
+      const door = this.#deps.globalLeader?.();
+      const cid = conversationIdOf();
+      return (
+        door !== null &&
+        door !== undefined &&
+        cid !== null &&
+        door.conversationId === cid
+      );
+    };
+    if (isLeader()) return Promise.resolve(undefined);
+    const currentId = conversationIdOf();
+    const conversation =
+      currentId === null ? undefined : this.#deps.conversations.get(currentId);
+    const policy =
+      conversation === undefined
+        ? undefined
+        : describeConversation(
+            conversation,
+            this.#deps.projects.get(conversation.projectId),
+          );
+    if (policy?.mcpTools === "none") return Promise.resolve(undefined);
+    if (
+      conversation === undefined &&
+      (scope?.projectId === undefined || currentId !== null)
+    )
+      return Promise.resolve(undefined);
+
+    const resolveOwner = (): Owner => {
+      const cid = conversationIdOf();
+      if (cid === null) {
+        throw new Refusal(
+          "no_workspace",
+          "No active conversation workspace for browser tools",
+        );
+      }
+      const chat = this.#deps.conversations.get(cid);
+      if (chat === undefined) {
+        throw new Refusal("no_workspace", "The conversation is gone");
+      }
+      const chatPolicy = describeConversation(
+        chat,
+        this.#deps.projects.get(chat.projectId),
+      );
+      if (chatPolicy.mcpTools === "none") {
+        throw new Refusal(
+          "browser_policy_denied",
+          "Browser tools are disabled for this isolated conversation",
+        );
+      }
+      if (chat.taskId !== undefined) return chat.taskId;
+      return { conversationId: cid };
+    };
+
+    return serveBrowserMcpTools({
+      browsers: this.#browsers,
+      owner: resolveOwner,
+      agentLabel: () => this.#deps.agents.get(agentId)?.name,
+      isLeader,
+    });
   }
 
   /** One OAR server per session. The conversation determines tool scope
@@ -3032,6 +3159,9 @@ export class Tasks {
           ]
         : []),
 
+      // Embedded workspace browser ops (`taskWorkspace.browser*` and `browserHost.*`).
+      registerBrowserOps(wire, this.#browsers),
+
       // Independent temporary sessions in a task's real working directory.
       op(
         wire,
@@ -3144,6 +3274,8 @@ export class Tasks {
       if (inboxClock !== undefined) clearInterval(inboxClock);
       this.#deps.conversationDrafts.dispose();
       this.#terminals.dispose();
+      this.#offSshBrowsers?.();
+      void this.#browsers.dispose();
       this.#cleanup.stop();
       this.#archiver.stop();
       this.#runner.detach();

@@ -1,5 +1,8 @@
+import type { WorkspaceBrowserInfo } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
 import {
+  browserTabId,
+  browserTabLabel,
   changesTabId,
   changesTabLabel,
   closeCenterTab,
@@ -9,6 +12,7 @@ import {
   MAIN_TAB_ID,
   neighborTabId,
   subagentTabLabel,
+  upsertBrowserTab,
   upsertChangesTab,
   upsertFileTab,
   upsertSessionTab,
@@ -321,4 +325,88 @@ test("upsertSubagentTab deduplicates by (sessionId, childKey) and disambiguates 
   );
   expect(afterClose1.tabs).toHaveLength(0);
   expect(afterClose1.activeId).toBe(MAIN_TAB_ID);
+});
+
+test("upsertBrowserTab and controller browser lifecycle deduplicate, track live state, and close cleanly", async () => {
+  const makeBrowser = (
+    browserId: string,
+    title: string,
+    url: string,
+  ): WorkspaceBrowserInfo => ({
+    browserId,
+    nodeId: "host:dev",
+    nodeKind: "host",
+    nodeLabel: "dev",
+    mode: "managed",
+    profile: { kind: "named", name: "default" },
+    open: true,
+    startedAt: 1,
+    url,
+    title,
+    loading: false,
+    canGoBack: false,
+    canGoForward: false,
+    consoleErrorCount: 0,
+    viewport: { width: 1280, height: 800, dpr: 1 },
+    viewerCount: 0,
+    updatedAt: 1,
+    control: "idle",
+    secretTaint: false,
+  });
+
+  const target = { taskId: "t1" };
+  const b1 = makeBrowser("br-1", "Docs", "https://example.com/docs");
+  const b2 = makeBrowser("br-2", "", "http://localhost:3000");
+
+  const first = upsertBrowserTab([], { target, browser: b1, number: 1 });
+  expect(first.tabs).toHaveLength(1);
+  expect(first.activeId).toBe(browserTabId("br-1"));
+  expect(first.existed).toBe(false);
+
+  const second = upsertBrowserTab(first.tabs, {
+    target,
+    browser: b2,
+    number: 2,
+  });
+  expect(second.tabs).toHaveLength(2);
+  expect(browserTabLabel(second.tabs[1] as never)).toBe("localhost:3000");
+
+  const dup = upsertBrowserTab(second.tabs, { target, browser: b1, number: 1 });
+  expect(dup.tabs).toHaveLength(2);
+  expect(dup.existed).toBe(true);
+  expect(dup.activeId).toBe(first.activeId);
+
+  const closedCalls: string[] = [];
+  const host = {
+    call: async (t: string, a: string, args?: unknown): Promise<never> => {
+      closedCalls.push(
+        `${t}.${a} ${(args as { browserId?: string } | undefined)?.browserId ?? ""}`,
+      );
+      return { closed: true } as never;
+    },
+  };
+  const controller = createCenterTabsController(host, "task:browser-test");
+  const id1 = controller.openBrowser({ target, browser: b1 });
+  expect(controller.browserState(id1)?.title).toBe("Docs");
+
+  // Updating reactive browserState updates title without remounting/replacing tabs.
+  const tabsRefBefore = controller.tabs();
+  controller.setBrowserState(id1, {
+    ...b1,
+    title: "Updated Docs",
+    url: "https://example.com/updated",
+  });
+  expect(controller.tabs()).toBe(tabsRefBefore);
+  expect(
+    browserTabLabel(
+      controller.tabs()[0] as never,
+      controller.browserState(id1),
+    ),
+  ).toBe("Updated Docs");
+
+  // Closing an open browser tab invokes taskWorkspace.browserClose and removes the tab.
+  await controller.closeBrowser(controller.tabs()[0] as never);
+  expect(closedCalls).toEqual(["taskWorkspace.browserClose br-1"]);
+  expect(controller.tabs()).toHaveLength(0);
+  expect(controller.activeId()).toBe(MAIN_TAB_ID);
 });
