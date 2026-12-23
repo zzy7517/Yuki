@@ -2,9 +2,11 @@
  * SSH runs surviving connection drops, host stops/restarts, and remote program build handoffs.
  * Split out of `ssh-agents.test.ts` so Vitest schedules these long scenarios in parallel.
  */
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
+  AgentResults,
+  ConversationResults,
   HistoryResult,
   SshHostResults,
   TaskResults,
@@ -12,6 +14,7 @@ import type {
 import { describe, expect, it } from "vitest";
 import {
   expectMissedReport,
+  fakeClaude,
   farAgent,
   longTurns,
   nativeOf,
@@ -490,6 +493,125 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
       await lab.stopDaemon();
       rmSync(lab.dir, { recursive: true, force: true });
       builds.close();
+    }
+  });
+
+  it("reattaches a live restricted SSH Leader session after host restart instead of failing with already_exists", async () => {
+    const lab = await yard({}, usual);
+    const { world } = lab;
+    let next: World | undefined;
+    try {
+      fakeClaude(lab);
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const { agent } = await world.call<AgentResults["create"]>(
+        "agents",
+        "create",
+        { name: "RemoteLeader", runtime: "claude", machineId: host.machineId },
+      );
+      const log = join(lab.dir, "leader-reconnect.log");
+      writeFileSync(
+        join(agent.home, ".yuki-script-cli.json"),
+        JSON.stringify({
+          TICK_MS: 10,
+          COUNT: 2,
+          INIT_MS: 50,
+          TOOL: "call",
+          LOG: log,
+        }),
+      );
+      const { globalLeader } = await world.call<
+        ConversationResults["ensureGlobalLeader"]
+      >("conversations", "ensureGlobalLeader", { agentId: agent.id });
+      await world.follow(`conversations.${globalLeader.conversationId}`);
+
+      const firstSent = await world.send({
+        conversationId: globalLeader.conversationId,
+        text: "first leader turn",
+      });
+      const firstReply = await world.settled(
+        globalLeader.conversationId,
+        firstSent.replies[0]!.id,
+        "done",
+      );
+      expect(firstReply.text).toContain("The tool said:");
+      const sessionId = await world.session(
+        globalLeader.conversationId,
+        agent.id,
+      );
+      const nativeId = nativeOf(world, sessionId);
+      const startsBefore = readFileSync(log, "utf8")
+        .split("\n")
+        .filter(
+          (line) => line.includes(" start ") && line.includes("--restricted"),
+        );
+      expect(startsBefore).toHaveLength(1);
+
+      // Restart host while the idle restricted Leader process remains alive on the remote daemon.
+      await world.halt();
+      next = await lab.again();
+      await standing(next, host.id, "connected");
+      expect(await sessionsOf(next, host.id)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            sessionId: nativeId,
+            hostId: sessionId,
+            runtimeId: "claude",
+            live: true,
+          }),
+        ]),
+      );
+
+      // Sending a follow-up turn hits already_exists on session.start; host must verify
+      // restricted === true and reattach the live Leader process with its yuki bridge.
+      await next.follow(`conversations.${globalLeader.conversationId}`);
+      const secondSent = await next.send({
+        conversationId: globalLeader.conversationId,
+        text: "second leader turn after reconnect",
+      });
+      const secondReply = await next.settled(
+        globalLeader.conversationId,
+        secondSent.replies[0]!.id,
+        "done",
+      );
+      expect(secondReply.text).toContain("The tool said:");
+      expect(nativeOf(next, sessionId)).toBe(nativeId);
+      const startsAfterRestart = readFileSync(log, "utf8")
+        .split("\n")
+        .filter(
+          (line) => line.includes(" start ") && line.includes("--restricted"),
+        );
+      expect(startsAfterRestart).toHaveLength(1);
+
+      // Same-host disconnect/reconnect after local handle release (warm RemoteRuntimes mirror):
+      // session.start again hits already_exists and safely resumes the same restricted process.
+      next.host.product.sessions.detachRemote();
+      await next.call("sshHosts", "disconnect", { hostId: host.id });
+      await standing(next, host.id, "disconnected");
+      await next.call("sshHosts", "connect", { hostId: host.id });
+      await standing(next, host.id, "connected");
+      const thirdSent = await next.send({
+        conversationId: globalLeader.conversationId,
+        text: "third leader turn after in-process reconnect",
+      });
+      const thirdReply = await next.settled(
+        globalLeader.conversationId,
+        thirdSent.replies[0]!.id,
+        "done",
+      );
+      expect(thirdReply.text).toContain("The tool said:");
+      expect(nativeOf(next, sessionId)).toBe(nativeId);
+      const startsAfterReconnect = readFileSync(log, "utf8")
+        .split("\n")
+        .filter(
+          (line) => line.includes(" start ") && line.includes("--restricted"),
+        );
+      expect(startsAfterReconnect).toHaveLength(1);
+    } finally {
+      await next?.stop();
+      await lab.stopDaemon();
+      rmSync(lab.dir, { recursive: true, force: true });
     }
   });
 });
