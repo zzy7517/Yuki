@@ -1,33 +1,11 @@
-import type {
-  SshHostResults,
-  SshHostView,
-  SshRemoteSession,
-} from "@yuki/client-contracts";
+import type { SshHostResults, SshHostView } from "@yuki/client-contracts";
 import { cleanup, effect, signal, View } from "nsh";
-import {
-  Button,
-  colors,
-  dialogWidth,
-  Label,
-  Modal,
-  row,
-  SmoothScroll,
-} from "../../../components";
-import { ListSkeleton } from "../../../components/loading-skeleton";
-import { control, space, weight } from "../../../components/tokens";
+import { dialogWidth, Modal, SmoothScroll } from "../../../components";
+import { space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
-import { startedAtTime } from "../../../services/time-format";
-import { machineRefusal, runtimeName } from "../../../services/machine-refusal";
-import { problemText } from "../../../services/problem-text";
 import { sshUp } from "../../../services/ssh-hosts";
-import {
-  Callout,
-  Descriptions,
-  dotSize,
-  Selectable,
-  StatusDot,
-} from "../../../ui";
+import { Descriptions } from "../../../ui";
 import { LayerPanel } from "../layerfs-panel";
 import { RustAccelerationPanel } from "../rust-acceleration-panel";
 
@@ -37,158 +15,6 @@ import { RustAccelerationPanel } from "../rust-acceleration-panel";
  */
 const shortDigest = (value: string | undefined): string | undefined =>
   value && /^[0-9a-f]{40,}$/.test(value) ? value.slice(0, 7) : value;
-
-/**
- * A session the remote program has on the computer: whose it is and what it is for where the host
- * says (else what runs in it), in which folder, since when, and whether it still does; one still
- * running can be ended from here. A task's is asked about first: what runs in it is the task's
- * run, which the ending interrupts.
- */
-function SessionRow(props: {
-  item: SshRemoteSession;
-  /** Whose it is and what it is for, where the host's record says; a session it does not know has none. */
-  named?: { agent: string; what: string | undefined } | undefined;
-  canStop: boolean;
-  /** The ending is being asked about: said under the row, with the way out. */
-  asking: boolean;
-  /** What is said in asking: the task whose run the ending interrupts. */
-  interrupting: string | undefined;
-  stopping: boolean;
-  /** End, on the row: a task's session is asked about, any other is ended. */
-  onStop: () => void;
-  /** End, once it is asked about: the session is ended. */
-  onConfirm: () => void;
-  onCancel: () => void;
-}) {
-  const c = colors();
-  const live = () => props.item.live;
-  return (
-    <View style={{ gap: space[2] }}>
-      <View style={{ ...row, alignItems: "center", gap: space[8] }}>
-        <StatusDot color={live() ? c().green : c().muted} />
-        <If
-          when={props.named}
-          else={
-            <Label
-              variant="small"
-              tone="mutedInk"
-              weight={weight.strong}
-              lines={1}
-              style={{ flexShrink: 1 }}
-            >
-              {runtimeName(props.item.runtimeId)}
-            </Label>
-          }
-        >
-          {(named) => (
-            <>
-              <Label
-                variant="small"
-                tone="mutedInk"
-                weight={weight.strong}
-                lines={1}
-              >
-                {named().agent}
-              </Label>
-              <If when={named().what}>
-                {(what) => (
-                  <>
-                    <Label variant="small" tone="faint" lines={1}>
-                      ·
-                    </Label>
-                    <Label
-                      variant="small"
-                      tone="mutedInk"
-                      lines={1}
-                      style={{ flexShrink: 1 }}
-                    >
-                      {what()}
-                    </Label>
-                  </>
-                )}
-              </If>
-            </>
-          )}
-        </If>
-        <Label variant="small" tone="muted">
-          {live() ? uiText("sshSessionRunning") : uiText("sshSessionEnded")}
-        </Label>
-        <View style={{ flex: 1 }} />
-        <If when={live() && props.canStop && !props.asking}>
-          <Button
-            label={uiText("sshSessionStop")}
-            tone="ghost"
-            size={control.sm}
-            busy={props.stopping}
-            onPress={props.onStop}
-          />
-        </If>
-      </View>
-      {/* When it started, then what runs in it where the row is named by whose it is, then where it
-          works: the folder is what gives way on a narrow screen. */}
-      <View
-        style={{
-          ...row,
-          alignItems: "center",
-          gap: space[8],
-          paddingLeft: dotSize + space[8],
-        }}
-      >
-        <Label variant="small" tone="muted">
-          {uiText("sshSessionStarted", {
-            time: startedAtTime(props.item.startedAt),
-          })}
-        </Label>
-        <If when={props.named}>
-          <Label variant="small" tone="muted" lines={1}>
-            {`· ${runtimeName(props.item.runtimeId)}`}
-          </Label>
-        </If>
-        <Selectable style={{ flexShrink: 1, minWidth: 0 }}>
-          <Label variant="caption" mono tone="muted" lines={1}>
-            {where(props.item.cwd)}
-          </Label>
-        </Selectable>
-      </View>
-      <If when={props.asking}>
-        <View
-          style={{
-            ...row,
-            alignItems: "center",
-            gap: space[8],
-            paddingLeft: dotSize + space[8],
-            paddingTop: space[4],
-          }}
-        >
-          <Label variant="small" tone="muted" style={{ flex: 1 }}>
-            {props.interrupting}
-          </Label>
-          <Button
-            label={uiText("cancel")}
-            exit
-            tone="ghost"
-            size={control.sm}
-            onPress={props.onCancel}
-          />
-          <Button
-            label={uiText("sshSessionStop")}
-            tone="danger"
-            size={control.sm}
-            busy={props.stopping}
-            onPress={props.onConfirm}
-          />
-        </View>
-      </If>
-    </View>
-  );
-}
-
-/**
- * Where a session works, as people tell sessions apart by it: a task's worktree is a long path
- * whose last part is the task; that last part is what is shown of it.
- */
-const where = (cwd: string): string =>
-  cwd.length > 40 ? `…/${cwd.slice(cwd.lastIndexOf("/") + 1)}` : cwd;
 
 /** A machine's own name for its system, which it writes lowercase ("linux", "darwin"), as a name. */
 const capitalized = (word: string): string =>
@@ -205,10 +31,9 @@ const systemOf = (os: string | null): string | undefined =>
         : os;
 
 /**
- * A host's Details (after orca's): what the program on the computer said of itself and of
- * the computer once connected, the sessions it has there (a running one can be ended from
- * here, where the host can end it), and the machine's LayerFS and Rust acceleration panels.
- * Host logs live in Settings › Logs.
+ * A host's Details: what the program on the computer said of itself and of the
+ * computer once connected, plus the machine's LayerFS and Rust acceleration
+ * panels. Host logs live in Settings › Logs.
  */
 export function SshDetailsDialog(props: {
   item: SshHostView;
@@ -223,51 +48,6 @@ export function SshDetailsDialog(props: {
   const remote = () =>
     kept()?.connection?.remote ?? props.item.connection?.remote;
   const info = () => kept() ?? props.item;
-  /** The sessions the remote program has on the computer: undefined while asked for (or not this host's to give), null when it could not be asked. */
-  const sessions = signal<SshRemoteSession[] | null | undefined>(undefined);
-  /** The session being ended, if any; why the last ending failed, if it did. */
-  const stopping = signal<string | undefined>(undefined);
-  /** The task's session whose ending is being asked about, if any: the run in it is interrupted. */
-  const asking = signal<string | undefined>(undefined);
-  /** Whose a session is and what it is for, as the host's record of it says; nothing for one it does not know. */
-  const named = (one: SshRemoteSession) => {
-    if (one.agentId === undefined) return undefined;
-    const task =
-      one.taskId === undefined || one.taskId === null
-        ? undefined
-        : host.tasks().find((it) => it.id === one.taskId);
-    const group =
-      task !== undefined ||
-      one.conversationId === undefined ||
-      one.conversationId === null
-        ? undefined
-        : host.conversation(one.conversationId)?.name;
-    return {
-      agent: host.agent(one.agentId)?.name ?? one.agentId,
-      number: task?.number,
-      what:
-        task !== undefined
-          ? uiText("sshSessionOfTask", {
-              number: task.number,
-              title: task.title,
-            })
-          : group,
-    };
-  };
-  const stopFailure = signal<string | undefined>(undefined);
-  /** Bumped to ask for the sessions again (a session the machine no longer has). */
-  const askedAgain = signal(0);
-  /** Whether the ended ones are listed under the running ones: they pile up on a machine used a while. */
-  const showEnded = signal(false);
-  const running = () => (sessions() ?? []).filter((one) => one.live);
-  // Newest first, so that one just ended is the first of them.
-  const ended = () =>
-    (sessions() ?? [])
-      .filter((one) => !one.live)
-      .sort((a, b) => b.startedAt - a.startedAt);
-  // Only a connected host can be asked, as a place on that computer is.
-  const listsSessions = () =>
-    host.can("sshHosts.sessions") && sshUp(props.item);
   let alive = true;
   cleanup(() => {
     alive = false;
@@ -294,72 +74,6 @@ export function SshDetailsDialog(props: {
         },
       );
   });
-  effect(() => {
-    askedAgain();
-    if (!listsSessions()) {
-      sessions.set(undefined);
-      stopFailure.set(undefined);
-      return;
-    }
-    const id = props.item.id;
-    let current = true;
-    cleanup(() => {
-      current = false;
-    });
-    // Not the failure of an ending: it stays said while the list is asked for again.
-    sessions.set(undefined);
-    host
-      .call<SshHostResults["sessions"]>("sshHosts", "sessions", { hostId: id })
-      .then(
-        (value) => {
-          if (current && alive) sessions.set(value.sessions);
-        },
-        () => {
-          if (current && alive) sessions.set(null);
-        },
-      );
-  });
-  /**
-   * End is pressed: a task's session is asked about first (its run is interrupted), any other is
-   * ended at once.
-   */
-  function end(one: SshRemoteSession) {
-    if (stopping()) return;
-    if (one.taskId === undefined || one.taskId === null) void stop(one);
-    else asking.set(one.sessionId);
-  }
-  /** Ends a session there; it is then shown as ended, as the host will list it. */
-  async function stop(one: SshRemoteSession) {
-    if (stopping()) return;
-    asking.set(undefined);
-    stopping.set(one.sessionId);
-    stopFailure.set(undefined);
-    try {
-      await host.call<SshHostResults["stopSession"]>(
-        "sshHosts",
-        "stopSession",
-        {
-          hostId: props.item.id,
-          sessionId: one.sessionId,
-        },
-      );
-      sessions.update(
-        (all) =>
-          all?.map((item) =>
-            item.sessionId === one.sessionId ? { ...item, live: false } : item,
-          ) ?? all,
-      );
-      // Seen as ended, where it went: the ended ones are listed from then on.
-      showEnded.set(true);
-    } catch (problem) {
-      stopFailure.set(problemText(problem, host.names));
-      // One the machine no longer has is gone from the list too: asked for again, as it stands.
-      if (machineRefusal(problem)?.code === "unknown_session")
-        askedAgain.update((count) => count + 1);
-    } finally {
-      stopping.set(undefined);
-    }
-  }
   return (
     <Modal
       title={uiText("sshDetailsTitle", { name: props.item.name })}
@@ -376,7 +90,6 @@ export function SshDetailsDialog(props: {
         <View
           style={{
             padding: space[16],
-            gap: space[12],
           }}
         >
           <Descriptions
@@ -412,84 +125,6 @@ export function SshDetailsDialog(props: {
               },
             ]}
           />
-          <If when={listsSessions()}>
-            <Label variant="small" tone="muted" weight={weight.strong}>
-              {uiText("sshDetailsSessions")}
-            </Label>
-            <If when={sessions() === undefined}>
-              <ListSkeleton label={uiText("sshDetailsSessions")} />
-            </If>
-            <If when={sessions() === null}>
-              <Label variant="small" tone="muted">
-                {uiText("sshSessionsUnavailable")}
-              </Label>
-            </If>
-            <If when={sessions()?.length === 0 ? true : undefined}>
-              <Label variant="small" tone="muted">
-                {uiText("sshSessionsNone")}
-              </Label>
-            </If>
-            <Each of={running()} key={(one) => one.sessionId}>
-              {(one) => (
-                <SessionRow
-                  item={one()}
-                  named={named(one())}
-                  canStop={host.can("sshHosts.stopSession")}
-                  asking={asking() === one().sessionId}
-                  interrupting={
-                    one().taskId === undefined || one().taskId === null
-                      ? undefined
-                      : uiText("sshSessionInterrupts", {
-                          number: named(one())?.number,
-                        })
-                  }
-                  stopping={stopping() === one().sessionId}
-                  onStop={() => end(one())}
-                  onConfirm={() => void stop(one())}
-                  onCancel={() => asking.set(undefined)}
-                />
-              )}
-            </Each>
-            <If when={ended().length > 0 ? true : undefined}>
-              <Button
-                label={uiText(
-                  showEnded() ? "sshSessionsHideEnded" : "sshSessionsShowEnded",
-                  { count: ended().length },
-                )}
-                tone="ghost"
-                size={control.sm}
-                style={{ alignSelf: "flex-start" }}
-                onPress={() => showEnded.set(!showEnded())}
-              />
-            </If>
-            <If when={showEnded() ? true : undefined}>
-              <Each of={ended()} key={(one) => one.sessionId}>
-                {(one) => (
-                  <SessionRow
-                    item={one()}
-                    named={named(one())}
-                    canStop={false}
-                    asking={false}
-                    interrupting={undefined}
-                    stopping={false}
-                    onStop={() => {}}
-                    onConfirm={() => {}}
-                    onCancel={() => {}}
-                  />
-                )}
-              </Each>
-            </If>
-            <If when={stopFailure()}>
-              {(text) => (
-                <Callout
-                  tone="danger"
-                  inline
-                  title={uiText("sshSessionStopFailed")}
-                  description={text()}
-                />
-              )}
-            </If>
-          </If>
         </View>
         <LayerPanel
           phone={phone()}

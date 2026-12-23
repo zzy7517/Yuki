@@ -14,7 +14,7 @@
 
 测试夹具（`apps/client/test/fixtures/`）可以写一份假的 `ops`，因为那是在冒充一台主机。`apps/client/src` 里不能写。守卫是 `apps/host/test/architecture-boundaries.test.ts`。
 
-[设置 → 机器](../../apps/client/src/pages/settings/machines/machines.tsx)先列本机。主机声明 `sshHosts.add` 时，同页显示 [SSH 主机](../../apps/client/src/pages/settings/ssh/ssh-hosts.tsx)。`machines.list` 中的 SSH 机器只通过对应的 `sshHosts.list` 行展示。手机目录的在线数按 `machines.list` 的在线状态统计。点击本机名称打开本机详情，点击 SSH 主机名称打开远端详情（需 `sshHosts.details`）。[设置 → 日志](../../apps/client/src/pages/settings/logs.tsx)由 `sshHosts.details` 门控，作为唯一的设置侧主机日志入口展示各 SSH 主机日志，不再在 SSH 主机详情弹窗里重复绘制日志区块。[设置测试](../../apps/client/test/ssh-hosts.test.tsx)和[日志设置测试](../../apps/client/test/logs-settings.test.tsx)覆盖三种布局、能力门控和详情分离。
+[设置 → 机器](../../apps/client/src/pages/settings/machines/machines.tsx)先列本机。主机声明 `sshHosts.add` 时，同页显示 [SSH 主机](../../apps/client/src/pages/settings/ssh/ssh-hosts.tsx)。`machines.list` 中的 SSH 机器只通过对应的 `sshHosts.list` 行展示。手机目录的在线数按 `machines.list` 的在线状态统计。点击本机名称打开本机详情，点击 SSH 主机名称打开远端详情（需 `sshHosts.details`）。[SSH 主机详情弹窗](../../apps/client/src/pages/settings/ssh/ssh-details-dialog.tsx)仅展示主机基本信息、LayerFS 工作空间与 Rust 构建加速面板，不再渲染「那台机器上的会话」区块；即使主机声明了 `sshHosts.sessions` 或 `sshHosts.stopSession`，也不会发起会话查询请求。[设置 → 日志](../../apps/client/src/pages/settings/logs.tsx)由 `sshHosts.details` 门控，作为唯一的设置侧主机日志入口展示各 SSH 主机日志，不再在 SSH 主机详情弹窗里重复绘制日志区块。[设置测试](../../apps/client/test/ssh-hosts.test.tsx)和[日志设置测试](../../apps/client/test/logs-settings.test.tsx)覆盖三种布局、能力门控和详情分离。
 
 设置里有多台可选机器或能添加 SSH 主机时，[主机选择器](../../apps/client/src/pages/settings/host-picker.tsx)默认显示「全部主机」。同一次打开设置期间，[运行方式、用量和工作区](../../apps/client/src/pages/settings/overview.ts)共享选择。旧版智能体列表随主机筛选，提供 `agents.resolveRuntime` 的主机显示全局 Leader 设置，默认配置、提示词和自定义智能体列表不随筛选变化。选择离线主机不会发起连接。机器管理始终列出所有机器。
 

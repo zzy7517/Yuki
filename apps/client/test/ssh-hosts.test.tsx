@@ -431,7 +431,7 @@ test("Test connection asks the host to connect once; the row says it, then a toa
   ).toBe(true);
 });
 
-test("Details show what the program on the computer said of itself, without a duplicate log block", async () => {
+test("Details show what the program on the computer said of itself, without a duplicate log block or remote sessions block", async () => {
   const app = await pane();
   await menu(app, "lab");
   await app.press("label:Details…");
@@ -439,7 +439,7 @@ test("Details show what the program on the computer said of itself, without a du
   expect(args(app, "sshHosts.details")).toEqual({ hostId: "s-lab" });
   await app.waitFor("text:lab: details");
   await settled(app, "text:9f2c71e");
-  // Without sessions the dialog stays compact and centred.
+  // The dialog stays compact and centred.
   expect(app.layout("text:lab: details")!.y).toBeGreaterThan(200);
   const shown = app.texts().join("\n");
   for (const text of [
@@ -451,9 +451,12 @@ test("Details show what the program on the computer said of itself, without a du
     "/home/lab",
   ])
     expect(shown).toContain(text);
-  // Host logs moved to Settings › Logs and do not appear in SSH Details.
+  // Host logs moved to Settings › Logs and remote sessions are removed from SSH Details.
   expect(shown).not.toContain("program 9f2c71e started (pid 4821)");
   expect(app.shows("label:Copy log")).toBe(false);
+  expect(app.shows("text:Sessions on that computer")).toBe(false);
+  expect(count(app, "sshHosts.sessions")).toBe(0);
+  expect(count(app, "sshHosts.stopSession")).toBe(0);
 });
 
 async function details(
@@ -474,293 +477,109 @@ async function details(
     await app.press("label:lab 的操作");
     await app.waitFor("label:详情…");
     await app.press("label:详情…");
+    await app.waitFor("text:lab：详情");
   } else {
     await menu(app, "lab");
     await app.press("label:Details…");
+    await app.waitFor("text:lab: details");
   }
-  await app.waitUntil(() => count(app, "sshHosts.sessions") === 1);
+  await app.waitUntil(() => count(app, "sshHosts.details") === 1);
   return app;
 }
 
-test("SSH details scroll past sessions and LayerFS checks without moving Machines", async () => {
-  const app = await details("sessions-history-layer-ready", "en-US", 938, 600);
+test("SSH details scroll past LayerFS checks without moving Machines", async () => {
+  const app = await details("layer-ready", "en-US", 938, 420);
   const background = "label:Actions for lab";
-  const ended = "label:Show ended (20)";
   const title = "text:lab: details";
   const last = "text:Snapshots include ignored files created by the task";
-  await app.waitFor(ended);
   await app.waitFor("label:Install and enable");
   expect(app.shows("label:Copy log")).toBe(false);
+  expect(app.shows("text:Sessions on that computer")).toBe(false);
+  expect(count(app, "sshHosts.sessions")).toBe(0);
   await app.press("label:Details");
-  await app.press(ended);
-  await app.waitFor("label:Hide ended (20)");
+  await app.waitFor("label:Hide details");
   const behind = app.layout(background)!.y;
   const header = app.layout(title)!.y;
-  const start = app.layout("label:Hide ended (20)")!.y;
+  const start = app.layout("label:Hide details")!.y;
 
-  await app.wheel("label:Hide ended (20)", { x: 0, y: 1200 });
-  expect(app.layout("label:Hide ended (20)")!.y).toBeLessThan(start);
+  await app.wheel("label:Hide details", { x: 0, y: 1200 });
+  expect(app.layout("label:Hide details")!.y).toBeLessThan(start);
   expect(app.layout(last)?.clipped).toBe(false);
   await app.wheel("label:Hide details", { x: 0, y: 100 });
   expect(app.layout(background)?.y).toBe(behind);
   expect(app.layout(title)?.y).toBe(header);
+  await app.wheel("label:Hide details", { x: 0, y: -1200 });
+  expect(app.layout("label:Hide details")?.y).toBe(start);
   await app.press("label:Hide details");
   await app.waitFor("label:Details");
-  await app.wheel("label:Details", { x: 0, y: -1200 });
-  expect(app.layout("label:Hide ended (20)")?.y).toBe(start);
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows(title));
 });
 
 for (const width of [1280, 390]) {
-  test(`SSH details keep the header within reach over a long session list at ${width}`, async () => {
-    const app = await details(
-      "sessions-history-layer-ready",
-      "en-US",
-      width,
-      540,
-    );
+  test(`SSH details keep the header within reach over expanded LayerFS details at ${width}`, async () => {
+    const app = await details("layer-ready", "en-US", width, 420);
     const top = "text:Home";
     const close = "label:Close";
-    const end = "label:Details";
-    await app.waitFor("label:Show ended (20)");
+    const end = "text:Snapshots include ignored files created by the task";
+    await app.waitFor("label:Details");
+    await app.press("label:Details");
+    await app.waitFor("label:Hide details");
     await settled(app, close);
     const header = app.layout(close);
     const first = app.layout(top);
     expect(header?.clipped).toBe(false);
     expect(first?.clipped).toBe(false);
-    await app.press("label:Show ended (20)");
     expect(app.layout(end)?.clipped).toBe(true);
     await app.wheel(top, { x: 0, y: 3000 });
     expect(app.layout(end)?.clipped).toBe(false);
     expect(app.layout(close)).toEqual(header);
-    await app.press(end);
-    await app.waitFor("label:Hide details");
-    await app.wheel("label:Hide details", { x: 0, y: -3000 });
+    await app.wheel(end, { x: 0, y: -3000 });
     expect(app.layout(top)).toEqual(first);
-    await app.press("label:Hide ended (20)");
-    await app.waitFor("label:Show ended (20)");
+    await app.press("label:Hide details");
+    await app.waitFor("label:Details");
     await app.press(close);
     await app.waitUntil(() => !app.shows("text:lab: details"));
   });
 }
 
-test("Details list the sessions on the computer: what runs, where, since when, and whether it still does; one running can be ended", async () => {
-  const app = await details();
-  expect(args(app, "sshHosts.sessions")).toEqual({ hostId: "s-lab" });
-  await app.waitFor("text:Claude Code");
+test("Details omit the remote sessions section and do not query sessions even when the host advertises sshHosts.sessions and sshHosts.stopSession", async () => {
+  const app = await details("sessions-layer-ready", "en-US");
+  await app.waitFor("id:layerfs-m-lab");
+  await settled(app, "text:9f2c71e");
   const shown = app.texts().join("\n");
   for (const text of [
-    "Sessions on that computer",
-    "Claude Code",
-    "Running",
-    "Codex",
-    "/home/lab/monorepo/a",
-    "/home/lab/proj/x",
+    "Program",
+    "9f2c71e",
+    "v24.11.1",
+    "Linux · x64 · glibc",
+    "Linux",
+    "/home/lab",
+    "LayerFS workspace",
   ])
     expect(shown).toContain(text);
-  // The time it started is said, never as a timestamp.
-  expect(/started \d/.test(shown)).toBe(true);
-  expect(/[0-9]{10,}/.test(shown)).toBe(false);
-  // Only the running ones are listed; the ended ones are counted behind a line, and shown on asking.
-  expect(app.texts().includes("Ended")).toBe(false);
-  expect(app.texts().includes("/home/lab/old")).toBe(false);
-  expect(app.shows("label:Show ended (2)")).toBe(true);
-  await app.press("label:Show ended (2)");
-  await app.waitFor("label:Hide ended (2)");
-  const opened = app.texts().join("\n");
-  for (const text of ["Ended", "/home/lab/old", "…/task-14"])
-    expect(opened).toContain(text);
-  // A task's worktree is named by its last part, the task.
-  expect(opened.includes("c9811988")).toBe(false);
-  await app.press("label:Hide ended (2)");
-  await app.waitFor("label:Show ended (2)");
-  expect(app.texts().includes("Ended")).toBe(false);
-  // Two run: each has its End; the ended ones have none.
-  expect(app.texts().filter((text) => text === "End").length).toBe(2);
-  await app.press("label:End >> nth=0");
-  await app.waitUntil(() => count(app, "sshHosts.stopSession") === 1);
-  expect(args(app, "sshHosts.stopSession")).toEqual({
-    hostId: "s-lab",
-    sessionId: "rs-1",
-  });
-  await app.waitUntil(
-    () => app.texts().filter((text) => text === "End").length === 1,
-  );
-  expect(app.texts().filter((text) => text === "Running").length).toBe(1);
-  // Seen where it went: the ended ones are listed from then on, the newest of them first.
-  await app.waitFor("label:Hide ended (3)");
-  expect(app.texts().includes("Ended")).toBe(true);
-  expect(app.texts().indexOf("/home/lab/monorepo/a")).toBeLessThan(
-    app.texts().indexOf("/home/lab/old"),
-  );
-  expect(count(app, "sshHosts.sessions")).toBe(1);
-});
-
-test("Details format session start times deterministically across midnight boundaries", async () => {
-  const justAfterMidnight = new Date(2026, 10, 28, 0, 3, 0).getTime();
-  const app = await details("sessions", "en-US", 1440, 1000, justAfterMidnight);
-  await app.waitFor("text:Claude Code");
-  // Running sessions (now - 5m and now - 3h) crossed midnight into yesterday -> include Nov 27.
-  const runningShown = app.texts().join("\n");
-  expect(runningShown).toContain("Nov 27");
-  expect(/[0-9]{10,}/.test(runningShown)).toBe(false);
-  // Ended session rs-4 (now - 2m = 00:01 today) stays on today -> time alone without month prefix.
-  await app.press("label:Show ended (2)");
-  await app.waitFor("label:Hide ended (2)");
-  const allShown = app.texts().join("\n");
-  expect(/started \d/.test(allShown)).toBe(true);
-  app.dispose();
-});
-
-test("where the host says whose a session is, the row names the agent and its task or its group; a task's is asked about before it is ended", async () => {
-  const app = await details("sessions-named");
-  await app.waitFor("text:Grace");
-  const shown = app.texts().join("\n");
-  for (const text of [
-    "Ada",
-    "Task #15 Build the login API",
-    "Lin",
-    "Task #18 Write the docs",
-    "Grace",
-    "Ship sign-in",
-    // What runs in it is said still, under the row, with where it works.
-    "Claude Code",
-    "Codex",
-    "…/task-15",
-    "…/task-18",
-  ])
-    expect(shown).toContain(text);
-  // Three run; each has its End.
-  expect(app.texts().filter((text) => text === "End").length).toBe(3);
-
-  // A task's: asked first, and nothing is ended until it is said.
-  await app.press("label:End >> nth=0");
-  await app.waitFor("text:Ending it interrupts the run of task #15.");
-  expect(count(app, "sshHosts.stopSession")).toBe(0);
-  await app.press("label:Cancel");
-  await app.waitUntil(
-    () => !app.texts().includes("Ending it interrupts the run of task #15."),
-  );
-  expect(app.texts().filter((text) => text === "Running").length).toBe(3);
-  expect(count(app, "sshHosts.stopSession")).toBe(0);
-
-  // Asked again, and said: it is ended.
-  await app.press("label:End >> nth=0");
-  await app.waitFor("text:Ending it interrupts the run of task #15.");
-  await app.press("label:End >> nth=0");
-  await app.waitUntil(() => count(app, "sshHosts.stopSession") === 1);
-  expect(args(app, "sshHosts.stopSession")).toEqual({
-    hostId: "s-lab",
-    sessionId: "rs-5",
-  });
-  await app.waitUntil(
-    () => app.texts().filter((text) => text === "Running").length === 2,
-  );
-
-  // A group's is no task's: ended as before, without asking.
-  await app.press("label:End >> nth=1");
-  await app.waitUntil(() => count(app, "sshHosts.stopSession") === 2);
-  expect(args(app, "sshHosts.stopSession")).toEqual({
-    hostId: "s-lab",
-    sessionId: "rs-7",
-  });
-});
-
-test("a host that lists the sessions but cannot end them shows no End; none running says so; a refusal is said", async () => {
-  const noStop = await details("sessions-no-stop");
-  await noStop.waitFor("text:Claude Code");
-  expect(noStop.shows("label:End")).toBe(false);
-  const empty = await details("sessions-none");
-  await empty.waitFor("text:No session is running there");
-  expect(empty.shows("label:End")).toBe(false);
-  const refused = await details("sessions-refused");
-  await refused.waitFor(
-    "text:The sessions there could not be read. Connect the host and open Details again.",
-  );
-  expect(refused.texts().some((text) => /unsupported/.test(text))).toBe(false);
-});
-
-test("when ending a session fails, it is said in the dialog and the session still shows as running", async () => {
-  const app = await details("sessions-fail");
-  await app.waitFor("text:Claude Code");
-  await app.press("label:End >> nth=0");
-  await app.waitUntil(() => count(app, "sshHosts.stopSession") === 1);
-  expect(args(app, "sshHosts.stopSession")).toEqual({
-    hostId: "s-lab",
-    sessionId: "rs-1",
-  });
-  await app.waitFor("text:The session was not ended");
-  // The host's own sentence, as it wrote it.
-  expect(
-    app
-      .texts()
-      .some((text) => (text ?? "").includes("the session is gone already")),
-  ).toBe(true);
-  expect(app.texts().filter((text) => text === "Running").length).toBe(2);
-});
-
-test("a session the machine no longer has is said to have ended, and leaves the list", async () => {
-  const app = await details("sessions-gone");
-  await app.waitFor("text:Claude Code");
-  await app.press("label:End >> nth=0");
-  await app.waitUntil(() => count(app, "sshHosts.stopSession") === 1);
-  await app.waitFor("text:That session has ended already.");
-  // Asked for again as the machine has it now: two sessions, one still running.
-  await app.waitUntil(
-    () => app.texts().filter((text) => text === "Running").length === 1,
-  );
-  expect(app.texts().includes("/home/lab/monorepo/a")).toBe(false);
-  expect(count(app, "sshHosts.sessions")).toBe(2);
-  expect(
-    app.texts().some((text) => (text ?? "").includes("no session of that id")),
-  ).toBe(false);
-});
-
-test("a host that is not connected is not asked for the sessions, and the section is not there", async () => {
-  const app = await details();
-  await app.keyboard.press("escape");
-  await app.waitUntil(() => !app.shows("text:lab: details"));
-  await menu(app, "vault");
-  await app.press("label:Details…");
-  await app.waitUntil(() => count(app, "sshHosts.details") === 2);
-  await app.waitFor("text:vault: details");
-  expect(app.shows("label:Copy log")).toBe(false);
   expect(app.shows("text:Sessions on that computer")).toBe(false);
-  expect(count(app, "sshHosts.sessions")).toBe(1);
-});
-
-test("a host without the op shows no sessions at all, however connected", async () => {
-  const app = await pane();
-  await menu(app, "lab");
-  await app.press("label:Details…");
-  await app.waitUntil(() => count(app, "sshHosts.details") === 1);
-  await app.waitFor("text:lab: details");
-  expect(app.shows("label:Copy log")).toBe(false);
-  expect(app.shows("text:Sessions on that computer")).toBe(false);
+  expect(app.shows("text:No session is running there")).toBe(false);
   expect(count(app, "sshHosts.sessions")).toBe(0);
-});
+  expect(count(app, "sshHosts.stopSession")).toBe(0);
+  app.dispose();
 
-test("in Chinese, and on a phone", async () => {
-  const app = await details("sessions", "zh-CN");
-  await app.waitFor("text:那台机器上的会话");
-  const shown = app.texts().join("\n");
-  for (const text of [
-    "运行中",
-    "开始",
-    "结束",
-    "显示已结束（2）",
-    "/home/lab/monorepo/a",
-  ])
-    expect(shown).toContain(text);
-  expect(shown).toContain("已结束");
-  await app.press("label:结束 >> nth=0");
-  await app.waitUntil(() => app.shows("label:收起已结束（3）"));
-  await app.waitUntil(() => count(app, "sshHosts.stopSession") === 1);
-  const phone = await details("sessions", "en-US", 390);
-  await phone.waitFor("text:Claude Code");
-  expect(phone.texts().filter((text) => text === "End").length).toBe(2);
-  expect(phone.texts().includes("/home/lab/monorepo/a")).toBe(true);
+  const zh = await details("sessions-layer-ready", "zh-CN");
+  await zh.waitFor("id:layerfs-m-lab");
+  await settled(zh, "text:9f2c71e");
+  expect(zh.shows("text:那台机器上的会话")).toBe(false);
+  expect(zh.shows("text:那台机器上没有在跑的会话")).toBe(false);
+  expect(count(zh, "sshHosts.sessions")).toBe(0);
+  expect(count(zh, "sshHosts.stopSession")).toBe(0);
+  zh.dispose();
+
+  const phone = await details("sessions-layer-ready", "en-US", 390, 844);
+  await phone.waitFor("id:layerfs-m-lab");
+  await settled(phone, "text:9f2c71e");
+  expect(phone.shows("text:Sessions on that computer")).toBe(false);
+  expect(count(phone, "sshHosts.sessions")).toBe(0);
+  expect(count(phone, "sshHosts.stopSession")).toBe(0);
+  phone.dispose();
 });
 
 test("Edit opens the form with the host as it is", async () => {

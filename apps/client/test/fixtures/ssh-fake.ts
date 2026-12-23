@@ -9,7 +9,6 @@ import type {
   SshCredentialPrompt,
   SshFailure,
   SshHostView,
-  SshRemoteSession,
 } from "@yuki/client-contracts";
 import { WireError } from "@yuki/client-contracts/wire";
 import { signal, type Signal } from "nsh";
@@ -313,12 +312,10 @@ const opsOf = (variant: string) =>
           "sshHosts.configHosts",
           "sshHosts.resolveConfigHost",
           "sshHosts.importConfig",
-          // The sessions the remote program has on a computer, where the URL says the host can
-          // list them (and end them, unless it says "sessions-no-stop").
+          // Optional legacy capability flags, used to verify the client neither renders nor queries
+          // the removed remote sessions section even when a host advertises them.
           ...(variant.includes("sessions")
-            ? variant.includes("sessions-no-stop")
-              ? ["sshHosts.sessions"]
-              : ["sshHosts.sessions", "sshHosts.stopSession"]
+            ? ["sshHosts.sessions", "sshHosts.stopSession"]
             : []),
         ];
 
@@ -329,12 +326,7 @@ const opsOf = (variant: string) =>
  * - "prompt": connecting `box` asks for a word first (the dialog of `sshHosts.prompt`);
  * - "program-failed" / "program-update": the remote program on `lab`, connected, did not
  *   start there / waits to be swapped for a newer one;
- * - "sessions": the host lists the sessions the program has on a connected computer (`lab` has
- *   two running and one ended), and ends them; "sessions-named": three running, each said to be
- *   an agent's and a task's or a group's, with the agents, tasks and group to name them by;
- *   "sessions-no-stop": lists, and cannot end;
- *   "sessions-none": none; "sessions-refused": listing refused as unsupported; "sessions-fail":
- *   ending one fails; "sessions-gone": the one ended from here is gone from the machine already;
+ * - "sessions": the host advertises `sshHosts.sessions` and `sshHosts.stopSession` in `hello.ops`;
  * - "phase2": the host of the second phase, which reaches its hosts for a command at a time
  *   (no `connect`): the rows fall back to the last test;
  * - "plain": a host without the section's op at all;
@@ -357,94 +349,6 @@ export function sshFakeHost(variant: string): {
   const layer = layerMachine(variant);
   const phase2 = variant.includes("phase2");
   const calls = signal<string[]>([]);
-  // The sessions the remote program has on a computer (with "sessions" in the URL): two running,
-  // one of them left by a host this one does not know, and one ended. A host that says whose a
-  // session is ("sessions-named"): two of tasks, each in its worktree, and one of a group's.
-  const sessions = signal<SshRemoteSession[]>(
-    variant.includes("sessions-none")
-      ? []
-      : variant.includes("sessions-named")
-        ? [
-            {
-              sessionId: "rs-5",
-              hostId: "h-5",
-              runtimeId: "claude",
-              cwd: "/home/lab/.yuki-remote/worktrees/c9811988-3b18-47db-926f-875baed6de10/task-15",
-              live: true,
-              startedAt: now - 9 * 60_000,
-              agentId: "ada",
-              taskId: "t15",
-              conversationId: null,
-            },
-            {
-              sessionId: "rs-6",
-              hostId: "h-6",
-              runtimeId: "claude",
-              cwd: "/home/lab/.yuki-remote/worktrees/0d5ba1a3-6b2e-4b0f-9c0f-6f3f2c4b5a11/task-18",
-              live: true,
-              startedAt: now - 4 * 60_000,
-              agentId: "lin",
-              taskId: "t18",
-              conversationId: null,
-            },
-            {
-              sessionId: "rs-7",
-              hostId: "h-7",
-              runtimeId: "codex",
-              cwd: "/home/lab/web",
-              live: true,
-              startedAt: now - 60_000,
-              agentId: "grace",
-              taskId: null,
-              conversationId: "c-signin",
-            },
-          ]
-        : [
-            {
-              sessionId: "rs-1",
-              hostId: "s-lab",
-              runtimeId: "claude",
-              cwd: "/home/lab/monorepo/a",
-              live: true,
-              startedAt: now - 5 * 60_000,
-            },
-            {
-              sessionId: "rs-2",
-              hostId: null,
-              runtimeId: "codex",
-              cwd: "/home/lab/proj/x",
-              live: true,
-              startedAt: now - 3 * 3_600_000,
-            },
-            {
-              sessionId: "rs-3",
-              hostId: "s-lab",
-              runtimeId: "claude",
-              cwd: "/home/lab/old",
-              live: false,
-              startedAt: now - 26 * 3_600_000,
-            },
-            ...(variant.includes("sessions-history")
-              ? Array.from({ length: 18 }, (_, i) => ({
-                  sessionId: `ended-${i}`,
-                  hostId: "s-lab",
-                  runtimeId: "codex",
-                  cwd: `/home/lab/proj/${i}`,
-                  live: false,
-                  startedAt: now - (i + 1) * 60_000,
-                }))
-              : []),
-            // A task's worktree: a long path, told apart by its last part.
-            {
-              sessionId: "rs-4",
-              hostId: "s-lab",
-              runtimeId: "claude",
-              cwd: "/home/lab/.yuki-remote/worktrees/c9811988-3b18-47db-926f-875baed6de10/task-14",
-              live: false,
-              startedAt: now - 2 * 60_000,
-            },
-          ],
-  );
   const log = (target: string, action: string, args: unknown) =>
     calls.update((lines) => [
       ...lines,
@@ -554,94 +458,6 @@ export function sshFakeHost(variant: string): {
             : []),
         ]),
         ...(extra.targets.projects ? {} : { projects: list(projects) }),
-        // What names a session by, where the host says whose it is ("sessions-named").
-        ...(variant.includes("sessions-named")
-          ? {
-              agents: list([
-                {
-                  id: "ada",
-                  name: "Ada",
-                  runtime: "claude",
-                  machineId: "m-lab",
-                  status: "idle",
-                },
-                {
-                  id: "lin",
-                  name: "Lin",
-                  runtime: "claude",
-                  machineId: "m-lab",
-                  status: "idle",
-                },
-                {
-                  id: "grace",
-                  name: "Grace",
-                  runtime: "codex",
-                  machineId: "m-lab",
-                  status: "working",
-                },
-              ]),
-              tasks: list([
-                {
-                  id: "t15",
-                  number: 15,
-                  title: "Build the login API",
-                  status: "in_progress",
-                  createdBy: { kind: "agent", agentId: "ada" },
-                  assigneeAgentId: "ada",
-                  conversationId: "c-signin",
-                  runStatus: "running",
-                  comments: 0,
-                  createdAt: now,
-                  updatedAt: now,
-                  projectId: null,
-                  workspaceMode: "local",
-                  runs: [],
-                },
-                {
-                  id: "t18",
-                  number: 18,
-                  title: "Write the docs",
-                  status: "in_progress",
-                  createdBy: { kind: "user", agentId: null },
-                  assigneeAgentId: "lin",
-                  conversationId: "c-signin",
-                  runStatus: "running",
-                  comments: 0,
-                  createdAt: now,
-                  updatedAt: now,
-                  projectId: null,
-                  workspaceMode: "local",
-                  runs: [],
-                },
-              ]),
-              conversations: list([
-                {
-                  id: "c-signin",
-                  projectId: null,
-                  projectIds: [],
-                  kind: "group",
-                  name: "Ship sign-in",
-                  archived: false,
-                  stewardId: "ada",
-                  participants: [
-                    {
-                      agentId: "grace",
-                      sessionId: "h-7",
-                      lastSeq: 0,
-                      status: "working",
-                    },
-                  ],
-                  lastSeq: 0,
-                  readSeq: 0,
-                  unread: 0,
-                  preview: "",
-                  lastMessageAt: now,
-                  createdAt: now,
-                  updatedAt: now,
-                },
-              ]),
-            }
-          : {}),
         ...(withSsh
           ? {
               sshHosts: {
@@ -919,49 +735,9 @@ export function sshFakeHost(variant: string): {
       } as T;
     }
     if (target === "sshHosts" && action === "sessions") {
-      // Refused as a place on that computer is: not connected, or not something it can do.
-      if (
-        hosts.find((one) => one.id === input.hostId)?.connection?.status !==
-        "connected"
-      )
-        throw new WireError("server", "not_connected", {
-          code: "not_connected",
-          params: {},
-        });
-      if (variant.includes("sessions-refused"))
-        throw new WireError("server", "unsupported", {
-          code: "unsupported",
-          params: {},
-        });
-      await new Promise((done) => setTimeout(done, 60));
-      return { sessions: sessions() } as T;
+      return { sessions: [] } as T;
     }
     if (target === "sshHosts" && action === "stopSession") {
-      // With "sessions-gone" in the URL, the session ended by itself before it was ended from
-      // here: the machine no longer has it.
-      if (variant.includes("sessions-gone")) {
-        sessions.set(
-          sessions().filter((one) => one.sessionId !== input.sessionId),
-        );
-        throw new WireError(
-          "server",
-          "no session of that id is on the machine",
-          {
-            code: "unknown_session",
-            params: { sessionId: input.sessionId },
-          },
-        );
-      }
-      if (variant.includes("sessions-fail"))
-        throw new WireError("server", "the session is gone already", {
-          code: "not_found",
-          params: { sessionId: input.sessionId },
-        });
-      sessions.set(
-        sessions().map((one) =>
-          one.sessionId === input.sessionId ? { ...one, live: false } : one,
-        ),
-      );
       return {} as T;
     }
     if (target === "sshHosts" && action === "test") {
