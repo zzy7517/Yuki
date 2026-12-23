@@ -53,7 +53,7 @@ import {
   starToneColor,
 } from "./astrolabe-sky";
 import { taskExecutorRuntime } from "./facts";
-import { statusName } from "./status";
+import { statusName, TaskRunLine } from "./status";
 
 /** Named layout constants on the 4px design grid (`design-grid`). */
 const coreSize = 84;
@@ -178,7 +178,13 @@ export function TaskWorkspaceAstrolabe(props: {
 
   const readout = computed(() => formatSiderealReadout(angleRad()));
 
-  const visible = computed(() => !props.hidden && lifecycle() !== "background");
+  const visible = computed(
+    () =>
+      !props.hidden &&
+      !props.selected &&
+      lifecycle() !== "background" &&
+      host.state().status === "open",
+  );
 
   const canAnimate = computed(() => visible() && !reduceMotion());
 
@@ -286,7 +292,7 @@ export function TaskWorkspaceAstrolabe(props: {
   async function approveStar(star: ProjectedStar) {
     const task = star.task;
     if (!task || task.status !== "in_review" || task.subtasks?.total) return;
-    if (!host.has("tasks", "update") || approvingId()) return;
+    if (!host.can("tasks.update") || approvingId()) return;
     approvingId.set(task.id);
     try {
       await host.action(() =>
@@ -421,7 +427,6 @@ export function TaskWorkspaceAstrolabe(props: {
             filter() === "all" || filter() === item().spec.id;
           return (
             <View
-              pointerEvents="none"
               style={{
                 position: "absolute",
                 left: pos().x - constellationLabelWidth / 2,
@@ -429,6 +434,7 @@ export function TaskWorkspaceAstrolabe(props: {
                 width: constellationLabelWidth,
                 alignItems: "center",
                 opacity: inFilter() ? 1 : opacity.disabled,
+                pointerEvents: "none",
               }}
             >
               <Label
@@ -463,13 +469,10 @@ export function TaskWorkspaceAstrolabe(props: {
             filter() === "all" ||
             star().constId === filter() ||
             star().constId === "outer-ring";
-          const showCaption = () =>
-            !phone() &&
-            (star().state === "review" ||
-              star().state === "failed" ||
-              star().state === "running" ||
-              isSel() ||
-              filter() === star().constId);
+          const openTask = () =>
+            star().task && star().state !== "lit" ? star().task : undefined;
+          const showStarNameOnly = () =>
+            !phone() && !openTask() && (isSel() || filter() === star().constId);
           const detailText = () =>
             star().task
               ? `#${star().task!.number} ${star().task!.title}`
@@ -498,9 +501,55 @@ export function TaskWorkspaceAstrolabe(props: {
                   opacity: inFilter() ? 1 : opacity.disabled,
                 }}
               />
-              <If when={showCaption()}>
+              <If when={!phone() ? openTask() : undefined}>
+                {(task) => (
+                  <View
+                    style={{
+                      position: "absolute",
+                      left: pos().x - starLabelWidth / 2,
+                      top: pos().y + space[16],
+                      width: starLabelWidth,
+                      alignItems: "center",
+                      gap: space[1],
+                      opacity: inFilter() ? 1 : opacity.disabled,
+                      pointerEvents: "none",
+                    }}
+                  >
+                    <If
+                      when={task().status === "in_progress"}
+                      else={
+                        <Label
+                          variant="caption"
+                          weight={weight.medium}
+                          tone={
+                            star().state === "review"
+                              ? "warning"
+                              : star().state === "failed"
+                                ? "red"
+                                : "muted"
+                          }
+                          mono
+                          lines={1}
+                        >
+                          {`${starDisplayName(star())} #${task().number}`}
+                        </Label>
+                      }
+                    >
+                      <TaskRunLine task={task()} variant="caption" />
+                    </If>
+                    <Label
+                      variant="caption"
+                      weight={isSel() ? weight.strong : weight.medium}
+                      tone="ink"
+                      lines={1}
+                    >
+                      {task().title}
+                    </Label>
+                  </View>
+                )}
+              </If>
+              <If when={showStarNameOnly()}>
                 <View
-                  pointerEvents="none"
                   style={{
                     position: "absolute",
                     left: pos().x - starLabelWidth / 2,
@@ -508,26 +557,17 @@ export function TaskWorkspaceAstrolabe(props: {
                     width: starLabelWidth,
                     alignItems: "center",
                     opacity: inFilter() ? 1 : opacity.disabled,
+                    pointerEvents: "none",
                   }}
                 >
                   <Label
                     variant="caption"
                     weight={weight.medium}
-                    tone={
-                      star().state === "review"
-                        ? "warning"
-                        : star().state === "failed"
-                          ? "red"
-                          : star().state === "running"
-                            ? "blue"
-                            : "mutedInk"
-                    }
+                    tone="mutedInk"
                     mono
                     lines={1}
                   >
-                    {star().task && star().state !== "lit"
-                      ? `${starDisplayName(star())} #${star().task!.number}`
-                      : starDisplayName(star())}
+                    {starDisplayName(star())}
                   </Label>
                 </View>
               </If>
@@ -586,11 +626,11 @@ export function TaskWorkspaceAstrolabe(props: {
       {/* Subtle Bottom-Right Sidereal Azimuth Readout */}
       <If when={!phone()}>
         <View
-          pointerEvents="none"
           style={{
             position: "absolute",
             right: space[16],
             bottom: space[12],
+            pointerEvents: "none",
           }}
         >
           <Label variant="caption" tone="faint" mono>
@@ -614,7 +654,7 @@ export function TaskWorkspaceAstrolabe(props: {
             Boolean(task()) &&
             task()!.status === "in_review" &&
             !task()!.subtasks?.total &&
-            host.has("tasks", "update");
+            host.can("tasks.update");
           return (
             <View
               testID="astrolabe-focus-bar"

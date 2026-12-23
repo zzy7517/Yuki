@@ -1,6 +1,8 @@
 import { isExecutingRunStatus } from "@yuki/client-contracts";
 import type { BoardTaskView } from "@yuki/client-contracts";
-import type { ThemeColors } from "../../components/theme";
+import type { light } from "../../components/theme";
+
+export type ThemeColors = typeof light;
 
 export type ConstellationId =
   | "ursa-major"

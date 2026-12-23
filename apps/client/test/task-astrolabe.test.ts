@@ -1,6 +1,6 @@
 import type { BoardTaskView } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
-import { dark, light } from "../src/components/theme";
+import { light, sandDark } from "../src/components/theme";
 import {
   buildAstrolabeSvg,
   CONSTELLATIONS,
@@ -112,8 +112,12 @@ test("computes polar rotation, shortest angular path, sidereal readout, and them
   expect(Math.round(p.x)).toBe(100);
   expect(Math.round(p.y)).toBe(150);
 
-  expect(normalizeAngleRad(-Math.PI / 2)).toBeCloseTo(Math.PI * 1.5, 5);
-  expect(shortestAngleDelta(0.1, Math.PI * 2 - 0.1)).toBeCloseTo(-0.2, 5);
+  expect(
+    Math.abs(normalizeAngleRad(-Math.PI / 2) - Math.PI * 1.5),
+  ).toBeLessThan(1e-5);
+  expect(
+    Math.abs(shortestAngleDelta(0.1, Math.PI * 2 - 0.1) - -0.2),
+  ).toBeLessThan(1e-5);
 
   const readout = formatSiderealReadout(Math.PI);
   expect(readout.lst).toBe("12h 00m");
@@ -123,7 +127,7 @@ test("computes polar rotation, shortest angular path, sidereal readout, and them
     makeTask({ id: "t-1", number: 1, status: "done" }),
     makeTask({ id: "t-2", number: 2, status: "in_review" }),
   ]);
-  for (const palette of [dark, light]) {
+  for (const palette of [sandDark, light]) {
     const svg = buildAstrolabeSvg({
       width: 1200,
       height: 760,
