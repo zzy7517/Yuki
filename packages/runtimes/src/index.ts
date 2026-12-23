@@ -39,6 +39,11 @@ export {
 } from "./magpie-usage";
 export { SessionWork } from "./session-work";
 export {
+  RUNTIME_CACHE_TTL_MS,
+  TimedCache,
+  type TimedCacheOptions,
+} from "./timed-cache";
+export {
   guardProcessGroup,
   stopProcessGroup,
   type ProcessGuard,

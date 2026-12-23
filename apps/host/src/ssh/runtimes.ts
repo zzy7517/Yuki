@@ -109,7 +109,9 @@ import {
 import {
   isLeaderLaunch,
   rowOf,
+  RUNTIME_CACHE_TTL_MS,
   RUNTIME_UNNAMED,
+  TimedCache,
   YUKI_MCP_BRIDGE_NAME,
 } from "@yuki/runtimes";
 import { Refusal } from "../wire";
@@ -187,9 +189,6 @@ function rebuildRemoteError(error: RemoteRefusal): Error {
     }
   }
 }
-
-/** How long an answer of the machine's about its runtimes stands before it is asked again. */
-const STANDS_MS = 60_000;
 
 /** One session's stream as the host holds it: the machine's records, in a kernel of the host's own. */
 export class Mirror {
@@ -811,10 +810,7 @@ export class RemoteRuntimes {
   readonly #mirrors = new Map<string, Mirror>();
   /** The bridges each session of the machine was opened with (`McpBridge`): the host's tools for it, forgotten as it ends. */
   readonly #bridgesOf = new Map<string, readonly string[]>();
-  readonly #inventories = new Map<
-    string,
-    { at: number; inventory: Inventory }
-  >();
+  readonly #inventories: TimedCache<string, Inventory>;
   readonly #bridge: McpBridge;
   #program: RemoteProgram | null = null;
   #offs: (() => void)[] = [];
@@ -825,10 +821,7 @@ export class RemoteRuntimes {
   /** Told when the remote daemon reports `session.gap` for a session. */
   readonly #gapped = new Set<(sessionId: string) => void>();
   /** One runtime's row, kept a minute. A page reads one without waiting for the rest. */
-  readonly #rows = new Map<string, { at: number; info: AgentRuntimeInfo }>();
-  /** A `fresh` ask bumps this so an older probe cannot write over the new one. */
-  readonly #tokens = new Map<string, number>();
-  readonly #pending = new Map<string, Promise<AgentRuntimeInfo>>();
+  readonly #rows: TimedCache<string, AgentRuntimeInfo>;
   readonly #rustActivations = new Map<string, RustSessionActivation>();
 
   constructor(
@@ -841,6 +834,14 @@ export class RemoteRuntimes {
   ) {
     this.#warn = options.warn;
     this.#now = options.now ?? Date.now;
+    this.#inventories = new TimedCache({
+      ttlMs: RUNTIME_CACHE_TTL_MS,
+      now: this.#now,
+    });
+    this.#rows = new TimedCache({
+      ttlMs: RUNTIME_CACHE_TTL_MS,
+      now: this.#now,
+    });
     this.#bridge = new McpBridge(options.warn, fetch, options.idempotency);
   }
 
@@ -995,9 +996,8 @@ export class RemoteRuntimes {
     this.#bridgesOf.clear();
     this.#rustActivations.clear();
     this.#closed.clear();
+    this.#inventories.clear();
     this.#rows.clear();
-    this.#tokens.clear();
-    this.#pending.clear();
   }
 
   /** A request answered with its result, its shapes from the protocol's catalog; what oar threw there is rebuilt here as the class it was. */
@@ -1048,27 +1048,22 @@ export class RemoteRuntimes {
     runtimeId: string,
     options?: InstallationProbeOptions,
   ): Promise<Inventory> {
-    const kept = this.#inventories.get(runtimeId);
-    if (
-      options === undefined &&
-      kept !== undefined &&
-      this.#now() - kept.at < STANDS_MS
-    )
-      return kept.inventory;
-    const inventory = await this.rpc(
-      "runtime.inventory",
-      {
-        runtimeId,
-        ...(options === undefined ? {} : { options }),
-      },
-      120_000,
+    if (options !== undefined) {
+      const inventory = await this.rpc(
+        "runtime.inventory",
+        { runtimeId, options },
+        120_000,
+      );
+      this.#inventories.set(runtimeId, inventory);
+      return inventory;
+    }
+    return await this.#inventories.get(runtimeId, () =>
+      this.rpc("runtime.inventory", { runtimeId }, 120_000),
     );
-    this.#inventories.set(runtimeId, { at: this.#now(), inventory });
-    return inventory;
   }
 
   inventory(runtimeId: string): Inventory | undefined {
-    return this.#inventories.get(runtimeId)?.inventory;
+    return this.#inventories.peekLast(runtimeId);
   }
 
   /** The ids the machine declared, before any of them is asked for its models. */
@@ -1082,45 +1077,28 @@ export class RemoteRuntimes {
    * being asked for, and is kept a minute unless `fresh`.
    */
   info(id: string, fresh = false): Promise<AgentRuntimeInfo> {
-    if (!fresh) {
-      const hit = this.#rows.get(id);
-      if (hit !== undefined && this.#now() - hit.at < STANDS_MS)
-        return Promise.resolve(hit.info);
-      const going = this.#pending.get(id);
-      if (going !== undefined) return going;
-    } else {
-      this.#tokens.set(id, (this.#tokens.get(id) ?? 0) + 1);
-      this.#rows.delete(id);
-      this.#inventories.delete(id);
-    }
-    const token = this.#tokens.get(id) ?? 0;
-    const runtime = this.get(id);
-    let pending!: Promise<AgentRuntimeInfo>;
-    pending = (
-      runtime === undefined
-        ? Promise.resolve<AgentRuntimeInfo>({
-            id: id as AgentRuntimeInfo["id"],
-            label: id,
-            status: "missing",
-            models: [],
-          })
-        : rowOf(runtime, this.#warn)
-    )
-      .then((info) => {
-        if ((this.#tokens.get(id) ?? 0) === token)
-          this.#rows.set(id, { at: this.#now(), info });
-        return info;
-      })
-      .catch((error: unknown) => {
-        if (error instanceof RemoteRefusal && error.remoteCode === -1)
-          throw offline(this.machineId);
-        throw error;
-      })
-      .finally(() => {
-        if (this.#pending.get(id) === pending) this.#pending.delete(id);
-      });
-    this.#pending.set(id, pending);
-    return pending;
+    if (fresh) this.#inventories.invalidate(id);
+    return this.#rows.get(
+      id,
+      () => {
+        const runtime = this.get(id);
+        return (
+          runtime === undefined
+            ? Promise.resolve<AgentRuntimeInfo>({
+                id: id as AgentRuntimeInfo["id"],
+                label: id,
+                status: "missing",
+                models: [],
+              })
+            : rowOf(runtime, this.#warn)
+        ).catch((error: unknown) => {
+          if (error instanceof RemoteRefusal && error.remoteCode === -1)
+            throw offline(this.machineId);
+          throw error;
+        });
+      },
+      fresh,
+    );
   }
 
   /** Every runtime as `agents.runtimes` shows them, each asked on its own and kept a minute. */

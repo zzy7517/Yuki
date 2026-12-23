@@ -7,7 +7,7 @@ import { createWire } from "../src/pipe/wire-service";
 import { proxyOf, routeKey } from "../src/ssh/config-hosts";
 import { gitSubcommandOf, SshHosts } from "../src/ssh/hosts";
 import type { RemoteProgram } from "../src/ssh/remote";
-import type { RemoteRuntimes } from "../src/ssh/runtimes";
+import { RemoteRuntimes } from "../src/ssh/runtimes";
 import {
   afterFence,
   FENCE,
@@ -342,5 +342,90 @@ describe("SshHosts decomposed modules, git subcommand detection, and session SQL
     ).toMatchObject({
       problem: { code: "not_found", params: { detail: "missing" } },
     });
+  });
+
+  it("deduplicates RemoteRuntimes inventory/info probes, preserves last brand on failed fresh probe, and rejects post-dispose writes", async () => {
+    let clock = 1_000;
+    const runtimes = new RemoteRuntimes("machine-1", {
+      warn: () => undefined,
+      now: () => clock,
+    });
+    let inventoryCalls = 0;
+    let shouldFailNext = false;
+    let holdGate: Promise<void> | undefined;
+
+    const fakeProgram = {
+      hello: { runtimes: ["claude"] },
+      on: () => () => undefined,
+      onEnd: () => () => undefined,
+      notify: () => undefined,
+      request: async (method: string) => {
+        if (method === "runtime.inventory") {
+          inventoryCalls += 1;
+          if (holdGate !== undefined) await holdGate;
+          if (shouldFailNext) throw new Error("probe timed out");
+          return {
+            id: "claude",
+            brand: { name: "Claude Code", icon: null },
+            execution: "process",
+            placement: "auto",
+            installation: {
+              kind: "available",
+              via: "executable",
+              command: "claude",
+              version: "1.0.0",
+            },
+            refusedSessionOptions: {},
+            resumedSessionOptions: {},
+            has: {
+              listModels: false,
+              authStatus: false,
+              install: false,
+              login: false,
+            },
+          };
+        }
+        throw new Error(`unexpected method ${method}`);
+      },
+    } as unknown as RemoteProgram;
+
+    runtimes.joinedBy(fakeProgram);
+
+    // Concurrent ask() calls share a single runtime.inventory RPC.
+    const [inv1, inv2] = await Promise.all([
+      runtimes.ask("claude"),
+      runtimes.ask("claude"),
+    ]);
+    expect(inventoryCalls).toBe(1);
+    expect(inv1.brand.name).toBe("Claude Code");
+    expect(inv2.brand.name).toBe("Claude Code");
+
+    // Initial info() reuses the cached inventory without firing another RPC.
+    const firstRow = await runtimes.info("claude");
+    expect(firstRow.label).toBe("Claude Code");
+    expect(inventoryCalls).toBe(1);
+
+    // A fresh info(id, true) probe that fails preserves the last known brand label instead of reverting to raw id.
+    shouldFailNext = true;
+    const failedRefresh = await runtimes.info("claude", true);
+    expect(inventoryCalls).toBe(2);
+    expect(failedRefresh).toMatchObject({
+      id: "claude",
+      label: "Claude Code",
+      status: "error",
+    });
+    expect(runtimes.label("claude")).toBe("Claude Code");
+
+    // An in-flight probe started before dispose() cannot repopulate inventories or rows after dispose().
+    shouldFailNext = false;
+    let release!: () => void;
+    holdGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const inFlight = runtimes.info("claude", true);
+    runtimes.dispose();
+    release();
+    await inFlight;
+    expect(runtimes.inventory("claude")).toBeUndefined();
   });
 });

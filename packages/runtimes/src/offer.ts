@@ -27,6 +27,7 @@ type BuiltinRuntime = (typeof AGENT_RUNTIMES)[number];
 import { vibeUsageReader } from "./vibe-account-usage";
 import { cursorRuntime } from "./cursor-cli";
 import { leaderRefusal } from "./leader";
+import { RUNTIME_CACHE_TTL_MS, TimedCache } from "./timed-cache";
 
 /** What a registry has to answer, as oar's own does: a test's scripted one, or a build's. */
 export interface Registry {
@@ -59,9 +60,6 @@ function lackReason(
 /** The ids a page can draw, in the order it draws them: the contract's. */
 const DRAWN: readonly string[] = AGENT_RUNTIMES;
 
-/** How long an answer to `rows()` stands before the runtimes are asked again. */
-const STANDS_MS = 60_000;
-
 export interface Seat {
   readonly runtime: Runtime;
   /** What a sentence calls it; `RUNTIME_UNNAMED` when its brand only repeats its id. */
@@ -88,7 +86,7 @@ export interface Offering {
   listed(): readonly string[];
   /**
    * One seat. It resolves when that runtime has answered, even while another seat's
-   * `listModels` is still going, and is kept for `STANDS_MS`. `fresh` asks it again.
+   * `listModels` is still going, and is kept for `RUNTIME_CACHE_TTL_MS`. `fresh` asks it again.
    */
   row(id: string, fresh?: boolean): Promise<AgentRuntimeInfo>;
   /** One row per seat. `fresh` asks every runtime again. */
@@ -170,42 +168,21 @@ export function offered(options: OfferOptions = {}): Offering {
       .map(([id, seat]) => ({ id, runtime: seat.runtime })),
   ].filter((entry) => withheld.has(entry.id) === false);
 
-  const now = options.now ?? Date.now;
-  const cache = new Map<string, { at: number; row: AgentRuntimeInfo }>();
-  /** A `fresh` ask bumps this so an older probe cannot write over the new one. */
-  const tokens = new Map<string, number>();
-  // Two pages asking for one runtime at once share that probe, not the others.
-  const inflight = new Map<string, Promise<AgentRuntimeInfo>>();
-  const row = (id: string, fresh = false): Promise<AgentRuntimeInfo> => {
-    if (!fresh) {
-      const hit = cache.get(id);
-      if (hit !== undefined && now() - hit.at < STANDS_MS)
-        return Promise.resolve(hit.row);
-      const going = inflight.get(id);
-      if (going !== undefined) return going;
-    } else {
-      tokens.set(id, (tokens.get(id) ?? 0) + 1);
-      cache.delete(id);
-    }
-    const token = tokens.get(id) ?? 0;
-    const entry = drawn.find((item) => item.id === id);
-    let pending!: Promise<AgentRuntimeInfo>;
-    pending = (
-      entry?.runtime === undefined
-        ? Promise.resolve(missing(id, id))
-        : rowOf(entry.runtime, warn)
-    )
-      .then((info) => {
-        if ((tokens.get(id) ?? 0) === token)
-          cache.set(id, { at: now(), row: info });
-        return info;
-      })
-      .finally(() => {
-        if (inflight.get(id) === pending) inflight.delete(id);
-      });
-    inflight.set(id, pending);
-    return pending;
-  };
+  const cache = new TimedCache<string, AgentRuntimeInfo>({
+    ttlMs: RUNTIME_CACHE_TTL_MS,
+    ...(options.now === undefined ? {} : { now: options.now }),
+  });
+  const row = (id: string, fresh = false): Promise<AgentRuntimeInfo> =>
+    cache.get(
+      id,
+      () => {
+        const entry = drawn.find((item) => item.id === id);
+        return entry?.runtime === undefined
+          ? Promise.resolve(missing(id, id))
+          : rowOf(entry.runtime, warn);
+      },
+      fresh,
+    );
   const rows = (fresh = false): Promise<readonly AgentRuntimeInfo[]> =>
     Promise.all(drawn.map((entry) => row(entry.id, fresh)));
   const listed = (): readonly string[] => drawn.map((entry) => entry.id);
