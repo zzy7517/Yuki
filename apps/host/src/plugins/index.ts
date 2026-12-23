@@ -16,8 +16,6 @@ export type {
   HostPlugin,
   HostPluginCapability,
   HostPluginContext,
-  HostPluginEvent,
-  HostPluginEventListener,
   HostPluginManifest,
   HostPluginStatus,
   PromptNoteProvider,

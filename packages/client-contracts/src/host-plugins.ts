@@ -4,7 +4,6 @@ export type HostPluginCapability =
   | "storage:own"
   | "mcp:tools"
   | "prompt:note"
-  | "events:listen"
   | "wire:ops";
 
 /** Runtime status of one registered host plugin as shown on the wire. */
@@ -17,7 +16,7 @@ export interface HostPluginView {
   enabled: boolean;
   /** False when another dedicated settings surface controls activation (e.g. Memory). */
   toggleable: boolean;
-  /** Optional settings surface identifier managing this plugin when `toggleable` is false. */
+  /** Optional settings section identifier managing this plugin when `toggleable` is false. */
   managedBy?: string;
 }
 
@@ -32,9 +31,14 @@ export interface HostPluginsResults {
 }
 
 /**
- * Match `show_widget` regardless of whether a runtime reports the bare name or an MCP-prefixed
- * name such as `mcp__yuki__show_widget`.
+ * Match Yuki's `show_widget` tool whether reported bare (`show_widget`) or under Yuki's
+ * MCP bridge (`mcp__yuki__show_widget` / `yuki__show_widget`), without accepting arbitrary
+ * third-party MCP server tool names.
  */
 export function isShowWidgetTool(name: string): boolean {
-  return name === "show_widget" || name.split("__").at(-1) === "show_widget";
+  return (
+    name === "show_widget" ||
+    name === "mcp__yuki__show_widget" ||
+    name === "yuki__show_widget"
+  );
 }

@@ -3,8 +3,6 @@ import type {
   HostPlugin,
   HostPluginCapability,
   HostPluginContext,
-  HostPluginEvent,
-  HostPluginEventListener,
   HostPluginStatus,
   PromptNoteProvider,
   SessionMemoryScope,
@@ -40,7 +38,6 @@ export class HostPluginManager {
     SessionToolRegistration
   >();
   readonly #promptNoteProviders = new Map<PromptNoteProvider, string>();
-  readonly #eventListeners = new Map<HostPluginEventListener, string>();
   readonly #changeListeners = new Set<() => void>();
 
   constructor(deps: { dataDir: string; warn: (line: string) => void }) {
@@ -131,15 +128,6 @@ export class HostPluginManager {
           this.#promptNoteProviders.set(provider, id);
           const dispose = (): void => {
             this.#promptNoteProviders.delete(provider);
-          };
-          disposers.push(dispose);
-          return dispose;
-        },
-        onEvent: (listener) => {
-          requireCapability("events:listen");
-          this.#eventListeners.set(listener, id);
-          const dispose = (): void => {
-            this.#eventListeners.delete(listener);
           };
           disposers.push(dispose);
           return dispose;
@@ -249,18 +237,6 @@ export class HostPluginManager {
     return notes;
   }
 
-  emitEvent(event: HostPluginEvent): void {
-    for (const [listener, id] of [...this.#eventListeners.entries()]) {
-      try {
-        listener(event);
-      } catch (error) {
-        this.#warn(
-          `[plugin:${id}] event ${event.type} failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
-  }
-
   async stop(): Promise<void> {
     const ids = [...this.#plugins.keys()];
     for (const id of ids) {
@@ -297,8 +273,10 @@ export class HostPluginManager {
   }
 
   #serialize<T>(id: string, work: () => Promise<T>): Promise<T> {
-    const prev = this.#locks.get(id) ?? Promise.resolve();
-    const run = prev.then(work, work);
+    const prev = this.#locks.get(id);
+    // Start synchronously up to the first `await` when idle so synchronous plugins
+    // (e.g. built-ins at host startup) are active immediately without a microtask race.
+    const run = prev === undefined ? work() : prev.then(work, work);
     const settled = run.then(
       () => undefined,
       () => undefined,

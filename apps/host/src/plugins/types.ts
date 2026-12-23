@@ -62,22 +62,6 @@ export type PromptNoteProvider = (
   query: string,
 ) => Promise<string> | string;
 
-/** Lightweight, non-blocking host lifecycle events that plugins may observe. */
-export type HostPluginEvent =
-  | {
-      readonly type: "turn.completed";
-      readonly conversationId: string;
-      readonly agentId: string;
-      readonly messageId?: string;
-    }
-  | {
-      readonly type: "task.activity";
-      readonly taskId: string;
-      readonly kind: string;
-    };
-
-export type HostPluginEventListener = (event: HostPluginEvent) => void;
-
 /** Scoped API surface handed to a plugin during `activate(ctx)`. */
 export interface HostPluginContext {
   readonly dataDir: string;
@@ -91,8 +75,6 @@ export interface HostPluginContext {
   ): () => void;
   /** Register a zero-hop prompt note contributor; requires `prompt:note`. */
   registerPromptNote(provider: PromptNoteProvider): () => void;
-  /** Subscribe to non-blocking host lifecycle events; requires `events:listen`. */
-  onEvent(listener: HostPluginEventListener): () => void;
   warn(line: string): void;
 }
 

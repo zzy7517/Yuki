@@ -30,11 +30,36 @@ export function registerPluginsWire({
   defaultEnabled = {},
   warn,
 }: PluginsWireDeps): () => void {
+  const toggleLocks = new Map<string, Promise<void>>();
+  const serializeToggle = <T>(
+    pluginId: string,
+    work: () => Promise<T>,
+  ): Promise<T> => {
+    const prev = toggleLocks.get(pluginId);
+    const run = prev === undefined ? work() : prev.then(work, work);
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    toggleLocks.set(pluginId, settled);
+    void settled.finally(() => {
+      if (toggleLocks.get(pluginId) === settled) {
+        toggleLocks.delete(pluginId);
+      }
+    });
+    return run;
+  };
+
   for (const status of plugins.list()) {
     if (!status.toggleable) continue;
-    const saved = settings.get(settingKey(status.id));
+    const key = settingKey(status.id);
+    const saved = settings.get(key);
     const shouldEnable =
-      typeof saved === "boolean" ? saved : defaultEnabled[status.id] === true;
+      typeof saved === "boolean"
+        ? saved
+        : settings.has(key)
+          ? false
+          : defaultEnabled[status.id] === true;
     if (shouldEnable && !plugins.isEnabled(status.id)) {
       void plugins.enable(status.id).catch((error) => {
         warn(
@@ -80,17 +105,19 @@ export function registerPluginsWire({
             : `Plugin "${current.name}" cannot be toggled directly.`,
         );
       }
-      if (enabled) {
-        await plugins.enable(pluginId);
-      } else {
-        await plugins.disable(pluginId);
-      }
-      settings.set(settingKey(pluginId), enabled);
-      const updated = plugins.get(pluginId);
-      if (!updated) {
-        throw new Refusal("unknown_plugin", `Unknown plugin: ${pluginId}`);
-      }
-      return { plugin: updated };
+      return await serializeToggle(pluginId, async () => {
+        if (enabled) {
+          await plugins.enable(pluginId);
+        } else {
+          await plugins.disable(pluginId);
+        }
+        settings.set(settingKey(pluginId), plugins.isEnabled(pluginId));
+        const updated = plugins.get(pluginId);
+        if (!updated) {
+          throw new Refusal("unknown_plugin", `Unknown plugin: ${pluginId}`);
+        }
+        return { plugin: updated };
+      });
     }),
   ];
 

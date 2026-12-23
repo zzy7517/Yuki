@@ -3900,7 +3900,6 @@ export function registerProduct(deps: ProductDeps): Product {
   // board is told of both.
   offs.push(
     tasks.board.onChange(({ taskId, kind }) => {
-      plugins.emitEvent({ type: "task.activity", taskId, kind });
       // Paced, not at once: every move on the board is read over the whole task table for the
       // projects, and a burst of them is one change to a page.
       wire.push("projects");
