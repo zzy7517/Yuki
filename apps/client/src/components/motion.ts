@@ -59,6 +59,10 @@ export const motion = {
   /** A page, a chat or a task taking the place of another on a desktop or a tablet: it fades in
    * where it lands, and the old one is gone at once (nothing of it plays out). */
   pageSwap: 180,
+  /** Slow, gentle vertical cross-transition for ambient bottom-bar carousels (e.g.
+   * SubscriptionBar rotating across execution hosts): the outgoing row glides away over `exit`
+   * while the incoming row glides smoothly into place over `enter`. */
+  carousel: { enter: 500, exit: 280, shift: space[12] },
   /** A tick that lands in a checkbox or a switch, or the switch's knob moving across. */
   check: 160,
   /** A count that appears beside something (an unread badge), and the mark of a chosen thing. */
