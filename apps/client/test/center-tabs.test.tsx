@@ -950,10 +950,14 @@ test("fetching remote in the right sidebar refreshes open committed diff tabs an
   // Click Fetch remote in the right sidebar: both sidebar and open center diff tab refresh.
   await app.press("id:workspace-panel >> label:刷新远端");
   await app.waitFor("text:committed v2");
-  await app.waitUntil(() =>
-    app.texts().some((text) => text.includes("99887766")),
+  await app.waitUntil(
+    () =>
+      app.accessibility("id:workspace-panel >> label:刷新远端")?.busy === false,
   );
-  expect(app.texts().some((text) => text.includes("已刷新"))).toBe(true);
+  expect(app.texts().some((text) => text.includes("99887766"))).toBe(false);
+  expect(app.texts().some((text) => text.includes("已刷新"))).toBe(false);
+  expect(app.texts().some((text) => text.includes("本地快照"))).toBe(false);
+  expect(app.texts()).not.toContain("所有更改");
 
   // Switching Diff -> File -> Diff uses the refreshed committed snapshot without stale_comparison.
   await app.press("id:center-file-path >> label:文件");

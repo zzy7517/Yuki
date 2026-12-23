@@ -1,6 +1,6 @@
 /*
- * The Changes tab: restrained branch header with optional PR status badge, comparison and sync
- * controls, collapsible change filter, and flat changed-file rows with right-aligned diff stats.
+ * The Changes tab: restrained branch header with optional PR status badge and on-demand search,
+ * compact comparison and sync controls, and flat changed-file rows with right-aligned diff stats.
  */
 import type {
   WorkspaceComparison,
@@ -46,7 +46,6 @@ import {
 export type ChangesState = Pick<
   WorkspaceState,
   | "activeStatus"
-  | "changes"
   | "changesQuery"
   | "expanded"
   | "fetchRemote"
@@ -370,35 +369,31 @@ function ChangeRow(props: {
   );
 }
 
-const states = {
-  merged: "workspaceMerged",
-  ahead: "workspaceAhead",
-  same: "workspaceSame",
-  diverged: "workspaceDiverged",
-  equivalent: "workspaceEquivalent",
-  missing: "workspaceMissing",
-  detached: "workspaceDetached",
-  unborn: "workspaceUnborn",
-  unrelated: "workspaceUnrelated",
-  error: "workspaceCompareError",
-} as const;
+const normalComparisonStates = new Set<string>([
+  "merged",
+  "ahead",
+  "same",
+  "diverged",
+  "equivalent",
+  "detached",
+]);
 
-/** What the comparison says of itself, in the page's words. */
-function comparisonWord(
+/** Short warning caption shown only when fetching failed or the comparison cannot be computed. */
+function comparisonAlert(
   info: WorkspaceComparison,
-): Parameters<typeof uiText>[0] {
+): Parameters<typeof uiText>[0] | null {
+  if (info.freshness === "failed") return "workspaceFetchFailed";
+  if (normalComparisonStates.has(info.state)) return null;
   // Nothing failed: the branches merged each other's older tips, so there is no one base.
-  if (info.state === "error" && info.cause === "crossed")
+  if (info.state === "error" && info.cause === "crossed") {
     return "workspaceCrossed";
+  }
+  if (info.state === "missing") return "workspaceMissing";
+  if (info.state === "unborn") return "workspaceUnborn";
+  if (info.state === "unrelated") return "workspaceUnrelated";
   // A state a newer host knows and this one does not is said as unavailable: a word that is
   // not there would take the whole panel with it.
-  return (
-    (
-      states as Partial<
-        Record<WorkspaceComparison["state"], Parameters<typeof uiText>[0]>
-      >
-    )[info.state] ?? "workspaceCompareError"
-  );
+  return "workspaceCompareError";
 }
 
 type Section = ReturnType<WorkspaceState["sections"]>[number];
@@ -452,19 +447,7 @@ function Baseline(props: {
     ahead() === 0 &&
     info().state !== "diverged" &&
     info().state !== "equivalent";
-  const countsCaption = () => {
-    if (failed()) return "";
-    if (behind() > 0 && ahead() > 0) {
-      return uiText("workspaceSyncCountsDiverged", {
-        ahead: ahead(),
-        behind: behind(),
-      });
-    }
-    if (behind() > 0) {
-      return uiText("workspaceSyncCountsBehind", { behind: behind() });
-    }
-    return "";
-  };
+  const comparisonNotice = () => comparisonAlert(info());
   const syncAlert = () => props.state.syncNotice?.(target());
   const selectedValue = () => (info().custom ? (info().target ?? "") : "");
   return (
@@ -592,39 +575,15 @@ function Baseline(props: {
           onPress={() => void props.state.fetchRemote(target())}
         />
       </View>
-      <View
-        style={{
-          paddingHorizontal: space[4],
-          gap: space[2],
-        }}
-      >
-        <Label variant="caption" tone={failed() ? "warning" : "muted"}>
-          {(info().targetOid?.slice(0, 8) ?? "") +
-            "  " +
-            uiText(
-              failed()
-                ? "workspaceFetchFailed"
-                : info().freshness === "fetched"
-                  ? "workspaceFetched"
-                  : "workspaceCached",
-            )}
-        </Label>
-        <If when={!failed()}>
-          <Label
-            variant="caption"
-            tone={
-              info().state === "merged" && behind() === 0
-                ? "green"
-                : info().committed
-                  ? "muted"
-                  : "warning"
-            }
-          >
-            {uiText(comparisonWord(info())) +
-              (countsCaption() ? ` · ${countsCaption()}` : "")}
-          </Label>
-        </If>
-      </View>
+      <If when={comparisonNotice()}>
+        {(key) => (
+          <View style={{ paddingHorizontal: space[4] }}>
+            <Label variant="caption" tone="warning">
+              {uiText(key())}
+            </Label>
+          </View>
+        )}
+      </If>
       <If when={showSync()}>
         <View
           style={{
@@ -935,6 +894,26 @@ function Repository(props: {
   );
 }
 
+function ChangesSearchToggle(props: { open: boolean; onToggle: () => void }) {
+  return (
+    <Button
+      label={uiText("workspaceSearchChanges")}
+      tooltip={uiText("workspaceSearchChanges")}
+      icon="search"
+      iconOnly
+      tone="ghost"
+      size={control.sm}
+      iconSize={icon.sm}
+      labelTone={props.open ? "ink" : "muted"}
+      hoverTone="ink"
+      selected={props.open}
+      expanded={props.open}
+      iconTestID="workspace-changes-search"
+      onPress={props.onToggle}
+    />
+  );
+}
+
 export function ChangesPane(props: {
   state: ChangesState;
   onOpenCenter?: ((change: ListedChange) => void) | undefined;
@@ -948,28 +927,20 @@ export function ChangesPane(props: {
     props.state.changesQuery.set("");
     searchOpen.set(false);
   };
+  const toggleSearch = () => {
+    if (searchVisible()) closeSearch();
+    else searchOpen.set(true);
+  };
   const currentStatus = () =>
     props.state.activeStatus() ?? props.state.status();
   const hasEntries = () =>
     props.state
       .sections()
       .some((s) => s.answer?.comparison || s.working.length || !s.answer);
-  const totalCount = () =>
-    props.state
-      .sections()
-      .reduce((sum, s) => sum + s.working.length + s.committed.length, 0);
-  const totalPlus = () =>
-    props.state.many()
-      ? props.state
-          .changes()
-          .reduce((sum, one) => sum + (one.plus < 0 ? 0 : one.plus), 0)
-      : (props.state.status()?.plus ?? 0);
-  const totalMinus = () =>
-    props.state.many()
-      ? props.state
-          .changes()
-          .reduce((sum, one) => sum + (one.minus < 0 ? 0 : one.minus), 0)
-      : (props.state.status()?.minus ?? 0);
+  const showSearch = () => !props.state.gitless() && hasEntries();
+  const hasBranchActions = () =>
+    (!props.state.plain() && props.state.pullRequest() !== null) ||
+    showSearch();
   const anyMatches = () => {
     if (query().trim() === "") return true;
     return props.state
@@ -1010,8 +981,25 @@ export function ChangesPane(props: {
               {branchWords(currentStatus())}
             </Label>
           </View>
-          <If when={!props.state.plain()}>
-            <PullRequestBadge pr={props.state.pullRequest()} />
+          <If when={hasBranchActions()}>
+            <View
+              style={{
+                ...row,
+                alignItems: "center",
+                gap: space[4],
+                flexShrink: 0,
+              }}
+            >
+              <If when={!props.state.plain()}>
+                <PullRequestBadge pr={props.state.pullRequest()} />
+              </If>
+              <If when={showSearch()}>
+                <ChangesSearchToggle
+                  open={searchVisible()}
+                  onToggle={toggleSearch}
+                />
+              </If>
+            </View>
           </If>
         </View>
       </If>
@@ -1047,56 +1035,25 @@ export function ChangesPane(props: {
             />
           }
         >
-          <View
-            style={{
-              ...row,
-              alignItems: "center",
-              gap: space[8],
-              minHeight: control.md,
-              paddingLeft: space[12],
-              paddingRight: space[4],
-              flexShrink: 0,
-            }}
-          >
-            <Label variant="caption" weight={weight.medium} tone="mutedInk">
-              {uiText("workspaceAllChanges")}
-            </Label>
-            <Label variant="caption" mono tone="muted">
-              {String(totalCount()) +
-                (props.state.sections().some((s) => s.answer?.truncated)
-                  ? "+"
-                  : "")}
-            </Label>
-            <If when={totalPlus() > 0}>
-              <Label variant="caption" mono tone="green">
-                {`+${totalPlus()}`}
-              </Label>
-            </If>
-            <If when={totalMinus() > 0}>
-              <Label variant="caption" mono tone="red">
-                {`−${totalMinus()}`}
-              </Label>
-            </If>
-            <View style={{ flex: 1 }} />
-            <Button
-              label={uiText("workspaceSearchChanges")}
-              tooltip={uiText("workspaceSearchChanges")}
-              icon="search"
-              iconOnly
-              tone="ghost"
-              size={control.sm}
-              iconSize={icon.sm}
-              labelTone={searchVisible() ? "ink" : "muted"}
-              hoverTone="ink"
-              selected={searchVisible()}
-              expanded={searchVisible()}
-              iconTestID="workspace-changes-search"
-              onPress={() => {
-                if (searchVisible()) closeSearch();
-                else searchOpen.set(true);
+          <If when={props.state.many()}>
+            <View
+              style={{
+                ...row,
+                alignItems: "center",
+                justifyContent: "flex-end",
+                minHeight: space[32],
+                paddingLeft: space[12],
+                paddingRight: space[4],
+                paddingVertical: space[4],
+                flexShrink: 0,
               }}
-            />
-          </View>
+            >
+              <ChangesSearchToggle
+                open={searchVisible()}
+                onToggle={toggleSearch}
+              />
+            </View>
+          </If>
           <If when={searchVisible()}>
             <ChangesSearchBar
               value={query()}

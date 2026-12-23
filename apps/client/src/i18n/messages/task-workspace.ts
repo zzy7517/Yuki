@@ -56,14 +56,6 @@ export const taskWorkspaceMessages = {
     "Commit or discard uncommitted changes before syncing",
     "请先提交或清理未提交更改后再同步",
   ],
-  workspaceSyncCountsBehind: [
-    "Behind target by {{behind}}",
-    "落后目标 {{behind}} 个提交",
-  ],
-  workspaceSyncCountsDiverged: [
-    "Ahead {{ahead}} · behind {{behind}}",
-    "领先 {{ahead}} · 落后 {{behind}}",
-  ],
   workspaceSyncedFastForward: [
     "Fast-forwarded to {{target}}",
     "已快进同步到 {{target}}",
@@ -106,31 +98,11 @@ export const taskWorkspaceMessages = {
     "Git has no author on that machine, so set user.name and user.email there.",
     "那台机器上的 Git 未配置作者，请先配置 user.name 和 user.email。",
   ],
-  workspaceCached: ["Local snapshot · may be stale", "本地快照 · 可能过期"],
-  workspaceFetched: ["Fetched", "已刷新"],
   workspaceFetchFailed: [
     "Fetch failed · remote status unknown",
     "刷新失败 · 远端状态未知",
   ],
-  workspaceMerged: ["Merged · target contains HEAD", "已合入 · 目标包含 HEAD"],
-  workspaceAhead: ["Not merged · ahead of target", "未合入 · 领先目标"],
-  workspaceSame: [
-    "Same branch · comparing local and remote",
-    "同名分支 · 比较本地与远端",
-  ],
-  workspaceDiverged: [
-    "HEAD absent · squash/rebase unverified",
-    "目标不含 HEAD · 无法确认 squash/rebase",
-  ],
-  workspaceEquivalent: [
-    "Identical trees · squash/rebase unverified",
-    "文件树相同 · 无法确认 squash/rebase",
-  ],
   workspaceMissing: ["Remote ref unavailable", "远端引用不可用"],
-  workspaceDetached: [
-    "Detached HEAD · merge unknown",
-    "HEAD 游离 · 无法确认合入",
-  ],
   workspaceUnborn: ["No HEAD commit", "尚无 HEAD 提交"],
   workspaceUnrelated: ["No common ancestor found", "找不到共同祖先"],
   workspaceCrossed: [
@@ -211,7 +183,6 @@ export const taskWorkspaceMessages = {
   workspaceFilterChanges: ["Filter changes", "筛选更改"],
   workspaceSearchChanges: ["Search changes", "搜索更改"],
   workspaceRefresh: ["Refresh workspace", "刷新工作区"],
-  workspaceAllChanges: ["All changes", "所有更改"],
   workspacePrNumber: ["PR #{{number}}", "PR #{{number}}"],
   workspacePrOpen: ["Open", "未合入"],
   workspacePrDraft: ["Draft", "草稿"],
