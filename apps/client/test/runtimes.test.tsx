@@ -302,6 +302,24 @@ test("Orca runtime logos keep their own colours or take the theme ink", () => {
   expect(runtimeLogo("acp.custom", "Unknown")).toBe(undefined);
 });
 
+test("monochrome logoSource strips hardcoded Claude orange and inverted badge fills", () => {
+  const claude = runtimeLogo("claude", "Claude Code")!;
+  const muted = "#64646b";
+  const claudeMono = decodeURIComponent(
+    String(logoSource(claude, muted, { monochrome: true })),
+  );
+  expect(claudeMono).not.toContain("#D97757");
+  expect(claudeMono).toContain(`fill="${muted}"`);
+
+  const droid = runtimeLogo("acp.droid", "Droid")!;
+  const droidMono = decodeURIComponent(
+    String(logoSource(droid, muted, { monochrome: true })),
+  );
+  expect(droidMono).toContain('fill="none"');
+  expect(droidMono).toContain(`fill="${muted}"`);
+  expect(droidMono).not.toContain('fill="#000"');
+});
+
 test("external runtimes without a bundled icon fall back to initials", () => {
   for (const [id, label] of [
     ["acp.gemini", "Gemini CLI"],

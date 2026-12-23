@@ -1,8 +1,8 @@
 import type { MemberView } from "@yuki/client-contracts";
 import { View } from "nsh";
 import { colors, Label, row } from "../../components";
-import { StatusDot } from "../../components/status-dot";
-import { space } from "../../components/tokens";
+import { LinearStatusIcon, StatusDot } from "../../components/status-dot";
+import { border, control, icon, opacity, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { activeReply } from "./member-status";
@@ -58,6 +58,124 @@ export function GroupStatus(props: {
       />
       <Label variant="small" tone="muted" lines={1} style={{ flex: 1 }}>
         {text()}
+      </Label>
+    </View>
+  );
+}
+
+/**
+ * Unified live summary strip for the global Leader right rail, sitting directly under the
+ * Tasks / Files tabs. Aggregates genuinely executing tasks, tasks + chat items needing attention,
+ * and active Leader turns so the header never contradicts the running list below.
+ */
+export function LeaderStatusStrip(props: {
+  runningTasks: number;
+  attentionTasks: number;
+  waitingChat: number;
+  members: MemberView[];
+}) {
+  const host = useHost();
+  const c = colors();
+  const workingMembers = () =>
+    props.members
+      .filter((member) => activeReply(member.status))
+      .map((member) => host.agent(member.agentId)?.name ?? uiText("agent"));
+  const totalAttention = () => props.attentionTasks + props.waitingChat;
+  const hasRunning = () => props.runningTasks > 0;
+  const hasMemberWorking = () => !hasRunning() && workingMembers().length > 0;
+  const hasAttention = () => totalAttention() > 0;
+  const hasAnySignal = () =>
+    hasRunning() || hasMemberWorking() || hasAttention();
+
+  const runningText = () =>
+    hasRunning()
+      ? uiText("leaderStatusRunning", { count: props.runningTasks })
+      : hasMemberWorking()
+        ? uiText("groupStatusWorking", { names: joinNames(workingMembers()) })
+        : "";
+  const attentionText = () =>
+    hasAttention()
+      ? uiText("leaderStatusAttention", { count: totalAttention() })
+      : "";
+  const quietText = () => uiText("groupStatusQuiet");
+  const scopeText = () => uiText("leaderScopeThisChat");
+
+  const summaryLabel = () =>
+    [hasAnySignal() ? runningText() : quietText(), attentionText(), scopeText()]
+      .filter(Boolean)
+      .join(" · ");
+
+  return (
+    <View
+      testID="group-status"
+      accessibilityLabel={summaryLabel()}
+      style={{
+        ...row,
+        justifyContent: "space-between",
+        height: control.md,
+        gap: space[8],
+        paddingHorizontal: space[12],
+        borderBottomWidth: border.hair,
+        borderColor: c().border,
+        flexShrink: 0,
+      }}
+    >
+      <View style={{ ...row, gap: space[12], flex: 1, minWidth: 0 }}>
+        <If when={hasRunning() || hasMemberWorking()}>
+          <View
+            testID="leader-status-running"
+            style={{ ...row, gap: space[4], flexShrink: 1, minWidth: 0 }}
+          >
+            <LinearStatusIcon kind="running" color={c().blue} size={icon.sm} />
+            <Label
+              variant="caption"
+              tone="muted"
+              lines={1}
+              style={{ fontVariant: ["tabular-nums"] }}
+            >
+              {runningText()}
+            </Label>
+          </View>
+        </If>
+        <If when={hasAttention()}>
+          <View
+            testID="leader-status-attention"
+            style={{ ...row, gap: space[4], flexShrink: 0 }}
+          >
+            <LinearStatusIcon
+              kind="review"
+              color={c().warning}
+              size={icon.sm}
+            />
+            <Label
+              variant="caption"
+              tone="muted"
+              lines={1}
+              style={{ fontVariant: ["tabular-nums"] }}
+            >
+              {attentionText()}
+            </Label>
+          </View>
+        </If>
+        <If when={!hasAnySignal()}>
+          <View
+            testID="leader-status-quiet"
+            style={{ ...row, gap: space[4], flexShrink: 1, minWidth: 0 }}
+          >
+            <StatusDot color={c().faint} opacity={opacity.disabled} />
+            <Label
+              variant="caption"
+              tone="faint"
+              lines={1}
+              style={{ fontVariant: ["tabular-nums"] }}
+            >
+              {quietText()}
+            </Label>
+          </View>
+        </If>
+      </View>
+      <Label variant="caption" tone="faint" lines={1} style={{ flexShrink: 0 }}>
+        {scopeText()}
       </Label>
     </View>
   );

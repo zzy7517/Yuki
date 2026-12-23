@@ -1,7 +1,15 @@
-import { Image, View } from "nsh";
-import { radius, space } from "./tokens";
+import type { MotionSpec } from "nsh";
+import { cleanup, createMotion, effect, Image, reduceMotion, View } from "nsh";
+import { motion } from "./motion";
+import { icon, radius, space } from "./tokens";
 
 export const dotSize = space[8];
+
+const spinSpec: MotionSpec = {
+  keyframes: { rotate: [0, 360] },
+  duration: motion.spin,
+  easing: "linear",
+};
 
 /** The mark never changes width. A failure takes priority over an in-flight state. */
 export function dotFace(state: {
@@ -67,6 +75,125 @@ export function StatusDot(props: {
           style={{ width: size(), height: size() }}
         />
       </If>
+    </View>
+  );
+}
+
+export type LinearStatusKind =
+  | "running"
+  | "review"
+  | "question"
+  | "failed"
+  | "blocked"
+  | "queued"
+  | "paused"
+  | "stopped"
+  | "todo"
+  | "done"
+  | "cancelled";
+
+/** Tone UI v1.3 Lock 6 (1.5px linear status icons) rendered on a 16×16 optical grid. */
+export function linearStatusSvg(kind: LinearStatusKind, color: string): string {
+  let body: string;
+  switch (kind) {
+    case "running":
+      body =
+        `<circle cx="8" cy="8" r="5.5" fill="none" stroke="${color}" stroke-opacity="0.22" stroke-width="1.5"/>` +
+        `<path d="M13.5 8A5.5 5.5 0 1 1 8 2.5" fill="none" stroke="${color}" stroke-width="1.5" stroke-linecap="round"/>`;
+      break;
+    case "review":
+      body =
+        `<path d="M1.8 8C3.3 5 5.5 3.6 8 3.6s4.7 1.4 6.2 4.4c-1.5 3-3.7 4.4-6.2 4.4S3.3 11 1.8 8Z" fill="none" stroke="${color}" stroke-width="1.5" stroke-linejoin="round"/>` +
+        `<circle cx="8" cy="8" r="2" fill="${color}"/>`;
+      break;
+    case "question":
+      body =
+        `<circle cx="8" cy="8" r="5.75" fill="none" stroke="${color}" stroke-width="1.5"/>` +
+        `<path d="M6.4 6.4a1.65 1.65 0 1 1 2.3 1.5c-.45.22-.7.5-.7 1.05" fill="none" stroke="${color}" stroke-width="1.4" stroke-linecap="round"/>` +
+        `<circle cx="8" cy="11.2" r="0.8" fill="${color}"/>`;
+      break;
+    case "failed":
+      body =
+        `<circle cx="8" cy="8" r="5.75" fill="none" stroke="${color}" stroke-width="1.5"/>` +
+        `<path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4" fill="none" stroke="${color}" stroke-width="1.5" stroke-linecap="round"/>`;
+      break;
+    case "blocked":
+      body =
+        `<circle cx="8" cy="8" r="5.75" fill="none" stroke="${color}" stroke-width="1.5"/>` +
+        `<path d="M4.2 11.8l7.6-7.6" fill="none" stroke="${color}" stroke-width="1.5" stroke-linecap="round"/>`;
+      break;
+    case "queued":
+      body = `<circle cx="8" cy="8" r="5.5" fill="none" stroke="${color}" stroke-width="1.4" stroke-dasharray="2.4 2.4"/>`;
+      break;
+    case "paused":
+      body =
+        `<circle cx="8" cy="8" r="5.75" fill="none" stroke="${color}" stroke-width="1.4"/>` +
+        `<path d="M6.5 5.8v4.4M9.5 5.8v4.4" fill="none" stroke="${color}" stroke-width="1.4" stroke-linecap="round"/>`;
+      break;
+    case "stopped":
+      body =
+        `<circle cx="8" cy="8" r="5.75" fill="none" stroke="${color}" stroke-width="1.4"/>` +
+        `<rect x="6" y="6" width="4" height="4" rx="0.7" fill="${color}"/>`;
+      break;
+    case "todo":
+      body = `<circle cx="8" cy="8" r="5.5" fill="none" stroke="${color}" stroke-width="1.4"/>`;
+      break;
+    case "done":
+      body =
+        `<circle cx="8" cy="8" r="5.75" fill="none" stroke="${color}" stroke-width="1.4" stroke-opacity="0.75"/>` +
+        `<path d="M5.4 8.2l1.7 1.7 3.5-3.6" fill="none" stroke="${color}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>`;
+      break;
+    case "cancelled":
+      body =
+        `<circle cx="8" cy="8" r="5.75" fill="none" stroke="${color}" stroke-width="1.4" stroke-opacity="0.55"/>` +
+        `<path d="M5.5 8h5" fill="none" stroke="${color}" stroke-width="1.4" stroke-linecap="round"/>`;
+      break;
+  }
+  return `data:image/svg+xml,${encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${body}</svg>`,
+  )}`;
+}
+
+/**
+ * 1.5px linear status icon for the Leader task rail and status strip.
+ * Spins smoothly when `kind === "running"` and reduced motion is off; stays still otherwise.
+ */
+export function LinearStatusIcon(props: {
+  kind: LinearStatusKind;
+  color: string;
+  size?: number;
+  testID?: string;
+}) {
+  const size = () => props.size ?? icon.md;
+  const spin = createMotion();
+  effect(() => {
+    if (props.kind !== "running" || reduceMotion()) {
+      spin.stop();
+      spin.reset();
+      return;
+    }
+    void spin.play({ ...spinSpec, iterations: "infinite" });
+  });
+  cleanup(() => spin.stop());
+
+  return (
+    <View
+      testID={props.testID}
+      accessibilityElementsHidden
+      style={{
+        width: size(),
+        height: size(),
+        flexShrink: 0,
+        alignItems: "center",
+        justifyContent: "center",
+        ...(props.kind === "running" ? spin.style : {}),
+      }}
+    >
+      <Image
+        src={linearStatusSvg(props.kind, props.color)}
+        fadeDuration={0}
+        style={{ width: size(), height: size() }}
+      />
     </View>
   );
 }
