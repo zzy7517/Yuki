@@ -20,9 +20,9 @@
    - 每个宿主插件声明 `manifest`（`id`、`name`、`version`、`capabilities`）与 `activate(ctx)` / `deactivate()` 生命周期。
    - 插件通过受控 `HostPluginContext` 注册线协议操作、会话 MCP 工具与提示词注记，所有注册返回释放函数，停用或宿主关闭时自动回收资源与数据库连接。
 2. **闭环检索与范围硬隔离**：
-   - 启用 `sqlite` 记忆服务后，主机向符合条件的对话与任务会话挂载只读检索与缓存维护 MCP 工具（`memory_overview`、`memory_sessions_list`、`memory_search`、`memory_read`、`memory_query`、`memory_cache_set`、`memory_cache_invalidate`）。
+   - 启用 `sqlite` 记忆服务后，主机向符合条件的对话与任务会话挂载只读检索与缓存维护 MCP 工具（`memory_overview`、`memory_sessions_list`、`memory_search`、`memory_read`、`memory_file_history`、`memory_failures`、`memory_query`、`memory_cache_set`、`memory_cache_invalidate`），并对当前活跃会话标注 `isCurrentSession: true`。
    - 检索范围完全由主机依据当前聊天、项目和角色裁定，模型不可指定任意范围：全局 Leader 可查个人范围及所有未归档项目；项目聊天与任务 Worker 仅限当前项目（旧主聊天按既有规则含个人范围）；普通私聊、任务临时会话、外部渠道与已归档对象不开放记忆工具。
-   - `memory_query` 仅在独立 `readOnly: true` 连接上执行，开启 `enableDefensive(true)`，通过按允许范围动态生成的 `TEMP VIEW`（`v_sessions`、`v_events`、`v_session_index`、`v_topic_pointers`、`v_hot_cache`）配合 SQLite `setAuthorizer` 禁止直读基表、写操作、`PRAGMA`、`ATTACH` 及非白名单函数，并强制单语句、行数与字节上限。
+   - `memory_query` 仅在独立 `readOnly: true` 连接上执行，开启 `enableDefensive(true)`，通过按允许范围动态生成的 `TEMP VIEW`（`v_sessions`、`v_events`、`v_session_index`、`v_topic_pointers`、`v_hot_cache`，不含 `event_blobs`）配合 SQLite `setAuthorizer` 与 `StatementSync.sourceSQL` 单语句校验禁止直读基表、写操作、`PRAGMA`、`ATTACH` 及非白名单函数，并强制行数与字节上限。超 16KB 脱敏正文经 `deflate` 压缩存于 `event_blobs`，仅经范围校验的 `memory_read(event_id)` 按片读回。
 3. **零写入成本优先与平滑兼容**：
    - `sqlite` 记忆服务不强制依赖 API 密钥或整理模型即可开启与测试；模型配置为可选项，仅用于按需精炼 L1 目录。
    - 原有 `mastra` 与 `everos` 路径、配置与测试保持兼容；关闭开关后停止同步、卸下会话 MCP 工具并保留已保存数据。
