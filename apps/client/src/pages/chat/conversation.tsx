@@ -58,7 +58,7 @@ import { Notice } from "./chat-notice";
 import { CenterAddMenu } from "./center-add-menu";
 import { CenterTabBar } from "./center-tab-bar";
 import { CenterTabBody } from "./center-tab-body";
-import { createCenterTabsController, MAIN_TAB_ID } from "./center-tabs-state";
+import { chatTabs, MAIN_TAB_ID } from "./center-tabs-state";
 import type { OpenArtifactInput } from "../../services/artifacts";
 import {
   ChatFiles,
@@ -74,7 +74,6 @@ import {
 import { conversationProjects, projectsOf } from "../../services/bindings";
 import { hasProjectChats } from "../../services/project-chats";
 import { follow, useHost } from "../../services/host";
-import { hostIdentity } from "../../services/host-storage-key";
 import { useSshHosts } from "../../services/ssh-hosts";
 import { MachineLinkNote, machineLinkOf } from "../../components/machine-link";
 import { isActiveRunStatus } from "@yuki/client-contracts";
@@ -275,10 +274,7 @@ export function Conversation(props: {
   const links = createWorkspaceLinks(canBrowse, showFiles);
   const chosenDirectory = signal("");
   // Ordinary chats with a browsable workspace also get a central tab controller for files & terminals.
-  const ownCenter = createCenterTabsController(
-    host,
-    JSON.stringify([hostIdentity(host.address()), "chat", props.id]),
-  );
+  const ownCenter = chatTabs(host, props.id);
   const ownCenterEnabled = () =>
     !props.centerTabBar &&
     !props.embedded &&

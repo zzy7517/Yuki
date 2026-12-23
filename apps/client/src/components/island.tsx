@@ -3,7 +3,7 @@ import type {
   InboxItemView,
 } from "@yuki/client-contracts";
 import type { Accessor } from "nsh";
-import { signal, View, windowSize } from "nsh";
+import { computed, effect, signal, View, windowSize } from "nsh";
 import { uiText } from "../i18n";
 import {
   islandGroupKey,
@@ -119,7 +119,7 @@ function IslandCard(props: {
   const tasks = () =>
     props.view.groups.some((group) => group.phase === "tasks");
   return (
-    <View testID="island-card">
+    <View testID="island-card" desktop={{ windowDrag: false }}>
       <Each of={props.view.groups} key={(group) => group.phase}>
         {(group) => <IslandGroupLines group={group} onRow={props.onRow} />}
       </Each>
@@ -169,12 +169,17 @@ export function Island(props: {
   const floatHeight = () => type("small").line + space[8] + border.hair * 2;
   const notes = NotificationPreferences();
   const open = signal(false);
-  const view = () =>
+  const view = computed(() =>
     islandView({
       conversations: props.conversations(),
       inbox: props.inbox(),
       now: Date.now(),
-    });
+    }),
+  );
+  // Close the card when all unread items clear so it never reopens on the next unread event.
+  effect(() => {
+    if (!view()) open.set(false);
+  });
   // One unread thing is named, the way a notch names the session you have not
   // opened. More than one is counted.
   const alone = () =>

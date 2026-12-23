@@ -1045,9 +1045,21 @@ function taskScope(host: TabHost, taskId: string): string {
   return JSON.stringify([hostIdentity(host.address()), "task", taskId]);
 }
 
+function chatScope(host: TabHost, conversationId: string): string {
+  return JSON.stringify([hostIdentity(host.address()), "chat", conversationId]);
+}
+
 /** Shared central-tab controller for a task so jumps from any surface focus the same tab. */
 export function taskTabs(host: TabHost, taskId: string): CenterTabsController {
   return createCenterTabsController(host, taskScope(host, taskId));
+}
+
+/** Shared central-tab controller for a standalone chat so jumps from any surface focus the same tab. */
+export function chatTabs(
+  host: TabHost,
+  conversationId: string,
+): CenterTabsController {
+  return createCenterTabsController(host, chatScope(host, conversationId));
 }
 
 /** Build a `CenterSessionInput` directly from a `ConversationSummary` bound to a task workspace. */

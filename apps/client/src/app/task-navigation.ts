@@ -13,6 +13,10 @@ interface TaskLocation {
   layout: Layout;
   collapsed: boolean;
   tasksAvailable: boolean;
+  /** Whether `page === "projects"` currently displays a project detail (which hosts TaskWorkspace). */
+  projectDetailOpen?: boolean;
+  /** Whether Settings is currently covering the workspace. */
+  settingsOpen?: boolean;
 }
 
 interface TaskRoute {
@@ -25,13 +29,33 @@ export function ownsTasks(page: Page): boolean {
   return page === "tasks" || page === "projects";
 }
 
+function canShowTaskInPage(
+  page: Page,
+  layout: Layout,
+  projectDetailOpen: boolean,
+): boolean {
+  if (page === "tasks") return true;
+  if (page === "projects") return projectDetailOpen;
+  if (page === "pending" && layout === "tablet") return true;
+  return false;
+}
+
 // Only a related task preserves the task under it. The inbox trail follows its
 // own rows, and Back uses the layout currently showing them, even after resize.
 export function taskRoute(
   location: TaskLocation,
   action: TaskAction,
 ): TaskRoute {
-  const { stack, trail, page, layout, collapsed, tasksAvailable } = location;
+  const {
+    stack,
+    trail,
+    page,
+    layout,
+    collapsed,
+    tasksAvailable,
+    projectDetailOpen = true,
+    settingsOpen = false,
+  } = location;
   const current = stack.at(-1);
   if (action.type === "clear") return { stack: [], trail: null };
   if (action.type === "back") {
@@ -56,6 +80,7 @@ export function taskRoute(
   if (action.type === "transcript") route.show = "tasks";
   else if (action.type === "inbox")
     route.show = layout === "tablet" ? "pending" : "tasks";
-  else if (page === "pending" && layout !== "tablet") route.show = "tasks";
+  else if (settingsOpen || !canShowTaskInPage(page, layout, projectDetailOpen))
+    route.show = "tasks";
   return route;
 }

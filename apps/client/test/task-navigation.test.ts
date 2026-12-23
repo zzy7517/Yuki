@@ -59,3 +59,42 @@ test("leaving the inbox trail and replacing the task discard distinct history", 
     trail: null,
   });
 });
+
+test("opening a current task from non-task pages, closed project lists, or open settings switches to tasks", () => {
+  for (const page of ["chat", "schedules", "artifacts", "more"] as const) {
+    for (const layout of ["desktop", "tablet", "phone"] as const) {
+      expect(
+        taskRoute({ ...start, page, layout }, { type: "current", id: "a" })
+          .show,
+      ).toBe("tasks");
+    }
+  }
+  expect(
+    taskRoute(
+      {
+        ...start,
+        page: "projects",
+        layout: "desktop",
+        projectDetailOpen: false,
+      },
+      { type: "current", id: "a" },
+    ).show,
+  ).toBe("tasks");
+  expect(
+    taskRoute(
+      {
+        ...start,
+        page: "projects",
+        layout: "desktop",
+        projectDetailOpen: true,
+      },
+      { type: "current", id: "a" },
+    ).show,
+  ).toBe(undefined);
+  expect(
+    taskRoute(
+      { ...start, page: "pending", layout: "tablet", settingsOpen: true },
+      { type: "current", id: "a" },
+    ).show,
+  ).toBe("tasks");
+});

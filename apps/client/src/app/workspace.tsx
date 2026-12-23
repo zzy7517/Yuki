@@ -59,6 +59,8 @@ import {
   registerConversationDraft,
 } from "../services/conversation-drafts";
 import {
+  chatTabs,
+  MAIN_TAB_ID,
   sessionInputFromConversation,
   taskTabs,
 } from "../pages/chat/center-tabs-state";
@@ -255,6 +257,8 @@ export function Workspace(props: {
         layout: props.layout,
         collapsed: collapsed(),
         tasksAvailable: features.tasks(),
+        projectDetailOpen,
+        settingsOpen: Boolean(settings()),
       },
       action,
     );
@@ -306,12 +310,43 @@ export function Workspace(props: {
   function openOnTaskPage(id: string) {
     if (id) changeTask({ type: "inbox", id });
   }
-  function openChatTask(id: string) {
+  function openChatTask(id: string, focusMain = false) {
     if (!features.tasks() || host.state().missing[`tasks.${id}`]) {
       showToast({ title: uiText("taskUnavailable"), tone: "red" });
       return;
     }
+    if (focusMain) taskTabs(host, id).select(MAIN_TAB_ID);
     changeTask({ type: "transcript", id });
+  }
+  /** Opens a task on the global Tasks page and returns its center strip to the main task chat. */
+  function openTaskMain(id: string) {
+    if (!id) {
+      leaveTasks();
+      return;
+    }
+    openChatTask(id, true);
+  }
+  /** Opens a conversation by id, routing task-workspace temp sessions into their task's center tabs. */
+  function openConversationTarget(id: string) {
+    const target = host.conversation(id);
+    if (target?.workspaceTask) {
+      const wt = target.workspaceTask;
+      if (features.tasks() && !host.state().missing[`tasks.${wt.taskId}`]) {
+        const t = host.tasks().find((item) => item.id === wt.taskId);
+        const p = t?.projectId
+          ? host.projects().find((item) => item.id === t.projectId)
+          : undefined;
+        const input = sessionInputFromConversation(
+          target,
+          t?.machineId ?? p?.machineId ?? undefined,
+        );
+        if (input) taskTabs(host, wt.taskId).openSession(input);
+      }
+      openChatTask(wt.taskId);
+      return;
+    }
+    chatTabs(host, id).select(MAIN_TAB_ID);
+    open(id);
   }
   function openTask(id: string) {
     if (id) changeTask({ type: "current", id });
@@ -1113,8 +1148,8 @@ export function Workspace(props: {
         return visible ? chats.filter((chat) => chat.id !== visible) : chats;
       }}
       inbox={() => host.list<InboxItemView>("inbox", "items")}
-      onOpenConversation={open}
-      onOpenTask={openTask}
+      onOpenConversation={openConversationTarget}
+      onOpenTask={openTaskMain}
       onOpenInbox={() => navigate("pending")}
     />
   );
@@ -1646,8 +1681,8 @@ export function Workspace(props: {
             </If>
             <Attention
               onTitle={windowTitle.set}
-              onOpenConversation={open}
-              onOpenTask={openTask}
+              onOpenConversation={openConversationTarget}
+              onOpenTask={openTaskMain}
             />
             <CommandPalette
               open={palette()}
@@ -1688,25 +1723,11 @@ export function Workspace(props: {
               }}
               tasks={() => host.tasks()}
               commands={paletteCommands}
-              onGroup={(id) => {
-                const target = host.conversation(id);
-                if (target?.workspaceTask) {
-                  const wt = target.workspaceTask;
-                  const t = host.tasks().find((item) => item.id === wt.taskId);
-                  const p = t?.projectId
-                    ? host.projects().find((item) => item.id === t.projectId)
-                    : undefined;
-                  const input = sessionInputFromConversation(
-                    target,
-                    t?.machineId ?? p?.machineId ?? undefined,
-                  );
-                  if (input) taskTabs(host, wt.taskId).openSession(input);
-                  openChatTask(wt.taskId);
-                  return;
-                }
-                open(id);
+              onGroup={openConversationTarget}
+              onTask={(id) => {
+                taskTabs(host, id).select(MAIN_TAB_ID);
+                openTask(id);
               }}
-              onTask={openTask}
             />
           </View>
         </WindowChrome.Provider>
