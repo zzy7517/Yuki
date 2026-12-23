@@ -95,10 +95,15 @@ function embedded(html: string): unknown {
   return undefined;
 }
 
+type KnownSkillRef = Pick<
+  SkillRow,
+  "name" | "sourceKind" | "source" | "subPath"
+>;
+
 /** One of skills.sh's as Discover shows it: whether the library already has it, by where it is or by its name. */
 function viewOf(
   item: Listed,
-  rows: readonly SkillRow[],
+  rows: readonly KnownSkillRef[],
   featured: boolean,
 ): SkillMarketView {
   const mine = rows.find(
@@ -140,7 +145,7 @@ export class SkillMarket {
   /** The most installed when nothing is searched, else what the search lists. Never throws: `error` says why the list is missing. */
   async search(
     query: string,
-    rows: readonly SkillRow[],
+    rows: readonly KnownSkillRef[],
   ): Promise<SkillLibraryResults["market"]> {
     const words = query.trim().toLowerCase();
     const answer = await this.#cache.get(words, () => this.#ask(words));

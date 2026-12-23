@@ -15,7 +15,7 @@ import type {
 } from "./context-usage";
 import type { StoredTask, Usage } from "./data";
 import type { InboxSections } from "./inbox";
-import type { McpServerView } from "./mcp";
+import type { McpServerView, McpUnreadFile } from "./mcp";
 import type { CloneView, RecentPlace } from "./places/types";
 import type {
   AgentView,
@@ -89,7 +89,7 @@ export const STATE_TARGET_SECTIONS = {
   ],
   inbox: ["list", "approvals", "items"],
   machines: ["list"],
-  mcp: ["list"],
+  mcp: ["list", "unread"],
   places: ["recent", "clones"],
   projects: ["singleLeader", "list", "deleted"],
   relay: ["status", "devices"],
@@ -222,6 +222,7 @@ export interface StaticStateSectionPayloads {
   };
   mcp: {
     list: McpServerView[];
+    unread: McpUnreadFile[];
   };
   places: {
     recent: RecentPlace[];

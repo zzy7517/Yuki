@@ -3,17 +3,18 @@ import { testThemes, themeStorage } from "./theme-storage";
 import { addedTexts, saidInDialog } from "./dialog-said";
 
 // A skin changes how the MCP servers pane looks, never what it says (docs/DESIGN.md §3): every
-// theme lists the same servers in the master list, opens the same detail pane with tools and
-// agent switches, opens the editor, the remove confirmation, and the add dialog with the same in
-// them, and opens the same Bring in picker.
+// theme lists the same unified servers (catalog + native) in the single master list with inline
+// runtime chips, opens the same detail pane with tools and agent switches, opens the editor, the
+// remove confirmation, and the add dialog with the same content.
 
 const fixture = "./fixtures/mcp-library.tsx";
 
 test("both themes list the same servers and open the same detail, tools and editor", async () => {
   const lists: Record<string, string[]> = {};
   const switched: Record<string, string[]> = {};
+  const nativeDetails: Record<string, string[]> = {};
   const editors: Record<string, string[]> = {};
-  const pickers: Record<string, unknown[]> = {};
+  const chips: Record<string, unknown[]> = {};
   for (const skin of testThemes) {
     const app = await open(fixture, {
       platform: "linux",
@@ -36,6 +37,20 @@ test("both themes list the same servers and open the same detail, tools and edit
     await app.press("id:mcp-row-s-notes");
     await app.waitFor("text:spawn notes-mcp ENOENT");
     switched[skin] = app.texts().slice(1);
+
+    // Select a native-only server in the same single list and inspect its chips and detail.
+    await app.press("id:mcp-row-native:k-browser");
+    await app.waitFor("text:Own config");
+    await app.waitUntil(() => app.texts().includes("/home/dev/.claude.json"));
+    nativeDetails[skin] = app.texts().slice(1);
+    chips[skin] = [
+      app.accessibility("id:mcp-row-s-context7")?.name,
+      app.accessibility("id:mcp-row-native:k-browser")?.name,
+      app.accessibility("id:mcp-row-chip-native:k-browser-ada"),
+      app.accessibility("id:mcp-row-chip-native:k-browser-bob"),
+      app.enabled("id:mcp-row-chip-native:k-browser-ada"),
+      app.enabled("id:mcp-row-chip-native:k-browser-bob"),
+    ];
 
     // Back to `context7` to open its editor and remove confirmation.
     await app.press("id:mcp-row-s-context7");
@@ -60,24 +75,6 @@ test("both themes list the same servers and open the same detail, tools and edit
     await app.press("label:Close");
     await app.waitUntil(() => app.count("role:dialog") === 0);
 
-    // Unimported servers under "In your agents" and the "Bring in" picker.
-    await app.waitFor("label:Bring in");
-    pickers[skin] = [
-      app.accessibility("id:mcp-row-s-context7")?.name,
-      app.accessibility("id:mcp-row-s-old")?.name,
-    ];
-    await app.press("label:Bring in >> nth=1");
-    await app.waitFor("role:menu");
-    const opened = app.texts();
-    pickers[skin].push(
-      ...opened.slice(opened.indexOf("Who gets it")),
-      app.accessibility("role:menu >> label:Ada"),
-      app.accessibility("role:menu >> label:Bob"),
-      app.layout("role:menu >> label:Ada")?.height,
-      app.layout("role:menu >> label:Bob")?.height,
-    );
-    await app.keyboard.press("escape");
-    await app.waitUntil(() => !app.shows("role:menu"));
     await app.press("label:Add server");
     await app.waitFor("role:dialog");
     editors[skin].push(...saidInDialog(app, page));
@@ -87,7 +84,8 @@ test("both themes list the same servers and open the same detail, tools and edit
   for (const skin of testThemes) {
     expect(lists[skin]).toEqual(lists[first]);
     expect(switched[skin]).toEqual(switched[first]);
+    expect(nativeDetails[skin]).toEqual(nativeDetails[first]);
     expect(editors[skin]).toEqual(editors[first]);
-    expect(pickers[skin]).toEqual(pickers[first]);
+    expect(chips[skin]).toEqual(chips[first]);
   }
 });

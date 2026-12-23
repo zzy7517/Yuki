@@ -9,7 +9,27 @@ import { createWire } from "../../../host/src/pipe/wire-service";
 import { startMcp } from "../../../host/src/mcp";
 import { startSkills } from "../../../host/src/skills";
 
-declare const __LIBRARY_SQL__: string;
+declare const __LIBRARY_MIGRATIONS__:
+  | readonly { name: string; sql: string }[]
+  | undefined;
+
+const LEGACY_V1_MIGRATIONS = [
+  "0025-mcp-catalog",
+  "0026-skill-library",
+  "0034-mcp-about",
+];
+
+function loadLibraryMigrations(): readonly { name: string; sql: string }[] {
+  if (typeof __LIBRARY_MIGRATIONS__ !== "undefined")
+    return __LIBRARY_MIGRATIONS__;
+  return LIBRARY_MIGRATIONS.map((name) => ({
+    name,
+    sql: readFileSync(
+      new URL("../../../host/src/migrations/" + name + ".sql", import.meta.url),
+      "utf8",
+    ),
+  }));
+}
 
 export function machineLibrary(
   root: string,
@@ -27,22 +47,32 @@ export function machineLibrary(
     const wire = createWire({ warn });
     try {
       store.transaction(() => {
-        if (!store.value<number>("PRAGMA user_version")) {
-          const sql =
-            typeof __LIBRARY_SQL__ === "string"
-              ? __LIBRARY_SQL__
-              : LIBRARY_MIGRATIONS.map((name) =>
-                  readFileSync(
-                    new URL(
-                      "../../../host/src/migrations/" + name + ".sql",
-                      import.meta.url,
-                    ),
-                    "utf8",
-                  ),
-                ).join("\n");
-          db.exec(sql);
-          db.exec("PRAGMA user_version=1");
+        const version = store.value<number>("PRAGMA user_version") ?? 0;
+        db.exec(
+          "CREATE TABLE IF NOT EXISTS library_migrations (name TEXT PRIMARY KEY)",
+        );
+        if (version >= 1) {
+          for (const legacy of LEGACY_V1_MIGRATIONS) {
+            store.run(
+              "INSERT OR IGNORE INTO library_migrations (name) VALUES (?)",
+              legacy,
+            );
+          }
         }
+        const applied = new Set(
+          store
+            .all<{ name: string }>("SELECT name FROM library_migrations")
+            .map((row) => row.name),
+        );
+        for (const migration of loadLibraryMigrations()) {
+          if (applied.has(migration.name)) continue;
+          db.exec(migration.sql);
+          store.run(
+            "INSERT INTO library_migrations (name) VALUES (?)",
+            migration.name,
+          );
+        }
+        db.exec("PRAGMA user_version=2");
       });
       const mcp = await startMcp({ store, wire, warn, home, env });
       const empty = { list: () => [], get: () => undefined };

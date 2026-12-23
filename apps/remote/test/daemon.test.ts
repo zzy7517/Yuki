@@ -308,7 +308,20 @@ const saidOf = (one: Daemon, sessionId: string, words: string): string[] =>
 
 describe("the daemon", { timeout: 90_000 }, () => {
   it("owns a runtime library on the machine across host connections", async () => {
-    const one = await daemon();
+    const home = mkdtempSync(join(tmpdir(), "remote-lib-home-"));
+    dirs.push(home);
+    const one = await daemon({
+      env: {
+        HOME: home,
+        XDG_CONFIG_HOME: join(home, ".config"),
+        CLAUDE_CONFIG_DIR: undefined,
+        CODEX_HOME: undefined,
+        OPENCODE_CONFIG: undefined,
+        OPENCODE_CONFIG_DIR: undefined,
+        VIBE_HOME: undefined,
+        PI_CODING_AGENT_DIR: undefined,
+      },
+    });
     const first = await Client.open(one.paths.socket);
     const params = { target: "mcp", machineId: "build" };
     await first.ask("runtime.library", {

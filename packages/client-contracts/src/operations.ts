@@ -154,8 +154,6 @@ export const OPERATION_ACTIONS = {
     "check",
     "tools",
     "reconnect",
-    "found",
-    "import",
     "market",
   ],
   places: [
@@ -239,8 +237,6 @@ export const OPERATION_ACTIONS = {
     "removeFromProject",
     "probe",
     "install",
-    "found",
-    "importSkill",
     "create",
     "files",
     "readFile",

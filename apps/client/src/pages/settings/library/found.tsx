@@ -1,405 +1,98 @@
-import type { JSX, ViewStyle } from "nsh";
 import { effect, signal, untracked, View } from "nsh";
-import { TargetFace } from "./agent-chips";
-import { hoverFade } from "../../../components/motion";
-import {
-  canHover,
-  inSheet,
-  MenuFrame,
-  MenuRule,
-  MenuRow,
-  touchRow,
-  touchSlop,
-  touchScreen,
-} from "../../../components/menu";
-import { colors, focusRing, grow, row } from "../../../components/theme";
-import {
-  border,
-  control,
-  icon,
-  opacity,
-  radius,
-  space,
-  weight,
-} from "../../../components/tokens";
-import { uiText, useText } from "../../../i18n";
+import { control, space, weight } from "../../../components/tokens";
+import { uiText } from "../../../i18n";
 import {
   ActionItem,
   ActionMenu,
-  Button,
   CheckControl,
   FloatingBar,
-  Icon,
   Label,
 } from "../../../ui";
-import type { ChipAgent } from "./agent-chips";
+import { type ChipAgent, TargetFace } from "./agent-chips";
 
-/**
- * What the two libraries (docs/DESIGN.md §17) do with what the agents already have of their own,
- * under "In your agents": say on a row who already has it, choose who gets it as it is brought
- * in, pick several to bring in together, and show one agent's rows.
- */
-
-/** The picker's width as a popup: a face, a name and a line under it. */
-const pickerWidth = 264;
-/** A phone's picker sheet keeps the share of the screen a menu's sheet does. */
-const sheetMinHeight = "50%";
 /** The agent filter's popup: a name, and how many rows are the agent's. */
 const filterWidth = 208;
 /** The agent filter's trigger, so a long name does not push the search away. */
 const filterMaxWidth = 176;
 
-/** An agent's face in the box of a row's chip, without the name: lit, or faded. */
-function FaceBox(props: {
-  lit: boolean;
-  testID?: string | undefined;
-  children?: JSX.Element;
-}) {
-  const c = colors();
-  return (
-    <View
-      testID={props.testID}
-      accessibilityElementsHidden
-      style={{
-        width: space[24],
-        height: space[24],
-        flexShrink: 0,
-        alignItems: "center",
-        justifyContent: "center",
-        borderWidth: border.hair,
-        borderColor: props.lit ? c().ink : c().strong,
-        borderRadius: radius.sm,
-        backgroundColor: props.lit ? c().selected : undefined,
-        opacity: props.lit ? 1 : opacity.disabled,
-      }}
-    >
-      {props.children}
-    </View>
-  );
-}
-
 /**
- * Who already has a skill or a server the agents have of their own: one face an agent, in the
- * box of a row's chip, lit for those that have it and faded for the rest. It is to be read: who
- * gets it is chosen where it is brought in.
+ * Multi-select state for batch cross-runtime sharing in the unified MCP / Skills list.
  */
-export function AgentFaces(props: {
-  agents: readonly ChipAgent[];
-  has: readonly string[];
-  testID?: ((id: string) => string) | undefined;
-}) {
-  const mine = () => new Set(props.has);
-  const names = () =>
-    props.agents.flatMap((one) => (mine().has(one.id) ? [one.name] : []));
-  return (
-    <View
-      role="text"
-      accessible
-      accessibilityLabel={
-        names().length === 0
-          ? undefined
-          : uiText("libraryHasAgents", { agents: names().join(", ") })
-      }
-      style={{
-        flexDirection: "row",
-        flexWrap: "wrap",
-        alignItems: "center",
-        gap: space[4],
-      }}
-    >
-      <Each of={props.agents} key={(one) => one.id}>
-        {(one) => (
-          <FaceBox testID={props.testID?.(one().id)} lit={mine().has(one().id)}>
-            <TargetFace id={one().id} />
-          </FaceBox>
-        )}
-      </Each>
-    </View>
-  );
-}
+export function createBatchSelection<T extends { id: string }>(
+  all: () => readonly T[],
+  shown: () => readonly T[],
+) {
+  const picking = signal(false);
+  const picked = signal(new Set<string>());
+  const busy = signal(false);
 
-/** A row of the picker: a sheet's, as a menu's rows are, or a popup's. */
-function pickerRow(): ViewStyle {
-  const c = colors();
-  return inSheet()
-    ? {
-        ...row,
-        minHeight: touchRow,
-        paddingHorizontal: space[16],
-        paddingVertical: space[4],
-        gap: space[12],
-        borderTopWidth: border.hair,
-        borderColor: c().border,
-      }
-    : {
-        ...row,
-        minHeight: touchScreen ? touchRow : space[32],
-        paddingHorizontal: space[8],
-        paddingVertical: space[4],
-        gap: space[8],
-      };
-}
-
-/** A rule between the picker's parts. */
-function PickerRule() {
-  const c = colors();
-  return (
-    <MenuRule
-      style={{
-        height: border.hair,
-        marginVertical: space[4],
-        backgroundColor: c().border,
-      }}
-    />
-  );
-}
-
-/** The picker's title where it has no header of its own: the first thing in a popup. A sheet's
- * is under its grabber. */
-function Heading(props: { text: string }) {
-  return (
-    <If when={!inSheet()}>
-      <View
-        style={{
-          paddingHorizontal: space[12],
-          paddingTop: space[4],
-          paddingBottom: space[8],
-        }}
-      >
-        <Label variant="small" tone="muted" lines={1}>
-          {props.text}
-        </Label>
-      </View>
-    </If>
-  );
-}
-
-/** One agent of the picker: its face, its name, and whether it is ticked. */
-function AgentRow(props: {
-  agent: ChipAgent;
-  ticked: boolean;
-  /** Said under the name: how the agent already has it, or why it cannot be given it. */
-  note?: string | undefined;
-  /** It takes no press: it already has it, or it cannot be given it. */
-  fixed?: boolean;
-  testID?: string | undefined;
-  onToggle: () => void;
-}) {
-  return (
-    <MenuRow
-      label={props.agent.name}
-      description={props.note}
-      checked={props.ticked}
-      disabled={props.fixed}
-      closeOnSelect={false}
-      style={pickerRow()}
-      onSelect={props.onToggle}
-    >
-      <FaceBox testID={props.testID} lit={props.ticked}>
-        <TargetFace id={props.agent.id} />
-      </FaceBox>
-      <View style={{ flex: 1, minWidth: 0, gap: space[1] }}>
-        <Label
-          variant="small"
-          weight={props.ticked ? weight.strong : weight.regular}
-          tone={props.fixed && !props.ticked ? "muted" : "ink"}
-          lines={1}
-        >
-          {props.agent.name}
-        </Label>
-        <If when={props.note}>
-          {(note) => (
-            <Label variant="small" tone="muted" lines={2}>
-              {note()}
-            </Label>
-          )}
-        </If>
-      </View>
-      <If when={props.ticked}>
-        <Icon name="check" size={icon.sm} />
-      </If>
-    </MenuRow>
-  );
-}
-
-/**
- * "Bring in" on a skill or a server the agents already have of their own: a menu of the agents
- * first, then the bringing in. Those that already have it stand first, ticked, said how they
- * have it, and take no press. The rest start as the host would have them unasked (the page's
- * `ticked`), and a press ticks or unticks one. The last row brings it in for the agents ticked,
- * and a press anywhere else brings nothing in. With no agent to give it to, it is the button
- * alone, and the host does as it would unasked.
- */
-export function BringInMenu(props: {
-  label: string;
-  agents: readonly ChipAgent[];
-  /** Those that already have it: said so, and not to be changed. */
-  has: readonly string[];
-  /** Ticked when the menu opens, among those that do not already have it. */
-  ticked: readonly string[];
-  /** Why an agent cannot be given it, where it cannot; undefined where it can. */
-  blocked?: ((id: string) => string | undefined) | undefined;
-  /** Said of an agent that already has it: how. */
-  how: (agent: ChipAgent) => string;
-  size?: number | undefined;
-  disabled?: boolean;
-  /** The id of each agent's row, for a test. */
-  testID?: ((agent: string) => string) | undefined;
-  /**
-   * Brought in, for the agents ticked among those that do not already have it; with no agent
-   * to choose from, `undefined`: the host does as it would unasked.
-   */
-  onBring: (agents: string[] | undefined) => void;
-}) {
-  const c = colors();
-  const text = useText();
-  const open = signal(false);
-  const ticked = signal(new Set<string>());
-  // Each time it opens, it starts from what the page says.
-  effect(() => {
-    if (!open()) return;
-    untracked(() => ticked.set(new Set(props.ticked)));
-  });
-  const mine = () => new Set(props.has);
-  const havers = () => props.agents.filter((one) => mine().has(one.id));
-  const others = () => props.agents.filter((one) => !mine().has(one.id));
-  const toggle = (id: string) =>
-    ticked.update((now) => {
+  const toggle = (id: string): void =>
+    picked.update((now) => {
       const next = new Set(now);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  const bring = () => props.onBring([...ticked()]);
-  const size = () => props.size ?? control.sm;
-  const title = uiText("libraryBringFor");
-  if (props.agents.length === 0)
-    return (
-      <Button
-        label={props.label}
-        size={size()}
-        disabled={props.disabled}
-        onPress={() => props.onBring(undefined)}
-      />
-    );
-  return (
-    <MenuFrame
-      align="end"
-      scroll
-      open={open()}
-      onOpenChange={(next) => open.set(next)}
-      popupStyle={{
-        width: pickerWidth,
-        paddingVertical: space[4],
-      }}
-      sheetStyle={{ minHeight: sheetMinHeight }}
-      sheetHeader={
-        <View
-          style={{
-            ...row,
-            height: control.touch,
-            paddingLeft: space[16],
-            paddingRight: space[8],
-          }}
-        >
-          <Label weight={weight.strong} lines={1} style={grow}>
-            {title}
-          </Label>
-          <Button
-            label={text("close")}
-            icon="close"
-            iconOnly
-            iconSize={icon.md}
-            tone="ghost"
-            size={control.lg}
-            onPress={() => open.set(false)}
-          />
-        </View>
-      }
-      // The frame opens and closes it, so the trigger itself presses nothing.
-      trigger={
-        <View
-          role="button"
-          accessibilityLabel={props.label}
-          accessibilityState={{ expanded: open(), disabled: props.disabled }}
-          hitSlop={touchSlop(size())}
-          hoverStyle={
-            canHover && !props.disabled
-              ? { backgroundColor: c().selected }
-              : undefined
-          }
-          focusVisibleStyle={focusRing(c())}
-          style={{
-            ...row,
-            flexShrink: 0,
-            height: size(),
-            paddingHorizontal: space[8],
-            gap: space[4],
-            borderWidth: border.hair,
-            borderColor: c().strong,
-            borderRadius: radius.md,
-            opacity: props.disabled ? opacity.disabled : undefined,
-            cursor: props.disabled ? "default" : "pointer",
-            ...hoverFade(),
-          }}
-        >
-          <Label variant="small">{props.label}</Label>
-          <Icon name="down" size={icon.sm} />
-        </View>
-      }
-    >
-      <Heading text={title} />
-      <Each of={havers()} key={(one) => one.id}>
-        {(one) => (
-          <AgentRow
-            agent={one()}
-            ticked
-            fixed
-            note={props.how(one())}
-            onToggle={() => undefined}
-          />
-        )}
-      </Each>
-      <If when={havers().length > 0 && others().length > 0}>
-        <PickerRule />
-      </If>
-      <Each of={others()} key={(one) => one.id}>
-        {(one) => (
-          <AgentRow
-            agent={one()}
-            ticked={ticked().has(one().id)}
-            note={props.blocked?.(one().id)}
-            fixed={props.blocked?.(one().id) !== undefined}
-            testID={props.testID?.(one().id)}
-            onToggle={() => toggle(one().id)}
-          />
-        )}
-      </Each>
-      <PickerRule />
-      <MenuRow label={props.label} style={pickerRow()} onSelect={bring}>
-        <Icon name="plus" size={icon.md} />
-        <Label weight={weight.strong} style={{ flex: 1 }}>
-          {props.label}
-        </Label>
-      </MenuRow>
-    </MenuFrame>
-  );
+
+  const allShownPicked = (): boolean => {
+    const list = shown();
+    return list.length > 0 && list.every((one) => picked().has(one.id));
+  };
+
+  const pickAll = (on: boolean): void => {
+    const next = new Set(picked());
+    for (const one of shown()) {
+      if (on) next.add(one.id);
+      else next.delete(one.id);
+    }
+    picked.set(next);
+  };
+
+  const endPicking = (): void => {
+    picking.set(false);
+    picked.set(new Set());
+  };
+
+  const selectedItems = (): T[] => all().filter((one) => picked().has(one.id));
+
+  effect(() => {
+    const ids = new Set(all().map((one) => one.id));
+    const now = picked();
+    const left = [...now].filter((id) => ids.has(id));
+    if (left.length !== now.size) untracked(() => picked.set(new Set(left)));
+    if (picking() && shown().length === 0) {
+      untracked(endPicking);
+    }
+  });
+
+  return {
+    picking,
+    picked,
+    busy,
+    toggle,
+    pickAll,
+    endPicking,
+    allShownPicked,
+    selectedItems,
+  };
 }
 
 /**
- * The bar over the rows picked under "In your agents": how many are picked, every one of them
- * at a press, and what is done with them.
+ * Inline batch action bar for sharing or unsharing multiple selected items with a chosen runtime.
  */
-export function PickBar(props: {
+export function BatchShareBar(props: {
   picked: number;
   allShownPicked: boolean;
-  label: string;
+  agents: readonly ChipAgent[];
+  blocked?: ((id: string) => string | undefined) | undefined;
   busy?: boolean;
   disabled?: boolean;
   onAll: (on: boolean) => void;
-  onBring: () => void;
+  onShare: (target: ChipAgent, on: boolean) => void;
 }) {
   const all = uiText("libraryPickAll");
+  const usable = () =>
+    props.agents.filter((one) => props.blocked?.(one.id) === undefined);
   return (
     <FloatingBar
       inline
@@ -422,25 +115,69 @@ export function PickBar(props: {
         </>
       }
     >
-      <Button
-        label={props.label}
-        tone="primary"
-        size={control.sm}
-        busy={props.busy}
-        disabled={props.disabled || props.picked === 0}
-        onPress={props.onBring}
-      />
+      <View style={{ flexDirection: "row", gap: space[4], flexWrap: "wrap" }}>
+        <ActionMenu
+          label={uiText("libraryBatchShareTo")}
+          value={uiText("libraryBatchShareTo")}
+          disabled={
+            props.disabled ||
+            props.busy ||
+            props.picked === 0 ||
+            usable().length === 0
+          }
+          popupWidth={filterWidth}
+          triggerStyle={{
+            height: control.sm,
+            paddingHorizontal: space[8],
+            gap: space[4],
+          }}
+        >
+          <Each of={usable()} key={(one) => one.id}>
+            {(one) => (
+              <ActionItem
+                label={one().name}
+                onSelect={() => props.onShare(one(), true)}
+              />
+            )}
+          </Each>
+        </ActionMenu>
+        <ActionMenu
+          label={uiText("libraryBatchUnshareFrom")}
+          value={uiText("libraryBatchUnshareFrom")}
+          disabled={
+            props.disabled ||
+            props.busy ||
+            props.picked === 0 ||
+            usable().length === 0
+          }
+          popupWidth={filterWidth}
+          triggerStyle={{
+            height: control.sm,
+            paddingHorizontal: space[8],
+            gap: space[4],
+          }}
+        >
+          <Each of={usable()} key={(one) => one.id}>
+            {(one) => (
+              <ActionItem
+                label={one().name}
+                onSelect={() => props.onShare(one(), false)}
+              />
+            )}
+          </Each>
+        </ActionMenu>
+      </View>
     </FloatingBar>
   );
 }
 
 /**
- * Which agent's rows a library page shows: every agent's, or one agent's. Each choice says how
- * many rows are the agent's.
+ * Which runtime's or agent's rows a library page shows: every target's, or one target's.
+ * Each choice says how many rows are active for that target.
  */
 export function AgentFilter(props: {
   agents: readonly ChipAgent[];
-  /** How many rows the page has for an agent, or for every agent (`undefined`). */
+  /** How many rows the page has for a target, or for every target (`undefined`). */
   count: (id: string | undefined) => number;
   value: () => string | undefined;
   onChange: (id: string | undefined) => void;

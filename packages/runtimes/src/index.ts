@@ -39,17 +39,6 @@ export {
 } from "./magpie-usage";
 export { SessionWork } from "./session-work";
 export {
-  RUNTIME_MCP_CONFIG_SPECS,
-  RUNTIME_MCP_SCAN_ORDER,
-  runtimeMcpFiles,
-  type BuiltinRuntimeId,
-  type RuntimeMcpConfigFile,
-  type RuntimeMcpConfigResolver,
-  type RuntimeMcpConfigShape,
-  type RuntimeMcpEnv,
-  type RuntimeMcpLocationContext,
-} from "./mcp-files";
-export {
   RUNTIME_CACHE_TTL_MS,
   TimedCache,
   type TimedCacheOptions,
@@ -70,3 +59,18 @@ export {
   type RunBoundedOptions,
   type SpawnBoundedOptions,
 } from "./process";
+export {
+  envVar,
+  NATIVE_MCP_SPECS,
+  NATIVE_SKILL_SPECS,
+  nativeMcpFiles,
+  nativeSkillRoots,
+  primaryMcpFile,
+  sharedSkillsDirectory,
+  type NativeMcpFile,
+  type NativeMcpFormat,
+  type NativeMcpSpec,
+  type NativeSkillSpec,
+  type ResolvedSkillRoot,
+  type RuntimeEnv,
+} from "./native-library";

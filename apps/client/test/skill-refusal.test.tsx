@@ -46,14 +46,12 @@ test("each of the library's refusals is said by its code, with the name the host
   const said = (code: string, params?: Record<string, string>) =>
     skillRefusalText(refusal(code, "the host's own sentence", params));
   expect(said("nameTaken", { name: "deploy" })).toBe(
-    "A skill named deploy is already in the library",
+    "A skill named deploy already exists",
   );
   // A name the host left out is said without, not as a placeholder.
-  expect(said("nameTaken")).toBe(
-    "A skill of that name is already in the library",
-  );
+  expect(said("nameTaken")).toBe("A skill of that name already exists");
   expect(said("nameTaken", { name: "" })).toBe(
-    "A skill of that name is already in the library",
+    "A skill of that name already exists",
   );
   expect(said("notAFolder", { path: "~/notes.md" })).toBe(
     "~/notes.md is not a folder",
@@ -66,15 +64,15 @@ test("each of the library's refusals is said by its code, with the name the host
   );
   expect(said("gitAddress")).toBe("That is not a git address");
   expect(said("gitFailed")).toBe("Git could not fetch it");
-  expect(said("notFound")).toBe("It is not in the library any more");
+  expect(said("notFound")).toBe("That skill is no longer available");
   expect(said("notGit")).toBe("It did not come from git");
   expect(said("edited")).toBe(
-    "It was changed in the library. Look at it again, then update. The changed copy goes to the backups",
+    "It was changed locally. Look at it again, then update. The changed copy goes to backups",
   );
   expect(said("remoteProject")).toBe(
     "That project is on another machine. Its skills are given there",
   );
-  expect(said("missing")).toBe("The skill's folder is gone from the library");
+  expect(said("missing")).toBe("The skill's folder is gone from disk");
   // Every code there is has its sentence.
   for (const code of [
     "nameTaken",
@@ -128,7 +126,7 @@ test("what the host wrote under its code is shown where that is the reason, and 
       }),
     ),
   ).toEqual({
-    text: "A skill named deploy is already in the library",
+    text: "A skill named deploy already exists",
   });
   // What the host wrote is no sentence (a dump, a stack): nothing of it is shown.
   const dump = refusal(

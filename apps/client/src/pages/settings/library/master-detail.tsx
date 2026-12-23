@@ -23,14 +23,25 @@ import {
   space,
   weight,
 } from "../../../components/tokens";
-import { CopyButton, Selectable, SettingCell, ToggleSwitch } from "../../../ui";
+import {
+  CopyButton,
+  CheckControl,
+  Selectable,
+  SettingCell,
+  ToggleSwitch,
+} from "../../../ui";
 import {
   createDismissable,
   createPressable,
   type createRovingFocus,
 } from "../../../ui/behaviors";
 import { LibraryGlyph } from "../section";
-import { AssignedAgentIcons, type ChipAgent, TargetFace } from "./agent-chips";
+import {
+  type ChipAgent,
+  RuntimeShareChips,
+  type ShareTargetState,
+  TargetFace,
+} from "./agent-chips";
 
 /** Left list column width share (~30%) and bounds in wide master-detail mode. */
 const masterShare = "30%";
@@ -307,9 +318,11 @@ export function StatusTagPill(props: StatusTag): JSX.Element {
 }
 
 /**
- * Compact two-line rounded card in the left library list:
- * leading glyph, single-line truncated name + optional status badge, secondary protocol/source +
- * enabled agent icons (or `unenabledLabel` text when none are enabled).
+ * Unified library list row card:
+ * Top clickable region selects the item (leading glyph, single-line name + optional badge,
+ * protocol/source metadata, narrow-screen chevron).
+ * Bottom sibling region renders direct clickable runtime sharing chips so toggling a runtime
+ * never triggers row selection and never requires a "Bring in" step.
  */
 export function LibraryListRow(props: {
   id: string;
@@ -320,8 +333,14 @@ export function LibraryListRow(props: {
   trailing?: JSX.Element | undefined;
   kindText: string;
   agents: readonly ChipAgent[];
-  ticked: readonly string[];
-  unenabledLabel: string;
+  shareStateOf: (agent: ChipAgent) => ShareTargetState;
+  shareDisabled?: boolean | undefined;
+  shareTestID?: ((agentId: string) => string) | undefined;
+  onShareToggle: (agent: ChipAgent, next: boolean) => void;
+  onShareLocked?:
+    | ((agent: ChipAgent, kind: "native" | "shared") => void)
+    | undefined;
+  picking?: { checked: boolean; onToggle: () => void } | undefined;
   selected: boolean;
   narrow: boolean;
   roving?: ReturnType<typeof createRovingFocus> | undefined;
@@ -335,6 +354,10 @@ export function LibraryListRow(props: {
     focusRingKind: "inset",
     hoverBackground: () => (props.selected ? c().selected : c().selectedSoft),
     onPress: () => {
+      if (props.picking) {
+        props.picking.onToggle();
+        return;
+      }
       props.roving?.focusId(props.id);
       props.onSelect();
     },
@@ -342,73 +365,87 @@ export function LibraryListRow(props: {
 
   return (
     <View
-      testID={props.testID}
-      ref={(node) => props.roving?.register(props.id, node)}
-      focusable={props.roving ? props.roving.isTabStop(props.id) : true}
-      role="button"
-      accessibilityLabel={props.title}
-      accessibilityState={press.accessibilityState()}
-      onMouseEnter={press.onMouseEnter}
-      onMouseLeave={press.onMouseLeave}
-      onPress={press.press}
-      hoverStyle={press.hoverStyle()}
-      focusVisibleStyle={press.focusVisibleStyle()}
       style={{
-        ...row,
-        minHeight: touchScreen ? control.touch : undefined,
-        gap: space[12],
-        paddingHorizontal: space[12],
-        paddingVertical: space[12],
         borderRadius: radius.lg,
         borderWidth: border.hair,
         borderColor: props.selected ? c().strong : c().border,
         backgroundColor: props.selected ? c().selected : undefined,
-        cursor: "pointer",
-        ...(canHover ? press.fade() : {}),
+        overflow: "hidden",
       }}
     >
-      <LibraryGlyph kind={props.glyph} size="md" />
-      <View style={{ flex: 1, minWidth: 0, gap: space[4] }}>
-        <View style={{ ...row, gap: space[8], minWidth: 0 }}>
-          <Label
-            mono={props.monoTitle}
-            weight={props.selected ? weight.strong : weight.medium}
-            tone={props.titleTone ?? "ink"}
-            lines={1}
-            style={{ flex: 1, minWidth: 0 }}
-          >
-            {props.title}
-          </Label>
-          {props.trailing}
-        </View>
-        <View style={{ ...row, gap: space[8], minWidth: 0 }}>
-          <Label
-            variant="caption"
-            tone="muted"
-            lines={1}
-            style={{ flexShrink: 1 }}
-          >
+      <View
+        testID={props.testID}
+        ref={(node) => props.roving?.register(props.id, node)}
+        focusable={props.roving ? props.roving.isTabStop(props.id) : true}
+        role="button"
+        accessibilityLabel={props.title}
+        accessibilityState={press.accessibilityState()}
+        onMouseEnter={press.onMouseEnter}
+        onMouseLeave={press.onMouseLeave}
+        onPress={press.press}
+        hoverStyle={press.hoverStyle()}
+        focusVisibleStyle={press.focusVisibleStyle()}
+        style={{
+          ...row,
+          minHeight: touchScreen ? control.touch : undefined,
+          gap: space[12],
+          paddingHorizontal: space[12],
+          paddingTop: space[12],
+          paddingBottom: props.agents.length > 0 ? space[8] : space[12],
+          cursor: "pointer",
+          ...(canHover ? press.fade() : {}),
+        }}
+      >
+        <If
+          when={props.picking}
+          else={<LibraryGlyph kind={props.glyph} size="md" />}
+        >
+          {(picking) => (
+            <CheckControl
+              label={props.title}
+              checked={picking().checked}
+              size={touchScreen ? control.md : space[24]}
+              onChange={() => picking().onToggle()}
+            />
+          )}
+        </If>
+        <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+          <View style={{ ...row, gap: space[8], minWidth: 0 }}>
+            <Label
+              mono={props.monoTitle}
+              weight={props.selected ? weight.strong : weight.medium}
+              tone={props.titleTone ?? "ink"}
+              lines={1}
+              style={{ flex: 1, minWidth: 0 }}
+            >
+              {props.title}
+            </Label>
+            {props.trailing}
+          </View>
+          <Label variant="caption" tone="muted" lines={1}>
             {props.kindText}
           </Label>
-          <If when={props.agents.length > 0}>
-            <View
-              style={{
-                width: border.hair,
-                height: space[12],
-                backgroundColor: c().border,
-                flexShrink: 0,
-              }}
-            />
-            <AssignedAgentIcons
-              agents={props.agents}
-              ticked={props.ticked}
-              emptyLabel={props.unenabledLabel}
-            />
-          </If>
         </View>
+        <If when={props.narrow && !props.picking}>
+          <Icon name="right" size={icon.sm} tone="faint" />
+        </If>
       </View>
-      <If when={props.narrow}>
-        <Icon name="right" size={icon.sm} tone="faint" />
+      <If when={props.agents.length > 0}>
+        <View
+          style={{
+            paddingHorizontal: space[12],
+            paddingBottom: space[12],
+          }}
+        >
+          <RuntimeShareChips
+            agents={props.agents}
+            stateOf={props.shareStateOf}
+            disabled={props.shareDisabled}
+            testID={props.shareTestID}
+            onToggle={props.onShareToggle}
+            onLocked={props.onShareLocked}
+          />
+        </View>
       </If>
     </View>
   );

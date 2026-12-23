@@ -3,7 +3,7 @@ import { control } from "../src/components/tokens";
 
 // Settings › Skills: master-detail split view, selection switching, SKILL.md preview & editor
 // (including unsaved-edit confirmation on dismiss), agent switches & rollback, placement conflict
-// resolution, folder/git install, batch & per-skill updates, "In your agents", Discover, and
+// resolution, folder/git install, batch & per-skill updates, unified native sharing, Discover, and
 // narrow-screen list -> detail -> Back preservation.
 
 const fixture = "./fixtures/skill-library.tsx";
@@ -174,7 +174,7 @@ test("the detail pane shows placements and resolves conflicts for both agents an
     "Codex",
     "/home/dev/.codex/skills/deploy",
     "Bob",
-    "A copy does not follow the library. It is written again when the skill is saved or updated",
+    "A copy does not follow the source. It is written again when the skill is saved or updated",
   ]);
   const projects = texts.indexOf("Projects");
   expect(texts.slice(projects, projects + 7)).toEqual([
@@ -183,7 +183,7 @@ test("the detail pane shows placements and resolves conflicts for both agents an
     "Kept as it was",
     "Codex",
     "/home/dev/notes/.yuki/skills/deploy",
-    "What stands there was kept. The library's skill is not placed here",
+    "What stands there was kept. Yuki's skill is not placed here",
     "Use the library's",
   ]);
   expect(count(app, "skills.resolve")).toBe(0);
@@ -226,7 +226,7 @@ test("unplaced and missing-folder skills explain their state and disable editing
   await selectSkill(app, "s-gone");
   const texts = app.texts();
   expect(texts).toContain(
-    "Its folder is gone from the library. Add it again, or remove it here",
+    "Its folder is gone from disk. Add it again, or remove it here",
   );
   expect(texts).toContain(
     "The top of SKILL.md could not be read, so it goes by its folder's name and says nothing of itself",
@@ -248,7 +248,7 @@ test("skills are added from local folders and git repositories, selecting the ne
 
   await app.press("label:Choose folder");
   await app.waitFor("label:skills");
-  expect(app.texts()).toContain("Copies into the library · ~");
+  expect(app.texts()).toContain("Copies into Yuki · ~");
   await app.press("label:skills");
   await app.wait(300);
   await app.waitFor("label:release-notes");
@@ -360,7 +360,7 @@ test("SKILL.md is edited, updates the inline preview on save, refuses duplicate 
   await app.clear(editor);
   await app.type(editor, "---\nname: deploy\n---\nMine now.");
   await app.press("label:Save");
-  await app.waitFor("text:A skill named deploy is already in the library");
+  await app.waitFor("text:A skill named deploy already exists");
   expect(app.value(editor)).toBe("---\nname: deploy\n---\nMine now.");
 
   await app.keyboard.press("escape");
@@ -452,7 +452,7 @@ test("removing a skill asks first and moves selection to the adjacent skill", as
 
 test("empty, batch-update, folder files, new skill, Discover, and load-error states work end to end", async () => {
   const empty = await page({ variant: "empty" });
-  expect(empty.texts()).toContain("No skills in the library yet");
+  expect(empty.texts()).toContain("No skills yet");
   expect(empty.enabled("label:Add skill")).toBe(true);
 
   const missing = await page({ variant: "missing" });
@@ -500,8 +500,8 @@ test("empty, batch-update, folder files, new skill, Discover, and load-error sta
 
   // Discover installs from skills.sh and selects the installed skill.
   await app.press("label:Discover");
-  await app.waitUntil(() => app.count("label:Add") === 2);
-  await app.press("label:Add >> nth=1");
+  await app.waitUntil(() => app.count("label:Add") === 1);
+  await app.press("label:Add >> nth=0");
   await app.waitUntil(() =>
     called(
       app,
@@ -512,49 +512,64 @@ test("empty, batch-update, folder files, new skill, Discover, and load-error sta
   expect(lit(app, "id:skill-row-s-agent-browser")).toBe(true);
 });
 
-const faceLit = (app: App, id: string): boolean =>
-  app.viewStyle(`id:${id}`)?.opacity === 1;
-const ticked = (app: App, selector: string): boolean =>
-  String(app.accessibility(selector)?.checked) === "true";
-
-test("In your agents lists unimported skills, supports Bring in picker, multi-select, and agent filtering", async () => {
+test("unified single list merges native & ~/.agents/skills with clickable sharing chips, protects originals, and supports batch sharing and agent filtering", async () => {
   const app = await page();
-  await app.waitFor("label:Bring in");
-  for (const id of ["ada", "lin", "bob"]) {
-    expect(faceLit(app, `skill-has-pdf-${id}`)).toBe(true);
-    expect(faceLit(app, `skill-has-lint-${id}`)).toBe(false);
-  }
-  await app.press("label:Bring in >> nth=1");
-  await app.waitFor("role:menu");
-  expect(app.accessibility("role:menu >> label:Rex")).toMatchObject({
-    disabled: true,
-    description: "No skills folder for this runtime",
-  });
-  await app.press("role:menu >> label:Ada");
-  await app.press("role:menu >> label:Bring in");
-  await app.waitUntil(() =>
-    called(
-      app,
-      'skills.importSkill {"key":"/home/dev/.agents/skills/lint","agents":["ada"]}',
-    ),
-  );
-  await app.waitFor("text:lint is in the library now, for Ada");
-  expect(lit(app, "id:skill-row-s-lint")).toBe(true);
+  await app.waitFor("id:skill-row-native:lint");
 
+  // Single unified list: no "In your agents", no "Bring in", no "Bring all in".
+  const texts = app.texts();
+  expect(texts).not.toContain("In your agents");
+  expect(texts).not.toContain("Bring in");
+  expect(texts).not.toContain("Bring all in");
+
+  // Native original (`pdf`) has Ada, Lin, Bob lit natively; `~/.agents/skills` (`lint`) has Bob lit via shared folder and Ada unlit.
+  expect(lit(app, "id:skill-row-chip-native:pdf-ada")).toBe(true);
+  expect(lit(app, "id:skill-row-chip-native:pdf-bob")).toBe(true);
+  expect(lit(app, "id:skill-row-chip-native:lint-bob")).toBe(true);
+  expect(lit(app, "id:skill-row-chip-native:lint-ada")).toBe(false);
+  expect(app.accessibility("id:skill-row-chip-native:lint-rex")?.disabled).toBe(
+    true,
+  );
+
+  // Clicking the shared-folder chip (Bob) explains why it isn't removed; clicking Ada directly shares via symlink!
+  await app.press("id:skill-row-chip-native:lint-bob");
+  await app.waitFor("text:Bob reads this directly from ~/.agents/skills");
+  expect(count(app, "skills.setAgents")).toBe(0);
+
+  await app.press("id:skill-row-chip-native:lint-ada");
+  await app.waitUntil(() =>
+    called(app, 'skills.setAgents {"id":"native:lint","agents":["bob","ada"]}'),
+  );
+  expect(lit(app, "id:skill-row-chip-native:lint-ada")).toBe(true);
+
+  // Clicking the native skill row opens its SKILL.md preview inline and hides destructive Remove.
+  await app.press("id:skill-row-native:pdf");
+  await app.waitUntil(() =>
+    app.texts().some((t) => t.includes("# PDF reader")),
+  );
+  expect(app.texts()).toContain("Original");
+  expect(app.count("label:Remove…")).toBe(0);
+
+  // Batch mode shares selected skills to a target runtime.
+  await app.press("label:Batch");
+  await app.waitFor("label:Select all");
+  await app.press("id:skill-row-s-tidy");
+  await app.waitFor("text:1 selected");
+  await app.press("label:Share to");
+  await app.waitFor("role:menu");
+  await app.press("role:menu >> label:Ada");
+  await app.waitUntil(() =>
+    called(app, 'skills.setAgents {"id":"s-tidy","agents":["ada"]}'),
+  );
+  await app.waitFor("text:Shared 1 items with Ada");
+  await app.press("label:Done");
+
+  // Agent filter lists counts across the unified list.
   await app.press("label:Filter by agent");
   await app.waitFor("role:menu");
   await app.press("role:menu >> label:Rex");
   await app.waitUntil(() => !app.shows("role:menu"));
   await app.waitFor("text:Rex has no skill");
-
-  const stubborn = await page({ variant: "stubborn" });
-  await stubborn.waitFor("label:Bring in");
-  await stubborn.press("label:Select");
-  await stubborn.press("label:Select all");
-  expect(ticked(stubborn, "label:Select all")).toBe(true);
-  await stubborn.press("label:Bring in");
-  await stubborn.waitFor("text:1 brought in");
-  await stubborn.waitFor("text:lint's folder could not be read");
 });
 
 test("narrow screen and Chinese navigate list -> detail -> file viewer -> Back while preserving selection, search, and scroll", async () => {
@@ -602,23 +617,37 @@ test("narrow screen and Chinese navigate list -> detail -> file viewer -> Back w
   expect(app.value("label:Search skills")).toBe("release");
   expect(lit(app, "id:skill-row-s-notes")).toBe(true);
 
-  // Chinese localization and phone picker sheet.
+  // Chinese localization on phone: unified list, inline chip toggle without pushing detail, no Bring in copy.
   const zh = await page({ width: 390, locale: "zh-CN" });
-  for (const text of [
-    "技能",
-    "冲突",
-    "有更新",
-    "文件夹不见了",
-    "未启用",
-    "智能体自己就有的",
-  ])
+  for (const text of ["技能", "冲突", "有更新", "文件夹不见了", "批量"])
     expect(zh.texts()).toContain(text);
-  await zh.press("label:带进来 >> nth=0");
-  await zh.waitFor("id:menu-grabber");
-  expect(zh.layout("role:menu")!.width).toBeLessThanOrEqual(390);
-  expect(zh.layout("role:menu >> label:Bob")!.height).toBeGreaterThanOrEqual(
-    control.touch,
+  for (const gone of ["带进来", "全部带进来", "智能体自己就有的"])
+    expect(zh.texts()).not.toContain(gone);
+  await zh.scroll("id:skills-list-scroll", 400);
+  await zh.waitFor("id:skill-row-chip-native:lint-ada");
+  await zh.press("id:skill-row-chip-native:lint-ada");
+  await zh.waitUntil(() =>
+    called(zh, 'skills.setAgents {"id":"native:lint","agents":["bob","ada"]}'),
   );
+  expect(zh.shows("id:library-detail-pane")).toBe(false);
+
+  // Tablet layout (900px) renders master-detail side by side with inline chip sharing.
+  const tablet = await page({ width: 900 });
+  await tablet.waitFor("id:library-detail-pane");
+  expect(tablet.texts()).not.toContain("In your agents");
+  expect(tablet.texts()).not.toContain("Bring in");
+  const listBox = tablet.layout("id:skills-list-scroll")!;
+  const detailBox = tablet.layout("id:library-detail-pane")!;
+  expect(detailBox.x).toBeGreaterThanOrEqual(listBox.x + listBox.width - 2);
+  expect(detailBox.x + detailBox.width).toBeLessThanOrEqual(900);
+  await tablet.press("id:skill-row-chip-native:lint-ada");
+  await tablet.waitUntil(() =>
+    called(
+      tablet,
+      'skills.setAgents {"id":"native:lint","agents":["bob","ada"]}',
+    ),
+  );
+  tablet.dispose();
 });
 
 test("skills.read discards out-of-order responses and surfaces read failures instead of empty state", async () => {

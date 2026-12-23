@@ -1,11 +1,11 @@
 import type {
   AgentView,
   ConversationSummary,
-  McpFoundView,
   McpHealth,
   McpMarketView,
   McpServerView,
   McpToolView,
+  McpUnreadFile,
   ProjectView,
 } from "@yuki/client-contracts";
 import { WireError } from "@yuki/client-contracts/wire";
@@ -27,18 +27,9 @@ import { NotificationHost } from "../../src/components/notifications";
 import { McpSettings } from "../../src/pages/settings/mcp/server-list";
 import { createHost, Host } from "../../src/services/host";
 
-// Settings › MCP servers over a host that has the catalog as a library: five servers of the
-// list (`context7` answering with twelve tools; `figma`, an address that asks for a sign-in;
-// `notes`, whose command is not on the PATH; `old`, switched off; `fresh`, never asked, so the
-// page asks it), two servers the agents' own files have, and what the Registry lists. Every
-// call is logged as `<target>.<action> <json>`, and what the host keeps follows each call as a
-// host's would. Storage `yuki.appearance.palette` picks the skin. The URL names a variant:
-// `empty` (no server yet), `many` (twelve servers, so the list can be searched), `missing`
-// (the host names the catalog's calls but answers nothing for it), `alone` (no agent, so
-// there is nobody to choose from when bringing one in), `stubborn` (the browser's server
-// cannot be brought in), `unread` (two of the agents' own files are there and could not be
-// read to the end), `workspace` (the whole workspace over the same host, to reach Settings the
-// way the user does).
+// Settings › MCP servers over a unified single-list host: catalog servers (`context7`, `figma`,
+// `notes`, `old`, `fresh`) merged directly with native runtime servers (`linear` owned by Claude
+// and Codex; `browser` owned by Claude) in one list with clickable runtime chips.
 
 const now = Date.now();
 
@@ -82,7 +73,6 @@ const project: ProjectView = {
   updatedAt: now,
 };
 
-/** One chat, so the workspace's chat page has a list. */
 const group: ConversationSummary = {
   id: "group",
   projectId: "p-notes",
@@ -136,6 +126,9 @@ function server(
     retryAt: null,
     signIn: null,
     updatedAt: 1,
+    origin: "catalog",
+    nativeRuntimes: [],
+    syncedRuntimes: [],
     ...extra,
   };
 }
@@ -160,6 +153,7 @@ function initialServers(variant: string): McpServerView[] {
       about: "Up-to-date documentation of libraries",
       health: well(12, "context7"),
       updatedAt: 11,
+      syncedRuntimes: ["claude", "codex"],
     }),
     server("s-figma", "figma", {
       transport: "http",
@@ -185,41 +179,43 @@ function initialServers(variant: string): McpServerView[] {
       updatedAt: 13,
     }),
     server("s-old", "old", { enabled: false, agents: [], updatedAt: 14 }),
-    // Never asked: the page asks it for its tools as it opens.
     server("s-fresh", "fresh", { updatedAt: 15 }),
+    // Native runtime servers merged directly into the single unified list.
+    server("native:k-linear", "linear", {
+      command: "npx",
+      args: ["-y", "mcp-remote", "https://mcp.linear.app/mcp"],
+      agents: ["ada", "bob"],
+      origin: "native",
+      nativeRuntimes: [
+        { runtime: "claude", file: "/home/dev/.claude.json", name: "linear" },
+        {
+          runtime: "codex",
+          file: "/home/dev/.codex/config.toml",
+          name: "linear",
+        },
+      ],
+      updatedAt: 0,
+    }),
+    server("native:k-browser", "browser", {
+      command: "npx",
+      args: ["-y", "@agent-infra/mcp-server-browser"],
+      agents: ["ada"],
+      origin: "native",
+      nativeRuntimes: [
+        { runtime: "claude", file: "/home/dev/.claude.json", name: "browser" },
+      ],
+      updatedAt: 0,
+    }),
   ];
 }
 
-const found: McpFoundView[] = [
-  {
-    key: "k-linear",
-    name: "linear",
-    transport: "stdio",
-    command: "npx",
-    args: ["-y", "mcp-remote", "https://mcp.linear.app/mcp"],
-    url: null,
-    envNames: [],
-    headerNames: [],
-    from: [
-      { runtime: "claude", file: "/home/dev/.claude.json" },
-      { runtime: "codex", file: "/home/dev/.codex/config.toml" },
-    ],
-    // Ada's runtime is Claude Code and Bob's Codex: both already have it.
-    has: ["ada", "bob"],
-  },
-  {
-    key: "k-browser",
-    name: "browser",
-    transport: "stdio",
-    command: "npx",
-    args: ["-y", "@agent-infra/mcp-server-browser"],
-    url: null,
-    envNames: [],
-    headerNames: [],
-    from: [{ runtime: "claude", file: "/home/dev/.claude.json" }],
-    has: ["ada"],
-  },
-];
+const unreadFor = (variant: string): McpUnreadFile[] =>
+  variant === "unread"
+    ? [
+        { runtime: "codex", file: "/home/ada/.codex/config.toml" },
+        { runtime: "cursor", file: "/home/ada/.cursor/mcp.json" },
+      ]
+    : [];
 
 const market = (
   name: string,
@@ -279,6 +275,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
     const host = createHost();
     const calls = signal<string[]>([]);
     let servers = initialServers(variant);
+    const unread = unreadFor(variant);
     const list = <T,>(items: T[]) => ({
       sections: { list: items },
       revisions: {},
@@ -289,7 +286,11 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
         ...state,
         targets: {
           ...state.targets,
-          mcp: { version: 1, revisions: {}, sections: { list: servers } },
+          mcp: {
+            version: 1,
+            revisions: {},
+            sections: { list: servers, unread },
+          },
         },
       }));
     host.state.update((state) => ({
@@ -306,8 +307,6 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
         "mcp.check",
         "mcp.tools",
         "mcp.reconnect",
-        "mcp.found",
-        "mcp.import",
         "mcp.market",
         "mcp.login",
         "mcp.completeLogin",
@@ -316,7 +315,6 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
       ],
       targets: {
         ...state.targets,
-        // `alone`: no agent at all, so there is nobody to choose from.
         agents: list(variant === "alone" ? [] : agents),
         sshHosts: list(
           multiple
@@ -358,12 +356,15 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
         ...(variant === "missing"
           ? {}
           : {
-              mcp: { version: 1, revisions: {}, sections: { list: servers } },
+              mcp: {
+                version: 1,
+                revisions: {},
+                sections: { list: servers, unread },
+              },
             }),
       },
       missing: variant === "missing" ? { mcp: true } : state.missing,
     }));
-    // A host that has said hello: what it has is what it named.
     host.everConnected.set(true);
     host.address.set({ origin: "http://example.invalid" });
     const refuse = (code: string, message: string): never => {
@@ -394,6 +395,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                 health: well(1, "remote-docs"),
               }),
             ],
+            unread: [],
           },
           result: { servers: [] },
         } as T;
@@ -403,9 +405,8 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
         const found0 = servers.find((item) => item.id === id);
         return found0 ?? refuse("notFound", `no server is ${id}`);
       };
-      /** The server as the host keeps it now: written to its list, and sent back. */
-      const put = (next: McpServerView): T => {
-        servers = servers.map((item) => (item.id === next.id ? next : item));
+      const put = (oldId: string, next: McpServerView): T => {
+        servers = servers.map((item) => (item.id === oldId ? next : item));
         draw();
         return { server: next } as T;
       };
@@ -413,7 +414,9 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
         case "check": {
           const ids =
             (input.ids as string[] | undefined) ??
-            servers.filter((one) => one.enabled).map((one) => one.id);
+            servers
+              .filter((one) => one.enabled && one.origin !== "native")
+              .map((one) => one.id);
           const asked = ids.map((asked) => {
             const row = servers.find(
               (item) => item.id === asked,
@@ -441,11 +444,35 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
         case "update": {
           if (variant === "fail-write")
             return refuse("unavailable", "the catalog could not be written");
-          const next = {
-            ...one(),
-            ...(input.agents === undefined
-              ? {}
-              : { agents: input.agents as string[] }),
+          const cur = one();
+          if (variant === "stubborn" && cur.id === "native:k-browser")
+            return refuse(
+              "unavailable",
+              "the browser's server could not be synced",
+            );
+          const nextAgents =
+            input.agents === undefined
+              ? cur.agents
+              : (input.agents as string[]);
+          const nativeRts = new Set(
+            (cur.nativeRuntimes ?? []).map((n) => n.runtime),
+          );
+          const syncedRts = nextAgents
+            .map((a) =>
+              a.startsWith("runtime:")
+                ? a.slice(8)
+                : agents.find((p) => p.id === a)?.runtime,
+            )
+            .filter(
+              (rt): rt is string => rt !== undefined && !nativeRts.has(rt),
+            );
+          const promotedId = cur.origin === "native" ? `s-${cur.name}` : cur.id;
+          const next: McpServerView = {
+            ...cur,
+            id: promotedId,
+            origin: "catalog",
+            agents: nextAgents,
+            syncedRuntimes: [...new Set(syncedRts)],
             ...(input.enabled === undefined
               ? {}
               : { enabled: input.enabled as boolean }),
@@ -458,7 +485,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
               : { disabledTools: input.disabledTools as string[] }),
             updatedAt: 100,
           };
-          return put(next);
+          return put(cur.id, next);
         }
         case "add": {
           const made = server(`s-${String(input.name)}`, String(input.name), {
@@ -479,49 +506,6 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           servers = servers.filter((item) => item.id !== id);
           draw();
           return { id } as T;
-        case "found":
-          return {
-            servers: found.filter(
-              (item) => !servers.some((row) => row.name === item.name),
-            ),
-            // In `unread`: files the host could not read to the end.
-            ...(variant === "unread"
-              ? {
-                  unread: [
-                    { runtime: "codex", file: "/home/ada/.codex/config.toml" },
-                    { runtime: "cursor", file: "/home/ada/.cursor/mcp.json" },
-                  ],
-                }
-              : {}),
-          } as T;
-        case "import": {
-          const item = found.find((entry) => entry.key === input.key);
-          if (!item) return refuse("notFound", "no such server was found");
-          // As the host does: asked for none in particular, every agent whose runtime does not
-          // already have it; in `stubborn`, the browser's cannot be brought in.
-          if (variant === "stubborn" && item.key === "k-browser")
-            return refuse(
-              "unavailable",
-              "the browser's server could not be read",
-            );
-          const made = server(`s-${item.name}`, item.name, {
-            command: item.command,
-            args: item.args,
-            transport: item.transport,
-            url: item.url,
-            agents:
-              (input.agents as string[] | undefined) ??
-              agents
-                .filter(
-                  (one) => variant !== "alone" && !item.has.includes(one.id),
-                )
-                .map((one) => one.id),
-            updatedAt: 100,
-          });
-          servers = [...servers, made];
-          draw();
-          return { server: made } as T;
-        }
         case "market": {
           const words = String(input.query ?? "");
           return {
@@ -545,10 +529,10 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
         case "completeLogin": {
           if (input.callback !== "http://127.0.0.1:51515/callback?code=ok")
             refuse("oauth", "that address is not the one the provider sent");
-          return put({ ...one(), auth: "signed_in", signIn: null });
+          return put(id, { ...one(), auth: "signed_in", signIn: null });
         }
         case "logout":
-          return put({ ...one(), auth: "none", signIn: null });
+          return put(id, { ...one(), auth: "none", signIn: null });
       }
       return {} as T;
     };

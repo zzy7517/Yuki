@@ -273,8 +273,23 @@ export function SkillDetail(props: {
     props.agents.some((one) => one.id.startsWith("runtime:")) ||
     host.can("agents.library");
 
+  const isNative = () => skill().origin === "native";
+
+  const isTargetLocked = (runtime: string): "native" | "shared" | undefined => {
+    if (skill().nativeRuntimes?.includes(runtime) === true) return "native";
+    if (skill().sharedRuntimes?.includes(runtime) === true) return "shared";
+    return undefined;
+  };
+
+  const isTargetActive = (agent: LibraryTarget): boolean => {
+    const rt = agent.id.startsWith("runtime:")
+      ? agent.id.slice(8)
+      : agent.runtime;
+    return isTargetLocked(rt) !== undefined || assignedTo(agent, props.ticked);
+  };
+
   const enabledCount = () =>
-    props.agents.filter((agent) => assignedTo(agent, props.ticked)).length;
+    props.agents.filter((agent) => isTargetActive(agent)).length;
 
   const enabledSummary = (): string => {
     const count = enabledCount();
@@ -295,13 +310,29 @@ export function SkillDetail(props: {
       (agent) => tickBlocked(agent, props.roots, props.primaryId) === undefined,
     );
 
+  const editableTargets = () =>
+    ableTargets().filter((agent) => {
+      const rt = agent.id.startsWith("runtime:")
+        ? agent.id.slice(8)
+        : agent.runtime;
+      return isTargetLocked(rt) === undefined;
+    });
+
   const everyone = () =>
     ableTargets().length > 0 &&
-    ableTargets().every((agent) => assignedTo(agent, props.ticked));
+    ableTargets().every((agent) => isTargetActive(agent));
 
   const toggleAll = (): void => {
     if (!props.canWrite || working() || skill().missing) return;
-    const next = everyone() ? [] : ableTargets().map((one) => one.id);
+    const keptLocked = ableTargets()
+      .filter((agent) => {
+        const rt = agent.id.startsWith("runtime:")
+          ? agent.id.slice(8)
+          : agent.runtime;
+        return isTargetLocked(rt) !== undefined;
+      })
+      .map((one) => one.id);
+    const next = everyone() ? keptLocked : ableTargets().map((one) => one.id);
     void setAgents(next);
   };
 
@@ -332,16 +363,20 @@ export function SkillDetail(props: {
       return props.runtimes.map((rt) => {
         const key = "runtime:" + rt.id;
         const target = targetById.get(key);
-        const checked = assignedTo(
-          target ?? { id: key, name: rt.label },
-          props.ticked,
-        );
-        const blocked = target
-          ? tickBlocked(target, props.roots, props.primaryId)
-          : undefined;
+        const locked = isTargetLocked(rt.id);
+        const checked =
+          locked !== undefined ||
+          assignedTo(target ?? { id: key, name: rt.label }, props.ticked);
+        const blocked =
+          locked === undefined && target
+            ? tickBlocked(target, props.roots, props.primaryId)
+            : undefined;
         const reason = runtimeReason(rt);
         const placement = placementByRuntime.get(rt.id);
         const rootDir = rootByRuntime.get(rt.id);
+        const nativePlace = skill().nativePlaces?.find(
+          (p) => p.where === rt.id,
+        );
         const tags: StatusTag[] = [];
         if (reason !== undefined) {
           tags.push({
@@ -353,6 +388,11 @@ export function SkillDetail(props: {
                   ? "warning"
                   : "neutral",
           });
+        }
+        if (locked === "native") {
+          tags.push({ label: uiText("libraryNativeOriginal") });
+        } else if (locked === "shared") {
+          tags.push({ label: uiText("librarySharedDir") });
         }
         if (blocked !== undefined) {
           tags.push({ label: uiText(blocked) });
@@ -368,7 +408,13 @@ export function SkillDetail(props: {
                   : "neutral",
           });
         }
+        const sharedPath =
+          locked === "shared" && props.roots?.sharedDirectory !== undefined
+            ? `${props.roots.sharedDirectory}/${skill().name}`
+            : undefined;
         const path =
+          nativePlace?.path ??
+          sharedPath ??
           placement?.directory ??
           (rootDir !== undefined ? `${rootDir}/${skill().name}` : undefined);
         const detail =
@@ -389,18 +435,31 @@ export function SkillDetail(props: {
             working() ||
             skill().missing ||
             target === undefined ||
-            blocked !== undefined,
+            blocked !== undefined ||
+            locked !== undefined,
           target,
         };
       });
     }
 
     return props.agents.map((agent) => {
-      const checked = assignedTo(agent, props.ticked);
-      const blocked = tickBlocked(agent, props.roots, props.primaryId);
+      const locked = isTargetLocked(agent.runtime);
+      const checked = locked !== undefined || assignedTo(agent, props.ticked);
+      const blocked =
+        locked === undefined
+          ? tickBlocked(agent, props.roots, props.primaryId)
+          : undefined;
       const placement = placementByRuntime.get(agent.runtime);
       const rootDir = rootByRuntime.get(agent.runtime);
+      const nativePlace = skill().nativePlaces?.find(
+        (p) => p.where === agent.runtime,
+      );
       const tags: StatusTag[] = [];
+      if (locked === "native") {
+        tags.push({ label: uiText("libraryNativeOriginal") });
+      } else if (locked === "shared") {
+        tags.push({ label: uiText("librarySharedDir") });
+      }
       if (blocked !== undefined) {
         tags.push({ label: uiText(blocked) });
       } else if (
@@ -418,9 +477,15 @@ export function SkillDetail(props: {
                 : "neutral",
         });
       }
+      const sharedPath =
+        locked === "shared" && props.roots?.sharedDirectory !== undefined
+          ? `${props.roots.sharedDirectory}/${skill().name}`
+          : undefined;
       const path =
         blocked === undefined
-          ? (placement?.directory ??
+          ? (nativePlace?.path ??
+            sharedPath ??
+            placement?.directory ??
             (rootDir !== undefined ? `${rootDir}/${skill().name}` : undefined))
           : undefined;
       const detail =
@@ -441,7 +506,8 @@ export function SkillDetail(props: {
           !props.canWrite ||
           working() ||
           skill().missing ||
-          blocked !== undefined,
+          blocked !== undefined ||
+          locked !== undefined,
         target: agent,
       };
     });
@@ -514,7 +580,7 @@ export function SkillDetail(props: {
                 />
               </If>
             </If>
-            <If when={!props.narrow && skill().missing}>
+            <If when={!props.narrow && !isNative() && skill().missing}>
               <Button
                 label={uiText("edit")}
                 icon="pencil"
@@ -523,17 +589,19 @@ export function SkillDetail(props: {
                 onPress={props.onEdit}
               />
             </If>
-            <Button
-              label={uiText("libraryRemoveEllipsis")}
-              accessibilityLabel={uiText("remove2")}
-              icon="trash"
-              size={control.md}
-              disabled={working() || !props.canRemove}
-              onPress={() => {
-                confirmFailure.set(undefined);
-                confirming.set("remove");
-              }}
-            />
+            <If when={!isNative()}>
+              <Button
+                label={uiText("libraryRemoveEllipsis")}
+                accessibilityLabel={uiText("remove2")}
+                icon="trash"
+                size={control.md}
+                disabled={working() || !props.canRemove}
+                onPress={() => {
+                  confirmFailure.set(undefined);
+                  confirming.set("remove");
+                }}
+              />
+            </If>
           </>
         }
       />
@@ -599,7 +667,7 @@ export function SkillDetail(props: {
         <SettingGroup
           title={uiText("libraryDefinition")}
           actions={
-            !props.narrow ? (
+            !props.narrow && !isNative() ? (
               <Button
                 label={uiText("edit")}
                 icon="pencil"
@@ -642,7 +710,7 @@ export function SkillDetail(props: {
         <SettingGroup title={uiText("libraryFiles")}>
           <SkillFiles
             skillId={skill().id}
-            onEdit={props.onEdit}
+            onEdit={isNative() ? undefined : props.onEdit}
             onRead={props.onRead}
           />
         </SettingGroup>
@@ -653,7 +721,7 @@ export function SkillDetail(props: {
         <SettingGroup
           title={text(isRuntimeMode() ? "runtimes" : "agents")}
           actions={
-            ableTargets().length > 1 ? (
+            editableTargets().length > 0 && ableTargets().length > 1 ? (
               <AgentChip
                 testID={`skill-chip-${skill().id}-all`}
                 label={uiText("libraryEveryAgent")}
@@ -717,7 +785,12 @@ export function SkillDetail(props: {
 
       {/* Where it is placed */}
       <SettingGroup title={uiText("libraryWhere")}>
-        <If when={userPlacements().length === 0}>
+        <If
+          when={
+            userPlacements().length === 0 &&
+            (skill().nativePlaces?.length ?? 0) === 0
+          }
+        >
           <SettingCell>
             <View style={{ padding: space[16] }}>
               <Label variant="small" tone="muted">
@@ -730,6 +803,27 @@ export function SkillDetail(props: {
             </View>
           </SettingCell>
         </If>
+        <Each
+          of={skill().nativePlaces ?? []}
+          key={(one) => `${one.where}:${one.path}`}
+        >
+          {(one) => (
+            <SettingCell>
+              <View style={{ padding: space[16], gap: space[2] }}>
+                <Label weight={weight.medium} lines={1}>
+                  {one().where === "agents"
+                    ? uiText("librarySourceShared")
+                    : runtimeName(one().where)}
+                </Label>
+                <Selectable>
+                  <Label variant="caption" mono tone="muted">
+                    {one().path}
+                  </Label>
+                </Selectable>
+              </View>
+            </SettingCell>
+          )}
+        </Each>
         <Each of={userPlacements()} key={(one) => one.where}>
           {(one) => (
             <SettingCell>

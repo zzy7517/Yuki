@@ -41,7 +41,6 @@ import {
 import { basename, join, resolve } from "node:path";
 import type {
   ProjectSkillView,
-  SkillFoundView,
   SkillLibraryArgs,
   SkillLibraryResults,
   SkillPlacementView,
@@ -60,12 +59,11 @@ import {
 } from "../projects";
 import { messageOf, type Store } from "../store";
 import { type Args, op, publish, Refusal } from "../wire";
-import { Backups, stampOf } from "./backups";
+import { Backups } from "./backups";
 import { Catalog, type NewSkill, type SkillRow } from "./catalog";
 import {
   copyFolder,
   FolderHashes,
-  move,
   type SkillsInside,
   skillsInside,
   skillFile,
@@ -92,6 +90,7 @@ import {
   PROJECT_DIRS,
   projectWhere,
   said,
+  sharedSkillsDir,
   skillRoots,
   standingAt,
   type Standing,
@@ -100,10 +99,16 @@ import {
   userWhere,
 } from "./place";
 import {
+  discoverNativeSkills,
+  isPresentInSharedDir,
+  NATIVE_SKILL_PREFIX,
+  SkillAppliedStore,
+  syncNativeSkill,
+  type NativeSkill,
+} from "./native-sync";
+import {
   checkUpdates,
   files,
-  found,
-  importSkill,
   install,
   probe,
   readFileOf,
@@ -216,6 +221,7 @@ const labelOf = (one: Placement, name: string): string =>
 
 export class Library {
   readonly #catalog: Catalog;
+  readonly #applied: SkillAppliedStore;
   readonly #backups: Backups;
   readonly #hashes = new FolderHashes();
   /** `<data dir>/skills`: a skill's own folder is its id in it. */
@@ -235,12 +241,16 @@ export class Library {
   readonly #worn = new Set<string>();
   /** Why the last try could not place a skill at a placement, by skill and placement: what a view says where nothing stands. */
   readonly #lastWhy = new Map<string, string>();
+  /** Last native sync errors by native skill id and runtime. */
+  readonly #nativeErrors = new Map<string, Record<string, string>>();
 
   constructor(private readonly deps: SkillsDeps) {
-    this.#catalog = new Catalog(deps.store, deps.now ?? Date.now);
+    const now = deps.now ?? Date.now;
+    this.#catalog = new Catalog(deps.store, now);
+    this.#applied = new SkillAppliedStore(deps.store, now);
     this.#backups = new Backups(
       join(deps.dataDir, "skill-backups"),
-      deps.now ?? Date.now,
+      now,
       deps.warn,
     );
     this.#dir = join(deps.dataDir, "skills");
@@ -362,10 +372,14 @@ export class Library {
       ids.push(agentId);
       ticked.set(agent.runtime, ids);
     }
+    const inShared = isPresentInSharedDir(this.deps.home, row.name);
     const out: Wanted[] = [];
     for (const root of this.roots()) {
       const ids = ticked.get(root.runtime);
       if (ids === undefined) continue;
+      // Avoid creating duplicate symlinks for runtimes that already read `~/.agents/skills`
+      // when this skill is already present there.
+      if (inShared && root.readsShared) continue;
       out.push({
         where: userWhere(root.runtime),
         scope: "user",
@@ -435,7 +449,7 @@ export class Library {
       if (key.startsWith(`${id}\u0000`)) this.#lastWhy.delete(key);
   }
 
-  /** A skill as the page sees it. */
+  /** A catalog skill as the page sees it. */
   view(
     row: SkillRow,
     agents: ReadonlyMap<string, AgentRecord>,
@@ -448,6 +462,27 @@ export class Library {
       ...this.userWanted(row, agents),
       ...this.projectWanted(row, projects),
     ];
+    const placements = missing
+      ? wanted.map((one) =>
+          this.shown(one, { state: "error", detail: GONE }, kept),
+        )
+      : wanted.map((one) =>
+          this.shown(one, this.standingOf(row.id, folder, one), kept),
+        );
+    const inShared = isPresentInSharedDir(this.deps.home, row.name);
+    const sharedRuntimes = inShared
+      ? this.roots()
+          .filter((root) => root.readsShared)
+          .map((root) => root.runtime)
+      : [];
+    const syncedRuntimes = placements
+      .filter(
+        (one) =>
+          one.scope === "user" &&
+          one.runtime !== null &&
+          (one.state === "linked" || one.state === "copied"),
+      )
+      .map((one) => one.runtime as string);
     return {
       id: row.id,
       name: row.name,
@@ -457,34 +492,146 @@ export class Library {
           ? { kind: "git", url: row.source, ref: row.ref, subPath: row.subPath }
           : { kind: "folder", path: row.source },
       agents: [...row.agents],
-      // What was changed in the library since the skill was added or last updated.
       edited: !missing && this.#hashes.of(folder) !== row.hash,
       missing,
       frontmatter: row.frontmatter,
       update: row.update,
-      placements: missing
-        ? // Nothing placed for it is the library's skill any more, a link to it least of all.
-          wanted.map((one) =>
-            this.shown(one, { state: "error", detail: GONE }, kept),
-          )
-        : wanted.map((one) =>
-            this.shown(one, this.standingOf(row.id, folder, one), kept),
-          ),
+      placements,
       projects: [...projects],
+      origin: "catalog",
+      nativePlaces: [],
+      nativeRuntimes: [],
+      sharedRuntimes,
+      syncedRuntimes,
     };
   }
 
-  /** Every skill, by name. */
+  /** Native skills discovered in runtime folders and `~/.agents/skills`. */
+  discoverNative(): NativeSkill[] {
+    return discoverNativeSkills({
+      home: this.deps.home,
+      roots: this.roots(),
+      libraryDir: this.#dir,
+      catalogTaken: (name) => this.taken(name),
+      applied: this.#applied.list(),
+    });
+  }
+
+  /** Agent / runtime keys corresponding to a set of runtimes on the primary machine. */
+  #targetKeysForRuntimes(
+    runtimes: Iterable<string>,
+    agents: ReadonlyMap<string, AgentRecord>,
+  ): string[] {
+    const rtSet = new Set(runtimes);
+    const out = new Set<string>();
+    for (const rt of rtSet) out.add(`runtime:${rt}`);
+    for (const agent of agents.values()) {
+      if (
+        (agent.machineId ?? this.deps.primary) === this.deps.primary &&
+        rtSet.has(agent.runtime)
+      ) {
+        out.add(agent.id);
+      }
+    }
+    return [...out];
+  }
+
+  /** One native skill as the unified list sees it. */
+  nativeView(
+    one: NativeSkill,
+    agents: ReadonlyMap<string, AgentRecord>,
+  ): SkillView {
+    const appliedRecs = this.#applied.forSource(one.realPath);
+    const syncedRuntimes: string[] = [];
+    const placements: SkillPlacementView[] = [];
+    const errors = this.#nativeErrors.get(one.id) ?? {};
+
+    for (const rec of appliedRecs) {
+      const standing = standingAt(one.id, one.realPath, rec.targetPath);
+      if (standing.state === "linked" || standing.state === "copied") {
+        if (!syncedRuntimes.includes(rec.runtime)) {
+          syncedRuntimes.push(rec.runtime);
+        }
+      }
+      placements.push(
+        placementView(
+          {
+            where: userWhere(rec.runtime),
+            scope: "user",
+            runtime: rec.runtime,
+            directory: rec.targetPath,
+            agents: [`runtime:${rec.runtime}`],
+          },
+          standing,
+          false,
+        ),
+      );
+    }
+    for (const [runtime, detail] of Object.entries(errors)) {
+      if (placements.some((p) => p.runtime === runtime)) continue;
+      const root = this.roots().find((r) => r.runtime === runtime);
+      if (root === undefined) continue;
+      placements.push({
+        where: userWhere(runtime),
+        scope: "user",
+        runtime,
+        directory: join(root.directory, one.name),
+        agents: [`runtime:${runtime}`],
+        state: "error",
+        conflict: null,
+        detail,
+      });
+    }
+
+    const activeRuntimes = new Set<string>([
+      ...one.nativeRuntimes,
+      ...one.sharedRuntimes,
+      ...syncedRuntimes,
+    ]);
+    return {
+      id: one.id,
+      name: one.name,
+      description: one.description,
+      source: { kind: "folder", path: one.realPath },
+      agents: this.#targetKeysForRuntimes(activeRuntimes, agents),
+      edited: false,
+      missing: !this.here(one.realPath),
+      frontmatter: one.frontmatter,
+      update: null,
+      placements,
+      projects: [],
+      origin: "native",
+      nativePlaces: one.places,
+      nativeRuntimes: one.nativeRuntimes,
+      sharedRuntimes: one.sharedRuntimes,
+      syncedRuntimes,
+    };
+  }
+
+  /** Every skill (catalog + native), merged into one unified list sorted by name. */
   views(): SkillView[] {
     const agents = this.agentsById();
     const given = this.givenBySkill();
-    return this.#catalog
+    const catalogViews = this.#catalog
       .list()
       .map((row) => this.view(row, agents, given.get(row.id) ?? []));
+    const nativeViews = this.discoverNative().map((one) =>
+      this.nativeView(one, agents),
+    );
+    return [...catalogViews, ...nativeViews].sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
   }
 
-  /** One skill, by id: a refusal names what was asked for. */
+  /** One skill, by id (catalog UUID or `native:<hash>`). */
   one(id: string): SkillView {
+    if (id.startsWith(NATIVE_SKILL_PREFIX)) {
+      const found = this.discoverNative().find((item) => item.id === id);
+      if (found === undefined) {
+        throw new Refusal("notFound", `no skill is ${id}`, { id });
+      }
+      return this.nativeView(found, this.agentsById());
+    }
     return this.view(
       this.#catalog.require(id),
       this.agentsById(),
@@ -492,8 +639,61 @@ export class Library {
     );
   }
 
+  /** Resolve a readable on-disk folder for either a catalog skill or a native skill. */
+  readableFolderOf(id: string): string {
+    if (id.startsWith(NATIVE_SKILL_PREFIX)) {
+      const found = this.discoverNative().find((item) => item.id === id);
+      if (found === undefined) {
+        throw new Refusal("notFound", `no skill is ${id}`, { id });
+      }
+      if (!this.here(found.realPath)) {
+        throw new Refusal(
+          "missing",
+          `the folder of ${found.name} is gone from disk`,
+          { id },
+        );
+      }
+      return found.realPath;
+    }
+    const row = this.#catalog.require(id);
+    const folder = this.folderOf(row.id);
+    if (!this.here(folder)) throw this.missing(row);
+    return folder;
+  }
+
   rootsView(): SkillRootsView {
-    return { machineId: this.deps.primary, runtimes: this.roots() };
+    return {
+      machineId: this.deps.primary,
+      runtimes: this.roots().map((root) => ({
+        runtime: root.runtime,
+        directory: root.directory,
+        readsShared: root.readsShared,
+      })),
+      sharedDirectory: sharedSkillsDir(this.deps.home),
+    };
+  }
+
+  /** All known skills (catalog + native) for market deduplication. */
+  allKnownSkills(): {
+    name: string;
+    sourceKind: "folder" | "git";
+    source: string;
+    subPath: string | null;
+  }[] {
+    return [
+      ...this.#catalog.list().map((row) => ({
+        name: row.name,
+        sourceKind: row.sourceKind,
+        source: row.source,
+        subPath: row.subPath,
+      })),
+      ...this.discoverNative().map((one) => ({
+        name: one.name,
+        sourceKind: "folder" as const,
+        source: one.realPath,
+        subPath: null,
+      })),
+    ];
   }
 
   /** The skills each project is given, and how each stands in it; only projects that have skills. */
@@ -1060,122 +1260,6 @@ export class Library {
   }
 
   /**
-   * The agents that already read a found skill where it is: each of a runtime one of its folders
-   * belongs to, on the computer the library is on. They are ticked when it is taken in, whether
-   * or not others are asked for.
-   */
-  readersOf(one: Pick<SkillFoundView, "in">): string[] {
-    const readers = new Set(one.in.map((place) => place.where));
-    return this.deps.agents
-      .list()
-      .filter(
-        (agent) =>
-          readers.has(agent.runtime) &&
-          (agent.machineId ?? this.deps.primary) === this.deps.primary,
-      )
-      .map((agent) => agent.id);
-  }
-
-  /**
-   * Take a skill the agents already have of their own into the library (`found` in `more.ts`
-   * says where it is). Its files are copied in; what stood in each of those folders goes to the
-   * originals, where nothing trims it; and a link to the library's copy stands where it was,
-   * in each of them. The agents whose runtime read one of those folders are ticked for it, and
-   * so is each of `agents`. The readers cannot be left out: a link is left where the skill was
-   * found, and only a ticked agent's runtime keeps what the library placed in its folder, so one
-   * left out would find its own skill gone where it read it.
-   */
-  async adopt(one: SkillFoundView, asked?: string[]): Promise<SkillView> {
-    const real = one.key;
-    const file = skillFile(real);
-    if (file === undefined)
-      throw this.noSkillAt(real, "its folder has no SKILL.md any more");
-    const row = await this.#importStaged({
-      dir: real,
-      file,
-      called: basename(real),
-      source: { kind: "folder", path: real },
-    });
-    const folder = this.folderOf(row.id);
-    const readers = this.readersOf(one);
-    const agents = [
-      ...readers.filter(
-        (id) =>
-          !asked?.some(
-            (key) => key === "runtime:" + this.deps.agents.get(id)?.runtime,
-          ),
-      ),
-      ...(asked ?? []).filter((id) => !readers.includes(id)),
-    ];
-    const after = this.#catalog.setAgents(row.id, agents);
-    // The links to the skill go first: what they point to is about to move.
-    for (const place of one.in) {
-      const entry = await lstat(place.path).catch(() => undefined);
-      if (entry?.isSymbolicLink() !== true) continue;
-      await unlink(place.path).catch((error: unknown) =>
-        this.deps.warn(
-          `[skills] could not take away the link ${place.path}: ${messageOf(error)}`,
-        ),
-      );
-    }
-    const when = new Date(this.deps.now?.() ?? Date.now()).toISOString();
-    for (const place of one.in) {
-      const entry = await lstat(place.path).catch(() => undefined);
-      if (entry === undefined || entry.isSymbolicLink()) continue;
-      const kept = await this.keepOriginal(
-        place.path,
-        `${place.where}-${row.name}`,
-        [
-          `${basename(place.path)} was at ${place.path}.`,
-          `It was moved here on ${when}, when its skill was taken into Yuki's library.`,
-          "It is yours: copy it back, or keep it, or let it be.",
-          "",
-        ].join("\n"),
-      );
-      this.deps.warn(`[skills] kept what was at ${place.path} as ${kept}`);
-    }
-    // A link to the library's copy stands where the skill was, in each folder it was in.
-    for (const place of one.in) {
-      const standing = await ensurePlaced({
-        id: row.id,
-        library: folder,
-        target: place.path,
-        symlink: this.#symlink,
-      });
-      if (standing.state === "error")
-        this.deps.warn(
-          `[skills] could not link the skill at ${place.path}: ${standing.detail}`,
-        );
-    }
-    this.#worn.delete(row.id);
-    const outcome = await this.reconcile(after, false);
-    await this.excludes(outcome.projects);
-    this.changed();
-    return this.one(row.id);
-  }
-
-  /**
-   * Move a folder of the user's into the originals, with a note of where it came from. Unlike
-   * the backups, the originals are never trimmed away: a skill taken over is the user's own.
-   */
-  async keepOriginal(
-    path: string,
-    label: string,
-    cameFrom: string,
-  ): Promise<string> {
-    const dir = join(this.deps.dataDir, "skill-origins");
-    await mkdir(dir, { recursive: true });
-    const stamp = stampOf(this.deps.now?.() ?? Date.now());
-    const to = join(dir, `${stamp}-${label}`);
-    await mkdir(to, { recursive: true });
-    await move(path, join(to, basename(path)));
-    await writeFile(join(to, "FROM.txt"), cameFrom, { flag: "wx" }).catch(
-      () => undefined,
-    );
-    return to;
-  }
-
-  /**
    * Make a new skill of the library's own: a folder with a `SKILL.md` that says its name and
    * what it is for, and nothing else yet. Its name is a folder's name, and one no skill has.
    */
@@ -1310,6 +1394,13 @@ export class Library {
     args: Args<SkillLibraryArgs["remove"]>,
   ): Promise<SkillLibraryResults["remove"]> {
     const id = args.string("id");
+    if (id.startsWith(NATIVE_SKILL_PREFIX)) {
+      throw new Refusal(
+        "nativeOwned",
+        "this skill lives in a runtime's own skills folder; Yuki does not delete original files",
+        { id },
+      );
+    }
     const row = this.#catalog.require(id);
     const projects = new Set<string>();
     await this.serial(id, async () => {
@@ -1317,8 +1408,6 @@ export class Library {
       const failures = await this.takeAwayEverywhere(id, folder, row.name);
       for (const projectId of this.#catalog.givenTo(id))
         projects.add(projectId);
-      // What could not be taken away is said, and the skill stays to be asked again: it is
-      // better a skill that will not go than a link to nothing, in a folder nobody is told of.
       if (failures.length > 0)
         throw new Error(
           `the skill could not be taken away from everywhere: ${failures.join("; ")}`,
@@ -1338,9 +1427,18 @@ export class Library {
   async read(
     args: Args<SkillLibraryArgs["read"]>,
   ): Promise<SkillLibraryResults["read"]> {
-    const row = this.#catalog.require(args.string("id"));
-    const text = await textAt(join(this.folderOf(row.id), "SKILL.md"));
-    if (text === undefined) throw this.missing(row);
+    const id = args.string("id");
+    const folder = this.readableFolderOf(id);
+    const file = skillFile(folder) ?? join(folder, "SKILL.md");
+    const text = await textAt(file);
+    if (text === undefined) {
+      if (id.startsWith(NATIVE_SKILL_PREFIX)) {
+        throw new Refusal("missing", "SKILL.md is gone from this folder", {
+          id,
+        });
+      }
+      throw this.missing(this.#catalog.require(id));
+    }
     return { text };
   }
 
@@ -1393,6 +1491,47 @@ export class Library {
     args: Args<SkillLibraryArgs["setAgents"]>,
   ): Promise<SkillLibraryResults["setAgents"]> {
     const id = args.string("id");
+    if (id.startsWith(NATIVE_SKILL_PREFIX)) {
+      const skill = await this.serial(id, async () => {
+        const native = this.discoverNative().find((item) => item.id === id);
+        if (native === undefined) {
+          throw new Refusal("notFound", `no skill is ${id}`, { id });
+        }
+        const asked = [...new Set(args.strings("agents"))];
+        const wantedRuntimes = new Set<string>();
+        for (const target of asked) {
+          if (target.startsWith("runtime:")) {
+            const rt = target.slice(8);
+            if (rt !== "") wantedRuntimes.add(rt);
+            continue;
+          }
+          const agent = this.deps.agents.get(target);
+          if (
+            agent !== undefined &&
+            (agent.machineId ?? this.deps.primary) === this.deps.primary
+          ) {
+            wantedRuntimes.add(agent.runtime);
+          }
+        }
+        const { errors } = await syncNativeSkill({
+          skill: native,
+          wantedRuntimes,
+          roots: this.roots(),
+          applied: this.#applied,
+          symlink: this.#symlink,
+          toBackups: (label) => this.toBackups(label),
+          warn: (msg) => this.deps.warn(msg),
+        });
+        if (Object.keys(errors).length > 0) {
+          this.#nativeErrors.set(id, errors);
+        } else {
+          this.#nativeErrors.delete(id);
+        }
+        return this.one(id);
+      });
+      this.changed();
+      return { skill };
+    }
     const skill = await this.serial(id, async () => {
       this.#catalog.require(id);
       // Ids of agents that are not are dropped, and one named twice is ticked once.
@@ -1774,21 +1913,6 @@ export async function startSkills(deps: SkillsDeps): Promise<SkillsService> {
       (args) => install(library, args.raw("from"), args.strings("keys")),
       { unordered: true },
     ),
-    op(deps.wire, "skills", "found", () => found(library)),
-    op(
-      deps.wire,
-      "skills",
-      "importSkill",
-      async (args) => ({
-        skill: await importSkill(
-          library,
-          args.string("key"),
-          // Not asked (`undefined`) is not "nobody" (`[]`).
-          args.raw("agents") === undefined ? undefined : args.strings("agents"),
-        ),
-      }),
-      { unordered: true },
-    ),
     op(deps.wire, "skills", "create", async (args) => ({
       skill: library.one(
         (
@@ -1840,7 +1964,10 @@ export async function startSkills(deps: SkillsDeps): Promise<SkillsService> {
       "skills",
       "market",
       async (args) =>
-        market.search(args.optionalString("query") ?? "", library.rows()),
+        market.search(
+          args.optionalString("query") ?? "",
+          library.allKnownSkills(),
+        ),
       { unordered: true },
     ),
   ];

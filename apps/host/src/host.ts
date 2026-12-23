@@ -558,7 +558,15 @@ export async function startHost(options: HostOptions): Promise<Host> {
   // ticked for its agent. A failure here is the host not coming up.
   let mcp: McpService;
   try {
-    mcp = await startMcp({ store, wire, warn, agents, primary: primary.id });
+    mcp = await startMcp({
+      store,
+      wire,
+      warn,
+      agents,
+      primary: primary.id,
+      home: homedir(),
+      env: process.env,
+    });
   } catch (error) {
     db.close();
     throw error;

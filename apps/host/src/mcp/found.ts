@@ -1,53 +1,37 @@
 /*
- * The MCP servers the runtimes keep for themselves, in their own configuration files.
+ * Native MCP configuration reader across every built-in runtime.
  *
- * Read, and never written. Each runtime keeps its servers in a file of its own, in its own
- * shape; this reads those files and lists what is in them that the catalog does not have, so
- * the page can offer to bring one in. Bringing one in copies its definition, values included,
- * into the catalog: the file it came from is left as it is, so that runtime goes on having it
- * of its own.
+ * File paths and formats come from `@yuki/runtimes` (`nativeMcpFiles`), keeping one single
+ * source of truth for both discovery and native cross-runtime sync (`native-sync.ts`).
  *
  * A file that is not there contributes nothing. One that is there and cannot be read to the end
  * (it cannot be opened, or it stops making sense part-way) contributes what was read of it
- * before that, and is said so: nothing here is ever a reason for something else to fail. A
- * server whose definition cannot be understood (a command that is not a string, an address that
- * is not http) is left out the same way.
+ * before that, and is reported in `unread`: nothing here is ever a reason for something else to
+ * fail. A server whose definition cannot be understood is left out the same way.
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import type { McpFoundView, McpTransport } from "@yuki/client-contracts";
+import type { McpTransport } from "@yuki/client-contracts";
 import {
-  runtimeMcpFiles,
-  type RuntimeMcpConfigFile,
-  type RuntimeMcpEnv,
+  nativeMcpFiles,
+  type NativeMcpFile,
+  type NativeMcpFormat,
+  type RuntimeEnv,
 } from "@yuki/runtimes";
-import { Refusal } from "../wire";
 
-/** The environment as the runtimes read it. */
-type Env = RuntimeMcpEnv;
-
-type McpFile = RuntimeMcpConfigFile;
-
-/**
- * The file each runtime keeps its MCP servers in, delegated to the canonical runtime table in
- * `@yuki/runtimes` (`RUNTIME_MCP_CONFIG_SPECS`).
- */
-export function mcpFiles(home: string, env: Env): McpFile[] {
-  return runtimeMcpFiles(home, env);
-}
+export { nativeMcpFiles as mcpFiles };
+export type { NativeMcpFile as McpFile, NativeMcpFormat, RuntimeEnv };
 
 /* ---------------------------------------------------------------- JSON and TOML */
 
-/** A JSON value. */
 type Json = unknown;
 
-const isTable = (value: Json): value is Record<string, Json> =>
+export const isTable = (value: Json): value is Record<string, Json> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 const text = (value: Json): string | undefined =>
   typeof value === "string" && value !== "" ? value : undefined;
 
-/** A list of strings, or undefined when it is not one. */
 function strings(value: Json): string[] | undefined {
   if (typeof value === "string") return value === "" ? undefined : [value];
   if (!Array.isArray(value) || !value.every((item) => typeof item === "string"))
@@ -55,7 +39,6 @@ function strings(value: Json): string[] | undefined {
   return value as string[];
 }
 
-/** A table of strings, or undefined when it is not one. */
 function table(value: Json): Record<string, string> | undefined {
   if (!isTable(value)) return undefined;
   const out: Record<string, string> = {};
@@ -66,15 +49,15 @@ function table(value: Json): Record<string, string> | undefined {
 }
 
 /**
- * A settings file as JSON. Several write theirs with comments and a comma after the last
- * member, which JSON does not have: both are taken out first, outside of strings.
+ * A settings file as JSON. Several runtimes allow comments and trailing commas,
+ * which are stripped outside of string literals before parsing.
  */
-export function loose(text: string): Json {
+export function loose(source: string): Json {
   let out = "";
   let quote: string | undefined;
-  for (let at = 0; at < text.length; at += 1) {
-    const char = text[at]!;
-    const next = text[at + 1];
+  for (let at = 0; at < source.length; at += 1) {
+    const char = source[at]!;
+    const next = source[at + 1];
     if (quote !== undefined) {
       out += char;
       if (char === "\\") {
@@ -87,50 +70,38 @@ export function loose(text: string): Json {
       quote = char;
       out += char;
     } else if (char === "/" && next === "/") {
-      while (at < text.length && text[at] !== "\n") at += 1;
+      while (at < source.length && source[at] !== "\n") at += 1;
       out += "\n";
     } else if (char === "/" && next === "*") {
-      const end = text.indexOf("*/", at + 2);
-      at = end === -1 ? text.length : end + 1;
+      const end = source.indexOf("*/", at + 2);
+      at = end === -1 ? source.length : end + 1;
     } else if (char === ",") {
-      // A comma before a closing bracket ends nothing: it is dropped.
       let look = at + 1;
       for (;;) {
-        while (look < text.length && /\s/.test(text[look]!)) look += 1;
-        if (text[look] === "/" && text[look + 1] === "/") {
-          while (look < text.length && text[look] !== "\n") look += 1;
-        } else if (text[look] === "/" && text[look + 1] === "*") {
-          look =
-            text.indexOf("*/", look + 2) === -1
-              ? text.length
-              : text.indexOf("*/", look + 2) + 2;
+        while (look < source.length && /\s/.test(source[look]!)) look += 1;
+        if (source[look] === "/" && source[look + 1] === "/") {
+          while (look < source.length && source[look] !== "\n") look += 1;
+        } else if (source[look] === "/" && source[look + 1] === "*") {
+          const end = source.indexOf("*/", look + 2);
+          look = end === -1 ? source.length : end + 2;
         } else break;
       }
-      const after = text[look];
+      const after = source[look];
       if (after !== "}" && after !== "]") out += char;
     } else out += char;
   }
   return JSON.parse(out) as Json;
 }
 
-type Toml = string | number | boolean | Toml[] | { [key: string]: Toml };
+export type Toml = string | number | boolean | Toml[] | { [key: string]: Toml };
 
-const tomlTable = (
+export const tomlTable = (
   value: Toml | undefined,
 ): Record<string, Toml> | undefined =>
   typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, Toml>)
     : undefined;
 
-/**
- * A TOML file, as far as these files go: tables and arrays of tables, dotted and quoted keys,
- * strings (basic, literal and multi-line), numbers, booleans, arrays and inline tables. What it
- * cannot read ends the reading there: what came before is kept, and `problem` is told what went
- * wrong, where (`at`), and in which table's key it went wrong (`table`: the header's parts, none
- * before the first header). What was being written into that table when the reading stopped is
- * not whole.
- */
-/** Put a value where its key says, making the tables on the way (`a.b.c = 1`). */
 function assign(into: Record<string, Toml>, parts: string[], item: Toml): void {
   let holder = into;
   for (const part of parts.slice(0, -1)) {
@@ -144,6 +115,11 @@ function assign(into: Record<string, Toml>, parts: string[], item: Toml): void {
   holder[parts[parts.length - 1]!] = item;
 }
 
+/**
+ * Fault-tolerant TOML parser for runtime config files.
+ * Stops at the first syntax error, preserves everything parsed before it,
+ * and reports the failure position and open table header via `problem`.
+ */
 export function toml(
   source: string,
   problem?:
@@ -152,9 +128,7 @@ export function toml(
 ): Record<string, Toml> {
   const root: Record<string, Toml> = {};
   let at = 0;
-  // The table a key is written to: the document's own until a header names another.
   let current: Record<string, Toml> = root;
-  // Its key, as the header wrote it.
   let path: string[] = [];
   const space = (): void => {
     while (at < source.length) {
@@ -196,7 +170,6 @@ export function toml(
     const body = source.slice(at, end);
     at = end + fence.length;
     if (quote === "'") return body;
-    // Basic strings: escapes as TOML writes them; a backslash at a line's end joins the lines.
     return body
       .replace(/\\\r?\n\s*/g, "")
       .replace(
@@ -219,8 +192,6 @@ export function toml(
   };
   const value = (): Toml => {
     space();
-    // A file cut off here, as one that does not end its list: this is where the reading ends.
-    // To read on would be to read nothing, over and over.
     if (at >= source.length)
       throw new Error("the file ends where a value was expected");
     const char = source[at]!;
@@ -271,7 +242,6 @@ export function toml(
       at += number.length;
       return Number(number.replace(/_/g, ""));
     }
-    // Anything else (a date, a time) is kept as the word it is.
     const word = /^[^\s,}\]]+/.exec(rest)?.[0] ?? "";
     at += word.length;
     return word;
@@ -291,7 +261,6 @@ export function toml(
         let into = root;
         for (const part of parts.slice(0, -1)) {
           const had = into[part];
-          // Under an array of tables a header is the last one's.
           const next: Record<string, Toml> = Array.isArray(had)
             ? (tomlTable(had[had.length - 1] as Toml) ?? {})
             : (tomlTable(had) ?? {});
@@ -319,17 +288,23 @@ export function toml(
       assign(current, parts, value());
     }
   } catch (error) {
-    // What was read to here is kept.
     problem?.(error instanceof Error ? error.message : String(error), at, path);
   }
   return root;
 }
 
-/* ---------------------------------------------------------------- what the files hold */
+/* ---------------------------------------------------------------- reading native configs */
 
-/** A server as a file has it, values included: kept in memory until it is brought in. */
+/** Where a server was discovered in a runtime's native file. */
+export interface FoundPlace {
+  runtime: string;
+  file: string;
+  name: string;
+}
+
+/** A server as read from one or more runtimes' native configuration files (secrets stay on host). */
 export interface Found {
-  /** Passed back to `import` as it came. */
+  /** Stable launch key for this server. */
   key: string;
   name: string;
   transport: McpTransport;
@@ -338,25 +313,42 @@ export interface Found {
   url: string | null;
   env: Record<string, string>;
   headers: Record<string, string>;
-  from: { runtime: string; file: string }[];
+  from: FoundPlace[];
 }
 
-/** Whether a server starts the same thing as another: its command and arguments, or its address. */
-const same = (
+export type Launch = Omit<Found, "key" | "from">;
+
+/** Whether two server definitions launch the exact same command/args or target the same URL. */
+export const sameLaunch = (
   left: {
     transport: string;
     command: string | null;
     args: string[];
     url: string | null;
   },
-  right: typeof left,
+  right: {
+    transport: string;
+    command: string | null;
+    args: string[];
+    url: string | null;
+  },
 ): boolean =>
   left.transport === right.transport &&
   left.command === right.command &&
   left.url === right.url &&
   JSON.stringify(left.args) === JSON.stringify(right.args);
 
-/** Whether an address is one a session can reach a server at. */
+export const launchKey = (one: {
+  transport: string;
+  command: string | null;
+  args: string[];
+  url: string | null;
+}): string =>
+  createHash("sha256")
+    .update(JSON.stringify([one.transport, one.command, one.args, one.url]))
+    .digest("hex")
+    .slice(0, 16);
+
 const address = (value: string | undefined): string | null => {
   if (value === undefined) return null;
   try {
@@ -369,7 +361,6 @@ const address = (value: string | undefined): string | null => {
   }
 };
 
-/** One entry, as every shape comes to the same few fields; undefined when it is not understood. */
 function entry(
   name: string,
   given: {
@@ -380,7 +371,7 @@ function entry(
     url?: string | undefined;
     headers?: Record<string, string> | undefined;
   },
-): Omit<Found, "key" | "from"> | undefined {
+): Launch | undefined {
   const url = address(given.url);
   const command = given.command?.trim() || null;
   if (url !== null) {
@@ -407,43 +398,50 @@ function entry(
   };
 }
 
-/** Whether a file could not be read for there being none there: nothing at its path, or no directory on the way to it. */
-const noFile = (error: unknown): boolean =>
+export const noFile = (error: unknown): boolean =>
   typeof error === "object" &&
   error !== null &&
   "code" in error &&
   (error.code === "ENOENT" || error.code === "ENOTDIR");
 
-type Launch = Omit<Found, "key" | "from">;
+function tableOf(value: Json): Record<string, Json> {
+  return isTable(value) ? value : {};
+}
 
 /**
- * The servers in one file, as it writes them. `unread`: the file is there and could not be read
- * to the end (it cannot be opened, or it stops making sense part-way). What was read of it
- * before that is still listed, and the page is told: a server written past the trouble would
- * else be missing without a word.
+ * Parse every MCP server entry from one native configuration file.
+ * Reports `unread: true` if the file exists but cannot be read or parsed completely.
  */
-function serversOf(file: McpFile): { servers: Launch[]; unread: boolean } {
+export function serversInFile(file: NativeMcpFile): {
+  servers: Launch[];
+  unread: boolean;
+} {
   let raw: string;
   try {
     raw = readFileSync(file.path, "utf8");
   } catch (error) {
     return { servers: [], unread: !noFile(error) };
   }
+  return parseServers(raw, file.format);
+}
+
+/** Parse MCP server definitions from raw file contents in a runtime's format. */
+export function parseServers(
+  raw: string,
+  format: NativeMcpFormat,
+): { servers: Launch[]; unread: boolean } {
   let unread = false;
   const out: Launch[] = [];
   try {
-    if (file.shape === "codex" || file.shape === "vibe") {
-      // The table the reading stopped in: its server is not whole (a start without its
-      // arguments is another server), so it is not listed. Those before it are.
+    if (format === "codex" || format === "grok" || format === "vibe") {
       let open: string[] | undefined;
-      const doc = toml(raw, (_message, _at, table) => {
+      const doc = toml(raw, (_message, _at, header) => {
         unread = true;
-        open = table;
+        open = header;
       });
       const servers = doc.mcp_servers;
       const rows: [string, Toml][] = [];
       if (Array.isArray(servers)) {
-        // Vibe writes an array of tables, each with its own name; the last is the open one.
         const tables = servers.filter((row) => tomlTable(row) !== undefined);
         const whole = open?.length === 1 ? tables.slice(0, -1) : tables;
         for (const row of whole) {
@@ -451,14 +449,13 @@ function serversOf(file: McpFile): { servers: Launch[]; unread: boolean } {
           if (name !== undefined) rows.push([name, row]);
         }
       } else {
-        // Codex writes one table a server, named by its header.
         for (const [name, value] of Object.entries(tomlTable(servers) ?? {}))
           if (open?.[0] !== "mcp_servers" || open[1] !== name)
             rows.push([name, value]);
       }
       for (const [name, value] of rows) {
-        if (tomlTable(value) === undefined || name === "") continue;
-        const row = tomlTable(value)!;
+        const row = tomlTable(value);
+        if (row === undefined || name === "") continue;
         const transport = text(row.transport);
         const command = text(row.command);
         const args = strings(row.args);
@@ -478,15 +475,23 @@ function serversOf(file: McpFile): { servers: Launch[]; unread: boolean } {
       return { servers: out, unread };
     }
     const doc = loose(raw);
-    // Read whole, and not a settings file: nothing can be read of it.
     if (!isTable(doc)) return { servers: [], unread: true };
-    if (file.shape === "opencode") {
-      for (const [name, value] of Object.entries(tomlLike(doc.mcp))) {
+    if (format === "opencode") {
+      const mcp = tableOf(doc.mcp);
+      const map: Record<string, Json> = {};
+      if (isTable(mcp.servers)) {
+        Object.assign(map, mcp.servers);
+      }
+      for (const [name, value] of Object.entries(mcp)) {
+        if (name === "servers" && isTable(value)) continue;
+        map[name] = value;
+      }
+      for (const [name, value] of Object.entries(map)) {
         if (!isTable(value)) continue;
         const kind = text(value.type);
         const transport = kind === "remote" ? "http" : kind;
         const command = Array.isArray(value.command)
-          ? value.command[0]
+          ? text(value.command[0])
           : text(value.command);
         const args = Array.isArray(value.command)
           ? strings(value.command.slice(1))
@@ -506,19 +511,30 @@ function serversOf(file: McpFile): { servers: Launch[]; unread: boolean } {
       }
       return { servers: out, unread };
     }
-    for (const [name, value] of Object.entries(tomlLike(doc.mcpServers))) {
+    for (const [name, value] of Object.entries(tableOf(doc.mcpServers))) {
       if (!isTable(value)) continue;
-      const transport = text(value.type);
+      const transport = text(value.type) ?? text(value.transport);
       const command = text(value.command);
       const args = strings(value.args);
       const env = table(value.env);
-      // The Gemini CLI writes a streamable server's address as `httpUrl` and an SSE one's as `url`.
       const url =
-        text(file.shape === "gemini" ? value.httpUrl : value.url) ??
-        text(value.url);
+        format === "antigravity"
+          ? (text(value.serverUrl) ?? text(value.url))
+          : format === "gemini" || format === "qwen"
+            ? (text(value.httpUrl) ?? text(value.url))
+            : text(value.url);
+      const inferredTransport =
+        transport ??
+        ((format === "gemini" || format === "qwen") &&
+        text(value.httpUrl) === undefined &&
+        text(value.url) !== undefined
+          ? "sse"
+          : undefined);
       const headers = table(value.headers);
       const made = entry(name, {
-        ...(transport !== undefined ? { transport } : {}),
+        ...(inferredTransport !== undefined
+          ? { transport: inferredTransport }
+          : {}),
         ...(command !== undefined ? { command } : {}),
         ...(args !== undefined ? { args } : {}),
         ...(env !== undefined ? { env } : {}),
@@ -528,86 +544,51 @@ function serversOf(file: McpFile): { servers: Launch[]; unread: boolean } {
       if (made !== undefined) out.push(made);
     }
   } catch {
-    // Not a file this can read as it is: nothing more is listed of it, and that is said.
     unread = true;
   }
   return { servers: out, unread };
 }
 
-/** A JSON value as a table, where it is one. */
-function tomlLike(value: Json): Record<string, Json> {
-  return isTable(value) ? value : {};
-}
-
-/** A configuration file that is there and could not be read to the end. */
+/** A configuration file that exists and could not be read completely. */
 export interface UnreadFile {
   runtime: string;
   file: string;
 }
 
 /**
- * Every server the runtimes have of their own. Two runtimes that have the same one (the same
- * command and arguments, or the same address) are one entry, said to be in both. With them, the
- * files that are there and could not be read to the end (`serversOf`).
+ * Scan every built-in runtime's native MCP configuration files.
+ * Entries with the same launch signature across multiple runtimes are merged into one `Found`
+ * item listing each runtime/file/name in `from`. Optionally excludes entries recorded as
+ * Yuki-managed (`skip(runtime, name)`), so only user-owned native definitions are returned.
  */
 export function foundServers(
   home: string,
-  env: Env,
+  env: RuntimeEnv,
+  skip?: (runtime: string, name: string) => boolean,
 ): { servers: Found[]; unread: UnreadFile[] } {
   const out = new Map<string, Found>();
   const unread: UnreadFile[] = [];
-  for (const file of mcpFiles(home, env)) {
-    const read = serversOf(file);
+  for (const file of nativeMcpFiles(home, env)) {
+    const read = serversInFile(file);
     if (read.unread) unread.push({ runtime: file.runtime, file: file.path });
     for (const made of read.servers) {
-      const key = createHash("sha256")
-        .update(
-          JSON.stringify([made.transport, made.command, made.args, made.url]),
-        )
-        .digest("hex")
-        .slice(0, 16);
+      if (skip?.(file.runtime, made.name)) continue;
+      const key = launchKey(made);
       const known = out.get(key);
-      if (known === undefined)
+      if (known === undefined) {
         out.set(key, {
           ...made,
           key,
-          from: [{ runtime: file.runtime, file: file.path }],
+          from: [{ runtime: file.runtime, file: file.path, name: made.name }],
         });
-      else if (!known.from.some((one) => one.runtime === file.runtime))
-        known.from.push({ runtime: file.runtime, file: file.path });
+      } else if (!known.from.some((one) => one.runtime === file.runtime)) {
+        known.from.push({
+          runtime: file.runtime,
+          file: file.path,
+          name: made.name,
+        });
+      }
     }
   }
   return { servers: [...out.values()], unread };
 }
-
-/**
- * What the page is shown: no value of anything. Not which agents already have it: that is the
- * service's to say, as it knows the agents.
- */
-export function viewOf(found: Found): Omit<McpFoundView, "has"> {
-  return {
-    key: found.key,
-    name: found.name,
-    transport: found.transport,
-    command: found.command,
-    args: found.args,
-    url: found.url,
-    envNames: Object.keys(found.env),
-    headerNames: Object.keys(found.headers),
-    from: found.from.map((one) => ({ runtime: one.runtime, file: one.file })),
-  };
-}
-
-/** The entry `key` names, as the files have it now; a refusal when no file has it any more. */
-export function requireFound(found: readonly Found[], key: string): Found {
-  const one = found.find((item) => item.key === key);
-  if (one === undefined)
-    throw new Refusal(
-      "notFound",
-      "no agent's configuration has that server any more",
-      { key },
-    );
-  return one;
-}
-
-export { same as sameLaunch };

@@ -4,6 +4,9 @@
  */
 import type { CallFrame } from "@yuki/client-wire-proto";
 import type { McpServer } from "@botiverse/oar";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -154,10 +157,18 @@ async function rpc(
 }
 
 const running: { stop: () => Promise<void> }[] = [];
+const homes: string[] = [];
+function emptyHome(): string {
+  const dir = mkdtempSync(join(tmpdir(), "yuki-mcp-unit-"));
+  homes.push(dir);
+  return dir;
+}
 
 afterEach(async () => {
   const all = running.splice(0);
   for (const one of all) await one.stop();
+  for (const dir of homes.splice(0))
+    rmSync(dir, { recursive: true, force: true });
 });
 
 describe("MCP catalog", () => {
@@ -167,6 +178,8 @@ describe("MCP catalog", () => {
       store: database(),
       wire,
       primary: "here",
+      home: emptyHome(),
+      env: {},
       agents: {
         list: () => [],
         get: (id) => ({
@@ -201,6 +214,8 @@ describe("MCP catalog", () => {
       spawn: fake.spawn,
       clock,
       idleMs: IDLE_MS,
+      home: emptyHome(),
+      env: {},
     });
     running.push(mcp);
     await call(wire, "add", {
@@ -249,6 +264,8 @@ describe("MCP catalog", () => {
       spawn: fake.spawn,
       clock,
       idleMs: IDLE_MS,
+      home: emptyHome(),
+      env: {},
     });
     running.push(mcp);
     await call(wire, "add", {
@@ -295,6 +312,8 @@ describe("MCP catalog", () => {
       spawn: fake.spawn,
       clock,
       idleMs: IDLE_MS,
+      home: emptyHome(),
+      env: {},
     });
     running.push(mcp);
     await call(wire, "add", {
@@ -336,6 +355,8 @@ describe("MCP catalog", () => {
       wire,
       spawn: fake.spawn,
       clock: new ManualClock(),
+      home: emptyHome(),
+      env: {},
     });
     running.push(mcp);
     await call(wire, "add", {
@@ -452,6 +473,8 @@ describe("MCP catalog", () => {
       wire,
       fetch: fetchImpl,
       clock: new ManualClock(),
+      home: emptyHome(),
+      env: {},
     });
     running.push(mcp);
     const added = await call<{ server: { id: string } }>(wire, "add", {
