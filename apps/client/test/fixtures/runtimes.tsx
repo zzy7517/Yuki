@@ -145,6 +145,22 @@ const gpu: AgentRuntimeInfo[] = [
   },
 ];
 
+const codexSignedOutOnly: AgentRuntimeInfo[] = [
+  {
+    id: "claude",
+    label: "Claude Code",
+    status: "missing",
+    models: [],
+  },
+  {
+    id: "codex",
+    label: "Codex",
+    status: "unauthenticated",
+    version: "codex-cli 0.167.2",
+    models: [],
+  },
+];
+
 function emptyRuntimes(fresh: boolean): AgentRuntimeInfo[] {
   return fresh
     ? [
@@ -326,9 +342,11 @@ function Fixture() {
       const rows =
         page === "empty"
           ? emptyRuntimes(!!given.fresh)
-          : given.machineId === "m-gpu"
-            ? gpu
-            : primary(!!given.fresh);
+          : page === "new-signed-out"
+            ? codexSignedOutOnly
+            : given.machineId === "m-gpu"
+              ? gpu
+              : primary(!!given.fresh);
       if (given.ids)
         return { runtimes: [], ids: rows.map((row) => row.id) } as T;
       return {
@@ -390,6 +408,7 @@ function Page(props: {
   const editing =
     props.page === "editor" ||
     props.page === "new" ||
+    props.page === "new-signed-out" ||
     props.page === "pi" ||
     props.page === "antigravity";
   return (

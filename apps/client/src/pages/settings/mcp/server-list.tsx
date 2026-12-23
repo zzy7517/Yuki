@@ -1264,9 +1264,14 @@ function ServerDetail(props: {
 
   const toggleAll = (): void => {
     if (!props.canEdit) return;
-    // Preserve hidden/uninstalled targets, native owners, and leave differing-config runtimes untouched.
-    const preserved = preservedTargets(props.targets, props.ticked);
-    const nativeTargets = props.targets
+    // Preserve hidden/uninstalled targets, differing-config runtimes, and native owners.
+    const managed = props.targets.filter((t) => {
+      if (!isLocalTarget(t)) return true;
+      const rt = runtimeOfTarget(t, host.agent);
+      return runtimeDiffFor(item(), rt) === undefined;
+    });
+    const preserved = preservedTargets(managed, props.ticked);
+    const nativeTargets = managed
       .filter((t) => {
         if (!isLocalTarget(t)) return false;
         const rt = runtimeOfTarget(t, host.agent);

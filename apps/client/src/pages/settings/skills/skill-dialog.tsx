@@ -333,8 +333,9 @@ export function SkillDetail(props: {
 
   const toggleAll = (): void => {
     if (!props.canWrite || working() || skill().missing) return;
-    const preserved = preservedTargets(props.agents, props.ticked);
-    const keptLocked = ableTargets()
+    const managed = ableTargets();
+    const preserved = preservedTargets(managed, props.ticked);
+    const keptLocked = managed
       .filter((agent) => {
         const rt = agent.id.startsWith("runtime:")
           ? agent.id.slice(8)
@@ -344,7 +345,7 @@ export function SkillDetail(props: {
       .map((one) => one.id);
     const next = everyone()
       ? [...preserved, ...keptLocked]
-      : [...preserved, ...ableTargets().map((one) => one.id)];
+      : [...preserved, ...managed.map((one) => one.id)];
     void setAgents(next);
   };
 

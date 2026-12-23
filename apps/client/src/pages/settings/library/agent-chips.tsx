@@ -57,7 +57,7 @@ export function withoutTarget(
   return ids.filter((id) => id !== target.id && !target.legacy?.includes(id));
 }
 
-/** Preserve ticked ids that do not belong to any currently shown target (e.g. hidden uninstalled runtimes). */
+/** Preserve ticked ids that do not belong to any managed target (e.g. hidden uninstalled or blocked targets). */
 export function preservedTargets(
   targets: readonly ChipAgent[],
   ids: readonly string[],
@@ -460,11 +460,12 @@ export function AgentChips(props: {
           disabled={props.disabled || able().length === 0}
           selected={everyone()}
           onPress={() => {
-            const preserved = preservedTargets(props.agents, props.ticked);
+            const managed = able();
+            const preserved = preservedTargets(managed, props.ticked);
             props.onChange(
               everyone()
                 ? preserved
-                : [...preserved, ...able().map((agent) => agent.id)],
+                : [...preserved, ...managed.map((agent) => agent.id)],
             );
           }}
         />

@@ -19,7 +19,12 @@ import { space } from "../../../components/tokens";
 import { follow, useHost } from "../../../services/host";
 import { runtimeName } from "../../../services/machine-refusal";
 import { problemText } from "../../../services/problem-text";
-import { askRuntime, askRuntimeIds, runtimeReason } from "../runtimes/status";
+import {
+  askRuntime,
+  askRuntimeIds,
+  isInstalledRuntime,
+  runtimeReason,
+} from "../runtimes/status";
 import { createAvatarDraw } from "./avatar";
 
 const AGENT_FIELD_EQUALS: {
@@ -433,14 +438,29 @@ export function createAgentForm(props: AgentEditorProps) {
   // machine has said another runtime can run.
   let automatic = creating && !initial && !props.initialRuntime;
   // A Leader's form passes over what cannot be one as it does over what cannot run.
+  // If no available runtime is found yet and the initial default is missing, step onto an
+  // installed runtime (e.g. needs sign-in) so an uninstalled default does not leak into the field.
   effect(() => {
     if (!automatic || (!runtimeReasonOf(runtime()) && canLeadHere(runtime())))
       return;
-    const first = runtimeList().find((id) => {
+    const list = runtimeList();
+    const ready = list.find((id) => {
       const info = slots()[id]?.info;
       return info !== undefined && !runtimeReason(info) && canLeadHere(info.id);
     });
-    if (first) setRuntime(first);
+    if (ready) {
+      setRuntime(ready);
+      return;
+    }
+    if (runtimeReasonOf(runtime()) === "missing") {
+      const fallback = list.find((id) => {
+        const info = slots()[id]?.info;
+        return (
+          info !== undefined && isInstalledRuntime(info) && canLeadHere(info.id)
+        );
+      });
+      if (fallback) setRuntime(fallback);
+    }
   });
   function close() {
     if (!busy()) props.onClose();

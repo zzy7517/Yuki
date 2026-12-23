@@ -368,6 +368,21 @@ test("Settings › Runtimes shows an empty notice when a machine has only missin
   expect(app.count("label:Pi, Not installed")).toBe(0);
 });
 
+test("a new agent moves off an uninstalled default onto an installed runtime needing sign-in", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/new-signed-out",
+  });
+  await app.waitFor(
+    "text:Codex isn't signed in: run codex login in a terminal on its machine, then retry.",
+  );
+  await app.press("label:Runtime");
+  expect(app.shows("label:Claude Code")).toBe(false);
+  expect(app.texts()).not.toContain("Not installed");
+});
+
 test("the selected machine owns its login and cancellation", async () => {
   const app = await open("./fixtures/runtimes.tsx", {
     width: 1440,
