@@ -1,6 +1,7 @@
 import type { WireSocket, WireSocketEvents } from "@yuki/client-contracts/wire";
 import { expect, test } from "nsh/test";
 import {
+  beginRotation,
   buildDeviceAuthMessage,
   deriveRelayHostId,
   discardRejectedPending,
@@ -111,7 +112,7 @@ test("pairingQrDataUrl encodes a v2 pairing URI, rejects legacy connect links, a
   expect(pairingQrDataUrl(hugeUri)).toBeNull();
 });
 
-test("createRelayProfileFromOffer verifies relayHostId derivation and generates device keys + pending credential", async () => {
+test("createRelayProfileFromOffer verifies relayHostId derivation and generates device keys without pre-populating uninstalled pending", async () => {
   const offer = await makeValidOffer();
   const parsed = parsePairingOffer(encodePairingOffer(offer));
   expect(parsed).toEqual(offer);
@@ -122,7 +123,7 @@ test("createRelayProfileFromOffer verifies relayHostId derivation and generates 
   expect(built.relay.mode).toBe("relay-only");
   expect(built.relay.deviceId.length).toBeGreaterThan(8);
   expect(built.relay.deviceEd25519PubB64.length).toBeGreaterThan(20);
-  expect(built.relay.resumeBundle.pending?.token.length).toBeGreaterThan(20);
+  expect(built.relay.resumeBundle.pending).toBeUndefined();
   expect(built.relay.pair?.deviceName).toBe("iPhone Test");
 
   // Mismatched relayHostId vs hostX25519PubB64 must be rejected.
@@ -139,20 +140,35 @@ test("createRelayProfileFromOffer verifies relayHostId derivation and generates 
   expect(rejected).toBe(true);
 });
 
-test("selectDialCredential tries pending resume first during pairing recovery, then falls back to invite", async () => {
+test("selectDialCredential dials invite on fresh profile, tries pending first during mid-pairing recovery, then falls back to invite", async () => {
   const offer = await makeValidOffer();
   const built = await createRelayProfileFromOffer(offer, "iPhone Test");
 
-  // With both pair and pending present, selectDialCredential must try pending first.
-  const first = selectDialCredential(built.relay);
+  // Fresh profile dials inviteToken directly in pair mode (no uninstalled pending token).
+  const initial = selectDialCredential(built.relay);
+  expect(initial?.candidateKind).toBe("invite");
+  expect(initial?.mode).toBe("pair");
+  expect(initial?.credential).toBe(offer.relay.inviteToken);
+
+  // Once a pairing attempt has minted & persisted a pending token (crash recovery),
+  // selectDialCredential tries pending first.
+  const midPair = {
+    ...built.relay,
+    resumeBundle: beginRotation(built.relay.resumeBundle, {
+      token: randomTokenB64Url(32),
+      reqId: randomTokenB64Url(12),
+      createdAt: Date.now(),
+    }),
+  };
+  const first = selectDialCredential(midPair);
   expect(first?.candidateKind).toBe("pending");
   expect(first?.mode).toBe("device");
-  expect(first?.credential).toBe(built.relay.resumeBundle.pending?.token);
+  expect(first?.credential).toBe(midPair.resumeBundle.pending?.token);
 
   // After a rejected pending is discarded, selectDialCredential falls back to invite.
   const afterDiscard = {
-    ...built.relay,
-    resumeBundle: discardRejectedPending(built.relay.resumeBundle),
+    ...midPair,
+    resumeBundle: discardRejectedPending(midPair.resumeBundle),
   };
   const second = selectDialCredential(afterDiscard);
   expect(second?.candidateKind).toBe("invite");

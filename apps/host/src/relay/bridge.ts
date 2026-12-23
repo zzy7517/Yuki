@@ -760,6 +760,7 @@ export class RelayBridge {
     open: Extract<RelayToHostControl, { type: "conn-open" }>,
   ): Promise<void> {
     const config = this.#config;
+    const generation = this.#generation;
     if (config === null || this.#stopped) return;
 
     const hostEph = await generateX25519KeyPair();
@@ -780,12 +781,20 @@ export class RelayBridge {
       ready: e2eeReady,
     });
 
+    if (
+      this.#stopped ||
+      this.#config !== config ||
+      this.#generation !== generation
+    ) {
+      return;
+    }
+
     const dataWs = new WebSocket(
       `${config.url}/v1/host/data/${encodeURIComponent(open.connId)}`,
       {
         headers: {
           "x-yuki-conn-ticket": open.connTicket,
-          "x-yuki-generation": String(this.#generation),
+          "x-yuki-generation": String(generation),
           "x-yuki-e2ee-ready": Buffer.from(
             JSON.stringify(e2eeReady),
             "utf8",
@@ -902,6 +911,7 @@ export class RelayBridge {
                 session.transcriptHashB64,
                 open.connId,
               );
+              if (legClosed || this.#stopped) return;
               if (!authed.ok) {
                 leg.close(RelayCloseCode.BadCredential, authed.reason);
                 return;
@@ -913,6 +923,7 @@ export class RelayBridge {
                 this.#identity.ed25519PrivateKey,
                 `yuki-host-auth-v1\n${session.transcriptHashB64}\n${authed.deviceId}`,
               );
+              if (legClosed || this.#stopped) return;
               const reply: E2eeAuthenticated = {
                 type: "e2ee-authenticated",
                 v: E2EE_VERSION,
@@ -931,6 +942,12 @@ export class RelayBridge {
                 E2eePayloadType.AuthJson,
                 JSON.stringify(reply),
               );
+              if (legClosed || this.#stopped) return;
+              const currentDev = this.#devices.get(authed.deviceId);
+              if (currentDev === undefined || currentDev.revokedAt !== null) {
+                leg.close(RelayCloseCode.BadCredential, "device_revoked");
+                return;
+              }
 
               // Attach directly to Host's Wire — emits Wire `hello` immediately!
               leg.connection = this.#pipe.attach({
@@ -977,7 +994,14 @@ export class RelayBridge {
                         type: "e2ee-rotate-credential-result",
                         reqId: control.reqId,
                         ok: false,
-                        error: "relay did not commit rotation",
+                        ...(res.type === "credential-installed"
+                          ? { committed: false }
+                          : {}),
+                        error:
+                          res.type === "credential-installed" &&
+                          res.error !== undefined
+                            ? res.error
+                            : "relay did not commit rotation",
                       };
                 await sendEncrypted(
                   E2eePayloadType.AuthJson,
@@ -1071,9 +1095,22 @@ export class RelayBridge {
       if (!(await verifyEd25519(pubKey, auth.signatureB64, msg))) {
         return { ok: false, reason: "bad_device_signature" };
       }
-      if (!this.#pairNonces.has(auth.pairNonce)) {
+      // Atomically claim the pairNonce before issuing credential-install to Relay so
+      // two concurrent pairing attempts on the same nonce can never both install credentials.
+      const claimed = this.#pairNonces.get(auth.pairNonce);
+      if (claimed === undefined || claimed.expiresAt <= Date.now()) {
         return { ok: false, reason: "invalid_pair_nonce" };
       }
+      if (this.#devices.get(auth.deviceId) !== undefined) {
+        return { ok: false, reason: "device_id_exists" };
+      }
+      if (
+        this.#controlWs === null ||
+        this.#controlWs.readyState !== WebSocket.OPEN
+      ) {
+        return { ok: false, reason: "credential_install_failed" };
+      }
+      this.#pairNonces.delete(auth.pairNonce);
 
       const expiresAt = Date.now() + RELAY_LIMITS.resumeTtlMs;
       const installed = await this.#controlRequest(auth.installReqId, {
@@ -1085,12 +1122,17 @@ export class RelayBridge {
         connId,
       });
       if (installed.type !== "credential-installed" || !installed.committed) {
+        // Restore only on explicit Relay refusal; ambiguous timeouts keep the nonce spent.
+        if (
+          installed.type === "credential-installed" &&
+          !installed.committed &&
+          claimed.expiresAt > Date.now()
+        ) {
+          this.#pairNonces.set(auth.pairNonce, claimed);
+        }
         return { ok: false, reason: "credential_install_failed" };
       }
 
-      if (!this.#pairNonces.has(auth.pairNonce)) {
-        return { ok: false, reason: "invalid_pair_nonce" };
-      }
       try {
         this.#devices.register({
           id: auth.deviceId,
@@ -1100,7 +1142,6 @@ export class RelayBridge {
       } catch {
         return { ok: false, reason: "device_id_exists" };
       }
-      this.#pairNonces.delete(auth.pairNonce);
       return {
         ok: true,
         deviceId: auth.deviceId,

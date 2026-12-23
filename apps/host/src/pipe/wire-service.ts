@@ -146,7 +146,11 @@ export function createWire(options: WireOptions = {}): Wire {
       next: () => {
         const owed = state.pending(socketId, target);
         if (owed === undefined) return undefined;
-        return { frame: owed.frame, bytes: JSON.stringify(owed.frame).length };
+        return {
+          frame: owed.frame,
+          bytes: JSON.stringify(owed.frame).length,
+          commit: owed.commit,
+        };
       },
       deliver: (frame) => sink?.({ frame, socketId, target }),
     });
@@ -188,6 +192,7 @@ export function createWire(options: WireOptions = {}): Wire {
         off();
         // Taken away while someone was watching: they are told, not left with the last state.
         if (registry.hasState(target)) return;
+        state.resetTarget(target);
         for (const watcher of state.watchersOf(target))
           missing(watcher.socketId, target);
       };

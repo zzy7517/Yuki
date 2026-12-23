@@ -558,7 +558,7 @@ export function createHost(options: HostOptions = {}) {
           failures.set(count);
           if (
             count >= 5 &&
-            untracked(hasConnected) &&
+            untracked(everConnected) &&
             untracked(upgrades.status)?.state !== "running"
           ) {
             wire?.close();
@@ -612,28 +612,46 @@ export function createHost(options: HostOptions = {}) {
     return withAhead(state().targets[target]?.sections[key]);
   }
 
-  /** Each change ahead of the host by row, so an older one's answer does not undo a newer one. */
+  /** Each change ahead of the host by row and field, so an older one's answer does not undo a newer one. */
+  interface AheadField {
+    turn: number;
+    timer?: ReturnType<typeof setTimeout> | undefined;
+  }
   let aheadTurn = 0;
-  const aheadTurns = new Map<string, number>();
-  const aheadTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const aheadFields = new Map<string, Map<string, AheadField>>();
   function clearAhead() {
-    for (const timer of aheadTimers.values()) clearTimeout(timer);
-    aheadTimers.clear();
-    aheadTurns.clear();
+    for (const fields of aheadFields.values()) {
+      for (const entry of fields.values()) {
+        if (entry.timer !== undefined) clearTimeout(entry.timer);
+      }
+    }
+    aheadFields.clear();
     if (Object.keys(untracked(ahead)).length > 0) ahead.set({});
   }
   cleanup(clearAhead);
-  function dropAhead(id: string, turn: number) {
-    if (aheadTurns.get(id) !== turn) return;
-    const timer = aheadTimers.get(id);
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      aheadTimers.delete(id);
+  function dropAhead(id: string, fieldNames: readonly string[], turn: number) {
+    const fields = aheadFields.get(id);
+    if (fields === undefined) return;
+    const toDrop: string[] = [];
+    for (const field of fieldNames) {
+      const entry = fields.get(field);
+      if (entry === undefined || entry.turn !== turn) continue;
+      if (entry.timer !== undefined) clearTimeout(entry.timer);
+      fields.delete(field);
+      toDrop.push(field);
     }
-    aheadTurns.delete(id);
+    if (fields.size === 0) aheadFields.delete(id);
+    if (toDrop.length === 0) return;
     ahead.update((rows) => {
-      const { [id]: _, ...rest } = rows;
-      return rest;
+      const current = rows[id];
+      if (current === undefined) return rows;
+      const remaining: Record<string, unknown> = { ...current };
+      for (const field of toDrop) delete remaining[field];
+      if (Object.keys(remaining).length === 0) {
+        const { [id]: _, ...rest } = rows;
+        return rest;
+      }
+      return { ...rows, [id]: remaining };
     });
   }
 
@@ -649,12 +667,17 @@ export function createHost(options: HostOptions = {}) {
     work: () => Promise<T>,
   ): Promise<T> {
     const turn = ++aheadTurn;
-    const previousTimer = aheadTimers.get(id);
-    if (previousTimer !== undefined) {
-      clearTimeout(previousTimer);
-      aheadTimers.delete(id);
+    const fieldNames = Object.keys(fields);
+    let rowFields = aheadFields.get(id);
+    if (rowFields === undefined) {
+      rowFields = new Map<string, AheadField>();
+      aheadFields.set(id, rowFields);
     }
-    aheadTurns.set(id, turn);
+    for (const field of fieldNames) {
+      const previous = rowFields.get(field);
+      if (previous?.timer !== undefined) clearTimeout(previous.timer);
+      rowFields.set(field, { turn });
+    }
     // The fields that decide which list a row is in, rather than what it says: the list it
     // leaves and the one it joins make way for it before it moves.
     if ("archived" in fields || "status" in fields || "snoozeUntil" in fields)
@@ -663,12 +686,23 @@ export function createHost(options: HostOptions = {}) {
     try {
       const result = await work();
       // The host's copy is in by now, or is a moment away.
-      if (aheadTurns.get(id) === turn) {
-        aheadTimers.set(id, setTimeout(dropAhead, optimisticHold, id, turn));
+      const activeFields = aheadFields.get(id);
+      if (activeFields !== undefined) {
+        for (const field of fieldNames) {
+          const entry = activeFields.get(field);
+          if (entry === undefined || entry.turn !== turn) continue;
+          entry.timer = setTimeout(
+            dropAhead,
+            optimisticHold,
+            id,
+            [field],
+            turn,
+          );
+        }
       }
       return result;
     } catch (problem) {
-      dropAhead(id, turn);
+      dropAhead(id, fieldNames, turn);
       throw problem;
     }
   }

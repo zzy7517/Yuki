@@ -224,27 +224,36 @@ export function spliceSockets(
       if (closed) return;
       const buf = toBuffer(raw);
       if (
-        dir.queue.length + 1 > maxQueueFrames ||
-        dir.queuedBytes + buf.byteLength > maxQueueBytes ||
-        options.budget.usedBytes + buf.byteLength > options.budget.maxBytes
-      ) {
-        endBoth(RelayCloseCode.OverloadedOrWedged, "backpressure_limit");
-        return;
-      }
-      if (
         dir.queue.length === 0 &&
         dir.target.readyState === WebSocket.OPEN &&
         dir.target.bufferedAmount < highWater
       ) {
+        if (
+          dir.paused &&
+          dir.stallSince !== null &&
+          dir.target.bufferedAmount < dir.lastBufferedAmount
+        ) {
+          dir.drainedBytesDuringStall +=
+            dir.lastBufferedAmount - dir.target.bufferedAmount;
+        }
         try {
           dir.target.send(buf, { binary: isBinary });
         } catch {
           endBoth(RelayCloseCode.PeerGone, "send_failed");
           return;
         }
+        dir.lastBufferedAmount = dir.target.bufferedAmount;
         if (dir.target.bufferedAmount >= highWater) {
           pauseDirection(dir);
         }
+        return;
+      }
+      if (
+        dir.queue.length + 1 > maxQueueFrames ||
+        dir.queuedBytes + buf.byteLength > maxQueueBytes ||
+        options.budget.usedBytes + buf.byteLength > options.budget.maxBytes
+      ) {
+        endBoth(RelayCloseCode.OverloadedOrWedged, "backpressure_limit");
         return;
       }
       dir.queue.push({ data: buf, isBinary });

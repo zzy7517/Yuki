@@ -85,12 +85,7 @@ export async function createRelayProfileFromOffer(
   const devPair = await generateEd25519KeyPair();
   const devSer = await exportKeyPair(devPair);
   const deviceId = randomTokenB64Url(12);
-  const pendingToken = randomTokenB64Url(32);
-  const installReqId = randomTokenB64Url(12);
-  const resumeBundle = beginRotation(
-    {},
-    { reqId: installReqId, token: pendingToken, createdAt: Date.now() },
-  );
+  const resumeBundle: ResumeBundle = {};
   const origin =
     offer.directOrigins[0] ?? `https://${offer.relayHostId}.relay.yuki.invalid`;
   return {
@@ -122,6 +117,34 @@ function encodeHeaderJson(value: object): string {
   return bytesToBase64Url(new TextEncoder().encode(JSON.stringify(value)));
 }
 
+/**
+ * In-memory record of a `current` token rejected with 4401 before `relay-hello`, keyed by
+ * `${relayHostId}:${deviceId}`, so the next dial falls back to `grace` when available.
+ */
+const rejectedCurrentTokens = new Map<string, string>();
+
+function profileCredentialKey(
+  profile: Pick<RelayHostProfile, "relayHostId" | "deviceId">,
+): string {
+  return `${profile.relayHostId}:${profile.deviceId}`;
+}
+
+export function noteRejectedDialCredential(
+  profile: Pick<RelayHostProfile, "relayHostId" | "deviceId">,
+  candidateKind: "invite" | "pending" | "current" | "grace",
+  credential: string,
+): void {
+  if (candidateKind === "current") {
+    rejectedCurrentTokens.set(profileCredentialKey(profile), credential);
+  }
+}
+
+export function clearRejectedDialCredential(
+  profile: Pick<RelayHostProfile, "relayHostId" | "deviceId">,
+): void {
+  rejectedCurrentTokens.delete(profileCredentialKey(profile));
+}
+
 export function selectDialCredential(profile: RelayHostProfile): {
   credential: string;
   mode: "pair" | "device";
@@ -149,7 +172,19 @@ export function selectDialCredential(profile: RelayHostProfile): {
     }
     return null;
   }
-  const next = candidates[0];
+  const rejectedCurrent = rejectedCurrentTokens.get(
+    profileCredentialKey(profile),
+  );
+  const next =
+    rejectedCurrent === undefined
+      ? candidates[0]
+      : (candidates.find(
+          (candidate) =>
+            !(
+              candidate.kind === "current" &&
+              candidate.token === rejectedCurrent
+            ),
+        ) ?? candidates[0]);
   if (next === undefined) return null;
   return {
     credential: next.token,
@@ -179,6 +214,7 @@ export function openRelaySocket(
   let sendRawBinary: ((bytes: Uint8Array) => Promise<void>) | undefined;
   let closeRaw: (() => void) | undefined;
   let rotating = false;
+  let pendingResumeExpiresAt: number | undefined;
 
   const updateProfile = (next: RelayHostProfile) => {
     profile = next;
@@ -276,12 +312,11 @@ export function openRelaySocket(
         dial.candidateKind === "pending" &&
         relayHello.resumeExpiresAt !== undefined
       ) {
-        const promoted = promoteAcceptedPending(
-          profile.resumeBundle,
-          relayHello.resumeExpiresAt,
-        );
-        const { pair: _done, ...rest } = profile;
-        updateProfile({ ...rest, resumeBundle: promoted });
+        // Defer promoting pending and deleting `profile.pair` until the host proves
+        // identity and device registration via verified `e2ee-authenticated`.
+        pendingResumeExpiresAt = relayHello.resumeExpiresAt;
+      } else if (dial.candidateKind === "current") {
+        clearRejectedDialCredential(profile);
       }
       const session = await E2eeSession.forClient({
         relayHostId: profile.relayHostId,
@@ -387,8 +422,21 @@ export function openRelaySocket(
               profile.resumeBundle.pending.reqId,
               msg.resumeExpiresAt ?? Date.now() + RELAY_LIMITS.resumeTtlMs,
             );
+            clearRejectedDialCredential(profile);
             const { pair: _done, ...rest } = profile;
             updateProfile({ ...rest, resumeBundle: committed });
+          } else if (
+            dial.candidateKind === "pending" &&
+            pendingResumeExpiresAt !== undefined &&
+            profile.resumeBundle.pending?.token === dial.credential
+          ) {
+            const promoted = promoteAcceptedPending(
+              profile.resumeBundle,
+              pendingResumeExpiresAt,
+            );
+            clearRejectedDialCredential(profile);
+            const { pair: _done, ...rest } = profile;
+            updateProfile({ ...rest, resumeBundle: promoted });
           }
           authenticated = true;
           events.open();
@@ -405,6 +453,7 @@ export function openRelaySocket(
             typeof control.expiresAt === "number" &&
             profile.resumeBundle.pending?.reqId === control.reqId
           ) {
+            clearRejectedDialCredential(profile);
             updateProfile({
               ...profile,
               resumeBundle: commitRotation(
@@ -416,6 +465,7 @@ export function openRelaySocket(
             });
           } else if (
             !control.ok &&
+            control.committed === false &&
             profile.resumeBundle.pending?.reqId === control.reqId
           ) {
             updateProfile({
@@ -428,6 +478,31 @@ export function openRelaySocket(
       }
       if (decrypted.payloadType === E2eePayloadType.WireText && authenticated) {
         events.message(text);
+      }
+    };
+
+    const handleBadCredentialClose = (
+      code: number | null,
+      gotHello: boolean,
+    ): void => {
+      if (code !== RelayCloseCode.BadCredential) return;
+      if (
+        dial.candidateKind === "pending" &&
+        profile.resumeBundle.pending?.token === dial.credential &&
+        (!gotHello || (!authenticated && profile.pair !== undefined))
+      ) {
+        updateProfile({
+          ...profile,
+          resumeBundle: discardRejectedPending(profile.resumeBundle),
+        });
+      } else if (!gotHello && dial.candidateKind === "current") {
+        noteRejectedDialCredential(
+          profile,
+          dial.candidateKind,
+          dial.credential,
+        );
+      } else if (!gotHello && dial.candidateKind === "grace") {
+        clearRejectedDialCredential(profile);
       }
     };
 
@@ -463,17 +538,8 @@ export function openRelaySocket(
       try {
         const first = await ws.read();
         if (closed || typeof first !== "string") {
-          const code = ws.closeCode;
-          if (
-            code === RelayCloseCode.BadCredential &&
-            dial.candidateKind === "pending"
-          ) {
-            updateProfile({
-              ...profile,
-              resumeBundle: discardRejectedPending(profile.resumeBundle),
-            });
-          }
-          end(code, ws.closeReason ?? "");
+          handleBadCredentialClose(ws.closeCode, false);
+          end(ws.closeCode, ws.closeReason ?? "");
           return;
         }
         const relayHello = JSON.parse(first) as RelayClientHelloFrame;
@@ -486,6 +552,7 @@ export function openRelaySocket(
             await handleEncryptedFrame(frame);
           }
         }
+        handleBadCredentialClose(ws.closeCode, true);
         end(ws.closeCode, ws.closeReason ?? "");
       } catch {
         end(ws.closeCode, ws.closeReason ?? "");
@@ -542,15 +609,7 @@ export function openRelaySocket(
         typeof (rawEvent as { code?: unknown }).code === "number"
           ? (rawEvent as { code: number }).code
           : null;
-      if (
-        code === RelayCloseCode.BadCredential &&
-        dial.candidateKind === "pending"
-      ) {
-        updateProfile({
-          ...profile,
-          resumeBundle: discardRejectedPending(profile.resumeBundle),
-        });
-      }
+      handleBadCredentialClose(code, gotHello);
       end(code, "");
     });
     browserWs.addEventListener("error", () => {

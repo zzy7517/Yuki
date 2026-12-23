@@ -159,4 +159,100 @@ describe("spliceSockets backpressure and idle timer behavior", () => {
     expect(client.closedWith?.code).toBe(RelayCloseCode.OverloadedOrWedged);
     expect(host.closedWith?.code).toBe(RelayCloseCode.OverloadedOrWedged);
   });
+
+  test("V-24: uncongested fast-path splice is not killed when another splice fills shared budget", () => {
+    vi.useFakeTimers();
+    const budget: SpliceBudget = { usedBytes: 0, maxBytes: 1024 };
+
+    const clientA = new FakeSocket();
+    const hostA = new FakeSocket();
+    const handleA = spliceSockets(
+      clientA as unknown as WebSocket,
+      hostA as unknown as WebSocket,
+      {
+        lowWaterBytes: 64,
+        highWaterBytes: 256,
+        maxQueueBytes: 4096,
+        maxQueueFrames: 16,
+        budget,
+      },
+    );
+
+    const clientB = new FakeSocket();
+    const hostB = new FakeSocket();
+    let closeReasonB: string | undefined;
+    const handleB = spliceSockets(
+      clientB as unknown as WebSocket,
+      hostB as unknown as WebSocket,
+      {
+        lowWaterBytes: 64,
+        highWaterBytes: 256,
+        maxQueueBytes: 4096,
+        maxQueueFrames: 16,
+        budget,
+        onClose: (reason) => {
+          closeReasonB = reason;
+        },
+      },
+    );
+
+    // Fill shared budget completely via congested splice A's queue.
+    hostA.bufferedAmount = 256;
+    clientA.emit("message", Buffer.alloc(512), true);
+    clientA.emit("message", Buffer.alloc(512), true);
+    expect(budget.usedBytes).toBe(1024);
+
+    // Uncongested splice B takes the zero-queue fast path and must NOT be killed!
+    clientB.emit("message", Buffer.alloc(64), true);
+    expect(hostB.sent).toHaveLength(1);
+    expect(closeReasonB).toBeUndefined();
+    expect(clientB.closedWith).toBeUndefined();
+
+    handleA.close();
+    handleB.close();
+  });
+
+  test("V-25: paused direction credits drain before fast-path send without false 4429 wedged kill", () => {
+    vi.useFakeTimers();
+    const client = new FakeSocket();
+    const host = new FakeSocket();
+    const budget: SpliceBudget = { usedBytes: 0, maxBytes: 1024 * 1024 };
+    let closeReason: string | undefined;
+
+    const handle = spliceSockets(
+      client as unknown as WebSocket,
+      host as unknown as WebSocket,
+      {
+        lowWaterBytes: 64,
+        highWaterBytes: 256,
+        maxQueueBytes: 4096,
+        maxQueueFrames: 16,
+        stallWindowMs: 1_000,
+        stallMinBytesPerSec: 128,
+        budget,
+        onClose: (reason) => {
+          closeReason = reason;
+        },
+      },
+    );
+
+    // Pause direction at highWater (256 bytes).
+    client.emit("message", Buffer.alloc(256), true);
+    expect(client.paused).toBe(true);
+
+    // Over 1.2s, TCP drains 128B down to 128 (below highWater, above lowWater -> still paused),
+    // and a fast-path 128B frame arrives before each flush tick, refilling bufferedAmount to 256.
+    for (let i = 0; i < 6; i += 1) {
+      host.bufferedAmount = 128;
+      client.emit("message", Buffer.alloc(128), true);
+      expect(host.bufferedAmount).toBe(256);
+      vi.advanceTimersByTime(200);
+    }
+
+    expect(closeReason).toBeUndefined();
+    expect(client.closedWith).toBeUndefined();
+    expect(host.closedWith).toBeUndefined();
+
+    handle.close();
+  });
 });

@@ -102,14 +102,16 @@ export function createTargetRegistry(): TargetRegistry {
   >();
   const states = new Map<string, StateProjector>();
 
-  const key = (target: string, action: string): string => `${target}.${action}`;
+  const key = (target: string, action: string): string =>
+    `${target}\0${action}`;
   const claim = (target: string, action: string): string => {
     if (!NAME_PATTERN.test(target))
       throw new Error(`invalid target name: ${JSON.stringify(target)}`);
     if (!NAME_PATTERN.test(action))
       throw new Error(`invalid action name: ${JSON.stringify(action)}`);
     const name = key(target, action);
-    if (actions.has(name)) throw new Error(`op already registered: ${name}`);
+    if (actions.has(name))
+      throw new Error(`op already registered: ${target}.${action}`);
     return name;
   };
 
@@ -153,10 +155,10 @@ export function createTargetRegistry(): TargetRegistry {
     },
 
     descriptors(): OpDescriptor[] {
-      return [...actions.entries()]
-        .map(([name, entry]) => {
+      return [...actions.values()]
+        .map((entry) => {
           return {
-            name,
+            name: `${entry.target}.${entry.action}`,
             target: entry.target,
             action: entry.action,
             ...(entry.meta.description === undefined
@@ -167,7 +169,10 @@ export function createTargetRegistry(): TargetRegistry {
               : { schema: entry.meta.schema }),
           };
         })
-        .sort((a, b) => a.name.localeCompare(b.name));
+        .sort(
+          (a, b) =>
+            a.name.localeCompare(b.name) || a.target.localeCompare(b.target),
+        );
     },
 
     targets(): TargetSummary[] {
