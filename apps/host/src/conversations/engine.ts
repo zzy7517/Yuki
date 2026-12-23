@@ -1405,7 +1405,9 @@ export class Engine {
   ) {
     try {
       if (!("conversationId" in input)) return await running.steer(input.text);
+      if (!(await running.waitStarted())) return false;
       const conversation = this.#conversations.require(input.conversationId);
+      if (running !== this.#joinable(conversation.id, agentId)) return false;
       const prepared = await this.messageFor(conversation, agentId, input, {
         sessionId: running.sessionId,
       });
@@ -2572,29 +2574,35 @@ export class Engine {
         };
       };
 
-      const knownImages = await this.#sessions.imageSupport(
-        agent.runtime,
-        agent.machineId,
-        session.id,
-      );
-      const hasAttachment =
-        filesOfRow(trigger).length > 0 ||
-        messageArtifactCitationsOf(trigger.data).length > 0 ||
-        (direct &&
-          fresh &&
-          !conversation.ownContext &&
-          this.#timeline
-            .after(conversation.id, 0)
-            .some(
-              (row) =>
-                row.seq < trigger.seq &&
-                (filesOfRow(row).length > 0 ||
-                  messageArtifactCitationsOf(row.data).length > 0),
-            ));
-      const deferFiles = knownImages === undefined && hasAttachment;
-      const eager = deferFiles
-        ? undefined
-        : await compose(knownImages ?? false);
+      // Open the session before preparing ordinary turns so `live.takesImages` is authoritative
+      // and `#running` is registered before slow open, memory, or upload awaits. Only a slash
+      // command needs `verbatim`/`compact` decided before `turn()` dispatches to `compact()`.
+      const hasPrior =
+        command !== undefined &&
+        direct &&
+        fresh &&
+        this.#timeline
+          .after(conversation.id, 0)
+          .some((row) => row.seq < trigger.seq);
+      const eager =
+        command === undefined
+          ? undefined
+          : hasPrior
+            ? await compose(
+                (await this.#sessions.imageSupport(
+                  agent.runtime,
+                  agent.machineId,
+                  session.id,
+                )) ?? false,
+              )
+            : {
+                prompt: command,
+                images: [] as readonly InputImage[],
+                verbatim: true,
+                compact: bareCompact(command),
+                accepted: undefined,
+                seen: trigger.seq,
+              };
 
       await this.turn(
         {
@@ -2610,7 +2618,7 @@ export class Engine {
         {
           prompt: eager?.prompt ?? "",
           images: eager?.images ?? [],
-          ...(deferFiles
+          ...(eager === undefined
             ? { prepare: (live) => compose(live.takesImages) }
             : {}),
           accepted: eager?.accepted,
@@ -2782,7 +2790,9 @@ export class Engine {
           resolvedSeen,
         );
     }
-    const running = new Running(this.#sessions, replyId, session.id);
+    const running = new Running(this.#sessions, replyId, session.id, {
+      started: work.resumed !== undefined,
+    });
     work.active = running;
     const key = target && laneKey(target.conversation.id, agent.id);
     if (target && key) {
@@ -2818,26 +2828,29 @@ export class Engine {
             work.session = opened.record;
           }
           work.onStart?.(work.session);
-          if (!target) return;
-          if (
-            resolvedSeen !== undefined &&
-            target.conversation.directAgentId &&
-            target.conversation.ownContext
-          )
-            this.#conversations.setSeen(
-              target.conversation.id,
-              agent.id,
-              resolvedSeen,
-            );
-          const row = this.#timeline.get(running.replyId);
-          if (!row) return;
-          this.#conversations.setSession(
-            row.conversationId,
-            agent.id,
-            sessionId,
-          );
-          this.#timeline.setData(row.id, { ...row.data, runFrom });
-          this.#changed([row.conversationId]);
+          if (target) {
+            if (
+              resolvedSeen !== undefined &&
+              target.conversation.directAgentId &&
+              target.conversation.ownContext
+            )
+              this.#conversations.setSeen(
+                target.conversation.id,
+                agent.id,
+                resolvedSeen,
+              );
+            const row = this.#timeline.get(running.replyId);
+            if (row) {
+              this.#conversations.setSession(
+                row.conversationId,
+                agent.id,
+                sessionId,
+              );
+              this.#timeline.setData(row.id, { ...row.data, runFrom });
+              this.#changed([row.conversationId]);
+            }
+          }
+          running.markStarted(sessionId);
         },
         images: input.images,
         ...input.options,
@@ -3666,7 +3679,18 @@ export class Engine {
         )
         .map((row) => row.replyToId),
     );
-    const rows = unseen.filter((row) => !deferred.has(row.id));
+    // A later message slated to steer this agent's turn (for instance, arriving while a cold
+    // session opens and prepares its first prompt) will be delivered by `trySteer`, not as
+    // earlier background of this turn.
+    const rows = unseen.filter(
+      (row) =>
+        !deferred.has(row.id) &&
+        !(
+          row.seq > trigger.seq &&
+          Array.isArray(row.data.joined) &&
+          row.data.joined.includes(me.id)
+        ),
+    );
     const shown = rows.some((row) => row.id === trigger.id)
       ? rows
       : [...rows, trigger];

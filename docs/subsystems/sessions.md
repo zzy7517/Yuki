@@ -73,7 +73,7 @@ SSH 重连从保留的记录重建待处理输入，任务状态观察也读取�
 
 遵循 OAR 的会话能力契约，`Runtime.sessionCapabilities(installation)?.images` 为三态：`true` 表示支持，`false` 表示不支持，缺省（`undefined`，例如 Antigravity 等经 ACP `initialize` 协商的运行时）表示打开会话前未知、以打开或重接后会话报告的 `Session.capabilities.images` 为准。
 
-[Sessions.imageSupport](../../apps/host/src/sessions/index.ts) 在目标会话已打开时直接读取该会话的 `Live.takesImages`，否则读取静态声明（且只缓存明确的 `boolean` 值）。冷启动的单聊或群聊轮次携带附件且静态声明缺省时，[Engine](../../apps/host/src/conversations/engine.ts) 在 [Sessions.run](../../apps/host/src/sessions/index.ts) 打开会话后再按权威结果生成文件说明与图片输入；任务执行在 [TaskConversation](../../apps/host/src/tasks/conversation.ts) 打开会话后透传 `live.takesImages`。验证见 [attachment-files.test.ts](../../apps/host/test/attachment-files.test.ts)。
+[Sessions.imageSupport](../../apps/host/src/sessions/index.ts) 在目标会话已打开时直接读取该会话的 `Live.takesImages`，否则读取静态声明（且只缓存明确的 `boolean` 值）。普通单聊与群聊轮次由 [Engine](../../apps/host/src/conversations/engine.ts) 在 [Sessions.run](../../apps/host/src/sessions/index.ts) 打开会话后再按权威结果 `live.takesImages` 生成提示词、文件说明与图片输入（并让冷启动窗口内到达的插话在 `Running.waitStarted()` 上等待首轮就绪后再注入，避免在打开阶段误降级为排队）；任务执行在 [TaskConversation](../../apps/host/src/tasks/conversation.ts) 打开会话后透传 `live.takesImages`。验证见 [attachment-files.test.ts](../../apps/host/test/attachment-files.test.ts) 与 [conversation-concurrency.test.ts](../../apps/host/test/conversation-concurrency.test.ts)。
 
 ## 约束
 
