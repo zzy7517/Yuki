@@ -157,7 +157,9 @@ test("toolbar and file links share the tab and protect edits across directories"
   await app.type("label:File contents", "draft only");
   await app.press("label:Working directories");
   await app.press("text:duo · ~/duo/b");
-  await app.waitUntil(() => app.texts().includes("/workspace/duo/b"));
+  await app.waitUntil(() =>
+    app.texts().join(" ").includes('"directoryId":"dir-b"'),
+  );
   await app.press("id:center-tab-main");
   await app.press("text:release notes");
   await app.waitFor("label:File contents");

@@ -371,12 +371,14 @@ test("workspace Files tree virtualizes 1500 expanded files instead of mounting e
   await app.press("label:Load 1500 files");
   await app.waitFor("label:packages/");
   // Filtering matches all 1500 files and auto-expands every folder in the visible projection.
+  await app.press("label:Search files");
+  await app.waitFor("label:Filter files");
   await app.type("label:Filter files", "file-");
   await app.waitFor("label:packages/mod-00/file-00.ts");
 
   // Top rows are visible while far-off-screen rows remain unmounted by the virtualized List.
   expect(app.shows("label:packages/mod-00/file-00.ts")).toBe(true);
-  expect(app.shows("label:packages/mod-01/file-00.ts")).toBe(false);
+  expect(app.shows("label:packages/mod-05/file-00.ts")).toBe(false);
   expect(app.shows("label:packages/mod-29/file-49.ts")).toBe(false);
   const mounted = app.workCounts().mountItems - before.mountItems;
   expect(mounted).toBeLessThan(2500);

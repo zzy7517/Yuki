@@ -367,7 +367,20 @@ describe("shared @yuki/reposcan workspace subpath modules", () => {
         title: "Fix sidebar",
       },
     });
-    expect(calls[0]).toContain("gh pr list --head yuki/task-47");
+    expect(calls[0]).toContain("gh pr list --head=yuki/task-47");
+
+    // Default branches (main/master) never query gh/glab to avoid spurious fork PR matches.
+    calls.length = 0;
+    expect(
+      await workspacePullRequest(
+        { root, scope: "test", branch: "main" },
+        makeDeps(async (cmd) => {
+          calls.push(cmd);
+          return { ok: true, stdout: "[]" };
+        }),
+      ),
+    ).toEqual({ pullRequest: null });
+    expect(calls).toEqual([]);
 
     // CLI error degrades silently to null.
     const failed = await workspacePullRequest(

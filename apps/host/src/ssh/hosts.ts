@@ -862,15 +862,15 @@ export class SshHosts {
     }
   }
 
-  /** Non-blocking PR/MR lookup on the remote machine; degrades silently when unsupported. */
+  /** Non-blocking PR/MR lookup on the remote machine; degrades silently when unsupported or offline. */
   async workspacePullRequest(
     machineId: string,
     req: WorkspacePullRequestRequest,
   ): Promise<WorkspacePullRequestReply | undefined> {
-    const program = this.requireProgram(machineId);
-    if (!program.hello.capabilities.includes("workspace.pullRequest"))
-      return undefined;
     try {
+      const program = this.requireProgram(machineId);
+      if (!program.hello.capabilities.includes("workspace.pullRequest"))
+        return undefined;
       return await program.request("workspace.pullRequest", req, 8_000);
     } catch {
       return { pullRequest: null };

@@ -1054,3 +1054,66 @@ test("PR status loads asynchronously without blocking Changes and degrades silen
   expect(failed.texts().join(" ")).not.toContain("gh unavailable");
   await failed.dispose();
 });
+
+test("sidebar layout stays aligned and unclipped across light and dark modes with distinct PR colors", async () => {
+  for (const scheme of ["light", "dark"] as const) {
+    const app = await open(fixture, {
+      width: 1440,
+      height: 900,
+      locale: "en-US",
+      colorScheme: scheme,
+      platform: "web",
+      storage: { scenario: "pr-open" },
+    });
+    await app.waitFor("label:src/util.ts");
+    const panelBox = app.layout(panel)!;
+    const filesTab = app.layout("id:workspace-panel >> label:Files")!;
+    const changesTab = app.layout("id:workspace-panel >> label:Changes")!;
+    // Icon tabs sit side by side without overlap inside the panel top bar.
+    expect(filesTab.y).toBe(changesTab.y);
+    expect(filesTab.x + filesTab.width).toBeLessThanOrEqual(changesTab.x);
+    expect(filesTab.clipped).toBe(false);
+    expect(changesTab.clipped).toBe(false);
+    // Files header search and refresh buttons sit on the same row within panel bounds.
+    const searchBtn = app.layout("label:Search files")!;
+    const refreshBtn = app.layout("label:Refresh workspace")!;
+    expect(searchBtn.y).toBe(refreshBtn.y);
+    expect(searchBtn.x + searchBtn.width).toBeLessThanOrEqual(refreshBtn.x);
+    expect(refreshBtn.x + refreshBtn.width).toBeLessThanOrEqual(
+      panelBox.x + panelBox.width,
+    );
+
+    await app.press("label:Changes");
+    await app.waitFor("id:workspace-pr-open");
+    const branchBox = app.layout("text:yuki/task-2")!;
+    const openPrBox = app.layout("id:workspace-pr-link")!;
+    // Branch name and PR badge stay on the same row without overlapping or clipping.
+    expect(branchBox.x + branchBox.width).toBeLessThanOrEqual(openPrBox.x);
+    expect(openPrBox.x + openPrBox.width).toBeLessThanOrEqual(
+      panelBox.x + panelBox.width,
+    );
+    expect(openPrBox.clipped).toBe(false);
+    const openColor = app.spanStyle("text:PR #2591").color;
+    await app.dispose();
+
+    const merged = await open(fixture, {
+      width: 1440,
+      height: 900,
+      locale: "en-US",
+      colorScheme: scheme,
+      platform: "web",
+      storage: { scenario: "pr-merged" },
+    });
+    await merged.waitFor("label:Changes");
+    await merged.press("label:Changes");
+    await merged.waitFor("id:workspace-pr-merged");
+    const mergedPrBox = merged.layout("id:workspace-pr-link")!;
+    expect(mergedPrBox.clipped).toBe(false);
+    const mergedColor = merged.spanStyle("text:PR #2590 · Merged").color;
+    // Open (green) and Merged (purple) render with distinct theme colors in both light and dark modes.
+    expect(openColor).toBeTruthy();
+    expect(mergedColor).toBeTruthy();
+    expect(mergedColor).not.toBe(openColor);
+    await merged.dispose();
+  }
+});

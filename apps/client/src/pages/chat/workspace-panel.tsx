@@ -300,7 +300,7 @@ export function WorkspacePanel(props: {
         <If when={state.listShown() && tab() === "files"}>
           <FilesPane
             state={state}
-            repoTitle={props.repoTitle}
+            repoTitle={props.repoPicker ? undefined : props.repoTitle}
             repoPath={state.activeStatus()?.path ?? state.status()?.path}
             onOpenCenter={canOpenCenter() ? openFile : undefined}
           />

@@ -189,7 +189,9 @@ export function FilesPane(props: {
           labelTone="muted"
           hoverTone="ink"
           iconTestID="workspace-refresh"
-          onPress={() => void state.refresh({ includeFiles: true })}
+          onPress={() =>
+            void state.refresh({ includeFiles: true, refreshPr: true })
+          }
         />
       </View>
       <If when={searchVisible()}>

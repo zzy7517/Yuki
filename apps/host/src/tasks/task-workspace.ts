@@ -186,6 +186,7 @@ export interface TaskWorkspaceDeps {
 
 /** A task's workspace, as the panel asks of it. */
 const PR_CACHE_TTL_MS = 60_000;
+const PR_CACHE_EMPTY_TTL_MS = 15_000;
 const PR_CACHE_MAX = 64;
 
 export class TaskWorkspace {
@@ -259,7 +260,8 @@ export class TaskWorkspace {
       this.#prCache.delete(cacheKey);
       this.#prCache.set(cacheKey, {
         value,
-        expiresAt: Date.now() + PR_CACHE_TTL_MS,
+        expiresAt:
+          Date.now() + (value ? PR_CACHE_TTL_MS : PR_CACHE_EMPTY_TTL_MS),
       });
       while (this.#prCache.size > PR_CACHE_MAX) {
         const oldest = this.#prCache.keys().next().value;

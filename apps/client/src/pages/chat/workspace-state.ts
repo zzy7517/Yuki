@@ -322,6 +322,7 @@ const prCache = new WeakMap<
   Map<string, WorkspacePullRequestView | null>
 >();
 const PR_CACHE_MAX = 32;
+const PR_CLIENT_COOLDOWN_MS = 30_000;
 const PREFETCH_CONCURRENCY = 2;
 const AUTO_REFRESH_DEBOUNCE_MS = 200;
 
@@ -823,7 +824,7 @@ export function createWorkspaceState(
     target: WorkspaceTarget = defaultTarget,
   ): WorkspacePullRequestView | null =>
     pullRequests().get(workspaceTargetKey(target)) ?? null;
-  const prAsked = new Map<string, string>();
+  const prAsked = new Map<string, { branch: string; at: number }>();
   const prSeq = new Map<string, number>();
   effect(() => {
     const nextQuery = query();
@@ -1175,9 +1176,15 @@ export function createWorkspaceState(
     if (!prOptions?.refresh) {
       const cached = getCachedPullRequest(host, address, target, cleanBranch);
       if (cached.hit) setPullRequestEntry(targetKey, cached.value);
-      if (prAsked.get(targetKey) === cleanBranch) return;
+      const last = prAsked.get(targetKey);
+      if (
+        last &&
+        last.branch === cleanBranch &&
+        Date.now() - last.at < PR_CLIENT_COOLDOWN_MS
+      )
+        return;
     }
-    prAsked.set(targetKey, cleanBranch);
+    prAsked.set(targetKey, { branch: cleanBranch, at: Date.now() });
     const seq = (prSeq.get(targetKey) ?? 0) + 1;
     prSeq.set(targetKey, seq);
     try {
@@ -1600,6 +1607,7 @@ export function createWorkspaceState(
     refreshPr?: boolean;
   }) {
     const requestId = openedRequestId;
+    if (refreshOptions?.refreshPr) prAsked.clear();
     const readingStatus = read();
     const shouldRefreshFiles =
       refreshOptions?.includeFiles === true ||
@@ -1614,7 +1622,7 @@ export function createWorkspaceState(
       }
     }
     await readingStatus;
-    if (refreshOptions?.refreshPr || tab() === "changes") {
+    if (tab() === "changes") {
       refreshPullRequests(Boolean(refreshOptions?.refreshPr));
     }
     const at = opened();

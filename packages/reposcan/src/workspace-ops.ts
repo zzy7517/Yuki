@@ -1911,6 +1911,10 @@ export async function workspacePullRequest(
   }
 
   const runExec = deps.exec ?? defaultExec;
+  // Avoid spurious PR matches on default branches (e.g. fork PRs targeting main/master).
+  if (branch === "main" || branch === "master") {
+    return { pullRequest: null };
+  }
   const provider = detectPullRequestProvider(remoteUrl);
   if (provider === "gitlab") {
     const res = await runExec(
@@ -1918,8 +1922,7 @@ export async function workspacePullRequest(
       [
         "mr",
         "list",
-        "--source-branch",
-        branch,
+        `--source-branch=${branch}`,
         "--all",
         "--per-page",
         "5",
@@ -1938,8 +1941,7 @@ export async function workspacePullRequest(
     [
       "pr",
       "list",
-      "--head",
-      branch,
+      `--head=${branch}`,
       "--state",
       "all",
       "--limit",
