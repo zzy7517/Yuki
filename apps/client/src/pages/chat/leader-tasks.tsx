@@ -1,19 +1,23 @@
 import type { BoardTaskView, InboxItemView } from "@yuki/client-contracts";
-import type { MotionSpec } from "nsh";
-import {
-  cleanup,
-  computed,
-  createMotion,
-  effect,
-  Image,
-  reduceMotion,
-  signal,
-  View,
-} from "nsh";
-import { Caption, colors, Label, row } from "../../components";
-import { motion } from "../../components/motion";
+import type { Layout } from "../../components";
+import { cleanup, computed, signal, View } from "nsh";
+import { colors, Label, row } from "../../components";
+import { canHover } from "../../components/menu";
+import { hoverFade, motion } from "../../components/motion";
 import { runtimeHasMark, RuntimeMark } from "../../components/runtime-mark";
-import { border, icon, space, weight } from "../../components/tokens";
+import {
+  LinearStatusIcon,
+  type LinearStatusKind,
+} from "../../components/status-dot";
+import {
+  border,
+  control,
+  icon,
+  opacity,
+  radius,
+  space,
+  weight,
+} from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { runtimeName } from "../../services/machine-refusal";
@@ -24,109 +28,102 @@ import {
   type ClassifiedLeaderTask,
   describeLeaderTaskState,
   formatLeaderTaskTime,
+  type LeaderTaskGroup,
+  type LeaderTaskPartitions,
+  type LeaderTaskStateKind,
   partitionLeaderTasks,
 } from "./leader-tasks-model";
-import { SectionHeading, ViewAll } from "./section-heading";
 
 const tooltipMaxWidth = 320;
 
-const spinSpec: MotionSpec = {
-  keyframes: { rotate: [0, 360] },
-  duration: motion.spin,
-  easing: "linear",
-};
-
-/** Small eye glyph for tasks waiting on review (icon-only in the rail; meaning via tooltip/SR). */
-function ReviewEye(props: { testID?: string }) {
-  const c = colors();
-  const src = () =>
-    `data:image/svg+xml,${encodeURIComponent(
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">` +
-        `<path d="M1.4 8C3.1 4.7 5.4 3.2 8 3.2s4.9 1.5 6.6 4.8C12.9 11.3 10.6 12.8 8 12.8S3.1 11.3 1.4 8Z" fill="none" stroke="${c().warning}" stroke-width="1.5" stroke-linejoin="round"/>` +
-        `<circle cx="8" cy="8" r="2.2" fill="${c().warning}"/>` +
-        `</svg>`,
-    )}`;
-  return (
-    <Image
-      testID={props.testID}
-      src={src()}
-      fadeDuration={0}
-      accessibilityElementsHidden
-      style={{ width: icon.sm, height: icon.sm, flexShrink: 0 }}
-    />
-  );
+interface MicroAction {
+  label: string;
+  danger: boolean;
+  busy: boolean;
+  run: () => void;
 }
 
-/** Small progress ring for actively executing tasks (turns when motion is allowed, still otherwise). */
-function RunningRing(props: { testID?: string }) {
-  const c = colors();
-  const spin = createMotion();
-  effect(() => {
-    if (reduceMotion()) {
-      spin.stop();
-      spin.reset();
-      return;
-    }
-    void spin.play({ ...spinSpec, iterations: "infinite" });
-  });
-  cleanup(() => spin.stop());
-  const src = () =>
-    `data:image/svg+xml,${encodeURIComponent(
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">` +
-        `<circle cx="8" cy="8" r="6" fill="none" stroke="${c().blue}" stroke-opacity="0.24" stroke-width="1.8"/>` +
-        `<path d="M8 2a6 6 0 1 1-6 6" fill="none" stroke="${c().blue}" stroke-width="1.8" stroke-linecap="round"/>` +
-        `</svg>`,
-    )}`;
-  return (
-    <View
-      testID={props.testID}
-      accessibilityElementsHidden
-      style={{
-        width: icon.sm,
-        height: icon.sm,
-        flexShrink: 0,
-        ...spin.style,
-      }}
-    >
-      <Image
-        src={src()}
-        fadeDuration={0}
-        style={{ width: icon.sm, height: icon.sm }}
-      />
-    </View>
-  );
+function linearKindOf(kind: LeaderTaskStateKind): LinearStatusKind {
+  switch (kind) {
+    case "running":
+    case "starting":
+      return "running";
+    case "review":
+    case "review_parent":
+      return "review";
+    case "question":
+      return "question";
+    case "failed":
+    case "blocked_decision":
+      return "failed";
+    case "blocked":
+      return "blocked";
+    case "queued":
+    case "waiting":
+    case "backlog":
+      return "queued";
+    case "paused":
+      return "paused";
+    case "stopped":
+      return "stopped";
+    case "todo":
+      return "todo";
+    case "done":
+      return "done";
+    case "cancelled":
+      return "cancelled";
+  }
 }
 
-function GroupHeading(props: {
-  id: string;
+function GroupSection(props: {
+  id: Exclude<LeaderTaskGroup, "history">;
   label: string;
   count: number;
-  separated?: boolean;
+  emphasized?: boolean;
+  children: ReturnType<typeof View>;
 }) {
   const c = colors();
   return (
-    <View
-      testID={`leader-tasks-group-${props.id}`}
-      style={{
-        ...row,
-        justifyContent: "space-between",
-        paddingHorizontal: space[12],
-        paddingTop: space[12],
-        paddingBottom: space[4],
-        ...(props.separated
-          ? { borderTopWidth: border.hair, borderColor: c().border }
-          : {}),
-      }}
-    >
-      <Caption text={`${props.label} ${props.count}`} />
+    <View testID={`leader-tasks-group-${props.id}`} style={{ gap: space[4] }}>
+      <View
+        style={{
+          ...row,
+          justifyContent: "space-between",
+          paddingHorizontal: space[4],
+        }}
+      >
+        <Label variant="caption" tone="faint" weight={weight.medium}>
+          {props.label}
+        </Label>
+        <Label
+          variant="caption"
+          tone="faint"
+          style={{ fontVariant: ["tabular-nums"] }}
+        >
+          {props.count}
+        </Label>
+      </View>
+      <View
+        testID={`leader-tasks-box-${props.id}`}
+        style={{
+          backgroundColor: c().canvas,
+          borderWidth: border.hair,
+          borderColor: props.emphasized ? c().strong : c().border,
+          borderRadius: radius.md,
+          overflow: "hidden",
+        }}
+      >
+        {props.children}
+      </View>
     </View>
   );
 }
 
 export function LeaderTasks(props: {
   id: string;
+  layout?: Layout;
+  partitions?: LeaderTaskPartitions;
   onTask: (id: string) => void;
-  onOpenOverview?: (() => void) | undefined;
 }) {
   const host = useHost();
   const c = colors();
@@ -134,14 +131,18 @@ export function LeaderTasks(props: {
   const tick = setInterval(() => now.set(Date.now()), 60_000);
   cleanup(() => clearInterval(tick));
 
-  const partitions = computed(() =>
-    partitionLeaderTasks({
-      tasks: host.tasks(),
-      archived: host.list<BoardTaskView>("tasks", "archived"),
-      conversationId: props.id,
-      inboxItems: host.list<InboxItemView>("inbox", "items"),
-      pendingInteractions: host.pending(),
-    }),
+  const busyTaskId = signal<string | undefined>(undefined);
+
+  const partitions = computed(
+    () =>
+      props.partitions ??
+      partitionLeaderTasks({
+        tasks: host.tasks(),
+        archived: host.list<BoardTaskView>("tasks", "archived"),
+        conversationId: props.id,
+        inboxItems: host.list<InboxItemView>("inbox", "items"),
+        pendingInteractions: host.pending(),
+      }),
   );
 
   const projects = computed(
@@ -152,99 +153,197 @@ export function LeaderTasks(props: {
       ]),
   );
 
-  const hasLive = () =>
-    partitions().attention.length > 0 || partitions().open.length > 0;
-  const hasFooter = () =>
-    partitions().history.length > 0 || partitions().archived.length > 0;
+  const hasLive = () => partitions().active > 0;
+  const footerEntries = computed(() => [
+    ...partitions().history,
+    ...partitions().archived,
+  ]);
+  const hasFooter = () => footerEntries().length > 0;
+  const footerLabel = () => {
+    const done = partitions().history.length;
+    const archived = partitions().archived.length;
+    if (done > 0 && archived > 0) {
+      return uiText("leaderTasksFooterBoth", { done, archived });
+    }
+    if (done > 0) {
+      return uiText("leaderTasksFooterHistory", { count: done });
+    }
+    return uiText("archived", { length: archived });
+  };
+
+  function runHostAction(taskId: string, work: () => Promise<unknown>) {
+    if (busyTaskId() === taskId) return;
+    busyTaskId.set(taskId);
+    void host.action(work).finally(() => {
+      if (busyTaskId() === taskId) busyTaskId.set(undefined);
+    });
+  }
+
+  function microActionFor(
+    entry: ClassifiedLeaderTask,
+  ): MicroAction | undefined {
+    const { task, kind } = entry;
+    const hostOpen = host.state().status === "open";
+    const supportsInterrupt =
+      host.state().ops.length === 0 || host.can("tasks.interrupt");
+    const busy = busyTaskId() === task.id;
+    switch (kind) {
+      case "running":
+      case "starting":
+        if (!hostOpen || !supportsInterrupt || !task.runId) return undefined;
+        return {
+          label: uiText("stop"),
+          danger: true,
+          busy,
+          run: () =>
+            runHostAction(task.id, () =>
+              host.call("tasks", "interrupt", {
+                taskId: task.id,
+                runId: task.runId!,
+              }),
+            ),
+        };
+      case "review":
+        return {
+          label: uiText("leaderTaskActionReview"),
+          danger: false,
+          busy: false,
+          run: () => props.onTask(task.id),
+        };
+      case "question":
+        return {
+          label: uiText("leaderTaskActionReply"),
+          danger: false,
+          busy: false,
+          run: () => props.onTask(task.id),
+        };
+      case "blocked_decision":
+        return {
+          label: uiText("leaderTaskActionHandle"),
+          danger: false,
+          busy: false,
+          run: () => props.onTask(task.id),
+        };
+      case "failed":
+        if (!hostOpen || !host.can("tasks.rerun")) return undefined;
+        return {
+          label: uiText("retry"),
+          danger: false,
+          busy,
+          run: () =>
+            runHostAction(task.id, () =>
+              host.call("tasks", "rerun", { taskId: task.id }),
+            ),
+        };
+      default:
+        return undefined;
+    }
+  }
 
   return (
-    <View testID="leader-tasks">
-      <SectionHeading
-        label={uiText("chatTasksLabel")}
-        count={partitions().total}
-      >
-        <If when={props.onOpenOverview}>
-          {(openOverview) => (
-            <ViewAll
-              label={uiText("openTaskOverview")}
-              onPress={openOverview()}
-            />
-          )}
-        </If>
-      </SectionHeading>
+    <View
+      testID="leader-tasks"
+      style={{
+        paddingHorizontal: space[12],
+        paddingTop: space[12],
+        paddingBottom: space[16],
+        gap: space[12],
+      }}
+    >
       <If when={!partitions().total && !partitions().archived.length}>
-        <Label variant="small" tone="muted" style={{ padding: space[12] }}>
+        <Label
+          variant="small"
+          tone="muted"
+          style={{ paddingHorizontal: space[4], paddingVertical: space[4] }}
+        >
           {uiText("noTasksInThisGroupYet")}
         </Label>
       </If>
       <If when={partitions().attention.length}>
-        <GroupHeading
+        <GroupSection
           id="attention"
           label={uiText("leaderTasksGroupAttention")}
           count={partitions().attention.length}
-        />
-        <Rows entries={partitions().attention} />
+          emphasized
+        >
+          <Rows entries={partitions().attention} group="attention" />
+        </GroupSection>
       </If>
-      <If when={partitions().open.length}>
-        <GroupHeading
-          id="open"
-          label={uiText("leaderTasksGroupOpen")}
-          count={partitions().open.length}
-          separated={partitions().attention.length > 0}
-        />
-        <Rows entries={partitions().open} />
+      <If when={partitions().running.length}>
+        <GroupSection
+          id="running"
+          label={uiText("leaderTasksGroupRunning")}
+          count={partitions().running.length}
+        >
+          <Rows entries={partitions().running} group="running" />
+        </GroupSection>
+      </If>
+      <If when={partitions().queued.length}>
+        <GroupSection
+          id="queued"
+          label={uiText("leaderTasksGroupQueued")}
+          count={partitions().queued.length}
+        >
+          <Rows entries={partitions().queued} group="queued" />
+        </GroupSection>
       </If>
       <If when={!hasLive() && hasFooter()}>
         <Label
           variant="small"
           tone="muted"
-          style={{ paddingHorizontal: space[12], paddingVertical: space[12] }}
+          style={{ paddingHorizontal: space[4], paddingVertical: space[4] }}
         >
           {uiText("leaderTasksNoOpen")}
         </Label>
       </If>
       <If when={hasFooter()}>
-        <View
-          style={{
-            ...(hasLive()
-              ? { borderTopWidth: border.hair, borderColor: c().border }
-              : {}),
-            paddingTop: hasLive() ? space[4] : 0,
-            paddingBottom: space[8],
-          }}
-        >
-          <If when={partitions().history.length}>
-            <Disclosure.Root>
-              <Disclosure.Trigger
-                label={uiText("leaderTasksGroupHistory", {
-                  count: partitions().history.length,
-                })}
+        <View testID="leader-tasks-footer" style={{ gap: space[4] }}>
+          <Disclosure.Root>
+            <Disclosure.Trigger
+              label={footerLabel()}
+              trailing={
+                <Label
+                  variant="caption"
+                  tone="faint"
+                  style={{ fontVariant: ["tabular-nums"], flexShrink: 0 }}
+                >
+                  {footerEntries().length}
+                </Label>
+              }
+              style={{
+                paddingHorizontal: space[12],
+                paddingVertical: space[8],
+                borderRadius: radius.md,
+                borderWidth: border.hair,
+                borderColor: c().border,
+                backgroundColor: c().surface,
+              }}
+            >
+              <Label
+                variant="caption"
+                tone="faint"
+                lines={1}
+                style={{ flex: 1, minWidth: 0 }}
+              >
+                {footerLabel()}
+              </Label>
+            </Disclosure.Trigger>
+            <Disclosure.Content>
+              <View
+                testID="leader-tasks-box-history"
                 style={{
-                  paddingHorizontal: space[12],
-                  paddingVertical: space[8],
+                  marginTop: space[4],
+                  backgroundColor: c().canvas,
+                  borderWidth: border.hair,
+                  borderColor: c().border,
+                  borderRadius: radius.md,
+                  overflow: "hidden",
                 }}
-              />
-              <Disclosure.Content>
-                <Rows entries={partitions().history} muted />
-              </Disclosure.Content>
-            </Disclosure.Root>
-          </If>
-          <If when={partitions().archived.length}>
-            <Disclosure.Root>
-              <Disclosure.Trigger
-                label={uiText("archived", {
-                  length: partitions().archived.length,
-                })}
-                style={{
-                  paddingHorizontal: space[12],
-                  paddingVertical: space[8],
-                }}
-              />
-              <Disclosure.Content>
-                <Rows entries={partitions().archived} muted />
-              </Disclosure.Content>
-            </Disclosure.Root>
-          </If>
+              >
+                <Rows entries={footerEntries()} group="history" />
+              </View>
+            </Disclosure.Content>
+          </Disclosure.Root>
         </View>
       </If>
     </View>
@@ -252,12 +351,21 @@ export function LeaderTasks(props: {
 
   function Rows(propsRows: {
     entries: ClassifiedLeaderTask[];
-    muted?: boolean;
+    group: LeaderTaskGroup;
   }) {
+    const isQuiet = () => propsRows.group === "queued";
+    const isHistory = () => propsRows.group === "history";
+    const titleTone = () =>
+      isHistory() ? "muted" : isQuiet() ? "mutedInk" : "ink";
+    const titleWeight = () =>
+      isHistory() || isQuiet() ? weight.regular : weight.medium;
+
     return (
       <Each of={propsRows.entries} key={(entry) => entry.task.id}>
-        {(entry) => {
+        {(entry, index) => {
           const task = () => entry().task;
+          const hovered = signal(false);
+          const actionHovered = signal(false);
           const runtime = computed(() => {
             const id = taskExecutorRuntime(task(), host.agentDisplay);
             return id && runtimeHasMark(id) ? id : undefined;
@@ -269,6 +377,7 @@ export function LeaderTasks(props: {
             }),
           );
           const time = computed(() => formatLeaderTaskTime(entry(), now()));
+          const glyphKind = () => linearKindOf(entry().kind);
           const detail = () =>
             [`#${task().number}`, projects().get(task().projectId ?? "")]
               .filter(Boolean)
@@ -292,134 +401,256 @@ export function LeaderTasks(props: {
             ]
               .filter(Boolean)
               .join(" · ");
+          const action = computed(() => microActionFor(entry()));
+          const showAction = () =>
+            canHover &&
+            props.layout !== "phone" &&
+            hovered() &&
+            action() !== undefined;
           const press = createPressable({
             label: fullLabel,
             focusRingKind: "inset",
-            hoverBackground: () => c().selectedSoft,
             onPress: () => props.onTask(task().id),
           });
+
           return (
-            <View
-              testID={`leader-task-row-${task().id}`}
-              role="button"
-              accessibilityLabel={fullLabel()}
-              accessibilityState={press.accessibilityState()}
-              onMouseEnter={press.onMouseEnter}
-              onMouseLeave={press.onMouseLeave}
-              onPress={press.press}
-              hoverStyle={press.hoverStyle()}
-              focusVisibleStyle={press.focusVisibleStyle()}
-              tooltip={
-                <Tooltip
-                  delay={300}
-                  placement="top"
-                  align="start"
-                  offset={space[4]}
-                  margin={space[8]}
-                  style={{ maxWidth: tooltipMaxWidth, gap: space[4] }}
-                >
-                  <Label variant="small" weight={weight.medium}>
-                    {task().title}
-                  </Label>
-                  <Label variant="caption" tone="muted">
-                    {tooltipMeta()}
-                  </Label>
-                </Tooltip>
-              }
-              style={{
-                flexDirection: "row",
-                alignItems: "flex-start",
-                gap: space[8],
-                paddingHorizontal: space[12],
-                paddingVertical: space[8],
-                cursor: "pointer",
-                ...press.fade(),
-              }}
-            >
-              <If when={runtime()}>
-                {(id) => (
-                  <View style={{ paddingTop: space[1], flexShrink: 0 }}>
-                    <RuntimeMark
-                      runtime={id()}
-                      testID={`leader-task-runtime-${task().id}-${id()}`}
-                    />
-                  </View>
-                )}
-              </If>
-              <View style={{ flex: 1, minWidth: 0, gap: space[4] }}>
-                <Label
-                  variant="small"
-                  tone={propsRows.muted ? "mutedInk" : "ink"}
-                  weight={weight.medium}
-                  lines={2}
-                  style={{ minWidth: 0 }}
-                >
-                  {task().title}
-                </Label>
+            <View>
+              <If when={index() > 0}>
                 <View
                   style={{
-                    ...row,
-                    justifyContent: "space-between",
+                    height: border.hair,
+                    marginLeft: space[32],
+                    marginRight: space[8],
+                    backgroundColor: c().border,
+                    opacity: opacity.muted,
+                  }}
+                />
+              </If>
+              <View
+                onMouseEnter={() => hovered.set(canHover)}
+                onMouseLeave={() => {
+                  hovered.set(false);
+                  actionHovered.set(false);
+                }}
+                style={{
+                  position: "relative",
+                  backgroundColor:
+                    canHover && hovered() ? c().selectedSoft : "transparent",
+                  ...hoverFade(),
+                }}
+              >
+                <View
+                  testID={`leader-task-row-${task().id}`}
+                  role="button"
+                  accessibilityLabel={fullLabel()}
+                  accessibilityState={press.accessibilityState()}
+                  onPress={press.press}
+                  focusVisibleStyle={press.focusVisibleStyle()}
+                  tooltip={
+                    <Tooltip
+                      delay={300}
+                      placement="top"
+                      align="start"
+                      offset={space[4]}
+                      margin={space[8]}
+                      style={{ maxWidth: tooltipMaxWidth, gap: space[4] }}
+                    >
+                      <Label variant="small" weight={weight.medium}>
+                        {task().title}
+                      </Label>
+                      <Label variant="caption" tone="muted">
+                        {tooltipMeta()}
+                      </Label>
+                    </Tooltip>
+                  }
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "flex-start",
                     gap: space[8],
-                    minWidth: 0,
+                    paddingHorizontal: space[8],
+                    paddingVertical: space[8],
+                    cursor: "pointer",
                   }}
                 >
-                  <Label
-                    variant="caption"
-                    tone="muted"
-                    lines={1}
-                    style={{ flex: 1, minWidth: 0 }}
-                  >
-                    {detail()}
-                  </Label>
                   <View
-                    testID={`leader-task-status-${task().id}`}
-                    style={{ ...row, gap: space[4], flexShrink: 0 }}
+                    style={{
+                      width: icon.md,
+                      height: icon.md,
+                      marginTop: space[1],
+                      flexShrink: 0,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
                   >
-                    <If when={state().inlineLabel}>
-                      {(label) => (
-                        <>
-                          <Label
-                            variant="caption"
-                            tone={state().tone}
-                            lines={1}
-                            style={{ flexShrink: 0 }}
-                          >
-                            {label()}
-                          </Label>
-                          <Label
-                            variant="caption"
-                            tone="faint"
-                            style={{ flexShrink: 0 }}
-                          >
-                            {"·"}
-                          </Label>
-                        </>
-                      )}
-                    </If>
-                    <Label
-                      variant="caption"
-                      tone="faint"
-                      lines={1}
+                    <LinearStatusIcon
+                      kind={glyphKind()}
+                      color={c()[state().iconTone]}
+                      size={icon.md}
+                      testID={`leader-task-state-${glyphKind()}-${task().id}`}
+                    />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+                    <View style={{ ...row, gap: space[8], minWidth: 0 }}>
+                      <View
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          ...(showAction() ? { paddingRight: space[40] } : {}),
+                        }}
+                      >
+                        <Label
+                          variant="small"
+                          tone={titleTone()}
+                          weight={titleWeight()}
+                          lines={1}
+                        >
+                          {task().title}
+                        </Label>
+                      </View>
+                      <View
+                        testID={`leader-task-time-${task().id}`}
+                        style={{
+                          flexShrink: 0,
+                          opacity: showAction() ? 0 : 1,
+                          transitionProperty: "opacity",
+                          transitionDuration: motion.hover,
+                        }}
+                      >
+                        <Label
+                          variant="caption"
+                          tone="faint"
+                          lines={1}
+                          style={{ fontVariant: ["tabular-nums"] }}
+                        >
+                          {time().shortLabel}
+                        </Label>
+                      </View>
+                    </View>
+                    <View
+                      testID={`leader-task-meta-${task().id}`}
                       style={{
-                        flexShrink: 0,
-                        fontVariant: ["tabular-nums"],
+                        ...row,
+                        justifyContent: "space-between",
+                        gap: space[8],
+                        minWidth: 0,
                       }}
                     >
-                      {time().label}
-                    </Label>
-                    <If when={state().visual === "review_icon"}>
-                      <ReviewEye
-                        testID={`leader-task-state-review-${task().id}`}
-                      />
-                    </If>
-                    <If when={state().visual === "running_icon"}>
-                      <RunningRing
-                        testID={`leader-task-state-running-${task().id}`}
-                      />
-                    </If>
+                      <View
+                        style={{
+                          ...row,
+                          gap: space[4],
+                          flex: 1,
+                          minWidth: 0,
+                        }}
+                      >
+                        <Label
+                          variant="caption"
+                          tone="faint"
+                          lines={1}
+                          style={{
+                            flexShrink: 1,
+                            minWidth: 0,
+                            fontVariant: ["tabular-nums"],
+                          }}
+                        >
+                          {detail()}
+                        </Label>
+                        <If when={state().inlineLabel}>
+                          {(label) => (
+                            <>
+                              <Label
+                                variant="caption"
+                                tone="faint"
+                                style={{ flexShrink: 0 }}
+                              >
+                                {"·"}
+                              </Label>
+                              <View
+                                testID={`leader-task-status-${task().id}`}
+                                style={{ flexShrink: 0 }}
+                              >
+                                <Label
+                                  variant="caption"
+                                  tone={state().inlineTone}
+                                  lines={1}
+                                >
+                                  {label()}
+                                </Label>
+                              </View>
+                            </>
+                          )}
+                        </If>
+                      </View>
+                      <If when={runtime()}>
+                        {(id) => (
+                          <RuntimeMark
+                            runtime={id()}
+                            size={icon.sm}
+                            monochrome
+                            testID={`leader-task-runtime-${task().id}-${id()}`}
+                          />
+                        )}
+                      </If>
+                    </View>
                   </View>
                 </View>
+                <If when={showAction()}>
+                  {() => {
+                    const act = action();
+                    if (!act) return null;
+                    return (
+                      <View
+                        testID={`leader-task-action-${task().id}`}
+                        role="button"
+                        focusable={false}
+                        accessibilityLabel={`${act.label} #${task().number}`}
+                        accessibilityState={{ busy: act.busy }}
+                        onMouseEnter={() => actionHovered.set(true)}
+                        onMouseLeave={() => actionHovered.set(false)}
+                        onPress={() => {
+                          if (!act.busy) act.run();
+                        }}
+                        style={{
+                          position: "absolute",
+                          top: space[4],
+                          right: space[8],
+                          ...row,
+                          justifyContent: "center",
+                          height: control.sm,
+                          paddingHorizontal: space[8],
+                          borderRadius: radius.sm,
+                          borderWidth: border.hair,
+                          borderColor: actionHovered()
+                            ? act.danger
+                              ? c().red
+                              : c().strong
+                            : c().border,
+                          backgroundColor: actionHovered()
+                            ? c().selected
+                            : c().surface,
+                          cursor: act.busy ? "default" : "pointer",
+                          opacity: act.busy ? opacity.disabled : 1,
+                          ...hoverFade(),
+                        }}
+                      >
+                        <Label
+                          variant="caption"
+                          weight={weight.medium}
+                          tone={
+                            actionHovered() && act.danger
+                              ? "red"
+                              : actionHovered()
+                                ? "ink"
+                                : "mutedInk"
+                          }
+                          lines={1}
+                        >
+                          {act.label}
+                        </Label>
+                      </View>
+                    );
+                  }}
+                </If>
               </View>
             </View>
           );

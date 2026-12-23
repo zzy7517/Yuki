@@ -8,7 +8,7 @@ import { uiText } from "../../i18n";
 import { isWaiting } from "../tasks/facts";
 import { statusName, taskNeedsAttention } from "../tasks/status";
 
-export type LeaderTaskGroup = "attention" | "open" | "history";
+export type LeaderTaskGroup = "attention" | "running" | "queued" | "history";
 
 export type LeaderTaskStateKind =
   | "question"
@@ -44,30 +44,37 @@ export interface ClassifiedLeaderTask {
   group: LeaderTaskGroup;
   kind: LeaderTaskStateKind;
   rank: number;
+  archived?: boolean;
 }
 
 export interface LeaderTaskPartitions {
   /** Total non-archived tasks belonging to this Leader conversation. */
   total: number;
+  /** Active non-ended tasks (attention + running + queued). */
+  active: number;
   attention: ClassifiedLeaderTask[];
-  open: ClassifiedLeaderTask[];
+  running: ClassifiedLeaderTask[];
+  queued: ClassifiedLeaderTask[];
   history: ClassifiedLeaderTask[];
   archived: ClassifiedLeaderTask[];
 }
 
 export interface LeaderTaskStatePresentation {
-  /** Icon-only for in_review (eye) and active execution (progress ring); short text otherwise. */
-  visual: "review_icon" | "running_icon" | "text";
-  /** Visible inline label in the row; undefined for icon-only states. */
+  /** Optional short state word or live progress note shown on the secondary metadata line. */
   inlineLabel: string | undefined;
-  /** Semantic color token for the icon or inline status label. */
-  tone: LeaderTaskTone;
+  /** Semantic tone for the secondary-line state word (kept quiet; red only for failures/decisions). */
+  inlineTone: LeaderTaskTone;
+  /** Semantic tone for the left 16px 1.5px linear status glyph. */
+  iconTone: LeaderTaskTone;
   /** Full status meaning for hover/focus tooltip and screen readers. */
   meaning: string;
 }
 
 export interface LeaderTaskTime {
+  /** Full human-readable duration or relative age for tooltips and screen readers. */
   label: string;
+  /** Compact fixed-rhythm tabular stamp for the right edge of line 1 (`6m`, `2h`, `<1m`, `1d`). */
+  shortLabel: string;
   isRunDuration: boolean;
 }
 
@@ -128,61 +135,70 @@ function hasCancelledDependency(task: BoardTaskView): boolean {
  * - Ended tasks (`done`, `cancelled`) always go to `history`.
  * - Only evidence-backed user actions go to `attention`: pending reply, actionable review,
  *   cancelled-dependency decision, or a failed run.
- * - Generic `blocked` tasks and non-executing `in_progress` tasks stay in `open` without claiming
- *   the user is blocking them or that a run is currently executing.
+ * - Genuinely executing tasks (`in_progress` with `running` / `starting`) go to `running`.
+ * - Generic `blocked`, queued, paused, stopped, waiting, todo, and backlog tasks go to `queued`.
  */
 export function classifyLeaderTask(
   task: BoardTaskView,
   questions: LeaderTaskQuestionIndex,
+  archived = false,
 ): ClassifiedLeaderTask {
+  const base = archived ? { archived: true } : {};
   if (task.status === "done") {
-    return { task, group: "history", kind: "done", rank: 0 };
+    return { task, group: "history", kind: "done", rank: 0, ...base };
   }
   if (task.status === "cancelled") {
-    return { task, group: "history", kind: "cancelled", rank: 0 };
+    return { task, group: "history", kind: "cancelled", rank: 0, ...base };
   }
   if (hasPendingQuestion(task, questions)) {
-    return { task, group: "attention", kind: "question", rank: 0 };
+    return { task, group: "attention", kind: "question", rank: 0, ...base };
   }
   if (task.status === "in_review") {
     if (taskNeedsAttention(task)) {
-      return { task, group: "attention", kind: "review", rank: 1 };
+      return { task, group: "attention", kind: "review", rank: 1, ...base };
     }
-    return { task, group: "open", kind: "review_parent", rank: 8 };
+    return { task, group: "queued", kind: "review_parent", rank: 7, ...base };
   }
   if (task.status === "blocked" && hasCancelledDependency(task)) {
-    return { task, group: "attention", kind: "blocked_decision", rank: 2 };
+    return {
+      task,
+      group: "attention",
+      kind: "blocked_decision",
+      rank: 2,
+      ...base,
+    };
   }
   if (task.status === "in_progress" && task.runStatus === "failed") {
-    return { task, group: "attention", kind: "failed", rank: 3 };
+    return { task, group: "attention", kind: "failed", rank: 3, ...base };
   }
   if (task.status === "in_progress" && isExecutingRunStatus(task.runStatus)) {
     return {
       task,
-      group: "open",
+      group: "running",
       kind: task.runStatus === "starting" ? "starting" : "running",
-      rank: 0,
+      rank: task.runStatus === "running" ? 0 : 1,
+      ...base,
     };
   }
   if (task.status === "in_progress" && task.runStatus === "queued") {
-    return { task, group: "open", kind: "queued", rank: 1 };
+    return { task, group: "queued", kind: "queued", rank: 0, ...base };
   }
   if (task.status === "blocked") {
-    return { task, group: "open", kind: "blocked", rank: 2 };
+    return { task, group: "queued", kind: "blocked", rank: 1, ...base };
   }
   if (task.status === "in_progress" && task.runStatus === "interrupted") {
-    return { task, group: "open", kind: "stopped", rank: 3 };
+    return { task, group: "queued", kind: "stopped", rank: 2, ...base };
   }
   if (task.status === "in_progress") {
-    return { task, group: "open", kind: "paused", rank: 4 };
+    return { task, group: "queued", kind: "paused", rank: 3, ...base };
   }
   if (isWaiting(task)) {
-    return { task, group: "open", kind: "waiting", rank: 5 };
+    return { task, group: "queued", kind: "waiting", rank: 4, ...base };
   }
   if (task.status === "todo") {
-    return { task, group: "open", kind: "todo", rank: 6 };
+    return { task, group: "queued", kind: "todo", rank: 5, ...base };
   }
-  return { task, group: "open", kind: "backlog", rank: 7 };
+  return { task, group: "queued", kind: "backlog", rank: 6, ...base };
 }
 
 function compareActiveEntries(
@@ -225,7 +241,8 @@ export function partitionLeaderTasks(params: {
   );
   const seen = new Set<string>();
   const attention: ClassifiedLeaderTask[] = [];
-  const open: ClassifiedLeaderTask[] = [];
+  const running: ClassifiedLeaderTask[] = [];
+  const queued: ClassifiedLeaderTask[] = [];
   const history: ClassifiedLeaderTask[] = [];
 
   for (const task of params.tasks) {
@@ -235,12 +252,14 @@ export function partitionLeaderTasks(params: {
     seen.add(task.id);
     const entry = classifyLeaderTask(task, questions);
     if (entry.group === "attention") attention.push(entry);
-    else if (entry.group === "open") open.push(entry);
+    else if (entry.group === "running") running.push(entry);
+    else if (entry.group === "queued") queued.push(entry);
     else history.push(entry);
   }
 
   attention.sort(compareActiveEntries);
-  open.sort(compareActiveEntries);
+  running.sort(compareActiveEntries);
+  queued.sort(compareActiveEntries);
   history.sort(compareHistoryEntries);
 
   const archived: ClassifiedLeaderTask[] = [];
@@ -249,23 +268,33 @@ export function partitionLeaderTasks(params: {
       continue;
     }
     seen.add(task.id);
-    archived.push(classifyLeaderTask(task, questions));
+    archived.push(classifyLeaderTask(task, questions, true));
   }
   archived.sort(compareHistoryEntries);
 
+  const active = attention.length + running.length + queued.length;
   return {
-    total: attention.length + open.length + history.length,
+    total: active + history.length,
+    active,
     attention,
-    open,
+    running,
+    queued,
     history,
     archived,
   };
 }
 
+function runningProgressNote(task: BoardTaskView): string | undefined {
+  if (task.subtasks && task.subtasks.total > 0) {
+    return `${task.subtasks.done}/${task.subtasks.total}`;
+  }
+  return undefined;
+}
+
 /**
- * Visual and accessible presentation for a classified task state.
- * `in_review` and actively executing states render as distinct icons only (no inline status text);
- * hover/focus tooltips and screen readers still expose their full meaning.
+ * Visual and accessible presentation for a classified task state under the Cindy grouped ledger.
+ * Semantic colour lives in the left 16px linear status icon; secondary-line status words stay
+ * neutral (`mutedInk` / `faint`) except for failure/decision states (`red`).
  */
 export function describeLeaderTaskState(
   entry: ClassifiedLeaderTask,
@@ -281,44 +310,50 @@ export function describeLeaderTaskState(
     case "review":
     case "review_parent":
       return {
-        visual: "review_icon",
-        inlineLabel: undefined,
-        tone: "warning",
+        inlineLabel: uiText("taskInReview"),
+        inlineTone: "mutedInk",
+        iconTone: "warning",
         meaning: uiText("taskInReview"),
       };
-    case "running":
+    case "running": {
+      const progress = runningProgressNote(task);
       return {
-        visual: "running_icon",
-        inlineLabel: undefined,
-        tone: "blue",
-        meaning: uiText("taskRunRunning"),
+        inlineLabel: progress,
+        inlineTone: "muted",
+        iconTone: "blue",
+        meaning: progress
+          ? `${uiText("taskRunRunning")} · ${progress}`
+          : uiText("taskRunRunning"),
       };
-    case "starting":
+    }
+    case "starting": {
+      const progress = runningProgressNote(task) ?? uiText("starting");
       return {
-        visual: "running_icon",
-        inlineLabel: undefined,
-        tone: "blue",
+        inlineLabel: progress,
+        inlineTone: "muted",
+        iconTone: "blue",
         meaning: uiText("runStarting"),
       };
+    }
     case "question":
       return {
-        visual: "text",
         inlineLabel: uiText("leaderTaskNeedsReply"),
-        tone: "warningInk",
+        inlineTone: "mutedInk",
+        iconTone: "warning",
         meaning: uiText("leaderTaskNeedsReply"),
       };
     case "blocked_decision":
       return {
-        visual: "text",
         inlineLabel: uiText("leaderTaskNeedsDecision"),
-        tone: "red",
+        inlineTone: "red",
+        iconTone: "red",
         meaning: uiText("taskBlockedNeedsDecision"),
       };
     case "failed":
       return {
-        visual: "text",
         inlineLabel: uiText("failed"),
-        tone: "red",
+        inlineTone: "red",
+        iconTone: "red",
         meaning: uiText("failed"),
       };
     case "queued": {
@@ -332,31 +367,31 @@ export function describeLeaderTaskState(
         if (machine) meaning = uiText("taskQueuedForMachine", { machine });
       }
       return {
-        visual: "text",
         inlineLabel: uiText("taskRunQueued"),
-        tone: "muted",
+        inlineTone: "faint",
+        iconTone: "faint",
         meaning,
       };
     }
     case "blocked":
       return {
-        visual: "text",
         inlineLabel: uiText("taskBlocked"),
-        tone: "red",
+        inlineTone: "faint",
+        iconTone: "faint",
         meaning: uiText("taskBlocked"),
       };
     case "stopped":
       return {
-        visual: "text",
         inlineLabel: uiText("taskRunStopped"),
-        tone: "muted",
+        inlineTone: "faint",
+        iconTone: "faint",
         meaning: uiText("taskRunStopped"),
       };
     case "paused":
       return {
-        visual: "text",
         inlineLabel: uiText("leaderTaskPaused"),
-        tone: "muted",
+        inlineTone: "faint",
+        iconTone: "faint",
         meaning: uiText("leaderTaskPaused"),
       };
     case "waiting": {
@@ -370,46 +405,50 @@ export function describeLeaderTaskState(
           : uiText("taskWaitingForNumber", { number: wait.number })
         : uiText("waitingForPrerequisites");
       return {
-        visual: "text",
         inlineLabel: uiText("leaderTaskWaitingShort"),
-        tone: "muted",
+        inlineTone: "faint",
+        iconTone: "faint",
         meaning,
       };
     }
     case "todo":
       return {
-        visual: "text",
         inlineLabel: uiText("taskToDo"),
-        tone: "muted",
+        inlineTone: "faint",
+        iconTone: "faint",
         meaning: uiText("taskToDo"),
       };
     case "backlog":
       return {
-        visual: "text",
         inlineLabel: uiText("backlog"),
-        tone: "faint",
+        inlineTone: "faint",
+        iconTone: "faint",
         meaning: uiText("backlog"),
       };
     case "done":
       return {
-        visual: "text",
         inlineLabel: statusName("done"),
-        tone: "green",
-        meaning: statusName("done"),
+        inlineTone: "faint",
+        iconTone: "faint",
+        meaning: entry.archived
+          ? `${uiText("archivedLabel")} · ${statusName("done")}`
+          : statusName("done"),
       };
     case "cancelled":
       return {
-        visual: "text",
         inlineLabel: statusName("cancelled"),
-        tone: "muted",
-        meaning: statusName("cancelled"),
+        inlineTone: "faint",
+        iconTone: "faint",
+        meaning: entry.archived
+          ? `${uiText("archivedLabel")} · ${statusName("cancelled")}`
+          : statusName("cancelled"),
       };
   }
 }
 
 /**
- * Formats either the current run's elapsed duration (no "ago") for actively executing tasks,
- * or relative last-update time (with "ago" / "前") for everything else.
+ * Formats both full human-readable duration/age (for tooltips & screen readers) and a compact
+ * tabular stamp (`<1m`, `6m`, `2h`, `1d`) for the right edge of line 1.
  */
 export function formatLeaderTaskTime(
   entry: ClassifiedLeaderTask,
@@ -423,11 +462,16 @@ export function formatLeaderTaskTime(
 
   if (isRunDuration) {
     if (minutes < 1) {
-      return { label: uiText("taskUnderOneMinute"), isRunDuration: true };
+      return {
+        label: uiText("taskUnderOneMinute"),
+        shortLabel: uiText("leaderTaskUnderOneMinShort"),
+        isRunDuration: true,
+      };
     }
     if (minutes < 60) {
       return {
         label: uiText("taskMinutes", { count: minutes }),
+        shortLabel: uiText("leaderTaskMinShort", { count: minutes }),
         isRunDuration: true,
       };
     }
@@ -435,23 +479,31 @@ export function formatLeaderTaskTime(
     if (hours < 24) {
       return {
         label: uiText("taskHours", { count: hours }),
+        shortLabel: uiText("leaderTaskHourShort", { count: hours }),
         isRunDuration: true,
       };
     }
+    const days = Math.floor(hours / 24);
     return {
-      label: uiText("subDays", { n: Math.floor(hours / 24) }),
+      label: uiText("subDays", { n: days }),
+      shortLabel: uiText("leaderTaskDayShort", { count: days }),
       isRunDuration: true,
     };
   }
 
   if (minutes < 1) {
-    return { label: uiText("taskJustNow"), isRunDuration: false };
+    return {
+      label: uiText("taskJustNow"),
+      shortLabel: uiText("leaderTaskJustNowShort"),
+      isRunDuration: false,
+    };
   }
   if (minutes < 60) {
     return {
       label: uiText("taskAgo", {
         time: uiText("taskMinutes", { count: minutes }),
       }),
+      shortLabel: uiText("leaderTaskMinShort", { count: minutes }),
       isRunDuration: false,
     };
   }
@@ -461,13 +513,16 @@ export function formatLeaderTaskTime(
       label: uiText("taskAgo", {
         time: uiText("taskHours", { count: hours }),
       }),
+      shortLabel: uiText("leaderTaskHourShort", { count: hours }),
       isRunDuration: false,
     };
   }
+  const days = Math.floor(hours / 24);
   return {
     label: uiText("taskAgo", {
-      time: uiText("subDays", { n: Math.floor(hours / 24) }),
+      time: uiText("subDays", { n: days }),
     }),
+    shortLabel: uiText("leaderTaskDayShort", { count: days }),
     isRunDuration: false,
   };
 }

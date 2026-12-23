@@ -1,11 +1,13 @@
 import type {
+  BoardTaskView,
   CaptainOperationView,
   ConversationInfo,
+  InboxItemView,
   MemberView,
 } from "@yuki/client-contracts";
 import type { JSX, Signal, ViewRef } from "nsh";
 import type { Layout } from "../../components";
-import { signal, View } from "nsh";
+import { computed, signal, View } from "nsh";
 import { useFocusArea } from "../../app/focus-areas";
 import {
   Button,
@@ -19,7 +21,7 @@ import {
 } from "../../components";
 import { ModelSelect } from "../../components/host-model-picker";
 import { CloseButton } from "../../ui/button";
-import { icon, space } from "../../components/tokens";
+import { border, control, icon, space } from "../../components/tokens";
 import { chromeBackdrop, chromeSurface } from "../../ui/desktop-frame";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
@@ -27,11 +29,12 @@ import { useFeatures } from "../../services/features";
 import { Proposal, Question } from "./approvals";
 import { ConversationMembers } from "./member-list";
 import { MemoryPanel, memoryScope } from "./memory-panel";
-import { GroupStatus } from "./panel-status";
+import { GroupStatus, LeaderStatusStrip } from "./panel-status";
 import { SectionHeading } from "./section-heading";
 
 import { Tabs } from "../../ui";
 import { LeaderTasks } from "./leader-tasks";
+import { partitionLeaderTasks } from "./leader-tasks-model";
 
 export type PanelTab = "Tasks" | "Files" | "Context";
 
@@ -108,10 +111,25 @@ export function ConversationPanel(props: {
   const memory = () => memoryScope(host, props.id, props.info);
   const c = colors();
   const features = useFeatures();
+  const leaderPartitions = computed(() =>
+    props.global
+      ? partitionLeaderTasks({
+          tasks: host.tasks(),
+          archived: host.list<BoardTaskView>("tasks", "archived"),
+          conversationId: props.id,
+          inboxItems: host.list<InboxItemView>("inbox", "items"),
+          pendingInteractions: host.pending(),
+        })
+      : undefined,
+  );
   const tabs = () =>
     props.global
       ? ([
-          { value: "Tasks", label: uiText("tasks2") },
+          {
+            value: "Tasks",
+            label: uiText("tasks2"),
+            count: leaderPartitions()?.active ?? 0,
+          },
           { value: "Files", label: uiText("workspaceFilesTab") },
         ] as const)
       : ([
@@ -172,18 +190,22 @@ export function ConversationPanel(props: {
             backgroundColor: chromeSurface(c(), !props.drawer),
           }}
         >
-          <GroupStatus waiting={waiting()} members={props.members} />
+          <If when={!props.global}>
+            <GroupStatus waiting={waiting()} members={props.members} />
+          </If>
           <If when={docked() || tabbed()}>
             <View
+              testID={props.global ? "leader-panel-tabs" : undefined}
               style={{
                 ...row,
-                justifyContent: docked() ? "space-between" : "center",
-                gap: space[2],
-                paddingLeft: docked() ? space[12] : 0,
-                paddingRight: docked() ? space[8] : 0,
+                justifyContent:
+                  props.global || docked() ? "space-between" : "center",
+                gap: space[4],
+                paddingLeft: props.global || docked() ? space[12] : 0,
+                paddingRight: props.global || docked() ? space[8] : 0,
                 height: space[40],
                 flexShrink: 0,
-                borderBottomWidth: 1,
+                borderBottomWidth: border.hair,
                 borderColor: c().border,
               }}
             >
@@ -191,20 +213,56 @@ export function ConversationPanel(props: {
                 <Tabs<PanelTab>
                   options={tabs()}
                   value={currentTab()}
-                  stretch
+                  stretch={!props.global}
                   labelVariant="small"
-                  style={{ flex: 1, minWidth: 0, borderBottomWidth: 0 }}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    borderBottomWidth: 0,
+                    ...(props.global ? { paddingHorizontal: 0 } : {}),
+                  }}
                   onChange={panel.set}
                 />
               </If>
-              <If when={docked()}>
-                <CloseButton
-                  iconSize={icon.sm}
-                  style={{ backgroundColor: "transparent" }}
-                  onPress={props.onCloseDrawer}
-                />
-              </If>
+              <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
+                <If
+                  when={
+                    props.global && features.tasks() && props.onOpenOverview
+                  }
+                >
+                  <Button
+                    label={uiText("openTaskOverview")}
+                    accessibilityLabel={uiText("openTaskOverview")}
+                    tooltip={uiText("openTaskOverview")}
+                    icon="external"
+                    iconOnly
+                    tone="ghost"
+                    labelTone="muted"
+                    hoverTone="ink"
+                    size={control.md}
+                    focusRingKind="inset"
+                    onPress={() => props.onOpenOverview?.()}
+                  />
+                </If>
+                <If when={docked()}>
+                  <CloseButton
+                    iconSize={icon.sm}
+                    style={{ backgroundColor: "transparent" }}
+                    onPress={props.onCloseDrawer}
+                  />
+                </If>
+              </View>
             </View>
+          </If>
+          <If when={leaderPartitions()}>
+            {(parts) => (
+              <LeaderStatusStrip
+                runningTasks={parts().running.length}
+                attentionTasks={parts().attention.length}
+                waitingChat={waiting()}
+                members={props.members}
+              />
+            )}
           </If>
           <If when={tabbed() && currentTab() === "Files"}>
             {() => props.files?.()}
@@ -218,10 +276,9 @@ export function ConversationPanel(props: {
               <If when={props.global}>
                 <LeaderTasks
                   id={props.id}
+                  layout={props.layout}
+                  partitions={leaderPartitions()}
                   onTask={props.onTask}
-                  onOpenOverview={
-                    features.tasks() ? props.onOpenOverview : undefined
-                  }
                 />
                 <If when={memory()}>
                   {(scope) => (
