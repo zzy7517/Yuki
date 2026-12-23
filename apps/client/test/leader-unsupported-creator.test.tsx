@@ -71,7 +71,8 @@ test("the creator of any other agent opens as it did: on Mistral Vibe, which it 
   await app.waitFor("text:Mistral Vibe");
   expect(app.shows("text:Later runtime")).toBe(false);
   await app.press("label:Runtime");
-  await app.waitFor("label:Codex");
+  await app.waitFor("label:Later runtime");
+  expect(app.shows("label:Codex")).toBe(false);
   expect(app.enabled("label:Mistral Vibe")).toBe(true);
   expect(rowSaying(app, "Mistral Vibe", SAID)).toBe(-1);
   expect(app.texts().join("\n")).not.toContain("Cannot be a Leader");

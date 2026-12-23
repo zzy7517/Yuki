@@ -1,4 +1,9 @@
-import { AgentChip, assignedTo, withoutTarget } from "../library/agent-chips";
+import {
+  AgentChip,
+  assignedTo,
+  preservedTargets,
+  withoutTarget,
+} from "../library/agent-chips";
 import { createLatestRequest } from "../library/controller";
 import type {
   AgentRuntimeInfo,
@@ -28,7 +33,11 @@ import {
   LibraryDetailHeader,
   type StatusTag,
 } from "../library/master-detail";
-import { reasonText, runtimeReason } from "../runtimes/status";
+import {
+  isInstalledRuntime,
+  reasonText,
+  runtimeReason,
+} from "../runtimes/status";
 import { Failure, skillFailure, type SkillFailure } from "./failure";
 import {
   alsoReading,
@@ -324,6 +333,7 @@ export function SkillDetail(props: {
 
   const toggleAll = (): void => {
     if (!props.canWrite || working() || skill().missing) return;
+    const preserved = preservedTargets(props.agents, props.ticked);
     const keptLocked = ableTargets()
       .filter((agent) => {
         const rt = agent.id.startsWith("runtime:")
@@ -332,7 +342,9 @@ export function SkillDetail(props: {
         return isTargetLocked(rt) !== undefined;
       })
       .map((one) => one.id);
-    const next = everyone() ? keptLocked : ableTargets().map((one) => one.id);
+    const next = everyone()
+      ? [...preserved, ...keptLocked]
+      : [...preserved, ...ableTargets().map((one) => one.id)];
     void setAgents(next);
   };
 
@@ -360,7 +372,7 @@ export function SkillDetail(props: {
 
     if (props.runtimes !== undefined) {
       const targetById = new Map(props.agents.map((t) => [t.id, t]));
-      return props.runtimes.map((rt) => {
+      return props.runtimes.filter(isInstalledRuntime).map((rt) => {
         const key = "runtime:" + rt.id;
         const target = targetById.get(key);
         const locked = isTargetLocked(rt.id);

@@ -255,11 +255,11 @@ export function createAgentForm(props: AgentEditorProps) {
   const canLeadHere = (id: AgentRuntime) =>
     !props.leader || slots()[id]?.info?.canLead !== false;
   /**
-   * Every runtime to offer, the ones that can run here first and the rest after them: a runtime
-   * that cannot run stays in the list (the agent's own one is still readable there) but last,
-   * as one that cannot be a Leader does in a Leader's form. What the machine has by an id this
-   * page cannot draw (an SSH machine's own names) is left out, as the contract says; the
-   * agent's own runtime stays whatever its id.
+   * Installed runtimes to offer, the ones that can run here first and the rest after them: a
+   * runtime confirmed as not installed (`missing`) is hidden unless it is the currently selected
+   * runtime (so an existing agent left on a missing runtime stays readable). What the machine has
+   * by an id this page cannot draw (an SSH machine's own names) is left out, as the contract says;
+   * the agent's own runtime stays whatever its id.
    */
   const runtimeList = () => {
     const all = [
@@ -271,13 +271,17 @@ export function createAgentForm(props: AgentEditorProps) {
         runtime(),
       ]),
     ];
-    if (props.memory)
-      return all.filter((id) => id === "claude" || id === "codex");
+    const scoped = props.memory
+      ? all.filter((id) => id === "claude" || id === "codex")
+      : all;
+    const visible = scoped.filter(
+      (id) => id === runtime() || runtimeReasonOf(id) !== "missing",
+    );
     const leftOut = (id: AgentRuntime) =>
       !!runtimeReasonOf(id) || !canLeadHere(id);
     return [
-      ...all.filter((id) => !leftOut(id)),
-      ...all.filter((id) => leftOut(id)),
+      ...visible.filter((id) => !leftOut(id)),
+      ...visible.filter((id) => leftOut(id)),
     ];
   };
   /** The SSH host the agent is to run on, by name; undefined for this computer. */

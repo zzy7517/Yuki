@@ -2,6 +2,13 @@ import type { AgentResults, AgentRuntimeInfo } from "@yuki/client-contracts";
 import { runtimeName } from "../../../services/machine-refusal";
 import type { useHost } from "../../../services/host";
 
+/** Whether a runtime is installed on its machine (excludes `status === "missing"`). */
+export function isInstalledRuntime(
+  runtime: Pick<AgentRuntimeInfo, "status">,
+): boolean {
+  return runtime.status !== "missing";
+}
+
 /** Why a runtime cannot be picked, in a few words. */
 type RuntimeReason = "unauthenticated" | "missing" | "timeout" | "failed";
 

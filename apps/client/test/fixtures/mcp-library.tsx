@@ -199,7 +199,10 @@ function initialServers(variant: string): McpServerView[] {
     server("s-context7", "context7", {
       command: "npx",
       args: ["-y", "@upstash/context7-mcp"],
-      agents: ["ada", "bob"],
+      agents:
+        variant === "installed-filter"
+          ? ["runtime:claude", "runtime:pi"]
+          : ["ada", "bob"],
       disabledTools: ["delete_note"],
       envNames: ["DEFAULT_MINIMUM_TOKENS"],
       hasEnv: true,
@@ -324,7 +327,10 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
   const fonts = signal({ interface: "", mono: "" });
   function Fixture() {
     const variant = UrlScheme.url()?.split("/").at(-1) ?? "full";
-    const multiple = variant === "machines" || variant === "offline";
+    const multiple =
+      variant === "machines" ||
+      variant === "offline" ||
+      variant === "installed-filter";
     const host = createHost();
     const calls = signal<string[]>([]);
     let servers = initialServers(variant);
@@ -396,6 +402,17 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
                 },
               ]
             : []),
+          ...(variant === "installed-filter"
+            ? [
+                {
+                  id: "m3",
+                  kind: "ssh",
+                  name: "Empty box",
+                  status: "online",
+                  os: "linux",
+                },
+              ]
+            : []),
           {
             id: "m1",
             kind: "primary",
@@ -429,7 +446,62 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
         `${target}.${action} ${JSON.stringify(args ?? {})}`,
       ]);
       const input = (args ?? {}) as Record<string, unknown>;
-      if (target === "agents" && action === "runtimes")
+      if (target === "agents" && action === "runtimes") {
+        if (variant === "installed-filter") {
+          if (input.machineId === "m2")
+            return {
+              runtimes: [
+                {
+                  id: "codex",
+                  label: "Codex",
+                  status: "available",
+                  models: [],
+                },
+                {
+                  id: "claude",
+                  label: "Claude Code",
+                  status: "missing",
+                  models: [],
+                },
+                { id: "pi", label: "Pi", status: "missing", models: [] },
+              ],
+            } as T;
+          if (input.machineId === "m3")
+            return {
+              runtimes: [
+                {
+                  id: "claude",
+                  label: "Claude Code",
+                  status: "missing",
+                  models: [],
+                },
+                { id: "codex", label: "Codex", status: "missing", models: [] },
+              ],
+            } as T;
+          return {
+            runtimes: [
+              {
+                id: "claude",
+                label: "Claude Code",
+                status: "available",
+                models: [],
+              },
+              {
+                id: "codex",
+                label: "Codex",
+                status: "unauthenticated",
+                models: [],
+              },
+              { id: "pi", label: "Pi", status: "missing", models: [] },
+              {
+                id: "cursor",
+                label: "Cursor CLI",
+                status: "missing",
+                models: [],
+              },
+            ],
+          } as T;
+        }
         return {
           runtimes: ["codex", "claude"].map((id) => ({
             id,
@@ -438,15 +510,23 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
             models: [],
           })),
         } as T;
+      }
       if (target === "agents" && action === "library")
         return {
           sequence: 1,
           sections: {
             list: [
-              server("remote", "remote-docs", {
-                agents: [],
-                health: well(1, "remote-docs"),
-              }),
+              server(
+                input.machineId === "m3" ? "empty-remote" : "remote",
+                input.machineId === "m3" ? "empty-box-docs" : "remote-docs",
+                {
+                  agents: [],
+                  health: well(
+                    1,
+                    input.machineId === "m3" ? "empty-box-docs" : "remote-docs",
+                  ),
+                },
+              ),
             ],
             unread: [],
           },

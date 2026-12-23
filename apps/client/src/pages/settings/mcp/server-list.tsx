@@ -45,6 +45,7 @@ import {
   AgentChip,
   assignedTo,
   type ChipAgent,
+  preservedTargets,
   type ShareTargetState,
   withoutTarget,
 } from "../library/agent-chips";
@@ -69,7 +70,11 @@ import {
   StatusTagPill,
   useSplitMode,
 } from "../library/master-detail";
-import { reasonText, runtimeReason } from "../runtimes/status";
+import {
+  isInstalledRuntime,
+  reasonText,
+  runtimeReason,
+} from "../runtimes/status";
 import { emptyStyle } from "../section";
 import type { LibraryTarget } from "../skills/library";
 import { detailOf, statusOf } from "./health";
@@ -1259,7 +1264,8 @@ function ServerDetail(props: {
 
   const toggleAll = (): void => {
     if (!props.canEdit) return;
-    // Preserve native owners and leave differing-config runtimes untouched.
+    // Preserve hidden/uninstalled targets, native owners, and leave differing-config runtimes untouched.
+    const preserved = preservedTargets(props.targets, props.ticked);
     const nativeTargets = props.targets
       .filter((t) => {
         if (!isLocalTarget(t)) return false;
@@ -1268,8 +1274,12 @@ function ServerDetail(props: {
       })
       .map((t) => t.id);
     const next = everyone()
-      ? nativeTargets
-      : [...nativeTargets, ...editableTargets().map((one) => one.id)];
+      ? [...preserved, ...nativeTargets]
+      : [
+          ...preserved,
+          ...nativeTargets,
+          ...editableTargets().map((one) => one.id),
+        ];
     void props.onWrite({ agents: next }, { agents: next });
   };
 
@@ -1381,7 +1391,7 @@ function ServerDetail(props: {
 
     if (props.runtimes !== undefined) {
       const targetById = new Map(props.targets.map((t) => [t.id, t]));
-      return props.runtimes.map((rt) => {
+      return props.runtimes.filter(isInstalledRuntime).map((rt) => {
         const key = "runtime:" + rt.id;
         return buildEntry(key, rt.label, rt.id, targetById.get(key), rt);
       });

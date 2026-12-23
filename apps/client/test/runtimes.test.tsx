@@ -25,7 +25,6 @@ for (const [width, height] of sizes) {
     for (const [runtime, reason] of [
       ["Codex", "Not signed in"],
       ["OpenCode", "Probe timed out (30s)"],
-      ["Pi", "Not installed"],
       ["Antigravity", "Not signed in"],
       ["Gemini CLI", "Probe failed"],
     ]) {
@@ -33,6 +32,9 @@ for (const [width, height] of sizes) {
       expect(app.enabled(`label:${runtime}`)).toBe(false);
     }
     expect(app.enabled("label:Claude Code")).toBe(true);
+    // Uninstalled runtimes are hidden from the picker.
+    expect(app.shows("label:Pi")).toBe(false);
+    expect(texts).not.toContain("Not installed");
     // The probe's own words are never an option's.
     expect(texts.join("\n")).not.toContain("timed out after 30000ms");
   });
@@ -117,17 +119,20 @@ for (const [width, height] of sizes) {
     const after = (heading: string) => texts.slice(texts.indexOf(heading));
     expect(texts.indexOf("studio")).toBeLessThan(texts.indexOf("gpu-box"));
     expect(texts.indexOf("gpu-box")).toBeLessThan(texts.indexOf("attic"));
-    expect(after("studio")).toContain("primary · 6 runtimes");
+    expect(after("studio")).toContain("primary · 5 runtimes");
     expect(after("gpu-box")).toContain("2 runtimes");
     for (const runtime of [
       "Claude Code, Available",
       "Codex, Not signed in",
       "OpenCode, Probe timed out (30s)",
-      "Pi, Not installed",
       "Antigravity, Not signed in",
       "Gemini CLI, Probe failed",
     ])
       expect(app.count(`label:${runtime}`)).toBeGreaterThan(0);
+    // Uninstalled runtimes are hidden across all hosts.
+    expect(app.count("label:Pi, Not installed")).toBe(0);
+    expect(texts).not.toContain("Pi");
+    expect(texts).not.toContain("Not installed");
     expect(app.count("label:Codex, Available")).toBe(1);
     expect(texts).toContain(
       "The runtimes on attic are listed here once it's back online.",
@@ -190,7 +195,7 @@ test("Check again asks that machine with fresh: true", async () => {
   expect(app.texts()[0]).toContain('agents.runtimes {"fresh":true}');
 });
 
-test("a runtime that cannot run here is offered after the ones that can", async () => {
+test("installed runtimes that cannot run here are offered after available ones, while missing runtimes are hidden", async () => {
   const app = await open("./fixtures/runtimes.tsx", {
     width: 1440,
     height: 900,
@@ -199,44 +204,16 @@ test("a runtime that cannot run here is offered after the ones that can", async 
   });
   await app.press("label:Runtime");
   const texts = app.texts();
-  // Each group keeps its own order: the ones that can run here (those the
-  // machine answers for), and under them the ones that cannot, each with its reason. What the
-  // machine's answer leaves out it has not: Grok Build, Qwen Code, Cursor CLI and Mistral Vibe
-  // are not installed here.
+  // Available runtimes come first, followed by installed runtimes that need sign-in or failed probing.
+  // Runtimes confirmed as not installed (`missing`) are hidden instead of cluttering the menu.
   expect(texts.slice(texts.lastIndexOf("Claude Code"))).toEqual([
     "Claude Code",
     "Codex",
     "Not signed in",
     "OpenCode",
     "Probe timed out (30s)",
-    "Pi",
-    "Not installed",
     "Antigravity",
     "Not signed in",
-    "Grok Build",
-    "Not installed",
-    "Qwen Code",
-    "Not installed",
-    "Cursor CLI",
-    "Not installed",
-    "Mistral Vibe",
-    "Not installed",
-    "Bottega",
-    "Not installed",
-    "CodeBuddy Code",
-    "Not installed",
-    "Devin",
-    "Not installed",
-    "DeepSeek Harness",
-    "Not installed",
-    "Factory Droid",
-    "Not installed",
-    "Kimi Code",
-    "Not installed",
-    "Muse Code",
-    "Not installed",
-    "Qoder",
-    "Not installed",
     "Gemini CLI",
     "Probe failed",
   ]);
@@ -262,7 +239,9 @@ test("an agent's own runtime stays in the field and in the menu when it cannot r
   expect(menu[menu.indexOf("Pi") + 1]).toBe("Not installed");
   // The item is the innermost view called "Pi": the dialog itself carries the agent's name too.
   expect(app.enabled("label:Pi >> nth=2")).toBe(true);
-  // Every other one that cannot run here stays out of reach.
+  // Other uninstalled runtimes stay hidden while installed-but-unusable ones remain disabled.
+  expect(app.shows("label:Grok Build")).toBe(false);
+  expect(app.shows("label:Cursor CLI")).toBe(false);
   expect(app.enabled("label:Codex")).toBe(false);
   expect(app.enabled("label:Gemini CLI")).toBe(false);
 });
@@ -359,19 +338,34 @@ test("Antigravity uses agy acp --login and its bundled mark", async () => {
   );
 });
 
-test("previewing an installation makes no change until confirmed", async () => {
+test("checking for an upgrade makes no change until confirmed", async () => {
   const app = await open("./fixtures/runtimes.tsx", {
     width: 1440,
     height: 900,
     locale: "en-US",
   });
-  await app.press("label:Pi, Not installed");
-  await app.waitFor("label:Preview install");
-  await app.press("label:Preview install");
-  await app.waitFor("text:Install on this machine");
-  expect(app.texts()[0]).not.toContain('"action":"install"');
+  await app.press("label:Codex, Not signed in");
+  await app.waitFor("label:Check for updates");
+  await app.press("label:Check for updates");
+  await app.waitFor("text:0.167.2 → 0.170.0");
+  expect(app.texts()[0]).not.toContain('"action":"upgrade"');
   await app.press("label:Confirm");
-  expect(app.texts()[0]).toContain('"action":"install","confirmed":true');
+  expect(app.texts()[0]).toContain('"action":"upgrade","confirmed":true');
+});
+
+test("Settings › Runtimes shows an empty notice when a machine has only missing runtimes and reveals newly installed ones on Check again", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/empty",
+  });
+  await app.waitFor("text:No runtimes found on studio");
+  expect(app.texts()).not.toContain("Not installed");
+  expect(app.count("label:Pi, Not installed")).toBe(0);
+  await app.press("label:Check again >> nth=0");
+  await app.waitFor("label:Claude Code, Available");
+  expect(app.count("label:Pi, Not installed")).toBe(0);
 });
 
 test("the selected machine owns its login and cancellation", async () => {
