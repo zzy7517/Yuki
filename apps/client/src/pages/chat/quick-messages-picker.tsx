@@ -1,6 +1,10 @@
 import type { QuickMessageView } from "@yuki/client-contracts";
-import { filterQuickMessages } from "@yuki/client-contracts";
-import { computed, effect, keymap, safeArea, signal, View } from "nsh";
+import {
+  filterQuickMessages,
+  quickMessagePreview,
+} from "@yuki/client-contracts";
+import type { ViewRef } from "nsh";
+import { cleanup, computed, effect, keymap, safeArea, signal, View } from "nsh";
 import { Sheet } from "nsh/base";
 import {
   Button,
@@ -11,7 +15,7 @@ import {
   SmoothScroll,
 } from "../../components";
 import { Compact } from "../../components/density";
-import { canHover } from "../../components/menu";
+import { canHover, touchScreen } from "../../components/menu";
 import { hoverFade, pressFade } from "../../components/motion";
 import { screenInsets } from "../../components/safe-area";
 import {
@@ -23,10 +27,11 @@ import {
   weight,
 } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { useFeatures } from "../../services/features";
 import { follow, useHost } from "../../services/host";
 import { canOpenSettings, openSettings } from "../../services/settings-opener";
 import { Empty, Popover, SearchField } from "../../ui";
-import { trackPopup } from "../../ui/behaviors/dismissable";
+import { createDismissable, trackPopup } from "../../ui/behaviors/dismissable";
 
 /** Desktop / tablet popover width, on the 4px grid. */
 const pickerWidth = 340;
@@ -37,8 +42,20 @@ const grabberWidth = 36;
 /** Phone bottom sheet height cap. */
 const sheetMaxHeight = "75%";
 
-function contentPreview(content: string): string {
-  return content.replace(/\s+/gu, " ").trim();
+/**
+ * Registers the open picker on the centralized Escape / Android-back stack without wrapping
+ * `Popover`'s exit animation tree.
+ */
+function PickerDismissGuard(props: {
+  onDismiss: () => void;
+  onTopChange: (top: boolean) => void;
+}) {
+  const layer = createDismissable({ onDismiss: props.onDismiss });
+  effect(() => {
+    props.onTopChange(layer.isTop());
+  });
+  cleanup(() => props.onTopChange(false));
+  return null;
 }
 
 /**
@@ -55,17 +72,20 @@ export function QuickMessagesPicker(props: {
   onRestoreFocus?: () => void;
 }) {
   const host = useHost();
+  const features = useFeatures();
   const c = colors();
   const supported = () => host.can("quickMessages.list");
+  const canManage = () => canOpenSettings() && features.quickMessages();
   follow(() => (supported() ? "quickMessages" : undefined));
 
   const open = signal(false);
   const query = signal("");
   const activeIndex = signal(0);
-  const hoveredId = signal<string | undefined>(undefined);
   const composing = signal(false);
+  const isTopLayer = signal(false);
+  const rows = new Map<string, ViewRef>();
 
-  // `Popover` calls `trackPopup` itself; track the phone sheet explicitly so Esc closes it cleanly.
+  // `Popover` calls `trackPopup` itself; track the phone sheet so `overlayShowing()` stays accurate.
   trackPopup(() => props.phone && open());
 
   const items = () => host.list<QuickMessageView>("quickMessages");
@@ -74,6 +94,12 @@ export function QuickMessagesPicker(props: {
     const list = filtered();
     if (list.length === 0) return -1;
     return Math.min(Math.max(activeIndex(), 0), list.length - 1);
+  };
+  const activeRow = () => {
+    const index = clampedIndex();
+    if (index < 0) return null;
+    const item = filtered()[index];
+    return item ? (rows.get(item.id) ?? null) : null;
   };
 
   effect(() => {
@@ -91,9 +117,8 @@ export function QuickMessagesPicker(props: {
     if (!next) {
       query.set("");
       activeIndex.set(0);
-      hoveredId.set(undefined);
       composing.set(false);
-      if (restoreFocus) props.onRestoreFocus?.();
+      if (restoreFocus && !props.phone) props.onRestoreFocus?.();
     }
   }
 
@@ -114,17 +139,29 @@ export function QuickMessagesPicker(props: {
   }
 
   function submitActive(immediate: boolean) {
-    const list = filtered();
-    const picked = list[clampedIndex()];
+    const index = clampedIndex();
+    if (index < 0) return;
+    const picked = filtered()[index];
     if (!picked) return;
-    if (immediate && props.canSendNow) chooseSendNow(picked);
-    else chooseInsert(picked);
+    if (immediate) {
+      if (props.canSendNow) chooseSendNow(picked);
+      return;
+    }
+    chooseInsert(picked);
   }
 
-  // Native inputs swallow arrow keys; bind navigation and quick-send keys while open, matching
-  // `command-palette.tsx`. IME composition pauses bindings so candidate selection stays untouched.
+  // Native inputs swallow arrow keys; bind navigation and quick-send keys only while the picker is
+  // open, non-empty, topmost on the dismissable stack, and not in IME composition. Escape is owned
+  // by `createDismissable` (`PickerDismissGuard`).
   effect(() => {
-    if (!open() || props.phone || composing()) return;
+    if (
+      !open() ||
+      props.phone ||
+      composing() ||
+      !isTopLayer() ||
+      filtered().length === 0
+    )
+      return;
     const unbind = keymap.bind(
       {
         down: () => {
@@ -139,7 +176,6 @@ export function QuickMessagesPicker(props: {
         },
         "shift+enter": () => submitActive(true),
         "mod+enter": () => submitActive(true),
-        escape: () => setOpen(false, true),
       },
       { when: "always" },
     );
@@ -181,7 +217,7 @@ export function QuickMessagesPicker(props: {
           <Label weight={weight.strong}>
             {uiText("composerQuickMessages")}
           </Label>
-          <If when={canOpenSettings() && items().length > 0}>
+          <If when={canManage() && items().length > 0}>
             <Button
               label={uiText("composerQuickMessagesManage")}
               tone="ghost"
@@ -205,6 +241,7 @@ export function QuickMessagesPicker(props: {
             label={uiText("composerQuickMessagesSearch")}
             placeholder={uiText("composerQuickMessagesSearch")}
             value={query()}
+            accessibilityActiveDescendant={activeRow()}
             onChange={query.set}
             onSubmit={() => {
               if (!composing()) submitActive(false);
@@ -228,7 +265,7 @@ export function QuickMessagesPicker(props: {
                   paddingVertical: space[24],
                 }}
               >
-                <If when={canOpenSettings()}>
+                <If when={canManage()}>
                   <Button
                     label={uiText("composerQuickMessagesOpenSettings")}
                     tone="plain"
@@ -252,6 +289,7 @@ export function QuickMessagesPicker(props: {
       >
         <SmoothScroll
           testID="quick-messages-picker-list"
+          role="listbox"
           style={{
             flexShrink: 1,
             maxHeight: props.phone ? undefined : listMaxHeight,
@@ -262,36 +300,38 @@ export function QuickMessagesPicker(props: {
           <Each of={filtered()} key={(item) => item.id}>
             {(item, index) => {
               const highlighted = () =>
-                hoveredId() === item().id ||
-                (!props.phone && index() === clampedIndex());
+                !props.phone && index() === clampedIndex();
               const showSendAction = () =>
                 props.phone || !canHover || highlighted();
               return (
                 <View
                   testID={`quick-message-option-${item().id}`}
-                  onMouseEnter={() => {
-                    hoveredId.set(item().id);
-                    activeIndex.set(index());
-                  }}
-                  onMouseLeave={() => {
-                    if (hoveredId() === item().id) hoveredId.set(undefined);
-                  }}
+                  onMouseEnter={() => activeIndex.set(index())}
                   style={{
                     ...row,
                     marginHorizontal: props.phone ? 0 : space[4],
                     paddingLeft: props.phone ? space[16] : space[8],
                     paddingRight: props.phone ? space[12] : space[4],
-                    minHeight: props.phone ? control.touch : control.lg,
-                    borderRadius: props.phone ? 0 : radius.sm,
+                    minHeight:
+                      props.phone || touchScreen ? control.touch : control.lg,
+                    borderRadius: props.phone ? undefined : radius.sm,
                     backgroundColor: highlighted() ? c().selected : undefined,
                     gap: space[4],
                     ...hoverFade(),
                   }}
                 >
                   <View
-                    role="menuitem"
+                    ref={(node) => {
+                      const id = item().id;
+                      if (node) rows.set(id, node);
+                      else rows.delete(id);
+                    }}
+                    role="option"
                     accessibilityLabel={item().title}
-                    accessibilityDescription={contentPreview(item().content)}
+                    accessibilityDescription={quickMessagePreview(
+                      item().content,
+                    )}
+                    accessibilityState={{ selected: highlighted() }}
                     focusVisibleStyle={focusRing(c(), "inset")}
                     activeStyle={pressFade({ backgroundColor: c().selected })}
                     onPress={() => chooseInsert(item())}
@@ -307,7 +347,7 @@ export function QuickMessagesPicker(props: {
                       {item().title}
                     </Label>
                     <Label variant="caption" tone="muted" lines={1}>
-                      {contentPreview(item().content)}
+                      {quickMessagePreview(item().content)}
                     </Label>
                   </View>
                   <If when={showSendAction()}>
@@ -348,9 +388,13 @@ export function QuickMessagesPicker(props: {
           }}
         >
           <Label variant="caption" tone="faint" lines={1} style={{ flex: 1 }}>
-            {uiText("composerQuickMessagesShortcutHint")}
+            {uiText(
+              props.canSendNow
+                ? "composerQuickMessagesShortcutHint"
+                : "composerQuickMessagesInsertHint",
+            )}
           </Label>
-          <If when={canOpenSettings()}>
+          <If when={canManage()}>
             <Button
               label={uiText("composerQuickMessagesManage")}
               tone="ghost"
@@ -368,6 +412,12 @@ export function QuickMessagesPicker(props: {
 
   return (
     <If when={supported()}>
+      <If when={open()}>
+        <PickerDismissGuard
+          onDismiss={() => setOpen(false, !props.phone)}
+          onTopChange={isTopLayer.set}
+        />
+      </If>
       <If
         when={props.phone}
         else={
@@ -381,6 +431,7 @@ export function QuickMessagesPicker(props: {
             onOpenChange={(next) => setOpen(next, !next)}
             popupStyle={{
               width: pickerWidth,
+              maxWidth: "100%",
               overflow: "hidden",
               borderColor: c().strong,
             }}
@@ -394,7 +445,7 @@ export function QuickMessagesPicker(props: {
         <Sheet
           side="bottom"
           open={open()}
-          onOpenChange={(event) => setOpen(event.open, !event.open)}
+          onOpenChange={(event) => setOpen(event.open)}
           popupStyle={{
             width: "100%",
             borderTopWidth: border.hair,

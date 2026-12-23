@@ -1,4 +1,5 @@
 import type { QuickMessageView } from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import type { Layout } from "../../src/components";
 import { Palette, palette, Screen } from "../../src/components";
@@ -98,6 +99,11 @@ function Fixture() {
         return { item: updated } as T;
       }
       if (action === "delete") {
+        if (mode === "delete-fail") {
+          throw new WireError("server", "Quick message not found.", {
+            code: "not_found",
+          });
+        }
         const input = args as { id: string };
         items.update((list) =>
           list

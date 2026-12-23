@@ -3,10 +3,10 @@
  * via the host database and wire state push (`quickMessages.list`).
  */
 
-/** Maximum code points allowed in a quick message title. */
+/** Maximum Unicode code points allowed in a quick message title. */
 export const QUICK_MESSAGE_TITLE_MAX = 80;
 
-/** Maximum code points allowed in a quick message body. */
+/** Maximum Unicode code points allowed in a quick message body. */
 export const QUICK_MESSAGE_CONTENT_MAX = 16_000;
 
 /** Maximum number of quick messages kept per host. */
@@ -46,6 +46,23 @@ export interface QuickMessageResults {
   update: { item: QuickMessageView };
   delete: { deleted: boolean };
   reorder: { items: QuickMessageView[] };
+}
+
+/** Collapse line breaks (`\r\n`, `\r`, `\n`) into spaces and trim outer whitespace. */
+export function normalizeQuickMessageTitle(raw: string): string {
+  return raw.replace(/\r\n?|\n/gu, " ").trim();
+}
+
+/** Zero-allocation Unicode code point count for quick-message length validation. */
+export function quickMessageCharCount(text: string): number {
+  let count = 0;
+  for (const _ of text) count += 1;
+  return count;
+}
+
+/** Single-line collapsed preview of a quick message body for list rows and picker items. */
+export function quickMessagePreview(content: string): string {
+  return content.replace(/\s+/gu, " ").trim();
 }
 
 /**

@@ -93,3 +93,31 @@ test("hides quick message controls on older hosts without capability", async () 
   expect(app.shows("label:New")).toBe(false);
   app.dispose();
 });
+
+test("validates emoji titles by Unicode code points without silent UTF-16 truncation", async () => {
+  const app = await page("empty");
+  await app.waitFor("label:New quick message");
+  await app.press("label:New quick message");
+  await app.waitFor("label:Add quick message");
+
+  const eightyEmoji = "😀".repeat(80);
+  await app.type("label:Title", eightyEmoji);
+  await app.type("label:Message", "Emoji body");
+  expect(app.enabled("label:Add quick message")).toBe(true);
+
+  await app.type("label:Title", "😀");
+  expect(app.enabled("label:Add quick message")).toBe(false);
+  app.dispose();
+});
+
+test("shows localized error when deleting a quick message that was already removed", async () => {
+  const app = await page("delete-fail", { locale: "zh-CN" });
+  await app.waitFor("text:Code review");
+  await app.press("label:Code review >> nth=1");
+  await app.waitFor("label:删除");
+  await app.press("label:删除");
+  await app.waitFor("label:删除快捷消息");
+  await app.press("label:删除快捷消息");
+  await app.waitFor("text:这条快捷消息已不存在");
+  app.dispose();
+});

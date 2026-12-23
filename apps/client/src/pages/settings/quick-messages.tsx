@@ -1,10 +1,14 @@
 import type { QuickMessageView } from "@yuki/client-contracts";
 import {
   filterQuickMessages,
+  normalizeQuickMessageTitle,
   QUICK_MESSAGE_CONTENT_MAX,
   QUICK_MESSAGE_MAX_COUNT,
   QUICK_MESSAGE_TITLE_MAX,
+  quickMessageCharCount,
+  quickMessagePreview,
 } from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
 import type { Layout } from "../../components";
 import { computed, effect, signal, View } from "nsh";
 import {
@@ -22,6 +26,7 @@ import { EmptyState } from "../../components/empty-state";
 import { showToast } from "../../components/toast";
 import { control, icon, space } from "../../components/tokens";
 import { uiText, useText } from "../../i18n";
+import { useFeatures } from "../../services/features";
 import { follow, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
 import {
@@ -39,12 +44,17 @@ const contentFieldHeight = 144;
 /** Show inline search once the list has more than this many entries. */
 const searchThreshold = 6;
 
-function codePointCount(value: string): number {
-  return [...value].length;
-}
-
-function contentPreview(content: string): string {
-  return content.replace(/\s+/gu, " ").trim();
+function quickMessageProblemText(problem: unknown): string {
+  if (problem instanceof WireError) {
+    if (problem.problem?.code === "limit_reached") {
+      const limit = problem.problem.params?.limit ?? QUICK_MESSAGE_MAX_COUNT;
+      return uiText("quickMessageLimitReached", { limit: String(limit) });
+    }
+    if (problem.problem?.code === "not_found") {
+      return uiText("quickMessageNotFound");
+    }
+  }
+  return problemText(problem);
 }
 
 /**
@@ -56,11 +66,11 @@ export function QuickMessagesSettings(props: {
   onBack?: () => void;
 }) {
   const host = useHost();
+  const features = useFeatures();
   const text = useText();
   const phone = () => props.layout === "phone";
   const tall = () => props.layout !== "desktop";
-  const supported = () =>
-    host.can("quickMessages.list") && host.can("quickMessages.create");
+  const supported = () => features.quickMessages();
   follow(() => (supported() ? "quickMessages" : undefined));
 
   const items = () => host.list<QuickMessageView>("quickMessages");
@@ -72,6 +82,11 @@ export function QuickMessagesSettings(props: {
   const deleting = signal<QuickMessageView | null>(null);
   const deleteBusy = signal(false);
   const deleteError = signal<string | undefined>(undefined);
+
+  // Clear stale search text once the list becomes empty so a newly created entry is never hidden.
+  effect(() => {
+    if (items().length === 0 && query() !== "") query.set("");
+  });
 
   const canCreate = () => host.can("quickMessages.create");
   const canUpdate = () => host.can("quickMessages.update");
@@ -94,12 +109,15 @@ export function QuickMessagesSettings(props: {
     if (!picked) return;
     next.splice(target, 0, picked);
     reordering.set(true);
-    await host.action(() =>
-      host.call("quickMessages", "reorder", {
-        ids: next.map((entry) => entry.id),
-      }),
-    );
-    reordering.set(false);
+    try {
+      await host.action(() =>
+        host.call("quickMessages", "reorder", {
+          ids: next.map((entry) => entry.id),
+        }),
+      );
+    } finally {
+      reordering.set(false);
+    }
   }
 
   async function confirmDelete() {
@@ -112,7 +130,7 @@ export function QuickMessagesSettings(props: {
       deleting.set(null);
       showToast({ title: uiText("quickMessageDeleted") });
     } catch (problem) {
-      deleteError.set(problemText(problem));
+      deleteError.set(quickMessageProblemText(problem));
     } finally {
       deleteBusy.set(false);
     }
@@ -129,7 +147,7 @@ export function QuickMessagesSettings(props: {
         />
       </If>
       <SectionHeader
-        title={uiText("quickMessages")}
+        title={text("quickMessages")}
         count={supported() && items().length > 0 ? items().length : undefined}
         description={supported() ? uiText("quickMessagesHint") : undefined}
         phone={tall()}
@@ -150,7 +168,11 @@ export function QuickMessagesSettings(props: {
           size="page"
           width="narrow"
           style={emptyStyle}
-          status={host.state().ops.length ? "error" : "loading"}
+          status={
+            host.state().status === "open" || host.state().ops.length > 0
+              ? "error"
+              : "loading"
+          }
           loading={uiText("loadingEllipsis")}
           error={{
             title: uiText("quickMessagesUnsupported"),
@@ -247,7 +269,7 @@ export function QuickMessagesSettings(props: {
                       lane={false}
                       meta={
                         <Label variant="small" tone="muted" lines={1}>
-                          {contentPreview(item().content)}
+                          {quickMessagePreview(item().content)}
                         </Label>
                       }
                       onPress={
@@ -345,9 +367,9 @@ function QuickMessageEditorDialog(props: {
   const submitError = signal<string | undefined>(undefined);
 
   const titleCheck = createFieldValidation(() => {
-    const clean = title().replace(/\r?\n/gu, " ").trim();
+    const clean = normalizeQuickMessageTitle(title());
     if (clean === "") return uiText("quickMessageTitleRequired");
-    if (codePointCount(clean) > QUICK_MESSAGE_TITLE_MAX) {
+    if (quickMessageCharCount(clean) > QUICK_MESSAGE_TITLE_MAX) {
       return uiText("quickMessageTitleTooLong", {
         max: String(QUICK_MESSAGE_TITLE_MAX),
       });
@@ -358,7 +380,7 @@ function QuickMessageEditorDialog(props: {
   const contentCheck = createFieldValidation(() => {
     const value = content();
     if (value.trim() === "") return uiText("quickMessageContentRequired");
-    if (codePointCount(value) > QUICK_MESSAGE_CONTENT_MAX) {
+    if (quickMessageCharCount(value) > QUICK_MESSAGE_CONTENT_MAX) {
       return uiText("quickMessageContentTooLong", {
         max: String(QUICK_MESSAGE_CONTENT_MAX),
       });
@@ -389,9 +411,10 @@ function QuickMessageEditorDialog(props: {
     busy.set(true);
     submitError.set(undefined);
     try {
+      const normalizedTitle = normalizeQuickMessageTitle(title());
       if (current === "new") {
         await host.call("quickMessages", "create", {
-          title: title().replace(/\r?\n/gu, " ").trim(),
+          title: normalizedTitle,
           content: content(),
         });
         props.onClose();
@@ -399,14 +422,14 @@ function QuickMessageEditorDialog(props: {
       } else {
         await host.call("quickMessages", "update", {
           id: current.id,
-          title: title().replace(/\r?\n/gu, " ").trim(),
+          title: normalizedTitle,
           content: content(),
         });
         props.onClose();
         showToast({ title: uiText("quickMessageUpdated") });
       }
     } catch (problem) {
-      submitError.set(problemText(problem));
+      submitError.set(quickMessageProblemText(problem));
     } finally {
       busy.set(false);
     }
@@ -439,7 +462,6 @@ function QuickMessageEditorDialog(props: {
               label={uiText("quickMessageTitleLabel")}
               value={title()}
               placeholder={uiText("quickMessageTitlePlaceholder")}
-              maxLength={QUICK_MESSAGE_TITLE_MAX}
               invalid={Boolean(titleCheck.error())}
               autoFocus={!props.phone}
               onChange={title.set}

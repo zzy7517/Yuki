@@ -27,6 +27,10 @@ import type { Outgoing } from "./composer-draft";
 import { MAX_ATTACHMENTS } from "@yuki/client-contracts";
 import { DOC_NODES, isBlankDoc } from "@yuki/client-contracts/composer-doc";
 import {
+  charCount,
+  MAX_MESSAGE_CHARS,
+} from "@yuki/client-contracts/composer-draft";
+import {
   composerTarget,
   mentionLabel,
 } from "@yuki/client-contracts/composer-target";
@@ -492,16 +496,16 @@ function ComposerBody(
     const sticky = store.value().sticky;
     return sticky && sticky !== "everyone" ? sticky : [];
   };
-  const target = computed(() => {
+  const targetOf = (doc: DocNode, rawText: string) => {
     if (props.type === "project" && !props.group)
       return {
         kind: "members" as const,
         ids: props.leader ? [props.leader] : [],
-        mentions: [],
-        sticky: undefined,
-        nameless: [],
+        mentions: [] as string[],
+        sticky: undefined as string[] | "everyone" | undefined,
+        nameless: [] as Addressing["nameless"],
       };
-    const found = addressed();
+    const found = namedOnly() ? addressedIn(doc, addressable()) : undefined;
     if (found) {
       const hold = kept();
       const steward = leader();
@@ -519,13 +523,17 @@ function ComposerBody(
     }
     return {
       ...composerTarget({
-        text: text(),
+        text: rawText,
         members: addressable(),
         sticky: props.group ? store.value().sticky : undefined,
         steward: leader(),
       }),
-      nameless: [],
+      nameless: [] as Addressing["nameless"],
     };
+  };
+  const target = computed(() => {
+    editor.revision();
+    return targetOf(editor.doc(), text());
   });
   /** An `@name` in the words that names nobody: the message waits until it is fixed or taken out. */
   const nameless = () => target().nameless;
@@ -534,10 +542,10 @@ function ComposerBody(
       ? kept().filter((id) => !addressable().some((agent) => agent.id === id))
       : [],
   );
-  const occupied = computed(() => {
+  const occupiedFor = (ids: readonly string[]) => {
     if (!namedOnly()) return undefined;
     for (const agent of addressable()) {
-      if (!target().ids.includes(agent.id)) continue;
+      if (!ids.includes(agent.id)) continue;
       const chat =
         agent.busyIn ??
         (agent.id === props.leader ? props.busy?.name : undefined);
@@ -545,7 +553,8 @@ function ComposerBody(
         return { name: agent.name, chat, topic: agent.busyTopic };
     }
     return undefined;
-  });
+  };
+  const occupied = computed(() => occupiedFor(target().ids));
   const names = () =>
     target()
       .ids.map((id) => host.agent(id)?.name ?? id)
@@ -557,18 +566,22 @@ function ComposerBody(
       .join(", ");
   /** Steer unless this send was chosen to wait. The choice only matters while someone is replying. */
   const delivery = signal<"steer" | "queue">("steer");
-  const joining = () => {
+  const joiningFor = (mentions: readonly string[]) => {
     const targets = routeMessage(props.kind ?? "group", {
       members: addressable().map((agent) => agent.id),
-      mentions: props.group ? target().mentions : [],
+      mentions: props.group ? [...mentions] : [],
       steward: props.leader ?? null,
     }).targets;
     return members().filter(
       (member) => member.busy && targets.includes(member.id),
     );
   };
-  const sendMode = (): "steer" | "queue" =>
-    joining().length > 0 && delivery() === "queue" ? "queue" : "steer";
+  const joining = () => joiningFor(target().mentions);
+  const sendModeFor = (
+    busyMembers: readonly { id: string }[],
+  ): "steer" | "queue" =>
+    busyMembers.length > 0 && delivery() === "queue" ? "queue" : "steer";
+  const sendMode = (): "steer" | "queue" => sendModeFor(joining());
 
   /** Markdown as blocks to put in the box. */
   const blocksOf = (doc: DocNode) => doc.content ?? [];
@@ -613,9 +626,8 @@ function ComposerBody(
   }
   const state = () => out.state();
   /** Only a single resolved recipient can supply a session for local commands. */
-  const answering = () => {
+  const answeringFor = (ids: readonly string[]) => {
     if (namedOnly()) {
-      const ids = target().ids;
       return ids.length === 1
         ? props.members.find((member) => member.agentId === ids[0])
         : undefined;
@@ -625,9 +637,12 @@ function ComposerBody(
       props.members[0]
     );
   };
+  const answering = () => answeringFor(target().ids);
+  const commandsAllowed = () =>
+    props.commandsEnabled ?? props.members.length === 1;
   /** The page enables commands. Older hosts only have them in a chat of one. */
   const slashHint = () =>
-    (props.commandsEnabled ?? props.members.length === 1) &&
+    commandsAllowed() &&
     !text().includes("\n") &&
     text().trim().startsWith("/");
   const menu = signal<ConversationResults["commands"] | undefined>(undefined);
@@ -672,21 +687,29 @@ function ComposerBody(
           menu.set({ commands: [], status: "unavailable" });
       });
   });
-  const goalSession = () =>
-    slashHint() && /^\/goal(?:\s|$)/i.test(text().trim())
-      ? (answering()?.sessionId ?? undefined)
+  const goalSessionFor = (rawText: string, ids: readonly string[]) =>
+    commandsAllowed() &&
+    !rawText.includes("\n") &&
+    /^\/goal(?:\s|$)/i.test(rawText.trim())
+      ? (answeringFor(ids)?.sessionId ?? undefined)
       : undefined;
+  const goalSession = () => goalSessionFor(text(), target().ids);
   followSession(goalSession);
   // Goal control acts directly on a session. Never pick a historical
   // participant or send a control command as ordinary text to another agent.
-  const goalUnavailable = () =>
+  const goalUnavailableFor = (rawText: string, ids: readonly string[]) =>
     namedOnly() &&
-    /^\/goal(?:\s+(?:clear|pause|resume))?$/i.test(text().trim()) &&
-    !goalSession();
+    /^\/goal(?:\s+(?:clear|pause|resume))?$/i.test(rawText.trim()) &&
+    !goalSessionFor(rawText, ids);
+  const goalUnavailable = () => goalUnavailableFor(text(), target().ids);
   const changingGoal = signal(false);
   // A live pause/clear must not queue behind the work it is meant to control.
-  function controlGoal(command: string) {
-    const session = goalSession();
+  function controlGoal(
+    command: string,
+    options: { session?: string | undefined; clearDraft?: boolean } = {},
+  ) {
+    const session = options.session ?? goalSession();
+    const clearDraft = options.clearDraft ?? true;
     const match = /^\/goal(?:\s+(pause|resume|clear))?$/.exec(command);
     if (
       !session ||
@@ -700,7 +723,7 @@ function ComposerBody(
     const action = match[1];
     if (action !== "pause" && action !== "resume" && action !== "clear") {
       showToast({ title: goal.objective, body: goalDetail(goal) });
-      editor.clear();
+      if (clearDraft) editor.clear();
     } else if (!changingGoal()) {
       changingGoal.set(true);
       void host
@@ -708,7 +731,8 @@ function ComposerBody(
         .then((title) => {
           if (!title) return;
           showToast({ title });
-          if (text().trim().toLowerCase() === command) editor.clear();
+          if (clearDraft && text().trim().toLowerCase() === command)
+            editor.clear();
         })
         .finally(() => changingGoal.set(false));
     }
@@ -776,10 +800,12 @@ function ComposerBody(
     ),
   );
   const commandMatches = () => filtered().slice(page(), page() + 6);
-  const routingBlocked = () =>
+  const chatRoutingBlocked = () =>
     switching() ||
     props.missingDirectory ||
-    (props.type === "project" && !props.group && !props.leader) ||
+    (props.type === "project" && !props.group && !props.leader);
+  const routingBlocked = () =>
+    chatRoutingBlocked() ||
     (namedOnly() && !target().ids.length) ||
     nameless().length > 0 ||
     unavailable().length > 0 ||
@@ -808,10 +834,11 @@ function ComposerBody(
   function removeOutgoing(id: string) {
     return outgoing().filter((item) => item.id !== id);
   }
-  async function runSlashReset() {
+  async function runSlashReset(options: { clearDraft?: boolean } = {}) {
+    const clearDraft = options.clearDraft ?? true;
     if (props.onResetContext) {
       const ok = await props.onResetContext();
-      if (ok) {
+      if (ok && clearDraft) {
         editor.clear();
         editor.focus();
       }
@@ -826,8 +853,10 @@ function ComposerBody(
     }
     try {
       await host.call("conversations", "resetContext", { conversationId });
-      editor.clear();
-      editor.focus();
+      if (clearDraft) {
+        editor.clear();
+        editor.focus();
+      }
       showToast({ title: uiText("contextClearedToast") });
     } catch (problem) {
       showToast({
@@ -836,6 +865,86 @@ function ComposerBody(
         tone: "red",
       });
     }
+  }
+  function handleLocalSlash(
+    rawText: string,
+    resolvedIds: readonly string[],
+    options: { clearDraft: boolean },
+  ): boolean {
+    const slash = rawText.trim().toLowerCase();
+    if (!slash) return false;
+    if (
+      controlGoal(slash, {
+        session: goalSessionFor(rawText, resolvedIds),
+        clearDraft: options.clearDraft,
+      })
+    )
+      return true;
+    if (slash === "/clear" || slash === "/new") {
+      // A main chat before its first message has no context to clear, and no chat to clear it of.
+      if (isPendingMainChat(conversationId)) {
+        if (options.clearDraft) {
+          editor.clear();
+          editor.focus();
+        }
+        showToast({ title: uiText("nothingToClearYet") });
+        return true;
+      }
+      if (
+        props.onResetContext ||
+        (props.group &&
+          (host.state().ops.length === 0 ||
+            host.can("conversations.resetContext")))
+      ) {
+        void runSlashReset({ clearDraft: options.clearDraft });
+        return true;
+      }
+    }
+    return false;
+  }
+  function enqueueOutgoing(params: {
+    text: string;
+    blocks: Outgoing["blocks"];
+    attachments: Outgoing["attachments"];
+    mentions: string[] | undefined;
+    mode: "steer" | "queue";
+    updateSticky?: { value: string[] | "everyone" | undefined } | undefined;
+  }) {
+    const artifactRefs = extractArtifactCitations(
+      params.text,
+      artifactsList.items(),
+    );
+    edit({
+      ...(params.updateSticky ? { sticky: params.updateSticky.value } : {}),
+      outgoing: [
+        ...outgoing(),
+        placeOutgoing(
+          {
+            id: crypto.randomUUID(),
+            text: params.text,
+            ...((props.agentPicker === "project" ||
+              props.agentPicker === "task") &&
+            props.leader
+              ? { expectedAgentId: props.leader }
+              : {}),
+            blocks: params.blocks,
+            mentions: params.mentions,
+            attachments: params.attachments,
+            ...(artifactRefs.length > 0 ? { artifactRefs } : {}),
+            at: Date.now(),
+            mode: params.mode,
+          },
+          {
+            kind: props.kind ?? "group",
+            members: props.members,
+            addressable: props.group
+              ? addressable().map((agent) => agent.id)
+              : undefined,
+            steward: props.leader,
+          },
+        ),
+      ],
+    });
   }
   function send() {
     if (!sendable()) return;
@@ -856,74 +965,30 @@ function ComposerBody(
     }
     const targetAtSend = target();
     const sent = out.read();
-    const slash =
-      sent.attachments.length === 0 ? sent.text.trim().toLowerCase() : "";
-    if (slash && controlGoal(slash)) return;
-    if (slash === "/clear" || slash === "/new") {
-      // A main chat before its first message has no context to clear, and no chat to clear it of.
-      if (isPendingMainChat(conversationId)) {
-        editor.clear();
-        editor.focus();
-        showToast({ title: uiText("nothingToClearYet") });
-        return;
-      }
-      if (
-        props.onResetContext ||
-        (props.group &&
-          (host.state().ops.length === 0 ||
-            host.can("conversations.resetContext")))
-      ) {
-        void runSlashReset();
-        return;
-      }
-    }
+    if (
+      sent.attachments.length === 0 &&
+      handleLocalSlash(sent.text, targetAtSend.ids, { clearDraft: true })
+    )
+      return;
     store.forget(
       host,
       conversationId,
       sent.attachments.map((file) => file.id),
     );
-    const mentions = props.group ? targetAtSend.mentions : undefined;
-    const artifactRefs = extractArtifactCitations(
-      sent.text,
-      artifactsList.items(),
-    );
-    edit({
-      sticky: props.group ? targetAtSend.sticky : undefined,
-      outgoing: [
-        ...outgoing(),
-        placeOutgoing(
-          {
-            id: crypto.randomUUID(),
-            text: sent.text,
-            ...((props.agentPicker === "project" ||
-              props.agentPicker === "task") &&
-            props.leader
-              ? { expectedAgentId: props.leader }
-              : {}),
-            blocks: sent.blocks,
-            mentions,
-            attachments: sent.attachments,
-            ...(artifactRefs.length > 0 ? { artifactRefs } : {}),
-            at: Date.now(),
-            mode: sendMode(),
-          },
-          {
-            kind: props.kind ?? "group",
-            members: props.members,
-            addressable: props.group
-              ? addressable().map((agent) => agent.id)
-              : undefined,
-            steward: props.leader,
-          },
-        ),
-      ],
+    enqueueOutgoing({
+      text: sent.text,
+      blocks: sent.blocks,
+      attachments: sent.attachments,
+      mentions: props.group ? targetAtSend.mentions : undefined,
+      mode: sendMode(),
+      updateSticky: { value: props.group ? targetAtSend.sticky : undefined },
     });
     editor.clear();
     flush();
     editor.focus();
   }
   const canSendQuickNow = () =>
-    !blocked() && !routingBlocked() && !store.rewinding();
+    !blocked() && !chatRoutingBlocked() && !store.rewinding();
   /** Insert a quick message into the editor, appending after any existing draft. */
   function insertQuickMessage(value: string) {
     if (blocked() || editor.composing()) return;
@@ -946,78 +1011,35 @@ function ComposerBody(
   /** Send a quick message immediately without disturbing any unsent draft in the editor. */
   function sendQuickMessage(value: string) {
     if (!canSendQuickNow()) return;
-    const trimmed = value.trim();
-    if (trimmed === "") return;
+    if (value.trim() === "") return;
     const parsedDoc = chatText.read({ text: value, mentions: mentionRefs() });
-    const quickAddressed = namedOnly()
-      ? addressedIn(parsedDoc, addressable())
-      : undefined;
-    if (quickAddressed && quickAddressed.nameless.length > 0) {
+    const resolved = targetOf(parsedDoc, value);
+    // If this quick message cannot be routed cleanly on its own, insert it into the editor so the
+    // composer's native warning strip explains why instead of failing silently or misrouting.
+    if (
+      charCount(value) > MAX_MESSAGE_CHARS ||
+      resolved.nameless.length > 0 ||
+      unavailable().length > 0 ||
+      Boolean(occupiedFor(resolved.ids)) ||
+      (namedOnly() && resolved.ids.length === 0) ||
+      goalUnavailableFor(value, resolved.ids)
+    ) {
       insertQuickMessage(value);
       return;
     }
-    const slash = trimmed.toLowerCase();
-    if (controlGoal(slash)) return;
-    if (slash === "/clear" || slash === "/new") {
-      if (isPendingMainChat(conversationId)) {
-        showToast({ title: uiText("nothingToClearYet") });
-        return;
-      }
-      if (
-        props.onResetContext ||
-        (props.group &&
-          (host.state().ops.length === 0 ||
-            host.can("conversations.resetContext")))
-      ) {
-        void runSlashReset();
-        return;
-      }
+    if (handleLocalSlash(value, resolved.ids, { clearDraft: false })) {
+      if (!props.phone && canFocus()) editor.focus();
+      return;
     }
-    const quickMentions = (() => {
-      if (!props.group) return undefined;
-      if (quickAddressed) {
-        return quickAddressed.ids.length > 0 ? quickAddressed.ids : kept();
-      }
-      return composerTarget({
-        text: value,
-        members: addressable(),
-        sticky: store.value().sticky,
-        steward: leader(),
-      }).mentions;
-    })();
-    const artifactRefs = extractArtifactCitations(value, artifactsList.items());
-    edit({
-      outgoing: [
-        ...outgoing(),
-        placeOutgoing(
-          {
-            id: crypto.randomUUID(),
-            text: value,
-            ...((props.agentPicker === "project" ||
-              props.agentPicker === "task") &&
-            props.leader
-              ? { expectedAgentId: props.leader }
-              : {}),
-            blocks: [],
-            mentions: quickMentions,
-            attachments: [],
-            ...(artifactRefs.length > 0 ? { artifactRefs } : {}),
-            at: Date.now(),
-            mode: sendMode(),
-          },
-          {
-            kind: props.kind ?? "group",
-            members: props.members,
-            addressable: props.group
-              ? addressable().map((agent) => agent.id)
-              : undefined,
-            steward: props.leader,
-          },
-        ),
-      ],
+    enqueueOutgoing({
+      text: value,
+      blocks: [],
+      attachments: [],
+      mentions: props.group ? resolved.mentions : undefined,
+      mode: sendModeFor(joiningFor(resolved.mentions)),
     });
     flush();
-    editor.focus();
+    if (!props.phone && canFocus()) editor.focus();
   }
   /** A failed send back in the box to edit, above what is there. */
   function restore(message: Outgoing) {
@@ -1504,7 +1526,7 @@ function ComposerBody(
               onInsert={insertQuickMessage}
               onSendNow={sendQuickMessage}
               onRestoreFocus={() => {
-                if (canFocus()) editor.focus();
+                if (!props.phone && canFocus()) editor.focus();
               }}
             />
             <If when={props.agentPicker}>

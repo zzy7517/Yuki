@@ -78,7 +78,7 @@ test("supports keyboard selection in the picker and Escape dismissal", async () 
     ),
   );
 
-  // Reopen and dismiss with Escape.
+  // Reopen and dismiss with Escape via the dismissable stack.
   await app.press(trigger);
   await app.waitFor("id:quick-messages-popover");
   await app.keyboard.press("escape");
@@ -86,7 +86,75 @@ test("supports keyboard selection in the picker and Escape dismissal", async () 
   app.dispose();
 });
 
-test("empty state links directly to Quick messages settings", async () => {
+test("direct-sending /clear and /goal pause runs local commands without wiping unsent draft", async () => {
+  const app = await openFixture("slash");
+  await app.waitFor(trigger);
+  await app.type(editor, "Keep my unsent draft");
+
+  // Direct-send /clear executes resetContext without clearing draft.
+  await app.press(trigger);
+  await app.waitFor("id:quick-messages-popover");
+  await app.press("id:quick-message-send-qm-clear");
+  await app.waitUntil(() =>
+    callsOf(app).includes("conversations.resetContext"),
+  );
+  await app.waitUntil(() => !app.shows("id:quick-messages-popover"));
+  expect(app.texts()).toContain("Keep my unsent draft");
+
+  // Direct-send /goal pause controls the session goal rather than sending plain text.
+  await app.press(trigger);
+  await app.waitFor("id:quick-messages-popover");
+  await app.keyboard.press("arrowDown");
+  await app.press("id:quick-message-send-qm-pause-goal");
+  await app.waitUntil(() => callsOf(app).includes("sessions.setGoal"));
+  expect(callsOf(app)).not.toContain("conversations.send");
+  expect(app.texts()).toContain("Keep my unsent draft");
+  app.dispose();
+});
+
+test("evaluates routing on the quick message itself rather than an unrelated draft", async () => {
+  const app = await openFixture("group");
+  await app.waitFor(trigger);
+
+  // An unknown mention sitting in the draft must NOT block direct-sending a valid quick message.
+  await app.type(editor, "@Ghost draft");
+  await app.waitFor("id:composer-nameless");
+
+  await app.press(trigger);
+  await app.waitFor("id:quick-messages-popover");
+  await app.press("id:quick-message-send-qm-plain");
+  await app.waitUntil(() => callsOf(app).includes("conversations.send"));
+  expect(callsOf(app)).toContain("Share a brief progress update.");
+  await app.waitUntil(() => !app.shows("id:quick-messages-popover"));
+
+  // A quick message addressing a busy agent falls back to insertion rather than misrouting.
+  await app.press(trigger);
+  await app.waitFor("id:quick-messages-popover");
+  await app.keyboard.press("arrowDown");
+  await app.keyboard.press("arrowDown");
+  await app.press("id:quick-message-send-qm-busy");
+  await app.waitUntil(() => !app.shows("id:quick-messages-popover"));
+  expect(callsOf(app)).not.toContain("@Bo please inspect this.");
+  expect(app.texts().join("\n")).toContain("please inspect this.");
+  app.dispose();
+});
+
+test("disables direct send while rewinding and ignores Shift+Enter", async () => {
+  const app = await openFixture("rewinding");
+  await app.waitFor("id:rewind-banner");
+
+  await app.press(trigger);
+  await app.waitFor("id:quick-messages-popover");
+  expect(app.enabled("id:quick-message-send-qm-review")).toBe(false);
+  expect(app.shows("text:Enter inserts")).toBe(true);
+  await app.keyboard.press("shift+enter");
+  // Neither sent nor inserted.
+  expect(callsOf(app)).not.toContain("conversations.send");
+  expect(app.shows("id:quick-messages-popover")).toBe(true);
+  app.dispose();
+});
+
+test("empty state links directly to Quick messages settings when writable, and hides link on read-only hosts", async () => {
   const app = await openFixture("empty");
   await app.waitFor(trigger);
   await app.press(trigger);
@@ -95,6 +163,13 @@ test("empty state links directly to Quick messages settings", async () => {
   await app.waitFor("text:Settings: Quick messages");
   await app.waitUntil(() => !app.shows("id:quick-messages-popover"));
   app.dispose();
+
+  const ro = await openFixture("readonly");
+  await ro.waitFor(trigger);
+  await ro.press(trigger);
+  await ro.waitFor("id:quick-messages-picker-empty");
+  expect(ro.shows("label:Configure in Settings")).toBe(false);
+  ro.dispose();
 });
 
 test("does not conflict with slash commands in the composer", async () => {

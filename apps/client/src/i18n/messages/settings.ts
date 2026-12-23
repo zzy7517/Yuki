@@ -755,4 +755,8 @@ export const settingsMessages = {
     "At most {{limit}} quick messages can be saved",
     "最多可保存 {{limit}} 条快捷消息",
   ],
+  quickMessageNotFound: [
+    "This quick message no longer exists",
+    "这条快捷消息已不存在",
+  ],
 } as const;

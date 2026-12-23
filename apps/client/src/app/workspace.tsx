@@ -752,7 +752,7 @@ export function Workspace(props: {
   follow(() => "machines");
   follow(() => (features.pending() ? "inbox" : undefined));
   follow(() => (features.tasks() ? "tasks" : undefined));
-  follow(() => (features.quickMessages() ? "quickMessages" : undefined));
+  follow(() => (host.can("quickMessages.list") ? "quickMessages" : undefined));
   follow(() => (host.can("sshHosts.add") ? "sshHosts" : undefined));
   if (platform.os === "web")
     cleanup(
@@ -886,9 +886,8 @@ export function Workspace(props: {
     link(next);
   }
   setChatOpener(open);
-  setSettingsOpener((section) =>
-    showSettings((section as SettingsSection | undefined) ?? "Agents"),
-  );
+  setSettingsOpener((section) => showSettings(section ?? "Agents"));
+  cleanup(() => setSettingsOpener(undefined));
   const activeId = () => conversation();
   /**
    * The agent creator, opened for the global Leader: the home's own chat, where there is nobody

@@ -5,9 +5,11 @@
  * so desktop, web and mobile clients stay in sync and preserve entries across host restarts.
  */
 import {
+  normalizeQuickMessageTitle,
   QUICK_MESSAGE_CONTENT_MAX,
   QUICK_MESSAGE_MAX_COUNT,
   QUICK_MESSAGE_TITLE_MAX,
+  quickMessageCharCount,
   type QuickMessageView,
 } from "@yuki/client-contracts";
 import type { Wire } from "./pipe/wire-service";
@@ -16,16 +18,45 @@ import { op, publish, Refusal } from "./wire";
 
 const COLUMNS = "id, title, content, position, created_at, updated_at";
 
-function codePointCount(value: string): number {
-  return [...value].length;
+function requireStringArg(value: unknown, field: string): string {
+  if (typeof value !== "string") {
+    throw new Refusal("bad_args", `Quick message ${field} must be a string.`);
+  }
+  return value;
+}
+
+function optionalStringArg(value: unknown, field: string): string | undefined {
+  if (value === undefined) return undefined;
+  return requireStringArg(value, field);
+}
+
+function requireIdArg(value: unknown): string {
+  const id = requireStringArg(value, "id").trim();
+  if (id === "") {
+    throw new Refusal("bad_args", "Quick message id cannot be empty.");
+  }
+  return id;
+}
+
+function requireStringArrayArg(value: unknown, field: string): string[] {
+  if (
+    !Array.isArray(value) ||
+    !value.every((item) => typeof item === "string")
+  ) {
+    throw new Refusal(
+      "bad_args",
+      `Quick message ${field} must be a list of strings.`,
+    );
+  }
+  return value;
 }
 
 function normalizeTitle(raw: string): string {
-  const title = raw.replace(/\r?\n/gu, " ").trim();
+  const title = normalizeQuickMessageTitle(raw);
   if (title === "") {
     throw new Refusal("bad_args", "Quick message title cannot be empty.");
   }
-  if (codePointCount(title) > QUICK_MESSAGE_TITLE_MAX) {
+  if (quickMessageCharCount(title) > QUICK_MESSAGE_TITLE_MAX) {
     throw new Refusal(
       "bad_args",
       `Quick message title must be at most ${String(QUICK_MESSAGE_TITLE_MAX)} characters.`,
@@ -38,7 +69,7 @@ function normalizeContent(raw: string): string {
   if (raw.trim() === "") {
     throw new Refusal("bad_args", "Quick message content cannot be empty.");
   }
-  if (codePointCount(raw) > QUICK_MESSAGE_CONTENT_MAX) {
+  if (quickMessageCharCount(raw) > QUICK_MESSAGE_CONTENT_MAX) {
     throw new Refusal(
       "bad_args",
       `Quick message content must be at most ${String(QUICK_MESSAGE_CONTENT_MAX)} characters.`,
@@ -166,23 +197,15 @@ export class QuickMessagesStore {
 
   delete(id: string): boolean {
     return this.#store.transaction(() => {
-      const result = this.#store.run(
-        "DELETE FROM quick_message WHERE id = ?",
-        id,
-      );
-      if (result.changes === 0) {
+      const existing = this.get(id);
+      if (existing === undefined) {
         throw new Refusal("not_found", "Quick message not found.", { id });
       }
-      const remaining = this.#store.all<Row>(
-        "SELECT id FROM quick_message ORDER BY position ASC, created_at ASC, rowid ASC",
+      this.#store.run("DELETE FROM quick_message WHERE id = ?", id);
+      this.#store.run(
+        "UPDATE quick_message SET position = position - 1 WHERE position > ?",
+        existing.position,
       );
-      remaining.forEach((row, index) => {
-        this.#store.run(
-          "UPDATE quick_message SET position = ? WHERE id = ?",
-          index,
-          String(row.id),
-        );
-      });
       return true;
     });
   }
@@ -190,12 +213,14 @@ export class QuickMessagesStore {
   reorder(ids: readonly string[]): QuickMessageView[] {
     return this.#store.transaction(() => {
       const existing = this.list();
-      const existingIds = new Set(existing.map((item) => item.id));
+      const positions = new Map(
+        existing.map((item) => [item.id, item.position]),
+      );
       const unique = new Set(ids);
       if (
         ids.length !== existing.length ||
         unique.size !== ids.length ||
-        ids.some((id) => !existingIds.has(id))
+        ids.some((id) => !positions.has(id))
       ) {
         throw new Refusal(
           "bad_args",
@@ -204,6 +229,7 @@ export class QuickMessagesStore {
       }
       const now = this.#now();
       ids.forEach((id, index) => {
+        if (positions.get(id) === index) return;
         this.#store.run(
           "UPDATE quick_message SET position = ?, updated_at = ? WHERE id = ?",
           index,
@@ -237,30 +263,29 @@ export function registerQuickMessages(deps: {
     })),
     op(wire, "quickMessages", "create", (args) => {
       const item = quickMessages.create({
-        title: args.string("title"),
-        content: args.string("content"),
+        title: requireStringArg(args.raw("title"), "title"),
+        content: requireStringArg(args.raw("content"), "content"),
       });
       wire.pushNow("quickMessages");
       return { item };
     }),
     op(wire, "quickMessages", "update", (args) => {
-      const id = args.string("id");
-      const title = args.optionalString("title");
-      const content = args.optionalString("content");
+      const id = requireIdArg(args.raw("id"));
+      const title = optionalStringArg(args.raw("title"), "title");
+      const content = optionalStringArg(args.raw("content"), "content");
       const item = quickMessages.update({ id, title, content });
       wire.pushNow("quickMessages");
       return { item };
     }),
     op(wire, "quickMessages", "delete", (args) => {
-      const deleted = quickMessages.delete(args.string("id"));
+      const deleted = quickMessages.delete(requireIdArg(args.raw("id")));
       wire.pushNow("quickMessages");
       return { deleted };
     }),
     op(wire, "quickMessages", "reorder", (args) => {
-      if (args.raw("ids") === undefined) {
-        throw new Refusal("bad_args", "quickMessages.reorder needs ids");
-      }
-      const items = quickMessages.reorder(args.strings("ids"));
+      const items = quickMessages.reorder(
+        requireStringArrayArg(args.raw("ids"), "ids"),
+      );
       wire.pushNow("quickMessages");
       return { items };
     }),

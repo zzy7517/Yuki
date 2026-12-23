@@ -115,7 +115,23 @@ describe("quickMessages host persistence & RPC", () => {
       expect(updated.item.position).toBe(0);
       expect(updated.item.updatedAt).toBeGreaterThan(first.item.updatedAt);
 
-      // Reorder persists explicit order across list RPC and wire push.
+      // Reorder persists explicit order across list RPC and wire push, and preserves updatedAt on
+      // untouched rows.
+      const beforeSwapSecond = second.item.updatedAt;
+      const swapTopTwo = await world.call<QuickMessageResults["reorder"]>(
+        "quickMessages",
+        "reorder",
+        {
+          ids: [second.item.id, first.item.id, third.item.id],
+        },
+      );
+      expect(
+        swapTopTwo.items.find((item) => item.id === third.item.id)?.updatedAt,
+      ).toBe(third.item.updatedAt);
+      expect(
+        swapTopTwo.items.find((item) => item.id === second.item.id)?.updatedAt,
+      ).toBeGreaterThan(beforeSwapSecond);
+
       const reordered = await world.call<QuickMessageResults["reorder"]>(
         "quickMessages",
         "reorder",
@@ -179,19 +195,41 @@ describe("quickMessages host persistence & RPC", () => {
       timer: false,
     });
     try {
-      await expect(
+      await refused(
         world.call("quickMessages", "create", { title: "   ", content: "hi" }),
-      ).rejects.toThrow();
-      await expect(
+        "bad_args",
+      );
+      await refused(
         world.call("quickMessages", "create", {
           title: "Hi",
           content: "  \n ",
         }),
-      ).rejects.toThrow();
+        "bad_args",
+      );
+      await refused(
+        world.call("quickMessages", "create", { title: 123, content: "hi" }),
+        "bad_args",
+      );
       await refused(
         world.call("quickMessages", "create", {
           title: "a".repeat(QUICK_MESSAGE_TITLE_MAX + 1),
           content: "ok",
+        }),
+        "bad_args",
+      );
+      // Emoji surrogate pairs count as 1 Unicode code point each (80 allowed, 81 refused).
+      const eightyEmoji = "😀".repeat(QUICK_MESSAGE_TITLE_MAX);
+      const createdEmoji = await world.call<QuickMessageResults["create"]>(
+        "quickMessages",
+        "create",
+        { title: eightyEmoji, content: "emoji ok" },
+      );
+      expect(createdEmoji.item.title).toBe(eightyEmoji);
+      await world.call("quickMessages", "delete", { id: createdEmoji.item.id });
+      await refused(
+        world.call("quickMessages", "create", {
+          title: "😀".repeat(QUICK_MESSAGE_TITLE_MAX + 1),
+          content: "too long",
         }),
         "bad_args",
       );
@@ -226,6 +264,11 @@ describe("quickMessages host persistence & RPC", () => {
         world.call("quickMessages", "delete", { id: "missing-id" }),
         "not_found",
       );
+      await refused(world.call("quickMessages", "reorder", {}), "bad_args");
+      await refused(
+        world.call("quickMessages", "reorder", { ids: [123] }),
+        "bad_args",
+      );
       await refused(
         world.call("quickMessages", "reorder", { ids: [] }),
         "bad_args",
@@ -239,6 +282,19 @@ describe("quickMessages host persistence & RPC", () => {
       await refused(
         world.call("quickMessages", "reorder", { ids: ["other-id"] }),
         "bad_args",
+      );
+
+      // Verify RPC-level `limit_reached` refusal code.
+      const store = new QuickMessagesStore(world.host.store);
+      for (let index = 1; index < QUICK_MESSAGE_MAX_COUNT; index += 1) {
+        store.create({ title: `Item ${String(index)}`, content: "hello" });
+      }
+      await refused(
+        world.call("quickMessages", "create", {
+          title: "Overflow",
+          content: "nope",
+        }),
+        "limit_reached",
       );
     } finally {
       await world.stop();

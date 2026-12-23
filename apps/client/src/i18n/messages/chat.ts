@@ -609,4 +609,5 @@ export const chatMessages = {
     "Enter inserts · Shift+Enter sends",
     "回车填入 · Shift+回车直发",
   ],
+  composerQuickMessagesInsertHint: ["Enter inserts", "回车填入"],
 } as const;
