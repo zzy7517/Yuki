@@ -1,4 +1,18 @@
 import type { ChatNameSource } from "./product";
+import type {
+  BrowserBackendMode,
+  BrowserControlAction,
+  BrowserInputEvent,
+  BrowserNavigateAction,
+  BrowserProfileSpec,
+  BrowserTabState,
+  BrowserViewport,
+  TaskWorkspaceBrowserAttachResult,
+  TaskWorkspaceBrowserInputResult,
+  TaskWorkspaceBrowserListResult,
+  TaskWorkspaceBrowserNodesResult,
+  TaskWorkspaceBrowserOpenResult,
+} from "./browser";
 
 /** How one file changed in a task's workspace. */
 export type WorkspaceChangeKind =
@@ -430,6 +444,52 @@ export interface TaskWorkspaceArgs {
   };
   terminalClose: WorkspaceTarget & { terminalId: string };
   /**
+   * Embedded browser ops follow the same workspace-binding invariant as terminals: every call
+   * carries a `WorkspaceTarget` and the host resolves its machine and scope without trusting
+   * client paths or cross-workspace ids. Tab stream events are published on
+   * `taskWorkspace.browsers.<browserId>` (`WorkspaceBrowserEvent`).
+   */
+  browserNodes: WorkspaceTarget & { refresh?: boolean };
+  browserList: WorkspaceTarget;
+  browserOpen: WorkspaceTarget & {
+    /** Initial URL (`http://`, `https://`, or `about:blank`); omitted opens `about:blank`. */
+    url?: string;
+    /** Target node selector: `"workspace"` (default), `"client"`, or a concrete `nodeId`. */
+    node?: string;
+    /** Backend mode (`"managed"` or `"attach"`); omitted uses the selected node's default. */
+    mode?: BrowserBackendMode;
+    /** Profile selection; omitted uses the global named profile `"default"`. */
+    profile?: BrowserProfileSpec;
+    /** Initial viewport geometry; omitted uses `BROWSER_DEFAULT_VIEWPORT`. */
+    viewport?: BrowserViewport;
+  };
+  browserClose: WorkspaceTarget & { browserId: string };
+  browserAttach: WorkspaceTarget & {
+    browserId: string;
+    viewerId: string;
+    viewport: BrowserViewport;
+    /** Optional initial JPEG quality hint (1-100); server clamps and adjusts dynamically. */
+    quality?: number;
+  };
+  browserDetach: WorkspaceTarget & { browserId: string; viewerId: string };
+  browserFrameAck: WorkspaceTarget & {
+    browserId: string;
+    viewerId: string;
+    seq: number;
+  };
+  browserNavigate: WorkspaceTarget & {
+    browserId: string;
+    action: BrowserNavigateAction;
+  };
+  browserInput: WorkspaceTarget & {
+    browserId: string;
+    event: BrowserInputEvent;
+  };
+  browserControl: WorkspaceTarget & {
+    browserId: string;
+    action: BrowserControlAction;
+  };
+  /**
    * Independent multi-turn temporary sessions running in a task's validated working directory.
    * The host resolves the machine and path from the task binding and never accepts a client path.
    */
@@ -471,6 +531,16 @@ export interface TaskWorkspaceResults {
   terminalInput: { ok: boolean };
   terminalResize: { ok: boolean };
   terminalClose: { closed: boolean };
+  browserNodes: TaskWorkspaceBrowserNodesResult;
+  browserList: TaskWorkspaceBrowserListResult;
+  browserOpen: TaskWorkspaceBrowserOpenResult;
+  browserClose: { closed: boolean };
+  browserAttach: TaskWorkspaceBrowserAttachResult;
+  browserDetach: { detached: boolean };
+  browserFrameAck: { ok: boolean };
+  browserNavigate: { state: BrowserTabState };
+  browserInput: TaskWorkspaceBrowserInputResult;
+  browserControl: { state: BrowserTabState };
   sessionCreate: { session: WorkspaceSessionInfo };
   sessionDiscard: { discarded: boolean };
   sessionHistory: { sessions: WorkspaceSessionInfo[] };

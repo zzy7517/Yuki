@@ -57,16 +57,29 @@ import type {
   McpServerEntry,
 } from "@botiverse/oar";
 import type {
+  BrowserBackendMode,
+  BrowserCloseReason,
+  BrowserCommand,
+  BrowserCommandResult,
+  BrowserCursorKind,
+  BrowserDiagnostic,
+  BrowserNodeCapabilities,
+  BrowserProfileSpec,
+  BrowserProfileView,
+  BrowserTabState,
+  BrowserViewport,
+  LayerAction,
+  LayerGuide,
+  LayerStatus,
   MachinePlaceOp,
   MachinePlaceReply,
   NestedScan,
-  LayerGuide,
-  LayerAction,
-  LayerStatus,
   RemoteScheduleRun,
   RemoteScheduleSpec,
   RustHostProbe,
   RustSessionActivation,
+  WorkspaceBrowserDialogEvent,
+  WorkspaceBrowserSelectPopupEvent,
 } from "@yuki/client-contracts";
 import type {
   Leftover,
@@ -117,6 +130,21 @@ export const FrameType = { Regular: 1, Handshake: 2, KeepAlive: 9 } as const;
  * `protocol.test.ts` checks it equals `REMOTE_MAX_FRAME_BYTES`.
  */
 export const MAX_FRAME = 4 * 1024 * 1024;
+/**
+ * Maximum raw JPEG byte budget for one `browser.frame` daemon notification (256 KiB).
+ * Even after base64 expansion (~341 KiB) plus JSON-RPC envelope, a browser frame stays far
+ * below `MAX_FRAME` (4 MiB) so screencast traffic never starves `session.record` frames on the
+ * shared SSH stdio pipe. Kept as a literal like `MAX_FRAME`; `protocol.test.ts` checks parity
+ * with `BROWSER_MAX_FRAME_BYTES`.
+ */
+export const BROWSER_FRAME_MAX_BYTES = 256 * 1024;
+/**
+ * Maximum unacknowledged `browser.frame` notifications in flight per `(browserId, viewerId)`
+ * stream (`inFlight = 0 | 1`). Intermediate frames are dropped until the host sends
+ * `browser.streamAck` for the previous sequence number. `protocol.test.ts` checks parity with
+ * `BROWSER_MAX_IN_FLIGHT_FRAMES`.
+ */
+export const BROWSER_STREAM_ACK_WINDOW = 1;
 /** The most an incompletely read frame may leave in the decoder before the connection is bad. */
 export const MAX_RETAINED = MAX_FRAME + HEADER + 1024 * 1024;
 /** How often each end sends a keepalive frame, and how long without any frame ends the connection. */
@@ -134,6 +162,13 @@ export const ErrorCode = {
   busy: -32007,
   bad_request: -32008,
   bridge_disconnected: -32009,
+  /** Embedded browser error codes (additive within `PROTOCOL = 1`). */
+  unknown_browser: -32_010,
+  browser_unavailable: -32_011,
+  browser_policy_denied: -32_012,
+  browser_control_conflict: -32_013,
+  browser_limit_reached: -32_014,
+  browser_timeout: -32_015,
 } as const;
 
 /** One method of the protocol: what it takes, what it answers, and how it may be refused. */
@@ -490,19 +525,94 @@ export interface Methods {
   >;
 }
 
-/** A method of the protocol: one of the names in `Methods`. */
+/**
+ * Embedded browser RPC methods served by a remote daemon (`PROTOCOL = 1`, additive).
+ *
+ * Kept as a dedicated interface ahead of daemon handler wiring so `daemon.ts`'s exhaustive
+ * `{ [M in MethodName]: Handling }` dispatch compiles untouched during Wave 1. When Wave 2
+ * wires the remote browser handlers, `Methods` extends `BrowserMethods` and `hello.capabilities`
+ * advertises them for backward-compatible feature detection against older daemons.
+ */
+export interface BrowserMethods {
+  /** Probe local Chrome/Chromium availability, CJK fonts, sandbox status, and optional loopback attach port. */
+  readonly "browser.probe": Method<
+    RemoteBrowserProbeParams,
+    RemoteBrowserProbeReply,
+    typeof ErrorCode.bad_request | typeof ErrorCode.runtime_error
+  >;
+  /** Open a browser tab under a host-issued workspace scope on this SSH machine. */
+  readonly "browser.open": Method<
+    RemoteBrowserOpenParams,
+    RemoteBrowserOpenReply,
+    | typeof ErrorCode.bad_request
+    | typeof ErrorCode.browser_unavailable
+    | typeof ErrorCode.browser_policy_denied
+    | typeof ErrorCode.browser_limit_reached
+    | typeof ErrorCode.runtime_error
+  >;
+  /** Close one open browser tab on this SSH machine. */
+  readonly "browser.close": Method<
+    { readonly browserId: string; readonly reason?: BrowserCloseReason },
+    { readonly closed: boolean },
+    typeof ErrorCode.unknown_browser | typeof ErrorCode.runtime_error
+  >;
+  /** Execute one serialized CDP/input/navigation/control command on an open browser tab. */
+  readonly "browser.command": Method<
+    RemoteBrowserCommandParams,
+    BrowserCommandResult,
+    | typeof ErrorCode.unknown_browser
+    | typeof ErrorCode.bad_request
+    | typeof ErrorCode.browser_policy_denied
+    | typeof ErrorCode.browser_control_conflict
+    | typeof ErrorCode.browser_timeout
+    | typeof ErrorCode.runtime_error
+  >;
+  /** Attach a viewer stream to begin ack-gated `browser.frame` delivery (`BROWSER_STREAM_ACK_WINDOW`). */
+  readonly "browser.streamAttach": Method<
+    RemoteBrowserStreamAttachParams,
+    RemoteBrowserStreamAttachReply,
+    | typeof ErrorCode.unknown_browser
+    | typeof ErrorCode.bad_request
+    | typeof ErrorCode.runtime_error
+  >;
+  /** Detach a viewer stream; when no viewers remain, screencast stops immediately (zero encoding cost). */
+  readonly "browser.streamDetach": Method<
+    { readonly browserId: string; readonly viewerId: string },
+    { readonly detached: boolean },
+    typeof ErrorCode.unknown_browser
+  >;
+  /** Acknowledge delivery/rendering of `seq` for `(browserId, viewerId)` so the next frame may be sent. */
+  readonly "browser.streamAck": Method<
+    {
+      readonly browserId: string;
+      readonly viewerId: string;
+      readonly seq: number;
+    },
+    { readonly ok: boolean },
+    typeof ErrorCode.unknown_browser | typeof ErrorCode.bad_request
+  >;
+}
+
+/** A method currently dispatched by the daemon (`daemon/daemon.ts`). */
 export type MethodName = keyof Methods;
+/** An embedded browser RPC method (`BrowserMethods`). */
+export type BrowserMethodName = keyof BrowserMethods;
+/** Full protocol method catalog combining core daemon methods and embedded browser methods. */
+export type ProtocolMethods = Methods & BrowserMethods;
+export type ProtocolMethodName = keyof ProtocolMethods;
 /** The methods that answer with a worktree: answered by one service there (`daemon/services.ts`), and by one set of rules here. */
 export type WorktreeMethod = Extract<MethodName, `worktree.${string}`>;
 /** What a method takes. */
-export type ParamsOf<M extends MethodName> = Methods[M]["params"];
+export type ParamsOf<M extends ProtocolMethodName> =
+  ProtocolMethods[M]["params"];
 /** What a method answers. */
-export type ReplyOf<M extends MethodName> = Methods[M]["reply"];
+export type ReplyOf<M extends ProtocolMethodName> = ProtocolMethods[M]["reply"];
 
 /**
  * The notifications the host sends the daemon, which nothing answers. The daemon's own
- * (`session.record`, `session.closed`, `places.event`, `mcp.write`, ...) are answered by the
- * runtime and the place it belongs to (`ssh/runtimes.ts`, `ssh/hosts.ts`).
+ * (`session.record`, `session.closed`, `places.event`, `mcp.write`, `browser.frame`,
+ * `browser.state`, `browser.closed`, ...) flow in the reverse direction (see `DaemonNotifications`
+ * for typed daemon -> host notifications).
  */
 export interface Notifications {
   /** A client says what it is, as it joins: the relay of a connection, or a CLI's MCP server. */
@@ -524,6 +634,119 @@ export interface Notifications {
 
 /** A notification of the host's: one of the names in `Notifications`. */
 export type NotificationName = keyof Notifications;
+
+/**
+ * Typed daemon -> host push notifications for embedded browser streams.
+ *
+ * Frame payloads obey `BROWSER_FRAME_MAX_BYTES` (256 KiB raw JPEG) and strict per-viewer
+ * `BROWSER_STREAM_ACK_WINDOW` (1 frame in flight) backpressure so they never starve
+ * `session.record` traffic on the shared SSH stdio stream.
+ */
+export interface DaemonNotifications {
+  readonly "browser.frame": RemoteBrowserFrameNotification;
+  readonly "browser.state": RemoteBrowserStateNotification;
+  readonly "browser.closed": RemoteBrowserClosedNotification;
+}
+
+export type DaemonNotificationName = keyof DaemonNotifications;
+export type DaemonNotificationParamsOf<N extends DaemonNotificationName> =
+  DaemonNotifications[N];
+
+/** Parameters for `browser.probe`. */
+export interface RemoteBrowserProbeParams {
+  /** Optional loopback (`127.0.0.1`) port to probe for `--remote-debugging-port` attach mode. */
+  readonly checkAttachPort?: number;
+}
+
+/** Reply for `browser.probe`. */
+export interface RemoteBrowserProbeReply {
+  readonly available: boolean;
+  readonly defaultMode: BrowserBackendMode;
+  readonly supportedModes: readonly BrowserBackendMode[];
+  readonly browserVersion?: string;
+  readonly capabilities: BrowserNodeCapabilities;
+  readonly activeTabs: number;
+  readonly diagnostics: readonly BrowserDiagnostic[];
+}
+
+/** Parameters for `browser.open`. */
+export interface RemoteBrowserOpenParams {
+  /** Host-issued opaque workspace scope key (never a client-supplied raw path). */
+  readonly scope: string;
+  /** Host-resolved workspace root on this machine used for `upload` `realpath` containment. */
+  readonly workspaceRoot?: string;
+  readonly url?: string;
+  readonly mode?: BrowserBackendMode;
+  /** Loopback (`127.0.0.1`) port used when `mode === "attach"`. */
+  readonly attachPort?: number;
+  readonly profile?: BrowserProfileSpec;
+  readonly viewport?: BrowserViewport;
+}
+
+/** Reply for `browser.open`. */
+export interface RemoteBrowserOpenReply {
+  readonly browserId: string;
+  readonly mode: BrowserBackendMode;
+  readonly profile: BrowserProfileView;
+  readonly state: BrowserTabState;
+  readonly startedAt: number;
+}
+
+/** Parameters for `browser.command`. */
+export interface RemoteBrowserCommandParams {
+  readonly browserId: string;
+  readonly command: BrowserCommand;
+  /** Originator of the command so human-takeover and `secretTaint` guards apply to agents. */
+  readonly actor: "human" | "agent";
+}
+
+/** Parameters for `browser.streamAttach`. */
+export interface RemoteBrowserStreamAttachParams {
+  readonly browserId: string;
+  readonly viewerId: string;
+  readonly viewport: BrowserViewport;
+  readonly quality?: number;
+  /** Requested raw JPEG budget in bytes; daemon clamps to `<= BROWSER_FRAME_MAX_BYTES`. */
+  readonly maxFrameBytes?: number;
+}
+
+/** Reply for `browser.streamAttach`. */
+export interface RemoteBrowserStreamAttachReply {
+  readonly state: BrowserTabState;
+  readonly lastSeq: number;
+  /** Effective raw JPEG ceiling enforced by the daemon (`<= BROWSER_FRAME_MAX_BYTES`). */
+  readonly maxFrameBytes: number;
+  /** Effective in-flight ack window enforced by the daemon (`BROWSER_STREAM_ACK_WINDOW`). */
+  readonly ackWindow: number;
+}
+
+/** Daemon -> host notification carrying one ack-gated JPEG screencast frame. */
+export interface RemoteBrowserFrameNotification {
+  readonly browserId: string;
+  readonly viewerId: string;
+  readonly seq: number;
+  /** Base64-encoded JPEG frame; decoded length MUST NOT exceed `BROWSER_FRAME_MAX_BYTES`. */
+  readonly jpegBase64: string;
+  readonly width: number;
+  readonly height: number;
+  readonly cursor?: BrowserCursorKind;
+  readonly timestamp: number;
+}
+
+/** Daemon -> host notification carrying updated tab state and optional interactive overlays. */
+export interface RemoteBrowserStateNotification {
+  readonly browserId: string;
+  readonly state: BrowserTabState;
+  readonly dialog?: WorkspaceBrowserDialogEvent;
+  readonly selectPopup?: WorkspaceBrowserSelectPopupEvent;
+}
+
+/** Daemon -> host notification emitted when a remote browser tab terminates. */
+export interface RemoteBrowserClosedNotification {
+  readonly browserId: string;
+  readonly reason: BrowserCloseReason;
+  readonly message?: string;
+}
 
 /** What the daemon says of itself, and what the host keeps of it (`RemoteProgram.hello`). */
 export interface Hello {

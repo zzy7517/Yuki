@@ -2,9 +2,16 @@
  * The framing of the host's connection to the remote program: a 13-byte header and a payload,
  * read as it comes, and the sentinel the relay prints first.
  */
-import { REMOTE_MAX_FRAME_BYTES } from "@yuki/client-contracts";
+import {
+  base64EncodedLength,
+  BROWSER_MAX_FRAME_BYTES,
+  BROWSER_MAX_IN_FLIGHT_FRAMES,
+  REMOTE_MAX_FRAME_BYTES,
+} from "@yuki/client-contracts";
 import { describe, expect, it } from "vitest";
 import {
+  BROWSER_FRAME_MAX_BYTES,
+  BROWSER_STREAM_ACK_WINDOW,
   encodeFrame,
   encodeJson,
   ErrorCode,
@@ -15,9 +22,15 @@ import {
   MAX_PREAMBLE,
   MAX_RETAINED,
   parseJson,
+  PROTOCOL,
   SENTINEL,
   SentinelReader,
+  type BrowserMethodName,
+  type DaemonNotificationName,
+  type DaemonNotificationParamsOf,
   type JsonRpcMessage,
+  type ParamsOf,
+  type ReplyOf,
 } from "../src/protocol";
 
 const frame = (type: number, id: number, ack: number, text: string): Buffer =>
@@ -175,5 +188,153 @@ describe("the sentinel", () => {
 
   it("matches the client-contracts remote frame byte ceiling", () => {
     expect(MAX_FRAME).toBe(REMOTE_MAX_FRAME_BYTES);
+  });
+});
+
+describe("embedded browser remote protocol", () => {
+  it("keeps PROTOCOL at 1 and adds distinct backward-compatible browser error codes", () => {
+    expect(PROTOCOL).toBe(1);
+    const codes = Object.values(ErrorCode);
+    expect(new Set(codes).size).toBe(codes.length);
+    for (const code of [
+      ErrorCode.unknown_browser,
+      ErrorCode.browser_unavailable,
+      ErrorCode.browser_policy_denied,
+      ErrorCode.browser_control_conflict,
+      ErrorCode.browser_limit_reached,
+      ErrorCode.browser_timeout,
+    ]) {
+      expect(code).toBeLessThan(-32_009);
+    }
+    // Existing protocol codes stay intact.
+    expect(ErrorCode.gap).toBe(-32_001);
+    expect(ErrorCode.unknown_session).toBe(-32_002);
+    expect(ErrorCode.bridge_disconnected).toBe(-32_009);
+  });
+
+  it("matches client-contracts browser frame budget and keeps max frames far below MAX_FRAME", () => {
+    expect(BROWSER_FRAME_MAX_BYTES).toBe(BROWSER_MAX_FRAME_BYTES);
+    expect(BROWSER_STREAM_ACK_WINDOW).toBe(BROWSER_MAX_IN_FLIGHT_FRAMES);
+    expect(BROWSER_STREAM_ACK_WINDOW).toBe(1);
+
+    // Even a maximum-sized JPEG frame plus JSON-RPC notification envelope stays far below 4 MiB.
+    const maxJpegBase64 = "A".repeat(
+      base64EncodedLength(BROWSER_FRAME_MAX_BYTES),
+    );
+    const frameNotification: DaemonNotificationParamsOf<"browser.frame"> = {
+      browserId: "br-remote-1",
+      viewerId: "viewer-1",
+      seq: 7,
+      jpegBase64: maxJpegBase64,
+      width: 1280,
+      height: 800,
+      cursor: "default",
+      timestamp: 1_700_000_000_000,
+    };
+    const encoded = encodeJson(
+      {
+        jsonrpc: "2.0",
+        method: "browser.frame",
+        params: { ...frameNotification },
+      },
+      11,
+      3,
+    );
+    expect(encoded.length).toBeLessThan(MAX_FRAME / 8);
+    const [decoded] = new FrameDecoder().feed(encoded);
+    expect(decoded).toBeDefined();
+    if (decoded === undefined) {
+      return;
+    }
+    expect(parseJson(decoded.payload)).toMatchObject({
+      jsonrpc: "2.0",
+      method: "browser.frame",
+      params: { browserId: "br-remote-1", viewerId: "viewer-1", seq: 7 },
+    });
+  });
+
+  it("declares all 7 browser RPC methods and 3 daemon push notifications with exact types", () => {
+    const browserMethods: Record<BrowserMethodName, true> = {
+      "browser.probe": true,
+      "browser.open": true,
+      "browser.close": true,
+      "browser.command": true,
+      "browser.streamAttach": true,
+      "browser.streamDetach": true,
+      "browser.streamAck": true,
+    };
+    const daemonNotifications: Record<DaemonNotificationName, true> = {
+      "browser.frame": true,
+      "browser.state": true,
+      "browser.closed": true,
+    };
+    expect(Object.keys(browserMethods).toSorted()).toEqual([
+      "browser.close",
+      "browser.command",
+      "browser.open",
+      "browser.probe",
+      "browser.streamAck",
+      "browser.streamAttach",
+      "browser.streamDetach",
+    ]);
+    expect(Object.keys(daemonNotifications).toSorted()).toEqual([
+      "browser.closed",
+      "browser.frame",
+      "browser.state",
+    ]);
+
+    const probeParams: ParamsOf<"browser.probe"> = { checkAttachPort: 9222 };
+    const openParams: ParamsOf<"browser.open"> = {
+      scope: "scope-1",
+      url: "https://example.com",
+      mode: "managed",
+      profile: { kind: "named", name: "default" },
+      viewport: { width: 1280, height: 800, dpr: 1 },
+    };
+    const cmdParams: ParamsOf<"browser.command"> = {
+      browserId: "br-1",
+      actor: "agent",
+      command: { kind: "snapshot", interactive: true, delta: true },
+    };
+    const attachReply: ReplyOf<"browser.streamAttach"> = {
+      state: {
+        browserId: "br-1",
+        url: "https://example.com",
+        title: "Example",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+        control: "agent",
+        secretTaint: false,
+        consoleErrorCount: 0,
+        viewport: { width: 1280, height: 800, dpr: 1 },
+        viewerCount: 1,
+        updatedAt: 100,
+      },
+      lastSeq: 0,
+      maxFrameBytes: BROWSER_FRAME_MAX_BYTES,
+      ackWindow: BROWSER_STREAM_ACK_WINDOW,
+    };
+    const ackParams: ParamsOf<"browser.streamAck"> = {
+      browserId: "br-1",
+      viewerId: "v-1",
+      seq: 1,
+    };
+    const stateNotif: DaemonNotificationParamsOf<"browser.state"> = {
+      browserId: "br-1",
+      state: attachReply.state,
+    };
+    const closedNotif: DaemonNotificationParamsOf<"browser.closed"> = {
+      browserId: "br-1",
+      reason: "idle_timeout",
+    };
+
+    expect(probeParams.checkAttachPort).toBe(9222);
+    expect(openParams.scope).toBe("scope-1");
+    expect(cmdParams.command.kind).toBe("snapshot");
+    expect(attachReply.ackWindow).toBe(1);
+    expect(ackParams.seq).toBe(1);
+    expect(stateNotif.state.control).toBe("agent");
+    expect(closedNotif.reason).toBe("idle_timeout");
   });
 });

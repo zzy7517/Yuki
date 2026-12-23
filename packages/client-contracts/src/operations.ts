@@ -18,6 +18,7 @@
  *   checked against this table.
  */
 import type { CallFrame } from "@yuki/client-wire-proto";
+import type { BrowserHostArgs, BrowserHostResults } from "./browser";
 import type { ChannelResults } from "./channels";
 import type { CollaborationArgs, CollaborationResults } from "./collaboration";
 import type { McpArgs, McpResults } from "./mcp";
@@ -333,6 +334,44 @@ export type OperationActions = typeof OPERATION_ACTIONS;
 export type OperationTarget = keyof OperationActions;
 
 /**
+ * Embedded browser actions defined ahead of host registration (Wave 1 contract layer).
+ *
+ * `OperationArgs` and `OperationResults` already expose these actions so clients and host
+ * implementations share compile-time contracts immediately. Once `apps/host` registers the
+ * `op(wire, ...)` handlers, spread `BROWSER_WORKSPACE_ACTIONS` into
+ * `OPERATION_ACTIONS.taskWorkspace` and add `browserHost: BROWSER_HOST_ACTIONS` to
+ * `OPERATION_ACTIONS` so the host parity tests enforce them automatically.
+ */
+export const BROWSER_WORKSPACE_ACTIONS = [
+  "browserNodes",
+  "browserList",
+  "browserOpen",
+  "browserClose",
+  "browserAttach",
+  "browserDetach",
+  "browserFrameAck",
+  "browserNavigate",
+  "browserInput",
+  "browserControl",
+] as const;
+
+export const BROWSER_HOST_ACTIONS = [
+  "register",
+  "unregister",
+  "reply",
+] as const;
+
+export const BROWSER_OPERATION_ACTIONS = {
+  taskWorkspace: BROWSER_WORKSPACE_ACTIONS,
+  browserHost: BROWSER_HOST_ACTIONS,
+} as const;
+
+export type BrowserWorkspaceAction = (typeof BROWSER_WORKSPACE_ACTIONS)[number];
+export type BrowserHostAction = (typeof BROWSER_HOST_ACTIONS)[number];
+export type BrowserOperationActions = typeof BROWSER_OPERATION_ACTIONS;
+export type BrowserOperationTarget = keyof BrowserOperationActions;
+
+/**
  * Every action of every target, answering `unknown`: what `OperationResults` builds on, so a
  * target that forgets an action is caught where it is written rather than where it is called.
  */
@@ -347,6 +386,7 @@ type UnknownResults = {
 export interface OperationResults extends UnknownResults {
   agents: AgentResults;
   attachments: { readChunk: AttachmentReadChunkResult };
+  browserHost: BrowserHostResults;
   collaboration: CollaborationResults;
   channels: ChannelResults;
   conversations: ConversationResults;
@@ -439,6 +479,7 @@ type UnknownArgs = {
 export interface OperationArgs extends UnknownArgs {
   agents: AgentArgs;
   attachments: { readChunk: AttachmentReadChunkArgs };
+  browserHost: BrowserHostArgs;
   collaboration: CollaborationArgs;
   channels: ChannelArgs;
   conversations: ConversationArgs;
@@ -502,6 +543,20 @@ export type OperationCall<T extends OperationTarget = OperationTarget> = {
     args?: OperationArgsOf<T, A> | undefined;
   };
 }[OperationActions[T][number]];
+
+/** Typed call frame for embedded browser operations across `taskWorkspace` and `browserHost`. */
+export type BrowserOperationCall<
+  T extends BrowserOperationTarget = BrowserOperationTarget,
+> = {
+  [A in BrowserOperationActions[T][number]]: Omit<
+    CallFrame,
+    "target" | "action" | "args"
+  > & {
+    target: T;
+    action: A;
+    args: OperationArgsOf<T, A>;
+  };
+}[BrowserOperationActions[T][number]];
 
 /* ------------------------------------------------------------------ tasks */
 
