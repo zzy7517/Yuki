@@ -93,29 +93,6 @@ export const sshMessages = {
   sshDetailsSystem: ["System", "系统"],
   sshDetailsArch: ["Platform", "平台"],
   sshDetailsHome: ["Home", "主目录"],
-  // The sessions the remote program has on the computer, in Details.
-  sshDetailsSessions: ["Sessions on that computer", "那台机器上的会话"],
-  sshSessionsNone: ["No session is running there", "那台机器上没有在跑的会话"],
-  sshSessionsShowEnded: ["Show ended ({{count}})", "显示已结束（{{count}}）"],
-  sshSessionsHideEnded: ["Hide ended ({{count}})", "收起已结束（{{count}}）"],
-  sshSessionsUnavailable: [
-    "The sessions there could not be read. Connect the host and open Details again.",
-    "读不到那台机器上的会话。连上主机后再打开详情。",
-  ],
-  sshSessionRunning: ["Running", "运行中"],
-  sshSessionEnded: ["Ended", "已结束"],
-  sshSessionStarted: ["started {{time}}", "{{time}} 开始"],
-  sshSessionStop: ["End", "结束"],
-  /* What a session is for, as the host's record of it says: a task's run, in its worktree. */
-  sshSessionOfTask: [
-    "Task #{{number}} {{title}}",
-    "任务 #{{number}} {{title}}",
-  ],
-  sshSessionInterrupts: [
-    "Ending it interrupts the run of task #{{number}}.",
-    "结束它会打断任务 #{{number}} 的这一轮运行。",
-  ],
-  sshSessionStopFailed: ["The session was not ended", "会话没有结束"],
   // The link to an SSH machine is down while work goes on there (a disconnect interrupts nothing).
   linkReconnectingRun: [
     "The connection to {{machine}} dropped; getting it back. The run goes on there, and its log catches up once it is back.",

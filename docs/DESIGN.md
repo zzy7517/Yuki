@@ -565,6 +565,8 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 17. 决定记录
 
+**2026-12-23 · 移除 SSH 主机详情弹窗中的「那台机器上的会话」区块（#283）。** 移除 SSH 主机详情弹窗（[`pages/settings/ssh/ssh-details-dialog.tsx`](../apps/client/src/pages/settings/ssh/ssh-details-dialog.tsx)）里的「那台机器上的会话」区块及其会话拉取、停止操作与专属文案，弹窗仅保留主机基本信息（系统、主目录、程序版本、Node、平台）、LayerFS 工作空间面板与 Rust 构建加速面板，各面板沿用自身顶部细线自然分隔。即使主机声明了 `sshHosts.sessions` 或 `sshHosts.stopSession`，客户端也不再渲染该区块或发起多余的会话查询请求。
+
 **2026-12-23 · 桌面与平板端设置入口移至整窗底栏最右端纯图标按钮，移除侧栏设置栏（#281）。** 移除桌面侧栏（[`navigation/sidebar.tsx`](../apps/client/src/navigation/sidebar.tsx)）展开态与折叠窄轨底部、以及平板窄轨（[`navigation/tablet-rail.tsx`](../apps/client/src/navigation/tablet-rail.tsx)）底部的「设置」横条，列表自然延伸到底，消除左下角双底栏与「设置 / 额度」紧贴的割裂感。在整窗最底栏（[`app/subscription-bar.tsx`](../apps/client/src/app/subscription-bar.tsx)）最右端放入单个纯图标 `Button iconOnly` 设置按钮（无文字，hover 展示 `设置 / Settings` tooltip，保留 `upgradeCheck()?.available` 更新提示点与设置页选中态高亮），通过左侧 `flex: 1` 容器与「额度 + 用量轮播」自然拉开距离；桌面与平板端即便所有主机都暂无订阅读数或主机不支持订阅刷新，底栏与最右端设置按钮仍常驻可见，打开设置页时设置工作区让出底栏高度以保持底栏稳固不抖动；手机端仍沿用底部导航「更多 → 设置」，不受影响。
 
 **2026-12-23 · 全局任务总览改为可转动真实星座星盘，移除旧 2.5D 机械工位总览（#257）。** 移除 `workspace-overview.tsx`、`workspace-telemetry-panel.tsx` 与 5 张预渲染机械臂 `.webp` 资源，同时移除 `tone-no-pastel-fill.yml` 对旧总览的规则例外。全局任务页默认「总览」改为[`pages/tasks/workspace-astrolabe.tsx`](../apps/client/src/pages/tasks/workspace-astrolabe.tsx)（纯逻辑与主题 Token 化 SVG 引擎见[`pages/tasks/astrolabe-sky.ts`](../apps/client/src/pages/tasks/astrolabe-sky.ts)）：居中显示圆形 Yuki 头像作为天球轴心，天空映射 5 座真实天文星座（大熊座北斗七星、仙后座、猎户座、天鹅座、天琴座，共 29 颗实名恒星；超出部分自动延展至外环深空星环），已完成任务按完成顺序稳定永久点亮对应恒星，未完成任务落位在前线未点亮星位；支持拖拽惯性旋转、滚轮/触控板旋转、按钮步进回正与可切换的恒星时缓转（尊重 `reduceMotion()` 与后台暂停），所有星座名与星名随公转保持水平正向可读；点击星位浮出极简底部操作条直达任务对话、`in_review` 一键验收点亮或新建任务；手机端保留紧凑项目筛选条（`PhoneSectorStrip`）与实用列表。此条取代 2026-12-21 关于 2.5D 机械工位总览的两条记录。
