@@ -339,8 +339,16 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       const note = store.formatPromptNote(["project-alpha"]);
       expect(note).toContain("repro_cmd");
       expect(note).toContain("conv:leak [seq 1..3]");
+      // formatPromptNote must not auto-increment hitCount (which would starve newer cache entries).
       const afterHit = store.listHotCache(["project-alpha"], { now: 2500 });
-      expect(afterHit[0]?.hitCount).toBe(1);
+      expect(afterHit[0]?.hitCount).toBe(0);
+
+      // Excluding the active conversation omits its own L1 summary while keeping L0 cache.
+      const selfExcluded = store.formatPromptNote(["project-alpha"], {
+        excludeSessionId: "conv:leak",
+      });
+      expect(selfExcluded).toContain("repro_cmd");
+      expect(selfExcluded).not.toContain("conv:leak [seq 1..3]");
 
       // Cross-scope invalidate must fail; same-scope invalidate succeeds
       expect(store.invalidateHotCache(["project-beta"], second.id)).toBe(false);

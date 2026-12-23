@@ -645,12 +645,12 @@ describe("a Leader's view of the project's tasks", () => {
     expect(doorPrompt).toContain(
       `${staged.open.size} open: in progress 5, in review 4, blocked 2`,
     );
-    expect(doorPrompt).toContain(
-      "runs under way 0, queued 0, last run failed or interrupted 0",
-    );
-    expect(doorPrompt).toContain(
-      `In all: ${staged.open.size + 8} open, 0 running`,
-    );
+    expect(doorPrompt).not.toContain("runs under way 0");
+    expect(doorPrompt).not.toContain("queued 0");
+    expect(doorPrompt).not.toContain("holds nothing");
+    expect(doorPrompt).not.toContain("These are summary counts only");
+    expect(doorPrompt).toContain(`In all: ${staged.open.size + 8} open]`);
+    expect(doorPrompt).not.toContain("0 running");
     // Where each agent is working: read while Ada's own turn is under way.
     const agents = await askIn(world, qTopic, "CALL list_agents {}", [
       staged.ada,

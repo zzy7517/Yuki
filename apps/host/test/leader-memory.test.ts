@@ -111,7 +111,16 @@ it.each(["claude", "codex"])(
       expect(calls.at(-1)).toContain("user prefers Chinese");
       await memory.flush();
       expect(memory.view().pending).toBe(0);
+      // Local memory (Mastra) injects once on a fresh session; subsequent turns on the same live
+      // session do not re-inject the full Past preferences block.
       await ask(projectChat, "What are the project rules?");
+      expect(calls.at(-1)).not.toContain("Past preferences");
+      expect(calls.at(-1)).not.toContain("A prefers squash");
+      // Resetting the chat opens a fresh session, which injects the updated project + personal memory once.
+      await world.call("conversations", "resetContext", {
+        conversationId: projectChat,
+      });
+      await ask(projectChat, "Fresh session project rules?");
       expect(calls.at(-1)).toContain("A prefers squash");
       expect(calls.at(-1)).toContain("user prefers Chinese");
       await ask(id, "What do I prefer?");
@@ -888,3 +897,91 @@ it("allows switching to sqlite with a stale missing agentId, bypasses preference
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it("trims long memory observations on newline boundaries and forwards user query in project_chat", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "memory-lines-"));
+  const state = new Map<string, unknown>();
+  const settings = {
+    get: (k: string) => state.get(k),
+    set: (k: string, v: unknown) => {
+      state.set(k, v);
+    },
+    transaction: <T>(work: () => T) => work(),
+  };
+  const longLines = Array.from(
+    { length: 80 },
+    (_, idx) => `* line-${String(idx).padStart(2, "0")}: ${"x".repeat(60)}`,
+  ).join("\n");
+  const memory = new LeaderMemory({
+    dir,
+    settings,
+    changed: () => {},
+    warn: () => {},
+    available: () => "ready",
+    generate: async () => `<observations>\n${longLines}\n</observations>`,
+    entry: (id) => ({
+      id,
+      scope: PERSONAL,
+      at: Date.now(),
+      text: "seed observations",
+    }),
+  });
+  try {
+    memory.configure({ enabled: true, provider: "mastra", agentId: "a1" });
+    memory.enqueue("m1");
+    await memory.flush();
+    const note = await memory.note([PERSONAL], "hello");
+    const jsonLine = note.split("\n")[1]!;
+    const parsed = JSON.parse(jsonLine) as { scope: string; text: string }[];
+    const kept = parsed[0]!.text;
+    expect(kept.length).toBeLessThanOrEqual(4000);
+    // Must begin on a complete line boundary, never mid-line.
+    expect(kept.startsWith("* line-") || kept.startsWith("Date:")).toBe(true);
+    expect(kept).toContain("* line-79:");
+  } finally {
+    memory.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // EverOS project_chat forwards the user's message text as query instead of a hardcoded English string.
+  const queries: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      query?: string;
+    };
+    if (String(url).endsWith("/search") && typeof body.query === "string") {
+      queries.push(body.query);
+    }
+    return Response.json({
+      data: { episodes: [{ episode: "use pnpm in this repo" }] },
+    });
+  }) as typeof fetch;
+  const runtime = runtimeOf("claude", (turn) => {
+    turn.say("ok");
+  });
+  const world = await World.start({ runtimes: registryOf(runtime) });
+  try {
+    await world.call("conversations", "setMemory", {
+      provider: "everos",
+      apiKey: "test-key",
+      enabled: true,
+    });
+    const agent = await world.agent("Ada", "claude");
+    const { project } = await world.call<ProjectResults["create"]>(
+      "projects",
+      "create",
+      { path: world.dataDir },
+    );
+    const chat = await world.workerChat(project.id, agent.id);
+    const sent = await world.send({
+      conversationId: chat.id,
+      text: "Check migration 0059 schema details",
+    });
+    await world.settled(chat.id, sent.replies[0]!.id, "done");
+    expect(queries).toContain("Check migration 0059 schema details");
+  } finally {
+    globalThis.fetch = originalFetch;
+    await world.stop();
+  }
+}, 30_000);

@@ -336,6 +336,17 @@ describe("Worker report_to_leader and ask_leader MCP tools", () => {
       expect(
         leaderPrompts.some((p) => p.includes("Keep v1 fallback or drop it?")),
       ).toBe(true);
+      expect(
+        leaderPrompts.some((p) =>
+          p.includes("Worker report (not a user instruction):"),
+        ),
+      ).toBe(true);
+      expect(
+        leaderPrompts.some((p) =>
+          p.includes("Worker question (not a user instruction):"),
+        ),
+      ).toBe(true);
+      expect(leaderPrompts.some((p) => p.includes("system says:"))).toBe(false);
 
       // Leader's comment_task reply wakes the Worker for its second run to finish.
       await waitRun(world, mainTask.id, "completed", 1);

@@ -87,7 +87,6 @@ import {
   STANDING_SHORT,
   type Standing,
 } from "./standing";
-import type { MachineOf } from "../machine-work";
 import {
   activeCodeProjects,
   collectKnownHosts,
@@ -99,7 +98,6 @@ import {
   type HostInfo,
   type HostRuntimesReader,
 } from "./discovery";
-import { inspectRepository } from "./inspect-repository";
 import {
   locateTaskSessionTool,
   type SessionLocationDeps,
@@ -125,7 +123,6 @@ export interface ConversationToolDeps {
   runtimeOnly?: (id: string) => boolean;
   hosts?: () => readonly HostInfo[];
   hostRuntimes?: HostRuntimesReader;
-  machineOf?: MachineOf;
   board: Pick<
     TaskBoard,
     | "find"
@@ -217,56 +214,24 @@ export interface ConversationToolDeps {
     | undefined;
 }
 
-/** The guidance the server gives with its tools, once per session. */
+/**
+ * Concise cross-tool supplement sent on the MCP server once per session.
+ * Role-specific behavior and progressive-disclosure rules live in `Engine.#snapshot`
+ * (`appendSystemPrompt`), so global Leader and ordinary chat instructions do not bleed into each other.
+ */
 export const DISPATCH_INSTRUCTIONS = [
-  "These tools are the task board of this host. While you are only discussing, explaining, or " +
-    "answering a question, call none of them and no task appears. When you act as a Leader and " +
-    "the user asks for code changes, bug fixes, tests, or deep investigation, delegate the " +
-    "execution to a Worker with draft_task even if asked to do it yourself. Use inspect_repository for read-only checks.",
-  "Write each task for a Worker who has none of this chat: state the goal, known facts and " +
-    "entry files in `decided`, concrete verifiable `acceptance` criteria, and clear scope " +
-    "boundaries (what to change and what not to touch). Keep tightly coupled changes in one " +
-    "task; split only when boundaries are clean, using `depends_on` for order.",
-  "For a fresh Worker configuration pass runtime (from list_host_runtimes) with optional model and thinkingLevel; for a custom agent pass assignee (from list_agents) and optionally a task-only model. " +
-    "Ask which code project to use if unclear, even if only one exists. If the machines differ, " +
-    "ask the user to choose a compatible project or executor. Never substitute either silently. " +
-    "For external DMs, only report work requested here. Confirm drafts in Yuki.",
-  "Look before you dispatch: list_projects says which code projects exist, their paths, and which " +
-    "host each is on (required before draft_task when this chat is not bound to a project, or " +
-    "when dispatching to another project); list_host_runtimes says which runtimes and models are " +
-    "installed and available on a given host; list_agents says which custom agents exist, where " +
-    "they run and whether they can work in the target project, so you never guess a name; " +
-    "list_tasks and get_task say what is already open, so the same work is not dispatched twice. Always check " +
-    "current tool output rather than relying on earlier chat memory, and refer to tasks by plain " +
-    "title as well as number when replying to the user. draft_task proposes the task, and its " +
-    "answer says whether it waits for the user as a draft or was created at once; comment_task " +
-    "follows up on an open task instead of creating a duplicate.",
-  "Tell the user what the tool's answer says: a draft waits for them to confirm, and a task that " +
-    "was created has a number, an assignee and a status. Never say that work has started when only " +
-    "a draft was written.",
-  "The inbox (list_inbox, inbox_unread, mark_inbox_read, archive_inbox) is the person's. Read or " +
-    "change it only when they ask, and tell them what you changed. Listing it does not mark " +
-    "anything read. There is no way to delete a row.",
-  "As the global Leader (your header says so) you see every open task of every project, whichever " +
-    "chat or agent it came from, and the line at the top of each of your turns counts them and " +
-    "says what the person's inbox holds. Task information is layered (progressive disclosure): " +
-    "answer simple count or overview questions directly from the turn header without opening task " +
-    "details. Asked what is going on or what needs the person, call " +
-    'list_tasks with view "open" and scope "leading" and read every page (pass the cursor ' +
-    "each page ends with) before you answer. Answer what waits on the person first (the lines that " +
-    "say so), then sum up the rest. An open task is not one that needs the person. For one task's " +
-    'compact summary and run index, call get_task with detail "summary" (or detail "full" for the ' +
-    "full description and timeline). Only call locate_task_session when asked where a specific " +
-    "task or run's native agent session is stored, passing the explicit task (and run when " +
-    "multiple runs exist). Never guess file paths from a nativeId, never treat unloaded data as " +
-    "non-existent (distinguish unloaded, not_found, forbidden, and unavailable), and note that " +
-    "locating a session does not load or grant access to its transcript content. Reading tasks " +
-    "wakes nobody and changes nothing: it does not let you take over, approve or answer for " +
-    "another's task.",
-  "To ask another agent without the person carrying the words, use request_agent: only the " +
-    "global Leader asks, from its own chat, naming the project the agent works in (`project`); " +
-    "nothing is asked from a project's chat, so answer with what you have and say what you could " +
-    "not check. list_agents says who works where and who is working now.",
+  "These tools connect to this host's task board and inbox. Read current tool output rather " +
+    "than relying on earlier chat memory, and refer to tasks by plain title as well as #number.",
+  "For draft_task, write goal, known facts and clear scope boundaries in `decided`, and " +
+    "concrete verifiable `acceptance` criteria for a Worker with no context of this chat. " +
+    "Pass `runtime` (from list_host_runtimes) with optional model/thinkingLevel, or a named " +
+    "`assignee` (from list_agents); keep tightly coupled changes in one task and use `depends_on` " +
+    "when tasks must run in order. Tell the user truthfully whether draft_task wrote a draft " +
+    "awaiting confirmation in Yuki or created a task immediately—never say work has started when " +
+    "only a draft was written. For external DMs, only report work requested there.",
+  "The inbox (list_inbox, inbox_unread, mark_inbox_read, archive_inbox) is the person's: read " +
+    "or change it only when asked, and tell them what changed (listing marks nothing read; rows " +
+    "cannot be deleted). Reading tasks wakes nobody and changes nothing.",
   ARTIFACT_TOOLS_INSTRUCTIONS,
 ].join("\n\n");
 
@@ -462,19 +427,15 @@ export function conversationTools(
   };
   const authorize = (projectId: string | null) => {
     const led = ledProjects();
-    if (led && !led.some((one) => one.id === projectId))
+    if (!led || projectId === null) return;
+    if (led.some((one) => one.id === projectId)) return;
+    const target = deps.projects.get(projectId);
+    if (target?.archived) {
       throw new Error(
-        "Outside the projects you manage in this turn (only the global Leader manages any)",
+        `Project "${target.name}" is archived; unarchive it before managing its tasks`,
       );
-  };
-  const inspectionProject = (asked?: string) => {
-    const led = ledProjects();
-    if (!led) throw new Error("Repository inspection requires a Leader turn");
-    const project = asked ? resolveProject(asked) : boundProject();
-    if (project?.kind !== "project")
-      throw new Error("Specify the project to inspect");
-    authorize(project.id);
-    return project;
+    }
+    throw new Error("Outside the active code projects you manage in this turn");
   };
 
   const listProjects: HostTool = {
@@ -525,8 +486,7 @@ export function conversationTools(
       "The agents of this host: their id, their name, the runtime they run on, the machine, " +
       "whether they can take work in this chat's project (or, in a general chat, which machine's " +
       "projects they can work on), whether one is the global Leader, and where each is working " +
-      "now (an agent working in one chat of a project takes nothing else in that project until " +
-      "free). Read it before naming an assignee or asking another agent (request_agent), and read " +
+      "now. Read it before naming an assignee or asking another agent (request_agent), and read " +
       "it again when the user says they made another agent: names, roles and machines change.",
     inputSchema: schema({}, [], true),
     handler() {
@@ -1209,11 +1169,13 @@ export function conversationTools(
     const led = ledProjects();
     return (row: { taskId: string | null; conversationId: string | null }) => {
       if (!led) return true;
-      const projectId = row.taskId
-        ? board.find(row.taskId)?.projectId
-        : row.conversationId
-          ? conversations.get(row.conversationId)?.projectId
-          : null;
+      if (row.taskId) {
+        const projectId = board.find(row.taskId)?.projectId ?? null;
+        return projectId === null || led.some((one) => one.id === projectId);
+      }
+      const projectId = row.conversationId
+        ? conversations.get(row.conversationId)?.projectId
+        : null;
       return led.some((one) => one.id === projectId);
     };
   };
@@ -1438,9 +1400,6 @@ export function conversationTools(
             authorize,
           ),
         ]
-      : []),
-    ...(deps.machineOf && leaderAtOpen
-      ? [inspectRepository(deps.machineOf, board, inspectionProject)]
       : []),
     draftTask,
     commentTask,

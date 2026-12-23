@@ -206,6 +206,7 @@ interface EngineDeps {
     conversationId: string,
     agentId: string,
     messageId?: string,
+    options?: { fresh?: boolean },
   ) => Promise<string>;
   projectWorkspace(
     project: ProjectRecord,
@@ -291,6 +292,8 @@ interface EngineDeps {
   globalLeader?:
     | (() => { conversationId: string; agentId: string } | null)
     | undefined;
+  /** User-configured global Leader standing instructions (`leader.instructions`), injected statically via `appendSystemPrompt`. */
+  leaderInstructions?: (() => string) | undefined;
   /**
    * The line a Leader is told at the top of each of its turns (`ADR-0004`, `tasks/standing.ts`):
    * counts of where the tasks of the projects it leads stand. Asked with the turn's own agent,
@@ -344,8 +347,16 @@ const ENDED: ReadonlySet<MessageStatus> = new Set([
 
 /** Standing role guidance given to the global Leader in its home door chat. */
 const GLOBAL_LEADER_ROLE = [
-  "You are the global Leader across projects. Use inspect_repository for read-only checks. Never edit or run commands in this chat, even on request. Use request_agent with project to consult or delegate directly to an agent working there.",
-  "Use list_projects to see which host each project is on, list_host_runtimes to check available runtimes on a host, and list_agents for custom agents; check list_tasks to avoid duplicates, and dispatch code changes, bug fixes, tests, or deep investigation via draft_task. If it is unclear which project a request belongs to, ask one short question first.",
+  "You are the global Leader across projects. Never edit files, run commands, or read project repository files in this chat—even if your runtime exposes native file or shell tools, or the user asks you to do it here.",
+  "While you are only discussing, explaining, or answering a question, call no task tools and no task appears. For code changes, bug fixes, tests, or investigation (including vague or unknown-cause bug reports), never inspect project repositories yourself: check list_projects and list_tasks first (and list_host_runtimes / list_agents when picking a host runtime or custom agent); follow up on matching open work with comment_task, otherwise dispatch a Worker (or read-only investigation task) via draft_task. Ask one short question only when the target project genuinely cannot be determined or the chosen project and executor have incompatible machines—never substitute either silently.",
+  "Use request_agent with `project` to consult or delegate directly to an agent working in that project.",
+  'Task information is layered (progressive disclosure): the summary header at the top of each turn gives counts only (task lists, run histories, timelines, and native session locations are not loaded). Answer simple count questions from the header alone. When asked what is going on or what needs the person, call list_tasks with view "open" and scope "leading" and read every page (pass the cursor each page ends with) before answering; highlight items waiting on the person first, then summarize the rest (an open task is not one waiting on the person). For one task\'s compact summary and run index, call get_task with detail "summary" (or detail "full" for description and timeline). Only call locate_task_session when asked where a specific task or run\'s native session is stored (metadata only, no transcript). Never guess file paths from a nativeId, and never treat unloaded data as non-existent (distinguish unloaded, not_found, forbidden, and unavailable).',
+].join("\n\n");
+
+/** Standing task-board guidance for ordinary project and free chats (non-global-Leader). */
+const CHAT_DISPATCH_ROLE = [
+  "While you are only discussing, explaining, or answering a question, call no task tools and no task appears. When the user asks to put work on the board for a Worker in an isolated session/worktree, check list_projects (when unbound or targeting another project), list_host_runtimes / list_agents, and list_tasks first; follow up on matching open work with comment_task, or propose a new task with draft_task. Ask one short question only when the target project or machine compatibility is unclear—never substitute either silently.",
+  "Cross-agent requests belong to the global Leader; in this chat, answer with what you have and say what you could not check.",
 ].join("\n");
 
 export class Engine {
@@ -431,6 +442,7 @@ export class Engine {
   readonly #onCreated: ((conversationId: string) => void) | undefined;
   readonly #onRecover: (() => void) | undefined;
   readonly #globalLeader: EngineDeps["globalLeader"];
+  readonly #leaderInstructions: EngineDeps["leaderInstructions"];
   readonly #memoryNote: EngineDeps["memoryNote"];
   readonly #overview: EngineDeps["overview"];
   readonly #reports: EngineDeps["reports"];
@@ -474,6 +486,7 @@ export class Engine {
     this.#onCreated = deps.onCreated;
     this.#onRecover = deps.onRecover;
     this.#globalLeader = deps.globalLeader;
+    this.#leaderInstructions = deps.leaderInstructions;
     this.#memoryNote = deps.memoryNote;
     this.#overview = deps.overview;
     this.#reports = deps.reports;
@@ -501,10 +514,16 @@ export class Engine {
     conversationId: string,
     agentId: string,
     messageId?: string,
+    options?: { fresh?: boolean },
   ) {
     try {
       return (
-        (await this.#memoryNote?.(conversationId, agentId, messageId)) ?? ""
+        (await this.#memoryNote?.(
+          conversationId,
+          agentId,
+          messageId,
+          options,
+        )) ?? ""
       );
     } catch {
       return "";
@@ -1936,6 +1955,7 @@ export class Engine {
           }
           this.#timeline.setData(reply.id, { ...row.data, runFrom });
           this.#timeline.transition(reply.id, ["queued"], "working");
+          this.#conversations.setSeen(conversation.id, agentId, trigger.seq);
           this.#onWorking?.(
             this.#timeline.get(reply.id) ?? reply,
             conversation,
@@ -1985,6 +2005,14 @@ export class Engine {
         const agent = this.#agents.get(agentId);
         const conversation = this.#conversations.get(conversationId);
         if (agent === undefined || conversation === undefined) return;
+        const trigger = row.replyToId
+          ? this.#timeline.get(row.replyToId)
+          : undefined;
+        this.#conversations.setSeen(
+          conversationId,
+          agentId,
+          Math.max(trigger?.seq ?? 0, row.seq),
+        );
         this.#settle(row, outcome, agent, conversation);
       } catch (error) {
         this.#warn(
@@ -2508,7 +2536,9 @@ export class Engine {
         const verbatim = transferred === undefined && command !== undefined;
         const remembered =
           !verbatim && trigger.author === "user" && !trigger.data.channel
-            ? await this.memoryNote(conversation.id, agent.id, trigger.id)
+            ? await this.memoryNote(conversation.id, agent.id, trigger.id, {
+                fresh,
+              })
             : "";
         // What the project shares of other agents' task reports, for a turn that is told its words
         // here: never for a slash command, which reaches the runtime as it was written.
@@ -3719,6 +3749,7 @@ export class Engine {
           `You are ${agent.name} in a direct conversation with the user in project "${boundProject.name}". You are an agent working in this project; the global Leader coordinates projects.`,
           "Only you can reply here. @names in your reply are plain text.",
           "This chat has its own independent context.",
+          CHAT_DISPATCH_ROLE,
           agent.instructions.trim(),
         ]
           .filter(Boolean)
@@ -3728,35 +3759,43 @@ export class Engine {
     const others = this.#conversations
       .participants(conversation.id)
       .filter((member) => member.agentId !== agent.id);
-    const header = [
-      `In this conversation you are ${agent.name}. The user, and the other members, address you by that name.`,
-    ];
     const door = this.#globalLeader?.() ?? null;
-    if (
+    const isGlobalDoor =
       door !== null &&
       door.conversationId === conversation.id &&
-      door.agentId === agent.id
-    ) {
+      door.agentId === agent.id;
+    const header = [
+      isGlobalDoor
+        ? `In this conversation you are ${agent.name}.`
+        : `In this conversation you are ${agent.name}. The user, and the other members, address you by that name.`,
+    ];
+    if (isGlobalDoor) {
       header.push(GLOBAL_LEADER_ROLE);
-    }
-    if (others.length > 0) {
-      const first = this.#agents.get(others[0]?.agentId ?? "")?.name ?? "Name";
-      header.push(
-        `To bring a member in, start a line of your reply with @ and their name (as in "@${first}: ..."): they are woken, read your reply, and answer here.`,
-      );
-    }
-    if (policy.scope === "project" && project !== undefined) {
-      header.push(
-        `You are working in the project "${project.name}" because you were named. The project has no Leader of its own: the global Leader coordinates projects, and you answer the person here.`,
-      );
-      header.push(
-        'To bring another agent in, start a line of your reply with @ and their name (as in "@Name: ..."): they are woken, read your reply, and answer here. Any agent that can work in this project can be named.',
-      );
+      const customLeader = this.#leaderInstructions?.().trim() ?? "";
+      if (customLeader !== "") header.push(customLeader);
+    } else {
+      if (policy.scope === "project" && project !== undefined) {
+        const first =
+          this.#agents.get(others[0]?.agentId ?? "")?.name ?? "Name";
+        header.push(
+          `You are working in the project "${project.name}" because you were named. The project has no Leader of its own: the global Leader coordinates projects, and you answer the person here.`,
+        );
+        header.push(
+          `To bring another agent in, start a line of your reply with @ and their name (as in "@${first}: ..."): they are woken, read your reply, and answer here. Any agent that can work in this project can be named.`,
+        );
+      } else if (others.length > 0) {
+        const first =
+          this.#agents.get(others[0]?.agentId ?? "")?.name ?? "Name";
+        header.push(
+          `To bring a member in, start a line of your reply with @ and their name (as in "@${first}: ..."): they are woken, read your reply, and answer here.`,
+        );
+      }
+      header.push(CHAT_DISPATCH_ROLE);
     }
     const instructions = agent.instructions.trim();
     return {
       ...agent,
-      instructions: [header.join("\n"), instructions]
+      instructions: [header.join("\n\n"), instructions]
         .filter((part) => part !== "")
         .join("\n\n"),
     };

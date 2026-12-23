@@ -520,4 +520,60 @@ describe("a comment with a file", () => {
       await world.stop();
     }
   });
+
+  it("keeps materialized attachment paths on unread earlier messages folded into Since you last looked", async () => {
+    const told: string[] = [];
+    const world = await World.start({
+      runtimes: registryOf(
+        runtimeOf("claude", (turn) => {
+          told.push(turn.input);
+          turn.say("Got it.");
+        }),
+      ),
+    });
+    try {
+      const ada = await world.agent("Ada");
+      const bob = await world.agent("Bob");
+      const { project } = await world.project();
+      const group = await world.legacyGroup(project.id, [ada.id, bob.id]);
+      // Open Bob's session first so subsequent wakes go through `Since you last looked:`.
+      const warmup = await world.send({
+        conversationId: group.id,
+        mentions: [bob.id],
+        text: "warmup",
+      });
+      await world.settled(group.id, warmup.replies[0]!.id, "done");
+
+      const shot = await attach(
+        world,
+        "conversations",
+        group.id,
+        "upload-earlier",
+        PICTURE,
+      );
+      const first = await world.send({
+        conversationId: group.id,
+        mentions: [ada.id],
+        text: "see attached",
+        attachments: [shot.id],
+      });
+      await world.settled(group.id, first.replies[0]!.id, "done");
+
+      // Now wake Bob: the earlier user message with the attachment is folded into `Since you last looked:`.
+      const second = await world.send({
+        conversationId: group.id,
+        mentions: [bob.id],
+        text: "please check the earlier screenshot",
+      });
+      await world.settled(group.id, second.replies[0]!.id, "done");
+      const bobPrompt = told.at(-1)!;
+      expect(bobPrompt).toContain("Since you last looked:");
+      expect(bobPrompt).toContain(
+        `open it at ${join(world.dataDir, "attachments", group.id, `${shot.id}-shot.png`)}`,
+      );
+      expect(bobPrompt).not.toContain("(with 1 file)");
+    } finally {
+      await world.stop();
+    }
+  });
 });

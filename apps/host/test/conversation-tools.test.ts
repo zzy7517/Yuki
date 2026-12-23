@@ -1116,16 +1116,82 @@ describe("the tools of a chat session", () => {
     expect(deps.written[2]!.data.projectId).toBe("p-web-1");
   });
 
-  it("guides Leaders to delegate execution to Workers with clear scope and acceptance", () => {
-    expect(DISPATCH_INSTRUCTIONS).toContain(
-      "delegate the execution to a Worker with draft_task even if asked to do it yourself",
-    );
+  it("keeps concise cross-tool instructions without inspect_repository or stale mutex wording", () => {
     expect(DISPATCH_INSTRUCTIONS).toContain("clear scope boundaries");
+    expect(DISPATCH_INSTRUCTIONS).not.toContain("inspect_repository");
+    expect(DISPATCH_INSTRUCTIONS).not.toContain("even if only one exists");
+    expect(DISPATCH_INSTRUCTIONS).not.toContain('scope "leading"');
     const tools = conversationTools(depsOf({}), who);
+    expect(tools.some((one) => one.name === "inspect_repository")).toBe(false);
     const draft = tools.find((one) => one.name === "draft_task")!;
     expect(draft.description).toContain("for a Worker to execute");
     expect(draft.description).toContain(
       "code changes, bug fixes, tests, deep investigation",
     );
+    const listAgents = tools.find((one) => one.name === "list_agents")!;
+    expect(listAgents.description).not.toContain(
+      "takes nothing else in that project until free",
+    );
+  });
+
+  it("allows global Leader to access projectless tasks while refusing archived project tasks with a clear reason", async () => {
+    const homeProject = {
+      ...project,
+      id: "home-ada",
+      name: "Ada Home",
+      kind: "agent_home",
+      archived: false,
+    } as unknown as ProjectRecord;
+    const activeProject = {
+      ...project,
+      id: "p-active",
+      name: "Active",
+      archived: false,
+    } as unknown as ProjectRecord;
+    const archivedProject = {
+      ...project,
+      id: "p-archived",
+      name: "OldRepo",
+      archived: true,
+    } as unknown as ProjectRecord;
+    const doorChat: ConversationRecord = {
+      ...conversation,
+      id: "door-chat",
+      scope: "free",
+      projectId: homeProject.id,
+      kind: "group",
+      stewardId: "ada",
+    };
+    const projectlessTask = taskOf({
+      id: "t-loose",
+      number: 230,
+      title: "Projectless chore",
+      projectId: null,
+    });
+    const archivedTask = taskOf({
+      id: "t-arch",
+      number: 231,
+      title: "Archived work",
+      projectId: archivedProject.id,
+    });
+    const deps = depsOf({
+      projects: [homeProject, activeProject, archivedProject],
+      conversation: doorChat,
+      tasks: [projectlessTask, archivedTask],
+      globalLeader: () => ({ conversationId: doorChat.id, agentId: "ada" }),
+    });
+    const tools = conversationTools(deps, {
+      agentId: "ada",
+      conversationId: doorChat.id,
+    });
+
+    const loose = await call(tools, "get_task", { task: "#230" });
+    expect(loose.refused).toBe(false);
+    expect(loose.text).toContain("Projectless chore");
+
+    const arch = await call(tools, "get_task", { task: "#231" });
+    expect(arch.refused).toBe(true);
+    expect(arch.text).toContain('Project "OldRepo" is archived');
+    expect(arch.text).not.toContain("only the global Leader manages any");
   });
 });

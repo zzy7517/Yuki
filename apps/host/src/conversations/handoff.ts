@@ -80,6 +80,8 @@ export interface Handoff {
 
 /**
  * The prompt for a new session that is taking over a conversation which already has messages.
+ * Bounded to the newest `SWITCH_HISTORY_ROWS` rows and `SWITCH_HISTORY_CHARS` characters, omitting
+ * hidden reasoning (`thinking`) and raw tool payloads so cold restarts never overflow the window.
  * Undefined when there is nothing before the message that woke it (a new chat, or the first
  * message after a context clear).
  */
@@ -107,7 +109,7 @@ export function messageHandoff(input: {
       seen = row.seq;
     }
   }
-  const lines: string[] = [];
+  const allEntries: string[] = [];
   let blocked = false;
   for (const row of input.rows.slice(start)) {
     if (row.id === input.trigger.id) {
@@ -124,33 +126,68 @@ export function messageHandoff(input: {
     }
     if (IN_FLIGHT.includes(row.status)) {
       blocked = true;
-      lines.push(`${input.nameOf(row)} is still writing a reply.`);
+      allEntries.push(`${input.nameOf(row)} is still writing a reply.`);
       continue;
     }
     if (!blocked) seen = Math.max(seen, row.seq);
     const body = bodyOf(row, input.filesOf?.(row) ?? []);
     if (body === "") continue;
-    lines.push(`${input.nameOf(row)}:\n${body}`);
+    allEntries.push(`${input.nameOf(row)}:\n${body}`);
   }
-  if (lines.length === 0) return undefined;
+  if (allEntries.length === 0) return undefined;
+
+  let omitted = allEntries.length > SWITCH_HISTORY_ROWS;
+  const windowed = omitted
+    ? allEntries.slice(-SWITCH_HISTORY_ROWS)
+    : allEntries;
+  const fullHeader = `You are ${input.meName}. Every message of this conversation is below, oldest first. Continue from it.`;
+  const boundedHeader = `You are ${input.meName}. Recent messages of this conversation are below, oldest first. Continue from them.`;
+  const omittedLine = "[Earlier chat history omitted]";
   const carried = input.filesOf?.(input.trigger) ?? [];
+  const triggerBlock = [
+    `${input.nameOf(input.trigger)}:`,
+    input.trigger.text,
+    ...(carried.length === 0 ? [] : ["", ...carried]),
+  ].join("\n");
+  let left =
+    SWITCH_HISTORY_CHARS -
+    Math.max(fullHeader.length, boundedHeader.length) -
+    omittedLine.length -
+    triggerBlock.length -
+    16;
+  const kept: string[] = [];
+  for (let i = windowed.length - 1; i >= 0; i--) {
+    const entry = windowed[i]!;
+    if (entry.length > left) {
+      if (kept.length === 0 && left > 64) {
+        const marker = "\n[Message truncated]\n";
+        const half = Math.floor((left - marker.length) / 2);
+        kept.push(entry.slice(0, half) + marker + entry.slice(-half));
+      }
+      omitted = true;
+      break;
+    }
+    kept.push(entry);
+    left -= entry.length + 1;
+  }
+  if (kept.length === 0) return undefined;
   return {
     text: [
-      `You are ${input.meName}. Every message of this conversation is below, oldest first. Continue from it.`,
+      omitted ? boundedHeader : fullHeader,
       "",
-      ...lines,
+      ...(omitted ? [omittedLine] : []),
+      ...kept.reverse(),
       "",
-      `${input.nameOf(input.trigger)}:`,
-      input.trigger.text,
-      ...(carried.length === 0 ? [] : ["", ...carried]),
+      triggerBlock,
     ].join("\n"),
     seen,
   };
 }
 
 /**
- * One message as the page keeps it: what was thought and said along the way, the answer, the
- * files, and each tool call with what it was given and what it returned.
+ * One message as a bounded cold-start handoff keeps it: visible prose, compact tool summaries
+ * (name, failed flag, file path), the final answer, and materialized file lines. Hidden reasoning
+ * (`thinking`) and raw tool inputs/outputs are omitted.
  */
 function bodyOf(row: MessageView, files: readonly string[]): string {
   const calls = callsOf(row);
@@ -162,7 +199,7 @@ function bodyOf(row: MessageView, files: readonly string[]): string {
       if (typeof step !== "object" || step === null) continue;
       const record = step as Record<string, unknown>;
       if (
-        (record.type === "thinking" || record.type === "text") &&
+        record.type === "text" &&
         typeof record.text === "string" &&
         record.text.trim() !== ""
       ) {
@@ -179,8 +216,6 @@ function bodyOf(row: MessageView, files: readonly string[]): string {
       used.add(record.id);
       parts.push(call);
     }
-  } else if (row.thinking.trim() !== "") {
-    parts.push(row.thinking);
   }
   if (row.text.trim() !== "") parts.push(row.text);
   parts.push(...files);
@@ -188,7 +223,7 @@ function bodyOf(row: MessageView, files: readonly string[]): string {
   return parts.join("\n\n");
 }
 
-/** Tool calls on a row, keyed by id, as one block of text each. */
+/** Tool calls on a row, keyed by id, as compact summaries without raw inputs or outputs. */
 function callsOf(row: MessageView): Map<string, string> {
   const calls = new Map<string, string>();
   const activity = row.data.activity;
@@ -198,17 +233,14 @@ function callsOf(row: MessageView): Map<string, string> {
     const record = call as Record<string, unknown>;
     if (typeof record.name !== "string" || record.name.trim() === "") continue;
     const id = typeof record.id === "string" ? record.id : record.name;
-    const failed = record.status === "failed" ? " (failed)" : "";
-    const lines = [`${record.name}${failed}`];
-    if (record.input !== undefined)
-      lines.push(
-        typeof record.input === "string"
-          ? record.input
-          : JSON.stringify(record.input),
-      );
-    if (typeof record.output === "string" && record.output.trim() !== "")
-      lines.push(record.output.trim());
-    calls.set(id, lines.join("\n"));
+    const input =
+      typeof record.input === "object" && record.input !== null
+        ? (record.input as Record<string, unknown>)
+        : undefined;
+    const rawPath = input?.file_path ?? input?.path;
+    const file = typeof rawPath === "string" ? ` ${cut(rawPath, 200)}` : "";
+    const failed = record.status === "failed" ? " failed" : "";
+    calls.set(id, `[${record.name}${failed}]${file}`);
   }
   return calls;
 }

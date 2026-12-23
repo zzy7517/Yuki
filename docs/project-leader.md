@@ -12,7 +12,7 @@
 
 - 按 [ADR-0009](adr/0009-agent-and-runtime-selection.md)，新建自由聊天、发送项目首条消息前、指定新任务的 Worker 时可以选择智能体或运行方式。已有普通聊天和任务在输入框直接切换运行时、模型和思考等级。输入框触发按钮用运行时标志代替运行时名称，模型、思考等级和机器仍写出。使用自定义智能体时只显示头像和名称，预设在设置里修改。桌面侧栏的全局 Leader 行和设置里的默认 Leader 按钮，在当前配置是 Codex 运行方式时也用同一标志代替运行时名称；模型、思考等级和机器（按钮上原有的）仍写出，具名智能体的名称保留。其他运行方式、选择菜单和其他设置按钮仍写运行时名称。读屏名称仍包含原来的运行时名称。
 - 客户端不再提供临时模型按钮。旧草稿、待重试消息和旧客户端仍可携带模型覆盖。主机保留 `conversations.setModelOverride` 的接收者和空闲校验。启动参数验证见 [Leader 与 Worker 集成测试](../apps/host/test/leader-roles.test.ts)。
-- 全局 Leader 有独立聊天。提示词保存在主机的 `leader.instructions` 中，首页在普通对话轮次中读取它。更换配置不会改变记忆范围。任务单独接收要求，见[任务](subsystems/tasks.md)。
+- 全局 Leader 有独立聊天。提示词保存在主机的 `leader.instructions` 中，经 `Engine.#snapshot` 静态拼入 `appendSystemPrompt`（不再在每轮 User Prompt 重复注入）；调用 `conversations.setLeaderInstructions` 保存新值时会释放空闲的全局 Leader 门聊天进程，使其下一轮立即生效。更换配置不会改变记忆范围。任务单独接收要求，见[任务](subsystems/tasks.md)。
 - 首页可以从自己的机器协调 SSH 上的项目。跨机器派活时，通过 `list_host_runtimes` 查询目标机器上实际可用的运行时后显式指定 `runtime`（或具名 `assignee`）。断线不会回退到本机。
 - [运行配置解析](../apps/host/src/runtime-bindings.ts)用机器、运行时、模型和思考等级复用内部记录。同一个记录可以用于多个任务，每个任务都有独立会话。新记录没有私人提示词。历史记录和明确点名的旧任务仍保留原来的 ID，旧客户端也能按原协议读取。运行配置不能通过旧接口改写或删除。
 
@@ -124,18 +124,9 @@
 | 普通自由聊天           | 原有聊天权限             | 不启用跨智能体请求                                            |
 | 任务执行者             | 独立任务会话和任务工作区 | 原有编辑、命令、测试、提交及任务工具，向用户提问走 `ask_user` |
 
-全局 Leader 使用这一套主机工具。可以查询项目和智能体、检查任务和收件箱、用 `draft_task` 派工、用 `comment_task` 协调决定、用 `request_agent` 咨询或委派、用 `inspect_repository` 审查仓库、用 `locate_task_session` 按需定位单个任务某次执行的原生会话保存位置。代码修改仍按已有草稿确认或直接建任务设置执行。同一个智能体可以接自己的任务。项目聊天里的智能体照常读任务、提本项目的草稿、评任务，但不问别的智能体，也不持有仓库审查或原生会话定位工具，任务完成也不额外唤醒谁。
+全局 Leader 使用纯调度模式（对齐 Orca 范式），不再挂载仓库审查工具 `inspect_repository`：派活与排障一律不查看项目仓库文件（即使底层运行时有原生读文件工具也不读代码仓），先查 `list_projects`、`list_tasks`（跨机查 `list_host_runtimes` / `list_agents`），已有在办用 `comment_task` 跟进，新需求或原因不明的 Bug 直接用 `draft_task` 派给 Worker（或只读调研任务）；仅在项目归属确实无法判定或机器不兼容时简短追问。全局 Leader 还可以检查收件箱、用 `request_agent` 咨询或委派、用 `locate_task_session` 按需定位单个任务某次执行的原生会话保存位置。按角色拆分的行为准则与渐进披露说明通过 `Engine.#snapshot`（`appendSystemPrompt`）静态注入（全局 Leader 版 vs 普通项目/自由聊天版，互不串味），MCP `DISPATCH_INSTRUCTIONS` 仅保留不重复的跨工具补充说明、`ARTIFACT_TOOLS_INSTRUCTIONS` 与 `MEMORY_LOG_TOOL_INSTRUCTIONS`。代码修改仍按已有草稿确认或直接建任务设置执行。同一个智能体可以接自己的任务。项目聊天里的智能体照常读任务、提本项目的草稿、评任务，但不问别的智能体，也不持有原生会话定位工具，任务完成也不额外唤醒谁。全局 Leader 鉴权 `authorize()` 放行无项目任务（`projectId === null`），归档项目继续拒绝并返回明确的归档提示。
 
 任务信息按渐进披露分层，默认上下文 [Tasks.overview](../apps/host/src/tasks/index.ts) 与 [list_tasks](../apps/host/src/tasks/conversation-tools.ts) 不注入会话 ID、原生文件路径或任务正文，并在返回中说明当前范围、未加载内容与下一步工具；[get_task](../apps/host/src/tasks/tools.ts) 支持 `detail: "summary"` 返回精简元信息与带编号、run ID、lane、机器和会话标记的执行索引，启用 SQLite 三层记忆插件（`yuki.memory-log`）且目标任务在当前授权范围内时，还在分层尾注里附带指向任务执行会话 L2 原始日志的 `memory_read(session_id="conv:<executionConversationId>")` 指针，便于按需回看未进 `task_activity` 的普通执行者回复与工具日志；[locate_task_session](../apps/host/src/tasks/locate-session.ts) 仅对全局 Leader 入口开放，按显式 `run` 或默认规则（`lane: "executor"`, `selector: "latest_with_session"`）返回最小必要的位置元数据（`verified_file`、`cached_unverified`、`id_only`、`not_found`、`unavailable`、`forbidden`），绝不依据 `nativeId` 臆造路径、绝不为定位重启已退出进程，且不返回或授予任何会话正文读取权限。验证见 [task-session-locate.test.ts](../apps/host/test/task-session-locate.test.ts) 与 [memory-log-plugin.test.ts](../apps/host/test/memory-log-plugin.test.ts)。
-
-`inspect_repository` 接受 `operation`，全局入口必须给出项目名（或 `name@host`、主目录路径、ID）。默认读取主目录，可用 `list_projects` 返回的目录路径（或目录 ID）选择目录，或用 `task` 选择该项目已绑定的任务工作区。主机在所属机器上解析根目录。文件列表和文本预览使用工作区的受限读取，过滤符号链接并拒绝绝对路径、父目录和 Git 元数据。输出最多 48,000 字符。
-
-| 操作                              | 额外参数 | 结果                                                                 |
-| --------------------------------- | -------- | -------------------------------------------------------------------- |
-| `files`                           | 无       | 最多 5,000 条相对路径                                                |
-| `read`                            | `path`   | 单个文本文件预览                                                     |
-| `search`                          | `query`  | 工作目录里未忽略文件的单行字面量匹配，最多 256 字符，使用 Git        |
-| `status`、`log`、`diff`、`staged` | 无       | 状态、最近 30 条提交、未暂存或已暂存差异。拒绝自定义命令、选项和引用 |
 
 #### 运行时边界
 
@@ -454,17 +445,16 @@ A → B → A：A 的实例一直留着，回到 A 时续的还是原来那个�
 **在办按项目归属过滤**（``task.project_id``），不看目录、参与记录或来源聊天：从自由聊天发起、后来归进这个项目的任务也在。
 只要严格进行中的，用原来的 ``status: "in_progress"`。
 
-Leader 的**每一轮**，提示词里、它的话前面有一行只有计数的概况（`Tasks.overview()`，由 `EngineDeps.overview` 在 `#leaderNote` 里取）：
+全局 Leader 的**每一轮**，提示词里、它的话前面有一行只有非零计数的纯函数概况（`Tasks.overview()`，由 `EngineDeps.overview` 在 `#leaderNote` 里取）：
 
 ```
-[project tasks — "Setsuna": every open task of the project, whoever made it and whichever chat it came from. 37 open: in progress 12, in review 3, blocked 2, to do 18, backlog 2; runs under way 9, queued 1, last run failed or interrupted 2; in the person's inbox: 1 question, 2 awaiting acceptance, 1 blocked.]
-These are counts. An open task is not one that needs the person: the inbox's rows are. Asked what is going on or what needs them, call list_tasks with view "open" and scope "leading" (it pages: pass the cursor it ends with), then get_task for one. Task reports stay on the task timeline. Read them with get_task as needed.
+[projects — you are the global Leader in this chat, and see every project's tasks. "Setsuna": 37 open: in progress 12, in review 3, blocked 2, to do 18, backlog 2; runs under way 9, queued 1, last run failed or interrupted 2; in the person's inbox: 1 question, 2 awaiting acceptance, 1 blocked. In all: 37 open, 9 running; the person's inbox holds 4 rows that wait on them]
 ```
 
-全局 Leader 在入口里得到的是每个项目一行、加一行合计（`[projects — you are the global Leader in this chat, and see every project's tasks. …]`）。
-项目里既没有在办任务、收件箱里也没有它的东西时不写这一行。读它出错了也只写日志，这一轮照常进行。
-**在办数不是「需要你处理」数**——后者只来自收件箱，两者分开写。`DISPATCH_INSTRUCTIONS`（每个会话给一次）告诉 Leader：被问「怎么样了 / 哪些需要我」
-时用 `view: "open"` + `scope: "leading"` 翻完每一页，先答等人处理的，再概括其余的；读任务不代表可以接管、批准或替别人回答。
+概况只输出非零状态/运行计数与非空收件箱子句（不再重复 `: 0`、空收件箱空句或静态渐进披露说明）；项目里既没有在办任务、收件箱里也没有它的东西时不列该项目，全局为空时写 `nothing is open anywhere`。读它出错了也只写日志，这一轮照常进行。
+**在办数不是「需要你处理」数**——后者只来自收件箱，两者分开写。`Engine.#snapshot`（会话级 `appendSystemPrompt`）告诉全局 Leader：简单计数问题直接用首行回答；被问「怎么样了 / 哪些需要我」时用 `view: "open"` + `scope: "leading"` 翻完每一页，先答等人处理的，再概括其余的；读任务不代表可以接管、批准或替别人回答。
+
+在 `briefing.ts` 与 `handoff.ts` 中：未读历史行保留附件物化路径（调用 `filesOf(row)`），`task_result` 超 2000 字截断时附带 `get_task #N` 指引；Worker / 协作唤醒（`worker_report` / `worker_question` / `agent_request_result`）不再使用 `system says:` 特权前缀；冷启动 `messageHandoff` 与 `projectHandoff` 对齐 80 条 / 10 万字符上限并剥离历史 `thinking` 与原始工具载荷；原生排队结算（`#enqueueReply` / `#scheduleHeld`）补齐 `setSeen`。
 
 `list_projects` 精简列出每个未归档代码项目的名称、主目录路径与所在主机及在线状态（多目录项目在 Leader 视野下附带目录路径列表，不输出项目/目录 UUID、项目默认运行配置或每项目重复的运行时清单）；`list_host_runtimes` 按主机名或 ID 查询该机器上实际已安装且可用的运行时与模型（不传入 `host` 时在多主机下先列出全部已知主机及在线状态，自动过滤未安装的 `missing` 运行时）。`list_agents` 每行标明是不是全局 Leader、此刻在哪个项目的哪条聊天里工作（`Engine.occupancies()`）。
 这些工具在归档的聊天里照旧拒绝（原有行为）。
