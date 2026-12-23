@@ -3,12 +3,12 @@
  * typed to narrow them. It needs no git: a plain folder's files are listed as a repository's,
  * and each opens on its words (`workspace-state.ts`'s `open`).
  */
-import { cleanup, View } from "nsh";
+import { cleanup, computed, effect, View } from "nsh";
 import { colors, focusRing, grow, Icon, Label, row } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { baseName } from "./workspace-tree";
+import { baseName, treeOf } from "./workspace-tree";
 import { type ListState, WorkspaceList } from "./workspace-list";
 import { SearchField } from "../../ui";
 import { failedWords, readingWords } from "./workspace-failure";
@@ -47,11 +47,17 @@ function PathRow(props: {
   const schedulePrefetch = () => {
     if (!props.onPrefetch) return;
     cancelPrefetch();
+    const targetPath = props.path;
     timer = setTimeout(() => {
       timer = undefined;
-      props.onPrefetch?.(props.path);
+      props.onPrefetch?.(targetPath);
     }, PREFETCH_HOVER_MS);
   };
+  // Recycled List cells swap `props.path` in place; cancel any hover timer from the prior row.
+  effect(() => {
+    props.path;
+    cancelPrefetch();
+  });
   cleanup(cancelPrefetch);
   return (
     <View
@@ -103,6 +109,7 @@ export function FilesPane(props: {
   onOpenCenter?: ((path: string) => void) | undefined;
 }) {
   const state = props.state;
+  const tree = computed(() => treeOf(state.shown().map((path) => ({ path }))));
   return (
     <View style={{ ...grow, minHeight: 0 }}>
       <View style={{ padding: space[8], flexShrink: 0 }}>
@@ -165,11 +172,12 @@ export function FilesPane(props: {
         <WorkspaceList
           state={state}
           tab="files"
-          items={state.shown().map((path) => ({ path }))}
+          nodes={tree()}
+          query={state.query}
           render={(node, depth) => (
             <PathRow
-              path={node.path}
-              depth={depth}
+              path={node().path}
+              depth={depth()}
               onOpen={
                 props.onOpenCenter ?? ((path) => void state.open(path, null))
               }

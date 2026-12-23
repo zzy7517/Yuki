@@ -23,6 +23,7 @@ import {
   changeTone,
   countsOf,
   filterFiles,
+  flattenVisibleTree,
   type FolderNode,
   isFolder,
   treeOf,
@@ -102,6 +103,38 @@ test("the files of one folder are in the same order whatever the machine's local
     change("beta.ts"),
   ]);
   expect(names(tree)).toEqual(["Alpha.ts", "beta.ts", "zeta.ts"]);
+});
+
+test("flattenVisibleTree skips collapsed subtrees and emits stable depth-ordered rows", () => {
+  const tree = treeOf([
+    change("README.md"),
+    change("src/auth/login.ts"),
+    change("src/auth/session.ts"),
+    change("src/util.ts"),
+  ]);
+  const collapsed = flattenVisibleTree(tree, () => false);
+  expect(collapsed.map((row) => [row.key, row.depth])).toEqual([
+    ["d:src", 0],
+    ["f:README.md", 0],
+  ]);
+
+  const partial = flattenVisibleTree(tree, (path) => path === "src");
+  expect(partial.map((row) => [row.key, row.depth])).toEqual([
+    ["d:src", 0],
+    ["d:src/auth", 1],
+    ["f:src/util.ts", 1],
+    ["f:README.md", 0],
+  ]);
+
+  const expanded = flattenVisibleTree(tree, () => true);
+  expect(expanded.map((row) => [row.key, row.depth])).toEqual([
+    ["d:src", 0],
+    ["d:src/auth", 1],
+    ["f:src/auth/login.ts", 2],
+    ["f:src/auth/session.ts", 2],
+    ["f:src/util.ts", 1],
+    ["f:README.md", 0],
+  ]);
 });
 
 test("a name is a path's last part, and a count git did not make is a dash", () => {

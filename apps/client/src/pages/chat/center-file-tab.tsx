@@ -102,7 +102,10 @@ export function CenterFileTabView(props: {
   });
 
   // Register dirty & discard hooks with the central tabs controller.
-  props.controller.hooks.refreshFile.set(props.tab.id, state.refresh);
+  props.controller.hooks.refreshFile.set(
+    props.tab.id,
+    () => void state.refresh({ includeFiles: false }),
+  );
   props.controller.hooks.isFileDirty.set(
     props.tab.id,
     () => state.dirty() || state.drafts().includes(props.tab.path),
@@ -147,7 +150,7 @@ export function CenterFileTabView(props: {
         state.saving()
       )
         return;
-      void state.refresh();
+      void state.refresh({ includeFiles: false });
     };
     if (immediate) run();
     else autoTimer = setTimeout(run, 200);
