@@ -74,6 +74,7 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 - 从基础快照 fork 并挂载后创建独立 Git 分支。每个目录有自己的 HEAD、index、refs 和对象库。面板在该目录执行 Git。依赖任务可从同目录上游任务已提交的本地分支开始，已卸载时从快照导出读取。项目仓库不会自动收到 Worker 的提交，向远端交付仍需获授权的 push 和 PR。首次新建任务时与普通 Git worktree 共用基准分支上游快进解析（仍不修改项目本地 HEAD）。
 - 运行中每分钟、结束时、面板提交后和正常卸载前尝试保存文件系统快照。**保存范围含任务中新写入的忽略文件**，勿把凭据写入任务目录。工作区保存和 Git 提交彼此独立。守护进程崩溃时只能恢复最近成功保存的内容。主机离线期间不会调度远端定时保存。
 - [清理](../../packages/reposcan/src/cleanup.ts)先按原规则检查。保存失败或挂载忙时停止，不强制卸载。正常清理卸载目录，保留快照供重开。请求删除分支时还需确认项目仓库已包含该提交且任务没有其他本地分支、标签或 stash。无法证明合入就保留。卸载目录不代表 Store 物理空间已释放，不应手动递归删除挂载目录。
+- 当 LayerFS FUSE 挂载点因守护进程内部错误进入无响应状态（`EIO` / `ENOTCONN`）时：`inspectWorktree` 报告 `unreadable` 而非 `missing`；`checkpointWorkspace` 返回明确 I/O 失败错误；`layerPaths` 跳过受损挂载而不波及同项目其他任务，下游依赖改为直接从 Store 导出已提交分支；重开任务（`prepareLayer`）自动通过 `workspace unmount --discard --force`（必要时回退 `fusermount3 -uz` / `umount -f`）解除僵死挂载并按最近已提交快照重挂；`takeAwayWorktree` 在未指定 `discardChanges` 时拒绝静默跳过，指定 `discardChanges` 后先解除并重挂最近快照再核对合入状态与回收分支；`removeDeadLayer` 对源仓库已永久消失或 `ready: false` 的僵死挂载同样先解除再清理记录。
 
 ## 约束
 

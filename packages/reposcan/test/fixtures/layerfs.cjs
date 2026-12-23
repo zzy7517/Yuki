@@ -107,9 +107,21 @@ switch (family + "." + op) {
     answer({ commit });
   case "workspace.unmount": {
     const { path } = load();
-    if (fs.existsSync(at("busy"))) refuse("Busy");
-    for (const f of fs.readdirSync(path))
-      fs.rmSync(join(path, f), { recursive: true, force: true });
+    const force = process.argv.includes("--force");
+    const discard = process.argv.includes("--discard");
+    fs.appendFileSync(
+      at("unmounts.log"),
+      `${JSON.stringify({ name, force, discard })}\n`,
+    );
+    if (force && fs.existsSync(at("fail-force-unmount"))) {
+      fs.unlinkSync(at("fail-force-unmount"));
+      refuse("Busy");
+    }
+    if (!force && fs.existsSync(at("busy"))) refuse("Busy");
+    if (fs.existsSync(path)) {
+      for (const f of fs.readdirSync(path))
+        fs.rmSync(join(path, f), { recursive: true, force: true });
+    }
     fs.unlinkSync(state(name));
     answer({ ok: true });
   }

@@ -2,6 +2,8 @@ export {
   checkpointWorkspace,
   GIT_BLOB_TIMEOUT_MS,
   hasLayer,
+  isBrokenMount,
+  isBrokenMountError,
   layerPaths,
   prepareLayer,
   pruneLayerProjects,
