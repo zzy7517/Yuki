@@ -560,6 +560,9 @@ describe("embedded browser wire contracts", () => {
     );
     expect(fitsBrowserFrameData("/9j/not-base64!!!!")).toBe(false);
     expect(fitsBrowserFrameData(makeJpegBase64(32), 0)).toBe(false);
+    expect(
+      fitsBrowserFrameData(makeJpegBase64(32), BROWSER_MAX_FRAME_BYTES + 1),
+    ).toBe(false);
     for (const nonString of [null, undefined, 123, { data: "/9j/" }, []]) {
       expect(fitsBrowserFrameData(nonString)).toBe(false);
     }

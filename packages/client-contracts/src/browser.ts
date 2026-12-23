@@ -940,7 +940,7 @@ export function fitsBrowserViewport(viewport: BrowserViewport): boolean {
 
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/u;
 
-/** Verify a base64-encoded JPEG screencast frame fits within the configured raw byte budget. */
+/** Verify a base64-encoded JPEG screencast frame fits within the configured raw byte budget (`<= BROWSER_MAX_FRAME_BYTES`). */
 export function fitsBrowserFrameData(
   jpegBase64: unknown,
   maxBytes: number = BROWSER_MAX_FRAME_BYTES,
@@ -949,6 +949,7 @@ export function fitsBrowserFrameData(
     typeof jpegBase64 !== "string" ||
     !Number.isInteger(maxBytes) ||
     maxBytes < BROWSER_MIN_JPEG_BYTES ||
+    maxBytes > BROWSER_MAX_FRAME_BYTES ||
     jpegBase64.length === 0 ||
     jpegBase64.length % 4 !== 0 ||
     jpegBase64.length > base64EncodedLength(maxBytes) ||
