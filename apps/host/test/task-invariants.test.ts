@@ -1,0 +1,736 @@
+/*
+ * Regression tests for TaskGraph, TaskBoard, TaskQuestions, TaskRunner, and draft confirmation
+ * safety invariants (V-51..V-58).
+ */
+import type { ScriptedTurn } from "@botiverse/oar/testing";
+import {
+  statusEntry,
+  type BoardTaskDetail,
+  type InteractionView,
+  type TaskActivityView,
+  type TaskDetailSections,
+  type TaskResults,
+  type TaskRunView,
+} from "@yuki/client-contracts";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import { TaskDrafts } from "../src/tasks/drafts";
+import { TaskGraph, type GraphEdge, type GraphTask } from "../src/tasks/graph";
+import { TaskQuestions } from "../src/tasks/questions";
+import { TaskRunStore } from "../src/tasks/runs";
+import { toolsOf } from "./tools";
+import { CLAUDE, World, registryOf, runtimeOf, section, until } from "./world";
+
+function initGitRepo(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "README.md"), "# repo\n");
+  for (const args of [
+    ["init", "--quiet", "-b", "main"],
+    ["add", "."],
+    ["commit", "--quiet", "-m", "Initial"],
+  ]) {
+    execFileSync(
+      "git",
+      [
+        "-C",
+        dir,
+        "-c",
+        "user.name=Tests",
+        "-c",
+        "user.email=tests@example.invalid",
+        ...args,
+      ],
+      { encoding: "utf8" },
+    );
+  }
+}
+
+function latch(): { wait: Promise<void>; open: () => void } {
+  let open!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { wait, open };
+}
+
+const taskDetail = (
+  world: World,
+  taskId: string,
+): BoardTaskDetail | undefined =>
+  section<TaskDetailSections["task"]>(world.client, `tasks.${taskId}`, "task");
+
+const taskRuns = (world: World, taskId: string): TaskRunView[] =>
+  taskDetail(world, taskId)?.runs ?? [];
+
+const inboxQuestions = (world: World): InteractionView[] =>
+  section<InteractionView[]>(world.client, "inbox", "list") ?? [];
+
+const questionsInDb = (
+  world: World,
+  taskId: string,
+): { id: string; status: string }[] =>
+  world.host.store.all<{ id: string; status: string }>(
+    "SELECT id, status FROM task_question WHERE task_id = ? ORDER BY rowid ASC",
+    taskId,
+  );
+
+async function waitRun(
+  world: World,
+  taskId: string,
+  status: TaskRunView["status"],
+  index = 0,
+): Promise<TaskRunView> {
+  await until(
+    () => {
+      const current = taskRuns(world, taskId)[index];
+      if (
+        current !== undefined &&
+        status === "completed" &&
+        current.status === "failed"
+      )
+        throw new Error(
+          `run #${index} of ${taskId} failed unexpectedly: ${current.error ?? "unknown error"}`,
+        );
+      return current?.status === status;
+    },
+    `run #${index} of ${taskId} to be ${status} (is ${taskRuns(world, taskId)[index]?.status ?? "none"})`,
+    20_000,
+  );
+  return taskRuns(world, taskId)[index]!;
+}
+
+describe("TaskGraph invariants (V-51, V-58)", () => {
+  it("preserves ancestor requireDone=true when a descendant also has requireDone=false on the same dependency (V-51)", () => {
+    const tasks: GraphTask[] = [
+      {
+        id: "gp",
+        number: 1,
+        title: "Grandparent",
+        status: "todo",
+        projectId: "proj",
+        workspaceMode: "worktree",
+        parentId: null,
+      },
+      {
+        id: "p",
+        number: 2,
+        title: "Parent",
+        status: "todo",
+        projectId: "proj",
+        workspaceMode: "worktree",
+        parentId: "gp",
+      },
+      {
+        id: "c",
+        number: 3,
+        title: "Child",
+        status: "todo",
+        projectId: "proj",
+        workspaceMode: "worktree",
+        parentId: "p",
+      },
+      {
+        id: "dep",
+        number: 4,
+        title: "Dependency",
+        status: "in_review",
+        projectId: "proj",
+        workspaceMode: "worktree",
+        parentId: null,
+      },
+    ];
+    const edges: GraphEdge[] = [
+      { taskId: "c", dependsOnId: "dep", requireDone: false },
+      { taskId: "gp", dependsOnId: "dep", requireDone: true },
+    ];
+    const inReview = new TaskGraph(tasks, edges);
+    expect(inReview.gate("gp").state).toBe("waiting");
+    expect(inReview.gate("p").state).toBe("waiting");
+    expect(inReview.gate("c").state).toBe("waiting");
+    expect(inReview.heldBy("c")).toEqual([
+      { taskId: "c", dependsOnId: "dep", requireDone: true, inherited: false },
+    ]);
+
+    const done = new TaskGraph(
+      tasks.map((t) => (t.id === "dep" ? { ...t, status: "done" } : t)),
+      edges,
+    );
+    expect(done.gate("gp").state).toBe("resolved");
+    expect(done.gate("p").state).toBe("resolved");
+    expect(done.gate("c").state).toBe("resolved");
+  });
+
+  it("refuses checkParent when an ancestor/descendant dependency exists even if parent.runsWithChildren is true (V-58)", () => {
+    const baseTasks: GraphTask[] = [
+      {
+        id: "gp",
+        number: 1,
+        title: "GrandparentWorker",
+        status: "in_progress",
+        projectId: "proj",
+        workspaceMode: "worktree",
+        parentId: null,
+        runsWithChildren: true,
+      },
+      {
+        id: "p",
+        number: 2,
+        title: "ParentWorker",
+        status: "in_progress",
+        projectId: "proj",
+        workspaceMode: "worktree",
+        parentId: "gp",
+        runsWithChildren: true,
+      },
+      {
+        id: "c",
+        number: 3,
+        title: "Subtask",
+        status: "todo",
+        projectId: "proj",
+        workspaceMode: "worktree",
+        parentId: null,
+      },
+      {
+        id: "gc",
+        number: 4,
+        title: "Grandchild",
+        status: "todo",
+        projectId: "proj",
+        workspaceMode: "worktree",
+        parentId: "c",
+      },
+    ];
+
+    // Child directly depends on parent
+    expect(() =>
+      new TaskGraph(baseTasks, [
+        { taskId: "c", dependsOnId: "p", requireDone: false },
+      ]).checkParent("c", "p"),
+    ).toThrow(/cannot be a subtask of .*: that would close a cycle/);
+
+    // Parent directly depends on child
+    expect(() =>
+      new TaskGraph(baseTasks, [
+        { taskId: "p", dependsOnId: "c", requireDone: false },
+      ]).checkParent("c", "p"),
+    ).toThrow(/cannot be a subtask of .*: that would close a cycle/);
+
+    // Child depends on ancestor of parent (gp)
+    expect(() =>
+      new TaskGraph(baseTasks, [
+        { taskId: "c", dependsOnId: "gp", requireDone: false },
+      ]).checkParent("c", "p"),
+    ).toThrow(/cannot be a subtask of .*: that would close a cycle/);
+
+    // Ancestor of parent (gp) depends on descendant of child (gc)
+    expect(() =>
+      new TaskGraph(baseTasks, [
+        { taskId: "gp", dependsOnId: "gc", requireDone: false },
+      ]).checkParent("c", "p"),
+    ).toThrow(/cannot be a subtask of .*: that would close a cycle/);
+  });
+});
+
+describe("TaskBoard settle, TaskQuestions, and confirmDraft invariants (V-52, V-54, V-55, V-56, V-57)", () => {
+  it("does not resurrect a finished task or latch runner.asked if the task finishes during ask() postMessage (V-52)", async () => {
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+      taskRuns: false,
+    });
+    try {
+      const repoDir = join(world.dataDir, "repo-v52");
+      initGitRepo(repoDir);
+      const { project } = await world.project(repoDir);
+      const worker = await world.agent("Worker", "claude");
+      const created = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: project.id,
+          tasks: [{ title: "Ask race", assignee: worker.id }],
+        })
+      ).tasks[0]!;
+      const board = world.host.product.tasks.board;
+      board.update(
+        created.id,
+        { status: "in_progress" },
+        { kind: "user", agentId: null },
+      );
+
+      const askedSpy = vi.fn();
+      const answeredSpy = vi.fn();
+      let postResolve!: () => void;
+      const postPaused = new Promise<void>((resolve) => {
+        postResolve = resolve;
+      });
+      const postEntered = latch();
+
+      const wrappedBoard = {
+        find: board.find.bind(board),
+        isPlan: board.isPlan.bind(board),
+        update: board.update.bind(board),
+        onChange: board.onChange.bind(board),
+        activity: board.activity.bind(board),
+        postMessage: async (...args: Parameters<typeof board.postMessage>) => {
+          await board.postMessage(...args);
+          postEntered.open();
+          await postPaused;
+        },
+      };
+
+      const questions = new TaskQuestions({
+        store: world.host.store,
+        board: wrappedBoard,
+        runner: {
+          asked: askedSpy,
+          answered: answeredSpy,
+          tell: async () => undefined,
+          workingRunOf: () => undefined,
+        },
+      });
+
+      const runs = new TaskRunStore(world.host.store);
+      const run = runs.create(created.id, null, null, null, true);
+
+      const askPromise = questions.ask({
+        taskId: created.id,
+        runId: run.id,
+        agentId: worker.id,
+        sessionId: "session-v52",
+        prompt: "Proceed with option A?",
+      });
+
+      await postEntered.wait;
+      // User marks the task done while ask() is suspended across await board.postMessage.
+      board.update(
+        created.id,
+        { status: "done" },
+        { kind: "user", agentId: null },
+      );
+      postResolve();
+
+      const result = await askPromise;
+      expect(result.status).toBe("canceled");
+      expect(board.find(created.id)?.status).toBe("done");
+      expect(askedSpy).not.toHaveBeenCalled();
+      expect(questions.waiting(created.id)).toBeNull();
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("cancels a pending ask_user question when the task moves out of blocked or becomes a plan (V-54)", async () => {
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+      taskRuns: false,
+    });
+    try {
+      const repoDir = join(world.dataDir, "repo-v54");
+      initGitRepo(repoDir);
+      const { project } = await world.project(repoDir);
+      const worker = await world.agent("Worker", "claude");
+      const board = world.host.product.tasks.board;
+      const USER = { kind: "user" as const, agentId: null };
+
+      const answeredSpy = vi.fn();
+      const questions = new TaskQuestions({
+        store: world.host.store,
+        board,
+        runner: {
+          asked: vi.fn(),
+          answered: answeredSpy,
+          tell: async () => undefined,
+          workingRunOf: () => undefined,
+        },
+      });
+
+      const runs = new TaskRunStore(world.host.store);
+
+      // 1. Moving out of blocked to todo / backlog / in_review cancels the pending question.
+      for (const nextStatus of ["todo", "backlog", "in_review"] as const) {
+        const t = (
+          await world.call<TaskResults["create"]>("tasks", "create", {
+            projectId: project.id,
+            tasks: [{ title: `Move to ${nextStatus}`, assignee: worker.id }],
+          })
+        ).tasks[0]!;
+        board.update(t.id, { status: "in_progress" }, USER);
+        const run = runs.create(t.id, null, null, null, true);
+        const view = await questions.ask({
+          taskId: t.id,
+          runId: run.id,
+          agentId: worker.id,
+          sessionId: `session-${nextStatus}`,
+          prompt: `Question before ${nextStatus}?`,
+        });
+        expect(view.status).toBe("pending");
+        expect(board.find(t.id)?.status).toBe("blocked");
+
+        board.update(t.id, { status: nextStatus }, USER);
+        expect(board.find(t.id)?.status).toBe(nextStatus);
+        expect(questions.waiting(t.id)).toBeNull();
+        expect(questionsInDb(world, t.id)).toEqual([
+          { id: view.id, status: "canceled" },
+        ]);
+        expect(answeredSpy).toHaveBeenCalledWith(run.id);
+      }
+
+      // 2. Becoming a plan (even with a blocked child so derived status stays blocked) cancels the question.
+      const parent = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: project.id,
+          tasks: [{ title: "Becomes plan", assignee: worker.id }],
+        })
+      ).tasks[0]!;
+      const child = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: project.id,
+          tasks: [{ title: "Blocked child", assignee: worker.id }],
+        })
+      ).tasks[0]!;
+      board.update(parent.id, { status: "in_progress" }, USER);
+      board.update(child.id, { status: "blocked" }, USER);
+
+      const planRun = runs.create(parent.id, null, null, null, true);
+      const q = await questions.ask({
+        taskId: parent.id,
+        runId: planRun.id,
+        agentId: worker.id,
+        sessionId: "session-plan",
+        prompt: "Question before plan?",
+      });
+      expect(q.status).toBe("pending");
+      expect(board.find(parent.id)?.status).toBe("blocked");
+
+      board.setParent(child.id, parent.id, USER);
+      expect(board.isPlan(parent.id)).toBe(true);
+      expect(board.find(parent.id)?.status).toBe("blocked");
+      expect(questions.waiting(parent.id)).toBeNull();
+      expect(questionsInDb(world, parent.id)).toEqual([
+        { id: q.id, status: "canceled" },
+      ]);
+      expect(answeredSpy).toHaveBeenCalledWith(planRun.id);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("never overwrites a plan status or resurrects an archived task in #settle when a cancelled dependency is removed (V-55, V-56)", async () => {
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+      taskRuns: false,
+    });
+    try {
+      const repoDir = join(world.dataDir, "repo-v55-v56");
+      initGitRepo(repoDir);
+      const { project } = await world.project(repoDir);
+      const worker = await world.agent("Worker", "claude");
+      const board = world.host.product.tasks.board;
+      const USER = { kind: "user" as const, agentId: null };
+
+      // Shared cancelled dependency
+      const dep = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: project.id,
+          tasks: [{ title: "Cancelled dep", assignee: worker.id }],
+        })
+      ).tasks[0]!;
+
+      // V-55: task blocked by dependency_cancelled, then adopted as plan with a blocked child
+      const planTask = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Plan blocked by dep",
+              assignee: worker.id,
+              dependsOn: [{ task: dep.id }],
+            },
+          ],
+        })
+      ).tasks[0]!;
+      const blockedChild = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: project.id,
+          tasks: [{ title: "Blocked subtask", assignee: worker.id }],
+        })
+      ).tasks[0]!;
+
+      // V-56: task blocked by dependency_cancelled, then archived
+      const archivedTask = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Archived blocked task",
+              assignee: worker.id,
+              dependsOn: [{ task: dep.id }],
+            },
+          ],
+        })
+      ).tasks[0]!;
+
+      board.update(dep.id, { status: "cancelled" }, USER);
+      board.blockOnCancelled(planTask.id);
+      board.blockOnCancelled(archivedTask.id);
+      expect(board.find(planTask.id)?.status).toBe("blocked");
+      expect(board.find(archivedTask.id)?.status).toBe("blocked");
+
+      // Turn planTask into a plan whose only child is blocked
+      board.update(blockedChild.id, { status: "blocked" }, USER);
+      board.setParent(blockedChild.id, planTask.id, USER);
+      expect(board.isPlan(planTask.id)).toBe(true);
+      expect(board.find(planTask.id)?.status).toBe("blocked");
+      const planStatusEntries = board
+        .activity(planTask.id)
+        .filter((e: TaskActivityView) => e.kind === "status");
+      const lastPlanStatus = planStatusEntries.at(-1);
+      expect(
+        lastPlanStatus === undefined
+          ? undefined
+          : statusEntry(lastPlanStatus.data)?.reason,
+      ).toBe("subtasks");
+
+      // Archive archivedTask
+      board.archive(archivedTask.id, USER);
+      expect(board.find(archivedTask.id)?.archivedAt).not.toBeNull();
+
+      // Remove cancelled dependency from both tasks (triggers #graphChanged -> #settle)
+      board.removeDependency(planTask.id, dep.id, USER);
+      board.removeDependency(archivedTask.id, dep.id, USER);
+
+      // V-55: plan stays blocked (matching its blocked child)
+      expect(board.find(planTask.id)?.status).toBe("blocked");
+
+      // V-56: archivedTask stays archived and blocked (not resurrected to todo)
+      // Note: removeDependency itself records a dependency entry on archivedTask, so test un-cancelling dep instead on a second archived task!
+      const dep2 = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: project.id,
+          tasks: [{ title: "Cancelled dep 2", assignee: worker.id }],
+        })
+      ).tasks[0]!;
+      const archivedTask2 = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Archived blocked task 2",
+              assignee: worker.id,
+              dependsOn: [{ task: dep2.id }],
+            },
+          ],
+        })
+      ).tasks[0]!;
+      board.update(dep2.id, { status: "cancelled" }, USER);
+      board.blockOnCancelled(archivedTask2.id);
+      board.archive(archivedTask2.id, USER);
+      expect(board.find(archivedTask2.id)?.archivedAt).not.toBeNull();
+
+      // Un-cancelling dep2 heals the gate and runs #settle without touching archivedTask2 directly.
+      board.update(dep2.id, { status: "todo" }, USER);
+      expect(board.find(archivedTask2.id)?.archivedAt).not.toBeNull();
+      expect(board.find(archivedTask2.id)?.status).toBe("blocked");
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("preserves backlog status when confirming an unedited backlog draft (V-57)", async () => {
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+      taskRuns: false,
+    });
+    try {
+      const repoDir = join(world.dataDir, "repo-v57");
+      initGitRepo(repoDir);
+      const { project } = await world.project(repoDir);
+      const worker = await world.agent("Worker", "claude");
+      const chat = await world.workerChat(project.id, worker.id);
+
+      const drafts = new TaskDrafts(
+        world.host.product.engine.timeline,
+        () => undefined,
+      );
+
+      const draft1 = drafts.propose({
+        conversationId: chat.id,
+        agentId: worker.id,
+        data: {
+          title: "Backlog draft unedited",
+          description: "Wait in backlog.",
+          assignee: worker.id,
+          status: "backlog",
+        },
+      });
+      const confirmed1 = await world.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        {
+          conversationId: chat.id,
+          messageId: draft1.id,
+        },
+      );
+      expect(confirmed1.task.status).toBe("backlog");
+
+      // Editing title while omitting edits.status also preserves backlog.
+      const draft2 = drafts.propose({
+        conversationId: chat.id,
+        agentId: worker.id,
+        data: {
+          title: "Backlog draft renamed",
+          description: "Still wait in backlog.",
+          assignee: worker.id,
+          status: "backlog",
+        },
+      });
+      const confirmed2 = await world.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        {
+          conversationId: chat.id,
+          messageId: draft2.id,
+          edits: { title: "Backlog draft renamed (edited)" },
+        },
+      );
+      expect(confirmed2.task.status).toBe("backlog");
+
+      // Explicitly passing edits.status="todo" overrides backlog to todo.
+      const draft3 = drafts.propose({
+        conversationId: chat.id,
+        agentId: worker.id,
+        data: {
+          title: "Backlog draft promoted",
+          description: "Start now.",
+          assignee: worker.id,
+          status: "backlog",
+        },
+      });
+      const confirmed3 = await world.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        {
+          conversationId: chat.id,
+          messageId: draft3.id,
+          edits: { status: "todo" },
+        },
+      );
+      expect(confirmed3.task.status).toBe("todo");
+    } finally {
+      await world.stop();
+    }
+  });
+});
+
+describe("TaskRunner ask_user wake guard (V-53)", () => {
+  it("does not start a new executor run while an ask_user question is pending when a wake:false queue message arrives during turn unwind (V-53)", async () => {
+    const parentAsked = latch();
+    const allowParentEnd = latch();
+    const peerReported = latch();
+    let parentTurnCount = 0;
+
+    const turn = async (said: ScriptedTurn) => {
+      const tools = (await toolsOf(said))!;
+      if (said.input.includes("PARENT_TASK_V53")) {
+        parentTurnCount += 1;
+        if (parentTurnCount === 1) {
+          const asked = await tools.call("ask_user", {
+            question: "Which deployment target should I use?",
+          });
+          expect(asked.refused).toBe(false);
+          parentAsked.open();
+          // Keep the turn open while a peer Worker posts a wake:false queued message.
+          await allowParentEnd.wait;
+          said.say("Waiting for user answer.");
+          return;
+        }
+        await tools.call("finish_task", { summary: "Finished after answer." });
+        said.say("Finished.");
+        return;
+      }
+
+      if (said.input.includes("PEER_TASK_V53")) {
+        await parentAsked.wait;
+        const sent = await tools.call("message_worker", {
+          task: "#1",
+          body: "FYI background status update while you wait on the user.",
+          delivery: "queue",
+        });
+        expect(sent.refused).toBe(false);
+        peerReported.open();
+        await tools.call("finish_task", { summary: "Peer done." });
+        said.say("Peer done.");
+      }
+    };
+
+    const world = await World.start({
+      runtimes: registryOf(runtimeOf("claude", turn)),
+    });
+    try {
+      const repoDir = join(world.dataDir, "repo-v53");
+      initGitRepo(repoDir);
+      const { project } = await world.project(repoDir);
+      const workerA = await world.agent("WorkerA", "claude");
+      const workerB = await world.agent("WorkerB", "claude");
+
+      const parentTask = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Parent task",
+              description: "PARENT_TASK_V53",
+              assignee: workerA.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      const peerTask = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Peer task",
+              description: "PEER_TASK_V53",
+              assignee: workerB.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+
+      await world.follow(`tasks.${parentTask.id}`);
+      await world.follow(`tasks.${peerTask.id}`);
+      await world.follow("inbox");
+
+      // Wait for parent to call ask_user and for peer to send the wake:false queued message while parent is still unwinding.
+      await peerReported.wait;
+      allowParentEnd.open();
+
+      await waitRun(world, parentTask.id, "completed", 0);
+      await waitRun(world, peerTask.id, "completed", 0);
+
+      // Give pump/event loop a brief window to surface any spurious second run.
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      expect(parentTurnCount).toBe(1);
+      expect(taskRuns(world, parentTask.id)).toHaveLength(1);
+      expect(taskDetail(world, parentTask.id)?.status).toBe("blocked");
+      expect(questionsInDb(world, parentTask.id)).toEqual([
+        expect.objectContaining({ status: "pending" }),
+      ]);
+      expect(
+        inboxQuestions(world).some(
+          (q) =>
+            q.status === "pending" &&
+            q.prompt === "Which deployment target should I use?",
+        ),
+      ).toBe(true);
+    } finally {
+      parentAsked.open();
+      allowParentEnd.open();
+      peerReported.open();
+      await world.stop();
+    }
+  }, 20_000);
+});

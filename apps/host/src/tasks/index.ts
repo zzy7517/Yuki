@@ -706,6 +706,7 @@ export class Tasks {
       conversations: deps.conversations,
       sessions: deps.sessions,
       runtimeLabel: deps.runtimeLabel,
+      waitingForQuestion: (taskId) => this.#questions.waiting(taskId) !== null,
       isFreeChat: (id) => {
         const source = deps.conversations.get(id);
         if (
@@ -2427,7 +2428,9 @@ export class Tasks {
               // A task starts in todo or backlog; the draft says which, and the user may say.
               status: landingStatus(
                 latest.data,
-                edits.status === "backlog" ? "backlog" : "todo",
+                edits.status === "backlog" || edits.status === "todo"
+                  ? edits.status
+                  : undefined,
               ),
               workspace,
               ...(latest.row.agentId === null

@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const brokenMounts = new Map<string, "EIO" | "ENOTCONN">();
 const lazyUnmounts: string[] = [];
 let lazyUnmountClears = true;
+let onRmdir: ((target: string) => Promise<void> | void) | undefined;
 
 function brokenErrorFor(target: unknown): NodeJS.ErrnoException | undefined {
   if (typeof target !== "string") return undefined;
@@ -82,6 +83,16 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         options as Parameters<typeof actual.readdir>[1],
       );
     },
+    rmdir: async (
+      target: Parameters<typeof actual.rmdir>[0],
+      options?: Parameters<typeof actual.rmdir>[1],
+    ) => {
+      const result = await actual.rmdir(target, options);
+      if (typeof target === "string" && onRmdir !== undefined) {
+        await onRmdir(target);
+      }
+      return result;
+    },
   };
 });
 
@@ -144,6 +155,7 @@ import {
   leftoverWorktrees,
   listWorktrees,
   prepareWorktree,
+  pruneLayerProjects,
   removeDeadWorktree,
   takeAwayWorktree,
   type GitRunner,
@@ -212,6 +224,7 @@ beforeEach(() => {
   brokenMounts.clear();
   lazyUnmounts.length = 0;
   lazyUnmountClears = true;
+  onRmdir = undefined;
   dir = mkdtempSync(join(tmpdir(), "yuki-layer-test-"));
   const cli = join(dir, "layerfs");
   installUnmountHook(cli);
@@ -228,6 +241,7 @@ beforeEach(() => {
 
 afterEach(() => {
   brokenMounts.clear();
+  onRmdir = undefined;
   vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
 });
@@ -406,6 +420,42 @@ describe.skipIf(process.platform === "win32")(
       const calledTargets = lazyUnmounts.slice(prevLen);
       expect(calledTargets).toContain(canonicalPath);
       expect(calledTargets).not.toContain(resolve(first.path));
+    }, 20000);
+
+    it("protects a fresh discardChanges snapshot from concurrent pruneLayerProjects between unmount and branch fork", async () => {
+      const first = await make(1);
+      writeFileSync(join(first.path, "f"), "committed-tip");
+      git(first.path, "add", "f");
+      git(first.path, "commit", "-qm", "committed tip");
+      const tip = git(first.path, "rev-parse", "HEAD");
+      // Leave an uncommitted file so discardChanges seeds a fresh per-SHA snapshot project.
+      writeFileSync(join(first.path, "dirty.txt"), "discard me");
+
+      let prunedDuringUnmount = false;
+      onRmdir = async (target) => {
+        if (resolve(target) === resolve(first.path)) {
+          prunedDuringUnmount = true;
+          await pruneLayerProjects(root());
+        }
+      };
+
+      const taken = await takeAwayWorktree(runner, {
+        path: first.path,
+        projectPath: project(),
+        branch: first.branch,
+        discardChanges: true,
+        deleteBranch: false,
+      });
+      expect(prunedDuringUnmount).toBe(true);
+      expect(taken).toEqual({ result: "removed", branch: "none" });
+
+      // Reopening succeeds from the fresh snapshot with the committed tip intact and dirty file gone.
+      const reopened = await make(1);
+      expect(git(reopened.path, "rev-parse", "HEAD")).toBe(tip);
+      expect(readFileSync(join(reopened.path, "f"), "utf8")).toBe(
+        "committed-tip",
+      );
+      expect(existsSync(join(reopened.path, "dirty.txt"))).toBe(false);
     }, 20000);
   },
 );
