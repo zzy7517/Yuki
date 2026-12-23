@@ -491,7 +491,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 15. 设计值检查
 
-[Client UI rules](../.github/workflows/client-ui.yml) 在 PR 创建、重新打开、推送新提交以及 `main` 更新时运行。检查失败时，在 PR 的 Checks 中查看文件、行号和规则名，本地执行 `pnpm lint:client` 可复现。是否强制通过后才能合并由目标分支的保护规则决定。
+[Commit gate](../.github/workflows/check.yml) 中的 `Static checks`（`Client UI lint`）在 PR 创建、重新打开、推送新提交以及 `main` 更新时运行。检查失败时，在 PR 的 Checks 中查看文件、行号和规则名，本地执行 `pnpm lint:client` 可复现。是否强制通过后才能合并由目标分支的保护规则决定。
 
 `pnpm lint:client`（在 `apps/client` 里是 `pnpm client:lint`）跑 `scripts/check-design-values.ts`，Node 下就行；它先跑每条规则自己的用例（`lint/ast-grep/tests`），再扫 `src` 和 `App.tsx`。`pnpm check` 里有它，新写的界面必须过。规则在 `lint/ast-grep/rules/`，是 ast-grep 的 YAML：
 

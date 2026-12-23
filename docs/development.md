@@ -34,7 +34,7 @@ PR 与 `main` 上的 GitHub Actions `Commit gate`（`.github/workflows/check.yml
 1. 类型检查：主机 `tsc`、远端程序和各个包的 `tsc`（它们都继承 `tsconfig.base.json`）、客户端 `nsh check`。
 2. `dprint check`。
 3. 现有的 `lint:client`。
-4. 单测：根 vitest（4 分片），以及客户端 `nsh test`（`pnpm test:client`）。
+4. 单测：根 vitest（4 分片），以及客户端 `nsh test`（`pnpm test:client`，4 分片）。
 
 **已在 `Commit gate` 覆盖的测试不需要在本机重复跑**，直接推上 PR 由 CI `Commit gate` 执行并以其全绿结果为准；本机只需按需跑开发调试用的定向测试以及不在 `Commit gate` 里的检查（如 macOS/Windows 专有路径、真实环境/实验 sshd 或原生 LayerFS 验证）。
 
