@@ -1044,7 +1044,14 @@ export function createWorkspaceState(
         },
         { timeoutMs: FETCH_REMOTE_TIMEOUT_MS },
       );
-      if (!alive) return;
+      if (!alive) {
+        if (result.outcome === "synced") {
+          clearWorkspaceStatusSnapshot(host, address, target);
+          clearWorkspaceTreeSnapshot(host, address, target);
+        }
+        setWorkspaceStatusSnapshot(host, address, target, result.status);
+        return;
+      }
       // Supersede any older in-flight `read()` so pre-sync responses cannot overwrite fresh status.
       ++statusRequestId;
       const previousPath =
@@ -1068,6 +1075,7 @@ export function createWorkspaceState(
         status.set(result.status);
         failure.set(undefined);
         if (result.outcome === "synced") {
+          ++treeRequestId;
           if (filesAsked) void readFiles();
           else {
             files.set(undefined);
@@ -1346,8 +1354,9 @@ export function createWorkspaceState(
     saving.set(true);
     issue.set(undefined);
     try {
+      const savedTarget = openedTarget();
       const answer = await host.call("taskWorkspace", "save", {
-        ...openedTarget(),
+        ...savedTarget,
         path,
         version: current.edit.version,
         text: sent,
@@ -1355,6 +1364,8 @@ export function createWorkspaceState(
       if (!answer.edit) throw new Error(uiText("workspaceReadOnly"));
       // What was read before the write is not what is on disk now.
       forget(path, checkoutKey());
+      clearWorkspaceTreeSnapshot(host, address, savedTarget);
+      if (sameTarget(savedTarget, defaultTarget)) ++treeRequestId;
       // Never erase newer edits, including those made after this panel was remounted.
       if (entries && entries.get(path) === pending) {
         entries.delete(path);
@@ -1368,9 +1379,10 @@ export function createWorkspaceState(
         disk.set(undefined);
       }
       await read();
-      if (filesAsked) void readFiles();
-      else clearWorkspaceTreeSnapshot(host, address, openedTarget());
-      notifyWorkspaceMutated(host, openedTarget(), instanceId);
+      if (!alive) return;
+      if (filesAsked && sameTarget(savedTarget, defaultTarget))
+        void readFiles();
+      notifyWorkspaceMutated(host, savedTarget, instanceId);
       if (
         !options.stayInEditorOnSave &&
         requestId === openedRequestId &&
@@ -1398,12 +1410,16 @@ export function createWorkspaceState(
   async function refresh(refreshOptions?: { includeFiles?: boolean }) {
     const requestId = openedRequestId;
     const readingStatus = read();
-    if (refreshOptions?.includeFiles !== false) {
+    const shouldRefreshFiles =
+      refreshOptions?.includeFiles === true ||
+      (!options.skipInitialRead && refreshOptions?.includeFiles !== false);
+    if (shouldRefreshFiles) {
       if (filesAsked) void readFiles();
       else {
         clearWorkspaceTreeSnapshot(host, address, defaultTarget);
         files.set(undefined);
         partial.set(false);
+        ++treeRequestId;
       }
     }
     await readingStatus;
@@ -1442,15 +1458,26 @@ export function createWorkspaceState(
           ? { projectId: defaultTarget.projectId }
           : {}),
       });
-      if (!alive) return;
+      if (!alive) {
+        clearWorkspaceStatusSnapshot(host, address, defaultTarget);
+        clearWorkspaceTreeSnapshot(host, address, defaultTarget);
+        return;
+      }
       words.set("");
       // HEAD moved: drop cached diffs, tree snapshot and places for this checkout only.
       clearWorkspaceStatusSnapshot(host, address, defaultTarget);
       clearWorkspaceTreeSnapshot(host, address, defaultTarget);
+      ++treeRequestId;
+      if (!filesAsked) {
+        files.set(undefined);
+        partial.set(false);
+      }
       forgetCheckout(checkoutOf(defaultTarget, status()?.path ?? ""));
       forgetCheckout(checkoutOf(defaultTarget, ""));
       showToast({ title: uiText("workspaceCommitted", { hash: made.commit }) });
       await read();
+      if (!alive) return;
+      if (filesAsked) void readFiles();
       notifyWorkspaceMutated(host, defaultTarget, instanceId);
     } catch (problem) {
       notice.set(commitFailure(problem));

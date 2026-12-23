@@ -7,6 +7,7 @@ import type { WireSocketEvents } from "@yuki/client-contracts/wire";
 import { colorScheme, mount, signal, Storage, Text, View } from "nsh";
 import { Button, Palette, palette, Screen } from "../../src/components";
 import { WorkspacePanel } from "../../src/pages/chat/workspace-panel";
+import { createWorkspaceState } from "../../src/pages/chat/workspace-state";
 import type { FileReference } from "../../src/pages/chat/workspace-links";
 import { createHost, follow, Host, useHost } from "../../src/services/host";
 import { hostIdentity } from "../../src/services/host-storage-key";
@@ -51,10 +52,34 @@ function TaskPanel(props: { id: string }) {
   );
 }
 
+function ExtraTaskWatcher(props: {
+  id: string;
+  onReady: (fn: () => void) => void;
+}) {
+  const refresh = follow(() => `tasks.${props.id}`);
+  props.onReady(refresh);
+  return <Text>{`extra:${props.id}`}</Text>;
+}
+
+function CenterFileSibling(props: { taskId: string }) {
+  const state = createWorkspaceState(
+    { taskId: props.taskId, directoryId: "d1" },
+    [],
+    { skipInitialRead: true },
+  );
+  return (
+    <View style={{ flexDirection: "row", gap: 4 }}>
+      <Button label="Center refresh" onPress={() => void state.refresh()} />
+    </View>
+  );
+}
+
 function RetentionFixture() {
   const frames = signal<string[]>([]);
   const activeTask = signal("t1");
   const holdSub = signal(false);
+  const extraWatcher = signal(false);
+  let extraRefresh: (() => void) | undefined;
   let generation = 0;
   let activeEvents: WireSocketEvents | undefined;
   let activeOrigin = "http://host-a.invalid";
@@ -169,7 +194,22 @@ function RetentionFixture() {
               <Button label="Go t2" onPress={() => activeTask.set("t2")} />
               <Button label="Go t3" onPress={() => activeTask.set("t3")} />
               <Button label="Go t6" onPress={() => activeTask.set("t6")} />
-              <Button label="Go t13" onPress={() => activeTask.set("t13")} />
+              <Button
+                label="Toggle extra watcher"
+                onPress={() => extraWatcher.update((v) => !v)}
+              />
+              <Button
+                label="Refresh extra watcher"
+                onPress={() => extraRefresh?.()}
+              />
+              <Button
+                label="Drop in-place"
+                onPress={() => {
+                  pendingSubs.length = 0;
+                  activeEvents?.close();
+                }}
+              />
+              <Button label="Greet current" onPress={() => greet()} />
               <Button
                 label="Toggle hold sub"
                 onPress={() => holdSub.update((v) => !v)}
@@ -200,6 +240,14 @@ function RetentionFixture() {
             </View>
             <Text>{`active:${activeTask()}`}</Text>
             <Text>{`hold:${holdSub()}`}</Text>
+            <If when={extraWatcher()}>
+              <ExtraTaskWatcher
+                id="t1"
+                onReady={(fn) => {
+                  extraRefresh = fn;
+                }}
+              />
+            </If>
             <Each of={[activeTask()]}>{(id) => <TaskPanel id={id()} />}</Each>
             <Text testID="wire-log">{`LOG|${frames().join("|")}`}</Text>
           </View>
@@ -519,6 +567,12 @@ function WorkspaceTreeFixture() {
                 onPress={() => holdTree.update((v) => !v)}
               />
               <Button
+                label="Resolve oldest tree"
+                onPress={() => {
+                  pendingTrees.shift()?.();
+                }}
+              />
+              <Button
                 label="Resolve tree"
                 onPress={() => {
                   while (pendingTrees.length > 0) pendingTrees.shift()?.();
@@ -577,6 +631,16 @@ function WorkspaceTreeFixture() {
                 }}
               />
               <Button
+                label="Restore t1 workspace"
+                onPress={() => {
+                  removedTasks.delete("t1");
+                  treeByTask.set("t1", {
+                    files: ["src/restored.ts"],
+                    truncated: false,
+                  });
+                }}
+              />
+              <Button
                 label="Next LRU task"
                 onPress={() => {
                   const next = currentLruIndex() + 1;
@@ -620,6 +684,7 @@ function WorkspaceTreeFixture() {
                 {(entry) => (
                   <View style={{ flex: 1, minHeight: 0 }}>
                     <TaskSubscriptionBridge id={entry().taskId} />
+                    <CenterFileSibling taskId={entry().taskId} />
                     <WorkspacePanel
                       target={{ taskId: entry().taskId, directoryId: "d1" }}
                       pending={pending}

@@ -30,6 +30,13 @@ test("setLru and getLru keep bounded insertion order and promote recent reads", 
     ["d", 4],
     ["c", 30],
   ]);
+  // Replacing with the exact same reference refreshes recency without evicting it.
+  setLru(map, "a", 1, 3, onEvict);
+  expect([...map.entries()]).toEqual([
+    ["d", 4],
+    ["c", 30],
+    ["a", 1],
+  ]);
   expect(evicted).toEqual([
     ["b", 2],
     ["c", 3],

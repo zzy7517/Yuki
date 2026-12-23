@@ -211,7 +211,7 @@ test("a commit sends its message, then reads the workspace again", async () => {
   await app.waitFor("id:workspace-commit");
   await app.press("id:workspace-commit");
   const expected =
-    "Sent: taskWorkspace.status, taskWorkspace.tree, taskWorkspace.commit Add the login check, taskWorkspace.status";
+    "Sent: taskWorkspace.status, taskWorkspace.tree, taskWorkspace.commit Add the login check, taskWorkspace.status, taskWorkspace.tree";
   await app.waitUntil(() => sent(app) === expected);
   // The words went with the commit.
   await app.waitUntil(() => !app.shows("id:workspace-commit"));

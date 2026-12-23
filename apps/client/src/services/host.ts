@@ -461,7 +461,6 @@ export function createHost(options: HostOptions = {}) {
     const previousWire = wire;
     wire = undefined;
     previousWire?.close();
-    if (previousWire) dropKept(previousWire);
     clearAhead();
     stubOpenedSessions.delete(api);
     taskOutput.reset();
@@ -485,6 +484,7 @@ export function createHost(options: HostOptions = {}) {
     upgrades.start(next);
     if (!next) {
       subscriptionWire.set(undefined);
+      if (previousWire) dropKept(previousWire);
       return;
     }
     const preview = createChatCache(next);
@@ -546,6 +546,7 @@ export function createHost(options: HostOptions = {}) {
         },
         dropped: () => {
           openedSessions.delete(connection);
+          dropKept(connection);
           taskOutput.reset();
           upgrades.refresh();
         },
@@ -568,6 +569,7 @@ export function createHost(options: HostOptions = {}) {
     wire = connection;
     connection.onEvent("tasks", taskOutput.receiveWireEvent);
     subscriptionWire.set(connection);
+    if (previousWire) dropKept(previousWire);
     if (open) connection.connect();
     else {
       // A slow or unavailable storage backend must never stall the connection.
@@ -1048,10 +1050,16 @@ export function follow(target: () => string | undefined) {
   let currentWire: Wire | undefined;
   let unsubscribe: (() => void) | undefined;
   cleanup(() => {
-    if (!unsubscribe) return;
-    if (currentWire && currentWire === untracked(host.subscriptionWire))
-      release(currentWire, currentName, unsubscribe);
-    else unsubscribe();
+    const drop = unsubscribe;
+    const dropWire = currentWire;
+    const dropName = currentName;
+    unsubscribe = undefined;
+    currentWire = undefined;
+    currentName = undefined;
+    if (!drop) return;
+    if (dropWire && dropWire === untracked(host.subscriptionWire))
+      release(dropWire, dropName, drop);
+    else drop();
   });
   effect(() => {
     const name = target();
@@ -1068,8 +1076,20 @@ export function follow(target: () => string | undefined) {
     unsubscribe = name && wire ? resubscribe(wire, name) : undefined;
   });
   return () => {
-    unsubscribe?.();
-    unsubscribe = currentName ? currentWire?.subscribe(currentName) : undefined;
+    if (!unsubscribe || !currentWire) return;
+    const wire = currentWire;
+    const name = currentName;
+    if (name) {
+      const kind = keptKindOf(name);
+      const pool = kind ? keptReleases.get(wire)?.[kind] : undefined;
+      const held = pool?.get(name);
+      if (held && pool) {
+        pool.delete(name);
+        held();
+      }
+    }
+    unsubscribe();
+    unsubscribe = name ? wire.subscribe(name) : undefined;
   };
 }
 

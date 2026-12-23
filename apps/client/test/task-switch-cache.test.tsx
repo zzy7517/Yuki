@@ -97,6 +97,22 @@ test("switching across 6 tasks retains tasks.<id> and conversations.<id> without
   await app.waitFor("text:task:t1:Title t1 (http://host-a.invalid)");
   await app.waitFor("text:chat:c1:Body c1 (http://host-a.invalid)");
 
+  // Multi-subscriber overlap + manual refresh(): when TaskPanel("t1") unmounts into keptReleases
+  // while ExtraTaskWatcher("t1") remains the sole active follower, refresh() must drain the held
+  // ref and force a real unsubscribe + re-subscribe.
+  await app.press("label:Toggle extra watcher");
+  await app.waitFor("text:extra:t1");
+  await app.press("label:Go t2");
+  await app.waitFor("text:task:t2:Title t2 (http://host-a.invalid)");
+  await app.press("label:Clear log");
+  await app.press("label:Refresh extra watcher");
+  await app.waitUntil(() => logItems(app, "LOG").includes("sub:g1:tasks.t1"));
+  expect(logItems(app, "LOG")).toContain("unsub:g1:tasks.t1");
+  expect(logItems(app, "LOG")).toContain("sub:g1:tasks.t1");
+  await app.press("label:Toggle extra watcher");
+  await app.press("label:Go t1");
+  await app.waitFor("text:task:t1:Title t1 (http://host-a.invalid)");
+
   // Switching to Host B rebuilds the Wire: no Host A kept targets are subscribed on Host B and no stale state leaks.
   await app.press("label:Clear log");
   await app.press("label:Switch host B");
@@ -111,15 +127,29 @@ test("switching across 6 tasks retains tasks.<id> and conversations.<id> without
     false,
   );
 
-  // Reconnecting with a rebuilt Wire (keepWorkspace) cleanly subscribes active target on generation 3.
+  // In-place drop on the same Wire clears background kept targets so reconnect only re-subscribes active targets.
+  await app.press("label:Go t2");
+  await app.waitFor("text:task:t2:Title t2 (http://host-b.invalid)");
+  await app.press("label:Clear log");
+  await app.press("label:Drop in-place");
+  await app.wait(600);
+  await app.press("label:Greet current");
+  await app.waitFor("text:task:t2:Title t2 (http://host-b.invalid)");
+  const dropLog = logItems(app, "LOG");
+  expect(dropLog.filter((entry) => entry.startsWith("sub:g3:"))).toEqual([
+    "sub:g3:tasks.t2",
+    "sub:g3:conversations.c2",
+  ]);
+
+  // Reconnecting with a rebuilt Wire (keepWorkspace) cleanly subscribes active target on generation 4.
   await app.press("label:Clear log");
   await app.press("label:Reconnect new wire");
-  await app.waitFor("text:task:t1:Title t1 (http://host-b.invalid)");
-  await app.waitFor("text:chat:c1:Body c1 (http://host-b.invalid)");
+  await app.waitFor("text:task:t2:Title t2 (http://host-b.invalid)");
+  await app.waitFor("text:chat:c2:Body c2 (http://host-b.invalid)");
   const reconnectLog = logItems(app, "LOG");
-  expect(reconnectLog.filter((entry) => entry.startsWith("sub:g3:"))).toEqual([
-    "sub:g3:tasks.t1",
-    "sub:g3:conversations.c1",
+  expect(reconnectLog.filter((entry) => entry.startsWith("sub:g4:"))).toEqual([
+    "sub:g4:tasks.t2",
+    "sub:g4:conversations.c2",
   ]);
 });
 
@@ -168,6 +198,17 @@ test("workspace Files tab uses bounded SWR tree cache without loading flicker or
   await app.waitFor("label:src/gamma.ts");
   await app.press("label:Toggle hold tree");
 
+  // Sibling skipInitialRead workspace state (e.g. CenterFileTabView) refreshing must NOT wipe treeCache.
+  await app.press("label:Center refresh");
+  await app.press("label:Task t2");
+  await app.waitFor("label:src/beta.ts");
+  await app.press("label:Toggle hold tree");
+  await app.press("label:Task t1");
+  await app.waitFor("label:src/gamma.ts");
+  expect(app.shows("text:Reading the workspace…")).toBe(false);
+  await app.press("label:Resolve tree");
+  await app.press("label:Toggle hold tree");
+
   // Workspace path change clears old cached tree and loads the new checkout's tree.
   await app.press("label:Move t1 path");
   await app.press("label:Task t2");
@@ -190,19 +231,27 @@ test("workspace Files tab uses bounded SWR tree cache without loading flicker or
   await app.press("id:workspace-back");
   await app.waitFor("label:src/after-save.ts");
 
-  // Commit invalidates cached tree so returning with held tree does not resurrect pre-commit files.
+  // Commit supersedes any in-flight pre-commit tree read, refreshes the current Files tab, and repopulates treeCache.
+  await app.press("label:Toggle hold tree");
+  await app.press("label:Agent step");
+  await app.wait(260);
   await app.type("label:Commit message", "Ship changes");
   await app.waitFor("id:workspace-commit");
   await app.press("id:workspace-commit");
   await app.waitUntil(() => !app.shows("id:workspace-commit"));
-  await app.press("label:Task t2");
-  await app.waitFor("label:src/beta.ts");
-  await app.press("label:Toggle hold tree");
-  await app.press("label:Task t1");
-  await app.waitFor("text:Reading the workspace…");
-  expect(app.shows("label:src/after-save.ts")).toBe(false);
+  // Resolve the stale pre-commit tree first: must be ignored.
+  await app.press("label:Resolve oldest tree");
+  await app.wait(50);
+  expect(app.shows("label:src/from-agent.ts")).toBe(false);
+  // Resolve the post-commit tree: current Files tab updates immediately and warms treeCache.
   await app.press("label:Resolve tree");
   await app.waitFor("label:src/after-commit.ts");
+  await app.press("label:Task t2");
+  await app.waitFor("label:src/beta.ts");
+  await app.press("label:Task t1");
+  await app.waitFor("label:src/after-commit.ts");
+  expect(app.shows("text:Reading the workspace…")).toBe(false);
+  await app.press("label:Resolve tree");
   await app.press("label:Toggle hold tree");
 
   // Sync branch (outcome: synced) invalidates cache and refreshes Files tree.
@@ -231,12 +280,22 @@ test("workspace Files tab uses bounded SWR tree cache without loading flicker or
   await app.press("label:Files");
   await app.waitFor("label:src/after-sync.ts");
 
-  // Removing the workspace (no_workspace) evicts cached status and tree instead of showing stale files.
+  // Removing the workspace (no_workspace) evicts cached status and tree so restoring later never resurrects stale files.
   await app.press("label:Remove t1 workspace");
   await app.press("label:Task t2");
   await app.waitFor("label:src/beta.ts");
   await app.press("label:Task t1");
   await app.waitUntil(() => !app.shows("label:src/after-sync.ts"));
+  await app.press("label:Restore t1 workspace");
+  await app.press("label:Task t2");
+  await app.waitFor("label:src/beta.ts");
+  await app.press("label:Toggle hold tree");
+  await app.press("label:Task t1");
+  await app.waitFor("text:Reading the workspace…");
+  expect(app.shows("label:src/after-sync.ts")).toBe(false);
+  await app.press("label:Resolve tree");
+  await app.waitFor("label:src/restored.ts");
+  await app.press("label:Toggle hold tree");
 
   // Cross-host isolation: Host A's cached tree for t2 is never shown on Host B for t2.
   await app.press("label:Task t2");

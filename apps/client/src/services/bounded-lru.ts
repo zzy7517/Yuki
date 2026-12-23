@@ -22,7 +22,7 @@ export function setLru<K, V>(
   onEvict?: (evicted: V, evictedKey: K) => void,
 ): void {
   const previous = map.get(key);
-  if (previous !== undefined) {
+  if (previous !== undefined && previous !== value) {
     map.delete(key);
     onEvict?.(previous, key);
   } else {
