@@ -146,6 +146,14 @@ async function daemon(): Promise<void> {
       : {}),
     ...(has("--mcp-hold-ms") ? { mcpHoldMs: number("--mcp-hold-ms", 0) } : {}),
     ...(has("--ack-window") ? { ackWindow: number("--ack-window", 0) } : {}),
+    ...(has("--browser-idle-ms")
+      ? { browserIdleMs: number("--browser-idle-ms", 10 * 60_000) }
+      : {}),
+    ...(has("--browser-unattended-ms")
+      ? {
+          browserUnattendedMs: number("--browser-unattended-ms", 10 * 60_000),
+        }
+      : {}),
     loginShell,
     loginTimeoutMs,
     ...(login === undefined ? {} : { login }),

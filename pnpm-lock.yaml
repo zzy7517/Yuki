@@ -348,6 +348,9 @@ importers:
       '@botiverse/oar':
         specifier: 0.157.0
         version: 0.157.0(patch_hash=c310f9d2abd50b2402f38cacb83e1b8cfc0a5dbfa2bc35de88e64f1b1bcfb2aa)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+      '@yuki/browser-engine':
+        specifier: '*'
+        version: link:../../packages/browser-engine
       '@yuki/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts

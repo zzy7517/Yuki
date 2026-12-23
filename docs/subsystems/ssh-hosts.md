@@ -71,3 +71,13 @@
 ## 定时任务常驻与同步
 
 绑定 SSH 机器项目的用户定时任务通过 `schedules.sync` / `schedules.upsert` / `schedules.delete` / `schedules.runNow` / `schedules.pullRuns` 同步到[远端调度器](../../apps/remote/src/daemon/schedules.ts)，状态原子写入远端根目录的 `schedules/state.json`。只要远端仍有 `active` 定时任务、在途执行或尚未被主机确认（ack）的执行记录，[守护进程](../../apps/remote/src/daemon/daemon.ts)就不会在无连接时自动空闲退出，从而在本地主机休眠或 SSH 断线期间也能独立按 cron 触发；主机重连后幂等拉回执行结果并写入独立会话与收件箱，详见[定时任务](schedules.md)。验证见 `apps/remote/test/schedules.test.ts` 与 `apps/host/test/schedules.test.ts`。
+
+## 内嵌浏览器节点
+
+已连接的 SSH 机器（包括 SSH Linux 开发机与 `MacBook-Pro-96` 等 SSH Mac 节点）由[远端浏览器管理器](../../apps/remote/src/daemon/browsers.ts)在守护进程内集成 `@yuki/browser-engine`，通过现有 stdio framed RPC 提供 `browser.probe`、`browser.open`、`browser.close`、`browser.command`、`browser.streamAttach`、`browser.streamDetach`、`browser.streamAck` 方法与 `browser.frame`、`browser.state`、`browser.closed` 推送通知，不放宽现有 SSH `ClearAllForwardings=yes` 策略。
+
+- 支持托管 Chromium（Linux 使用 `--headless=new`，macOS 节点拉起本机 Chrome/Chromium）与 Attach 本机回环 Chrome（`--remote-debugging-port`，不接入 Aside）。
+- 仅在存在活跃远端 viewer 时开启 Screencast；单帧受 `BROWSER_FRAME_MAX_BYTES`（256 KiB）与每 viewer 单帧 `BROWSER_STREAM_ACK_WINDOW = 1` 门控，并在连接写背压时让位于 `session.record` 与 `mcp.write`。客户端断开时立即停流；守护进程退出或无连接且无存活会话空闲超时后自动回收托管 Chromium 子进程（不终止 Attach 模式的外部 Chrome）。
+- 主机侧由 [SshBrowsers](../../apps/host/src/ssh/browsers.ts)（通过 `SshHosts.browsers()` 获取）将在线 SSH 机器映射为 `ssh:<machineId>` 浏览器执行节点：SSH Linux 工作区默认落在该机器本地执行并直连远端 `127.0.0.1`；跨机路由到在线 Mac 节点时不透传本机工作区 `workspaceRoot`（上传校验失败关闭）。旧版未声明 `browser.*` 能力的守护进程标记为 `unavailable` 并在打开时返回 `browser_unavailable`，离线机器返回 `machine_offline` 且绝不回退到本机。
+
+验证：`apps/remote/test/browsers.test.ts` 与 `apps/host/test/ssh-browsers.test.ts`。

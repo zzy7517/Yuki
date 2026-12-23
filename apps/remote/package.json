@@ -25,6 +25,7 @@
   },
   "dependencies": {
     "@botiverse/oar": "0.157.0",
+    "@yuki/browser-engine": "*",
     "@yuki/client-contracts": "*",
     "@yuki/places": "*",
     "@yuki/reposcan": "*",
