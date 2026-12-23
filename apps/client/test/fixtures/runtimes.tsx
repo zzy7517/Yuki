@@ -136,7 +136,63 @@ const gpu: AgentRuntimeInfo[] = [
     version: "codex-cli 0.167.2",
     models: [],
   },
+  {
+    id: "pi",
+    label: "Pi",
+    status: "missing",
+    detail: "pi: command not found on PATH",
+    models: [],
+  },
 ];
+
+const codexSignedOutOnly: AgentRuntimeInfo[] = [
+  {
+    id: "claude",
+    label: "Claude Code",
+    status: "missing",
+    models: [],
+  },
+  {
+    id: "codex",
+    label: "Codex",
+    status: "unauthenticated",
+    version: "codex-cli 0.167.2",
+    models: [],
+  },
+];
+
+function emptyRuntimes(fresh: boolean): AgentRuntimeInfo[] {
+  return fresh
+    ? [
+        {
+          id: "claude",
+          label: "Claude Code",
+          status: "available",
+          version: "2.1.311 (Claude Code)",
+          models: [sonnet],
+        },
+        {
+          id: "pi",
+          label: "Pi",
+          status: "missing",
+          models: [],
+        },
+      ]
+    : [
+        {
+          id: "claude",
+          label: "Claude Code",
+          status: "missing",
+          models: [],
+        },
+        {
+          id: "pi",
+          label: "Pi",
+          status: "missing",
+          models: [],
+        },
+      ];
+}
 
 const accounts: Record<string, AgentRuntimeAccount> = {
   claude: {
@@ -283,7 +339,14 @@ function Fixture() {
       runtime?: string;
     };
     if (action === "runtimes") {
-      const rows = given.machineId === "m-gpu" ? gpu : primary(!!given.fresh);
+      const rows =
+        page === "empty"
+          ? emptyRuntimes(!!given.fresh)
+          : page === "new-signed-out"
+            ? codexSignedOutOnly
+            : given.machineId === "m-gpu"
+              ? gpu
+              : primary(!!given.fresh);
       if (given.ids)
         return { runtimes: [], ids: rows.map((row) => row.id) } as T;
       return {
@@ -296,6 +359,13 @@ function Fixture() {
       const request = (
         args as { request: { action: string; confirmed?: boolean } }
       ).request;
+      if (request.action === "check")
+        return {
+          kind: "update",
+          installed: "0.167.2",
+          latest: "0.170.0",
+          available: true,
+        } as T;
       if (request.action === "plan")
         return {
           kind: "plan",
@@ -338,6 +408,7 @@ function Page(props: {
   const editing =
     props.page === "editor" ||
     props.page === "new" ||
+    props.page === "new-signed-out" ||
     props.page === "pi" ||
     props.page === "antigravity";
   return (

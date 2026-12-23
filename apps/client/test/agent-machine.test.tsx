@@ -105,6 +105,7 @@ test("when the machine asked for its runtimes is not connected, that is said by 
 async function runtimeMenu(
   scheme: string,
   locale: "en-US" | "zh-CN" = "en-US",
+  waitLabel = "label:Claude Code",
 ) {
   const app = await open("./fixtures/agent-machine.tsx", {
     width: 1440,
@@ -115,27 +116,32 @@ async function runtimeMenu(
   const runtime = locale === "zh-CN" ? "运行方式" : "Runtime";
   await app.waitFor(`label:${runtime}`);
   await app.press(`label:${runtime}`);
-  await app.waitFor("label:Claude Code");
+  await app.waitFor(waitLabel);
   return app;
 }
 
-test("what the machine says it has is what can be picked: an id this page cannot draw is left out, and what it leaves out is not installed", async () => {
-  // Kimi is now a supported runtime. An unregistered id stays hidden.
-  const odd = await runtimeMenu("yuki://fixture/agent-runtimes-odd");
+test("what the machine says it has is what can be picked: an id this page cannot draw and uninstalled runtimes are hidden", async () => {
+  // Kimi is installed; unregistered ids and missing runtimes stay hidden.
+  const odd = await runtimeMenu(
+    "yuki://fixture/agent-runtimes-odd",
+    "en-US",
+    "label:Kimi",
+  );
   expect(odd.enabled("label:Kimi")).toBe(true);
   expect(odd.shows("label:Scripted")).toBe(false);
-  expect(odd.enabled("label:Claude Code")).toBe(false);
-  expect(odd.enabled("label:Codex")).toBe(false);
-  expect(odd.texts()).toContain("Not installed");
+  expect(odd.shows("label:Claude Code")).toBe(false);
+  expect(odd.shows("label:Codex")).toBe(false);
+  expect(odd.texts()).not.toContain("Not installed");
   expect(
     odd.texts().some((text) => text.startsWith("Nothing that can run")),
   ).toBe(false);
   const claude = await runtimeMenu("yuki://fixture/agent-runtimes-claude");
   expect(claude.enabled("label:Claude Code")).toBe(true);
   expect(claude.enabled("label:Kimi")).toBe(true);
-  // Nothing at all: said so, and the usual names are not offered as if they were there.
+  expect(claude.shows("label:Codex")).toBe(false);
+  // Nothing at all: said so, and other uninstalled runtimes are not offered in the menu.
   const none = await runtimeMenu("yuki://fixture/agent-runtimes-none");
-  expect(none.enabled("label:Codex")).toBe(false);
+  expect(none.shows("label:Codex")).toBe(false);
   expect(none.texts()).toContain(
     "Nothing that can run an agent is installed on this machine. Install one in a terminal there, then retry.",
   );

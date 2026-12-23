@@ -161,3 +161,126 @@ test("a single library host opens directly", async () => {
   await app.waitFor("text:context7");
   expect(app.shows("text:Choose a host")).toBe(false);
 });
+
+test("Skills hides uninstalled runtimes across hosts, preserves hidden grants on All, and handles zero installed runtimes cleanly", async () => {
+  const app = await open("./fixtures/skill-library.tsx", {
+    platform: "linux",
+    width: 1280,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/installed-filter",
+  });
+  await app.press("label:Settings");
+  await app.press("label:Skills");
+  await app.press("label:This computer");
+  await app.waitFor("id:skill-chip-s-notes-runtime:claude");
+
+  // Installed runtimes (available + unauthenticated) are shown; missing runtimes are hidden everywhere.
+  expect(app.shows("id:skill-chip-s-notes-runtime:claude")).toBe(true);
+  expect(app.shows("id:skill-chip-s-notes-runtime:codex")).toBe(true);
+  expect(app.shows("id:skill-chip-s-notes-runtime:pi")).toBe(false);
+  expect(app.shows("id:skill-chip-s-notes-runtime:cursor")).toBe(false);
+  expect(app.texts()).not.toContain("Pi");
+  expect(app.texts()).not.toContain("Cursor CLI");
+  expect(app.texts()).not.toContain("Not installed");
+
+  // Toggling All on and off preserves the underlying grant for uninstalled `runtime:pi`.
+  await app.press("id:skill-chip-s-notes-all");
+  await app.waitUntil(() =>
+    app
+      .texts()
+      .join("\n")
+      .includes(
+        'skills.setAgents {"id":"s-notes","agents":["runtime:pi","runtime:claude","runtime:codex"]}',
+      ),
+  );
+  await app.press("id:skill-chip-s-notes-all");
+  await app.waitUntil(() =>
+    app
+      .texts()
+      .join("\n")
+      .includes('skills.setAgents {"id":"s-notes","agents":["runtime:pi"]}'),
+  );
+
+  // Switching to Build machine shows only Codex and hides Claude Code + Pi.
+  await app.press("label:Host");
+  await app.press("label:Build machine");
+  await app.waitFor("text:remote-notes");
+  await app.waitFor("id:skill-chip-s-notes-runtime:codex");
+  expect(app.shows("id:skill-chip-s-notes-runtime:claude")).toBe(false);
+  expect(app.shows("id:skill-chip-s-notes-runtime:pi")).toBe(false);
+  expect(app.texts()).not.toContain("Not installed");
+
+  // Switching to Empty box (0 installed runtimes) omits the Runtimes card, filter, and batch button cleanly.
+  await app.press("label:Host");
+  await app.press("label:Empty box");
+  await app.waitFor("text:empty-box-notes");
+  expect(app.shows("id:skill-chip-s-notes-runtime:claude")).toBe(false);
+  expect(app.shows("id:skill-chip-s-notes-runtime:codex")).toBe(false);
+  expect(app.count("label:Filter by runtime")).toBe(0);
+  expect(app.count("label:Batch")).toBe(0);
+  expect(app.texts()).not.toContain("Not installed");
+});
+
+test("MCP hides uninstalled runtimes across hosts, preserves hidden grants on All, and handles zero installed runtimes cleanly", async () => {
+  const app = await open("./fixtures/mcp-library.tsx", {
+    platform: "linux",
+    width: 1280,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/installed-filter",
+  });
+  await app.press("label:Settings");
+  await app.press("label:MCP servers");
+  await app.press("label:This computer");
+  await app.waitFor("id:mcp-chip-s-context7-runtime:claude");
+
+  // Installed runtimes are shown; missing runtimes are hidden.
+  expect(app.shows("id:mcp-chip-s-context7-runtime:claude")).toBe(true);
+  expect(app.shows("id:mcp-chip-s-context7-runtime:codex")).toBe(true);
+  expect(app.shows("id:mcp-chip-s-context7-runtime:pi")).toBe(false);
+  expect(app.shows("id:mcp-chip-s-context7-runtime:cursor")).toBe(false);
+  expect(app.texts()).not.toContain("Pi");
+  expect(app.texts()).not.toContain("Cursor CLI");
+  expect(app.texts()).not.toContain("Not installed");
+
+  // Pressing All on and off preserves underlying `runtime:pi` grant.
+  await app.press("id:mcp-chip-s-context7-all");
+  await app.waitUntil(() =>
+    app
+      .texts()
+      .join("\n")
+      .includes(
+        'mcp.update {"agents":["runtime:pi","runtime:claude","runtime:codex"],"id":"s-context7"}',
+      ),
+  );
+  await app.press("id:mcp-chip-s-context7-all");
+  await app.waitUntil(() =>
+    app
+      .texts()
+      .join("\n")
+      .includes('mcp.update {"agents":["runtime:pi"],"id":"s-context7"}'),
+  );
+
+  // Switching to Build machine shows only Codex and hides Claude Code + Pi.
+  await app.press("label:Host");
+  await app.press("label:Build machine");
+  await app.waitFor("text:remote-docs");
+  await app.waitFor("id:mcp-chip-remote-runtime:codex");
+  expect(app.shows("id:mcp-chip-remote-runtime:claude")).toBe(false);
+  expect(app.shows("id:mcp-chip-remote-runtime:pi")).toBe(false);
+  expect(app.texts()).not.toContain("Not installed");
+
+  // Switching to Empty box (0 installed runtimes) hides Runtimes card, filter, batch, and ServerForm agents section.
+  await app.press("label:Host");
+  await app.press("label:Empty box");
+  await app.waitFor("text:empty-box-docs");
+  expect(app.shows("id:mcp-chip-empty-remote-runtime:claude")).toBe(false);
+  expect(app.shows("id:mcp-chip-empty-remote-runtime:codex")).toBe(false);
+  expect(app.count("label:Filter by runtime")).toBe(0);
+  expect(app.count("label:Batch")).toBe(0);
+  expect(app.texts()).not.toContain("Not installed");
+  await app.press("label:Add server");
+  await app.waitFor("role:dialog");
+  expect(app.shows("role:dialog >> text:Agents")).toBe(false);
+});

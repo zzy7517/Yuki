@@ -33,6 +33,7 @@ import { reachable } from "./listing";
 import { runtimeLogo } from "../../../components/runtime-logos";
 import { RuntimeWords } from "./runtime-hints";
 import {
+  isInstalledRuntime,
   LOGIN_COMMANDS,
   reasonText,
   reasonTone,
@@ -393,7 +394,10 @@ function MachineRuntimes(props: {
 }) {
   const c = colors();
   const host = useHost();
-  const runtimes = () => props.listing.runtimes(props.machine);
+  const runtimes = () => {
+    const list = props.listing.runtimes(props.machine);
+    return list ? list.filter(isInstalledRuntime) : list;
+  };
   const online = () => reachable(props.machine);
   const count = () => {
     const list = runtimes();

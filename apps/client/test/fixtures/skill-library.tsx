@@ -214,7 +214,10 @@ function initialSkills(variant: string): SkillView[] {
       "Write release notes from the commits",
       { kind: "folder", path: "/home/dev/skills/release-notes" },
       {
-        agents: ["ada"],
+        agents:
+          variant === "installed-filter"
+            ? ["runtime:claude", "runtime:pi"]
+            : ["ada"],
         projects: ["p-notes"],
         placements: [
           place(
@@ -473,7 +476,7 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
       ...state,
       status: "open",
       ops: [
-        ...(variant === "machines"
+        ...(variant === "machines" || variant === "installed-filter"
           ? ["agents.library", "agents.runtimes"]
           : []),
         "skills.add",
@@ -512,12 +515,23 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
         agents: list(agents),
         machines: list([
           machine,
-          ...(variant === "machines"
+          ...(variant === "machines" || variant === "installed-filter"
             ? [
                 {
                   ...machine,
                   id: "m2",
                   name: "Build machine",
+                  kind: "ssh",
+                  status: "online",
+                },
+              ]
+            : []),
+          ...(variant === "installed-filter"
+            ? [
+                {
+                  ...machine,
+                  id: "m3",
+                  name: "Empty box",
                   kind: "ssh",
                   status: "online",
                 },
@@ -557,19 +571,85 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
         `${target}.${action} ${JSON.stringify(args ?? {})}`,
       ]);
       const input = (args ?? {}) as Record<string, unknown>;
-      if (target === "agents" && action === "runtimes")
+      if (target === "agents" && action === "runtimes") {
+        if (variant === "installed-filter") {
+          if (input.machineId === "m2")
+            return {
+              runtimes: [
+                {
+                  id: "codex",
+                  label: "Codex",
+                  status: "available",
+                  models: [],
+                },
+                {
+                  id: "claude",
+                  label: "Claude Code",
+                  status: "missing",
+                  models: [],
+                },
+                { id: "pi", label: "Pi", status: "missing", models: [] },
+              ],
+            } as T;
+          if (input.machineId === "m3")
+            return {
+              runtimes: [
+                {
+                  id: "claude",
+                  label: "Claude Code",
+                  status: "missing",
+                  models: [],
+                },
+                { id: "codex", label: "Codex", status: "missing", models: [] },
+              ],
+            } as T;
+          return {
+            runtimes: [
+              {
+                id: "claude",
+                label: "Claude Code",
+                status: "available",
+                models: [],
+              },
+              {
+                id: "codex",
+                label: "Codex",
+                status: "unauthenticated",
+                models: [],
+              },
+              { id: "pi", label: "Pi", status: "missing", models: [] },
+              {
+                id: "cursor",
+                label: "Cursor CLI",
+                status: "missing",
+                models: [],
+              },
+            ],
+          } as T;
+        }
         return {
           runtimes: [
             { id: "codex", label: "Codex", status: "available", models: [] },
           ],
         } as T;
+      }
       if (target === "agents" && action === "library")
         return {
           sequence: 1,
           sections: {
-            list: [{ ...skills[0], name: "remote-notes", agents: [] }],
+            list: [
+              {
+                ...skills[0],
+                name:
+                  input.machineId === "m3" ? "empty-box-notes" : "remote-notes",
+                agents: [],
+              },
+            ],
             projects: {},
-            roots: { ...roots, machineId: "m2" },
+            roots: {
+              ...roots,
+              machineId: String(input.machineId ?? "m2"),
+            },
           },
           result: { skills: [] },
         } as T;
@@ -1054,7 +1134,11 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
           <Screen.Provider value={layout}>
             <Host.Provider value={host}>
               <If
-                when={variant === "workspace" || variant === "machines"}
+                when={
+                  variant === "workspace" ||
+                  variant === "machines" ||
+                  variant === "installed-filter"
+                }
                 else={
                   <View style={{ flex: 1 }}>
                     <FeatureLine />

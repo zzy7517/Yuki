@@ -420,42 +420,44 @@ export function ServerForm(props: {
           onChange={(value) => set({ enabled: value })}
         />
       </SettingRow>
-      <View style={{ gap: space[8] }}>
-        <Label variant="caption">{uiText("mcpAgents")}</Label>
-        <AgentChips
-          agents={props.agents}
-          ticked={one().agents}
-          blocked={(id) => {
-            if (!existing?.diffRuntimes?.length) return undefined;
-            if (one().name.trim() !== existing.name) return undefined;
-            const target = props.agents.find((agent) => agent.id === id);
-            if (!id.startsWith("runtime:")) {
-              const person = host.agent(id);
-              if (
-                person !== undefined &&
-                person.machineId !== null &&
-                person.machineId !== undefined &&
-                props.primaryId !== undefined &&
-                person.machineId !== props.primaryId
-              ) {
-                return undefined;
+      <If when={props.agents.length > 0}>
+        <View style={{ gap: space[8] }}>
+          <Label variant="caption">{uiText("mcpAgents")}</Label>
+          <AgentChips
+            agents={props.agents}
+            ticked={one().agents}
+            blocked={(id) => {
+              if (!existing?.diffRuntimes?.length) return undefined;
+              if (one().name.trim() !== existing.name) return undefined;
+              const target = props.agents.find((agent) => agent.id === id);
+              if (!id.startsWith("runtime:")) {
+                const person = host.agent(id);
+                if (
+                  person !== undefined &&
+                  person.machineId !== null &&
+                  person.machineId !== undefined &&
+                  props.primaryId !== undefined &&
+                  person.machineId !== props.primaryId
+                ) {
+                  return undefined;
+                }
               }
-            }
-            const rt = id.startsWith("runtime:")
-              ? id.slice(8)
-              : (target?.runtime ?? host.agent(id)?.runtime);
-            if (
-              rt !== undefined &&
-              existing.diffRuntimes.some((diff) => diff.runtime === rt)
-            ) {
-              return uiText("mcpDiffTag");
-            }
-            return undefined;
-          }}
-          all
-          onChange={(ticked) => set({ agents: ticked })}
-        />
-      </View>
+              const rt = id.startsWith("runtime:")
+                ? id.slice(8)
+                : (target?.runtime ?? host.agent(id)?.runtime);
+              if (
+                rt !== undefined &&
+                existing.diffRuntimes.some((diff) => diff.runtime === rt)
+              ) {
+                return uiText("mcpDiffTag");
+              }
+              return undefined;
+            }}
+            all
+            onChange={(ticked) => set({ agents: ticked })}
+          />
+        </View>
+      </If>
       <FormField label={uiText("mcpAbout")} hint={uiText("mcpAboutHint")}>
         <Field
           label={uiText("mcpAbout")}

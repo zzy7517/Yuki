@@ -21,6 +21,7 @@ import { McpSettings } from "../mcp/server-list";
 import { SkillSettings } from "../skills/skill-list";
 import type { useSettingsOverview } from "../overview";
 import { reachable, type RuntimeListing } from "../runtimes/listing";
+import { isInstalledRuntime } from "../runtimes/status";
 
 interface Props {
   scope: ReturnType<typeof useSettingsOverview>["scope"];
@@ -118,7 +119,8 @@ function Pages(props: Props & { machine?: MachineView }) {
   const runtimes = (): readonly AgentRuntimeInfo[] | undefined => {
     const machine = props.machine;
     if (!machine) return undefined;
-    return props.listing.runtimes(machine) ?? undefined;
+    const list = props.listing.runtimes(machine);
+    return list ? list.filter(isInstalledRuntime) : undefined;
   };
   const targets = computed(() => {
     const machine = props.machine;
