@@ -424,6 +424,8 @@ export function LibraryListRow(props: {
   titleBadge?: JSX.Element | undefined;
   subtitle: string;
   monoSubtitle?: boolean;
+  /** Optional secondary faint metadata line (e.g. skill source/shared path under description). */
+  meta?: string | undefined;
   glyph: "terminal" | "globe" | "book";
   diffBadge?: JSX.Element | undefined;
   trailing?: JSX.Element | undefined;
@@ -533,6 +535,11 @@ export function LibraryListRow(props: {
               lines={1}
             >
               {props.subtitle}
+            </Label>
+          </If>
+          <If when={props.meta !== undefined && props.meta !== ""}>
+            <Label variant="caption" tone="faint" lines={1}>
+              {props.meta ?? ""}
             </Label>
           </If>
           <If

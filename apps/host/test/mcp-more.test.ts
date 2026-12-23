@@ -844,6 +844,37 @@ describe("the servers the runtimes have of their own", () => {
       "claude",
     ]);
     expect(edited.server.agents).not.toContain("runtime:claude");
+
+    // Editing an ALREADY-promoted catalog server whose runtime was previously native also strips
+    // the now-differing runtime cleanly instead of producing a permanent `syncErrors` conflict.
+    const pgCatalog = named(wire, "postgres-core");
+    const editedCatalog = await call<{ server: McpServerView }>(
+      wire,
+      "update",
+      {
+        id: pgCatalog.id,
+        command: "npx",
+        args: ["-y", "@mcp/postgres", "postgresql://db/c"],
+        agents: ["runtime:codex", "runtime:pi"],
+      },
+    );
+    expect(editedCatalog.server.syncErrors).toBeUndefined();
+    // Both Claude (`db/a`) and Codex (`db/b`) now differ from catalog `postgres-core` (`db/c`).
+    expect(editedCatalog.server.diffRuntimes?.map((d) => d.runtime)).toEqual([
+      "claude",
+      "codex",
+    ]);
+    expect(editedCatalog.server.agents).toEqual(["runtime:pi"]);
+
+    // Two differently-named servers with the same command/args but different `env` are NOT merged.
+    await add(wire, {
+      name: "postgres-staging",
+      command: "npx",
+      args: ["-y", "@mcp/postgres", "postgresql://db/a"],
+      env: { DATABASE_URL: "staging" },
+      agents: [],
+    });
+    expect(named(wire, "postgres-staging").nativeRuntimes).toEqual([]);
   });
 });
 

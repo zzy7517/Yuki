@@ -134,7 +134,9 @@ export function RowShareControl(props: {
     return props.activeAgents.map((agent) => agent.name).join(", ");
   };
 
-  const trigger = () => (
+  // `nsh/base` `Popover` already toggles its trigger on press via `onOpenChange`; only attach
+  // our own `onPress` in the closed fallback branch so clicking the open trigger never double-fires.
+  const trigger = (closedFallback: boolean) => (
     <View
       testID={props.triggerTestID}
       role="button"
@@ -143,10 +145,14 @@ export function RowShareControl(props: {
         expanded: props.open,
         disabled: props.disabled === true,
       }}
-      onPress={() => {
-        if (props.disabled) return;
-        props.onOpenChange(!props.open);
-      }}
+      onPress={
+        closedFallback
+          ? () => {
+              if (props.disabled) return;
+              props.onOpenChange(true);
+            }
+          : undefined
+      }
       hoverStyle={
         canHover && !props.disabled
           ? { backgroundColor: c().selectedSoft }
@@ -187,7 +193,7 @@ export function RowShareControl(props: {
   };
 
   return (
-    <If when={props.open} else={trigger()}>
+    <If when={props.open} else={trigger(true)}>
       <Popover
         open={props.open}
         placement="bottom"
@@ -198,7 +204,7 @@ export function RowShareControl(props: {
           paddingVertical: space[4],
         }}
         onOpenChange={props.onOpenChange}
-        trigger={trigger()}
+        trigger={trigger(false)}
       >
         <View
           style={{ paddingHorizontal: space[12], paddingVertical: space[4] }}

@@ -33,15 +33,25 @@ export function createListFold<TItem extends { id: string }>(options: {
 
   // Bump the visible limit only when `selectedId` changes to a new item past the current fold,
   // so calling `showLess()` cleanly collapses back even when a later item is already selected.
+  // Only mark `lastRevealedId` once the item is actually located while not bypassing, so async
+  // `onSaved` selections or selections made while searching still reveal once the list settles.
   let lastRevealedId: string | undefined;
   effect(() => {
     const current = options.selectedId();
+    if (current === undefined) {
+      lastRevealedId = undefined;
+      return;
+    }
     if (current === lastRevealedId) return;
-    lastRevealedId = current;
-    if (current === undefined || untracked(() => options.bypass())) return;
-    const list = untracked(() => options.shown());
-    if (list.length <= LIST_FOLD_THRESHOLD) return;
+    if (options.bypass()) return;
+    const list = options.shown();
+    if (list.length <= LIST_FOLD_THRESHOLD) {
+      lastRevealedId = current;
+      return;
+    }
     const idx = list.findIndex((one) => one.id === current);
+    if (idx === -1) return;
+    lastRevealedId = current;
     const curLimit = untracked(() => limit());
     if (idx >= curLimit) {
       untracked(() => limit.set(idx + 1));

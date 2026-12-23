@@ -149,7 +149,7 @@ function initialServers(variant: string): McpServerView[] {
         health: well(1 + at, `server-${at + 1}`),
       }),
     );
-  if (variant === "burst-check")
+  if (variant === "burst-check" || variant === "fail-check")
     return Array.from({ length: 5 }, (_, at) =>
       server(`s-u${at}`, `unchecked-${at + 1}`, {
         agents: ["ada"],
@@ -465,6 +465,8 @@ void Storage.getItem("yuki.appearance.palette").then((storedSkin) => {
       };
       switch (action) {
         case "check": {
+          if (variant === "fail-check")
+            return refuse("unavailable", "mcp check temporarily unavailable");
           const ids =
             (input.ids as string[] | undefined) ??
             servers

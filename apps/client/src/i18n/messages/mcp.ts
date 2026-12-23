@@ -64,7 +64,7 @@ export const mcpMessages = {
   mcpDiffersIn: ["• Differs in {{agents}}", "• {{agents}} 中不同"],
   mcpDiffersInMore: [
     "• Differs in {{first}} and {{count}} more",
-    "• {{first}} 等 {{total}} 个中不同",
+    "• {{first}} 及另外 {{count}} 个中不同",
   ],
   mcpDiffDetailHeading: [
     "Different config in other runtimes",
@@ -251,11 +251,6 @@ export const mcpMessages = {
   libraryBatchUnshared: [
     "Removed {{runtime}} sharing from {{count}} items",
     "已从 {{count}} 项取消 {{runtime}} 共享",
-  ],
-  libraryShareChipNative: ["{{name}} (own config)", "{{name}}（自有配置）"],
-  libraryShareChipShared: [
-    "{{name}} (via ~/.agents/skills)",
-    "{{name}}（共享目录）",
   ],
   libraryShareAgents: ["Share with runtimes", "共享给运行时"],
   librarySharePopoverTitle: ["Runtimes", "运行时"],

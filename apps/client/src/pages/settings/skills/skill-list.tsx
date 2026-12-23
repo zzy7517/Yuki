@@ -495,8 +495,7 @@ export function SkillSettings(props: {
     return undefined;
   };
 
-  const rowSubtitle = (one: SkillView): string => {
-    if (one.description.trim() !== "") return one.description.trim();
+  const rowSourceText = (one: SkillView): string => {
     if (one.origin === "native" && (one.nativePlaces?.length ?? 0) > 0) {
       return [
         ...new Set(
@@ -791,7 +790,8 @@ export function SkillSettings(props: {
                       title={item().name}
                       monoTitle
                       titleTone={item().missing ? "muted" : "ink"}
-                      subtitle={rowSubtitle(item())}
+                      subtitle={item().description.trim()}
+                      meta={rowSourceText(item())}
                       glyph="book"
                       trailing={rowBadge(item())}
                       agents={agents()}

@@ -378,8 +378,9 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
         continue;
       }
 
-      // Different name: only consume places whose launch matches `row`; leave differing `others` intact.
-      if (sameLaunch(row, one)) {
+      // Different name: only consume places with an identical definition (`sameDefinition`),
+      // so two distinct servers sharing a runner command with different env/headers never collide.
+      if (sameDefinition(row, one)) {
         for (const place of one.from) {
           consumedPlaces.push(placeKey(one.name, place.runtime));
           addNative({
@@ -390,7 +391,7 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
         }
       }
       for (const other of one.others) {
-        if (sameLaunch(row, other)) {
+        if (sameDefinition(row, other)) {
           consumedPlaces.push(placeKey(one.name, other.runtime));
           addNative({
             runtime: other.runtime,
@@ -405,11 +406,35 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
 
   const syncRow = (row: McpRow): void => {
     scanCache = undefined;
-    const { nativeRuntimes } = matchNativeForRow(row, scanNativeOwn().servers);
-    const nativeOwned = new Set(nativeRuntimes.map((place) => place.runtime));
-    const wanted = runtimesFromTargets(row.agents);
-    const { errors } = syncServerNative({
+    const { nativeRuntimes, diffRuntimes } = matchNativeForRow(
       row,
+      scanNativeOwn().servers,
+    );
+    // Strip targets whose runtime holds a differing same-name native config (not Yuki-applied)
+    // so editing/renaming a catalog server never traps the user in a permanent conflict error
+    // while `syncServerNative` keeps its own conflict guard as defense-in-depth.
+    const diffSet = new Set(
+      diffRuntimes
+        .filter((diff) => !applied.has(diff.runtime, row.name))
+        .map((diff) => diff.runtime),
+    );
+    let currentRow = row;
+    if (diffSet.size > 0) {
+      const cleanedAgents = row.agents.filter((targetId) => {
+        for (const rt of runtimesFromTargets([targetId])) {
+          if (diffSet.has(rt)) return false;
+        }
+        return true;
+      });
+      if (cleanedAgents.length !== row.agents.length) {
+        catalog.update(row.id, { agents: cleanedAgents });
+        currentRow = catalog.require(row.id);
+      }
+    }
+    const nativeOwned = new Set(nativeRuntimes.map((place) => place.runtime));
+    const wanted = runtimesFromTargets(currentRow.agents);
+    const { errors } = syncServerNative({
+      row: currentRow,
       wantedRuntimes: wanted,
       nativeOwnedRuntimes: nativeOwned,
       home,
@@ -417,12 +442,12 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       applied,
     });
     if (Object.keys(errors).length > 0) {
-      syncErrorsByServer.set(row.id, errors);
+      syncErrorsByServer.set(currentRow.id, errors);
       for (const [rt, err] of Object.entries(errors)) {
-        warn(`[mcp] could not sync ${row.name} to ${rt}: ${err}`);
+        warn(`[mcp] could not sync ${currentRow.name} to ${rt}: ${err}`);
       }
     } else {
-      syncErrorsByServer.delete(row.id);
+      syncErrorsByServer.delete(currentRow.id);
     }
     scanCache = undefined;
   };
@@ -609,9 +634,9 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
         { key },
       );
     }
-    const existing = rows.find(
-      (row) => row.name === one.name || sameLaunch(row, one),
-    );
+    // Match an already-promoted catalog row ONLY when its full definition matches `one`,
+    // so a stale native promotion never clobbers a different catalog server with the same name.
+    const existing = rows.find((row) => sameDefinition(row, one));
     if (existing !== undefined) {
       catalog.update(existing.id, draft);
       return { row: catalog.require(existing.id), alreadyMatched: true };

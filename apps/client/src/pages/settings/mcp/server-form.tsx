@@ -79,6 +79,7 @@ const needed = (draft: Draft): KeyValue | undefined =>
 export function ServerForm(props: {
   phone: boolean;
   agents: readonly ChipAgent[];
+  primaryId?: string | undefined;
   /** Names other servers have. */
   taken: readonly string[];
   /** The draft it opens on: a server from Discover, or an empty one. */
@@ -426,7 +427,20 @@ export function ServerForm(props: {
           ticked={one().agents}
           blocked={(id) => {
             if (!existing?.diffRuntimes?.length) return undefined;
+            if (one().name.trim() !== existing.name) return undefined;
             const target = props.agents.find((agent) => agent.id === id);
+            if (!id.startsWith("runtime:")) {
+              const person = host.agent(id);
+              if (
+                person !== undefined &&
+                person.machineId !== null &&
+                person.machineId !== undefined &&
+                props.primaryId !== undefined &&
+                person.machineId !== props.primaryId
+              ) {
+                return undefined;
+              }
+            }
             const rt = id.startsWith("runtime:")
               ? id.slice(8)
               : (target?.runtime ?? host.agent(id)?.runtime);

@@ -32,6 +32,7 @@ type Variant =
   | "long"
   | "diff"
   | "burst-check"
+  | "fail-check"
   | "missing"
   | "alone"
   | "stubborn"
@@ -678,6 +679,14 @@ test("long MCP lists progressively fold past 15 rows, expand/collapse cleanly ev
     expect(ids.length).toBeLessThanOrEqual(2);
   }
   burst.dispose();
+
+  // Transient `mcp.check` RPC failure backs off instead of spinning in an infinite tight retry loop.
+  const failing = await page({ variant: "fail-check" });
+  await failing.waitUntil(() => count(failing, "mcp.check ") >= 3);
+  await failing.wait(250);
+  // 5 servers / batch size 2 = 3 calls total (2 + 2 + 1); zero tight-loop retries after that.
+  expect(count(failing, "mcp.check ")).toBe(3);
+  failing.dispose();
 });
 
 test("selecting a native server shows its source config file and locks native owner switch in detail pane", async () => {

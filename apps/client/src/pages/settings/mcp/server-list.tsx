@@ -100,6 +100,8 @@ const searchMinWidth = 140;
 const TOOLS_MS = 300;
 /** Max unchecked servers dispatched per `mcp.check` batch so opening the page never spikes. */
 const CHECK_BATCH_SIZE = 2;
+/** Backoff delay before retrying a transient `mcp.check` RPC failure (avoids tight retry loops). */
+const CHECK_ERROR_RETRY_MS = 15_000;
 
 /** A tick or a switch pressed on a server, shown at once and kept until the list says the same. */
 interface Pending {
@@ -154,7 +156,6 @@ function diffLabelOf(diffs: readonly McpRuntimeDiff[]): string {
   return uiText("mcpDiffersInMore", {
     first: names.slice(0, 2).join(", "),
     count: names.length - 2,
-    total: names.length,
   });
 }
 
@@ -332,18 +333,27 @@ export function McpSettings(props: {
   const clock = signal(Date.now());
   const checkingLocal = signal(0);
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const retryTimers = new Set<ReturnType<typeof setTimeout>>();
   const ask = (items: readonly { id: string; slot: string }[]): void => {
     const ids = items.map((item) => item.id);
     checkingLocal.update((n) => n + ids.length);
     void host
       .call("mcp", "check", { ids })
       .catch((error: unknown) => {
-        for (const item of items) {
-          if (asked.get(item.id) === item.slot) asked.delete(item.id);
-        }
         showToast({ title: problemDetail(error) });
+        // Keep the slot marked in `asked` across backoff so a failing RPC never spins in a tight loop.
+        const handle = setTimeout(() => {
+          retryTimers.delete(handle);
+          for (const item of items) {
+            if (asked.get(item.id) === item.slot) asked.delete(item.id);
+          }
+          untracked(() => clock.set(Date.now()));
+        }, CHECK_ERROR_RETRY_MS);
+        retryTimers.add(handle);
       })
-      .finally(() => checkingLocal.update((n) => Math.max(0, n - ids.length)));
+      .finally(() => {
+        checkingLocal.update((n) => Math.max(0, n - ids.length));
+      });
   };
   effect(() => {
     if (!host.can("mcp.check")) return;
@@ -395,18 +405,26 @@ export function McpSettings(props: {
         Math.min(...next) - Date.now() + 100,
       );
   });
-  cleanup(() => clearTimeout(timer));
+  cleanup(() => {
+    clearTimeout(timer);
+    for (const handle of retryTimers) clearTimeout(handle);
+    retryTimers.clear();
+  });
 
   const batch = createBatchSelection(servers, shown);
+
+  /** Tracks which row's share popover is awaiting native->catalog promotion handoff. */
+  let handoffShareId: string | undefined;
 
   effect(() => {
     const openId = openShareId();
     if (openId === undefined) return;
-    if (
-      batch.picking() ||
-      mobileDetailOpen() ||
-      !fold.visible().some((one) => one.id === openId)
-    ) {
+    if (batch.picking() || mobileDetailOpen()) {
+      handoffShareId = undefined;
+      untracked(() => openShareId.set(undefined));
+      return;
+    }
+    if (!fold.visible().some((one) => one.id === openId)) {
       untracked(() => openShareId.set(undefined));
     }
   });
@@ -482,7 +500,7 @@ export function McpSettings(props: {
     undo?: () => void,
   ): Promise<McpServerView | undefined> => {
     const previous = pendingOf(id);
-    const hadOpenShare = openShareId() === id;
+    if (openShareId() === id) handoffShareId = id;
     setPending(id, { ...previous, ...patch });
     try {
       const result = await host.call("mcp", "update", { ...body, id });
@@ -490,14 +508,18 @@ export function McpSettings(props: {
         setPending(id, undefined);
         if (selectedId() === id) selectedId.set(result.server.id);
         if (
-          hadOpenShare &&
+          handoffShareId === id &&
+          !batch.picking() &&
+          !mobileDetailOpen() &&
           (openShareId() === id || openShareId() === undefined)
         ) {
           openShareId.set(result.server.id);
         }
+        if (handoffShareId === id) handoffShareId = undefined;
       }
       return result.server;
     } catch (error) {
+      if (handoffShareId === id) handoffShareId = undefined;
       setPending(id, undefined);
       undo?.();
       showToast({ title: problemDetail(error) });
@@ -538,10 +560,11 @@ export function McpSettings(props: {
     batch.busy.set(true);
     let updated = 0;
     try {
+      const local = isLocalTarget(target);
       const rt = runtimeByTargetId().get(target.id);
       for (const one of selected) {
-        if (!on && nativeOriginFor(one, rt) !== undefined) continue;
-        if (on && runtimeDiffFor(one, rt) !== undefined) continue;
+        if (local && !on && nativeOriginFor(one, rt) !== undefined) continue;
+        if (local && on && runtimeDiffFor(one, rt) !== undefined) continue;
         const current = tickedOf(one);
         const already = assignedTo(target, current);
         if (on === already) continue;
@@ -856,15 +879,18 @@ export function McpSettings(props: {
                         shareOptionTestID={(agentId) =>
                           `mcp-row-share-opt-${one().id}-${agentId}`
                         }
-                        onShareOpenChange={(open) =>
+                        onShareOpenChange={(open) => {
+                          if (!open && handoffShareId === one().id) {
+                            handoffShareId = undefined;
+                          }
                           openShareId.update((cur) =>
                             open
                               ? one().id
                               : cur === one().id
                                 ? undefined
                                 : cur,
-                          )
-                        }
+                          );
+                        }}
                         onShareToggle={(target, next) =>
                           toggleTargetOnServer(one(), target, next)
                         }
@@ -1007,6 +1033,7 @@ export function McpSettings(props: {
           <ServerForm
             phone={phone()}
             agents={agents()}
+            primaryId={primaryId()}
             taken={servers().map((one) => one.name)}
             start={opened().draft}
             existing={opened().existing}
