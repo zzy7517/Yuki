@@ -1,4 +1,7 @@
 import { expect, open, test } from "nsh/test";
+import { palette } from "../src/components/theme";
+
+const rgba = (hex: string) => `${hex.toLowerCase()}ff`;
 function workspace(width: number, offline = false) {
   return open("./fixtures/leader-workspace.tsx", {
     platform: "web",
@@ -444,4 +447,52 @@ test("non-hover touch layout toggles all-hosts overview on press and switches ho
   await app.waitUntil(() => !app.shows("id:subscription-overview"));
   expect(app.texts()).not.toContain("DevBox");
   expect(app.texts()).toContain("88%");
+});
+
+test("left Quota trigger keeps text visible without a resting frame or shadow and reveals its frame on hover or open overview", async () => {
+  const app = await open("./fixtures/subscription-multi-host.tsx", {
+    platform: "macos",
+    locale: "en-US",
+    width: 1200,
+    height: 820,
+    urlScheme: "yuki://fixture/global-leader",
+  });
+  const theme = palette("light");
+  const allSides = (color: string) => [color, color, color, color];
+  await app.waitFor("id:subscription-host-trigger");
+  expect(app.texts()).toContain("Quota");
+
+  const restBox = app.layout("id:subscription-host-trigger");
+  const restStyle = app.viewStyle("id:subscription-host-trigger");
+  expect(restStyle?.backgroundColor ?? null).toBeNull();
+  expect(restStyle?.boxShadow ?? null).toBeNull();
+  expect(restStyle?.borderWidths).toEqual([1, 1, 1, 1]);
+  expect(restStyle?.borderColors).toEqual(allSides("#00000000"));
+
+  // Hover reveals the neutral frame and highlight without shifting layout.
+  await app.hover("id:subscription-host-trigger");
+  const hoverBox = app.layout("id:subscription-host-trigger");
+  const hoverStyle = app.viewStyle("id:subscription-host-trigger");
+  expect(hoverBox?.width).toBe(restBox?.width);
+  expect(hoverBox?.height).toBe(restBox?.height);
+  expect(hoverStyle?.backgroundColor).toBe(rgba(theme.selected));
+  expect(hoverStyle?.borderColors).toEqual(allSides(rgba(theme.strong)));
+  expect(hoverStyle?.boxShadow ?? null).toBeNull();
+
+  // While the overview popover is open and pointer moves into it, the trigger keeps its active frame.
+  await app.waitFor("id:subscription-overview");
+  await app.hover("id:subscription-overview-host-gpu");
+  const openStyle = app.viewStyle("id:subscription-host-trigger");
+  expect(openStyle?.backgroundColor).toBe(rgba(theme.selected));
+  expect(openStyle?.borderColors).toEqual(allSides(rgba(theme.ink)));
+  expect(openStyle?.boxShadow ?? null).toBeNull();
+
+  // Leaving both trigger and popover closes it and restores the borderless resting style.
+  await app.hover("label:Elsewhere");
+  await app.waitUntil(() => !app.shows("id:subscription-overview"));
+  const afterStyle = app.viewStyle("id:subscription-host-trigger");
+  expect(afterStyle?.backgroundColor ?? null).toBeNull();
+  expect(afterStyle?.boxShadow ?? null).toBeNull();
+  expect(afterStyle?.borderWidths).toEqual([1, 1, 1, 1]);
+  expect(afterStyle?.borderColors).toEqual(allSides("#00000000"));
 });
