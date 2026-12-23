@@ -493,6 +493,7 @@ function isCommandResult(value: unknown): value is BrowserHostCommandResult {
     case "network":
     case "evaluate":
     case "wait":
+    case "downloadChunk":
     case "streamAttach":
     case "streamDetach":
     case "streamAck":
@@ -531,6 +532,13 @@ function isWorkspaceEvent(value: unknown): value is WorkspaceBrowserEvent {
         typeof value.popupId === "string" &&
         isRecord(value.bounds) &&
         Array.isArray(value.options)
+      );
+    case "download":
+      return (
+        typeof value.browserId === "string" &&
+        typeof value.downloadId === "string" &&
+        typeof value.filename === "string" &&
+        typeof value.state === "string"
       );
     case "closed":
       return (

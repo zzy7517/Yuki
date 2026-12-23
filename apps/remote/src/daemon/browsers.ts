@@ -68,11 +68,13 @@ import {
   type RemoteBrowserCloseReply,
   type RemoteBrowserClosedNotification,
   type RemoteBrowserCommandParams,
+  type RemoteBrowserDownloadNotification,
   type RemoteBrowserFrameNotification,
   type RemoteBrowserOpenParams,
   type RemoteBrowserOpenReply,
   type RemoteBrowserProbeParams,
   type RemoteBrowserProbeReply,
+  type RemoteBrowserSelectPopupNotification,
   type RemoteBrowserStateNotification,
   type RemoteBrowserStreamAckParams,
   type RemoteBrowserStreamAckReply,
@@ -112,6 +114,10 @@ export interface RemoteBrowsersOptions {
     params: RemoteBrowserFrameNotification,
   ) => void;
   readonly onState: (params: RemoteBrowserStateNotification) => void;
+  readonly onSelectPopup?: (
+    params: RemoteBrowserSelectPopupNotification,
+  ) => void;
+  readonly onDownload?: (params: RemoteBrowserDownloadNotification) => void;
   readonly onClosed: (params: RemoteBrowserClosedNotification) => void;
   /** Dependency injection hooks for deterministic unit tests. */
   readonly createEngine?: (options: BrowserEngineOptions) => BrowserEngine;
@@ -731,6 +737,27 @@ function parseCommand(raw: unknown): BrowserCommand {
         kind: "setViewport",
         viewport: parseViewport(raw.viewport, "viewport"),
       };
+    case "readDownload": {
+      const downloadId = readRequiredString(raw, "downloadId");
+      const offset = readOptionalNumber(raw, "offset");
+      const maxBytes = readOptionalNumber(raw, "maxBytes");
+      if (offset === undefined || maxBytes === undefined) {
+        throw badRequest("readDownload requires numeric offset and maxBytes");
+      }
+      const discardOnEof = readOptionalBoolean(raw, "discardOnEof");
+      return {
+        kind: "readDownload",
+        downloadId,
+        offset,
+        maxBytes,
+        ...(discardOnEof !== undefined ? { discardOnEof } : {}),
+      };
+    }
+    case "discardDownload":
+      return {
+        kind: "discardDownload",
+        downloadId: readRequiredString(raw, "downloadId"),
+      };
     default:
       throw badRequest(`unsupported browser command kind: ${String(raw.kind)}`);
   }
@@ -1173,28 +1200,9 @@ function scheduleOversizedAck(
   });
 }
 
-async function readClipboardSelection(
-  tab: ReturnType<BrowserEngine["getTab"]>,
-): Promise<string | undefined> {
-  if (tab.secretTaint()) {
-    return undefined;
-  }
-  try {
-    const selected = await tab.evaluate(
-      "String(window.getSelection?.()?.toString() ?? '')",
-      { actor: "human" },
-    );
-    return typeof selected.value === "string" ? selected.value : undefined;
-  } catch {
-    // Ignore selection read errors on restricted documents.
-    return undefined;
-  }
-}
-
 async function executeInputEvent(
   tab: ReturnType<BrowserEngine["getTab"]>,
   event: BrowserInputEvent,
-  isDarwin: boolean,
 ): Promise<string | undefined> {
   switch (event.kind) {
     case "mouse": {
@@ -1243,36 +1251,15 @@ async function executeInputEvent(
       return undefined;
     }
     case "clipboard": {
-      const primaryMod = isDarwin ? "Meta" : "Control";
-      switch (event.action) {
-        case "paste":
-          if (event.text !== undefined) {
-            await tab.dispatchHumanInput({
-              kind: "insertText",
-              text: event.text,
-            });
-          }
-          return undefined;
-        case "selectAll":
-          await tab.press(`${primaryMod}+a`, { actor: "human" });
-          return undefined;
-        case "copy":
-        case "cut": {
-          const copied = await readClipboardSelection(tab);
-          await tab.press(
-            `${primaryMod}+${event.action === "cut" ? "x" : "c"}`,
-            { actor: "human" },
-          );
-          return copied;
-        }
-        default:
-          return undefined;
-      }
+      const copied = await tab.clipboardAction(event.action, event.text);
+      return copied;
     }
     case "dialogResponse":
-    case "selectPopupResponse":
-      // Dialogs are auto-handled non-blockingly in Phase 1/2 engine; acknowledge cleanly.
       return undefined;
+    case "selectPopupResponse": {
+      await tab.respondToSelectPopup(event.popupId, event.selectedIndices);
+      return undefined;
+    }
     default:
       return undefined;
   }
@@ -1319,8 +1306,6 @@ export function createRemoteBrowsers(
   let unattendedSince: number | null = null;
   let inFlightCommands = 0;
   let closingAll: Promise<void> | null = null;
-
-  const isDarwin = (options.platform ?? process.platform) === "darwin";
 
   const countViewers = (): number => {
     let total = 0;
@@ -1381,6 +1366,34 @@ export function createRemoteBrowsers(
         options.onState({
           browserId: tracked.browserId,
           state: toTabState(event.tab, tracked.viewport),
+        });
+        return;
+      }
+      case "selectPopup": {
+        if (!tabs.has(event.tabId)) {
+          return;
+        }
+        options.onSelectPopup?.({
+          browserId: event.tabId,
+          popupId: event.popup.popupId,
+          bounds: event.popup.bounds,
+          multiple: event.popup.multiple,
+          options: event.popup.options,
+        });
+        return;
+      }
+      case "download": {
+        if (!tabs.has(event.tabId)) {
+          return;
+        }
+        options.onDownload?.({
+          browserId: event.tabId,
+          downloadId: event.download.downloadId,
+          filename: event.download.filename,
+          ...(event.download.url.length > 0 ? { url: event.download.url } : {}),
+          state: event.download.state,
+          receivedBytes: event.download.receivedBytes,
+          totalBytes: event.download.totalBytes,
         });
         return;
       }
@@ -1868,11 +1881,7 @@ export function createRemoteBrowsers(
         };
       }
       case "input": {
-        const clipboardText = await executeInputEvent(
-          tab,
-          command.event,
-          isDarwin,
-        );
+        const clipboardText = await executeInputEvent(tab, command.event);
         const state = toTabState(tab.info(), tracked.viewport);
         return {
           kind: "action",
@@ -1915,6 +1924,30 @@ export function createRemoteBrowsers(
             vp,
           );
         }
+        const state = toTabState(tab.info(), tracked.viewport);
+        return {
+          kind: "action",
+          state,
+          effects: emptyEffects(state),
+        };
+      }
+      case "readDownload": {
+        const chunk = await tracked.engine.readDownloadChunk(
+          command.downloadId,
+          command.offset,
+          command.maxBytes,
+          command.discardOnEof === true,
+        );
+        return {
+          kind: "downloadChunk",
+          downloadId: chunk.downloadId,
+          dataBase64: chunk.dataBase64,
+          totalBytes: chunk.totalBytes,
+          eof: chunk.eof,
+        };
+      }
+      case "discardDownload": {
+        await tracked.engine.discardDownload(command.downloadId);
         const state = toTabState(tab.info(), tracked.viewport);
         return {
           kind: "action",

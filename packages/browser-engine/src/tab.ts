@@ -6,6 +6,7 @@
  * structured `result.effects`, and ack-gated Screencast + human input forwarding.
  */
 
+import { randomUUID } from "node:crypto";
 import { buildAriaSnapshot, parseRawAxNodes } from "./aria-snapshot";
 import type { CdpSession } from "./cdp-session";
 import { BrowserEngineError } from "./errors";
@@ -33,6 +34,7 @@ import type {
   ActionEffects,
   ActionResult,
   ClickOptions,
+  ClipboardActionKind,
   ConsoleEntry,
   ConsoleLevel,
   ConsoleOptions,
@@ -49,6 +51,7 @@ import type {
   NavigateResult,
   NetworkEntry,
   NetworkOptions,
+  PlatformKind,
   PressOptions,
   ReloadOptions,
   ScreencastAttachOptions,
@@ -57,6 +60,8 @@ import type {
   ScreenshotResult,
   ScrollOptions,
   SelectOptions,
+  SelectPopupInfo,
+  SelectPopupOption,
   SnapshotOptions,
   SnapshotRefEntry,
   SnapshotResult,
@@ -110,9 +115,17 @@ export interface BrowserTabInit {
   readonly defaultViewport: Viewport;
   readonly allowedUploadRoots: readonly string[];
   readonly dialogPolicy?: DialogHandlingPolicy;
+  readonly platform?: PlatformKind;
   readonly now?: () => number;
   readonly onStateChange?: (info: TabInfo) => void;
+  readonly onSelectPopup?: (popup: SelectPopupInfo) => void;
   readonly flushPendingAdoptions?: () => Promise<void>;
+}
+
+interface PendingSelectPopup {
+  readonly objectId: string;
+  readonly multiple: boolean;
+  readonly optionCount: number;
 }
 
 function estimateNetworkEntryBytes(entry: MutableNetworkRecord): number {
@@ -237,10 +250,13 @@ export class BrowserTab {
   readonly #session: CdpSession;
   readonly #allowedUploadRoots: readonly string[];
   readonly #dialogPolicy: DialogHandlingPolicy | undefined;
+  readonly #platform: PlatformKind;
   readonly #now: () => number;
   readonly #onStateChange: ((info: TabInfo) => void) | undefined;
+  readonly #onSelectPopup: ((popup: SelectPopupInfo) => void) | undefined;
   readonly #flushPendingAdoptions: (() => Promise<void>) | undefined;
   readonly #screencast: ScreencastController;
+  readonly #pendingSelectPopups = new Map<string, PendingSelectPopup>();
   readonly #consoleBuffer = new RingBuffer<StoredConsoleEntry>({
     maxItems: MAX_CONSOLE_ENTRIES,
   });
@@ -283,8 +299,14 @@ export class BrowserTab {
     this.#session = init.session;
     this.#allowedUploadRoots = [...init.allowedUploadRoots];
     this.#dialogPolicy = init.dialogPolicy;
+    this.#platform =
+      init.platform ??
+      (process.platform === "darwin" || process.platform === "win32"
+        ? process.platform
+        : "linux");
     this.#now = init.now ?? ((): number => Date.now());
     this.#onStateChange = init.onStateChange;
+    this.#onSelectPopup = init.onSelectPopup;
     this.#flushPendingAdoptions = init.flushPendingAdoptions;
     this.#createdAt = this.#now();
     this.#lastActivityAt = this.#createdAt;
@@ -383,6 +405,10 @@ export class BrowserTab {
     return this.#disposed;
   }
 
+  public mainFrameId(): string | undefined {
+    return this.#mainFrameId;
+  }
+
   public setController(mode: ControllerMode): TabInfo {
     this.#controller = mode;
     this.#touch();
@@ -454,6 +480,12 @@ export class BrowserTab {
           clickCount: event.clickCount ?? (event.action === "move" ? 0 : 1),
           modifiers: event.modifiers ?? 0,
         });
+        if (
+          event.action === "down" &&
+          (event.button === undefined || event.button === "left")
+        ) {
+          await this.#maybeEmitSelectPopupAtPoint(event.x, event.y);
+        }
         return;
       }
       case "wheel": {
@@ -480,12 +512,170 @@ export class BrowserTab {
             : {}),
           modifiers: event.modifiers ?? 0,
         });
+        if (
+          event.action === "down" &&
+          (event.key === " " ||
+            event.key === "Spacebar" ||
+            event.key === "F4" ||
+            (event.key === "ArrowDown" && ((event.modifiers ?? 0) & 1) !== 0))
+        ) {
+          await this.#maybeEmitSelectPopupForActive();
+        }
         return;
       }
       case "insertText": {
         await this.#session.send("Input.insertText", {
           text: event.text,
         });
+      }
+    }
+  }
+
+  /**
+   * Apply a human-selected `<select>` popup choice (or dismiss when `selectedIndices === null`),
+   * updating the DOM `<select>` value and firing `input` + `change` events.
+   */
+  public async respondToSelectPopup(
+    popupId: string,
+    selectedIndices: readonly number[] | null,
+  ): Promise<boolean> {
+    this.#assertOpen();
+    this.#touch();
+    const pending = this.#pendingSelectPopups.get(popupId);
+    if (pending === undefined) {
+      return false;
+    }
+    this.#pendingSelectPopups.delete(popupId);
+    try {
+      if (selectedIndices === null) {
+        return true;
+      }
+      const validIndices = selectedIndices.filter(
+        (idx) => Number.isInteger(idx) && idx >= 0 && idx < pending.optionCount,
+      );
+      await this.#session.send("Runtime.callFunctionOn", {
+        objectId: pending.objectId,
+        arguments: [{ value: validIndices }],
+        returnByValue: true,
+        functionDeclaration: `function(indices) {
+          if (!this || this.tagName !== "SELECT" || this.disabled) return false;
+          const opts = Array.from(this.options || []);
+          const wanted = new Set(indices);
+          if (this.multiple) {
+            for (let i = 0; i < opts.length; i += 1) {
+              const opt = opts[i];
+              if (opt && !opt.disabled && !(opt.parentElement && opt.parentElement.disabled)) {
+                opt.selected = wanted.has(i);
+              }
+            }
+          } else {
+            const picked = indices.find((i) => {
+              const opt = opts[i];
+              return opt && !opt.disabled && !(opt.parentElement && opt.parentElement.disabled);
+            });
+            if (picked === undefined) return false;
+            this.selectedIndex = picked;
+            for (let i = 0; i < opts.length; i += 1) {
+              if (opts[i]) opts[i].selected = i === picked;
+            }
+          }
+          this.dispatchEvent(new Event("input", { bubbles: true }));
+          this.dispatchEvent(new Event("change", { bubbles: true }));
+          return true;
+        }`,
+      });
+      this.#screencast.notifyMotionActivity();
+      return true;
+    } finally {
+      await this.#releaseRemoteObject(pending.objectId);
+    }
+  }
+
+  /**
+   * Perform a human clipboard action (`copy` / `cut` / `paste` / `selectAll`) safely across
+   * `<input>`, `<textarea>`, `contentEditable`, and regular document selections while strictly
+   * respecting `secretTaint` and `<input type="password">`.
+   */
+  public async clipboardAction(
+    action: ClipboardActionKind,
+    text?: string,
+  ): Promise<string | undefined> {
+    this.#assertOpen();
+    this.#touch();
+    switch (action) {
+      case "paste": {
+        if (text !== undefined && text.length > 0) {
+          await this.#session.send("Input.insertText", { text });
+          this.#screencast.notifyMotionActivity();
+        }
+        return undefined;
+      }
+      case "selectAll": {
+        const mod = this.#platform === "darwin" ? 4 : 2;
+        await this.#session.send("Input.dispatchKeyEvent", {
+          type: "keyDown",
+          key: "a",
+          code: "KeyA",
+          modifiers: mod,
+        });
+        await this.#session.send("Input.dispatchKeyEvent", {
+          type: "keyUp",
+          key: "a",
+          code: "KeyA",
+          modifiers: mod,
+        });
+        return undefined;
+      }
+      case "copy":
+      case "cut": {
+        if (this.#secretTaint) {
+          return undefined;
+        }
+        const isCut = action === "cut";
+        const res = await this.#session.send("Runtime.evaluate", {
+          expression: `(() => {
+            let active = document.activeElement;
+            while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+              active = active.shadowRoot.activeElement;
+            }
+            if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
+              if (active.tagName === "INPUT" && String(active.type || "").toLowerCase() === "password") {
+                return "";
+              }
+              const val = typeof active.value === "string" ? active.value : "";
+              const start = typeof active.selectionStart === "number" ? active.selectionStart : 0;
+              const end = typeof active.selectionEnd === "number" ? active.selectionEnd : start;
+              const selected = end > start ? val.slice(start, end) : "";
+              if (${String(isCut)} && selected.length > 0 && !active.readOnly && !active.disabled) {
+                active.value = val.slice(0, start) + val.slice(end);
+                try {
+                  active.setSelectionRange(start, start);
+                } catch {}
+                active.dispatchEvent(new Event("input", { bubbles: true }));
+                active.dispatchEvent(new Event("change", { bubbles: true }));
+              }
+              return selected;
+            }
+            const sel = String(window.getSelection?.()?.toString() ?? "");
+            if (${String(isCut)} && sel.length > 0) {
+              try {
+                document.execCommand?.("cut");
+              } catch {}
+            }
+            return sel;
+          })()`,
+          returnByValue: true,
+        });
+        if (isCut) {
+          this.#screencast.notifyMotionActivity();
+        }
+        const resultObj = readRecord(res, "result");
+        const val = resultObj !== undefined ? resultObj.value : undefined;
+        return typeof val === "string" ? val : "";
+      }
+      default: {
+        const unreachable: never = action;
+        return unreachable;
       }
     }
   }
@@ -1233,6 +1423,7 @@ export class BrowserTab {
     this.#networkBuffer.clear();
     this.#consoleBuffer.clear();
     this.#refMap.clear();
+    this.#clearPendingSelectPopups();
     this.#session.dispose();
   }
 
@@ -1292,6 +1483,173 @@ export class BrowserTab {
     this.#refMap.clear();
     this.#lastSnapshotKey = null;
     this.#lastSnapshotLines = null;
+    this.#clearPendingSelectPopups();
+  }
+
+  #clearPendingSelectPopups(): void {
+    if (this.#pendingSelectPopups.size === 0) {
+      return;
+    }
+    const entries = [...this.#pendingSelectPopups.values()];
+    this.#pendingSelectPopups.clear();
+    for (const item of entries) {
+      void this.#releaseRemoteObject(item.objectId);
+    }
+  }
+
+  async #maybeEmitSelectPopupAtPoint(x: number, y: number): Promise<void> {
+    if (this.#onSelectPopup === undefined || this.#disposed) {
+      return;
+    }
+    try {
+      const res = await this.#session.send("Runtime.evaluate", {
+        expression: `(() => {
+          let el = document.elementFromPoint(${String(x)}, ${String(y)});
+          while (el && el.shadowRoot) {
+            const inner = el.shadowRoot.elementFromPoint(${String(x)}, ${String(y)});
+            if (!inner || inner === el) break;
+            el = inner;
+          }
+          const sel = el && typeof el.closest === "function" ? el.closest("select") : null;
+          if (!sel || sel.disabled || (sel.size || 0) > 1) return null;
+          return sel;
+        })()`,
+        returnByValue: false,
+      });
+      await this.#inspectSelectRemoteResult(res);
+    } catch {
+      // Ignore probe failures on restricted pages or mock CDP servers without elementFromPoint.
+    }
+  }
+
+  async #maybeEmitSelectPopupForActive(): Promise<void> {
+    if (this.#onSelectPopup === undefined || this.#disposed) {
+      return;
+    }
+    try {
+      const res = await this.#session.send("Runtime.evaluate", {
+        expression: `(() => {
+          let el = document.activeElement;
+          while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+            el = el.shadowRoot.activeElement;
+          }
+          if (!el || el.tagName !== "SELECT" || el.disabled || (el.size || 0) > 1) return null;
+          return el;
+        })()`,
+        returnByValue: false,
+      });
+      await this.#inspectSelectRemoteResult(res);
+    } catch {
+      // Ignore probe failures.
+    }
+  }
+
+  async #inspectSelectRemoteResult(
+    res: Readonly<Record<string, unknown>>,
+  ): Promise<void> {
+    if (this.#onSelectPopup === undefined || this.#disposed) {
+      return;
+    }
+    const resultObj = readRecord(res, "result");
+    const objectId =
+      resultObj !== undefined ? readString(resultObj, "objectId") : undefined;
+    if (objectId === undefined) {
+      return;
+    }
+    let retained = false;
+    try {
+      const details = await this.#session.send("Runtime.callFunctionOn", {
+        objectId,
+        returnByValue: true,
+        functionDeclaration: `function() {
+          if (!this || this.tagName !== "SELECT" || this.disabled || (this.size || 0) > 1) {
+            return null;
+          }
+          const r = this.getBoundingClientRect();
+          const options = Array.from(this.options || []).map((opt, index) => {
+            const parent = opt.parentElement;
+            const inGroup = parent && parent.tagName === "OPTGROUP";
+            return {
+              index,
+              label: String(opt.label || opt.text || ""),
+              disabled: Boolean(opt.disabled || (inGroup && parent.disabled)),
+              selected: Boolean(opt.selected),
+              ...(inGroup && parent.label ? { groupLabel: String(parent.label) } : {}),
+            };
+          });
+          return {
+            bounds: {
+              x: Math.round(r.left),
+              y: Math.round(r.top),
+              width: Math.max(1, Math.round(r.width)),
+              height: Math.max(1, Math.round(r.height)),
+            },
+            multiple: Boolean(this.multiple),
+            options,
+          };
+        }`,
+      });
+      const detailObj = readRecord(details, "result");
+      const value =
+        detailObj !== undefined ? readRecord(detailObj, "value") : undefined;
+      if (value === undefined) {
+        return;
+      }
+      const rawBounds = readRecord(value, "bounds");
+      const rawOptions = readArray(value, "options");
+      if (rawBounds === undefined || rawOptions === undefined) {
+        return;
+      }
+      const bx = readNumber(rawBounds, "x") ?? 0;
+      const by = readNumber(rawBounds, "y") ?? 0;
+      const bw = readNumber(rawBounds, "width") ?? 160;
+      const bh = readNumber(rawBounds, "height") ?? 28;
+      const multiple = readBoolean(value, "multiple") === true;
+      const options: SelectPopupOption[] = [];
+      for (const item of rawOptions) {
+        if (!isRecord(item)) {
+          continue;
+        }
+        const index = readNumber(item, "index");
+        const label = readString(item, "label");
+        if (index === undefined || label === undefined) {
+          continue;
+        }
+        const disabled = readBoolean(item, "disabled");
+        const selected = readBoolean(item, "selected");
+        const groupLabel = readString(item, "groupLabel");
+        options.push({
+          index,
+          label,
+          ...(disabled === true ? { disabled: true } : {}),
+          ...(selected === true ? { selected: true } : {}),
+          ...(groupLabel !== undefined && groupLabel.length > 0
+            ? { groupLabel }
+            : {}),
+        });
+      }
+      if (options.length === 0) {
+        return;
+      }
+      this.#clearPendingSelectPopups();
+      const popupId = `sel_${randomUUID().slice(0, 12)}`;
+      this.#pendingSelectPopups.set(popupId, {
+        objectId,
+        multiple,
+        optionCount: options.length,
+      });
+      retained = true;
+      this.#onSelectPopup({
+        popupId,
+        bounds: { x: bx, y: by, width: bw, height: bh },
+        multiple,
+        options,
+      });
+    } finally {
+      if (!retained) {
+        await this.#releaseRemoteObject(objectId);
+      }
+    }
   }
 
   #bindCdpEvents(): void {

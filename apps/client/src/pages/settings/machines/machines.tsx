@@ -20,6 +20,7 @@ import { useSshHosts } from "../../../services/ssh-hosts";
 import { emptyStyle, EntityRow, SectionHeader } from "../section";
 import { SshDetailsDialog } from "../ssh/ssh-details-dialog";
 import { SshHostsSection } from "../ssh/ssh-hosts";
+import { DesktopBrowserNodeCard } from "./desktop-browser-node";
 import {
   MachineDetail,
   machineStatus,
@@ -170,6 +171,7 @@ export function Machines(props: {
             layout={props.layout}
           />
         </If>
+        <DesktopBrowserNodeCard phone={phone()} />
       </SmoothScroll>
       {/* Keep the details outside the list so wheel events at either end cannot scroll Machines. */}
       <If when={sshHost()}>

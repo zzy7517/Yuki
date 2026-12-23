@@ -12,6 +12,7 @@
  * - Screencast frames stay far below `REMOTE_MAX_FRAME_BYTES` (4 MiB) and use a strict single-frame
  *   ack window (`BROWSER_STREAM_ACK_WINDOW = 1`) so browser frames never stall `session.record`.
  */
+import type { AttachmentView } from "./product";
 import { base64EncodedLength } from "./runtime-inventory";
 
 /** Default persistent named profile shared across workspaces unless overridden. */
@@ -19,6 +20,9 @@ export const BROWSER_DEFAULT_PROFILE = "default";
 
 /** Maximum raw JPEG byte budget for a single screencast frame (256 KiB). */
 export const BROWSER_MAX_FRAME_BYTES = 256 * 1024;
+
+/** Maximum raw byte budget for one chunked download transfer over wire/SSH (256 KiB). */
+export const BROWSER_DOWNLOAD_CHUNK_BYTES = 256 * 1024;
 
 /** Maximum unacknowledged screencast frames allowed in flight per `(browserId, viewerId)` stream. */
 export const BROWSER_STREAM_ACK_WINDOW = 1;
@@ -56,6 +60,7 @@ export const WORKSPACE_BROWSER_EVENT_NAMES = [
   "state",
   "dialog",
   "selectPopup",
+  "download",
   "closed",
 ] as const;
 
@@ -385,6 +390,30 @@ export interface WorkspaceBrowserSelectPopupEvent {
   readonly options: readonly BrowserSelectOption[];
 }
 
+export type BrowserDownloadState =
+  | "started"
+  | "completed"
+  | "canceled"
+  | "failed";
+
+/**
+ * A `download` event of `taskWorkspace.browsers.<browserId>` reporting isolated node downloads
+ * relayed into Yuki's attachment store for explicit user saving (never auto-executed).
+ */
+export interface WorkspaceBrowserDownloadEvent {
+  readonly kind: "download";
+  readonly browserId: string;
+  readonly downloadId: string;
+  readonly filename: string;
+  readonly url?: string;
+  readonly state: BrowserDownloadState;
+  readonly receivedBytes?: number;
+  readonly totalBytes?: number;
+  /** Host-staged attachment ready for download via Yuki's attachment/file-saver pipeline. */
+  readonly attachment?: AttachmentView;
+  readonly message?: string;
+}
+
 /** A `closed` event of `taskWorkspace.browsers.<browserId>`. */
 export interface WorkspaceBrowserClosedEvent {
   readonly kind: "closed";
@@ -399,6 +428,7 @@ export type WorkspaceBrowserEvent =
   | WorkspaceBrowserStateEvent
   | WorkspaceBrowserDialogEvent
   | WorkspaceBrowserSelectPopupEvent
+  | WorkspaceBrowserDownloadEvent
   | WorkspaceBrowserClosedEvent;
 
 export type WorkspaceBrowserEventKind = WorkspaceBrowserEvent["kind"];
@@ -409,6 +439,7 @@ export interface WorkspaceBrowserEventPayloads {
   readonly state: WorkspaceBrowserStateEvent;
   readonly dialog: WorkspaceBrowserDialogEvent;
   readonly selectPopup: WorkspaceBrowserSelectPopupEvent;
+  readonly download: WorkspaceBrowserDownloadEvent;
   readonly closed: WorkspaceBrowserClosedEvent;
 }
 
@@ -592,6 +623,19 @@ export type BrowserCommand =
   | {
       readonly kind: "setViewport";
       readonly viewport: BrowserViewport;
+    }
+  | {
+      readonly kind: "readDownload";
+      readonly downloadId: string;
+      readonly offset: number;
+      /** Clamped to `<= BROWSER_DOWNLOAD_CHUNK_BYTES`. */
+      readonly maxBytes: number;
+      /** Remove the staged file on the node once the final chunk has been read. */
+      readonly discardOnEof?: boolean;
+    }
+  | {
+      readonly kind: "discardDownload";
+      readonly downloadId: string;
     };
 
 export interface BrowserActionCommandResult {
@@ -644,6 +688,14 @@ export interface BrowserWaitResult {
   readonly effects: BrowserActionEffects;
 }
 
+export interface BrowserDownloadChunkResult {
+  readonly kind: "downloadChunk";
+  readonly downloadId: string;
+  readonly dataBase64: string;
+  readonly totalBytes: number;
+  readonly eof: boolean;
+}
+
 export type BrowserCommandResult =
   | BrowserActionCommandResult
   | BrowserSnapshotResult
@@ -651,7 +703,8 @@ export type BrowserCommandResult =
   | BrowserConsoleResult
   | BrowserNetworkResult
   | BrowserEvaluateResult
-  | BrowserWaitResult;
+  | BrowserWaitResult
+  | BrowserDownloadChunkResult;
 
 /**
  * Authoritative list of browser protocol error codes shared across `@yuki/client-contracts` and

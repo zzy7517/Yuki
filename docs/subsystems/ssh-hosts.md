@@ -74,10 +74,10 @@
 
 ## 内嵌浏览器节点
 
-已连接的 SSH 机器（包括 SSH Linux 开发机与 `MacBook-Pro-96` 等 SSH Mac 节点）由[远端浏览器管理器](../../apps/remote/src/daemon/browsers.ts)在守护进程内集成 `@yuki/browser-engine`，通过现有 stdio framed RPC 提供 `browser.probe`、`browser.open`、`browser.close`、`browser.command`、`browser.streamAttach`、`browser.streamDetach`、`browser.streamAck` 方法与 `browser.frame`、`browser.state`、`browser.closed` 推送通知，不放宽现有 SSH `ClearAllForwardings=yes` 策略。
+已连接的 SSH 机器（包括 SSH Linux 开发机与 `MacBook-Pro-96` 等 SSH Mac 节点）由[远端浏览器管理器](../../apps/remote/src/daemon/browsers.ts)在守护进程内集成 `@yuki/browser-engine`，通过现有 stdio framed RPC 提供 `browser.probe`、`browser.open`、`browser.close`、`browser.command`、`browser.streamAttach`、`browser.streamDetach`、`browser.streamAck` 方法与 `browser.frame`、`browser.state`、`browser.selectPopup`、`browser.download`、`browser.closed` 推送通知，不放宽现有 SSH `ClearAllForwardings=yes` 策略。
 
 - 支持托管 Chromium（Linux 使用 `--headless=new`，macOS 节点拉起本机 Chrome/Chromium）与 Attach 本机回环 Chrome（`--remote-debugging-port`，不接入 Aside）。
 - 仅在存在活跃远端 viewer 时开启 Screencast；单帧受 `BROWSER_FRAME_MAX_BYTES`（256 KiB）与每 viewer 单帧 `BROWSER_STREAM_ACK_WINDOW = 1` 门控，并在连接写背压时让位于 `session.record` 与 `mcp.write`。客户端断开时立即停流；守护进程退出或无连接且无存活会话空闲超时后自动回收托管 Chromium 子进程（不终止 Attach 模式的外部 Chrome）。
-- 主机侧由 [SshBrowsers](../../apps/host/src/ssh/browsers.ts)（通过 `SshHosts.browsers()` 获取）将在线 SSH 机器映射为 `ssh:<machineId>` 浏览器执行节点：SSH Linux 工作区默认落在该机器本地执行并直连远端 `127.0.0.1`；跨机路由到在线 Mac 节点时不透传本机工作区 `workspaceRoot`（上传校验失败关闭）。旧版未声明 `browser.*` 能力的守护进程标记为 `unavailable` 并在打开时返回 `browser_unavailable`，离线机器返回 `machine_offline` 且绝不回退到本机。
+- 主机侧由 [SshBrowsers](../../apps/host/src/ssh/browsers.ts) 的 `attachToRegistry` / `attachSshBrowserNodes` 在 [Tasks](../../apps/host/src/tasks/index.ts) 启动时自动接入 [TaskBrowsers](../../apps/host/src/tasks/browser.ts) 与 [BrowserNodeRegistry](../../apps/host/src/tasks/browser-registry.ts)：在线 SSH 机器自动登记为 `ssh:<machineId>` 节点并支持按机器名/标签路由（如 `MacBook-Pro-96`），断连自动摘除并向所有订阅客户端发送 `closed(node_disconnected)`；SSH Linux 工作区默认落在该机器本地执行并直连远端 `127.0.0.1`；跨机路由到在线 Mac 节点时不透传本机工作区 `workspaceRoot` 且硬拦截跨机文件上传（`browser_policy_denied`）。旧版未声明 `browser.*` 能力的守护进程标记为 `unavailable` 并在打开时返回 `browser_unavailable`，离线机器返回 `machine_offline` 且绝不回退到本机。
 
-验证：`apps/remote/test/browsers.test.ts` 与 `apps/host/test/ssh-browsers.test.ts`。
+验证：`apps/remote/test/browsers.test.ts`、`apps/host/test/ssh-browsers.test.ts` 与 `apps/host/test/browser-w3-e2e.test.ts`。

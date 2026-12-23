@@ -2,17 +2,19 @@
  * Scripted host fixture for `CenterBrowserTabView`, `CenterAddMenu` node selection,
  * `CenterTabBar`, and `CenterTabBody` stream attach/detach/ack/reconnect tests.
  */
-import type {
-  BrowserControlAction,
-  BrowserInputEvent,
-  BrowserNavigateAction,
-  BrowserNodeView,
-  BrowserTabState,
-  WorkspaceBrowserEvent,
-  WorkspaceBrowserInfo,
-  WorkspaceTarget,
+import {
+  browserEventTarget,
+  resolveBrowserProfile,
+  type BrowserControlAction,
+  type BrowserInputEvent,
+  type BrowserNavigateAction,
+  type BrowserNodeView,
+  type BrowserProfileSpec,
+  type BrowserTabState,
+  type WorkspaceBrowserEvent,
+  type WorkspaceBrowserInfo,
+  type WorkspaceTarget,
 } from "@yuki/client-contracts";
-import { browserEventTarget } from "@yuki/client-contracts";
 import { initialWireState, WireError } from "@yuki/client-contracts/wire";
 import {
   colorScheme,
@@ -39,6 +41,7 @@ import {
   createCenterTabsController,
   MAIN_TAB_ID,
 } from "../../src/pages/chat/center-tabs-state";
+import { AttachmentFiles } from "../../src/services/attachment-files";
 import { createHost, Host } from "../../src/services/host";
 import { Button } from "../../src/ui";
 
@@ -257,6 +260,9 @@ function Fixture(props: { scenario: BrowserScenario }) {
         NODES.find((one) => one.nodeId === requestedNode) ?? NODES[0]!;
       const initialUrl =
         typeof args.url === "string" ? args.url : "about:blank";
+      const profile = resolveBrowserProfile(
+        args.profile as BrowserProfileSpec | undefined,
+      ) ?? { kind: "named", name: "default" };
       const info: WorkspaceBrowserInfo = {
         browserId,
         nodeId: node.nodeId,
@@ -264,7 +270,7 @@ function Fixture(props: { scenario: BrowserScenario }) {
         nodeLabel: node.label,
         ...(node.machineId ? { machineId: node.machineId } : {}),
         mode: node.defaultMode,
-        profile: { kind: "named", name: "default" },
+        profile,
         open: true,
         startedAt: Date.now(),
         url: initialUrl,
@@ -281,7 +287,9 @@ function Fixture(props: { scenario: BrowserScenario }) {
       };
       browsers.set(browserId, info);
       lastBrowserId = browserId;
-      record(`taskWorkspace.browserOpen:${node.nodeId}`);
+      const profileTag =
+        profile.kind === "incognito" ? "incognito" : `named:${profile.name}`;
+      record(`taskWorkspace.browserOpen:${node.nodeId}:${profileTag}`);
       return { browser: info };
     }
     if (action === "browserAttach") {
@@ -366,7 +374,11 @@ function Fixture(props: { scenario: BrowserScenario }) {
     if (action === "browserInput") {
       const browserId = String(args.browserId);
       const ev = args.event as BrowserInputEvent;
-      record(`taskWorkspace.browserInput:${browserId}:${ev.kind}`);
+      const extra =
+        ev.kind === "selectPopupResponse"
+          ? `:${ev.selectedIndices === null ? "null" : ev.selectedIndices.join(",")}`
+          : "";
+      record(`taskWorkspace.browserInput:${browserId}:${ev.kind}${extra}`);
       return { ok: true };
     }
     if (action === "browserClose") {
@@ -422,6 +434,41 @@ function Fixture(props: { scenario: BrowserScenario }) {
     });
   }
 
+  function pushSelectPopup() {
+    if (!lastBrowserId) return;
+    emitBrowserEvent(lastBrowserId, {
+      kind: "selectPopup",
+      browserId: lastBrowserId,
+      popupId: "sel-1",
+      bounds: { x: 80, y: 120, width: 180, height: 32 },
+      multiple: false,
+      options: [
+        { index: 0, label: "Staging", selected: true },
+        { index: 1, label: "Production" },
+        { index: 2, label: "Locked", disabled: true },
+      ],
+    });
+  }
+
+  function pushDownload() {
+    if (!lastBrowserId) return;
+    emitBrowserEvent(lastBrowserId, {
+      kind: "download",
+      browserId: lastBrowserId,
+      downloadId: "dl-1",
+      filename: "report.csv",
+      state: "completed",
+      receivedBytes: 2048,
+      totalBytes: 2048,
+      attachment: {
+        id: "att-dl-1",
+        name: "report.csv",
+        contentType: "application/octet-stream",
+        size: 2048,
+      },
+    });
+  }
+
   function pushClosed() {
     if (!lastBrowserId) return;
     emitBrowserEvent(lastBrowserId, {
@@ -431,26 +478,38 @@ function Fixture(props: { scenario: BrowserScenario }) {
     });
   }
 
+  const mockAttachments = {
+    save: async (file: { id: string; name: string }) => {
+      record(`attachmentFiles.save:${file.id}:${file.name}`);
+    },
+    busy: () => undefined,
+    writer: () => null,
+  };
+
   return (
     <Host.Provider value={host}>
-      <Palette.Provider
-        value={() =>
-          palette(colorScheme() === "dark" ? "dark" : "light", "default")
-        }
-      >
-        <Screen.Provider value={layout}>
-          <FixtureShell
-            controller={controller}
-            sent={sent}
-            pushFrame={pushFrame}
-            pushAgentState={pushAgentState}
-            pushDialog={pushDialog}
-            pushClosed={pushClosed}
-            disconnect={() => pushHostState("reconnecting")}
-            reconnect={() => pushHostState("open")}
-          />
-        </Screen.Provider>
-      </Palette.Provider>
+      <AttachmentFiles.Provider value={mockAttachments}>
+        <Palette.Provider
+          value={() =>
+            palette(colorScheme() === "dark" ? "dark" : "light", "default")
+          }
+        >
+          <Screen.Provider value={layout}>
+            <FixtureShell
+              controller={controller}
+              sent={sent}
+              pushFrame={pushFrame}
+              pushAgentState={pushAgentState}
+              pushDialog={pushDialog}
+              pushSelectPopup={pushSelectPopup}
+              pushDownload={pushDownload}
+              pushClosed={pushClosed}
+              disconnect={() => pushHostState("reconnecting")}
+              reconnect={() => pushHostState("open")}
+            />
+          </Screen.Provider>
+        </Palette.Provider>
+      </AttachmentFiles.Provider>
     </Host.Provider>
   );
 }
@@ -461,6 +520,8 @@ function FixtureShell(props: {
   pushFrame: () => void;
   pushAgentState: () => void;
   pushDialog: () => void;
+  pushSelectPopup: () => void;
+  pushDownload: () => void;
   pushClosed: () => void;
   disconnect: () => void;
   reconnect: () => void;
@@ -486,6 +547,8 @@ function FixtureShell(props: {
         <Button label="Push frame" onPress={props.pushFrame} />
         <Button label="Push agent state" onPress={props.pushAgentState} />
         <Button label="Push dialog" onPress={props.pushDialog} />
+        <Button label="Push select" onPress={props.pushSelectPopup} />
+        <Button label="Push download" onPress={props.pushDownload} />
         <Button label="Push closed" onPress={props.pushClosed} />
         <Button label="Drop host" onPress={props.disconnect} />
         <Button label="Reconnect host" onPress={props.reconnect} />

@@ -82,6 +82,14 @@ if [ ! -f "$host/runtime/supervisor.mjs" ]; then
   printf '%s\\n' '{"failure":"start","detail":"The packaged Yuki host is missing."}'
   exit 1
 fi
+if [ "\${1:-}" = "--browser-agent" ]; then
+  shift
+  if [ ! -f "$host/runtime/browser-agent.mjs" ]; then
+    printf '%s\\n' '{"type":"fatal","message":"The packaged browser companion is missing."}'
+    exit 1
+  fi
+  exec "$node" "$host/runtime/browser-agent.mjs" "$@"
+fi
 exec "$node" "$host/runtime/desktop-launch.mjs"
 `;
 }
@@ -270,6 +278,11 @@ export function deployHost(root, dest) {
     join(dest, "desktop-launch.mjs"),
   );
   chmodSync(join(dest, "desktop-launch.mjs"), 0o755);
+  copyFileSync(
+    join(root, "apps/host/browser-agent.mjs"),
+    join(dest, "browser-agent.mjs"),
+  );
+  chmodSync(join(dest, "browser-agent.mjs"), 0o755);
   if (!existsSync(join(dest, "supervisor.mjs"))) {
     throw new Error("Deployed host is missing supervisor.mjs");
   }

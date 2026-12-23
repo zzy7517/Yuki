@@ -45,7 +45,12 @@
     "statusBar": true,
     "process": {
       "execute": ["env", "cmd.exe"],
-      "env": ["XDG_DATA_HOME", "YUKI_HOST_ORIGIN", "FLATPAK_ID"]
+      "env": [
+        "XDG_DATA_HOME",
+        "YUKI_HOST_ORIGIN",
+        "YUKI_BROWSER_AGENT_PATH",
+        "FLATPAK_ID"
+      ]
     },
     "application": true
   },

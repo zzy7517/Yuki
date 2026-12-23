@@ -60,6 +60,7 @@ import type {
   BrowserCloseReason,
   BrowserCommandResult,
   BrowserCursorKind,
+  BrowserDownloadState,
   BrowserNodeCloseParams,
   BrowserNodeCloseReply,
   BrowserNodeCommandParams,
@@ -73,6 +74,7 @@ import type {
   BrowserNodeStreamAttachReply,
   BrowserNodeStreamDetachParams,
   BrowserNodeStreamDetachReply,
+  BrowserSelectOption,
   BrowserTabState,
   LayerAction,
   LayerGuide,
@@ -644,6 +646,8 @@ export type NotificationName = keyof Notifications;
 export interface DaemonNotifications {
   readonly "browser.frame": RemoteBrowserFrameNotification;
   readonly "browser.state": RemoteBrowserStateNotification;
+  readonly "browser.selectPopup": RemoteBrowserSelectPopupNotification;
+  readonly "browser.download": RemoteBrowserDownloadNotification;
   readonly "browser.closed": RemoteBrowserClosedNotification;
 }
 
@@ -710,6 +714,32 @@ export type RemoteBrowserFrameNotification = WirePayload<{
 export type RemoteBrowserStateNotification = WirePayload<{
   readonly browserId: string;
   readonly state: BrowserTabState;
+}>;
+
+/** Daemon -> host notification emitted when a `<select>` popup opens on a remote browser tab. */
+export type RemoteBrowserSelectPopupNotification = WirePayload<{
+  readonly browserId: string;
+  readonly popupId: string;
+  readonly bounds: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  };
+  readonly multiple: boolean;
+  readonly options: readonly BrowserSelectOption[];
+}>;
+
+/** Daemon -> host notification emitted when an isolated download starts, completes, or cancels. */
+export type RemoteBrowserDownloadNotification = WirePayload<{
+  readonly browserId: string;
+  readonly downloadId: string;
+  readonly filename: string;
+  readonly url?: string;
+  readonly state: BrowserDownloadState;
+  readonly receivedBytes?: number;
+  readonly totalBytes?: number;
+  readonly message?: string;
 }>;
 
 /** Daemon -> host notification emitted when a remote browser tab terminates. */

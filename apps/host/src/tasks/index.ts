@@ -506,6 +506,7 @@ interface TasksDeps {
         | "probe"
         | "list"
         | "terminal"
+        | "browsers"
       >
     | undefined;
   /** The host's data directory. */
@@ -557,6 +558,7 @@ export class Tasks {
   readonly #terminals: TaskTerminals;
   /** Embedded browser orchestration & multi-node routing (`browser.ts`). */
   readonly #browsers: TaskBrowsers;
+  readonly #offSshBrowsers: (() => void) | undefined;
   get browsers(): TaskBrowsers {
     return this.#browsers;
   }
@@ -686,6 +688,7 @@ export class Tasks {
     this.#browsers = new TaskBrowsers({
       wire: deps.wire,
       workspace: this.#workspacePanel,
+      attachments: deps.attachments,
       primary: { id: deps.primary.id, name: deps.primary.name },
       dataDir: deps.dataDir,
       warn: deps.warn,
@@ -707,6 +710,9 @@ export class Tasks {
         ? {}
         : { createLocalEngine: deps.browsers.createLocalEngine }),
     });
+    this.#offSshBrowsers = deps.ssh
+      ?.browsers()
+      .attachToRegistry(this.#browsers);
     this.#runner = new TaskRunner({
       store: deps.store,
       dataDir: deps.dataDir,
@@ -3211,6 +3217,7 @@ export class Tasks {
       if (inboxClock !== undefined) clearInterval(inboxClock);
       this.#deps.conversationDrafts.dispose();
       this.#terminals.dispose();
+      this.#offSshBrowsers?.();
       void this.#browsers.dispose();
       this.#cleanup.stop();
       this.#archiver.stop();

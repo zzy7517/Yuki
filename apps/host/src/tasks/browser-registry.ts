@@ -17,7 +17,7 @@ import {
 } from "./browser-nodes";
 import type { BoundCheckout } from "./task-workspace";
 
-const CLIENT_NODE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+const CLIENT_NODE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 
 export class BrowserNodeRegistry {
   readonly #nodes = new Map<string, BrowserNodeAdapter>();
@@ -67,7 +67,7 @@ export class BrowserNodeRegistry {
     const nodeId =
       requested !== undefined && requested.length > 0
         ? requested
-        : `client:${randomUUID().slice(0, 12)}`;
+        : `client-${randomUUID().slice(0, 12)}`;
     if (!CLIENT_NODE_ID_RE.test(nodeId)) {
       throw new Refusal("bad_request", `Invalid client nodeId: ${nodeId}`);
     }
@@ -184,20 +184,66 @@ export class BrowserNodeRegistry {
       }
       return readyClient;
     }
-    const direct = this.#nodes.get(selector);
-    if (direct === undefined) {
+    const trimmed = selector.trim();
+    const direct = this.#nodes.get(trimmed);
+    if (direct !== undefined) {
+      if (direct.status() !== "ready") {
+        throw new Refusal(
+          "browser_unavailable",
+          `Browser node "${trimmed}" is ${direct.status()}`,
+        );
+      }
+      return direct;
+    }
+    const byMachineId = this.#byMachine.get(trimmed);
+    if (byMachineId !== undefined) {
+      const byMachineNode = this.#nodes.get(byMachineId);
+      if (byMachineNode !== undefined) {
+        if (byMachineNode.status() !== "ready") {
+          throw new Refusal(
+            "browser_unavailable",
+            `Browser node "${trimmed}" is ${byMachineNode.status()}`,
+          );
+        }
+        return byMachineNode;
+      }
+    }
+    const exactMatches: BrowserNodeAdapter[] = [];
+    const lowerSelector = trimmed.toLowerCase();
+    const insensitiveMatches: BrowserNodeAdapter[] = [];
+    for (const node of this.#nodes.values()) {
+      const candidates = [node.label, ...(node.aliases ?? [])].filter(
+        (value) => value.length > 0,
+      );
+      if (candidates.includes(trimmed)) {
+        exactMatches.push(node);
+      } else if (
+        candidates.some((value) => value.toLowerCase() === lowerSelector)
+      ) {
+        insensitiveMatches.push(node);
+      }
+    }
+    const matched = exactMatches.length > 0 ? exactMatches : insensitiveMatches;
+    if (matched.length > 1) {
       throw new Refusal(
-        "browser_unavailable",
-        `Unknown browser node "${selector}"`,
+        "bad_request",
+        `Multiple browser nodes match "${trimmed}"; specify an explicit nodeId`,
       );
     }
-    if (direct.status() !== "ready") {
-      throw new Refusal(
-        "browser_unavailable",
-        `Browser node "${selector}" is ${direct.status()}`,
-      );
+    const single = matched[0];
+    if (single !== undefined) {
+      if (single.status() !== "ready") {
+        throw new Refusal(
+          "browser_unavailable",
+          `Browser node "${single.label}" is ${single.status()}`,
+        );
+      }
+      return single;
     }
-    return direct;
+    throw new Refusal(
+      "browser_unavailable",
+      `Unknown browser node "${trimmed}"`,
+    );
   }
 
   public async dispose(): Promise<void> {
