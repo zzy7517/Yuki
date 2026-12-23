@@ -144,8 +144,204 @@ const baseProjects: ProjectView[] = [
   },
 ];
 
+function buildCrowdedTasks(): BoardTaskView[] {
+  const historicalDone: BoardTaskView[] = Array.from(
+    { length: 215 },
+    (_, i) => {
+      const num = i + 1;
+      const proj = baseProjects[i % baseProjects.length]!;
+      return {
+        id: `t-done-${num}`,
+        number: num,
+        title: `历史已完成任务 #${num}`,
+        status: "done",
+        projectId: proj.id,
+        projectIds: [proj.id],
+        conversationId: "conv-leader",
+        originConversationId: "conv-leader",
+        createdBy: { kind: "agent", agentId: "ada" },
+        assigneeAgentId: baseAgents[i % baseAgents.length]!.id,
+        runStatus: "completed",
+        lastActivityAt: fixedNow - (300 - i) * 3_600_000,
+        comments: 1,
+        createdAt: fixedNow - (320 - i) * 3_600_000,
+        updatedAt: fixedNow - (300 - i) * 3_600_000,
+      } as unknown as BoardTaskView;
+    },
+  );
+
+  const openSpecs: Array<{
+    number: number;
+    title: string;
+    status: BoardTaskStatus;
+    runStatus: BoardTaskView["runStatus"];
+    queueReason?: string;
+    projectIdx: number;
+    agentId: string;
+  }> = [
+    {
+      number: 247,
+      title: "bot 缓存改造：加载瘦身与冷启动优化",
+      status: "in_review",
+      runStatus: "completed",
+      projectIdx: 0,
+      agentId: "ada",
+    },
+    {
+      number: 251,
+      title: "intl-chat 聊天页面精修与排版校准",
+      status: "in_review",
+      runStatus: "completed",
+      projectIdx: 1,
+      agentId: "mira",
+    },
+    {
+      number: 267,
+      title: "落地「小助手消息」统一路由层",
+      status: "in_review",
+      runStatus: "completed",
+      projectIdx: 0,
+      agentId: "kai",
+    },
+    {
+      number: 275,
+      title: "红娘预约系统：添加跳转入口与状态同步",
+      status: "in_review",
+      runStatus: "completed",
+      projectIdx: 2,
+      agentId: "sora",
+    },
+    {
+      number: 276,
+      title: "红娘小助手优化：显示上下文摘要",
+      status: "in_review",
+      runStatus: "completed",
+      projectIdx: 0,
+      agentId: "ada",
+    },
+    {
+      number: 277,
+      title: "排查 intl-review 必需参数缺失问题",
+      status: "in_progress",
+      runStatus: "running",
+      projectIdx: 1,
+      agentId: "mira",
+    },
+    {
+      number: 278,
+      title: "红娘预约系统：更改预约时段校验逻辑",
+      status: "in_progress",
+      runStatus: "running",
+      projectIdx: 0,
+      agentId: "ada",
+    },
+    {
+      number: 279,
+      title: "同步远端节点配额账本与告警阈值",
+      status: "in_progress",
+      runStatus: "queued",
+      queueReason: "machine_offline",
+      projectIdx: 2,
+      agentId: "sora",
+    },
+    {
+      number: 280,
+      title: "红娘陪聊队列搜不到用户根因排查",
+      status: "in_progress",
+      runStatus: "completed",
+      projectIdx: 1,
+      agentId: "kai",
+    },
+    {
+      number: 281,
+      title: "排查红娘入组但无 VIP 标识边界",
+      status: "in_progress",
+      runStatus: "completed",
+      projectIdx: 0,
+      agentId: "mira",
+    },
+    {
+      number: 282,
+      title: "通常版 CoCo 介绍页数据回落异常",
+      status: "in_progress",
+      runStatus: "failed",
+      projectIdx: 2,
+      agentId: "ada",
+    },
+    {
+      number: 283,
+      title: "排查 intl-chat 聊天接入超时重试",
+      status: "blocked",
+      runStatus: null,
+      projectIdx: 1,
+      agentId: "sora",
+    },
+    {
+      number: 284,
+      title: "Review intl-moderation 策略变更 PR",
+      status: "todo",
+      runStatus: null,
+      projectIdx: 0,
+      agentId: "kai",
+    },
+    {
+      number: 285,
+      title: "调研开源项目 alint-dev 规则集成",
+      status: "todo",
+      runStatus: null,
+      projectIdx: 1,
+      agentId: "mira",
+    },
+    {
+      number: 286,
+      title: "修复 GET /v2/feed 分页游标重复",
+      status: "todo",
+      runStatus: null,
+      projectIdx: 2,
+      agentId: "ada",
+    },
+    {
+      number: 287,
+      title: "排查 guanzhu 列表看不到新关注记录",
+      status: "backlog",
+      runStatus: null,
+      projectIdx: 0,
+      agentId: "kai",
+    },
+  ];
+
+  const activeOpen: BoardTaskView[] = openSpecs.map((spec, idx) => {
+    const proj = baseProjects[spec.projectIdx]!;
+    return {
+      id: `t-open-${spec.number}`,
+      number: spec.number,
+      title: spec.title,
+      status: spec.status,
+      projectId: proj.id,
+      projectIds: [proj.id],
+      conversationId: "conv-leader",
+      originConversationId: "conv-leader",
+      createdBy: { kind: "agent", agentId: "ada" },
+      assigneeAgentId: spec.agentId,
+      runStatus: spec.runStatus,
+      queueReason: spec.queueReason,
+      runStartedAt:
+        spec.runStatus === "running"
+          ? fixedNow - (idx + 1) * 60_000
+          : fixedNow - 20 * 60_000,
+      lastActivityAt: fixedNow - (idx + 1) * 60_000,
+      comments: 2,
+      createdAt: fixedNow - 3_600_000,
+      updatedAt: fixedNow - (idx + 1) * 60_000,
+    } as unknown as BoardTaskView;
+  });
+
+  return [...historicalDone, ...activeOpen];
+}
+
 function buildTasks(scenario: string): BoardTaskView[] {
   if (scenario === "empty") return [];
+  if (scenario === "crowded") return buildCrowdedTasks();
   if (scenario === "long") {
     return buildTasks("dense").map((task) => ({
       ...task,

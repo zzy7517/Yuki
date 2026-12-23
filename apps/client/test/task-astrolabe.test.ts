@@ -1,10 +1,16 @@
 import type { BoardTaskView } from "@yuki/client-contracts";
 import { expect, test } from "nsh/test";
-import { light, sandDark } from "../src/components/theme";
+import { light, palette, sandDark } from "../src/components/theme";
 import {
+  type AstrolabeLabelInput,
+  boxesOverlap,
+  buildAstrolabeInnerRingSvg,
+  buildAstrolabeMaterSvg,
   buildAstrolabeSvg,
+  buildAstrolabeWheelSvg,
   CONSTELLATIONS,
   formatSiderealReadout,
+  layoutAstrolabeLabels,
   normalizeAngleRad,
   projectAstrolabe,
   REAL_STARS,
@@ -127,7 +133,7 @@ test("computes polar rotation, shortest angular path, sidereal readout, and them
     makeTask({ id: "t-1", number: 1, status: "done" }),
     makeTask({ id: "t-2", number: 2, status: "in_review" }),
   ]);
-  for (const palette of [sandDark, light]) {
+  for (const theme of [palette("dark"), sandDark, light]) {
     const svg = buildAstrolabeSvg({
       width: 1200,
       height: 760,
@@ -136,11 +142,174 @@ test("computes polar rotation, shortest angular path, sidereal readout, and them
       projection: proj,
       filter: "all",
       selectedId: "uma-merak",
-      colors: palette,
+      colors: theme,
     });
     expect(svg.startsWith("<svg ")).toBe(true);
     expect(svg.endsWith("</svg>")).toBe(true);
-    expect(svg.includes(palette.warning)).toBe(true);
-    expect(svg.includes("XII")).toBe(true);
+    expect(svg.includes(theme.warning)).toBe(true);
+    // Pure vector Roman numerals & shapes: zero `<text>` font dependencies for usvg/native stability.
+    expect(svg.includes("<text")).toBe(false);
+
+    const mater = buildAstrolabeMaterSvg({
+      width: 1200,
+      height: 760,
+      radius: 260,
+      colors: theme,
+    });
+    const wheel = buildAstrolabeWheelSvg({
+      size: 1440,
+      radius: 260,
+      projection: proj,
+      filter: "all",
+      selectedId: "uma-merak",
+      colors: theme,
+    });
+    const inner = buildAstrolabeInnerRingSvg({
+      size: 180,
+      radius: 260,
+      colors: theme,
+    });
+    for (const layer of [mater, wheel, inner]) {
+      expect(layer.startsWith("<svg ")).toBe(true);
+      expect(layer.endsWith("</svg>")).toBe(true);
+      expect(layer.includes("<text")).toBe(false);
+    }
+    expect(wheel.includes(theme.warning)).toBe(true);
+    expect(wheel.includes('cx="50%" cy="50%" r="50%"')).toBe(true);
+  }
+});
+
+test("spreads active tasks evenly around 360° despite 200+ historical done tasks, avoids duplicate #N names, and resolves all labels with zero overlap", () => {
+  const historicalDone = Array.from({ length: 215 }, (_, i) =>
+    makeTask({
+      id: `done-${i + 1}`,
+      number: i + 1,
+      status: "done",
+      updatedAt: 1000 + i,
+    }),
+  );
+  const openTasks = Array.from({ length: 16 }, (_, i) =>
+    makeTask({
+      id: `open-${i + 1}`,
+      number: 240 + i,
+      status:
+        i < 5
+          ? "in_review"
+          : i < 10
+            ? "in_progress"
+            : i === 10
+              ? "blocked"
+              : "todo",
+      runStatus: i >= 5 && i < 8 ? "running" : i === 8 ? "failed" : undefined,
+      updatedAt: 5000 + i,
+    }),
+  );
+
+  const proj = projectAstrolabe([...historicalDone, ...openTasks]);
+  expect(proj.litCount).toBe(29);
+  expect(proj.completedConstellations).toBe(5);
+  expect(proj.totalDoneCount).toBe(215);
+  expect(proj.deepSkyDone.length).toBe(186);
+
+  // Only the 29 named constellation stars + 16 active outer-ring stars are projected as interactive stars.
+  const outerActive = proj.stars.filter((s) => s.overflow);
+  expect(outerActive.length).toBe(16);
+
+  // Outer stars carry pure `#N` labels (never `深空 #N` that would duplicate `#N` in the UI).
+  for (const star of outerActive) {
+    expect(star.zh).toBe(`#${star.task!.number}`);
+    expect(star.en).toBe(`#${star.task!.number}`);
+    expect(star.zh.includes("深空")).toBe(false);
+  }
+
+  // Active tasks must span the entire 360° ring evenly — never squeezed into a narrow right-side arc.
+  const angles = outerActive
+    .map((s) => normalizeAngleRad(Math.atan2(s.ny, s.nx)))
+    .sort((a, b) => a - b);
+  const gaps: number[] = [];
+  for (let i = 0; i < angles.length; i += 1) {
+    const next =
+      i + 1 < angles.length ? angles[i + 1]! : angles[0]! + Math.PI * 2;
+    gaps.push(next - angles[i]!);
+  }
+  const expectedStep = (Math.PI * 2) / outerActive.length;
+  for (const step of gaps) {
+    expect(Math.abs(step - expectedStep)).toBeLessThan(0.05);
+  }
+
+  // Verify collision-free label placement across 12 rotation angles on a standard desktop dome.
+  const width = 1152;
+  const height = 800;
+  const cx = width / 2;
+  const cy = height / 2;
+  const radius = Math.min(width * 0.31, height * 0.34, 300);
+  const coreRadius = 56;
+  const coreBox = {
+    x: cx - coreRadius,
+    y: cy - coreRadius,
+    width: coreRadius * 2,
+    height: coreRadius * 2,
+  };
+
+  for (let step = 0; step < 12; step += 1) {
+    const angleRad = (step * Math.PI) / 6;
+    const inputs: AstrolabeLabelInput[] = [];
+    for (const star of outerActive) {
+      const pos = rotateSkyPoint(star.nx, star.ny, angleRad, cx, cy, radius);
+      inputs.push({
+        id: `star:${star.id}`,
+        anchorX: pos.x,
+        anchorY: pos.y,
+        width: 148,
+        height: 40,
+        priority: star.state === "review" ? 10 : 12,
+      });
+    }
+    for (const item of proj.constellations) {
+      const pos = rotateSkyPoint(
+        item.spec.labelPos[0],
+        item.spec.labelPos[1],
+        angleRad,
+        cx,
+        cy,
+        radius,
+      );
+      inputs.push({
+        id: `const:${item.spec.id}`,
+        anchorX: pos.x,
+        anchorY: pos.y,
+        width: 128,
+        height: 24,
+        priority: 20,
+        preferCentered: true,
+      });
+    }
+
+    const placed = layoutAstrolabeLabels(inputs, {
+      width,
+      height,
+      cx,
+      cy,
+      coreRadius,
+    });
+    const visible = [...placed.values()].filter((box) => box.visible);
+    // All 16 active outer-ring tasks must stay visible at every angle.
+    const visibleActive = outerActive.filter(
+      (star) => placed.get(`star:${star.id}`)?.visible,
+    );
+    expect(visibleActive.length).toBe(16);
+
+    // Strictly zero overlaps between any pair of visible labels, and zero overlap with Yuki core.
+    for (let i = 0; i < visible.length; i += 1) {
+      const a = visible[i]!;
+      expect(a.x).toBeGreaterThanOrEqual(0);
+      expect(a.y).toBeGreaterThanOrEqual(0);
+      expect(a.x + a.width).toBeLessThanOrEqual(width);
+      expect(a.y + a.height).toBeLessThanOrEqual(height);
+      expect(boxesOverlap(a, coreBox)).toBe(false);
+      for (let j = i + 1; j < visible.length; j += 1) {
+        expect(boxesOverlap(a, visible[j]!)).toBe(false);
+      }
+    }
   }
 });
