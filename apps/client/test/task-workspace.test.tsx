@@ -613,8 +613,24 @@ test("comparison groups fold independently and review both versions of the same 
   await app.waitFor("label:Committed 2");
   expect(app.shows("label:Uncommitted 3")).toBe(true);
   expect(app.shows("label:Committed 0")).toBe(true);
-  expect(app.texts()).toContain("Merged · target contains HEAD");
+  // Routine comparison metadata and the redundant "All changes" header row are omitted.
+  expect(app.texts()).not.toContain("All changes");
+  expect(app.texts()).not.toContain("Merged · target contains HEAD");
+  expect(app.texts()).not.toContain("Not merged · ahead of target");
+  expect(app.texts().some((s) => s.includes("Local snapshot"))).toBe(false);
+  expect(app.texts().some((s) => s.includes("5b3f1d09"))).toBe(false);
   expect(app.count("text:login.ts")).toBe(2);
+  // Multi-repo search toggle stays accessible in the top toolbar even when no rows match.
+  expect(app.shows("label:Search changes")).toBe(true);
+  expect(app.shows("label:Filter changes")).toBe(false);
+  await app.press("label:Search changes");
+  await app.waitFor("label:Filter changes");
+  await app.type("label:Filter changes", "zzz");
+  await app.waitFor("text:No changes match");
+  expect(app.shows("label:Search changes")).toBe(true);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("label:Filter changes"));
+  await app.waitFor("label:Committed 2");
   await app.press("label:Committed 2");
   await app.waitUntil(() => app.count("text:login.ts") === 1);
   await app.press("label:Uncommitted 3");
@@ -649,8 +665,22 @@ test("comparison branch selection, fetch and reset affect only one checkout", as
   await app.press("label:Committed · web/src/login.ts");
   await app.waitFor("text:web@origin/dev src/login.ts");
   await app.press("id:workspace-back");
+  const countWebStatus = () =>
+    sent(app)
+      .split(", ")
+      .filter(
+        (entry) =>
+          entry.replace(/^Sent:\s*/, "") === "taskWorkspace.status web",
+      ).length;
+  const beforeFetch = countWebStatus();
   await app.press("label:Fetch remote >> nth=0");
-  await app.waitUntil(() => app.texts().some((s) => s.includes("Fetched")));
+  await app.waitUntil(
+    () =>
+      countWebStatus() > beforeFetch &&
+      app.accessibility("label:Fetch remote >> nth=0")?.busy === false,
+  );
+  expect(app.texts().some((s) => s.includes("Fetched"))).toBe(false);
+  expect(app.texts().some((s) => s.includes("Local snapshot"))).toBe(false);
   await app.press("text:origin/dev");
   await app.waitFor("id:select-search-header");
   await app.press("role:menuitemradio[Reset to automatic]");
@@ -663,7 +693,11 @@ test("comparison never offers to commit a squash and keeps local changes on a fa
   await clean.waitFor("label:Changes");
   await clean.press("label:Changes");
   await clean.waitFor("label:Committed 1");
-  expect(clean.texts()).toContain("Identical trees · squash/rebase unverified");
+  expect(clean.texts()).not.toContain(
+    "Identical trees · squash/rebase unverified",
+  );
+  expect(clean.texts().some((s) => s.includes("Local snapshot"))).toBe(false);
+  expect(clean.texts()).not.toContain("All changes");
   expect(clean.shows("label:Commit message")).toBe(false);
   const app = await openAt("missing");
   await app.waitFor("label:Changes");
@@ -671,9 +705,7 @@ test("comparison never offers to commit a squash and keeps local changes on a fa
   await app.waitFor("text:Remote ref unavailable");
   expect(app.shows("label:Committed 0")).toBe(false);
   await app.press("label:Fetch remote");
-  await app.waitUntil(() =>
-    app.texts().some((s) => s.includes("Fetch failed")),
-  );
+  await app.waitFor("text:Fetch failed · remote status unknown");
   expect(app.shows("label:src/login.ts")).toBe(true);
   expect(app.shows("label:Commit message")).toBe(true);
 });
@@ -685,7 +717,9 @@ test("remote fetch updates comparison, working changes, file tree, and keeps cha
   await app.waitFor("label:Committed 2");
   expect(app.shows("label:Uncommitted 1")).toBe(true);
   expect(app.shows("label:src/dirty.ts")).toBe(true);
-  expect(app.texts().some((s) => s.includes("5b3f1d09"))).toBe(true);
+  expect(app.texts().some((s) => s.includes("5b3f1d09"))).toBe(false);
+  expect(app.texts().some((s) => s.includes("Local snapshot"))).toBe(false);
+  expect(app.texts()).not.toContain("All changes");
 
   // Load the Files tab once so it must refresh alongside remote fetch.
   await app.press("label:Files");
@@ -705,9 +739,9 @@ test("remote fetch updates comparison, working changes, file tree, and keeps cha
   await app.waitFor("label:src/after.ts");
   expect(app.shows("label:src/dirty.ts")).toBe(false);
   expect(app.shows("label:Committed · src/auth/session.ts")).toBe(false);
-  expect(app.texts().some((s) => s.includes("9f8e7d6c"))).toBe(true);
-  expect(app.texts().some((s) => s.includes("Fetched"))).toBe(true);
-  expect(app.texts()).toContain("Merged · target contains HEAD");
+  expect(app.texts().some((s) => s.includes("9f8e7d6c"))).toBe(false);
+  expect(app.texts().some((s) => s.includes("Fetched"))).toBe(false);
+  expect(app.texts()).not.toContain("Merged · target contains HEAD");
   expect(app.texts()).toContain("+5");
   expect(app.texts()).toContain("−2");
   expect(app.accessibility("label:Fetch remote")?.busy).toBe(false);
@@ -721,9 +755,7 @@ test("remote fetch updates comparison, working changes, file tree, and keeps cha
   await app.press("label:Changes");
   await app.waitFor("label:src/after.ts");
   await app.press("label:Fetch remote");
-  await app.waitUntil(() =>
-    app.texts().some((s) => s.includes("Fetch failed")),
-  );
+  await app.waitFor("text:Fetch failed · remote status unknown");
   expect(app.shows("label:src/after.ts")).toBe(true);
   expect(app.shows("label:Commit message")).toBe(true);
 });
@@ -941,12 +973,20 @@ test("branch sync offers fast-forward, rebase/merge, dirty guard, and safe confl
   await rebase.press("label:Changes");
   await rebase.waitFor("label:Rebase");
   expect(rebase.shows("label:Merge")).toBe(true);
+  // Compact ↑/↓ counts stay visible without verbose Git comparison sentences.
+  expect(rebase.texts()).toContain("↑1");
+  expect(rebase.texts()).toContain("↓3");
+  expect(
+    rebase.texts().some((s) => s.includes("squash/rebase unverified")),
+  ).toBe(false);
+  expect(rebase.texts().some((s) => s.includes("Ahead 1"))).toBe(false);
   await rebase.press("label:Rebase");
   await rebase.waitUntil(() =>
     sent(rebase).includes("taskWorkspace.syncBranch"),
   );
   await rebase.waitUntil(() => !rebase.shows("label:Rebase"));
-  await rebase.waitFor("text:Merged · target contains HEAD");
+  await rebase.waitFor("label:Committed 0");
+  expect(rebase.texts()).not.toContain("Merged · target contains HEAD");
 
   // 3. Conflicting sync surfaces an inline warning naming the conflicted file.
   const conflict = await openAt("sync-conflict");
@@ -1085,14 +1125,21 @@ test("sidebar layout stays aligned and unclipped across light and dark modes wit
 
     await app.press("label:Changes");
     await app.waitFor("id:workspace-pr-open");
+    expect(app.texts()).not.toContain("All changes");
     const branchBox = app.layout("text:yuki/task-2")!;
     const openPrBox = app.layout("id:workspace-pr-link")!;
-    // Branch name and PR badge stay on the same row without overlapping or clipping.
+    const changesSearchBtn = app.layout("label:Search changes")!;
+    // Branch name, PR badge, and search icon stay on the same row without overlapping or clipping.
     expect(branchBox.x + branchBox.width).toBeLessThanOrEqual(openPrBox.x);
     expect(openPrBox.x + openPrBox.width).toBeLessThanOrEqual(
+      changesSearchBtn.x,
+    );
+    expect(Math.abs(openPrBox.y - changesSearchBtn.y)).toBeLessThanOrEqual(2);
+    expect(changesSearchBtn.x + changesSearchBtn.width).toBeLessThanOrEqual(
       panelBox.x + panelBox.width,
     );
     expect(openPrBox.clipped).toBe(false);
+    expect(changesSearchBtn.clipped).toBe(false);
     const openColor = app.spanStyle("text:PR #2591").color;
     await app.dispose();
 
