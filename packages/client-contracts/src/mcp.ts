@@ -73,6 +73,19 @@ export interface McpNativeOrigin {
   name: string;
 }
 
+/** One runtime's native configuration that shares a server's name with a different definition. */
+export interface McpRuntimeDiff {
+  runtime: string;
+  file: string;
+  name: string;
+  transport: McpTransport;
+  command: string | null;
+  args: string[];
+  url: string | null;
+  envNames: string[];
+  headerNames: string[];
+}
+
 /** A native configuration file that exists on disk and could not be read to the end. */
 export interface McpUnreadFile {
   runtime: string;
@@ -122,6 +135,8 @@ export interface McpServerView {
   origin?: "catalog" | "native";
   /** Runtimes whose own native config originally defines this server (never deleted by Yuki). */
   nativeRuntimes?: McpNativeOrigin[];
+  /** Runtimes whose own native config defines a different server under this same name. */
+  diffRuntimes?: McpRuntimeDiff[];
   /** Runtimes into whose native config Yuki currently synced this server (tracked in `mcp_applied`). */
   syncedRuntimes?: string[];
   /** Per-runtime native sync errors (conflict, unreadable file, unsupported format, etc.). */

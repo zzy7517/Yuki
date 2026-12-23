@@ -4,19 +4,21 @@ import { runtimeLogo } from "../../../components/runtime-logos";
 import { LetterBox } from "../section";
 import { AgentFace } from "../../../components/agent-face";
 import { canHover, touchScreen } from "../../../components/menu";
-import { colors, row } from "../../../components/theme";
+import { colors, focusRing, row } from "../../../components/theme";
 import {
   avatar,
   border,
   control,
+  icon,
   opacity,
   radius,
   space,
   weight,
 } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
+import { Popover } from "../../../ui/popover";
 import { createPressable } from "../../../ui/behaviors";
-import { Label } from "../../../ui/text";
+import { Icon, Label } from "../../../ui/text";
 
 export function TargetFace(props: { id: string; size?: number }) {
   const runtime = () => props.id.slice(8);
@@ -62,138 +64,242 @@ export interface ChipAgent {
   runtime?: string;
 }
 
-/** Per-target sharing metadata for inline clickable runtime chips. */
+/** Per-target sharing metadata for runtime/agent sharing controls. */
 export interface ShareTargetState {
   /** Lit because this runtime owns the original config/skill, shares `~/.agents/skills`, or Yuki synced it. */
   active: boolean;
-  /** Cannot be turned off from Yuki (native owner or `~/.agents/skills` reader): clicking explains why. */
-  locked?: "native" | "shared" | undefined;
+  /** Cannot be turned off or overwritten from Yuki: clicking explains why. */
+  locked?: "native" | "shared" | "diff" | undefined;
   /** Cannot be toggled at all (not installed, no skills folder, remote machine, etc.). */
   blocked?: string | undefined;
   /** Sync failed for this runtime (conflict, unreadable file, etc.). */
   error?: string | undefined;
 }
 
+/** Max active runtime icons rendered inline on a compact list row before collapsing to `+N`. */
+const MAX_ROW_ICONS = 4;
+/** Width of the on-demand Agent / Runtime share popover (on the 4px design grid). */
+const sharePopupWidth = 224;
+
 /**
- * Direct clickable runtime/agent sharing chips rendered underneath each unified list row.
- * Every chip is an active control: native/shared runtimes start lit with clear source semantics,
- * and clicking any other runtime toggles sharing immediately without any intermediate "Bring in" step.
+ * Pure static display of ONLY the runtimes/agents where an item is currently active.
+ * Contains zero pressables, hover states, or animations so long lists stay fast.
  */
-export function RuntimeShareChips(props: {
+export function ActiveRuntimeIcons(props: {
   agents: readonly ChipAgent[];
-  stateOf: (agent: ChipAgent) => ShareTargetState;
-  disabled?: boolean | undefined;
-  testID?: ((id: string) => string) | undefined;
-  onToggle: (agent: ChipAgent, next: boolean) => void;
-  onLocked?:
-    | ((agent: ChipAgent, kind: "native" | "shared") => void)
-    | undefined;
 }): JSX.Element {
+  const shown = () => props.agents.slice(0, MAX_ROW_ICONS);
+  const extra = () => Math.max(0, props.agents.length - MAX_ROW_ICONS);
   return (
-    <View
-      style={{
-        flexDirection: "row",
-        flexWrap: "wrap",
-        alignItems: "center",
-        gap: space[4],
-      }}
-    >
-      <Each of={props.agents} key={(agent) => agent.id}>
-        {(agent) => (
-          <ShareChip
-            agent={agent()}
-            state={props.stateOf(agent())}
-            disabled={props.disabled}
-            testID={props.testID?.(agent().id)}
-            onPress={() => {
-              const st = props.stateOf(agent());
-              if (st.blocked !== undefined || props.disabled) return;
-              if (st.locked !== undefined) {
-                props.onLocked?.(agent(), st.locked);
-                return;
-              }
-              props.onToggle(agent(), !st.active);
-            }}
-          />
-        )}
+    <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
+      <Each of={shown()} key={(agent) => agent.id}>
+        {(agent) => <TargetFace id={agent().id} size={avatar.sm} />}
       </Each>
+      <If when={extra() > 0}>
+        <Label variant="caption" tone="muted" lines={1}>
+          {uiText("libraryMoreCount", { count: extra() })}
+        </Label>
+      </If>
     </View>
   );
 }
 
-function ShareChip(props: {
-  agent: ChipAgent;
-  state: ShareTargetState;
+/**
+ * Compact row-trailing runtime display + single on-demand share popover.
+ * At rest (`open === false`), mounts zero `Popover` or menu nodes — only the active runtime icons
+ * (or a compact `+` icon when shared with none). Opening mounts one anchored checklist popover so
+ * users can toggle multiple runtimes directly from the list without paying `rows × 8` button cost.
+ */
+export function RowShareControl(props: {
+  agents: readonly ChipAgent[];
+  activeAgents: readonly ChipAgent[];
+  open: boolean;
   disabled?: boolean | undefined;
-  testID?: string | undefined;
-  onPress: () => void;
+  triggerTestID?: string | undefined;
+  optionTestID?: ((id: string) => string) | undefined;
+  stateOf: (agent: ChipAgent) => ShareTargetState;
+  onOpenChange: (open: boolean) => void;
+  onToggle: (agent: ChipAgent, next: boolean) => void;
+  onLocked?:
+    | ((agent: ChipAgent, kind: "native" | "shared" | "diff") => void)
+    | undefined;
 }): JSX.Element {
   const c = colors();
-  const blocked = () =>
-    props.disabled === true || props.state.blocked !== undefined;
-  const label = (): string => {
-    const base = props.agent.name;
-    if (props.state.blocked !== undefined) {
-      return `${base}: ${props.state.blocked}`;
-    }
-    if (props.state.error !== undefined) {
-      return `${base}: ${props.state.error}`;
-    }
-    if (props.state.locked === "native") {
-      return uiText("libraryShareChipNative", { name: base });
-    }
-    if (props.state.locked === "shared") {
-      return uiText("libraryShareChipShared", { name: base });
-    }
-    return base;
+  const isRuntimeMode = () =>
+    props.agents.some((agent) => agent.id.startsWith("runtime:"));
+
+  const triggerLabel = (): string => {
+    if (props.activeAgents.length === 0) return uiText("libraryShareAgents");
+    return props.activeAgents.map((agent) => agent.name).join(", ");
   };
-  const press = createPressable({
-    label,
-    disabled: blocked,
-    selected: () => props.state.active,
-    hoverBackground: () => (props.state.active ? undefined : c().selected),
-    onPress: props.onPress,
-  });
-  return (
+
+  const trigger = () => (
     <View
-      testID={props.testID}
+      testID={props.triggerTestID}
       role="button"
-      accessibilityLabel={label()}
-      accessibilityState={press.accessibilityState()}
-      onMouseEnter={press.onMouseEnter}
-      onMouseLeave={press.onMouseLeave}
-      onPress={press.press}
-      hoverStyle={press.hoverStyle()}
-      focusVisibleStyle={press.focusVisibleStyle()}
-      hitSlop={touchScreen ? (control.touch - space[24]) / 2 : undefined}
+      accessibilityLabel={triggerLabel()}
+      accessibilityState={{
+        expanded: props.open,
+        disabled: props.disabled === true,
+      }}
+      onPress={() => {
+        if (props.disabled) return;
+        props.onOpenChange(!props.open);
+      }}
+      hoverStyle={
+        canHover && !props.disabled
+          ? { backgroundColor: c().selectedSoft }
+          : undefined
+      }
+      focusVisibleStyle={focusRing(c())}
+      hitSlop={touchScreen ? space[8] : undefined}
       style={{
-        width: space[24],
-        height: space[24],
-        alignItems: "center",
-        justifyContent: "center",
-        borderWidth: border.hair,
-        borderColor:
-          props.state.error !== undefined
-            ? c().red
-            : props.state.active
-              ? c().ink
-              : c().strong,
+        ...row,
+        minHeight: space[24],
+        minWidth: space[24],
+        paddingHorizontal: space[4],
         borderRadius: radius.sm,
-        backgroundColor: props.state.active ? c().selected : c().surface,
-        opacity: blocked() ? opacity.disabled : 1,
-        cursor: blocked() ? "default" : "pointer",
+        justifyContent: "center",
+        alignItems: "center",
+        backgroundColor: props.open ? c().selected : undefined,
+        opacity: props.disabled ? opacity.disabled : 1,
+        cursor: props.disabled ? "default" : "pointer",
         flexShrink: 0,
-        ...(canHover ? press.fade() : {}),
       }}
     >
-      <View
-        style={{
-          opacity: props.state.active ? 1 : opacity.disabled,
-        }}
+      <If
+        when={props.activeAgents.length > 0}
+        else={<Icon name="plus" size={icon.sm} tone="faint" />}
       >
-        <TargetFace id={props.agent.id} size={avatar.sm} />
-      </View>
+        <ActiveRuntimeIcons agents={props.activeAgents} />
+      </If>
     </View>
+  );
+
+  const hintOf = (state: ShareTargetState): string | undefined => {
+    if (state.locked === "native") return uiText("mcpNativeSource");
+    if (state.locked === "shared") return uiText("librarySharedDir");
+    if (state.locked === "diff") return uiText("mcpDiffTag");
+    if (state.blocked !== undefined) return state.blocked;
+    if (state.error !== undefined) return uiText("mcpSyncFailed");
+    return undefined;
+  };
+
+  return (
+    <If when={props.open} else={trigger()}>
+      <Popover
+        open={props.open}
+        placement="bottom"
+        align="end"
+        elevation="popover"
+        popupStyle={{
+          width: sharePopupWidth,
+          paddingVertical: space[4],
+        }}
+        onOpenChange={props.onOpenChange}
+        trigger={trigger()}
+      >
+        <View
+          style={{ paddingHorizontal: space[12], paddingVertical: space[4] }}
+        >
+          <Label variant="caption" tone="muted" lines={1}>
+            {uiText(
+              isRuntimeMode()
+                ? "librarySharePopoverTitle"
+                : "librarySharePopoverTitleAgents",
+            )}
+          </Label>
+        </View>
+        <Each of={props.agents} key={(agent) => agent.id}>
+          {(agent) => {
+            const state = () => props.stateOf(agent());
+            const blocked = () =>
+              props.disabled === true || state().blocked !== undefined;
+            const hint = () => hintOf(state());
+            const rowLabel = (): string => {
+              const base = agent().name;
+              const extra = hint();
+              return extra === undefined ? base : `${base}: ${extra}`;
+            };
+            return (
+              <View
+                testID={props.optionTestID?.(agent().id)}
+                role="checkbox"
+                accessibilityLabel={rowLabel()}
+                accessibilityState={{
+                  checked: state().active,
+                  disabled: blocked(),
+                }}
+                onPress={() => {
+                  const st = state();
+                  if (props.disabled || st.blocked !== undefined) return;
+                  if (st.locked !== undefined) {
+                    props.onLocked?.(agent(), st.locked);
+                    return;
+                  }
+                  props.onToggle(agent(), !st.active);
+                }}
+                hoverStyle={
+                  canHover && !blocked()
+                    ? { backgroundColor: c().selectedSoft }
+                    : undefined
+                }
+                focusVisibleStyle={focusRing(c(), "inset")}
+                style={{
+                  ...row,
+                  minHeight: touchScreen ? control.touch : control.lg,
+                  paddingHorizontal: space[12],
+                  gap: space[8],
+                  opacity: blocked() ? opacity.disabled : 1,
+                  cursor: blocked() ? "default" : "pointer",
+                }}
+              >
+                <View
+                  style={{
+                    width: icon.md,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexShrink: 0,
+                  }}
+                >
+                  <If when={state().active}>
+                    <Icon name="check" size={icon.sm} tone="ink" />
+                  </If>
+                  <If when={!state().active && state().locked === "diff"}>
+                    <Icon name="warning" size={icon.sm} tone="warningInk" />
+                  </If>
+                </View>
+                <TargetFace id={agent().id} size={avatar.sm} />
+                <Label
+                  variant="small"
+                  weight={state().active ? weight.medium : weight.regular}
+                  tone={blocked() ? "muted" : "ink"}
+                  lines={1}
+                  style={{ flex: 1, minWidth: 0 }}
+                >
+                  {agent().name}
+                </Label>
+                <If when={hint() !== undefined}>
+                  <Label
+                    variant="caption"
+                    tone={
+                      state().locked === "diff"
+                        ? "warningInk"
+                        : state().error !== undefined
+                          ? "red"
+                          : "muted"
+                    }
+                    lines={1}
+                  >
+                    {hint() ?? ""}
+                  </Label>
+                </If>
+              </View>
+            );
+          }}
+        </Each>
+      </Popover>
+    </If>
   );
 }
 

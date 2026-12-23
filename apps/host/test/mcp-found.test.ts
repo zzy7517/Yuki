@@ -372,3 +372,91 @@ it("refuses to overwrite conflicting user entries or corrupted config files", ()
     headers: { Authorization: "Bearer tok-12345678" },
   });
 });
+
+it("merges same-name servers across runtimes, folds equivalent cmd wrappers, and records differing configs in others without duplicate rows", () => {
+  const home = mkdtempSync(join(tmpdir(), "yuki-mcp-merge-"));
+  dirs.push(home);
+
+  // Claude Code & Cursor CLI share the same `postgres-core` launch; Cursor uses Windows `cmd /c` wrapper (equivalent).
+  // Codex defines `postgres-core` with a different command/args (substantive diff).
+  // Even though Codex is scanned between Claude and Cursor in `NATIVE_MCP_SPECS`, the majority cluster (Claude + Cursor) wins.
+  writeFileSync(
+    join(home, ".claude.json"),
+    JSON.stringify({
+      mcpServers: {
+        "postgres-core": {
+          command: "npx",
+          args: [
+            "-y",
+            "@modelcontextprotocol/server-postgres",
+            "postgresql://db/core",
+          ],
+        },
+        shared: {
+          command: "npx",
+          args: ["-y", "@scope/tool"],
+        },
+      },
+    }),
+  );
+  mkdirSync(join(home, ".codex"), { recursive: true });
+  writeFileSync(
+    join(home, ".codex", "config.toml"),
+    [
+      '[mcp_servers."postgres-core"]',
+      'command = "npx"',
+      'args = ["-y", "@modelcontextprotocol/server-postgres", "postgresql://db/codex-other"]',
+      'env = { PGPASSWORD = "codex-secret-value" }',
+      "",
+      "[mcp_servers.shared]",
+      'command = "npx.cmd"',
+      'args = ["-y", "@scope/tool"]',
+      "",
+    ].join("\n"),
+  );
+  mkdirSync(join(home, ".cursor"), { recursive: true });
+  writeFileSync(
+    join(home, ".cursor", "mcp.json"),
+    JSON.stringify({
+      mcpServers: {
+        "postgres-core": {
+          command: "cmd",
+          args: [
+            "/c",
+            "npx",
+            "-y",
+            "@modelcontextprotocol/server-postgres",
+            "postgresql://db/core",
+          ],
+        },
+      },
+    }),
+  );
+
+  const { servers, unread } = foundServers(home, {});
+  expect(unread).toEqual([]);
+  // Exactly ONE row for `postgres-core` and ONE row for `shared`.
+  expect(servers.map((one) => one.name)).toEqual(["postgres-core", "shared"]);
+
+  const pg = servers.find((one) => one.name === "postgres-core")!;
+  expect(pg.from.map((place) => place.runtime)).toEqual(["claude", "cursor"]);
+  expect(pg.others).toHaveLength(1);
+  expect(pg.others[0]).toMatchObject({
+    runtime: "codex",
+    name: "postgres-core",
+    command: "npx",
+    args: [
+      "-y",
+      "@modelcontextprotocol/server-postgres",
+      "postgresql://db/codex-other",
+    ],
+  });
+
+  // `shared` merged Claude (`npx`) and Codex (`npx.cmd`) with no diff.
+  const shared = servers.find((one) => one.name === "shared")!;
+  expect(shared.from.map((place) => place.runtime)).toEqual([
+    "claude",
+    "codex",
+  ]);
+  expect(shared.others).toEqual([]);
+});

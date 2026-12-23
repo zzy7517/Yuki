@@ -61,6 +61,25 @@ export const mcpMessages = {
     "Configured natively in {{runtime}}; Yuki keeps original files untouched",
     "这是 {{runtime}} 自己的原生配置，Yuki 不会删除原配置",
   ],
+  mcpDiffersIn: ["• Differs in {{agents}}", "• {{agents}} 中不同"],
+  mcpDiffersMore: ["{{first}} and {{count}} more", "{{first}} 等 {{total}} 个"],
+  mcpDiffDetailHeading: [
+    "Different config in other runtimes",
+    "其他运行时中有不同配置",
+  ],
+  mcpDiffDetailNote: [
+    "These runtimes define another server with this name in their own config files. Yuki keeps those files untouched",
+    "这些运行时在各自配置文件中定义了同名的不同配置，Yuki 不会修改或覆盖它们",
+  ],
+  mcpDiffTag: ["Different config", "配置不同"],
+  mcpDiffOwnConfigAt: [
+    "Different native config · {{file}}",
+    "同名不同配置 · {{file}}",
+  ],
+  mcpDiffCannotOverwrite: [
+    "{{runtime}} has another server by this name; Yuki keeps its config untouched",
+    "{{runtime}} 中已有同名的其他配置，Yuki 会保留它不动",
+  ],
   mcpNativeOriginLabel: ["Source", "来源"],
   mcpNativeRemoveHint: [
     "Original configurations stay untouched; only Yuki-synced entries are removed",
@@ -235,6 +254,16 @@ export const mcpMessages = {
     "{{name}} (via ~/.agents/skills)",
     "{{name}}（共享目录）",
   ],
+  libraryShareAgents: ["Share with runtimes", "共享给运行时"],
+  librarySharePopoverTitle: ["Runtimes", "运行时"],
+  librarySharePopoverTitleAgents: ["Agents", "智能体"],
+  libraryShareSummary: [
+    "Shared with {{count}} runtimes",
+    "已共享给 {{count}} 个运行时",
+  ],
+  libraryShareNone: ["Share", "共享"],
+  libraryShowMore: ["Show {{count}} more", "显示其余 {{count}} 个"],
+  libraryShowLess: ["Show less", "收起"],
   libraryAgentFilterRuntime: ["All runtimes", "全部运行时"],
   libraryAgentFilter: ["All agents", "全部 Agent"],
   libraryAgentFilterMenuRuntime: ["Filter by runtime", "按运行时筛选"],

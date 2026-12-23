@@ -302,9 +302,22 @@ export interface FoundPlace {
   name: string;
 }
 
+/** A runtime's differing native definition that shares the same server name. */
+export interface FoundOther {
+  runtime: string;
+  file: string;
+  name: string;
+  transport: McpTransport;
+  command: string | null;
+  args: string[];
+  url: string | null;
+  env: Record<string, string>;
+  headers: Record<string, string>;
+}
+
 /** A server as read from one or more runtimes' native configuration files (secrets stay on host). */
 export interface Found {
-  /** Stable launch key for this server. */
+  /** Stable identifier for this discovered server entry. */
   key: string;
   name: string;
   transport: McpTransport;
@@ -314,11 +327,56 @@ export interface Found {
   env: Record<string, string>;
   headers: Record<string, string>;
   from: FoundPlace[];
+  /** Other runtimes that define a different configuration under the exact same name. */
+  others: FoundOther[];
 }
 
-export type Launch = Omit<Found, "key" | "from">;
+export type Launch = Omit<Found, "key" | "from" | "others">;
 
-/** Whether two server definitions launch the exact same command/args or target the same URL. */
+const WIN_EXE_SUFFIX = /\.(exe|cmd|bat|ps1)$/i;
+
+/**
+ * Normalize trivial cross-platform stdio launch wrappers (aligned with Magpie's `unwrapped`):
+ * `cmd /c npx -y pkg` and `npx.cmd -y pkg` normalize to `npx -y pkg`.
+ */
+function canonicalStdio(
+  command: string | null,
+  args: readonly string[],
+): { command: string | null; args: string[] } {
+  if (command === null) return { command: null, args: [...args] };
+  let cmd = command.trim();
+  let nextArgs = [...args];
+  const lower = cmd.toLowerCase();
+  if (
+    (lower === "cmd" || lower === "cmd.exe") &&
+    nextArgs.length >= 2 &&
+    nextArgs[0]?.toLowerCase() === "/c"
+  ) {
+    cmd = (nextArgs[1] ?? "").trim();
+    nextArgs = nextArgs.slice(2);
+  }
+  if (!cmd.includes("/") && !cmd.includes("\\")) {
+    cmd = cmd.replace(WIN_EXE_SUFFIX, "");
+  }
+  return { command: cmd, args: nextArgs };
+}
+
+function sameStringRecord(
+  left: Readonly<Record<string, string>> | undefined,
+  right: Readonly<Record<string, string>> | undefined,
+): boolean {
+  const a = left ?? {};
+  const b = right ?? {};
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+/** Whether two server definitions launch the same command/args (modulo Windows cmd wrapper) or target the same URL. */
 export const sameLaunch = (
   left: {
     transport: string;
@@ -332,22 +390,96 @@ export const sameLaunch = (
     args: string[];
     url: string | null;
   },
+): boolean => {
+  if (left.transport !== right.transport) return false;
+  if (left.transport === "stdio") {
+    const a = canonicalStdio(left.command, left.args);
+    const b = canonicalStdio(right.command, right.args);
+    return (
+      a.command === b.command &&
+      a.args.length === b.args.length &&
+      a.args.every((arg, index) => arg === b.args[index])
+    );
+  }
+  return (left.url?.trim() ?? null) === (right.url?.trim() ?? null);
+};
+
+/**
+ * Whether two server definitions are substantively identical (same launch, env, and headers).
+ * Used when merging same-name native configs across runtimes to decide whether to merge silently
+ * or attach a `diffRuntimes` marker.
+ */
+export const sameDefinition = (
+  left: {
+    transport: string;
+    command: string | null;
+    args: string[];
+    url: string | null;
+    env?: Readonly<Record<string, string>>;
+    headers?: Readonly<Record<string, string>>;
+  },
+  right: {
+    transport: string;
+    command: string | null;
+    args: string[];
+    url: string | null;
+    env?: Readonly<Record<string, string>>;
+    headers?: Readonly<Record<string, string>>;
+  },
 ): boolean =>
-  left.transport === right.transport &&
-  left.command === right.command &&
-  left.url === right.url &&
-  JSON.stringify(left.args) === JSON.stringify(right.args);
+  sameLaunch(left, right) &&
+  sameStringRecord(left.env, right.env) &&
+  sameStringRecord(left.headers, right.headers);
 
 export const launchKey = (one: {
   transport: string;
   command: string | null;
   args: string[];
   url: string | null;
-}): string =>
-  createHash("sha256")
-    .update(JSON.stringify([one.transport, one.command, one.args, one.url]))
+}): string => {
+  const canonical =
+    one.transport === "stdio"
+      ? canonicalStdio(one.command, one.args)
+      : { command: one.command, args: one.args };
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        one.transport,
+        canonical.command,
+        canonical.args,
+        one.url?.trim() ?? null,
+      ]),
+    )
     .digest("hex")
     .slice(0, 16);
+};
+
+const foundKey = (
+  name: string,
+  one: {
+    transport: string;
+    command: string | null;
+    args: string[];
+    url: string | null;
+  },
+): string => {
+  const canonical =
+    one.transport === "stdio"
+      ? canonicalStdio(one.command, one.args)
+      : { command: one.command, args: one.args };
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        name,
+        one.transport,
+        canonical.command,
+        canonical.args,
+        one.url?.trim() ?? null,
+      ]),
+    )
+    .digest("hex")
+    .slice(0, 16);
+};
 
 const address = (value: string | undefined): string | null => {
   if (value === undefined) return null;
@@ -556,39 +688,91 @@ export interface UnreadFile {
 }
 
 /**
- * Scan every built-in runtime's native MCP configuration files.
- * Entries with the same launch signature across multiple runtimes are merged into one `Found`
- * item listing each runtime/file/name in `from`. Optionally excludes entries recorded as
- * Yuki-managed (`skip(runtime, name)`), so only user-owned native definitions are returned.
+ * Scan every built-in runtime's native MCP configuration files and merge by server name
+ * (aligned with Magpie's `foundServersOf`).
+ *
+ * For each server name:
+ * - Runtimes with equivalent definitions (`sameDefinition`) are merged into one entry's `from`.
+ * - If runtimes disagree on the definition for the same name, the largest agreeing cluster
+ *   (tie-broken by canonical runtime scan order) becomes the primary definition, and every
+ *   differing runtime is attached under `others` instead of creating duplicate same-name rows.
+ * - Optionally excludes entries recorded as Yuki-managed (`skip(runtime, name)`), so only
+ *   user-owned native definitions are returned.
  */
 export function foundServers(
   home: string,
   env: RuntimeEnv,
   skip?: (runtime: string, name: string) => boolean,
 ): { servers: Found[]; unread: UnreadFile[] } {
-  const out = new Map<string, Found>();
+  interface Discovered {
+    made: Launch;
+    runtime: string;
+    file: string;
+  }
+  const byName = new Map<string, Discovered[]>();
   const unread: UnreadFile[] = [];
   for (const file of nativeMcpFiles(home, env)) {
     const read = serversInFile(file);
     if (read.unread) unread.push({ runtime: file.runtime, file: file.path });
     for (const made of read.servers) {
       if (skip?.(file.runtime, made.name)) continue;
-      const key = launchKey(made);
-      const known = out.get(key);
-      if (known === undefined) {
-        out.set(key, {
-          ...made,
-          key,
-          from: [{ runtime: file.runtime, file: file.path, name: made.name }],
-        });
-      } else if (!known.from.some((one) => one.runtime === file.runtime)) {
-        known.from.push({
-          runtime: file.runtime,
-          file: file.path,
-          name: made.name,
-        });
+      const list = byName.get(made.name) ?? [];
+      if (!list.some((one) => one.runtime === file.runtime)) {
+        list.push({ made, runtime: file.runtime, file: file.path });
+        byName.set(made.name, list);
       }
     }
   }
-  return { servers: [...out.values()], unread };
+
+  const servers: Found[] = [];
+  for (const [name, entries] of byName) {
+    interface Cluster {
+      representative: Launch;
+      members: Discovered[];
+    }
+    const clusters: Cluster[] = [];
+    for (const item of entries) {
+      const match = clusters.find((cluster) =>
+        sameDefinition(cluster.representative, item.made),
+      );
+      if (match !== undefined) {
+        match.members.push(item);
+      } else {
+        clusters.push({ representative: item.made, members: [item] });
+      }
+    }
+    // Prefer the largest agreeing cluster; ties keep canonical scan order.
+    let best = clusters[0]!;
+    for (const cluster of clusters.slice(1)) {
+      if (cluster.members.length > best.members.length) best = cluster;
+    }
+    const others: FoundOther[] = [];
+    for (const cluster of clusters) {
+      if (cluster === best) continue;
+      for (const item of cluster.members) {
+        others.push({
+          runtime: item.runtime,
+          file: item.file,
+          name: item.made.name,
+          transport: item.made.transport,
+          command: item.made.command,
+          args: item.made.args,
+          url: item.made.url,
+          env: item.made.env,
+          headers: item.made.headers,
+        });
+      }
+    }
+    servers.push({
+      ...best.representative,
+      key: foundKey(name, best.representative),
+      from: best.members.map((item) => ({
+        runtime: item.runtime,
+        file: item.file,
+        name: item.made.name,
+      })),
+      others,
+    });
+  }
+  return { servers, unread };
 }

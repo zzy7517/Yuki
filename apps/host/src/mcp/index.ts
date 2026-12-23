@@ -16,6 +16,7 @@ import { homedir } from "node:os";
 import type { McpServer } from "@botiverse/oar";
 import type {
   McpNativeOrigin,
+  McpRuntimeDiff,
   McpServerView,
   McpTransport,
   McpUnreadFile,
@@ -36,7 +37,13 @@ import {
 } from "./backend";
 import { Catalog, viewOf, type McpDraft, type McpRow } from "./catalog";
 import { Checks } from "./check";
-import { type Found, foundServers, sameLaunch } from "./found";
+import {
+  type Found,
+  type FoundOther,
+  foundServers,
+  sameDefinition,
+  sameLaunch,
+} from "./found";
 import { listenHub } from "./hub";
 import { Market } from "./market";
 import { sanitize } from "./names";
@@ -280,10 +287,96 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
     return [...keys];
   };
 
+  /** Project a differing native runtime entry to a view-safe summary (no secret values). */
+  const toRuntimeDiff = (other: FoundOther): McpRuntimeDiff => ({
+    runtime: other.runtime,
+    file: other.file,
+    name: other.name,
+    transport: other.transport,
+    command: other.transport === "stdio" ? other.command : null,
+    args: other.transport === "stdio" ? other.args : [],
+    url: other.transport === "stdio" ? null : other.url,
+    envNames: other.transport === "stdio" ? Object.keys(other.env) : [],
+    headerNames: other.transport === "stdio" ? [] : Object.keys(other.headers),
+  });
+
+  /**
+   * Match native discovered servers against a catalog row by name or equivalent launch,
+   * partitioning into matching native origins vs differing same-name runtime definitions.
+   */
+  const matchNativeForRow = (
+    row: McpRow,
+    nativeOwn: readonly Found[],
+  ): {
+    matchedKeys: string[];
+    nativeRuntimes: McpNativeOrigin[];
+    diffRuntimes: McpRuntimeDiff[];
+  } => {
+    const matchedKeys: string[] = [];
+    const nativeRuntimes: McpNativeOrigin[] = [];
+    const diffRuntimes: McpRuntimeDiff[] = [];
+    const seenNative = new Set<string>();
+    const seenDiff = new Set<string>();
+
+    const addNative = (origin: McpNativeOrigin): void => {
+      if (seenNative.has(origin.runtime)) return;
+      seenNative.add(origin.runtime);
+      nativeRuntimes.push(origin);
+    };
+    const addDiff = (other: FoundOther): void => {
+      if (seenNative.has(other.runtime) || seenDiff.has(other.runtime)) return;
+      seenDiff.add(other.runtime);
+      diffRuntimes.push(toRuntimeDiff(other));
+    };
+
+    for (const one of nativeOwn) {
+      const nameMatched = one.name === row.name;
+      const launchMatched = sameLaunch(row, one);
+      if (!nameMatched && !launchMatched) continue;
+      matchedKeys.push(one.key);
+
+      const primaryMatches =
+        sameDefinition(row, one) || (!nameMatched && launchMatched);
+      for (const place of one.from) {
+        if (primaryMatches) {
+          addNative({
+            runtime: place.runtime,
+            file: place.file,
+            name: place.name,
+          });
+        } else {
+          addDiff({
+            runtime: place.runtime,
+            file: place.file,
+            name: place.name,
+            transport: one.transport,
+            command: one.command,
+            args: one.args,
+            url: one.url,
+            env: one.env,
+            headers: one.headers,
+          });
+        }
+      }
+      for (const other of one.others) {
+        if (sameDefinition(row, other)) {
+          addNative({
+            runtime: other.runtime,
+            file: other.file,
+            name: other.name,
+          });
+        } else {
+          addDiff(other);
+        }
+      }
+    }
+    return { matchedKeys, nativeRuntimes, diffRuntimes };
+  };
+
   const syncRow = (row: McpRow): void => {
     scanCache = undefined;
-    const native = scanNativeOwn().servers.find((one) => sameLaunch(row, one));
-    const nativeOwned = new Set(native?.from.map((place) => place.runtime));
+    const { nativeRuntimes } = matchNativeForRow(row, scanNativeOwn().servers);
+    const nativeOwned = new Set(nativeRuntimes.map((place) => place.runtime));
     const wanted = runtimesFromTargets(row.agents);
     const { errors } = syncServerNative({
       row,
@@ -309,27 +402,31 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
     pool.retain(catalog.liveKeys());
     deps.wire.pushNow("mcp");
   };
-  checks.moved = changed;
-  oauth.moved = changed;
+  // Health checks do not modify native config files or catalog rows: coalesce via paced push
+  // instead of synchronously broadcasting every intermediate check transition.
+  checks.moved = (): void => {
+    deps.wire.push("mcp");
+  };
+  oauth.moved = (): void => {
+    deps.wire.pushNow("mcp");
+  };
 
-  /** Build the view of one catalog row enriched with native origins, synced runtimes and errors. */
+  /** Build the view of one catalog row enriched with native origins, diffs, synced runtimes and errors. */
   const catalogView = (
     row: McpRow,
-    nativeMatch: Found | undefined,
+    matched: {
+      nativeRuntimes: McpNativeOrigin[];
+      diffRuntimes: McpRuntimeDiff[];
+    },
     appliedRecords: readonly { runtime: string }[],
   ): McpServerView => {
-    const nativeRuntimes: McpNativeOrigin[] =
-      nativeMatch?.from.map((place) => ({
-        runtime: place.runtime,
-        file: place.file,
-        name: place.name,
-      })) ?? [];
+    const { nativeRuntimes, diffRuntimes } = matched;
     const syncedRuntimes = [
       ...new Set(appliedRecords.map((rec) => rec.runtime)),
     ];
     const errors = syncErrorsByServer.get(row.id);
     // Keep native owners naturally lit in `agents` so the unified list never shows an owned
-    // runtime as off.
+    // runtime as off. Differing runtimes stay unlit and are reported via `diffRuntimes`.
     const mergedAgents =
       nativeRuntimes.length === 0
         ? row.agents
@@ -341,6 +438,7 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       signIn: oauth.signInOf(row.id),
       origin: "catalog",
       nativeRuntimes,
+      ...(diffRuntimes.length > 0 ? { diffRuntimes } : {}),
       syncedRuntimes,
       ...(errors !== undefined ? { syncErrors: { ...errors } } : {}),
     };
@@ -353,6 +451,7 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       file: place.file,
       name: place.name,
     }));
+    const diffRuntimes: McpRuntimeDiff[] = one.others.map(toRuntimeDiff);
     return {
       id: `${NATIVE_PREFIX}${one.key}`,
       name: one.name,
@@ -377,11 +476,12 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       updatedAt: 0,
       origin: "native",
       nativeRuntimes,
+      ...(diffRuntimes.length > 0 ? { diffRuntimes } : {}),
       syncedRuntimes: [],
     };
   };
 
-  /** Unified single list: catalog rows (enriched with native origins) + native-only servers. */
+  /** Unified single list: catalog rows (enriched with native origins & diffs) + native-only servers. */
   const views = (): McpServerView[] => {
     const rows = catalog.rows();
     const { servers: nativeOwn } = scanNativeOwn();
@@ -393,9 +493,9 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
     }
     const matchedKeys = new Set<string>();
     const out: McpServerView[] = rows.map((row) => {
-      const nativeMatch = nativeOwn.find((one) => sameLaunch(row, one));
-      if (nativeMatch !== undefined) matchedKeys.add(nativeMatch.key);
-      return catalogView(row, nativeMatch, appliedByServer.get(row.id) ?? []);
+      const matched = matchNativeForRow(row, nativeOwn);
+      for (const key of matched.matchedKeys) matchedKeys.add(key);
+      return catalogView(row, matched, appliedByServer.get(row.id) ?? []);
     });
     for (const one of nativeOwn) {
       if (matchedKeys.has(one.key)) continue;
@@ -408,8 +508,8 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
 
   const viewForRow = (row: McpRow): McpServerView => {
     const { servers: nativeOwn } = scanNativeOwn();
-    const nativeMatch = nativeOwn.find((one) => sameLaunch(row, one));
-    return catalogView(row, nativeMatch, applied.forServer(row.id));
+    const matched = matchNativeForRow(row, nativeOwn);
+    return catalogView(row, matched, applied.forServer(row.id));
   };
 
   /**
@@ -430,7 +530,9 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
         { key },
       );
     }
-    const existing = catalog.rows().find((row) => sameLaunch(row, one));
+    const existing = catalog
+      .rows()
+      .find((row) => row.name === one.name || sameLaunch(row, one));
     if (existing !== undefined) {
       catalog.update(existing.id, draft);
       return { row: catalog.require(existing.id), alreadyMatched: true };

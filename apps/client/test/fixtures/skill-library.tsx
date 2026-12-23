@@ -197,6 +197,16 @@ const skill = (
 
 function initialSkills(variant: string): SkillView[] {
   if (variant === "empty") return [];
+  if (variant === "long")
+    return Array.from({ length: 25 }, (_, at) =>
+      skill(
+        `s-${at}`,
+        `skill-${at + 1}`,
+        `Description for skill ${at + 1}`,
+        { kind: "folder", path: `/home/dev/skills/skill-${at + 1}` },
+        { agents: at % 2 === 0 ? ["ada"] : [] },
+      ),
+    );
   return [
     skill(
       "s-notes",

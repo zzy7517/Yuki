@@ -50,10 +50,8 @@ test("both themes show the same skills, details and add dialogs", async () => {
       app.accessibility("id:skill-row-s-notes")?.name,
       app.accessibility("id:skill-row-s-deploy")?.name,
       app.accessibility("id:skill-row-native:lint")?.name,
-      app.accessibility("id:skill-row-chip-native:lint-ada"),
-      app.accessibility("id:skill-row-chip-native:lint-bob"),
-      app.enabled("id:skill-row-chip-native:lint-ada"),
-      app.enabled("id:skill-row-chip-native:lint-bob"),
+      app.accessibility("id:skill-row-share-native:lint"),
+      app.enabled("id:skill-row-share-native:lint"),
     ];
 
     const page = app.texts();
