@@ -1,0 +1,291 @@
+/**
+ * Built-in EMBRACE security guardrails enforced inside the browser engine layer:
+ * - Navigation URL allowlist (`http:`, `https:`, `about:blank` only; hard-blocks `file://`, `chrome://`, etc.)
+ * - Attach endpoint loopback enforcement
+ * - Upload file `realpath` containment within allowed workspace roots (fail-closed)
+ * - Sensitive network header stripping (`authorization`, `cookie`, `set-cookie`, `proxy-authorization`)
+ * - `secretTaint` read blocks and payload size/timeout caps
+ */
+
+import { realpath, stat } from "node:fs/promises";
+import { isAbsolute, relative, sep } from "node:path";
+import { BrowserEngineError } from "./errors";
+
+export const MAX_EVALUATE_BYTES = 64 * 1024;
+export const MAX_WAIT_TIMEOUT_MS = 30_000;
+
+export const SENSITIVE_HEADER_NAMES: ReadonlySet<string> = new Set([
+  "authorization",
+  "cookie",
+  "set-cookie",
+  "proxy-authorization",
+]);
+
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
+  "127.0.0.1",
+  "localhost",
+  "::1",
+  "[::1]",
+]);
+
+export function validateNavigationUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0) {
+    throw new BrowserEngineError(
+      "URL_BLOCKED",
+      "Navigation URL must not be empty.",
+    );
+  }
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(trimmed);
+  } catch (error: unknown) {
+    throw new BrowserEngineError(
+      "URL_BLOCKED",
+      `Invalid navigation URL: ${trimmed}`,
+      { cause: error },
+    );
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol === "http:" || protocol === "https:") {
+    return parsed.href;
+  }
+  if (protocol === "about:" && parsed.pathname.toLowerCase() === "blank") {
+    return "about:blank";
+  }
+  throw new BrowserEngineError(
+    "URL_BLOCKED",
+    `Blocked navigation to disallowed scheme "${protocol}". Only http:, https:, and about:blank are permitted.`,
+    { details: { protocol } },
+  );
+}
+
+export function isLoopbackHostname(hostname: string): boolean {
+  return LOOPBACK_HOSTS.has(hostname.toLowerCase());
+}
+
+export interface ParsedAttachTarget {
+  readonly kind: "http" | "ws";
+  readonly url: string;
+}
+
+export function parseLoopbackAttachTarget(
+  target: number | string,
+): ParsedAttachTarget {
+  if (typeof target === "number") {
+    if (!Number.isInteger(target) || target < 1 || target > 65_535) {
+      throw new BrowserEngineError(
+        "ATTACH_INVALID_TARGET",
+        `Invalid loopback debugging port: ${String(target)}`,
+      );
+    }
+    return { kind: "http", url: `http://127.0.0.1:${String(target)}` };
+  }
+  const trimmed = target.trim();
+  if (/^\d+$/u.test(trimmed)) {
+    return parseLoopbackAttachTarget(Number(trimmed));
+  }
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(trimmed);
+  } catch (error: unknown) {
+    throw new BrowserEngineError(
+      "ATTACH_INVALID_TARGET",
+      `Invalid attach endpoint URL: ${trimmed}`,
+      { cause: error },
+    );
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new BrowserEngineError(
+      "ATTACH_INVALID_TARGET",
+      "Attach endpoint URL must not include embedded credentials.",
+    );
+  }
+  if (!isLoopbackHostname(parsed.hostname)) {
+    throw new BrowserEngineError(
+      "ATTACH_INVALID_TARGET",
+      `Attach endpoint must target a loopback address (127.0.0.1, localhost, or ::1), got "${parsed.hostname}".`,
+      { details: { hostname: parsed.hostname } },
+    );
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol === "http:") {
+    return { kind: "http", url: parsed.href.replace(/\/+$/u, "") };
+  }
+  if (protocol === "ws:") {
+    return { kind: "ws", url: parsed.href };
+  }
+  throw new BrowserEngineError(
+    "ATTACH_INVALID_TARGET",
+    `Unsupported attach protocol "${protocol}". Expected http: or ws: on loopback.`,
+    { details: { protocol } },
+  );
+}
+
+export function assertLoopbackWebSocketUrl(wsUrl: string): string {
+  const parsed = parseLoopbackAttachTarget(wsUrl);
+  if (parsed.kind !== "ws") {
+    throw new BrowserEngineError(
+      "ATTACH_INVALID_TARGET",
+      `Expected a loopback ws:// DevTools URL, got "${wsUrl}".`,
+    );
+  }
+  return parsed.url;
+}
+
+function isPathWithinRoot(
+  canonicalPath: string,
+  canonicalRoot: string,
+): boolean {
+  const rel = relative(canonicalRoot, canonicalPath);
+  if (rel.length === 0) {
+    return true;
+  }
+  if (isAbsolute(rel)) {
+    return false;
+  }
+  return rel !== ".." && !rel.startsWith(`..${sep}`);
+}
+
+export async function validateUploadPaths(
+  paths: readonly string[],
+  allowedRoots: readonly string[],
+): Promise<readonly string[]> {
+  if (paths.length === 0) {
+    throw new BrowserEngineError(
+      "UPLOAD_PATH_BLOCKED",
+      "Upload requires at least one file path.",
+    );
+  }
+  if (allowedRoots.length === 0) {
+    throw new BrowserEngineError(
+      "UPLOAD_PATH_BLOCKED",
+      "Upload rejected: no allowed workspace root configured.",
+    );
+  }
+
+  const canonicalRoots: string[] = [];
+  for (const root of allowedRoots) {
+    try {
+      const resolvedRoot = await realpath(root);
+      canonicalRoots.push(resolvedRoot);
+    } catch (error: unknown) {
+      throw new BrowserEngineError(
+        "UPLOAD_PATH_BLOCKED",
+        `Upload rejected: allowed root could not be resolved (${root}).`,
+        { cause: error },
+      );
+    }
+  }
+
+  const verifiedPaths: string[] = [];
+  for (const candidate of paths) {
+    if (candidate.trim().length === 0) {
+      throw new BrowserEngineError(
+        "UPLOAD_PATH_BLOCKED",
+        "Upload rejected: empty file path.",
+      );
+    }
+    let resolvedFile = "";
+    try {
+      resolvedFile = await realpath(candidate);
+    } catch (error: unknown) {
+      throw new BrowserEngineError(
+        "UPLOAD_PATH_BLOCKED",
+        `Upload rejected: file cannot be resolved (${candidate}).`,
+        { cause: error },
+      );
+    }
+
+    let fileInfo: Awaited<ReturnType<typeof stat>> | null = null;
+    try {
+      fileInfo = await stat(resolvedFile);
+    } catch (error: unknown) {
+      throw new BrowserEngineError(
+        "UPLOAD_PATH_BLOCKED",
+        `Upload rejected: file cannot be inspected (${candidate}).`,
+        { cause: error },
+      );
+    }
+    if (!fileInfo.isFile()) {
+      throw new BrowserEngineError(
+        "UPLOAD_PATH_BLOCKED",
+        `Upload rejected: path is not a regular file (${candidate}).`,
+      );
+    }
+
+    const insideAnyRoot = canonicalRoots.some((root) =>
+      isPathWithinRoot(resolvedFile, root),
+    );
+    if (!insideAnyRoot) {
+      throw new BrowserEngineError(
+        "UPLOAD_PATH_BLOCKED",
+        `Upload rejected: resolved path escapes allowed workspace roots (${candidate}).`,
+      );
+    }
+    verifiedPaths.push(resolvedFile);
+  }
+
+  return verifiedPaths;
+}
+
+export function stripSensitiveHeaders(
+  headers: Readonly<Record<string, unknown>> | undefined,
+): Record<string, string> {
+  const sanitized: Record<string, string> = {};
+  if (headers === undefined) {
+    return sanitized;
+  }
+  for (const [key, rawValue] of Object.entries(headers)) {
+    if (SENSITIVE_HEADER_NAMES.has(key.toLowerCase())) {
+      continue;
+    }
+    if (typeof rawValue === "string") {
+      sanitized[key] = rawValue;
+    } else if (typeof rawValue === "number" || typeof rawValue === "boolean") {
+      sanitized[key] = String(rawValue);
+    } else if (Array.isArray(rawValue)) {
+      sanitized[key] = rawValue
+        .filter((item): item is string => typeof item === "string")
+        .join(", ");
+    }
+  }
+  return sanitized;
+}
+
+export function assertEvaluateSize(expression: string): void {
+  const bytes = Buffer.byteLength(expression, "utf8");
+  if (bytes > MAX_EVALUATE_BYTES) {
+    throw new BrowserEngineError(
+      "EVALUATE_TOO_LARGE",
+      `Evaluate expression exceeds 64 KiB limit (${String(bytes)} bytes).`,
+      { details: { bytes, maxBytes: MAX_EVALUATE_BYTES } },
+    );
+  }
+}
+
+export function clampWaitTimeoutMs(timeoutMs?: number): number {
+  if (timeoutMs === undefined) {
+    return 10_000;
+  }
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new BrowserEngineError(
+      "ACTION_FAILED",
+      `Wait timeout must be a positive finite number, got ${String(timeoutMs)}.`,
+    );
+  }
+  return Math.min(Math.floor(timeoutMs), MAX_WAIT_TIMEOUT_MS);
+}
+
+export function assertNotSecretTainted(
+  secretTaint: boolean,
+  operation: "evaluate" | "console" | "networkBody",
+): void {
+  if (secretTaint) {
+    throw new BrowserEngineError(
+      "SECRET_TAINT_BLOCKED",
+      `Operation "${operation}" is blocked while secretTaint privacy protection is active.`,
+      { details: { operation } },
+    );
+  }
+}
