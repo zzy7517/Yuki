@@ -646,7 +646,7 @@ describe("Lane 3 architecture & smell regressions", () => {
         const prog = origProgram(machineId);
         if (!prog || machineId !== added.host.machineId) return prog;
         return new Proxy(prog, {
-          get(target, prop, receiver) {
+          get(target, prop) {
             if (prop === "request") {
               return async (
                 method: string,
@@ -663,7 +663,8 @@ describe("Lane 3 architecture & smell regressions", () => {
                 )(method, params, timeout);
               };
             }
-            return Reflect.get(target, prop, receiver);
+            const value: unknown = Reflect.get(target, prop, target);
+            return typeof value === "function" ? value.bind(target) : value;
           },
         });
       }) as typeof lab.world.host.ssh.program;

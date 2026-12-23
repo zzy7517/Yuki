@@ -816,11 +816,17 @@ export class LocalDaemon {
     }
   }
 
-  #removeStaleDir(dir: string): void {
+  #removeStaleDir(dir: string, attemptsLeft = 10): void {
     try {
       rmSync(dir, { recursive: true, force: true });
     } catch {
-      // Ignore if still releasing file handles.
+      // Broker may still be releasing handles or unlinking its socket during exit.
+    }
+    if (attemptsLeft > 0 && existsSync(dir)) {
+      const timer = setTimeout(() => {
+        this.#removeStaleDir(dir, attemptsLeft - 1);
+      }, 50);
+      timer.unref?.();
     }
   }
 
