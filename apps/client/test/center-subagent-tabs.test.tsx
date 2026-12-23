@@ -226,6 +226,50 @@ test("shows summary_only / noTerminalEvent limitation for Mistral Vibe and respe
   expect(app.shows("text:Scanning auth module")).toBe(true);
 });
 
+test("projects Antigravity summary_only subagent summary alongside terminal status steps and renders read-only tabs", async () => {
+  // Unit check: summary is preserved when only a terminal status step exists (e.g. after manage_subagents kill).
+  const rows = projectNativeChildMessages({
+    sessionId: "sess-agy",
+    childKey: '["native-agy","call_agy_2"]',
+    child: {
+      id: '["native-agy","call_agy_2"]',
+      name: "Tasks LayerFS Auditor",
+      status: "stopped",
+      background: true,
+      runtime: "antigravity",
+      capability: "summary_only",
+      noTerminalEvent: true,
+      rounds: 1,
+      stepCount: 1,
+      summary: "[self] Audit LayerFS snapshot invariants",
+      startedAt: 100,
+      updatedAt: 200,
+    },
+    steps: [{ seq: 2, round: 1, at: 200, kind: "status", status: "stopped" }],
+    fallbackName: "Tasks LayerFS Auditor",
+  });
+  expect(rows.map((r) => r.kind)).toEqual(["message", "system"]);
+  expect(rows[0]!.text).toBe("[self] Audit LayerFS snapshot invariants");
+  expect(rows[1]!.data.nativeChildStatus).toBe("stopped");
+
+  // End-to-end UI check: Composer pill, tray, and read-only center tab for Antigravity subagents.
+  const app = await openAt(1440, "zh-CN");
+  await app.waitFor("role:button[子智能体 · 3 · 2 个运行中]");
+  await app.press("label:Push Antigravity");
+  await app.waitFor("role:button[子智能体 · 5 · 3 个运行中]");
+  await app.press("role:button[子智能体 · 5 · 3 个运行中]");
+  await app.waitFor("id:composer-tray-subagents");
+  expect(app.shows("text:Pipe Relay Client Auditor")).toBe(true);
+  expect(app.shows("text:Tasks LayerFS Auditor")).toBe(true);
+
+  await app.press('id:native-child-open-["native-208","call_agy_2"]');
+  await app.waitFor("text:[self] Audit LayerFS snapshot invariants");
+  expect(app.texts().join(" ")).toContain("仅上报摘要");
+  expect(app.texts().join(" ")).toContain("不转发子回合结束事件");
+  expect(app.texts().join(" ")).toContain("antigravity");
+  expect(app.shows("id:editor")).toBe(false);
+});
+
 test("preserves read-only subagent history entry when parent task is done, cancelled, or archived on wide and narrow screens", async () => {
   // Desktop wide screen (1440px)
   const desktop = await openAt(1440, "zh-CN");

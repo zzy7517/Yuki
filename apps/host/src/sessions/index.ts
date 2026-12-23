@@ -1728,11 +1728,13 @@ export class Live {
 
   #observeWork(event: Event): void {
     const observed = this.#work.see(event);
-    const change = this.nativeChildren.observe(observed, this.session.id);
-    if (change !== null) {
+    const changes = this.nativeChildren.observeAll(observed, this.session.id);
+    let summaryChanged = false;
+    for (const change of changes) {
       this.#onNativeChildChange?.(this, change);
-      if (change.summaryChanged) this.#onChange(this);
+      if (change.summaryChanged) summaryChanged = true;
     }
+    if (summaryChanged) this.#onChange(this);
   }
 
   #see(event: Event): void {

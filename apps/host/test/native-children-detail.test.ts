@@ -11,6 +11,7 @@ import type {
   NativeChildView,
   TaskResults,
 } from "@yuki/client-contracts";
+import { antigravityTaskViews } from "@botiverse/oar";
 import { vibeTaskViews } from "@botiverse/oar/community";
 import { join } from "node:path";
 import { assert, describe, expect, it } from "vitest";
@@ -580,6 +581,201 @@ describe("native subagent routing across runtimes", () => {
         noTerminalEvent: true,
         runtime: "vibe",
       });
+    } finally {
+      await live.release();
+    }
+  });
+
+  it("projects concurrent Antigravity invoke_subagent launches as summary_only with noTerminalEvent, ignores refusals/lists, settles kill_all, and restores via nativeWorkPrefix", async () => {
+    const listEvents = antigravityTaskViews({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "agy-list-1",
+      name: "manage_subagents",
+      status: "completed",
+      rawInput: { Action: "list" },
+    });
+    const inProgressEvents = antigravityTaskViews({
+      sessionUpdate: "tool_call",
+      toolCallId: "agy-call-1",
+      name: "invoke_subagent",
+      status: "in_progress",
+      rawInput: {
+        Role: "Fixer B1 Pipe Relay",
+        TypeName: "self",
+        Prompt: "Fix relay framing",
+      },
+    });
+    const failedEvents = antigravityTaskViews({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "agy-denied",
+      name: "invoke_subagent",
+      status: "failed",
+      rawInput: { Role: "Denied Worker", TypeName: "self" },
+    });
+    const ok1 = antigravityTaskViews({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "agy-call-1",
+      name: "invoke_subagent",
+      status: "completed",
+      rawInput: {
+        Role: "Fixer B1 Pipe Relay",
+        TypeName: "self",
+        Prompt: "Fix relay framing",
+      },
+    });
+    const ok2 = antigravityTaskViews({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "agy-call-2",
+      name: "invoke_subagent",
+      status: "completed",
+      rawInput: {
+        Role: "Fixer B2 Memory Runtimes",
+        TypeName: "research",
+        Prompt: "Audit memory lifecycle",
+        Model: "flash",
+      },
+      content: [
+        {
+          type: "content",
+          content: {
+            type: "text",
+            text: 'Created the following subagent:\n{"conversationId":"agy-child-2"}',
+          },
+        },
+      ],
+    });
+    expect(listEvents).toEqual([]);
+    expect(inProgressEvents).toEqual([]);
+    expect(failedEvents).toEqual([
+      { kind: "task_ended", taskId: "agy-denied", status: "failed" },
+    ]);
+    expect(ok1).toHaveLength(1);
+    expect(ok2).toHaveLength(1);
+
+    const p = puppet("antigravity");
+    const { live } = openLive(p, "antigravity");
+    let say: (body: Say) => void = () => undefined;
+    p.play((emit) => {
+      say = emit;
+      emit({
+        kind: "tool_call_started",
+        callId: "agy-call-1",
+        tool: "invoke_subagent",
+        input: JSON.stringify({
+          Role: "Fixer B1 Pipe Relay",
+          TypeName: "self",
+          Prompt: "Fix relay framing",
+        }),
+      });
+      emit({ kind: "tool_call_ended", callId: "agy-call-1", result: "ok" });
+      for (const body of [...listEvents, ...failedEvents, ...ok1]) {
+        emit(body);
+      }
+      emit({
+        kind: "tool_call_started",
+        callId: "agy-call-2",
+        tool: "invoke_subagent",
+        input: JSON.stringify({
+          Role: "Fixer B2 Memory Runtimes",
+          TypeName: "research",
+          Prompt: "Audit memory lifecycle",
+          Model: "flash",
+        }),
+      });
+      emit({ kind: "tool_call_ended", callId: "agy-call-2", result: "ok" });
+      for (const body of ok2) {
+        emit(body);
+      }
+      end(emit);
+    });
+    try {
+      await live.prompt("launch parallel antigravity subagents");
+      expect(live.running).toBe(false);
+      expect(live.hasWork).toBe(true);
+      const views = live.nativeChildren.view();
+      expect(views).toHaveLength(2);
+      expect(views[0]).toMatchObject({
+        name: "Fixer B1 Pipe Relay",
+        status: "running",
+        background: true,
+        capability: "summary_only",
+        noTerminalEvent: true,
+        runtime: "antigravity",
+        summary: "[self] Fix relay framing",
+      });
+      expect(views[1]).toMatchObject({
+        name: "Fixer B2 Memory Runtimes",
+        status: "running",
+        background: true,
+        model: "flash",
+        capability: "summary_only",
+        noTerminalEvent: true,
+        runtime: "antigravity",
+        summary: "[research] Audit memory lifecycle",
+      });
+
+      // Reconnect recovery from nativeWorkPrefix (evicted ring start) restores the child with prefix_evicted.
+      const reconnected = new NativeChildren("antigravity", {
+        reattaching: true,
+        replayFromSeq: 50,
+      });
+      reconnected.seePrefix(
+        {
+          ...(ok1[0]! as Extract<
+            (typeof ok1)[number],
+            { kind: "task_started" }
+          >),
+          sessionId: "native-1",
+          agentPath: [],
+          seq: 5,
+          receivedAt: 100,
+        },
+        "native-1",
+      );
+      expect(reconnected.view()).toMatchObject([
+        {
+          name: "Fixer B1 Pipe Relay",
+          status: "running",
+          capability: "summary_only",
+          noTerminalEvent: true,
+          runtime: "antigravity",
+          truncated: true,
+          truncationReasons: ["prefix_evicted"],
+        },
+      ]);
+
+      // Kill child 2 by childSessionId, then kill_all settles remaining child 1 and clears hasWork.
+      for (const body of antigravityTaskViews({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "agy-kill-2",
+        name: "manage_subagents",
+        status: "completed",
+        rawInput: { Action: "kill", ConversationIds: ["agy-child-2"] },
+      })) {
+        say(body);
+      }
+      expect(live.nativeChildren.view().map((v) => [v.name, v.status])).toEqual(
+        [
+          ["Fixer B1 Pipe Relay", "running"],
+          ["Fixer B2 Memory Runtimes", "stopped"],
+        ],
+      );
+      expect(live.hasWork).toBe(true);
+
+      say({
+        kind: "tool_call_started",
+        callId: "agy-kill-all",
+        tool: "manage_subagents",
+        input: JSON.stringify({ Action: "kill_all" }),
+      });
+      say({ kind: "tool_call_ended", callId: "agy-kill-all", result: "ok" });
+      expect(live.nativeChildren.view().map((v) => [v.name, v.status])).toEqual(
+        [
+          ["Fixer B1 Pipe Relay", "stopped"],
+          ["Fixer B2 Memory Runtimes", "stopped"],
+        ],
+      );
+      expect(live.hasWork).toBe(false);
     } finally {
       await live.release();
     }

@@ -158,11 +158,319 @@ index 0000000000000000000000000000000000000000..c607825b40d7c849bb1cfa3bd97c85fd
 +            ...(childSessionId === undefined ? {} : { childSessionId }),
 +        }];
 +}
+diff --git a/dist/index.d.ts b/dist/index.d.ts
+index 3f1cd272029b571c59e926922c18d9a81d236bdc..98e6571a2298f61ad8d8f9110bebc319df12e2c4 100644
+--- a/dist/index.d.ts
++++ b/dist/index.d.ts
+@@ -13,7 +13,7 @@ export { codexRuntime } from "./runtimes/codex/index.js";
+ export { createPiCliProviderAuth, type PiCliProviderAuth } from "./runtimes/pi/cli-auth.js";
+ export { createPiProviderAuth } from "./runtimes/pi/auth.js";
+ export type { PiProviderAuthOptions } from "./runtimes/pi/auth.js";
+-export { antigravityRuntime } from "./runtimes/antigravity/index.js";
++export { antigravityRuntime, antigravityTaskViews } from "./runtimes/antigravity/index.js";
+ export { createCursorRuntime, cursorNativeEnvironment, runCursorChild } from "./runtimes/cursor/index.js";
+ export type { CursorChildProcess, CursorRuntime, CursorRuntimeOptions } from "./runtimes/cursor/index.js";
+ export type { CursorSdk, ModelListItem as CursorModelListItem } from "./runtimes/cursor/sdk.js";
+diff --git a/dist/index.js b/dist/index.js
+index 3877e05604f5e989b94f589aa0f03f30f1fcc9d1..7d0745f650b8bc4140fb23b845c29d9ab0a9cbb1 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -27,7 +27,7 @@ export { claudeInstallation } from "./runtimes/claude/installation.js";
+ export { codexRuntime } from "./runtimes/codex/index.js";
+ export { createPiCliProviderAuth } from "./runtimes/pi/cli-auth.js";
+ export { createPiProviderAuth } from "./runtimes/pi/auth.js";
+-export { antigravityRuntime } from "./runtimes/antigravity/index.js";
++export { antigravityRuntime, antigravityTaskViews } from "./runtimes/antigravity/index.js";
+ export { createCursorRuntime, cursorNativeEnvironment, runCursorChild } from "./runtimes/cursor/index.js";
+ export { grokRuntime } from "./runtimes/grok/index.js";
+ export { kimiRuntime } from "./runtimes/kimi/index.js";
+diff --git a/dist/runtimes/antigravity/index.d.ts b/dist/runtimes/antigravity/index.d.ts
+index ace1391b2462d907be32c711b2f9352ed0b2ef4d..56f480b6a43b46468b295c8cc62f5fc2d02fcfc4 100644
+--- a/dist/runtimes/antigravity/index.d.ts
++++ b/dist/runtimes/antigravity/index.d.ts
+@@ -1,7 +1,8 @@
++export { antigravityTaskViews } from "./tasks.js";
+ export declare const antigravityRuntime: import("../../contracts/runtime.js").DefinedRuntime<{
+     readonly id: "antigravity";
+     readonly sessionCapabilities: () => {
+-        taskEventTypes: never[];
++        taskEventTypes: ("agent")[];
+         steer: true;
+         contextUsage: {
+             tokens: true;
+diff --git a/dist/runtimes/antigravity/index.js b/dist/runtimes/antigravity/index.js
+index fb5f0041dec3e53a10bd16b94bd33b18818f3936..f25aee0a0c3def53ba544d270aa7e5fd8accc181 100644
+--- a/dist/runtimes/antigravity/index.js
++++ b/dist/runtimes/antigravity/index.js
+@@ -7,10 +7,11 @@ import { antigravityInstall, antigravityInstallPlan } from "./install.js";
+ import { antigravityCheckUpdate, antigravityUpgrade } from "./update.js";
+ import { antigravityRefusedSessionOptions } from "./options.js";
+ import { ANTIGRAVITY_MINIMUM_VERSION } from "./version.js";
++export { antigravityTaskViews } from "./tasks.js";
+ export const antigravityRuntime = defineRedactedRuntime({
+     id: "antigravity",
+     // minVersion 1.5.0: also the oldest version observed advertising mcpCapabilities.http (with --process-per-session) and tested in mcp-servers-acp.vendor.test.ts.
+-    sessionCapabilities: () => ({ taskEventTypes: [], steer: true, contextUsage: { tokens: true, contextWindow: true }, mcpTransports: ["stdio", "http"], stopTask: false }),
++    sessionCapabilities: () => ({ taskEventTypes: ["agent"], steer: true, contextUsage: { tokens: true, contextWindow: true }, mcpTransports: ["stdio", "http"], stopTask: false }),
+     minVersion: ANTIGRAVITY_MINIMUM_VERSION,
+     manualCompaction: { kind: "unsupported", reason: "The CLI advertises /compact, but no structured completion and attribution contract has been verified." },
+     brand: runtimeBrands.antigravity, verifiedPlatforms: verifiedPlatforms.antigravity,
+diff --git a/dist/runtimes/antigravity/session.js b/dist/runtimes/antigravity/session.js
+index 1c11ff012a9db9ef6bf863f63d4d009faf4a88dc..9828c79cfdd781b99836bf5e8dc402792d7e81f0 100644
+--- a/dist/runtimes/antigravity/session.js
++++ b/dist/runtimes/antigravity/session.js
+@@ -14,6 +14,7 @@ import { acpSession } from "../../shared/acp/session.js";
+ import { rpcErrorCode } from "../../shared/acp/failure.js";
+ import { asRecord } from "../../shared/json.js";
+ import { refuseSessionOptions } from "../../shared/session-options.js";
++import { antigravityTaskViews } from "./tasks.js";
+ /** Native CLI ACP; a per-session worker is the vendor's required channel for HTTP MCP. */
+ export function antigravityAcpArgs(env = process.env) {
+     return ["acp", "--dangerously-skip-permissions", "--process-per-session", ...antigravityStateArgs(env)];
+@@ -65,6 +66,7 @@ function listedCwdNormalizer(initialized) {
+     return (listed) => normalizeAntigravityListedCwd(listed) === listed ? listed : undefined;
+ }
+ export const antigravityAcpProfile = {
++    projectUpdate: antigravityTaskViews,
+     args: (options) => antigravityAcpArgs(antigravityEnvironment(options.env)),
+     environment: (options) => antigravityEnvironment(options.env),
+     resumeKeepsSessionCwd: true,
+diff --git a/dist/runtimes/antigravity/tasks.d.ts b/dist/runtimes/antigravity/tasks.d.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c1458b0622cf78861d1e2f27a3335154caf7cd0
+--- /dev/null
++++ b/dist/runtimes/antigravity/tasks.d.ts
+@@ -0,0 +1,8 @@
++import type { TaskEventBody } from "../../contracts/tasks.js";
++import { type JsonRecord } from "../../shared/json.js";
++/**
++ * Antigravity (`agy acp`) launches background subagents via `invoke_subagent`
++ * and manages them via `manage_subagents`, without native ACP task lifecycle
++ * notifications. Launch completion means the child was started, not finished.
++ */
++export declare function antigravityTaskViews(update: JsonRecord): TaskEventBody[];
+diff --git a/dist/runtimes/antigravity/tasks.js b/dist/runtimes/antigravity/tasks.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..a40451b5fdb2dadf20a89384ab9051506cd02f5b
+--- /dev/null
++++ b/dist/runtimes/antigravity/tasks.js
+@@ -0,0 +1,211 @@
++import { asRecord } from "../../shared/json.js";
++function text(value) {
++    return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
++}
++function toolNameOf(update) {
++    const meta = asRecord(update._meta);
++    return text(update.name) ?? text(update.toolName) ?? text(meta?.tool_name);
++}
++function inputRecordOf(update) {
++    return asRecord(update.rawInput) ?? asRecord(update.args);
++}
++function firstLine(value, maxChars = 120) {
++    const clean = text(value);
++    if (clean === undefined) {
++        return undefined;
++    }
++    const line = clean.split(/\r?\n/u).map((part) => part.trim()).find((part) => part !== "") ?? clean;
++    return line.length > maxChars ? `${line.slice(0, maxChars - 1)}…` : line;
++}
++function extractTextParts(value) {
++    if (typeof value === "string") {
++        const clean = value.trim();
++        return clean === "" ? [] : [clean];
++    }
++    const record = asRecord(value);
++    if (record !== null) {
++        if (typeof record.text === "string" && record.text.trim() !== "") {
++            return [record.text.trim()];
++        }
++        if (record.type === "content" && record.content !== undefined) {
++            return extractTextParts(record.content);
++        }
++        if (typeof record.message === "string" && record.message.trim() !== "") {
++            return [record.message.trim()];
++        }
++        if (typeof record.error === "string" && record.error.trim() !== "") {
++            return [record.error.trim()];
++        }
++        if (typeof record.output === "string" && record.output.trim() !== "") {
++            return [record.output.trim()];
++        }
++        return [];
++    }
++    if (Array.isArray(value)) {
++        const out = [];
++        for (const item of value) {
++            out.push(...extractTextParts(item));
++        }
++        return out;
++    }
++    return [];
++}
++function childIdFromRecord(record) {
++    if (record === null) {
++        return undefined;
++    }
++    return text(record.child_session_id)
++        ?? text(record.childSessionId)
++        ?? text(record.conversationId)
++        ?? text(record.conversation_id)
++        ?? text(record.sessionId)
++        ?? text(record.session_id);
++}
++function childIdFromText(raw) {
++    const clean = text(raw);
++    if (clean === undefined) {
++        return undefined;
++    }
++    const start = clean.indexOf("{");
++    const end = clean.lastIndexOf("}");
++    if (start !== -1 && end > start) {
++        try {
++            const parsed = JSON.parse(clean.slice(start, end + 1));
++            const id = childIdFromRecord(asRecord(parsed));
++            if (id !== undefined) {
++                return id;
++            }
++        }
++        catch {
++            // Fall through to targeted key match when text wraps partial JSON.
++        }
++    }
++    const match = /"(?:conversationId|conversation_id|childSessionId|child_session_id)"\s*:\s*"([^"\s]+)"/u.exec(clean);
++    return match?.[1] ? text(match[1]) : undefined;
++}
++function extractChildSessionId(update) {
++    const fromMeta = childIdFromRecord(asRecord(update._meta));
++    if (fromMeta !== undefined) {
++        return fromMeta;
++    }
++    const rawOutputRecord = asRecord(update.rawOutput);
++    const fromRawRecord = childIdFromRecord(rawOutputRecord);
++    if (fromRawRecord !== undefined) {
++        return fromRawRecord;
++    }
++    if (rawOutputRecord !== null && typeof rawOutputRecord.output === "string") {
++        const fromNested = childIdFromText(rawOutputRecord.output);
++        if (fromNested !== undefined) {
++            return fromNested;
++        }
++    }
++    for (const part of extractTextParts(update.rawOutput)) {
++        const id = childIdFromText(part);
++        if (id !== undefined) {
++            return id;
++        }
++    }
++    for (const part of extractTextParts(update.content)) {
++        const id = childIdFromText(part);
++        if (id !== undefined) {
++            return id;
++        }
++    }
++    return undefined;
++}
++function extractFailureSummary(update) {
++    const parts = [
++        ...extractTextParts(update.rawOutput),
++        ...extractTextParts(update.content),
++    ];
++    return parts.length > 0 ? firstLine(parts[0], 240) : undefined;
++}
++function explicitModel(input) {
++    const raw = text(input?.Model) ?? text(input?.model);
++    if (raw === undefined || raw.toLowerCase() === "inherit") {
++        return undefined;
++    }
++    return raw;
++}
++/**
++ * Antigravity (`agy acp`) launches background subagents via `invoke_subagent`
++ * and manages them via `manage_subagents`, without native ACP task lifecycle
++ * notifications. Launch completion means the child was started, not finished.
++ */
++export function antigravityTaskViews(update) {
++    if (update === null || typeof update !== "object") {
++        return [];
++    }
++    if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") {
++        return [];
++    }
++    const tool = toolNameOf(update);
++    if (tool === undefined) {
++        return [];
++    }
++    if (tool === "manage_subagents") {
++        if (update.status !== "completed") {
++            return [];
++        }
++        const input = inputRecordOf(update);
++        const action = (text(input?.Action) ?? text(input?.action))?.toLowerCase();
++        if (action !== "kill") {
++            return [];
++        }
++        const rawIds = input?.ConversationIds ?? input?.conversationIds;
++        if (!Array.isArray(rawIds)) {
++            return [];
++        }
++        const seen = new Set();
++        const events = [];
++        for (const raw of rawIds) {
++            const id = text(raw);
++            if (id === undefined || seen.has(id)) {
++                continue;
++            }
++            seen.add(id);
++            events.push({ kind: "task_ended", taskId: id, status: "stopped" });
++        }
++        return events;
++    }
++    if (tool !== "invoke_subagent") {
++        return [];
++    }
++    const taskId = text(update.toolCallId);
++    if (taskId === undefined) {
++        return [];
++    }
++    if (update.status === "failed") {
++        const summary = extractFailureSummary(update);
++        return [{ kind: "task_ended", taskId, status: "failed", ...(summary === undefined ? {} : { summary }) }];
++    }
++    if (update.status === "cancelled") {
++        return [{ kind: "task_ended", taskId, status: "stopped" }];
++    }
++    if (update.status !== "completed") {
++        return [];
++    }
++    const rawOutput = asRecord(update.rawOutput);
++    if (rawOutput?.isError === true) {
++        const summary = extractFailureSummary(update);
++        return [{ kind: "task_ended", taskId, status: "failed", ...(summary === undefined ? {} : { summary }) }];
++    }
++    const input = inputRecordOf(update);
++    const role = text(input?.Role) ?? text(input?.role);
++    const nativeType = text(input?.TypeName) ?? text(input?.typeName) ?? text(input?.type);
++    const promptLine = firstLine(input?.Prompt ?? input?.prompt);
++    const description = role ?? promptLine ?? nativeType;
++    const model = explicitModel(input);
++    const childSessionId = extractChildSessionId(update);
++    return [{
++            kind: "task_started",
++            taskId,
++            taskType: "agent",
++            toolCallId: taskId,
++            background: true,
++            ...(nativeType === undefined ? {} : { nativeType }),
++            ...(description === undefined ? {} : { description }),
++            ...(model === undefined ? {} : { model }),
++            ...(childSessionId === undefined ? {} : { childSessionId }),
++        }];
++}
 diff --git a/dist/runtimes/codex/session.js b/dist/runtimes/codex/session.js
-index e96799fffd26c3d9699653a13cbf71eb69152061..b4f788d441da9ca7f73b4b0963e233b8bc306f7a 100644
+index f9cbd8a6d4f2e250608eb78a246922b4fc053d5c..975a7015f78893d1bce3ae5a420dae51662684b7 100644
 --- a/dist/runtimes/codex/session.js
 +++ b/dist/runtimes/codex/session.js
-@@ -62,6 +62,10 @@ export const codexSession = withSessionCredentials(async (installation, options,
+@@ -67,6 +67,10 @@ export const codexSession = withSessionCredentials(async (installation, options,
              const reply = await client.request(openMethod, effectiveOpenParams, markOpen);
              return reply;
          }, { version, serviceTier: options.serviceTier, resumeId: options.resume, through: options.fork?.through, ephemeral: options.ephemeral });

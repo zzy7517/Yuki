@@ -148,6 +148,50 @@ export function projectNativeChildMessages(input: {
   const rows: MessageView[] = [];
   let seq = 1;
 
+  // Preserve the initial task summary for summary_only children whose only
+  // recorded steps are lifecycle status transitions (e.g. stopped/failed).
+  const hasWorkSteps = steps.some(
+    (step) => step.kind === "text" || step.kind === "tool",
+  );
+  if (!hasWorkSteps) {
+    const trimmedSummary = child?.summary?.trim();
+    const duplicatedInStatus =
+      trimmedSummary !== undefined &&
+      steps.some(
+        (step) =>
+          step.kind === "status" && step.summary?.trim() === trimmedSummary,
+      );
+    const parts: string[] = [];
+    if (trimmedSummary && !duplicatedInStatus) parts.push(trimmedSummary);
+    if (child?.output?.trim() && child.output.trim() !== trimmedSummary) {
+      parts.push(child.output.trim());
+    }
+    if (parts.length > 0) {
+      const at = child?.startedAt ?? steps[0]?.at ?? 0;
+      rows.push({
+        id: `${conversationId}:summary`,
+        conversationId,
+        seq: seq++,
+        revision: 0,
+        author: "agent",
+        agentId: null,
+        kind: "message",
+        text: parts.join("\n\n"),
+        thinking: "",
+        mentions: [],
+        status: child?.status === "failed" ? "failed" : "done",
+        replyToId: null,
+        rootMessageId: null,
+        data: {
+          nativeChild: true,
+          senderName,
+        },
+        createdAt: at,
+        updatedAt: child?.updatedAt ?? at,
+      });
+    }
+  }
+
   for (const group of groups) {
     const firstAt = group.items[0]?.at ?? child?.startedAt ?? 0;
     const lastAt = group.items.at(-1)?.at ?? firstAt;
