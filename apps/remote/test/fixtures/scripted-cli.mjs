@@ -118,6 +118,10 @@ say({
   ),
   marker: env.YUKI_DAEMON_MARKER ?? null,
   sshClient: env.SSH_CLIENT ?? null,
+  pnpmVerifyDeps:
+    env.pnpm_config_verify_deps_before_run ??
+    env.PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN ??
+    null,
   login: {
     ANTHROPIC_AUTH_TOKEN: env.ANTHROPIC_AUTH_TOKEN ?? null,
     ANTHROPIC_BASE_URL: env.ANTHROPIC_BASE_URL ?? null,

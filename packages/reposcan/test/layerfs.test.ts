@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
@@ -18,6 +19,7 @@ import {
   depsRoot,
   gitEnv,
   inspectWorktree,
+  layerfsSessionEnv,
   prepareDeps,
   prepareWorktree,
   pruneLayerProjects,
@@ -25,6 +27,7 @@ import {
   takeAwayWorktree,
   type GitRunner,
 } from "../src";
+import { BUILT_FROM } from "../src/deps";
 
 let dir = "";
 let native = false;
@@ -290,6 +293,123 @@ it.skipIf(process.platform === "win32")(
         "utf8",
       ),
     ).toBe("client-v1");
+  },
+  20000,
+);
+
+it.skipIf(process.platform === "win32")(
+  "does not reuse a pre-v3 LayerFS baseline project when a v3 deps cache exists",
+  async () => {
+    writeFileSync(join(project(), "package.json"), '{"name":"mono"}');
+    writeFileSync(
+      join(project(), "pnpm-workspace.yaml"),
+      "packages:\n  - apps/*\n",
+    );
+    writeFileSync(join(project(), "pnpm-lock.yaml"), "lockfileVersion: '9.0'");
+    mkdirSync(join(project(), "apps", "client"), { recursive: true });
+    writeFileSync(
+      join(project(), "apps", "client", "package.json"),
+      '{"name":"@mono/client"}',
+    );
+    git(
+      project(),
+      "add",
+      "package.json",
+      "pnpm-workspace.yaml",
+      "pnpm-lock.yaml",
+      "apps/client/package.json",
+    );
+    git(project(), "commit", "-qm", "workspace-deps");
+    git(project(), "push", "-q", "origin", "main");
+
+    // Pre-populate the exact legacy pre-fix LayerFS baseline key (`"cached"` without
+    // DEPS_CACHE_VERSION) containing ONLY root `node_modules` and NO `apps/client/node_modules`,
+    // mirroring the stale v2 baseline (`tasks/pbcc4084...`) that broke task #282.
+    const sha = git(project(), "rev-parse", "HEAD");
+    const hash32 = (...parts: string[]): string =>
+      createHash("sha256")
+        .update(JSON.stringify(parts))
+        .digest("hex")
+        .slice(0, 32);
+    const oids = BUILT_FROM.map((name) => {
+      try {
+        const oid = git(project(), "rev-parse", `${sha}:${name}`);
+        return `${name}:${oid}`;
+      } catch {
+        return `${name}:-`;
+      }
+    });
+    const legacyDepsKey = hash32(
+      JSON.stringify([[".", "pnpm-lock.yaml", oids, "cached"]]),
+    );
+    const legacyProject =
+      "p" + hash32("v2", "alpha", project(), "sha1", legacyDepsKey);
+    const legacyMain = join(home(), "tasks", legacyProject, "branches", "main");
+    mkdirSync(join(legacyMain, "node_modules"), { recursive: true });
+    writeFileSync(join(legacyMain, "node_modules", "library"), "stale-v2-root");
+
+    // Build a genuine v3 .deps cache (with workspace sub-package node_modules).
+    mkdirSync(join(project(), "node_modules"), { recursive: true });
+    writeFileSync(join(project(), "node_modules", "library"), "fresh-v3-root");
+    mkdirSync(join(project(), "apps", "client", "node_modules"), {
+      recursive: true,
+    });
+    writeFileSync(
+      join(project(), "apps", "client", "node_modules", "jsqr"),
+      "fresh-v3-client",
+    );
+    await prepareDeps({
+      projectPath: project(),
+      worktreePath: project(),
+      cacheRoot: depsRoot(root()),
+      projectId: "alpha",
+      warn: () => {},
+    });
+
+    const created = await make(1);
+    const record = JSON.parse(
+      readFileSync(join(root(), ".layerfs", "task-1.json"), "utf8"),
+    ) as { project: string };
+    expect(record.project).not.toBe(`tasks/${legacyProject}`);
+    expect(
+      readFileSync(join(created.path, "node_modules", "library"), "utf8"),
+    ).toBe("fresh-v3-root");
+    expect(
+      readFileSync(
+        join(created.path, "apps", "client", "node_modules", "jsqr"),
+        "utf8",
+      ),
+    ).toBe("fresh-v3-client");
+  },
+  20000,
+);
+
+it.skipIf(process.platform === "win32")(
+  "computes pnpm verifyDepsBeforeRun guard env only for LayerFS workspaces without overriding user config",
+  async () => {
+    const first = await make(1);
+    const nested = join(first.path, "apps", "client");
+    mkdirSync(nested, { recursive: true });
+
+    expect(layerfsSessionEnv(first.path, {})).toEqual({
+      pnpm_config_verify_deps_before_run: "warn",
+    });
+    expect(layerfsSessionEnv(nested, {})).toEqual({
+      pnpm_config_verify_deps_before_run: "warn",
+    });
+    // Never override an explicit user-set value (lowercase or uppercase).
+    expect(
+      layerfsSessionEnv(first.path, {
+        pnpm_config_verify_deps_before_run: "error",
+      }),
+    ).toBeUndefined();
+    expect(
+      layerfsSessionEnv(first.path, {
+        PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN: "install",
+      }),
+    ).toBeUndefined();
+    // Regular Git repository or non-LayerFS worktree gets no guard env.
+    expect(layerfsSessionEnv(project(), {})).toBeUndefined();
   },
   20000,
 );

@@ -41,7 +41,13 @@
  * repository is gone git cannot speak of at all: it is plain files under Yuki's own root, and
  * goes as those when the user insists (`removeDeadWorktree`), by the name of its directory alone.
  */
-import { hasLayer, isBrokenMount, removeDeadLayer, takeLayer } from "./layerfs";
+import {
+  hasLayer,
+  isBrokenMount,
+  isBrokenMountError,
+  removeDeadLayer,
+  takeLayer,
+} from "./layerfs";
 import { execFile } from "node:child_process";
 import {
   lstat,
@@ -903,8 +909,10 @@ async function directoriesIn(dir: string): Promise<string[]> {
   }
   const out: string[] = [];
   for (const name of names.sort()) {
-    if ((await lstat(join(dir, name)).catch(() => undefined))?.isDirectory())
-      out.push(name);
+    const entry = await lstat(join(dir, name)).catch((error: unknown) =>
+      isBrokenMountError(error) ? ("broken" as const) : undefined,
+    );
+    if (entry === "broken" || entry?.isDirectory()) out.push(name);
   }
   return out;
 }

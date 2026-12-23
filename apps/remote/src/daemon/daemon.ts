@@ -71,6 +71,7 @@ import type {
   MachinePlaceOp,
   RustSessionActivation,
 } from "@yuki/client-contracts";
+import { layerfsSessionEnv } from "@yuki/reposcan";
 import type { ProjectFilesOp } from "@yuki/reposcan/project-files";
 import {
   resolveRustSessionEnv,
@@ -1042,16 +1043,27 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           given,
           bridged,
         );
+        const layerEnv =
+          refused.env === undefined &&
+          typeof given.cwd === "string" &&
+          given.cwd !== ""
+            ? layerfsSessionEnv(given.cwd, {
+                ...services.env,
+                ...(uninjectedOptions.env ?? {}),
+              })
+            : undefined;
         const overlayEnvInjected =
-          hasLoginOverlay &&
+          (hasLoginOverlay || layerEnv !== undefined) &&
           refused.env === undefined &&
           uninjectedOptions.env === undefined;
         const baseOptions: SessionOptions =
-          hasLoginOverlay && refused.env === undefined
+          (hasLoginOverlay || layerEnv !== undefined) &&
+          refused.env === undefined
             ? {
                 ...uninjectedOptions,
                 env: {
-                  ...login.overlay,
+                  ...(layerEnv ?? {}),
+                  ...(hasLoginOverlay ? login.overlay : {}),
                   ...(uninjectedOptions.env ?? {}),
                 },
               }
@@ -1097,6 +1109,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
               options = {
                 ...baseOptions,
                 env: {
+                  ...(layerEnv ?? {}),
                   ...(hasLoginOverlay ? login.overlay : {}),
                   ...resolved.env,
                   ...(uninjectedOptions.env ?? {}),
