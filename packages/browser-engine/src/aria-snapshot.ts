@@ -403,11 +403,12 @@ export function buildAriaSnapshot(
       const interactive = isInteractiveRole(node.role);
       const isProtected = node.properties.protected === true;
       let ref: string | undefined = undefined;
+      let pendingRefEntry: SnapshotRefEntry | undefined = undefined;
       if (interactive && node.backendDOMNodeId !== undefined) {
         totalRefs += 1;
         if (!isTruncated() && refs.length < maxRefs) {
           ref = `@e${String(refs.length + 1)}`;
-          refs.push({
+          pendingRefEntry = {
             ref,
             backendDOMNodeId: node.backendDOMNodeId,
             role: node.role,
@@ -415,7 +416,7 @@ export function buildAriaSnapshot(
             ...(!isProtected && node.value !== undefined
               ? { value: node.value }
               : {}),
-          });
+          };
         } else {
           truncated = true;
         }
@@ -429,6 +430,9 @@ export function buildAriaSnapshot(
         const attrPart = formatAttributes(node, ref);
         const line = `${indent}- ${roleLabel}${namePart}${attrPart}`;
         if (appendLine(line)) {
+          if (pendingRefEntry !== undefined) {
+            refs.push(pendingRefEntry);
+          }
           nextDepth = depth + 1;
         }
       }

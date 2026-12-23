@@ -940,10 +940,12 @@ export function browserHostCommandTarget(
 }
 
 const PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
+const WINDOWS_RESERVED_PROFILE_RE =
+  /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/iu;
 
-/** Check whether a profile identifier is a safe non-path token (1–64 ASCII alnum/dash/underscore). */
+/** Check whether a profile identifier is a safe non-path token (1–64 ASCII alnum/dash/underscore, excluding Windows reserved device names). */
 export function isValidBrowserProfileName(name: string): boolean {
-  return PROFILE_NAME_RE.test(name);
+  return PROFILE_NAME_RE.test(name) && !WINDOWS_RESERVED_PROFILE_RE.test(name);
 }
 
 /**

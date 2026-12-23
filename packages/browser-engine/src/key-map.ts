@@ -30,32 +30,79 @@ const NAMED_KEYS: Readonly<Record<string, KeyDefinition>> = {
   PageUp: { key: "PageUp", code: "PageUp", windowsVirtualKeyCode: 33 },
   PageDown: { key: "PageDown", code: "PageDown", windowsVirtualKeyCode: 34 },
   Insert: { key: "Insert", code: "Insert", windowsVirtualKeyCode: 45 },
+  Shift: { key: "Shift", code: "ShiftLeft", windowsVirtualKeyCode: 16 },
+  Control: { key: "Control", code: "ControlLeft", windowsVirtualKeyCode: 17 },
+  Alt: { key: "Alt", code: "AltLeft", windowsVirtualKeyCode: 18 },
+  Meta: { key: "Meta", code: "MetaLeft", windowsVirtualKeyCode: 91 },
+  CapsLock: { key: "CapsLock", code: "CapsLock", windowsVirtualKeyCode: 20 },
+};
+
+const NAMED_KEYS_LOWER: Readonly<Record<string, KeyDefinition>> = {
+  ...Object.fromEntries(
+    Object.entries(NAMED_KEYS).map(([name, def]) => [name.toLowerCase(), def]),
+  ),
+  return: {
+    key: "Enter",
+    code: "Enter",
+    windowsVirtualKeyCode: 13,
+    text: "\r",
+  },
+  esc: { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 },
+  del: { key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 },
+  spacebar: { key: " ", code: "Space", windowsVirtualKeyCode: 32, text: " " },
+  ctrl: { key: "Control", code: "ControlLeft", windowsVirtualKeyCode: 17 },
+  cmd: { key: "Meta", code: "MetaLeft", windowsVirtualKeyCode: 91 },
+  command: { key: "Meta", code: "MetaLeft", windowsVirtualKeyCode: 91 },
 };
 
 const PUNCTUATION_KEYS: Readonly<Record<string, KeyDefinition>> = {
+  "!": { key: "!", code: "Digit1", windowsVirtualKeyCode: 49, text: "!" },
+  "@": { key: "@", code: "Digit2", windowsVirtualKeyCode: 50, text: "@" },
+  "#": { key: "#", code: "Digit3", windowsVirtualKeyCode: 51, text: "#" },
+  $: { key: "$", code: "Digit4", windowsVirtualKeyCode: 52, text: "$" },
+  "%": { key: "%", code: "Digit5", windowsVirtualKeyCode: 53, text: "%" },
+  "^": { key: "^", code: "Digit6", windowsVirtualKeyCode: 54, text: "^" },
+  "&": { key: "&", code: "Digit7", windowsVirtualKeyCode: 55, text: "&" },
+  "*": { key: "*", code: "Digit8", windowsVirtualKeyCode: 56, text: "*" },
+  "(": { key: "(", code: "Digit9", windowsVirtualKeyCode: 57, text: "(" },
+  ")": { key: ")", code: "Digit0", windowsVirtualKeyCode: 48, text: ")" },
   "-": { key: "-", code: "Minus", windowsVirtualKeyCode: 189, text: "-" },
   _: { key: "_", code: "Minus", windowsVirtualKeyCode: 189, text: "_" },
   "=": { key: "=", code: "Equal", windowsVirtualKeyCode: 187, text: "=" },
   "+": { key: "+", code: "Equal", windowsVirtualKeyCode: 187, text: "+" },
   "[": { key: "[", code: "BracketLeft", windowsVirtualKeyCode: 219, text: "[" },
+  "{": { key: "{", code: "BracketLeft", windowsVirtualKeyCode: 219, text: "{" },
   "]": {
     key: "]",
     code: "BracketRight",
     windowsVirtualKeyCode: 221,
     text: "]",
   },
+  "}": {
+    key: "}",
+    code: "BracketRight",
+    windowsVirtualKeyCode: 221,
+    text: "}",
+  },
   ";": { key: ";", code: "Semicolon", windowsVirtualKeyCode: 186, text: ";" },
+  ":": { key: ":", code: "Semicolon", windowsVirtualKeyCode: 186, text: ":" },
   "'": { key: "'", code: "Quote", windowsVirtualKeyCode: 222, text: "'" },
+  '"': { key: '"', code: "Quote", windowsVirtualKeyCode: 222, text: '"' },
   ",": { key: ",", code: "Comma", windowsVirtualKeyCode: 188, text: "," },
+  "<": { key: "<", code: "Comma", windowsVirtualKeyCode: 188, text: "<" },
   ".": { key: ".", code: "Period", windowsVirtualKeyCode: 190, text: "." },
+  ">": { key: ">", code: "Period", windowsVirtualKeyCode: 190, text: ">" },
   "/": { key: "/", code: "Slash", windowsVirtualKeyCode: 191, text: "/" },
+  "?": { key: "?", code: "Slash", windowsVirtualKeyCode: 191, text: "?" },
   "\\": {
     key: "\\",
     code: "Backslash",
     windowsVirtualKeyCode: 220,
     text: "\\",
   },
+  "|": { key: "|", code: "Backslash", windowsVirtualKeyCode: 220, text: "|" },
   "`": { key: "`", code: "Backquote", windowsVirtualKeyCode: 192, text: "`" },
+  "~": { key: "~", code: "Backquote", windowsVirtualKeyCode: 192, text: "~" },
 };
 
 const MODIFIER_BITS: Readonly<Record<string, number>> = {
@@ -81,7 +128,7 @@ export interface ParsedKeyChord {
 }
 
 export function resolveKeyDefinition(rawKey: string): KeyDefinition {
-  const named = NAMED_KEYS[rawKey];
+  const named = NAMED_KEYS[rawKey] ?? NAMED_KEYS_LOWER[rawKey.toLowerCase()];
   if (named !== undefined) {
     return named;
   }
@@ -89,11 +136,12 @@ export function resolveKeyDefinition(rawKey: string): KeyDefinition {
   if (punctuation !== undefined) {
     return punctuation;
   }
-  if (/^F([1-9]|1[0-2])$/u.test(rawKey)) {
+  if (/^f([1-9]|1[0-2])$/iu.test(rawKey)) {
     const num = Number(rawKey.slice(1));
+    const normalized = `F${String(num)}`;
     return {
-      key: rawKey,
-      code: rawKey,
+      key: normalized,
+      code: normalized,
       windowsVirtualKeyCode: 111 + num,
     };
   }
@@ -132,13 +180,36 @@ export function resolveKeyDefinition(rawKey: string): KeyDefinition {
   };
 }
 
+function applyShiftToDefinition(
+  definition: KeyDefinition,
+  modifiers: number,
+): KeyDefinition {
+  if (
+    (modifiers & 8) !== 0 &&
+    definition.key.length === 1 &&
+    definition.key >= "a" &&
+    definition.key <= "z"
+  ) {
+    const upper = definition.key.toUpperCase();
+    return {
+      ...definition,
+      key: upper,
+      ...(definition.text !== undefined ? { text: upper } : {}),
+    };
+  }
+  return definition;
+}
+
 export function parseKeyChord(
   keyInput: string,
   explicitModifiers = 0,
 ): ParsedKeyChord {
   if (keyInput === "+" || !keyInput.includes("+")) {
     return {
-      definition: resolveKeyDefinition(keyInput),
+      definition: applyShiftToDefinition(
+        resolveKeyDefinition(keyInput),
+        explicitModifiers,
+      ),
       modifiers: explicitModifiers,
     };
   }
@@ -169,7 +240,10 @@ export function parseKeyChord(
   }
 
   return {
-    definition: resolveKeyDefinition(keyPart.length > 0 ? keyPart : keyInput),
+    definition: applyShiftToDefinition(
+      resolveKeyDefinition(keyPart.length > 0 ? keyPart : keyInput),
+      modifiers,
+    ),
     modifiers,
   };
 }

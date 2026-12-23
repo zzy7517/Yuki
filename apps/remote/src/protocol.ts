@@ -541,14 +541,14 @@ export interface Methods extends BrowserMethods {
 export interface BrowserMethods {
   /** Probe local Chrome/Chromium availability, CJK fonts, sandbox status, and optional loopback attach port. */
   readonly "browser.probe": Method<
-    RemoteBrowserProbeParams,
-    RemoteBrowserProbeReply,
+    WirePayload<BrowserNodeProbeParams>,
+    BrowserNodeProbeReply,
     typeof ErrorCode.bad_request | typeof ErrorCode.runtime_error
   >;
   /** Open a browser tab under a host-issued workspace scope on this SSH machine. */
   readonly "browser.open": Method<
     RemoteBrowserOpenParams,
-    RemoteBrowserOpenReply,
+    BrowserNodeOpenReply,
     | typeof ErrorCode.bad_request
     | typeof ErrorCode.browser_unavailable
     | typeof ErrorCode.browser_policy_denied
@@ -557,13 +557,13 @@ export interface BrowserMethods {
   >;
   /** Close one open browser tab on this SSH machine. */
   readonly "browser.close": Method<
-    RemoteBrowserCloseParams,
-    RemoteBrowserCloseReply,
+    WirePayload<BrowserNodeCloseParams>,
+    BrowserNodeCloseReply,
     typeof ErrorCode.unknown_browser | typeof ErrorCode.runtime_error
   >;
   /** Execute one serialized CDP/input/navigation/control command on an open browser tab. */
   readonly "browser.command": Method<
-    RemoteBrowserCommandParams,
+    WirePayload<BrowserNodeCommandParams>,
     BrowserCommandResult,
     | typeof ErrorCode.unknown_browser
     | typeof ErrorCode.bad_request
@@ -574,22 +574,22 @@ export interface BrowserMethods {
   >;
   /** Attach a viewer stream to begin ack-gated `browser.frame` delivery (`BROWSER_STREAM_ACK_WINDOW`). */
   readonly "browser.streamAttach": Method<
-    RemoteBrowserStreamAttachParams,
-    RemoteBrowserStreamAttachReply,
+    WirePayload<BrowserNodeStreamAttachParams>,
+    BrowserNodeStreamAttachReply,
     | typeof ErrorCode.unknown_browser
     | typeof ErrorCode.bad_request
     | typeof ErrorCode.runtime_error
   >;
   /** Detach a viewer stream; when no viewers remain, screencast stops immediately (zero encoding cost). */
   readonly "browser.streamDetach": Method<
-    RemoteBrowserStreamDetachParams,
-    RemoteBrowserStreamDetachReply,
+    WirePayload<BrowserNodeStreamDetachParams>,
+    BrowserNodeStreamDetachReply,
     typeof ErrorCode.unknown_browser
   >;
   /** Acknowledge delivery/rendering of `seq` for `(browserId, viewerId)` so the next frame may be sent. */
   readonly "browser.streamAck": Method<
-    RemoteBrowserStreamAckParams,
-    RemoteBrowserStreamAckReply,
+    WirePayload<BrowserNodeStreamAckParams>,
+    BrowserNodeStreamAckReply,
     typeof ErrorCode.unknown_browser | typeof ErrorCode.bad_request
   >;
 }
@@ -651,18 +651,26 @@ export interface DaemonNotifications {
   readonly "browser.closed": RemoteBrowserClosedNotification;
 }
 
+/**
+ * Extended daemon -> host browser notification map including additive `"browser.opened"` for
+ * SSH popup tab adoption (kept separate from `DaemonNotifications` until R3 wires host consumers).
+ */
+export interface ExtendedDaemonNotifications extends DaemonNotifications {
+  readonly "browser.opened": RemoteBrowserOpenedNotification;
+}
+
+export const BROWSER_OPENED_NOTIFICATION = "browser.opened";
+
 export type DaemonNotificationName = keyof DaemonNotifications;
 export type DaemonNotificationParamsOf<N extends DaemonNotificationName> =
   DaemonNotifications[N];
+export type ExtendedDaemonNotificationName = keyof ExtendedDaemonNotifications;
+export type ExtendedDaemonNotificationParamsOf<
+  N extends ExtendedDaemonNotificationName,
+> = ExtendedDaemonNotifications[N];
 
 /** Maps an interface into a plain readonly object type assignable to `Record<string, unknown>` for JSON-RPC framing. */
 type WirePayload<T> = { readonly [K in keyof T]: T[K] };
-
-/** Parameters for `browser.probe`. */
-export type RemoteBrowserProbeParams = WirePayload<BrowserNodeProbeParams>;
-
-/** Reply for `browser.probe`. */
-export type RemoteBrowserProbeReply = BrowserNodeProbeReply;
 
 /** Parameters for `browser.open` (adds host-resolved `workspaceRoot` for remote upload containment). */
 export type RemoteBrowserOpenParams = WirePayload<
@@ -672,30 +680,40 @@ export type RemoteBrowserOpenParams = WirePayload<
   }
 >;
 
-/** Reply for `browser.open`. */
+/** @deprecated Use `ParamsOf<"browser.probe">` or `BrowserNodeProbeParams` directly. */
+export type RemoteBrowserProbeParams = WirePayload<BrowserNodeProbeParams>;
+/** @deprecated Use `ReplyOf<"browser.probe">` or `BrowserNodeProbeReply` directly. */
+export type RemoteBrowserProbeReply = BrowserNodeProbeReply;
+/** @deprecated Use `ReplyOf<"browser.open">` or `BrowserNodeOpenReply` directly. */
 export type RemoteBrowserOpenReply = BrowserNodeOpenReply;
-
-/** Parameters and reply for `browser.close`. */
+/** @deprecated Use `ParamsOf<"browser.close">` or `BrowserNodeCloseParams` directly. */
 export type RemoteBrowserCloseParams = WirePayload<BrowserNodeCloseParams>;
+/** @deprecated Use `ReplyOf<"browser.close">` or `BrowserNodeCloseReply` directly. */
 export type RemoteBrowserCloseReply = BrowserNodeCloseReply;
-
-/** Parameters for `browser.command`. */
+/** @deprecated Use `ParamsOf<"browser.command">` or `BrowserNodeCommandParams` directly. */
 export type RemoteBrowserCommandParams = WirePayload<BrowserNodeCommandParams>;
-
-/** Parameters and reply for `browser.streamAttach`. */
+/** @deprecated Use `ParamsOf<"browser.streamAttach">` or `BrowserNodeStreamAttachParams` directly. */
 export type RemoteBrowserStreamAttachParams =
   WirePayload<BrowserNodeStreamAttachParams>;
+/** @deprecated Use `ReplyOf<"browser.streamAttach">` or `BrowserNodeStreamAttachReply` directly. */
 export type RemoteBrowserStreamAttachReply = BrowserNodeStreamAttachReply;
-
-/** Parameters and reply for `browser.streamDetach`. */
+/** @deprecated Use `ParamsOf<"browser.streamDetach">` or `BrowserNodeStreamDetachParams` directly. */
 export type RemoteBrowserStreamDetachParams =
   WirePayload<BrowserNodeStreamDetachParams>;
+/** @deprecated Use `ReplyOf<"browser.streamDetach">` or `BrowserNodeStreamDetachReply` directly. */
 export type RemoteBrowserStreamDetachReply = BrowserNodeStreamDetachReply;
-
-/** Parameters and reply for `browser.streamAck`. */
+/** @deprecated Use `ParamsOf<"browser.streamAck">` or `BrowserNodeStreamAckParams` directly. */
 export type RemoteBrowserStreamAckParams =
   WirePayload<BrowserNodeStreamAckParams>;
+/** @deprecated Use `ReplyOf<"browser.streamAck">` or `BrowserNodeStreamAckReply` directly. */
 export type RemoteBrowserStreamAckReply = BrowserNodeStreamAckReply;
+
+/** Daemon -> host notification emitted when a popup tab (`window.open` / `target="_blank"`) is adopted on the remote node. */
+export type RemoteBrowserOpenedNotification = WirePayload<
+  BrowserNodeOpenReply & {
+    readonly scope: string;
+  }
+>;
 
 /** Daemon -> host notification carrying one ack-gated JPEG screencast frame. */
 export type RemoteBrowserFrameNotification = WirePayload<{

@@ -25,6 +25,7 @@ export class RingBuffer<T> {
   readonly #items: SequencedEntry<T>[] = [];
   #totalBytes = 0;
   #nextSeq = 1;
+  #droppedCount = 0;
 
   public constructor(options: RingBufferOptions<T>) {
     this.#maxItems = Math.max(1, Math.floor(options.maxItems));
@@ -80,9 +81,14 @@ export class RingBuffer<T> {
     return this.#totalBytes;
   }
 
+  public droppedCount(): number {
+    return this.#droppedCount;
+  }
+
   public clear(): void {
     this.#items.length = 0;
     this.#totalBytes = 0;
+    this.#droppedCount = 0;
   }
 
   public list(limit?: number): T[] {
@@ -132,6 +138,7 @@ export class RingBuffer<T> {
     const removed = this.#items.shift();
     if (removed !== undefined) {
       this.#totalBytes -= removed.bytes;
+      this.#droppedCount += 1;
       if (this.#onEvict !== undefined) {
         this.#onEvict(removed.value);
       }

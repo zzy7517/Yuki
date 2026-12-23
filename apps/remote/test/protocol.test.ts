@@ -29,6 +29,8 @@ import {
   type BrowserMethodName,
   type DaemonNotificationName,
   type DaemonNotificationParamsOf,
+  type ExtendedDaemonNotificationName,
+  type ExtendedDaemonNotificationParamsOf,
   type JsonRpcMessage,
   type ParamsOf,
   type ReplyOf,
@@ -275,6 +277,11 @@ describe("embedded browser remote protocol", () => {
       "browser.download": true,
       "browser.closed": true,
     };
+    const extendedNotifications: Record<ExtendedDaemonNotificationName, true> =
+      {
+        "browser.opened": true,
+        ...daemonNotifications,
+      };
     expect(Object.keys(browserMethods).toSorted()).toEqual([
       "browser.close",
       "browser.command",
@@ -291,6 +298,37 @@ describe("embedded browser remote protocol", () => {
       "browser.selectPopup",
       "browser.state",
     ]);
+    expect(Object.keys(extendedNotifications).toSorted()).toEqual([
+      "browser.closed",
+      "browser.download",
+      "browser.frame",
+      "browser.opened",
+      "browser.selectPopup",
+      "browser.state",
+    ]);
+    const openedNotif: ExtendedDaemonNotificationParamsOf<"browser.opened"> = {
+      browserId: "br-popup-1",
+      scope: "scope-1",
+      mode: "managed",
+      profile: { kind: "named", name: "default" },
+      startedAt: 100,
+      state: {
+        browserId: "br-popup-1",
+        url: "https://example.com/popup",
+        title: "Popup",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+        control: "idle",
+        secretTaint: false,
+        consoleErrorCount: 0,
+        viewport: { width: 1280, height: 800, dpr: 1 },
+        viewerCount: 0,
+        updatedAt: 100,
+      },
+    };
+    const openedRecord: Record<string, unknown> = openedNotif;
+    expect(openedRecord.browserId).toBe("br-popup-1");
 
     const probeParams: ParamsOf<"browser.probe"> = { checkAttachPort: 9222 };
     const openParams: ParamsOf<"browser.open"> = {
