@@ -256,21 +256,35 @@ export function Widget(props: {
           <If
             when={savedArtifact()}
             else={
-              <Button
-                label={
-                  savingArtifact()
-                    ? uiText("artifactSavingFromWidget")
-                    : uiText("artifactSaveFromWidget")
-                }
-                icon="artifact"
-                tone="ghost"
-                size={control.sm}
-                iconSize={icon.sm}
-                labelVariant="caption"
-                busy={savingArtifact()}
-                disabled={savingArtifact()}
-                onPress={() => void saveAsArtifact(false)}
-              />
+              <>
+                <Button
+                  label={
+                    savingArtifact()
+                      ? uiText("artifactSavingFromWidget")
+                      : uiText("artifactSaveFromWidget")
+                  }
+                  icon="artifact"
+                  tone="ghost"
+                  size={control.sm}
+                  iconSize={icon.sm}
+                  labelVariant="caption"
+                  busy={savingArtifact()}
+                  disabled={savingArtifact()}
+                  onPress={() => void saveAsArtifact(false)}
+                />
+                <If when={Boolean(props.onOpenArtifact)}>
+                  <Button
+                    label={uiText("artifactExpandInTab")}
+                    icon="external"
+                    tone="ghost"
+                    size={control.sm}
+                    iconSize={icon.sm}
+                    labelVariant="caption"
+                    disabled={savingArtifact()}
+                    onPress={() => void saveAsArtifact(true)}
+                  />
+                </If>
+              </>
             }
           >
             {(saved) => (

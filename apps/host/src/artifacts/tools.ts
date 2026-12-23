@@ -778,10 +778,14 @@ export function artifactTools(
             ].join("\n")
           : body;
 
+        const truncatedNote =
+          readResult?.truncated === true
+            ? ` (source truncated at 2 MiB; full size ${fileSize(readResult.size)})`
+            : "";
         const footer =
           hasMore || hitByteCap
-            ? `\n\n[layer: artifact_content | showing lines ${startLine}-${endLine} of ${totalLines}${hitByteCap ? " (32 KiB slice cap reached)" : ""}. Next: call read_artifact(artifact_id=${JSON.stringify(artifact.id)}, version=${targetVersion}, start_line=${endLine + 1}) for more.]`
-            : `\n\n[layer: artifact_content | showing lines ${startLine}-${endLine} of ${totalLines}.]`;
+            ? `\n\n[layer: artifact_content | showing lines ${startLine}-${endLine} of ${totalLines}${hitByteCap ? " (32 KiB slice cap reached)" : ""}${truncatedNote}. Next: call read_artifact(artifact_id=${JSON.stringify(artifact.id)}, version=${targetVersion}, start_line=${endLine + 1}) for more.]`
+            : `\n\n[layer: artifact_content | showing lines ${startLine}-${endLine} of ${totalLines}${truncatedNote}.]`;
 
         return `${headerLines.join("\n")}\n\n${wrappedBody}${footer}`;
       } catch (error) {

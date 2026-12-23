@@ -45,6 +45,7 @@ export interface TaskCenterSlot {
       tab: CenterSessionTab,
       active: () => boolean,
     ) => JSX.Element,
+    onArtifactDraftPrompt?: (text: string) => void,
   ) => JSX.Element;
   active: () => boolean;
   hasTabs: () => boolean;
@@ -376,7 +377,7 @@ export function TaskChatLayout(props: {
             phone={state.phone()}
           />
         ),
-        tabBody: (renderSession) => (
+        tabBody: (renderSession, onArtifactDraftPrompt) => (
           <CenterTabBody
             controller={centerController}
             renderSession={renderSession}
@@ -385,6 +386,7 @@ export function TaskChatLayout(props: {
             taskId={props.id}
             conversationId={state.task()?.executionConversationId ?? undefined}
             workspaceTarget={() => selected()?.target}
+            onArtifactDraftPrompt={onArtifactDraftPrompt}
           />
         ),
         hasTabs: () => centerController.tabs().length > 0,

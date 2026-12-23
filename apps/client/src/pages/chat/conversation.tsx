@@ -209,7 +209,9 @@ export function Conversation(props: {
   embeddedDirectory?: string | undefined;
   /** Parent-provided central tab bar, body, and active-tab predicate (e.g. from TaskChatLayout). */
   centerTabBar?: () => JSX.Element;
-  centerTabBody?: () => JSX.Element;
+  centerTabBody?: (
+    onArtifactDraftPrompt?: (text: string) => void,
+  ) => JSX.Element;
   hasTaskTabs?: () => boolean;
   centerActive?: () => boolean;
   /** A parent-owned workspace can disable links without falling back to the chat dock. */
@@ -1109,7 +1111,9 @@ export function Conversation(props: {
               phone={phone()}
             />
           </If>
-          {props.centerTabBody?.()}
+          {props.centerTabBody?.((draftText) =>
+            widgetDraft.set({ conversationId: props.id, text: draftText }),
+          )}
           <If when={ownCenterEnabled()}>
             <CenterTabBody
               controller={ownCenter}

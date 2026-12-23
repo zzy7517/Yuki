@@ -73,7 +73,8 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
 
   const allArtifacts = computed((): ArtifactSummary[] => {
     const pushed = host.list<ArtifactSummary>("artifacts", "list");
-    return pushed.length > 0 ? pushed : (fetched() ?? []);
+    const source = pushed.length > 0 ? pushed : (fetched() ?? []);
+    return source.filter((item) => item.archivedAt === null);
   });
 
   const filtered = computed((): ArtifactSummary[] => {
@@ -276,6 +277,7 @@ export function ArtifactsPage(props: { layout: Layout; onBack?: () => void }) {
                         value: "mermaid",
                         label: uiText("artifactKindMermaid"),
                       },
+                      { value: "svg", label: uiText("artifactKindSvg") },
                       { value: "image", label: uiText("artifactKindImage") },
                       { value: "file", label: uiText("artifactKindFile") },
                     ]}

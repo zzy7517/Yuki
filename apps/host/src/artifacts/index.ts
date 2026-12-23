@@ -182,6 +182,7 @@ export class Artifacts {
   readonly #dir: string;
   readonly #now: () => number;
   readonly #listeners = new Set<(event: ArtifactChangeEvent) => void>();
+  readonly #locks = new Map<string, Promise<void>>();
 
   constructor(
     store: Store,
@@ -190,6 +191,26 @@ export class Artifacts {
     this.#store = store;
     this.#dir = options.dir;
     this.#now = options.now ?? Date.now;
+  }
+
+  /** Serialize async read-modify-write mutations for the same artifact ID. */
+  async #withLock<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.#locks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    this.#locks.set(key, tail);
+    await previous;
+    try {
+      return await work();
+    } finally {
+      release();
+      if (this.#locks.get(key) === tail) {
+        this.#locks.delete(key);
+      }
+    }
   }
 
   onChange(listener: (event: ArtifactChangeEvent) => void): () => void {
@@ -317,6 +338,21 @@ export class Artifacts {
    * version directory if the SQLite transaction fails.
    */
   async write(input: WriteArtifactInput): Promise<{
+    artifact: ArtifactDetail;
+    version: ArtifactVersionView;
+    unchanged: boolean;
+  }> {
+    const requestedId = input.artifactId?.trim();
+    if (requestedId !== undefined && requestedId !== "") {
+      return await this.#withLock(
+        `write:${this.#validateId(requestedId)}`,
+        () => this.#writeUnlocked(input),
+      );
+    }
+    return await this.#writeUnlocked(input);
+  }
+
+  async #writeUnlocked(input: WriteArtifactInput): Promise<{
     artifact: ArtifactDetail;
     version: ArtifactVersionView;
     unchanged: boolean;
@@ -505,7 +541,11 @@ export class Artifacts {
 
     const detail = this.get(id)!;
     const version = detail.versions[0]!;
-    void this.#writeMetaSnapshot(detail).catch(() => undefined);
+    try {
+      await this.#writeMetaSnapshot(detail);
+    } catch {
+      // Best-effort sidecar snapshot; SQLite + version file remain authoritative.
+    }
     this.#emit({
       artifactId: id,
       kind: existing === undefined ? "created" : "updated",
@@ -595,7 +635,12 @@ export class Artifacts {
       throw new Refusal("not_found", `no such artifact version: ${artifactId}`);
     }
     const safeOffset = Math.max(0, Math.floor(offset));
-    const handle = await open(found.path, "r");
+    let handle: Awaited<ReturnType<typeof open>>;
+    try {
+      handle = await open(found.path, "r");
+    } catch (error) {
+      throw whyNotRead(error);
+    }
     try {
       const info = await handle.stat();
       const total = info.size;
@@ -841,6 +886,7 @@ export class Artifacts {
     key: string,
     value: unknown,
   ): Promise<ArtifactKvSetResult> {
+    const id = this.#validateId(artifactId);
     const checked = this.#checkKvKey(key);
     const serialized = JSON.stringify(value);
     if (serialized === undefined) {
@@ -852,23 +898,28 @@ export class Artifacts {
         `KV value exceeds ${fileSize(MAX_ARTIFACT_KV_VALUE_BYTES)}`,
       );
     }
-    const entries = await this.#readKvMap(artifactId);
-    entries[checked] = JSON.parse(serialized) as unknown;
-    const kvBytes = await this.#writeKvMap(artifactId, entries);
-    return { kvBytes };
+    return await this.#withLock(`kv:${id}`, async () => {
+      const entries = await this.#readKvMap(id);
+      entries[checked] = JSON.parse(serialized) as unknown;
+      const kvBytes = await this.#writeKvMap(id, entries);
+      return { kvBytes };
+    });
   }
 
   async kvDelete(
     artifactId: string,
     key: string,
   ): Promise<ArtifactKvSetResult> {
+    const id = this.#validateId(artifactId);
     const checked = this.#checkKvKey(key);
-    const entries = await this.#readKvMap(artifactId);
-    if (Object.hasOwn(entries, checked)) {
-      delete entries[checked];
-    }
-    const kvBytes = await this.#writeKvMap(artifactId, entries);
-    return { kvBytes };
+    return await this.#withLock(`kv:${id}`, async () => {
+      const entries = await this.#readKvMap(id);
+      if (Object.hasOwn(entries, checked)) {
+        delete entries[checked];
+      }
+      const kvBytes = await this.#writeKvMap(id, entries);
+      return { kvBytes };
+    });
   }
 
   async #writeMetaSnapshot(detail: ArtifactDetail): Promise<void> {

@@ -17,6 +17,7 @@ import {
   Label,
   monoFontFamily,
   row,
+  Screen as useScreen,
 } from "../../../components";
 import { space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
@@ -31,17 +32,18 @@ import {
 
 const STREAM_INTERVAL = 120;
 const STARTUP_TIMEOUT_MS = 8_000;
-const MAX_ACTIVE_HTML_WEBVIEWS = 3;
+const MAX_ACTIVE_HTML_WEBVIEWS_DESKTOP = 3;
+const MAX_ACTIVE_HTML_WEBVIEWS_PHONE = 1;
 
 /** Shared LRU registry tracking mounted HTML artifact WebViews so inactive ones unmount cleanly. */
 const htmlLruOrder: string[] = [];
 const htmlLruVersion = signal(0);
 
-function touchHtmlLru(instanceId: string) {
+function touchHtmlLru(instanceId: string, cap: number) {
   const index = htmlLruOrder.indexOf(instanceId);
   if (index >= 0) htmlLruOrder.splice(index, 1);
   htmlLruOrder.push(instanceId);
-  while (htmlLruOrder.length > MAX_ACTIVE_HTML_WEBVIEWS) {
+  while (htmlLruOrder.length > cap) {
     htmlLruOrder.shift();
   }
   htmlLruVersion.update((n) => n + 1);
@@ -74,6 +76,7 @@ export function ArtifactWebViewFrame(props: {
   const host = useHost();
   const c = colors();
   const fonts = Fonts();
+  const screen = useScreen();
   const instanceId = `${props.mode}:${props.artifactId}:${crypto.randomUUID()}`;
   const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
     byte.toString(16).padStart(2, "0"),
@@ -97,11 +100,15 @@ export function ArtifactWebViewFrame(props: {
   let lastReloadKey = props.reloadKey?.() ?? 0;
   let disposed = false;
 
-  // Keep this HTML WebView in the LRU while active.
+  // Keep this HTML WebView in the LRU while active (desktop: 3, phone: 1).
   effect(() => {
     if (props.mode !== "html") return;
+    const cap =
+      screen() === "phone"
+        ? MAX_ACTIVE_HTML_WEBVIEWS_PHONE
+        : MAX_ACTIVE_HTML_WEBVIEWS_DESKTOP;
     if (props.active === undefined || props.active()) {
-      touchHtmlLru(instanceId);
+      touchHtmlLru(instanceId, cap);
     }
   });
   cleanup(() => {
@@ -169,7 +176,9 @@ export function ArtifactWebViewFrame(props: {
   const kvEnabled = () =>
     props.mode === "html" &&
     host.can("artifacts.kvGet") &&
-    host.can("artifacts.kvSet");
+    host.can("artifacts.kvSet") &&
+    host.can("artifacts.kvDelete") &&
+    host.can("artifacts.kvList");
 
   function draw(reset = false) {
     const code = props.code();
@@ -182,10 +191,14 @@ export function ArtifactWebViewFrame(props: {
     }
     const final = !(props.streaming?.() ?? false);
     if (!reset && sent?.code === code && sent.final === final) return;
-    const shouldReset =
-      reset || (sent !== undefined && sent.final && sent.code !== code);
+    // Remount the WebView on finalized version switches so scripts run in a clean JS realm
+    // without const/let redeclaration errors or leaked timers from the previous version.
+    if (!reset && sent !== undefined && sent.final && sent.code !== code) {
+      resetInstance();
+      return;
+    }
     sent = { code, final };
-    post({ kind: "content", html: code, final, reset: shouldReset });
+    post({ kind: "content", html: code, final, reset });
   }
 
   effect(() => {

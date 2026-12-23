@@ -42,9 +42,11 @@ export function ArtifactListPanel(props: {
 
   const fetched = signal<ArtifactSummary[] | undefined>(undefined);
   const loading = signal(false);
+  let requestSeq = 0;
 
   async function refresh() {
     if (!host.can("artifacts.list")) return;
+    const mine = ++requestSeq;
     loading.set(true);
     try {
       const result = await host.call("artifacts", "list", {
@@ -54,11 +56,12 @@ export function ArtifactListPanel(props: {
           : {}),
         ...(props.projectId ? { projectId: props.projectId } : {}),
       });
+      if (mine !== requestSeq) return;
       fetched.set(result.artifacts);
     } catch {
       // Fall back to pushed state target when available.
     } finally {
-      loading.set(false);
+      if (mine === requestSeq) loading.set(false);
     }
   }
 
@@ -69,17 +72,38 @@ export function ArtifactListPanel(props: {
     void refresh();
   });
 
+  const scoped = () =>
+    Boolean(props.taskId || props.conversationId || props.projectId);
+
   const items = computed((): ArtifactSummary[] => {
     const pushed = host.list<ArtifactSummary>("artifacts", "list");
-    const source = pushed.length > 0 ? pushed : (fetched() ?? []);
-    return source
+    const byId = new Map<string, ArtifactSummary>();
+    const base = scoped()
+      ? (fetched() ?? [])
+      : pushed.length > 0
+        ? pushed
+        : (fetched() ?? []);
+    for (const item of base) byId.set(item.id, item);
+    if (scoped()) {
+      for (const item of pushed) {
+        if (props.taskId && item.taskId !== props.taskId) continue;
+        if (
+          props.conversationId &&
+          item.conversationId !== props.conversationId
+        )
+          continue;
+        if (props.projectId && item.projectId !== props.projectId) continue;
+        byId.set(item.id, item);
+      }
+    }
+    return [...byId.values()]
       .filter((item) => {
+        if (item.archivedAt !== null) return false;
         if (props.taskId && item.taskId !== props.taskId) return false;
         if (
           props.conversationId &&
           item.conversationId !== props.conversationId
         ) {
-          // For chats linked to a project, also allow conversation matches only when scoped
           return false;
         }
         if (props.projectId && item.projectId !== props.projectId) return false;

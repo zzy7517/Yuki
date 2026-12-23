@@ -18,6 +18,7 @@ import type {
   WorkspaceTarget,
 } from "@yuki/client-contracts";
 import { stateTargets } from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-contracts/wire";
 import {
   cleanup,
   Clipboard,
@@ -70,6 +71,7 @@ import { problemText } from "../../services/problem-text";
 import {
   Badge,
   Card,
+  ConfirmDialog,
   Field,
   FieldDialog,
   LayoutSelect,
@@ -198,8 +200,11 @@ export function ArtifactViewer(props: {
   const exportPath = signal("");
   const exporting = signal(false);
   const exportError = signal("");
+  const exportOverwritePath = signal<string | undefined>(undefined);
 
   const activeVersion = computed((): number => {
+    const draft = annotation();
+    if (draft !== undefined) return draft.annotatedVersion;
     const latest = detail()?.currentVersion ?? props.initialVersion ?? 1;
     const chosen = pinnedVersion();
     return chosen !== undefined ? chosen : latest;
@@ -607,8 +612,11 @@ export function ArtifactViewer(props: {
     }
   }
 
-  async function submitExportToWorkspace() {
-    if (!props.workspaceTarget || !exportPath().trim() || exporting()) return;
+  async function submitExportToWorkspace(overwrite = false) {
+    const targetPath = (
+      overwrite ? (exportOverwritePath() ?? exportPath()) : exportPath()
+    ).trim();
+    if (!props.workspaceTarget || !targetPath || exporting()) return;
     exporting.set(true);
     exportError.set("");
     try {
@@ -616,14 +624,23 @@ export function ArtifactViewer(props: {
         artifactId: props.artifactId,
         version: activeVersion(),
         target: props.workspaceTarget,
-        path: exportPath().trim(),
-        overwrite: true,
+        path: targetPath,
+        overwrite,
       });
       exportOpen.set(false);
+      exportOverwritePath.set(undefined);
       showToast({
         title: uiText("artifactExported", { path: res.path }),
       });
     } catch (error) {
+      if (
+        !overwrite &&
+        error instanceof WireError &&
+        error.problem?.code === "file_exists"
+      ) {
+        exportOverwritePath.set(targetPath);
+        return;
+      }
       exportError.set(problemText(error));
     } finally {
       exporting.set(false);
@@ -1216,7 +1233,7 @@ export function ArtifactViewer(props: {
                                 padding: space[8],
                                 borderRadius: radius.md,
                                 borderLeftWidth: selected() ? border.thick : 0,
-                                borderColor: c().blue,
+                                borderColor: c().ink,
                                 backgroundColor: selected()
                                   ? c().selectedSoft
                                   : undefined,
@@ -1597,7 +1614,7 @@ export function ArtifactViewer(props: {
       </If>
 
       {/* Export to workspace dialog */}
-      <If when={exportOpen()}>
+      <If when={exportOpen() && exportOverwritePath() === undefined}>
         <FieldDialog
           title={uiText("artifactExportToWorkspace")}
           label={uiText("artifactExportPathLabel")}
@@ -1609,9 +1626,25 @@ export function ArtifactViewer(props: {
           error={exportError() || undefined}
           selectAll
           onChange={exportPath.set}
-          onSave={() => void submitExportToWorkspace()}
+          onSave={() => void submitExportToWorkspace(false)}
           onClose={() => exportOpen.set(false)}
         />
+      </If>
+      <If when={exportOverwritePath()}>
+        {(conflictPath) => (
+          <ConfirmDialog
+            title={uiText("artifactExportOverwriteTitle")}
+            description={uiText("artifactExportOverwriteBody", {
+              path: conflictPath(),
+            })}
+            confirmLabel={uiText("artifactExportOverwriteConfirm")}
+            tone="danger"
+            phone={phone()}
+            busy={exporting()}
+            onConfirm={() => void submitExportToWorkspace(true)}
+            onClose={() => exportOverwritePath.set(undefined)}
+          />
+        )}
       </If>
       {saver.writer()}
     </View>

@@ -1410,4 +1410,53 @@ describe("Wire ops (createFromWidget, createFromMessage, exportToWorkspace), rep
       exitCode: 0,
     });
   });
+
+  it("serializes concurrent version writes and KV updates without corrupting committed files or losing keys", async () => {
+    const h = await createHarness();
+    const initial = await h.artifacts.write({
+      title: "Concurrent Doc",
+      kind: "markdown",
+      filename: "doc.md",
+      bytes: Buffer.from("v1\n"),
+      actor: { kind: "user", agentId: null },
+    });
+
+    const settled = await Promise.allSettled([
+      h.artifacts.write({
+        artifactId: initial.artifact.id,
+        expectedVersion: 1,
+        bytes: Buffer.from("writer-A-v2\n"),
+        summary: "writer A",
+        actor: { kind: "user", agentId: null },
+      }),
+      h.artifacts.write({
+        artifactId: initial.artifact.id,
+        expectedVersion: 1,
+        bytes: Buffer.from("writer-B-v2\n"),
+        summary: "writer B",
+        actor: { kind: "user", agentId: null },
+      }),
+    ]);
+
+    const fulfilled = settled.filter((r) => r.status === "fulfilled");
+    const rejected = settled.filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0]!.reason as Refusal).problem.code).toBe(
+      "version_conflict",
+    );
+
+    // The winning v2 bytes on disk must survive intact (not deleted by the losing writer).
+    const v2Text = await h.artifacts.readText(initial.artifact.id, 2);
+    expect(["writer-A-v2\n", "writer-B-v2\n"]).toContain(v2Text.text);
+
+    // Concurrent KV writes to distinct keys must never drop updates.
+    await Promise.all([
+      h.artifacts.kvSet(initial.artifact.id, "k1", 1),
+      h.artifacts.kvSet(initial.artifact.id, "k2", 2),
+      h.artifacts.kvSet(initial.artifact.id, "k3", 3),
+    ]);
+    const kv = await h.artifacts.kvList(initial.artifact.id);
+    expect(kv.entries).toEqual({ k1: 1, k2: 2, k3: 3 });
+  });
 });

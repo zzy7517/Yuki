@@ -1830,7 +1830,11 @@ export class Engine {
         sessionId: participant.sessionId,
       })
     ).get(trigger.id);
-    const input = [text, ...(files?.lines ?? [])].join("\n");
+    const input = [
+      text,
+      ...(files?.lines ?? []),
+      ...(files?.artifactLines ?? []),
+    ].join("\n");
     const images = files?.images ?? [];
     if (input.trim() === "" && images.length === 0) return;
     const direct = isSoloChat(
@@ -2424,13 +2428,17 @@ export class Engine {
       );
       const hasAttachment =
         filesOfRow(trigger).length > 0 ||
+        messageArtifactCitationsOf(trigger.data).length > 0 ||
         (direct &&
           fresh &&
           !conversation.ownContext &&
           this.#timeline
             .after(conversation.id, 0)
             .some(
-              (row) => row.seq < trigger.seq && filesOfRow(row).length > 0,
+              (row) =>
+                row.seq < trigger.seq &&
+                (filesOfRow(row).length > 0 ||
+                  messageArtifactCitationsOf(row.data).length > 0),
             ));
       const deferFiles = knownImages === undefined && hasAttachment;
       const eager = deferFiles
@@ -3441,7 +3449,10 @@ export class Engine {
       rows: shown,
       trigger,
       nameOf: (message) => this.#nameOf(message),
-      filesOf: (message) => handed.get(message.id)?.lines ?? [],
+      filesOf: (message) => {
+        const entry = handed.get(message.id);
+        return [...(entry?.lines ?? []), ...(entry?.artifactLines ?? [])];
+      },
     });
     if (transferred === undefined) return undefined;
     return {
