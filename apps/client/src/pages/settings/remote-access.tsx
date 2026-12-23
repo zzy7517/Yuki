@@ -4,7 +4,7 @@ import type {
   RelayStatusView,
 } from "@yuki/client-contracts";
 import qrcode from "qrcode-generator";
-import { effect, Image, signal, View } from "nsh";
+import { effect, Image, signal, View, type JSX } from "nsh";
 import {
   Button,
   colors,
@@ -16,7 +16,7 @@ import {
   SmoothScroll,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { control, radius, space } from "../../components/tokens";
+import { border, control, radius, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { follow, relativeTime, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
@@ -31,6 +31,7 @@ import {
   StatusDot,
   ToggleSwitch,
 } from "../../ui";
+import { SettingsPageContainer } from "./layout";
 import { emptyStyle } from "./section";
 import { relayStatusText, relayStatusTone } from "./overview";
 
@@ -62,7 +63,10 @@ export function pairingQrDataUrl(uri: string): string | null {
  * end-to-end encrypted v2 pairing QR codes / links (`yuki://pair?v=2&code=...`), and manage
  * paired mobile devices.
  */
-export function RemoteAccessSettings(props: { phone: boolean }) {
+export function RemoteAccessSettings(props: {
+  phone: boolean;
+  header?: JSX.Element;
+}) {
   const host = useHost();
   const c = colors();
   const canConfigure = () => host.can("relay.configure");
@@ -205,18 +209,23 @@ export function RemoteAccessSettings(props: { phone: boolean }) {
   return (
     <View style={grow}>
       <If when={!supported()}>
-        <EmptyState
-          size="page"
-          width="narrow"
-          style={emptyStyle}
-          status={host.state().ops.length ? "error" : "loading"}
-          loading={uiText("loadingEllipsis")}
-          error={{
-            title: uiText("relayUnsupported"),
-            description: uiText("loadFailedUnsupported"),
-          }}
-          empty={{ title: uiText("relayUnsupported") }}
-        />
+        <SmoothScroll style={grow} scrollbar={false}>
+          <SettingsPageContainer phone={props.phone}>
+            {props.header}
+            <EmptyState
+              size="page"
+              width="narrow"
+              style={emptyStyle}
+              status={host.state().ops.length ? "error" : "loading"}
+              loading={uiText("loadingEllipsis")}
+              error={{
+                title: uiText("relayUnsupported"),
+                description: uiText("loadFailedUnsupported"),
+              }}
+              empty={{ title: uiText("relayUnsupported") }}
+            />
+          </SettingsPageContainer>
+        </SmoothScroll>
       </If>
       <If when={supported()}>
         <SmoothScroll
@@ -224,127 +233,48 @@ export function RemoteAccessSettings(props: { phone: boolean }) {
           scrollbar={false}
           testID="remote-access-settings"
         >
-          <SettingGroup
-            title={uiText("relayConnectionGroup")}
-            testID="relay-connection-group"
-          >
-            <SettingRow
-              testID="relay-status-row"
-              name={uiText("relayConnectionStatus")}
-              hint={connectionHint()}
-              selectable
-            >
-              <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
-                <StatusDot
-                  color={c()[relayStatusTone(status()?.status)]}
-                  running={
-                    status()?.status === "connecting" ||
-                    status()?.status === "reconnecting"
-                  }
-                  failed={status()?.status === "error"}
-                />
-                <Label variant="small" tone="mutedInk" lines={1}>
-                  {relayStatusText(status()?.status)}
-                </Label>
-              </View>
-            </SettingRow>
-            <If when={canConfigure()}>
-              <SettingRow
-                wide
-                name={uiText("relayUrlLabel")}
-                hint={uiText("relayUrlHint")}
-              >
-                <Field
-                  label={uiText("relayUrlLabel")}
-                  placeholder={uiText("relayUrlPlaceholder")}
-                  value={urlDraft()}
-                  onChange={urlDraft.set}
-                  onSubmit={() => {
-                    const trimmed = urlDraft().trim();
-                    if (trimmed && !busy()) void saveRelay(trimmed);
-                  }}
-                  style={settingFieldStyle(relayUrlFieldWidth)}
-                />
-              </SettingRow>
-              <SettingCell
-                style={{
-                  ...row,
-                  gap: space[8],
-                  paddingHorizontal: space[16],
-                  paddingVertical: space[12],
-                  justifyContent: props.phone ? "flex-start" : "flex-end",
-                  flexWrap: "wrap",
-                }}
-              >
-                <If when={status()?.configured}>
-                  <Button
-                    label={uiText("relayDisconnect")}
-                    tone="plain"
-                    size={buttonSize()}
-                    busy={pendingAction() === "disconnect"}
-                    disabled={busy()}
-                    onPress={() => void saveRelay(null)}
-                  />
-                </If>
-                <Button
-                  label={
-                    status()?.status === "error"
-                      ? uiText("reconnect")
-                      : uiText("relayConnect")
-                  }
-                  tone={primaryIsPairing() ? "plain" : "primary"}
-                  size={buttonSize()}
-                  busy={pendingAction() === "configure"}
-                  disabled={busy() || !urlDraft().trim()}
-                  onPress={() => void saveRelay(urlDraft().trim())}
-                />
-              </SettingCell>
-            </If>
-            <If when={shownError()}>
-              {(message) => (
-                <SettingCell
-                  testID="relay-error"
-                  style={{
-                    paddingHorizontal: space[16],
-                    paddingVertical: space[12],
-                  }}
-                >
-                  <Callout tone="danger" title={message()} />
-                </SettingCell>
-              )}
-            </If>
-          </SettingGroup>
-
-          <If when={canPair()}>
+          <SettingsPageContainer phone={props.phone}>
+            {props.header}
             <SettingGroup
-              title={uiText("relayPairingGroup")}
-              testID="relay-pairing-group"
+              title={uiText("relayConnectionGroup")}
+              testID="relay-connection-group"
             >
-              <If
-                when={connected()}
-                else={
-                  <SettingCell
-                    testID="relay-pairing-disabled"
-                    style={{
-                      paddingHorizontal: space[16],
-                      paddingVertical: space[12],
-                    }}
-                  >
-                    <Label variant="small" tone="muted">
-                      {uiText("relayPairRequiresConnection")}
-                    </Label>
-                  </SettingCell>
-                }
+              <SettingRow
+                testID="relay-status-row"
+                name={uiText("relayConnectionStatus")}
+                hint={connectionHint()}
+                selectable
               >
+                <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
+                  <StatusDot
+                    color={c()[relayStatusTone(status()?.status)]}
+                    running={
+                      status()?.status === "connecting" ||
+                      status()?.status === "reconnecting"
+                    }
+                    failed={status()?.status === "error"}
+                  />
+                  <Label variant="small" tone="mutedInk" lines={1}>
+                    {relayStatusText(status()?.status)}
+                  </Label>
+                </View>
+              </SettingRow>
+              <If when={canConfigure()}>
                 <SettingRow
-                  name={uiText("relayForceModeLabel")}
-                  hint={uiText("relayForceModeHint")}
+                  wide
+                  name={uiText("relayUrlLabel")}
+                  hint={uiText("relayUrlHint")}
                 >
-                  <ToggleSwitch
-                    label={uiText("relayForceModeLabel")}
-                    checked={relayOnly()}
-                    disabled={busy()}
-                    onChange={relayOnly.set}
+                  <Field
+                    label={uiText("relayUrlLabel")}
+                    placeholder={uiText("relayUrlPlaceholder")}
+                    value={urlDraft()}
+                    onChange={urlDraft.set}
+                    onSubmit={() => {
+                      const trimmed = urlDraft().trim();
+                      if (trimmed && !busy()) void saveRelay(trimmed);
+                    }}
+                    style={settingFieldStyle(relayUrlFieldWidth)}
                   />
                 </SettingRow>
                 <SettingCell
@@ -357,138 +287,230 @@ export function RemoteAccessSettings(props: { phone: boolean }) {
                     flexWrap: "wrap",
                   }}
                 >
-                  <If when={pairing()}>
-                    <CopyButton
-                      value={() => pairing()?.uri ?? ""}
-                      label={uiText("relayCopyPairCode")}
+                  <If when={status()?.configured}>
+                    <Button
+                      label={uiText("relayDisconnect")}
                       tone="plain"
                       size={buttonSize()}
-                      onError={(problem) =>
-                        failure.set(problemText(problem, host.names))
-                      }
+                      busy={pendingAction() === "disconnect"}
+                      disabled={busy()}
+                      onPress={() => void saveRelay(null)}
                     />
                   </If>
                   <Button
-                    label={uiText("relayCreatePairCode")}
-                    tone={primaryIsPairing() ? "primary" : "plain"}
+                    label={
+                      status()?.status === "error"
+                        ? uiText("reconnect")
+                        : uiText("relayConnect")
+                    }
+                    tone={primaryIsPairing() ? "plain" : "primary"}
                     size={buttonSize()}
-                    busy={pendingAction() === "pair"}
-                    disabled={busy()}
-                    onPress={() => void generatePairing()}
+                    busy={pendingAction() === "configure"}
+                    disabled={busy() || !urlDraft().trim()}
+                    onPress={() => void saveRelay(urlDraft().trim())}
                   />
                 </SettingCell>
-                <If when={pairing()}>
-                  {(code) => {
-                    const qrSrc = () => pairingQrDataUrl(code().uri);
-                    return (
-                      <SettingCell
-                        testID="relay-pairing-code"
-                        style={{
-                          alignItems: "center",
-                          gap: space[8],
-                          paddingHorizontal: space[16],
-                          paddingVertical: space[16],
-                        }}
-                      >
-                        <If
-                          when={qrSrc()}
-                          else={
-                            <Label variant="small" tone="muted">
-                              {uiText("relayQrTooLong")}
-                            </Label>
-                          }
-                        >
-                          {(src) => (
-                            <Image
-                              testID="relay-pairing-qr"
-                              src={src()}
-                              fadeDuration={0}
-                              style={{
-                                width: qrImageSize,
-                                height: qrImageSize,
-                                borderRadius: radius.sm,
-                              }}
-                            />
-                          )}
-                        </If>
-                        <Label variant="small" tone="muted">
-                          {uiText("relayScanHint")}
-                        </Label>
-                        <Selectable style={{ maxWidth: "100%" }}>
-                          <Label variant="small" tone="muted" mono>
-                            {code().uri}
-                          </Label>
-                        </Selectable>
-                      </SettingCell>
-                    );
-                  }}
-                </If>
               </If>
-            </SettingGroup>
-          </If>
-
-          <SettingGroup
-            title={uiText("relayPairedDevices")}
-            testID="relay-devices-group"
-          >
-            <If
-              when={activeDevices().length > 0}
-              else={
-                <SettingCell
-                  testID="relay-devices-empty"
-                  style={{
-                    paddingHorizontal: space[16],
-                    paddingVertical: space[12],
-                  }}
-                >
-                  <Label variant="small" tone="muted">
-                    {uiText("relayNoPairedDevices")}
-                  </Label>
-                </SettingCell>
-              }
-            >
-              <Each of={activeDevices()} key={(item) => item.id}>
-                {(item) => (
+              <If when={shownError()}>
+                {(message) => (
                   <SettingCell
-                    testID={`relay-device-${item().id}`}
+                    testID="relay-error"
                     style={{
-                      ...row,
-                      gap: space[12],
                       paddingHorizontal: space[16],
                       paddingVertical: space[12],
                     }}
                   >
-                    <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-                      <Selectable>
-                        <Label lines={1}>{item().name}</Label>
-                      </Selectable>
-                      <View style={{ ...row, gap: space[4] }}>
-                        <StatusDot
-                          color={item().connected ? c().green : c().faint}
-                        />
-                        <Label variant="small" tone="muted" lines={1}>
-                          {deviceMeta(item())}
-                        </Label>
-                      </View>
-                    </View>
-                    <If when={canRevoke()}>
-                      <Button
-                        label={uiText("relayRevokeDevice")}
-                        accessibilityLabel={`${uiText("relayRevokeDevice")} ${item().name}`}
-                        tone="plain"
-                        size={buttonSize()}
-                        disabled={busy()}
-                        onPress={() => {
-                          revokeError.set("");
-                          revoking.set(item());
-                        }}
-                      />
-                    </If>
+                    <Callout tone="danger" title={message()} />
                   </SettingCell>
                 )}
-              </Each>
+              </If>
+            </SettingGroup>
+
+            <If when={canPair()}>
+              <SettingGroup
+                title={uiText("relayPairingGroup")}
+                testID="relay-pairing-group"
+              >
+                <If
+                  when={connected()}
+                  else={
+                    <SettingCell
+                      testID="relay-pairing-disabled"
+                      style={{
+                        paddingHorizontal: space[16],
+                        paddingVertical: space[12],
+                      }}
+                    >
+                      <Label variant="small" tone="muted">
+                        {uiText("relayPairRequiresConnection")}
+                      </Label>
+                    </SettingCell>
+                  }
+                >
+                  <SettingRow
+                    name={uiText("relayForceModeLabel")}
+                    hint={uiText("relayForceModeHint")}
+                  >
+                    <ToggleSwitch
+                      label={uiText("relayForceModeLabel")}
+                      checked={relayOnly()}
+                      disabled={busy()}
+                      onChange={relayOnly.set}
+                    />
+                  </SettingRow>
+                  <SettingCell
+                    style={{
+                      ...row,
+                      gap: space[8],
+                      paddingHorizontal: space[16],
+                      paddingVertical: space[12],
+                      justifyContent: props.phone ? "flex-start" : "flex-end",
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <If when={pairing()}>
+                      <CopyButton
+                        value={() => pairing()?.uri ?? ""}
+                        label={uiText("relayCopyPairCode")}
+                        tone="plain"
+                        size={buttonSize()}
+                        onError={(problem) =>
+                          failure.set(problemText(problem, host.names))
+                        }
+                      />
+                    </If>
+                    <Button
+                      label={uiText("relayCreatePairCode")}
+                      tone={primaryIsPairing() ? "primary" : "plain"}
+                      size={buttonSize()}
+                      busy={pendingAction() === "pair"}
+                      disabled={busy()}
+                      onPress={() => void generatePairing()}
+                    />
+                  </SettingCell>
+                  <If when={pairing()}>
+                    {(code) => {
+                      const qrSrc = () => pairingQrDataUrl(code().uri);
+                      return (
+                        <SettingCell
+                          testID="relay-pairing-code"
+                          style={{
+                            alignItems: "center",
+                            gap: space[8],
+                            paddingHorizontal: space[16],
+                            paddingVertical: space[16],
+                          }}
+                        >
+                          <If
+                            when={qrSrc()}
+                            else={
+                              <Label variant="small" tone="muted">
+                                {uiText("relayQrTooLong")}
+                              </Label>
+                            }
+                          >
+                            {(src) => (
+                              <View
+                                style={{
+                                  padding: space[8],
+                                  borderRadius: radius.md,
+                                  borderWidth: border.hair,
+                                  borderColor: c().border,
+                                  backgroundColor: c().surface,
+                                }}
+                              >
+                                <Image
+                                  testID="relay-pairing-qr"
+                                  src={src()}
+                                  fadeDuration={0}
+                                  style={{
+                                    width: qrImageSize,
+                                    height: qrImageSize,
+                                    borderRadius: radius.sm,
+                                  }}
+                                />
+                              </View>
+                            )}
+                          </If>
+                          <Label variant="small" tone="muted">
+                            {uiText("relayScanHint")}
+                          </Label>
+                          <Selectable style={{ maxWidth: "100%" }}>
+                            <Label variant="small" tone="muted" mono>
+                              {code().uri}
+                            </Label>
+                          </Selectable>
+                        </SettingCell>
+                      );
+                    }}
+                  </If>
+                </If>
+              </SettingGroup>
             </If>
-          </SettingGroup>
+
+            <SettingGroup
+              title={uiText("relayPairedDevices")}
+              testID="relay-devices-group"
+            >
+              <If
+                when={activeDevices().length > 0}
+                else={
+                  <SettingCell
+                    testID="relay-devices-empty"
+                    style={{
+                      paddingHorizontal: space[16],
+                      paddingVertical: space[12],
+                    }}
+                  >
+                    <Label variant="small" tone="muted">
+                      {uiText("relayNoPairedDevices")}
+                    </Label>
+                  </SettingCell>
+                }
+              >
+                <Each of={activeDevices()} key={(item) => item.id}>
+                  {(item) => (
+                    <SettingCell
+                      testID={`relay-device-${item().id}`}
+                      style={{
+                        ...row,
+                        gap: space[12],
+                        paddingHorizontal: space[16],
+                        paddingVertical: space[12],
+                      }}
+                    >
+                      <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+                        <Selectable>
+                          <Label lines={1}>{item().name}</Label>
+                        </Selectable>
+                        <View style={{ ...row, gap: space[4] }}>
+                          <StatusDot
+                            color={item().connected ? c().green : c().faint}
+                          />
+                          <Label variant="small" tone="muted" lines={1}>
+                            {deviceMeta(item())}
+                          </Label>
+                        </View>
+                      </View>
+                      <If when={canRevoke()}>
+                        <Button
+                          label={uiText("relayRevokeDevice")}
+                          accessibilityLabel={`${uiText("relayRevokeDevice")} ${item().name}`}
+                          tone="plain"
+                          size={buttonSize()}
+                          disabled={busy()}
+                          onPress={() => {
+                            revokeError.set("");
+                            revoking.set(item());
+                          }}
+                        />
+                      </If>
+                    </SettingCell>
+                  )}
+                </Each>
+              </If>
+            </SettingGroup>
+          </SettingsPageContainer>
         </SmoothScroll>
       </If>
       <If when={revoking()}>

@@ -4,6 +4,7 @@ import type {
   UpgradeStatusView,
 } from "@yuki/client-contracts";
 import type { Layout } from "../../../components";
+import type { JSX } from "nsh";
 import { effect, platform, signal, untracked, View } from "nsh";
 import {
   Button,
@@ -20,6 +21,7 @@ import { uiText, useText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { hostDisplayOrigin } from "../../../services/host-storage-key";
 import { Selectable, SettingCell, SettingGroup, SettingRow } from "../../../ui";
+import { SettingsPageContainer } from "../layout";
 import { UpdateConfirm } from "./confirm";
 import {
   appVersion,
@@ -146,7 +148,10 @@ export async function checkForUpdates(
   host.refreshUpgrade();
 }
 
-export function UpdateSettings(props: { layout: Layout }) {
+export function UpdateSettings(props: {
+  layout: Layout;
+  header?: JSX.Element;
+}) {
   const host = useHost();
   const c = colors();
   const phone = () => props.layout === "phone";
@@ -175,23 +180,69 @@ export function UpdateSettings(props: { layout: Layout }) {
   return (
     <View style={grow}>
       <SmoothScroll style={grow} scrollbar={false} testID="update-settings">
-        <If when={platform.os !== "web"}>
-          <SettingGroup title={appVersion()} selectableTitle>
-            <Note
-              text={
-                host.mac.enabled
-                  ? uiText(view()?.releasePin ? "macHostOnly" : "macLegacy")
-                  : nativeUpdateNote()
-              }
-            />
-            <If
-              when={
-                host.mac.enabled &&
-                host.can("upgrade.start") &&
-                view()?.releasePin
-              }
+        <SettingsPageContainer phone={phone()}>
+          {props.header}
+          <If when={platform.os !== "web"}>
+            <SettingGroup title={appVersion()} selectableTitle>
+              <Note
+                text={
+                  host.mac.enabled
+                    ? uiText(view()?.releasePin ? "macHostOnly" : "macLegacy")
+                    : nativeUpdateNote()
+                }
+              />
+              <If
+                when={
+                  host.mac.enabled &&
+                  host.can("upgrade.start") &&
+                  view()?.releasePin
+                }
+              >
+                <SettingCell
+                  style={{
+                    paddingHorizontal: space[16],
+                    paddingVertical: space[12],
+                    alignItems: "flex-end",
+                  }}
+                >
+                  <Button
+                    label={uiText("macTitle")}
+                    tone="primary"
+                    busy={host.mac.busy()}
+                    onPress={() => confirming.set("both")}
+                  />
+                </SettingCell>
+              </If>
+            </SettingGroup>
+          </If>
+          <SettingGroup
+            title={hostDisplayOrigin(host.address()) || undefined}
+            selectableTitle
+          >
+            <If when={view()}>
+              {(current) => (
+                <Note
+                  text={
+                    current().runningCommit
+                      ? uiText("updateHostRunning", {
+                          commit: shortCommit(current().runningCommit),
+                        })
+                      : uiText("updateHostUnknown")
+                  }
+                />
+              )}
+            </If>
+            <SettingRow
+              testID="update-checkout"
+              name={checkout()}
+              hint={standingWord(standing(), view())}
+              selectable
             >
+              <StandingMark standing={standing()} />
+            </SettingRow>
+            <If when={standing() === "behind"}>
               <SettingCell
+                testID="update-start"
                 style={{
                   paddingHorizontal: space[16],
                   paddingVertical: space[12],
@@ -199,161 +250,129 @@ export function UpdateSettings(props: { layout: Layout }) {
                 }}
               >
                 <Button
-                  label={uiText("macTitle")}
-                  tone="primary"
-                  busy={host.mac.busy()}
-                  onPress={() => confirming.set("both")}
+                  label={uiText("updateAndRestart")}
+                  tone={host.mac.enabled ? "plain" : "primary"}
+                  size={phone() ? control.touch : control.md}
+                  onPress={() => confirming.set("host")}
                 />
               </SettingCell>
             </If>
-          </SettingGroup>
-        </If>
-        <SettingGroup
-          title={hostDisplayOrigin(host.address()) || undefined}
-          selectableTitle
-        >
-          <If when={view()}>
-            {(current) => (
-              <Note
-                text={
-                  current().runningCommit
-                    ? uiText("updateHostRunning", {
-                        commit: shortCommit(current().runningCommit),
-                      })
-                    : uiText("updateHostUnknown")
-                }
-              />
-            )}
-          </If>
-          <SettingRow
-            testID="update-checkout"
-            name={checkout()}
-            hint={standingWord(standing(), view())}
-            selectable
-          >
-            <StandingMark standing={standing()} />
-          </SettingRow>
-          <If when={standing() === "behind"}>
-            <SettingCell
-              testID="update-start"
-              style={{
-                paddingHorizontal: space[16],
-                paddingVertical: space[12],
-                alignItems: "flex-end",
-              }}
-            >
-              <Button
-                label={uiText("updateAndRestart")}
-                tone={host.mac.enabled ? "plain" : "primary"}
-                size={phone() ? control.touch : control.md}
-                onPress={() => confirming.set("host")}
-              />
-            </SettingCell>
-          </If>
-          <If when={standing() === "blocked" ? view() : undefined}>
-            {(blocked) => (
-              <>
-                <Note
-                  text={blockText(blocked(), uiText)}
-                  testID="update-blocked"
-                />
-                <If when={blocked().dirty.length > 0}>
+            <If when={standing() === "blocked" ? view() : undefined}>
+              {(blocked) => (
+                <>
                   <Note
-                    text={blocked().dirty.join("\n")}
-                    mono
-                    testID="update-dirty"
+                    text={blockText(blocked(), uiText)}
+                    testID="update-blocked"
                   />
-                </If>
-              </>
-            )}
-          </If>
-          <If
-            when={
-              standing() === "failed" ? (view()?.error ?? undefined) : undefined
-            }
-          >
-            {(error) => <Note text={error()} testID="update-error" />}
-          </If>
-          <If when={view()?.webDir ?? undefined}>
-            {(dir) => (
-              <Note
-                text={uiText("updateWebOwn", { dir: dir() })}
-                testID="update-web-own"
-              />
-            )}
-          </If>
-          <If when={status()?.state === "running" ? undefined : status()}>
-            {(last) => (
-              <SettingRow
-                testID="update-last"
-                name={uiText("updateLast", { result: outcomeText(last()) })}
-                hint={last().error}
-                selectable
-              >
-                <Selectable>
-                  <Label variant="small" tone="muted" mono>
-                    {uiText("updateFrom", { commit: shortCommit(last().from) })}
-                  </Label>
-                </Selectable>
-              </SettingRow>
-            )}
-          </If>
-        </SettingGroup>
-        <If when={(view()?.remotes.length ?? 0) > 0}>
-          <SettingGroup
-            title={uiText("updateRemotePrograms")}
-            testID="update-remotes"
-          >
-            <Each of={view()?.remotes ?? []} key={(remote) => remote.machineId}>
-              {(remote) => (
+                  <If when={blocked().dirty.length > 0}>
+                    <Note
+                      text={blocked().dirty.join("\n")}
+                      mono
+                      testID="update-dirty"
+                    />
+                  </If>
+                </>
+              )}
+            </If>
+            <If
+              when={
+                standing() === "failed"
+                  ? (view()?.error ?? undefined)
+                  : undefined
+              }
+            >
+              {(error) => <Note text={error()} testID="update-error" />}
+            </If>
+            <If when={view()?.webDir ?? undefined}>
+              {(dir) => (
+                <Note
+                  text={uiText("updateWebOwn", { dir: dir() })}
+                  testID="update-web-own"
+                />
+              )}
+            </If>
+            <If when={status()?.state === "running" ? undefined : status()}>
+              {(last) => (
                 <SettingRow
-                  testID={`update-remote-${remote().state}`}
-                  name={remote().name}
-                  hint={remoteWord(remote().state)}
+                  testID="update-last"
+                  name={uiText("updateLast", { result: outcomeText(last()) })}
+                  hint={last().error}
+                  selectable
                 >
-                  <StatusDot color={c()[remoteTone(remote().state)]} />
+                  <Selectable>
+                    <Label variant="small" tone="muted" mono>
+                      {uiText("updateFrom", {
+                        commit: shortCommit(last().from),
+                      })}
+                    </Label>
+                  </Selectable>
                 </SettingRow>
               )}
-            </Each>
-          </SettingGroup>
-        </If>
-        <If when={standing() === "behind" && commits().listed.length > 0}>
-          <SettingGroup title={uiText("whatsNew")} testID="update-commits">
-            <Each of={commits().listed} key={(commit) => commit.sha}>
-              {(commit) => (
-                <SettingCell
-                  testID={`update-commit-${commit().sha.slice(0, 7)}`}
-                  style={{
-                    ...row,
-                    paddingHorizontal: space[16],
-                    paddingVertical: space[8],
-                    gap: space[12],
-                  }}
-                >
-                  <Selectable style={{ flexShrink: 0 }}>
-                    <Label variant="small" tone="muted" mono>
-                      {shortCommit(commit().sha)}
-                    </Label>
-                  </Selectable>
-                  <Selectable style={{ flex: 1, minWidth: 0 }}>
-                    <Label variant="small" tone="mutedInk" lines={2}>
-                      {commit().subject}
-                    </Label>
-                  </Selectable>
-                  <Label variant="small" tone="muted" style={{ flexShrink: 0 }}>
-                    {commitTime(commit().at)}
-                  </Label>
-                </SettingCell>
-              )}
-            </Each>
-            <If when={commits().more > 0}>
-              <Note
-                text={uiText("updateMoreCommits", { count: commits().more })}
-                testID="update-more"
-              />
             </If>
           </SettingGroup>
-        </If>
+          <If when={(view()?.remotes.length ?? 0) > 0}>
+            <SettingGroup
+              title={uiText("updateRemotePrograms")}
+              testID="update-remotes"
+            >
+              <Each
+                of={view()?.remotes ?? []}
+                key={(remote) => remote.machineId}
+              >
+                {(remote) => (
+                  <SettingRow
+                    testID={`update-remote-${remote().state}`}
+                    name={remote().name}
+                    hint={remoteWord(remote().state)}
+                  >
+                    <StatusDot color={c()[remoteTone(remote().state)]} />
+                  </SettingRow>
+                )}
+              </Each>
+            </SettingGroup>
+          </If>
+          <If when={standing() === "behind" && commits().listed.length > 0}>
+            <SettingGroup title={uiText("whatsNew")} testID="update-commits">
+              <Each of={commits().listed} key={(commit) => commit.sha}>
+                {(commit) => (
+                  <SettingCell
+                    testID={`update-commit-${commit().sha.slice(0, 7)}`}
+                    style={{
+                      ...row,
+                      paddingHorizontal: space[16],
+                      paddingVertical: space[8],
+                      gap: space[12],
+                    }}
+                  >
+                    <Selectable style={{ flexShrink: 0 }}>
+                      <Label variant="small" tone="muted" mono>
+                        {shortCommit(commit().sha)}
+                      </Label>
+                    </Selectable>
+                    <Selectable style={{ flex: 1, minWidth: 0 }}>
+                      <Label variant="small" tone="mutedInk" lines={2}>
+                        {commit().subject}
+                      </Label>
+                    </Selectable>
+                    <Label
+                      variant="small"
+                      tone="muted"
+                      style={{ flexShrink: 0 }}
+                    >
+                      {commitTime(commit().at)}
+                    </Label>
+                  </SettingCell>
+                )}
+              </Each>
+              <If when={commits().more > 0}>
+                <Note
+                  text={uiText("updateMoreCommits", { count: commits().more })}
+                  testID="update-more"
+                />
+              </If>
+            </SettingGroup>
+          </If>
+        </SettingsPageContainer>
       </SmoothScroll>
       <If when={confirming() ? view() : undefined}>
         {(current) => (

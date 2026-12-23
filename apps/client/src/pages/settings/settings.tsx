@@ -20,9 +20,9 @@ import {
 import { onlyMode } from "../../components/palettes";
 import { EmptyState } from "../../components/empty-state";
 import { ListSkeleton } from "../../components/loading-skeleton";
-import { Badge } from "../../ui/badge";
 import { createDismissable } from "../../ui/behaviors";
 import { noWindowChrome, WindowChrome } from "../../ui/desktop-frame";
+import { SettingCell, SettingGroup } from "../../ui";
 import { control, icon, space } from "../../components/tokens";
 import { uiText, useText } from "../../i18n";
 import { useHost } from "../../services/host";
@@ -48,7 +48,8 @@ import { PluginsSettings } from "./plugins";
 import { RemoteAccessSettings } from "./remote-access";
 import { RuntimeList } from "./runtimes/runtime-list";
 import { ChannelsSettings } from "./channels/channels";
-import { emptyStyle, SectionHeader } from "./section";
+import { SettingsPageContainer, SettingsPageHeader } from "./layout";
+import { emptyStyle } from "./section";
 import { AgentSetting } from "./setting-row";
 
 import { TaskSettings } from "./tasks";
@@ -105,19 +106,47 @@ export function Settings(
   const sectionCount = (name: SettingsSection) =>
     (roster(name) ? people().length : undefined) || undefined;
   const sectionHint = (name: SettingsSection) => {
-    if (name === "Runtimes") return uiText("runtimesHint");
-    if (name === "Remote access") return uiText("relayDescription");
-    if (name === "Plugins") return uiText("hostPluginsHint");
-    return undefined;
+    switch (name) {
+      case "Agents":
+        return host.can("agents.resolveRuntime")
+          ? uiText("leaderSettingsHint")
+          : undefined;
+      case "Custom agents":
+        return uiText("customAgentsSettingsHint");
+      case "Runtimes":
+        return uiText("runtimesHint");
+      case "Remote access":
+        return uiText("relayDescription");
+      case "Plugins":
+        return uiText("hostPluginsHint");
+      case "Appearance":
+        return uiText("appearanceSettingsHint");
+      case "Notifications":
+        return uiText("notificationsSettingsHint");
+      case "Chats":
+        return uiText("chatsSettingsHint");
+      case "Tasks":
+        return uiText("tasksSettingsHint");
+      case "Memory":
+        return uiText("memorySettingsHint");
+      case "Workspaces":
+        return uiText("workspacesSettingsHint");
+      case "Archived":
+        return uiText("archivedSettingsHint");
+      case "Update":
+        return uiText("updateSettingsHint");
+      default:
+        return undefined;
+    }
   };
-  /** Panes that draw their own header instead of the section header. */
-  const ownHeader = (name: SettingsSection) =>
+  /** Panes that draw their own phone header instead of relying on the Settings shell's phone bar. */
+  const ownPhoneHeader = (name: SettingsSection) =>
     name === "Machines" ||
     name === "Logs" ||
     name === "Messaging" ||
     name === "MCP servers" ||
     name === "Skills";
-  /** The phone and the tablet page draw the section header's row and buttons 28px tall. */
+  /** The phone and the tablet page draw the header buttons 28px tall. */
   const tall = () => phone() || props.layout === "tablet";
   const actionSize = () => (tall() ? 28 : undefined);
   const actionStyle = () =>
@@ -153,6 +182,15 @@ export function Settings(
       </If>
     </>
   );
+  const pageHeader = (name: SettingsSection) => (
+    <SettingsPageHeader
+      title={sectionTitle(name)}
+      count={sectionCount(name)}
+      description={sectionHint(name)}
+      phone={tall()}
+      actions={actions(name)}
+    />
+  );
   const content = () => (
     <WindowChrome.Provider value={() => noWindowChrome}>
       <View style={{ ...row, ...grow, alignItems: "stretch" }}>
@@ -168,7 +206,7 @@ export function Settings(
         <If when={section()}>
           {(current) => (
             <View style={grow}>
-              <If when={phone() && !ownHeader(current())}>
+              <If when={phone() && !ownPhoneHeader(current())}>
                 <Header
                   title={text("settings")}
                   layout={props.layout}
@@ -180,73 +218,78 @@ export function Settings(
                   </If>
                 </Header>
               </If>
-              <If when={!ownHeader(current()) && current() !== "Archived"}>
-                <SectionHeader
-                  title={sectionTitle(current())}
-                  count={sectionCount(current())}
-                  description={sectionHint(current())}
-                  phone={tall()}
-                >
-                  {actions(current())}
-                </SectionHeader>
-              </If>
               <If
                 when={
                   current() === "Agents" && host.can("agents.resolveRuntime")
                 }
               >
-                <LeaderSettings phone={phone()} />
+                <LeaderSettings
+                  phone={phone()}
+                  header={pageHeader(current())}
+                />
               </If>
               <If when={roster(current())}>
-                <If
-                  when={people().length}
-                  else={
-                    <EmptyState
-                      size="page"
-                      width="narrow"
-                      style={emptyStyle}
-                      status={agentsLoad.shown()}
-                      loading={<ListSkeleton label={uiText("loadingAgents")} />}
-                      error={{
-                        title: uiText("agentsDidNotLoad"),
-                        description: agentsLoad.why(),
-                        retry: agentsLoad.retry,
-                        retrying: agentsLoad.retrying(),
-                      }}
-                      empty={{
-                        title: uiText("settingsNoAgents"),
-                        description:
-                          current() === "Custom agents"
-                            ? undefined
-                            : uiText("settingsNoAgentsHint"),
-                        actions:
-                          current() === "Custom agents"
-                            ? []
-                            : [
-                                {
-                                  label: uiText("newAgent"),
-                                  icon: "plus",
-                                  onPress: () => agent.set("new"),
-                                },
-                              ],
-                      }}
-                    />
-                  }
-                >
-                  <SmoothScroll style={grow} scrollbar={false}>
-                    <Each of={people()} key={(item) => item.id}>
-                      {(item) => (
-                        <AgentSetting
-                          agent={item()}
-                          avatar={props.layout === "tablet" ? 28 : undefined}
-                          phone={phone()}
-                          listing={runtimes}
-                          onPress={() => agent.set(item().id)}
+                <SmoothScroll style={grow} scrollbar={false}>
+                  <SettingsPageContainer phone={phone()}>
+                    {pageHeader(current())}
+                    <If
+                      when={people().length}
+                      else={
+                        <EmptyState
+                          size="page"
+                          width="narrow"
+                          style={emptyStyle}
+                          status={agentsLoad.shown()}
+                          loading={
+                            <ListSkeleton label={uiText("loadingAgents")} />
+                          }
+                          error={{
+                            title: uiText("agentsDidNotLoad"),
+                            description: agentsLoad.why(),
+                            retry: agentsLoad.retry,
+                            retrying: agentsLoad.retrying(),
+                          }}
+                          empty={{
+                            title: uiText("settingsNoAgents"),
+                            description:
+                              current() === "Custom agents"
+                                ? undefined
+                                : uiText("settingsNoAgentsHint"),
+                            actions:
+                              current() === "Custom agents"
+                                ? []
+                                : [
+                                    {
+                                      label: uiText("newAgent"),
+                                      icon: "plus",
+                                      onPress: () => agent.set("new"),
+                                    },
+                                  ],
+                          }}
                         />
-                      )}
-                    </Each>
-                  </SmoothScroll>
-                </If>
+                      }
+                    >
+                      <SettingGroup>
+                        <Each of={people()} key={(item) => item.id}>
+                          {(item) => (
+                            <SettingCell>
+                              <AgentSetting
+                                grouped
+                                agent={item()}
+                                avatar={
+                                  props.layout === "tablet" ? 28 : undefined
+                                }
+                                phone={phone()}
+                                listing={runtimes}
+                                onPress={() => agent.set(item().id)}
+                              />
+                            </SettingCell>
+                          )}
+                        </Each>
+                      </SettingGroup>
+                    </If>
+                  </SettingsPageContainer>
+                </SmoothScroll>
               </If>
               <If when={current() === "Machines"}>
                 <Machines
@@ -274,7 +317,10 @@ export function Settings(
                 />
               </If>
               <If when={current() === "Remote access"}>
-                <RemoteAccessSettings phone={phone()} />
+                <RemoteAccessSettings
+                  phone={phone()}
+                  header={pageHeader(current())}
+                />
               </If>
               <If when={current() === "MCP servers"}>
                 <MachineLibrary
@@ -295,7 +341,10 @@ export function Settings(
                 />
               </If>
               <If when={current() === "Plugins"}>
-                <PluginsSettings />
+                <PluginsSettings
+                  phone={phone()}
+                  onOpenSection={(next) => section.set(next)}
+                />
               </If>
               <If when={current() === "Runtimes"}>
                 <SmoothScroll style={grow} scrollbar={false}>
@@ -303,26 +352,31 @@ export function Settings(
                     machineId={scope.selected()?.id}
                     listing={runtimes}
                     phone={phone()}
+                    header={pageHeader(current())}
                   />
                 </SmoothScroll>
               </If>
               <If when={current() === "Tasks"}>
-                <TaskSettings />
+                <TaskSettings phone={phone()} header={pageHeader(current())} />
               </If>
               <If when={current() === "Memory"}>
-                <MemoryPage phone={phone()} />
+                <MemoryPage phone={phone()} header={pageHeader(current())} />
               </If>
               <If when={current() === "Chats"}>
-                <ChatSettings />
+                <ChatSettings phone={phone()} header={pageHeader(current())} />
               </If>
               <If when={current() === "Workspaces"}>
                 <WorkspaceSettings
                   machineId={scope.selected()?.id}
                   phone={phone()}
+                  header={pageHeader(current())}
                 />
               </If>
               <If when={current() === "Archived"}>
-                <ArchiveSettings phone={phone()} />
+                <ArchiveSettings
+                  phone={phone()}
+                  header={pageHeader(current())}
+                />
               </If>
               <If when={current() === "Usage"}>
                 <UsageSettings
@@ -331,11 +385,15 @@ export function Settings(
                 />
               </If>
               <If when={current() === "Notifications"}>
-                <NotificationSettings />
+                <NotificationSettings
+                  phone={phone()}
+                  header={pageHeader(current())}
+                />
               </If>
               <If when={current() === "Appearance"}>
                 <Appearance
                   phone={phone()}
+                  header={pageHeader(current())}
                   theme={props.theme}
                   onTheme={props.onTheme}
                   paletteId={props.paletteId}
@@ -348,7 +406,10 @@ export function Settings(
                 />
               </If>
               <If when={current() === "Update"}>
-                <UpdateSettings layout={props.layout} />
+                <UpdateSettings
+                  layout={props.layout}
+                  header={pageHeader(current())}
+                />
               </If>
             </View>
           )}
@@ -447,12 +508,7 @@ export function Settings(
                 onPress={props.onClose}
               />
             }
-          >
-            <If when={section() === "Appearance"}>
-              <View style={{ flex: 1 }} />
-              <Badge label={summary("Appearance").text} icon="palette" />
-            </If>
-          </Header>
+          />
           {content()}
         </View>
       }

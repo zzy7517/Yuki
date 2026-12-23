@@ -39,8 +39,8 @@ import {
   useSshConnections,
   useSshSaid,
 } from "../../../services/ssh-hosts";
-import { ConfirmDialog } from "../../../ui";
-import { emptyStyle, SectionHeader } from "../section";
+import { ConfirmDialog, SettingCell, SettingGroup } from "../../../ui";
+import { emptyStyle } from "../section";
 import { ForgetKeyLine } from "./forget-key";
 import { SshHostForm } from "./ssh-host-form";
 
@@ -271,13 +271,7 @@ function SshHostRow(props: {
   );
   return (
     <>
-      <View
-        style={{
-          position: "relative",
-          borderBottomWidth: 1,
-          borderColor: c().border,
-        }}
-      >
+      <SettingCell style={{ position: "relative" }}>
         <View
           testID={`ssh-host-row-${item().id}`}
           onFocusIn={() => focused.set(true)}
@@ -286,10 +280,10 @@ function SshHostRow(props: {
           onMouseLeave={() => hovered.set(false)}
           style={{
             paddingLeft: space[16],
-            paddingTop: space[8],
-            paddingBottom: space[8],
+            paddingTop: space[12],
+            paddingBottom: space[12],
             paddingRight: space[16] + menuSize + space[8],
-            gap: space[2],
+            gap: space[4],
           }}
         >
           <View style={{ ...row, gap: space[8] }}>
@@ -299,7 +293,7 @@ function SshHostRow(props: {
               onPress={canOpen() ? props.openDetails : undefined}
               focusVisibleStyle={focusRing(c(), "inset")}
               hoverStyle={
-                canOpen() ? { backgroundColor: c().selected } : undefined
+                canOpen() ? { backgroundColor: c().selectedSoft } : undefined
               }
               style={{
                 ...row,
@@ -402,7 +396,9 @@ function SshHostRow(props: {
             {trailing()}
           </View>
         </If>
-        <View style={{ position: "absolute", top: space[8], right: space[16] }}>
+        <View
+          style={{ position: "absolute", top: space[12], right: space[16] }}
+        >
           <ActionMenu
             label={menuLabel()}
             sheetTitle={menuLabel()}
@@ -437,7 +433,7 @@ function SshHostRow(props: {
             </Each>
           </ActionMenu>
         </View>
-      </View>
+      </SettingCell>
       <If when={dialog() === "edit"}>
         <SshHostForm
           phone={props.phone}
@@ -525,24 +521,27 @@ function SshGroup(props: {
   const c = colors();
   return (
     <If when={props.hosts.length > 0}>
-      <View
+      <SettingCell
         style={{
           ...row,
           height: space[32],
           paddingHorizontal: space[16],
           gap: space[8],
-          borderBottomWidth: 1,
-          borderColor: c().border,
           backgroundColor: c().surface,
         }}
       >
-        <Label variant="small" tone="mutedInk" weight={weight.strong} lines={1}>
+        <Label
+          variant="caption"
+          tone="mutedInk"
+          weight={weight.medium}
+          lines={1}
+        >
           {props.title}
         </Label>
-        <Label variant="small" tone="muted">
+        <Label variant="caption" tone="muted">
           {props.hosts.length}
         </Label>
-      </View>
+      </SettingCell>
       <Each of={props.hosts} key={(one) => one.id}>
         {(one) => (
           <SshHostRow
@@ -643,37 +642,68 @@ export function SshHostsSection(props: {
       </If>
     </>
   );
+  const sshCountLabel = () =>
+    hosts().length > 0 && hosts().length < filterFrom
+      ? uiText(hosts().length === 1 ? "sshHostsCountOne" : "sshHostsCount", {
+          count: hosts().length,
+        })
+      : undefined;
   return (
     <>
-      <SectionHeader
-        title={text("sshHosts")}
-        count={
-          hosts().length > 0 && hosts().length < filterFrom
-            ? uiText(
-                hosts().length === 1 ? "sshHostsCountOne" : "sshHostsCount",
-                { count: hosts().length },
-              )
-            : undefined
-        }
-        phone={tall()}
+      <View
+        style={{
+          ...row,
+          paddingHorizontal: space[16],
+          paddingTop: space[12],
+          paddingBottom: space[8],
+          gap: space[8],
+          flexWrap: "wrap",
+        }}
       >
-        <If when={hosts().length >= filterFrom || !!filter()}>
-          <SearchField
-            label={uiText("sshFilterHosts")}
-            placeholder={uiText("sshFilterHosts")}
-            value={filter()}
-            compact
-            onChange={filter.set}
-            style={{
-              width: phone() ? filterWidth.phone : filterWidth.desktop,
-            }}
-            inputStyle={{
-              backgroundColor: c().canvas,
-            }}
-          />
-        </If>
-        <If when={!tall()}>{actions()}</If>
-      </SectionHeader>
+        <View
+          style={{
+            ...row,
+            alignItems: "baseline",
+            flex: 1,
+            minWidth: 0,
+            gap: space[8],
+          }}
+        >
+          <Label
+            variant="small"
+            tone="mutedInk"
+            weight={weight.medium}
+            lines={1}
+          >
+            {text("sshHosts")}
+          </Label>
+          <If when={sshCountLabel()}>
+            {(countText) => (
+              <Label variant="caption" tone="muted" lines={1}>
+                {countText()}
+              </Label>
+            )}
+          </If>
+        </View>
+        <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
+          <If when={hosts().length >= filterFrom || !!filter()}>
+            <SearchField
+              label={uiText("sshFilterHosts")}
+              placeholder={uiText("sshFilterHosts")}
+              value={filter()}
+              compact
+              onChange={filter.set}
+              style={{
+                width: phone() ? filterWidth.phone : filterWidth.desktop,
+              }}
+              inputStyle={{
+                backgroundColor: c().canvas,
+              }}
+            />
+          </If>
+          <If when={!tall()}>{actions()}</If>
+        </View>
+      </View>
       <If when={tall()}>
         <View
           style={{
@@ -681,64 +711,72 @@ export function SshHostsSection(props: {
             justifyContent: "flex-end",
             gap: space[8],
             paddingHorizontal: space[16],
-            paddingVertical: space[8],
+            paddingBottom: space[8],
             flexWrap: "wrap",
           }}
         >
           {actions()}
         </View>
       </If>
-      <If when={hosts().length > 1 || !!filter()}>
-        <DataTableToolbar
-          count={shown().length}
-          total={hosts().length}
-          query={filter()}
-          clear={() => filter.set("")}
-          order={table.order()}
-          onSort={table.cycleOrder}
-        />
-      </If>
-      <If
-        when={hosts().length}
-        else={
-          <EmptyState
-            size="row"
-            status="empty"
-            loading={null}
-            error={null}
-            empty={{
-              title: uiText("sshNoHostsYet"),
-            }}
-            style={emptyStyle}
+      <SettingGroup>
+        <If when={hosts().length > 1 || !!filter()}>
+          <SettingCell>
+            <DataTableToolbar
+              count={shown().length}
+              total={hosts().length}
+              query={filter()}
+              clear={() => filter.set("")}
+              order={table.order()}
+              onSort={table.cycleOrder}
+            />
+          </SettingCell>
+        </If>
+        <If
+          when={hosts().length}
+          else={
+            <SettingCell>
+              <EmptyState
+                size="row"
+                status="empty"
+                loading={null}
+                error={null}
+                empty={{
+                  title: uiText("sshNoHostsYet"),
+                }}
+                style={emptyStyle}
+              />
+            </SettingCell>
+          }
+        >
+          <If when={shown().length === 0}>
+            <SettingCell>
+              <EmptyState
+                size="row"
+                status="empty"
+                loading={null}
+                error={null}
+                empty={{ title: uiText("sshNoHostsMatch") }}
+                announce
+                style={emptyStyle}
+              />
+            </SettingCell>
+          </If>
+          <SshGroup
+            onDetails={props.onDetails}
+            title={uiText("sshFromConfigGroup")}
+            hosts={shown().filter((one) => one.source === "ssh-config")}
+            keeps={keeps()}
+            phone={phone()}
           />
-        }
-      >
-        <If when={shown().length === 0}>
-          <EmptyState
-            size="row"
-            status="empty"
-            loading={null}
-            error={null}
-            empty={{ title: uiText("sshNoHostsMatch") }}
-            announce
-            style={emptyStyle}
+          <SshGroup
+            onDetails={props.onDetails}
+            title={uiText("sshManualGroup")}
+            hosts={shown().filter((one) => one.source === "manual")}
+            keeps={keeps()}
+            phone={phone()}
           />
         </If>
-        <SshGroup
-          onDetails={props.onDetails}
-          title={uiText("sshFromConfigGroup")}
-          hosts={shown().filter((one) => one.source === "ssh-config")}
-          keeps={keeps()}
-          phone={phone()}
-        />
-        <SshGroup
-          onDetails={props.onDetails}
-          title={uiText("sshManualGroup")}
-          hosts={shown().filter((one) => one.source === "manual")}
-          keeps={keeps()}
-          phone={phone()}
-        />
-      </If>
+      </SettingGroup>
       <If when={adding()}>
         <SshHostForm phone={phone()} onClose={() => adding.set(false)} />
       </If>

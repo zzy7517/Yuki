@@ -1,5 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import { control } from "../src/components/tokens";
+import { settingsColumnWidth } from "../src/pages/settings/layout";
+import { settingsNavWidth } from "../src/pages/settings/navigation";
 
 const fixture = "./fixtures/chat-card-widths.tsx";
 const page = "id:settings-page";
@@ -33,13 +35,18 @@ test("desktop settings fill the window and keep the section on resize", async ()
   }
 
   checkPage(1440, 900);
-  // Only the navigation keeps a fixed width. The agent row takes the rest.
+  // Navigation keeps a fixed width while the form/list reading column stays centered and bounded.
   const agent = `${page} >> label:Ada >> nth=0`;
-  expect(app.layout(agent)!.x).toBe(192);
-  expect(app.layout(agent)!.width).toBe(1440 - 192);
+  const wideBox = app.layout(agent)!;
+  expect(wideBox.x).toBeGreaterThan(settingsNavWidth);
+  expect(wideBox.width).toBeLessThanOrEqual(settingsColumnWidth);
+  expect(wideBox.clipped).toBe(false);
   await app.setViewport(1280, 800);
   checkPage(1280, 800);
-  expect(app.layout(agent)!.width).toBe(1280 - 192);
+  const mediumBox = app.layout(agent)!;
+  expect(mediumBox.x).toBeGreaterThan(settingsNavWidth);
+  expect(mediumBox.width).toBe(wideBox.width);
+  expect(mediumBox.clipped).toBe(false);
   await app.press("label:Appearance");
   await app.waitFor("label:Mono");
   expect(app.count("text:Preferences")).toBe(2);

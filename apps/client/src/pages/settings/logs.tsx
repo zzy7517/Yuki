@@ -33,7 +33,8 @@ import {
   SettingRow,
   settingTriggerStyle,
 } from "../../ui";
-import { emptyStyle, SectionHeader } from "./section";
+import { SettingsPageContainer, SettingsPageHeader } from "./layout";
+import { emptyStyle } from "./section";
 
 /** Popup width for choosing which SSH host's log to inspect. */
 const hostPickerWidth = 288;
@@ -210,200 +211,208 @@ export function LogsSettings(props: {
           backIconSize={icon.md}
         />
       </If>
-      <SectionHeader
-        title={text("logs")}
-        description={uiText("logsHint")}
-        phone={tall()}
-      >
-        <If when={supported() && active()}>
-          <Button
-            label={uiText("logsRefresh")}
-            icon="refresh"
-            spinIcon
-            size={actionSize()}
-            style={actionStyle()}
-            busy={Boolean(currentLog()?.refreshing)}
-            disabled={Boolean(currentLog()?.loading)}
-            onPress={refresh}
-          />
-        </If>
-      </SectionHeader>
       <SmoothScroll style={grow} scrollbar={false}>
-        <If
-          when={supported()}
-          else={
-            <EmptyState
-              size="page"
-              width="narrow"
-              style={emptyStyle}
-              status={
-                host.state().status === "open" || host.state().ops.length > 0
-                  ? "error"
-                  : "loading"
-              }
-              loading={<ListSkeleton label={uiText("logsLoading")} />}
-              error={{
-                title: uiText("logsDidNotLoad"),
-                description: uiText("loadFailedUnsupported"),
-              }}
-              empty={{ title: uiText("loadFailedUnsupported") }}
-            />
-          }
-        >
+        <SettingsPageContainer phone={phone()} wide>
+          <SettingsPageHeader
+            title={text("logs")}
+            description={uiText("logsHint")}
+            phone={tall()}
+            actions={
+              <If when={supported() && active()}>
+                <Button
+                  label={uiText("logsRefresh")}
+                  icon="refresh"
+                  spinIcon
+                  size={actionSize()}
+                  style={actionStyle()}
+                  busy={Boolean(currentLog()?.refreshing)}
+                  disabled={Boolean(currentLog()?.loading)}
+                  onPress={refresh}
+                />
+              </If>
+            }
+          />
           <If
-            when={active()}
+            when={supported()}
             else={
               <EmptyState
                 size="page"
                 width="narrow"
                 style={emptyStyle}
-                status="empty"
-                loading={null}
-                error={null}
-                empty={{
-                  title: uiText("sshNoHostsYet"),
-                  description: uiText("logsNoHostsHint"),
-                  actions: [
-                    {
-                      label: uiText("logsOpenMachines"),
-                      onPress: props.onMachines,
-                    },
-                  ],
+                status={
+                  host.state().status === "open" || host.state().ops.length > 0
+                    ? "error"
+                    : "loading"
+                }
+                loading={<ListSkeleton label={uiText("logsLoading")} />}
+                error={{
+                  title: uiText("logsDidNotLoad"),
+                  description: uiText("loadFailedUnsupported"),
                 }}
+                empty={{ title: uiText("loadFailedUnsupported") }}
               />
             }
           >
-            {(selected) => (
-              <>
-                <SettingGroup style={{ marginTop: space[12] }}>
-                  <SettingRow
-                    name={uiText("sshHostLabel")}
-                    hint={hostSummary(selected())}
-                    wide
-                  >
-                    <ActionMenu
-                      label={uiText("logsChooseHost")}
-                      sheetTitle={uiText("logsChooseHost")}
-                      value={selected().name}
-                      truncateValue
-                      leading={<Icon name="hardDrives" tone="mutedInk" />}
-                      popupWidth={hostPickerWidth}
-                      triggerStyle={settingTriggerStyle(hostTriggerWidth)}
-                    >
-                      <Each of={hosts()} key={(item) => item.id}>
-                        {(item) => {
-                          const chosen = () => item().id === selected().id;
-                          const status = () => hostStatus(item());
-                          return (
-                            <MenuRow
-                              label={item().name}
-                              description={hostSummary(item())}
-                              role="menuitemradio"
-                              checked={chosen()}
-                              onSelect={() => selectedId.set(item().id)}
-                              style={{
-                                ...row,
-                                paddingHorizontal: space[12],
-                                paddingVertical: space[8],
-                                gap: space[8],
-                              }}
-                            >
-                              <StatusDot
-                                color={
-                                  status().tone
-                                    ? c()[status().tone!]
-                                    : c().faint
-                                }
-                                running={status().running}
-                                failed={status().failed}
-                              />
-                              <Icon name="hardDrives" tone="muted" />
-                              <View
-                                style={{ flex: 1, minWidth: 0, gap: space[2] }}
-                              >
-                                <Label lines={1}>{item().name}</Label>
-                                <Label variant="small" tone="muted" lines={1}>
-                                  {hostSummary(item())}
-                                </Label>
-                              </View>
-                              <If when={chosen()}>
-                                <Icon name="check" size={icon.sm} />
-                              </If>
-                            </MenuRow>
-                          );
-                        }}
-                      </Each>
-                    </ActionMenu>
-                  </SettingRow>
-                </SettingGroup>
-                <View
-                  style={{
-                    paddingHorizontal: space[16],
-                    paddingBottom: space[24],
-                    gap: space[12],
+            <If
+              when={active()}
+              else={
+                <EmptyState
+                  size="page"
+                  width="narrow"
+                  style={emptyStyle}
+                  status="empty"
+                  loading={null}
+                  error={null}
+                  empty={{
+                    title: uiText("sshNoHostsYet"),
+                    description: uiText("logsNoHostsHint"),
+                    actions: [
+                      {
+                        label: uiText("logsOpenMachines"),
+                        onPress: props.onMachines,
+                      },
+                    ],
                   }}
-                >
-                  <If when={refreshProblem()}>
-                    {(problem) => (
-                      <Callout
-                        tone="danger"
-                        inline
-                        title={uiText("logsDidNotLoad")}
-                        description={problemText(problem(), host.names)}
-                      />
-                    )}
-                  </If>
-                  <If
-                    when={hasLog()}
-                    else={
-                      <EmptyState
-                        size="page"
-                        width="narrow"
-                        style={emptyStyle}
-                        status={
-                          currentLog()?.loading
-                            ? "loading"
-                            : currentLog()?.error !== undefined
-                              ? "error"
-                              : "empty"
-                        }
-                        loading={<ListSkeleton label={uiText("logsLoading")} />}
-                        error={{
-                          title: uiText("logsDidNotLoad"),
-                          description: problemText(
-                            currentLog()?.error,
-                            host.names,
-                          ),
-                          problem: currentLog()?.error,
-                          retry: refresh,
-                          retrying: Boolean(currentLog()?.refreshing),
-                        }}
-                        empty={{
-                          title: uiText("logsNoLog"),
-                          description: uiText("logsEmptyHint"),
-                        }}
-                      />
-                    }
+                />
+              }
+            >
+              {(selected) => (
+                <>
+                  <SettingGroup>
+                    <SettingRow
+                      name={uiText("sshHostLabel")}
+                      hint={hostSummary(selected())}
+                      wide
+                    >
+                      <ActionMenu
+                        label={uiText("logsChooseHost")}
+                        sheetTitle={uiText("logsChooseHost")}
+                        value={selected().name}
+                        truncateValue
+                        leading={<Icon name="hardDrives" tone="mutedInk" />}
+                        popupWidth={hostPickerWidth}
+                        triggerStyle={settingTriggerStyle(hostTriggerWidth)}
+                      >
+                        <Each of={hosts()} key={(item) => item.id}>
+                          {(item) => {
+                            const chosen = () => item().id === selected().id;
+                            const status = () => hostStatus(item());
+                            return (
+                              <MenuRow
+                                label={item().name}
+                                description={hostSummary(item())}
+                                role="menuitemradio"
+                                checked={chosen()}
+                                onSelect={() => selectedId.set(item().id)}
+                                style={{
+                                  ...row,
+                                  paddingHorizontal: space[12],
+                                  paddingVertical: space[8],
+                                  gap: space[8],
+                                }}
+                              >
+                                <StatusDot
+                                  color={
+                                    status().tone
+                                      ? c()[status().tone!]
+                                      : c().faint
+                                  }
+                                  running={status().running}
+                                  failed={status().failed}
+                                />
+                                <Icon name="hardDrives" tone="muted" />
+                                <View
+                                  style={{
+                                    flex: 1,
+                                    minWidth: 0,
+                                    gap: space[2],
+                                  }}
+                                >
+                                  <Label lines={1}>{item().name}</Label>
+                                  <Label variant="small" tone="muted" lines={1}>
+                                    {hostSummary(item())}
+                                  </Label>
+                                </View>
+                                <If when={chosen()}>
+                                  <Icon name="check" size={icon.sm} />
+                                </If>
+                              </MenuRow>
+                            );
+                          }}
+                        </Each>
+                      </ActionMenu>
+                    </SettingRow>
+                  </SettingGroup>
+                  <View
+                    style={{
+                      paddingHorizontal: space[16],
+                      gap: space[12],
+                    }}
                   >
-                    <Each of={[selected()]} key={(item) => item.id}>
-                      {(item) => (
-                        <CodeBlock
-                          title={uiText("logsEntryTitle", {
-                            name: item().name,
-                          })}
-                          code={currentLog()?.log ?? ""}
-                          copyLabel={uiText("logsCopy")}
-                          tailLines={logPreviewLines}
-                          size="page"
+                    <If when={refreshProblem()}>
+                      {(problem) => (
+                        <Callout
+                          tone="danger"
+                          inline
+                          title={uiText("logsDidNotLoad")}
+                          description={problemText(problem(), host.names)}
                         />
                       )}
-                    </Each>
-                  </If>
-                </View>
-              </>
-            )}
+                    </If>
+                    <If
+                      when={hasLog()}
+                      else={
+                        <EmptyState
+                          size="page"
+                          width="narrow"
+                          style={emptyStyle}
+                          status={
+                            currentLog()?.loading
+                              ? "loading"
+                              : currentLog()?.error !== undefined
+                                ? "error"
+                                : "empty"
+                          }
+                          loading={
+                            <ListSkeleton label={uiText("logsLoading")} />
+                          }
+                          error={{
+                            title: uiText("logsDidNotLoad"),
+                            description: problemText(
+                              currentLog()?.error,
+                              host.names,
+                            ),
+                            problem: currentLog()?.error,
+                            retry: refresh,
+                            retrying: Boolean(currentLog()?.refreshing),
+                          }}
+                          empty={{
+                            title: uiText("logsNoLog"),
+                            description: uiText("logsEmptyHint"),
+                          }}
+                        />
+                      }
+                    >
+                      <Each of={[selected()]} key={(item) => item.id}>
+                        {(item) => (
+                          <CodeBlock
+                            title={uiText("logsEntryTitle", {
+                              name: item().name,
+                            })}
+                            code={currentLog()?.log ?? ""}
+                            copyLabel={uiText("logsCopy")}
+                            tailLines={logPreviewLines}
+                            size="page"
+                          />
+                        )}
+                      </Each>
+                    </If>
+                  </View>
+                </>
+              )}
+            </If>
           </If>
-        </If>
+        </SettingsPageContainer>
       </SmoothScroll>
     </>
   );

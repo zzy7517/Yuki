@@ -17,23 +17,27 @@ import {
   grow,
   Label,
   row,
+  SmoothScroll,
 } from "../../components";
 import { ToggleSwitch } from "../../ui/selection-controls";
 import { space } from "../../components/tokens";
-import { uiText, useText } from "../../i18n";
+import { uiText } from "../../i18n";
 import { machineOfAgent } from "../../services/agent-machine";
 import { useHost } from "../../services/host";
 import { runtimeName } from "../../services/machine-refusal";
 import { SettingGroup, SettingRow, settingTriggerStyle } from "../../ui";
+import { SettingsPageContainer } from "./layout";
 
 const service = (choice: MemoryProvider): string =>
   choice === "sqlite"
     ? uiText("memorySqlite")
     : uiText(choice === "mastra" ? "memoryLocal" : "memoryCloud");
 
-export function MemoryPage(props: { phone?: boolean }): JSX.Element {
+export function MemoryPage(props: {
+  phone?: boolean;
+  header?: JSX.Element;
+}): JSX.Element {
   const host = useHost();
-  const heading = useText();
   const saving = signal(false);
   const testing = signal(false);
   const tested = signal<boolean | undefined>();
@@ -133,189 +137,199 @@ export function MemoryPage(props: { phone?: boolean }): JSX.Element {
       : "";
   };
   return (
-    <View style={grow}>
-      <SettingGroup title={heading("memoryTitle")}>
-        <SettingRow name={uiText("memoryEnable")} hint={uiText("memoryHelp")}>
-          <ToggleSwitch
-            label={uiText("memoryEnable")}
-            checked={current()?.enabled === true}
-            disabled={
-              busy() ||
-              (current()?.enabled !== true &&
-                (!ready() || Boolean(key().trim())))
-            }
-            onChange={(enabled) => void save({ enabled })}
-          />
-        </SettingRow>
-        <SettingRow
-          wide
-          name={uiText("memoryProvider")}
-          hint={uiText("memorySwitch")}
-        >
-          <ActionMenu
-            label={uiText("memoryProvider")}
-            value={service(current()?.provider ?? "mastra")}
-            triggerStyle={settingTriggerStyle()}
+    <SmoothScroll style={grow} scrollbar={false}>
+      <SettingsPageContainer phone={props.phone}>
+        {props.header}
+        <SettingGroup title={uiText("memoryConfigGroup")}>
+          <SettingRow name={uiText("memoryEnable")} hint={uiText("memoryHelp")}>
+            <ToggleSwitch
+              label={uiText("memoryEnable")}
+              checked={current()?.enabled === true}
+              disabled={
+                busy() ||
+                (current()?.enabled !== true &&
+                  (!ready() || Boolean(key().trim())))
+              }
+              onChange={(enabled) => void save({ enabled })}
+            />
+          </SettingRow>
+          <SettingRow
+            wide
+            name={uiText("memoryProvider")}
+            hint={uiText("memorySwitch")}
           >
-            <Each of={choices()}>
-              {(choice) => (
-                <ActionItem
-                  label={service(choice())}
-                  checked={choice() === current()?.provider}
-                  onSelect={() => {
-                    if (choice() !== current()?.provider) {
-                      void save({ provider: choice(), enabled: false });
+            <ActionMenu
+              label={uiText("memoryProvider")}
+              value={service(current()?.provider ?? "mastra")}
+              triggerStyle={settingTriggerStyle()}
+            >
+              <Each of={choices()}>
+                {(choice) => (
+                  <ActionItem
+                    label={service(choice())}
+                    checked={choice() === current()?.provider}
+                    onSelect={() => {
+                      if (choice() !== current()?.provider) {
+                        void save({ provider: choice(), enabled: false });
+                      }
+                    }}
+                  />
+                )}
+              </Each>
+            </ActionMenu>
+          </SettingRow>
+          <If when={!cloud() && !sqlite()}>
+            <SettingRow
+              wide
+              name={uiText("memoryModel")}
+              hint={uiText("memoryModelHint")}
+            >
+              <If
+                when={host.can("agents.resolveRuntime")}
+                else={
+                  <If
+                    when={agents().length > 0}
+                    else={
+                      <Label variant="small" tone="muted">
+                        {uiText("memoryMissing")}
+                      </Label>
                     }
+                  >
+                    <ActionMenu
+                      label={uiText("memoryModel")}
+                      value={selectedLabel()}
+                      triggerStyle={settingTriggerStyle()}
+                    >
+                      <Each of={agents()}>
+                        {(agent) => (
+                          <ActionItem
+                            label={label(agent())}
+                            checked={current()?.agentId === agent().id}
+                            onSelect={() => {
+                              if (current()?.agentId !== agent().id) {
+                                void save({
+                                  agentId: agent().id,
+                                  enabled: false,
+                                });
+                              }
+                            }}
+                          />
+                        )}
+                      </Each>
+                    </ActionMenu>
+                  </If>
+                }
+              >
+                <RuntimeButton
+                  phone={props.phone}
+                  current={current()?.agentId}
+                  memory
+                  disabled={saving()}
+                  onSelect={(agentId) => void save({ agentId, enabled: false })}
+                />
+              </If>
+            </SettingRow>
+          </If>
+          <If when={sqlite()}>
+            <SettingRow
+              wide
+              name={uiText("memorySqlite")}
+              hint={uiText("memorySqliteHint")}
+            >
+              <Label variant="small" tone="muted">
+                {uiText("memoryReady")}
+              </Label>
+            </SettingRow>
+          </If>
+          <If when={cloud()}>
+            <SettingRow
+              wide
+              name={uiText("memoryKey")}
+              hint={uiText("memoryCloudHint")}
+            >
+              <View style={{ gap: space[8] }}>
+                <Field
+                  masked
+                  label={uiText("memoryKey")}
+                  placeholder={uiText(
+                    current()?.hasKey === true ? "memoryKeySet" : "memoryKey",
+                  )}
+                  value={key()}
+                  onChange={(text) => {
+                    key.set(text);
+                    tested.set(undefined);
                   }}
                 />
-              )}
-            </Each>
-          </ActionMenu>
-        </SettingRow>
-        <If when={!cloud() && !sqlite()}>
-          <SettingRow
-            wide
-            name={uiText("memoryModel")}
-            hint={uiText("memoryModelHint")}
-          >
-            <If
-              when={host.can("agents.resolveRuntime")}
-              else={
-                <If
-                  when={agents().length > 0}
-                  else={
-                    <Label variant="small" tone="muted">
-                      {uiText("memoryMissing")}
-                    </Label>
-                  }
-                >
-                  <ActionMenu
-                    label={uiText("memoryModel")}
-                    value={selectedLabel()}
-                    triggerStyle={settingTriggerStyle()}
-                  >
-                    <Each of={agents()}>
-                      {(agent) => (
-                        <ActionItem
-                          label={label(agent())}
-                          checked={current()?.agentId === agent().id}
-                          onSelect={() => {
-                            if (current()?.agentId !== agent().id) {
-                              void save({
-                                agentId: agent().id,
-                                enabled: false,
-                              });
-                            }
-                          }}
-                        />
-                      )}
-                    </Each>
-                  </ActionMenu>
-                </If>
-              }
-            >
-              <RuntimeButton
-                phone={props.phone}
-                current={current()?.agentId}
-                memory
-                disabled={saving()}
-                onSelect={(agentId) => void save({ agentId, enabled: false })}
-              />
-            </If>
-          </SettingRow>
-        </If>
-        <If when={sqlite()}>
-          <SettingRow
-            wide
-            name={uiText("memorySqlite")}
-            hint={uiText("memorySqliteHint")}
-          >
-            <Label variant="small" tone="muted">
-              {uiText("memoryReady")}
-            </Label>
-          </SettingRow>
-        </If>
-        <If when={cloud()}>
-          <SettingRow
-            wide
-            name={uiText("memoryKey")}
-            hint={uiText("memoryCloudHint")}
-          >
-            <View style={{ gap: space[8] }}>
-              <Field
-                masked
-                label={uiText("memoryKey")}
-                placeholder={uiText(
-                  current()?.hasKey === true ? "memoryKeySet" : "memoryKey",
-                )}
-                value={key()}
-                onChange={(text) => {
-                  key.set(text);
-                  tested.set(undefined);
-                }}
-              />
-              <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
-                <Button
-                  tone="plain"
-                  label={uiText("memoryKeyGet")}
-                  onPress={() =>
-                    void openUrl("https://everos.evermind.ai/api-keys")
-                  }
-                />
-                <If when={current()?.hasKey === true && !key()}>
+                <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
                   <Button
                     tone="plain"
-                    label={uiText("memoryKeyClear")}
-                    disabled={busy()}
-                    onPress={() => void save({ apiKey: "", enabled: false })}
+                    label={uiText("memoryKeyGet")}
+                    onPress={() =>
+                      void openUrl("https://everos.evermind.ai/api-keys")
+                    }
                   />
-                </If>
-                <Button
-                  label={uiText("memoryKeySave")}
-                  disabled={!key().trim() || busy()}
-                  onPress={() =>
-                    void save({ apiKey: key().trim(), enabled: false })
-                  }
-                />
+                  <If when={current()?.hasKey === true && !key()}>
+                    <Button
+                      tone="plain"
+                      label={uiText("memoryKeyClear")}
+                      disabled={busy()}
+                      onPress={() => void save({ apiKey: "", enabled: false })}
+                    />
+                  </If>
+                  <Button
+                    label={uiText("memoryKeySave")}
+                    disabled={!key().trim() || busy()}
+                    onPress={() =>
+                      void save({ apiKey: key().trim(), enabled: false })
+                    }
+                  />
+                </View>
               </View>
+            </SettingRow>
+          </If>
+          <SettingRow
+            wide
+            name={uiText("memoryTest")}
+            hint={current()?.enabled === true ? status() : ""}
+          >
+            <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
+              <Button
+                label={uiText(testing() ? "memoryTesting" : "memoryTest")}
+                tone="plain"
+                busy={testing()}
+                disabled={busy() || (!ready() && !(cloud() && key().trim()))}
+                onPress={() => void test()}
+              />
+              <If when={tested() !== undefined}>
+                <Label
+                  variant="small"
+                  tone={tested() === true ? "muted" : "red"}
+                >
+                  {uiText(
+                    tested() === true ? "memoryReady" : "memoryTestError",
+                  )}
+                </Label>
+              </If>
             </View>
           </SettingRow>
-        </If>
-        <SettingRow
-          wide
-          name={uiText("memoryTest")}
-          hint={current()?.enabled === true ? status() : ""}
+        </SettingGroup>
+        <If
+          when={
+            current()?.enabled === false && host.can("conversations.readMemory")
+              ? host.section<GlobalLeaderView | null>(
+                  "conversations",
+                  "globalLeader",
+                )?.conversationId
+              : undefined
+          }
         >
-          <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
-            <Button
-              label={uiText(testing() ? "memoryTesting" : "memoryTest")}
-              tone="plain"
-              busy={testing()}
-              disabled={busy() || (!ready() && !(cloud() && key().trim()))}
-              onPress={() => void test()}
-            />
-            <If when={tested() !== undefined}>
-              <Label variant="small" tone={tested() === true ? "muted" : "red"}>
-                {uiText(tested() === true ? "memoryReady" : "memoryTestError")}
-              </Label>
-            </If>
-          </View>
-        </SettingRow>
-      </SettingGroup>
-      <If
-        when={
-          current()?.enabled === false && host.can("conversations.readMemory")
-            ? host.section<GlobalLeaderView | null>(
-                "conversations",
-                "globalLeader",
-              )?.conversationId
-            : undefined
-        }
-      >
-        {(id) => (
-          <MemoryPanel id={id()} scope="personal" phone={!!props.phone} />
-        )}
-      </If>
-    </View>
+          {(id) => (
+            <View style={{ paddingHorizontal: space[16] }}>
+              <MemoryPanel id={id()} scope="personal" phone={!!props.phone} />
+            </View>
+          )}
+        </If>
+      </SettingsPageContainer>
+    </SmoothScroll>
   );
 }

@@ -691,13 +691,88 @@ export const settingsMessages = {
     "本机浏览器伴生进程已退出（{{code}}）。",
   ],
   hostPluginsHint: [
-    "Built-in host plugins extending agent sessions; changes apply to newly opened sessions",
+    "Built-in extensions for agent sessions. Changes apply to newly opened sessions",
     "内置宿主插件，修改后对新开启的会话生效",
   ],
   pluginsEmpty: ["No host plugins registered", "暂未注册宿主插件"],
   pluginsDidNotLoad: ["Plugins didn't load", "插件列表没加载出来"],
   pluginsManagedInMemory: ["Managed in Memory", "在「记忆」中管理"],
   pluginsManagedElsewhere: ["Managed separately", "独立管理"],
+  pluginsOpenMemory: ["Open Memory", "前往记忆设置"],
+  pluginsSessionGroup: ["Session extensions", "会话扩展"],
+  pluginsManagedGroup: ["Managed in other settings", "由专项设置管理"],
+  pluginsStatusEnabled: ["Enabled", "已启用"],
+  pluginsStatusDisabled: ["Disabled", "已停用"],
+  pluginsEnabledSummary: [
+    "{{enabled}}/{{total}} enabled",
+    "已启用 {{enabled}}/{{total}}",
+  ],
+  pluginsCapMcpTools: ["MCP tools", "MCP 工具"],
+  pluginsCapPromptNote: ["Prompt context", "提示词上下文"],
+  pluginsCapStorage: ["Local storage", "本地存储"],
+  pluginsCapHistory: ["Read history", "读取历史"],
+  pluginsCapWireOps: ["Client API", "客户端接口"],
+  pluginsGenerativeUiDescription: [
+    "Render interactive inline charts, diagrams, calculators, tables, and decision forms inside chat",
+    "允许智能体在对话中生成交互式图表、流程图、计算器、表格与决策表单",
+  ],
+  pluginsMemoryLogDescription: [
+    "Store lossless SQLite session logs with full-text search, session index, and hot cache",
+    "以本地 SQLite 完整记录会话日志，提供全文检索、会话目录与热缓存",
+  ],
   pluginsToggleFailed: ["Couldn't update plugin", "无法切换插件状态"],
   pluginsActiveCount: ["{{enabled}}/{{total}}", "{{enabled}}/{{total}}"],
+  leaderSettingsHint: [
+    "Choose the default Leader runtime and system instructions",
+    "配置默认 Leader 运行方式与全局指令",
+  ],
+  leaderDefaultGroup: ["Default configuration", "默认配置"],
+  appearanceSettingsHint: [
+    "Color mode, theme palette, fonts, and chat reading layout",
+    "颜色模式、主题配色、字体与对话阅读布局",
+  ],
+  notificationsSettingsHint: [
+    "Choose how Yuki alerts you to finished replies and active runs",
+    "设置回复完成和任务运行时的提醒方式",
+  ],
+  chatsSettingsHint: [
+    "Control how single-agent chats get their titles",
+    "设置单聊标题的自动生成方式",
+  ],
+  tasksSettingsHint: [
+    "Configure task follow-up, agent questions, and draft handling",
+    "配置任务验收跟进、提问路由与草稿处理规则",
+  ],
+  memorySettingsHint: [
+    "Choose how Yuki remembers preferences and project context across chats",
+    "配置跨对话的长期记忆服务与整理方式",
+  ],
+  memoryConfigGroup: ["Memory service", "记忆配置"],
+  workspacesSettingsHint: [
+    "Manage task worktree cleanup rules and inspect active directories",
+    "管理任务工作树自动清理规则并查看当前目录",
+  ],
+  archivedSettingsHint: [
+    "Configure retention rules and restore or delete archived items",
+    "设置自动归档与保留规则，恢复或删除已归档内容",
+  ],
+  archivedRetentionGroup: ["Retention", "保留策略"],
+  machinesSettingsHint: [
+    "Manage this host, SSH machines, and local browser registration",
+    "管理本机、SSH 远端机器与本机浏览器节点",
+  ],
+  machinesLocalGroup: ["This host and nodes", "主机与节点"],
+  channelsSettingsHint: [
+    "Connect external chat platforms to your agents",
+    "连接外部聊天平台并绑定接收智能体",
+  ],
+  channelsAccountsGroup: ["Connected accounts", "已连接账号"],
+  updateSettingsHint: [
+    "Check the host checkout against upstream and inspect pending changes",
+    "检查主机版本更新状态并查看待同步提交",
+  ],
+  customAgentsSettingsHint: [
+    "Named agents with dedicated instructions, avatars, and runtime settings",
+    "拥有独立指令、头像和运行配置的自定义智能体",
+  ],
 } as const;

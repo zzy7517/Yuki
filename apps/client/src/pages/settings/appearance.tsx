@@ -1,5 +1,6 @@
 import type { LocalTheme } from "../../components/local-themes";
 import type { PaletteId } from "../../components/palettes";
+import type { JSX } from "nsh";
 import { colorScheme, effect, signal, View } from "nsh";
 import {
   ActionItem,
@@ -39,6 +40,7 @@ import {
   settingTriggerStyle,
   SettingTitle,
 } from "../../ui";
+import { SettingsPageContainer } from "./layout";
 import { pickThemeFile, rolesOf } from "./theme-file";
 import { ThemeTile } from "./theme-preview";
 
@@ -180,7 +182,9 @@ function say(message: string, values: Record<string, string>) {
   );
 }
 
-export function Appearance(props: AppearanceProps & { phone: boolean }) {
+export function Appearance(
+  props: AppearanceProps & { phone: boolean; header?: JSX.Element },
+) {
   const text = useText();
   const language = LanguageSettings();
   const picker = ElementPicking();
@@ -267,18 +271,18 @@ export function Appearance(props: AppearanceProps & { phone: boolean }) {
   };
   return (
     <SmoothScroll style={grow} scrollbar={false}>
-      <SettingTitle
-        title={text("colorMode")}
-        actions={
-          <>
-            <If when={modeNote(fixedMode())}>
-              {(note) => (
+      <SettingsPageContainer phone={phone}>
+        {props.header}
+        <SettingGroup>
+          <SettingRow name={text("colorMode")} wide>
+            <If
+              when={!fixedMode()}
+              else={
                 <Label variant="small" tone="muted">
-                  {note()}
+                  {modeNote(fixedMode())}
                 </Label>
-              )}
-            </If>
-            <If when={!fixedMode()}>
+              }
+            >
               <Segmented
                 subtle
                 boldActive
@@ -292,113 +296,113 @@ export function Appearance(props: AppearanceProps & { phone: boolean }) {
                 ]}
               />
             </If>
-          </>
-        }
-      />
-      <SettingTitle
-        title={text("theme")}
-        actions={
-          <View style={{ ...row, gap: space[4] }}>
-            <Button
-              label={text("themeImport")}
-              icon="download"
-              tone="ghost"
-              size={control.sm}
-              iconSize={icon.sm}
-              onPress={() => void importTheme()}
-            />
-            <Button
-              label={text("themeExport")}
-              icon="external"
-              tone="ghost"
-              size={control.sm}
-              iconSize={icon.sm}
-              onPress={() => exporting.set(chosenFile())}
-            />
-          </View>
-        }
-      />
-      <View
-        style={{
-          paddingHorizontal: space[16],
-          gap: space[8],
-          marginBottom: space[12],
-        }}
-      >
+          </SettingRow>
+        </SettingGroup>
+        <SettingTitle
+          title={text("theme")}
+          actions={
+            <View style={{ ...row, gap: space[4] }}>
+              <Button
+                label={text("themeImport")}
+                icon="download"
+                tone="ghost"
+                size={control.sm}
+                iconSize={icon.sm}
+                onPress={() => void importTheme()}
+              />
+              <Button
+                label={text("themeExport")}
+                icon="external"
+                tone="ghost"
+                size={control.sm}
+                iconSize={icon.sm}
+                onPress={() => exporting.set(chosenFile())}
+              />
+            </View>
+          }
+        />
         <View
           style={{
-            flexDirection: "row",
-            flexWrap: "wrap",
-            marginHorizontal: -space[4],
+            paddingHorizontal: space[16],
+            gap: space[8],
+            marginBottom: space[16],
           }}
         >
-          {tiles()}
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              marginHorizontal: -space[4],
+            }}
+          >
+            {tiles()}
+          </View>
         </View>
-      </View>
-      <SettingGroup
-        title={language ? uiText("settingsLanguageAndFonts") : text("fonts")}
-      >
-        <If when={language}>
+        <SettingGroup
+          title={language ? uiText("settingsLanguageAndFonts") : text("fonts")}
+        >
+          <If when={language}>
+            {(setting) => (
+              <ChoiceRow
+                title={text("language")}
+                choices={languageChoices}
+                value={setting().preference()}
+                name={(choice) =>
+                  choice === "system"
+                    ? text("languageSystem")
+                    : choice === "zh"
+                      ? "简体中文"
+                      : "English"
+                }
+                displayValue={
+                  setting().language() === "en" ? "English" : "简体中文"
+                }
+                set={setting().set}
+              />
+            )}
+          </If>
+          <FontRow kind="interface" onFonts={props.onFonts} />
+          <FontRow kind="mono" onFonts={props.onFonts} />
+        </SettingGroup>
+        <SettingGroup title={text("chat")}>
+          <ChoiceRow
+            title={text("chatWidth")}
+            hint={text("chatWidthHint")}
+            choices={["extra-narrow", "compact", "standard", "wide"] as const}
+            value={props.chatWidth}
+            name={(width) => text(widthLabels[width])}
+            set={props.onChatWidth}
+          />
+          <ChoiceRow
+            title={text("picturesInMessages")}
+            hint={text("picturesInMessagesHint")}
+            choices={pictureModes}
+            value={pictures.mode()}
+            name={(mode) =>
+              text(mode === "compact" ? "picturesCompact" : "picturesExpanded")
+            }
+            set={pictures.set}
+          />
+          <ToggleRow
+            title={text("conversationRail")}
+            hint={text("conversationRailHint")}
+            checked={props.chatRail}
+            set={props.onChatRail}
+          />
+        </SettingGroup>
+        <If when={picker}>
           {(setting) => (
-            <ChoiceRow
-              title={text("language")}
-              choices={languageChoices}
-              value={setting().preference()}
-              name={(choice) =>
-                choice === "system"
-                  ? text("languageSystem")
-                  : choice === "zh"
-                    ? "简体中文"
-                    : "English"
-              }
-              displayValue={
-                setting().language() === "en" ? "English" : "简体中文"
-              }
-              set={setting().set}
-            />
+            <SettingGroup>
+              <ToggleRow
+                title={text("elementPicker")}
+                hint={text("elementPickerHint")}
+                checked={setting().enabled()}
+                set={setting().set}
+              />
+            </SettingGroup>
           )}
         </If>
-        <FontRow kind="interface" onFonts={props.onFonts} />
-        <FontRow kind="mono" onFonts={props.onFonts} />
-      </SettingGroup>
-      <SettingGroup title={text("chat")}>
-        <ChoiceRow
-          title={text("chatWidth")}
-          hint={text("chatWidthHint")}
-          choices={["extra-narrow", "compact", "standard", "wide"] as const}
-          value={props.chatWidth}
-          name={(width) => text(widthLabels[width])}
-          set={props.onChatWidth}
-        />
-        <ChoiceRow
-          title={text("picturesInMessages")}
-          hint={text("picturesInMessagesHint")}
-          choices={pictureModes}
-          value={pictures.mode()}
-          name={(mode) =>
-            text(mode === "compact" ? "picturesCompact" : "picturesExpanded")
-          }
-          set={pictures.set}
-        />
-        <ToggleRow
-          title={text("conversationRail")}
-          hint={text("conversationRailHint")}
-          checked={props.chatRail}
-          set={props.onChatRail}
-        />
-      </SettingGroup>
-      <If when={picker}>
-        {(setting) => (
-          <SettingGroup>
-            <ToggleRow
-              title={text("elementPicker")}
-              hint={text("elementPickerHint")}
-              checked={setting().enabled()}
-              set={setting().set}
-            />
-          </SettingGroup>
-        )}
-      </If>
+      </SettingsPageContainer>
       <If when={exporting()}>
         {(theme) => (
           <Modal

@@ -51,6 +51,8 @@ const rowModelWidth = 160;
  */
 export function AgentSetting(props: {
   agent: AgentView;
+  /** Whether this row sits inside a `SettingGroup` card (so its bottom rule is omitted). */
+  grouped?: boolean;
   /** The avatar's side: the tablet draws it at 28, the dialog at 24. */
   avatar?: number;
   /** The phone stacks the status under the name and says what the agent wears. */
@@ -156,6 +158,7 @@ export function AgentSetting(props: {
   /** The row as it was, for an agent whose model is chosen in the editor. */
   const rowAsItWas = () => (
     <EntityRow
+      grouped={props.grouped}
       title={props.agent.name}
       leading={
         <AgentFace id={props.agent.id} size={props.avatar ?? avatar.md} />
@@ -180,7 +183,11 @@ export function AgentSetting(props: {
   /** The row with its model menu. */
   const rowWithMenu = () => (
     <View
-      style={{ flexShrink: 0, borderBottomWidth: 1, borderColor: c().border }}
+      style={{
+        flexShrink: 0,
+        borderBottomWidth: props.grouped ? 0 : 1,
+        borderColor: c().border,
+      }}
     >
       {/* The row's pressable part is the name and what is under it; the controls sit beside it,
           over the row's right padding, so a press on the model menu does not open the editor. */}
@@ -188,7 +195,9 @@ export function AgentSetting(props: {
         role="button"
         accessibilityLabel={`${props.agent.name}, ${status().label}`}
         onPress={props.onPress}
-        hoverStyle={canHover ? { backgroundColor: c().selected } : undefined}
+        hoverStyle={
+          canHover ? { backgroundColor: c().selectedSoft } : undefined
+        }
         focusVisibleStyle={focusRing(c(), "inset")}
         style={{
           ...row,
