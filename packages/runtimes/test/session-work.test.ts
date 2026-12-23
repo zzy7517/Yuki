@@ -128,3 +128,21 @@ it("does not pin hasTasks or busy forever for Antigravity spawns that lack termi
     }),
   ).toBe(true);
 });
+
+it("clears a non-Codex task ended from its child thread", () => {
+  const work = new SessionWork("claude");
+  const childStart = {
+    ...started,
+    childSessionId: "child-session",
+  } as const;
+  work.see(childStart);
+  expect(work.hasTasks).toBe(true);
+  const resolved = work.see({
+    ...ended,
+    sessionId: "child-session",
+    agentPath: [],
+  });
+  expect(resolved.sessionId).toBe("root");
+  expect(work.hasTasks).toBe(false);
+  expect(work.before(7)).toEqual([]);
+});

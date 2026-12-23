@@ -154,13 +154,13 @@ export function productMemory({
 
   const syncPluginActivation = (view: MemorySettings): void => {
     const shouldEnable = view.enabled && view.provider === "sqlite";
-    if (shouldEnable && !plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)) {
+    if (shouldEnable) {
       void plugins.enable(MEMORY_LOG_PLUGIN_ID).catch((error) => {
         warn(
           `[memory] failed to enable sqlite plugin: ${error instanceof Error ? error.message : String(error)}`,
         );
       });
-    } else if (!shouldEnable && plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)) {
+    } else {
       void plugins.disable(MEMORY_LOG_PLUGIN_ID);
     }
   };

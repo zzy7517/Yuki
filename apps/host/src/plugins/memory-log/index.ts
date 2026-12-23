@@ -168,6 +168,8 @@ export class MemoryLogPlugin implements HostPlugin {
     if (!scope) return false;
     const overview = store.readWindow([scope], sessionId, 1, 80, 12_000);
     if (!overview || overview.events.length === 0) return false;
+    const expectedEndSeq = overview.events[overview.events.length - 1]?.seq;
+    if (expectedEndSeq === undefined) return false;
     const transcript = overview.events
       .map(
         (e) =>
@@ -188,7 +190,12 @@ export class MemoryLogPlugin implements HostPlugin {
       return false;
     }
     if (!refined || !refined.trim()) return false;
-    return store.refineSessionIndex(sessionId, refined);
+    return store.refineSessionIndex(
+      sessionId,
+      refined,
+      undefined,
+      expectedEndSeq,
+    );
   }
 
   /** Read saved L0 + L1 view for the UI memory panel (works even while paused). */
