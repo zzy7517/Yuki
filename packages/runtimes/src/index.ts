@@ -39,6 +39,17 @@ export {
 } from "./magpie-usage";
 export { SessionWork } from "./session-work";
 export {
+  RUNTIME_MCP_CONFIG_SPECS,
+  RUNTIME_MCP_SCAN_ORDER,
+  runtimeMcpFiles,
+  type BuiltinRuntimeId,
+  type RuntimeMcpConfigFile,
+  type RuntimeMcpConfigResolver,
+  type RuntimeMcpConfigShape,
+  type RuntimeMcpEnv,
+  type RuntimeMcpLocationContext,
+} from "./mcp-files";
+export {
   RUNTIME_CACHE_TTL_MS,
   TimedCache,
   type TimedCacheOptions,

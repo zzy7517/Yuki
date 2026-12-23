@@ -15,115 +15,25 @@
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import type { McpFoundView, McpTransport } from "@yuki/client-contracts";
+import {
+  runtimeMcpFiles,
+  type RuntimeMcpConfigFile,
+  type RuntimeMcpEnv,
+} from "@yuki/runtimes";
 import { Refusal } from "../wire";
 
 /** The environment as the runtimes read it. */
-type Env = Record<string, string | undefined>;
+type Env = RuntimeMcpEnv;
 
-/** A variable of the environment by the name a runtime reads it; on Windows a name has no case. */
-function variable(env: Env, name: string): string | undefined {
-  const direct = env[name];
-  if (direct !== undefined && direct !== "") return direct;
-  if (process.platform !== "win32") return undefined;
-  const lower = name.toLowerCase();
-  for (const [key, value] of Object.entries(env))
-    if (key.toLowerCase() === lower && value !== undefined && value !== "")
-      return value;
-  return undefined;
-}
-
-/** How a file writes its servers. */
-type Shape = "claude" | "gemini" | "opencode" | "codex" | "vibe";
-
-interface McpFile {
-  runtime: string;
-  path: string;
-  shape: Shape;
-}
+type McpFile = RuntimeMcpConfigFile;
 
 /**
- * The file each runtime keeps its MCP servers in, checked against where each reads them: Claude
- * Code's `~/.claude.json`, Codex's `config.toml`, Cursor's `mcp.json`, Pi's `mcp.json`,
- * OpenCode's `opencode.json`, the Gemini CLI's and Antigravity's under `~/.gemini`, Qwen Code's
- * `settings.json` and Vibe's `config.toml`.
+ * The file each runtime keeps its MCP servers in, delegated to the canonical runtime table in
+ * `@yuki/runtimes` (`RUNTIME_MCP_CONFIG_SPECS`).
  */
 export function mcpFiles(home: string, env: Env): McpFile[] {
-  const config = variable(env, "XDG_CONFIG_HOME") ?? join(home, ".config");
-  const files: McpFile[] = [
-    {
-      runtime: "claude",
-      path: join(variable(env, "CLAUDE_CONFIG_DIR") ?? home, ".claude.json"),
-      shape: "claude",
-    },
-    {
-      runtime: "codex",
-      path: join(
-        variable(env, "CODEX_HOME") ?? join(home, ".codex"),
-        "config.toml",
-      ),
-      shape: "codex",
-    },
-    {
-      runtime: "cursor",
-      path: join(home, ".cursor", "mcp.json"),
-      shape: "claude",
-    },
-    {
-      runtime: "pi",
-      path: join(
-        variable(env, "OAR_PI_AGENT_DIR") ??
-          variable(env, "PI_CODING_AGENT_DIR") ??
-          join(home, ".pi", "agent"),
-        "mcp.json",
-      ),
-      shape: "claude",
-    },
-    {
-      runtime: "opencode",
-      path: join(
-        variable(env, "OPENCODE_CONFIG_DIR") ?? join(config, "opencode"),
-        "opencode.json",
-      ),
-      shape: "opencode",
-    },
-    {
-      runtime: "opencode",
-      path: join(
-        variable(env, "OPENCODE_CONFIG_DIR") ?? join(config, "opencode"),
-        "opencode.jsonc",
-      ),
-      shape: "opencode",
-    },
-    {
-      runtime: "antigravity",
-      path: join(home, ".gemini", "settings.json"),
-      shape: "gemini",
-    },
-    {
-      runtime: "antigravity",
-      path: join(home, ".gemini", "config", "mcp_config.json"),
-      shape: "claude",
-    },
-    {
-      runtime: "qwen",
-      path: join(
-        variable(env, "QWEN_HOME") ?? join(home, ".qwen"),
-        "settings.json",
-      ),
-      shape: "claude",
-    },
-    {
-      runtime: "vibe",
-      path: join(
-        variable(env, "VIBE_HOME") ?? join(home, ".vibe"),
-        "config.toml",
-      ),
-      shape: "vibe",
-    },
-  ];
-  return files;
+  return runtimeMcpFiles(home, env);
 }
 
 /* ---------------------------------------------------------------- JSON and TOML */
