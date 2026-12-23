@@ -42,6 +42,7 @@ import type { WorkspaceOp } from "@yuki/reposcan/workspace-file";
  * one a turn speaks to), and a server that ends takes no bridge with it. What the CLI starts next
  * asks for the same id and is served on it, until the session's end closes it for good.
  */
+import { createRemoteBrowsers } from "./browsers";
 import { machineLibrary } from "./library";
 import { createRemoteSchedules } from "./schedules";
 import { bridgeLocalMcpServers } from "../../../host/src/mcp/local-bridge";
@@ -159,6 +160,10 @@ export interface DaemonOptions {
   readonly withRuntimes?: string;
   /** Interval (ms) between periodic `.deps` TTL tidy sweeps (default 1 hour). */
   readonly depsTidyIntervalMs?: number;
+  /** Idle timeout (ms) for managed Chromium with 0 live tabs (default 10 minutes). */
+  readonly browserIdleMs?: number;
+  /** Unattended timeout (ms) before reaping browser processes when no host/session is active. */
+  readonly browserUnattendedMs?: number;
 }
 
 /** How the daemon ended. */
@@ -514,6 +519,42 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   const bridges = new Map<string, Bridge>();
   const clients = new Set<Client>();
   let nextClientId = 1;
+  const clientById = (clientId: number): Client | undefined => {
+    for (const client of clients) {
+      if (client.id === clientId && !client.closed) return client;
+    }
+    return undefined;
+  };
+  const remoteBrowsers = createRemoteBrowsers({
+    root: at.root,
+    env: services.env,
+    ...(options.browserIdleMs === undefined
+      ? {}
+      : { browserIdleTimeoutMs: options.browserIdleMs }),
+    unattendedMs: options.browserUnattendedMs ?? unattendedMs,
+    log: (scope, message, extra) => {
+      void log(scope, message, extra);
+    },
+    isClientWritable: (clientId) => {
+      const client = clientById(clientId);
+      return client !== undefined && client.writer.writable;
+    },
+    onFrame: (clientId, frame) => {
+      const client = clientById(clientId);
+      if (client === undefined) return;
+      notify(client, "browser.frame", frame);
+    },
+    onState: (state) => {
+      for (const client of hostClients()) {
+        notify(client, "browser.state", state);
+      }
+    },
+    onClosed: (closed) => {
+      for (const client of hostClients()) {
+        notify(client, "browser.closed", closed);
+      }
+    },
+  });
   let idleSince: number | null = null;
   let startingOrControlling = 0;
   let sweep: ReturnType<typeof setInterval> | undefined;
@@ -1628,6 +1669,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       deferred: client.deferred.length,
     })),
     places: services.placesRunning(),
+    browsers: remoteBrowsers.status(),
     runtimes: services.registry.list().map((runtime) => runtime.id),
     memory: process.memoryUsage(),
   });
@@ -1934,6 +1976,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         (startingOrControlling ||
           live.some(underWay) ||
           remoteSchedules.hasInFlightRuns() ||
+          remoteBrowsers.hasInFlightCommands() ||
           [...entries.values()].some((entry) => entry.dead && unread(entry)))
       )
         throw new Refused(
@@ -2459,6 +2502,20 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             : undefined,
         ),
       ),
+    "browser.probe": async (client, id, params) =>
+      respond(client, id, await remoteBrowsers.probe(params)),
+    "browser.open": async (client, id, params) =>
+      respond(client, id, await remoteBrowsers.open(params)),
+    "browser.close": async (client, id, params) =>
+      respond(client, id, await remoteBrowsers.close(params)),
+    "browser.command": async (client, id, params) =>
+      respond(client, id, await remoteBrowsers.command(params)),
+    "browser.streamAttach": async (client, id, params) =>
+      respond(client, id, await remoteBrowsers.streamAttach(client.id, params)),
+    "browser.streamDetach": async (client, id, params) =>
+      respond(client, id, await remoteBrowsers.streamDetach(client.id, params)),
+    "browser.streamAck": (client, id, params) =>
+      respond(client, id, remoteBrowsers.streamAck(client.id, params)),
   };
 
   const onRequest = async (
@@ -2468,7 +2525,10 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     const method = request.method;
     if (!Object.hasOwn(handling, method))
       throw badRequest(`no method ${method}`);
-    const starting = method === "session.start" || method === "session.control";
+    const starting =
+      method === "session.start" ||
+      method === "session.control" ||
+      method === "browser.open";
     if (starting && stopping !== null)
       throw new Refused(ErrorCode.busy, "Daemon is stopping.");
     if (starting) startingOrControlling++;
@@ -2573,6 +2633,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     client.bridges.clear();
     for (const callId of client.places) services.cancelPlace(callId);
     client.places.clear();
+    void remoteBrowsers.detachClient(client.id);
     log("client", "disconnected", {
       client: client.id,
       kind: client.kind,
@@ -2663,8 +2724,11 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       closeClient(client);
       countAnew();
     });
-    // The socket taking frames again is what a held-back pump waits for.
-    client.writer.onWritable.add(() => pump(client));
+    // The socket taking frames again is what a held-back pump waits for; session records go first.
+    client.writer.onWritable.add(() => {
+      pump(client);
+      remoteBrowsers.onClientWritable(client.id);
+    });
     countAnew();
     log("client", "connected", { client: client.id });
   });
@@ -2693,6 +2757,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     });
     services.closeAdmin();
     await remoteSchedules.stop();
+    await remoteBrowsers.closeAll("process_exited");
     if (activeDepsTidy !== null) await activeDepsTidy;
     await library.stop();
     // Every session is the daemon's: oar's dispose ends the CLI's process group.
@@ -2800,6 +2865,10 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       }
     }
     void remoteSchedules.tick(now);
+    void remoteBrowsers.tick(
+      now,
+      hostClients().length > 0 || liveSessions().length > 0,
+    );
     const busy =
       liveSessions().length > 0 ||
       hostClients().length > 0 ||

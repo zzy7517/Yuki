@@ -194,7 +194,7 @@ export interface Method<Params, Reply, Errors = never> {
  * The names and the payloads are the wire: a daemon of this build answers a host of any build of
  * the same `PROTOCOL`, so an entry changes with the protocol's major version and not before.
  */
-export interface Methods {
+export interface Methods extends BrowserMethods {
   /** What the daemon is (`self.ts`): asked before anything else, and what the host keeps of it. */
   readonly hello: Method<Record<string, never>, Hello>;
   readonly ping: Method<Record<string, never>, Pong>;
@@ -532,10 +532,9 @@ export interface Methods {
 /**
  * Embedded browser RPC methods served by a remote daemon (`PROTOCOL = 1`, additive).
  *
- * Kept as a dedicated interface ahead of daemon handler wiring so `daemon.ts`'s exhaustive
- * `{ [M in MethodName]: Handling }` dispatch compiles untouched during Wave 1. When Wave 2
- * wires the remote browser handlers, `Methods` extends `BrowserMethods` and `hello.capabilities`
- * advertises them for backward-compatible feature detection against older daemons.
+ * Extended by `Methods` so `daemon.ts`'s exhaustive `{ [M in MethodName]: Handling }` dispatch
+ * and `hello.capabilities` advertise them for backward-compatible feature detection against older
+ * daemons.
  */
 export interface BrowserMethods {
   /** Probe local Chrome/Chromium availability, CJK fonts, sandbox status, and optional loopback attach port. */
