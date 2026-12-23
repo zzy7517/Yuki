@@ -611,25 +611,26 @@ export class LeaderMemory {
             return entry?.scope === scope ? [entry] : [];
           });
       if (entries.length > 0 || extract) {
-        const sessionId = extract
-          ? first.id
-          : await memory.write(scope, entries);
+        const receipt = extract
+          ? ({ kind: "pending_extraction", extractionId: first.id } as const)
+          : await memory.write(scope, entries, signal);
         if (signal.aborted) {
           return;
         }
-        if (typeof sessionId === "string") {
+        if (receipt.kind === "pending_extraction") {
           if (!extract) {
-            const receipt = { extract: true, id: sessionId, scope };
+            const pending = {
+              extract: true,
+              id: receipt.extractionId,
+              scope,
+            };
             this.#saveQueue([
-              receipt,
+              pending,
               ...this.#queue.filter((item) => !batch.includes(item)),
             ]);
-            batch = [receipt];
+            batch = [pending];
           }
-          if (!memory.flush) {
-            throw new Error("Cloud extraction unavailable");
-          }
-          await memory.flush(scope, sessionId);
+          await memory.extract(scope, receipt.extractionId, signal);
         }
       }
       if (signal.aborted) {

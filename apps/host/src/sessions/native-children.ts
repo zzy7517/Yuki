@@ -7,6 +7,7 @@ import type {
   NativeChildTruncationReason,
   NativeChildView,
 } from "@yuki/client-contracts";
+import { redactJsonValue, sanitizeSecretText } from "../redact";
 import type { Row, Store } from "../store";
 import { clipTail } from "../text";
 
@@ -29,12 +30,6 @@ export const MAX_TOOL_OUTPUT_CHARS = 4_000;
 export const MAX_CHILD_TOTAL_BYTES = 128 * 1024;
 
 const MAX_PREVIEW_CHARS = 4_096;
-
-const SECRET_KEY =
-  /^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|secret|client[_-]?secret|password|passwd|private[_-]?key|token)$/i;
-
-const INLINE_SECRET =
-  /\b(?:Bearer\s+[A-Za-z0-9._~+/-]{12,}=*|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16})\b/g;
 
 export interface NativeChildLimits {
   readonly maxChildren: number;
@@ -113,38 +108,11 @@ function preview(text: string): string {
 }
 
 export function sanitizeText(text: string): string {
-  return text.replace(INLINE_SECRET, (match) =>
-    match.startsWith("Bearer ") ? "Bearer [REDACTED]" : "[REDACTED]",
-  );
+  return sanitizeSecretText(text);
 }
 
-function sanitizeJsonValue(value: unknown, depth = 0): unknown {
-  if (depth > 8) return "[Truncated]";
-  if (typeof value === "string") return sanitizeText(value);
-  if (
-    value === null ||
-    typeof value === "number" ||
-    typeof value === "boolean"
-  ) {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.slice(0, 64).map((item) => sanitizeJsonValue(item, depth + 1));
-  }
-  if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(
-      value as Record<string, unknown>,
-    )) {
-      if (SECRET_KEY.test(key) && typeof item === "string" && item.length > 0) {
-        out[key] = "[REDACTED]";
-      } else {
-        out[key] = sanitizeJsonValue(item, depth + 1);
-      }
-    }
-    return out;
-  }
-  return String(value);
+function sanitizeJsonValue(value: unknown): unknown {
+  return redactJsonValue(value, { maxDepth: 8, maxArrayLength: 64 });
 }
 
 function sanitizeToolInput(

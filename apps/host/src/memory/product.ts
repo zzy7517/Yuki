@@ -67,6 +67,19 @@ export function productMemory({
     projectId?: string;
     taskId?: string;
   }) => SessionMemoryToolResult;
+  executionMemorySession: (
+    context: {
+      agentId: string;
+      conversationId: SessionConversationId;
+      projectId?: string;
+      taskId?: string;
+    },
+    detail: {
+      projectId?: string | null | undefined;
+      archivedAt?: number | null | undefined;
+      executionConversationId?: string | undefined;
+    },
+  ) => string | undefined;
   registerMemory: () => (() => void)[];
   disposeMemory: () => void;
 } {
@@ -242,6 +255,44 @@ export function productMemory({
         return undefined;
       }
     }
+  };
+
+  const executionMemorySession = (
+    context: {
+      agentId: string;
+      conversationId: SessionConversationId;
+      projectId?: string;
+      taskId?: string;
+    },
+    detail: {
+      projectId?: string | null | undefined;
+      archivedAt?: number | null | undefined;
+      executionConversationId?: string | undefined;
+    },
+  ): string | undefined => {
+    if (
+      detail.archivedAt != null ||
+      !detail.executionConversationId ||
+      !detail.projectId ||
+      !plugins.isEnabled(MEMORY_LOG_PLUGIN_ID)
+    ) {
+      return undefined;
+    }
+    const execChat = engine.conversations.get(detail.executionConversationId);
+    if (!execChat || execChat.archived) return undefined;
+    const targetProject = projects.get(detail.projectId);
+    if (
+      !targetProject ||
+      targetProject.kind !== "project" ||
+      targetProject.archived
+    ) {
+      return undefined;
+    }
+    const callerScope = sessionMemoryScope(context);
+    if (!callerScope?.scopes.includes(projectScope(targetProject.id))) {
+      return undefined;
+    }
+    return memoryLog.conversationSessionId(detail.executionConversationId);
   };
 
   const memory: LeaderMemory = new LeaderMemory({
@@ -563,6 +614,7 @@ export function productMemory({
     memoryLog,
     memoryNote,
     sessionMemoryTools,
+    executionMemorySession,
     registerMemory,
     disposeMemory,
   };

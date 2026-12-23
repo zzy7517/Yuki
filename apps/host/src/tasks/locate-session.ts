@@ -6,7 +6,11 @@
  * from a runtime's `nativeId`.
  */
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
-import { isExecutingRunStatus, type TaskRunView } from "@yuki/client-contracts";
+import {
+  AGENT_RUNTIMES,
+  isExecutingRunStatus,
+  type TaskRunView,
+} from "@yuki/client-contracts";
 import { PathRules } from "@yuki/places";
 import type { ProjectRecord } from "../projects";
 import type { SessionRecord } from "../sessions";
@@ -56,8 +60,34 @@ const SELECTORS: readonly Selector[] = [
 ];
 const FIELDS = new Set(["task", "run", "lane", "selector"]);
 
-/** Runtimes whose OAR 0.155.0 adapter implements `Session.nativeSessionFile()`. */
-const FILE_LOCATOR_RUNTIMES = new Set(["codex", "pi", "muse", "dsh"]);
+type BuiltinAgentRuntime = (typeof AGENT_RUNTIMES)[number];
+
+/**
+ * Exhaustive default native session storage classification across all `AGENT_RUNTIMES`.
+ * Live or persisted verification (`probe.kind === "verified"` / `persistedPath !== null`) always
+ * overrides the static default to `"local_file"` so newly added OAR file locators are never misreported.
+ */
+const DEFAULT_RUNTIME_STORAGE_KIND: Readonly<
+  Record<BuiltinAgentRuntime, Exclude<StorageKind, "unknown">>
+> = {
+  codex: "local_file",
+  pi: "local_file",
+  muse: "local_file",
+  dsh: "local_file",
+  antigravity: "local_db_opaque",
+  cursor: "cloud_or_opaque",
+  devin: "cloud_or_opaque",
+  grok: "cloud_or_opaque",
+  claude: "id_only_opaque",
+  opencode: "id_only_opaque",
+  qwen: "id_only_opaque",
+  vibe: "id_only_opaque",
+  bottega: "id_only_opaque",
+  codebuddy: "id_only_opaque",
+  factory: "id_only_opaque",
+  kimi: "id_only_opaque",
+  qoder: "id_only_opaque",
+};
 
 const MAX_OTHER_RUNS = 20;
 
@@ -66,13 +96,20 @@ const ACCESS_NOTICE = {
   note: "Location metadata only. Transcript content is not loaded and this tool does not grant file read access.",
 } as const;
 
-function storageKindOf(runtime: string): StorageKind {
-  if (FILE_LOCATOR_RUNTIMES.has(runtime)) return "local_file";
-  if (runtime === "antigravity") return "local_db_opaque";
-  if (runtime === "cursor" || runtime === "devin" || runtime === "grok")
-    return "cloud_or_opaque";
+function isBuiltinAgentRuntime(value: string): value is BuiltinAgentRuntime {
+  return (AGENT_RUNTIMES as readonly string[]).includes(value);
+}
+
+function defaultStorageKindOf(runtime: string): StorageKind {
+  if (isBuiltinAgentRuntime(runtime)) {
+    return DEFAULT_RUNTIME_STORAGE_KIND[runtime];
+  }
   if (runtime.startsWith("acp.")) return "unknown";
   return "id_only_opaque";
+}
+
+function expectsNativeFileLocator(runtime: string): boolean {
+  return defaultStorageKindOf(runtime) === "local_file";
 }
 
 function displayPathOf(path: string, home: string | null): string {
@@ -619,7 +656,7 @@ export function locateTaskSessionTool(
           });
         }
 
-        const storageKind = storageKindOf(session.runtime);
+        const expectsFile = expectsNativeFileLocator(session.runtime);
         const home = deps.machineHome(machineId);
         const persistedPath = session.nativeSessionFile ?? null;
         const persistedAt = session.nativeFileVerifiedAt ?? null;
@@ -654,7 +691,7 @@ export function locateTaskSessionTool(
           } else if (probe.kind === "unsupported") {
             live = true;
             locationStatus = "id_only";
-            reason = FILE_LOCATOR_RUNTIMES.has(session.runtime)
+            reason = expectsFile
               ? "runtime_version_no_file_locator"
               : "runtime_no_file_locator";
             locationNote = `Runtime "${session.runtime}" does not expose a verifiable native session file path via OAR for this session. Path is intentionally omitted rather than guessed from nativeId.`;
@@ -691,9 +728,10 @@ export function locateTaskSessionTool(
                 verifiedAt = persistedAt;
                 verificationSource = "persisted_from_live";
               }
-              locationNote = FILE_LOCATOR_RUNTIMES.has(session.runtime)
-                ? "Execution machine is offline; cannot verify files on disk. Host-stored metadata is shown."
-                : `Execution machine is offline, and runtime "${session.runtime}" does not expose a verifiable native session file path via OAR. Path is intentionally omitted rather than guessed from nativeId.`;
+              locationNote =
+                expectsFile || persistedPath !== null
+                  ? "Execution machine is offline; cannot verify files on disk. Host-stored metadata is shown."
+                  : `Execution machine is offline, and runtime "${session.runtime}" does not expose a verifiable native session file path via OAR. Path is intentionally omitted rather than guessed from nativeId.`;
             } else if (persistedPath !== null) {
               locationStatus = "cached_unverified";
               reason = "session_not_live";
@@ -702,7 +740,7 @@ export function locateTaskSessionTool(
               verificationSource = "persisted_from_live";
               locationNote =
                 "Session process is not currently live; showing the last runtime-verified path without restarting the CLI.";
-            } else if (!FILE_LOCATOR_RUNTIMES.has(session.runtime)) {
+            } else if (!expectsFile) {
               locationStatus = "id_only";
               reason = "runtime_no_file_locator";
               locationNote = `Runtime "${session.runtime}" does not expose a verifiable native session file path via OAR. Path is intentionally omitted rather than guessed from nativeId.`;
@@ -714,6 +752,9 @@ export function locateTaskSessionTool(
             }
           }
         }
+
+        const storageKind: StorageKind =
+          path !== null ? "local_file" : defaultStorageKindOf(session.runtime);
 
         return jsonAnswer({
           scope: "single_task_run_location",

@@ -11,7 +11,12 @@ import { selectAutomaticComparisonTarget } from "@yuki/reposcan/workspace-ops";
 import { NO_AUTHOR } from "../git";
 import { Refusal } from "../wire";
 import { isValidBranchRef, remoteRefs } from "./workspace-comparison";
-import { requireRepository, rowsOf, type Checkout } from "./workspace-git";
+import {
+  gitFailed,
+  requireRepository,
+  rowsOf,
+  type Checkout,
+} from "./workspace-git";
 
 const SYNC_TIMEOUT_MS = 60_000;
 const REMOTE_PREFIX = "refs/remotes/";
@@ -84,9 +89,7 @@ async function isAncestor(
   );
   if (reply.ok) return true;
   if (isExitOne(reply)) return false;
-  throw new Refusal("git_failed", `git would not answer: ${reply.said}`, {
-    detail: reply.said.slice(0, 300),
-  });
+  throw gitFailed(where, "checking branch ancestry", reply.said);
 }
 
 async function ensureCleanWorktree(where: Checkout): Promise<void> {
@@ -97,10 +100,10 @@ async function ensureCleanWorktree(where: Checkout): Promise<void> {
     "checking whether the workspace is clean",
   );
   if (!dirtyReply.ok) {
-    throw new Refusal(
-      "git_failed",
-      `git would not answer: ${dirtyReply.said}`,
-      { detail: dirtyReply.said.slice(0, 300) },
+    throw gitFailed(
+      where,
+      "checking whether the workspace is clean",
+      dirtyReply.said,
     );
   }
   if (dirtyReply.stdout !== "") {
@@ -296,9 +299,7 @@ export async function syncCheckoutBranch(
         "Current branch and target branch do not share a common history",
       );
     }
-    throw new Refusal("git_failed", `git would not answer: ${baseReply.said}`, {
-      detail: baseReply.said.slice(0, 300),
-    });
+    throw gitFailed(where, "finding common ancestor", baseReply.said);
   }
   if (rowsOf(baseReply.stdout).length === 0) {
     throw new Refusal(
@@ -327,9 +328,7 @@ export async function syncCheckoutBranch(
       SYNC_TIMEOUT_MS,
     );
     if (!ff.ok) {
-      throw new Refusal("git_failed", `git would not answer: ${ff.said}`, {
-        detail: ff.said.slice(0, 300),
-      });
+      throw gitFailed(where, `fast-forwarding to ${target}`, ff.said);
     }
     const afterHead = await verifyRef(where, "HEAD^{commit}");
     if (afterHead === undefined) {
@@ -382,11 +381,11 @@ export async function syncCheckoutBranch(
         SYNC_TIMEOUT_MS,
       );
       if (!abort.ok) {
-        where.warn(`[taskWorkspace] rebase --abort: ${abort.said}`);
-        throw new Refusal(
-          "git_failed",
-          `Could not abort the conflicted rebase cleanly: ${abort.said}`,
-          { detail: abort.said.slice(0, 300) },
+        throw gitFailed(
+          where,
+          "rebase --abort",
+          abort.said,
+          "Could not abort the conflicted rebase cleanly.",
         );
       }
     }
@@ -413,9 +412,7 @@ export async function syncCheckoutBranch(
         ...(conflicts.length > 0 ? { conflicts } : {}),
       };
     }
-    throw new Refusal("git_failed", `git would not answer: ${rebased.said}`, {
-      detail: rebased.said.slice(0, 300),
-    });
+    throw gitFailed(where, `rebasing onto ${target}`, rebased.said);
   }
 
   // strategy === "merge"
@@ -453,11 +450,11 @@ export async function syncCheckoutBranch(
       SYNC_TIMEOUT_MS,
     );
     if (!abort.ok) {
-      where.warn(`[taskWorkspace] merge --abort: ${abort.said}`);
-      throw new Refusal(
-        "git_failed",
-        `Could not abort the conflicted merge cleanly: ${abort.said}`,
-        { detail: abort.said.slice(0, 300) },
+      throw gitFailed(
+        where,
+        "merge --abort",
+        abort.said,
+        "Could not abort the conflicted merge cleanly.",
       );
     }
   }
@@ -484,7 +481,5 @@ export async function syncCheckoutBranch(
       ...(conflicts.length > 0 ? { conflicts } : {}),
     };
   }
-  throw new Refusal("git_failed", `git would not answer: ${merged.said}`, {
-    detail: merged.said.slice(0, 300),
-  });
+  throw gitFailed(where, `merging ${target}`, merged.said);
 }

@@ -3,6 +3,11 @@ export interface Entry {
   at: number;
   text: string;
 }
+
+export type WriteReceipt =
+  | { readonly kind: "complete" }
+  | { readonly kind: "pending_extraction"; readonly extractionId: string };
+
 export interface Provider {
   inspect(
     scope: string,
@@ -10,8 +15,16 @@ export interface Provider {
     signal: AbortSignal,
   ): Promise<{ text: string; hasMore: boolean }>;
   read(scope: string, query: string, signal: AbortSignal): Promise<string>;
-  write(scope: string, entries: Entry[]): Promise<string | void>;
-  flush?(scope: string, sessionId: string): Promise<void>;
+  write(
+    scope: string,
+    entries: Entry[],
+    signal: AbortSignal,
+  ): Promise<WriteReceipt>;
+  extract(
+    scope: string,
+    extractionId: string,
+    signal: AbortSignal,
+  ): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -151,26 +164,31 @@ export function cloudMemory(
         .filter((text): text is string => text !== undefined)
         .join("\n");
     },
-    async write(scope, entries) {
+    async write(scope, entries, until) {
       const first = entries[0];
       if (!first) {
         throw new Error("Empty cloud memory batch");
       }
       const session_id = `yuki-${first.id}`;
-      await post("add", scope, {
-        session_id,
-        async_mode: false,
-        messages: entries.map((e) => ({
-          sender_id: owner,
-          role: "user",
-          timestamp: e.at,
-          content: e.text,
-        })),
-      });
-      return session_id;
+      await post(
+        "add",
+        scope,
+        {
+          session_id,
+          async_mode: false,
+          messages: entries.map((e) => ({
+            sender_id: owner,
+            role: "user",
+            timestamp: e.at,
+            content: e.text,
+          })),
+        },
+        until,
+      );
+      return { kind: "pending_extraction", extractionId: session_id };
     },
-    async flush(scope, sessionId) {
-      await post("flush", scope, { session_id: sessionId });
+    async extract(scope, extractionId, until) {
+      await post("flush", scope, { session_id: extractionId }, until);
     },
     async close() {},
   };

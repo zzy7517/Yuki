@@ -9,6 +9,38 @@ import type { Entry, Provider } from "./provider";
 
 export type Generate = (prompt: string, signal: AbortSignal) => Promise<string>;
 
+const LOCAL_INSPECT_PAGE_CHARS = 8_000;
+
+/**
+ * Split saved local observations into deterministic 1-indexed pages along line boundaries
+ * so `inspect(scope, page)` honors the `Provider` pagination contract (`page >= 2`, `hasMore`).
+ */
+export function paginateLocalObservations(
+  full: string,
+  page: number,
+  pageChars = LOCAL_INSPECT_PAGE_CHARS,
+): { text: string; hasMore: boolean } {
+  if (!Number.isInteger(page) || page < 1 || full === "") {
+    return { text: "", hasMore: false };
+  }
+  const pages: string[] = [];
+  let remaining = full;
+  while (remaining.length > pageChars) {
+    let cut = remaining.lastIndexOf("\n", pageChars);
+    if (cut <= 0) cut = pageChars;
+    pages.push(remaining.slice(0, cut));
+    remaining =
+      remaining[cut] === "\n" ? remaining.slice(cut + 1) : remaining.slice(cut);
+  }
+  if (remaining.length > 0) pages.push(remaining);
+  const index = page - 1;
+  if (index >= pages.length) return { text: "", hasMore: false };
+  return {
+    text: pages[index] ?? "",
+    hasMore: index + 1 < pages.length,
+  };
+}
+
 // Only the two internal text processors use this model. Never pass tools or
 // attachments through the bridge. Usage is collected by the host's session.
 function runtimeModel(
@@ -107,15 +139,20 @@ export async function localMemory(
     };
     return {
       read,
-      async inspect(scope, page) {
-        return { text: page === 1 ? await read(scope) : "", hasMore: false };
+      async inspect(scope, page, until) {
+        const effective =
+          until === signal ? signal : AbortSignal.any([signal, until]);
+        effective.throwIfAborted();
+        return paginateLocalObservations(await read(scope), page);
       },
-      async write(scope, entries: Entry[]) {
-        signal.throwIfAborted();
+      async write(scope, entries: Entry[], until) {
+        const effective =
+          until === signal ? signal : AbortSignal.any([signal, until]);
+        effective.throwIfAborted();
         const result = await processor.observe({
           threadId: scope,
           resourceId: scope,
-          abortSignal: signal,
+          abortSignal: effective,
           force: true,
           messages: entries.map((entry) => ({
             id: entry.id,
@@ -130,6 +167,12 @@ export async function localMemory(
         if (!result.observed && !result.record.activeObservations) {
           throw new Error("No observation");
         }
+        return { kind: "complete" };
+      },
+      async extract(_scope, _extractionId, until) {
+        const effective =
+          until === signal ? signal : AbortSignal.any([signal, until]);
+        effective.throwIfAborted();
       },
       close: async () => {
         await db.close();
