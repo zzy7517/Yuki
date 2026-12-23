@@ -1023,7 +1023,7 @@ export class TaskStore {
                 warn,
               );
         const data =
-          messageData !== null
+          row.kind === "comment" && messageData !== null
             ? stripTaskActivityMessageData(messageData)
             : parseJsonObject(
                 row.activity_data,

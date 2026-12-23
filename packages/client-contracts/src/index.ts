@@ -5,6 +5,7 @@ import type {
 } from "@yuki/client-wire-proto";
 import type { MountedPlugin, ViewDiagnostics } from "./types";
 
+export * from "./artifacts";
 export * from "./ask";
 export * from "./captain";
 export * from "./channels";

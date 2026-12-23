@@ -1,4 +1,5 @@
 import type { Layout } from "../../components";
+import type { OpenArtifactInput } from "../../services/artifacts";
 import { noWindowChrome, WindowChrome } from "../../ui/desktop-frame";
 import { TaskDetail } from "../tasks/task-detail";
 
@@ -11,6 +12,7 @@ export function PanelTask(props: {
   layout: Layout;
   onClose: () => void;
   onTask: (id: string) => void;
+  onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
 }) {
   return (
     <WindowChrome.Provider value={() => noWindowChrome}>
@@ -20,6 +22,7 @@ export function PanelTask(props: {
         docked
         onClose={props.onClose}
         onTask={props.onTask}
+        onOpenArtifact={props.onOpenArtifact}
       />
     </WindowChrome.Provider>
   );

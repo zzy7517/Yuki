@@ -14,6 +14,7 @@ export function More(props: {
   layout: Layout;
   onSettings: () => void;
   onSchedules?: () => void;
+  onArtifacts?: () => void;
 }) {
   const text = useText();
   const c = colors();
@@ -24,6 +25,13 @@ export function More(props: {
   return (
     <View style={{ ...grow, backgroundColor: c().canvas }}>
       <Header title={text("more")} layout={props.layout} />
+      <If when={features.artifacts() && props.onArtifacts !== undefined}>
+        <MoreRow
+          title={text("artifacts")}
+          icon="artifact"
+          onPress={() => props.onArtifacts?.()}
+        />
+      </If>
       <If when={features.schedules() && props.onSchedules !== undefined}>
         <MoreRow
           title={text("schedules")}

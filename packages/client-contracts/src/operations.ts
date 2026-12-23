@@ -18,6 +18,7 @@
  *   checked against this table.
  */
 import type { CallFrame } from "@yuki/client-wire-proto";
+import type { ArtifactArgs, ArtifactResults } from "./artifacts";
 import type { ChannelResults } from "./channels";
 import type { CollaborationArgs, CollaborationResults } from "./collaboration";
 import type { McpArgs, McpResults } from "./mcp";
@@ -84,6 +85,26 @@ export const OPERATION_ACTIONS = {
     "runtimes",
     "runtimeAccount",
     "runtimeAdmin",
+  ],
+  artifacts: [
+    "list",
+    "get",
+    "readText",
+    "readChunk",
+    "versions",
+    "create",
+    "createFromWidget",
+    "createFromMessage",
+    "updateMeta",
+    "restoreVersion",
+    "delete",
+    "restore",
+    "exportToWorkspace",
+    "diff",
+    "kvGet",
+    "kvSet",
+    "kvDelete",
+    "kvList",
   ],
   attachments: ["readChunk"],
   channels: ["pair", "confirmPair", "add", "update", "remove", "setEnabled"],
@@ -347,6 +368,7 @@ type UnknownResults = {
  */
 export interface OperationResults extends UnknownResults {
   agents: AgentResults;
+  artifacts: ArtifactResults;
   attachments: { readChunk: AttachmentReadChunkResult };
   collaboration: CollaborationResults;
   channels: ChannelResults;
@@ -439,6 +461,7 @@ type UnknownArgs = {
  */
 export interface OperationArgs extends UnknownArgs {
   agents: AgentArgs;
+  artifacts: ArtifactArgs;
   attachments: { readChunk: AttachmentReadChunkArgs };
   collaboration: CollaborationArgs;
   channels: ChannelArgs;

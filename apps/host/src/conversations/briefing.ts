@@ -66,6 +66,11 @@ export function briefing(input: {
    */
   filesOf?: (message: MessageView) => readonly string[];
   /**
+   * Persistent `@artifact` citations attached to a row (`message.data.artifactRefs`), formatted as
+   * concise lines telling the agent which artifact id/version to read.
+   */
+  artifactsOf?: (message: MessageView) => readonly string[];
+  /**
    * The session this is told in holds none of the conversation's earlier turns: a member woken for
    * the first time, or one whose side was rebuilt under it (the runtime changed, the context was
    * cleared, the conversation was rewound). Its own earlier replies are then news to it too.
@@ -174,6 +179,14 @@ export function briefing(input: {
         ? "It carries this file:"
         : "It carries these files:",
       ...carried,
+    );
+  const cited = input.artifactsOf?.(input.trigger) ?? [];
+  if (cited.length > 0)
+    parts.push(
+      cited.length === 1
+        ? "It cites this artifact:"
+        : "It cites these artifacts:",
+      ...cited,
     );
   return { text: parts.join("\n"), seen };
 }

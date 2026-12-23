@@ -2,6 +2,7 @@ import type {
   AttachmentView,
   ConversationResults,
   MemberView,
+  MessageArtifactCitation,
 } from "@yuki/client-contracts";
 import type { DocNode, UploadState } from "@yuki/client-contracts/composer-doc";
 import type { PasteRange } from "@yuki/client-contracts/composer-draft";
@@ -39,6 +40,7 @@ export interface Outgoing {
   expectedAgentId?: string;
   mentions?: string[];
   attachments: AttachmentView[];
+  artifactRefs?: MessageArtifactCitation[];
   blocks?: PasteRange[];
   failure?: string;
   /** When it was sent, for its row in the transcript. */
@@ -506,22 +508,26 @@ export async function drainOutbox(
     for (let attempt = 1; ; attempt++) {
       if (hostIdentity(host.address()) !== origin) return;
       try {
+        const sendArgs = {
+          conversationId,
+          ...(message.expectedAgentId
+            ? { expectedAgentId: message.expectedAgentId }
+            : {}),
+          clientId: message.id,
+          text: message.text,
+          // ADR-0001: steer unless this message was sent as queue.
+          mode: message.mode === "queue" ? "queue" : "steer",
+          mentions: message.mentions,
+          blocks: message.blocks,
+          attachments: message.attachments.map((file) => file.id),
+          ...(message.artifactRefs?.length
+            ? { artifactRefs: message.artifactRefs }
+            : {}),
+        };
         const sent = await host.call<ConversationResults["send"]>(
           "conversations",
           "send",
-          {
-            conversationId,
-            ...(message.expectedAgentId
-              ? { expectedAgentId: message.expectedAgentId }
-              : {}),
-            clientId: message.id,
-            text: message.text,
-            // ADR-0001: steer unless this message was sent as queue.
-            mode: message.mode === "queue" ? "queue" : "steer",
-            mentions: message.mentions,
-            blocks: message.blocks,
-            attachments: message.attachments.map((file) => file.id),
-          },
+          sendArgs,
         );
         if (store.workspace) store.workspace.accepted = true;
         markConversationDraftAccepted(origin, conversationId);

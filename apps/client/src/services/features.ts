@@ -29,6 +29,8 @@ export interface Features {
   /** The host's own library of skills, each a folder with a `SKILL.md` (the `skills` target). */
   skills: () => boolean;
   mcp: () => boolean;
+  /** Persistent multi-version artifacts (`artifacts.list`). */
+  artifacts: () => boolean;
   /** A message can carry files (`conversations.attach`). */
   attachments: () => boolean;
   /**
@@ -72,6 +74,7 @@ export function useFeatures(): Features {
     schedules: () => has("schedules"),
     skills: served("skills"),
     mcp: served("mcp"),
+    artifacts: () => host.can("artifacts.list"),
     attachments: () =>
       !host.everConnected() || host.can("conversations.attach"),
     upgrade: () => !host.everConnected() || host.can("upgrade.check"),

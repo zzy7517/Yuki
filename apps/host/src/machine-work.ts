@@ -11,6 +11,16 @@
  * dependencies a worktree is given. The SSH adapter delegates to `ssh/hosts.ts` (and through it
  * `ssh/remote.ts`); this machine answers with its own place ops and its own git, run here.
  */
+import type {
+  ArtifactPullChunkReply,
+  ArtifactPullChunkRequest,
+  ArtifactWriteWorkspaceReply,
+  ArtifactWriteWorkspaceRequest,
+} from "@yuki/remote/protocol";
+import {
+  pullLocalArtifactChunk,
+  writeLocalArtifact,
+} from "./artifacts/workspace-io";
 import {
   workspaceFile,
   type WorkspaceOp,
@@ -97,6 +107,14 @@ export interface Machine {
   workspacePullRequest?(
     req: WorkspacePullRequestRequest,
   ): Promise<WorkspacePullRequestReply | undefined>;
+  artifactPullChunk?(
+    req: ArtifactPullChunkRequest,
+    timeoutMs?: number,
+  ): Promise<ArtifactPullChunkReply | undefined>;
+  artifactWriteWorkspace?(
+    req: ArtifactWriteWorkspaceRequest,
+    timeoutMs?: number,
+  ): Promise<ArtifactWriteWorkspaceReply>;
   /** Its rules for its paths and its folders' names (`~`, a drive). */
   rules(): Promise<PathRules>;
   /**
@@ -220,6 +238,14 @@ function here(deps: MachineDeps): Machine {
     workspaceDiff: (req) => workspaceDiff(req, localWorkspaceOps),
     workspaceDiffBatch: (req) => workspaceDiffBatch(req, localWorkspaceOps),
     workspacePullRequest: (req) => workspacePullRequest(req, localWorkspaceOps),
+    artifactPullChunk: (req) => pullLocalArtifactChunk(req),
+    artifactWriteWorkspace: (req) =>
+      writeLocalArtifact(
+        req.root,
+        req.path,
+        Buffer.from(req.dataBase64, "base64"),
+        req.overwrite === true,
+      ),
     files: (path, limit, confined) =>
       walkProjectFiles(
         confined ? workspaceFilesFs : nodeProjectFilesFs,
@@ -314,6 +340,10 @@ function there(
     workspaceDiff: (req) => ssh.workspaceDiff(machineId, req),
     workspaceDiffBatch: (req) => ssh.workspaceDiffBatch(machineId, req),
     workspacePullRequest: (req) => ssh.workspacePullRequest(machineId, req),
+    artifactPullChunk: (req, timeoutMs) =>
+      ssh.artifactPullChunk(machineId, req, timeoutMs),
+    artifactWriteWorkspace: (req, timeoutMs) =>
+      ssh.artifactWriteWorkspace(machineId, req, timeoutMs),
     files: (path, limit, confined) =>
       ssh.files(machineId, path, limit, confined),
     // Asked of the machine's program, which asks nothing of ssh when none is joined, and refuses

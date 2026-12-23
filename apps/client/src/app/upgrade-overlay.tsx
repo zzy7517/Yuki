@@ -19,6 +19,7 @@ import {
 import { elapsedMinutesSeconds } from "../services/time-format";
 import { verifiedUpdate } from "../services/upgrade-watch";
 import { hasWorkspaceDrafts } from "../pages/chat/workspace-state";
+import { hasArtifactDrafts } from "../services/artifacts";
 import { Modal, Selectable } from "../ui";
 import { useHost } from "../services/host";
 
@@ -123,7 +124,8 @@ function HostUpgradeOverlay(props: { layout: Layout }) {
     );
   };
   // Leave the workspace accessible while files or draft annotations need attention.
-  const deferred = () => needsReload() && hasWorkspaceDrafts(host);
+  const deferred = () =>
+    needsReload() && (hasWorkspaceDrafts(host) || hasArtifactDrafts(host));
   const shown = () => about() !== undefined && (running() || !deferred());
   const clock = signal(Date.now());
   // When the host went away, for "still trying": the moment this saw it away.

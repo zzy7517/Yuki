@@ -9,6 +9,7 @@ import type { ReadingPosition } from "../../services/chat-cache";
 import type { DeliveryActions } from "./composer-delivery";
 import type { TaskRoleContext } from "./task-role";
 import type { OpenReference } from "./workspace-links";
+import type { OpenArtifactInput } from "../../services/artifacts";
 import { isCaptainOutcome, taskMessageMeta } from "@yuki/client-contracts";
 import {
   cleanup,
@@ -134,6 +135,7 @@ export function ConversationTimeline(props: {
   onTask: (id: string) => void;
   onPending?: () => void;
   onWidgetDraft: (conversationId: string, text: string) => void;
+  onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
   /** Hands out the function that scrolls to the row of a question's reply. */
   revealer?: (reveal: (replyId: string | null) => void) => void;
   /** The ids of the rows on screen, each time they change. */
@@ -800,6 +802,7 @@ export function ConversationTimeline(props: {
                   onWidgetDraft={(text) =>
                     props.onWidgetDraft(message().conversationId, text)
                   }
+                  onOpenArtifact={props.onOpenArtifact}
                   onSelectionChange={(event, reply) =>
                     !props.readOnly &&
                     props.writable !== false &&

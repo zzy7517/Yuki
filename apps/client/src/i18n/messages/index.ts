@@ -1,4 +1,5 @@
 import { addProjectMessages } from "./add-project";
+import { artifactsMessages } from "./artifacts";
 import { chatMessages } from "./chat";
 import { commonMessages } from "./common";
 import { connectionMessages } from "./connection";
@@ -30,6 +31,7 @@ import { leaderMessages } from "./leader";
  */
 export const messageGroups = [
   addProjectMessages,
+  artifactsMessages,
   chatMessages,
   commonMessages,
   connectionMessages,

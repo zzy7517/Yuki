@@ -35,8 +35,10 @@ import { SectionHeading } from "./section-heading";
 import { Tabs } from "../../ui";
 import { LeaderTasks } from "./leader-tasks";
 import { partitionLeaderTasks } from "./leader-tasks-model";
+import { ArtifactListPanel } from "../artifacts/artifact-list-panel";
+import type { OpenArtifactInput } from "../../services/artifacts";
 
-export type PanelTab = "Tasks" | "Files" | "Context";
+export type PanelTab = "Tasks" | "Files" | "Artifacts" | "Context";
 
 /** How much of the panel what waits for the user may take at most; the rest stays the middle's. */
 const waitingMaxHeight = "50%";
@@ -106,6 +108,7 @@ export function ConversationPanel(props: {
   onRelatedTask: (id: string) => void;
   onCloseTask: () => void;
   onCloseDrawer: () => void;
+  onOpenArtifact?: ((input: OpenArtifactInput) => void) | undefined;
 }) {
   const host = useHost();
   const memory = () => memoryScope(host, props.id, props.info);
@@ -122,24 +125,40 @@ export function ConversationPanel(props: {
         })
       : undefined,
   );
-  const tabs = () =>
-    props.global
-      ? ([
-          {
-            value: "Tasks",
-            label: uiText("tasks2"),
-            count: leaderPartitions()?.active ?? 0,
-          },
-          { value: "Files", label: uiText("workspaceFilesTab") },
-        ] as const)
-      : ([
-          { value: "Context", label: uiText("chatContext") },
-          { value: "Files", label: uiText("workspaceFilesTab") },
-        ] as const);
-  const tabbed = () => !!props.global || !!props.chatFiles;
+  const hasArtifacts = () => host.can("artifacts.list");
+  const tabs = () => {
+    const base: { value: PanelTab; label: string; count?: number }[] =
+      props.global
+        ? [
+            {
+              value: "Tasks",
+              label: uiText("tasks2"),
+              count: leaderPartitions()?.active ?? 0,
+            },
+            { value: "Files", label: uiText("workspaceFilesTab") },
+          ]
+        : [
+            { value: "Context", label: uiText("chatContext") },
+            ...(props.chatFiles
+              ? [
+                  {
+                    value: "Files" as const,
+                    label: uiText("workspaceFilesTab"),
+                  },
+                ]
+              : []),
+          ];
+    if (hasArtifacts()) {
+      base.push({ value: "Artifacts", label: uiText("artifactTabLabel") });
+    }
+    return base;
+  };
+  const tabbed = () => !!props.global || !!props.chatFiles || hasArtifacts();
   const currentTab = (): PanelTab => {
-    if (props.global) return props.tab() === "Context" ? "Tasks" : props.tab();
-    if (props.chatFiles) return props.tab() === "Files" ? "Files" : "Context";
+    const val = props.tab();
+    if (val === "Artifacts" && hasArtifacts()) return "Artifacts";
+    if (props.global) return val === "Context" ? "Tasks" : val;
+    if (props.chatFiles && val === "Files") return "Files";
     return "Context";
   };
   const panel = props.tab;
@@ -267,9 +286,17 @@ export function ConversationPanel(props: {
           <If when={tabbed() && currentTab() === "Files"}>
             {() => props.files?.()}
           </If>
+          <If when={tabbed() && currentTab() === "Artifacts"}>
+            <ArtifactListPanel
+              conversationId={props.global ? undefined : props.id}
+              onOpen={props.onOpenArtifact}
+            />
+          </If>
           <If
             when={
-              props.global ? currentTab() === "Tasks" : currentTab() !== "Files"
+              props.global
+                ? currentTab() === "Tasks"
+                : currentTab() !== "Files" && currentTab() !== "Artifacts"
             }
           >
             <SmoothScroll style={grow} scrollbar={false}>

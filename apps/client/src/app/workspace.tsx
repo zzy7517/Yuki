@@ -94,6 +94,7 @@ import { TopicDirectoriesDialog } from "../pages/chat/topic-directories";
 import { Onboard } from "../pages/onboarding";
 import { PhoneHostSetup } from "../pages/onboarding/phone-host-setup";
 import { Projects } from "../pages/projects/projects";
+import { ArtifactsPage } from "../pages/artifacts/artifacts";
 import { Schedules } from "../pages/schedules/schedules";
 import { RuntimePicker } from "../pages/settings/agents/runtime";
 import { AgentEditor } from "../pages/settings/agents/editor";
@@ -1312,6 +1313,12 @@ export function Workspace(props: {
                       }}
                     />
                   </If>
+                  <If when={page() === "artifacts" && features.artifacts()}>
+                    <ArtifactsPage
+                      layout={props.layout}
+                      onBack={phone() ? () => navigate("more") : undefined}
+                    />
+                  </If>
                   <If when={page() === "schedules" && features.schedules()}>
                     <Schedules
                       layout={props.layout}
@@ -1374,6 +1381,7 @@ export function Workspace(props: {
                       layout={props.layout}
                       onSettings={() => showSettings()}
                       onSchedules={() => navigate("schedules")}
+                      onArtifacts={() => navigate("artifacts")}
                     />
                   </If>
                 </View>

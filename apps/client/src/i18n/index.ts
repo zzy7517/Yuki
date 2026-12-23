@@ -31,6 +31,7 @@ const messages = {
   search: ["Search", "搜索"],
   chat: ["Chat", "聊天"],
   projects: ["Projects", "项目"],
+  artifacts: ["Artifacts", "产物"],
   tasks: ["Tasks", "任务"],
   usage: ["Usage", "用量"],
   workspaces: ["Workspaces", "工作区"],

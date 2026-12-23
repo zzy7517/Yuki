@@ -9,6 +9,7 @@ import {
 import { ComposerSessionTray } from "./composer-session-details";
 import { useSessionDetails, type SessionPillKind } from "./session-details";
 import type {
+  ArtifactSummary,
   BusyView,
   ConversationResults,
   ConversationType,
@@ -19,7 +20,10 @@ import type {
   ProjectView,
 } from "@yuki/client-contracts";
 import type { DocNode } from "@yuki/client-contracts/composer-doc";
-import type { MenuItem } from "@yuki/client-contracts/composer-menu";
+import type {
+  MenuArtifact,
+  MenuItem,
+} from "@yuki/client-contracts/composer-menu";
 import type { Outgoing } from "./composer-draft";
 import { MAX_ATTACHMENTS } from "@yuki/client-contracts";
 import { DOC_NODES, isBlankDoc } from "@yuki/client-contracts/composer-doc";
@@ -94,6 +98,8 @@ import { ComposerRecipients } from "./composer-recipients";
 import { HeldMessages } from "./held-messages";
 import { activeReply } from "./member-status";
 
+import { artifactKindLabel } from "../../services/artifacts";
+import { extractArtifactCitations } from "./artifact-annotation";
 import { deliveries } from "./outbox";
 import { addressedIn, type Addressing } from "./addressing";
 
@@ -289,7 +295,9 @@ function ComposerBody(
         }
       : undefined;
   const files = signal<string[]>([]);
+  const fetchedArtifacts = signal<ArtifactSummary[]>([]);
   let filesAsked = false;
+  let artifactsAsked = false;
   function askFiles() {
     if (filesAsked || !props.projectId) return;
     filesAsked = true;
@@ -303,9 +311,52 @@ function ComposerBody(
         filesAsked = false;
       });
   }
+  function askArtifacts() {
+    if (artifactsAsked || !host.can("artifacts.list")) return;
+    artifactsAsked = true;
+    void host
+      .call("artifacts", "list", { limit: 40 })
+      .then((result) => fetchedArtifacts.set(result.artifacts))
+      .catch(() => {
+        artifactsAsked = false;
+      });
+  }
+  const menuArtifacts = computed((): MenuArtifact[] => {
+    if (!host.can("artifacts.list")) return [];
+    const pushed = host.list<ArtifactSummary>("artifacts", "list");
+    const source = pushed.length > 0 ? pushed : fetchedArtifacts();
+    return [...source]
+      .sort((a, b) => {
+        const aLocal =
+          a.conversationId === conversationId ||
+          (props.projectId !== undefined && a.projectId === props.projectId)
+            ? 0
+            : 1;
+        const bLocal =
+          b.conversationId === conversationId ||
+          (props.projectId !== undefined && b.projectId === props.projectId)
+            ? 0
+            : 1;
+        return aLocal - bLocal || b.updatedAt - a.updatedAt;
+      })
+      .map((item) => ({
+        id: item.id,
+        title: item.title,
+        kind: item.kind,
+        version: item.currentVersion,
+        filename: item.filename,
+        projectId: item.projectId,
+        updatedAt: item.updatedAt,
+      }));
+  });
   function describe(item: MenuItem) {
     if (item.kind === "task") return item.label;
     if (item.kind === "file") return uiText("projectFile");
+    if (item.kind === "artifact")
+      return uiText("artifactMentionHint", {
+        version: item.version,
+        kind: artifactKindLabel(item.artifactKind),
+      });
     // Working in another chat of this project: said where it is, as the chip says it.
     const elsewhere = addressable().find(
       (agent) => agent.id === item.memberId,
@@ -354,7 +405,9 @@ function ComposerBody(
               }))
           : undefined,
         files,
+        artifacts: menuArtifacts,
         onFiles: askFiles,
+        onArtifacts: askArtifacts,
         tasks: () => host.tasks(),
         groupId: conversationId,
         describe,
@@ -836,6 +889,11 @@ function ComposerBody(
       sent.attachments.map((file) => file.id),
     );
     const mentions = props.group ? targetAtSend.mentions : undefined;
+    const knownArtifacts = host.list<ArtifactSummary>("artifacts", "list");
+    const artifactRefs = extractArtifactCitations(
+      sent.text,
+      knownArtifacts.length > 0 ? knownArtifacts : fetchedArtifacts(),
+    );
     edit({
       sticky: props.group ? targetAtSend.sticky : undefined,
       outgoing: [
@@ -852,6 +910,7 @@ function ComposerBody(
             blocks: sent.blocks,
             mentions,
             attachments: sent.attachments,
+            ...(artifactRefs.length > 0 ? { artifactRefs } : {}),
             at: Date.now(),
             mode: sendMode(),
           },

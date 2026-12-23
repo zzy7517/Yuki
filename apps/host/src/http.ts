@@ -13,7 +13,11 @@
  * this: whoever may read the socket may read a file, a draft's as well as a message's — this host
  * has one reader, and the id is the whole of what is asked.
  */
-import type { AttachmentView, UpgradeStatusView } from "@yuki/client-contracts";
+import type {
+  ArtifactVersionView,
+  AttachmentView,
+  UpgradeStatusView,
+} from "@yuki/client-contracts";
 import { isPictureType } from "@yuki/client-contracts";
 import { readFile, stat } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
@@ -108,8 +112,31 @@ interface SiteAttachments {
   ): Promise<{ attachment: AttachmentView; path: string } | undefined>;
 }
 
+/** Persistent versioned artifacts served under `/artifacts/<id>/v<N>/<name>`. */
+export interface SiteArtifacts {
+  readFile(
+    artifactId: string,
+    version?: number,
+  ): Promise<{ version: ArtifactVersionView; path: string } | undefined>;
+}
+
 /** Where a file a message carries is asked for: `/attachments/<id>`, and nothing under it. */
 const ATTACHMENT_PATH = /^\/attachments\/([^/]+)$/;
+
+/** Where a versioned artifact is asked for: `/artifacts/<id>/v<N>/<name>`. */
+const ARTIFACT_PATH = /^\/artifacts\/([^/]+)\/v(\d+)\/([^/]+)$/;
+
+/**
+ * Pure raster image MIME types safe to serve inline on `/artifacts/...`.
+ * Explicitly excludes `image/svg+xml` so SVG can never execute scripts on the host origin.
+ */
+const INLINE_ARTIFACT_IMAGE_TYPES: ReadonlySet<string> = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+]);
 
 /** A name a browser can save as: ASCII where it can, the whole of it when it cannot. */
 function disposition(name: string): string {
@@ -125,6 +152,9 @@ export function createSite(options: {
   /** The upgrade under way, or how the last one ended (`upgrade/status.ts`); left out by a host that has none. */
   upgradeStatus?: (() => UpgradeStatusView | undefined) | undefined;
   attachments?: SiteAttachments | undefined;
+  artifacts?: SiteArtifacts | undefined;
+  /** Optional origin allowlist check (used to emit `Cross-Origin-Resource-Policy: cross-origin` in dev). */
+  allowedOrigin?: ((request: Request) => string | undefined) | undefined;
 }): Site {
   const root = options.dir === undefined ? undefined : resolve(options.dir);
 
@@ -250,6 +280,70 @@ export function createSite(options: {
             "content-length": String(bytes.byteLength),
             // An id is one file: nothing is written under it twice.
             "cache-control": "private, max-age=31536000, immutable",
+          },
+        },
+      );
+    }
+    const artifactAsked = ARTIFACT_PATH.exec(url.pathname);
+    if (artifactAsked !== null && options.artifacts !== undefined) {
+      let id: string;
+      let version: number;
+      try {
+        id = decodeURIComponent(artifactAsked[1] ?? "");
+        decodeURIComponent(artifactAsked[3] ?? "");
+        version = Number(artifactAsked[2]);
+      } catch {
+        return new Response("not found", { status: 404 });
+      }
+      if (!Number.isInteger(version) || version < 1) {
+        return new Response("not found", { status: 404 });
+      }
+      let file: Awaited<ReturnType<SiteArtifacts["readFile"]>>;
+      let bytes: Buffer;
+      try {
+        file = await options.artifacts.readFile(id, version);
+        if (file === undefined)
+          return new Response("not found", { status: 404 });
+        bytes = await readFile(file.path);
+      } catch (error) {
+        if (error instanceof Refusal) {
+          if (error.problem.code === "unreadable") {
+            return new Response("could not be read", { status: 500 });
+          }
+          return new Response("not found", { status: 404 });
+        }
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        if (code === "ENOENT" || code === "ENOTDIR") {
+          return new Response("not found", { status: 404 });
+        }
+        return new Response("could not be read", { status: 500 });
+      }
+      const baseType = (file.version.contentType.split(";")[0] ?? "")
+        .trim()
+        .toLowerCase();
+      const inlineRaster = INLINE_ARTIFACT_IMAGE_TYPES.has(baseType);
+      const crossOrigin = options.allowedOrigin?.(request) !== undefined;
+      return new Response(
+        request.method === "HEAD" ? null : new Uint8Array(bytes),
+        {
+          headers: {
+            "content-type": inlineRaster
+              ? baseType
+              : file.version.contentType || "application/octet-stream",
+            "x-content-type-options": "nosniff",
+            "referrer-policy": "no-referrer",
+            "cache-control": "private, max-age=31536000, immutable",
+            "cross-origin-resource-policy": crossOrigin
+              ? "cross-origin"
+              : "same-origin",
+            ...(crossOrigin ? { vary: "origin" } : {}),
+            ...(inlineRaster
+              ? {}
+              : {
+                  "content-security-policy": "default-src 'none'; sandbox",
+                  "content-disposition": disposition(file.version.filename),
+                }),
+            "content-length": String(bytes.byteLength),
           },
         },
       );
